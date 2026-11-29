@@ -63,6 +63,32 @@ fn save_phase(project: &Project, mut record: ZenFlowRecord, phase: ZenFlowPhase)
     }
 }
 
+/// The pre-rebase remote tip the probe recorded for `task_id`, when that probe
+/// pinned exactly `identity`'s commits.
+///
+/// `pr-create` needs this tip to tell its own rebase from a concurrent push,
+/// and used to learn it only from `--match-published-head-commit`, an optional
+/// flag the orchestrator's prose has to remember. When it didn't, every branch
+/// whose base moved after handoff dead-ended. A record pinning other commits
+/// (an older or newer probe) says nothing about this identity, so it yields
+/// `None` and the guard keeps its stricter rules.
+pub(crate) fn recorded_published_head(
+    project: &Project,
+    task_id: &str,
+    identity: &PinnedPrIdentity,
+) -> Option<String> {
+    match zen_flow::load(&project.name, task_id) {
+        Ok(Some(record)) if pins_same_commits(&record, identity) => {
+            Some(record.published_head_sha)
+        }
+        Ok(_) => None,
+        Err(e) => {
+            tracing::warn!(task = task_id, error = %e, "Zen flow record unreadable");
+            None
+        }
+    }
+}
+
 /// `pr-create` made PR `pr`'s head the pinned integration commit. CI starts
 /// over, so this also takes back an earlier green.
 pub(crate) fn note_published(
