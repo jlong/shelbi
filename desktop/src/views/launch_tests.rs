@@ -413,3 +413,72 @@ fn its_menu_bar_offers_connect_with_no_project(cx: &mut TestAppContext) {
     assert!(connect.enabled);
     let _ = cx;
 }
+
+/// A New tab's launch screen over `projects`, in a window of its own (the
+/// window it sits in doesn't matter here), with whether it asked for a shell.
+fn tab_rig(cx: &mut TestAppContext, projects: Vec<LocalProject>) -> (VisualTestContext, Entity<LaunchView>, Rc<RefCell<usize>>) {
+    let r = rig(cx, projects, FakeRemote::new(), RecentRemotes::none(), FakeDaemon::new());
+    drop(r);
+    let shells = Rc::new(RefCell::new(0));
+    let handle = cx
+        .update(|cx| {
+            cx.open_window(Default::default(), |window, cx| {
+                let deps = deps(cx);
+                cx.new(|cx| LaunchView::in_tab(deps, window, cx))
+            })
+        })
+        .unwrap();
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    let view = handle.root(&mut vcx).unwrap();
+    let asked = shells.clone();
+    vcx.update(|_, cx| {
+        cx.subscribe(&view, move |_, _: &OpenShell, _| *asked.borrow_mut() += 1).detach();
+    });
+    vcx.run_until_parked();
+    (vcx, view, shells)
+}
+
+#[gpui::test]
+fn the_launch_window_never_offers_a_shell(cx: &mut TestAppContext) {
+    let _home = Home::new("no-shell", &[]);
+    let mut r = rig(cx, vec![project("web")], FakeRemote::new(), RecentRemotes::none(), FakeDaemon::new());
+    assert_eq!(r.read(|v| (v.model().state(), v.host())), (LaunchState::Projects, Host::Window));
+    assert!(r.drawn("launch-connect-remote"));
+    assert!(!r.drawn("launch-open-shell"));
+    assert!(!r.read(|v| v.offers_shell()));
+}
+
+#[gpui::test]
+fn the_first_runs_launch_window_offers_no_shell(cx: &mut TestAppContext) {
+    let _home = Home::new("no-shell-empty", &[]);
+    let mut r = rig(cx, Vec::new(), FakeRemote::new(), RecentRemotes::none(), FakeDaemon::new());
+    assert_eq!(r.read(|v| v.model().state()), LaunchState::NoProjects);
+    assert!(r.drawn("launch-add-project"));
+    assert!(!r.drawn("launch-open-shell"));
+}
+
+#[gpui::test]
+fn a_new_tab_offers_a_shell_under_connect_to_remote(cx: &mut TestAppContext) {
+    let _home = Home::new("tab-shell", &[]);
+    let (mut vcx, view, asked) = tab_rig(cx, vec![project("web")]);
+    assert!(view.read_with(&vcx, |v, _| v.offers_shell()));
+    let connect = vcx.debug_bounds("launch-connect-remote").expect("Connect to remote is drawn");
+    let shell = vcx.debug_bounds("launch-open-shell").expect("Open Shell is drawn");
+    assert!(shell.origin.y > connect.origin.y, "below Connect to remote");
+    assert_eq!(shell.size.width, connect.size.width, "as wide as the other buttons");
+    vcx.simulate_click(shell.center(), gpui::Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(*asked.borrow(), 1, "the tab's window opens it");
+}
+
+#[gpui::test]
+fn a_first_run_new_tab_offers_no_shell(cx: &mut TestAppContext) {
+    let _home = Home::new("tab-no-shell", &[]);
+    let (mut vcx, view, asked) = tab_rig(cx, Vec::new());
+    assert_eq!(view.read_with(&vcx, |v, _| v.model().state()), LaunchState::NoProjects);
+    assert!(vcx.debug_bounds("launch-open-shell").is_none());
+    // Nor does the action run behind its back.
+    view.update_in(&mut vcx, |v, window, cx| v.perform(LaunchAction::OpenShell, window, cx));
+    vcx.run_until_parked();
+    assert_eq!(*asked.borrow(), 0);
+}

@@ -283,6 +283,20 @@ pub fn session_child_env() -> BTreeMap<String, String> {
     env
 }
 
+/// [`session_child_env`] for a session run by `exe`, a `shelbi` named
+/// explicitly: it is the binary pinned, not the launching process's own. A
+/// launcher that isn't `shelbi` itself (the desktop app, spawning a shell or a
+/// remote terminal) would otherwise pin its own executable, putting its folder
+/// first on the session's `PATH`, where a case-insensitive filesystem finds
+/// the app's `Shelbi` for a bare `shelbi`. A path that doesn't resolve is
+/// pinned as given.
+pub fn session_child_env_for(exe: &Path) -> BTreeMap<String, String> {
+    let mut env = build_session_env(login_shell_env());
+    let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    pin_shelbi_binary(&mut env, &exe);
+    env
+}
+
 /// Environment variable naming the exact `shelbi` binary a session (and any
 /// workflow `run:` command on the hub) should invoke, for scripts and hooks
 /// that want the precise path instead of relying on `PATH` resolution. See

@@ -32,7 +32,7 @@ use crate::views::launch::{Deps, Host, TestDeps};
 
 /// The launch screen's rows (alpha, beta, gamma) and a daemon that only
 /// counts its starts, for every launch view a test opens.
-fn launch_deps(cx: &mut TestAppContext) -> Arc<FakeDaemon> {
+pub(super) fn launch_deps(cx: &mut TestAppContext) -> Arc<FakeDaemon> {
     let daemon = Arc::new(FakeDaemon::new());
     let deps = Deps {
         load: Arc::new(|recents| LaunchModel {
@@ -67,7 +67,7 @@ fn on_new_tab(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> bool {
     read(cx, h, |w, _| w.on_new_tab())
 }
 
-fn click(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, selector: &'static str) {
+pub(super) fn click(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, selector: &'static str) {
     let at = bounds_in(cx, h, selector).unwrap_or_else(|| panic!("{selector} is drawn")).center();
     vcx(cx, h).simulate_click(at, Modifiers::none());
     cx.run_until_parked();
@@ -79,7 +79,7 @@ fn drawn(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, selector: &'sta
 }
 
 /// The window's tabs after `beta` and the `+`: alpha, beta, New tab.
-fn with_new_tab(cx: &mut TestAppContext, f: &Fixture) -> WindowHandle<ShelbiWindow> {
+pub(super) fn with_new_tab(cx: &mut TestAppContext, f: &Fixture) -> WindowHandle<ShelbiWindow> {
     let h = open(cx, f, "alpha", 0);
     update(cx, h, |w, window, cx| w.switch_to("beta", window, cx));
     draw(cx, h);

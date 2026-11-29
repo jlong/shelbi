@@ -35,12 +35,37 @@
 //! reorders. It is no project: the open set never drops it, it is left out of
 //! what is saved ([`ProjectTabs::projects`]), and nothing that closes
 //! projects counts it.
+//!
+//! A shell tab (`desktop-open-shell`, [`shell_tab_id`]) is no project either:
+//! a login shell the New tab's Open Shell opened in its place. Like the New
+//! tab it is never saved and the open set never drops it, but it sits in the
+//! strip like a project's tab. It lives in its window, so it is never dropped
+//! into another ([`ProjectTabs::insert_at`]).
 
 use shelbi_app::source::ProjectKey;
 
 /// The New tab's id among the projects': a `/` never appears in a project
 /// id (a file stem), so no project can be named this.
 pub const NEW_TAB: &str = "/new-tab";
+
+/// What every shell tab's id starts with (a `/`, so no project's).
+pub const SHELL_TAB_PREFIX: &str = "/shell/";
+
+/// The id of the window's `n`th shell tab.
+pub fn shell_tab_id(n: u64) -> String {
+    format!("{SHELL_TAB_PREFIX}{n}")
+}
+
+/// Whether tab `id` is a shell's.
+pub fn is_shell_tab(id: &str) -> bool {
+    id.starts_with(SHELL_TAB_PREFIX)
+}
+
+/// Whether tab `id` is a project's: neither the New tab nor a shell's (a
+/// project id never starts with a `/`).
+pub fn is_project_tab(id: &str) -> bool {
+    !id.starts_with('/')
+}
 
 /// The tab id of `key`'s project: its name here, `host:name` on another
 /// machine (the key's own string form, which notices use too).
@@ -104,15 +129,15 @@ impl ProjectTabs {
         n.checked_sub(1).and_then(|i| self.order.get(i)).map(String::as_str)
     }
 
-    /// The tabs' projects, in order, without the New tab: what closing other
-    /// projects counts.
+    /// The tabs' projects, in order, without the New tab or a shell's: what
+    /// closing other projects counts.
     pub fn projects(&self) -> Vec<String> {
-        self.order.iter().filter(|p| *p != NEW_TAB).cloned().collect()
+        self.order.iter().filter(|p| is_project_tab(p)).cloned().collect()
     }
 
     /// [`Self::projects`] as keys: what the window saves.
     pub fn keys(&self) -> Vec<ProjectKey> {
-        self.order.iter().filter(|p| *p != NEW_TAB).map(|p| tab_key(p)).collect()
+        self.order.iter().filter(|p| is_project_tab(p)).map(|p| tab_key(p)).collect()
     }
 
     /// Tabs for saved `keys`, in order.
@@ -144,10 +169,11 @@ impl ProjectTabs {
     }
 
     /// Give `project` a tab at `index` (past the end means last, before the
-    /// New tab), unless it has one: a tab dropped in from another window.
-    /// Whether the tabs changed.
+    /// New tab), unless it has one: a tab dropped in from another window
+    /// (never the New tab or a shell's, which stay in theirs). Whether the
+    /// tabs changed.
     pub fn insert_at(&mut self, project: &str, index: usize) -> bool {
-        if project.is_empty() || project == NEW_TAB || self.contains(project) {
+        if project.is_empty() || !is_project_tab(project) || self.contains(project) {
             return false;
         }
         self.order.insert(index.min(self.strip_len()), project.to_string());
@@ -221,7 +247,8 @@ impl ProjectTabs {
     /// another window has one for it (`elsewhere`: a tab torn off into its
     /// own window, or moved to another, stays where it went), and
     /// `current` (the window's own project, `None` on the chooser) keeps or
-    /// gets one either way. The New tab is no project: it stays. `open` is
+    /// gets one either way. The New tab and a shell's are no projects: they
+    /// stay. `open` is
     /// this machine's open set, so another machine's tab stays too (its
     /// host's listing doesn't say what is open there). With `open` unknown
     /// (`None`: a catalog not yet read) nothing goes, and only `current` is
@@ -230,7 +257,7 @@ impl ProjectTabs {
         let before = self.order.clone();
         if let Some(open) = open {
             self.order.retain(|p| {
-                p == NEW_TAB || current == Some(p.as_str()) || is_remote_id(p) || open.iter().any(|o| o == p)
+                !is_project_tab(p) || current == Some(p.as_str()) || is_remote_id(p) || open.iter().any(|o| o == p)
             });
             for project in open.iter().filter(|p| !elsewhere.contains(p)) {
                 self.insert(project);
@@ -426,6 +453,29 @@ mod tests {
         let mut t = tabs(&["web"]);
         assert!(t.replace(NEW_TAB, "api"));
         assert_eq!(t.order(), ["web", "api"]);
+    }
+
+    #[test]
+    fn a_shell_tab_is_no_project() {
+        let shell = shell_tab_id(1);
+        assert!(is_shell_tab(&shell) && !is_project_tab(&shell));
+        assert!(!is_shell_tab(NEW_TAB) && !is_project_tab(NEW_TAB));
+        assert!(!is_shell_tab("web") && is_project_tab("web") && is_project_tab("devbox:api"));
+        // It takes the New tab's place, in the strip, and stays there.
+        let mut t = tabs(&["web", NEW_TAB]);
+        assert!(t.replace(NEW_TAB, &shell));
+        assert_eq!(t.order(), ["web", shell.as_str()]);
+        assert!(t.insert(NEW_TAB));
+        assert_eq!(t.strip(), ["web", shell.as_str()]);
+        // Never saved, never dropped by the open set, never dropped in.
+        assert_eq!(t.projects(), ["web"]);
+        assert_eq!(t.keys(), [ProjectKey::local("web")]);
+        assert!(!t.reconcile(Some(&open(&["web"])), Some("web"), &[]));
+        assert!(t.reconcile(Some(&open(&[])), None, &[]));
+        assert_eq!(t.order(), [shell.as_str(), NEW_TAB]);
+        let mut other = tabs(&["api"]);
+        assert!(!other.insert_at(&shell, 0));
+        assert_eq!(other.order(), ["api"]);
     }
 
     #[test]

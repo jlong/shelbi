@@ -382,6 +382,9 @@ impl LaunchScreen {
             }
             Ok(LaunchOutcome::AddProject) => LaunchStep::AddProject,
             Ok(LaunchOutcome::ConnectDialog) => LaunchStep::ConnectDialog,
+            // Open Shell is a desktop New tab's (`launch::shell::offers_shell`):
+            // the TUI has no tabs and never offers it, so nothing runs it here.
+            Ok(LaunchOutcome::OpenShell) => LaunchStep::Stay,
             Err(e) => {
                 self.notice = Some(Notice::Error(e.to_string()));
                 LaunchStep::Stay

@@ -16,6 +16,9 @@ them (`icon_green` for the filled dot, `gray` for the rest).
 - `x-mark.svg`: a project tab's close button, in its dot's place while
   the tab is hovered (the Heroicons x-mark on the 16pt grid with a 1.25pt
   stroke).
+- `command-line.svg`: a shell tab's mark, where a project tab has its dot
+  (the Heroicons command-line, its 24/outline path scaled by 2/3 onto the
+  16pt grid with a 1.875 stroke, so it is 1.25pt at 16pt, as the folders).
 
 The terminal's "Jump to bottom" pill draws its arrow on the same grid, so
 it sits at 16pt beside the pill's X-Small label:

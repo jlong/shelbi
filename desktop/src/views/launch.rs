@@ -25,6 +25,10 @@
 //! - Connect to remote opens the Connect to Remote Session dialog over this
 //!   window ([`ConnectDialog`]); a recent session's Connect reconnects to it
 //!   ([`launch::connect_remote`]), moving it to the top.
+//! - Open Shell (`desktop-open-shell`), on a New tab only
+//!   ([`LaunchView::offers_shell`]: never the launch window or the "No
+//!   projects yet" first run), turns the tab into a login shell: the view
+//!   tells its window ([`OpenShell`]), which opens it.
 //!
 //! Keys: ↑ / ↓ move through the rows (the pointer over a row selects it too;
 //! the first starts selected, as the frame draws it), Return opens the
@@ -35,10 +39,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, App, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, Global,
-    KeyDownEvent, Role, SharedString, Stateful, Subscription, Window, WindowHandle,
+    div, prelude::*, px, AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
+    Global, KeyDownEvent, Role, SharedString, Stateful, Subscription, Window, WindowHandle,
 };
 use shelbi_app::add_project_wizard::Origin;
+use shelbi_app::launch::shell::{self, OPEN_SHELL_LABEL};
 use shelbi_app::launch::{
     self, LaunchAction, LaunchModel, LaunchState, RecentRemotes, RemoteSession, ADD_PROJECT_LABEL,
     CONNECT_REMOTE_LABEL, EMPTY_BODY, EMPTY_TITLE, PROJECTS_HEADING, RECONNECT_LABEL, REMOTES_HEADING, WELCOME_INTRO,
@@ -147,6 +152,11 @@ pub enum Host {
     Window,
     Tab,
 }
+
+/// Open Shell was picked on a New tab: its window opens a login shell in the
+/// tab's place.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenShell;
 
 /// The open launch window, so asking again brings it up.
 #[derive(Default)]
@@ -372,6 +382,12 @@ impl LaunchView {
         self.error.as_deref()
     }
 
+    /// Whether the left column offers Open Shell: on a New tab with
+    /// something to list ([`shell::offers_shell`]).
+    pub fn offers_shell(&self) -> bool {
+        shell::offers_shell(self.host == Host::Tab, self.model.state())
+    }
+
     /// The open Connect dialog.
     pub fn dialog(&self) -> Option<Entity<ConnectDialog>> {
         self.dialog.as_ref().map(|(d, _)| d.clone())
@@ -431,6 +447,11 @@ impl LaunchView {
             }
             LaunchAction::ConnectToRemote => self.open_connect(window, cx),
             LaunchAction::Reconnect(session) => self.reconnect(session, cx),
+            LaunchAction::OpenShell => {
+                if self.offers_shell() {
+                    cx.emit(OpenShell);
+                }
+            }
         }
     }
 
@@ -572,6 +593,22 @@ impl LaunchView {
         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
             this.perform(LaunchAction::ConnectToRemote, window, cx)
         }));
+        let open_shell = self.offers_shell().then(|| {
+            style::content_button(
+                "launch-open-shell",
+                ButtonContent::label(OPEN_SHELL_LABEL).left(icons::COMMAND_LINE),
+                ButtonKind::Secondary,
+                ButtonSize::Base,
+                false,
+                theme,
+            )
+            .w_full()
+            .role(Role::Button)
+            .aria_label(OPEN_SHELL_LABEL)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                this.perform(LaunchAction::OpenShell, window, cx)
+            }))
+        });
         div()
             .debug_selector(|| "launch-welcome".into())
             .flex()
@@ -603,7 +640,16 @@ impl LaunchView {
                             .child(WELCOME_INTRO),
                     ),
             )
-            .child(div().flex().flex_col().gap(px(12.0)).w(px(LEFT_INNER_W)).child(add).child(connect))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .w(px(LEFT_INNER_W))
+                    .child(add)
+                    .child(connect)
+                    .children(open_shell),
+            )
     }
 
     fn render_lists(&self, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -799,6 +845,8 @@ fn listen(events: async_channel::Receiver<crate::platform::BootstrapEvent>, cx: 
     })
     .detach();
 }
+
+impl EventEmitter<OpenShell> for LaunchView {}
 
 impl Focusable for LaunchView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
