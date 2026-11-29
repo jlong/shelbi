@@ -2,7 +2,7 @@
 
 Where Shelbi is going and why, one level above positioning. `positioning.md` says what we tell the champion today; this says what we are building toward. Written July 2026. Revised October 2026: Shelbi's own sessions replaced tmux, and a native macOS app joined the TUI as a second client. Future claims here trace to `Plans/`; anything that doesn't is marked as direction, not commitment.
 
-##
+###
 
 ## The world we're building for
 
