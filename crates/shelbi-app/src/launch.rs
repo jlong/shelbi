@@ -16,6 +16,8 @@
 //!   `shelbi remote list --json` over the user's `ssh`, and the terminal
 //!   command that opens a remote session ([`ssh::terminal_command`]).
 //! - [`terminal`] runs that terminal and reconnects it when `ssh` drops.
+//! - [`shell`] is Open Shell, a New tab's plain login shell (the desktop
+//!   app's; [`shell::offers_shell`] says where it shows).
 //! - [`perform`] carries out a [`LaunchAction`]: opening a local project
 //!   starts the daemon first, through the same on-demand start the clients
 //!   use today ([`DaemonStarter`]); Add project hands over to the add-project
@@ -26,6 +28,7 @@ pub mod link;
 pub mod recent;
 pub mod remote;
 pub mod route;
+pub mod shell;
 pub mod ssh;
 pub mod terminal;
 
@@ -239,6 +242,8 @@ pub enum LaunchAction {
     ConnectToRemote,
     /// A recent remote session's [`RECONNECT_LABEL`].
     Reconnect(RemoteSession),
+    /// A New tab's [`shell::OPEN_SHELL_LABEL`]: a login shell in the tab.
+    OpenShell,
 }
 
 /// What the client does next.
@@ -254,6 +259,8 @@ pub enum LaunchOutcome {
     ConnectDialog,
     /// Connected to this remote session (now first in the recent list).
     Connected(RemoteSession),
+    /// Open a login shell in the New tab ([`shell`]).
+    OpenShell,
 }
 
 /// Why a launch action failed.
@@ -281,6 +288,7 @@ pub fn perform(
         LaunchAction::OpenProject(slug) => open_project(slug, daemon),
         LaunchAction::AddProject => Ok(LaunchOutcome::AddProject),
         LaunchAction::ConnectToRemote => Ok(LaunchOutcome::ConnectDialog),
+        LaunchAction::OpenShell => Ok(LaunchOutcome::OpenShell),
         LaunchAction::Reconnect(session) => {
             connect_remote(session, remote, recents).map(LaunchOutcome::Connected)
         }

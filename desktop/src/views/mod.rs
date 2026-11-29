@@ -144,6 +144,7 @@ pub mod task_detail;
 pub mod task_panel;
 pub mod settings;
 pub mod settings_nav;
+pub mod shell_tab;
 pub mod terminal_preview;
 pub mod tool_select;
 pub mod tracker_connect;

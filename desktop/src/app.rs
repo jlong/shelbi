@@ -108,8 +108,9 @@ use crate::platform::version::APP_VERSION;
 use crate::platform::{
     relaunch, Bootstrap, BootstrapEvent, BootstrapState, Failure, Ready, SystemPlatform,
 };
-use crate::project_tabs::{tab_id, tab_key, ProjectTabs, NEW_TAB};
-use crate::views::launch::LaunchView;
+use crate::project_tabs::{is_shell_tab, tab_id, tab_key, ProjectTabs, NEW_TAB};
+use crate::views::launch::{LaunchView, OpenShell};
+use crate::views::shell_tab::ShellTab;
 use crate::views::bootstrap::{self as boot_view, ScreenAction};
 use crate::views::tab_bar::{self, TabBarProps};
 use crate::views::chat::{ChatDeps, ChatEvent, ChatView};
@@ -151,7 +152,7 @@ use crate::views::column_swap::{self, ColumnSwap, Layer, Motion, Occupant};
 use crate::views::sidebar_reveal::{self, SidebarReveal};
 use crate::views::issues::{IssuesEvent, IssuesView};
 use crate::views::pane_session::MainShows;
-use crate::views::session_view::SessionDeps;
+use crate::views::session_view::{SessionDeps, SessionView, SessionViewEvent};
 use crate::views::jobs_reminders::{JobsRemindersEvent, JobsRemindersView, Segment};
 use crate::views::machines::{MachinesEvent, MachinesView};
 use crate::views::changelog::{ChangelogEvent, ChangelogView};
@@ -1509,6 +1510,13 @@ pub struct ShelbiWindow {
     /// The New tab's launch screen, while the New tab is selected (the
     /// window shows no project then: [`Self::chooser`] is set too).
     new_tab: Option<Entity<LaunchView>>,
+    /// The New tab's Open Shell, followed (`desktop-open-shell`).
+    _new_tab_shell: Option<Subscription>,
+    /// The shell tab selected (`desktop-open-shell`), by tab id: its
+    /// terminal shows, no project ([`Self::chooser`] is set too).
+    shell: Option<String>,
+    /// The window's shell tabs, by tab id, each attached while it is open.
+    shells: HashMap<String, (ShellTab, Subscription)>,
     /// A tab's context menu (a right-click on it).
     tab_menu: tab_bar::TabMenu,
     /// A Changelog image's context menu (a right-click on it, in the column
@@ -1820,7 +1828,13 @@ impl ShelbiWindow {
                     tracing::warn!(error = %e, "could not save the project's view state");
                 }
             }
-            async {}
+            // The shells end with the app (their sessions would outlive it).
+            let enders: Vec<_> = this.shells.values().map(|(tab, _)| tab.ender()).collect();
+            cx.background_executor().spawn(async move {
+                for end in enders {
+                    end();
+                }
+            })
         }));
     }
 
@@ -2184,6 +2198,7 @@ impl ShelbiWindow {
             self.tabs_changed(cx);
         }
         self.new_tab = None;
+        self.shell = None;
         if !self.chooser {
             self.remember_view_state(cx);
             self.teardown_project(window, cx);
@@ -2397,6 +2412,9 @@ impl ShelbiWindow {
             reveal: SidebarReveal::new(!window_state.sidebar_collapsed),
             dragging: false,
             new_tab: None,
+            _new_tab_shell: None,
+            shell: None,
+            shells: HashMap::new(),
             tab_menu: tab_bar::TabMenu::default(),
             image_menu: None,
             save_panel: crate::views::image_menu::system_save_panel(),
@@ -3012,6 +3030,9 @@ impl ShelbiWindow {
         if id == NEW_TAB {
             return self.on_new_tab();
         }
+        if is_shell_tab(id) {
+            return self.on_shell_tab() && self.shell.as_deref() == Some(id);
+        }
         if self.on_pending_tab() {
             return self.pending.as_ref().is_some_and(|k| tab_id(k) == id);
         }
@@ -3026,6 +3047,19 @@ impl ShelbiWindow {
     /// The New tab is selected: the launch screen shows, no project.
     pub fn on_new_tab(&self) -> bool {
         self.chooser && self.new_tab.is_some()
+    }
+
+    /// A shell's tab is selected (`desktop-open-shell`): its terminal
+    /// shows, no project.
+    pub fn on_shell_tab(&self) -> bool {
+        self.chooser && self.shell.is_some()
+    }
+
+    /// The selected tab shows no project but is a tab all the same (the New
+    /// tab, a remote tab still opening, a shell's): unlike the empty
+    /// chooser, the tab bar shows over it.
+    fn on_projectless_tab(&self) -> bool {
+        self.chooser && (self.new_tab.is_some() || self.pending.is_some() || self.shell.is_some())
     }
 
     /// Whether the window shows `key`: that project, on that machine.
@@ -3045,6 +3079,10 @@ impl ShelbiWindow {
     pub fn switch_to(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         if id == NEW_TAB {
             self.open_new_tab(window, cx);
+            return;
+        }
+        if is_shell_tab(id) {
+            self.show_shell(id, window, cx);
             return;
         }
         self.switch_to_key(&tab_key(id), window, cx);
@@ -3072,6 +3110,10 @@ impl ShelbiWindow {
             self.open_new_tab(window, cx);
             return;
         }
+        if key.is_local() && is_shell_tab(&key.name) {
+            self.show_shell(&key.name, window, cx);
+            return;
+        }
         self.tab_menu.close((self.clock)());
         if self.shows_key(key) {
             return;
@@ -3087,6 +3129,7 @@ impl ShelbiWindow {
         }
         self.new_tab = None;
         self.pending = None;
+        self.shell = None;
         // Switched with Settings open (a tab, the palette): it reopens on the
         // same page, for the new project.
         let settings = matches!(self.route, Route::Settings(_)).then(|| self.settings_nav.page());
@@ -3140,7 +3183,7 @@ impl ShelbiWindow {
     /// Show no project: the empty-state chooser (the project the window
     /// showed was quit and no other is open). The window stays open.
     fn show_chooser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chooser && self.new_tab.is_none() && self.pending.is_none() {
+        if self.chooser && !self.on_projectless_tab() {
             return;
         }
         if !self.chooser {
@@ -3149,6 +3192,7 @@ impl ShelbiWindow {
         }
         self.new_tab = None;
         self.pending = None;
+        self.shell = None;
         self.chooser = true;
         self.forget_idle_hosts();
         self.chooser_highlight = 0;
@@ -3181,6 +3225,7 @@ impl ShelbiWindow {
         }
         self.chooser = true;
         self.pending = None;
+        self.shell = None;
         self.forget_idle_hosts();
         // Settings or a review open over the project don't come back with
         // the next one.
@@ -3191,6 +3236,9 @@ impl ShelbiWindow {
         self.palette_inputs = PaletteInputs::default();
         let deps = self.new_tab_deps(window, cx);
         let launch = cx.new(|cx| LaunchView::in_tab(deps, window, cx));
+        self._new_tab_shell = Some(cx.subscribe_in(&launch, window, |this, _, _: &OpenShell, window, cx| {
+            this.open_shell(window, cx)
+        }));
         self.new_tab = Some(launch);
         window.set_window_title(tab_bar::NEW_TAB_LABEL);
         self.record_slot(cx);
@@ -3214,6 +3262,18 @@ impl ShelbiWindow {
         }
     }
 
+    /// A shell's tab shows with nothing over it: the keyboard is its
+    /// terminal's, as the New tab's is its launch screen's
+    /// ([`Self::keep_new_tab_keys`]).
+    fn keep_shell_keys(&self, view: &Entity<SessionView>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some() || self.tab_menu.is_open() || self.modal_open() {
+            return;
+        }
+        if window.focused(cx).is_none_or(|f| f == self.focus_handle) {
+            view.read(cx).focus_target(cx).focus(window, cx);
+        }
+    }
+
     /// Close the New tab (its `×`, ⌘W on it): nothing to confirm, nothing
     /// stops, and its `×` turns back into the `+`. Selected, the window moves
     /// to its neighbor tab, else to the chooser; `or_close` closes the window
@@ -3233,6 +3293,87 @@ impl ShelbiWindow {
         match neighbor {
             Some(next) => self.switch_to(&next, window, cx),
             None if or_close => window.remove_window(),
+            None => self.show_chooser(window, cx),
+        }
+    }
+
+    /// Open Shell on the New tab (`desktop-open-shell`): a login shell takes
+    /// the New tab's place (a fresh `+` is just there after it), selected,
+    /// with the keyboard.
+    pub(crate) fn open_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let id = crate::views::shell_tab::next_id();
+        let tab = ShellTab::open(window.window_handle(), cx);
+        let ended = cx.subscribe_in(tab.view(), window, {
+            let id = id.clone();
+            move |this, _, event: &SessionViewEvent, window, cx| {
+                if *event == SessionViewEvent::Ended {
+                    this.close_shell_tab(&id, window, cx);
+                }
+            }
+        });
+        self.shells.insert(id.clone(), (tab, ended));
+        if self.tabs.replace(NEW_TAB, &id) {
+            self.tabs_changed(cx);
+        }
+        self.show_shell(&id, window, cx);
+    }
+
+    /// The shell tab shown, if any.
+    fn shown_shell(&self) -> Option<&ShellTab> {
+        let id = self.shell.as_ref().filter(|_| self.chooser)?;
+        self.shells.get(id).map(|(tab, _)| tab)
+    }
+
+    /// Select shell tab `id`: the project shown goes as a switch takes it,
+    /// and the shell's terminal shows in its place with the keyboard. Its
+    /// session stays attached whichever tab shows.
+    fn show_shell(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_menu.close((self.clock)());
+        let Some((label, focus)) = self
+            .shells
+            .get(id)
+            .map(|(tab, _)| (tab.label().to_string(), tab.view().read(cx).focus_target(cx)))
+        else {
+            return;
+        };
+        if !self.chooser {
+            self.remember_view_state(cx);
+            self.teardown_project(window, cx);
+        }
+        self.chooser = true;
+        self.new_tab = None;
+        self.pending = None;
+        self.shell = Some(id.to_string());
+        self.forget_idle_hosts();
+        if !matches!(self.route, Route::View) {
+            self.set_route(Route::View);
+        }
+        self.model = SidebarModel::skeleton("");
+        self.palette_inputs = PaletteInputs::default();
+        focus.focus(window, cx);
+        window.set_window_title(&label);
+        self.record_slot(cx);
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    /// Close shell tab `id` (its `×`, ⌘W on it, its shell exiting): nothing
+    /// to confirm, and its session ends. Selected, the window moves to its
+    /// neighbor tab, else to the chooser.
+    fn close_shell_tab(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_menu.close((self.clock)());
+        let neighbor = self.tabs.neighbor(id).map(str::to_string);
+        let shown = self.shows(id);
+        if self.tabs.remove(id) {
+            self.tabs_changed(cx);
+        }
+        // Its session ends as it goes.
+        self.shells.remove(id);
+        if !shown {
+            return;
+        }
+        match neighbor {
+            Some(next) => self.switch_to(&next, window, cx),
             None => self.show_chooser(window, cx),
         }
     }
@@ -3520,10 +3661,14 @@ impl ShelbiWindow {
     /// is written here, not off the thread: closing the last window quits the
     /// app, which wouldn't wait for it.
     ///
-    /// On the New tab, ⌘W closes that tab instead.
+    /// On the New tab, or a shell's, ⌘W closes that tab instead.
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.on_new_tab() {
             self.close_new_tab(false, window, cx);
+            return;
+        }
+        if let Some(shell) = self.shell.clone().filter(|_| self.chooser) {
+            self.close_shell_tab(&shell, window, cx);
             return;
         }
         if let Some((project, state)) = self.view_state_to_save(cx) {
@@ -3990,7 +4135,7 @@ impl ShelbiWindow {
             // Switch Project… with no project named: the New tab's launch
             // screen lists them (the chooser already does).
             HostCall::OpenNewTab => {
-                if !self.chooser || self.new_tab.is_some() || self.pending.is_some() {
+                if !self.chooser || self.on_projectless_tab() {
                     self.open_new_tab(window, cx);
                 }
             }
@@ -5073,6 +5218,7 @@ impl ShelbiWindow {
                 .issues
                 .as_ref()
                 .is_some_and(|v| v.read(cx).session_focused(window, cx))
+            || self.shown_shell().is_some_and(|tab| tab.view().read(cx).contains_focus(window, cx))
     }
 
     /// Start the Activity feed's reader for the window's project, so its
@@ -5484,8 +5630,11 @@ impl ShelbiWindow {
             .iter()
             .map(|id| {
                 let key = tab_key(id);
+                let shell = self.shells.get(id).map(|(tab, _)| tab.label().to_string());
                 let label = if id == NEW_TAB {
                     tab_bar::NEW_TAB_LABEL.to_string()
+                } else if let Some(shell) = &shell {
+                    shell.clone()
                 } else {
                     self.project_label(id, cx)
                 };
@@ -5498,8 +5647,9 @@ impl ShelbiWindow {
                     selected: self.shows(id),
                     closing: self.closing_tabs.contains(id),
                     working: key.is_local()
-                        && id != NEW_TAB
+                        && crate::project_tabs::is_project_tab(id)
                         && cx.try_global::<Catalog>().is_some_and(|c| c.is_working(id)),
+                    shell: is_shell_tab(id),
                 }
             })
             .collect()
@@ -5513,10 +5663,12 @@ impl ShelbiWindow {
     }
 
     /// A tab picked (a click, ⌘N): a project's switches through the
-    /// registry; the New tab is the window's own.
+    /// registry; the New tab and a shell's are the window's own.
     fn select_tab_named(&mut self, project: String, window: &mut Window, cx: &mut Context<Self>) {
         if project == NEW_TAB {
             self.open_new_tab(window, cx);
+        } else if is_shell_tab(&project) {
+            self.show_shell(&project, window, cx);
         } else {
             self.run(CommandKind::SwitchProject { project }, window, cx);
         }
@@ -7315,7 +7467,7 @@ impl ShelbiWindow {
         // The New tab's launch screen took its own keys (↑↓, Return) before
         // they got here; the window's chords still work over it, and over a
         // remote tab still opening.
-        if self.chooser && self.new_tab.is_none() && self.pending.is_none() {
+        if self.chooser && !self.on_projectless_tab() {
             if self.chooser_key(chord.code, window, cx) {
                 cx.stop_propagation();
                 cx.notify();
@@ -7668,10 +7820,14 @@ impl SidebarHost for ShelbiWindow {
                 self.tab_menu.close((self.clock)());
                 if project == NEW_TAB {
                     self.close_new_tab(false, window, cx)
+                } else if is_shell_tab(&project) {
+                    self.close_shell_tab(&project, window, cx)
                 } else {
                     self.confirm_close_project(project, window, cx)
                 }
             }
+            // A shell's tab has no menu.
+            SidebarEvent::OpenTabMenu(project) if is_shell_tab(&project) => {}
             SidebarEvent::OpenTabMenu(project) => {
                 self.tab_menu.open(&project, (self.clock)());
                 // Esc reaches the window's keys.
@@ -7703,6 +7859,8 @@ impl SidebarHost for ShelbiWindow {
                 }
                 cx.notify();
             }
+            // Nor does it drag: it lives in this window.
+            SidebarEvent::DragTab(project) if is_shell_tab(&project) => {}
             SidebarEvent::DragTab(project) => self.tab_drag_started(project, window, cx),
             SidebarEvent::DragTabMoved => self.tab_drag_moved(window, cx),
             SidebarEvent::DropTab => self.tab_drag_dropped(window, cx),
@@ -8052,7 +8210,7 @@ impl ShelbiWindow {
         } else {
             Vec::new()
         };
-        let tab_bar = (!editing_workflow && (!self.chooser || self.new_tab.is_some() || self.pending.is_some())).then(|| {
+        let tab_bar = (!editing_workflow && (!self.chooser || self.on_projectless_tab())).then(|| {
             let tabs = self.tab_props(cx);
             tab_bar::render(
                 TabBarProps {
@@ -8137,6 +8295,19 @@ impl ShelbiWindow {
                     .min_w_0()
                     .h_full()
                     .child(launch),
+            )
+        } else if let Some(view) = self.shown_shell().map(|tab| tab.view().clone()) {
+            self.keep_shell_keys(&view, window, cx);
+            // A shell's tab: its terminal fills the window under the bar.
+            shell.child(
+                div()
+                    .debug_selector(|| "shell-tab".into())
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(theme.canvas)
+                    .child(view),
             )
         } else if let Some(key) = self.pending.clone().filter(|_| self.chooser) {
             // A remote tab whose host is opening, or couldn't: only that
@@ -8665,6 +8836,10 @@ mod tabs_tests;
 #[cfg(test)]
 #[path = "app_new_tab_tests.rs"]
 mod new_tab_tests;
+
+#[cfg(test)]
+#[path = "app_shell_tab_tests.rs"]
+mod shell_tab_tests;
 
 #[cfg(test)]
 #[path = "app_mixed_tabs_tests.rs"]

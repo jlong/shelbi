@@ -15,6 +15,12 @@
 //! its dot for an `×` that closes the project. While ⌘ is held each of the
 //! first nine tabs shows its ⌘N.
 //!
+//! A shell tab (`desktop-open-shell`, a login shell the New tab's Open Shell
+//! opened) draws the terminal mark where a project's tab has its dot, and
+//! says the shell's name; hovered, its mark is the same `×`, which closes
+//! the shell without asking. It lives in its window: it has no context menu
+//! and never drags.
+//!
 //! A tab whose project is quitting (its close confirmed, the orchestrator's
 //! handoff and shutdown still in flight) shows the app's spinner in its
 //! `×`'s slot and reads "Closing…" over its name, at the width its name
@@ -181,6 +187,9 @@ pub struct Tab {
     /// Its project is quitting: a spinner in the `×`'s slot, "Closing…"
     /// over its name.
     pub closing: bool,
+    /// A shell's tab, no project's: the terminal mark in its dot's place,
+    /// no context menu, no drag.
+    pub shell: bool,
 }
 
 /// Everything one bar frame draws.
@@ -814,7 +823,8 @@ fn tab_name(tab: &Tab, theme: &Theme) -> Div {
 
 /// One project's tab (never the New tab: the `+` slot is that): its dot (an `×` while hovered), its host when it is
 /// on another machine, its name, and its ⌘N while ⌘ is held; dragged, it
-/// moves to another place in the bar.
+/// moves to another place in the bar. A shell's tab draws the terminal mark
+/// for its dot, and stays put.
 fn render_tab<H: SidebarHost>(
     tab: &Tab,
     look: TabLook,
@@ -874,7 +884,7 @@ fn render_tab<H: SidebarHost>(
             .rounded(px(4.0))
             .cursor_pointer()
             .hover(move |s| s.bg(hover_fill))
-            .tooltip(style::tooltip("Close Project"))
+            .tooltip(style::tooltip(if tab.shell { "Close Shell" } else { "Close Project" }))
             .child(
                 heroicon(icons::X_MARK_MENU)
                     .text_color(theme.gray)
@@ -885,9 +895,33 @@ fn render_tab<H: SidebarHost>(
                 this.sidebar_event(SidebarEvent::CloseTab(close.clone()), window, cx)
             }))
             .into_any_element()
+    } else if tab.shell {
+        let mark = format!("tab-shell-{key}");
+        div()
+            .debug_selector(move || mark)
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(ICON_SIZE_MENU)
+            .child(heroicon(icons::COMMAND_LINE_MENU).text_color(theme.gray))
+            .into_any_element()
     } else {
-        project_menu::dot(SharedString::from(format!("tab-dot-{key}")), indicator(tab.working), theme)
+        let dot = format!("tab-dot-{key}");
+        div()
+            .debug_selector({
+                let dot = dot.clone();
+                move || dot
+            })
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(ICON_SIZE_MENU)
+            .child(project_menu::dot(SharedString::from(dot), indicator(tab.working), theme))
+            .into_any_element()
     };
+    let shell = tab.shell;
     div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
@@ -918,18 +952,21 @@ fn render_tab<H: SidebarHost>(
         .on_click(cx.listener(move |this, _, window, cx| {
             this.sidebar_event(SidebarEvent::SwitchTo(name.clone()), window, cx)
         }))
-        // Its context menu, at the pointer.
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                menu_anchor.set(Some(Bounds::new(ev.position, Size::default())));
-                this.sidebar_event(SidebarEvent::OpenTabMenu(menu_name.clone()), window, cx)
-            }),
-        )
+        // Its context menu, at the pointer (a project's: a shell has none).
+        .when(!shell, |d| {
+            d.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    menu_anchor.set(Some(Bounds::new(ev.position, Size::default())));
+                    this.sidebar_event(SidebarEvent::OpenTabMenu(menu_name.clone()), window, cx)
+                }),
+            )
+        })
         // A drag (past gpui's threshold, so a click stays a click) carries
-        // the tab; the ghost starts where the tab sits under the pointer.
-        .on_drag(drag, move |drag: &TabDrag, offset, window, cx: &mut App| {
+        // the tab; the ghost starts where the tab sits under the pointer. A
+        // shell's stays put.
+        .when(!shell, |d| d.on_drag(drag, move |drag: &TabDrag, offset, window, cx: &mut App| {
             let (label, indicator) = (drag.label.clone(), indicator(drag.working));
             let tab_w = (layout.borrow().width(&drag.project) - RULE_W).max(0.0);
             let ghost = cx.new(|_| TabGhost { label, indicator, tab_w });
@@ -945,7 +982,7 @@ fn render_tab<H: SidebarHost>(
             host.update(cx, |this, cx| this.sidebar_event(SidebarEvent::DragTab(project), window, cx))
                 .ok();
             ghost
-        })
+        }))
 }
 
 /// A tab's context menu at the pointer, drawn over everything

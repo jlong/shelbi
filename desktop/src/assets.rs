@@ -499,6 +499,8 @@ heroicons! {
         FOLDER_MENU = "folder";
         FOLDER_OPEN_MENU = "folder-open";
         DOCUMENT_TEXT_MENU = "document-text";
+        /// A shell tab's mark, in a project tab's dot's place.
+        COMMAND_LINE_MENU = "command-line";
     }
     @large {
         FOLDER_LARGE = "folder";

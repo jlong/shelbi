@@ -113,9 +113,10 @@ pub fn spawn_detached_with_exe(
 
     let mut cmd = detached_command(exe, &session_args)?;
     // The session process gets the explicit, scrubbed login environment — never
-    // the launcher's.
+    // the launcher's — with `exe` pinned as its `shelbi` (the launcher may not be
+    // `shelbi` itself: the desktop app spawns sessions too).
     cmd.env_clear();
-    cmd.envs(shelbi_core::session_child_env());
+    cmd.envs(shelbi_core::session_child_env_for(exe));
     // Propagate only Shelbi's own state-root overrides, so the session resolves
     // the same `~/.shelbi` the launcher is operating under (honors `--root` /
     // `$SHELBI_HOME` and keeps tests isolated). Everything else stays scrubbed.
