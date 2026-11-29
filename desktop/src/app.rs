@@ -5210,7 +5210,13 @@ impl ShelbiWindow {
         }
         let project = self.project_handle.clone();
         let (expanded, open) = std::mem::take(&mut self.docs_saved);
-        let docs = cx.new(|cx| DocsView::new(&project, expanded, open, window, cx));
+        let (clock, reduce_motion) = (self.clock.clone(), self.reduce_motion.clone());
+        let docs = cx.new(|cx| {
+            let mut docs = DocsView::new(&project, expanded, open, window, cx);
+            // Its chip and folds run on the window's clock, as the sidebar's.
+            docs.set_motion(clock, reduce_motion);
+            docs
+        });
         let sub = cx.subscribe_in(&docs, window, |this, _, ev: &DocsEvent, window, cx| match ev {
             DocsEvent::Back => this.leave_docs(window, cx),
             DocsEvent::Collapse => this.toggle_sidebar(cx),
@@ -7930,6 +7936,12 @@ impl ShelbiWindow {
                 ))
             });
             // The Documentation's tree is a sidebar too: it hides with the app's.
+            // Its chip is placed, not slid, while the column moves (as the
+            // sidebar's is): pushed in or out, or hidden or shown.
+            if let Some(docs) = &self.docs {
+                let placing = frame.animating || reveal.animating || self.column.target() != Occupant::Docs;
+                docs.update(cx, |v, _| v.set_placing(placing));
+            }
             let docs = frame
                 .docs
                 .filter(|_| reveal.position > 0.0)

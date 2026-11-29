@@ -6,7 +6,7 @@
 //! ```text
 //! ┌────────────────────────┬──────────────────────────────────────────────┐
 //! │ ‹  Documentation          ＋ 🗀 ◧ │  Plans › OpenCode integration                │
-//! │ 🔍 Filter               │ ──────────────────────────────────────────── │
+//! │ 🔍 Search               │ ──────────────────────────────────────────── │
 //! │ ▾ 🗀 Plans              │  # OpenCode integration                      │
 //! │ │   📄 Awareness v2     │                                              │
 //! │ │   📄 OpenCode integ…  │  ## Context                                  │
@@ -51,7 +51,9 @@
 //! scaled from it, following ⌘+ ⌘− ⌘0 and Settings live. It keeps the prose
 //! font; the tree column and the toolbar keep the UI's sizes.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -73,6 +75,8 @@ use super::{sidebar, task_panel};
 use crate::assets::{heroicon, icons, Icon};
 use crate::elements::placed::placed;
 use crate::elements::terminal::settings::TerminalSettings;
+use crate::theme::fold::{self, Folds};
+use crate::theme::motion::{self, SharedTrack, SlideTrack};
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography, NAV_RADIUS};
 use crate::theme::Theme;
 
@@ -237,7 +241,35 @@ pub struct DocsView {
     last_active: Option<Instant>,
     /// The link, for its subscription; `None` in a test.
     handle: Option<ProjectHandle>,
+    /// The selected row's chip sliding between rows: the main sidebar's
+    /// slide ([`SlideTrack`]), measured over the tree's rows.
+    track: SharedTrack,
+    /// The folders folding open or closed, by path: the main sidebar's
+    /// section fold ([`Folds`]).
+    folds: Folds<String>,
+    /// The filter the chip last saw: a change of it snaps the chip to its
+    /// row instead of sliding it.
+    chip_filter: String,
+    /// The leading column is moving (the window's push, its hide or show):
+    /// the chip is placed on its row, not slid.
+    placing: bool,
+    /// The frame's time and the Reduce Motion setting: the window's, so a
+    /// test drives both.
+    clock: Rc<dyn Fn() -> Instant>,
+    reduce_motion: Rc<dyn Fn() -> bool>,
     _subs: Vec<Subscription>,
+}
+
+/// How one tree row is drawn this frame.
+#[derive(Debug, Clone, Copy)]
+struct RowMotion {
+    /// The row's index in [`DocsTree::rows`]; `None` while it folds away
+    /// (drawn, but no longer clickable).
+    ix: Option<usize>,
+    /// The selection chip rests on its row (it isn't sliding).
+    chip_inline: bool,
+    /// How open a folder's body is (its chevron's turn): 0 to 1.
+    openness: f32,
 }
 
 impl EventEmitter<DocsEvent> for DocsView {}
@@ -276,7 +308,7 @@ impl DocsView {
 
     /// A Documentation that asks `ask` (a test's fake hub) and follows nothing.
     pub fn with_ask(ask: Ask, store: Store, local: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter"));
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let mut subs = vec![cx.subscribe_in(&filter, window, |this, input, event: &InputEvent, window, cx| {
             match event {
                 InputEvent::Change => {
@@ -326,8 +358,57 @@ impl DocsView {
             live: None,
             last_active: None,
             handle: None,
+            track: SlideTrack::shared(),
+            folds: Folds::default(),
+            chip_filter: String::new(),
+            placing: false,
+            clock: Rc::new(Instant::now),
+            reduce_motion: Rc::new(crate::platform::motion::reduce_motion),
             _subs: subs,
         }
+    }
+
+    /// Run the tree's motion on `clock` and `reduce_motion` (the window's).
+    pub fn set_motion(&mut self, clock: Rc<dyn Fn() -> Instant>, reduce_motion: Rc<dyn Fn() -> bool>) {
+        self.clock = clock;
+        self.reduce_motion = reduce_motion;
+    }
+
+    /// The leading column is moving (or the tree isn't its occupant): the
+    /// chip is placed on its row rather than slid. Set by the window each
+    /// frame it draws the tree.
+    pub fn set_placing(&mut self, placing: bool) {
+        self.placing = placing;
+    }
+
+    /// Change the tree's open folders with `change`, folding each folder
+    /// it opens or closes as the sidebar folds a section. A filter opens
+    /// what it shows itself, so nothing folds while one is typed.
+    fn fold(&mut self, change: impl FnOnce(&mut DocsTree)) {
+        let before: BTreeSet<String> = self.tree.expanded().map(str::to_string).collect();
+        change(&mut self.tree);
+        if !self.tree.filter().trim().is_empty() {
+            return;
+        }
+        let after: BTreeSet<String> = self.tree.expanded().map(str::to_string).collect();
+        let (now, reduce) = ((self.clock)(), (self.reduce_motion)());
+        for path in before.symmetric_difference(&after) {
+            self.folds.toggle(path.clone(), !after.contains(path), now, reduce);
+        }
+    }
+
+    /// Whether folder `path` is folding open or closed at the view's clock.
+    #[cfg(test)]
+    pub fn is_folding(&self, path: &str) -> bool {
+        let now = (self.clock)();
+        let key = path.to_string();
+        self.folds.is_folding(&key, true, now) || self.folds.is_folding(&key, false, now)
+    }
+
+    /// Whether the selection chip is sliding between rows.
+    #[cfg(test)]
+    pub fn chip_sliding(&self) -> bool {
+        self.track.borrow().is_sliding()
     }
 
     pub fn focus_handle(&self) -> &FocusHandle {
@@ -637,7 +718,7 @@ impl DocsView {
             return;
         };
         if row.is_folder() {
-            self.tree.toggle();
+            self.fold(DocsTree::toggle);
             cx.emit(DocsEvent::Remember);
         } else {
             self.open_doc(&row.path, window, cx);
@@ -662,7 +743,9 @@ impl DocsView {
 
     /// Select and show `path` (a `shelbi docs open`), its folders opened.
     pub fn reveal(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tree.select_path(path) {
+        let mut found = false;
+        self.fold(|tree| found = tree.select_path(path));
+        if found {
             if self.tree.node(path).is_some_and(|n| n.kind == NodeKind::Document) {
                 self.open_doc(path, window, cx);
             }
@@ -683,7 +766,7 @@ impl DocsView {
         if !folder.is_empty() {
             let mut open: Vec<String> = self.expanded();
             open.push(folder.clone());
-            self.tree.set_expanded(open);
+            self.fold(|tree| tree.set_expanded(open));
         }
         let req = DocsRequest::New {
             path: path.clone(),
@@ -904,7 +987,7 @@ impl DocsView {
                 if !edit::folder_of(&to).is_empty() {
                     let mut open = self.expanded();
                     open.push(edit::folder_of(&to).to_string());
-                    self.tree.set_expanded(open);
+                    self.fold(|tree| tree.set_expanded(open));
                 }
                 let req = DocsRequest::Move {
                     from: from.clone(),
@@ -1206,11 +1289,11 @@ impl DocsView {
             TreeKey::First => self.tree.move_to_first(),
             TreeKey::Last => self.tree.move_to_last(),
             TreeKey::Collapse => {
-                self.tree.collapse();
+                self.fold(DocsTree::collapse);
                 cx.emit(DocsEvent::Remember);
             }
             TreeKey::Expand => {
-                self.tree.expand();
+                self.fold(DocsTree::expand);
                 cx.emit(DocsEvent::Remember);
             }
             // VS Code's Enter: open what's selected; on the document already
@@ -1487,11 +1570,11 @@ impl DocsView {
     }
 
     /// One row of the tree.
-    fn render_row(&self, ix: usize, row: &TreeRow, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&self, row: &TreeRow, m: RowMotion, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let path = row.path.clone();
         let selected = self.tree.selected_path() == Some(path.as_str());
         let open = self.open.as_deref() == Some(path.as_str());
-        let id = SharedString::from(format!("docs-row-{path}"));
+        let id = SharedString::from(row_key(&path));
         let folder_icon = self.tree.node(&path).and_then(|n| n.icon.clone());
         let icon = match (row.kind, row.expanded) {
             (NodeKind::Folder, true) => icons::FOLDER_OPEN_MENU,
@@ -1504,10 +1587,13 @@ impl DocsView {
             .items_center()
             .justify_center()
             .size(px(16.0))
+            // It turns to point right as the folder folds closed, as a
+            // sidebar section's does.
             .when(row.is_folder() && row.has_children, |d| {
                 d.child(
-                    heroicon(if row.expanded { icons::DISCLOSURE_OPEN_MENU } else { icons::CHEVRON_RIGHT_MENU })
-                        .text_color(theme.icon),
+                    heroicon(icons::DISCLOSURE_OPEN_MENU)
+                        .text_color(theme.icon)
+                        .with_transformation(fold::chevron(m.openness)),
                 )
             });
         let mark = match folder_icon {
@@ -1588,10 +1674,14 @@ impl DocsView {
         // Painted as the sidebar's nav items are: the raised chip on the
         // selected row (focused or not, as the sidebar's), the hover fill
         // fading in on the others. Painted first, so its hover layer sits
-        // under the guides and the content.
+        // under the guides and the content. While the chip slides, the
+        // floating one stands in for the row's own; every row is measured
+        // for its slide.
         let key = id.clone();
-        style::row_state_rounded(div().id(id.clone()), key, selected, false, true, px(NAV_RADIUS), theme)
+        let probe_key = id.clone();
+        let row_el = style::row_state_rounded(div().id(id.clone()), key, selected, false, m.chip_inline, px(NAV_RADIUS), theme)
             .debug_selector(move || id.to_string())
+            .child(motion::probe(&self.track, probe_key))
             .flex()
             .flex_row()
             .flex_none()
@@ -1621,7 +1711,12 @@ impl DocsView {
                     .when(at == DropAt::Before, |d| d.top(px(-1.0)))
                     .when(at == DropAt::After, |d| d.bottom(px(-1.0)))
             }))
-            .tooltip(style::tooltip(tip))
+            .tooltip(style::tooltip(tip));
+        // A row folding away is drawn but no longer takes clicks or drops.
+        let Some(ix) = m.ix else {
+            return row_el.into_any_element();
+        };
+        row_el
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.focus.focus(window, cx);
                 this.tree.select_index(ix);
@@ -1834,13 +1929,173 @@ fn note(selector: &'static str, title: &'static str, detail: Option<String>, the
         .children(detail.map(|d| div().type_style(Type::Small).text_color(theme.muted).child(d)))
 }
 
+/// A tree row's element key: its debug selector, the chip's key for it.
+fn row_key(path: &str) -> String {
+    format!("docs-row-{path}")
+}
+
+/// Whether `path` sits under one of the folders in `closing`.
+fn under_any(path: &str, closing: &BTreeSet<String>) -> bool {
+    path.match_indices('/').any(|(i, _)| closing.contains(&path[..i]))
+}
+
+/// The rows a frame draws at `now`: the tree's, plus the rows of each
+/// folder still folding closed, so they close rather than vanish (the
+/// sidebar's sections do the same). A closing folder's own row shows it
+/// closed. Beside each row, its index in [`DocsTree::rows`], or `None` for a
+/// row folding away. A filter shows what it shows, with nothing folding.
+fn drawn_rows(tree: &DocsTree, folds: &Folds<String>, now: Instant) -> (Vec<TreeRow>, Vec<Option<usize>>) {
+    let mut closing = BTreeSet::new();
+    if tree.filter().trim().is_empty() && folds.animating(now) {
+        fn walk(nodes: &[shelbi_app::docs::DocsNode], f: &mut impl FnMut(&str)) {
+            for n in nodes.iter().filter(|n| n.kind == NodeKind::Folder) {
+                f(&n.path);
+                walk(&n.children, f);
+            }
+        }
+        walk(tree.nodes(), &mut |path| {
+            let key = path.to_string();
+            if !tree.is_expanded(path) && folds.is_folding(&key, true, now) {
+                closing.insert(key);
+            }
+        });
+    }
+    let rows = if closing.is_empty() {
+        tree.rows()
+    } else {
+        let mut open = tree.clone();
+        open.set_expanded(tree.expanded().map(str::to_string).chain(closing.iter().cloned()));
+        let mut rows = open.rows();
+        for row in rows.iter_mut().filter(|r| closing.contains(&r.path)) {
+            row.expanded = false;
+        }
+        rows
+    };
+    let mut next = 0;
+    let ixs = rows
+        .iter()
+        .map(|r| {
+            (!under_any(&r.path, &closing)).then(|| {
+                next += 1;
+                next - 1
+            })
+        })
+        .collect();
+    (rows, ixs)
+}
+
+impl DocsView {
+    /// Point the selection chip at the selected row and give its floating
+    /// bounds while it slides: from row to row on the sidebar's spring;
+    /// placed while the column moves, and snapped when the filter changes
+    /// the rows. A selection with no row drawn (or one folding away) has no
+    /// chip, so a slide never heads for a row that isn't there.
+    fn chip_frame(
+        &mut self,
+        rows: &[TreeRow],
+        ixs: &[Option<usize>],
+        now: Instant,
+        window: &mut Window,
+    ) -> Option<gpui::Bounds<gpui::Pixels>> {
+        let key = self
+            .tree
+            .selected_path()
+            .filter(|p| rows.iter().zip(ixs).any(|(r, ix)| ix.is_some() && r.path == *p))
+            .map(|p| SharedString::from(row_key(p)));
+        let refiltered = self.chip_filter != self.tree.filter();
+        if refiltered {
+            self.chip_filter = self.tree.filter().to_string();
+        }
+        let mut track = self.track.borrow_mut();
+        if refiltered {
+            track.select(None, now, || true);
+        }
+        let place = self.placing;
+        let reduce = self.reduce_motion.clone();
+        track.select(key, now, move || place || reduce());
+        let chip = track.frame(now);
+        if chip.is_some() {
+            window.request_animation_frame();
+        }
+        chip
+    }
+
+    /// How open folder `row`'s body is at `now` (1 for a document).
+    fn openness(&self, row: &TreeRow, now: Instant) -> f32 {
+        if !row.is_folder() {
+            1.0
+        } else if !self.tree.filter().trim().is_empty() {
+            if row.expanded { 1.0 } else { 0.0 }
+        } else {
+            self.folds.openness(&row.path, !self.tree.is_expanded(&row.path), now)
+        }
+    }
+
+    /// The drawn rows, each folder's children in its fold body.
+    fn render_rows(
+        &self,
+        rows: &[TreeRow],
+        ixs: &[Option<usize>],
+        chip_inline: bool,
+        now: Instant,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut at = 0;
+        self.render_level(rows, ixs, &mut at, chip_inline, now, theme, cx)
+    }
+
+    /// The rows from `at` at its depth and under: each row, and after a
+    /// folder its children's body, folded as open as it is this frame.
+    #[allow(clippy::too_many_arguments)]
+    fn render_level(
+        &self,
+        rows: &[TreeRow],
+        ixs: &[Option<usize>],
+        at: &mut usize,
+        chip_inline: bool,
+        now: Instant,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        let Some(depth) = rows.get(*at).map(|r| r.depth) else {
+            return out;
+        };
+        while let Some(row) = rows.get(*at).filter(|r| r.depth >= depth) {
+            let ix = ixs[*at];
+            *at += 1;
+            let openness = self.openness(row, now);
+            out.push(self.render_row(row, RowMotion { ix, chip_inline, openness }, theme, cx));
+            if rows.get(*at).is_some_and(|next| next.depth > row.depth) {
+                let children = self.render_level(rows, ixs, at, chip_inline, now, theme, cx);
+                let selector = format!("docs-body-{}", row.path);
+                out.push(
+                    self.folds
+                        .body(row.path.clone(), openness, div().flex().flex_col().children(children))
+                        .debug_selector(move || selector)
+                        .into_any_element(),
+                );
+            }
+        }
+        out
+    }
+}
+
 impl Render for DocsView {
     /// The leading column's Documentation sidebar.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let header = self.render_header(&theme, cx);
         let set_up = matches!(&self.status, Some(Ok(s)) if s.set_up);
-        let rows = self.tree.rows();
+        let now = (self.clock)();
+        // The folders folding open or closed.
+        self.folds.settle(now);
+        if self.folds.animating(now) {
+            window.request_animation_frame();
+        }
+        let (rows, ixs) = drawn_rows(&self.tree, &self.folds, now);
+        let chip = self.chip_frame(&rows, &ixs, now, window);
         let body: AnyElement = if !set_up {
             let text = match &self.status {
                 None => "Loading…",
@@ -1871,8 +2126,12 @@ impl Render for DocsView {
                     .text_color(theme.muted)
                     .child(text)
             });
-            let row_elements: Vec<AnyElement> =
-                rows.iter().enumerate().map(|(ix, row)| self.render_row(ix, row, &theme, cx)).collect();
+            let row_elements = self.render_rows(&rows, &ixs, chip.is_none(), now, &theme, cx);
+            // While the selection chip slides it is drawn here, under every
+            // row, as the sidebar draws its own.
+            let floating = chip.map(|bounds| {
+                motion::floating_chip(bounds, |d| style::nav_chip(d.rounded(px(NAV_RADIUS)), &theme))
+            });
             div()
                 .flex()
                 .flex_col()
@@ -1888,7 +2147,10 @@ impl Render for DocsView {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
+                        .relative()
                         .pb(px(8.0))
+                        .child(motion::origin_probe(&self.track))
+                        .children(floating)
                         .children(row_elements)
                         .children(empty)
                         // The space under the rows: the top level's menu, and
@@ -2204,10 +2466,23 @@ pub(crate) mod tests {
         pub(super) cx: VisualTestContext,
         pub(super) view: Entity<DocsView>,
         pub(super) hub: Arc<Mutex<FakeHub>>,
+        /// The view's clock and Reduce Motion setting.
+        pub(super) now: Rc<std::cell::Cell<Instant>>,
+        pub(super) reduce_motion: Rc<std::cell::Cell<bool>>,
     }
 
     impl T {
+        /// The tree under Reduce Motion, so its folds and chip land at once:
+        /// what the behavior tests check is where things end up.
         pub(super) fn open(cx: &mut TestAppContext, hub: FakeHub) -> T {
+            let t = T::animated(cx, hub);
+            t.reduce_motion.set(true);
+            t
+        }
+
+        /// The tree with its motion on, on a clock the test moves
+        /// ([`Self::advance`]).
+        pub(super) fn animated(cx: &mut TestAppContext, hub: FakeHub) -> T {
             super::super::about::tests::init(cx);
             let hub = Arc::new(Mutex::new(hub));
             let ask = ask_of(&hub);
@@ -2220,12 +2495,42 @@ pub(crate) mod tests {
             });
             let mut cx = VisualTestContext::from_window(window.into(), cx);
             let view = slot.unwrap();
+            let now = Rc::new(std::cell::Cell::new(Instant::now()));
+            let reduce_motion = Rc::new(std::cell::Cell::new(false));
+            let (n, r) = (now.clone(), reduce_motion.clone());
             cx.update(|window, cx| view.update(cx, |v, cx| {
+                v.set_motion(Rc::new(move || n.get()), Rc::new(move || r.get()));
                 v.show(window, cx);
                 v.focus.focus(window, cx);
             }));
             cx.run_until_parked();
-            T { cx, view, hub }
+            let mut t = T { cx, view, hub, now, reduce_motion };
+            t.draw();
+            t
+        }
+
+        /// Draw a frame at the clock's time.
+        pub(super) fn draw(&mut self) {
+            self.cx.update(|window, cx| window.draw(cx).clear(cx));
+            self.cx.run_until_parked();
+        }
+
+        /// Move the clock on by `by`, and draw the frame then.
+        pub(super) fn advance(&mut self, by: Duration) {
+            self.now.set(self.now.get() + by);
+            self.draw();
+        }
+
+        pub(super) fn bounds(&mut self, selector: &str) -> Option<gpui::Bounds<gpui::Pixels>> {
+            self.cx.debug_bounds(Box::leak(selector.to_string().into_boxed_str()))
+        }
+
+        pub(super) fn height(&mut self, selector: &str) -> f32 {
+            self.bounds(selector).map_or(0.0, |b| b.size.height.as_f32())
+        }
+
+        pub(super) fn top(&mut self, selector: &str) -> f32 {
+            self.bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn")).top().as_f32()
         }
 
         pub(super) fn read<R>(&mut self, f: impl FnOnce(&DocsView) -> R) -> R {
@@ -2508,6 +2813,143 @@ pub(crate) mod tests {
         t.keys("escape");
         assert_eq!(t.read(|v| v.tree.filter().to_string()), "");
         assert!(t.titles().len() > 3);
+    }
+
+    /// Whether the chip rests on `row`: the `docs-selection` marker (a
+    /// zero-size point inside the selected row) is drawn there, and no
+    /// floating chip stands in for it.
+    fn chip_on(t: &mut T, row: &str) -> bool {
+        let marker = t.bounds("docs-selection").expect("a selected row").origin;
+        let row = t.bounds(row).unwrap_or_else(|| panic!("{row} is drawn"));
+        t.bounds("sliding-chip").is_none() && row.contains(&marker)
+    }
+
+    #[gpui::test]
+    fn the_chip_slides_to_the_newly_selected_row(cx: &mut TestAppContext) {
+        let mut t = T::animated(cx, FakeHub::sample());
+        let from = t.top("docs-row-Plans");
+        assert!(chip_on(&mut t, "docs-row-Plans"), "it rests on Plans");
+        assert!(!t.read(|v| v.chip_sliding()));
+
+        t.keys("down down");
+        t.draw();
+        let to = t.top("docs-row-Plans/awareness-v2.md");
+        assert!(t.read(|v| v.chip_sliding()), "the chip slides");
+        assert!(t.bounds("sliding-chip").is_some(), "the floating chip stands in for the row's");
+        t.advance(Duration::from_millis(60));
+        let mid = t.top("sliding-chip");
+        assert!(mid > from + 1.0 && mid < to + 2.0, "part-way: {mid} from {from} to {to}");
+
+        // The sidebar's spring: settled within about 350ms, on its row.
+        t.advance(Duration::from_millis(400));
+        assert!(!t.read(|v| v.chip_sliding()), "settled");
+        assert!(chip_on(&mut t, "docs-row-Plans/awareness-v2.md"));
+    }
+
+    #[gpui::test]
+    fn the_chip_lands_at_once_under_reduce_motion_and_snaps_on_a_filter(cx: &mut TestAppContext) {
+        let mut t = T::animated(cx, FakeHub::sample());
+        t.reduce_motion.set(true);
+        t.keys("down down");
+        t.draw();
+        assert!(!t.read(|v| v.chip_sliding()), "Reduce Motion: no slide");
+        t.reduce_motion.set(false);
+
+        // A filter that moves the selection to another row snaps the chip.
+        t.keys(if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" });
+        t.cx.simulate_input("read");
+        t.draw();
+        assert_eq!(t.selected().as_deref(), Some("README.md"));
+        assert!(!t.read(|v| v.chip_sliding()), "a filter snaps the chip");
+        assert!(chip_on(&mut t, "docs-row-README.md"));
+    }
+
+    #[gpui::test]
+    fn a_folder_folds_closed_and_the_rows_below_glide_up(cx: &mut TestAppContext) {
+        let mut t = T::animated(cx, FakeHub::sample());
+        let full = t.height("docs-body-Plans");
+        assert!(full > ROW_H * 2.0, "the open body has its rows' height: {full}");
+        let below = t.top("docs-row-Research");
+
+        t.click("docs-row-Plans");
+        t.draw();
+        assert!(t.read(|v| v.is_folding("Plans")), "the fold runs");
+        assert_eq!(t.titles(), ["Plans", "Research", "Read me"], "the tree has closed it");
+        assert!(t.drawn("docs-row-Plans/awareness-v2.md"), "its rows are drawn while it closes");
+        assert!((t.height("docs-body-Plans") - full).abs() < 0.5, "it starts at its full height");
+
+        t.advance(Duration::from_millis(50));
+        let mid = t.height("docs-body-Plans");
+        assert!(mid > 0.0 && mid < full - 1.0, "part-way: {mid} of {full}");
+        assert!(t.top("docs-row-Research") < below, "the rows below glide up");
+
+        t.advance(fold::FOLD);
+        assert!(!t.read(|v| v.is_folding("Plans")), "settled");
+        assert!(!t.drawn("docs-row-Plans/awareness-v2.md"), "closed: its rows are gone");
+        assert!((below - t.top("docs-row-Research") - full).abs() < 0.5, "up by the body's height");
+    }
+
+    #[gpui::test]
+    fn a_folder_folds_open_from_closed_and_its_rows_wait_to_be_clickable(cx: &mut TestAppContext) {
+        let mut t = T::animated(cx, FakeHub::sample());
+        let full = t.height("docs-body-Plans");
+        t.keys("left");
+        // Mid-close its rows are drawn but take no click: the click lands
+        // on nothing, the selection stays on the folder.
+        t.draw();
+        t.click("docs-row-Plans/awareness-v2.md");
+        assert_eq!(t.selected().as_deref(), Some("Plans"));
+        t.advance(fold::FOLD);
+
+        t.keys("right");
+        t.draw();
+        assert!(t.read(|v| v.is_folding("Plans")));
+        assert!(t.drawn("docs-row-Plans/awareness-v2.md"), "drawn at once, clipped");
+        assert!(t.height("docs-body-Plans") < 0.5, "from nothing");
+        t.advance(Duration::from_millis(50));
+        let mid = t.height("docs-body-Plans");
+        assert!(mid > 0.5 && mid < full, "part-way: {mid} of {full}");
+        t.advance(fold::FOLD);
+        assert!((t.height("docs-body-Plans") - full).abs() < 0.5, "back to its height");
+    }
+
+    #[gpui::test]
+    fn a_folder_folding_over_the_selection_leaves_no_chip_behind(cx: &mut TestAppContext) {
+        let mut t = T::animated(cx, FakeHub::sample());
+        t.keys("down down");
+        t.advance(Duration::from_millis(400));
+        assert_eq!(t.selected().as_deref(), Some("Plans/awareness-v2.md"));
+        // Its folder closes with the selection inside (the window's restore,
+        // an edit): the chip folds away with its row and isn't drawn after.
+        t.update(|v, _, _| v.fold(|tree| tree.set_expanded(vec!["Research".to_string()])));
+        t.draw();
+        assert!(!t.read(|v| v.chip_sliding()), "nothing to slide to");
+        t.advance(fold::FOLD);
+        assert!(t.bounds("docs-selection").is_none() && t.bounds("sliding-chip").is_none());
+        // Selecting a row again places the chip there rather than sliding
+        // it in from where the hidden row was.
+        t.keys("down");
+        t.draw();
+        assert!(!t.read(|v| v.chip_sliding()));
+        assert!(t.bounds("docs-selection").is_some());
+    }
+
+    #[gpui::test]
+    fn a_rename_lands_the_chip_on_the_renamed_row(cx: &mut TestAppContext) {
+        let mut t = T::animated(cx, FakeHub::sample());
+        t.keys("down down");
+        t.advance(Duration::from_millis(400));
+        assert!(chip_on(&mut t, "docs-row-Plans/awareness-v2.md"));
+        // Renamed to sort last in its folder: the selection follows it to a
+        // row the chip has never measured, so it is placed there, not slid
+        // from where the old row was.
+        t.update(|v, window, cx| v.move_path("Plans/awareness-v2.md", "Plans/zz.md", window, cx));
+        t.draw();
+        assert_eq!(t.selected().as_deref(), Some("Plans/zz.md"));
+        assert!(!t.read(|v| v.chip_sliding()));
+        t.draw();
+        assert!(chip_on(&mut t, "docs-row-Plans/zz.md"));
+        assert!(!t.drawn("docs-row-Plans/awareness-v2.md"));
     }
 
     #[gpui::test]
