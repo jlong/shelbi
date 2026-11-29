@@ -324,6 +324,12 @@ pub struct Theme<C = Swatch> {
     /// The working-project pulse at its brightest (the TUI's breath, as
     /// [`Theme::pulse_trough`]).
     pub pulse_peak: C,
+    /// The TUI's inline-image marker: the underline color (never drawn, no
+    /// underline is set) on the blank cells a kitty-graphics picture's rows
+    /// are painted with, so a frame can tell rows nothing covered from rows a
+    /// popup drew over. No other surface sets an underline color, so it
+    /// can't match an ordinary cell.
+    pub image_sentinel: C,
 
     // ---- Terminal hues ----------------------------------------------------
     /// ANSI white: emphasized text (titles, a selected row's label).
@@ -407,6 +413,7 @@ impl Theme {
             code_fg: Swatch::indexed(252, 0xd0d0d0),
             pulse_trough: Swatch::rgb(0x002d00),
             pulse_peak: Swatch::rgb(0x00dc00),
+            image_sentinel: Swatch::indexed(53, 0x5f005f),
 
             ansi_white: Swatch::ansi(White, 0xffffff),
             ansi_gray: Swatch::ansi(Gray, 0xb8b8b8),
@@ -479,6 +486,7 @@ impl Theme {
             code_fg: Swatch::rgb(0x1a1a1a),
             pulse_trough: Swatch::rgb(0xd6ecd6),
             pulse_peak: Swatch::rgb(0x367b16),
+            image_sentinel: Swatch::rgb(0x5f005f),
 
             ansi_white: Swatch::rgb(0x111111),
             ansi_gray: Swatch::rgb(0x4f4f4f),
@@ -606,6 +614,7 @@ impl<C: Copy> Theme<C> {
             code_fg,
             pulse_trough,
             pulse_peak,
+            image_sentinel,
             ansi_white,
             ansi_gray,
             ansi_dark_gray,
@@ -671,6 +680,7 @@ impl<C: Copy> Theme<C> {
             code_fg: f(code_fg),
             pulse_trough: f(pulse_trough),
             pulse_peak: f(pulse_peak),
+            image_sentinel: f(image_sentinel),
             ansi_white: f(ansi_white),
             ansi_gray: f(ansi_gray),
             ansi_dark_gray: f(ansi_dark_gray),
@@ -749,6 +759,7 @@ const TOKEN_NAMES: &[&str] = &[
     "code_fg",
     "pulse_trough",
     "pulse_peak",
+    "image_sentinel",
     "ansi_white",
     "ansi_gray",
     "ansi_dark_gray",
