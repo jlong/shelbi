@@ -2,6 +2,8 @@
 
 Where Shelbi is going and why, one level above positioning. `positioning.md` says what we tell the champion today; this says what we are building toward. Written July 2026. Revised October 2026: Shelbi's own sessions replaced tmux, and a native macOS app joined the TUI as a second client. Future claims here trace to `Plans/`; anything that doesn't is marked as direction, not commitment.
 
+##
+
 ## The world we're building for
 
 Developers are moving from running one coding agent to running several at once, and the move is happening ahead of the tooling. The people we build for are already there: multiple agent CLIs in terminal tabs, shipping real work that way every day. What's failing them is not agent capability. Agents are already good enough to take a focused task and finish it. What's failing is the human in the middle. When you run five agents by hand, you become the router and the scheduler: you track who's done, who's stuck, who asked a question two hours ago, and you carry the backlog in your head because interrupting a mid-task agent derails it.
