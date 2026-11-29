@@ -447,9 +447,53 @@ pub fn workspace_push_blocked_marker(machine: &Machine, workspace: &WorkspaceSpe
 /// [`read_deferred_marker`] / [`write_deferred_marker`] / [`clear_deferred_marker`]
 /// trio.
 pub fn workspace_pushed_tip_marker(machine: &Machine, workspace: &WorkspaceSpec) -> PathBuf {
-    workspace_worktree(machine, workspace)
-        .join(".shelbi")
-        .join("shelbi-pushed-tip")
+    pushed_tip_marker_in(&workspace_worktree(machine, workspace))
+}
+
+/// [`workspace_pushed_tip_marker`] for a caller that holds the worktree path
+/// rather than its machine and workspace (`zen pr-create`, which publishes from
+/// the task's worktree).
+pub fn pushed_tip_marker_in(worktree: &Path) -> PathBuf {
+    worktree.join(".shelbi").join("shelbi-pushed-tip")
+}
+
+/// Most branches a [`workspace_pushed_tip_marker`] remembers. A workspace works
+/// one task at a time, so this only bounds the file; dropping the oldest branch
+/// leaves its provenance to the `events.log` fallback.
+pub(crate) const MAX_PUSHED_TIP_BRANCHES: usize = 32;
+
+/// The [`workspace_pushed_tip_marker`] body after recording `sha` as Shelbi's
+/// push for `branch`: `branch`'s line is replaced (moved last), every other
+/// branch's line is kept, so a task bounced back to this workspace after it ran
+/// another one still finds its own earlier push.
+pub fn upsert_pushed_tip(prev: Option<&str>, branch: &str, sha: &str) -> String {
+    let mut lines: Vec<&str> = prev
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| {
+            let mut it = l.split_whitespace();
+            matches!((it.next(), it.next()), (Some(b), Some(_)) if b != branch)
+        })
+        .collect();
+    let keep_from = lines.len().saturating_sub(MAX_PUSHED_TIP_BRANCHES - 1);
+    lines.drain(..keep_from);
+    let mut body = lines.join("\n");
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    body.push_str(&format!("{branch} {sha}"));
+    body
+}
+
+/// Record `sha` as the tip Shelbi just put on `origin/<branch>` in the
+/// worktree's pushed-tip sidecar, keeping every other branch's line. For a push
+/// made outside the handoff (`zen pr-create` publishing the integration
+/// commit): without it, a bounce's re-handoff finds origin on a commit no record
+/// vouches for and blocks as `not_pushed_by_shelbi`.
+pub fn record_pushed_tip(host: &Host, worktree: &Path, branch: &str, sha: &str) -> Result<()> {
+    let marker = pushed_tip_marker_in(worktree);
+    let prev = read_deferred_marker(host, &marker)?;
+    write_deferred_marker(host, &marker, &upsert_pushed_tip(prev.as_deref(), branch, sha))
 }
 
 /// Read the deferral sidecar, returning the recorded error-class token (trimmed)

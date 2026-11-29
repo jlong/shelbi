@@ -76,6 +76,7 @@ use shelbi_core::{
     default_workflow, AwarenessMode, Column, IssueTrackerBackend, Project, StatusCategory, Workflow,
     DEFAULT_WORKFLOW_NAME,
 };
+use crate::workspace::upsert_pushed_tip;
 use crate::session_backend::{
     backend, KillReason, Liveness, SessionBackend, SessionTarget, SlotDeath,
 };
@@ -3083,7 +3084,7 @@ fn limit_resume_eligible_now(project_name: &str, workspace_name: &str, task_id: 
 /// before, so work can't be stranded. A `review`-tagged workspace is left
 /// running (it reaches the handoff status by being *loaded* onto, not by
 /// finishing an in-progress task), so the guard is defensive.
-fn maybe_apply_ready_handoff(
+pub(crate) fn maybe_apply_ready_handoff(
     project: &Project,
     workspace: &shelbi_core::WorkspaceSpec,
     machine: &shelbi_core::Machine,
@@ -4435,32 +4436,40 @@ fn parse_pushed_tip(body: &str, branch: &str) -> Option<String> {
     })
 }
 
-/// Most branches a [`workspace_pushed_tip_marker`] remembers. A workspace works
-/// one task at a time, so this only bounds the file; dropping the oldest branch
-/// leaves its provenance to the `events.log` fallback.
-const MAX_PUSHED_TIP_BRANCHES: usize = 32;
-
-/// The [`workspace_pushed_tip_marker`] body after recording `sha` as Shelbi's
-/// push for `branch`: `branch`'s line is replaced (moved last), every other
-/// branch's line is kept, so a task bounced back to this workspace after it ran
-/// another one still finds its own earlier push.
-fn upsert_pushed_tip(prev: Option<&str>, branch: &str, sha: &str) -> String {
-    let mut lines: Vec<&str> = prev
-        .unwrap_or_default()
-        .lines()
-        .filter(|l| {
-            let mut it = l.split_whitespace();
-            matches!((it.next(), it.next()), (Some(b), Some(_)) if b != branch)
-        })
-        .collect();
-    let keep_from = lines.len().saturating_sub(MAX_PUSHED_TIP_BRANCHES - 1);
-    lines.drain(..keep_from);
-    let mut body = lines.join("\n");
-    if !body.is_empty() {
-        body.push('\n');
+/// Whether `remote`, the live tip of `origin/<branch>`, is a commit Shelbi put
+/// there itself, so the handoff may force-with-lease over it. Asked in order of
+/// cost, and only when the push is not a fast-forward:
+///
+/// 1. `recorded_tip`: the workspace's pushed-tip sidecar line for `branch`.
+/// 2. `events.log`: the last successful `push` line for `branch`, hub-wide, so
+///    it also knows a push made from another workspace. The handoff writes one,
+///    and so does `zen pr-create` when it publishes the integration commit.
+/// 3. The task's Zen flow record: a `Published` / `CiGreen` record means
+///    `pr-create` pushed its `integration_sha`. This covers a commit published
+///    before `pr-create` recorded its push, and a rotated-away log line.
+///
+/// Without (2) and (3) a bounce after `pr-create` blocked: the integration
+/// commit (a squash of the reviewed head onto the base) is never an ancestor of
+/// the worker's fix, and no record vouched for it.
+fn handoff_remote_tip_pushed_by_shelbi(
+    project: &Project,
+    task_id: &str,
+    branch: &str,
+    recorded_tip: Option<&str>,
+    remote: &str,
+) -> bool {
+    if recorded_tip == Some(remote) {
+        return true;
     }
-    body.push_str(&format!("{branch} {sha}"));
-    body
+    // The log carries abbreviated shas (at least 7 hex digits).
+    if shelbi_state::last_pushed_tip_from_events(branch)
+        .ok()
+        .flatten()
+        .is_some_and(|short| remote.starts_with(&short))
+    {
+        return true;
+    }
+    crate::zen_flow::published_integration(project, task_id, remote)
 }
 
 /// What the poller should do with a failed handoff push. Pure decision over the
@@ -4675,14 +4684,7 @@ fn push_workspace_branch_before_handoff(
         .as_deref()
         .and_then(|body| parse_pushed_tip(body, &branch));
     let pushed_by_shelbi = |remote: &str| {
-        if recorded_tip.as_deref() == Some(remote) {
-            return true;
-        }
-        // The log carries abbreviated shas (at least 7 hex digits).
-        shelbi_state::last_pushed_tip_from_events(&branch)
-            .ok()
-            .flatten()
-            .is_some_and(|short| remote.starts_with(&short))
+        handoff_remote_tip_pushed_by_shelbi(project, task_id, &branch, recorded_tip.as_deref(), remote)
     };
 
     // Whether this exact tip was already surfaced as blocked on a prior tick.
@@ -15392,13 +15394,13 @@ transitions:
         assert_eq!(three, "jlong/b bbb2222\njlong/a aaa3333");
         // Malformed lines are dropped, and the file stays bounded.
         let mut body = "garbage\n".to_string();
-        for i in 0..(MAX_PUSHED_TIP_BRANCHES + 5) {
+        for i in 0..(crate::workspace::MAX_PUSHED_TIP_BRANCHES + 5) {
             body = upsert_pushed_tip(Some(&body), &format!("b{i}"), "0123456");
         }
-        assert_eq!(body.lines().count(), MAX_PUSHED_TIP_BRANCHES);
+        assert_eq!(body.lines().count(), crate::workspace::MAX_PUSHED_TIP_BRANCHES);
         assert!(!body.contains("garbage"));
         assert_eq!(
-            parse_pushed_tip(&body, &format!("b{}", MAX_PUSHED_TIP_BRANCHES + 4)).as_deref(),
+            parse_pushed_tip(&body, &format!("b{}", crate::workspace::MAX_PUSHED_TIP_BRANCHES + 4)).as_deref(),
             Some("0123456")
         );
         assert_eq!(parse_pushed_tip(&body, "b0"), None);
