@@ -456,9 +456,19 @@ fn pr_create_impl(
     // holds the pre-rebase `published_head_sha`. That pre-rebase commit is the
     // flow's own prior state — the exact tip the probe rebased away from — so
     // it is an accepted lease target, not a concurrent update. `published_head`
-    // is absent only for older orchestrator prompts that predate the flag; the
-    // ancestor/integration fallbacks below then apply exactly as before.
-    let published_head = expected.published_head_sha.as_deref();
+    // comes from `--match-published-head-commit` when the orchestrator passes
+    // it, and otherwise from the durable record the same probe wrote, so a
+    // prompt that forgets the flag no longer dead-ends every branch whose base
+    // moved after handoff. With neither, the ancestor/integration fallbacks
+    // below apply exactly as before.
+    let recorded_published_head = match expected.published_head_sha {
+        Some(_) => None,
+        None => crate::zen_flow::recorded_published_head(project, &task.id, expected),
+    };
+    let published_head = expected
+        .published_head_sha
+        .as_deref()
+        .or(recorded_published_head.as_deref());
     let remote_task_head = optional_remote_branch_sha(&host, &wt, &push_target, branch)?;
     refuse_empty_integration_over_pr_head(
         &host,
@@ -493,14 +503,30 @@ fn pr_create_impl(
         _ => true,
     };
     if !remote_is_reviewed_ancestor {
+        // With no pre-rebase tip pinned, the likeliest cause is the flow's own
+        // rebase, not a foreign push: say how to pin it rather than sending the
+        // caller back to a re-probe that changes nothing.
+        let unpinned_hint = if published_head.is_none() {
+            format!(
+                " No pre-rebase tip was pinned: neither `--match-published-head-commit` nor a \
+                 Zen flow record for this probe named one. If {} is the tip the probe rebased \
+                 from, re-run `shelbi zen pr-create {}` with `--match-published-head-commit \
+                 <published_head_sha>` from the probe report.",
+                remote_task_head.as_deref().unwrap_or("(deleted)"),
+                task.id
+            )
+        } else {
+            String::new()
+        };
         return Err(Error::Other(format!(
             "remote task branch `{branch}` moved to {}, which is none of the reviewed head {}, \
              the published integration {}, or the pre-rebase tip {} the probe recorded; refusing \
-             to replace what looks like a concurrent update. Re-run `shelbi zen probe {}` — the \
-             probe re-reads the live remote tip, so if the branch has simply settled at a new \
-             commit the fresh report reconciles it. If this recurs, an actor outside this flow is \
-             pushing to `{branch}`; stop that push (or reassign the branch) before retrying, \
-             because Zen will keep refusing to overwrite an unreviewed remote head.",
+             to replace what looks like a concurrent update.{unpinned_hint} Re-run \
+             `shelbi zen probe {}` — the probe re-reads the live remote tip, so if the branch \
+             has simply settled at a new commit the fresh report reconciles it. If this recurs, \
+             an actor outside this flow is pushing to `{branch}`; stop that push (or reassign \
+             the branch) before retrying, because Zen will keep refusing to overwrite an \
+             unreviewed remote head.",
             remote_task_head.as_deref().unwrap_or("(deleted)"),
             expected.head_sha,
             expected.integration_sha,
@@ -5696,6 +5722,167 @@ esac
             "pr-create's own push must advance the remote tip to the reviewed \
              integration commit"
         );
+    }
+
+    /// The sibling-merged-after-handoff sequence, up to the probe: the handoff
+    /// push auto-opened PR #1250 at the old tip and base, a sibling then moved
+    /// `main`, and the probe rebased the branch onto it. Returns the probe's
+    /// report, the pre-rebase tip the remote still holds, and the identity
+    /// `pr-create` is handed *without* `--match-published-head-commit`.
+    struct SiblingMergedAfterHandoff {
+        base: tempfile::TempDir,
+        origin: PathBuf,
+        stub: tempfile::TempDir,
+        log: PathBuf,
+        report: ProbeReport,
+        published_head: String,
+        identity: PinnedPrIdentity,
+    }
+
+    fn sibling_merged_after_handoff() -> SiblingMergedAfterHandoff {
+        let (base, origin, worktree) = setup_repo(true);
+        let published_head = remote_head(&origin);
+        assert_eq!(task_branch_head(&worktree), published_head);
+        let handoff_base = origin_main_sha(&origin);
+        run_git(&worktree, &["checkout", "-q", "--detach"]);
+        advance_origin_main_with_base_fix(base.path(), &origin);
+
+        let stub = tempfile::tempdir().unwrap();
+        let log = install_gh_stub(stub.path(), &origin, Some(1250), None);
+        override_gh_pr_base_oid(stub.path(), &handoff_base);
+        let report = {
+            let _env = EnvGuard::install(stub.path());
+            probe_in_workflow(
+                &project(base.path()),
+                None,
+                &task(),
+                TASK_BRANCH,
+                RebasePolicy::RebaseOntoDefault,
+            )
+            .unwrap()
+        };
+        assert_ne!(report.head_sha, published_head, "the probe must rebase");
+        assert_eq!(report.published_head_sha, published_head);
+        // The orchestrator drops the optional flag, as it did live.
+        let identity = PinnedPrIdentity {
+            published_head_sha: None,
+            ..report_identity(&report)
+        };
+        SiblingMergedAfterHandoff {
+            base,
+            origin,
+            stub,
+            log,
+            report,
+            published_head,
+            identity,
+        }
+    }
+
+    #[test]
+    fn handed_off_branch_whose_base_moved_publishes_without_the_published_head_flag() {
+        // Regression for `waiting-glyph-black-dots` / `wiki-br-blank-line`: the
+        // orchestrator ran pr-create without `--match-published-head-commit`,
+        // so the guard had no pre-rebase tip and refused the remote tip the
+        // probe itself had rebased away from ("pre-rebase tip (none)"). The
+        // probe's durable record names that tip, so pr-create needs no flag.
+        let _lock = crate::test_lock::acquire();
+        let case = sibling_merged_after_handoff();
+        let (result, record) = {
+            let _env = EnvGuard::install(case.stub.path());
+            let result = pr_create_at_head(
+                &project(case.base.path()),
+                PROJECT_NAME,
+                &task(),
+                "body",
+                &case.identity,
+            );
+            let record = shelbi_state::zen_flow::load(PROJECT_NAME, &task().id)
+                .unwrap()
+                .unwrap();
+            (result, record)
+        };
+
+        assert_eq!(result.unwrap(), 1250);
+        assert!(
+            !gh_calls(&case.log).contains("pr create"),
+            "the auto-created PR must be reused: {}",
+            gh_calls(&case.log)
+        );
+        assert_eq!(
+            remote_head(&case.origin),
+            case.report.integration_sha.as_deref().unwrap(),
+            "the auto-created PR must be realigned to the integration commit"
+        );
+        // The flow advanced, so CI's verdict on the integration commit can
+        // reach the `done` move instead of it refusing for a missing green.
+        assert_eq!(
+            record.phase,
+            shelbi_state::zen_flow::ZenFlowPhase::Published { pr: 1250 }
+        );
+    }
+
+    #[test]
+    fn foreign_push_is_refused_without_the_published_head_flag() {
+        // The recorded tip widens nothing: a push after the probe to a commit
+        // the probe never saw is still a concurrent update.
+        let _lock = crate::test_lock::acquire();
+        let case = sibling_merged_after_handoff();
+        let unknown_head = push_unrelated_remote_task_head(case.base.path(), &case.origin);
+        assert_ne!(unknown_head, case.published_head);
+        let result = {
+            let _env = EnvGuard::install(case.stub.path());
+            pr_create_impl(
+                &project(case.base.path()),
+                PROJECT_NAME,
+                &task(),
+                "body",
+                &case.identity,
+                fast_head_retry(),
+            )
+        };
+
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("concurrent update"), "{msg}");
+        assert!(msg.contains(&unknown_head), "{msg}");
+        assert!(
+            msg.contains(&format!("pre-rebase tip {}", case.published_head)),
+            "the refusal names the recorded pre-rebase tip: {msg}"
+        );
+        assert_eq!(remote_head(&case.origin), unknown_head, "nothing was pushed");
+    }
+
+    #[test]
+    fn a_record_from_another_probe_pins_no_pre_rebase_tip() {
+        // Only the record of the probe that pinned this identity counts. With
+        // the record gone (or replaced by another probe's), there is no
+        // pre-rebase tip, and the refusal says how to pin one.
+        let _lock = crate::test_lock::acquire();
+        let case = sibling_merged_after_handoff();
+        let result = {
+            let _env = EnvGuard::install(case.stub.path());
+            let mut other = shelbi_state::zen_flow::load(PROJECT_NAME, &task().id)
+                .unwrap()
+                .unwrap();
+            other.head_sha = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into();
+            shelbi_state::zen_flow::save(PROJECT_NAME, &other).unwrap();
+            pr_create_impl(
+                &project(case.base.path()),
+                PROJECT_NAME,
+                &task(),
+                "body",
+                &case.identity,
+                fast_head_retry(),
+            )
+        };
+
+        let msg = result.unwrap_err().to_string();
+        assert!(msg.contains("pre-rebase tip (none)"), "{msg}");
+        assert!(
+            msg.contains("--match-published-head-commit <published_head_sha>"),
+            "the refusal names the working recovery: {msg}"
+        );
+        assert_eq!(remote_head(&case.origin), case.published_head);
     }
 
     #[test]
