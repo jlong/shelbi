@@ -155,6 +155,22 @@ pub(crate) fn published_for_head(
     }
 }
 
+/// Whether `origin_tip` is the integration commit `pr-create` published for
+/// `task_id`: the record has reached `Published` or `CiGreen` and pins that
+/// commit. The handoff push trusts it as Shelbi's own push, so a bounced
+/// worker's fix may replace it with a leased force rather than blocking.
+pub(crate) fn published_integration(project: &Project, task_id: &str, origin_tip: &str) -> bool {
+    match zen_flow::load(&project.name, task_id) {
+        Ok(Some(record)) => {
+            matches!(
+                record.phase,
+                ZenFlowPhase::Published { .. } | ZenFlowPhase::CiGreen { .. }
+            ) && record.integration_sha.as_deref() == Some(origin_tip)
+        }
+        _ => false,
+    }
+}
+
 /// Decide whether `merge` may land `task`, whose open PR is `open_pr`.
 ///
 /// - `Ok(None)`: no Zen flow governs this landing, so merge as usual. Either

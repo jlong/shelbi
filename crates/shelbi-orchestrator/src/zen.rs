@@ -38,7 +38,7 @@
 //! A *linked* `.shelbi/wt/*` worktree holding the branch is a real worker
 //! collision and still blocks, with a structured error naming it and the fix.
 
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Output;
 use std::time::{Duration, Instant};
 
@@ -561,6 +561,17 @@ fn pr_create_impl(
             stderr: stderr.replace(&push_target, "<probed-repository>"),
         });
     }
+    // Origin now holds the integration commit, put there by Shelbi. Say so
+    // before anything below can fail, or a bounce's re-handoff would find
+    // origin on a commit no record vouches for and block the push.
+    record_integration_push(
+        &host,
+        &worktree,
+        task,
+        branch,
+        remote_task_head.as_deref(),
+        &expected.integration_sha,
+    );
     verify_task_branch_head(
         &host,
         &worktree,
@@ -660,6 +671,44 @@ fn pr_create_impl(
         head_retry,
     )?;
     Ok(num)
+}
+
+/// Record `pr-create`'s push of `integration` to `origin/<branch>` the way the
+/// handoff records its own pushes: a `push` line on `events.log` (hub-wide) and
+/// the worktree's pushed-tip sidecar. The integration commit squashes the
+/// reviewed head onto the base, so it is never an ancestor of a bounced
+/// worker's next commit; the handoff push may force over it only because these
+/// records name it as Shelbi's. `remote_before` is the tip the push leased
+/// against. Recording is best-effort: the push already landed, and the Zen flow
+/// record is the fallback provenance.
+fn record_integration_push(
+    host: &Host,
+    worktree: &Path,
+    task: &Issue,
+    branch: &str,
+    remote_before: Option<&str>,
+    integration: &str,
+) {
+    fn short(sha: &str) -> &str {
+        sha.get(..7).unwrap_or(sha)
+    }
+    let (status, detail) = match remote_before {
+        Some(before) if before == integration => {
+            ("up-to-date", format!("local={}", short(integration)))
+        }
+        Some(before) => (
+            "force-pushed",
+            format!("integration_{}..{}", short(before), short(integration)),
+        ),
+        None => ("pushed", format!("integration_(new)..{}", short(integration))),
+    };
+    let workspace = task.assigned_to.as_deref().unwrap_or_default();
+    if let Err(e) = shelbi_state::append_push_event(&task.id, workspace, branch, status, &detail) {
+        tracing::warn!(task = %task.id, error = %e, "pr-create push not recorded on events.log");
+    }
+    if let Err(e) = crate::workspace::record_pushed_tip(host, worktree, branch, integration) {
+        tracing::warn!(task = %task.id, error = %e, "pr-create push not recorded in the pushed-tip sidecar");
+    }
 }
 
 /// Prove that `pr` still names the exact reviewed task branch commit before
@@ -3425,6 +3474,14 @@ esac
         );
         run_git(&worktree, &["config", "user.email", "test@example.com"]);
         run_git(&worktree, &["config", "user.name", "Test"]);
+        // A signing `~/.gitconfig` signs `git commit` but never `commit-tree`,
+        // which keeps a squash apart from the head it squashes on that machine
+        // only. Sign nothing, so every machine builds the objects CI does.
+        run_git(&worktree, &["config", "commit.gpgsign", "false"]);
+        // A materialized workspace git-excludes Shelbi's `.shelbi/` footprint
+        // (ready marker, pushed-tip sidecar), so writing it never dirties the
+        // worktree another task may be using.
+        std::fs::write(worktree.join(".git").join("info").join("exclude"), ".shelbi/\n").unwrap();
 
         std::fs::write(worktree.join("seed.txt"), "seed\n").unwrap();
         run_git(&worktree, &["add", "seed.txt"]);
@@ -4632,6 +4689,264 @@ esac
         run_git(worktree, &["add", "task.txt"]);
         run_git(worktree, &["commit", "-q", "--amend", "--no-edit"]);
         task_branch_head(worktree)
+    }
+
+    /// Which record is left to vouch for the integration commit `pr-create`
+    /// pushed when the bounced task hands off again.
+    #[derive(Clone, Copy, Debug)]
+    enum BounceProvenance {
+        /// Everything `pr-create` writes: the sidecar and the `events.log` line.
+        AsRecorded,
+        /// Only `events.log` (the task bounced to another workspace, or the
+        /// sidecar is gone).
+        EventsLogOnly,
+        /// Only the Zen flow record (a commit published before `pr-create`
+        /// recorded its push).
+        FlowRecordOnly,
+    }
+
+    /// What `pr-create` publishes for a reviewed head that sits right on the
+    /// base: the head itself is already a squash of itself onto the base.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Integration {
+        /// A commit of its own (the usual case: a later commit time, another
+        /// identity, or a base that moved), so the fix can't fast-forward it.
+        Distinct,
+        /// Byte-identical to the reviewed head: same tree, parent, message,
+        /// identity and second. The probe can build exactly this when it runs
+        /// in the second the worker committed, and the fix then fast-forwards.
+        SameAsHead,
+    }
+
+    /// The fixture's squash of `head_sha` onto origin's `main`, committed an
+    /// hour after the head. The head sits right on `main` with the same tree,
+    /// parent, message and identity, so a squash made in the same second (a
+    /// fast Linux runner, or pinned `GIT_COMMITTER_DATE`/`GIT_AUTHOR_DATE`) is
+    /// the head itself (unsigned, as on CI), and the fix would fast-forward
+    /// instead of exercising the force path.
+    fn distinct_integration(worktree: &Path, head_sha: &str, base_sha: &str) -> String {
+        let tree = git_stdout(worktree, &["rev-parse", &format!("{head_sha}^{{tree}}")]);
+        let message = git_stdout(worktree, &["show", "-s", "--format=%B", head_sha]);
+        let committed: i64 = git_stdout(worktree, &["show", "-s", "--format=%ct", head_sha])
+            .parse()
+            .unwrap();
+        let later = format!("{} +0000", committed + 3600);
+        let out = Command::new("git")
+            .current_dir(worktree)
+            .env("GIT_AUTHOR_DATE", &later)
+            .env("GIT_COMMITTER_DATE", &later)
+            .args(["commit-tree", &tree, "-p", base_sha, "-m", &message])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let integration = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert_ne!(integration, head_sha, "the integration commit must be its own commit");
+        integration
+    }
+
+    /// Probe → pr-create → bounce → worker commit → handoff, through the real
+    /// `pr_create_impl` and the real poller handoff tick (the
+    /// `wiki-to-docs-rename` / `doc-editor-tables` incidents). With
+    /// [`Integration::Distinct`], `pr-create` leaves origin on a squash of the
+    /// reviewed head onto the base that isn't the head, so the worker's fix on
+    /// that head is never a fast-forward of it. With `foreign` a commit nobody
+    /// recorded lands on top of the integration commit before the handoff.
+    /// Returns (task column after the handoff, origin tip, local fix tip,
+    /// foreign tip, `events.log`).
+    fn bounce_after_pr_create(
+        provenance: BounceProvenance,
+        integration: Integration,
+        foreign: bool,
+    ) -> (Column, String, String, Option<String>, String) {
+        let (base, origin, worktree) = setup_repo(true);
+        let reviewed_head = task_branch_head(&worktree);
+        // The first handoff detached the finished worktree.
+        run_git(&worktree, &["checkout", "-q", "--detach"]);
+
+        let stub = tempfile::tempdir().unwrap();
+        install_gh_stub(stub.path(), &origin, None, None);
+        let mut identity = pr_identity(&worktree, &origin, &reviewed_head);
+        identity.integration_sha = match integration {
+            Integration::Distinct => {
+                distinct_integration(&worktree, &reviewed_head, &identity.base_sha)
+            }
+            Integration::SameAsHead => reviewed_head.clone(),
+        };
+        let _env = EnvGuard::install(stub.path());
+        let project = project(base.path());
+        pr_create_impl(
+            &project,
+            PROJECT_NAME,
+            &task(),
+            "body",
+            &identity,
+            fast_head_retry(),
+        )
+        .unwrap();
+        assert_eq!(remote_head(&origin), identity.integration_sha);
+
+        let log_path = shelbi_state::events_log_path().unwrap();
+        let sidecar = crate::workspace::pushed_tip_marker_in(&worktree);
+        match provenance {
+            BounceProvenance::AsRecorded => {}
+            BounceProvenance::EventsLogOnly => std::fs::remove_file(&sidecar).unwrap(),
+            BounceProvenance::FlowRecordOnly => {
+                std::fs::remove_file(&sidecar).unwrap();
+                std::fs::write(&log_path, "").unwrap();
+                shelbi_state::zen_flow::save(
+                    PROJECT_NAME,
+                    &shelbi_state::zen_flow::ZenFlowRecord {
+                        task_id: task().id,
+                        repository: identity.repository.clone(),
+                        repository_id: identity.repository_id.clone(),
+                        base_branch: identity.base_branch.clone(),
+                        base_sha: identity.base_sha.clone(),
+                        integration_sha: Some(identity.integration_sha.clone()),
+                        head_sha: identity.head_sha.clone(),
+                        published_head_sha: identity.head_sha.clone(),
+                        phase: shelbi_state::zen_flow::ZenFlowPhase::Published { pr: 42 },
+                    },
+                )
+                .unwrap();
+            }
+        }
+
+        // The review bounces the task; the worker fixes it on its branch.
+        // Seeded through the project's store, the seam production uses.
+        let bounced = task();
+        let store = shelbi_state::issue_store_for_project(&project).unwrap();
+        let mut spec = shelbi_state::NewIssue::new(
+            bounced.id.clone(),
+            bounced.title.clone(),
+            Column::in_progress(),
+            "body",
+        );
+        spec.branch = bounced.branch.clone();
+        store.add(spec).unwrap();
+        store
+            .set_fields(
+                &bounced.id,
+                shelbi_state::IssueFields {
+                    assigned_to: Some(bounced.assigned_to.clone()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        run_git(&worktree, &["checkout", "-q", TASK_BRANCH]);
+        std::fs::write(worktree.join("fix.txt"), "review fix\n").unwrap();
+        run_git(&worktree, &["add", "fix.txt"]);
+        run_git(&worktree, &["commit", "-q", "-m", "review fix"]);
+        let fix = task_branch_head(&worktree);
+        let foreign_tip = foreign.then(|| push_unrelated_remote_task_head(base.path(), &origin));
+
+        let marker =
+            crate::workspace::workspace_ready_marker(&project.machines[0], &project.workspaces[0]);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(&marker, format!("{}\n", bounced.id)).unwrap();
+        crate::poller::maybe_apply_ready_handoff(
+            &project,
+            &project.workspaces[0],
+            &project.machines[0],
+            &Host::Local,
+            &crate::session_backend::SessionTarget::slot("s", "w"),
+        );
+
+        let column = store.get(&bounced.id).unwrap().unwrap().task.column;
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        (column, remote_head(&origin), fix, foreign_tip, log)
+    }
+
+    fn assert_bounce_hands_off(provenance: BounceProvenance) {
+        let _lock = crate::test_lock::acquire();
+        let (column, origin_tip, fix, _, log) =
+            bounce_after_pr_create(provenance, Integration::Distinct, false);
+        assert_eq!(column, Column::review(), "{provenance:?}: the fix must hand off; log: {log}");
+        assert_eq!(origin_tip, fix, "{provenance:?}: origin must carry the worker's fix");
+        assert!(
+            log.lines()
+                .any(|l| l.contains(" push task=reviewed-head ") && l.contains(" status=force-pushed ")),
+            "{provenance:?}: the fix replaces the integration commit with a leased force; log: {log}"
+        );
+        assert!(!log.contains(" status=blocked "), "{provenance:?}: nothing may block; log: {log}");
+        assert!(
+            !log.contains(" kind=clarification "),
+            "{provenance:?}: no push-blocked question; log: {log}"
+        );
+    }
+
+    #[test]
+    fn bounce_after_pr_create_pushes_the_fix_over_the_recorded_integration() {
+        assert_bounce_hands_off(BounceProvenance::AsRecorded);
+    }
+
+    #[test]
+    fn bounce_after_pr_create_trusts_the_events_log_without_a_sidecar() {
+        assert_bounce_hands_off(BounceProvenance::EventsLogOnly);
+    }
+
+    #[test]
+    fn bounce_after_pr_create_trusts_the_published_flow_record() {
+        assert_bounce_hands_off(BounceProvenance::FlowRecordOnly);
+    }
+
+    #[test]
+    fn bounce_after_pr_create_fast_forwards_when_the_integration_is_the_head() {
+        let _lock = crate::test_lock::acquire();
+        let (column, origin_tip, fix, _, log) =
+            bounce_after_pr_create(BounceProvenance::AsRecorded, Integration::SameAsHead, false);
+        assert_eq!(column, Column::review(), "the fix must hand off; log: {log}");
+        assert_eq!(origin_tip, fix, "origin must carry the worker's fix");
+        assert!(
+            log.lines()
+                .any(|l| l.contains(" push task=reviewed-head ") && l.contains(" status=pushed ")),
+            "the fix fast-forwards the integration commit it descends from; log: {log}"
+        );
+        assert!(!log.contains(" status=force-pushed "), "nothing to force over; log: {log}");
+        assert!(!log.contains(" status=blocked "), "nothing may block; log: {log}");
+    }
+
+    #[test]
+    fn pr_create_records_its_integration_push() {
+        let _lock = crate::test_lock::acquire();
+        let (base, origin, worktree) = setup_repo(true);
+        let reviewed_head = task_branch_head(&worktree);
+        let stub = tempfile::tempdir().unwrap();
+        install_gh_stub(stub.path(), &origin, None, None);
+        let identity = pr_identity(&worktree, &origin, &reviewed_head);
+        let _env = EnvGuard::install(stub.path());
+        pr_create_impl(
+            &project(base.path()),
+            PROJECT_NAME,
+            &task(),
+            "body",
+            &identity,
+            fast_head_retry(),
+        )
+        .unwrap();
+
+        let sidecar =
+            std::fs::read_to_string(crate::workspace::pushed_tip_marker_in(&worktree)).unwrap();
+        assert_eq!(sidecar.trim(), format!("{TASK_BRANCH} {}", identity.integration_sha));
+        let short = shelbi_state::last_pushed_tip_from_events(TASK_BRANCH)
+            .unwrap()
+            .expect("events.log records the push");
+        assert!(identity.integration_sha.starts_with(&short), "{short}");
+    }
+
+    #[test]
+    fn bounce_after_pr_create_still_refuses_a_foreign_commit() {
+        let _lock = crate::test_lock::acquire();
+        let (column, origin_tip, fix, foreign, log) =
+            bounce_after_pr_create(BounceProvenance::AsRecorded, Integration::Distinct, true);
+        let foreign = foreign.unwrap();
+        assert_eq!(column, Column::in_progress(), "a foreign commit must block the handoff");
+        assert_eq!(origin_tip, foreign, "the foreign commit must survive");
+        assert_ne!(origin_tip, fix);
+        assert!(
+            log.lines().any(|l| l.contains(" status=blocked ")
+                && l.contains(&format!("origin_tip_{}_not_pushed_by_shelbi", &foreign[..7]))),
+            "log: {log}"
+        );
     }
 
     /// The stubs model gh 2.46.0, which has no `baseRefOid` on `pr view`:
