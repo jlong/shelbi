@@ -2240,7 +2240,41 @@ impl Run {
         self.keybindings_states();
         self.settings_scaffold();
         self.settings_feedback();
+        self.settings_table();
         self.components();
+    }
+
+    /// `state-settings-table` and `state-settings-table-variants`: the
+    /// Settings table component (`views/settings_ui/table.rs`) on sheets of
+    /// its own, before any page draws it. The first: every cell type, a
+    /// sorted column, a hovered row (actions shown), the keyboard's row,
+    /// then empty, loading and failed; the second: the narrow wrap (a menu
+    /// held open), the reorder variant's handle and drop line, and the draft
+    /// row with its error. `SHELBI_VISUAL_ONLY=settings-table` renders just
+    /// these.
+    fn settings_table(&mut self) {
+        use crate::views::settings_ui::table::gallery::{hold_hover, Sheet, TableGallery, SHEET_H, SHEET_W};
+        for (sheet, screen) in [
+            (Sheet::Cells, "state-settings-table"),
+            (Sheet::Variants, "state-settings-table-variants"),
+        ] {
+            crate::theme::motion::reset_pointers();
+            hold_hover(sheet);
+            let handle = self
+                .cx
+                .open_offscreen_window(size(px(SHEET_W), px(SHEET_H)), move |window, cx| {
+                    cx.new(|cx| TableGallery::new(sheet, window, cx))
+                })
+                .expect("open the offscreen window");
+            let window: AnyWindowHandle = handle.into();
+            self.settle_sheet(window);
+            self.write_sized(window, screen, SHEET_W as u32);
+            self.cx
+                .update_window(window, |_, window, _| window.remove_window())
+                .unwrap();
+            self.cx.run_until_parked();
+        }
+        crate::theme::motion::reset_pointers();
     }
 
     /// Settings ▸ Properties (`settings-properties-page`): the settings
@@ -4424,6 +4458,11 @@ impl Run {
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "sidebar") {
             // Just the sidebar's and the tab bar's states.
             self.sidebar_states(&orch);
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-table") {
+            self.settings_table();
             return;
         }
 

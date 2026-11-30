@@ -21,6 +21,10 @@
 //!   shape every draft's dialog shares.
 //! - [`form_bar()`]: a draft's Save row, pinned to the main area's foot
 //!   while the draft differs from disk ([`with_form_bar`]).
+//! - [`table`]: the one table component (frame, sortable header, typed
+//!   cells, hover and keyboard selection, row actions, narrow wrap,
+//!   loading / empty / failed, drag reorder, the inline draft row), over the
+//!   toolkit-free sort model in `shelbi_app::settings::table`.
 //!
 //! Every value is in points and comes from the spec. Spacing uses the
 //! Figma scale (2, 4, 6, 8, 12, 16) plus 24, 32, 40 and 80 for layout, and
@@ -34,6 +38,7 @@ mod page;
 mod row;
 mod save;
 mod section;
+pub mod table;
 
 pub use callout::{callout, Callout, CalloutTone};
 pub use dialog::{
