@@ -1,21 +1,21 @@
-//! The New workspace and Edit workspace dialogs, and the removal
-//! confirmation (`dt-workspace-settings-forms`; Figma "Settings · Workspaces
-//! · New workspace" 2528:9683 and "Edit workspace" 2526:9184).
+//! The New workspace and Edit {name} dialogs, and the removal confirmation
+//! (`docs:Plans/desktop-settings-redesign.md`, "Workspaces (project)").
 //!
 //! Settings ▸ Workspaces asks for them ([`Intent`]); the window holds the
-//! open one over everything, on the scrim, the 600pt panel centered over the
-//! main area as the frames place it. Top to bottom: the title and its line;
-//! Name and Machine side by side; Tags (the workspace's own, with the
-//! machine's inherited ones said under it); Worktree location, the derived
-//! path in the disabled Textbox (read-only, selectable and copyable); Slot
-//! (optional), empty for Automatic; a rule; then Remove workspace at the
-//! left (Edit only) and Cancel and the default action at the right.
+//! open one over everything, on the scrim, centered over the main area. The
+//! form is the Settings form dialog ([`settings_ui::form_dialog`]): its
+//! title and line; Name; Machine (the Select's look); Tags (the workspace's
+//! own, the machine's inherited ones said in the helper); Worktree, the
+//! derived path, read-only but selectable and copyable; Slot, empty for
+//! Automatic; then Remove workspace at the far left (Edit only) and Cancel
+//! and the default action at the right. The removal's confirmation is the
+//! Settings confirm dialog ([`settings_ui::confirm_dialog`]).
 //!
 //! [`WorkspaceForm`] holds the draft and decides everything; this view
 //! paints it, keeps the text fields and the keyboard in step with it, and
 //! runs its jobs through the shared service ([`PoolService`], the
 //! `pool_admin` operations) on the background executor. While one runs, the
-//! default action shows a spinner beside it and nothing can send another or
+//! default action shows a spinner in it and nothing can send another or
 //! close the dialog; the result closes it ([`WorkspaceDialogEvent::Closed`]
 //! with the outcome) or shows beside the field it concerns, the values kept.
 //!
@@ -32,31 +32,23 @@ use gpui::{
     deferred, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
     Focusable, Global, MouseDownEvent, Role, SharedString, Stateful, Subscription, Window,
 };
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use shelbi_state::keymap::{Key as Code, KeyChord, Mods};
 
-use super::workflow_editor::{dialog_text_field, readonly_field};
 use shelbi_app::settings::workspace_form::{
     Action, ConfirmFocus, Focus, Job, Key, MachineChoice, Outcome, PoolService, RemoveConfirm, WorkspaceForm,
     SLOT_HELP, TAGS_HELP,
 };
 use super::workspaces::WorkspacesPage;
 use shelbi_app::settings::workspaces::{Intent, WorkspacesState};
+use super::settings_ui::{self as ui, DialogFocus};
+use crate::assets::{heroicon, icons};
+use crate::elements::controls;
 use crate::elements::placed::{placed, MenuScroll};
-use crate::elements::spinner;
 use crate::keys::chord_from_keystroke;
+use crate::theme::motion::fill_layer;
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
-
-/// The form's width (the frames').
-pub const DIALOG_W: f32 = 600.0;
-/// The confirmation's width.
-const CONFIRM_W: f32 = 480.0;
-/// The panels' inset and corners (`radius/default`).
-const PADDING: f32 = 32.0;
-const RADIUS: f32 = 12.0;
-/// The dialog title's size (Desktop/Heading, 18 / 28 semibold).
-const TITLE_SIZE: f32 = 18.0;
 
 /// The service the dialogs run their jobs through: the live one unless a
 /// test (or the visual harness) sets its own.
@@ -463,221 +455,233 @@ impl WorkspaceDialog {
 
 impl EventEmitter<WorkspaceDialogEvent> for WorkspaceDialog {}
 
-/// A dialog panel: the canvas, its 1pt edge, 32pt in, 24pt between its
-/// parts.
-fn panel(id: &'static str, title: SharedString, description: SharedString, width: f32, theme: &Theme) -> Stateful<Div> {
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .role(Role::Dialog)
-        .aria_label(title.clone())
-        .aria_description(description.clone())
+/// A settings text field over `input`: the field treatment (the `toolbar`
+/// tint in a 1px edge, the focus ring while it has the keys, the `error`
+/// edge while `invalid`), `placeholder` while empty. `mono` sets the value
+/// in the code face (hosts, paths); a `readonly` one's text is selectable
+/// and copyable but not editable, and reads `muted`. Both Settings dialogs
+/// use it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn text_field(
+    input: &Entity<InputState>,
+    selector: impl Into<SharedString>,
+    placeholder: Option<SharedString>,
+    invalid: bool,
+    readonly: bool,
+    mono: bool,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    let theme = cx.global::<Theme>().opaque();
+    let focused = input.read(cx).focus_handle(cx).is_focused(window);
+    let empty = input.read(cx).value().is_empty();
+    let field = Input::new(input)
+        .appearance(false)
+        .readonly(readonly)
+        .h_full()
+        .px_0()
+        .type_style(Type::Base)
+        .text_color(if readonly { theme.muted } else { theme.form_text });
+    let field = if mono { controls::mono(field) } else { field };
+    let content = div()
+        .relative()
         .flex()
-        .flex_col()
-        .gap(px(24.0))
-        .w(px(width))
-        .p(px(PADDING))
-        .rounded(px(RADIUS))
-        .border_1()
-        .border_color(theme.divider)
-        .bg(theme.opaque().canvas)
-        .text_color(theme.form_text)
-        .occlude()
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .type_style(Type::Heading)
-                        .text_size(px(TITLE_SIZE))
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(theme.text_loud)
-                        .child(title),
-                )
-                .child(div().type_style(Type::Small).text_color(theme.form_hint).child(description)),
-        )
-}
-
-/// A field: its label (Small medium), the control, then its helpers and
-/// its error.
-fn field(
-    selector: &'static str,
-    label: &'static str,
-    control: impl IntoElement,
-    help: Vec<String>,
-    error: Option<&str>,
-    theme: &Theme,
-) -> Stateful<Div> {
-    div()
-        .id(selector)
-        .debug_selector(move || selector.into())
-        .role(Role::Group)
-        .aria_label(label)
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
         .flex_1()
         .min_w_0()
-        .child(div().type_style(Type::SmallMedium).text_color(theme.form_text).child(label))
-        .child(control)
-        .children(help.into_iter().map(|h| div().type_style(Type::Small).text_color(theme.form_hint).child(h)))
-        .children(error.map(|e| {
-            let id = format!("{selector}-error");
-            div()
-                .debug_selector(move || id.clone())
-                .type_style(Type::Small)
-                .text_color(theme.error)
-                .child(e.to_string())
-        }))
+        .h_full()
+        .items_center()
+        .child(field)
+        .when_some(placeholder.filter(|_| empty), |d, text| {
+            d.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .type_style(Type::Base)
+                    .text_color(theme.form_hint)
+                    .when(mono, controls::mono)
+                    .child(text),
+            )
+        });
+    let selector: SharedString = selector.into();
+    let frame = if invalid {
+        controls::invalid_field(content, focused, &theme)
+    } else {
+        controls::field(content, focused, &theme)
+    };
+    frame.debug_selector(move || selector.to_string()).w_full().min_w_0()
 }
 
-/// A dialog button, with its role, its label as the accessible name, and
-/// the keyboard's ring when `focused`.
-fn button(id: &'static str, label: &'static str, kind: ButtonKind, enabled: bool, focused: bool, theme: &Theme) -> Stateful<Div> {
-    let b = if enabled {
-        style::button(id, label, kind, ButtonSize::Small, focused, theme)
-    } else {
-        style::disabled_button(id, label, kind, ButtonSize::Small, theme)
-    };
-    b.role(Role::Button).aria_label(label)
+/// Where the scrim centers a dialog: over the main area, `inset` from the
+/// window's left edge, with the scrim's 40 of room on every side.
+fn dialog_scrim(id: &'static str, inset: f32, theme: &Theme) -> Stateful<Div> {
+    ui::scrim(id, theme).pl(px(inset + SCRIM_ROOM))
 }
+
+/// The scrim's room around a dialog (`settings_ui::scrim`'s padding).
+const SCRIM_ROOM: f32 = 40.0;
+
+/// The Machine picker's trigger and menu: the Select's look (32 tall, the
+/// Default button's fill, `CHEVRON_UP_DOWN`; a raised menu of 28pt rows,
+/// the current one checked), driven by the form's own keys.
+const PICKER_H: f32 = 32.0;
+const PICKER_ROW_ICON: f32 = 16.0;
+const PICKER_MENU_RADIUS: f32 = 8.0;
+const PICKER_MENU_MAX_H: f32 = 420.0;
+const PICKER_MENU_GAP: f32 = 4.0;
 
 impl WorkspaceDialog {
-    fn render_form(&self, form: &WorkspaceForm, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// The keyboard's footer button, for its ring.
+    fn footer_focus(&self, form: &WorkspaceForm, window: &Window) -> Option<DialogFocus> {
+        let keys = self.keyboard && self.focus.is_focused(window) && form.confirm().is_none();
+        match form.focus() {
+            Focus::Cancel if keys => Some(DialogFocus::Cancel),
+            Focus::Submit if keys => Some(DialogFocus::Confirm),
+            _ => None,
+        }
+    }
+
+    fn render_form(&self, form: &WorkspaceForm, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let errors = form.errors();
-        let name = field(
-            "workspace-dialog-name",
-            "Name",
-            dialog_text_field(&self.name_input, "workspace-dialog-name-input", None, errors.name.is_some(), window, cx),
-            Vec::new(),
-            errors.name.as_deref(),
-            theme,
-        );
-        let machine = field(
-            "workspace-dialog-machine",
-            "Machine",
-            self.render_picker(form, theme, window, cx),
-            Vec::new(),
-            errors.machine.as_deref(),
-            theme,
-        );
-        let mut tags_help = vec![TAGS_HELP.to_string()];
-        tags_help.extend(form.inherited_note());
-        let tags = field(
-            "workspace-dialog-tags",
-            "Tags",
-            dialog_text_field(
+        let name = ui::form_field("workspace-dialog-name", "Name", theme)
+            .control(text_field(&self.name_input, "workspace-dialog-name-input", None, errors.name.is_some(), false, false, window, cx))
+            .error(errors.name.clone());
+        let machine = ui::form_field("workspace-dialog-machine", "Machine", theme)
+            .control(self.render_picker(form, errors.machine.is_some(), theme, window, cx))
+            .error(errors.machine.clone());
+        let mut tags_help = TAGS_HELP.to_string();
+        if let Some(note) = form.inherited_note() {
+            tags_help = format!("{tags_help} {note}");
+        }
+        let tags = ui::form_field("workspace-dialog-tags", "Tags", theme)
+            .helper(tags_help)
+            .control(text_field(
                 &self.tags_input,
                 "workspace-dialog-tags-input",
-                Some("Optional tags".into()),
+                Some("None".into()),
                 errors.tags.is_some(),
+                false,
+                false,
                 window,
                 cx,
-            ),
-            tags_help,
-            errors.tags.as_deref(),
-            theme,
-        );
-        // The revised disabled Textbox: the Textbox at half opacity. Its text
-        // stays selectable and copyable.
-        let location = field(
-            "workspace-dialog-location",
-            "Worktree location",
-            div()
-                .w_full()
-                .opacity(0.5)
-                .child(readonly_field(&self.location_input, "workspace-dialog-location-input", &cx.global::<Theme>().opaque(), window, cx)),
-            vec![form.location_help()],
-            None,
-            theme,
-        );
-        let slot = field(
-            "workspace-dialog-slot",
-            "Slot (optional)",
-            dialog_text_field(
+            ))
+            .error(errors.tags.clone());
+        // Read-only, but selectable and copyable; the whole path as its
+        // tooltip.
+        let location = ui::form_field("workspace-dialog-location", "Worktree", theme)
+            .helper(form.location_help())
+            .control(
+                div()
+                    .id("workspace-dialog-location-field")
+                    .w_full()
+                    .tooltip(style::tooltip(form.location()))
+                    .child(text_field(&self.location_input, "workspace-dialog-location-input", None, false, true, true, window, cx)),
+            );
+        let slot = ui::form_field("workspace-dialog-slot", "Slot", theme)
+            .helper(SLOT_HELP)
+            .control(text_field(
                 &self.slot_input,
                 "workspace-dialog-slot-input",
                 Some(form.slot_placeholder().into()),
                 errors.slot.is_some(),
+                false,
+                false,
                 window,
                 cx,
-            ),
-            vec![SLOT_HELP.to_string()],
-            errors.slot.as_deref(),
-            theme,
-        );
-        let general = errors.general.as_ref().map(|e| {
-            div()
-                .debug_selector(|| "workspace-dialog-error".into())
-                .type_style(Type::Small)
-                .text_color(theme.error)
-                .child(e.clone())
-        });
+            ))
+            .error(errors.slot.clone());
         let busy = form.busy();
         let remove = (!form.is_new()).then(|| {
-            button("workspace-dialog-remove", "Remove workspace", ButtonKind::Danger, !busy, self.ring(Focus::Remove, window), theme)
-                .when(!busy, |b| b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.click(Focus::Remove, window, cx))))
+            let focused = self.ring(Focus::Remove, window);
+            let b = if busy {
+                style::disabled_button("workspace-dialog-remove", "Remove workspace", ButtonKind::Danger, ButtonSize::Base, theme)
+            } else {
+                style::button("workspace-dialog-remove", "Remove workspace", ButtonKind::Danger, ButtonSize::Base, focused, theme)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.click(Focus::Remove, window, cx)))
+            };
+            b.role(Role::Button).aria_label("Remove workspace")
         });
-        let cancel = button("workspace-dialog-cancel", "Cancel", ButtonKind::Secondary, !busy, self.ring(Focus::Cancel, window), theme)
-            .when(!busy, |b| b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.click(Focus::Cancel, window, cx))));
-        let submit_label = form.submit_label();
-        let submit = button(
-            "workspace-dialog-submit",
-            submit_label,
-            ButtonKind::Primary,
-            form.can_submit(),
-            self.ring(Focus::Submit, window),
-            theme,
-        )
-        .aria_keyshortcuts("Return")
-        .when(form.can_submit(), |b| {
-            b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.click(Focus::Submit, window, cx)))
-        });
-        let actions = div()
-            .debug_selector(|| "workspace-dialog-actions".into())
+        let submit = form.submit_label();
+        let me = cx.weak_entity();
+        let me2 = me.clone();
+        let mut dialog = ui::form_dialog("workspace-dialog", form.title(), submit, theme)
+            .description(form.description())
+            .child(name)
+            .child(machine)
+            .child(tags)
+            .child(location)
+            .child(slot)
+            .error(errors.general.clone())
+            .focus(self.footer_focus(form, window))
+            .busy(busy.then_some(submit))
+            .confirm_disabled((!busy && !form.can_submit()).then_some("No changes to save."))
+            .on_cancel(move |_, window, cx| {
+                me.update(cx, |this, cx| this.click(Focus::Cancel, window, cx)).ok();
+            })
+            .on_confirm(move |_, window, cx| {
+                me2.update(cx, |this, cx| this.click(Focus::Submit, window, cx)).ok();
+            });
+        if let Some(remove) = remove {
+            dialog = dialog.destructive(remove);
+        }
+        div()
+            .id("workspace-dialog-frame")
+            .role(Role::Dialog)
+            .aria_label(SharedString::from(form.title()))
+            .flex()
+            .flex_col()
+            .max_h_full()
+            .child(dialog)
+            .into_any_element()
+    }
+
+    /// The Machine picker: the Select's trigger (the machine, or "Choose a
+    /// machine", and the up-down chevron), the machines floating under it
+    /// while open.
+    fn render_picker(&self, form: &WorkspaceForm, invalid: bool, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let open = form.menu();
+        let id: SharedString = "workspace-dialog-machine-button".into();
+        let active = self.ring(Focus::Machine, window) || open.is_some();
+        let empty = form.machine().is_empty();
+        let label = if empty { "Choose a machine".to_string() } else { form.machine().to_string() };
+        let trigger = div()
+            .id(id.clone())
+            .debug_selector(|| "workspace-dialog-machine-button".into())
+            .relative()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(8.0))
-            .children(remove)
-            .child(div().flex_1())
-            .when(busy, |d| {
-                d.child(
-                    div()
-                        .debug_selector(|| "workspace-dialog-spinner".into())
-                        .child(spinner::spinner("workspace-dialog-spinner", theme.form_hint)),
-                )
-            })
-            .child(cancel)
-            .child(submit);
-        panel("workspace-dialog", form.title().into(), form.description().into(), DIALOG_W, theme)
-            .child(div().flex().flex_row().gap(px(16.0)).child(name).child(machine))
-            .child(tags)
-            .child(location)
-            .child(slot)
-            .children(general)
-            .child(div().h(px(1.0)).w_full().bg(theme.divider))
-            .child(actions)
-    }
-
-    /// The Machine picker: the Button at Base with the machine and a
-    /// chevron, the machines floating under it while open.
-    fn render_picker(&self, form: &WorkspaceForm, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
-        let open = form.menu();
-        let chevron = style::button_colors(ButtonKind::Secondary, theme).icon;
-        let label = if form.machine().is_empty() { "Choose a machine".to_string() } else { form.machine().to_string() };
-        let button = style::button_base("workspace-dialog-machine-button", ButtonKind::Secondary, ButtonSize::Base, self.ring(Focus::Machine, window), theme)
             .w_full()
-            .justify_between()
+            .h(px(PICKER_H))
+            .pl(px(12.0))
+            .pr(px(8.0))
+            .rounded(px(6.0))
+            .type_style(Type::Base)
+            .text_color(theme.form_text)
             .role(Role::ComboBox)
             .aria_label(format!("Machine: {label}"))
             .aria_expanded(open.is_some())
-            .when_some(form.machine_choice(), |b, m| b.aria_description(m.detail()))
-            .child(div().flex_1().min_w_0().truncate().child(label))
-            .child(style::dropdown_slot(ButtonSize::Base, chevron))
+            .when_some(form.machine_choice(), |b, m| b.aria_description(m.detail()));
+        let trigger = fill_layer(trigger, id, px(6.0), [theme.background, theme.background_hover, theme.background_active])
+            .cursor_pointer()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when(empty, |d| d.text_color(theme.form_hint))
+                    .child(label),
+            )
+            .child(heroicon(icons::CHEVRON_UP_DOWN).size(px(PICKER_ROW_ICON)).text_color(theme.icon))
             .child(style::anchor_probe(&self.machine_anchor))
+            .when(invalid, |d| {
+                d.child(div().absolute().top_0().left_0().size_full().rounded(px(6.0)).border_1().border_color(theme.error))
+            })
+            .when(active, |d| d.children(style::focus_bands(6.0, theme)))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.click(Focus::Machine, window, cx)));
         self.machine_scroll.follow(open);
         let menu = open.map(|highlight| {
@@ -689,7 +693,7 @@ impl WorkspaceDialog {
                     let name = m.name.clone();
                     let id = SharedString::from(format!("workspace-dialog-machine-{}", m.name));
                     let selected = m.name == form.machine();
-                    style::menu_row(id, i == highlight, theme)
+                    style::select_row(id, i == highlight, theme)
                         .role(Role::ListBoxOption)
                         .aria_label(format!("{}, {}", m.name, m.detail()))
                         .aria_selected(selected)
@@ -697,13 +701,17 @@ impl WorkspaceDialog {
                         .child(
                             div()
                                 .flex_none()
-                                .type_style(Type::XSmall)
+                                .max_w(px(180.0))
+                                .truncate()
                                 .text_color(match m.status {
                                     shelbi_app::settings::workspaces::MachineStatus::Unreachable(_) => theme.error,
-                                    _ => theme.form_hint,
+                                    _ => theme.muted,
                                 })
                                 .child(m.detail()),
                         )
+                        .child(div().flex_none().size(px(PICKER_ROW_ICON)).when(selected, |d| {
+                            d.child(heroicon(icons::CHECK_MENU).size(px(PICKER_ROW_ICON)).text_color(theme.accent))
+                        }))
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
                             this.pick(&name, window, cx);
@@ -711,23 +719,35 @@ impl WorkspaceDialog {
                         .into_any_element()
                 })
                 .collect();
-            let list = style::popover(
-                div()
-                    .id("workspace-dialog-machines")
-                    .debug_selector(|| "workspace-dialog-machines".into())
-                    .role(Role::ListBox)
-                    .aria_label("Machines")
-                    .flex()
-                    .flex_col()
-                    .p_1()
-                    .overflow_y_scroll()
-                    .track_scroll(self.machine_scroll.handle())
-                    .occlude(),
-                theme,
-            )
-            .children(items);
+            let mut shadow = style::menu_shadow();
+            shadow.push(gpui::BoxShadow {
+                color: theme.ring,
+                offset: gpui::point(px(0.0), px(0.0)),
+                blur_radius: px(0.0),
+                spread_radius: px(1.0),
+                inset: false,
+            });
+            let list = div()
+                .id("workspace-dialog-machines")
+                .debug_selector(|| "workspace-dialog-machines".into())
+                .role(Role::ListBox)
+                .aria_label("Machines")
+                .flex()
+                .flex_col()
+                .p(px(4.0))
+                .max_h(px(PICKER_MENU_MAX_H))
+                .bg(theme.raised)
+                .rounded(px(PICKER_MENU_RADIUS))
+                .shadow(shadow)
+                .type_style(Type::Small)
+                .text_color(theme.foreground)
+                .overflow_y_scroll()
+                .track_scroll(self.machine_scroll.handle())
+                .occlude()
+                .children(items);
             // A press outside the list, the picker included, closes it.
             let list = placed(&self.machine_anchor, list)
+                .gap(PICKER_MENU_GAP)
                 .match_width()
                 .on_dismiss(cx.listener(|this, _: &MouseDownEvent, _, cx| {
                     if let Body::Form(f) = &mut this.body {
@@ -737,60 +757,39 @@ impl WorkspaceDialog {
                 }));
             deferred(list).with_priority(2)
         });
-        div().relative().w_full().child(button).children(menu)
+        div().relative().w_full().child(trigger).children(menu)
     }
 
-    /// The removal's confirmation.
-    fn render_confirm(&self, confirm: &RemoveConfirm, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Stateful<Div> {
+    /// The removal's confirmation: what removal does, then when Shelbi
+    /// won't do it, and Remove workspace (never the default).
+    fn render_confirm(&self, confirm: &RemoveConfirm, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let busy = confirm.busy();
-        let ring = |f: ConfirmFocus| self.keyboard && self.focus.is_focused(window) && confirm.focus() == f;
-        let cancel = button("workspace-remove-cancel", "Cancel", ButtonKind::Secondary, !busy, ring(ConfirmFocus::Cancel), theme)
-            .when(!busy, |b| {
-                b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.click_confirm(ConfirmFocus::Cancel, window, cx)))
-            });
-        let remove = button("workspace-remove-confirm", "Remove workspace", ButtonKind::Danger, !busy, ring(ConfirmFocus::Remove), theme)
-            .when(!busy, |b| {
-                b.on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.click_confirm(ConfirmFocus::Remove, window, cx)))
-            });
-        let error = confirm.error().map(|e| {
-            div()
-                .debug_selector(|| "workspace-remove-error".into())
-                .type_style(Type::Small)
-                .text_color(theme.error)
-                .child(e.to_string())
+        let keys = self.keyboard && self.focus.is_focused(window);
+        let focus = keys.then(|| match confirm.focus() {
+            ConfirmFocus::Cancel => DialogFocus::Cancel,
+            ConfirmFocus::Remove => DialogFocus::Confirm,
         });
-        panel("workspace-remove-prompt", confirm.title().into(), confirm.body().into(), CONFIRM_W, theme)
-            .children(error)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .when(busy, |d| d.child(spinner::spinner("workspace-remove-spinner", theme.form_hint)))
-                    .child(cancel)
-                    .child(remove),
-            )
+        let me = cx.weak_entity();
+        let me2 = me.clone();
+        let [what, when] = confirm.paragraphs();
+        let dialog = ui::confirm_dialog("workspace-remove", confirm.title(), format!("{what}\n\n{when}"), "Remove workspace", theme)
+            .error(confirm.error().map(str::to_string))
+            .focus(focus)
+            .busy(busy.then_some("Remove workspace"))
+            .on_cancel(move |_, window, cx| {
+                me.update(cx, |this, cx| this.click_confirm(ConfirmFocus::Cancel, window, cx)).ok();
+            })
+            .on_confirm(move |_, window, cx| {
+                me2.update(cx, |this, cx| this.click_confirm(ConfirmFocus::Remove, window, cx)).ok();
+            });
+        div()
+            .id("workspace-remove-prompt")
+            .debug_selector(|| "workspace-remove-prompt".into())
+            .role(Role::AlertDialog)
+            .aria_label(SharedString::from(confirm.title()))
+            .child(dialog)
+            .into_any_element()
     }
-}
-
-/// The scrim over the window, `panel` centered over the main area.
-fn scrim(id: &'static str, inset: f32, panel: impl IntoElement, theme: &Theme) -> Stateful<Div> {
-    div()
-        .id(id)
-        .debug_selector(move || id.into())
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .pl(px(inset))
-        .bg(theme.scrim)
-        .occlude()
-        .child(panel)
 }
 
 impl Render for WorkspaceDialog {
@@ -811,15 +810,15 @@ impl Render for WorkspaceDialog {
             Body::Remove(confirm) => {
                 let confirm = confirm.clone();
                 let panel = self.render_confirm(&confirm, &theme, window, cx);
-                root.child(scrim("workspace-dialog-scrim", inset, panel, &theme))
+                root.child(dialog_scrim("workspace-dialog-scrim", inset, &theme).child(panel))
             }
             Body::Form(form) => {
                 let form = (**form).clone();
                 let panel = self.render_form(&form, &theme, window, cx);
                 let confirm = form
                     .confirm()
-                    .map(|c| scrim("workspace-remove-scrim", inset, self.render_confirm(c, &theme, window, cx), &theme));
-                root.child(scrim("workspace-dialog-scrim", inset, panel, &theme)).children(confirm)
+                    .map(|c| dialog_scrim("workspace-remove-scrim", inset, &theme).child(self.render_confirm(c, &theme, window, cx)));
+                root.child(dialog_scrim("workspace-dialog-scrim", inset, &theme).child(panel)).children(confirm)
             }
         }
     }

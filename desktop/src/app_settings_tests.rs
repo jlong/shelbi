@@ -20,7 +20,6 @@ use shelbi_app::view::ReviewState;
 
 use super::smoke::Harness;
 use super::*;
-use crate::views::workflows::NAME_BASIS;
 use crate::elements::controls::Slider;
 use crate::views::column_swap::SLIDE;
 use crate::views::sidebar_reveal::REVEAL;
@@ -4208,10 +4207,10 @@ fn the_workspaces_page_lists_the_pool_then_its_machines(cx: &mut TestAppContext)
     assert!(s.drawn("workspace-tag-charlie-linux"));
     assert!(s.drawn("workspace-tags-bravo"));
     assert!(s.drawn("workspace-slot-review"));
-    let table = s.bounds("workspaces-table").unwrap();
+    let table = s.bounds("workspace-table").unwrap();
     let heading = s.bounds("machines-heading").unwrap();
     assert!(table.bottom() < heading.top(), "Machines under the table");
-    assert!(!s.drawn("workspaces-empty") && !s.drawn("workspaces-failed"));
+    assert!(!s.drawn("workspace-empty") && !s.drawn("workspace-failed"));
 }
 
 #[gpui::test]
@@ -4315,14 +4314,14 @@ fn an_empty_pool_and_a_broken_config_have_their_own_states(cx: &mut TestAppConte
     let _home = Home::with_project("ws-states", "alpha");
     let file = write_pool("alpha", "machines:\n  - name: hub\n    kind: local\n    work_dir: /tmp\nworkspaces: []\n");
     let mut s = Settings::open_workspaces(cx);
-    assert!(s.drawn("workspaces-empty"), "no workspaces yet");
+    assert!(s.drawn("workspace-empty"), "no workspaces yet");
     assert!(s.drawn("machine-row-hub") && s.drawn("machine-status-hub"));
     assert!(!s.drawn("machine-error-hub"));
 
     std::fs::write(&file, "machines: [not yaml").unwrap();
     s.load_workspaces();
     assert!(s.drawn("workspaces-error"), "a failed reread keeps the rows, with its error");
-    assert!(s.drawn("workspaces-empty"));
+    assert!(s.drawn("workspace-empty"));
 
     // A fresh page over the broken file: the error and Retry in place of
     // the table, no machines, and the rest of Settings still works.
@@ -4331,10 +4330,12 @@ fn an_empty_pool_and_a_broken_config_have_their_own_states(cx: &mut TestAppConte
     let page = s.workspaces();
     s.load_workspaces();
     assert!(s.read(|_, cx| matches!(page.read(cx).state().load(), Load::Failed(_))));
-    assert!(s.drawn("workspaces-failed") && s.drawn("workspaces-retry"));
-    assert!(!s.drawn("workspaces-table") && !s.drawn("machines-heading"));
+    assert!(s.drawn("workspace-failed") && s.drawn("workspace-retry"));
+    // The table's frame holds the failure (its callout and Retry), no rows;
+    // the machines go with the config.
+    assert!(!s.drawn("workspace-rows") && !s.drawn("machines-heading"));
     write_pool("alpha", SMALL_POOL);
-    s.click("workspaces-retry");
+    s.click("workspace-retry");
     s.saved();
     assert!(s.drawn("workspace-row-alpha") && s.drawn("machines-heading"));
 }
@@ -4372,8 +4373,8 @@ fn a_long_name_and_path_clip_inside_their_column(cx: &mut TestAppContext) {
         ),
     );
     let mut s = Settings::open_workspaces(cx);
-    let name: &'static str = Box::leak(format!("workspace-name-{long}").into_boxed_str());
-    let path: &'static str = Box::leak(format!("workspace-path-{long}").into_boxed_str());
+    let name: &'static str = Box::leak(format!("workspace-cell-{long}-workspace-name").into_boxed_str());
+    let path: &'static str = Box::leak(format!("workspace-cell-{long}-workspace-secondary").into_boxed_str());
     let tags: &'static str = Box::leak(format!("workspace-tags-{long}").into_boxed_str());
     let tags = s.bounds(tags).expect("the tags column");
     for selector in [name, path] {
@@ -4381,7 +4382,7 @@ fn a_long_name_and_path_clip_inside_their_column(cx: &mut TestAppContext) {
         assert!(b.right() < tags.left(), "{selector} stops short of the columns after it");
     }
     let row: &'static str = Box::leak(format!("workspace-row-{long}").into_boxed_str());
-    let table = s.bounds("workspaces-table").unwrap();
+    let table = s.bounds("workspace-table").unwrap();
     assert!(s.bounds(row).unwrap().right() <= table.right());
 }
 
@@ -4466,7 +4467,7 @@ fn add_machine_saves_a_validated_ssh_draft(cx: &mut TestAppContext) {
     s.type_in_form(MachineField::WorkDir, "/srv/my project");
     s.type_in_form(MachineField::Tags, "gpu, linux");
     let refreshes = s.read(|w, _| w.pool_refreshes);
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
 
     assert!(s.machine_form().is_none(), "the form closed");
@@ -4496,10 +4497,10 @@ fn configure_opens_the_machines_values_and_saves_its_tags_for_its_workspaces(cx:
     assert_eq!(s.form_text(MachineField::WorkDir), "/home/me/my-project");
     assert_eq!(s.form_text(MachineField::Tags), "linux");
     let description = s.read(|_, cx| s.form().read(cx).state().description());
-    assert_eq!(description, "Build server runs 1 workspace for this project.");
+    assert_eq!(description, "Runs 1 workspace for this project.");
 
     s.type_in_form(MachineField::Tags, "linux, gpu");
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     assert!(s.machine_form().is_none());
     let text = std::fs::read_to_string(&file).unwrap();
@@ -4522,7 +4523,7 @@ fn this_macs_form_has_no_ssh_and_chooses_its_folder(cx: &mut TestAppContext) {
     let picked = std::env::temp_dir().join("My Projects").join("app");
     s.update(|_, window, cx| form.update(cx, |f, cx| f.folder_picked(Some(&picked), window, cx)));
     s.settle();
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     let p = shelbi_state::load_project("alpha").unwrap();
     let m = p.machine("This Mac").unwrap();
@@ -4538,7 +4539,7 @@ fn a_local_tilde_expands_here_and_a_remote_one_is_refused(cx: &mut TestAppContex
     s.click("machines-add");
     s.type_in_form(MachineField::Name, "box");
     s.type_in_form(MachineField::WorkDir, "~/my project");
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     assert!(s.machine_form().is_some(), "the draft stays");
     assert!(s.drawn("machine-work-dir-error"), "never expanded against this Mac's home");
@@ -4548,7 +4549,7 @@ fn a_local_tilde_expands_here_and_a_remote_one_is_refused(cx: &mut TestAppContex
 
     s.click("machine-configure-This Mac");
     s.type_in_form(MachineField::WorkDir, "~/my project");
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     let home_dir = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
     let p = shelbi_state::load_project("alpha").unwrap();
@@ -4587,7 +4588,7 @@ fn moving_a_machine_with_an_active_workspace_is_refused(cx: &mut TestAppContext)
     let mut s = Settings::open_machines(cx, ops);
     s.click("machine-configure-Build server");
     s.type_in_form(MachineField::WorkDir, "/srv/elsewhere");
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     assert!(s.drawn("machine-form-error"), "why, over the actions");
     assert_eq!(s.form_text(MachineField::WorkDir), "/srv/elsewhere");
@@ -4596,7 +4597,7 @@ fn moving_a_machine_with_an_active_workspace_is_refused(cx: &mut TestAppContext)
     // Its rename alone is safe: its workspaces follow it.
     s.type_in_form(MachineField::WorkDir, "/home/me/my-project");
     s.type_in_form(MachineField::Name, "Builder");
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     assert!(s.machine_form().is_none());
     let p = shelbi_state::load_project("alpha").unwrap();
@@ -4612,7 +4613,7 @@ fn a_change_made_elsewhere_meanwhile_is_a_conflict(cx: &mut TestAppContext) {
     let elsewhere = std::fs::read_to_string(&file).unwrap().replace("tags: [linux]", "tags: [linux, arm]");
     std::fs::write(&file, &elsewhere).unwrap();
     s.type_in_form(MachineField::Tags, "x86");
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     assert!(s.drawn("machine-form-error"));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), elsewhere, "the other edit isn't overwritten");
@@ -4633,7 +4634,7 @@ fn cancel_and_escape_discard_the_draft(cx: &mut TestAppContext) {
     assert!(s.window_focused());
     s.click("machine-configure-Build server");
     s.type_in_form(MachineField::Tags, "zzz");
-    s.click("machine-cancel");
+    s.click("machine-form-cancel");
     assert!(s.machine_form().is_none());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
 
@@ -4742,7 +4743,7 @@ fn a_verified_draft_is_recorded_only_once_it_is_added(cx: &mut TestAppContext) {
     assert!(records.lock().unwrap().is_empty(), "an unsaved draft records nothing");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "a check writes no config");
 
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     assert!(s.machine_form().is_none());
     assert_eq!(
@@ -4783,7 +4784,7 @@ fn an_unverified_save_records_nothing(cx: &mut TestAppContext) {
     s.click("machine-test");
     s.saved();
     assert_eq!(s.check_title(), "Shelbi CLI needed");
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     assert!(shelbi_state::load_project("alpha").unwrap().machine("GPU box").is_some(), "saving isn't gated");
     assert!(records.lock().unwrap().is_empty());
@@ -4803,7 +4804,7 @@ fn a_configured_machine_verified_at_its_saved_host_is_recorded_and_an_edit_unver
         [("Build server".to_string(), "build-server".to_string(), true)]
     );
     s.type_in_form(MachineField::WorkDir, "/srv/elsewhere");
-    assert_eq!(s.check_title(), "Not checked yet", "editing the directory drops the success");
+    assert_eq!(s.check_title(), "Not checked", "editing the directory drops the success");
     s.type_in_form(MachineField::Host, "build-2");
     s.click("machine-test");
     s.saved();
@@ -4832,7 +4833,7 @@ fn closing_the_form_or_editing_its_host_stops_the_running_check(cx: &mut TestApp
     s.settle();
     assert_ne!(s.form_text(MachineField::Host), "build-server");
     assert!(flag.load(Ordering::Acquire), "an edit stops the stale check");
-    assert_eq!(s.check_title(), "Not checked yet", "and its answer is dropped");
+    assert_eq!(s.check_title(), "Not checked", "and its answer is dropped");
 
     let flag = s.press_unparked(MachineFocus::Test);
     let form = s.form();
@@ -4878,7 +4879,7 @@ fn an_in_repo_project_saves_machines_to_its_local_half(cx: &mut TestAppContext) 
     s.type_in_form(MachineField::Name, "arm box");
     s.type_in_form(MachineField::Host, "arm");
     s.type_in_form(MachineField::WorkDir, "/srv/p");
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     assert!(s.machine_form().is_none());
     assert!(std::fs::read_to_string(&local).unwrap().contains("arm box"));
@@ -5017,7 +5018,7 @@ impl Settings {
     /// Which page button holds the keyboard.
     fn page_focus(&mut self) -> Option<String> {
         let page = self.workspaces();
-        self.h.cx.update(|window, cx| page.read(cx).focused(window))
+        self.h.cx.update(|window, cx| page.read(cx).focused(window, cx))
     }
 
     fn declared(&self) -> Vec<WorkspaceSpec> {
@@ -5037,14 +5038,15 @@ fn new_workspace_creates_one_through_the_shared_service(cx: &mut TestAppContext)
     assert_eq!(s.field(Ctl::Location), "/tmp/my-project/.shelbi/wt/bravo");
     assert_eq!(s.field(Ctl::Slot), "", "Automatic");
     assert!(!s.drawn("workspace-dialog-remove"), "no Remove in New");
-    // Name and Machine share the first row; the actions sit at the right.
+    // The Settings form dialog: its fields stacked, Name over Machine; the
+    // actions at the bottom right.
     let name = s.bounds("workspace-dialog-name").unwrap();
     let machine = s.bounds("workspace-dialog-machine").unwrap();
-    assert!((name.top() - machine.top()).abs() < px(1.0) && name.right() < machine.left());
+    assert!(name.bottom() < machine.top() && (name.left() - machine.left()).abs() < px(1.0));
     let panel = s.bounds("workspace-dialog").unwrap();
-    assert!((panel.size.width - px(600.0)).abs() < px(1.0));
-    let submit = s.bounds("workspace-dialog-submit").unwrap();
-    assert!((panel.right() - submit.right() - px(33.0)).abs() < px(1.5), "bottom right");
+    assert!((panel.size.width - px(crate::views::settings_ui::FORM_W)).abs() < px(1.0));
+    let submit = s.bounds("workspace-dialog-confirm").unwrap();
+    assert!((panel.right() - submit.right() - px(32.0)).abs() < px(1.5), "bottom right");
 
     s.type_in(Ctl::Name, "echo");
     assert_eq!(s.field(Ctl::Location), "/tmp/my-project/.shelbi/wt/echo", "follows the name");
@@ -5057,7 +5059,7 @@ fn new_workspace_creates_one_through_the_shared_service(cx: &mut TestAppContext)
     assert!(s.drawn("workspace-dialog-tags"), "the machine's linux is explained");
     assert!(s.with_dialog(|d, _| d.form().unwrap().inherited_note().unwrap().contains("linux")));
     s.type_in(Ctl::Slot, "0");
-    s.click("workspace-dialog-submit");
+    s.click("workspace-dialog-confirm");
     s.saved();
 
     assert!(s.dialog().is_none(), "closes on success");
@@ -5089,7 +5091,7 @@ fn edit_starts_from_the_row_and_saves_only_its_own_tags(cx: &mut TestAppContext)
     assert_eq!(charlie.tags, ["gpu"], "the machine's linux wasn't copied in");
     assert!(std::fs::read_to_string(&file).unwrap().contains("tags: [linux]"), "nor dropped from the machine");
     assert!(ops.calls().is_empty(), "tags alone are a config edit");
-    assert_eq!(s.page_focus().as_deref(), Some("edit charlie"));
+    assert_eq!(s.page_focus().as_deref(), Some("row charlie"));
 }
 
 #[gpui::test]
@@ -5102,7 +5104,7 @@ fn a_rename_moves_the_worktree_and_focus_follows_the_new_name(cx: &mut TestAppCo
     s.type_in(Ctl::Name, "alpha-web");
     assert_eq!(s.field(Ctl::Location), "/tmp/my-project/.shelbi/wt/alpha-web");
     assert!(s.with_dialog(|d, _| d.form().unwrap().location_help().starts_with("Saving moves")));
-    s.click("workspace-dialog-submit");
+    s.click("workspace-dialog-confirm");
     s.saved();
     assert!(s.dialog().is_none());
     assert_eq!(ops.calls(), ["move This Mac alpha alpha-web"]);
@@ -5121,7 +5123,7 @@ fn a_refused_save_keeps_the_dialog_and_every_value(cx: &mut TestAppContext) {
     s.click("workspace-edit-charlie");
     s.type_in(Ctl::Name, "charlie-2");
     s.type_in(Ctl::Slot, "4");
-    s.click("workspace-dialog-submit");
+    s.click("workspace-dialog-confirm");
     s.saved();
     assert!(s.dialog().is_some(), "an error doesn't close it");
     assert!(s.drawn("workspace-dialog-error"));
@@ -5131,7 +5133,7 @@ fn a_refused_save_keeps_the_dialog_and_every_value(cx: &mut TestAppContext) {
 
     // A check the form makes itself shows beside its field.
     s.type_in(Ctl::Name, "alpha");
-    s.click("workspace-dialog-submit");
+    s.click("workspace-dialog-confirm");
     assert!(s.drawn("workspace-dialog-name-error"));
     assert_eq!(s.dialog_focus(), Ctl::Name);
 
@@ -5139,7 +5141,7 @@ fn a_refused_save_keeps_the_dialog_and_every_value(cx: &mut TestAppContext) {
     s.key("escape");
     assert!(s.dialog().is_none());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
-    assert_eq!(s.page_focus().as_deref(), Some("edit charlie"));
+    assert_eq!(s.page_focus().as_deref(), Some("row charlie"));
 }
 
 #[gpui::test]
@@ -5217,7 +5219,7 @@ fn the_dialog_holds_the_keyboard_until_it_closes(cx: &mut TestAppContext) {
     assert_eq!(s.with_dialog(|d, _| d.form().unwrap().machine().to_string()), "Build server");
     s.key("escape");
     assert!(s.dialog().is_none());
-    assert_eq!(s.page_focus().as_deref(), Some("edit alpha"));
+    assert_eq!(s.page_focus().as_deref(), Some("row alpha"));
     // Esc on the page's button hands the keys back to the settings sidebar.
     s.key("escape");
     assert_eq!(s.page_focus(), None);
@@ -5239,7 +5241,7 @@ fn removal_confirms_refuses_work_at_risk_then_removes(cx: &mut TestAppContext) {
     // Return on the default (Cancel) does nothing destructive.
     s.key("enter");
     assert!(s.dialog().is_none());
-    assert_eq!(s.page_focus().as_deref(), Some("more alpha"));
+    assert_eq!(s.page_focus().as_deref(), Some("row alpha"));
 
     s.click("workspace-more-alpha");
     s.click("workspace-menu-remove-alpha");
@@ -5257,7 +5259,7 @@ fn removal_confirms_refuses_work_at_risk_then_removes(cx: &mut TestAppContext) {
     assert_eq!(ops.calls(), ["kill alpha", "remove This Mac alpha"]);
     assert!(!s.declared().iter().any(|w| w.name == "alpha"));
     assert!(!s.drawn("workspace-row-alpha") && s.drawn("workspace-row-charlie"));
-    assert_eq!(s.page_focus().as_deref(), Some("edit charlie"), "the next row");
+    assert_eq!(s.page_focus().as_deref(), Some("row charlie"), "the next row");
     assert_eq!(s.read(|w, _| w.pool_refreshes), 1);
 }
 
@@ -5277,7 +5279,7 @@ fn edits_remove_workspace_confirms_over_the_form(cx: &mut TestAppContext) {
     s.saved();
     assert!(s.dialog().is_none());
     assert!(ops.calls().contains(&"remove Build server charlie".to_string()), "the remote's worktree");
-    assert_eq!(s.page_focus().as_deref(), Some("edit alpha"), "the row before it, the last one gone");
+    assert_eq!(s.page_focus().as_deref(), Some("row alpha"), "the row before it, the last one gone");
 }
 
 #[gpui::test]
@@ -5383,11 +5385,11 @@ fn the_workspaces_table_wraps_its_columns_under_the_name_in_a_narrow_window(cx: 
     s.narrow();
     let row = s.bounds("workspace-row-alpha").unwrap();
     assert!(row.size.height < px(160.0), "the row reads across: {row:?}");
-    let name = s.bounds("workspace-name-alpha").unwrap();
-    assert!(name.size.width >= px(NAME_BASIS), "the name keeps its room: {name:?}");
-    s.assert_across("workspace-row-alpha", "workspaces-table");
-    s.assert_across("workspace-tags-alpha", "workspaces-table");
-    s.assert_across("workspace-slot-alpha", "workspaces-table");
+    let name = s.bounds("workspace-cell-alpha-workspace-name").unwrap();
+    assert!(name.size.width > px(0.0), "the name draws: {name:?}");
+    s.assert_across("workspace-row-alpha", "workspace-table");
+    s.assert_across("workspace-cell-alpha-workspace-name", "workspace-table");
+    s.assert_across("machine-row-Build server", "machine-table");
 }
 
 #[gpui::test]

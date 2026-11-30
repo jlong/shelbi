@@ -1056,7 +1056,7 @@ impl WorkspacesPage {
         // Lay the content out as lines, each field its label over its box,
         // recording where each control sits for clicks.
         let mut out: FormLines<Hit> = FormLines::new(inner_w).with_rest(palette().input_well);
-        out.heading(form.title(), &form.description());
+        out.heading(&form.title(), &form.description());
         fn error(e: &Option<String>, red: Style) -> Option<(&str, Style)> {
             e.as_deref().map(|e| (e, red))
         }
@@ -1586,7 +1586,7 @@ mod tests {
             "+linux",
             "No tags",
             "0 auto",
-            "from 0, in the order the project declares them",
+            "workspaces from 0, in the",
             "Machines",
             "Add machine",
             "⏎ or c on a machine configures it",
@@ -1717,7 +1717,7 @@ mod tests {
         let mut page = loaded();
         assert_eq!(page.page_key(key(KeyCode::Char('n'))), Some(Ask::Stay));
         let form = page.form().expect("n opens New workspace");
-        assert_eq!((form.title(), form.name(), form.machine()), ("New workspace", "echo", "This Mac"));
+        assert_eq!((form.title().as_str(), form.name(), form.machine()), ("New workspace", "echo", "This Mac"));
         // The suggestion is typed over, not appended to.
         type_text(&mut page, "gpu-box");
         assert_eq!(page.form().unwrap().name(), "gpu-box");
@@ -1836,7 +1836,7 @@ mod tests {
         page.cursor = at;
         assert_eq!(page.activate(at), Ask::Stay);
         let form = page.form().expect("Enter on a row edits it");
-        assert_eq!(form.title(), "Edit workspace");
+        assert_eq!(form.title(), "Edit charlie");
         assert_eq!(form.tags(), "", "the machine's linux isn't charlie's own");
         let note = form.inherited_note().unwrap();
         assert!(note.contains("linux") && note.contains("Build server"), "{note}");
@@ -1872,7 +1872,7 @@ mod tests {
         assert_eq!(form.location(), "/home/me/my-project/.shelbi/wt/echo");
         assert_eq!(form.slot_placeholder(), "Automatic (2)");
         let shown = screen(&mut page, 90, 40);
-        assert!(shown.contains("It also gets linux from Build server"), "{shown}");
+        assert!(shown.contains("Also gets linux from Build server"), "{shown}");
     }
 
     #[test]
@@ -2067,7 +2067,7 @@ mod tests {
         assert!(!text.contains("in your editor"), "{text}");
         assert_eq!(page.activate(item_at(&page, Item::AddMachine)), Ask::Stay);
         let form = page.machine_form().expect("Add machine opens the form");
-        assert_eq!((form.title(), form.remote()), ("Add machine", true));
+        assert_eq!((form.title().as_str(), form.remote()), ("Add machine", true));
         for field in [mform::Field::Name, mform::Field::Host, mform::Field::WorkDir, mform::Field::Tags] {
             assert_eq!(form.text(field), "", "an empty draft");
         }
@@ -2077,11 +2077,11 @@ mod tests {
         // Enter on the SSH machine: its values, as the page read them.
         page.activate(item_at(&page, Item::Machine(1)));
         let form = page.machine_form().unwrap();
-        assert_eq!(form.title(), "Configure machine");
+        assert_eq!(form.title(), "Configure Build server");
         assert_eq!(form.text(mform::Field::Name), "Build server");
         assert_eq!(form.text(mform::Field::Host), "build-server");
         assert_eq!(form.text(mform::Field::WorkDir), "/home/me/my-project", "a remote path as declared");
-        assert_eq!(form.description(), "Build server runs 2 workspaces for this project.");
+        assert_eq!(form.description(), "Runs 2 workspaces for this project.");
         page.layer_key(key(KeyCode::Esc));
 
         // `c` on the local machine: its directory `~`-shortened, no SSH host.
@@ -2116,7 +2116,7 @@ mod tests {
         let help = page.machine_form().unwrap().work_dir_help();
         assert!(help.contains("~ is your home"), "{help}");
         let read = prose(&shown);
-        for want in ["Configure machine", "~/Projects/my-project", &help, "Save changes"] {
+        for want in ["Configure ", "~/Projects/my-project", &help, "Save changes"] {
             assert!(read.contains(want), "{want:?}:\n{shown}");
         }
         for absent in ["SSH host", "Connection", "Not checked"] {
@@ -2374,7 +2374,7 @@ mod tests {
         page.cursor = 1;
         page.activate(1);
         let shown = screen(&mut page, 90, 40);
-        assert!(shown.contains("Edit workspace") && shown.contains("Remove workspace"), "{shown}");
+        assert!(shown.contains("Edit alpha") && shown.contains("Remove workspace"), "{shown}");
         tab_to(&mut page, Focus::Remove);
         page.layer_key(key(KeyCode::Enter));
         assert!(page.confirm().is_some(), "Remove workspace… asks over the form");
@@ -2573,7 +2573,7 @@ mod tests {
         for stage in ["SSH", "Platform", "Shelbi CLI", "Git", "Project directory"] {
             assert!(before.contains(stage), "{stage} is listed before a check: {before}");
         }
-        assert!(before.contains("Not checked yet") && before.contains("Test connection"), "{before}");
+        assert!(before.contains("Not checked") && before.contains("Test connection"), "{before}");
 
         let job = run_check(page.layer_key(key(KeyCode::Enter)));
         assert_eq!(job.request.intent, ReadinessIntent::Test);

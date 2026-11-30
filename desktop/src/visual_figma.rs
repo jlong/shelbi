@@ -3024,7 +3024,9 @@ impl Run {
     /// box, which answers reachable. The frame's names, paths and slots are
     /// its own sample data; the layout and styling are what compare. Its
     /// states no frame draws (`state-workspaces-*`, checked by eye): the gpu
-    /// box unreachable, and a workspace's ⋮ menu.
+    /// box unreachable, a workspace's ⋮ menu, the header's ⋯ menu and the
+    /// header's Saved. Since the Settings redesign the page follows
+    /// `docs:Plans/desktop-settings-redesign.md`, not the Figma frame.
     ///
     /// Then its dialogs (`dt-workspace-settings-forms`): New workspace
     /// (2528:9683) and Edit workspace over alpha (2526:9184), and, checked by
@@ -3044,6 +3046,10 @@ impl Run {
             ("settings-workspaces-edit", up(), "Reachable", false, Some(Intent::EditWorkspace("alpha".into()))),
             ("state-workspaces-new-picker", up(), "Reachable", true, Some(Intent::NewWorkspace)),
             ("state-workspaces-remove", up(), "Reachable", false, Some(Intent::RemoveWorkspace("alpha".into()))),
+            // The header's ⋯ (Open the pool's file), and Saved after a
+            // dialog's change (settings-redesign c13).
+            ("state-workspaces-page-menu", up(), "Reachable", false, None),
+            ("state-workspaces-saved", up(), "Reachable", false, None),
         ] {
             crate::views::machines::stub_reachability(reachability);
             let handle = self.open();
@@ -3078,6 +3084,10 @@ impl Run {
                     self.settle(handle);
                 }
                 None if menu => page.update(&mut self.cx, |p, cx| p.offscreen_open_menu("alpha", cx)),
+                None if screen == "state-workspaces-page-menu" => {
+                    page.update(&mut self.cx, |p, cx| p.offscreen_open_page_menu(cx))
+                }
+                None if screen == "state-workspaces-saved" => page.update(&mut self.cx, |p, cx| p.offscreen_saved(cx)),
                 None => {}
             }
             self.save(handle, screen);

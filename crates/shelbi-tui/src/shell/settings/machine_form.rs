@@ -209,7 +209,7 @@ pub(super) fn render(
     // recording each control's block (its own lines and what's said under
     // it) and where it sits.
     let mut out: FormLines<Focus> = FormLines::new(inner_w).with_rest(palette().input_well);
-    out.heading(form.title(), &form.description());
+    out.heading(&form.title(), &form.description());
     // What's said under each shown field: its refusal, then its help.
     let shown = form.fields_shown();
     let notes: Vec<(Option<String>, Option<String>)> = shown
