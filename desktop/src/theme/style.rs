@@ -354,6 +354,32 @@ pub fn menu_row(id: impl Into<SharedString>, selected: bool, theme: &Theme) -> S
     }
 }
 
+/// A Select's menu row (the Settings redesign's Control set): 28pt, 8pt
+/// inside, 6pt corners, Small in `foreground`; the keyboard's row
+/// (`highlighted`) rests on `background` with its label loud, the others
+/// fade it in on hover. It never shrinks, so a capped menu scrolls its rows
+/// whole.
+pub fn select_row(id: impl Into<SharedString>, highlighted: bool, theme: &Theme) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    let selector = id.clone();
+    let d = div()
+        .id(id.clone())
+        .debug_selector(move || selector.to_string())
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .gap(px(8.0))
+        .h(px(28.0))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .cursor_pointer()
+        .type_style(Type::Small)
+        .text_color(if highlighted { theme.text_loud } else { theme.foreground });
+    let rest = if highlighted { theme.background } else { theme.background.opacity(0.0) };
+    fill_layer(d, id, px(6.0), [rest, theme.background, theme.background_hover])
+}
+
 /// [`menu_row`] that can't be chosen: the row at the disabled opacity, with
 /// no hover, press or pointer.
 pub fn disabled_menu_row(id: impl Into<SharedString>, theme: &Theme) -> Stateful<Div> {
