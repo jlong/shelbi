@@ -1,10 +1,10 @@
 "use client"
 
 import type { CSSProperties, ReactNode } from "react"
-import { ArrowLeftIcon, ChevronRightIcon, EllipsisVerticalIcon, PlusIcon } from "@heroicons/react/24/outline"
+import { ArrowLeftIcon, ChevronRightIcon, EllipsisVerticalIcon, PlusIcon, XMarkIcon } from "@heroicons/react/24/outline"
 import { REVIEW_INSTRUCTIONS_SOURCE } from "../KanbanMockup"
 import { FigmaIcon, StatusGlyph, type StatusKind } from "./DesktopIcons"
-import { C, DesktopWindow, SmallButton, STATUS, type, u } from "./DesktopMockup"
+import { C, DesktopWindow, SmallButton, type, u } from "./DesktopMockup"
 
 /**
  * The Desktop variants of the value-prop editors: where the TUI shows an
@@ -14,8 +14,9 @@ import { C, DesktopWindow, SmallButton, STATUS, type, u } from "./DesktopMockup"
  * (`views/workflow_builder.rs`), with the same content as the TUI mockups:
  * the Adversarial Review agent and the `feature` workflow.
  *
- * Both editors take the whole window (the app hides the sidebar column while
- * one is open, so the header's back button sits beside the traffic lights)
+ * Both editors take the whole window (the app hides the sidebar column and
+ * the tab bar while one is open, `app.rs` `editing_workflow`, so the
+ * header's back button sits beside the traffic lights)
  * and are fluid, as the app's layouts are: the window fills its slot, and
  * one point scales with the slot's width through a container query unit, so
  * the edge-bleeding value-prop panels stay proportioned at any viewport.
@@ -28,7 +29,7 @@ const EDITOR_H = 860
 /** The editor's header band: back (beside the traffic lights), the name and its badge, `center`, Save changes and ⋮. */
 function EditorHeader({ name, badge, center }: { name: string; badge?: string; center?: ReactNode }) {
   return (
-    <div style={{ position: "relative", display: "flex", flex: "none", alignItems: "center", height: u(52), padding: `0 ${u(16)} 0 ${u(91)}`, background: C.sidebar, gap: u(8) }}>
+    <div style={{ position: "relative", display: "flex", flex: "none", alignItems: "center", height: u(52), padding: `0 ${u(12)} 0 ${u(91)}`, background: C.toolbar, gap: u(8) }}>
       <span style={{ display: "flex", alignItems: "center", justifyContent: "center", width: u(32), height: u(32), color: C.buttonIcon }}>
         <ArrowLeftIcon aria-hidden="true" style={{ width: u(20), height: u(20) }} />
       </span>
@@ -36,7 +37,7 @@ function EditorHeader({ name, badge, center }: { name: string; badge?: string; c
       {badge ? <span style={{ padding: `0 ${u(4)}`, borderRadius: u(2), background: C.fill, ...type("xsmallMedium"), color: C.fg }}>{badge}</span> : null}
       {center ? <div style={{ position: "absolute", left: "50%", transform: "translateX(-50%)" }}>{center}</div> : null}
       <span style={{ flex: 1 }} />
-      <SmallButton select style={{ opacity: 0.5 }}>
+      <SmallButton select style={{ opacity: 0.4 }}>
         Save changes
       </SmallButton>
       <EllipsisVerticalIcon aria-hidden="true" style={{ width: u(20), height: u(20), color: C.buttonIcon, flex: "none" }} />
@@ -167,110 +168,315 @@ export function DesktopAgentEditorMockup() {
 
 // ── Workflow Builder ──────────────────────────────────────────────────
 
-type GraphNode = { id: string; name: string; kind: StatusKind; owner: string; x: number; y: number; initial?: boolean }
+/** A status category, as `shelbi_core::StatusCategory` names them. */
+type Category = "backlog" | "ready" | "active" | "handoff" | "done" | "archived"
 
-// The `feature` workflow the TUI mockup opens in vim: backlog → in-progress →
-// agent-review → qa → security → review → done, with the developer,
-// adversarial, QA and security agents owning the agent stages. Laid out in a
-// snake so the whole pipeline fits the slot: three 200pt columns 104pt apart,
-// 88pt rows 88pt apart.
-const NODE_W = 200
-const NODE_H = 88
-const COL = NODE_W + 104
-const ROW = NODE_H + 88
-const NODES: GraphNode[] = [
-  { id: "backlog", name: "Backlog", kind: "backlog", owner: "User · None", x: 0, y: 0, initial: true },
-  { id: "in-progress", name: "In Progress", kind: "in-progress", owner: "Agent · developer", x: 0, y: ROW },
-  { id: "agent-review", name: "Agent Review", kind: "in-progress", owner: "Agent · adversarial", x: COL, y: ROW },
-  { id: "qa", name: "QA", kind: "in-progress", owner: "Agent · qa", x: 2 * COL, y: ROW },
-  { id: "security", name: "Security", kind: "in-progress", owner: "Agent · security", x: 2 * COL, y: 2 * ROW },
-  { id: "review", name: "Review", kind: "review", owner: "User · None", x: COL, y: 2 * ROW },
-  { id: "done", name: "Done", kind: "done", owner: "User · None", x: 0, y: 2 * ROW },
-]
-const GRAPH_W = 2 * COL + NODE_W
-const GRAPH_H = 2 * ROW + NODE_H
-
-// Each transition, with the actions it runs (`workflow_editor.rs`
-// `action_label`), drawn as the Builder draws one: a 1pt line ending in an
-// open arrowhead, its actions over it.
-const EDGES: { from: string; to: string; actions?: string[] }[] = [
-  { from: "backlog", to: "in-progress" },
-  { from: "in-progress", to: "agent-review", actions: ["Push branch", "Open PR"] },
-  { from: "agent-review", to: "qa" },
-  { from: "qa", to: "security" },
-  { from: "security", to: "review" },
-  { from: "review", to: "done", actions: ["Merge", "Delete branch"] },
-]
-
-/** The edge's endpoints: side to side across a row, bottom to top down a column. */
-function edgeLine(from: GraphNode, to: GraphNode) {
-  if (from.y === to.y) {
-    const y = from.y + NODE_H / 2
-    return from.x < to.x
-      ? { x1: from.x + NODE_W, y1: y, x2: to.x, y2: y }
-      : { x1: from.x, y1: y, x2: to.x + NODE_W, y2: y }
-  }
-  const x = from.x + NODE_W / 2
-  return { x1: x, y1: from.y + NODE_H, x2: x, y2: to.y }
+/** A category's glyph and color (`style.rs` `status_glyph_for`). */
+const CATEGORY: Record<Category, { kind: StatusKind; color: string; label: string }> = {
+  backlog: { kind: "backlog", color: C.icon, label: "Backlog" },
+  ready: { kind: "todo", color: C.icon, label: "Ready" },
+  active: { kind: "in-progress", color: C.accent, label: "Active" },
+  handoff: { kind: "review", color: C.purple, label: "Handoff" },
+  done: { kind: "done", color: C.green, label: "Done" },
+  archived: { kind: "canceled", color: C.muted, label: "Archived" },
 }
 
-function Graph() {
-  const byId = Object.fromEntries(NODES.map((n) => [n.id, n]))
+type Pt = [number, number]
+type GraphNode = { id: string; name: string; category: Category; owner: "User" | "Agent"; agent?: string; x: number; y: number }
+type GraphLabel = { lines: string[]; above?: { x: number; bottom: number }; beside?: { left: number; y: number } }
+type GraphEdge = { order?: boolean; points: Pt[]; label?: GraphLabel }
+
+// The `feature` workflow the TUI mockup opens in vim (`feature.yaml`):
+// backlog → in-progress → agent-review → qa → security → review → done, the
+// developer, adversarial, QA and security agents owning the agent stages
+// (Agent Review, QA and Security are Active statuses the project adds to its
+// `statuses.yaml`). Every position, route and label below is what
+// `shelbi_app::settings::workflow_graph::Graph::of` lays out for it, in graph
+// points at 100%: the statuses in flight down the left column, Review and
+// Done to the right.
+const NODE_W = 216
+const NODE_H = 88
+const GRAPH_W = 776
+const GRAPH_H = 1144
+const INITIAL = "backlog"
+const NODES: GraphNode[] = [
+  { id: "backlog", name: "Backlog", category: "backlog", owner: "User", x: 48, y: 64 },
+  { id: "in-progress", name: "In Progress", category: "active", owner: "Agent", agent: "developer", x: 48, y: 240 },
+  { id: "agent-review", name: "Agent Review", category: "active", owner: "Agent", agent: "adversarial", x: 48, y: 448 },
+  { id: "qa", name: "QA", category: "active", owner: "Agent", agent: "qa", x: 48, y: 624 },
+  { id: "security", name: "Security", category: "active", owner: "Agent", agent: "security", x: 48, y: 800 },
+  { id: "review", name: "Review", category: "handoff", owner: "User", x: 432, y: 800 },
+  { id: "done", name: "Done", category: "done", owner: "User", x: 432, y: 1008 },
+]
+// The transitions, with their actions (`action_label`). Each already joins
+// two consecutive statuses, so no dashed status-order edge is drawn.
+const TRANSITIONS: { from: string; to: string; actions: string[] }[] = [
+  { from: "backlog", to: "in-progress", actions: [] },
+  { from: "in-progress", to: "agent-review", actions: ["Push branch", "Open PR"] },
+  { from: "agent-review", to: "qa", actions: [] },
+  { from: "qa", to: "security", actions: [] },
+  { from: "security", to: "review", actions: [] },
+  { from: "review", to: "done", actions: ["Merge", "Delete branch"] },
+]
+const EDGES: GraphEdge[] = [
+  { points: [[156, 152], [156, 240]] },
+  { points: [[156, 328], [156, 448]], label: { lines: ["Push branch", "Open PR"], beside: { left: 168, y: 388 } } },
+  { points: [[156, 536], [156, 624]] },
+  { points: [[156, 712], [156, 800]] },
+  { points: [[264, 844], [432, 844]] },
+  { points: [[540, 888], [540, 1008]], label: { lines: ["Merge", "Delete branch"], beside: { left: 552, y: 948 } } },
+]
+
+/** The graph's lines: `gray` at 60% (`graph_line`). */
+const GRAPH_LINE = "color-mix(in srgb, var(--dt-icon) 66.7%, transparent)"
+/** A bend's corner radius, an arrowhead's length and half width. */
+const BEND = 12
+const ARROW_LEN = 6
+const ARROW_HALF = 4
+
+/** An edge as `paint_stroke` draws it: rounded bends, then an open arrowhead at its tip. */
+function edgePath(points: Pt[]): string {
+  const len = (a: Pt, b: Pt) => Math.hypot(a[0] - b[0], a[1] - b[1])
+  const toward = (from: Pt, to: Pt, d: number): Pt => {
+    const l = Math.max(len(from, to), 0.001)
+    return [from[0] + ((to[0] - from[0]) / l) * d, from[1] + ((to[1] - from[1]) / l) * d]
+  }
+  let d = `M${points[0][0]} ${points[0][1]}`
+  for (let i = 1; i < points.length - 1; i++) {
+    const [a, c, n] = [points[i - 1], points[i], points[i + 1]]
+    const r = Math.min(BEND, len(a, c) / 2, len(c, n) / 2)
+    const p = toward(c, a, r)
+    const q = toward(c, n, r)
+    d += ` L${p[0]} ${p[1]} Q${c[0]} ${c[1]} ${q[0]} ${q[1]}`
+  }
+  const tip = points[points.length - 1]
+  const prev = points[points.length - 2]
+  d += ` L${tip[0]} ${tip[1]}`
+  const l = Math.max(len(prev, tip), 0.001)
+  const [dx, dy] = [(tip[0] - prev[0]) / l, (tip[1] - prev[1]) / l]
+  const back: Pt = [tip[0] - dx * ARROW_LEN, tip[1] - dy * ARROW_LEN]
+  d += ` M${back[0] - dy * ARROW_HALF} ${back[1] + dx * ARROW_HALF} L${tip[0]} ${tip[1]} L${back[0] + dy * ARROW_HALF} ${back[1] - dx * ARROW_HALF}`
+  return d
+}
+
+/** X-Small (12/16) at the canvas's zoom, as `zoomed` scales it. */
+const xsmallAt = (z: number): CSSProperties => ({ fontSize: u(12 * z), lineHeight: u(16 * z) })
+
+/**
+ * The graph frame at zoom `z` (`render_graph`): the edges (status order
+ * dashed, transitions solid, each with its arrowhead), the actions' labels on
+ * the canvas's color, the nodes (the selected one ringed), and the legend.
+ */
+function Graph({ z, selected }: { z: number; selected: string }) {
   return (
-    <div style={{ position: "relative", width: u(GRAPH_W), height: u(GRAPH_H), flex: "none" }}>
+    <div style={{ position: "relative", flex: "none", width: u(GRAPH_W * z), height: u(GRAPH_H * z) }}>
       <svg aria-hidden="true" viewBox={`0 0 ${GRAPH_W} ${GRAPH_H}`} style={{ position: "absolute", inset: 0, width: "100%", height: "100%", overflow: "visible" }}>
-        {EDGES.map((e) => {
-          const { x1, y1, x2, y2 } = edgeLine(byId[e.from], byId[e.to])
-          const dx = Math.sign(x2 - x1)
-          const dy = Math.sign(y2 - y1)
-          // The open arrowhead: two 5pt strokes back from the tip.
-          const head = dx
-            ? `M${x2 - 5 * dx} ${y2 - 4}L${x2} ${y2}L${x2 - 5 * dx} ${y2 + 4}`
-            : `M${x2 - 4} ${y2 - 5 * dy}L${x2} ${y2}L${x2 + 4} ${y2 - 5 * dy}`
-          return (
-            <g key={`${e.from}-${e.to}`} fill="none" stroke="var(--dt-icon)" strokeWidth={1.25} strokeLinecap="round" strokeLinejoin="round">
-              <line x1={x1} y1={y1} x2={x2} y2={y2} />
-              <path d={head} />
-            </g>
-          )
-        })}
+        {EDGES.map((e, i) => (
+          <path
+            key={i}
+            d={edgePath(e.points)}
+            fill="none"
+            stroke={GRAPH_LINE}
+            strokeWidth={1.5}
+            strokeDasharray={e.order ? "5.5 2.5" : undefined}
+          />
+        ))}
       </svg>
-      {EDGES.filter((e) => e.actions).map((e) => {
-        const { x1, y1, x2 } = edgeLine(byId[e.from], byId[e.to])
-        return (
-          <div
-            key={`label-${e.from}`}
-            style={{ position: "absolute", left: u(Math.min(x1, x2)), width: u(Math.abs(x2 - x1)), top: u(y1 - 40), display: "flex", flexDirection: "column", alignItems: "center", ...type("xsmall"), color: C.fg }}
-          >
-            {e.actions!.map((a) => (
-              <span key={a}>{a}</span>
+      {EDGES.filter((e) => e.label).map((e, i) => {
+        const label = e.label!
+        const h = label.lines.length * 16 + 8
+        const chip = (
+          <div style={{ display: "flex", flexDirection: "column", flex: "none", padding: u(4 * z), background: C.canvas, ...xsmallAt(z), color: C.muted, whiteSpace: "nowrap" }}>
+            {label.lines.map((line) => (
+              <span key={line}>{line}</span>
             ))}
+          </div>
+        )
+        return label.above ? (
+          // A wide, empty holder centers the chip on its line.
+          <div
+            key={i}
+            style={{ position: "absolute", left: u((label.above.x - 200) * z), top: u((label.above.bottom - h) * z), width: u(400 * z), display: "flex", justifyContent: "center" }}
+          >
+            {chip}
+          </div>
+        ) : (
+          <div key={i} style={{ position: "absolute", left: u(label.beside!.left * z), top: u((label.beside!.y - h / 2) * z) }}>
+            {chip}
           </div>
         )
       })}
       {NODES.map((n) => {
-        const status = Object.values(STATUS).find((s) => s.kind === n.kind)!
+        const cat = CATEGORY[n.category]
+        const ringed = n.id === selected
+        const border = ringed ? 2 : 1
         return (
           <div
             key={n.id}
-            style={{ position: "absolute", left: u(n.x), top: u(n.y), width: u(NODE_W), height: u(NODE_H), padding: u(16), borderRadius: u(4), background: C.fill, display: "flex", flexDirection: "column", gap: u(8) }}
+            style={{
+              position: "absolute",
+              left: u(n.x * z),
+              top: u(n.y * z),
+              width: u(NODE_W * z),
+              height: u(NODE_H * z),
+              boxSizing: "border-box",
+              display: "flex",
+              flexDirection: "column",
+              justifyContent: "center",
+              gap: u(8 * z),
+              padding: `0 calc(${u(16 * z)} - ${border}px)`,
+              borderRadius: u(6 * z),
+              border: `${border}px solid ${ringed ? C.focusRing : C.divider}`,
+              background: C.search,
+            }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: u(8) }}>
-              <StatusGlyph kind={n.kind} size={u(20)} color={status.color} />
-              <span style={{ ...type("baseSemibold"), color: C.loud }}>{n.name}</span>
+            <div style={{ display: "flex", alignItems: "center", gap: u(8 * z), overflow: "hidden" }}>
+              <StatusGlyph kind={cat.kind} size={u(20 * z)} color={cat.color} />
+              <span style={{ fontSize: u(14 * z), lineHeight: u(18 * z), fontWeight: 600, color: C.loud, whiteSpace: "nowrap" }}>{n.name}</span>
             </div>
-            <div style={{ display: "flex", gap: u(8), ...type("xsmall"), color: C.muted }}>
-              {n.owner}
-              {n.initial ? <span style={{ color: C.link }}>Initial</span> : null}
+            <div style={{ display: "flex", alignItems: "center", gap: u(8 * z), overflow: "hidden", ...xsmallAt(z), whiteSpace: "nowrap" }}>
+              <span style={{ color: C.muted }}>
+                {n.owner} · {n.agent ?? "None"}
+              </span>
+              {n.id === INITIAL ? <span style={{ fontWeight: 500, color: C.link }}>Initial</span> : null}
             </div>
           </div>
         )
       })}
+      {/* The legend under the graph: Status order dashed, Transition actions solid. */}
+      <div style={{ position: "absolute", left: u(24 * z), top: u((GRAPH_H - 26) * z), width: u(300 * z), height: u(16 * z), ...xsmallAt(z), color: C.muted }}>
+        <svg aria-hidden="true" viewBox="0 0 300 16" style={{ position: "absolute", inset: 0, width: "100%", height: "100%", overflow: "visible" }}>
+          <g stroke={GRAPH_LINE} strokeWidth={1.5} strokeLinecap="round">
+            <path d="M-0.75 8H2.75M5.25 8H10.75M13.25 8H16.75M131 8H147" />
+          </g>
+        </svg>
+        <span style={{ position: "absolute", left: u(24 * z), top: 0, whiteSpace: "nowrap" }}>Status order</span>
+        <span style={{ position: "absolute", left: u(155 * z), top: 0, whiteSpace: "nowrap" }}>Transition actions</span>
+      </div>
     </div>
   )
 }
 
-/** The Builder | Form segmented control, Builder chosen. */
+/** A Button (`style::content_button`) at Small or Base: the overlay fill, an optional 20pt left icon hanging into its slot. */
+function Button({ children, icon, size = "small", tone = "secondary", style }: { children: ReactNode; icon?: ReactNode; size?: "small" | "base"; tone?: "secondary" | "danger"; style?: CSSProperties }) {
+  const base = size === "base"
+  // The slot (14pt at Base, 12pt at Small) is narrower than the 20pt glyph, which hangs past its outer edge.
+  const slot = base ? 14 : 12
+  return (
+    <span
+      style={{
+        display: "inline-flex",
+        flex: "none",
+        alignItems: "center",
+        justifyContent: "center",
+        gap: u(base ? 6 : 4),
+        height: u(base ? 32 : 28),
+        padding: `0 ${u(12)} 0 ${u(icon ? 12 + slot - 20 : 12)}`,
+        borderRadius: u(6),
+        background: tone === "danger" ? C.dangerFill : C.fill,
+        color: tone === "danger" ? C.dangerLabel : C.loud,
+        whiteSpace: "nowrap",
+        ...type(base ? "baseMedium" : "smallMedium"),
+        ...style,
+      }}
+    >
+      {icon}
+      {children}
+    </span>
+  )
+}
+
+const plus = <PlusIcon aria-hidden="true" style={{ width: u(20), height: u(20), color: C.buttonIcon, flex: "none" }} />
+
+/** A picker (`picker`): a Base Secondary button filling its row, an optional status glyph, the choice, the chevron. */
+function Picker({ value, category }: { value: string; category?: Category }) {
+  return (
+    <div style={{ display: "flex", alignItems: "center", gap: u(6), height: u(32), padding: `0 ${u(6)} 0 ${u(category ? 6 : 12)}`, borderRadius: u(6), background: C.fill, ...type("baseMedium"), color: C.loud }}>
+      {category ? <StatusGlyph kind={CATEGORY[category].kind} size={u(20)} color={CATEGORY[category].color} /> : null}
+      <span style={{ flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{value}</span>
+      <FigmaIcon kind="chevron-down-small" size={u(20)} color={C.buttonIcon} />
+    </div>
+  )
+}
+
+/** A labeled control in the inspector (`labeled`): the Base label, 6pt, the control, the X-Small helper. */
+function Labeled({ label, help, children }: { label: string; help?: string; children: ReactNode }) {
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: u(6) }}>
+      <span style={{ ...type("base"), color: C.loud }}>{label}</span>
+      {children}
+      {help ? <span style={{ ...type("xsmall"), color: C.muted }}>{help}</span> : null}
+    </div>
+  )
+}
+
+const rule = <div style={{ flex: "none", height: u(1), background: C.divider }} />
+
+/**
+ * The inspector with a status selected (`status_panel`): the Status heading
+ * and its close, the status picker, its category, Owner, Agent, Workspace
+ * tags, Initial status, its outgoing transitions, and Remove from workflow.
+ */
+function StatusInspector({ id }: { id: string }) {
+  const node = NODES.find((n) => n.id === id)!
+  const outgoing = TRANSITIONS.filter((t) => t.from === id).map((t) => {
+    const to = NODES.find((n) => n.id === t.to)!.name
+    return t.actions.length ? `${to} · ${t.actions.join(", ")}` : to
+  })
+  return (
+    <div style={{ display: "flex", flexDirection: "column", flex: "none", gap: u(16), width: u(320), padding: u(16), borderRadius: u(6), border: `${u(1)} solid ${C.divider}`, background: C.search, overflow: "hidden" }}>
+      <div style={{ display: "flex", alignItems: "center", gap: u(8) }}>
+        <span style={{ ...type("baseSemibold"), color: C.loud }}>Status</span>
+        <span style={{ flex: 1 }} />
+        <span style={{ display: "flex", alignItems: "center", justifyContent: "center", width: u(24), height: u(24), borderRadius: u(6), background: C.fill }}>
+          <XMarkIcon aria-hidden="true" style={{ width: u(18), height: u(18), color: C.icon }} />
+        </span>
+      </div>
+      <Labeled label="Status">
+        <Picker value={node.name} category={node.category} />
+      </Labeled>
+      <div style={{ display: "flex", flexDirection: "column", gap: u(4) }}>
+        <span style={{ ...type("small"), color: C.muted }}>Category</span>
+        <span style={{ ...type("baseMedium"), color: C.fg }}>{CATEGORY[node.category].label}</span>
+      </div>
+      {rule}
+      <Labeled label="Owner">
+        <Picker value={node.owner} />
+      </Labeled>
+      <Labeled label="Agent">
+        <Picker value={node.agent ?? "None"} />
+      </Labeled>
+      <Labeled label="Workspace tags" help="Only workspaces with these tags.">
+        <div style={{ display: "flex", alignItems: "center", height: u(32), padding: `0 ${u(8)}`, borderRadius: u(6), background: C.card, border: `${u(1)} solid ${C.inputBorder}`, ...type("base"), color: C.muted }}>
+          Any workspace
+        </div>
+      </Labeled>
+      <div style={{ display: "flex", alignItems: "center", gap: u(8) }}>
+        <span style={{ ...type("small"), color: C.fg }}>Initial status</span>
+        <span style={{ flex: 1 }} />
+        <Button>Set as initial</Button>
+      </div>
+      {rule}
+      <div style={{ display: "flex", flexDirection: "column", gap: u(8) }}>
+        <span style={{ ...type("smallMedium"), fontWeight: 600, color: C.loud }}>Outgoing transitions</span>
+        {outgoing.map((label) => (
+          <Button key={label} style={{ width: "100%", boxSizing: "border-box" }}>
+            {label}
+          </Button>
+        ))}
+        <div style={{ display: "flex" }}>
+          <Button icon={plus}>Add transition</Button>
+        </div>
+      </div>
+      <span style={{ flex: 1 }} />
+      <div style={{ display: "flex" }}>
+        <Button tone="danger">Remove from workflow</Button>
+      </div>
+    </div>
+  )
+}
+
+/** The Builder | Form segmented control (`controls::segmented_track`), Builder chosen. */
 function ModeSwitch() {
   return (
     <div style={{ display: "flex", gap: u(2), padding: u(3), borderRadius: u(8), background: C.search }}>
@@ -284,49 +490,56 @@ function ModeSwitch() {
 }
 
 const HINT = "Hover over a status, then drag a handle to add a transition."
+/**
+ * The canvas after Fit (`Viewport::fit`): the canvas is 710pt tall inside
+ * its edge (the 860pt window less the 52pt titlebar, the 24pt insets, the
+ * 32pt toolbar and its 16pt gap), so the 1144pt graph fits at 62%, its top
+ * at the canvas's (the pan centers what's left over, none here).
+ */
+const ZOOM = 710 / GRAPH_H
+/** The status the inspector shows: the adversarial agent's stage, which the agent editor assigns. */
+const SELECTED = "agent-review"
 
-/** "Workflows provide boundaries": the `feature` workflow open in the Workflow Builder. */
+/**
+ * "Workflows provide boundaries": the `feature` workflow open in the Workflow
+ * Builder (`workflow_builder.rs` `render_builder`): the titlebar, then 24pt
+ * in, the toolbar (Add status, Add transition, the hint; Fit and the zoom
+ * picker) over the canvas and, with a status selected, the 320pt inspector
+ * beside it, 16pt apart.
+ */
 export function DesktopWorkflowBuilderMockup() {
   return (
     <div style={{ containerType: "inline-size" }}>
       <div style={EDITOR_SCALE}>
         <DesktopWindow height={EDITOR_H} label="The Shelbi desktop app's workflow builder, showing the feature workflow's statuses and transitions">
           <EditorHeader name="feature" center={<ModeSwitch />} />
-          <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, gap: u(16), padding: u(24), overflow: "hidden" }}>
-            <div style={{ display: "flex", alignItems: "center", gap: u(8), flex: "none" }}>
-              <SmallButton style={{ paddingLeft: u(8) }}>
-                <PlusIcon aria-hidden="true" style={{ width: u(18), height: u(18), color: C.buttonIcon }} />
-                Add status
-              </SmallButton>
-              <SmallButton style={{ paddingLeft: u(8) }}>
-                <PlusIcon aria-hidden="true" style={{ width: u(18), height: u(18), color: C.buttonIcon }} />
-                Add transition
-              </SmallButton>
-              <span style={{ ...type("small"), color: C.muted, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", minWidth: 0 }}>{HINT}</span>
-              <span style={{ flex: 1 }} />
-              <SmallButton>Fit</SmallButton>
-              <SmallButton style={{ paddingRight: u(8) }}>
-                100%
-                <FigmaIcon kind="chevron-down-small" size={u(18)} color={C.buttonIcon} />
-              </SmallButton>
-            </div>
-            <div
-              style={{ flex: 1, minHeight: 0, borderRadius: u(4), border: `${u(1)} solid ${C.divider}`, display: "flex", flexDirection: "column", alignItems: "center", padding: `${u(28)} ${u(16)}`, gap: u(48), overflow: "hidden" }}
-            >
-              <div style={{ display: "flex", flexDirection: "column", gap: u(24) }}>
-                <span style={{ ...type("small"), color: C.muted }}>{HINT}</span>
-                <Graph />
-                <div style={{ display: "flex", gap: u(40), ...type("small"), color: C.muted }}>
-                  <span style={{ display: "flex", alignItems: "center", gap: u(8) }}>
-                    <span style={{ width: u(18), borderTop: `${u(1.5)} dashed ${C.icon}` }} />
-                    Status order
-                  </span>
-                  <span style={{ display: "flex", alignItems: "center", gap: u(8) }}>
-                    <span style={{ width: u(18), borderTop: `${u(1.5)} solid ${C.icon}` }} />
-                    Transition actions
-                  </span>
-                </div>
+          <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, gap: u(16), padding: u(24) }}>
+            <div style={{ display: "flex", alignItems: "center", flex: "none", gap: u(12), height: u(32), minWidth: 0 }}>
+              <div style={{ display: "flex", flex: "none", gap: u(8) }}>
+                <Button size="base" icon={plus}>
+                  Add status
+                </Button>
+                <Button size="base" icon={plus}>
+                  Add transition
+                </Button>
               </div>
+              <span style={{ flex: "0 1 auto", minWidth: 0, ...type("small"), color: C.muted, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{HINT}</span>
+              <span style={{ flex: 1 }} />
+              <div style={{ display: "flex", flex: "none", alignItems: "center", gap: u(8) }}>
+                <Button>Fit</Button>
+                <Button style={{ paddingRight: u(6) }}>
+                  {Math.round(ZOOM * 100)}%
+                  <FigmaIcon kind="chevron-down-small" size={u(20)} color={C.buttonIcon} />
+                </Button>
+              </div>
+            </div>
+            <div style={{ display: "flex", flex: 1, minHeight: 0, gap: u(16) }}>
+              <div
+                style={{ display: "flex", flexDirection: "column", alignItems: "center", flex: 1, minWidth: 0, overflow: "hidden", borderRadius: u(6), border: `${u(1)} solid ${C.divider}`, background: C.canvas }}
+              >
+                <Graph z={ZOOM} selected={SELECTED} />
+              </div>
+              <StatusInspector id={SELECTED} />
             </div>
           </div>
         </DesktopWindow>
