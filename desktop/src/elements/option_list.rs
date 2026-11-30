@@ -5,7 +5,7 @@
 //!
 //! ```text
 //!  ┌──────────────────────────────────────────────┐
-//!  │ ◉  [icon]  Label                             │  ← selected: accent edge, select_fill
+//!  │ ◉  [icon]  Label                             │  ← picked: check_fill edge and tint
 //!  │            Description.                      │
 //!  └──────────────────────────────────────────────┘
 //!                      ↕ 8
@@ -17,8 +17,9 @@
 //! Each card is a 1px `divider` box (10pt corners, 12 × 16 inside) with a
 //! 16pt radio, the label in Base Medium and an optional Small, `muted`
 //! description; an optional 20pt icon sits before the label (the trackers).
-//! Picked, the edge turns `accent` and the card rests on `select_fill`;
-//! unpicked, the `toolbar` fill fades in on hover. ↑ / ↓ move the pick
+//! Picked, the card takes one hue, the radio's: its edge in `check_fill`
+//! and its fill `check_fill` at the chip tint (cyan in Dark, pink in
+//! Light); unpicked, the `toolbar` fill fades in on hover. ↑ / ↓ move the pick
 //! while the list has the keyboard, and the picked card wears the focus
 //! ring.
 // Built ahead of the Settings pages that use it; until then the visual
@@ -191,10 +192,16 @@ impl RenderOnce for OptionList {
                     .py(px(CARD_PAD_Y))
                     .rounded(px(CARD_RADIUS))
                     .border_1()
-                    .border_color(if picked { theme.accent } else { theme.divider })
+                    .border_color(if picked { theme.check_fill } else { theme.divider })
                     .when(interactive, |d| d.cursor_pointer());
+                // One hue for a picked card: the radio's (`check_fill`, cyan
+                // in Dark and pink in Light) on its edge and, at the chip
+                // tint (the Default button fill's opacities), as its fill.
+                // `select_fill` is cyan in both themes, so it would clash
+                // with Light's pink radio.
+                let tint = |of: gpui::Hsla| theme.check_fill.opacity(of.a);
                 let fills = if picked {
-                    [theme.select_fill, theme.select_fill_hover, theme.select_fill_active]
+                    [tint(theme.background), tint(theme.background_hover), tint(theme.background_active)]
                 } else {
                     [theme.toolbar.opacity(0.0), theme.toolbar, theme.background]
                 };

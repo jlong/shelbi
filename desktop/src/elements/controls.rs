@@ -1173,8 +1173,9 @@ pub fn color_field(
 
 /// The Settings switch `id`: a 32 × 18 track with a 14pt `text_on_color`
 /// knob 2pt in (with the raised drops, so it reads on Light's pale track),
-/// left on the Default control fill (`background`, hovering
-/// `background_hover` with its row, `hover_group`), right on `check_fill`.
+/// left on `background_hover` (hovering `background_active` with its row,
+/// `hover_group`) inside a 1px
+/// `button_icon` edge that reads at rest, right on `check_fill`.
 /// `focused`, the ring goes round the track. Its debug selector is
 /// `{id}-on` or `{id}-off`. (The New task dialog and the Connect flow keep
 /// [`switch`], the Figma component's 36 × 22.)
@@ -1189,8 +1190,11 @@ pub fn settings_switch(
     const INSET: f32 = (SWITCH_H - SWITCH_KNOB) / 2.0;
     let id: SharedString = id.into();
     let selector = format!("{id}-{}", if on { "on" } else { "off" });
-    let track = if on { theme.check_fill } else { theme.background };
-    let hover = theme.background_hover;
+    // Off, one step past the Default control fill (`background_hover`,
+    // hovering `background_active`): on Light's `background` the white
+    // knob vanished, so the switch read as an empty pill.
+    let track = if on { theme.check_fill } else { theme.background_hover };
+    let hover = theme.background_active;
     div()
         .debug_selector(move || selector)
         .relative()
@@ -1200,6 +1204,23 @@ pub fn settings_switch(
         .rounded_full()
         .bg(track)
         .when_some(hover_group.filter(|_| !on), |d, group| d.group_hover(group, move |s| s.bg(hover)))
+        // Off, the track's edge is what reads at rest: `button_icon` (the
+        // Default button's icon gray) is the faintest role at 3:1 or more
+        // against the canvas in both themes (the dividers and the hover
+        // fill reach 1.9 at most). Laid over the track, so the knob
+        // doesn't move.
+        .when(!on, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.button_icon),
+            )
+        })
         .child(
             div()
                 .absolute()
@@ -1327,6 +1348,22 @@ mod tests {
         for v in o.clone() {
             let x = 100.0 + slider_fraction(v, &o) * 200.0;
             assert_eq!(slider_value_at(x, 100.0, 300.0, &o), v, "round trip at {v}");
+        }
+    }
+
+    /// An off switch has to read as a control at rest: its track's edge is
+    /// at least 3:1 against the canvas (WCAG's non-text contrast) in both
+    /// themes.
+    #[test]
+    fn an_off_switchs_edge_reads_at_3_to_1_in_both_themes() {
+        use shelbi_app::theme::ThemePreference;
+        for (pref, appearance) in [
+            (ThemePreference::Dark, gpui::WindowAppearance::Dark),
+            (ThemePreference::Light, gpui::WindowAppearance::Light),
+        ] {
+            let theme = Theme::resolve(pref, appearance);
+            let ratio = crate::theme::diff::contrast(theme.button_icon, theme.canvas.opacity(0.0), theme.canvas);
+            assert!(ratio >= 3.0, "{pref:?}: {ratio:.2}");
         }
     }
 
