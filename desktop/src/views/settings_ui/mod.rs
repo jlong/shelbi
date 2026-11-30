@@ -14,21 +14,37 @@
 //!   patterns, with the error line and the disabled state.
 //! - [`footnote()`], [`callout()`], [`empty_state()`], [`skeleton()`] (and
 //!   [`Skeleton`], which shows it only after [`SKELETON_DELAY`]).
+//! - [`SaveIndicator`] (and [`save_indicator()`]): the header's "Saving…",
+//!   then "Saved" for 2s, then nothing.
+//! - [`confirm_dialog()`] and [`form_dialog()`] (with [`form_field()`]) over
+//!   the [`scrim()`]: the confirm before a destructive action, and the
+//!   shape every draft's dialog shares.
+//! - [`form_bar()`]: a draft's Save row, pinned to the main area's foot
+//!   while the draft differs from disk ([`with_form_bar`]).
 //!
 //! Every value is in points and comes from the spec. Spacing uses the
 //! Figma scale (2, 4, 6, 8, 12, 16) plus 24, 32, 40 and 80 for layout, and
 //! every color is an existing theme role: the scaffold adds none.
 
 mod callout;
+mod dialog;
 mod empty;
+mod form_bar;
 mod page;
 mod row;
+mod save;
 mod section;
 
 pub use callout::{callout, Callout, CalloutTone};
+pub use dialog::{
+    confirm_dialog, form_dialog, form_field, scrim, ConfirmDialog, DialogFocus, FormDialog, FormField, CONFIRM_W,
+    FIELD_GAP, FORM_W,
+};
 pub use empty::{empty_state, skeleton, Skeleton, SKELETON_DELAY};
+pub use form_bar::{form_bar, with_form_bar, FormBar, FORM_BAR_H, UNSAVED_CHANGES};
 pub use page::{eyebrow, menu_button, page, Page};
 pub use row::{row_inline, row_stacked, stacks, RowLayout, SettingRow};
+pub use save::{save_indicator, SaveIndicator, SaveShown, SAVED_FOR};
 pub use section::{card, footnote, section, Card, Section};
 
 // ---- Page ------------------------------------------------------------------
