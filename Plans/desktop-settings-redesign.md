@@ -69,6 +69,7 @@ so implementation can start while these are open.
 Not decided here, because each changes behavior: removing a machine (no UI
 exists today), a confirm step before **Reset all** keybindings (today it
 runs at once). Both are listed under [Out of scope](#out-of-scope).
+**Status (2026-11-29, orchestrator under Zen):** building with every recommendation above: keep the split and order (1), confirm workflow deletes (2), drop (v1)/(v2) (3), add Open {file} to the ⋯ menu (4), add Guided setup… to Issues (5). John can override any of these. Umbrella issue: `settings-redesign`, one subtask per chunk in the Implementation breakdown.
 
 ## Audit
 
