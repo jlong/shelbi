@@ -1046,13 +1046,13 @@ pub struct IssueTrackerConfig {
 /// The filesystem board has no tracker and is unaffected by either.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AgentRules {
-    /// "Always require human review before beginning work": Zen never promotes
+    /// "Require review before work starts": Zen never promotes
     /// a tracker issue out of backlog (`shelbi zen scan` and the digest's
     /// `zen_eligible` skip them), so a human moves each one to a ready status
     /// first. A human promotion dispatches as normal. Absent ⇒ `false`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub require_review: bool,
-    /// "Only work on issues assigned to me": only issues assigned to the
+    /// "Only issues assigned to me": only issues assigned to the
     /// connected account can be started or dispatched. Off, an **unassigned**
     /// issue can be started too, and starting it assigns it to the user (as
     /// `--take` does). A teammate's issue stays off limits either way.

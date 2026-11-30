@@ -667,7 +667,7 @@ pub(super) fn chooser<V: FlowHost>(host: &V, theme: &Theme, cx: &mut Context<V>)
 /// How should agents handle issues created in <Tracker>? The two rules.
 pub(super) fn rules_step<V: FlowHost>(host: &V, theme: &Theme, cx: &mut Context<V>) -> Div {
     let rules = host.flow().rules();
-    let card = |id, title, help, on, assigned_only, cx: &mut Context<V>| {
+    let card = |id, title, help: String, on, assigned_only, cx: &mut Context<V>| {
         rule_card(id, title, help, on, theme)
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| toggle_rule(this, assigned_only, cx)))
     };
@@ -682,15 +682,15 @@ pub(super) fn rules_step<V: FlowHost>(host: &V, theme: &Theme, cx: &mut Context<
         .child(card(
             "tracker-rule-review",
             rules_copy::REVIEW_TITLE.to_string(),
-            rules_copy::REVIEW_HELP,
+            rules_copy::REVIEW_HELP.to_string(),
             rules.require_review,
             false,
             cx,
         ))
         .child(card(
             "tracker-rule-assigned",
-            host.flow().assigned_title(),
-            rules_copy::ASSIGNED_HELP,
+            rules_copy::ASSIGNED_TITLE.to_string(),
+            host.flow().assigned_help(),
             rules.assigned_only,
             true,
             cx,

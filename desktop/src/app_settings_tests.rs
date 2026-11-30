@@ -1958,10 +1958,11 @@ fn the_issues_page_connects_linear_and_can_force_a_refused_switch(cx: &mut TestA
     let _home = Home::with_project("issues-tracker", "alpha");
     let mut s = Settings::open_issues(cx);
     assert_eq!((s.page(), s.selected_row()), (Some(SettingsPage::Issues), Some(SettingsPage::Issues)));
-    for selector in ["settings-nav-issues", "settings-page-issues", "settings-issues", "issues-settings-subtitle", "tracker-section"] {
+    for selector in ["settings-nav-issues", "settings-page-issues", "settings-issues", "settings-issues-description", "tracker-section"] {
         assert!(s.drawn(selector), "{selector}");
     }
-    assert!(s.above("issues-settings-subtitle", "tracker-choice-local"), "the page's help leads");
+    assert!(s.above("settings-issues-description", "tracker-choice-local"), "the page's help leads");
+    assert!(!s.drawn("tracker-form-bar") && !s.drawn("tracker"), "no form bar until the draft differs");
     let page = s.issues();
     let section = s.read(|_, cx| page.read(cx).tracker());
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -1980,25 +1981,27 @@ fn the_issues_page_connects_linear_and_can_force_a_refused_switch(cx: &mut TestA
     // The team from its menu, then the filters show.
     s.click("tracker-linear-team");
     assert!(s.drawn("tracker-linear-team-menu"));
-    s.click("tracker-linear-team-0");
+    s.click("tracker-linear-team-option-0");
     s.saved();
     assert_eq!(s.read(|_, cx| section.read(cx).form().linear().team().to_string()), "ENG");
     assert!(s.drawn("tracker-linear-project") && s.drawn("tracker-linear-assignee"));
     s.click("tracker-linear-assignee");
-    s.click("tracker-linear-assignee-1");
+    s.click("tracker-linear-assignee-option-1");
     s.saved();
     assert!(s.drawn("tracker-linear-scope"));
 
     // The agent rules: the frame's copy, the key's owner named, and a click
     // toggles one (it saves with the connection).
     assert!(s.drawn("tracker-rules") && s.drawn("tracker-rule-review") && s.drawn("tracker-rule-assigned"));
-    assert!(s.drawn("tracker-rule-assigned-mark") && !s.drawn("tracker-rule-review-mark"));
+    assert!(s.drawn("tracker-rule-assigned-on") && s.drawn("tracker-rule-review-off"));
     assert_eq!(
-        s.read(|_, cx| section.read(cx).form().assigned_title()),
-        "Only work on issues assigned to me (Ada Lovelace <ada@example.com>)"
+        s.read(|_, cx| section.read(cx).form().assigned_help()),
+        "Agents start only issues assigned to Ada Lovelace <ada@example.com>."
     );
     s.click("tracker-rule-review");
-    assert!(s.drawn("tracker-rule-review-mark"));
+    assert!(s.drawn("tracker-rule-review-on"));
+    // The draft differs from the project: the form bar, its action Connect.
+    assert!(s.drawn("tracker") && s.drawn("tracker-action") && !s.drawn("tracker-switch"));
 
     // Connect is refused (the board has issues): the hint, and Switch anyway.
     // (Below the rules the buttons can sit past the test window's edge:
@@ -2006,7 +2009,7 @@ fn the_issues_page_connects_linear_and_can_force_a_refused_switch(cx: &mut TestA
     s.update(|_, window, cx| section.update(cx, |t, cx| t.connect(false, window, cx)));
     s.saved();
     assert!(s.read(|_, cx| section.read(cx).form().offers_force()));
-    assert!(s.drawn("tracker-error"));
+    assert!(s.drawn("tracker-error") && s.drawn("tracker-switch"), "the refusal's callout, and Switch anyway");
     // Under the refusal the button can sit below the test window's edge:
     // press it as its click does.
     s.update(|_, window, cx| section.update(cx, |t, cx| t.connect(true, window, cx)));
@@ -2018,6 +2021,8 @@ fn the_issues_page_connects_linear_and_can_force_a_refused_switch(cx: &mut TestA
     assert_eq!((conn.team.as_str(), conn.assignee.as_deref()), ("ENG", Some("me")));
     assert_eq!(asked[1].rules, Some(shelbi_core::AgentRules { require_review: true, assigned_only: true }));
     assert!(s.drawn("tracker-status") && !s.drawn("tracker-error"));
+    assert!(s.drawn("tracker-status-success"), "connected: a success callout");
+    assert!(!s.drawn("tracker"), "the form bar goes once the connection is written");
 }
 
 #[gpui::test]

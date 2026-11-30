@@ -2743,6 +2743,7 @@ impl Run {
         // The Shelbi CLI field is read-only (`dt-cli-path-readonly`): there
         // is no focused state to draw.
         self.settings_properties();
+        self.settings_issues();
         self.settings_workflows();
         self.settings_agents();
         self.settings_workspaces();
@@ -2818,6 +2819,56 @@ impl Run {
         properties.update(&mut self.cx, |p, cx| p.offscreen_open_advanced(cx));
         self.settle(handle);
         self.save(handle, "state-properties-advanced");
+    }
+
+    /// Settings ▸ Issues (`settings-redesign-c09`): the local board as the
+    /// fixture project reads (`settings-issues`), and a GitHub draft over
+    /// it, the form bar showing (`settings-issues-github`). The Linear
+    /// states are `linear_windows`' `settings-tracker-*`.
+    /// `SHELBI_VISUAL_ONLY=settings-issues` renders these and those.
+    fn settings_issues(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        use shelbi_app::add_project_wizard::Tracker;
+        for screen in ["settings-issues", "settings-issues-github"] {
+            let handle = self.open();
+            handle
+                .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(SettingsPage::Issues, window, cx))
+                .unwrap();
+            self.settle(handle);
+            let page = handle
+                .update(&mut self.cx, |w, _, cx| w.offscreen_settings().map(|v| v.read(cx).issues()))
+                .unwrap()
+                .expect("Settings is open");
+            let section = page.read_with(&self.cx, |p, _| p.tracker());
+            if screen == "settings-issues-github" {
+                handle
+                    .update(&mut self.cx, |_, window, cx| {
+                        section.update(cx, |s, cx| {
+                            s.set_service(shelbi_app::settings::tracker::TrackerService {
+                                connect: Arc::new(|_| {
+                                    Err(shelbi_app::tracker_connect::ConnectError::Failed("offscreen".into()))
+                                }),
+                                linear: Arc::new(shelbi_app::linear_setup::fixture::answer),
+                                github: Arc::new(shelbi_app::github_setup::fixture::answer),
+                                sync_statuses: Arc::new(|| shelbi_app::tracker_connect::StatusSync::NotNeeded),
+                                preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
+                                local_issues: Arc::new(|| Ok(0)),
+                                move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
+                            });
+                            s.select(Tracker::Github, window, cx);
+                            s.offscreen_type_repo("jlong/shelbi", window, cx);
+                        })
+                    })
+                    .unwrap();
+                self.settle(handle);
+            }
+            let ok = section.read_with(&self.cx, |s, _| match screen {
+                "settings-issues-github" => s.form().dirty(),
+                _ => s.form().loaded() && s.form().tracker() == Tracker::FileSystem,
+            });
+            self.expect(&format!("{screen}: the section's state"), ok);
+            self.save(handle, screen);
+        }
     }
 
     /// Settings ▸ Workflows (the Index frame, 2301:5824, reference
@@ -4461,13 +4512,10 @@ impl Run {
                 }
             });
             self.expect(&format!("{screen}: the section's state"), ok);
-            // The section sits under the page's other fields.
+            // The Linear fields and the rules run past the window: the page's
+            // end, its form bar pinned under it.
             handle
-                .update(&mut self.cx, |w, _, cx| {
-                    if let Some(v) = w.offscreen_settings() {
-                        v.update(cx, |v, cx| v.offscreen_scroll_to_end(cx));
-                    }
-                })
+                .update(&mut self.cx, |_, _, cx| section.update(cx, |s, cx| s.offscreen_scroll_to_end(cx)))
                 .unwrap();
             self.settle(handle);
             self.settle(handle);
@@ -4983,6 +5031,12 @@ impl Run {
 
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings") {
             self.settings();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-issues") {
+            self.settings_issues();
+            self.linear_windows();
             return;
         }
 
