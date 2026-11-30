@@ -150,6 +150,9 @@ pub fn command_model_from(
         remote_host: None,
         // Each client fills these from what it has open.
         open_others: Vec::new(),
+        // A client with shell tabs turns these on (the desktop app).
+        shell_tabs: false,
+        shell_workspace: None,
     }
 }
 

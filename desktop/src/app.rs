@@ -111,6 +111,7 @@ use crate::platform::{
 use crate::project_tabs::{is_shell_tab, tab_id, tab_key, ProjectTabs, NEW_TAB};
 use crate::views::launch::{LaunchView, OpenShell};
 use crate::views::shell_tab::ShellTab;
+use shelbi_app::launch::shell::{ShellPlace, ShellSpec};
 use crate::views::bootstrap::{self as boot_view, ScreenAction};
 use crate::views::tab_bar::{self, TabBarProps};
 use crate::views::chat::{ChatDeps, ChatEvent, ChatView};
@@ -971,6 +972,7 @@ pub enum HostCall {
     ConnectRemote,
     ShowLaunchScreen,
     OpenTerminalView,
+    OpenShell(ShellPlace),
     LoadReview(String),
     ApproveReview(String),
     AskRejectReason(String),
@@ -979,6 +981,15 @@ pub enum HostCall {
     OpenIssue(String),
     OpenChangelogEntry(String),
     OpenDoc(String),
+}
+
+/// Where a new shell's tab goes ([`ShelbiWindow::open_shell_tab`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShellTabAt {
+    /// In the New tab's place: its Open Shell (a fresh `+` is after it).
+    NewTab,
+    /// After the other tabs: the palette's Open shell, which replaces none.
+    End,
 }
 
 /// How a confirmed Close Project reaches the daemon that quits it: a remote
@@ -1097,6 +1108,9 @@ impl CommandHost for Vec<HostCall> {
     }
     fn open_terminal_view(&mut self) {
         self.push(HostCall::OpenTerminalView);
+    }
+    fn open_shell(&mut self, place: &ShellPlace) {
+        self.push(HostCall::OpenShell(place.clone()));
     }
     fn load_review(&mut self, task_id: &str) {
         self.push(HostCall::LoadReview(task_id.to_string()));
@@ -2563,6 +2577,10 @@ impl ShelbiWindow {
         model.remote_connect = true;
         // A remote project lists what it can't run yet, disabled with why.
         model.remote_host = self.remote().map(|r| r.session.host.clone());
+        // It draws shell tabs: the palette's Open shell, in the selected
+        // workspace's worktree when that is on this machine.
+        model.shell_tabs = true;
+        model.shell_workspace = self.shell_workspace().map(str::to_string);
         // The other tabs: what Close All Other Projects closes.
         let projects = self.tabs.projects();
         let shown = self.shown_id();
@@ -2588,8 +2606,32 @@ impl ShelbiWindow {
             model.edit_targets.clear();
             model.open_others.clear();
             model.multi_window = false;
+            model.shell_workspace = None;
         }
         model
+    }
+
+    /// The workspace Open shell in current workspace opens in: the one the
+    /// sidebar has selected (the keys' row, else the one the main area
+    /// shows), when its worktree is on this machine. None on a remote
+    /// window's project, whose worktrees are all on the far machine.
+    fn shell_workspace(&self) -> Option<&str> {
+        if self.chooser || self.remote().is_some() || !matches!(self.route, Route::View) {
+            return None;
+        }
+        let shown = Shown::View(self.client.view().clone());
+        let name = match self.cursor.as_ref().filter(|c| c.over == shown) {
+            Some(cursor) => match &cursor.row {
+                SidebarTarget::Workspace(name) => name.as_str(),
+                _ => return None,
+            },
+            None => workspace_name(self.client.view())?,
+        };
+        self.model
+            .workspaces
+            .iter()
+            .any(|w| w.name == name && !w.is_remote)
+            .then_some(name)
     }
 
     /// Read the notification switches off the UI thread.
@@ -3301,8 +3343,43 @@ impl ShelbiWindow {
     /// the New tab's place (a fresh `+` is just there after it), selected,
     /// with the keyboard.
     pub(crate) fn open_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_shell_tab(ShellSpec::login(), ShellTabAt::NewTab, window, cx)
+    }
+
+    /// The palette's Open shell commands (`desktop-palette-open-shell`): a
+    /// login shell at `place` in a new tab of its own, after the others,
+    /// selected. The project's root and a workspace's worktree are read
+    /// from its config off the UI thread first; a place that can't be found
+    /// (the config changed meanwhile) says why in a toast and opens nothing.
+    fn open_shell_at(&mut self, place: ShellPlace, window: &mut Window, cx: &mut Context<Self>) {
+        if place == ShellPlace::Home {
+            return self.open_shell_tab(ShellSpec::login(), ShellTabAt::End, window, cx);
+        }
+        // The registry offers these only on a project on this machine.
+        let project = (!self.chooser && self.remote().is_none()).then(|| self.project.clone());
+        let spec_at = crate::views::shell_tab::spec_at(cx);
+        let found = cx
+            .background_executor()
+            .spawn(async move { spec_at(project.as_deref(), &place) });
+        cx.spawn_in(window, async move |this, cx| {
+            let found = found.await;
+            this.update_in(cx, |this, window, cx| match found {
+                Ok(spec) => this.open_shell_tab(spec, ShellTabAt::End, window, cx),
+                Err(why) => this.show_toast(
+                    Some(shelbi_app::toast::Toast::error(format!("Couldn't open a shell there: {why}"))),
+                    cx,
+                ),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Open `spec`'s shell in a tab `at` the New tab's place or after the
+    /// others, and show it.
+    fn open_shell_tab(&mut self, spec: ShellSpec, at: ShellTabAt, window: &mut Window, cx: &mut Context<Self>) {
         let id = crate::views::shell_tab::next_id();
-        let tab = ShellTab::open(window.window_handle(), cx);
+        let tab = ShellTab::open(spec, window.window_handle(), cx);
         let ended = cx.subscribe_in(tab.view(), window, {
             let id = id.clone();
             move |this, _, event: &SessionViewEvent, window, cx| {
@@ -3312,7 +3389,11 @@ impl ShelbiWindow {
             }
         });
         self.shells.insert(id.clone(), (tab, ended));
-        if self.tabs.replace(NEW_TAB, &id) {
+        let changed = match at {
+            ShellTabAt::NewTab => self.tabs.replace(NEW_TAB, &id),
+            ShellTabAt::End => self.tabs.insert(&id),
+        };
+        if changed {
             self.tabs_changed(cx);
         }
         self.show_shell(&id, window, cx);
@@ -4168,6 +4249,7 @@ impl ShelbiWindow {
                 crate::views::launch::show(cx);
             }),
             HostCall::OpenTerminalView => self.open_terminal_view(cx),
+            HostCall::OpenShell(place) => self.open_shell_at(place, window, cx),
             HostCall::LoadReview(task_id) => self.load_review(task_id, window, cx),
             HostCall::ApproveReview(id) => {
                 let m = Mutation::ApproveReview {

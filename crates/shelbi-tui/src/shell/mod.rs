@@ -4933,6 +4933,12 @@ impl ShellState {
                 self.client.focus_main();
                 self.status = Some("You're in Shelbi's terminal view.".to_string());
             }
+            // The registry lists Open shell only for a client that draws
+            // shell tabs (`CommandModel::shell_tabs`, the desktop's): this
+            // client runs in a terminal, so say where a shell comes from.
+            Effect::OpenShell { .. } => {
+                self.status = Some("Open shell is a desktop command: open a shell in another terminal".to_string())
+            }
             Effect::Detach => self.quit(QuitAction::CloseUi),
             Effect::DetachOtherClients => self.detach_other_clients(),
             Effect::QuitProject { .. } => self.quit(QuitAction::QuitProject),

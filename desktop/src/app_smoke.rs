@@ -276,7 +276,9 @@ fn every_registry_command_runs_from_the_palette(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx);
     h.second_tab();
     let commands = h.commands();
-    assert_eq!(commands.len(), 35, "the fixture offers every kind of command");
+    // 37 with Open shell and Open shell in current project (no workspace is
+    // selected, so not the workspace's).
+    assert_eq!(commands.len(), 37, "the fixture offers every kind of command");
     for command in &commands {
         h.focus_window();
         h.key("ctrl-space");

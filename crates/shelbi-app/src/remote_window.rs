@@ -231,6 +231,9 @@ pub fn command_unavailable(kind: &CommandKind, host: &str) -> Option<String> {
         | CommandKind::ConnectRemote
         | CommandKind::ShowLaunchScreen
         | CommandKind::OpenTerminalView
+        // A shell on this machine; the registry offers a remote window only
+        // the home folder's.
+        | CommandKind::OpenShell { .. }
         | CommandKind::Detach
         | CommandKind::QuitProject
         | CommandKind::CloseOtherProjects

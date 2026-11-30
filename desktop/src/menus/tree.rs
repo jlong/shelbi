@@ -31,6 +31,7 @@
 use std::collections::HashSet;
 
 use shelbi_app::command::{Command, CommandModel};
+use shelbi_app::launch::shell::ShellPlace;
 use shelbi_app::{CommandKind, CommandRegistry};
 use shelbi_state::keymap::{format_chord, Action, GlobalAction, Key, KeyChord, Keymaps, Mods};
 
@@ -506,6 +507,8 @@ pub fn place(kind: &CommandKind) -> Placement {
         CommandKind::OpenErrorLog => Placement::View,
         // View ▸ Open in Terminal View, live in a native remote window.
         CommandKind::OpenTerminalView => Placement::View,
+        // File ▸ Open Shell and its project and workspace variants.
+        CommandKind::OpenShell { .. } => Placement::File,
         CommandKind::OpenSettings => Placement::App,
         CommandKind::SendFeedback => Placement::Help,
         CommandKind::OpenAbout => Placement::App,
@@ -641,6 +644,7 @@ fn file_menu<'a, I: Iterator<Item = &'a Command>>(
 ) -> MenuSpec {
     let mut projects = Vec::new();
     let mut editors = Vec::new();
+    let mut shells = Vec::new();
     for c in by_place(Placement::File) {
         match c.kind() {
             CommandKind::SwitchProject { project } if !project.is_empty() => {
@@ -652,6 +656,9 @@ fn file_menu<'a, I: Iterator<Item = &'a Command>>(
                 projects.push(command(c, label));
             }
             CommandKind::OpenEditor { .. } => editors.push(command(c, c.title())),
+            // Each only where its folder is on this machine (the registry's
+            // rule), so they come and go with the tab and the selection.
+            CommandKind::OpenShell { place } => shells.push(command(c, shell_title(place))),
             // The fixed slots below.
             _ => {}
         }
@@ -659,30 +666,48 @@ fn file_menu<'a, I: Iterator<Item = &'a Command>>(
     // ⌘⇧N (Ctrl+Shift+N on Linux): the window takes the chord itself
     // (`crate::keys::new_window_chord`); here it labels the item.
     let new_window = shortcut(&crate::keys::new_window_chord());
+    let mut items = vec![
+        slot("action:new-window", "New Window", new_window),
+        // The launch window: the projects here and the recent remote
+        // sessions.
+        slot("action:launch-screen", "Show Launch Screen", None),
+        MenuEntry::Separator,
+    ];
+    if !shells.is_empty() {
+        items.extend(shells);
+        items.push(MenuEntry::Separator);
+    }
     MenuSpec {
         title: "File".into(),
-        items: vec![
-            slot("action:new-window", "New Window", new_window),
-            // The launch window: the projects here and the recent remote
-            // sessions.
-            slot("action:launch-screen", "Show Launch Screen", None),
-            MenuEntry::Separator,
-            slot("action:add-project", "Add Project…", None),
-            slot("action:switch-project", "Switch Project…", None),
-            submenu("Open Project", projects, "No Other Projects"),
-            MenuEntry::Separator,
-            slot("action:new-issue", "New Issue…", None),
-            slot("action:connect-tracker", "Connect to Issue Tracker…", None),
-            MenuEntry::Separator,
-            submenu("Edit Configuration", editors, "Nothing to Edit"),
-            MenuEntry::Separator,
-            // The shown project's tab closes as its `×` does: the registry's
-            // Quit Project, confirmed (it stops the project's agents).
-            slot("action:quit-project", "Close Project…", None),
-            // Every other tab's project, after one confirmation.
-            slot("action:close-other-projects", "Close All Other Projects…", None),
-            app("Close Window", AppCommand::CloseWindow),
-        ],
+        items: items
+            .into_iter()
+            .chain([
+                slot("action:add-project", "Add Project…", None),
+                slot("action:switch-project", "Switch Project…", None),
+                submenu("Open Project", projects, "No Other Projects"),
+                MenuEntry::Separator,
+                slot("action:new-issue", "New Issue…", None),
+                slot("action:connect-tracker", "Connect to Issue Tracker…", None),
+                MenuEntry::Separator,
+                submenu("Edit Configuration", editors, "Nothing to Edit"),
+                MenuEntry::Separator,
+                // The shown project's tab closes as its `×` does: the registry's
+                // Quit Project, confirmed (it stops the project's agents).
+                slot("action:quit-project", "Close Project…", None),
+                // Every other tab's project, after one confirmation.
+                slot("action:close-other-projects", "Close All Other Projects…", None),
+                app("Close Window", AppCommand::CloseWindow),
+            ])
+            .collect(),
+    }
+}
+
+/// An Open shell command's File menu title, in the menu bar's title case.
+fn shell_title(place: &ShellPlace) -> &'static str {
+    match place {
+        ShellPlace::Home => "Open Shell",
+        ShellPlace::Project => "Open Shell in Current Project",
+        ShellPlace::Workspace(_) => "Open Shell in Current Workspace",
     }
 }
 
@@ -1022,6 +1047,9 @@ mod tests {
                 slug: "api".into(),
                 label: "API".into(),
             }],
+            // The desktop draws shell tabs (the palette's Open shell).
+            shell_tabs: true,
+            shell_workspace: Some("alpha".into()),
         }
     }
 
@@ -1174,6 +1202,45 @@ mod tests {
     }
 
     #[test]
+    fn file_lists_the_shells_whose_folders_are_here() {
+        let shells = |model: &CommandModel| -> Vec<(String, String)> {
+            let tree = build(model, &defaults(), WindowFacts::default());
+            tree.menu("File")
+                .unwrap()
+                .items
+                .iter()
+                .filter_map(|e| match e {
+                    MenuEntry::Item(i) if i.title.starts_with("Open Shell") => match &i.action {
+                        MenuAction::Command(id) => Some((i.title.clone(), id.clone())),
+                        MenuAction::App(_) => None,
+                    },
+                    _ => None,
+                })
+                .collect()
+        };
+        let pair = |t: &str, id: &str| (t.to_string(), id.to_string());
+        assert_eq!(
+            shells(&fixture()),
+            [
+                pair("Open Shell", "action:open-shell"),
+                pair("Open Shell in Current Project", "action:open-shell-project"),
+                pair("Open Shell in Current Workspace", "action:open-shell-workspace:alpha"),
+            ]
+        );
+        // No workspace selected here, then no project: they go.
+        let model = CommandModel {
+            shell_workspace: None,
+            ..fixture()
+        };
+        assert_eq!(shells(&model).len(), 2);
+        let model = CommandModel {
+            project: None,
+            ..fixture()
+        };
+        assert_eq!(shells(&model), [pair("Open Shell", "action:open-shell")]);
+    }
+
+    #[test]
     fn empty_families_show_a_disabled_placeholder() {
         let model = CommandModel {
             workspaces: vec![],
@@ -1195,8 +1262,19 @@ mod tests {
         let tree = build(&fixture(), &defaults(), WindowFacts::default());
         let file = tree.menu("File").unwrap();
         assert_eq!(
-            titles(&file.items)[..5],
-            ["New Window", "Show Launch Screen", "-", "Add Project…", "Switch Project…"]
+            titles(&file.items)[..10],
+            [
+                "New Window",
+                "Show Launch Screen",
+                "-",
+                "Open Shell",
+                "Open Shell in Current Project",
+                "Open Shell in Current Workspace",
+                "-",
+                "Add Project…",
+                "Switch Project…",
+                "Open Project ▸",
+            ]
         );
         let item = find(&tree, "New Window");
         assert!(item.enabled);
