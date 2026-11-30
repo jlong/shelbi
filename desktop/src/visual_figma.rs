@@ -52,6 +52,8 @@
 //! the workflow editor edited, its leave prompt, and its form's foot;
 //! `state-settings-scaffold*`: the Settings redesign's scaffold, every
 //! piece in a main area 1160 and 660 wide, checked by eye against the spec;
+//! `state-settings-{saving,saved,form-bar*,confirm*,form-dialog}`: its save
+//! indicator, form bar and dialogs;
 //! `state-agents-*`: an agent's ⋮ menu, a reset waiting to be confirmed,
 //! and the shared instructions' editor; `state-agent-details-*`: the agent
 //! editor edited with its ⋮ menu open, its Model picker, the Add skill
@@ -645,6 +647,266 @@ impl gpui::Render for ScaffoldSheet {
                 .into_any_element(),
         };
         div().size_full().bg(theme.canvas).child(body)
+    }
+}
+
+// ---- the Settings redesign's save feedback and dialogs ----------------------
+
+/// The Settings redesign's save indicator, form bar and dialogs
+/// (`views::settings_ui`, chunk 4), each over a page in a main area as wide
+/// as the default window's (1160) or a 940pt window's (660). Fields are
+/// stand-ins in the spec's field treatment (the real controls come with the
+/// Controls chunk). No Figma frame: checked by eye against
+/// `Plans/desktop-settings-redesign.md`.
+const FEEDBACK_FRAMES: [(&str, FeedbackFrame, f32, f32); 8] = [
+    ("state-settings-saving", FeedbackFrame::Saving, 1160.0, 1024.0),
+    ("state-settings-saved", FeedbackFrame::Saved, 1160.0, 1024.0),
+    ("state-settings-form-bar", FeedbackFrame::FormBar, 1160.0, 1024.0),
+    ("state-settings-form-bar-refused", FeedbackFrame::FormBarRefused, 1160.0, 1024.0),
+    ("state-settings-form-bar-narrow", FeedbackFrame::FormBarBusy, 660.0, 1024.0),
+    ("state-settings-confirm", FeedbackFrame::Confirm, 1160.0, 1024.0),
+    ("state-settings-confirm-refused", FeedbackFrame::ConfirmRefused, 1160.0, 1024.0),
+    ("state-settings-form-dialog", FeedbackFrame::FormDialog, 1160.0, 1024.0),
+];
+
+/// What a feedback frame shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeedbackFrame {
+    /// General with a write in flight: "Saving…" in the header.
+    Saving,
+    /// General just after a write landed: "Saved".
+    Saved,
+    /// Issues with a draft: the form bar's Unsaved changes, Cancel, Connect.
+    FormBar,
+    /// The same after Connect was refused: Switch anyway left of them.
+    FormBarRefused,
+    /// Connect running ("Connecting…"), in a 940pt window's main area.
+    FormBarBusy,
+    /// Agents with Delete waiting to be confirmed.
+    Confirm,
+    /// Workspaces with Remove refused, its reason under the body.
+    ConfirmRefused,
+    /// Workspaces with a workspace's form dialog open.
+    FormDialog,
+}
+
+struct FeedbackSheet(FeedbackFrame);
+
+impl gpui::Render for FeedbackSheet {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use crate::assets::icons;
+        use crate::elements::controls;
+        use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
+        use crate::views::settings_ui::{self as ui, control_w, SaveShown};
+        use gpui::{div, IntoElement, ParentElement, Styled};
+        let theme = *cx.global::<crate::theme::Theme>();
+        let frame = self.0;
+        // The spec's field treatment: the `toolbar` tint, a 1px
+        // `input_border` edge, 6 corners.
+        let field = |text: &'static str, placeholder: bool| {
+            let dialog = theme.opaque();
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .h(px(32.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(dialog.input_border)
+                .bg(dialog.toolbar)
+                .type_style(Type::Base)
+                .text_color(if placeholder { dialog.form_hint } else { dialog.form_text })
+                .child(div().flex_1().min_w_0().truncate().child(text))
+        };
+        let select = |id: &'static str, label: &'static str| {
+            style::content_button(
+                id,
+                ButtonContent::label(label).right(icons::CHEVRON_UP_DOWN),
+                ButtonKind::Secondary,
+                ButtonSize::Base,
+                false,
+                &theme,
+            )
+            .justify_between()
+        };
+        let small = |id: &'static str, label: &'static str, icon| {
+            style::content_button(id, ButtonContent::label(label).left(icon), ButtonKind::Secondary, ButtonSize::Small, false, &theme)
+        };
+        let small_plain = |id: &'static str, label: &'static str| {
+            style::button(id, label, ButtonKind::Secondary, ButtonSize::Small, false, &theme)
+        };
+        let menu = || ui::menu_button("settings-feedback-menu", false, &theme);
+
+        let page = match frame {
+            FeedbackFrame::Saving | FeedbackFrame::Saved => {
+                let shown = if frame == FeedbackFrame::Saving { SaveShown::Saving } else { SaveShown::Saved };
+                let segments = controls::segmented_track(&theme)
+                    .child(controls::segment("feedback-auto", "Auto", false, true, &theme))
+                    .child(controls::segment("feedback-dark", "Dark", true, true, &theme))
+                    .child(controls::segment("feedback-light", "Light", false, true, &theme));
+                ui::page("settings-feedback", "Global", "General", &theme)
+                    .description("How Shelbi looks and works on this Mac.")
+                    .save_indicator(ui::save_indicator("settings-save-indicator", shown, &theme))
+                    .menu(menu())
+                    .child(
+                        ui::section("settings-feedback-appearance", &theme).title("Appearance").child(
+                            ui::card("settings-feedback-card", &theme)
+                                .child(
+                                    ui::row_inline("settings-feedback-theme", "Theme", &theme)
+                                        .description("Auto follows your system appearance.")
+                                        .control(segments),
+                                )
+                                .child(
+                                    ui::row_inline("settings-feedback-editor", "Editor", &theme)
+                                        .description("Opens files from the review panel.")
+                                        .control(select("settings-feedback-editor-select", "Zed").w(px(control_w::SELECT))),
+                                ),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            FeedbackFrame::FormBar | FeedbackFrame::FormBarRefused | FeedbackFrame::FormBarBusy => {
+                let rule = |id: &'static str, label: &'static str, description: &'static str, on: bool| {
+                    ui::row_inline(id, label, &theme).description(description).control(controls::switch(on, &theme))
+                };
+                let page = ui::page("settings-feedback", "My project", "Issues", &theme)
+                    .description("Where this project's issues live.")
+                    .action(small_plain("settings-feedback-guided", "Guided setup…"))
+                    .menu(menu())
+                    .child(
+                        ui::section("settings-feedback-connection", &theme).title("Connection").child(
+                            ui::card("settings-feedback-connection-card", &theme).child(
+                                ui::row_inline("settings-feedback-repo", "Repository", &theme)
+                                    .description("Needs the GitHub CLI (gh), signed in.")
+                                    .control(field("jlong/shelbi", false).w(px(control_w::TEXT))),
+                            ),
+                        ),
+                    )
+                    .child(
+                        ui::section("settings-feedback-rules", &theme).title("Agent rules").child(
+                            ui::card("settings-feedback-rules-card", &theme)
+                                .child(rule(
+                                    "settings-feedback-review",
+                                    "Require review before work starts",
+                                    "Agents wait until someone moves an issue out of the backlog, even in Zen mode.",
+                                    true,
+                                ))
+                                .child(rule(
+                                    "settings-feedback-assigned",
+                                    "Only issues assigned to me",
+                                    "Agents start only issues assigned to @jlong.",
+                                    false,
+                                )),
+                        ),
+                    );
+                let noop = |_: &gpui::ClickEvent, _: &mut gpui::Window, _: &mut gpui::App| {};
+                let bar = ui::form_bar("settings-form-bar", "Connect", &theme)
+                    .on_cancel(noop)
+                    .on_action(noop)
+                    .switch_anyway((frame == FeedbackFrame::FormBarRefused).then_some(noop))
+                    .busy((frame == FeedbackFrame::FormBarBusy).then_some("Connecting…"));
+                ui::with_form_bar(page, Some(bar)).into_any_element()
+            }
+            FeedbackFrame::Confirm => {
+                let agent = |id: &'static str, name: &'static str, role: &'static str| {
+                    ui::row_inline(id, name, &theme).description(role)
+                };
+                let page = ui::page("settings-feedback", "My project", "Agents", &theme)
+                    .description("Roles, instructions and skills for this project's agents.")
+                    .action(small("settings-feedback-new", "New agent", icons::PLUS))
+                    .menu(menu())
+                    .child(
+                        ui::section("settings-feedback-agents", &theme).title("Agents").child(
+                            ui::card("settings-feedback-agents-card", &theme)
+                                .child(agent("settings-feedback-developer", "developer", "Implements a task on its branch."))
+                                .child(agent("settings-feedback-reviewer", "reviewer", "Reviews a branch before it merges.")),
+                        ),
+                    );
+                let dialog = ui::confirm_dialog(
+                    "settings-confirm",
+                    "Delete reviewer?",
+                    "Its instructions and skills are deleted. This can't be undone.",
+                    "Delete agent",
+                    &theme,
+                );
+                div()
+                    .relative()
+                    .size_full()
+                    .child(page)
+                    .child(ui::scrim("settings-confirm-scrim", &theme).child(dialog))
+                    .into_any_element()
+            }
+            FeedbackFrame::ConfirmRefused | FeedbackFrame::FormDialog => {
+                let workspace = |id: &'static str, name: &'static str, machine: &'static str| {
+                    ui::row_inline(id, name, &theme).description(machine)
+                };
+                let page = ui::page("settings-feedback", "My project", "Workspaces", &theme)
+                    .description("Where agents work: a worktree each, on this Mac or another machine.")
+                    .action(small("settings-feedback-new", "New workspace", icons::PLUS))
+                    .menu(menu())
+                    .child(
+                        ui::section("settings-feedback-workspaces", &theme).title("Workspaces").child(
+                            ui::card("settings-feedback-workspaces-card", &theme)
+                                .child(workspace("settings-feedback-alpha", "alpha", "This Mac"))
+                                .child(workspace("settings-feedback-charlie", "charlie", "This Mac")),
+                        ),
+                    );
+                let dialog = if frame == FeedbackFrame::ConfirmRefused {
+                    ui::confirm_dialog(
+                        "settings-confirm",
+                        "Remove charlie?",
+                        "Its session stops and its worktree at ~/Workspaces/shelbi/.shelbi/wt/charlie on this Mac is \
+                         deleted. Branches stay in the repository.",
+                        "Remove workspace",
+                        &theme,
+                    )
+                    .error(Some("charlie is working on settings-redesign-c04. Finish or stop that task first; nothing was removed."))
+                    .into_any_element()
+                } else {
+                    let remove = style::button(
+                        "settings-form-dialog-remove",
+                        "Remove workspace",
+                        ButtonKind::Danger,
+                        ButtonSize::Base,
+                        false,
+                        &theme.opaque(),
+                    );
+                    ui::form_dialog("settings-form-dialog", "Edit charlie", "Save changes", &theme)
+                        .description("Where it runs and which work it gets.")
+                        .destructive(remove)
+                        .focus(Some(ui::DialogFocus::Confirm))
+                        .child(ui::form_field("settings-form-dialog-name", "Name", &theme).control(field("charlie", false)))
+                        .child(
+                            ui::form_field("settings-form-dialog-machine", "Machine", &theme)
+                                .control(select("settings-form-dialog-machine-select", "This Mac").w_full()),
+                        )
+                        .child(
+                            ui::form_field("settings-form-dialog-tags", "Tags", &theme)
+                                .helper("Workflows use tags to pick a workspace.")
+                                .control(field("None", true)),
+                        )
+                        .child(
+                            ui::form_field("settings-form-dialog-worktree", "Worktree", &theme)
+                                .helper("Set by the machine's directory and the name.")
+                                .control(field("~/Workspaces/shelbi/.shelbi/wt/charlie", false).opacity(0.5)),
+                        )
+                        .child(
+                            ui::form_field("settings-form-dialog-slot", "Slot", &theme)
+                                .helper("For per-workspace ports in workflows.")
+                                .control(field("Automatic (2)", true).w(px(control_w::TEXT))),
+                        )
+                        .into_any_element()
+                };
+                div()
+                    .relative()
+                    .size_full()
+                    .child(page)
+                    .child(ui::scrim("settings-dialog-scrim", &theme).child(dialog))
+                    .into_any_element()
+            }
+        };
+        div().size_full().bg(theme.canvas).child(page)
     }
 }
 
@@ -1977,6 +2239,7 @@ impl Run {
         self.settings_workspaces();
         self.keybindings_states();
         self.settings_scaffold();
+        self.settings_feedback();
         self.components();
     }
 
@@ -3898,6 +4161,39 @@ impl Run {
     /// `components/<name>-<theme>.png`, beside the page's
     /// `components/<name>.png` (Light). Light sits on the page's `#f5f5f5`,
     /// Dark on the canvas.
+    /// The Settings redesign's save indicator, form bar and dialogs (see
+    /// [`FEEDBACK_FRAMES`]), each frame in a window the main area's size.
+    fn settings_feedback(&mut self) {
+        for (screen, frame, w, h) in FEEDBACK_FRAMES {
+            crate::theme::motion::reset_pointers();
+            let handle = self
+                .cx
+                .open_offscreen_window(size(px(w), px(h)), move |_, cx| cx.new(|_| FeedbackSheet(frame)))
+                .expect("open the offscreen window");
+            let window: AnyWindowHandle = handle.into();
+            for _ in 0..3 {
+                self.cx.run_until_parked();
+                self.cx
+                    .update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+            }
+            let image = self.cx.capture_screenshot(window).expect("render to image");
+            let image = if self.native || image.width() == w as u32 {
+                image
+            } else {
+                let height = image.height() * w as u32 / image.width();
+                image::imageops::resize(&image, w as u32, height, image::imageops::FilterType::Triangle)
+            };
+            let path = self.out.join(format!("{screen}-{}.png", self.theme));
+            image.save(&path).expect("save the frame");
+            println!("saved {} ({}x{})", path.display(), image.width(), image.height());
+            self.cx
+                .update_window(window, |_, window, _| window.remove_window())
+                .unwrap();
+            self.cx.run_until_parked();
+        }
+    }
+
     /// The Settings redesign's scaffold (`state-settings-scaffold*`, see
     /// [`SCAFFOLD_FRAMES`]), each frame in a window the main area's size.
     fn settings_scaffold(&mut self) {

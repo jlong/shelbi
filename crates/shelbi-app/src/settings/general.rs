@@ -62,6 +62,17 @@ impl SaveStatus {
             SaveStatus::Failed(e) => Some(e.clone()),
         }
     }
+
+    /// Whether the last write landed: the desktop's save indicator says
+    /// "Saved" for a moment after it does.
+    pub fn is_saved(&self) -> bool {
+        matches!(self, SaveStatus::Saved)
+    }
+
+    /// Whether a write is in flight: the save indicator says "Saving…".
+    pub fn is_saving(&self) -> bool {
+        matches!(self, SaveStatus::Saving)
+    }
 }
 
 /// What `config.yaml` says about the General page's settings.
@@ -1119,5 +1130,20 @@ mod tests {
         assert_eq!(SaveStatus::Idle.message(), None);
         assert_eq!(source_label(EditorSource::Env), "$EDITOR");
         assert_eq!(normalize_editor("   "), None);
+    }
+
+    #[test]
+    fn only_a_landed_write_is_saved_and_only_one_in_flight_is_saving() {
+        let failed = SaveStatus::Failed("Permission denied".into());
+        assert!(SaveStatus::Saved.is_saved());
+        assert!(!SaveStatus::Saved.is_saving());
+        assert!(SaveStatus::Saving.is_saving());
+        assert!(!SaveStatus::Saving.is_saved());
+        for quiet in [SaveStatus::Idle, failed] {
+            assert!(!quiet.is_saved(), "{quiet:?} never reads as Saved");
+            assert!(!quiet.is_saving(), "{quiet:?} isn't in flight");
+        }
+        // The TUI's line is unchanged.
+        assert_eq!(SaveStatus::Saved.message().as_deref(), Some("Saved to ~/.shelbi/config.yaml"));
     }
 }

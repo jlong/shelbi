@@ -9,10 +9,10 @@
 //!  └────────────────────────────────────────────────────────────────┘
 //! ```
 //!
-//! Its edge is the tone's color at 30%, its fill the tone's chip tint (the
-//! `notice` band for a warning, the `danger_fill` and `success_fill` rests
-//! for the others), its first sentence `text_loud` and its detail
-//! `form_text`, both `Small`.
+//! Its edge is the tone's color at 30%, its fill a soft wash of the tone's
+//! chip tint (the `notice` band for a warning, the `danger_fill` and
+//! `success_fill` rests for the others), its first sentence `text_loud` and
+//! its detail `form_text`, both `Small`.
 
 use gpui::{div, prelude::*, px, AnyElement, App, Hsla, SharedString, Window};
 
@@ -27,6 +27,11 @@ const ICON: f32 = 16.0;
 const ICON_GAP: f32 = 12.0;
 /// The tone's color at this opacity is the callout's edge.
 const EDGE_OPACITY: f32 = 0.3;
+/// How much of its chip tint a callout's fill keeps. The tints are made for
+/// a chip or a button, a small mark on the canvas; across a full-width box
+/// they read as a solid slab, so a callout lays a fraction of one, a soft
+/// wash the text sits on (as Linear's banners do).
+const FILL_SHARE: f32 = 0.5;
 
 /// What a callout says about the page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,13 +55,18 @@ impl CalloutTone {
         }
     }
 
-    /// The tone's chip tint, the callout's fill.
-    pub fn fill(self, theme: &Theme) -> Hsla {
+    /// The tone's chip tint.
+    pub fn tint(self, theme: &Theme) -> Hsla {
         match self {
             CalloutTone::Error => theme.danger_fill,
             CalloutTone::Warning => theme.notice,
             CalloutTone::Success => theme.success_fill,
         }
+    }
+
+    /// The callout's fill: [`FILL_SHARE`] of the tone's chip tint.
+    pub fn fill(self, theme: &Theme) -> Hsla {
+        self.tint(theme).opacity(FILL_SHARE)
     }
 
     /// The tone's 16pt icon.
