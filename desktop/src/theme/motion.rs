@@ -25,7 +25,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    canvas, div, prelude::*, px, AnimationExt, App, Bounds, DispatchPhase, Div, HitboxBehavior, Hsla,
+    canvas, div, prelude::*, px, AnimationExt, App, Bounds, Corners, DispatchPhase, Div, HitboxBehavior, Hsla,
     MouseExitEvent, MouseMoveEvent, Pixels, Point, Rgba, SharedString, SpringAnimation, SpringConfig,
     SpringState, Stateful, Window, WindowId,
 };
@@ -345,8 +345,9 @@ pub fn hold_pointer(key: impl Into<SharedString>, pressed: bool) {
     });
 }
 
-/// Whether `key`'s element is hovered, as its fill layer sees it.
-#[cfg(test)]
+/// Whether `key`'s element is hovered, as its fill layer sees it: what its
+/// fill fades toward this frame. Lets a fading element's content follow its
+/// fill (a table row's actions show while the row's fill is up).
 pub fn is_hovered(key: &str) -> bool {
     pointer(&SharedString::from(key.to_string())).hovered
 }
@@ -496,6 +497,18 @@ pub fn fill_layer(
     el: Stateful<Div>,
     key: impl Into<SharedString>,
     radius: Pixels,
+    colors: [Hsla; 3],
+) -> Stateful<Div> {
+    fill_layer_corners(el, key, Corners::all(radius), colors)
+}
+
+/// [`fill_layer`] with each corner's own radius: a row at the foot of a
+/// rounded frame rounds only its bottom corners (gpui clips to a
+/// rectangle, so the fill has to round itself).
+pub fn fill_layer_corners(
+    el: Stateful<Div>,
+    key: impl Into<SharedString>,
+    corners: Corners<Pixels>,
     [rest, hover, pressed]: [Hsla; 3],
 ) -> Stateful<Div> {
     let key: SharedString = key.into();
@@ -513,7 +526,10 @@ pub fn fill_layer(
         .top_0()
         .left_0()
         .size_full()
-        .rounded(radius)
+        .rounded_tl(corners.top_left)
+        .rounded_tr(corners.top_right)
+        .rounded_bl(corners.bottom_left)
+        .rounded_br(corners.bottom_right)
         .with_spring(
             SharedString::from(format!("{key}-fill")),
             SpringAnimation::new(FADE_SPRING).to(target).with_epsilon(0.01),
