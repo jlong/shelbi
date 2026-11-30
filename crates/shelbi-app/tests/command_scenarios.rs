@@ -28,6 +28,7 @@ use shelbi_app::command::{
     CommandModel, EditItem, ProjectItem, ReviewItem, ViewItem, WorkspaceItem,
 };
 use shelbi_app::command_model::edit_target_path;
+use shelbi_app::launch::shell::ShellPlace;
 use shelbi_app::overlay::{add_project, review_reject};
 use shelbi_app::review::{LoadStep, ReviewInfo, ReviewLoader, ReviewTarget};
 use shelbi_app::settings::{PageSet, SettingsNav, SettingsPage};
@@ -112,6 +113,9 @@ fn fixture() -> CommandModel {
             slug: "beta".into(),
             label: "Beta".into(),
         }],
+        // A client with shell tabs, its selected workspace on this machine.
+        shell_tabs: true,
+        shell_workspace: Some("alpha-1".into()),
     }
 }
 
@@ -264,7 +268,9 @@ impl Executor for Scenario {
             | Effect::QuitShelbi
             | Effect::NewWindow { .. }
             // The terminal window over `ssh -t`, beside this one.
-            | Effect::OpenTerminalView { .. } => Performed::Host(effect.clone()),
+            | Effect::OpenTerminalView { .. }
+            // A shell tab beside this project's.
+            | Effect::OpenShell { .. } => Performed::Host(effect.clone()),
         };
         self.performed.push(performed);
         Ok(())
@@ -300,6 +306,7 @@ fn scenario_for(kind: &CommandKind) -> &'static str {
         CommandKind::AddProject => "add_project_collects_the_form_then_mutates",
         CommandKind::NewWindow => "new_window_reaches_the_host_on_a_multi_window_client",
         CommandKind::OpenTerminalView => "open_in_terminal_view_reaches_the_host_only_in_a_remote_window",
+        CommandKind::OpenShell { .. } => "open_shell_reaches_the_host_with_its_place",
         CommandKind::ConnectRemote | CommandKind::ShowLaunchScreen => {
             "launch_commands_reach_the_host_only_on_a_client_that_has_them"
         }
@@ -364,6 +371,9 @@ fn every_command_kind_has_a_scenario() {
             "action:connect-remote",
             "action:launch-screen",
             "action:new-window",
+            "action:open-shell",
+            "action:open-shell-project",
+            "action:open-shell-workspace:alpha-1",
             "edit:project",
             "edit:agent:developer",
             "edit:zenmode",
@@ -926,6 +936,46 @@ fn launch_commands_reach_the_host_only_on_a_client_that_has_them() {
     m.remote_connect = false;
     assert!(reg.resolve("action:connect-remote", &m).is_none());
     assert!(reg.resolve("action:launch-screen", &m).is_none());
+}
+
+#[test]
+fn open_shell_reaches_the_host_with_its_place() {
+    // The three Open shell commands open a shell tab beside this one: the
+    // host's own, so nothing reaches the daemon and this client's project,
+    // view and overlays stay as they were.
+    for (id, place) in [
+        ("action:open-shell", ShellPlace::Home),
+        ("action:open-shell-project", ShellPlace::Project),
+        ("action:open-shell-workspace:alpha-1", ShellPlace::Workspace("alpha-1".into())),
+    ] {
+        let mut s = Scenario::new();
+        s.client.set_view(View::Issues);
+        let effect = Effect::OpenShell {
+            project: PROJECT.into(),
+            place,
+        };
+        assert_eq!(s.invoke(id), effect, "{id}");
+        assert_eq!(s.last(), &Performed::Host(effect), "{id}");
+        assert_eq!(s.client.project(), Some(PROJECT), "{id}");
+        assert_eq!(s.client.view(), &View::Issues, "{id}");
+        assert_eq!(s.client.overlay(), None, "{id}");
+    }
+    let reg = CommandRegistry::new();
+    // With no project, only the home folder's.
+    let mut m = fixture();
+    m.project = None;
+    assert!(reg.resolve("action:open-shell", &m).is_some());
+    assert!(reg.resolve("action:open-shell-project", &m).is_none());
+    assert!(reg.resolve("action:open-shell-workspace:alpha-1", &m).is_none());
+    // No workspace selected here: no workspace shell.
+    let mut m = fixture();
+    m.shell_workspace = None;
+    assert!(reg.resolve("action:open-shell-project", &m).is_some());
+    assert!(reg.resolve("action:open-shell-workspace:alpha-1", &m).is_none());
+    // The TUI is a terminal already: it lists none.
+    let mut m = fixture();
+    m.shell_tabs = false;
+    assert!(reg.resolve("action:open-shell", &m).is_none());
 }
 
 /// A scratch Shelbi root shared by the tests in this binary (set once, so

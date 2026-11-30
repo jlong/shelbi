@@ -13,6 +13,7 @@
 //! tmux-era legacy agents it focused) were done.
 
 
+use shelbi_app::launch::shell::ShellPlace;
 use shelbi_app::{CommandKind, EditTarget, Mutation, View};
 
 /// What dispatch needs from its caller. The window implements it; tests
@@ -68,6 +69,9 @@ pub trait CommandHost {
     /// Open this remote window's project in its terminal view: the far TUI
     /// in a terminal window of its own.
     fn open_terminal_view(&mut self);
+    /// Open a login shell at `place` (the home folder, this project's root,
+    /// a workspace's worktree) in a new tab after the others.
+    fn open_shell(&mut self, place: &ShellPlace);
     /// Open a review task: a queued one asks which slot to load it onto.
     fn load_review(&mut self, task_id: &str);
     /// Approve (accept and merge) a review task.
@@ -139,6 +143,9 @@ pub fn dispatch_command(kind: &CommandKind, host: &mut impl CommandHost) {
         // View ▸ Open in Terminal View (a native remote window's): the far
         // machine's TUI over `ssh -t`, beside this window.
         CommandKind::OpenTerminalView => host.open_terminal_view(),
+        // The palette's Open shell, in the home folder, the project's root
+        // or the selected workspace's worktree: a shell tab of its own.
+        CommandKind::OpenShell { place } => host.open_shell(place),
         // File ▸ New Window (⌘⇧N): another window, on this project, that
         // switches on its own.
         CommandKind::NewWindow => host.new_window(),
@@ -222,6 +229,8 @@ pub fn sends_to_daemon(kind: &CommandKind) -> bool {
         CommandKind::ShowLaunchScreen => false,
         // A terminal window over SSH to the far machine, not this daemon.
         CommandKind::OpenTerminalView => false,
+        // A local session of its own, not the daemon's.
+        CommandKind::OpenShell { .. } => false,
         // May launch the workspace's agent.
         CommandKind::FocusWorkspace { .. } => true,
         CommandKind::LoadReview { .. } => true,
@@ -354,6 +363,9 @@ mod tests {
         fn open_terminal_view(&mut self) {
             self.0.push("open-terminal-view".into());
         }
+        fn open_shell(&mut self, place: &ShellPlace) {
+            self.0.push(format!("open-shell:{place:?}"));
+        }
         fn load_review(&mut self, task_id: &str) {
             self.0.push(format!("load-review:{task_id}"));
         }
@@ -433,6 +445,14 @@ mod tests {
             (CommandKind::ConnectRemote, "connect-remote"),
             (CommandKind::ShowLaunchScreen, "launch-screen"),
             (CommandKind::OpenTerminalView, "open-terminal-view"),
+            (CommandKind::OpenShell { place: ShellPlace::Home }, "open-shell:Home"),
+            (CommandKind::OpenShell { place: ShellPlace::Project }, "open-shell:Project"),
+            (
+                CommandKind::OpenShell {
+                    place: ShellPlace::Workspace(s("alpha")),
+                },
+                "open-shell:Workspace(\"alpha\")",
+            ),
             (CommandKind::NewWindow, "new-window"),
             (CommandKind::Detach, "detach"),
             (CommandKind::DetachOtherClients, "detach-others"),
@@ -559,6 +579,9 @@ mod tests {
                 "connect-remote",
                 "launch-screen",
                 "open-terminal-view",
+                "open-shell:Home",
+                "open-shell:Project",
+                "open-shell:Workspace(\"alpha\")",
                 "new-window",
                 "detach",
                 "editor:edit:project",

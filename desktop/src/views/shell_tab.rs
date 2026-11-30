@@ -1,5 +1,10 @@
 //! A shell tab (`desktop-open-shell`): the New tab's Open Shell turns the tab
 //! into a plain login shell (the user's `$SHELL`, in their home folder).
+//! The command palette's Open shell commands (`desktop-palette-open-shell`)
+//! open one in a new tab beside the others: in the home folder, the current
+//! project's root or the selected workspace's worktree ([`ShellPlace`],
+//! found off the UI thread by [`spec_at`]). One opened somewhere says where
+//! on its tab (`zsh · alpha`).
 //!
 //! It is no project and needs no daemon: its terminal is a local Shelbi
 //! session ([`shelbi_app::launch::shell::ShellConnector`]) shown in the same
@@ -13,8 +18,9 @@
 //! The tab bar draws a shell's tab with the terminal mark where a project's
 //! has its dot, labelled with the shell's name (`zsh`).
 //!
-//! Tests swap the session for their own ([`TestShells`]); with none set a
-//! test window runs no shell at all.
+//! Tests swap the session for their own ([`TestShells`]), and where a shell
+//! opens ([`TestShellPlaces`]); with none set a test window runs no shell at
+//! all.
 
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,7 +29,8 @@ use std::time::Instant;
 
 use gpui::{AnyWindowHandle, App, AppContext, Entity};
 #[cfg_attr(test, allow(unused_imports))]
-use shelbi_app::launch::shell::{ShellConnector, ShellSpec};
+use shelbi_app::launch::shell::ShellConnector;
+use shelbi_app::launch::shell::{ShellPlace, ShellSpec};
 #[cfg_attr(test, allow(unused_imports))]
 use shelbi_app::session::GridSize;
 use shelbi_app::session::{self as app_session, ConnectFailure, NoopRelauncher, ReconnectPolicy, RetryPolicy, SessionRef};
@@ -51,23 +58,48 @@ pub struct ShellDeps {
     pub end_in_background: bool,
 }
 
-/// A test's [`ShellDeps`] for each shell a window opens.
+/// A test's [`ShellDeps`] for each shell a window opens, given what it
+/// runs.
 #[cfg(test)]
-pub struct TestShells(pub Rc<dyn Fn() -> ShellDeps>);
+pub struct TestShells(pub Rc<dyn Fn(&ShellSpec) -> ShellDeps>);
 
 #[cfg(test)]
 impl gpui::Global for TestShells {}
 
-/// The [`ShellDeps`] for a new shell: a test's, else the user's login shell.
-fn deps(cx: &App) -> ShellDeps {
+/// Where a test's shells open: what [`spec_at`] answers in place of the
+/// project's config.
+#[cfg(test)]
+pub struct TestShellPlaces(pub SpecAt);
+
+#[cfg(test)]
+impl gpui::Global for TestShellPlaces {}
+
+/// Finds a shell's [`ShellSpec`] at a place in a project: blocking (a config
+/// read), so it runs off the UI thread.
+pub type SpecAt = Arc<dyn Fn(Option<&str>, &ShellPlace) -> Result<ShellSpec, String> + Send + Sync>;
+
+/// How to find the shell for a place in a project: a test's, else from the
+/// project's config ([`ShellSpec::at`]).
+pub fn spec_at(cx: &App) -> SpecAt {
+    #[cfg(test)]
+    if let Some(t) = cx.try_global::<TestShellPlaces>() {
+        return t.0.clone();
+    }
+    let _ = cx;
+    Arc::new(ShellSpec::at)
+}
+
+/// The [`ShellDeps`] for a new shell running `spec`: a test's, else the
+/// user's login shell.
+fn deps(spec: ShellSpec, cx: &App) -> ShellDeps {
     #[cfg(test)]
     {
         if let Some(t) = cx.try_global::<TestShells>() {
-            return (t.0)();
+            return (t.0)(&spec);
         }
         let _ = cx;
         ShellDeps {
-            label: "sh".into(),
+            label: ShellSpec { shell: "sh".into(), ..spec }.label(),
             target: SessionRef::Workspace("sh".into()),
             connector: Arc::new(NoShell),
             end: Arc::new(|| {}),
@@ -76,7 +108,6 @@ fn deps(cx: &App) -> ShellDeps {
     }
     #[cfg(not(test))]
     {
-        let spec = ShellSpec::login();
         // The CLI bootstrap found runs the session (`shelbi __session`); a
         // New tab only opens in a window that has it.
         let exe = crate::app::running_cli(cx)
@@ -85,7 +116,7 @@ fn deps(cx: &App) -> ShellDeps {
         let shell = Arc::new(ShellConnector::new(spec.clone(), exe, GridSize::new(120, 40)));
         let ender = shell.clone();
         ShellDeps {
-            label: spec.name(),
+            label: spec.label(),
             target: spec.target(),
             connector: Arc::new(ShellTerminal(shell)),
             end: Arc::new(move || ender.end()),
@@ -133,16 +164,16 @@ pub struct ShellTab {
 }
 
 impl ShellTab {
-    /// Open a login shell for a tab in `window`: its view attaches at once
-    /// and stays attached until the tab goes.
-    pub fn open(window: AnyWindowHandle, cx: &mut App) -> ShellTab {
+    /// Open `spec`'s login shell for a tab in `window`: its view attaches at
+    /// once and stays attached until the tab goes.
+    pub fn open(spec: ShellSpec, window: AnyWindowHandle, cx: &mut App) -> ShellTab {
         let ShellDeps {
             label,
             target,
             connector,
             end,
             end_in_background,
-        } = deps(cx);
+        } = deps(spec, cx);
         let session_deps = SessionDeps {
             connector,
             relauncher: Arc::new(NoopRelauncher),

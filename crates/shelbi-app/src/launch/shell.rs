@@ -12,6 +12,10 @@
 //!   first run (onboarding never shows the launch screen at all).
 //! - [`ShellSpec`] is what runs: the shell, its name (the tab's label), and
 //!   where.
+//! - [`ShellPlace`] is where the palette's Open shell commands open one
+//!   (`desktop-palette-open-shell`): the home folder, the current project's
+//!   root, or a workspace's worktree on this machine; [`shell_dir`] finds
+//!   the folder in the project's config.
 //! - [`ShellConnector`] spawns the session on its first connect and attaches
 //!   to it; once [`ShellConnector::end`]ed (its tab closed), it ends the
 //!   session and never spawns another, even one whose spawn was still in
@@ -27,6 +31,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use shelbi_client::{ClientError, Connection, SpawnSpec};
+use shelbi_core::{Machine, MachineKind, WorkspaceSpec};
 use shelbi_proto::capability;
 
 use super::LaunchState;
@@ -54,13 +59,63 @@ pub fn offers_shell(in_tab: bool, state: LaunchState) -> bool {
     in_tab && state == LaunchState::Projects
 }
 
+/// Where a shell opens: the command palette's Open shell, Open shell in
+/// current project and Open shell in current workspace.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ShellPlace {
+    /// The user's home folder, as the New tab's Open Shell opens it.
+    Home,
+    /// The current project's root: its checkout on this machine (its local
+    /// machine's `work_dir`).
+    Project,
+    /// Workspace `name`'s worktree, on this machine.
+    Workspace(String),
+}
+
+/// The folder a shell at `place` opens in, from the project's `machines`
+/// and `workspaces` (`None` for [`ShellPlace::Home`], whose folder is the
+/// user's). The shell runs on this machine, so a project with no local
+/// machine, or a workspace on another one, has no folder for it.
+pub fn shell_dir(
+    place: &ShellPlace,
+    machines: &[Machine],
+    workspaces: &[WorkspaceSpec],
+) -> Result<Option<PathBuf>, String> {
+    match place {
+        ShellPlace::Home => Ok(None),
+        ShellPlace::Project => machines
+            .iter()
+            .find(|m| m.kind == MachineKind::Local)
+            .map(|m| Some(m.work_dir.clone()))
+            .ok_or_else(|| "This project has no folder on this machine.".to_string()),
+        ShellPlace::Workspace(name) => {
+            let ws = workspaces
+                .iter()
+                .find(|w| &w.name == name)
+                .ok_or_else(|| format!("There's no workspace named {name}."))?;
+            let machine = machines
+                .iter()
+                .find(|m| m.name == ws.machine)
+                .ok_or_else(|| format!("{name}'s machine, {}, isn't set up.", ws.machine))?;
+            if machine.kind != MachineKind::Local {
+                return Err(format!("{name}'s worktree is on {}, not this machine.", machine.name));
+            }
+            Ok(Some(shelbi_core::pool::workspace_worktree(machine, ws)))
+        }
+    }
+}
+
 /// What a shell tab runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellSpec {
     /// The shell's path (`/bin/zsh`).
     pub shell: PathBuf,
-    /// Its working directory: the user's home folder.
+    /// Its working directory: the user's home folder, unless it was opened
+    /// somewhere else ([`Self::in_dir`]).
     pub cwd: PathBuf,
+    /// What it was opened in, when not the home folder (a project's name, a
+    /// workspace's): its tab says so after the shell's name.
+    pub place: Option<String>,
 }
 
 impl ShellSpec {
@@ -77,12 +132,53 @@ impl ShellSpec {
                 .filter(|s| !s.as_os_str().is_empty())
                 .unwrap_or_else(|| PathBuf::from(FALLBACK_SHELL)),
             cwd: home.filter(|h| !h.as_os_str().is_empty()).unwrap_or_else(|| PathBuf::from("/")),
+            place: None,
         }
     }
 
-    /// The shell's name, what its tab says (`zsh`).
+    /// The same shell in `dir` instead, named `place` on its tab (a
+    /// project's name, a workspace's).
+    pub fn in_dir(self, dir: PathBuf, place: impl Into<String>) -> Self {
+        ShellSpec {
+            cwd: dir,
+            place: Some(place.into()).filter(|p: &String| !p.is_empty()),
+            ..self
+        }
+    }
+
+    /// The user's login shell at `place` in `project` (`None` for no
+    /// project, which only [`ShellPlace::Home`] needs): the project's config
+    /// says where its root and workspaces are. Blocking (one config read).
+    pub fn at(project: Option<&str>, place: &ShellPlace) -> Result<Self, String> {
+        let login = Self::login();
+        if *place == ShellPlace::Home {
+            return Ok(login);
+        }
+        let project = project.ok_or_else(|| "There's no project open.".to_string())?;
+        let config = shelbi_state::load_project(project).map_err(|e| e.to_string())?;
+        let dir = shell_dir(place, &config.machines, &config.workspaces)?;
+        let label = match place {
+            ShellPlace::Workspace(name) => name.clone(),
+            _ => config.display_label().to_string(),
+        };
+        Ok(match dir {
+            Some(dir) => login.in_dir(dir, label),
+            None => login,
+        })
+    }
+
+    /// The shell's name (`zsh`).
     pub fn name(&self) -> String {
         shell_name(&self.shell)
+    }
+
+    /// What its tab says: the shell's name, then where it was opened when
+    /// that isn't the home folder (`zsh · alpha`).
+    pub fn label(&self) -> String {
+        match &self.place {
+            Some(place) => format!("{} · {place}", self.name()),
+            None => self.name(),
+        }
     }
 
     /// The command the session runs: the shell, as a login shell.
@@ -255,6 +351,86 @@ mod tests {
         assert_eq!(spec.cwd, PathBuf::from("/"));
         let spec = ShellSpec::from_env(Some("".into()), None);
         assert_eq!(spec.shell, PathBuf::from(FALLBACK_SHELL));
+    }
+
+    fn machine(name: &str, kind: MachineKind, work_dir: &str) -> Machine {
+        Machine {
+            name: name.into(),
+            kind,
+            work_dir: work_dir.into(),
+            host: (kind == MachineKind::Ssh).then(|| name.to_string()),
+            tags: vec![],
+            forward: None,
+        }
+    }
+
+    fn workspace(name: &str, machine: &str) -> WorkspaceSpec {
+        WorkspaceSpec {
+            name: name.into(),
+            machine: machine.into(),
+            tags: vec![],
+            slot: None,
+        }
+    }
+
+    fn pool() -> (Vec<Machine>, Vec<WorkspaceSpec>) {
+        (
+            vec![
+                machine("devbox", MachineKind::Ssh, "/home/me/shelbi"),
+                machine("hub", MachineKind::Local, "/Users/me/shelbi"),
+            ],
+            vec![workspace("alpha", "hub"), workspace("charlie", "devbox"), workspace("lost", "gone")],
+        )
+    }
+
+    #[test]
+    fn home_needs_no_project() {
+        assert_eq!(shell_dir(&ShellPlace::Home, &[], &[]), Ok(None));
+    }
+
+    #[test]
+    fn the_project_shell_opens_in_its_local_checkout() {
+        let (machines, workspaces) = pool();
+        assert_eq!(
+            shell_dir(&ShellPlace::Project, &machines, &workspaces),
+            Ok(Some(PathBuf::from("/Users/me/shelbi"))),
+            "the local machine's work_dir, not the devbox's listed first"
+        );
+        let remote_only = vec![machine("devbox", MachineKind::Ssh, "/home/me/shelbi")];
+        assert!(shell_dir(&ShellPlace::Project, &remote_only, &[]).is_err());
+    }
+
+    #[test]
+    fn the_workspace_shell_opens_in_its_worktree_on_this_machine_only() {
+        let (machines, workspaces) = pool();
+        assert_eq!(
+            shell_dir(&ShellPlace::Workspace("alpha".into()), &machines, &workspaces),
+            Ok(Some(PathBuf::from("/Users/me/shelbi/.shelbi/wt/alpha")))
+        );
+        let far = shell_dir(&ShellPlace::Workspace("charlie".into()), &machines, &workspaces).unwrap_err();
+        assert!(far.contains("devbox"), "{far}");
+        assert!(shell_dir(&ShellPlace::Workspace("lost".into()), &machines, &workspaces).is_err());
+        assert!(shell_dir(&ShellPlace::Workspace("nope".into()), &machines, &workspaces).is_err());
+    }
+
+    #[test]
+    fn a_shell_opened_somewhere_says_where_on_its_tab() {
+        let home = ShellSpec::from_env(Some("/bin/zsh".into()), Some("/Users/me".into()));
+        assert_eq!(home.label(), "zsh");
+        let there = home.clone().in_dir("/Users/me/shelbi/.shelbi/wt/alpha".into(), "alpha");
+        assert_eq!(there.cwd, PathBuf::from("/Users/me/shelbi/.shelbi/wt/alpha"));
+        assert_eq!(there.label(), "zsh · alpha");
+        assert_eq!(there.argv(), home.argv());
+        // Its notices still name the shell.
+        assert_eq!(there.target(), SessionRef::Workspace("zsh".into()));
+    }
+
+    #[test]
+    fn a_shell_at_home_reads_no_project() {
+        // No project is loaded (or needed) for the home folder.
+        let spec = ShellSpec::at(None, &ShellPlace::Home).unwrap();
+        assert_eq!(spec, ShellSpec::login());
+        assert!(ShellSpec::at(None, &ShellPlace::Project).is_err());
     }
 
     #[test]

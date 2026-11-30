@@ -77,6 +77,14 @@ pub enum Effect {
     /// (the registry lists it only in a remote window,
     /// [`crate::CommandModel::remote_host`]). Nothing reaches a daemon.
     OpenTerminalView { project: String },
+    /// Open a login shell at `place` (the home folder, `project`'s root, a
+    /// workspace's worktree) in a tab of its own: a client that draws shell
+    /// tabs only ([`crate::CommandModel::shell_tabs`]). Nothing reaches a
+    /// daemon.
+    OpenShell {
+        project: String,
+        place: crate::launch::shell::ShellPlace,
+    },
     /// Detach this client: stop rendering and drop its connections, leaving
     /// every session and agent running (the palette's "Detach"; the same
     /// client-local stop `q` performs).

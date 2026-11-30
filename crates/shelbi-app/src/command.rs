@@ -25,7 +25,12 @@
 use shelbi_palette::{Decoration, DecorationColor, Entry, EntryKind};
 
 use crate::exec::{EditTarget, Effect, Mutation};
+use crate::launch::shell::ShellPlace;
 use crate::nav::View;
+
+/// The id prefix of Open shell in current workspace: the workspace's name
+/// follows it.
+const OPEN_SHELL_WORKSPACE: &str = "action:open-shell-workspace:";
 
 /// What a command does, with its typed arguments inline. The project a
 /// command acts on is contextual (the client's current project) and is
@@ -74,6 +79,11 @@ pub enum CommandKind {
     /// opens. Offered only in a native remote window
     /// ([`CommandModel::remote_host`]), so that view stays reachable.
     OpenTerminalView,
+    /// Open a login shell in a tab of its own: in the home folder, the
+    /// current project's root, or a workspace's worktree
+    /// (`desktop-palette-open-shell`). Offered only by a client that draws
+    /// shell tabs ([`CommandModel::shell_tabs`]).
+    OpenShell { place: ShellPlace },
     /// Detach this client (leave Shelbi running in the background).
     Detach,
     /// Detach every other client attached to this session.
@@ -240,6 +250,10 @@ impl CommandKind {
             CommandKind::ShowLaunchScreen => Effect::ShowLaunchScreen,
             CommandKind::NewWindow => Effect::NewWindow { project: p() },
             CommandKind::OpenTerminalView => Effect::OpenTerminalView { project: p() },
+            CommandKind::OpenShell { place } => Effect::OpenShell {
+                project: p(),
+                place: place.clone(),
+            },
             CommandKind::Detach => Effect::Detach,
             CommandKind::DetachOtherClients => Effect::DetachOtherClients,
             CommandKind::QuitProject => Effect::QuitProject { project: p() },
@@ -440,6 +454,14 @@ pub struct CommandModel {
     /// other tabs; the TUI's other open projects): what Close All Other
     /// Projects closes. Empty hides the command.
     pub open_others: Vec<ProjectItem>,
+    /// Whether this client draws shell tabs (the desktop app). Gates the
+    /// Open shell commands: the TUI is a terminal already.
+    pub shell_tabs: bool,
+    /// The workspace selected or shown, when its worktree is on this
+    /// machine: what Open shell in current workspace opens in. `None` hides
+    /// it (no workspace selected, or one on another machine, since the shell
+    /// runs here).
+    pub shell_workspace: Option<String>,
 }
 
 impl CommandModel {
@@ -804,6 +826,54 @@ impl CommandRegistry {
             });
         }
 
+        // A login shell in a tab of its own (hidden until query), only for a
+        // client with shell tabs. The shell runs on this machine, so the
+        // project's root and a workspace's worktree are offered only when
+        // they are here.
+        if model.shell_tabs {
+            out.push(Command {
+                id: "action:open-shell".to_string(),
+                title: "Open shell".to_string(),
+                kind: CommandKind::OpenShell {
+                    place: ShellPlace::Home,
+                },
+                entry_kind: EntryKind::Action,
+                decoration: None,
+                subtitle: Some("Open a login shell in your home folder".to_string()),
+                shortcut: None,
+                hidden_until_query: true,
+            });
+            let here = model.project.is_some() && model.remote_host.is_none();
+            if here {
+                out.push(Command {
+                    id: "action:open-shell-project".to_string(),
+                    title: "Open shell in current project".to_string(),
+                    kind: CommandKind::OpenShell {
+                        place: ShellPlace::Project,
+                    },
+                    entry_kind: EntryKind::Action,
+                    decoration: None,
+                    subtitle: Some("Open a login shell in this project's folder".to_string()),
+                    shortcut: None,
+                    hidden_until_query: true,
+                });
+            }
+            if let Some(ws) = model.shell_workspace.as_ref().filter(|_| here) {
+                out.push(Command {
+                    id: format!("{OPEN_SHELL_WORKSPACE}{ws}"),
+                    title: "Open shell in current workspace".to_string(),
+                    kind: CommandKind::OpenShell {
+                        place: ShellPlace::Workspace(ws.clone()),
+                    },
+                    entry_kind: EntryKind::Action,
+                    decoration: None,
+                    subtitle: Some(format!("Open a login shell in {ws}'s worktree")),
+                    shortcut: None,
+                    hidden_until_query: true,
+                });
+            }
+        }
+
         // The terminal view of a remote window's project (hidden until
         // query), only in a remote window: the far TUI over `ssh -t`.
         if model.remote_host.is_some() && model.project.is_some() {
@@ -992,6 +1062,11 @@ impl CommandKind {
                 reason: String::new(),
             });
         }
+        if let Some(ws) = id.strip_prefix(OPEN_SHELL_WORKSPACE).filter(|ws| !ws.is_empty()) {
+            return Some(CommandKind::OpenShell {
+                place: ShellPlace::Workspace(ws.to_string()),
+            });
+        }
         if let Some(agent) = id.strip_prefix("edit:agent:") {
             return Some(CommandKind::OpenEditor {
                 target: EditTarget::Agent(agent.to_string()),
@@ -1014,6 +1089,12 @@ impl CommandKind {
             "action:launch-screen" => Some(CommandKind::ShowLaunchScreen),
             "action:new-window" => Some(CommandKind::NewWindow),
             "action:open-terminal-view" => Some(CommandKind::OpenTerminalView),
+            "action:open-shell" => Some(CommandKind::OpenShell {
+                place: ShellPlace::Home,
+            }),
+            "action:open-shell-project" => Some(CommandKind::OpenShell {
+                place: ShellPlace::Project,
+            }),
             "action:detach" => Some(CommandKind::Detach),
             "action:detach-others" => Some(CommandKind::DetachOtherClients),
             "action:quit-project" => Some(CommandKind::QuitProject),
@@ -1114,6 +1195,8 @@ mod tests {
                 slug: "beta".into(),
                 label: "Beta".into(),
             }],
+            shell_tabs: true,
+            shell_workspace: Some("alpha-1".into()),
         }
     }
 
@@ -1143,6 +1226,9 @@ mod tests {
             "action:new-window",
             "action:connect-remote",
             "action:launch-screen",
+            "action:open-shell",
+            "action:open-shell-project",
+            "action:open-shell-workspace:alpha-1",
             "edit:project",
             "edit:agent:developer",
             "action:detach",
@@ -1220,6 +1306,69 @@ mod tests {
     }
 
     #[test]
+    fn open_shell_is_offered_where_its_folder_is_on_this_machine() {
+        let reg = CommandRegistry::new();
+        let ids = |m: &CommandModel| -> Vec<String> {
+            reg.commands(m)
+                .iter()
+                .filter(|c| matches!(c.kind(), CommandKind::OpenShell { .. }))
+                .map(|c| c.id().to_string())
+                .collect()
+        };
+        let m = model();
+        assert_eq!(
+            ids(&m),
+            ["action:open-shell", "action:open-shell-project", "action:open-shell-workspace:alpha-1"]
+        );
+        let home = reg.resolve("action:open-shell", &m).unwrap();
+        assert_eq!(home.title(), "Open shell");
+        assert!(home.hidden_until_query() && !home.is_mutating());
+        assert_eq!(
+            home.effect("alpha"),
+            Effect::OpenShell {
+                project: "alpha".into(),
+                place: ShellPlace::Home
+            }
+        );
+        let project = reg.resolve("action:open-shell-project", &m).unwrap();
+        assert_eq!(project.title(), "Open shell in current project");
+        assert_eq!(project.kind(), &CommandKind::OpenShell { place: ShellPlace::Project });
+        let ws = reg.resolve("action:open-shell-workspace:alpha-1", &m).unwrap();
+        assert_eq!(ws.title(), "Open shell in current workspace");
+        assert_eq!(
+            ws.effect("shelbi"),
+            Effect::OpenShell {
+                project: "shelbi".into(),
+                place: ShellPlace::Workspace("alpha-1".into())
+            }
+        );
+        for id in ids(&m) {
+            assert_eq!(CommandKind::from_id(&id).as_ref(), reg.resolve(&id, &m).as_ref().map(|c| c.kind()));
+        }
+        assert_eq!(CommandKind::from_id("action:open-shell-workspace:"), None);
+
+        // No workspace selected, or one on another machine (the client
+        // leaves it out): no workspace shell.
+        let mut none = model();
+        none.shell_workspace = None;
+        assert_eq!(ids(&none), ["action:open-shell", "action:open-shell-project"]);
+        // No project (the New tab, a shell's tab): only the home folder.
+        let mut chooser = model();
+        chooser.project = None;
+        assert_eq!(ids(&chooser), ["action:open-shell"]);
+        // A remote window's project and workspaces are on the far machine.
+        let mut far = model();
+        far.remote_host = Some("jlong@devbox".into());
+        assert_eq!(ids(&far), ["action:open-shell"]);
+        assert_eq!(far.unavailable(&home.kind().clone()), None);
+        // A client without shell tabs (the TUI) lists none.
+        let mut tui = model();
+        tui.shell_tabs = false;
+        assert!(ids(&tui).is_empty());
+        assert!(!CommandModel::default().shell_tabs);
+    }
+
+    #[test]
     fn launch_commands_are_offered_only_by_a_client_that_has_them() {
         let reg = CommandRegistry::new();
         let mut m = model();
@@ -1253,9 +1402,14 @@ mod tests {
 
         m.remote_host = Some("jlong@devbox".into());
         let remote = reg.commands(&m);
-        // Nothing is dropped (a refused command stays listed); the one
+        // Nothing is dropped (a refused command stays listed) but the shells
+        // in the project's folders, which are on the far machine; the one
         // command a remote window adds is Open in Terminal View.
-        let mut expected: Vec<&str> = local.iter().map(Command::id).collect();
+        let mut expected: Vec<&str> = local
+            .iter()
+            .map(Command::id)
+            .filter(|id| !id.starts_with("action:open-shell-"))
+            .collect();
         let at = expected.iter().position(|id| id.starts_with("edit:")).unwrap_or(expected.len());
         expected.insert(at, "action:open-terminal-view");
         assert_eq!(remote.iter().map(Command::id).collect::<Vec<_>>(), expected);
