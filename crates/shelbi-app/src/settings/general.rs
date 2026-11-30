@@ -130,7 +130,7 @@ pub const DEFAULT_EDITOR_LABEL: &str = "Default ($EDITOR or vim)";
 /// The diff tool picker's default entry (`diff_tool:` unset or `builtin`).
 pub const BUILTIN_DIFF_LABEL: &str = "Shelbi's diff view";
 /// The diff tool picker's entry for `diff_tool: git`.
-pub const GIT_DIFFTOOL_LABEL: &str = "Git's difftool";
+pub const GIT_DIFFTOOL_LABEL: &str = "Git difftool";
 /// The picker entry that picks an app or a program from disk.
 pub const BROWSE_LABEL: &str = "Browse…";
 /// The picker entry that takes a typed command line.
@@ -1001,7 +1001,7 @@ mod tests {
         let p = f.picker(ToolSetting::DiffTool);
         assert_eq!(
             entry_labels(&p),
-            ["Shelbi's diff view", "Git's difftool (vimdiff)", "Difftastic", "Kaleidoscope", "Browse…", "Other command…"]
+            ["Shelbi's diff view", "Git difftool (vimdiff)", "Difftastic", "Kaleidoscope", "Browse…", "Other command…"]
         );
         assert_eq!(p.selected(), 0);
         assert_eq!(p.default_detail, None);
@@ -1040,7 +1040,7 @@ mod tests {
         assert_eq!((p.selected(), p.custom.clone()), (0, None), "the default entry, not a custom command");
 
         let git = saved("git");
-        assert_eq!(git.effective_diff_tool(), "Git's difftool (vimdiff)");
+        assert_eq!(git.effective_diff_tool(), "Git difftool (vimdiff)");
         let p = git.picker(ToolSetting::DiffTool);
         assert_eq!((p.selected(), p.custom.clone()), (1, None));
         assert_eq!(p.current, Some("git".into()));
