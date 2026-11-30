@@ -74,6 +74,8 @@
 
 pub mod a11y;
 pub mod boxdraw;
+#[cfg(test)]
+mod claim_tests;
 pub mod colors;
 mod element;
 pub mod fonts;
@@ -372,6 +374,10 @@ pub struct TerminalPane {
     reported_size: Option<Size>,
     pending_size: Option<Size>,
     resize_task: Option<Task<()>>,
+    /// The window just became active, or the pane just came into view: on
+    /// the next settled frame, claim the session's sizing if the PTY isn't
+    /// at this pane's size ([`Self::settle_claim`]).
+    claim_wanted: bool,
     /// IME composition in progress, drawn at the cursor (or in the find bar
     /// while it is open).
     pub(crate) composition: Option<Composition>,
@@ -693,7 +699,9 @@ impl TerminalPane {
             cx.on_focus_out(&focus_handle, window, |this, _, window, cx| {
                 this.focus_changed(window, cx)
             }),
-            cx.observe_window_activation(window, |this, window, cx| this.focus_changed(window, cx)),
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.window_activation_changed(window, cx)
+            }),
             cx.observe_global::<TerminalSettings>(|this, cx| this.settings_changed(cx)),
             // "Show scroll bars" changed in System Settings.
             cx.observe_global::<scrollbar::SystemScrollbars>(|_, cx| cx.notify()),
@@ -733,6 +741,7 @@ impl TerminalPane {
             reported_size: None,
             pending_size: None,
             resize_task: None,
+            claim_wanted: false,
             composition: None,
             search: None,
             search_refresh: None,
@@ -800,6 +809,65 @@ impl TerminalPane {
             self.resize_task = None;
         }
         io.claim();
+        self.claim_wanted = false;
+    }
+
+    /// The window became active (or stopped being): every pane in it, focused
+    /// or not, claims the session's sizing on its next settled frame, so a
+    /// session another client sized (the user typed in the TUI, then
+    /// cmd-tabbed back) fills the pane without a keypress. Only panes that
+    /// paint act on it; a hidden one claims when it comes into view.
+    fn window_activation_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = window.is_window_active();
+        if active != self.claim_wanted {
+            self.claim_wanted = active;
+            if active {
+                cx.notify();
+            }
+        }
+        self.focus_changed(window, cx);
+    }
+
+    /// The pane was drawn this frame but not the one before (a tab or
+    /// sidebar selection brought it into view, or it was just opened): in an
+    /// active window it claims the session's sizing like an activation does.
+    pub(crate) fn came_into_view(&mut self, window: &Window) {
+        if window.is_window_active() {
+            self.claim_wanted = true;
+        }
+    }
+
+    /// Act on a wanted claim once the frame's size is settled: no resize
+    /// waiting out the debounce or held by a layout in motion (those claim
+    /// when they report). Claims only when the PTY isn't at the size this
+    /// pane reported, so a window that comes back already sized sends
+    /// nothing.
+    fn settle_claim(&mut self, active: bool, held: bool) {
+        if !self.claim_wanted {
+            return;
+        }
+        if !active {
+            self.claim_wanted = false;
+            return;
+        }
+        if held || self.pending_size.is_some() || self.io.is_none() {
+            return;
+        }
+        let Some(reported) = self.reported_size else {
+            return;
+        };
+        self.claim_wanted = false;
+        if reported != self.session_size {
+            tracing::debug!(
+                target: "shelbi_desktop::terminal",
+                session = ?self.session_size,
+                viewer = ?reported,
+                "claiming the session's size",
+            );
+            if let Some(io) = self.io.as_ref() {
+                io.claim();
+            }
+        }
     }
 
     /// The font, the Option key or the ANSI colors changed: re-measure the
@@ -925,6 +993,7 @@ impl TerminalPane {
         bounds: Bounds<Pixels>,
         viewer: Size,
         held: bool,
+        active: bool,
         cx: &mut Context<Self>,
     ) {
         let placement = self.view.placement(self.session_size, viewer);
@@ -941,6 +1010,7 @@ impl TerminalPane {
             self.damage = Damage::Full;
         }
         self.note_viewer_size(viewer, held, cx);
+        self.settle_claim(active, held);
     }
 
     /// The shown rows, rebuilt where damaged, and how many were rebuilt.
@@ -1052,6 +1122,9 @@ impl TerminalPane {
                     io.resize(size);
                     pane.reported_size = Some(size);
                 }
+                // A claim waiting on the settled size (the window is still
+                // active: deactivating drops the wish).
+                pane.settle_claim(true, false);
             });
         }));
     }

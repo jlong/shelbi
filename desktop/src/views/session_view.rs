@@ -1960,15 +1960,22 @@ mod tests {
 
     /// Taking focus claims the session's size (the PTY then follows this pane
     /// even if another client typed last); typing does too, on the session's
-    /// side.
+    /// side. The window becoming active claims it too, focused or not
+    /// (`desktop-reclaim-size-on-activate`, `elements::terminal::claim_tests`).
     #[gpui::test]
     fn focusing_the_pane_claims_the_session_size(cx: &mut TestAppContext) {
         let mut h = open(cx, vec![Outcome::Live(Size::new(80, 60))]);
         h.update(|c, cx| c.show(cx));
+        h.cx.deactivate_window();
         draw(&mut h);
+        assert_eq!(h.session.wire.lock().unwrap().claims, 0, "an inactive window claims nothing");
         h.cx.update(|window, _| window.activate_window());
-        h.settle();
-        assert_eq!(h.session.wire.lock().unwrap().claims, 0, "not focused yet");
+        draw(&mut h);
+        assert_eq!(
+            h.session.wire.lock().unwrap().claims,
+            1,
+            "the window came back: the visible pane claims, though not focused",
+        );
         h.cx.update(|window, cx| {
             let target = h.chat.read(cx).focus_target(cx);
             window.focus(&target, cx);
@@ -1976,15 +1983,15 @@ mod tests {
         h.settle();
         {
             let wire = h.session.wire.lock().unwrap();
-            assert_eq!(wire.claims, 1, "focus claims the size");
+            assert_eq!(wire.claims, 2, "focus claims the size");
             assert!(!wire.resizes.is_empty(), "with the pane's size already reported");
         }
         // Another app takes the foreground, then this window comes back (the
-        // user typed in the TUI meanwhile): claimed again.
+        // user typed in the TUI meanwhile): claimed again, once.
         h.cx.deactivate_window();
         h.cx.update(|window, _| window.activate_window());
-        h.settle();
-        assert_eq!(h.session.wire.lock().unwrap().claims, 2, "reactivating the window claims again");
+        draw(&mut h);
+        assert_eq!(h.session.wire.lock().unwrap().claims, 3, "reactivating the window claims again, once");
     }
 
     #[gpui::test]

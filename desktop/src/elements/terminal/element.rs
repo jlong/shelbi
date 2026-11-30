@@ -46,6 +46,9 @@ use super::metrics::CellMetrics;
 use super::{scrollbar, Geometry, TerminalPane};
 use crate::theme::{rgb_hsla, Theme};
 
+/// The element's per-frame marker: present when it was drawn last frame.
+struct Shown;
+
 /// The element. Cheap to build each render; all state lives in the pane.
 pub struct TerminalElement {
     pane: Entity<TerminalPane>,
@@ -124,7 +127,9 @@ impl Element for TerminalElement {
     type PrepaintState = Frame;
 
     fn id(&self) -> Option<ElementId> {
-        None
+        // Keyed by the pane, so the element's per-frame state tells a pane
+        // that was drawn last frame from one that just came into view.
+        Some(ElementId::from(("terminal", self.pane.entity_id())))
     }
 
     fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
@@ -146,7 +151,7 @@ impl Element for TerminalElement {
 
     fn prepaint(
         &mut self,
-        _id: Option<&GlobalElementId>,
+        id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut (),
@@ -160,6 +165,12 @@ impl Element for TerminalElement {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
         let held = super::ResizeHold::holds(window, cx);
+        let active = window.is_window_active();
+        // Element state survives only from one drawn frame to the next, so
+        // none means the pane wasn't drawn last frame.
+        let came_into_view = id.is_some_and(|id| {
+            window.with_element_state::<Shown, _>(id, |shown, _| (shown.is_none(), Shown))
+        });
         // Geometry and damage: the only mutation of the pane in a frame.
         let (metrics, rows, rows_rebuilt, palette, scrollbar_opacity) = self.pane.update(cx, |pane, cx| {
             let (family, size) = (pane.settings.font_family.clone(), pane.settings.font_size);
@@ -168,7 +179,10 @@ impl Element for TerminalElement {
                 .get_or_insert_with(|| CellMetrics::cached(window, &family, size))
                 .clone();
             let viewer = metrics.grid_size(bounds.size);
-            pane.begin_frame(bounds, viewer, held, cx);
+            if came_into_view {
+                pane.came_into_view(window);
+            }
+            pane.begin_frame(bounds, viewer, held, active, cx);
             let placement = pane
                 .geometry
                 .as_ref()
