@@ -286,13 +286,6 @@ impl WorkspacesPage {
         self.note_saved(cx);
     }
 
-    /// The tables' states (`--visual-figma` holds a sort, skips the
-    /// skeletons' delay).
-    #[cfg(any(test, feature = "visual-check"))]
-    pub fn tables(&self) -> (Entity<TableState>, Entity<TableState>) {
-        (self.workspaces.clone(), self.machines.clone())
-    }
-
     /// Probe the project's remotes: start the prober for the first one, and
     /// hand it the current set (a no-op when unchanged).
     fn follow_targets(&mut self, cx: &mut Context<Self>) {
