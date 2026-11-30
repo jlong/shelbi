@@ -257,6 +257,7 @@ suggestions; keep them if nothing better turns up.
 **No sticky footer**, except the Issues page's form bar (see
 [Saving](#saving-and-feedback)). Editors (agent, workflow) keep their 52pt
 titlebar.
+**Resolved 2026-11-29 (q-001, c01):** the wireframes win over the Header actions row above. The save indicator and ⋯ menu sit right on the eyebrow line. The page's primary action sits right on the title line, centered on its line box.
 
 ### Sections: cards versus flat
 
