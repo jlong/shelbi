@@ -54,6 +54,9 @@
 //! piece in a main area 1160 and 660 wide, checked by eye against the spec;
 //! `state-settings-{saving,saved,form-bar*,confirm*,form-dialog}`: its save
 //! indicator, form bar and dialogs;
+//! `state-settings-controls-*`: the redesign's control set, each control in
+//! its states, and its Selects open (`SHELBI_VISUAL_ONLY=settings-controls`
+//! renders just those);
 //! `state-agents-*`: an agent's ⋮ menu, a reset waiting to be confirmed,
 //! and the shared instructions' editor; `state-agent-details-*`: the agent
 //! editor edited with its ⋮ menu open, its Model picker, the Add skill
@@ -907,6 +910,517 @@ impl gpui::Render for FeedbackSheet {
             }
         };
         div().size_full().bg(theme.canvas).child(page)
+    }
+}
+
+// ---- the Settings controls --------------------------------------------------
+
+/// The `state-settings-controls*` frames: the Settings redesign's control
+/// set (`elements::select`, `elements::option_list`, the Settings controls
+/// in `elements::controls`) in a 1160pt main area, each control in its
+/// states on the scaffold's rows. `-menus` opens Selects (groups with
+/// headings, a rule and app icons; the font list with its search, each
+/// family in its own face; a quiet Select in a table row). Hover is held
+/// with [`crate::theme::motion::hold_pointer`] where a control fades its
+/// fill; a group hover (a quiet Select's row, a switch's row) can't be
+/// held offscreen. No Figma frame: checked by eye against
+/// `Plans/desktop-settings-redesign.md`.
+const CONTROLS_FRAMES: [(&str, ControlsFrame, f32, f32); 5] = [
+    ("state-settings-controls-select", ControlsFrame::Selects, 1160.0, 1024.0),
+    ("state-settings-controls-fields", ControlsFrame::Fields, 1160.0, 1024.0),
+    ("state-settings-controls-paths", ControlsFrame::Paths, 1160.0, 1024.0),
+    ("state-settings-controls-options", ControlsFrame::Options, 1160.0, 1024.0),
+    ("state-settings-controls-menus", ControlsFrame::Menus, 1160.0, 1024.0),
+];
+
+/// What a controls frame shows (each fits a display: a taller offscreen
+/// window is clamped to the screen).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlsFrame {
+    /// The Select closed in each state, and the switch rows.
+    Selects,
+    /// Text fields (the field treatment), number fields and the stepper.
+    Fields,
+    /// Path fields, color fields and keycaps.
+    Paths,
+    /// Option lists, plain (focused, a card hovered), with icons, disabled.
+    Options,
+    /// Selects open.
+    Menus,
+}
+
+/// The controls frame's view: its Selects (entities, as a page holds them)
+/// and the option list's focus.
+struct ControlsSheet {
+    frame: ControlsFrame,
+    selects: Vec<gpui::Entity<crate::elements::select::Select>>,
+    list_focus: gpui::FocusHandle,
+}
+
+impl ControlsSheet {
+    /// The Selects each frame draws: `(id, value, groups, configure)`.
+    fn new(frame: ControlsFrame, cx: &mut gpui::Context<Self>) -> Self {
+        use crate::assets::icons;
+        use crate::elements::select::{Leading, Search, Select, SelectGroup, SelectOption, SelectWidth};
+        let tools = || {
+            vec![
+                SelectGroup::new(vec![SelectOption::new("Default ($EDITOR or vim)").detail("nvim")]),
+                SelectGroup::new(vec![
+                    SelectOption::new("Neovim").detail("nvim"),
+                    SelectOption::new("Helix").detail("hx"),
+                ])
+                .heading("Terminal"),
+                SelectGroup::new(vec![
+                    SelectOption::new("Zed").leading(Leading::Icon(icons::COMMAND_LINE)),
+                    SelectOption::new("Visual Studio Code").leading(Leading::Loading),
+                ])
+                .heading("Applications"),
+                SelectGroup::new(vec![SelectOption::new("Browse…"), SelectOption::new("Other command…")])
+                    .rule_before()
+                    .pinned(),
+            ]
+        };
+        let fonts = || {
+            let family = |f: &str| SelectOption::new(f.to_string()).family(f.to_string());
+            vec![
+                SelectGroup::new(vec![family("Source Code Pro"), family("Geist Mono")]),
+                SelectGroup::new(["Menlo", "Monaco", "SF Mono", "Courier New", "Andale Mono"].map(family).to_vec())
+                    .rule_before(),
+            ]
+        };
+        let make = |cx: &mut gpui::Context<Self>, id: &'static str, f: &dyn Fn(&mut Select, &mut gpui::Context<Select>)| {
+            cx.new(|cx| {
+                let mut s = Select::new(id, cx);
+                f(&mut s, cx);
+                s
+            })
+        };
+        let selects = match frame {
+            ControlsFrame::Selects => vec![
+                make(cx, "settings-controls-select-rest", &|s, cx| {
+                    s.set_groups(tools(), cx);
+                    s.set_selected(Some(3), cx);
+                }),
+                make(cx, "settings-controls-select-hover", &|s, cx| {
+                    s.set_groups(tools(), cx);
+                    s.set_selected(Some(1), cx);
+                }),
+                make(cx, "settings-controls-select-pending", &|s, cx| {
+                    s.set_groups(tools(), cx);
+                    s.set_selected(Some(2), cx);
+                    s.set_pending(true, cx);
+                }),
+                make(cx, "settings-controls-select-disabled", &|s, cx| {
+                    s.set_groups(tools(), cx);
+                    s.set_placeholder("None found", cx);
+                    s.set_enabled(false, cx);
+                }),
+                make(cx, "settings-controls-select-error", &|s, cx| {
+                    s.set_groups(fonts(), cx);
+                    s.set_value(Some(SelectOption::new("Berkeley Mono")), cx);
+                    s.set_invalid(true, cx);
+                }),
+                make(cx, "settings-controls-select-placeholder", &|s, cx| {
+                    s.set_groups(tools(), cx);
+                }),
+            ],
+            ControlsFrame::Fields | ControlsFrame::Paths | ControlsFrame::Options => Vec::new(),
+            ControlsFrame::Menus => vec![
+                make(cx, "settings-controls-menu-tools", &|s, cx| {
+                    s.set_groups(tools(), cx);
+                    s.set_selected(Some(3), cx);
+                    s.set_menu_width(320.0, cx);
+                }),
+                make(cx, "settings-controls-menu-font", &|s, cx| {
+                    s.set_groups(fonts(), cx);
+                    s.set_selected(Some(0), cx);
+                    s.set_value(Some(SelectOption::new("Source Code Pro").family("Source Code Pro")), cx);
+                    s.set_search(Search::Always, "Search fonts", cx);
+                    s.set_note(Some("Finding installed fonts…".into()), cx);
+                }),
+                make(cx, "settings-controls-menu-quiet", &|s, cx| {
+                    s.set_groups(vec![SelectGroup::new(
+                        ["Backlog", "To do", "In progress", "Review", "Done"].map(SelectOption::new).to_vec(),
+                    )],
+                    cx);
+                    s.set_selected(Some(2), cx);
+                    s.set_quiet(Some("settings-controls-table-row-0".into()), cx);
+                    s.set_width(SelectWidth::Fixed(160.0), cx);
+                }),
+                make(cx, "settings-controls-menu-quiet-rest", &|s, cx| {
+                    s.set_groups(vec![SelectGroup::new(
+                        ["Backlog", "To do", "In progress", "Review", "Done"].map(SelectOption::new).to_vec(),
+                    )],
+                    cx);
+                    s.set_selected(Some(4), cx);
+                    s.set_quiet(Some("settings-controls-table-row-1".into()), cx);
+                    s.set_width(SelectWidth::Fixed(160.0), cx);
+                }),
+            ],
+        };
+        ControlsSheet { frame, selects, list_focus: cx.focus_handle() }
+    }
+
+    /// Open the menus (`-menus`), or focus the option list (the states).
+    fn settle(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        match self.frame {
+            ControlsFrame::Options => window.focus(&self.list_focus, cx),
+            ControlsFrame::Selects | ControlsFrame::Fields | ControlsFrame::Paths => {}
+            ControlsFrame::Menus => {
+                for select in self.selects.iter().take(3) {
+                    select.update(cx, |s, cx| s.open(window, cx));
+                }
+            }
+        }
+    }
+}
+
+impl gpui::Render for ControlsSheet {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use crate::assets::icons;
+        use crate::elements::controls;
+        use crate::elements::option_list::{option_list, OptionItem};
+        use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
+        use crate::views::settings_ui::{self as ui, control_w};
+        use gpui::{div, InteractiveElement, IntoElement, ParentElement, Styled};
+        let theme = *cx.global::<crate::theme::Theme>();
+        let text = |s: &'static str| div().flex_1().min_w_0().truncate().child(s);
+        let hint = |s: &'static str| div().flex_1().min_w_0().truncate().text_color(theme.form_hint).child(s);
+        let row = |id: &'static str, label: &'static str| ui::row_inline(id, label, &theme);
+        let page = |title: &'static str, description: &'static str| {
+            ui::page("settings-controls", "Global", title, &theme).description(description)
+        };
+        let s = &self.selects;
+        let body = match self.frame {
+            ControlsFrame::Selects => {
+                let switch_row = |id: &'static str, label: &'static str, on: bool, focused: bool, disabled: bool| {
+                    let group: gpui::SharedString = id.into();
+                    let description = if disabled {
+                        "Allow notifications for Shelbi in System Settings first."
+                    } else {
+                        "Waiting for input or a permission."
+                    };
+                    // Inert here: the frame holds no focus for each row.
+                    controls::toggle_row(
+                        id,
+                        &self.list_focus,
+                        true,
+                        row(id, label)
+                            .description(description)
+                            .disabled(disabled)
+                            .control(controls::settings_switch(format!("{id}-switch"), on, focused, Some(group), &theme)),
+                        |_, _| {},
+                    )
+                };
+                page("Select and switch", "The Select closed in its states, then switch rows.")
+                    .child(
+                        ui::section("settings-controls-selects", &theme).title("Select").child(
+                            ui::card("settings-controls-selects-card", &theme)
+                                .child(row("settings-controls-r-rest", "At rest").description("An app with its icon.").control(s[0].clone()))
+                                .child(row("settings-controls-r-hover", "Hovered").control(s[1].clone()))
+                                .child(
+                                    row("settings-controls-r-pending", "Pending")
+                                        .description("A pick on its way to disk.")
+                                        .control(s[2].clone()),
+                                )
+                                .child(
+                                    row("settings-controls-r-disabled", "Disabled")
+                                        .description("Install a diff tool to choose one.")
+                                        .control(s[3].clone()),
+                                )
+                                .child(
+                                    row("settings-controls-r-error", "Error")
+                                        .error(Some("Berkeley Mono isn't installed. Shelbi uses Source Code Pro."))
+                                        .control(s[4].clone()),
+                                )
+                                .child(row("settings-controls-r-placeholder", "Placeholder").control(s[5].clone())),
+                        ),
+                    )
+                    .child(
+                        ui::section("settings-controls-switches", &theme)
+                            .title("Switch")
+                            .description("The whole row toggles, and Space toggles it from the keyboard.")
+                            .child(
+                                ui::card("settings-controls-switch-card", &theme)
+                                    .child(switch_row("settings-controls-sw-on", "On", true, false, false))
+                                    .child(switch_row("settings-controls-sw-off", "Off", false, false, false))
+                                    .child(switch_row("settings-controls-sw-focus", "Focused", true, true, false))
+                                    .child(switch_row("settings-controls-sw-disabled", "Disabled", false, false, true)),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            ControlsFrame::Fields => {
+                let icon_button = |id: &'static str, icon| controls::form_icon_button(id, icon, false, &theme);
+                let w = |d: gpui::Div| d.w(px(control_w::TEXT));
+                page("Text and number fields", "The field treatment: the toolbar tint in the input edge.")
+                    .child(
+                        ui::section("settings-controls-fields", &theme).title("Text field").child(
+                            ui::card("settings-controls-fields-card", &theme)
+                                .child(row("settings-controls-f-rest", "Text").control(w(controls::field(text("Fix the flaky test"), false, &theme))))
+                                .child(row("settings-controls-f-hint", "Placeholder").control(w(controls::field(hint("Branch to cut from"), false, &theme))))
+                                .child(row("settings-controls-f-focus", "Focused").control(w(controls::field(text("main"), true, &theme))))
+                                .child(
+                                    row("settings-controls-f-mono", "Code")
+                                        .description("Branch names, owner/repo, IDs and commands are monospace.")
+                                        .control(w(controls::field(controls::mono(text("jlong/settings-redesign")), false, &theme))),
+                                )
+                                .child(
+                                    row("settings-controls-f-error", "Error")
+                                        .error(Some("Use letters, digits and dashes."))
+                                        .control(w(controls::invalid_field(controls::mono(text("in progress")), false, &theme))),
+                                )
+                                .child(
+                                    ui::row_stacked("settings-controls-f-area", "Multi-line", &theme).control(
+                                        controls::field_area(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(6.0))
+                                                .h(px(72.0))
+                                                .type_style(Type::Base)
+                                                .text_color(theme.form_text)
+                                                .child("Follow the project's conventions. Run the fast checks before handing off."),
+                                            false,
+                                            &theme,
+                                        )
+                                        .w_full(),
+                                    ),
+                                ),
+                        ),
+                    )
+                    .child(
+                        ui::section("settings-controls-numbers", &theme).title("Number field and stepper").child(
+                            ui::card("settings-controls-numbers-card", &theme)
+                                .child(
+                                    row("settings-controls-n-rest", "Interval")
+                                        .description("↑ and ↓ step by 1, with ⇧ by 10.")
+                                        .control(controls::number_field(text("30"), "sec", false, false, &theme)),
+                                )
+                                .child(row("settings-controls-n-focus", "Focused").control(controls::number_field(text("30"), "sec", true, false, &theme)))
+                                .child(
+                                    row("settings-controls-n-error", "Error")
+                                        .error(Some("Use 1 to 3600 seconds."))
+                                        .control(controls::number_field(text("0"), "sec", false, true, &theme)),
+                                )
+                                .child(row("settings-controls-n-stepper", "Size").control(controls::stepper(
+                                    controls::number_field(text("14"), "pt", false, false, &theme),
+                                    icon_button("settings-controls-n-down", icons::MINUS),
+                                    icon_button("settings-controls-n-up", icons::PLUS),
+                                ))),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            ControlsFrame::Paths => {
+                let path = "/Users/jlong/Workspaces/shelbi/.shelbi/wt/charlie/target/debug/shelbi";
+                let color = |id: &'static str, hex: u32, text: &'static str, focused: bool, invalid: bool| {
+                    controls::color_field(
+                        id,
+                        (!invalid).then(|| gpui::rgb(hex).into()),
+                        text,
+                        &self.list_focus,
+                        focused,
+                        invalid,
+                        &theme,
+                    )
+                };
+                page("Path, color and keys", "Path fields cut in the middle; colors and chords.")
+                    .child(
+                        ui::section("settings-controls-paths", &theme).title("Path field").child(
+                            ui::card("settings-controls-paths-card", &theme)
+                                .child(
+                                    row("settings-controls-p-found", "Found")
+                                        .description("Found on your login PATH unless you choose one.")
+                                        .control(controls::path_field("settings-controls-p-found-field", Some("/opt/homebrew/bin/shelbi".into()), &theme)),
+                                )
+                                .child(
+                                    row("settings-controls-p-chosen", "Chosen")
+                                        .description("Cut in the middle, the whole path in a tooltip.")
+                                        .control(
+                                            controls::path_field("settings-controls-p-chosen-field", Some(path.into()), &theme)
+                                                .on_reset("Use the one found automatically", |_, _, _| {}),
+                                        ),
+                                )
+                                .child(row("settings-controls-p-missing", "Not found").control(controls::path_field("settings-controls-p-missing-field", None, &theme)))
+                                .child(
+                                    row("settings-controls-p-disabled", "Disabled")
+                                        .control(controls::path_field("settings-controls-p-disabled-field", Some(path.into()), &theme).disabled(true)),
+                                ),
+                        ),
+                    )
+                    .child(
+                        ui::section("settings-controls-colors", &theme).title("Color field").child(
+                            ui::card("settings-controls-colors-card", &theme)
+                                .child(row("settings-controls-c-rest", "Red").control(color("settings-controls-c-rest-field", 0xe04f52, "#E04F52", false, false)))
+                                .child(row("settings-controls-c-focus", "Focused").control(color("settings-controls-c-focus-field", 0x62cdf6, "#62CDF6", true, false)))
+                                .child(
+                                    row("settings-controls-c-error", "Error")
+                                        .error(Some("Use six hex digits, like #E04F52."))
+                                        .control(color("settings-controls-c-error-field", 0, "#E04F5", false, true)),
+                                ),
+                        ),
+                    )
+                    .child(
+                        ui::section("settings-controls-keys", &theme).title("Keycaps").child(
+                            ui::card("settings-controls-keys-card", &theme)
+                                .child(
+                                    row("settings-controls-k-chords", "Command palette").control(
+                                        controls::keycaps()
+                                            .child(controls::keycap("settings-controls-k-1", Some("⌘P"), false, &theme))
+                                            .child(controls::keycap("settings-controls-k-2", Some("⌃⇧P"), false, &theme)),
+                                    ),
+                                )
+                                .child(
+                                    row("settings-controls-k-recording", "Recording")
+                                        .control(controls::keycaps().child(controls::keycap("settings-controls-k-3", None, true, &theme))),
+                                )
+                                .child(
+                                    row("settings-controls-k-none", "Unbound")
+                                        .control(controls::keycaps().child(controls::keycap("settings-controls-k-4", None, false, &theme))),
+                                ),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            ControlsFrame::Options => {
+                let option = |label: &'static str, description: &'static str| OptionItem::new(label).description(description);
+                page("Option list", "Radio cards, 8 apart.")
+                    .child(
+                        ui::section("settings-controls-options", &theme)
+                            .title("Plain")
+                            .description("Focused, so the picked card wears the ring. The middle card is hovered.")
+                            .child(
+                                option_list(
+                                    "settings-controls-o-plain",
+                                    vec![
+                                        option("Claude Code", "Runs the orchestrator in Claude Code."),
+                                        option("Codex", "Runs the orchestrator in Codex."),
+                                        option("Other", "A command you give."),
+                                    ],
+                                    0,
+                                    &theme,
+                                )
+                                .focus(&self.list_focus),
+                            ),
+                    )
+                    .child(
+                        ui::section("settings-controls-options-icons", &theme).title("With icons").child(option_list(
+                            "settings-controls-o-icons",
+                            vec![
+                                OptionItem::new("GitHub").description("Issues on the repository.").icon(icons::GITHUB),
+                                OptionItem::new("Linear").description("Issues in a Linear team.").icon(icons::LINEAR),
+                                OptionItem::new("Local board").description("Issues as files in this project.").icon(icons::FOLDER),
+                            ],
+                            1,
+                            &theme,
+                        )),
+                    )
+                    .child(
+                        ui::section("settings-controls-options-disabled", &theme).title("Disabled").child(
+                            option_list(
+                                "settings-controls-o-disabled",
+                                vec![option("Git repository", "Docs live in the repository."), option("This Mac", "Docs live in Shelbi's home.")],
+                                0,
+                                &theme,
+                            )
+                            .disabled(true),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            ControlsFrame::Menus => {
+                let table_row = |ix: usize, name: &'static str, select: gpui::AnyElement| {
+                    let id = gpui::SharedString::from(format!("settings-controls-table-row-{ix}"));
+                    div()
+                        .id(id.clone())
+                        .group(id)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(16.0))
+                        .h(px(44.0))
+                        .px(px(16.0))
+                        .child(div().w(px(200.0)).type_style(Type::BaseMedium).text_color(theme.text_loud).child(name))
+                        .child(select)
+                };
+                let new_status = style::content_button(
+                    "settings-controls-new",
+                    ButtonContent::label("New status").left(icons::PLUS),
+                    ButtonKind::Secondary,
+                    ButtonSize::Small,
+                    false,
+                    &theme,
+                );
+                page("Select menus", "Groups and a rule, a search row, and the quiet variant.")
+                    .child(
+                        ui::section("settings-controls-menus", &theme).title("Open").child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .gap(px(40.0))
+                                .h(px(380.0))
+                                .child(div().w(px(360.0)).child(s[0].clone()))
+                                .child(div().w(px(260.0)).child(s[1].clone())),
+                        ),
+                    )
+                    .child(
+                        ui::section("settings-controls-quiet", &theme)
+                            .title("Quiet, in a table")
+                            .description("No fill or chevron at rest; the full control while open.")
+                            .action(new_status)
+                            .child(
+                                ui::card("settings-controls-table", &theme)
+                                    .child(table_row(1, "At rest", s[3].clone().into_any_element()))
+                                    .child(table_row(0, "Open", s[2].clone().into_any_element())),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        };
+        div().size_full().bg(theme.canvas).child(body)
+    }
+}
+
+impl Run {
+    /// The Settings redesign's control set (`state-settings-controls*`, see
+    /// [`CONTROLS_FRAMES`]), each frame in a window the main area's size.
+    fn settings_controls(&mut self) {
+        for (screen, frame, w, h) in CONTROLS_FRAMES {
+            crate::theme::motion::reset_pointers();
+            // Held hovered: a Select's trigger and an option card.
+            crate::theme::motion::hold_pointer("settings-controls-select-hover-button", false);
+            crate::theme::motion::hold_pointer("settings-controls-o-plain-1", false);
+            let handle = self
+                .cx
+                .open_offscreen_window(size(px(w), px(h)), move |_, cx| cx.new(|cx| ControlsSheet::new(frame, cx)))
+                .expect("open the offscreen window");
+            handle
+                .update(&mut self.cx, |sheet, window, cx| sheet.settle(window, cx))
+                .expect("settle the sheet");
+            let window: AnyWindowHandle = handle.into();
+            for _ in 0..3 {
+                self.cx.run_until_parked();
+                self.cx
+                    .update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+            }
+            let image = self.cx.capture_screenshot(window).expect("render to image");
+            let image = if self.native || image.width() == w as u32 {
+                image
+            } else {
+                let height = image.height() * w as u32 / image.width();
+                image::imageops::resize(&image, w as u32, height, image::imageops::FilterType::Triangle)
+            };
+            let path = self.out.join(format!("{screen}-{}.png", self.theme));
+            image.save(&path).expect("save the frame");
+            println!("saved {} ({}x{})", path.display(), image.width(), image.height());
+            self.cx
+                .update_window(window, |_, window, _| window.remove_window())
+                .unwrap();
+            self.cx.run_until_parked();
+        }
+        crate::theme::motion::reset_pointers();
     }
 }
 
@@ -2241,6 +2755,7 @@ impl Run {
         self.settings_scaffold();
         self.settings_feedback();
         self.settings_table();
+        self.settings_controls();
         self.components();
     }
 
@@ -4463,6 +4978,11 @@ impl Run {
 
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-table") {
             self.settings_table();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-controls") {
+            self.settings_controls();
             return;
         }
 
