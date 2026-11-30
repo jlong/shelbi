@@ -4096,9 +4096,9 @@ impl ShelbiWindow {
             return;
         }
         // Until bootstrap is ready no daemon launcher is installed, and
-        // `shelbi_state::ensure_daemon_running` would fall back to
-        // `current_exe()`: this app, not the CLI. Hold daemon-bound commands
-        // until then.
+        // `shelbi_state::ensure_daemon_running` refuses to fall back to
+        // `current_exe()` (this app, not the CLI; see `main`), so the command
+        // would only fail. Hold daemon-bound commands until then.
         if self.ready().is_none() && commands::sends_to_daemon(&kind) {
             self.banner = Some("Still connecting to Shelbi: try again in a moment.".into());
             cx.notify();

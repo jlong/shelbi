@@ -154,6 +154,31 @@ pub fn refuse_daemon_starts(why: &'static str) {
     *LAUNCHER.write().unwrap_or_else(|p| p.into_inner()) = Some(Launch::Refuse(why));
 }
 
+/// Why this process's own executable must never be run as the daemon, when
+/// its client said so ([`refuse_current_exe_daemon`]).
+static NOT_THE_CLI: RwLock<Option<&'static str>> = RwLock::new(None);
+
+/// Declare that this process's executable is not the `shelbi` CLI, so
+/// [`ensure_daemon_running`] must never fall back to running
+/// `<current_exe> daemon`. With no launcher installed it fails with `why`
+/// instead (unless a daemon already answers), the way a test binary's start
+/// does.
+///
+/// For the desktop app, whose `current_exe()` is the app itself: `<app>
+/// daemon` started a second app instance, detached into its own session, that
+/// never answered the socket and outlived the run (an extra Dock icon each).
+/// Call it first thing in `main`. A launcher installed later
+/// ([`set_daemon_launcher`], the CLI the app found) still runs, and
+/// [`refuse_daemon_starts`] still refuses every start.
+pub fn refuse_current_exe_daemon(why: &'static str) {
+    *NOT_THE_CLI.write().unwrap_or_else(|p| p.into_inner()) = Some(why);
+}
+
+/// What [`refuse_current_exe_daemon`] declared for this process, if anything.
+pub fn current_exe_daemon_refusal() -> Option<&'static str> {
+    *NOT_THE_CLI.read().unwrap_or_else(|p| p.into_inner())
+}
+
 /// Why [`ensure_daemon_running_with`] could not bring a daemon up.
 #[derive(Debug)]
 pub enum DaemonStartError {
@@ -206,22 +231,32 @@ pub fn ensure_daemon_running() -> Result<()> {
                 Err(Error::Other(why.into()))
             };
         }
-        // `current_exe` is the test harness here, and `<harness> daemon` runs its
-        // tests whose names contain "daemon", detached, over and over.
-        None if crate::root::in_test_binary() => {
-            return if socket_answers() {
-                Ok(())
-            } else {
-                Err(Error::Other("a test binary can't start a daemon".into()))
-            };
-        }
-        None => DaemonLauncher {
-            exe: std::env::current_exe().map_err(Error::Io)?,
-            env: None,
-            stderr_log: None,
+        None => match current_exe_refusal() {
+            Some(why) => {
+                return if socket_answers() {
+                    Ok(())
+                } else {
+                    Err(Error::Other(why.into()))
+                };
+            }
+            None => DaemonLauncher {
+                exe: std::env::current_exe().map_err(Error::Io)?,
+                env: None,
+                stderr_log: None,
+            },
         },
     };
     ensure_daemon_running_with(&launcher, START_DEADLINE).map_err(|e| Error::Other(e.to_string()))
+}
+
+/// Why [`ensure_daemon_running`] must not run `<current_exe> daemon` in this
+/// process, if it must not: a client declared its executable isn't the CLI
+/// ([`refuse_current_exe_daemon`]), or `current_exe` is a test harness, where
+/// `<harness> daemon` runs its tests whose names contain "daemon", detached,
+/// over and over.
+fn current_exe_refusal() -> Option<&'static str> {
+    current_exe_daemon_refusal()
+        .or_else(|| crate::root::in_test_binary().then_some("a test binary can't start a daemon"))
 }
 
 /// [`ensure_daemon_running`] with an explicit launcher and deadline, returning
@@ -742,6 +777,33 @@ mod tests {
         answered.unwrap();
         std::thread::sleep(Duration::from_millis(100));
         assert!(!ran.exists(), "the replaced launcher ran");
+    }
+
+    #[test]
+    fn a_process_that_is_not_the_cli_never_runs_itself_as_the_daemon() {
+        let _l = LOCK.lock().unwrap();
+        let _g = SockGuard::new("notcli");
+        *LAUNCHER.write().unwrap() = None;
+        refuse_current_exe_daemon("this is the app, not the CLI");
+        // No launcher installed: the fallback to `current_exe()` is refused
+        // with the client's reason (not the test binary's), nothing spawned.
+        let refused = ensure_daemon_running();
+        // An installed launcher still runs: the declaration only removes the
+        // fallback.
+        let dir = std::env::temp_dir().join(format!("shb-dl-notcli-{}", std::process::id()));
+        let ran = dir.join("ran");
+        let _ = std::fs::remove_file(&ran);
+        let (launcher, _log) = script_launcher("notcli", &format!("touch {}", ran.display()));
+        set_daemon_launcher(launcher);
+        let launched = ensure_daemon_running();
+        *LAUNCHER.write().unwrap() = None;
+        *NOT_THE_CLI.write().unwrap() = None;
+        let err = refused.unwrap_err().to_string();
+        assert_eq!(err, "this is the app, not the CLI");
+        // The script exits without binding, so the start fails, but it ran.
+        let launched = launched.unwrap_err().to_string();
+        assert!(launched.contains("exited during startup"), "got {launched}");
+        assert!(ran.exists(), "the installed launcher did not run");
     }
 
     #[test]
