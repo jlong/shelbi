@@ -674,8 +674,11 @@ impl SettingsView {
         self.keybindings.clone()
     }
 
-    /// Scroll the page to its end (the visual check's lower half).
+    /// Scroll the page to its end (the visual check's lower half). Issues
+    /// scrolls its own page (`TrackerSection::offscreen_scroll_to_end`); kept
+    /// for the pages the router still scrolls.
     #[cfg(feature = "visual-check")]
+    #[allow(dead_code)]
     pub(crate) fn offscreen_scroll_to_end(&mut self, cx: &mut Context<Self>) {
         let max = self.scroll.max_offset();
         self.scroll.set_offset(gpui::point(px(0.0), -max.y));
@@ -1747,6 +1750,22 @@ impl Render for SettingsView {
             (text.into(), color)
         });
         let shown = self.page;
+        // Settings ▸ Issues draws its page on the Settings scaffold
+        // (`settings_ui::page`): its own scroll, and its form bar pinned
+        // to the main area's foot under it.
+        if shown == SettingsPage::Issues {
+            return div()
+                .id("settings")
+                .debug_selector(|| "settings".into())
+                .relative()
+                .size_full()
+                .bg(theme.nested(theme.canvas))
+                .type_style(Type::Base)
+                .text_color(theme.foreground)
+                .child(div().absolute().size_0().debug_selector(move || page_selector(shown).into()))
+                .child(self.issues.clone())
+                .into_any_element();
+        }
         let page = div()
             .id("settings")
             .debug_selector(|| "settings".into())
@@ -1777,7 +1796,7 @@ impl Render for SettingsView {
             // The project YAML's own settings (no frame of its own: the
             // General page's controls).
             SettingsPage::Properties => page.child(self.properties.clone()),
-            // Where the project's issues live: the tracker section.
+            // Drawn above, on its own scroll.
             SettingsPage::Issues => page.child(self.issues.clone()),
             // Where the project's docs live and its sync.
             SettingsPage::Docs => page.child(self.docs.clone()),

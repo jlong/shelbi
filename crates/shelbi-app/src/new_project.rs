@@ -86,10 +86,15 @@ pub const ISSUES_TITLE: &str = "Where should issues live?";
 pub const ISSUES_INTRO: &str = "Choose where Shelbi keeps this project's tasks.";
 /// The two choices: title and description.
 pub const GITHUB_TITLE: &str = "GitHub Issues";
-pub const GITHUB_BODY: &str =
-    "Tasks are GitHub issues your team can see and file. Needs the GitHub CLI (gh), signed in.";
+pub const GITHUB_BODY: &str = "Issues in a GitHub repository.";
+/// What a GitHub board needs, under its repository field.
+pub const GITHUB_NEEDS: &str = "Needs the GitHub CLI (gh), signed in.";
 pub const FILE_SYSTEM_TITLE: &str = "File system";
-pub const FILE_SYSTEM_BODY: &str = "Tasks are private markdown files on this machine. No GitHub needed.";
+/// "this Mac" on macOS, "this computer" elsewhere (the platform's word).
+#[cfg(target_os = "macos")]
+pub const FILE_SYSTEM_BODY: &str = "Markdown files on this Mac.";
+#[cfg(not(target_os = "macos"))]
+pub const FILE_SYSTEM_BODY: &str = "Markdown files on this computer.";
 /// The repo field's label.
 pub const GITHUB_REPO_LABEL: &str = "GitHub repo (owner/repo)";
 /// What a GitHub board writes into the repo, shown once it's chosen.
@@ -579,11 +584,14 @@ impl IssuesChoice {
     }
 }
 
+/// What an empty (or malformed) repo field is told.
+pub const GITHUB_REPO_FORMAT: &str = "Use the owner/repo form, like jlong/shelbi.";
+
 /// A `github` board on `repo`, validated the way the loader validates it.
 pub fn github_config(repo: &str) -> Result<IssueTrackerConfig, String> {
     let repo = repo.trim();
     if repo.is_empty() {
-        return Err("Enter the GitHub repo as owner/repo.".into());
+        return Err(GITHUB_REPO_FORMAT.into());
     }
     let cfg = IssueTrackerConfig {
         backend: IssueTrackerBackend::Github,

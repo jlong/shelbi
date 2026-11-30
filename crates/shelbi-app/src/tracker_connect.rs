@@ -18,24 +18,29 @@ use shelbi_core::{AgentRules, GithubConnection, IssueTrackerBackend, IssueTracke
 /// The agent rules' copy (04-agent-rules), shared by the connection flow and
 /// Settings ▸ Issues.
 pub mod rules_copy {
-    /// "Always require human review before beginning work"
+    /// "Require review before work starts"
     /// ([`shelbi_core::AgentRules::require_review`]).
-    pub const REVIEW_TITLE: &str = "Always require human review before beginning work";
-    pub const REVIEW_HELP: &str =
-        "You must move them out of the backlog status before work begins. Even in Zen mode.";
-    /// "Only work on issues assigned to me"
-    /// ([`shelbi_core::AgentRules::assigned_only`]); [`assigned_title`] adds
+    pub const REVIEW_TITLE: &str = "Require review before work starts";
+    pub const REVIEW_HELP: &str = "Agents wait until someone moves an issue out of the backlog, even in Zen mode.";
+    /// "Only issues assigned to me"
+    /// ([`shelbi_core::AgentRules::assigned_only`]); [`assigned_help`] names
     /// the account.
-    pub const ASSIGNED_TITLE: &str = "Only work on issues assigned to me";
-    pub const ASSIGNED_HELP: &str = "Issues must be assigned to your user before work begins.";
+    pub const ASSIGNED_TITLE: &str = "Only issues assigned to me";
+    /// [`assigned_help`] while the account isn't known.
+    pub const ASSIGNED_HELP: &str = "Agents start only issues assigned to you.";
 
-    /// "Only work on issues assigned to me (ada)", or without the account
-    /// while it isn't known.
-    pub fn assigned_title(account: Option<&str>) -> String {
+    /// "Agents start only issues assigned to @ada.", or to "you" while the
+    /// account isn't known.
+    pub fn assigned_help(account: Option<&str>) -> String {
         match account.map(str::trim).filter(|a| !a.is_empty()) {
-            Some(account) => format!("{ASSIGNED_TITLE} ({account})"),
-            None => ASSIGNED_TITLE.to_string(),
+            Some(account) => format!("Agents start only issues assigned to {account}."),
+            None => ASSIGNED_HELP.to_string(),
         }
+    }
+
+    /// How the assigned-only rule names a GitHub login: `@octocat`.
+    pub fn github_account(login: &str) -> String {
+        format!("@{}", login.trim())
     }
 }
 
@@ -713,9 +718,10 @@ mod tests {
 
     #[test]
     fn the_assigned_rule_names_the_account_once_known() {
-        assert_eq!(rules_copy::assigned_title(None), "Only work on issues assigned to me");
-        assert_eq!(rules_copy::assigned_title(Some(" ")), "Only work on issues assigned to me");
-        assert_eq!(rules_copy::assigned_title(Some("ada")), "Only work on issues assigned to me (ada)");
+        assert_eq!(rules_copy::assigned_help(None), "Agents start only issues assigned to you.");
+        assert_eq!(rules_copy::assigned_help(Some(" ")), "Agents start only issues assigned to you.");
+        assert_eq!(rules_copy::assigned_help(Some("ada")), "Agents start only issues assigned to ada.");
+        assert_eq!(rules_copy::github_account("octocat"), "@octocat");
         let mut login = GithubLogin::default();
         assert!(login.take_due());
         assert!(!login.take_due(), "asked once");

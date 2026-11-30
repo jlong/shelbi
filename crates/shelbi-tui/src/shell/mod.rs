@@ -13713,10 +13713,10 @@ mod tests {
             "Change key…",
             "ENG  Engineering",
             "Shelbi shows and creates issues in ENG, assigned to you.",
-            "[ ] Always require human review before beginning work",
-            "You must move them out of the backlog status",
-            "[x] Only work on issues assigned to me (Ada Lovelace <ada@example.com>)",
-            "Issues must be assigned to your user before work begins.",
+            "[ ] Require review before work starts",
+            "Agents wait until someone moves an issue",
+            "[x] Only issues assigned to me",
+            "Agents start only issues assigned to",
             "[ Connect ]",
         ] {
             assert!(text.contains(want), "{want:?} on the page:\n{text}");
@@ -13727,8 +13727,8 @@ mod tests {
         cursor_to(&mut st, Item::AssignedOnly);
         press(&mut st, KeyCode::Enter);
         let text = capture_screen(&mut st, "settings-tracker-rules");
-        assert!(text.contains("[x] Always require human review"), "{text}");
-        assert!(text.contains("[ ] Only work on issues assigned to me"), "{text}");
+        assert!(text.contains("[x] Require review before work starts"), "{text}");
+        assert!(text.contains("[ ] Only issues assigned to me"), "{text}");
 
         // Connect: refused, with the migrate hint and Switch anyway.
         cursor_to(&mut st, Item::Primary);
@@ -13773,8 +13773,9 @@ mod tests {
         assert_eq!(st.settings.issues().tracker().tracker(), Tracker::Github);
         settle_agents(&mut st, "the gh login loads", |st| st.settings.issues().tracker().account().is_some());
         let text = capture_screen(&mut st, "settings-tracker-github-rules");
-        assert!(text.contains("[x] Only work on issues assigned to me (octocat)"), "{text}");
-        assert!(text.contains("[ ] Always require human review before beginning work"), "{text}");
+        assert!(text.contains("[x] Only issues assigned to me"), "{text}");
+        assert!(text.contains("assigned to @octocat."), "{text}");
+        assert!(text.contains("[ ] Require review before work starts"), "{text}");
         drop(home);
     }
 

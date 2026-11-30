@@ -61,6 +61,8 @@ pub struct OptionItem {
     pub label: SharedString,
     pub description: Option<SharedString>,
     pub icon: Option<Icon>,
+    /// The card's own id (and debug selector) in place of `{list}-{ix}`.
+    pub id: Option<SharedString>,
 }
 
 impl OptionItem {
@@ -69,6 +71,7 @@ impl OptionItem {
             label: label.into(),
             description: None,
             icon: None,
+            id: None,
         }
     }
 
@@ -79,6 +82,13 @@ impl OptionItem {
 
     pub fn icon(mut self, icon: Icon) -> Self {
         self.icon = Some(icon);
+        self
+    }
+
+    /// Name the card `id` (its element id and debug selector, its radio
+    /// dot `{id}-dot`) rather than `{list}-{ix}`.
+    pub fn id(mut self, id: impl Into<SharedString>) -> Self {
+        self.id = Some(id.into());
         self
     }
 }
@@ -103,6 +113,7 @@ pub fn option_list(id: impl Into<SharedString>, options: Vec<OptionItem>, select
         selected,
         focus: None,
         disabled: false,
+        across: false,
         on_select: None,
         theme: *theme,
     }
@@ -116,6 +127,7 @@ pub struct OptionList {
     selected: usize,
     focus: Option<FocusHandle>,
     disabled: bool,
+    across: bool,
     on_select: Option<OnSelect>,
     theme: Theme,
 }
@@ -134,8 +146,15 @@ impl OptionList {
         self
     }
 
+    /// Lay the cards side by side, sharing the list's width (a few short
+    /// options: the Issues trackers), rather than stacked. ← / → move the
+    /// pick too.
+    pub fn across(mut self, across: bool) -> Self {
+        self.across = across;
+        self
+    }
+
     /// What a pick runs, with the option's index (a click, or ↑ / ↓).
-    #[allow(dead_code)] // Built ahead of the Settings pages that use it.
     pub fn on_select(mut self, f: impl Fn(usize, &mut Window, &mut App) + 'static) -> Self {
         self.on_select = Some(Rc::new(f));
         self
@@ -172,13 +191,14 @@ impl RenderOnce for OptionList {
         let selected = self.selected;
         let focused = !self.disabled && self.focus.as_ref().is_some_and(|f| f.is_focused(window));
         let interactive = !self.disabled;
+        let across = self.across;
         let cards: Vec<AnyElement> = self
             .options
             .into_iter()
             .enumerate()
             .map(|(ix, option)| {
                 let picked = ix == selected;
-                let card_id = SharedString::from(format!("{id}-{ix}"));
+                let card_id = option.id.clone().unwrap_or_else(|| SharedString::from(format!("{id}-{ix}")));
                 let selector = card_id.clone();
                 let card = div()
                     .id(card_id.clone())
@@ -187,7 +207,9 @@ impl RenderOnce for OptionList {
                     .flex_row()
                     .items_start()
                     .gap(px(PART_GAP))
-                    .w_full()
+                    .when(!across, |d| d.w_full())
+                    // Side by side, the cards share the row evenly.
+                    .when(across, |d| d.flex_1().flex_basis(px(0.0)).min_w_0())
                     .px(px(CARD_PAD_X))
                     .py(px(CARD_PAD_Y))
                     .rounded(px(CARD_RADIUS))
@@ -246,7 +268,8 @@ impl RenderOnce for OptionList {
             .id(id.clone())
             .debug_selector(move || selector.to_string())
             .flex()
-            .flex_col()
+            .when(!across, |d| d.flex_col())
+            .when(across, |d| d.flex_row())
             .gap(px(CARD_GAP))
             .w_full()
             .when(self.disabled, |d| d.opacity(0.4))
@@ -256,6 +279,8 @@ impl RenderOnce for OptionList {
                     let delta = match e.keystroke.key.as_str() {
                         "up" => -1,
                         "down" => 1,
+                        "left" if across => -1,
+                        "right" if across => 1,
                         _ => return,
                     };
                     cx.stop_propagation();
