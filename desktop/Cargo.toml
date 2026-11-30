@@ -69,7 +69,8 @@ image = { version = "0.25", optional = true, default-features = false, features 
 
 # `--bench-term` only (feature `bench`): the recorded Claude Code capture is
 # gzipped; CPU time and the feeder's terminal mode come from libc. Both are
-# already in the tree.
+# already in the tree. `visual-check` uses libc too, for its sandbox's
+# signal and exit cleanup.
 flate2 = { version = "1", optional = true }
 libc = { version = "0.2", optional = true }
 
@@ -176,7 +177,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # permission needed), drive simulated keys and mouse into a fake session, and
 # save the frames. A developer tool, off by default: it builds gpui with its
 # `test-support` feature.
-visual-check = ["gpui_platform/test-support", "dep:image", "shelbi-app/test-support"]
+visual-check = ["gpui_platform/test-support", "dep:image", "dep:libc", "shelbi-app/test-support"]
 # `cargo run --release --features bench -- --bench-term` (or
 # `scripts/bench-term.sh`): measure the terminal element under heavy output in
 # a real window over sandboxed sessions (`src/bench/`). A developer tool, off

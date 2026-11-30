@@ -122,14 +122,36 @@ pub struct DaemonLauncher {
     pub stderr_log: Option<PathBuf>,
 }
 
-/// The process-wide launcher [`ensure_daemon_running`] uses; `None` = re-run
+/// How [`ensure_daemon_running`] starts a daemon in this process.
+#[derive(Debug, Clone)]
+enum Launch {
+    /// Run this launcher.
+    Run(DaemonLauncher),
+    /// Never start one (a daemon already answering is still used). The text
+    /// says why, for the error a start gets.
+    Refuse(&'static str),
+}
+
+/// The process-wide launch rule [`ensure_daemon_running`] uses; `None` = re-run
 /// the current executable.
-static LAUNCHER: RwLock<Option<DaemonLauncher>> = RwLock::new(None);
+static LAUNCHER: RwLock<Option<Launch>> = RwLock::new(None);
 
 /// Install the launcher every later [`ensure_daemon_running`] in this process
-/// uses (replacing any earlier one).
+/// uses (replacing any earlier one, or a [`refuse_daemon_starts`]).
 pub fn set_daemon_launcher(launcher: DaemonLauncher) {
-    *LAUNCHER.write().unwrap_or_else(|p| p.into_inner()) = Some(launcher);
+    *LAUNCHER.write().unwrap_or_else(|p| p.into_inner()) = Some(Launch::Run(launcher));
+}
+
+/// Make every later [`ensure_daemon_running`] in this process refuse to start
+/// a daemon, failing with `why` unless one already answers the socket
+/// (replacing any installed launcher).
+///
+/// For a process that renders over fake daemons (the desktop app's offscreen
+/// visual checks): shared code that starts a daemon on demand would otherwise
+/// re-run the current executable, which there is the app, not the CLI, and
+/// leave it running in the sandbox after the check exits.
+pub fn refuse_daemon_starts(why: &'static str) {
+    *LAUNCHER.write().unwrap_or_else(|p| p.into_inner()) = Some(Launch::Refuse(why));
 }
 
 /// Why [`ensure_daemon_running_with`] could not bring a daemon up.
@@ -176,7 +198,14 @@ impl std::error::Error for DaemonStartError {}
 pub fn ensure_daemon_running() -> Result<()> {
     let installed = LAUNCHER.read().unwrap_or_else(|p| p.into_inner()).clone();
     let launcher = match installed {
-        Some(l) => l,
+        Some(Launch::Run(l)) => l,
+        Some(Launch::Refuse(why)) => {
+            return if socket_answers() {
+                Ok(())
+            } else {
+                Err(Error::Other(why.into()))
+            };
+        }
         // `current_exe` is the test harness here, and `<harness> daemon` runs its
         // tests whose names contain "daemon", detached, over and over.
         None if crate::root::in_test_binary() => {
@@ -690,6 +719,29 @@ mod tests {
         std::fs::write(&stop, "").unwrap();
         result.unwrap();
         assert_eq!(recorded.trim(), "daemon");
+    }
+
+    #[test]
+    fn a_refusing_process_never_starts_a_daemon() {
+        let _l = LOCK.lock().unwrap();
+        let _g = SockGuard::new("refuse");
+        // A launcher installed first is replaced: its script must never run.
+        let dir = std::env::temp_dir().join(format!("shb-dl-refuse-{}", std::process::id()));
+        let ran = dir.join("ran");
+        let _ = std::fs::remove_file(&ran);
+        let (launcher, _log) = script_launcher("refuse", &format!("touch {}", ran.display()));
+        set_daemon_launcher(launcher);
+        refuse_daemon_starts("no daemon here");
+        let refused = ensure_daemon_running();
+        // A daemon already answering is still used.
+        let _listener = UnixListener::bind(hub_socket_path().unwrap()).unwrap();
+        let answered = ensure_daemon_running();
+        *LAUNCHER.write().unwrap() = None;
+        let err = refused.unwrap_err().to_string();
+        assert!(err.contains("no daemon here"), "got {err}");
+        answered.unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!ran.exists(), "the replaced launcher ran");
     }
 
     #[test]
