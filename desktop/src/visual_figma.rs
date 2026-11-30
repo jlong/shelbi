@@ -50,6 +50,8 @@
 //! `machines-review-selected`), Settings' (`state-keybindings-*`: the bindings editor's capture,
 //! conflict, search, picker and customized states; `state-workflow-form-*`:
 //! the workflow editor edited, its leave prompt, and its form's foot;
+//! `state-settings-scaffold*`: the Settings redesign's scaffold, every
+//! piece in a main area 1160 and 660 wide, checked by eye against the spec;
 //! `state-agents-*`: an agent's ⋮ menu, a reset waiting to be confirmed,
 //! and the shared instructions' editor; `state-agent-details-*`: the agent
 //! editor edited with its ⋮ menu open, its Model picker, the Add skill
@@ -467,6 +469,182 @@ impl gpui::Render for Sheet {
                     .child(checkbox(false, false)),
             ),
         }
+    }
+}
+
+// ---- the Settings scaffold --------------------------------------------------
+
+/// The `state-settings-scaffold*` frames: the Settings redesign's scaffold
+/// (`views::settings_ui`) in a main area as wide as the default window's
+/// (1160) or a 940pt window's (660), each piece over stand-in controls
+/// (the redesign's own controls come with its Controls chunk). No Figma
+/// frame: checked by eye against `Plans/desktop-settings-redesign.md`.
+const SCAFFOLD_FRAMES: [(&str, ScaffoldFrame, f32, f32); 3] = [
+    ("state-settings-scaffold", ScaffoldFrame::Rows, 1160.0, 1024.0),
+    ("state-settings-scaffold-states", ScaffoldFrame::States, 1160.0, 1024.0),
+    ("state-settings-scaffold-narrow", ScaffoldFrame::Rows, 660.0, 1024.0),
+];
+
+/// What a scaffold frame shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScaffoldFrame {
+    /// The header with every action, the three callout tones, a card of
+    /// inline rows (an error row and a disabled row among them) and a
+    /// stacked row.
+    Rows,
+    /// The empty state, the skeleton, and a section with a footnote.
+    States,
+}
+
+struct ScaffoldSheet(ScaffoldFrame);
+
+impl gpui::Render for ScaffoldSheet {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use crate::assets::{heroicon, icons};
+        use crate::elements::controls;
+        use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
+        use crate::views::settings_ui::{self as ui, control_w, CalloutTone};
+        use gpui::{div, IntoElement, ParentElement, Styled};
+        let theme = *cx.global::<crate::theme::Theme>();
+        let small = |id: &'static str, label: &'static str, icon| {
+            style::content_button(id, ButtonContent::label(label).left(icon), ButtonKind::Secondary, ButtonSize::Small, false, &theme)
+        };
+        let small_plain = |id: &'static str, label: &'static str| {
+            style::button(id, label, ButtonKind::Secondary, ButtonSize::Small, false, &theme)
+        };
+        let value = |s: &'static str| div().flex_1().min_w_0().truncate().child(s);
+        let select = |id: &'static str, label: &'static str| {
+            style::content_button(
+                id,
+                ButtonContent::label(label).right(icons::CHEVRON_UP_DOWN),
+                ButtonKind::Secondary,
+                ButtonSize::Base,
+                false,
+                &theme,
+            )
+            .w(px(control_w::SELECT))
+            .justify_between()
+        };
+        let body = match self.0 {
+            ScaffoldFrame::Rows => {
+                let saved = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .type_style(Type::Small)
+                    .text_color(theme.muted)
+                    .child(heroicon(icons::CHECK).size(px(16.0)).text_color(theme.muted))
+                    .child("Saved");
+                let segments = controls::segmented_track(&theme)
+                    .child(controls::segment("scaffold-auto", "Auto", true, true, &theme))
+                    .child(controls::segment("scaffold-dark", "Dark", false, true, &theme))
+                    .child(controls::segment("scaffold-light", "Light", false, true, &theme));
+                ui::page("settings-scaffold", "My project", "Agents", &theme)
+                    .description("Roles, instructions and skills for this project's agents.")
+                    .action(small("settings-scaffold-new", "New agent", icons::PLUS))
+                    .save_indicator(saved)
+                    .menu(ui::menu_button("settings-scaffold-menu", false, &theme))
+                    .callout(
+                        ui::callout("settings-scaffold-error", CalloutTone::Error, "Couldn't save config.yaml.", &theme)
+                            .detail("Permission denied (os error 13).")
+                            .action(small_plain("settings-scaffold-retry", "Retry")),
+                    )
+                    .callout(
+                        ui::callout("settings-scaffold-warning", CalloutTone::Warning, "Linear manages these statuses.", &theme)
+                            .detail("Rename or reorder them in Linear. Shelbi follows on the next sync."),
+                    )
+                    .callout(
+                        ui::callout("settings-scaffold-success", CalloutTone::Success, "Connected to Linear.", &theme)
+                            .detail("Issues sync from the Acme workspace."),
+                    )
+                    .child(
+                        ui::section("settings-scaffold-appearance", &theme)
+                            .title("Appearance")
+                            .description("How Shelbi looks on this Mac.")
+                            .action(small_plain("settings-scaffold-reset", "Reset colors"))
+                            .footnote("Changes apply to every open window.")
+                            .child(
+                                ui::card("settings-scaffold-card", &theme)
+                                    .child(
+                                        ui::row_inline("settings-scaffold-theme", "Theme", &theme)
+                                            .description("Auto follows your system appearance.")
+                                            .control(segments),
+                                    )
+                                    .child(
+                                        ui::row_inline("settings-scaffold-editor", "Editor", &theme)
+                                            .description("Opens files from the review panel.")
+                                            .control(select("settings-scaffold-editor-select", "Zed")),
+                                    )
+                                    .child(
+                                        ui::row_inline("settings-scaffold-poll", "Poll interval", &theme)
+                                            .description("How long Shelbi waits between checks of each workspace.")
+                                            .error(Some("Use 1 to 3600 seconds."))
+                                            .control(
+                                                controls::invalid_textbox(value("0"), false, &theme)
+                                                    .w(px(control_w::NUMBER)),
+                                            ),
+                                    )
+                                    .child(
+                                        ui::row_inline("settings-scaffold-diff", "Diff tool", &theme)
+                                            .description("Install a diff tool to choose one. Shelbi looks on your PATH.")
+                                            .disabled(true)
+                                            .control(select("settings-scaffold-diff-select", "None found")),
+                                    )
+                                    .child(
+                                        ui::row_inline("settings-scaffold-branch", "Default branch", &theme)
+                                            .control(
+                                                controls::textbox(value("main"), false, &theme).w(px(control_w::TEXT)),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        ui::section("settings-scaffold-shared", &theme).title("Shared instructions").child(
+                            ui::card("settings-scaffold-stacked-card", &theme).child(
+                                ui::row_stacked("settings-scaffold-preamble", "Instructions", &theme)
+                                    .description("Included before every agent's own instructions.")
+                                    .control(
+                                        controls::textarea_box(
+                                            div().h(px(72.0)).child(
+                                                "Follow the project's conventions. Run the fast checks before handing off.",
+                                            ),
+                                            false,
+                                            &theme,
+                                        )
+                                        .w_full(),
+                                    ),
+                            ),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            ScaffoldFrame::States => ui::page("settings-scaffold", "Global", "Workspaces", &theme)
+                .description("Where agents work: a worktree each, on this Mac or another machine.")
+                .menu(ui::menu_button("settings-scaffold-menu", true, &theme))
+                .child(
+                    ui::section("settings-scaffold-empty", &theme)
+                        .title("Workspaces")
+                        .action(small("settings-scaffold-new", "New workspace", icons::PLUS))
+                        .child(ui::card("settings-scaffold-empty-card", &theme).child(ui::empty_state(
+                            "settings-scaffold-empty-state",
+                            icons::FOLDER,
+                            "No workspaces yet",
+                            "Workspaces give each agent its own worktree.",
+                            Some(small("settings-scaffold-empty-new", "New workspace", icons::PLUS).into_any_element()),
+                            &theme,
+                        ))),
+                )
+                .child(
+                    ui::section("settings-scaffold-loading", &theme)
+                        .title("Machines")
+                        .description("Checked when the page opens.")
+                        .footnote("Shown only once a read has taken 150ms.")
+                        .child(ui::skeleton(&theme)),
+                )
+                .into_any_element(),
+        };
+        div().size_full().bg(theme.canvas).child(body)
     }
 }
 
@@ -1798,6 +1976,7 @@ impl Run {
         self.settings_agents();
         self.settings_workspaces();
         self.keybindings_states();
+        self.settings_scaffold();
         self.components();
     }
 
@@ -3719,6 +3898,39 @@ impl Run {
     /// `components/<name>-<theme>.png`, beside the page's
     /// `components/<name>.png` (Light). Light sits on the page's `#f5f5f5`,
     /// Dark on the canvas.
+    /// The Settings redesign's scaffold (`state-settings-scaffold*`, see
+    /// [`SCAFFOLD_FRAMES`]), each frame in a window the main area's size.
+    fn settings_scaffold(&mut self) {
+        for (screen, frame, w, h) in SCAFFOLD_FRAMES {
+            crate::theme::motion::reset_pointers();
+            let handle = self
+                .cx
+                .open_offscreen_window(size(px(w), px(h)), move |_, cx| cx.new(|_| ScaffoldSheet(frame)))
+                .expect("open the offscreen window");
+            let window: AnyWindowHandle = handle.into();
+            for _ in 0..3 {
+                self.cx.run_until_parked();
+                self.cx
+                    .update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+            }
+            let image = self.cx.capture_screenshot(window).expect("render to image");
+            let image = if self.native || image.width() == w as u32 {
+                image
+            } else {
+                let height = image.height() * w as u32 / image.width();
+                image::imageops::resize(&image, w as u32, height, image::imageops::FilterType::Triangle)
+            };
+            let path = self.out.join(format!("{screen}-{}.png", self.theme));
+            image.save(&path).expect("save the frame");
+            println!("saved {} ({}x{})", path.display(), image.width(), image.height());
+            self.cx
+                .update_window(window, |_, window, _| window.remove_window())
+                .unwrap();
+            self.cx.run_until_parked();
+        }
+    }
+
     fn components(&mut self) {
         let dir = self.out.join("components");
         std::fs::create_dir_all(&dir).expect("create the components directory");
