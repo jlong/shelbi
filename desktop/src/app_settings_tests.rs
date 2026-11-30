@@ -3428,6 +3428,20 @@ impl Settings {
         self.read(|w, _| w.edited_agents.clone())
     }
 
+    /// The agents the table badges Customized, by name.
+    fn customized_agents(&self) -> Vec<String> {
+        let page = self.agents();
+        self.read(|_, cx| {
+            page.read(cx)
+                .state()
+                .agents()
+                .into_iter()
+                .filter(|a| a.provenance == shelbi_state::agents_config::Provenance::Customized)
+                .map(|a| a.name)
+                .collect()
+        })
+    }
+
     /// The page's agents, by name.
     fn agent_names(&self) -> Vec<String> {
         let page = self.agents();
@@ -3454,9 +3468,8 @@ fn the_agents_page_lists_the_projects_agents(cx: &mut TestAppContext) {
         "agent-row-orchestrator",
         "agent-row-developer",
         "agent-row-adversarial",
-        "agent-customized-orchestrator",
-        "agent-customized-review",
-        "agent-recommended-developer",
+        "agent-cell-orchestrator-agent-name",
+        "agent-cell-developer-runner-secondary",
         "agent-status-orchestrator-backlog",
         "agent-status-orchestrator-todo",
         "agent-status-developer-in-progress",
@@ -3465,9 +3478,11 @@ fn the_agents_page_lists_the_projects_agents(cx: &mut TestAppContext) {
     ] {
         assert!(s.drawn(selector), "{selector}");
     }
-    assert!(!s.drawn("agent-customized-developer"), "still the shipped default");
-    let badge = s.bounds("agent-customized-orchestrator").unwrap();
-    assert!(s.bounds("agent-row-orchestrator").unwrap().contains(&badge.center()));
+    // Customized marks the edited shipped agents only.
+    assert_eq!(s.customized_agents(), ["orchestrator", "review"]);
+    // The page is on the Settings scaffold: its title, and the table at
+    // the column's width.
+    assert!(s.drawn("settings-agents-title") && s.drawn("agent-table"));
 
     // The footnote's link goes to Workflows, sidebar and all.
     s.click("agents-workflows-link");
@@ -3493,19 +3508,19 @@ fn a_new_agent_is_created_and_opened(cx: &mut TestAppContext) {
     let home = crate::views::agents_state::tests::home_for("page-new", "alpha");
     let mut s = Settings::open_agents(cx);
     s.click("agents-new");
-    assert!(s.drawn("agent-new-name"));
+    assert!(s.drawn("agent-draft"));
     let draft = s.read(|w, cx| match &w.route {
         Route::Settings(view) => view.read(cx).agents().read(cx).draft_input(),
         _ => unreachable!(),
     });
     s.enter_text(draft.clone(), "developer");
-    assert!(s.drawn("agent-new-error"), "a taken name stays on the new row");
+    assert!(s.drawn("agent-draft-error"), "a taken name stays on the new row");
     s.enter_text(draft, "docs");
     assert!(agents_dir(&home).join("docs").join("agent.yaml").exists());
     assert_eq!(s.edited_agents(), ["docs"], "it opens once created");
     assert_eq!(s.agent_title(), "docs");
     s.click("agent-editor-back");
-    assert!(!s.drawn("agent-new-name"), "the new row closes");
+    assert!(!s.drawn("agent-draft"), "the new row closes");
     assert!(s.drawn("agent-row-docs"));
 }
 
@@ -3543,21 +3558,59 @@ fn the_menu_duplicates_resets_and_deletes_with_their_guards(cx: &mut TestAppCont
     assert!(s.drawn("agent-confirm"));
     s.click("agent-confirm-cancel");
     assert!(!s.drawn("agent-confirm"));
-    assert!(s.drawn("agent-customized-orchestrator"));
+    assert!(s.customized_agents().contains(&"orchestrator".to_string()));
     s.click("agent-more-orchestrator");
     s.click("agent-reset-orchestrator");
-    s.click("agent-confirm-reset");
+    s.click("agent-confirm-confirm");
     s.saved();
     assert!(!std::fs::read_to_string(dir.join("orchestrator/instructions.md")).unwrap().contains("release notes"));
-    assert!(!s.drawn("agent-customized-orchestrator"), "the badge goes");
+    assert!(!s.customized_agents().contains(&"orchestrator".to_string()), "the badge goes");
 
     // The user's own agent deletes, once confirmed.
     s.click("agent-more-developer-copy");
     s.click("agent-delete-developer-copy");
-    s.click("agent-confirm-delete");
+    s.click("agent-confirm-confirm");
     s.saved();
     assert!(!dir.join("developer-copy").exists());
     assert!(!s.drawn("agent-row-developer-copy"));
+}
+
+#[gpui::test]
+fn the_agents_table_sorts_as_a_view_and_a_third_click_restores_the_shipped_order(cx: &mut TestAppContext) {
+    let home = crate::views::agents_state::tests::home_for("page-sort", "alpha");
+    let mut s = Settings::open_agents(cx);
+    assert!(s.above("agent-row-orchestrator", "agent-row-review"), "shipped order");
+    // Skills: ascending, then descending (the review agent's one skill on
+    // top), then the default order again.
+    s.click("agent-heading-skills");
+    s.click("agent-heading-skills");
+    assert!(s.above("agent-row-review", "agent-row-orchestrator"), "most skills first");
+    s.click("agent-heading-skills");
+    assert!(s.above("agent-row-orchestrator", "agent-row-review"), "back to the shipped order");
+    // Sorting writes nothing.
+    assert_eq!(s.agent_names(), ["orchestrator", "developer", "review", "qa", "security", "adversarial"]);
+    assert!(agents_dir(&home).join("orchestrator").join("agent.yaml").exists());
+}
+
+#[gpui::test]
+fn the_confirm_dialog_takes_esc_and_return(cx: &mut TestAppContext) {
+    let home = crate::views::agents_state::tests::home_for("page-confirm-keys", "alpha");
+    let dir = agents_dir(&home);
+    let mut s = Settings::open_agents(cx);
+    s.click("agent-more-orchestrator");
+    s.click("agent-reset-orchestrator");
+    assert!(s.drawn("agent-confirm") && s.drawn("agent-confirm-scrim"));
+    assert!(!s.drawn("agent-menu"), "the menu closes behind it");
+    s.h.key("escape");
+    assert!(!s.drawn("agent-confirm"), "Esc cancels");
+    assert!(std::fs::read_to_string(dir.join("orchestrator/instructions.md")).unwrap().contains("release notes"));
+
+    s.click("agent-more-orchestrator");
+    s.click("agent-reset-orchestrator");
+    s.h.key("enter");
+    s.saved();
+    assert!(!s.drawn("agent-confirm"));
+    assert!(!std::fs::read_to_string(dir.join("orchestrator/instructions.md")).unwrap().contains("release notes"));
 }
 
 #[gpui::test]
@@ -3580,7 +3633,7 @@ fn edit_yaml_on_an_agent_opens_its_manifest_and_the_page_rereads_it(cx: &mut Tes
         page.read(cx).state().agents().into_iter().find(|a| a.name == "security").and_then(|a| a.description)
     });
     assert_eq!(description.as_deref(), Some("Edited by hand"));
-    assert!(s.drawn("agent-customized-security"), "a hand edit customizes it");
+    assert!(s.customized_agents().contains(&"security".to_string()), "a hand edit customizes it");
 }
 
 #[gpui::test]
@@ -5312,12 +5365,14 @@ fn the_agents_table_wraps_its_columns_under_the_name_in_a_narrow_window(cx: &mut
     // One letter a line ran the row 880pt tall: the name, its description,
     // then the columns under them.
     assert!(row.size.height < px(160.0), "the row reads across: {row:?}");
-    s.assert_across("agent-row-developer", "agents-table");
-    s.assert_across("agent-edit-developer", "agents-table");
-    s.assert_across("agent-status-developer-in-progress", "agents-table");
-    let badge = s.bounds("agent-customized-orchestrator").unwrap();
-    let status = s.bounds("agent-status-orchestrator-backlog").unwrap();
-    assert!(status.top() > badge.bottom(), "the columns wrap under the name");
+    s.assert_across("agent-row-developer", "agent-table");
+    s.assert_across("agent-edit-developer", "agent-table");
+    s.assert_across("agent-cell-developer-agent-name", "agent-table");
+    // Under 640 the table keeps the name and the actions; Runner, Statuses
+    // and Skills wrap under the name as lines, so the row grows past one
+    // two-line row and no column draws on its own.
+    assert!(row.size.height > px(56.0), "the columns wrap under the name: {row:?}");
+    assert!(!s.drawn("agent-cell-developer-runner") && !s.drawn("agent-status-developer-in-progress"));
 }
 
 #[gpui::test]

@@ -58,8 +58,9 @@
 //! `state-settings-controls-*`: the redesign's control set, each control in
 //! its states, and its Selects open (`SHELBI_VISUAL_ONLY=settings-controls`
 //! renders just those);
-//! `state-agents-*`: an agent's ⋮ menu, a reset waiting to be confirmed,
-//! and the shared instructions' editor; `state-agent-details-*`: the agent
+//! `state-agents-*`: an agent's ⋮ menu, a reset waiting in the confirm
+//! dialog, Duplicate's draft row, and the shared instructions' editor
+//! (`SHELBI_VISUAL_ONLY=agents` renders just Agents and the agent editor); `state-agent-details-*`: the agent
 //! editor edited with its ⋮ menu open, its Model picker, the Add skill
 //! form, its leave prompt, a user agent with skills, and its Delete
 //! confirm;
@@ -2942,9 +2943,11 @@ impl Run {
     /// (`agents_state::fixture`: the shipped six, the orchestrator and the
     /// review agent customized, the Workflows fixture assigning them), and
     /// its states no frame draws (`state-agents-*`, checked by eye): the
-    /// orchestrator's ⋮ menu (Delete disabled, Reset offered), a delete
-    /// waiting to be confirmed, and the shared instructions' editor. Written
-    /// for these screens only.
+    /// orchestrator's ⋮ menu (Delete disabled, Reset offered), a reset
+    /// waiting in the confirm dialog, Duplicate's draft row with the header
+    /// saying Saved, and the shared instructions' editor. Since the
+    /// Settings redesign the page is on its scaffold, so `settings-agents`
+    /// no longer matches the Figma frame. Written for these screens only.
     fn settings_agents(&mut self) {
         use crate::views::agents_state::Confirm;
         use crate::views::settings_nav::SettingsPage;
@@ -2979,10 +2982,25 @@ impl Run {
 
         let handle = open(self);
         let agents_page = page(self, handle);
-        agents_page.update(&mut self.cx, |p, cx| {
-            p.offscreen_ask(Confirm::Reset("orchestrator".into()), cx)
-        });
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                agents_page.update(cx, |p, cx| p.offscreen_ask(Confirm::Reset("orchestrator".into()), window, cx))
+            })
+            .unwrap();
         self.save(handle, "state-agents-confirm");
+
+        // Duplicate's draft row at the table's top, the header saying Saved.
+        let handle = open(self);
+        let agents_page = page(self, handle);
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                agents_page.update(cx, |p, cx| {
+                    p.offscreen_draft(Some("developer"), window, cx);
+                    p.offscreen_saved(cx);
+                })
+            })
+            .unwrap();
+        self.save(handle, "state-agents-draft");
 
         let handle = open(self);
         let agents_page = page(self, handle);
