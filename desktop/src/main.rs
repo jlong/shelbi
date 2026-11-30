@@ -58,6 +58,8 @@ mod visual_fixtures;
 mod visual_views;
 #[cfg(all(feature = "visual-check", target_os = "macos"))]
 mod visual_review;
+#[cfg(all(feature = "visual-check", target_os = "macos"))]
+mod visual_sandbox;
 #[cfg(feature = "visual-check")]
 mod visual_theme;
 #[cfg(all(feature = "visual-check", target_os = "macos"))]
@@ -182,6 +184,11 @@ fn parse_args() -> Mode {
         Some(flag @ ("--bench-term" | "--bench-feed" | "--bench-record" | "--bench-client")) => {
             Mode::Bench(flag.to_string(), args.collect())
         }
+        // A `shelbi` CLI command run against this binary (shared code that
+        // re-runs `current_exe()` to start a daemon or a session): exit at
+        // once instead of opening the app on a project named `daemon`, which
+        // would stay up with nothing to show for it.
+        Some(arg) if is_cli_command(arg) => not_the_cli(arg),
         Some(project) if !project.starts_with('-') => Mode::App,
         Some(other) => usage(&format!("unknown argument `{other}`")),
     }
@@ -197,6 +204,17 @@ fn macos_only(flag: &str) -> ! {
          provides only on macOS; run it on a Mac. On this platform the visual-check feature offers \
          --visual-figma-fixtures <root> and --bench-push (see desktop/docs/gpui.md)"
     );
+    std::process::exit(2);
+}
+
+/// `daemon` and the CLI's internal entries (`__session`, `__job-exec`):
+/// arguments only the `shelbi` CLI answers.
+fn is_cli_command(arg: &str) -> bool {
+    arg == "daemon" || arg.starts_with("__")
+}
+
+fn not_the_cli(arg: &str) -> ! {
+    eprintln!("shelbi-desktop: `{arg}` is a `shelbi` CLI command, not the app's; run `shelbi {arg}`");
     std::process::exit(2);
 }
 
@@ -463,4 +481,19 @@ fn init_logging() {
     shelbi_state::set_retry_notice_sink(std::sync::Arc::new(|n: &shelbi_state::RetryNotice| {
         tracing::warn!("{}", n.message());
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_cli_command;
+
+    #[test]
+    fn the_clis_commands_are_never_taken_for_a_project() {
+        for arg in ["daemon", "__session", "__job-exec"] {
+            assert!(is_cli_command(arg), "{arg}");
+        }
+        for arg in ["my-project", "daemons", "shelbi"] {
+            assert!(!is_cli_command(arg), "{arg}");
+        }
+    }
 }
