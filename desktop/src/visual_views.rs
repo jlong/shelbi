@@ -4,7 +4,8 @@
 //! end) without a screen, a daemon, or the user's real state.
 //!
 //! It points `SHELBI_HOME` at a fresh short `/tmp` directory (unsetting the
-//! hub and control socket variables so nothing reaches a live hub), writes a
+//! hub and control socket variables so nothing reaches a live hub, and
+//! cleaned up however the run ends: `visual_sandbox`), writes a
 //! fixture project (a local machine with a dev slot and a review slot, and an
 //! SSH machine whose host can't resolve), a few tasks, a workspace status and
 //! an `events.log`, then opens each view through the real readers and saves
@@ -72,16 +73,8 @@ const LONG_TITLE: &str = "Keep the terminal's scroll position anchored while a l
 
 pub fn run(out: PathBuf) -> ! {
     std::fs::create_dir_all(&out).expect("create the output directory");
-    let home = PathBuf::from(format!("/tmp/shbvv-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(&home).expect("create the sandbox home");
-    // SAFETY: single-threaded here, before gpui or any reader thread starts.
-    unsafe {
-        std::env::set_var("SHELBI_HOME", &home);
-        std::env::remove_var("SHELBI_HUB_SOCK");
-        std::env::remove_var("SHELBI_CONTROL_SOCK");
-        std::env::remove_var("SHELBI_HUB_ADDR");
-    }
+    let sandbox = crate::visual_sandbox::Sandbox::create("shbvv");
+    let home = sandbox.path().to_path_buf();
     write_fixtures(&home);
 
     let platform = gpui_platform::current_platform(false);
@@ -524,7 +517,7 @@ pub fn run(out: PathBuf) -> ! {
         save(&mut cx, window, &out, name);
     }
 
-    let _ = std::fs::remove_dir_all(&home);
+    drop(sandbox);
     println!("\n{failures} check(s) failed; frames saved under {}", out.display());
     std::process::exit(if failures == 0 { 0 } else { 1 })
 }

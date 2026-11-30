@@ -7,7 +7,8 @@
 //!
 //! Like `--visual-views` it points `SHELBI_HOME` at a fresh short `/tmp`
 //! directory (unsetting the hub and control socket variables so nothing
-//! reaches a live hub) and writes the fixture project there: "My project",
+//! reaches a live hub, refusing every daemon start, and cleaned up however
+//! the run ends: `visual_sandbox`) and writes the fixture project there: "My project",
 //! its board, workspace statuses, machines and `events.log`. Like
 //! `--visual-review` it builds the real [`ShelbiWindow`] over a fixture
 //! sidebar, a fake daemon and fake sessions, whose terminals replay the
@@ -1868,17 +1869,10 @@ struct Run {
 /// non-zero if a check failed.
 pub fn run(out: PathBuf, theme: &'static str, native: bool) -> ! {
     std::fs::create_dir_all(&out).expect("create the output directory");
-    let home = PathBuf::from(format!("/tmp/shbfig-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(&home).expect("create the sandbox home");
-    // SAFETY: single-threaded here, before gpui or any reader thread starts.
-    unsafe {
-        std::env::set_var("SHELBI_HOME", &home);
-        std::env::remove_var("SHELBI_HUB_SOCK");
-        std::env::remove_var("SHELBI_CONTROL_SOCK");
-        std::env::remove_var("SHELBI_HUB_ADDR");
-        std::env::remove_var("SHELBI_PROJECT");
-    }
+    // Cleaned up however the run ends, its daemons stopped by its own pid
+    // file (`visual_sandbox`).
+    let sandbox = crate::visual_sandbox::Sandbox::create("shbfig");
+    let home = sandbox.path().to_path_buf();
     let now = pinned_now();
     write_fixtures(&home, now);
     crate::views::activity::pin_clock(now);
@@ -1917,7 +1911,7 @@ pub fn run(out: PathBuf, theme: &'static str, native: bool) -> ! {
         height: HEIGHT,
     };
     run.all();
-    let _ = std::fs::remove_dir_all(&home);
+    drop(sandbox);
     println!(
         "\n{} check(s) failed; {theme} frames saved under {}",
         run.failures,
@@ -2716,6 +2710,7 @@ impl Run {
     }
 
     fn write_capture(&mut self, window: AnyWindowHandle, screen: &str) {
+        crate::visual_sandbox::panic_if_asked(screen);
         let image = self.cx.capture_screenshot(window).expect("render to image");
         // Down to 1x, keeping the aspect: a window taller than the display
         // (the Workflow Form's 1283pt on a laptop) comes back clamped to it.

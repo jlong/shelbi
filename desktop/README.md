@@ -528,6 +528,15 @@ so and the frames come at 1x. Export the Figma frames at 2x from Figma's
 export panel into a directory to pass as the diff's ref-dir (the Figma MCP's
 `get_screenshot` stops at a frame's own 1x size).
 
+The run never starts a daemon (every on-demand start in the process is
+refused) and leaves nothing running: however it ends (done, a failed check, a
+panic, Ctrl-C), it stops any daemon its sandbox's own `shelbi.pid` records and
+removes the sandbox (`src/visual_sandbox.rs`; `--visual-views` shares it). It
+prints `sandbox: <dir>` per theme; `scripts/visual-leak-check.sh -- <args>`
+runs it and fails if a process still carries that `SHELBI_HOME` afterwards
+(`--interrupt <secs>` sends Ctrl-C's SIGINT, `--panic-at <screen>` panics
+mid-run).
+
 `scripts/figma-diff.sh <render-dir> [ref-dir]` (ImageMagick 7; ref-dir
 defaults to the folder above) writes `<screen>-<theme>-side.png` (reference
 left, render right), `-heat.png` (the per-pixel difference, red to yellow,
