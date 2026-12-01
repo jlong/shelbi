@@ -1305,6 +1305,9 @@ pub(super) fn dialog_text_field(
 /// [`text_field`] whose text can be selected and copied but not changed.
 /// `theme` is the one the field's surface paints from (a dialog's opaque
 /// one, [`dialog_text_field`]).
+// Unused since the agent editor moved to the field treatment (settings-redesign
+// c12); the cleanup chunk removes this kit once nothing uses it.
+#[allow(dead_code)]
 pub(super) fn readonly_field(
     input: &Entity<InputState>,
     selector: impl Into<SharedString>,
