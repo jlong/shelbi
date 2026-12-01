@@ -194,6 +194,12 @@ fn node(path: &str, name: &str, title: &str, kind: NodeKind, children: Vec<DocsN
     .expect("docs node")
 }
 
+/// A config store that refuses everything (the tests over a set-up docs
+/// never write one).
+fn store() -> shelbi_app::settings::store::Store {
+    crate::shell::tests::refusing_docs_ports().0
+}
+
 /// An `Ask` over `docs`.
 pub(crate) fn ask_of(docs: &Arc<Mutex<FakeDocs>>) -> Ask {
     let docs = docs.clone();
@@ -229,7 +235,7 @@ fn typed(page: &mut DocsPage, text: &str) {
 
 fn opened() -> (Arc<Mutex<FakeDocs>>, DocsPage) {
     let docs = Arc::new(Mutex::new(FakeDocs::sample()));
-    let mut page = DocsPage::new("proj", ask_of(&docs));
+    let mut page = DocsPage::new("proj", store(), ask_of(&docs));
     page.open();
     settle(&mut page);
     (docs, page)
@@ -485,17 +491,81 @@ fn a_docs_change_reads_the_tree_and_the_open_document_again() {
 }
 
 #[test]
-fn a_project_without_a_docs_offers_to_set_one_up() {
+fn a_project_without_docs_walks_the_first_run_and_sets_them_up() {
+    use super::setup::SetupItem;
+    use shelbi_app::docs_onboarding::{DocsSetupStep, CHOOSE_TITLE, INTRO_TITLE};
+    use shelbi_core::DocsSource;
+    let lock = crate::test_support::ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _home = shelbi_app::settings::agents::fixture::Home::new("tui-docs-setup", "proj", lock);
     let docs = Arc::new(Mutex::new(FakeDocs::sample()));
     docs.lock().unwrap().set_up = false;
-    let mut page = DocsPage::new("proj", ask_of(&docs));
+    let mut page = DocsPage::new("proj", shelbi_app::settings::store::Disk::store("proj"), ask_of(&docs));
     page.open();
     settle(&mut page);
     assert_eq!(page.status_line(chrono::Utc::now()).to_string(), "○ Not set up");
+    assert!(page.setup_state().loaded(), "the project's config read");
+    assert!(drawn(&mut page, 100, 40, true).contains(INTRO_TITLE));
+    assert!(drawn(&mut page, 40, 20, false).contains("Set them up in the main area."));
+
+    // The old one-key setup is gone; Get started shows the question.
     page.handle_tree_key(ch('i'));
+    assert_eq!(page.setup_state().step(), DocsSetupStep::Intro);
+    page.handle_tree_key(key(KeyCode::Enter));
+    assert_eq!(page.setup_state().step(), DocsSetupStep::Choose);
+    assert_eq!(page.setup_focus(), SetupItem::Choice(DocsSource::Branch));
+    let screen = drawn(&mut page, 100, 40, true);
+    assert!(screen.contains(CHOOSE_TITLE) && screen.contains("A separate branch in this repo"), "{screen}");
+    assert!(screen.contains("docs/planning") && screen.contains("docs/"), "{screen}");
+
+    // The folder, with a bad path first.
+    page.handle_tree_key(key(KeyCode::Down));
+    page.handle_tree_key(key(KeyCode::Down));
+    page.handle_tree_key(ch(' '));
+    assert_eq!(page.setup_state().source(), DocsSource::Folder);
+    page.handle_tree_key(key(KeyCode::Down));
+    assert_eq!(page.setup_focus(), SetupItem::Field(DocsSource::Folder));
+    for _ in 0.."docs/".len() {
+        page.handle_tree_key(key(KeyCode::Backspace));
+    }
+    typed(&mut page, "../out");
+    assert!(drawn(&mut page, 100, 40, true).contains("The folder must be inside the repo"));
+    page.handle_tree_key(key(KeyCode::Enter));
+    settle(&mut page);
+    assert!(!asked(&docs).contains(&DocsRequest::Init), "a bad path sets nothing up");
+    assert!(shelbi_state::load_project("proj").unwrap().docs.is_none());
+
+    for _ in 0.."../out".len() {
+        page.handle_tree_key(key(KeyCode::Backspace));
+    }
+    typed(&mut page, "handbook");
+    page.handle_tree_key(key(KeyCode::Enter));
     settle(&mut page);
     assert!(asked(&docs).contains(&DocsRequest::Init));
+    let block = shelbi_state::load_project("proj").unwrap().docs.expect("the docs: block");
+    assert_eq!((block.source, block.path.as_deref()), (DocsSource::Folder, Some("handbook")));
     assert_eq!(titles(&page), ["Plans", "Research", "Shelbi docs"]);
+    assert_eq!(page.doc_path(), Some("README.md"), "the README opens");
+}
+
+#[test]
+fn opening_a_project_without_docs_sets_nothing_up() {
+    let docs = Arc::new(Mutex::new(FakeDocs::sample()));
+    docs.lock().unwrap().set_up = false;
+    let mut page = DocsPage::new("proj", store(), ask_of(&docs));
+    page.open();
+    settle(&mut page);
+    for k in [key(KeyCode::Enter), key(KeyCode::Tab), ch('i'), key(KeyCode::Esc)] {
+        page.handle_tree_key(k);
+        page.handle_doc_key(k);
+        settle(&mut page);
+    }
+    let asked = asked(&docs);
+    assert!(!asked.contains(&DocsRequest::Init), "{asked:?}");
+    // The config never read (the test store refuses it): Set up docs stays
+    // off and says why.
+    assert!(page.setup_state().error().is_some_and(|e| e.starts_with("Couldn’t read the project’s settings")));
 }
 
 #[test]
@@ -555,7 +625,7 @@ const THEIRS: &str = "# Auth\n\n## Alpha\n\nAlpha theirs.\n\n## Beta\n\nBeta the
 fn held() -> (Arc<Mutex<FakeDocs>>, DocsPage) {
     let docs = Arc::new(Mutex::new(FakeDocs::sample()));
     docs.lock().unwrap().hold("Plans/opencode.md", OURS, THEIRS);
-    let mut page = DocsPage::new("proj", ask_of(&docs));
+    let mut page = DocsPage::new("proj", store(), ask_of(&docs));
     page.open();
     settle(&mut page);
     (docs, page)
@@ -682,7 +752,7 @@ fn a_kitty_terminal_draws_a_documents_images_relative_to_its_folder() {
         "# Shots\n\nIntro.\n\n![The board](img/board.png)\n\n![Missing one](img/gone.png)\n\nAfter.\n".into(),
     );
     let docs = Arc::new(Mutex::new(fake));
-    let mut page = DocsPage::new("proj", ask_of(&docs));
+    let mut page = DocsPage::new("proj", store(), ask_of(&docs));
     page.open();
     settle(&mut page);
     page.open_doc("Plans/shots.md");

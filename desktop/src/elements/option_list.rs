@@ -163,7 +163,7 @@ impl OptionList {
 
 /// The radio: a 16pt circle, unpicked a 1px `check_border` edge, picked
 /// filled `check_fill` with a 6pt `text_on_color` dot.
-fn radio(picked: bool, dot_selector: SharedString, theme: &Theme) -> Div {
+pub(crate) fn radio(picked: bool, dot_selector: SharedString, theme: &Theme) -> Div {
     let d = div().flex().flex_none().items_center().justify_center().size(px(RADIO)).rounded_full();
     if picked {
         d.bg(theme.check_fill).child(

@@ -154,7 +154,7 @@ fn leaving_the_docs_stops_its_reads_and_its_state_is_remembered(cx: &mut TestApp
 }
 
 #[gpui::test]
-fn the_empty_state_sets_the_docs_up_in_one_click(cx: &mut TestAppContext) {
+fn the_first_run_asks_where_the_docs_live_then_sets_them_up(cx: &mut TestAppContext) {
     use crate::views::workflows_state::tests::Home;
     let _home = Home::with_project("docs-setup", "alpha");
     let mut w = W::open(cx);
@@ -167,8 +167,29 @@ fn the_empty_state_sets_the_docs_up_in_one_click(cx: &mut TestAppContext) {
         w.h.cx.run_until_parked();
         w.settle();
     }
-    assert!(w.drawn("docs-setup") && w.drawn("docs-setup-branch") && w.drawn("docs-setup-folder"));
+    // The intro, then the question: nothing set up on the way.
+    assert!(w.drawn("docs-setup-intro"));
+    w.h.click_selector("docs-setup-get-started");
+    w.settle();
+    assert!(w.drawn("docs-setup-choose") && w.drawn("docs-setup-branch") && w.drawn("docs-setup-folder"));
     assert!(shelbi_state::load_project("alpha").unwrap().docs.is_none());
+    assert!(!w.hub.lock().unwrap().asked.contains(&shelbi_app::docs::DocsRequest::Init));
+
+    // A bad branch shows its error and holds the button.
+    let onboarding = w.read(|w, cx| w.docs.as_ref().unwrap().read(cx).onboarding()).expect("the first run");
+    let branch = w.read(|_, cx| onboarding.read(cx).input(shelbi_core::DocsSource::Branch).clone());
+    w.update(|_, window, cx| branch.update(cx, |s, cx| s.set_value("bad name".to_string(), window, cx)));
+    // A value set in code sends no Change: type a character to send one.
+    w.h.click_selector("docs-setup-branch-field");
+    w.h.cx.simulate_keystrokes("x");
+    w.settle();
+    assert!(w.drawn("docs-setup-branch-field-error"));
+    assert!(!w.read(|_, cx| onboarding.read(cx).state().can_set_up()));
+    w.update(|_, window, cx| branch.update(cx, |s, cx| s.set_value("team/doc".to_string(), window, cx)));
+    w.h.cx.simulate_keystrokes("s");
+    w.settle();
+    assert!(!w.drawn("docs-setup-branch-field-error"));
+
     // The hub sets it up as Init's answer says.
     {
         let hub = w.hub.clone();
@@ -182,22 +203,24 @@ fn the_empty_state_sets_the_docs_up_in_one_click(cx: &mut TestAppContext) {
             h.answer_for_test(req)
         });
         w.update(|w, _, cx| {
-            w.docs.as_ref().unwrap().update(cx, |v, _| v.set_ask_for_test(ask));
+            w.docs.as_ref().unwrap().update(cx, |v, cx| v.set_ask_for_test(ask, cx));
         });
     }
-    w.h.click_selector("docs-setup-branch");
-    for _ in 0..3 {
+    w.h.click_selector("docs-setup-button");
+    for _ in 0..4 {
         w.h.cx.run_until_parked();
         w.settle();
     }
     let block = shelbi_state::load_project("alpha").unwrap().docs.expect("the docs: block");
     assert_eq!(
         (block.source, block.branch.as_deref()),
-        (shelbi_core::DocsSource::Branch, Some("docs/planning"))
+        (shelbi_core::DocsSource::Branch, Some("team/docs"))
     );
     assert!(w.hub.lock().unwrap().asked.contains(&shelbi_app::docs::DocsRequest::Init));
     assert!(!w.drawn("docs-setup"), "the tree takes over once it's set up");
     assert!(w.drawn("docs-row-Plans"));
+    let open = w.read(|w, cx| w.docs.as_ref().unwrap().read(cx).open_path().map(str::to_string));
+    assert_eq!(open.as_deref(), Some("README.md"), "the README opens");
 }
 
 #[gpui::test]

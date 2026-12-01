@@ -2581,8 +2581,8 @@ impl ShellState {
     fn ensure_docs(&mut self) -> Option<&mut docs::DocsPage> {
         let project = self.client.project()?.to_string();
         if self.docs.as_ref().is_none_or(|w| w.project() != project) {
-            let (_, ask) = (self.docs_ports)(&project);
-            self.docs = Some(docs::DocsPage::new(project, ask));
+            let (store, ask) = (self.docs_ports)(&project);
+            self.docs = Some(docs::DocsPage::new(project, store, ask));
         }
         self.docs.as_mut()
     }
@@ -6756,6 +6756,8 @@ impl ShellState {
                     match m.kind {
                         MouseEventKind::ScrollUp => page.scroll_by(-3),
                         MouseEventKind::ScrollDown => page.scroll_by(3),
+                        // The first run's choices, fields and buttons.
+                        MouseEventKind::Down(MouseButton::Left) => page.click_setup(m.column, m.row),
                         _ => {}
                     }
                 }
