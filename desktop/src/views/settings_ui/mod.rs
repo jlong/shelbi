@@ -98,7 +98,8 @@ pub const MENU_BUTTON: f32 = 24.0;
 // ---- A page with an aside (Terminal's preview) ------------------------------
 
 /// The content's widest on a page whose aside (`Page::aside`) sits beside its
-/// sections: the header spans it, the sections and the aside share it.
+/// sections: the left column (the header over the sections) and the aside
+/// share it.
 pub const WIDE_MAX_W: f32 = 1440.0;
 /// The sections' column's least width beside an aside: a row's
 /// description keeps to its two lines beside its control (the Option key's

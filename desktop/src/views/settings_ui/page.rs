@@ -20,23 +20,21 @@
 //!
 //! A page with an [`aside`](Page::aside) (the Terminal page's preview)
 //! keeps its header and the aside in place while only the sections scroll.
-//! Where the main area fits both, the aside is a column beside the sections
-//! under its own title, as tall as the main area leaves it; the header
-//! spans both columns:
+//! Where the main area fits both, the header tops the left column, over
+//! the sections, and the aside (untitled) is the right column, from the
+//! header's top to 40 above the main area's foot:
 //!
 //! ```text
 //!  ┌──────────────── content, max 1440, ≥ 40 each side ────────────────┐
-//!  │ Global                                                ✓ Saved  ⋯  │
-//!  │ Terminal                                                          │
-//!  │ Font, colors and keys for every terminal in Shelbi.               │
-//!  │                              ↕ 32                                 │
-//!  │ ┌ sections, ≥ 520, scroll ──────┐ ↔ 40 ┌ aside, 60%, ≥ 480 ──────┐ │
-//!  │ │ Font                          │      │ Preview                 │ │
-//!  │ │ ┌───────────────────────────┐ │      │ ┌─────────────────────┐ │ │
-//!  │ │ │ …                         │ │      │ │ held while the      │ │ │
-//!  │ └───────────────────────────────┘      │ │ sections scroll     │ │ │
-//!  │                                        │ └─────────────────────┘ │ │
-//!  │                                        └─────────────────────────┘ │
+//!  │ ┌ left, ≥ 520 ──────────────────┐ ↔ 40 ┌ aside, 60%, ≥ 480 ──────┐ │
+//!  │ │ Global              ✓ Saved ⋯ │      │ ┌─────────────────────┐ │ │
+//!  │ │ Terminal                      │      │ │                     │ │ │
+//!  │ │ Font, colors and keys for …   │      │ │ held while the      │ │ │
+//!  │ │              ↕ 32             │      │ │ sections scroll     │ │ │
+//!  │ │ ┌ sections, scroll ─────────┐ │      │ │                     │ │ │
+//!  │ │ │ Font                      │ │      │ │                     │ │ │
+//!  │ │ │ …                         │ │      │ └─────────────────────┘ │ │
+//!  │ └─┴───────────────────────────┴─┘      └─────────────────────────┘ │
 //!  └───────────────────────────────────────────────────────────────────┘
 //!                                                                  ↓ 40
 //! ```
@@ -52,9 +50,8 @@ use gpui::{
     canvas, div, prelude::*, px, AnyElement, App, Div, ScrollHandle, SharedString, Stateful, Window,
 };
 
-use super::section::section_title;
 use super::{
-    aside_width, ASIDE_GAP, ASIDE_PAD_BOTTOM, CALLOUT_GAP, SECTION_HEAD_GAP, WIDE_MAX_W, DESCRIPTION_MAX_W, EYEBROW_H, EYEBROW_TITLE_GAP, HEADER_ACTION_GAP, HEADER_GAP, MENU_BUTTON,
+    aside_width, ASIDE_GAP, ASIDE_PAD_BOTTOM, CALLOUT_GAP, WIDE_MAX_W, DESCRIPTION_MAX_W, EYEBROW_H, EYEBROW_TITLE_GAP, HEADER_ACTION_GAP, HEADER_GAP, MENU_BUTTON,
     PAGE_MAX_W, PAGE_PAD_BOTTOM, PAGE_PAD_TOP, PAGE_PAD_X, SECTION_GAP, TITLE_DESCRIPTION_GAP,
 };
 use crate::assets::icons;
@@ -120,10 +117,9 @@ impl PageWidth {
     }
 }
 
-/// A page's aside: its title, the element, its height when pinned in one
-/// column, and the page's width.
+/// A page's aside: the element, its height when pinned in one column, and
+/// the page's width.
 struct Aside {
-    title: SharedString,
     element: AnyElement,
     pinned_h: f32,
     width: PageWidth,
@@ -186,19 +182,18 @@ impl Page {
     /// too); `element` fills the box the page gives it. The page draws
     /// blank until it has painted once and knows its width. Where the main area
     /// fits both columns ([`aside_width`], read from `width`) it's the right
-    /// column under `title`, as tall as the main area leaves it
-    /// (`{id}-aside`, its title `{id}-aside-title`); under that it's pinned
-    /// under the header (and its callouts), `pinned_h` tall and untitled
-    /// (`{id}-pinned`). The scrolling part is `{id}-scroll` either way.
+    /// column, from the header's top (the header and its callouts top the
+    /// left one, over the sections) to 40 above the main area's foot
+    /// (`{id}-aside`); under that it's pinned under the header (and its
+    /// callouts), `pinned_h` tall (`{id}-pinned`). Untitled either way. The
+    /// scrolling part is `{id}-scroll` either way.
     pub fn aside(
         mut self,
-        title: impl Into<SharedString>,
         element: impl IntoElement,
         pinned_h: f32,
         width: &PageWidth,
     ) -> Self {
         self.aside = Some(Aside {
-            title: title.into(),
             element: element.into_any_element(),
             pinned_h,
             width: width.clone(),
@@ -356,51 +351,54 @@ impl RenderOnce for Page {
             };
 
             if let Some(aside_w) = aside_width(main_w) {
-                // Two columns: the header (and its callouts) spans both;
-                // the sections scroll in the left one, slipping out of
-                // sight a header's gap under it (as they slide under the
-                // aside's foot in one column), and the aside holds the
-                // right one's height.
+                // Two columns: the header (and its callouts) tops the left
+                // one, over the sections, which scroll under it, slipping
+                // out of sight a header's gap below it (as they slide under
+                // the aside's foot in one column). The aside, untitled,
+                // holds the right one from the header's top to 40 above the
+                // main area's foot.
                 let top = div()
                     .debug_selector(selector(sel("column")))
                     .flex()
                     .flex_col()
+                    .flex_none()
                     .gap(px(HEADER_GAP))
-                    .w_full()
-                    .max_w(px(WIDE_MAX_W))
                     .child(header)
                     .children(callouts);
-                let left = scroller
+                let left = div()
+                    .flex()
+                    .flex_col()
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .child(div().pb(px(PAGE_PAD_BOTTOM)).child(sections));
+                    .child(top)
+                    .child(
+                        scroller
+                            .flex_1()
+                            .mt(px(HEADER_GAP))
+                            .child(div().pb(px(PAGE_PAD_BOTTOM)).child(sections)),
+                    );
                 let right = div()
                     .debug_selector(selector(sel("aside")))
                     .flex()
-                    .flex_col()
                     .flex_none()
                     .w(px(aside_w))
                     .h_full()
-                    .gap(px(SECTION_HEAD_GAP))
                     .pb(px(ASIDE_PAD_BOTTOM))
-                    .child(section_title(sel("aside-title"), aside.title, &theme))
-                    .child(div().flex().flex_1().min_h_0().child(aside.element));
-                return root
-                    .child(centered(div()).flex_none().pt(px(PAGE_PAD_TOP)).child(top))
-                    .child(
-                        centered(div()).flex_1().min_h_0().pt(px(HEADER_GAP)).child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .w_full()
-                                .max_w(px(WIDE_MAX_W))
-                                .h_full()
-                                .gap(px(ASIDE_GAP))
-                                .child(left)
-                                .child(right),
-                        ),
-                    );
+                    .child(aside.element);
+                return root.child(
+                    centered(div()).flex_1().min_h_0().pt(px(PAGE_PAD_TOP)).child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .w_full()
+                            .max_w(px(WIDE_MAX_W))
+                            .h_full()
+                            .gap(px(ASIDE_GAP))
+                            .child(left)
+                            .child(right),
+                    ),
+                );
             }
 
             // One column: the header, the callouts and the aside stay; the
