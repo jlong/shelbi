@@ -923,7 +923,7 @@ impl Render for KeybindingsPage {
 fn columns() -> Vec<Column> {
     vec![
         Column::name(ACTION_KEY, "Action").sortable(),
-        Column::fixed(SHORTCUTS_KEY, "Shortcuts", SHORTCUTS_W).right(),
+        Column::fixed(SHORTCUTS_KEY, "Shortcuts", SHORTCUTS_W).right().wraps_as_control(),
     ]
 }
 

@@ -31,8 +31,8 @@
 //!   the page, a letter jumps to the next row whose name starts with it.
 //! - **Narrow**: under 640 the table keeps its name and action columns; the
 //!   other columns wrap under the name as `Small` `muted` "Runner: Claude
-//!   Code" lines (a control cell, `Cell::Element`, as its heading and the
-//!   control itself, so it stays usable). It never scrolls sideways.
+//!   Code" lines (a column marked `wraps_as_control`, as its heading and
+//!   the control itself, so it stays usable). It never scrolls sideways.
 //! - **States**: loading (three skeleton rows, after 150ms), empty (icon,
 //!   line, hint, action), failed (a callout with Retry).
 //! - **Reorder** (Statuses): a `BARS_2` handle on hover at the far left; the
@@ -146,17 +146,27 @@ pub struct Column {
     pub width: Width,
     pub align: Align,
     pub sortable: bool,
+    /// Narrow, its cells (controls) wrap under the name as themselves
+    /// rather than as a line of text ([`Column::wraps_as_control`]).
+    pub control: bool,
 }
 
 impl Column {
     /// The `Name` column: grows, left.
     pub fn name(key: &'static str, heading: &'static str) -> Column {
-        Column { key: SortKey(key), heading, width: Width::Grow, align: Align::Left, sortable: false }
+        Column { key: SortKey(key), heading, width: Width::Grow, align: Align::Left, sortable: false, control: false }
     }
 
     /// A fixed column, left.
     pub fn fixed(key: &'static str, heading: &'static str, width: f32) -> Column {
-        Column { key: SortKey(key), heading, width: Width::Fixed(width), align: Align::Left, sortable: false }
+        Column {
+            key: SortKey(key),
+            heading,
+            width: Width::Fixed(width),
+            align: Align::Left,
+            sortable: false,
+            control: false,
+        }
     }
 
     /// Right-aligned (`Number`, `Keys`).
@@ -167,6 +177,13 @@ impl Column {
     /// Its heading sorts the table.
     pub fn sortable(self) -> Column {
         Column { sortable: true, ..self }
+    }
+
+    /// Its cells are controls (`Cell::Element`: keycaps, a quiet Select):
+    /// under [`NARROW_W`] they wrap under the name as the control itself,
+    /// so it stays usable, not as a line of text.
+    pub fn wraps_as_control(self) -> Column {
+        Column { control: true, ..self }
     }
 }
 
@@ -294,7 +311,8 @@ pub enum Cell {
     /// "None" in `muted`.
     Empty,
     /// A control (a quiet Select or text field, keycaps), with the text it
-    /// sorts by. Narrow, it wraps under the name as itself, not as text.
+    /// sorts by and wraps as when narrow (or, in a column marked
+    /// `wraps_as_control`, the control itself).
     Element { element: AnyElement, text: SharedString },
 }
 
@@ -1254,15 +1272,16 @@ fn render_row(
     for ((ix, column), width) in layout.shown.iter().zip(&layout.widths) {
         let cell = cells.get_mut(*ix).and_then(Option::take).unwrap_or(Cell::Empty);
         let content = if layout.narrow {
-            // A control (a quiet Select, the keycaps) wraps as itself, so
-            // it stays usable; every other cell as a line of text.
+            // A control column's cell (a quiet Select, the keycaps) wraps
+            // as itself, so it stays usable; every other cell as a line of
+            // text.
             let lines: Vec<AnyElement> = layout
                 .wrapped
                 .iter()
                 .filter_map(|(i, c)| {
                     let wrapped = cells.get_mut(*i)?;
                     match wrapped.take() {
-                        Some(Cell::Element { element, .. }) => Some(wrapped_control(c, element, theme)),
+                        Some(Cell::Element { element, .. }) if c.control => Some(wrapped_control(c, element, theme)),
                         other => {
                             *wrapped = other;
                             wrapped.as_ref().map(|cell| wrapped_line(c, cell, theme))
@@ -1325,7 +1344,7 @@ fn wrapped_line(column: &Column, cell: &Cell, theme: &Theme) -> AnyElement {
         .into_any_element()
 }
 
-/// A wrapped column holding a control (`Cell::Element`): its heading, as a
+/// A wrapped control column's cell (`Cell::Element`): its heading, as a
 /// wrapped line's, then the control itself rather than its text, so a quiet
 /// Select or a keycap still takes a click under the name.
 fn wrapped_control(column: &Column, element: AnyElement, theme: &Theme) -> AnyElement {
@@ -2432,7 +2451,10 @@ mod tests {
                 .into_any_element();
             let table = Table::new(
                 &self.state,
-                vec![Column::name("action", "Action"), Column::fixed("shortcuts", "Shortcuts", 240.0).right()],
+                vec![
+                    Column::name("action", "Action"),
+                    Column::fixed("shortcuts", "Shortcuts", 240.0).right().wraps_as_control(),
+                ],
             )
             .rows(vec![Row::new(
                 "palette",
