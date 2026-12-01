@@ -110,9 +110,10 @@ mod consts {
         true
     }
 
+    /// The label and the readout say what the slider does.
     #[cfg_attr(test, allow(dead_code))]
-    pub fn blur_help() -> &'static str {
-        super::MAC_HELP
+    pub fn blur_help() -> Option<&'static str> {
+        None
     }
 
     /// The window server always blurs at the radius asked for.
@@ -125,8 +126,11 @@ mod consts {
 
     /// Why the windows are opaque, while [`super::reduce_transparency`]
     /// holds them so.
-    pub fn opaque_note() -> &'static str {
-        "Reduce Transparency is on (System Settings ▸ Accessibility ▸ Display), so windows are opaque."
+    pub fn opaque_note() -> (&'static str, Option<&'static str>) {
+        (
+            "Reduce Transparency is on, so windows are opaque.",
+            Some("System Settings ▸ Accessibility ▸ Display."),
+        )
     }
 }
 
@@ -187,8 +191,8 @@ mod imp {
     }
 
     #[cfg_attr(test, allow(dead_code))]
-    pub fn blur_help() -> &'static str {
-        super::HYPRLAND_HELP
+    pub fn blur_help() -> Option<&'static str> {
+        Some(super::HYPRLAND_HELP)
     }
 
     /// Hyprland's global blur (`decoration:blur:enabled`) is off, so no
@@ -209,11 +213,11 @@ mod consts {
 
     /// Why the windows are opaque, while [`super::reduce_transparency`]
     /// holds them so.
-    pub fn opaque_note() -> &'static str {
+    pub fn opaque_note() -> (&'static str, Option<&'static str>) {
         if super::imp::translucency_supported() {
-            "Your desktop asks for high contrast, so windows are opaque."
+            ("Your desktop asks for high contrast, so windows are opaque.", None)
         } else {
-            "Transparency needs a Wayland session, so windows are opaque."
+            ("Transparency needs a Wayland session, so windows are opaque.", None)
         }
     }
 }
@@ -231,7 +235,7 @@ pub use consts::opaque_note;
 
 /// Whether the compositor's blur is off for every window (Hyprland's
 /// `decoration:blur:enabled`): Settings shows Background blur disabled,
-/// with [`BLUR_OFF_HELP`]. Never on macOS.
+/// with [`BLUR_OFF_NOTE`]. Never on macOS.
 pub use consts::compositor_blur_off;
 
 /// Send on `changed` whenever [`compositor_blur_off`] may have changed (a
@@ -254,31 +258,25 @@ pub fn radius_adjustable() -> bool {
     }
 }
 
-/// Background blur's helper on macOS.
-#[cfg_attr(all(not(test), not(target_os = "macos")), allow(dead_code))]
-const MAC_HELP: &str = "Blurs what shows through. 0 is a clear see-through.";
-
-/// Background blur's helper under Hyprland, with its blur on.
+/// Background blur's description under Hyprland, with its blur on (on
+/// macOS it has none: the label and the readout say it).
 #[cfg_attr(all(not(test), target_os = "macos"), allow(dead_code))]
-pub const HYPRLAND_HELP: &str =
-    "Blurs what shows through, at Hyprland's blur size (decoration:blur:size). 0 is a clear see-through.";
+pub const HYPRLAND_HELP: &str = "Uses Hyprland's blur size.";
 
-/// Background blur's helper while Hyprland's global blur is off (the slider
-/// is disabled).
-pub const BLUR_OFF_HELP: &str = "Hyprland's global blur setting (decoration:blur:enabled) is off, so no window \
-     blurs. Turn it on in your Hyprland config, or with Omarchy's glassy mode: \
-     omarchy hyprland window transparency glassy.";
+/// The callout under General's Appearance card while Hyprland's global blur
+/// is off (the slider is disabled): what's wrong, and how to turn it on.
+/// The user types these, so the key and the command stay.
+pub const BLUR_OFF_NOTE: (&str, &str) = (
+    "Hyprland's blur is off, so windows don't blur.",
+    "Turn on decoration:blur:enabled, or run omarchy hyprland window transparency glassy.",
+);
 
-/// Background blur's helper: what the slider does here (with the
-/// compositor's blur on).
-pub fn blur_help() -> &'static str {
+/// Background blur's description: what the slider does here (with the
+/// compositor's blur on), if the label doesn't say it.
+pub fn blur_help() -> Option<&'static str> {
     #[cfg(test)]
     {
-        if TEST_HYPRLAND.with(|h| h.get()) {
-            HYPRLAND_HELP
-        } else {
-            MAC_HELP
-        }
+        TEST_HYPRLAND.with(|h| h.get()).then_some(HYPRLAND_HELP)
     }
     #[cfg(not(test))]
     {

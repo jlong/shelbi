@@ -21,7 +21,11 @@
 //! outlines (the board's collapsed column label).
 //!
 //! [`controls`] holds the Figma form components (segmented control,
-//! labeled control, textbox, picker, checkbox) every form composes.
+//! labeled control, textbox, picker, checkbox) every form composes, and the
+//! Settings redesign's controls (the field treatment, the switch row, the
+//! number, path and color fields, keycaps). [`select`] is the Select every
+//! pick-from-a-list uses, [`option_list`] the radio cards, and
+//! [`middle_truncate`] a path cut in the middle to fit.
 //!
 //! [`clocked_animation`] is gpui's one-shot animation on the executor's clock,
 //! for a motion a test has to stop at an exact point.
@@ -40,9 +44,12 @@ pub mod clamped_text;
 pub mod clocked_animation;
 pub mod controls;
 pub mod exact_text;
+pub mod middle_truncate;
+pub mod option_list;
 pub mod placed;
 pub mod progress_bar;
 pub mod rotated_text;
+pub mod select;
 pub mod spinner;
 pub mod terminal;
 pub mod window_drag;

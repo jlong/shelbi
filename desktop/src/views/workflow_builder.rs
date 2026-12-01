@@ -47,8 +47,11 @@ use shelbi_core::{Owner, StatusCategory, TransitionAction, WorkflowStatus};
 
 use super::task_panel;
 use super::workflow_builder_state::{action_drop, action_step, move_action, ActionList, Removal, Selection};
-use super::workflow_editor::{Menu, WorkflowEditor};
-use super::workflow_editor_state::{action_label, owner_label, Change, EditorState, Field, ACTIONS, RUN_SCRIPT};
+use super::settings_ui::{ERROR_ICON, ERROR_ICON_GAP, STACK_GAP};
+use super::workflow_editor::{stacked_text, Menu, WorkflowEditor};
+use super::workflow_editor_state::{
+    action_label, owner_label, Change, EditorState, Field, ACTIONS, ALL_STATUSES_ADDED, RUN_SCRIPT, TAGS_PLACEHOLDER,
+};
 use super::workflow_graph::{
     route_to_pointer, Edge, EdgeKind, Graph, Label, LabelAt, Pt, Rect, Side, HANDLE_D, HANDLE_HIT, HANDLE_HOT_D, LABEL_LINE_H, LABEL_PAD,
     ZOOMS,
@@ -82,8 +85,8 @@ const CLICK_SLOP: f32 = 3.0;
 const SCROLL_ZOOM: f32 = 0.01;
 
 /// The canvas's hint over the graph, and the toolbar's.
-const HINT: &str = "Hover over a status, then drag a handle to add a transition.";
-const DRAW_HINT: &str = "Choose a destination for the new transition.";
+const HINT: &str = "Drag from a status’s handle to add a transition.";
+const DRAW_HINT: &str = "Choose where the transition goes.";
 
 /// An action row being dragged by its handle.
 #[derive(Debug, Clone)]
@@ -565,29 +568,35 @@ fn picker(id: impl Into<SharedString>, label: impl Into<SharedString>, icon: Opt
         .child(style::dropdown_slot(size, theme.button_icon))
 }
 
-/// A labeled control in the inspector: Base label, 6pt, the control, the
-/// helper under it.
+/// A labeled control in the inspector: a stacked setting row (the label
+/// over its description, the control 12 under them, the row's width).
 fn labeled(label: &'static str, control: impl IntoElement, help: Option<&'static str>, theme: &Theme) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(6.0))
+        .gap(px(STACK_GAP))
         .w_full()
-        .child(div().type_style(Type::Base).text_color(theme.text_loud).child(label))
+        .child(stacked_text(label, help, theme))
         .child(control)
-        .children(help.map(|h| div().type_style(Type::XSmall).text_color(theme.form_hint).child(h)))
 }
 
 fn rule(theme: &Theme) -> Div {
     div().flex_none().h(px(1.0)).w_full().bg(theme.divider)
 }
 
+/// An error in the inspector: `Small`, `error`, after the warning icon, as a
+/// setting row's error line draws.
 fn error_line(selector: &'static str, text: &str, theme: &Theme) -> Div {
     div()
         .debug_selector(move || selector.into())
-        .type_style(Type::XSmall)
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(ERROR_ICON_GAP))
+        .type_style(Type::Small)
         .text_color(theme.error)
-        .child(text.to_string())
+        .child(heroicon(icons::EXCLAMATION_TRIANGLE).flex_none().size(px(ERROR_ICON)).text_color(theme.error))
+        .child(div().flex_1().min_w_0().child(text.to_string()))
 }
 
 /// A line drawn on the canvas.
@@ -678,7 +687,7 @@ impl WorkflowEditor {
         let add_status = self.dropdown(
             Menu::BuilderAddStatus,
             "builder-add-status-menu",
-            base_button("builder-add-status", Some(icons::PLUS), "Add status", ButtonKind::Secondary, theme),
+            small_button("builder-add-status", Some(icons::PLUS), "Add status", ButtonKind::Secondary, theme),
             |cx| {
                 let theme = *cx.global::<Theme>();
                 if addable.is_empty() {
@@ -687,8 +696,8 @@ impl WorkflowEditor {
                         .px_2()
                         .py(px(6.0))
                         .type_style(Type::Small)
-                        .text_color(theme.form_hint)
-                        .child("Every project status is in this workflow. Manage project statuses in Form adds more.")
+                        .text_color(theme.muted)
+                        .child(ALL_STATUSES_ADDED)
                         .into_any_element()];
                 }
                 addable
@@ -706,7 +715,7 @@ impl WorkflowEditor {
             240.0,
             cx,
         );
-        let add_transition = base_button("builder-add-transition", Some(icons::PLUS), "Add transition", ButtonKind::Secondary, theme)
+        let add_transition = small_button("builder-add-transition", Some(icons::PLUS), "Add transition", ButtonKind::Secondary, theme)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.start_transition(cx)));
         let fit = small_button("builder-fit", None, "Fit", ButtonKind::Secondary, theme)
             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.fit(cx)));
@@ -745,9 +754,9 @@ impl WorkflowEditor {
             .flex_none()
             .items_center()
             .gap(px(12.0))
-            .h(px(ButtonSize::Base.height()))
+            .h(px(ButtonSize::Small.height()))
             .child(div().flex().flex_row().flex_none().gap(px(8.0)).child(add_status).child(add_transition))
-            .child(div().flex_none().type_style(Type::Small).text_color(theme.form_hint).child(HINT))
+            .child(div().flex_none().type_style(Type::Small).text_color(theme.muted).child(HINT))
             .child(div().flex_1())
             .child(div().flex().flex_row().flex_none().items_center().gap(px(8.0)).child(fit).child(zoom))
     }
@@ -1250,7 +1259,7 @@ impl WorkflowEditor {
             .flex()
             .flex_col()
             .gap(px(4.0))
-            .child(div().type_style(Type::Small).text_color(theme.form_hint).child("Category"))
+            .child(div().type_style(Type::Small).text_color(theme.muted).child("Category"))
             .child(
                 div()
                     .debug_selector(|| "builder-status-category".into())
@@ -1317,7 +1326,7 @@ impl WorkflowEditor {
             .w_full()
         };
         let tags = self.tags.get(&s.id).map(|(input, _)| {
-            self.text_field(input, format!("builder-tags-{}", s.id), Some("Any workspace".into()), false, window, cx)
+            self.text_field(input, format!("builder-tags-{}", s.id), Some(TAGS_PLACEHOLDER.into()), false, window, cx)
         });
         let is_initial = state.initial_status().is_some_and(|i| i.id == s.id);
         let set_initial = if is_initial {
@@ -1365,7 +1374,7 @@ impl WorkflowEditor {
             rule(theme).into_any_element(),
             labeled("Owner", owner, None, theme).into_any_element(),
             labeled("Agent", agent, None, theme).into_any_element(),
-            labeled("Workspace tags", div().w_full().children(tags), Some("Only workspaces with these tags."), theme).into_any_element(),
+            labeled("Workspace tags", div().w_full().children(tags), None, theme).into_any_element(),
             div()
                 .flex()
                 .flex_row()
@@ -1412,7 +1421,7 @@ impl WorkflowEditor {
             None => div()
                 .debug_selector(|| "builder-destination-none".into())
                 .type_style(Type::Base)
-                .text_color(theme.form_hint)
+                .text_color(theme.muted)
                 .child("None yet. Click or drop on a status.")
                 .into_any_element(),
         };
@@ -1422,11 +1431,11 @@ impl WorkflowEditor {
             labeled("From", from, None, theme).into_any_element(),
             div()
                 .type_style(Type::Base)
-                .text_color(theme.form_hint)
+                .text_color(theme.muted)
                 .child("Drop the connection on a status node to choose where this transition goes.")
                 .into_any_element(),
             rule(theme).into_any_element(),
-            div().type_style(Type::SmallMedium).text_color(theme.form_hint).child("Destination").into_any_element(),
+            div().type_style(Type::SmallMedium).text_color(theme.muted).child("Destination").into_any_element(),
             div().flex().flex_row().child(destination).into_any_element(),
             div().flex().flex_row().child(cancel).into_any_element(),
         ]
@@ -1577,7 +1586,7 @@ impl WorkflowEditor {
             .child(
                 div()
                     .type_style(Type::Small)
-                    .text_color(theme.form_hint)
+                    .text_color(theme.muted)
                     .child(format!("Run in this order when a task moves from {from} to {to}.")),
             )
             .children(rows)
@@ -1725,8 +1734,8 @@ impl WorkflowEditor {
                 div()
                     .debug_selector(|| "builder-transition-added".into())
                     .type_style(Type::Small)
-                    .text_color(theme.form_hint)
-                    .child("Transition added. Save changes to apply it to this project.")
+                    .text_color(theme.muted)
+                    .child("Added. Save changes to keep it.")
                     .into_any_element(),
             );
         }

@@ -54,10 +54,11 @@ use gpui::{
     MouseUpEvent, Pixels, SharedString, Stateful, Window,
 };
 
-use crate::assets::{check_mark, heroicon, Icon};
+use crate::assets::{check_mark, heroicon, icons, Icon};
+use crate::elements::terminal::metrics::PRIMARY_FAMILY as MONO_FAMILY;
 use crate::theme::motion::fill_layer;
 use crate::theme::style::{
-    button, focus_shadow, raised_drops, tooltip, ButtonKind, ButtonSize, Type, Typography, BUTTON_H,
+    self, button, focus_shadow, raised_drops, tooltip, ButtonKind, ButtonSize, Type, Typography, BUTTON_H,
 };
 use crate::theme::Theme;
 
@@ -71,7 +72,10 @@ pub const CONTROL_W: f32 = 400.0;
 pub const CONTROL_GAP: f32 = 8.0;
 
 /// A labeled control: `label`, then `control`, then `help` when given.
-/// Further lines (a warning under the helper) go in as children.
+/// Further lines (a warning under the helper) go in as children. Only the
+/// components sheet draws it now that the Settings pages use
+/// `settings_ui`'s rows.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
 pub fn labeled_control(
     label: impl Into<SharedString>,
     control: impl IntoElement,
@@ -296,6 +300,7 @@ pub fn textarea_frame(well: Div, focused: bool, theme: &Theme) -> Div {
 
 /// A picker: `textbox` (it grows) and `button` after it, [`CONTROL_W`]
 /// wide.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))] // The components sheet draws it.
 pub fn picker(textbox: impl IntoElement, button: impl IntoElement) -> Div {
     div()
         .relative()
@@ -311,6 +316,7 @@ pub fn picker(textbox: impl IntoElement, button: impl IntoElement) -> Div {
 
 /// A form's button (a picker's Browse): the Button component's Default
 /// style at the Base size. Hover and press fade to the stronger fills.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))] // The components sheet draws it.
 pub fn form_button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -465,10 +471,12 @@ pub fn checkbox(
 pub const CHOICE_IMAGE: f32 = 64.0;
 
 /// A picture to pick: `image` at [`CHOICE_IMAGE`] in a `theme.search` well
-/// 12px around it, `name` in its tooltip (no label under it: a picked
-/// label's heavier weight would widen the tile). Picked, the well is ringed
-/// in `check_fill` with the glow around it, both laid over it, so a picked
-/// tile and an unpicked one have the same bounds.
+/// 12px around it (its debug selector `id`), `name` under it (Small,
+/// `form_text`, `text_loud` when picked: the color changes, not the weight,
+/// so nothing widens), wrapping at the well's width. Picked, the well is
+/// ringed in `check_fill` with the glow around it, both laid over it, so a
+/// picked tile and an unpicked one have the same bounds. The tile (well and
+/// name) is `{id}-tile`, and takes the click.
 pub fn icon_choice(
     id: impl Into<SharedString>,
     image: Arc<Image>,
@@ -504,14 +512,27 @@ pub fn icon_choice(
             )
             .child(glow(RADIUS, theme.check_glow))
         });
+    let tile = SharedString::from(format!("{id}-tile"));
+    let tile_selector = tile.clone();
     div()
-        .id(id)
-        .debug_selector(move || selector.to_string())
+        .id(tile)
+        .debug_selector(move || tile_selector.to_string())
         .flex()
+        .flex_col()
         .flex_none()
+        .items_center()
+        .gap(px(8.0))
+        .w(px(CHOICE_IMAGE + 24.0))
         .cursor_pointer()
-        .tooltip(tooltip(name))
-        .child(well)
+        .child(div().debug_selector(move || selector.to_string()).flex().flex_none().child(well))
+        .child(
+            div()
+                .w_full()
+                .text_center()
+                .type_style(Type::Small)
+                .text_color(if selected { theme.text_loud } else { theme.form_text })
+                .child(name.into()),
+        )
 }
 
 /// A row of [`icon_choice`]s, 16px apart (room for a picked one's glow).
@@ -521,6 +542,7 @@ pub fn icon_choices() -> Div {
 
 /// A checkbox list: its [`checkbox`]es stacked 4px apart, 4px in from top
 /// and bottom, [`CONTROL_W`] wide.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))] // The components sheet draws it.
 pub fn checkbox_list() -> Div {
     div()
         .flex()
@@ -537,8 +559,10 @@ pub const THUMB: f32 = 16.0;
 const RAIL_H: f32 = 4.0;
 /// The slider's height: the thumb with its glow's room.
 const SLIDER_H: f32 = 24.0;
+/// The slider's track in a settings row.
+const TRACK_W: f32 = 200.0;
 /// The readout's column after the track.
-const READOUT_W: f32 = 44.0;
+const READOUT_W: f32 = 48.0;
 
 /// `value` moved `delta` along `range`, stopping at its ends.
 pub fn slider_step(value: i32, delta: i32, range: &RangeInclusive<i32>) -> i32 {
@@ -571,8 +595,8 @@ pub enum SliderEvent {
     Committed(i32),
 }
 
-/// A slider: a value in `range` along a track, its readout (the value and
-/// `unit`) after it, [`CONTROL_W`] wide.
+/// A slider: a value in `range` along a 200pt track, its readout (the value
+/// and `unit`, right-aligned Small in `form_text`, 48 wide) 12 after it.
 pub struct Slider {
     id: SharedString,
     value: i32,
@@ -820,7 +844,7 @@ impl Render for Slider {
             .flex_none()
             .items_center()
             .gap(px(12.0))
-            .w(px(CONTROL_W))
+            .w(px(TRACK_W + 12.0 + READOUT_W))
             .when(self.disabled, |d| d.opacity(0.4))
             .child(track)
             .child(
@@ -828,11 +852,497 @@ impl Render for Slider {
                     .flex_none()
                     .w(px(READOUT_W))
                     .text_right()
-                    .type_style(Type::Base)
+                    .type_style(Type::Small)
                     .text_color(theme.form_text)
                     .child(format!("{}{}", self.value, self.unit)),
             )
     }
+}
+
+// ---- the Settings controls (`Plans/desktop-settings-redesign.md`) ----------
+//
+// Every control in a settings row is 32 tall. A text field there takes the
+// **field** treatment instead of the black `textbox` well: the `toolbar`
+// tint as its fill and a 1px `input_border` edge, 6pt corners, the focus
+// ring unchanged (the glass mode's edged look made the default; no new
+// role). The Select is `elements::select`, the option list
+// `elements::option_list`.
+
+/// A text field in a settings row.
+pub const FIELD_W: f32 = 280.0;
+/// A number field, its unit inside it.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub const NUMBER_W: f32 = 96.0;
+/// A path field, its buttons inside it.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub const PATH_W: f32 = 320.0;
+/// A color field (the swatch and the hex).
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub const COLOR_W: f32 = 112.0;
+/// A color field's swatch.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub const SWATCH: f32 = 20.0;
+/// Between a stepper's field and its buttons, and between keycaps.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub const STEPPER_GAP: f32 = 4.0;
+/// The Settings switch's track and knob.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub const SWITCH_W: f32 = 32.0;
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub const SWITCH_H: f32 = 18.0;
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub const SWITCH_KNOB: f32 = 14.0;
+/// A keycap's height and least width.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub const KEYCAP_H: f32 = 24.0;
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub const KEYCAP_MIN_W: f32 = 32.0;
+
+/// The focus glow around a control with a 1px border of its own (an
+/// absolute child sits inside the border, so it steps out past it).
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+fn glow_past_border(radius: f32, color: Hsla) -> Div {
+    div()
+        .absolute()
+        .top(px(-4.0))
+        .left(px(-4.0))
+        .right(px(-4.0))
+        .bottom(px(-4.0))
+        .rounded(px(radius + 3.0))
+        .border(px(3.0))
+        .border_color(color)
+}
+
+/// The field treatment around `content`: 32pt, the `toolbar` tint in a 1px
+/// `edge`, 8pt in, Base in `form_text`, with `glow` around it while
+/// focused. The caller sets the width.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+fn field_frame(content: impl IntoElement, edge: Hsla, glow_color: Option<Hsla>, theme: &Theme) -> Div {
+    div()
+        .relative()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .gap(px(8.0))
+        .h(px(BUTTON_H))
+        .px(px(8.0))
+        .rounded(px(6.0))
+        .bg(theme.toolbar)
+        .border_1()
+        .border_color(edge)
+        .type_style(Type::Base)
+        .text_color(theme.form_text)
+        .child(content)
+        .children(glow_color.map(|color| glow_past_border(6.0, color)))
+}
+
+/// A settings text field around `content` (an `Input` with its appearance
+/// off, or the text itself): the field treatment, its edge the focus ring
+/// with the glow around it while `focused`.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub fn field(content: impl IntoElement, focused: bool, theme: &Theme) -> Div {
+    let edge = if focused { theme.focus_ring } else { theme.input_border };
+    field_frame(content, edge, focused.then_some(theme.focus_glow), theme)
+}
+
+/// A [`field`] holding a value it won't take: the `error` edge, and its
+/// glow while focused (the row's error line says why).
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub fn invalid_field(content: impl IntoElement, focused: bool, theme: &Theme) -> Div {
+    field_frame(content, theme.error, focused.then(|| theme.error.opacity(0.3)), theme)
+}
+
+/// A multi-line [`field`] around `well` (the caller's inset, type and
+/// content): the same fill, edge and focus, as tall as its content.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub fn field_area(well: Div, focused: bool, theme: &Theme) -> Div {
+    let edge = if focused { theme.focus_ring } else { theme.input_border };
+    div()
+        .relative()
+        .flex()
+        .flex_row()
+        .rounded(px(6.0))
+        .bg(theme.toolbar)
+        .border_1()
+        .border_color(edge)
+        .child(well.flex_1().min_w_0())
+        .children(focused.then(|| glow_past_border(6.0, theme.focus_glow)))
+}
+
+/// `el` in the monospace face Settings sets code in (branch names,
+/// `owner/repo`, IDs, commands, hex colors): the terminal's face at 13 /
+/// 18.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub fn mono<E: Styled>(el: E) -> E {
+    el.font_family(MONO_FAMILY).text_size(px(13.0)).line_height(px(18.0))
+}
+
+/// A number field around `content`: a [`field`] [`NUMBER_W`] wide with
+/// `unit` inside it on the right (Small, `muted`: "sec", "pt").
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub fn number_field(
+    content: impl IntoElement,
+    unit: impl Into<SharedString>,
+    focused: bool,
+    invalid: bool,
+    theme: &Theme,
+) -> Div {
+    let content = div()
+        .flex()
+        .flex_row()
+        .flex_1()
+        .min_w_0()
+        .items_center()
+        .gap(px(4.0))
+        .child(div().flex_1().min_w_0().child(content))
+        .child(div().flex_none().type_style(Type::Small).text_color(theme.muted).child(unit.into()));
+    let frame = if invalid {
+        invalid_field(content, focused, theme)
+    } else {
+        field(content, focused, theme)
+    };
+    frame.w(px(NUMBER_W))
+}
+
+/// What ↑ / ↓ move a number field by: 1, or 10 with ⇧. `None` for any
+/// other key.
+pub fn number_step(key: &str, shift: bool) -> Option<i64> {
+    let by = if shift { 10 } else { 1 };
+    match key {
+        "up" => Some(by),
+        "down" => Some(-by),
+        _ => None,
+    }
+}
+
+/// A stepper: `field` (a [`number_field`]), then `down` and `up` (32pt
+/// icon buttons), 4 apart.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub fn stepper(field: impl IntoElement, down: impl IntoElement, up: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .gap(px(STEPPER_GAP))
+        .child(field)
+        .child(down)
+        .child(up)
+}
+
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+type ClickFn = Rc<dyn Fn(&gpui::ClickEvent, &mut Window, &mut App)>;
+
+/// A path field `id` showing `path`: see [`PathField`].
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub fn path_field(id: impl Into<SharedString>, path: Option<SharedString>, theme: &Theme) -> PathField {
+    PathField {
+        id: id.into(),
+        path,
+        missing: "Not found".into(),
+        choose: None,
+        reset: None,
+        reset_tooltip: None,
+        reset_id: None,
+        choose_id: None,
+        disabled: false,
+        theme: *theme,
+    }
+}
+
+/// A read-only path in a [`PATH_W`] row: the field (it grows) holding the
+/// path middle-truncated (`/Users/jlong/…/wt/charlie`), the whole of it in a
+/// tooltip; while the path is overridden a 24pt `ARROW_UTURN_LEFT` reset
+/// inside the field's right edge; then a Small `Secondary` "Choose…". With
+/// no path the field reads its `missing` text in `error`. Parts:
+/// `{id}-field`, `{id}-reset`, `{id}-choose`.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+#[derive(IntoElement)]
+pub struct PathField {
+    id: SharedString,
+    path: Option<SharedString>,
+    missing: SharedString,
+    choose: Option<ClickFn>,
+    reset: Option<ClickFn>,
+    reset_tooltip: Option<SharedString>,
+    reset_id: Option<SharedString>,
+    choose_id: Option<SharedString>,
+    disabled: bool,
+    theme: Theme,
+}
+
+impl PathField {
+    /// What Choose… runs.
+    pub fn on_choose(mut self, f: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static) -> Self {
+        self.choose = Some(Rc::new(f));
+        self
+    }
+
+    /// Show the reset (the path is overridden), with what it runs and its
+    /// tooltip.
+    pub fn on_reset(
+        mut self,
+        tooltip: impl Into<SharedString>,
+        f: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.reset = Some(Rc::new(f));
+        self.reset_tooltip = Some(tooltip.into());
+        self
+    }
+
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// Name the reset and Choose… buttons `reset` and `choose` rather than
+    /// `{id}-reset` and `{id}-choose` (a page keeping the selectors its
+    /// tests already use).
+    pub fn part_selectors(mut self, reset: impl Into<SharedString>, choose: impl Into<SharedString>) -> Self {
+        self.reset_id = Some(reset.into());
+        self.choose_id = Some(choose.into());
+        self
+    }
+}
+
+impl RenderOnce for PathField {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        let theme = self.theme;
+        let id = self.id;
+        let part = |name: &str| SharedString::from(format!("{id}-{name}"));
+        let value = match &self.path {
+            Some(path) => div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .child(crate::elements::middle_truncate::middle_truncate(path.clone())),
+            None => div().flex_1().min_w_0().truncate().text_color(theme.error).child(self.missing),
+        };
+        let reset = self.reset.filter(|_| !self.disabled).map(|on_reset| {
+            let tip = self.reset_tooltip.clone().unwrap_or_default();
+            style::icon_button(self.reset_id.clone().unwrap_or_else(|| part("reset")), icons::ARROW_UTURN_LEFT, style::IconButtonSize::Small, false, &theme)
+                .tooltip(tooltip(tip))
+                .on_click(move |e, window, cx| on_reset(e, window, cx))
+        });
+        let field_id = part("field");
+        let field_selector = field_id.clone();
+        let mut frame = field(value, false, &theme).flex_1().min_w_0().when(reset.is_some(), |d| d.pr(px(4.0)));
+        frame = frame.children(reset);
+        let frame = frame
+            .id(field_id)
+            .debug_selector(move || field_selector.to_string())
+            .when_some(self.path.clone(), |d, path| d.tooltip(tooltip(path)));
+        let choose_id = self.choose_id.clone().unwrap_or_else(|| part("choose"));
+        let choose = if self.disabled {
+            style::disabled_button(choose_id, "Choose…", ButtonKind::Secondary, ButtonSize::Small, &theme)
+        } else {
+            let on_choose = self.choose;
+            button(choose_id, "Choose…", ButtonKind::Secondary, ButtonSize::Small, false, &theme)
+                .when_some(on_choose, |d, f| d.on_click(move |e, window, cx| f(e, window, cx)))
+        };
+        let selector = id.clone();
+        div()
+            .debug_selector(move || selector.to_string())
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap(px(CONTROL_GAP))
+            .w(px(PATH_W))
+            .when(self.disabled, |d| d.opacity(0.4))
+            .child(frame)
+            .child(choose.whitespace_nowrap())
+    }
+}
+
+/// A color field `id`: a [`SWATCH`] of `color` (an empty one, ringed, for a
+/// value that isn't a color) inside the left of a [`COLOR_W`] field holding
+/// `content` (the hex, an `Input`) in [`mono`], `focused` while that field
+/// has the keyboard. A click on the swatch moves the keyboard to `focus`
+/// (the hex's field): there is no color wheel.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub fn color_field(
+    id: impl Into<SharedString>,
+    color: Option<Hsla>,
+    content: impl IntoElement,
+    focus: &FocusHandle,
+    focused: bool,
+    invalid: bool,
+    theme: &Theme,
+) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    let to_field = focus.clone();
+    let swatch_id = SharedString::from(format!("{id}-swatch"));
+    let swatch_selector = swatch_id.clone();
+    let swatch = div()
+        .id(swatch_id)
+        .debug_selector(move || swatch_selector.to_string())
+        .flex_none()
+        .size(px(SWATCH))
+        .rounded(px(4.0))
+        .border_1()
+        .border_color(theme.ring)
+        .when_some(color, |d, c| d.bg(c))
+        .cursor_pointer()
+        .on_click(move |_, window, cx| window.focus(&to_field, cx));
+    let content = mono(div().flex_1().min_w_0().child(content));
+    let inner = div().flex().flex_row().flex_1().min_w_0().items_center().gap(px(6.0)).child(swatch).child(content);
+    let frame = if invalid {
+        invalid_field(inner, focused, theme)
+    } else {
+        field(inner, focused, theme)
+    };
+    let selector = id.clone();
+    frame.pl(px(6.0)).w(px(COLOR_W)).id(id).debug_selector(move || selector.to_string())
+}
+
+/// The Settings switch `id`: a 32 × 18 track with a 14pt `text_on_color`
+/// knob 2pt in (with the raised drops, so it reads on Light's pale track),
+/// left on `background_hover` (hovering `background_active` with its row,
+/// `hover_group`) inside a 1px
+/// `button_icon` edge that reads at rest, right on `check_fill`.
+/// `focused`, the ring goes round the track. Its debug selector is
+/// `{id}-on` or `{id}-off`. (The New task dialog and the Connect flow keep
+/// [`switch`], the Figma component's 36 × 22.)
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub fn settings_switch(
+    id: impl Into<SharedString>,
+    on: bool,
+    focused: bool,
+    hover_group: Option<SharedString>,
+    theme: &Theme,
+) -> Div {
+    const INSET: f32 = (SWITCH_H - SWITCH_KNOB) / 2.0;
+    let id: SharedString = id.into();
+    let selector = format!("{id}-{}", if on { "on" } else { "off" });
+    // Off, one step past the Default control fill (`background_hover`,
+    // hovering `background_active`): on Light's `background` the white
+    // knob vanished, so the switch read as an empty pill.
+    let track = if on { theme.check_fill } else { theme.background_hover };
+    let hover = theme.background_active;
+    div()
+        .debug_selector(move || selector)
+        .relative()
+        .flex_none()
+        .w(px(SWITCH_W))
+        .h(px(SWITCH_H))
+        .rounded_full()
+        .bg(track)
+        .when_some(hover_group.filter(|_| !on), |d, group| d.group_hover(group, move |s| s.bg(hover)))
+        // Off, the track's edge is what reads at rest: `button_icon` (the
+        // Default button's icon gray) is the faintest role at 3:1 or more
+        // against the canvas in both themes (the dividers and the hover
+        // fill reach 1.9 at most). Laid over the track, so the knob
+        // doesn't move.
+        .when(!on, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(theme.button_icon),
+            )
+        })
+        .child(
+            div()
+                .absolute()
+                .top(px(INSET))
+                .left(px(if on { SWITCH_W - SWITCH_KNOB - INSET } else { INSET }))
+                .size(px(SWITCH_KNOB))
+                .rounded_full()
+                .bg(theme.text_on_color)
+                // The raised drops lift the white knob off a pale track
+                // (Light's off `background` is barely a tint).
+                .shadow(raised_drops(theme)),
+        )
+        .when(focused, |d| d.children(style::focus_bands(SWITCH_H / 2.0, theme)))
+}
+
+/// A row whose whole area toggles a switch: `content` (a setting row with a
+/// [`settings_switch`] for its control, `hover_group` the switch's), taking
+/// the keyboard at `focus`; a click or Space runs `on_toggle`. `id` is also
+/// its hover group.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub fn toggle_row(
+    id: impl Into<SharedString>,
+    focus: &FocusHandle,
+    disabled: bool,
+    content: impl IntoElement,
+    on_toggle: impl Fn(&mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    let selector = id.clone();
+    let on_toggle = Rc::new(on_toggle);
+    let on_key = on_toggle.clone();
+    div()
+        .id(id.clone())
+        .debug_selector(move || selector.to_string())
+        .group(id)
+        .w_full()
+        .child(content)
+        .when(!disabled, |d| {
+            d.track_focus(focus)
+                .cursor_pointer()
+                .on_click(move |_, window, cx| on_toggle(window, cx))
+                .on_key_down(move |e: &KeyDownEvent, window, cx| {
+                    if e.keystroke.key == "space" {
+                        cx.stop_propagation();
+                        on_key(window, cx);
+                    }
+                })
+        })
+}
+
+/// A key-chord keycap `id`: the Button's hotkey shape at [`KEYCAP_H`], at
+/// least [`KEYCAP_MIN_W`] wide, `chord` (`⌘⇧P`) in X-Small Medium,
+/// `muted`; "None" for no chord. `recording`, it reads "Press keys" and
+/// wears the focus ring (Esc cancels, in the owner). Several sit
+/// [`STEPPER_GAP`] apart in [`keycaps`], with no "or" between.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub fn keycap(id: impl Into<SharedString>, chord: Option<&str>, recording: bool, theme: &Theme) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    let selector = id.clone();
+    let label = if recording {
+        div().child("Press keys").into_any_element()
+    } else {
+        match chord {
+            Some(chord) => style::keycap_label(style::split_chord(chord), theme)
+                .type_style(Type::XSmallMedium)
+                .text_color(theme.muted)
+                .into_any_element(),
+            None => div().child("None").into_any_element(),
+        }
+    };
+    div()
+        .id(id)
+        .debug_selector(move || selector.to_string())
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .h(px(KEYCAP_H))
+        .min_w(px(KEYCAP_MIN_W))
+        .px(px(8.0))
+        .rounded(px(4.0))
+        .bg(theme.keycap)
+        .shadow(vec![gpui::BoxShadow::new(px(0.0), px(1.0), theme.button_keycap_edge)])
+        .type_style(Type::XSmallMedium)
+        .text_color(theme.muted)
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .child(label)
+        .when(recording, |d| d.children(style::focus_bands(4.0, theme)))
+}
+
+/// A row of [`keycap`]s, [`STEPPER_GAP`] apart.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
+pub fn keycaps() -> Div {
+    div().flex().flex_row().flex_none().items_center().gap(px(STEPPER_GAP))
 }
 
 #[cfg(test)]
@@ -864,6 +1374,22 @@ mod tests {
         for v in o.clone() {
             let x = 100.0 + slider_fraction(v, &o) * 200.0;
             assert_eq!(slider_value_at(x, 100.0, 300.0, &o), v, "round trip at {v}");
+        }
+    }
+
+    /// An off switch has to read as a control at rest: its track's edge is
+    /// at least 3:1 against the canvas (WCAG's non-text contrast) in both
+    /// themes.
+    #[test]
+    fn an_off_switchs_edge_reads_at_3_to_1_in_both_themes() {
+        use shelbi_app::theme::ThemePreference;
+        for (pref, appearance) in [
+            (ThemePreference::Dark, gpui::WindowAppearance::Dark),
+            (ThemePreference::Light, gpui::WindowAppearance::Light),
+        ] {
+            let theme = Theme::resolve(pref, appearance);
+            let ratio = crate::theme::diff::contrast(theme.button_icon, theme.canvas.opacity(0.0), theme.canvas);
+            assert!(ratio >= 3.0, "{pref:?}: {ratio:.2}");
         }
     }
 

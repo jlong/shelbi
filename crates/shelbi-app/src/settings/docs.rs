@@ -4,12 +4,13 @@
 //!
 //! ```text
 //!  Documentation
-//!  Where this project's docs live, and whether Shelbi syncs it on its own.
+//!  Plans, designs and decisions everyone on the project shares.
 //!
-//!  Source     (•) Orphan branch  ( ) Repo folder
+//!  Sync       ● Synced · 2m ago   [ Sync now ]
+//!             docs/planning, at ~/.shelbi/projects/shelbi/docs
+//!  Auto-sync  ( ●)
+//!  Storage    (•) Orphan branch  ( ) Repo folder
 //!  Branch     [ docs/planning              ]
-//!  Auto-sync  [x]
-//!  Status     ● Synced · 2m ago   [ Sync now ]
 //! ```
 //!
 //! The block lives beside `orchestrator.awareness:` in the project YAML, so
@@ -55,20 +56,33 @@ use crate::docs::{SyncOp, SyncState, DocsReply, DocsRequest, DocsStatus};
 /// The page's title.
 pub const TITLE: &str = "Documentation";
 /// The line under the title.
-pub const HELP: &str = "Where this project's docs live (its plans, designs and decisions), and whether Shelbi syncs them on its own.";
+pub const HELP: &str = "Plans, designs and decisions everyone on the project shares.";
+/// The section with the sync's status, Sync now and Auto-sync.
+pub const SYNC_TITLE: &str = "Sync";
+/// The section with where the docs live.
+pub const STORAGE_TITLE: &str = "Storage";
 /// The source radio's label.
 pub const SOURCE_LABEL: &str = "Source";
 /// The Auto-sync checkbox's label.
 pub const AUTO_SYNC_LABEL: &str = "Auto-sync";
 /// Its help line.
-pub const AUTO_SYNC_HELP: &str =
-    "Commit a few seconds after each change, and pull and push on a timer. Off, the docs sync on Sync now only.";
+pub const AUTO_SYNC_HELP: &str = "Commits after each change and syncs on a timer. Off, only Sync now syncs.";
 /// The status row's label.
 pub const STATUS_LABEL: &str = "Status";
 /// The status row's button once the docs are set up.
 pub const SYNC_NOW_LABEL: &str = "Sync now";
 /// The status row's button before it is.
 pub const SET_UP_LABEL: &str = "Set up docs";
+/// Set up docs while it runs.
+pub const SETTING_UP: &str = "Setting up…";
+/// What a project with no docs yet shows in place of the sync's status.
+pub const EMPTY_TITLE: &str = "This project has no docs yet";
+/// How to add them.
+pub const EMPTY_HINT: &str = "Choose where they live, then set them up.";
+/// The hub's docs service didn't answer (its error follows).
+pub const HUB_UNREACHABLE: &str = "Couldn't reach the hub.";
+/// The project YAML's `docs:` block doesn't parse (its error follows).
+pub const BLOCK_UNREADABLE: &str = "The docs settings don't read, so a change here replaces them.";
 
 /// The sources, in the order the radio lists them.
 pub const SOURCES: [DocsSource; 2] = DocsSource::ALL;
@@ -84,8 +98,8 @@ pub fn source_label(source: DocsSource) -> &'static str {
 /// A source's description.
 pub fn source_help(source: DocsSource) -> &'static str {
     match source {
-        DocsSource::Branch => "A branch of its own, with no history shared with the code, that the hub checks out beside the repo.",
-        DocsSource::Folder => "A folder of the main repo. Edits are committed to one rolling pull request.",
+        DocsSource::Branch => "A branch with no history shared with the code, checked out beside the repo.",
+        DocsSource::Folder => "A folder of the main repo. Edits go to one rolling pull request.",
     }
 }
 
@@ -100,8 +114,8 @@ pub fn location_label(source: DocsSource) -> &'static str {
 /// The location field's help for `source`.
 pub fn location_help(source: DocsSource) -> &'static str {
     match source {
-        DocsSource::Branch => "The orphan branch the docs live on. Created (and pushed) if origin doesn't have it.",
-        DocsSource::Folder => "The folder, relative to the repo's root.",
+        DocsSource::Branch => "Created and pushed if origin doesn't have it.",
+        DocsSource::Folder => "Relative to the repo's root.",
     }
 }
 
@@ -110,6 +124,16 @@ pub fn placeholder(source: DocsSource) -> &'static str {
     match source {
         DocsSource::Branch => DEFAULT_DOCS_BRANCH,
         DocsSource::Folder => DEFAULT_DOCS_PATH,
+    }
+}
+
+/// The rolling pull request's link text: "Pull request #{n}", from the
+/// number its URL ends with ("Pull request" when it doesn't).
+pub fn pull_request_label(url: &str) -> String {
+    let number = url.trim_end_matches('/').rsplit('/').next().filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    match number {
+        Some(n) => format!("Pull request #{n}"),
+        None => "Pull request".to_string(),
     }
 }
 
@@ -567,8 +591,15 @@ impl DocsForm {
             DocsSource::Branch => next.branch = value,
             DocsSource::Folder => next.path = value,
         }
-        if let Err(e) = next.validate() {
-            self.error = Some(sentence(&e.to_string()));
+        // The field names the value, so its error is the message alone.
+        let checked = match (next.source, location(&next)) {
+            (DocsSource::Branch, Some(b)) => shelbi_core::docs::check_branch(b),
+            (DocsSource::Folder, Some(p)) => shelbi_core::docs::check_path(p),
+            (_, None) => Ok(()),
+        };
+        let checked = checked.map_err(|e| sentence(&e));
+        if let Err(e) = checked.and_then(|()| next.validate().map_err(|e| sentence(&e.to_string()))) {
+            self.error = Some(e);
             return;
         }
         self.text = None;
@@ -725,6 +756,20 @@ impl DocsForm {
             Some(Ok(s)) => s.pull_request.as_deref(),
             _ => None,
         }
+    }
+
+    /// The branch or the folder the docs live in, spelled out (the default
+    /// when the block names none).
+    pub fn location_shown(&self) -> String {
+        location(&filled(self.shown())).unwrap_or("").to_string()
+    }
+
+    /// Where the docs are, once set up: the branch or the folder, and the
+    /// docs' root on the project's machine (`~` for the home folder). The
+    /// pages read "{location}, at {root}".
+    pub fn root_line(&self) -> Option<(String, String)> {
+        let root = self.root()?;
+        Some((self.location_shown(), display_path(std::path::Path::new(root))))
     }
 
     /// Where the docs are on the project's machine, once set up.
@@ -901,7 +946,8 @@ mod tests {
 
         form.set_text("has space");
         form.commit_text();
-        assert!(form.error().unwrap().starts_with("Docs.branch `has space`"), "{:?}", form.error());
+        // The field names the value: its error is the message alone.
+        assert_eq!(form.error(), Some("A branch name can't have ` `"));
         assert!(!form.work_due(), "nothing invalid is written");
         assert_eq!(form.text(), "has space", "a refused value keeps its text");
         form.revert_text();
@@ -949,5 +995,25 @@ mod tests {
             ..DocsConfig::default()
         });
         assert_eq!((folder.branch, folder.path.as_deref()), (None, Some("docs")));
+    }
+
+    #[test]
+    fn the_pull_request_reads_as_its_number() {
+        assert_eq!(pull_request_label("https://github.com/jlong/shelbi/pull/2531"), "Pull request #2531");
+        assert_eq!(pull_request_label("https://github.com/jlong/shelbi/pull/2531/"), "Pull request #2531");
+        assert_eq!(pull_request_label("https://example.com/review"), "Pull request");
+    }
+
+    #[test]
+    fn the_root_line_names_the_location_and_the_root() {
+        let mut form = DocsForm::default();
+        assert_eq!(form.root_line(), None, "nothing before the hub answers");
+        let mut s = DocsStatus::not_set_up();
+        s.set_up = true;
+        s.root = "/srv/docs".into();
+        form.hub = Some(Ok(s));
+        assert_eq!(form.root_line(), Some(("docs/planning".to_string(), "/srv/docs".to_string())));
+        form.draft = Some(DocsConfig { source: DocsSource::Folder, ..DocsConfig::default() });
+        assert_eq!(form.root_line().unwrap().0, "docs", "the folder's default spelled out");
     }
 }

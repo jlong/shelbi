@@ -62,6 +62,17 @@ impl SaveStatus {
             SaveStatus::Failed(e) => Some(e.clone()),
         }
     }
+
+    /// Whether the last write landed: the desktop's save indicator says
+    /// "Saved" for a moment after it does.
+    pub fn is_saved(&self) -> bool {
+        matches!(self, SaveStatus::Saved)
+    }
+
+    /// Whether a write is in flight: the save indicator says "Saving…".
+    pub fn is_saving(&self) -> bool {
+        matches!(self, SaveStatus::Saving)
+    }
 }
 
 /// What `config.yaml` says about the General page's settings.
@@ -119,7 +130,7 @@ pub const DEFAULT_EDITOR_LABEL: &str = "Default ($EDITOR or vim)";
 /// The diff tool picker's default entry (`diff_tool:` unset or `builtin`).
 pub const BUILTIN_DIFF_LABEL: &str = "Shelbi's diff view";
 /// The diff tool picker's entry for `diff_tool: git`.
-pub const GIT_DIFFTOOL_LABEL: &str = "Git's difftool";
+pub const GIT_DIFFTOOL_LABEL: &str = "Git difftool";
 /// The picker entry that picks an app or a program from disk.
 pub const BROWSE_LABEL: &str = "Browse…";
 /// The picker entry that takes a typed command line.
@@ -990,7 +1001,7 @@ mod tests {
         let p = f.picker(ToolSetting::DiffTool);
         assert_eq!(
             entry_labels(&p),
-            ["Shelbi's diff view", "Git's difftool (vimdiff)", "Difftastic", "Kaleidoscope", "Browse…", "Other command…"]
+            ["Shelbi's diff view", "Git difftool (vimdiff)", "Difftastic", "Kaleidoscope", "Browse…", "Other command…"]
         );
         assert_eq!(p.selected(), 0);
         assert_eq!(p.default_detail, None);
@@ -1029,7 +1040,7 @@ mod tests {
         assert_eq!((p.selected(), p.custom.clone()), (0, None), "the default entry, not a custom command");
 
         let git = saved("git");
-        assert_eq!(git.effective_diff_tool(), "Git's difftool (vimdiff)");
+        assert_eq!(git.effective_diff_tool(), "Git difftool (vimdiff)");
         let p = git.picker(ToolSetting::DiffTool);
         assert_eq!((p.selected(), p.custom.clone()), (1, None));
         assert_eq!(p.current, Some("git".into()));
@@ -1119,5 +1130,20 @@ mod tests {
         assert_eq!(SaveStatus::Idle.message(), None);
         assert_eq!(source_label(EditorSource::Env), "$EDITOR");
         assert_eq!(normalize_editor("   "), None);
+    }
+
+    #[test]
+    fn only_a_landed_write_is_saved_and_only_one_in_flight_is_saving() {
+        let failed = SaveStatus::Failed("Permission denied".into());
+        assert!(SaveStatus::Saved.is_saved());
+        assert!(!SaveStatus::Saved.is_saving());
+        assert!(SaveStatus::Saving.is_saving());
+        assert!(!SaveStatus::Saving.is_saved());
+        for quiet in [SaveStatus::Idle, failed] {
+            assert!(!quiet.is_saved(), "{quiet:?} never reads as Saved");
+            assert!(!quiet.is_saving(), "{quiet:?} isn't in flight");
+        }
+        // The TUI's line is unchanged.
+        assert_eq!(SaveStatus::Saved.message().as_deref(), Some("Saved to ~/.shelbi/config.yaml"));
     }
 }

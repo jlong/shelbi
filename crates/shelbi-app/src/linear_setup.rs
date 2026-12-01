@@ -62,7 +62,7 @@ pub const ANY: &str = "Any";
 /// The assignee value that means the key's owner.
 pub const ME: &str = "me";
 /// Continue was pressed with no team.
-pub const TEAM_REQUIRED: &str = "Choose the Linear team this project's issues live in.";
+pub const TEAM_REQUIRED: &str = "Choose a team.";
 /// The account row's label, its button while a key works, and what it says
 /// with no working key.
 pub const ACCOUNT_LABEL: &str = "Linear account";

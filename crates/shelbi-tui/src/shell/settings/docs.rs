@@ -5,8 +5,7 @@
 //!
 //! ```text
 //!  Documentation
-//!  Where this project's docs live (its plans, decisions and docs), and
-//!  whether Shelbi syncs it on its own.
+//!  Plans, designs and decisions everyone on the project shares.
 //!
 //!  Source
 //!  (•) Orphan branch
@@ -378,11 +377,11 @@ impl DocsPage {
                 Span::styled(text, style),
             ]))
         });
-        if let Some(root) = f.root() {
-            wrapped(&mut rows, &format!("At {root}"), width, muted);
+        if let Some((location, root)) = f.root_line() {
+            wrapped(&mut rows, &format!("{location}, at {root}"), width, muted);
         }
         if let Some(pr) = f.pull_request() {
-            wrapped(&mut rows, &format!("Pull request: {pr}"), width, muted);
+            wrapped(&mut rows, &format!("{}: {pr}", wk::pull_request_label(pr)), width, muted);
         }
         if let Some(e) = f.sync_error() {
             wrapped(&mut rows, &format!("✗ {e}"), width, red);

@@ -572,9 +572,8 @@ pub enum Check {
 }
 
 /// The region's title and detail before anything checked the draft.
-pub const NOT_CHECKED_TITLE: &str = "Not checked yet";
-pub const NOT_CHECKED_DETAIL: &str =
-    "Test the connection to check SSH, the Shelbi CLI, Git, and the project directory.";
+pub const NOT_CHECKED_TITLE: &str = "Not checked";
+pub const NOT_CHECKED_DETAIL: &str = "Checks SSH, the Shelbi CLI, Git and the directory.";
 
 /// An add or configure form: the shared draft (read through `Deref`) and the
 /// connection check region.

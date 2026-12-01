@@ -1,47 +1,78 @@
-//! Settings ▸ Issues' tracker section (`linear-settings-ui`), over the
-//! shared [`TrackerForm`] the TUI's page draws too: the three boards as
-//! radios (one external integration at most: GitHub or Linear), the GitHub
-//! repo or the Linear fields ([`linear_fields`]), and Cancel / Connect. The
-//! page ([`super::issues_settings`]) draws its title and help over it.
+//! Settings ▸ Issues (`linear-settings-ui`, redrawn by `settings-redesign`
+//! c09), over the shared [`TrackerForm`] the TUI's Issues page draws too.
+//! The section draws the whole page on the Settings scaffold
+//! ([`super::settings_ui`]); [`super::issues_settings`] reads the project
+//! and hands it in.
 //!
 //! ```text
-//!  (•) Local board   ( ) GitHub Issues   ( ) Linear
-//!  ...the chosen board's fields...
-//!  Shelbi shows and creates issues in ENG, assigned to you.
-//!  [ ] Always require human review before beginning work
-//!      You must move them out of the backlog status before work begins. ...
-//!  [x] Only work on issues assigned to me (ada)
-//!      Issues must be assigned to your user before work begins.
-//!                                               [Cancel] [Connect]
+//!  My project                                                         ⋯
+//!  Issues                                                [Guided setup…]
+//!  Where this project's issues live.
+//!
+//!  Tracker
+//!  ┌─────────────────┐ ┌─────────────────┐ ┌─────────────────┐
+//!  │ (●) ▤ Local     │ │ ( )  GitHub    │ │ ( ) ◩ Linear    │   three across,
+//!  │ Markdown files… │ │ Issues in a …   │ │ Issues in a …   │   stacked below 640
+//!  └─────────────────┘ └─────────────────┘ └─────────────────┘
+//!
+//!  Connection                     (GitHub: Repository; Linear: Account,
+//!  ┌──────────────────────────────  Team, Project, Label, Assignee, and
+//!  │ Repository      [ jlong/shelbi ]   the scope sentence as its footnote)
+//!  └──────────────────────────────
+//!
+//!  Agent rules                    (an external tracker only)
+//!  ┌──────────────────────────────────────────────────────────────┐
+//!  │ Require review before work starts                       ( ●) │
+//!  │ Only issues assigned to me                              (● ) │
+//!  └──────────────────────────────────────────────────────────────┘
+//!  ════════════════════════════════════════════════════════════════  form bar, while
+//!   Unsaved changes                              [Cancel] [Connect]    the draft differs
 //! ```
 //!
-//! The two agent rules (`issue_tracker.agent_rules`) show for an external
-//! tracker only, and save with the connection like its fields.
-//!
-//! Nothing is written until Connect (Save for the same board's new
-//! filters): the connection runs off the UI thread through the section's
-//! [`TrackerService`] (this machine's, or the far daemon's for a project on
-//! another one), and the page reads the project again when it lands
-//! ([`TrackerEvent::Connected`]). A switch refused because the current
-//! board has issues shows the refusal's migrate hint and offers Switch
-//! anyway.
+//! Nothing is written until the form bar's action (Connect, Save for the
+//! same board's new filters or rules, Use local board): the connection runs
+//! off the UI thread through the section's [`TrackerService`] (this
+//! machine's, or the far daemon's for a project on another one), and the
+//! page reads the project again when it lands ([`TrackerEvent::Connected`]).
+//! Its outcome shows as a callout under the header. A switch refused
+//! because the current board has issues shows the refusal's migrate hint
+//! there and offers Switch anyway in the bar.
 
-use gpui::{div, prelude::*, px, ClickEvent, Context, Entity, EventEmitter, Focusable, Role, Subscription, Window};
+use std::cell::Cell;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use gpui::{
+    canvas, deferred, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, MouseDownEvent, Role, ScrollHandle, SharedString, Subscription, Window,
+};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use shelbi_app::linear_setup::LinearRequest;
+use shelbi_app::linear_setup::{LinearRequest, TEAM_REQUIRED};
 use shelbi_app::new_project::{self as np, Tracker};
 use shelbi_app::settings::tracker::{
-    self as tr, choice_title, TrackerForm, TrackerService, CANCEL, CHOICES, SWITCH_ANYWAY,
+    self as tr, choice_body, choice_title, OutcomeTone, TrackerForm, TrackerService, CHOICES, CONNECTING,
 };
+use shelbi_app::settings::SettingsPage;
 use shelbi_app::source::ProjectHandle;
 use shelbi_app::tracker_connect::rules_copy;
 use shelbi_core::IssueTrackerConfig;
 
-use super::add_project::radio;
-use super::linear_fields::{self, LinearUi, Pick};
+use super::linear_fields::{self, LinearSelects, LinearUi, Pick};
+use super::settings_ui::{self as ui, CalloutTone};
+use crate::assets::{icons, Icon};
 use crate::elements::controls;
-use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
+use crate::elements::option_list::{option_list, OptionItem};
+use crate::elements::placed::placed;
+use crate::elements::select::SelectEvent;
+use crate::theme::style::{self, ButtonKind, ButtonSize};
 use crate::theme::Theme;
+
+/// Below this the tracker cards stack rather than sit three across.
+pub const ACROSS_MIN_W: f32 = 640.0;
+/// The header ⋯ menu's width (the table's row menus').
+const MENU_W: f32 = 200.0;
+/// The header ⋯ menu's gap under its button.
+const MENU_GAP: f32 = 4.0;
 
 /// The tracker service for `handle`'s project: this machine's, or its far
 /// daemon's.
@@ -53,14 +84,41 @@ pub fn tracker_service(handle: &ProjectHandle) -> TrackerService {
     }
 }
 
-/// What the section tells the page.
+/// What the section asks of the page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrackerEvent {
     /// A connection was written: read the project again.
     Connected,
+    /// The project's settings didn't read: read them again.
+    Retry,
+    /// Guided setup…: open the Connect to Issue Tracker window.
+    GuidedSetup,
+    /// The ⋯ menu's Open {file}: open the project's YAML in an editor.
+    OpenFile,
 }
 
-/// A board's radio id.
+/// What the page knows about the project, for the header.
+#[derive(Debug, Clone, Default)]
+pub struct PageInfo {
+    /// "My project", or "My project · devbox" for a remote one.
+    pub eyebrow: String,
+    /// The project's YAML, once read (the ⋯ menu's Open item).
+    pub file: Option<PathBuf>,
+    /// Why the project's settings didn't read.
+    pub unreadable: Option<String>,
+    /// Why the project's YAML didn't open in an editor.
+    pub open_error: Option<String>,
+}
+
+impl PageInfo {
+    /// The YAML's file name ("my-project.yaml").
+    pub fn file_name(&self) -> Option<String> {
+        let file = self.file.as_ref()?;
+        Some(file.file_name().map_or_else(|| file.display().to_string(), |n| n.to_string_lossy().into_owned()))
+    }
+}
+
+/// A board's option card id.
 pub fn choice_selector(tracker: Tracker) -> &'static str {
     match tracker {
         Tracker::FileSystem => "tracker-choice-local",
@@ -69,12 +127,32 @@ pub fn choice_selector(tracker: Tracker) -> &'static str {
     }
 }
 
-/// The tracker section.
+/// A board's icon on its card (the local board's is the Issues page's own).
+fn choice_icon(tracker: Tracker) -> Icon {
+    match tracker {
+        Tracker::FileSystem => icons::RECTANGLE_STACK,
+        Tracker::Github => icons::GITHUB,
+        Tracker::Linear => icons::LINEAR,
+    }
+}
+
+/// The tracker section: the Issues page.
 pub struct TrackerSection {
     form: TrackerForm,
     service: TrackerService,
     linear: LinearUi,
+    selects: LinearSelects,
     repo_input: Entity<InputState>,
+    choices_focus: FocusHandle,
+    /// The agent rules' rows: review, assigned only.
+    rule_focus: [FocusHandle; 2],
+    skeleton: Entity<ui::Skeleton>,
+    page: PageInfo,
+    menu_open: bool,
+    menu_anchor: style::Anchor,
+    scroll: ScrollHandle,
+    /// The column's width as last painted (the cards stack when narrow).
+    width: Rc<Cell<Option<f32>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -83,8 +161,9 @@ impl EventEmitter<TrackerEvent> for TrackerSection {}
 impl TrackerSection {
     pub fn new(service: TrackerService, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let linear = LinearUi::new(window, cx);
+        let selects = LinearSelects::new(cx);
         let repo_input = cx.new(|cx| InputState::new(window, cx).placeholder("owner/repo"));
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe_in(&repo_input, window, |this, input, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     let text = input.read(cx).value().to_string();
@@ -104,7 +183,31 @@ impl TrackerSection {
                 _ => {}
             }),
         ];
-        TrackerSection { form: TrackerForm::default(), service, linear, repo_input, _subscriptions: subscriptions }
+        for (pick, select) in selects.all() {
+            subscriptions.push(cx.subscribe_in(&select, window, move |this, _, event: &SelectEvent, window, cx| {
+                if let SelectEvent::Picked(ix) = event {
+                    if let Some(msg) = this.selects.msg(pick, *ix) {
+                        this.msg(msg, window, cx);
+                    }
+                }
+            }));
+        }
+        TrackerSection {
+            form: TrackerForm::default(),
+            service,
+            linear,
+            selects,
+            repo_input,
+            choices_focus: cx.focus_handle(),
+            rule_focus: [cx.focus_handle(), cx.focus_handle()],
+            skeleton: cx.new(ui::Skeleton::new),
+            page: PageInfo::default(),
+            menu_open: false,
+            menu_anchor: Default::default(),
+            scroll: ScrollHandle::new(),
+            width: Rc::new(Cell::new(None)),
+            _subscriptions: subscriptions,
+        }
     }
 
     /// The section's state (tests and the visual check).
@@ -117,6 +220,40 @@ impl TrackerSection {
     #[cfg(any(test, feature = "visual-check"))]
     pub fn set_service(&mut self, service: TrackerService) {
         self.service = service;
+    }
+
+    /// Type `text` into the GitHub repo field (the visual check's draft).
+    #[cfg(feature = "visual-check")]
+    pub fn offscreen_type_repo(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.to_string();
+        self.repo_input.update(cx, |s, cx| s.set_value(text.clone(), window, cx));
+        self.form.set_repo(&text);
+        cx.notify();
+    }
+
+    /// Show the page scrolled to its end (the visual check's frames).
+    #[cfg(feature = "visual-check")]
+    pub fn offscreen_scroll_to_end(&mut self, cx: &mut Context<Self>) {
+        let max = self.scroll.max_offset();
+        self.scroll.set_offset(gpui::point(px(0.0), -max.y));
+        cx.notify();
+    }
+
+    /// What the page knows about the project (its header's eyebrow, file
+    /// and read failure).
+    pub fn set_page(&mut self, page: PageInfo, cx: &mut Context<Self>) {
+        self.page = page;
+        cx.notify();
+    }
+
+    pub fn page(&self) -> &PageInfo {
+        &self.page
+    }
+
+    /// The YAML didn't open in an editor (`None` clears it).
+    pub fn set_open_error(&mut self, error: Option<String>, cx: &mut Context<Self>) {
+        self.page.open_error = error;
+        cx.notify();
     }
 
     /// The project's connection was read (or read again).
@@ -133,6 +270,8 @@ impl TrackerSection {
         let key = self.form.linear().key_input().to_string();
         self.linear.sync_key(&key, window, cx);
         self.run_linear(window, cx);
+        let team_invalid = self.form.tracker() == Tracker::Linear && self.form.field_error().is_some();
+        self.selects.sync(self.form.linear(), self.form.editable(), team_invalid, cx);
         cx.notify();
     }
 
@@ -157,7 +296,7 @@ impl TrackerSection {
         }
     }
 
-    /// Flip an agent rule (a checkbox click).
+    /// Flip an agent rule (a click on its row, or Space).
     pub fn toggle_rule(&mut self, assigned_only: bool, cx: &mut Context<Self>) {
         if assigned_only {
             self.form.toggle_assigned_only();
@@ -165,42 +304,6 @@ impl TrackerSection {
             self.form.toggle_require_review();
         }
         cx.notify();
-    }
-
-    /// The agent rules: a checkbox each, its help under it.
-    fn rules(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let rules = self.form.rules();
-        let editable = self.form.editable();
-        let assigned = self.form.assigned_title();
-        let rule = |id: &'static str, title: String, help: &'static str, on: bool, assigned_only: bool, cx: &mut Context<Self>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    controls::checkbox(id, title, on, false, theme)
-                        .role(Role::CheckBox)
-                        .aria_selected(on)
-                        .when(!editable, |d| d.opacity(0.6))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.toggle_rule(assigned_only, cx))),
-                )
-                .child(div().pl(px(30.0)).type_style(Type::Small).text_color(theme.form_hint).child(help))
-        };
-        div()
-            .debug_selector(|| "tracker-rules".into())
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .max_w(px(640.0))
-            .child(rule(
-                "tracker-rule-review",
-                rules_copy::REVIEW_TITLE.to_string(),
-                rules_copy::REVIEW_HELP,
-                rules.require_review,
-                false,
-                cx,
-            ))
-            .child(rule("tracker-rule-assigned", assigned, rules_copy::ASSIGNED_HELP, rules.assigned_only, true, cx))
     }
 
     fn spawn_linear(&mut self, request: LinearRequest, window: &mut Window, cx: &mut Context<Self>) {
@@ -219,7 +322,6 @@ impl TrackerSection {
 
     /// Pick a board.
     pub fn select(&mut self, tracker: Tracker, window: &mut Window, cx: &mut Context<Self>) {
-        self.linear.menu = None;
         self.form.select(tracker);
         self.after_change(window, cx);
     }
@@ -244,21 +346,12 @@ impl TrackerSection {
         self.after_change(window, cx);
     }
 
-    fn menu(&mut self, pick: Option<Pick>, cx: &mut Context<Self>) {
-        match pick {
-            Some(p) => self.linear.toggle(p),
-            None => self.linear.menu = None,
-        }
-        cx.notify();
-    }
-
     /// Connect (or Save); `force` is Switch anyway.
     pub fn connect(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(request) = self.form.submit(force) else {
-            cx.notify();
+            self.after_change(window, cx);
             return;
         };
-        self.linear.menu = None;
         let connect = self.service.connect.clone();
         let task = cx.background_executor().spawn(async move { connect(request) });
         cx.spawn_in(window, async move |this, cx| {
@@ -274,57 +367,294 @@ impl TrackerSection {
             .ok();
         })
         .detach();
-        cx.notify();
+        self.after_change(window, cx);
     }
 
     pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.linear.menu = None;
         self.form.cancel();
         self.after_change(window, cx);
     }
 
-    /// One board's radio and its name.
-    fn choice(&self, tracker: Tracker, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let id = choice_selector(tracker);
-        let on = self.form.tracker() == tracker;
-        let editable = self.form.editable();
-        div()
-            .id(id)
-            .debug_selector(move || id.into())
-            .role(Role::RadioButton)
-            .aria_label(choice_title(tracker))
-            .aria_selected(on)
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .when(editable, |d| d.cursor_pointer())
-            .when(!editable, |d| d.opacity(0.6))
-            .child(radio(on, theme))
-            .child(div().type_style(Type::Base).text_color(theme.form_text).child(choice_title(tracker)))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.select(tracker, window, cx)))
+    /// Why the form bar's action can't run yet, as its tooltip.
+    fn blocked(&self) -> Option<&'static str> {
+        let f = &self.form;
+        if f.tracker() != Tracker::Linear {
+            return None;
+        }
+        if f.linear().needs_key() {
+            Some(linear_fields::copy::KEY_FIRST_SENTENCE)
+        } else if f.linear().busy() {
+            Some(linear_fields::copy::CHECKING)
+        } else if f.wanted().is_none() {
+            Some(TEAM_REQUIRED)
+        } else {
+            None
+        }
     }
 
-    fn repo_field(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The Tracker section: the three boards as option cards.
+    fn trackers(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let probe = {
+            let width = self.width.clone();
+            canvas(
+                move |bounds, _, _| f32::from(bounds.size.width),
+                move |_, w, window, cx| {
+                    let before = width.replace(Some(w));
+                    // A refresh while the frame draws is dropped: ask for the
+                    // next one once this one is done.
+                    if before.is_none_or(|b| (b - w).abs() > 0.5) {
+                        window.defer(cx, |window, _| window.refresh());
+                    }
+                },
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+        };
+        let content = if !self.form.loaded() && self.page.unreadable.is_none() {
+            // Still reading: the skeleton, once the read has taken 150ms.
+            self.skeleton.clone().into_any_element()
+        } else {
+            let across = self.width.get().is_none_or(|w| w >= ACROSS_MIN_W);
+            // Nothing picked while the project's settings don't read.
+            let selected = if self.form.loaded() {
+                CHOICES.iter().position(|t| *t == self.form.tracker()).unwrap_or(0)
+            } else {
+                CHOICES.len()
+            };
+            let options = CHOICES
+                .iter()
+                .map(|&t| {
+                    OptionItem::new(choice_title(t))
+                        .description(choice_body(t))
+                        .icon(choice_icon(t))
+                        .id(choice_selector(t))
+                })
+                .collect();
+            let this = cx.entity().downgrade();
+            option_list("tracker-choices", options, selected, theme)
+                .across(across)
+                .focus(&self.choices_focus)
+                .disabled(!self.form.editable())
+                .on_select(move |ix, window, cx| {
+                    let _ = this.update(cx, |this, cx| this.select(CHOICES[ix], window, cx));
+                })
+                .into_any_element()
+        };
+        ui::section("tracker-trackers", theme)
+            .title(tr::TITLE)
+            .child(
+                div()
+                    .id("tracker-choices-group")
+                    .role(Role::RadioGroup)
+                    .aria_label(tr::TITLE)
+                    .relative()
+                    .w_full()
+                    .child(content)
+                    .child(probe),
+            )
+            .into_any_element()
+    }
+
+    /// The GitHub connection's one row: the repository.
+    fn repo_row(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.repo_input.read(cx).focus_handle(cx).is_focused(window);
-        let field = controls::textbox(
-            div().flex_1().min_w_0().child(
-                Input::new(&self.repo_input)
-                    .appearance(false)
-                    .h_full()
-                    .px_0()
-                    .type_style(Type::Base)
-                    .text_color(theme.form_text),
-            ),
-            focused,
-            theme,
-        )
+        let error = self.form.field_error();
+        let input = div().flex_1().min_w_0().child(controls::mono(
+            Input::new(&self.repo_input).appearance(false).h_full().px_0().text_color(theme.form_text),
+        ));
+        let field = if error.is_some() {
+            controls::invalid_field(input, focused, theme)
+        } else {
+            controls::field(input, focused, theme)
+        }
+        .w(px(controls::FIELD_W))
         .debug_selector(|| "tracker-github-repo".into());
-        controls::labeled_control(
-            np::GITHUB_REPO_LABEL,
-            div().w(px(controls::CONTROL_W)).max_w_full().child(field),
-            Some(np::GITHUB_BODY.into()),
-            theme,
+        ui::row_inline("tracker-github-repo-row", tr::REPO_LABEL, theme)
+            .description(np::GITHUB_NEEDS)
+            .control(field)
+            .error(error.map(str::to_string))
+    }
+
+    /// The Connection section: the chosen tracker's fields (none for the
+    /// local board).
+    fn connection(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.form.loaded() {
+            return None;
+        }
+        let section = ui::section("tracker-connection", theme).title(tr::CONNECTION_TITLE);
+        match self.form.tracker() {
+            Tracker::FileSystem => None,
+            Tracker::Github => Some(
+                section
+                    .child(ui::card("tracker-github", theme).child(self.repo_row(theme, window, cx)))
+                    .into_any_element(),
+            ),
+            Tracker::Linear => {
+                let rows = linear_fields::settings_rows(
+                    self.form.linear(),
+                    &self.linear,
+                    &self.selects,
+                    self.form.field_error(),
+                    self.form.editable(),
+                    linear_fields::Handlers {
+                        msg: |this: &mut Self, msg, window, cx| this.msg(msg, window, cx),
+                        menu: |_: &mut Self, _: Option<Pick>, _| {},
+                    },
+                    theme,
+                    window,
+                    cx,
+                );
+                let section = section.child(ui::card("tracker-linear", theme).children(rows));
+                let section = match self.form.scope_line() {
+                    Some(scope) => section.footnote_element(
+                        ui::footnote(scope, theme).debug_selector(|| "tracker-linear-scope".into()),
+                    ),
+                    None => section,
+                };
+                Some(section.into_any_element())
+            }
+        }
+    }
+
+    /// The Agent rules section: a switch each (an external tracker only).
+    fn rules(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.form.loaded() || !self.form.shows_rules() {
+            return None;
+        }
+        let rules = self.form.rules();
+        let editable = self.form.editable();
+        let assigned_help = self.form.assigned_help();
+        let rows = [
+            ("tracker-rule-review", rules_copy::REVIEW_TITLE, rules_copy::REVIEW_HELP.to_string(), rules.require_review, false),
+            ("tracker-rule-assigned", rules_copy::ASSIGNED_TITLE, assigned_help, rules.assigned_only, true),
+        ];
+        let rows: Vec<AnyElement> = rows
+            .into_iter()
+            .zip(self.rule_focus.iter())
+            .map(|((id, title, help, on, assigned_only), focus)| {
+                let switch = controls::settings_switch(id, on, focus.is_focused(window), Some(id.into()), theme);
+                let content = ui::row_inline(format!("{id}-row"), title, theme)
+                    .description(help)
+                    .control(switch)
+                    .disabled(!editable);
+                let this = cx.entity().downgrade();
+                controls::toggle_row(id, focus, !editable, content, move |_, cx| {
+                    let _ = this.update(cx, |this, cx| this.toggle_rule(assigned_only, cx));
+                })
+                .role(Role::Switch)
+                .aria_label(title)
+                .aria_selected(on)
+                .into_any_element()
+            })
+            .collect();
+        Some(
+            ui::section("tracker-rules-section", theme)
+                .title(tr::RULES_TITLE)
+                .child(ui::card("tracker-rules", theme).children(rows))
+                .into_any_element(),
+        )
+    }
+
+    /// The header's ⋯ button and, while open, its menu: Open {file}.
+    fn menu(&self, file: String, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let button = ui::menu_button("settings-issues-menu", self.menu_open, theme).on_click(cx.listener(
+            |this, _: &ClickEvent, _, cx| {
+                this.menu_open = !this.menu_open;
+                cx.notify();
+            },
+        ));
+        let menu = self.menu_open.then(|| {
+            let item = style::menu_item("settings-issues-open-file", false, theme)
+                .child(div().flex_1().min_w_0().truncate().child(format!("Open {file}")))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.menu_open = false;
+                    cx.emit(TrackerEvent::OpenFile);
+                    cx.notify();
+                }));
+            let panel = style::menu_panel("settings-issues-menu-panel", MENU_W, theme).child(item);
+            deferred(
+                placed(&self.menu_anchor, panel)
+                    .gap(MENU_GAP)
+                    .align_right()
+                    .on_dismiss(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                        this.menu_open = false;
+                        cx.notify();
+                    })),
+            )
+            .with_priority(1)
+        });
+        div()
+            .relative()
+            .child(button)
+            .child(style::anchor_probe(&self.menu_anchor))
+            .children(menu)
+            .into_any_element()
+    }
+
+    /// The callouts under the header: the project's settings didn't read,
+    /// its YAML didn't open, the last connection's refusal or outcome.
+    fn callouts(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        if let Some(e) = &self.page.unreadable {
+            let retry = style::button("issues-settings-retry", "Retry", ButtonKind::Secondary, ButtonSize::Small, false, theme)
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(TrackerEvent::Retry)));
+            out.push(
+                ui::callout("issues-settings-unreadable", CalloutTone::Error, tr::UNREADABLE, theme)
+                    .detail(e.clone())
+                    .action(retry)
+                    .into_any_element(),
+            );
+        }
+        if let Some(e) = &self.page.open_error {
+            let file = self.page.file_name().unwrap_or_else(|| "the project's settings".into());
+            out.push(
+                ui::callout("issues-settings-open-error", CalloutTone::Error, format!("Couldn't open {file}."), theme)
+                    .detail(e.clone())
+                    .into_any_element(),
+            );
+        }
+        if let Some(refusal) = self.form.refusal() {
+            out.push(ui::callout("tracker-error", CalloutTone::Error, refusal, theme).into_any_element());
+        }
+        if let Some(outcome) = self.form.outcome() {
+            let tone = match outcome.tone {
+                OutcomeTone::Success => CalloutTone::Success,
+                OutcomeTone::Warning => CalloutTone::Warning,
+            };
+            let callout = ui::callout("tracker-status", tone, outcome.message, theme);
+            let callout = match outcome.detail {
+                Some(detail) => callout.detail(detail),
+                None => callout,
+            };
+            out.push(callout.into_any_element());
+        }
+        out
+    }
+
+    /// The form bar, while the draft differs from the project (or its
+    /// connection runs).
+    fn form_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<ui::FormBar> {
+        let f = &self.form;
+        if !f.dirty() && !f.connecting() {
+            return None;
+        }
+        let (cancel, action, force) = (cx.entity().downgrade(), cx.entity().downgrade(), cx.entity().downgrade());
+        let switch = f.offers_force().then_some(move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            let _ = force.update(cx, |this, cx| this.connect(true, window, cx));
+        });
+        Some(
+            ui::form_bar("tracker", f.primary_label(), theme)
+                .on_cancel(move |_, window, cx| {
+                    let _ = cancel.update(cx, |this, cx| this.cancel(window, cx));
+                })
+                .on_action(move |_, window, cx| {
+                    let _ = action.update(cx, |this, cx| this.connect(false, window, cx));
+                })
+                .switch_anyway(switch)
+                .action_disabled(self.blocked())
+                .busy(f.connecting().then_some(CONNECTING)),
         )
     }
 }
@@ -332,97 +662,29 @@ impl TrackerSection {
 impl Render for TrackerSection {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        let form = &self.form;
-        let radios = div()
-            .id("tracker-choices")
-            .role(Role::RadioGroup)
-            .aria_label(tr::TITLE)
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap(px(24.0))
-            .children(CHOICES.map(|t| self.choice(t, &theme, cx)));
-        let body = match form.tracker() {
-            Tracker::FileSystem => div()
-                .type_style(Type::Small)
-                .text_color(theme.form_hint)
-                .child(np::FILE_SYSTEM_BODY)
-                .into_any_element(),
-            Tracker::Github => self.repo_field(&theme, window, cx).into_any_element(),
-            Tracker::Linear => linear_fields::fields(
-                linear_fields::Host::Settings,
-                form.linear(),
-                &self.linear,
-                linear_fields::Ring::default(),
-                form.editable(),
-                linear_fields::Handlers {
-                    msg: |this: &mut Self, msg, window, cx| this.msg(msg, window, cx),
-                    menu: |this: &mut Self, pick, cx| this.menu(pick, cx),
-                },
-                &theme,
-                window,
-                cx,
-            )
-            .max_w(px(640.0))
-            .into_any_element(),
-        };
-        let rules = form.shows_rules().then(|| self.rules(&theme, cx));
-        let form = &self.form;
-        let error = form.error().map(|e| {
-            div()
-                .debug_selector(|| "tracker-error".into())
-                .max_w(px(640.0))
-                .type_style(Type::Small)
-                .text_color(theme.error)
-                .child(e)
-        });
-        let status = form.status_line().map(|s| {
-            div()
-                .debug_selector(|| "tracker-status".into())
-                .type_style(Type::Small)
-                .text_color(theme.form_hint)
-                .child(s)
-        });
-        let cancel = if form.cancel_enabled() {
-            style::button("tracker-cancel", CANCEL, ButtonKind::Secondary, ButtonSize::Base, false, &theme)
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.cancel(window, cx)))
-        } else {
-            style::disabled_button("tracker-cancel", CANCEL, ButtonKind::Secondary, ButtonSize::Base, &theme)
-        };
-        let force = form.offers_force().then(|| {
-            style::button("tracker-force", SWITCH_ANYWAY, ButtonKind::Danger, ButtonSize::Base, false, &theme)
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.connect(true, window, cx)))
-        });
-        let label = form.primary_label();
-        let primary = if form.primary_enabled() {
-            style::button("tracker-connect", label, ButtonKind::Primary, ButtonSize::Base, false, &theme)
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.connect(false, window, cx)))
-        } else {
-            style::disabled_button("tracker-connect", label, ButtonKind::Primary, ButtonSize::Base, &theme)
-        };
+        let guided = style::button("issues-settings-guided", tr::GUIDED_SETUP, ButtonKind::Secondary, ButtonSize::Small, false, &theme)
+            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(TrackerEvent::GuidedSetup)));
+        let mut page = ui::page("settings-issues", SharedString::from(self.page.eyebrow.clone()), SettingsPage::Issues.label(), &theme)
+            .description(tr::HELP)
+            .action(guided)
+            .track_scroll(&self.scroll);
+        if let Some(file) = self.page.file_name() {
+            page = page.menu(self.menu(file, &theme, cx));
+        }
+        for callout in self.callouts(&theme, cx) {
+            page = page.callout(callout);
+        }
+        let page = page
+            .child(self.trackers(&theme, cx))
+            .children(self.connection(&theme, window, cx))
+            .children(self.rules(&theme, window, cx));
+        let bar = self.form_bar(&theme, cx);
         div()
             .id("tracker-section")
             .debug_selector(|| "tracker-section".into())
             .role(Role::Group)
-            .aria_label(tr::TITLE)
-            .flex()
-            .flex_col()
-            .gap(px(16.0))
-            .w_full()
-            .child(radios)
-            .child(body)
-            .children(rules)
-            .children(error)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(12.0))
-                    .max_w(px(640.0))
-                    .child(div().flex_1().min_w_0().children(status))
-                    .child(div().flex().flex_row().gap(px(8.0)).child(cancel).children(force).child(primary)),
-            )
+            .aria_label(SettingsPage::Issues.label())
+            .size_full()
+            .child(ui::with_form_bar(page, bar))
     }
 }

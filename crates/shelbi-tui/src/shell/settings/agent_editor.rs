@@ -57,7 +57,7 @@ use shelbi_app::settings::agent_editor::{
     delete_title, import_path, leave_title, run_delete, run_duplicate, run_save, AgentEditorState, AgentFile,
     Change, Choice, Field, Leave, SaveJob, SaveOutcome, Source, APPLY_NOTE, ASSIGNMENTS_HELPER, CONFLICT_MESSAGE,
     DELETE_MESSAGE, DESCRIPTION_PLACEHOLDER, IMPORT_HELP, INSTRUCTIONS_HELPER, LEAVE_MESSAGE, NOT_ASSIGNED,
-    RUNNER_HELPER, SKILLS_EMPTY, SKILLS_EMPTY_HELP, SKILL_DESCRIPTION_PLACEHOLDER,
+    SKILLS_EMPTY, SKILLS_EMPTY_HELP, SKILL_DESCRIPTION_PLACEHOLDER,
 };
 use shelbi_app::settings::{Job, Ticket};
 use shelbi_app::text_area::TextArea;
@@ -1793,7 +1793,6 @@ impl AgentEditorPage {
         // Runner preferences.
         rows.push(Row::blank());
         heading(&mut rows, "Runner preferences");
-        wrapped(&mut rows, RUNNER_HELPER, width, muted);
         let current = |choices: Vec<Choice>, fallback: &str| {
             choices.into_iter().find(|c| c.current).map_or_else(|| fallback.to_string(), |c| c.label)
         };

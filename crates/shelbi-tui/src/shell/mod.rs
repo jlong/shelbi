@@ -12830,7 +12830,7 @@ mod tests {
         // Off the table: dark again.
         st.handle_event(Event::Mouse(moved(x, y)));
         draw_frame(&mut term, &mut st).unwrap();
-        let (hx, hy) = find_on_screen(&term, "Configure the statuses").unwrap();
+        let (hx, hy) = find_on_screen(&term, "The statuses, agents and").unwrap();
         assert!(st.settings.hover_moved(Some((hx, hy))), "leaving the table moves the hover");
         st.handle_event(Event::Mouse(moved(hx, hy)));
         draw_frame(&mut term, &mut st).unwrap();
@@ -13329,11 +13329,11 @@ mod tests {
         let text = screen_text(&term);
         for want in [
             "Event delivery",
-            "(•) Simple heartbeat system (v1)",
-            "A periodic heartbeat keeps the orchestrator up to date.",
-            "( ) Awareness system (v2)",
+            "(•) Heartbeat",
+            "Checks in on a timer.",
+            "( ) Awareness",
             "Restart orchestrator",
-            "Applies when the orchestrator restarts.",
+            "Takes effect when the orchestrator restarts.",
         ] {
             assert!(text.contains(want), "{want:?} on the page:\n{text}");
         }
@@ -13347,7 +13347,7 @@ mod tests {
         let project = shelbi_state::load_project("proj").unwrap();
         assert_eq!(project.orchestrator.awareness, AwarenessMode::Awareness);
         draw_frame(&mut term, &mut st).unwrap();
-        assert!(screen_text(&term).contains("(•) Awareness system (v2)"));
+        assert!(screen_text(&term).contains("(•) Awareness"));
 
         // ←/→ step the radio, saving each choice.
         press(&mut st, KeyCode::Left);
@@ -13562,7 +13562,7 @@ mod tests {
         let text = capture_screen(&mut st, "settings-docs-not-set-up");
         for want in [
             "📖  Documentation      8",
-            "Where this project's docs live",
+            "Plans, designs and decisions",
             "(•) Orphan branch",
             "( ) Repo folder",
             "Branch",
@@ -13713,10 +13713,10 @@ mod tests {
             "Change key…",
             "ENG  Engineering",
             "Shelbi shows and creates issues in ENG, assigned to you.",
-            "[ ] Always require human review before beginning work",
-            "You must move them out of the backlog status",
-            "[x] Only work on issues assigned to me (Ada Lovelace <ada@example.com>)",
-            "Issues must be assigned to your user before work begins.",
+            "[ ] Require review before work starts",
+            "Agents wait until someone moves an issue",
+            "[x] Only issues assigned to me",
+            "Agents start only issues assigned to",
             "[ Connect ]",
         ] {
             assert!(text.contains(want), "{want:?} on the page:\n{text}");
@@ -13727,8 +13727,8 @@ mod tests {
         cursor_to(&mut st, Item::AssignedOnly);
         press(&mut st, KeyCode::Enter);
         let text = capture_screen(&mut st, "settings-tracker-rules");
-        assert!(text.contains("[x] Always require human review"), "{text}");
-        assert!(text.contains("[ ] Only work on issues assigned to me"), "{text}");
+        assert!(text.contains("[x] Require review before work starts"), "{text}");
+        assert!(text.contains("[ ] Only issues assigned to me"), "{text}");
 
         // Connect: refused, with the migrate hint and Switch anyway.
         cursor_to(&mut st, Item::Primary);
@@ -13773,8 +13773,9 @@ mod tests {
         assert_eq!(st.settings.issues().tracker().tracker(), Tracker::Github);
         settle_agents(&mut st, "the gh login loads", |st| st.settings.issues().tracker().account().is_some());
         let text = capture_screen(&mut st, "settings-tracker-github-rules");
-        assert!(text.contains("[x] Only work on issues assigned to me (octocat)"), "{text}");
-        assert!(text.contains("[ ] Always require human review before beginning work"), "{text}");
+        assert!(text.contains("[x] Only issues assigned to me"), "{text}");
+        assert!(text.contains("assigned to @octocat."), "{text}");
+        assert!(text.contains("[ ] Require review before work starts"), "{text}");
         drop(home);
     }
 
@@ -13841,7 +13842,7 @@ mod tests {
             st.settings.workflows().state().is_some_and(|s| s.config().is_some())
         });
         let text = capture_screen(&mut st, "settings-statuses-managed");
-        assert!(text.contains("Statuses are managed by Linear (team ENG)."), "{text}");
+        assert!(text.contains("Linear manages these statuses (team ENG)."), "{text}");
         assert!(text.contains("Sync now") && !text.contains("New status") && !text.contains("Renaming a status"), "{text}");
 
         // Into the page, onto the review row: Enter changes its category,
@@ -14193,7 +14194,7 @@ workspaces:
         }
         draw_frame(&mut term, &mut st).unwrap();
         let screen = format!("{:?}", term.backend().buffer());
-        assert!(screen.contains("It also gets linux from devbox"), "inherited tags show apart");
+        assert!(screen.contains("Also gets linux from devbox"), "inherited tags show apart");
         assert!(screen.contains("/home/u/proj/.shelbi/wt/zeta"), "the derived location");
         assert_eq!(home.text(), before, "nothing written before Create");
         press(&mut st, KeyCode::Enter);
@@ -14243,7 +14244,7 @@ workspaces:
         // Down to alpha, edit, type, Esc: nothing written.
         press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Enter);
-        assert_eq!(st.settings.workspaces().form().unwrap().title(), "Edit workspace");
+        assert_eq!(st.settings.workspaces().form().unwrap().title(), "Edit alpha");
         type_key(&mut st, 'x');
         press(&mut st, KeyCode::Esc);
         assert!(st.settings.workspaces().form().is_none());
@@ -14407,7 +14408,7 @@ workspaces:
             press(st, KeyCode::Down);
         }
         press(st, KeyCode::Enter);
-        assert_eq!(st.settings.workspaces().machine_form().expect("the form opens").title(), "Configure machine");
+        assert!(st.settings.workspaces().machine_form().expect("the form opens").title().starts_with("Configure "));
     }
 
     fn add_machine_from_the_keyboard(in_repo: bool) {

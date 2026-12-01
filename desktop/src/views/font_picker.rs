@@ -1,33 +1,26 @@
-//! Settings' terminal font picker: the Picker component (the family in a
-//! textbox, then "Choose font"), opening a list under it.
+//! Settings' terminal font picker: the Select ([`crate::elements::select`])
+//! with a search row, each family drawn in its own face (the trigger
+//! too).
 //!
 //! Open, it lists the bundled faces (Source Code Pro, the default, then
 //! Geist Mono), a rule, then the installed monospaced families
-//! ([`fonts::installed`], read off the UI thread once per process), each row
-//! set in its own font. Typing filters the list; ↑ / ↓ move through it,
-//! Return picks and Escape closes. A pick is announced as
-//! [`FontPickerEvent::Picked`]; the settings view saves it and applies it to
-//! every terminal.
+//! ([`fonts::installed`], read off the UI thread once per process).
+//! Typing filters the list; ↑ / ↓ move through it, Return picks and Escape
+//! closes. A pick is announced as [`FontPickerEvent::Picked`]; the
+//! settings view saves it and applies it to every terminal.
 //!
 //! A saved family that isn't installed stays the value (terminals fall back
-//! to Source Code Pro when they measure it) with a muted "Not installed"
-//! note in the field.
+//! to Source Code Pro when they measure it): the trigger takes its error
+//! edge, and its tooltip says so (the row's error line says it too, once
+//! the Terminal page is on the Settings rows).
 
-use gpui::{
-    deferred, div, prelude::*, px, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent,
-    ScrollHandle, SharedString, Subscription, Window,
-};
-use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui::{prelude::*, Context, Entity, EventEmitter, Subscription, Window};
 
-use crate::assets::{heroicon, icons, ICON_SIZE};
-use crate::elements::controls;
-use crate::elements::placed::placed;
+use crate::elements::select::{Search, Select, SelectEvent, SelectGroup, SelectOption};
 use crate::elements::terminal::fonts::{self, Choice, InstalledFonts};
-use crate::theme::style::{self, Anchor, Type, Typography, BUTTON_H};
-use crate::theme::Theme;
 
-/// How tall the open list grows before it scrolls.
-const LIST_MAX_H: f32 = 320.0;
+/// What the list says while the installed families are read.
+const FINDING: &str = "Finding installed fonts…";
 
 /// What the picker tells its view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,51 +35,53 @@ pub struct FontPicker {
     family: String,
     /// The installed families, once read.
     fonts: Option<&'static InstalledFonts>,
+    select: Entity<Select>,
+    /// Whether the list is open, as the Select last said.
     open: bool,
-    query: Entity<InputState>,
-    /// The keyboard's row among the listed families.
-    highlight: usize,
-    focus: FocusHandle,
-    scroll: ScrollHandle,
-    /// Where the picker (textbox and button) last painted, so a press on it
-    /// toggles rather than counting as a press outside the open list.
-    field: Anchor,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<FontPickerEvent> for FontPicker {}
 
 impl FontPicker {
-    pub fn new(family: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search fonts"));
-        let subscription = cx.subscribe_in(&query, window, |this, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Change) {
-                this.highlight = 0;
-                this.scroll.scroll_to_item(0);
-                cx.notify();
+    pub fn new(family: String, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let select = cx.new(|cx| {
+            let mut s = Select::new("settings-font", cx);
+            s.set_search(Search::Always, "Search fonts", cx);
+            s.set_empty("No monospaced fonts match.", cx);
+            // Room for a long family's name (the trigger is an inline row's
+            // 220): the widest a Select grows.
+            s.set_menu_width(crate::views::settings_ui::control_w::SELECT_MAX, cx);
+            s
+        });
+        let events = cx.subscribe(&select, |this: &mut Self, _, event: &SelectEvent, cx| match *event {
+            SelectEvent::Picked(ix) => {
+                if let Some(family) = this.family_at(ix) {
+                    this.pick(family, cx);
+                }
             }
+            SelectEvent::OpenChanged(open) => this.open = open,
         });
         let read = cx.background_executor().spawn(async { fonts::installed() });
         cx.spawn(async move |this, cx| {
             let installed = read.await;
             this.update(cx, |this, cx| {
                 this.fonts = Some(installed);
+                this.sync(cx);
                 cx.notify();
             })
             .ok();
         })
         .detach();
-        FontPicker {
+        let mut this = FontPicker {
             family,
             fonts: None,
+            select,
             open: false,
-            query,
-            highlight: 0,
-            focus: cx.focus_handle(),
-            scroll: ScrollHandle::new(),
-            field: Anchor::default(),
-            _subscriptions: vec![subscription],
-        }
+            _subscriptions: vec![events],
+        };
+        this.sync(cx);
+        this
     }
 
     /// The family shown.
@@ -98,11 +93,12 @@ impl FontPicker {
     pub fn set_family(&mut self, family: String, cx: &mut Context<Self>) {
         if self.family != family {
             self.family = family;
+            self.sync(cx);
             cx.notify();
         }
     }
 
-    #[cfg(feature = "visual-check")]
+    #[cfg(any(test, feature = "visual-check"))]
     pub fn is_open(&self) -> bool {
         self.open
     }
@@ -119,279 +115,75 @@ impl FontPicker {
         self.fonts.is_some_and(|f| !f.has(&self.family))
     }
 
-    /// The rows for the current query.
-    fn choices(&self, cx: &Context<Self>) -> Vec<Choice> {
+    /// Every listed row, unfiltered (the Select filters them as typed).
+    fn choices(&self) -> Vec<Choice> {
         let empty = Default::default();
         let monospace = self.fonts.map_or(&empty, |f| &f.monospace);
-        fonts::choices(monospace, &self.query.read(cx).value())
+        fonts::choices(monospace, "")
+    }
+
+    /// The family at `ix` among the listed ones.
+    fn family_at(&self, ix: usize) -> Option<String> {
+        fonts::families(&self.choices()).get(ix).map(|f| f.to_string())
     }
 
     /// Open the list with the search cleared and the shown family as the
     /// keyboard's row, the search field focused.
+    #[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
     pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open {
-            return;
-        }
-        self.open = true;
-        self.query.update(cx, |q, cx| q.set_value("", window, cx));
-        let choices = self.choices(cx);
-        let families = fonts::families(&choices);
-        self.highlight = families.iter().position(|f| *f == self.family).unwrap_or(0);
-        if let Some(row) = row_of(&choices, self.highlight) {
-            self.scroll.scroll_to_item(row);
-        }
-        let focus = self.query.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
-        cx.notify();
+        self.select.update(cx, |s, cx| s.open(window, cx));
     }
 
-    /// Close the list, the field keeping the keyboard focus.
-    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.open {
-            return;
-        }
-        self.open = false;
-        window.focus(&self.focus, cx);
-        cx.notify();
-    }
-
-    fn toggle(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open {
-            self.close(window, cx);
-        } else {
-            self.open(window, cx);
-        }
-    }
-
-    /// Move the keyboard's row by `delta`, stopping at the ends.
-    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let choices = self.choices(cx);
-        let count = fonts::families(&choices).len();
-        if count == 0 {
-            return;
-        }
-        self.highlight = (self.highlight as isize + delta).clamp(0, count as isize - 1) as usize;
-        if let Some(row) = row_of(&choices, self.highlight) {
-            self.scroll.scroll_to_item(row);
-        }
-        cx.notify();
-    }
-
-    /// Choose `family`: shown at once, announced, and the list closed.
-    fn pick(&mut self, family: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// Choose `family`: shown at once and announced (the Select has
+    /// closed the list).
+    fn pick(&mut self, family: String, cx: &mut Context<Self>) {
         self.family = family.clone();
-        self.close(window, cx);
+        self.sync(cx);
         cx.emit(FontPickerEvent::Picked(family));
     }
 
-    /// Choose the keyboard's row.
-    fn pick_highlighted(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let choices = self.choices(cx);
-        if let Some(family) = fonts::families(&choices).get(self.highlight) {
-            let family = family.to_string();
-            self.pick(family, window, cx);
-        }
-    }
-
-    /// Keys on the closed field: Return, Space or ↓ open the list.
-    fn field_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open {
-            return;
-        }
-        if matches!(event.keystroke.key.as_str(), "enter" | "space" | "down") {
-            self.open(window, cx);
-            cx.stop_propagation();
-        }
-    }
-
-    fn render_list(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let choices = self.choices(cx);
-        let mut family_ix = 0;
-        let rows: Vec<gpui::AnyElement> = choices
-            .iter()
-            .map(|choice| match choice {
-                Choice::Divider => div()
-                    .flex_none()
-                    .h(px(1.0))
-                    .mx_2()
-                    .my_1()
-                    .bg(theme.divider)
-                    .into_any_element(),
-                Choice::Family(family) => {
-                    let ix = family_ix;
-                    family_ix += 1;
-                    let current = *family == self.family;
-                    let pick = family.clone();
-                    style::menu_row(
-                        SharedString::from(format!("settings-font-{family}")),
-                        ix == self.highlight,
-                        theme,
-                    )
-                    .flex_none()
-                    .child(
-                        // Each family previewed in itself.
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(SharedString::from(family.clone()))
-                            .child(family.clone()),
-                    )
-                    .child(div().w(ICON_SIZE).flex_none().when(current, |d| {
-                        d.child(heroicon(icons::CHECK).text_color(theme.accent))
-                    }))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.pick(pick.clone(), window, cx)
-                    }))
-                    .into_any_element()
+    /// Hand the Select the families (the bundled ones, then after a rule
+    /// the installed ones, each in its own face), the current one, and the
+    /// trigger's family in its own face.
+    fn sync(&mut self, cx: &mut Context<Self>) {
+        let choices = self.choices();
+        let mut groups = vec![SelectGroup::new(Vec::new())];
+        for choice in &choices {
+            match choice {
+                Choice::Divider => groups.push(SelectGroup::new(Vec::new()).rule_before()),
+                Choice::Family(f) => {
+                    if let Some(group) = groups.last_mut() {
+                        group.options.push(SelectOption::new(f.clone()).family(f.clone()));
+                    }
                 }
-            })
-            .collect();
-        let note = if self.fonts.is_none() {
-            Some("Finding installed fonts…")
-        } else if rows.is_empty() {
-            Some("No monospaced font matches.")
-        } else {
-            None
-        };
-        div()
-            .id("settings-font-list")
-            .flex()
-            .flex_col()
-            .max_h(px(LIST_MAX_H))
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .p_1()
-            .children(rows)
-            .children(note.map(|note| {
-                div()
-                    .flex_none()
-                    .px_2()
-                    .h(px(BUTTON_H))
-                    .flex()
-                    .items_center()
-                    .type_style(Type::Small)
-                    .text_color(theme.muted)
-                    .child(note)
-            }))
+            }
+        }
+        let selected = fonts::families(&choices).iter().position(|f| *f == self.family);
+        let value = SelectOption::new(self.family.clone()).family(self.family.clone());
+        let missing = self.not_installed();
+        let tooltip = missing.then(|| format!("{} isn't installed. Shelbi uses Source Code Pro.", self.family).into());
+        let note = self.fonts.is_none().then_some(FINDING.into());
+        self.select.update(cx, |s, cx| {
+            s.set_groups(groups, cx);
+            s.set_selected(selected, cx);
+            s.set_value(Some(value), cx);
+            s.set_invalid(missing, cx);
+            s.set_tooltip(tooltip, cx);
+            s.set_note(note, cx);
+        });
     }
-}
-
-/// The row (divider included) of the `highlight`-th family.
-fn row_of(choices: &[Choice], highlight: usize) -> Option<usize> {
-    choices
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| matches!(c, Choice::Family(_)))
-        .nth(highlight)
-        .map(|(row, _)| row)
 }
 
 impl Render for FontPicker {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
-        let focused = self.focus.is_focused(window);
-        let not_installed = self.not_installed();
-        // The Picker: the family in a textbox, "Choose font" after it; a
-        // press on either toggles the list.
-        let family = div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap_2()
-            .child(div().flex_1().min_w_0().truncate().child(self.family.clone()))
-            .when(not_installed, |d| {
-                d.child(
-                    div()
-                        .debug_selector(|| "settings-font-not-installed".into())
-                        .flex_none()
-                        .type_style(Type::XSmall)
-                        .text_color(theme.form_hint)
-                        .child("Not installed"),
-                )
-            });
-        let field = controls::textbox(family, focused || self.open, &theme)
-            .id("settings-font-picker")
-            .debug_selector(|| "settings-font-picker".into())
-            .flex_1()
-            .cursor_pointer()
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::field_key))
-            .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx)));
-        let choose = controls::form_button("settings-font-choose", "Choose font", &theme)
-            .on_click(cx.listener(|this, _, window, cx| this.toggle(window, cx)));
-        let field = controls::picker(field, choose).child(style::anchor_probe(&self.field));
-
-        // The list floats 6px under the picker (or over it where the window
-        // is short of room below), its width, drawn after everything
-        // (`deferred`) so nothing below it moves. Capped, the list under the
-        // search box scrolls.
-        let list = self.open.then(|| {
-            deferred(
-                placed(
-                    &self.field,
-                    style::popover(
-                        div()
-                            .id("settings-font-menu")
-                            .debug_selector(|| "settings-font-menu".into())
-                            .flex()
-                            .flex_col()
-                            .w(px(controls::CONTROL_W))
-                            .min_h_0()
-                            .occlude(),
-                        &theme,
-                    )
-                    .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
-                        this.step(-1, cx);
-                        cx.stop_propagation();
-                    }))
-                    .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
-                        this.step(1, cx);
-                        cx.stop_propagation();
-                    }))
-                    .capture_action(cx.listener(|this, _: &Enter, window, cx| {
-                        this.pick_highlighted(window, cx);
-                        cx.stop_propagation();
-                    }))
-                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                        this.close(window, cx);
-                        cx.stop_propagation();
-                    }))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .flex_none()
-                            .items_center()
-                            .gap_1()
-                            .px_2()
-                            .border_b_1()
-                            .border_color(theme.divider)
-                            .child(heroicon(icons::MAGNIFYING_GLASS).text_color(theme.icon))
-                            .child(
-                                Input::new(&self.query)
-                                    .appearance(false)
-                                    .h(px(BUTTON_H + 4.0))
-                                    .type_style(Type::Base),
-                            ),
-                    )
-                    .child(self.render_list(&theme, cx)),
-                )
-                .gap(6.0)
-                // A press outside the list, the picker included, closes it.
-                .on_dismiss(cx.listener(|this, _: &gpui::MouseDownEvent, window, cx| this.close(window, cx))),
-            )
-            .with_priority(1)
-        });
-        field.children(list)
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.select.clone()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::Theme;
     use gpui::{TestAppContext, VisualTestContext, WindowAppearance};
     use shelbi_state::ThemePreference;
     use std::cell::RefCell;
@@ -417,19 +209,28 @@ mod tests {
         (picker, vcx, picked)
     }
 
+    /// The families the open list shows.
+    fn shown(picker: &Entity<FontPicker>, cx: &mut VisualTestContext) -> Vec<String> {
+        picker.read_with(cx, |p, cx| {
+            let families = fonts::families(&p.choices()).iter().map(|f| f.to_string()).collect::<Vec<_>>();
+            p.select.read(cx).shown(cx).into_iter().map(|ix| families[ix].clone()).collect()
+        })
+    }
+
     #[gpui::test]
     fn the_keyboard_opens_moves_and_picks(cx: &mut TestAppContext) {
         let (picker, mut cx, picked) = picker(cx);
         picker.update_in(&mut cx, |p, window, cx| p.open(window, cx));
         cx.run_until_parked();
-        assert!(picker.read_with(&cx, |p, _| p.open));
+        assert!(picker.read_with(&cx, |p, _| p.is_open()));
+        assert!(cx.debug_bounds("settings-font-search").is_some(), "the list always has its search");
         // The current family is the keyboard's row; ↓ moves to Geist Mono.
         cx.simulate_keystrokes("down enter");
         cx.run_until_parked();
         assert_eq!(*picked.borrow(), ["Geist Mono"]);
         picker.read_with(&cx, |p, _| {
             assert_eq!(p.family(), "Geist Mono");
-            assert!(!p.open, "a pick closes the list");
+            assert!(!p.is_open(), "a pick closes the list");
         });
     }
 
@@ -439,29 +240,25 @@ mod tests {
         picker.update_in(&mut cx, |p, window, cx| p.open(window, cx));
         cx.simulate_input("geist");
         cx.run_until_parked();
-        picker.update(&mut cx, |p, cx| {
-            assert_eq!(fonts::families(&p.choices(cx)), ["Geist Mono"]);
-        });
+        assert_eq!(shown(&picker, &mut cx), ["Geist Mono"]);
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
         assert!(picked.borrow().is_empty());
         picker.read_with(&cx, |p, _| {
-            assert!(!p.open);
+            assert!(!p.is_open());
             assert_eq!(p.family(), "Source Code Pro");
         });
     }
 
-    #[test]
-    fn row_of_skips_the_divider() {
-        let choices = vec![
-            Choice::Family("Source Code Pro".into()),
-            Choice::Family("Geist Mono".into()),
-            Choice::Divider,
-            Choice::Family("Menlo".into()),
-        ];
-        assert_eq!(row_of(&choices, 0), Some(0));
-        assert_eq!(row_of(&choices, 1), Some(1));
-        assert_eq!(row_of(&choices, 2), Some(3));
-        assert_eq!(row_of(&choices, 3), None);
+    #[gpui::test]
+    fn a_family_that_isnt_installed_stays_the_value_with_an_error_edge(cx: &mut TestAppContext) {
+        let (picker, mut cx, _) = picker(cx);
+        picker.update(&mut cx, |p, cx| p.set_family("No Such Mono 7".into(), cx));
+        cx.run_until_parked();
+        picker.read_with(&cx, |p, cx| {
+            assert!(p.not_installed());
+            assert_eq!(p.select.read(cx).shown(cx).len(), fonts::families(&p.choices()).len());
+        });
+        assert!(cx.debug_bounds("settings-font-invalid").is_some(), "the trigger takes its error edge");
     }
 }

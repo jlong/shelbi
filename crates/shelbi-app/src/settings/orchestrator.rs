@@ -6,12 +6,13 @@
 //! ```text
 //!  Orchestrator
 //!    Event delivery
-//!    (•) Simple heartbeat system (v1)
-//!        A periodic heartbeat keeps the orchestrator up to date.
-//!    ( ) Awareness system (v2)
-//!        Notifies the orchestrator only on board changes, reminders,
-//!        finished jobs and overdue tasks.
-//!    Applies when the orchestrator restarts.      [ Restart orchestrator ]
+//!    How the orchestrator learns that something happened.
+//!    (•) Heartbeat
+//!        Checks in on a timer.
+//!    ( ) Awareness
+//!        Wakes only for board changes, reminders, finished jobs and
+//!        overdue tasks.
+//!    Takes effect when the orchestrator restarts.  [ Restart orchestrator ]
 //! ```
 //!
 //! The setting lives beside `default_workflow:` in the project YAML, so the
@@ -40,41 +41,42 @@ use crate::state_write::{self, StateWrite};
 
 /// The page's one group's heading.
 pub const EVENT_DELIVERY_LABEL: &str = "Event delivery";
+/// The line under it: the heading alone doesn't say what it's about.
+pub const EVENT_DELIVERY_HELP: &str = "How the orchestrator learns that something happened.";
 /// The note beside the Restart button.
-pub const APPLIES_NOTE: &str = "Applies when the orchestrator restarts.";
+pub const APPLIES_NOTE: &str = "Takes effect when the orchestrator restarts.";
 /// The Restart button.
 pub const RESTART_LABEL: &str = "Restart orchestrator";
+/// The Restart button while its restart runs.
+pub const RESTARTING_LABEL: &str = "Restarting…";
+/// What a restart that landed says.
+pub const RESTARTED: &str = "Orchestrator restarted.";
+/// What a restart that failed says first (its error follows).
+pub const RESTART_FAILED: &str = "Couldn't restart the orchestrator.";
 
 /// The modes, in the order the radio lists them.
 pub const MODES: [AwarenessMode; 2] = AwarenessMode::ALL;
 
-/// A mode's radio label.
+/// A mode's radio label (no version numbers: the config values,
+/// `heartbeat` and `awareness`, are unchanged).
 pub fn mode_label(mode: AwarenessMode) -> &'static str {
     match mode {
-        AwarenessMode::Heartbeat => "Simple heartbeat system (v1)",
-        AwarenessMode::Awareness => "Awareness system (v2)",
+        AwarenessMode::Heartbeat => "Heartbeat",
+        AwarenessMode::Awareness => "Awareness",
     }
 }
 
 /// A mode's description, under its label.
 pub fn mode_description(mode: AwarenessMode) -> &'static str {
     match mode {
-        AwarenessMode::Heartbeat => "A periodic heartbeat keeps the orchestrator up to date.",
-        AwarenessMode::Awareness => {
-            "Notifies the orchestrator only on board changes, reminders, finished jobs and overdue tasks."
-        }
+        AwarenessMode::Heartbeat => "Checks in on a timer.",
+        AwarenessMode::Awareness => "Wakes only for board changes, reminders, finished jobs and overdue tasks.",
     }
 }
 
-/// Where the last save of the setting stands.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum SaveStatus {
-    #[default]
-    Idle,
-    Saving,
-    Saved,
-    Failed(String),
-}
+/// Where the last save of the setting stands: the General page's status,
+/// so the desktop's save indicator follows it as it does General's.
+pub use crate::settings::general::SaveStatus;
 
 /// Where the last Restart orchestrator stands.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -89,13 +91,14 @@ pub enum RestartStatus {
 }
 
 impl RestartStatus {
-    /// The line the page shows for it, if any.
+    /// The line the page shows for it, if any (the TUI's; the desktop
+    /// shows Restarting in its button and a failure as a callout).
     pub fn message(&self) -> Option<String> {
         match self {
             RestartStatus::Idle => None,
-            RestartStatus::Restarting => Some("Restarting the orchestrator…".into()),
-            RestartStatus::Restarted => Some("Orchestrator restarted.".into()),
-            RestartStatus::Failed(e) => Some(format!("Restart failed: {e}")),
+            RestartStatus::Restarting => Some(RESTARTING_LABEL.into()),
+            RestartStatus::Restarted => Some(RESTARTED.into()),
+            RestartStatus::Failed(e) => Some(format!("{RESTART_FAILED} {}", crate::settings::workspace_form::sentence(e))),
         }
     }
 }
@@ -211,7 +214,8 @@ impl OrchestratorForm {
         &self.status
     }
 
-    /// The save's line on the page, if any.
+    /// The save's line on the page, if any (the TUI's; the desktop shows
+    /// the header's save indicator, and a failure as a callout).
     pub fn status_message(&self) -> Option<String> {
         match &self.status {
             SaveStatus::Idle => None,
@@ -282,9 +286,15 @@ mod tests {
     #[test]
     fn the_labels_match_the_wireframe() {
         assert_eq!(MODES, [AwarenessMode::Heartbeat, AwarenessMode::Awareness]);
-        assert_eq!(mode_label(AwarenessMode::Heartbeat), "Simple heartbeat system (v1)");
-        assert_eq!(mode_label(AwarenessMode::Awareness), "Awareness system (v2)");
-        assert_eq!(APPLIES_NOTE, "Applies when the orchestrator restarts.");
+        assert_eq!(mode_label(AwarenessMode::Heartbeat), "Heartbeat");
+        assert_eq!(mode_label(AwarenessMode::Awareness), "Awareness");
+        assert_eq!(mode_description(AwarenessMode::Heartbeat), "Checks in on a timer.");
+        assert_eq!(
+            mode_description(AwarenessMode::Awareness),
+            "Wakes only for board changes, reminders, finished jobs and overdue tasks."
+        );
+        assert_eq!(EVENT_DELIVERY_HELP, "How the orchestrator learns that something happened.");
+        assert_eq!(APPLIES_NOTE, "Takes effect when the orchestrator restarts.");
         assert_eq!(RESTART_LABEL, "Restart orchestrator");
     }
 
@@ -343,7 +353,10 @@ mod tests {
         form.clear_status();
         assert!(form.restarting(), "a restart in flight survives a revisit");
         form.restart_result(Err("handoff refused".into()));
-        assert_eq!(form.restart_status().message().as_deref(), Some("Restart failed: handoff refused"));
+        assert_eq!(
+            form.restart_status().message().as_deref(),
+            Some("Couldn't restart the orchestrator. Handoff refused.")
+        );
         assert!(form.begin_restart());
         form.restart_result(Ok(()));
         assert_eq!(form.restart_status(), &RestartStatus::Restarted);
