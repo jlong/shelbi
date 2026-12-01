@@ -1550,6 +1550,13 @@ pub struct ShelbiWindow {
     /// confirmed, its quit not back yet. Each shows a spinner for its `×`
     /// and can't be closed again.
     closing_tabs: HashSet<String>,
+    /// The tabs (by id) whose project this window is bringing up, or failed
+    /// to ([`Self::open_project`]): not on the open set yet, or never, but
+    /// the user opened them here, so they stay when the window switches away
+    /// ([`ProjectTabs::reconcile_holding`]). Switching back retries, and a
+    /// failure shows its error there. One goes once it comes up (the open
+    /// set keeps it from then) or its tab closes.
+    held_tabs: HashSet<String>,
     /// Test seam: what a confirmed close's quit does in place of asking the
     /// daemon ([`Self::quit_future`]), by project name.
     #[cfg(test)]
@@ -2437,6 +2444,7 @@ impl ShelbiWindow {
             tabs,
             hovered_tab: None,
             closing_tabs: HashSet::new(),
+            held_tabs: HashSet::new(),
             #[cfg(test)]
             quit_stub: None,
             command_held: false,
@@ -2997,6 +3005,9 @@ impl ShelbiWindow {
         let project = self.project.clone();
         self.status = Some(STARTUP_STATUS.into());
         let opening = project.clone();
+        // Its tab stays while it comes up, however long that takes (a repo on
+        // a network drive), and if it fails.
+        self.held_tabs.insert(tab_id(&ProjectKey::local(&opening)));
         let needs_onboarding = self.needs_onboarding;
         // A project whose orchestrator was never set up shows the onboarding
         // and starts nothing (`orch-onboarding`); its Launch Orchestrator
@@ -3011,46 +3022,48 @@ impl ShelbiWindow {
         });
         cx.spawn(async move |this, cx| {
             let result = open.await;
-            this.update(cx, |this, cx| {
-                // The window switched away meanwhile: not its news.
-                if !this.shows(&opening) {
-                    return;
-                }
-                if result == Ok(false) {
-                    this.status = None;
-                    this.onboarding_wanted = true;
-                    // Recorded open: its tab stays when the window switches
-                    // away, and every window gets one.
-                    if let Some(catalog) = cx.try_global::<Catalog>() {
-                        catalog.note_open(&opening, true);
-                    }
-                    this.refresh_catalog(cx);
-                    cx.notify();
-                    return;
-                }
-                this.status = match result {
-                    Ok(_) => None,
-                    Err(message) => Some(message.into()),
-                };
-                // Recorded open now: every window gets its tab.
-                if this.status.is_none() {
-                    if let Some(catalog) = cx.try_global::<Catalog>() {
-                        catalog.note_open(&opening, true);
-                    }
-                    this.refresh_catalog(cx);
-                }
-                // The orchestrator is up now: re-attach a chat that isn't
-                // live, even mid-connect (that attach may have started before
-                // the session existed and give up on it), as the TUI does
-                // after its startup.
-                if let Some(chat) = &this.chat {
-                    chat.update(cx, |chat, cx| chat.reconnect(cx));
-                }
-                cx.notify();
-            })
-            .ok();
+            this.update(cx, |this, cx| this.project_opened(&opening, result, cx)).ok();
         })
         .detach();
+    }
+
+    /// [`Self::open_project`]'s bring-up of `opening` came back: `Ok(true)`
+    /// up, `Ok(false)` held open for its onboarding, `Err` why it failed.
+    ///
+    /// Up (either way) it is recorded open, so every window gets its tab and
+    /// this one stops holding it, shown or not: a window switched away while
+    /// it came up keeps its tab by the open set. Failed, its tab stays held;
+    /// the error shows only while the window shows it (switching back
+    /// retries).
+    fn project_opened(&mut self, opening: &str, result: Result<bool, String>, cx: &mut Context<Self>) {
+        if result.is_ok() {
+            if let Some(catalog) = cx.try_global::<Catalog>() {
+                catalog.note_open(opening, true);
+            }
+            self.held_tabs.remove(&tab_id(&ProjectKey::local(opening)));
+            self.refresh_catalog(cx);
+        }
+        // The window switched away meanwhile: the rest is not its news.
+        if !self.shows(opening) {
+            return;
+        }
+        if result == Ok(false) {
+            self.status = None;
+            self.onboarding_wanted = true;
+            cx.notify();
+            return;
+        }
+        self.status = match result {
+            Ok(_) => None,
+            Err(message) => Some(message.into()),
+        };
+        // The orchestrator is up now: re-attach a chat that isn't live, even
+        // mid-connect (that attach may have started before the session
+        // existed and give up on it), as the TUI does after its startup.
+        if let Some(chat) = &self.chat {
+            chat.update(cx, |chat, cx| chat.reconnect(cx));
+        }
+        cx.notify();
     }
 
     // --- switching projects ------------------------------------------------
@@ -5638,7 +5651,8 @@ impl ShelbiWindow {
             .filter_map(|h| h.read(cx).ok())
             .flat_map(|w| w.tabs.order().to_vec())
             .collect();
-        if self.tabs.reconcile(open.as_deref(), current.as_deref(), &elsewhere) {
+        let held: Vec<String> = self.held_tabs.iter().cloned().collect();
+        if self.tabs.reconcile_holding(open.as_deref(), current.as_deref(), &held, &elsewhere) {
             self.tabs_changed(cx);
         }
     }
@@ -5653,6 +5667,7 @@ impl ShelbiWindow {
         }
         let tabs = &self.tabs;
         self.closing_tabs.retain(|id| tabs.contains(id));
+        self.held_tabs.retain(|id| tabs.contains(id));
         self.schedule_save(cx);
         cx.notify();
     }

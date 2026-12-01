@@ -62,6 +62,41 @@ struct CatalogInner {
     /// Projects whose view state this process has set: a refresh never
     /// replaces those with what it read (the write may not have landed).
     remembered: std::collections::HashSet<ProjectKey>,
+    /// Each project this process last recorded open or closed
+    /// ([`Catalog::note_open`]), with the count it was noted at: a read of
+    /// the open set that began before the note lands after it, and puts the
+    /// note back over what it read (the open record may not have been
+    /// written yet when the read ran).
+    notes: std::collections::HashMap<String, (u64, bool)>,
+    /// The count the last note took.
+    note_seq: u64,
+}
+
+impl CatalogInner {
+    /// Take `read` as the liveness, then put back every note made since the
+    /// read began (`since`, the count then).
+    fn take_liveness(&mut self, read: ProjectLiveness, since: u64) {
+        self.liveness = read;
+        self.open_known = true;
+        let notes: Vec<(String, bool)> = self
+            .notes
+            .iter()
+            .filter(|(_, (seq, _))| *seq > since)
+            .map(|(project, (_, open))| (project.clone(), *open))
+            .collect();
+        for (project, open) in notes {
+            self.apply_note(&project, open);
+        }
+    }
+
+    fn apply_note(&mut self, project: &str, open: bool) {
+        if open {
+            self.liveness.open.insert(project.to_string());
+        } else {
+            self.liveness.open.remove(project);
+            self.liveness.working.remove(project);
+        }
+    }
 }
 
 /// The app-wide project catalog, installed as a gpui global. Cheap to clone;
@@ -113,15 +148,14 @@ impl Catalog {
 
     /// Record `project` open (`true`) or closed, ahead of the next refresh:
     /// this window just brought it up or quit it, and a tab must neither
-    /// come back nor go meanwhile.
+    /// come back nor go meanwhile. A read already under way when it is noted
+    /// doesn't undo it ([`CatalogInner::take_liveness`]).
     pub fn note_open(&self, project: &str, open: bool) {
         let mut inner = self.lock();
-        if open {
-            inner.liveness.open.insert(project.to_string());
-        } else {
-            inner.liveness.open.remove(project);
-            inner.liveness.working.remove(project);
-        }
+        inner.note_seq += 1;
+        let seq = inner.note_seq;
+        inner.notes.insert(project.to_string(), (seq, open));
+        inner.apply_note(project, open);
     }
 
     /// The sidebar a window for `project` paints on its first frame, from
@@ -183,6 +217,7 @@ impl Catalog {
     /// Re-read the catalog here and now (blocking: run it off the UI
     /// thread).
     pub fn reload(&self) {
+        let since = self.lock().note_seq;
         let summaries = shelbi_state::list_projects().unwrap_or_default();
         let liveness = ProjectLiveness::read(None);
         let projects: Vec<ProjectEntry> = summaries
@@ -209,8 +244,7 @@ impl Catalog {
             .collect();
         let mut guard = self.lock();
         guard.projects = projects;
-        guard.liveness = liveness;
-        guard.open_known = true;
+        guard.take_liveness(liveness, since);
         guard.skeletons = skeletons;
         for (name, view) in views {
             if !guard.remembered.contains(&name) {
@@ -222,12 +256,18 @@ impl Catalog {
     /// Re-read which projects are open and working (blocking: run it off
     /// the UI thread). Whether that changed what the catalog had.
     pub fn reload_liveness(&self) -> bool {
+        let since = self.lock().note_seq;
         let liveness = ProjectLiveness::read(None);
+        self.take_read_liveness(liveness, since)
+    }
+
+    /// Take a read of the liveness that began at note count `since`. Whether
+    /// that changed what the catalog had.
+    fn take_read_liveness(&self, liveness: ProjectLiveness, since: u64) -> bool {
         let mut inner = self.lock();
-        let changed = !inner.open_known || inner.liveness != liveness;
-        inner.liveness = liveness;
-        inner.open_known = true;
-        changed
+        let (was_known, was) = (inner.open_known, inner.liveness.clone());
+        inner.take_liveness(liveness, since);
+        !was_known || inner.liveness != was
     }
 
     /// Follow every project's board and workspace changes (the daemon's
@@ -475,6 +515,31 @@ mod tests {
         assert_eq!(catalog.open_projects(), Some(vec!["docs".to_string(), "web".to_string()]));
     }
 
+    /// A read of the open set that began before a project was noted open
+    /// (this window just brought it up) and lands after doesn't take it
+    /// back out: its tab would drop on the next switch away. A read begun
+    /// after the note goes by what it read.
+    #[test]
+    fn a_read_begun_before_a_note_keeps_the_note() {
+        let catalog = Catalog::default();
+        catalog.set_open(&["web"]);
+        let since = catalog.lock().note_seq;
+        catalog.note_open("sprite", true);
+        catalog.note_open("web", false);
+        // The read saw the disk before either note: web open, sprite not.
+        let stale = ProjectLiveness {
+            open: ["web".to_string()].into(),
+            working: Default::default(),
+        };
+        catalog.take_read_liveness(stale.clone(), since);
+        assert_eq!(catalog.open_projects(), Some(vec!["sprite".to_string()]));
+
+        // A later read is the truth (another client quit sprite since).
+        let now = catalog.lock().note_seq;
+        assert!(catalog.take_read_liveness(stale, now));
+        assert_eq!(catalog.open_projects(), Some(vec!["web".to_string()]));
+    }
+
     #[test]
     fn the_working_flag_follows_the_daemons_state_and_closing_clears_it() {
         let catalog = Catalog::default();
@@ -490,27 +555,68 @@ mod tests {
     /// only a window's own: a project another terminal has open, whose dev
     /// slot holds an active card its agent is working, reads as working, and
     /// stops when the agent goes idle.
+    /// A throwaway `SHELBI_HOME`, set while it lives (under the env lock).
+    struct Home {
+        dir: std::path::PathBuf,
+        prev: Option<std::ffi::OsString>,
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Home {
+        fn new(name: &str) -> Home {
+            let _lock = crate::test_env::lock();
+            let dir = std::env::temp_dir().join(format!("shb-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let home = Home { dir: dir.clone(), prev: std::env::var_os("SHELBI_HOME"), _lock };
+            std::env::set_var("SHELBI_HOME", &dir);
+            home
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var("SHELBI_HOME", v),
+                None => std::env::remove_var("SHELBI_HOME"),
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// `desktop-tab-vanishes`: an in-repo project (registered by
+    /// `projects/<id>/local.yaml`, its config committed in a repo whose path
+    /// has spaces) that is open on disk is in the catalog's open set, so the
+    /// tabs keep it when the window switches away. Before, only flat
+    /// `<id>.yaml` registrations counted and its tab dropped.
+    #[test]
+    fn an_open_in_repo_project_is_in_the_open_set_and_keeps_its_tab() {
+        let home = Home::new("inrepo-open");
+        let projects = shelbi_state::projects_dir().unwrap();
+        std::fs::create_dir_all(projects.join("sprite")).unwrap();
+        let repo = home.dir.join("Shared drives").join("Sprite Machine");
+        std::fs::write(
+            projects.join("sprite").join("local.yaml"),
+            format!("repo: {r}\nmachines:\n- name: hub\n  kind: local\n  work_dir: {r}\n", r = repo.display()),
+        )
+        .unwrap();
+        std::fs::write(projects.join("shelbi.yaml"), "name: shelbi\n").unwrap();
+        for name in ["sprite", "shelbi"] {
+            shelbi_state::set_project_open(name, true).unwrap();
+        }
+
+        let catalog = Catalog::default();
+        catalog.reload_liveness();
+        let open = catalog.open_projects();
+        assert_eq!(open, Some(vec!["shelbi".to_string(), "sprite".to_string()]));
+        let mut tabs = crate::project_tabs::ProjectTabs::new(["shelbi".to_string(), "sprite".to_string()]);
+        tabs.reconcile_holding(open.as_deref(), Some("shelbi"), &[], &[]);
+        assert_eq!(tabs.order(), ["shelbi", "sprite"], "switched to shelbi, sprite's tab stays");
+    }
+
     #[test]
     fn reload_liveness_reads_every_open_projects_work() {
-        struct Home {
-            dir: std::path::PathBuf,
-            prev: Option<std::ffi::OsString>,
-            _lock: std::sync::MutexGuard<'static, ()>,
-        }
-        impl Drop for Home {
-            fn drop(&mut self) {
-                match &self.prev {
-                    Some(v) => std::env::set_var("SHELBI_HOME", v),
-                    None => std::env::remove_var("SHELBI_HOME"),
-                }
-                let _ = std::fs::remove_dir_all(&self.dir);
-            }
-        }
-        let _lock = crate::test_env::lock();
-        let dir = std::env::temp_dir().join(format!("shb-liveness-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let _home = Home { dir: dir.clone(), prev: std::env::var_os("SHELBI_HOME"), _lock };
-        std::env::set_var("SHELBI_HOME", &dir);
+        let home = Home::new("liveness");
+        let dir = home.dir.clone();
         let projects = shelbi_state::projects_dir().unwrap();
         std::fs::create_dir_all(&projects).unwrap();
         let yaml = |name: &str| {
