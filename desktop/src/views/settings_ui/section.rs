@@ -94,13 +94,7 @@ impl RenderOnce for Section {
             .flex_1()
             .min_w_0()
             .gap(px(SECTION_TITLE_DESCRIPTION_GAP))
-            .children(self.title.map(|title| {
-                div()
-                    .debug_selector(selector(sel("title")))
-                    .type_style(Type::BaseSemibold)
-                    .text_color(theme.text_loud)
-                    .child(title)
-            }))
+            .children(self.title.map(|title| section_title(sel("title"), title, &theme)))
             .children(self.description.map(|text| {
                 div()
                     .debug_selector(selector(sel("description")))
@@ -127,6 +121,16 @@ impl RenderOnce for Section {
             .children(head)
             .child(body)
     }
+}
+
+/// A section's title (`BaseSemibold`, `text_loud`), `selector` its debug
+/// selector: a section's, and a page's aside's over it.
+pub(super) fn section_title(selector: SharedString, title: SharedString, theme: &Theme) -> Div {
+    div()
+        .debug_selector(move || selector.to_string())
+        .type_style(Type::BaseSemibold)
+        .text_color(theme.text_loud)
+        .child(title)
 }
 
 /// A footnote under a section's content: `Small`, `muted`.

@@ -6,6 +6,9 @@
 //!   description and header actions (the primary action, the save
 //!   indicator's slot, the ⋯ menu), callouts under the header, then the
 //!   sections 40 apart. The whole page scrolls; the header doesn't stick.
+//!   A page with an aside (`Page::aside`, Terminal's preview) holds its
+//!   header and the aside while the sections scroll: the aside in a column
+//!   beside them on a wide main area, pinned over them on a narrow one.
 //! - [`section()`]: a section's title, description and action over its
 //!   content, and an optional footnote under it.
 //! - [`card()`]: the default frame for setting rows, with no fill, a 1px
@@ -44,7 +47,7 @@ pub use callout::{callout, CalloutTone};
 pub use dialog::{confirm_dialog, form_dialog, form_field, scrim, DialogFocus, CONFIRM_W};
 pub use empty::{empty_state, Skeleton, SKELETON_DELAY};
 pub use form_bar::{form_bar, with_form_bar, FormBar};
-pub use page::{eyebrow, menu_button, page};
+pub use page::{eyebrow, menu_button, page, PageWidth};
 pub use row::{row_inline, row_stacked};
 pub use save::SaveIndicator;
 pub use section::{card, footnote, section};
@@ -91,6 +94,39 @@ pub const CALLOUT_GAP: f32 = 8.0;
 pub const HEADER_ACTION_GAP: f32 = 8.0;
 /// The ⋯ menu button's side (an X-Small icon button).
 pub const MENU_BUTTON: f32 = 24.0;
+
+// ---- A page with an aside (Terminal's preview) ------------------------------
+
+/// The content's widest on a page whose aside (`Page::aside`) sits beside its
+/// sections: the header spans it, the sections and the aside share it.
+pub const WIDE_MAX_W: f32 = 1440.0;
+/// The sections' column's least width beside an aside: a row's
+/// description keeps to its two lines beside its control (the Option key's
+/// Select, the Scrollbar's segmented control), and the Colors table keeps
+/// its columns.
+pub const SECTIONS_MIN_W: f32 = 520.0;
+/// The aside's least width beside the sections (Terminal's preview: about
+/// 55 columns at 14pt).
+pub const ASIDE_MIN_W: f32 = 480.0;
+/// Between the sections' column and the aside.
+pub const ASIDE_GAP: f32 = 40.0;
+/// The aside's foot to the main area's.
+pub const ASIDE_PAD_BOTTOM: f32 = 40.0;
+/// The aside's share of the content's width (past the gap), as much as
+/// leaves the sections their least: the larger column, as before the
+/// redesign.
+const ASIDE_SHARE: f32 = 0.6;
+
+/// The aside's width in a main area `main_w` wide, or `None` when the two
+/// columns don't fit side by side (under a 1120pt main area, a 1400pt
+/// window beside the Settings nav): the aside then pins under the header,
+/// over the sections, in one column.
+pub fn aside_width(main_w: f32) -> Option<f32> {
+    let content = (main_w - 2.0 * PAGE_PAD_X).min(WIDE_MAX_W) - ASIDE_GAP;
+    // Whole points, so the columns' edges sit on the pixel grid.
+    let aside = (content * ASIDE_SHARE).round().min(content - SECTIONS_MIN_W);
+    (aside >= ASIDE_MIN_W).then_some(aside)
+}
 
 // ---- Sections and cards ----------------------------------------------------
 
@@ -153,6 +189,28 @@ mod tests {
 
     use super::*;
     use crate::theme::Theme;
+
+    /// The aside takes 60% of what's left past the gap once the sections
+    /// keep their least; the two columns start at a 1120pt main area.
+    #[test]
+    fn the_aside_is_the_larger_column_once_the_sections_have_their_least() {
+        // A 1920pt window beside the 280pt Settings nav: content at its
+        // widest, 1440 less the gap, split 60/40.
+        assert_eq!(aside_width(1640.0), Some(840.0));
+        // A 1440pt window: the sections keep their least, the aside the rest.
+        assert_eq!(aside_width(1160.0), Some(520.0));
+        // The narrowest two-column main area, and just under it.
+        assert_eq!(aside_width(1120.0), Some(ASIDE_MIN_W));
+        assert_eq!(aside_width(1119.0), None);
+        for main in [1120.0, 1300.0, 1600.0, 2400.0] {
+            let aside = aside_width(main).unwrap();
+            let content = (main - 2.0 * PAGE_PAD_X).min(WIDE_MAX_W) - ASIDE_GAP;
+            assert!(content - aside >= SECTIONS_MIN_W && aside >= ASIDE_MIN_W, "{main}");
+            if main >= 1600.0 {
+                assert!(aside > content - aside, "{main}: the aside is the larger column");
+            }
+        }
+    }
 
     #[test]
     fn a_remote_projects_eyebrow_names_its_host() {

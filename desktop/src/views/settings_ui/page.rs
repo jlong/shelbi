@@ -18,16 +18,43 @@
 //! indicator and the ⋯ menu ride the eyebrow's line, and the primary action
 //! the title's, each right-aligned.
 //!
-//! A page with something [`pinned`](Page::pinned) under its header (the
-//! Terminal page's preview) keeps the header and that in place: only the
-//! sections scroll, sliding up under the pinned element's foot.
+//! A page with an [`aside`](Page::aside) (the Terminal page's preview)
+//! keeps its header and the aside in place while only the sections scroll.
+//! Where the main area fits both, the aside is a column beside the sections
+//! under its own title, as tall as the main area leaves it; the header
+//! spans both columns:
+//!
+//! ```text
+//!  ┌──────────────── content, max 1440, ≥ 40 each side ────────────────┐
+//!  │ Global                                                ✓ Saved  ⋯  │
+//!  │ Terminal                                                          │
+//!  │ Font, colors and keys for every terminal in Shelbi.               │
+//!  │                              ↕ 32                                 │
+//!  │ ┌ sections, ≥ 520, scroll ──────┐ ↔ 40 ┌ aside, 60%, ≥ 480 ──────┐ │
+//!  │ │ Font                          │      │ Preview                 │ │
+//!  │ │ ┌───────────────────────────┐ │      │ ┌─────────────────────┐ │ │
+//!  │ │ │ …                         │ │      │ │ held while the      │ │ │
+//!  │ └───────────────────────────────┘      │ │ sections scroll     │ │ │
+//!  │                                        │ └─────────────────────┘ │ │
+//!  │                                        └─────────────────────────┘ │
+//!  └───────────────────────────────────────────────────────────────────┘
+//!                                                                  ↓ 40
+//! ```
+//!
+//! Under that ([`aside_width`]), the page is one 800pt column: the aside
+//! (untitled, at the height the page asks for) is pinned under the header,
+//! and the sections slide up under its foot.
+
+use std::cell::Cell;
+use std::rc::Rc;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, App, Div, ScrollHandle, SharedString, Stateful, Window,
+    canvas, div, prelude::*, px, AnyElement, App, Div, ScrollHandle, SharedString, Stateful, Window,
 };
 
+use super::section::section_title;
 use super::{
-    CALLOUT_GAP, DESCRIPTION_MAX_W, EYEBROW_H, EYEBROW_TITLE_GAP, HEADER_ACTION_GAP, HEADER_GAP, MENU_BUTTON,
+    aside_width, ASIDE_GAP, ASIDE_PAD_BOTTOM, CALLOUT_GAP, SECTION_HEAD_GAP, WIDE_MAX_W, DESCRIPTION_MAX_W, EYEBROW_H, EYEBROW_TITLE_GAP, HEADER_ACTION_GAP, HEADER_GAP, MENU_BUTTON,
     PAGE_MAX_W, PAGE_PAD_BOTTOM, PAGE_PAD_TOP, PAGE_PAD_X, SECTION_GAP, TITLE_DESCRIPTION_GAP,
 };
 use crate::assets::icons;
@@ -53,7 +80,7 @@ pub fn page(
         save: None,
         menu: None,
         callouts: Vec::new(),
-        pinned: None,
+        aside: None,
         sections: Vec::new(),
         scroll: None,
         theme: *theme,
@@ -80,6 +107,28 @@ pub fn menu_button(id: impl Into<SharedString>, open: bool, theme: &Theme) -> St
         .tooltip(tooltip("More"))
 }
 
+/// The main area's width as a page with an [aside](Page::aside) last
+/// painted it, which picks the page's layout. The page's owner keeps one
+/// for the page's life; a change redraws.
+#[derive(Clone, Default)]
+pub struct PageWidth(Rc<Cell<Option<f32>>>);
+
+impl PageWidth {
+    /// The width last painted, `None` before the first paint.
+    pub fn get(&self) -> Option<f32> {
+        self.0.get()
+    }
+}
+
+/// A page's aside: its title, the element, its height when pinned in one
+/// column, and the page's width.
+struct Aside {
+    title: SharedString,
+    element: AnyElement,
+    pinned_h: f32,
+    width: PageWidth,
+}
+
 /// A Settings page under construction. See [`page`].
 #[derive(IntoElement)]
 pub struct Page {
@@ -91,7 +140,7 @@ pub struct Page {
     save: Option<AnyElement>,
     menu: Option<AnyElement>,
     callouts: Vec<AnyElement>,
-    pinned: Option<AnyElement>,
+    aside: Option<Aside>,
     sections: Vec<AnyElement>,
     scroll: Option<ScrollHandle>,
     theme: Theme,
@@ -133,12 +182,27 @@ impl Page {
         self
     }
 
-    /// `element` under the header (and its callouts), held there while the
-    /// sections scroll under it: the header doesn't scroll away either. Its
-    /// debug selector is `{id}-pinned`; the scrolling part's is
-    /// `{id}-scroll`.
-    pub fn pinned(mut self, element: impl IntoElement) -> Self {
-        self.pinned = Some(element.into_any_element());
+    /// `element` held in view while the sections scroll (the header stays
+    /// too); `element` fills the box the page gives it. The page draws
+    /// blank until it has painted once and knows its width. Where the main area
+    /// fits both columns ([`aside_width`], read from `width`) it's the right
+    /// column under `title`, as tall as the main area leaves it
+    /// (`{id}-aside`, its title `{id}-aside-title`); under that it's pinned
+    /// under the header (and its callouts), `pinned_h` tall and untitled
+    /// (`{id}-pinned`). The scrolling part is `{id}-scroll` either way.
+    pub fn aside(
+        mut self,
+        title: impl Into<SharedString>,
+        element: impl IntoElement,
+        pinned_h: f32,
+        width: &PageWidth,
+    ) -> Self {
+        self.aside = Some(Aside {
+            title: title.into(),
+            element: element.into_any_element(),
+            pinned_h,
+            width: width.clone(),
+        });
         self
     }
 
@@ -243,10 +307,105 @@ impl RenderOnce for Page {
         });
         let sections = div().flex().flex_col().gap(px(SECTION_GAP)).children(self.sections);
 
-        if let Some(pinned) = self.pinned {
-            // The header, the callouts and the pinned element stay; the
-            // sections scroll in what's left, from the pinned element's foot
-            // (so they slide up under it), a section's gap below it.
+        if let Some(aside) = self.aside {
+            // The main area's width, recorded each paint; a change redraws
+            // (a refresh while the frame draws is dropped, so it's
+            // deferred to the next one).
+            let probe = {
+                let cell = aside.width.0.clone();
+                canvas(
+                    move |bounds, _, _| f32::from(bounds.size.width),
+                    move |_, w, window, cx| {
+                        let before = cell.replace(Some(w));
+                        if before.is_none_or(|b| (b - w).abs() > 0.5) {
+                            window.defer(cx, |window, _| window.refresh());
+                        }
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+            };
+            let scroller = div()
+                .id(sel("scroll"))
+                .debug_selector(selector(sel("scroll")))
+                .min_h_0()
+                .overflow_y_scroll();
+            let scroller = match &self.scroll {
+                Some(handle) => scroller.track_scroll(handle),
+                None => scroller,
+            };
+            let centered = |pad: Div| pad.flex().flex_row().justify_center().w_full().px(px(PAGE_PAD_X));
+            let root = div()
+                .id(id.clone())
+                .debug_selector(selector(id.clone()))
+                .relative()
+                .flex()
+                .flex_col()
+                .size_full()
+                .type_style(Type::Base)
+                .text_color(theme.foreground)
+                .child(probe);
+            let Some(main_w) = aside.width.get() else {
+                // Before the first paint the layout isn't known: draw
+                // nothing for that one frame rather than the wrong layout
+                // (which would also size the aside's terminal for a box it
+                // then leaves).
+                return root;
+            };
+
+            if let Some(aside_w) = aside_width(main_w) {
+                // Two columns: the header (and its callouts) spans both;
+                // the sections scroll in the left one, slipping out of
+                // sight a header's gap under it (as they slide under the
+                // aside's foot in one column), and the aside holds the
+                // right one's height.
+                let top = div()
+                    .debug_selector(selector(sel("column")))
+                    .flex()
+                    .flex_col()
+                    .gap(px(HEADER_GAP))
+                    .w_full()
+                    .max_w(px(WIDE_MAX_W))
+                    .child(header)
+                    .children(callouts);
+                let left = scroller
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(div().pb(px(PAGE_PAD_BOTTOM)).child(sections));
+                let right = div()
+                    .debug_selector(selector(sel("aside")))
+                    .flex()
+                    .flex_col()
+                    .flex_none()
+                    .w(px(aside_w))
+                    .h_full()
+                    .gap(px(SECTION_HEAD_GAP))
+                    .pb(px(ASIDE_PAD_BOTTOM))
+                    .child(section_title(sel("aside-title"), aside.title, &theme))
+                    .child(div().flex().flex_1().min_h_0().child(aside.element));
+                return root
+                    .child(centered(div()).flex_none().pt(px(PAGE_PAD_TOP)).child(top))
+                    .child(
+                        centered(div()).flex_1().min_h_0().pt(px(HEADER_GAP)).child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .w_full()
+                                .max_w(px(WIDE_MAX_W))
+                                .h_full()
+                                .gap(px(ASIDE_GAP))
+                                .child(left)
+                                .child(right),
+                        ),
+                    );
+            }
+
+            // One column: the header, the callouts and the aside stay; the
+            // sections scroll in what's left, from the aside's foot (so they
+            // slide up under it), a section's gap below it.
             let top = div()
                 .debug_selector(selector(sel("column")))
                 .flex()
@@ -256,34 +415,21 @@ impl RenderOnce for Page {
                 .max_w(px(PAGE_MAX_W))
                 .child(header)
                 .children(callouts)
-                .child(div().debug_selector(selector(sel("pinned"))).child(pinned));
-            let scroller = div()
-                .id(sel("scroll"))
-                .debug_selector(selector(sel("scroll")))
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_y_scroll();
-            let scroller = match &self.scroll {
-                Some(handle) => scroller.track_scroll(handle),
-                None => scroller,
-            };
-            let centered = |pad: Div| pad.flex().flex_row().justify_center().w_full().px(px(PAGE_PAD_X));
-            return div()
-                .id(id.clone())
-                .debug_selector(selector(id.clone()))
-                .flex()
-                .flex_col()
-                .size_full()
-                .type_style(Type::Base)
-                .text_color(theme.foreground)
-                .child(centered(div()).flex_none().pt(px(PAGE_PAD_TOP)).child(top))
-                .child(scroller.child(
+                .child(
+                    div()
+                        .debug_selector(selector(sel("pinned")))
+                        .flex()
+                        .h(px(aside.pinned_h))
+                        .child(aside.element),
+                );
+            return root.child(centered(div()).flex_none().pt(px(PAGE_PAD_TOP)).child(top)).child(
+                scroller.flex_1().w_full().child(
                     centered(div())
                         .pt(px(SECTION_GAP))
                         .pb(px(PAGE_PAD_BOTTOM))
                         .child(div().w_full().max_w(px(PAGE_MAX_W)).child(sections)),
-                ));
+                ),
+            );
         }
 
         let column = div()

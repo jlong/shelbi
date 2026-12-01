@@ -4,10 +4,14 @@
 //! ([`TerminalPane::canned`]) draws with the real terminal element, so it
 //! shows the font, the size and the ANSI colors as every terminal would.
 //!
-//! The preview is 240pt tall at the top of the page, so at most sizes its
-//! grid is shorter than the session: it shows the session's top (the
-//! banner, the request and the colored diff) rather than the prompt block
-//! at its foot ([`fitted`](shelbi_app::settings::terminal_preview::fitted)).
+//! Beside the page's settings the preview is the main area's height, so it
+//! draws the session with its prompt block at its foot. In a narrow main
+//! area it is 240pt tall over them, so at most sizes its grid is shorter
+//! than the session: it shows the session's top (the banner, the request
+//! and the colored diff) rather than the prompt block
+//! ([`fitted`](shelbi_app::settings::terminal_preview::fitted)). Its lines
+//! wrap at a space to the grid's width, so the transcript never runs into
+//! the prompt block.
 //!
 //! [`TerminalPane::canned`]: crate::elements::terminal::TerminalPane::canned
 
@@ -76,7 +80,7 @@ mod tests {
     }
 
     #[test]
-    fn a_grid_shorter_than_the_session_keeps_the_short_one_with_its_prompt() {
+    fn a_grid_shorter_than_the_session_loses_its_last_lines_and_keeps_its_prompt() {
         let size = Size::new(80, 30);
         let view = screen(size);
         let rows = rows(&view);
@@ -99,6 +103,32 @@ mod tests {
         assert!(!rows.iter().any(|r| r.contains("? for shortcuts")), "no prompt block");
         assert_eq!(cell(&view, "     187 -", 5).0, Color::Named(NamedColor::Red));
         assert!(view.emulator().cursor().is_none(), "the cursor is hidden");
+    }
+
+    #[test]
+    fn a_narrow_grid_wraps_at_spaces_and_keeps_the_transcript_above_the_prompt() {
+        // About the narrowest preview beside the sections: 480pt at 14pt.
+        for rows_n in [24, 30, 36, 40, 44, 48, 56] {
+            let size = Size::new(52, rows_n);
+            let view = screen(size);
+            let rows = rows(&view);
+            for row in &rows {
+                assert!(!row.trim_start().starts_with([',', '.', ']']), "{rows_n} rows: {rows:#?}");
+            }
+            if let Some(divider) = rows.iter().position(|r| r == &"─".repeat(52)) {
+                // The prompt block is whole: nothing of the transcript is
+                // drawn into it, and a blank row sits over it.
+                assert_eq!(rows[divider + 1], "❯", "{rows_n} rows: {rows:#?}");
+                assert_eq!(rows[divider + 2], "─".repeat(52));
+                assert_eq!(rows[divider - 1], "", "{rows_n} rows: {rows:#?}");
+                assert_eq!(rows.last().map(String::as_str), Some("? for shortcuts"));
+            }
+        }
+        // Tall enough, the whole session, its long lines wrapped at a space.
+        let rows = rows(&screen(Size::new(52, 60)));
+        let at = rows.iter().position(|r| r.starts_with("     187 + ")).unwrap();
+        assert_eq!(rows[at + 1], "           \"ctrl-k\"],", "{rows:#?}");
+        assert!(rows.iter().any(|r| r == "  • All 46 keymap tests pass"), "{rows:#?}");
     }
 
     #[test]
