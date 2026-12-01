@@ -2745,6 +2745,7 @@ impl Run {
         // The Shelbi CLI field is read-only (`dt-cli-path-readonly`): there
         // is no focused state to draw.
         self.settings_properties();
+        self.settings_terminal_states();
         self.settings_issues();
         self.settings_workflows();
         self.settings_agents();
@@ -2851,6 +2852,41 @@ impl Run {
         properties.update(&mut self.cx, |p, cx| p.offscreen_open_advanced(cx));
         self.settle(handle);
         self.save(handle, "state-properties-advanced");
+    }
+
+    /// Settings ▸ Terminal's states (`settings-redesign-c06`; the page as it
+    /// opens is `settings-terminal`): the sections scrolled under the held
+    /// preview with a customized color and one that isn't a color
+    /// (`state-settings-terminal-scrolled`), and the Option key's Select open
+    /// (`state-settings-terminal-option`, the Mac's).
+    /// `SHELBI_VISUAL_ONLY=settings-terminal` renders these and that.
+    fn settings_terminal_states(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        let screens: &[&str] = if crate::keys::MAC {
+            &["state-settings-terminal-scrolled", "state-settings-terminal-option"]
+        } else {
+            &["state-settings-terminal-scrolled"]
+        };
+        for &screen in screens {
+            let handle = self.open();
+            handle
+                .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(SettingsPage::Terminal, window, cx))
+                .unwrap();
+            self.settle(handle);
+            handle
+                .update(&mut self.cx, |w, window, cx| {
+                    if let Some(v) = w.offscreen_settings() {
+                        v.update(cx, |v, cx| match screen {
+                            "state-settings-terminal-option" => v.offscreen_open_option_select(window, cx),
+                            _ => v.offscreen_terminal_edited(window, cx),
+                        });
+                    }
+                })
+                .unwrap();
+            self.settle(handle);
+            self.settle(handle);
+            self.save(handle, screen);
+        }
     }
 
     /// Settings ▸ Issues (`settings-redesign-c09`): the local board as the
@@ -5090,6 +5126,18 @@ impl Run {
 
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings") {
             self.settings();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-terminal") {
+            let handle = self.open();
+            handle
+                .update(&mut self.cx, |w, window, cx| {
+                    w.offscreen_open_settings(crate::views::settings_nav::SettingsPage::Terminal, window, cx)
+                })
+                .unwrap();
+            self.save(handle, "settings-terminal");
+            self.settings_terminal_states();
             return;
         }
 

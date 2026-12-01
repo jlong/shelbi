@@ -17,6 +17,10 @@
 //! The header's actions follow the spec's page wireframes: the save
 //! indicator and the ⋯ menu ride the eyebrow's line, and the primary action
 //! the title's, each right-aligned.
+//!
+//! A page with something [`pinned`](Page::pinned) under its header (the
+//! Terminal page's preview) keeps the header and that in place: only the
+//! sections scroll, sliding up under the pinned element's foot.
 
 use gpui::{
     div, prelude::*, px, AnyElement, App, Div, ScrollHandle, SharedString, Stateful, Window,
@@ -49,6 +53,7 @@ pub fn page(
         save: None,
         menu: None,
         callouts: Vec::new(),
+        pinned: None,
         sections: Vec::new(),
         scroll: None,
         theme: *theme,
@@ -86,6 +91,7 @@ pub struct Page {
     save: Option<AnyElement>,
     menu: Option<AnyElement>,
     callouts: Vec<AnyElement>,
+    pinned: Option<AnyElement>,
     sections: Vec<AnyElement>,
     scroll: Option<ScrollHandle>,
     theme: Theme,
@@ -124,6 +130,15 @@ impl Page {
     /// 8 apart, between the header and the first section.
     pub fn callout(mut self, callout: impl IntoElement) -> Self {
         self.callouts.push(callout.into_any_element());
+        self
+    }
+
+    /// `element` under the header (and its callouts), held there while the
+    /// sections scroll under it: the header doesn't scroll away either. Its
+    /// debug selector is `{id}-pinned`; the scrolling part's is
+    /// `{id}-scroll`.
+    pub fn pinned(mut self, element: impl IntoElement) -> Self {
+        self.pinned = Some(element.into_any_element());
         self
     }
 
@@ -227,6 +242,49 @@ impl RenderOnce for Page {
                 .children(self.callouts)
         });
         let sections = div().flex().flex_col().gap(px(SECTION_GAP)).children(self.sections);
+
+        if let Some(pinned) = self.pinned {
+            // The header, the callouts and the pinned element stay; the
+            // sections scroll in what's left, from the pinned element's foot
+            // (so they slide up under it), a section's gap below it.
+            let top = div()
+                .debug_selector(selector(sel("column")))
+                .flex()
+                .flex_col()
+                .gap(px(HEADER_GAP))
+                .w_full()
+                .max_w(px(PAGE_MAX_W))
+                .child(header)
+                .children(callouts)
+                .child(div().debug_selector(selector(sel("pinned"))).child(pinned));
+            let scroller = div()
+                .id(sel("scroll"))
+                .debug_selector(selector(sel("scroll")))
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .overflow_y_scroll();
+            let scroller = match &self.scroll {
+                Some(handle) => scroller.track_scroll(handle),
+                None => scroller,
+            };
+            let centered = |pad: Div| pad.flex().flex_row().justify_center().w_full().px(px(PAGE_PAD_X));
+            return div()
+                .id(id.clone())
+                .debug_selector(selector(id.clone()))
+                .flex()
+                .flex_col()
+                .size_full()
+                .type_style(Type::Base)
+                .text_color(theme.foreground)
+                .child(centered(div()).flex_none().pt(px(PAGE_PAD_TOP)).child(top))
+                .child(scroller.child(
+                    centered(div())
+                        .pt(px(SECTION_GAP))
+                        .pb(px(PAGE_PAD_BOTTOM))
+                        .child(div().w_full().max_w(px(PAGE_MAX_W)).child(sections)),
+                ));
+        }
 
         let column = div()
             .debug_selector(selector(sel("column")))

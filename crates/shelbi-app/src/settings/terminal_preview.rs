@@ -102,11 +102,35 @@ pub fn short(cols: u16) -> Vec<u8> {
     session(&lines, cols, SHORT_ROWS)
 }
 
-/// The banner, `transcript`, then the prompt block, for a `cols` x `rows`
-/// grid.
-fn session(transcript: &[&[Span]], cols: u16, rows: u16) -> Vec<u8> {
+/// The session for a `cols` x `rows` grid of any height: the whole one when
+/// it fits, else the short one with the prompt at its foot, else (a grid
+/// shorter than [`SHORT_ROWS`], as Settings' 240pt preview is at most sizes)
+/// the short one's top: the banner and as much of its transcript as fits,
+/// with no prompt block and the cursor hidden, so the colors stay in view
+/// rather than scrolling off above the prompt.
+pub fn fitted(cols: u16, rows: u16) -> Vec<u8> {
+    if rows >= ROWS {
+        return stream(cols, rows);
+    }
+    let lines: Vec<&[Span]> = SHORT.iter().map(|i| TRANSCRIPT[*i]).collect();
+    if rows >= SHORT_ROWS {
+        return session(&lines, cols, rows);
+    }
+    let room = (rows as usize).saturating_sub(MASCOT.len());
+    let mut out = String::from("\x1b[?25l");
+    out.push_str(&String::from_utf8(banner()).unwrap_or_default());
+    for line in lines.iter().take(room) {
+        out.push_str("\r\n");
+        for s in *line {
+            span(&mut out, *s);
+        }
+    }
+    out.into_bytes()
+}
+
+/// The banner: the mascot with the session's identity beside it.
+fn banner() -> Vec<u8> {
     let mut out = String::new();
-    // The banner: the mascot with the session's identity beside it.
     let identity: [Span; 3] = [
         (BOLD_WHITE, "Claude Code"),
         (WHITE, "Sonnet · Shelbi"),
@@ -120,6 +144,13 @@ fn session(transcript: &[&[Span]], cols: u16, rows: u16) -> Vec<u8> {
         out.push_str("  ");
         span(&mut out, id);
     }
+    out.into_bytes()
+}
+
+/// The banner, `transcript`, then the prompt block, for a `cols` x `rows`
+/// grid.
+fn session(transcript: &[&[Span]], cols: u16, rows: u16) -> Vec<u8> {
+    let mut out = String::from_utf8(banner()).unwrap_or_default();
     for line in transcript {
         out.push_str("\r\n");
         for s in *line {
@@ -175,6 +206,23 @@ mod tests {
         }
         assert!(text.contains(&format!("\x1b[{};1H", SHORT_ROWS - PROMPT_ROWS + 1)), "the prompt at its foot");
         assert_eq!(SHORT_ROWS, 17);
+    }
+
+    #[test]
+    fn a_fitted_session_keeps_its_top_in_a_short_grid() {
+        // Shorter than the short session: the banner and the transcript's
+        // first lines, no prompt block, the cursor hidden.
+        let text = String::from_utf8(fitted(60, 10)).unwrap();
+        assert!(text.starts_with("\x1b[?25l"), "{text:?}");
+        assert_eq!(text.matches("\r\n").count(), 9, "ten rows, never more");
+        assert!(text.contains("Claude Code") && text.contains("\x1b[31m"), "the banner and the diff's red");
+        assert!(!text.contains("? for shortcuts"));
+        // Tall enough for the short session, or the whole one: as before.
+        assert_eq!(fitted(60, SHORT_ROWS), {
+            let lines: Vec<&[Span]> = SHORT.iter().map(|i| TRANSCRIPT[*i]).collect();
+            session(&lines, 60, SHORT_ROWS)
+        });
+        assert_eq!(fitted(60, ROWS + 2), stream(60, ROWS + 2));
     }
 
     #[test]
