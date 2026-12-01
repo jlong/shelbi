@@ -1787,8 +1787,9 @@ impl Render for SettingsView {
             SettingsPage::Keybindings => page.overflow_hidden().child(self.keybindings.clone()),
             // The Workflows frame (2301:5824): the page scrolls.
             SettingsPage::Workflows => page.child(self.workflows.clone()),
-            // The Agents frame (2377:41040): the page scrolls.
-            SettingsPage::Agents => page.child(self.agents.clone()),
+            // The Agents page is on the Settings scaffold, which lays out
+            // and scrolls its own column.
+            SettingsPage::Agents => page.p_0().overflow_hidden().child(self.agents.clone()),
             // The Workspaces frame (2523:8879): the page scrolls.
             SettingsPage::Workspaces => page.child(self.workspaces.clone()),
             // Its event delivery radio and Restart orchestrator.

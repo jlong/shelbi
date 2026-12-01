@@ -30,22 +30,38 @@ pub fn sentence(text: &str) -> String {
     crate::view::title_case(text)
 }
 
-/// The Agents section's helper line.
-pub const AGENTS_HELPER: &str =
-    "Configure the roles, instructions, and skills agents use in this project.";
+/// The Agents page's description (the desktop's) and the Agents section's
+/// helper line (the TUI's).
+pub const AGENTS_HELPER: &str = "Roles, instructions and skills for this project’s agents.";
 /// The Shared instructions section's title and helper line.
 pub const SHARED_TITLE: &str = "Shared instructions";
-pub const SHARED_HELPER: &str = "Project context included before every agent’s own instructions.";
+pub const SHARED_HELPER: &str = "Included before every agent’s own instructions.";
 /// Under the shared instructions: when a change applies.
-pub const SHARED_FOOTNOTE: &str =
-    "Changes apply to new agent sessions. Existing sessions keep their current instructions.";
-/// The preview of no shared instructions.
-pub const NO_SHARED: &str = "No shared instructions yet.";
+pub const SHARED_FOOTNOTE: &str = "Changes apply to new agent sessions.";
+/// No shared instructions: what's missing, and (the desktop's empty state)
+/// how to add them.
+pub const NO_SHARED: &str = "No shared instructions";
+pub const NO_SHARED_HINT: &str = "Add context every agent should know about this project.";
 /// The runner column of an agent with no `preferred_runner`: the project's
 /// runner applies.
 pub const UNSET_RUNNER: &str = "Project default";
-/// The statuses column of an agent no workflow status names.
-pub const NOT_ASSIGNED: &str = "Not assigned";
+/// The statuses column of an agent no workflow status names (one word for
+/// absence, as every Settings table says it).
+pub const NOT_ASSIGNED: &str = "None";
+/// Under an agent's runner when it is the runner Shelbi recommends for it.
+pub const RECOMMENDED: &str = "Recommended";
+/// The badge on a shipped agent whose files were edited.
+pub const CUSTOMIZED: &str = "Customized";
+/// The first sentence of a failed read (the error follows as its detail).
+pub const READ_FAILED: &str = "Couldn’t read the agents.";
+/// The first sentence of a save that dropped `agent.yaml` comments (the
+/// dropped lines follow).
+pub const DROPPED_COMMENTS: &str = "Saving dropped some YAML comments.";
+
+/// The line a status shows (as a tooltip) for the workflows assigning it.
+pub fn in_workflows(workflows: &[String]) -> String {
+    format!("In {}", workflows.join(", "))
+}
 
 /// A runner's name, as the table and the details page show it.
 pub fn runner_label(runner: RunnerKind) -> &'static str {
@@ -184,24 +200,32 @@ impl Confirm {
         }
     }
 
-    /// What confirming does, and what is lost.
-    pub fn message(&self) -> String {
+    /// The confirm dialog's title: the question.
+    pub fn title(&self) -> String {
         match self {
-            Confirm::Reset(name) => format!(
-                "Reset {name} to the shipped default? Its instructions, agent.yaml and skills go back to \
-                 what Shelbi ships, and your changes to them are lost."
-            ),
-            Confirm::Delete(name) => {
-                format!("Delete {name}? Its directory, with its instructions and skills, is removed.")
-            }
+            Confirm::Reset(name) => format!("Reset {name}?"),
+            Confirm::Delete(name) => format!("Delete {name}?"),
         }
     }
 
-    /// The confirming button's label.
+    /// The confirm dialog's body: what confirming does, and what is lost.
+    pub fn body(&self) -> &'static str {
+        match self {
+            Confirm::Reset(_) => "Its instructions, settings and skills go back to what Shelbi ships. Your changes are lost.",
+            Confirm::Delete(_) => "Its instructions and skills are deleted. This can’t be undone.",
+        }
+    }
+
+    /// The title and body as one paragraph (the TUI's confirm strip).
+    pub fn message(&self) -> String {
+        format!("{} {}", self.title(), self.body())
+    }
+
+    /// The confirming button's label: the verb and its object.
     pub fn label(&self) -> &'static str {
         match self {
-            Confirm::Reset(_) => "Reset",
-            Confirm::Delete(_) => "Delete",
+            Confirm::Reset(_) => "Reset agent",
+            Confirm::Delete(_) => "Delete agent",
         }
     }
 }
@@ -227,7 +251,7 @@ impl RowAction {
             RowAction::EditYaml => "Edit YAML",
             RowAction::Duplicate => "Duplicate",
             RowAction::Reset => "Reset to default",
-            RowAction::Delete => "Delete",
+            RowAction::Delete => "Delete agent",
         }
     }
 }
@@ -271,6 +295,8 @@ pub struct AgentsState {
     error: Option<(Target, String)>,
     /// Comments the last save dropped, shown until the next edit.
     notice: Option<String>,
+    /// The same comments, one `file: line` each.
+    dropped: Vec<String>,
     /// An edit is being saved.
     saving: bool,
     /// Edits made while one was saving, in order.
@@ -291,6 +317,7 @@ impl AgentsState {
             config: None,
             error: None,
             notice: None,
+            dropped: Vec::new(),
             saving: false,
             queue: VecDeque::new(),
             draft: None,
@@ -317,7 +344,7 @@ impl AgentsState {
                 self.clear_error(&Target::Page);
                 self.config = Some(config);
             }
-            Err(e) => self.error = Some((Target::Page, format!("Couldn't read the agents: {e}"))),
+            Err(e) => self.error = Some((Target::Page, format!("{READ_FAILED} {e}"))),
         }
     }
 
@@ -342,6 +369,19 @@ impl AgentsState {
         self.notice.as_deref()
     }
 
+    /// The comment lines the last save dropped (`file: line` each), shown
+    /// until the next edit.
+    pub fn dropped_comments(&self) -> &[String] {
+        &self.dropped
+    }
+
+    /// Why the agents couldn't be read (the read's own error), while that
+    /// is the page's error.
+    pub fn read_failure(&self) -> Option<&str> {
+        let e = self.error_at(&Target::Page)?;
+        Some(e.strip_prefix(READ_FAILED).map_or(e, str::trim_start))
+    }
+
     pub fn saving(&self) -> bool {
         self.saving
     }
@@ -352,6 +392,7 @@ impl AgentsState {
     pub fn request(&mut self, edit: Edit) -> Option<(AgentsConfig, Edit)> {
         self.error = None;
         self.notice = None;
+        self.dropped.clear();
         self.confirm = None;
         let config = self.config.clone()?;
         if self.saving {
@@ -378,10 +419,8 @@ impl AgentsState {
             }
         }
         if !done.dropped_comments.is_empty() {
-            self.notice = Some(format!(
-                "The save dropped these comments: {}",
-                done.dropped_comments.join("; ")
-            ));
+            self.notice = Some(format!("{DROPPED_COMMENTS} {}", done.dropped_comments.join("; ")));
+            self.dropped = done.dropped_comments;
         }
         self.saving = false;
         let next = self.queue.pop_front()?;
@@ -407,9 +446,9 @@ impl AgentsState {
     pub fn reset_blocked(&self, name: &str) -> Option<String> {
         let config = self.config.as_ref()?;
         if !config.can_reset(name) {
-            Some("Only the agents Shelbi ships have a default to reset to.".into())
+            Some("Only agents Shelbi ships can be reset.".into())
         } else if config.provenance(name) == Provenance::Shipped {
-            Some("Already the shipped default.".into())
+            Some("Already the default.".into())
         } else {
             None
         }
@@ -883,13 +922,13 @@ mod tests {
     fn reset_puts_a_customized_agent_back() {
         let home = home("reset");
         let mut state = loaded();
-        assert_eq!(state.reset_blocked("developer").as_deref(), Some("Already the shipped default."));
+        assert_eq!(state.reset_blocked("developer").as_deref(), Some("Already the default."));
         assert_eq!(state.reset_blocked("orchestrator"), None);
         make(&mut state, Edit::CreateAgent { name: "docs".into() });
         assert!(state.reset_blocked("docs").is_some_and(|e| e.contains("ships")));
 
         state.ask(Confirm::Reset("orchestrator".into()));
-        assert!(state.confirm.as_ref().unwrap().message().contains("your changes to them are lost"));
+        assert!(state.confirm.as_ref().unwrap().message().contains("Your changes are lost."));
         let edit = state.confirm.as_ref().unwrap().edit();
         make(&mut state, edit);
         let text = std::fs::read_to_string(home.agents().join("orchestrator/instructions.md")).unwrap();
@@ -960,7 +999,8 @@ mod tests {
         let _home = home("load");
         let mut state = AgentsState::new(PROJECT);
         state.loaded(Err("permission denied".into()));
-        assert_eq!(state.error_at(&Target::Page), Some("Couldn't read the agents: permission denied"));
+        assert_eq!(state.error_at(&Target::Page), Some("Couldn’t read the agents. permission denied"));
+        assert_eq!(state.read_failure(), Some("permission denied"));
         state.loaded(AgentsConfig::load(PROJECT).map_err(|e| e.to_string()));
         assert_eq!(state.error_at(&Target::Page), None);
     }
