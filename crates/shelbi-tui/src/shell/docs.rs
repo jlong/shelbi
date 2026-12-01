@@ -31,6 +31,11 @@
 //! many are, the open one shows a bar, and `c` opens the conflict inspector
 //! ([`conflict`]) in the main area.
 //!
+//! A project with no docs shows the first run in the main area ([`setup`]):
+//! an intro, then where the docs should live. Nothing is set up before its
+//! Set up docs, which writes the project YAML's `docs:` block and asks the
+//! hub to set the docs up; the tree then reads in with the README open.
+//!
 //! Every read and write goes through the project's hub (its docs service is
 //! the single writer), off the UI thread: [`DocsPage::poll`] folds the
 //! answers in. A `docs` change from the hub ([`DocsPage::changed`]) reads the
@@ -53,7 +58,9 @@ use ratatui::{
     text::{Line, Span},
     Frame,
 };
-use shelbi_app::settings::docs::Ask;
+use shelbi_app::docs_onboarding::DocsOnboarding;
+use shelbi_app::settings::docs::{Ask, DocsDone};
+use shelbi_app::settings::store::Store;
 use shelbi_app::docs::{Author, NodeKind, SyncOp, SyncState, DocsReply, DocsRequest, DocsStatus};
 use shelbi_app::docs_tree::{join, parent_of, DocsTree};
 
@@ -142,11 +149,15 @@ enum Msg {
     Op { what: String, reply: DocsReply, select: Option<String> },
     /// An edit came back from the hub: saved, unchanged elsewhere or not.
     Saved { edit: DocsEdit, outcome: Result<(), String> },
+    /// The first run's config read or setup landed.
+    Setup(Box<DocsDone>),
 }
 
 /// The Documentation of one project. See the module docs.
 pub(crate) struct DocsPage {
     project: String,
+    /// The project's config (the first run writes its `docs:` block).
+    store: Store,
     ask: Ask,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -195,13 +206,19 @@ pub(crate) struct DocsPage {
     graphics: Option<crate::kitty::Graphics>,
     /// Where the last frame drew the document's pictures.
     placements: Vec<crate::kitty::Placement>,
+    /// The first run, while the project has no docs ([`setup`]).
+    setup: DocsOnboarding,
+    setup_focus: setup::SetupItem,
+    /// Where the first run's controls were drawn, for clicks.
+    setup_hits: Vec<(Rect, setup::SetupItem)>,
 }
 
 impl DocsPage {
-    pub(crate) fn new(project: impl Into<String>, ask: Ask) -> Self {
+    pub(crate) fn new(project: impl Into<String>, store: Store, ask: Ask) -> Self {
         let (tx, rx) = channel();
         Self {
             project: project.into(),
+            store,
             ask,
             tx,
             rx,
@@ -229,6 +246,9 @@ impl DocsPage {
             back_hit: None,
             graphics: None,
             placements: Vec::new(),
+            setup: DocsOnboarding::new(),
+            setup_focus: setup::SetupItem::GetStarted,
+            setup_hits: Vec::new(),
         }
     }
 
@@ -430,13 +450,27 @@ impl DocsPage {
                 }
                 self.status = Some(s);
                 self.error = None;
-                // Just set up (elsewhere: `shelbi docs init`, Settings): there's
-                // a tree to read.
+                // Just set up (here, or elsewhere: `shelbi docs init`,
+                // Settings): there's a tree to read.
                 if now_set_up && was_not_set_up {
                     self.read_tree();
                 }
+                // No docs: the first run reads the project's config (and
+                // asks the hub nothing until its Set up docs).
+                if !now_set_up && !self.setup.loaded() {
+                    self.run_setup();
+                }
             }
             Msg::Status(DocsReply::Failed(f)) => self.error = Some(f.message),
+            Msg::Setup(done) => {
+                self.setup.done(*done);
+                if self.setup.finished() {
+                    // The hub has them: read them, the README open.
+                    self.pending_select = Some("README.md".into());
+                    self.read_status();
+                    self.read_tree();
+                }
+            }
             Msg::Status(_) => {}
             Msg::Tree(generation, reply) if generation == self.tree_gen => match reply {
                 DocsReply::Tree(nodes) => {
@@ -714,15 +748,8 @@ impl DocsPage {
             }
             return DocsStep::Stay;
         }
-        if self.status.as_ref().is_some_and(|s| !s.set_up) {
-            return match k.code {
-                KeyCode::Char('i') => {
-                    self.run_op("Setting up the docs", DocsRequest::Init, None);
-                    DocsStep::Stay
-                }
-                KeyCode::Esc => DocsStep::Back,
-                _ => DocsStep::Stay,
-            };
+        if self.not_set_up() {
+            return self.handle_setup_key(k);
         }
         let selected = self.tree.selected_row();
         match k.code {
@@ -805,6 +832,12 @@ impl DocsPage {
     pub(crate) fn handle_doc_key(&mut self, k: KeyEvent) -> DocsStep {
         if self.conflict.is_some() {
             return self.handle_conflict_key(k);
+        }
+        if self.not_set_up() {
+            return match self.handle_setup_key(k) {
+                DocsStep::Back => DocsStep::FocusTree,
+                step => step,
+            };
         }
         let page = self.doc_height.max(2) - 1;
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -953,13 +986,7 @@ impl DocsPage {
         }
 
         if self.status.as_ref().is_some_and(|s| !s.set_up) {
-            let lines = [
-                "This project has no docs yet.",
-                "",
-                "Press i to set them up on the",
-                "docs/planning branch",
-                "(Settings ▸ Documentation has the options).",
-            ];
+            let lines = ["This project has no docs yet.", "", "Set them up in the main area."];
             for line in lines {
                 if y >= list_bottom {
                     break;
@@ -1029,6 +1056,10 @@ impl DocsPage {
             self.render_conflict(buf, area);
             return;
         }
+        if self.not_set_up() {
+            self.render_setup(buf, area);
+            return;
+        }
         let p = palette();
         let x = area.x + 2;
         let w = area.width.saturating_sub(4) as usize;
@@ -1036,11 +1067,7 @@ impl DocsPage {
         let image_dir = self.doc_path().and_then(|path| self.image_dir(path));
         let graphics = self.graphics;
         let Some(doc) = self.doc.as_mut() else {
-            let text = if self.status.as_ref().is_some_and(|s| !s.set_up) {
-                "No docs yet: press i in the tree to set them up."
-            } else {
-                "Pick a document in the tree (Enter opens it)."
-            };
+            let text = "Pick a document in the tree (Enter opens it).";
             buf.set_stringn(x, area.y + area.height / 2, truncate_right(text, w), w, Style::default().fg(p.ansi_dark_gray));
             return;
         };
@@ -1167,6 +1194,9 @@ fn ago(when: &str, now: chrono::DateTime<chrono::Utc>) -> Option<String> {
 
 #[path = "docs_conflict.rs"]
 mod conflict;
+
+#[path = "docs_setup.rs"]
+mod setup;
 
 #[cfg(test)]
 #[path = "docs_tests.rs"]

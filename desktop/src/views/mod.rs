@@ -110,6 +110,7 @@ pub mod font_picker;
 pub mod issues;
 pub mod issues_settings;
 pub mod docs;
+pub mod docs_onboarding;
 pub mod docs_settings;
 pub mod jobs;
 pub mod jobs_reminders;

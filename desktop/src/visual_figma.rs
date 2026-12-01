@@ -2376,7 +2376,8 @@ impl Run {
     /// an edited document; `docs-conflict-held` with a held document's bar
     /// and the footer's notice, and `docs-conflict` with its inspector;
     /// `docs-palette` with the palette finding
-    /// documents; `docs-setup` for a project with no docs.
+    /// documents; `docs-setup` for a project with no docs (its first run's
+    /// intro) and `docs-setup-choose` its question.
     /// `SHELBI_VISUAL_ONLY=docs` renders just these.
     fn docs(&mut self) {
         use crate::views::docs::fake::{ask_of, FakeHub};
@@ -2577,6 +2578,19 @@ impl Run {
         let (handle, _, _) = open_docs(self, &hub(false));
         self.settle(handle);
         self.save(handle, "docs-setup");
+        // Step 2: where the docs live.
+        let (handle, docs, _) = open_docs(self, &hub(false));
+        self.settle(handle);
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                let setup = docs.read(cx).onboarding();
+                if let Some(setup) = setup {
+                    setup.update(cx, |v, cx| v.get_started(window, cx));
+                }
+            })
+            .unwrap();
+        self.settle(handle);
+        self.save(handle, "docs-setup-choose");
         self.cx.update(|cx| cx.remove_global::<DocsPorts>());
     }
 

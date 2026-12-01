@@ -40,9 +40,9 @@
 //! view also tells the hub it is shown ([`SyncOp::Active`]), so the hub
 //! pulls on its faster clock.
 //!
-//! A project without docs shows the set-up screen in the main area: the
-//! two sources, and one click sets either up (the shared Settings ▸ Documentation
-//! form's Set up, [`DocsForm`]). The open document is edited in place, its
+//! A project without docs shows its first run in the main area
+//! ([`super::docs_onboarding`]): an intro, then where the docs should live,
+//! and nothing is created until its Set up docs is pressed. The open document is edited in place, its
 //! saves going through the hub ([`doc`]). A document the sync couldn't merge
 //! is resolved in the conflict inspector ([`conflict`]), from the notice over
 //! the footer or the bar over the document.
@@ -65,13 +65,12 @@ use gpui::{
 };
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use shelbi_app::settings::store::Store;
-use shelbi_app::settings::docs::{self as wk, Ask, Tone, DocsForm};
+use shelbi_app::settings::docs::{self as wk, Ask, Tone};
 use shelbi_app::source::ProjectHandle;
 use shelbi_app::docs::{Author, NodeKind, SyncOp, DocsReply, DocsRequest, DocsStatus};
 use shelbi_app::docs_sub::{DocsWake, SyncWatch};
 use shelbi_app::docs_tree::{TreeRow, DocsTree};
 use shelbi_app::docs_tree_edit::{self as edit, DropAt};
-use shelbi_core::DocsSource;
 
 use super::{sidebar, task_panel};
 use crate::assets::{heroicon, icons, Icon};
@@ -109,6 +108,8 @@ pub const UNDO_FOR: Duration = Duration::from_secs(8);
 const ACTIVE_EVERY: Duration = Duration::from_secs(60);
 /// The context menu's width.
 const MENU_W: f32 = 220.0;
+/// The document a just-set-up docs opens on.
+const README: &str = "README.md";
 
 /// The hub (and config store) a test's or the visual check's Documentation uses
 /// instead of the window's link, set as a global before the Documentation is built.
@@ -238,7 +239,11 @@ pub struct DocsView {
     save_timer: Option<Task<()>>,
     /// The conflict inspector, over the main area in place of the document.
     conflict: Option<conflict::ConflictPane>,
-    setup: DocsForm,
+    /// The first run, while the project has no docs (built when the hub
+    /// first says so).
+    onboarding: Option<(Entity<super::docs_onboarding::DocsSetupView>, Subscription)>,
+    /// Open the README once the tree just set up reads in.
+    open_readme: bool,
     /// Increments on every reload, so a stale answer is dropped.
     generation: u64,
     shown: bool,
@@ -358,7 +363,8 @@ impl DocsView {
             doc_menu_anchor: Default::default(),
             save_timer: None,
             conflict: None,
-            setup: DocsForm::default(),
+            onboarding: None,
+            open_readme: false,
             generation: 0,
             shown: false,
             live: None,
@@ -454,7 +460,10 @@ impl DocsView {
 
     /// Ask `ask` from now on (a test's hub that changes its answers).
     #[cfg(test)]
-    pub fn set_ask_for_test(&mut self, ask: Ask) {
+    pub fn set_ask_for_test(&mut self, ask: Ask, cx: &mut Context<Self>) {
+        if let Some((view, _)) = &self.onboarding {
+            view.update(cx, |v, _| v.set_ask_for_test(ask.clone()));
+        }
         self.ask = ask;
     }
 
@@ -614,9 +623,11 @@ impl DocsView {
                 this.read_tree(window, cx);
                 this.last_active = None;
             }
-            if !set_up && this.setup.config().is_none() && !this.setup.work_due() {
-                this.setup.visit();
-                this.run_setup(window, cx);
+            // Nothing is set up here: the first run only reads the config,
+            // and the hub is asked to set the docs up only from its Set up
+            // docs.
+            if !set_up && this.onboarding.is_none() {
+                this.start_onboarding(window, cx);
             }
         });
     }
@@ -656,6 +667,14 @@ impl DocsView {
             }
         } else if let Some(path) = self.pending_select.take().or(selected) {
             self.tree.select_path(&path);
+        }
+        // Just set up from the first run: the README the hub seeds, open.
+        if std::mem::take(&mut self.open_readme) {
+            self.onboarding = None;
+            if self.tree.node(README).is_some() {
+                self.tree.select_path(README);
+                self.open_doc(README, window, cx);
+            }
         }
         if let Some(path) = self.rename_when_shown.take() {
             if self.tree.select_path(&path) {
@@ -1122,45 +1141,25 @@ impl DocsView {
         out
     }
 
-    /// Set the docs up from the empty state: `source` with its default
-    /// location.
-    pub fn set_up(&mut self, source: DocsSource, window: &mut Window, cx: &mut Context<Self>) {
-        self.setup.choose_source(source);
-        self.setup.press();
-        self.run_setup(window, cx);
-        cx.notify();
-    }
-
-    /// Run the set-up form's waiting work off the UI thread.
-    fn run_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.setup.work_due() {
-            return;
-        }
-        let generation = self.setup.generation();
-        let work = self.setup.take_work();
-        let store = self.store();
-        let ask = self.ask.clone();
-        cx.spawn_in(window, async move |this, cx| {
-            for item in work {
-                let (store, ask) = (store.clone(), ask.clone());
-                let done = cx.background_executor().spawn(async move { item.run(store.as_ref(), &ask) }).await;
-                let set_up = matches!(&done, wk::DocsDone::SetUp { reply: Some(DocsReply::Status(s)), .. } if s.set_up);
-                let alive = this
-                    .update_in(cx, |this, window, cx| {
-                        this.setup.done(generation, done);
-                        if set_up {
-                            this.reload(window, cx);
-                        }
-                        cx.notify();
-                    })
-                    .is_ok();
-                if !alive {
-                    return;
+    /// Show the first run (the project has no docs).
+    fn start_onboarding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (store, ask) = (self.store(), self.ask.clone());
+        let view = cx.new(|cx| super::docs_onboarding::DocsSetupView::new(store, ask, window, cx));
+        let sub = cx.subscribe_in(&view, window, |this, _, event: &super::docs_onboarding::DocsSetupEvent, window, cx| {
+            match event {
+                super::docs_onboarding::DocsSetupEvent::SetUp => {
+                    this.open_readme = true;
+                    this.reload(window, cx);
                 }
             }
-            this.update_in(cx, |this, window, cx| this.run_setup(window, cx)).ok();
-        })
-        .detach();
+        });
+        self.onboarding = Some((view, sub));
+    }
+
+    /// The first run, while it shows.
+    #[cfg(any(test, feature = "visual-check"))]
+    pub fn onboarding(&self) -> Option<Entity<super::docs_onboarding::DocsSetupView>> {
+        self.onboarding.as_ref().map(|(v, _)| v.clone())
     }
 
     fn store(&self) -> Store {
@@ -1384,7 +1383,10 @@ impl DocsView {
         let body = match &self.status {
             None => note("docs-main-loading", "Loading the docs…", None, &theme).into_any_element(),
             Some(Err(e)) => note("docs-main-error", "Couldn't reach the docs", Some(e.clone()), &theme).into_any_element(),
-            Some(Ok(s)) if !s.set_up => self.render_setup(&theme, cx),
+            Some(Ok(s)) if !s.set_up => match &self.onboarding {
+                Some((view, _)) => view.clone().into_any_element(),
+                None => note("docs-main-loading", "Loading the docs…", None, &theme).into_any_element(),
+            },
             Some(Ok(_)) if self.conflict.is_some() => self.render_conflict(&theme, cx),
             Some(Ok(_)) => match &self.open {
                 Some(path) => self.render_doc(path.clone(), &theme, cx),
@@ -1408,96 +1410,6 @@ impl DocsView {
             .min_w_0()
             .bg(surface(&theme))
             .child(body)
-            .into_any_element()
-    }
-
-    /// No docs yet: the two sources, each set up in one click.
-    fn render_setup(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let busy = self.setup.setting_up() || !self.setup.loaded();
-        let card = |source: DocsSource, title: &'static str, detail: &'static str, action: &'static str| {
-            let id = match source {
-                DocsSource::Branch => "docs-setup-branch",
-                DocsSource::Folder => "docs-setup-folder",
-            };
-            let button = if busy {
-                style::disabled_button(id, action, ButtonKind::Secondary, ButtonSize::Base, theme)
-            } else {
-                let kind = if source == DocsSource::Branch { ButtonKind::Primary } else { ButtonKind::Secondary };
-                style::button(id, action, kind, ButtonSize::Base, false, theme)
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.set_up(source, window, cx)))
-            };
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .p(px(16.0))
-                .rounded(px(10.0))
-                .border_1()
-                .border_color(theme.divider)
-                .child(div().type_style(Type::BaseSemibold).text_color(theme.text_loud).child(title))
-                .child(div().type_style(Type::Small).text_color(theme.muted).child(detail))
-                .child(div().flex().flex_row().pt(px(4.0)).child(button))
-        };
-        let status = if self.setup.setting_up() {
-            Some(("Setting up…".to_string(), theme.icon_yellow))
-        } else {
-            self.setup
-                .sync_error()
-                .or(self.setup.error())
-                .or(self.setup.unreadable())
-                .map(|e| (e.to_string(), theme.error))
-        };
-        div()
-            .id("docs-setup")
-            .debug_selector(|| "docs-setup".into())
-            .flex()
-            .flex_col()
-            .size_full()
-            .items_center()
-            .overflow_y_scroll()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.0))
-                    .w_full()
-                    .max_w(px(560.0))
-                    .px(px(24.0))
-                    .py(px(48.0))
-                    .child(heroicon(icons::BOOK_OPEN).text_color(theme.icon))
-                    .child(div().type_style(Type::Title).text_color(theme.text_loud).child("Set up the docs"))
-                    .child(
-                        div()
-                            .type_style(Type::Base)
-                            .text_color(theme.muted)
-                            .child("The docs keep this project's plans, designs and decisions as Markdown in git, where you and every agent read and write them. Shelbi commits, pulls and pushes them for you. Pick where they live:"),
-                    )
-                    .child(card(
-                        DocsSource::Branch,
-                        "An orphan branch",
-                        "Its own branch, docs/planning, beside your code but never in it. The same folder ContextStore opens.",
-                        "Create docs/planning",
-                    ))
-                    .child(card(
-                        DocsSource::Folder,
-                        "A folder in the repo",
-                        "The docs/ folder on your main branch. Edits land on a rolling pull request for you to merge.",
-                        "Use docs/",
-                    ))
-                    .children(status.map(|(text, color)| {
-                        div()
-                            .debug_selector(|| "docs-setup-status".into())
-                            .type_style(Type::Small)
-                            .text_color(color)
-                            .child(text)
-                    }))
-                    .child(
-                        div()
-                            .type_style(Type::XSmall)
-                            .text_color(theme.form_hint)
-                            .child("Settings ▸ Documentation changes the source, the branch or folder, and auto-sync later."),
-                    ),
-            )
             .into_any_element()
     }
 
@@ -3069,18 +2981,26 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    fn a_project_without_a_docs_offers_both_sources(cx: &mut TestAppContext) {
+    fn a_project_without_docs_shows_the_first_run_and_asks_for_nothing(cx: &mut TestAppContext) {
         let mut hub = FakeHub::sample();
         hub.status = Some(DocsStatus::not_set_up());
         let mut t = T::open(cx, hub);
-        assert!(t.drawn("docs-setup"));
-        assert!(t.drawn("docs-setup-branch"));
-        assert!(t.drawn("docs-setup-folder"));
+        assert!(t.drawn("docs-setup") && t.drawn("docs-setup-intro"));
+        assert!(!t.drawn("docs-setup-branch"), "the question comes after Get started");
         assert!(t.drawn("docs-tree-empty"));
         assert!(!t.drawn("docs-new-document"), "nothing to add to yet");
-        // The project's config reads (a test home has none: an unreadable
-        // config leaves the buttons off rather than guessing).
-        assert!(t.read(|v| v.setup.loaded() || v.setup.unreadable().is_some()));
+        t.click("docs-setup-get-started");
+        t.draw();
+        assert!(t.drawn("docs-setup-choose"));
+        assert!(t.drawn("docs-setup-branch") && t.drawn("docs-setup-folder"));
+        t.click("docs-setup-folder");
+        t.cx.run_until_parked();
+        t.draw();
+        // Opening the pane, reading it and choosing ask the hub for its
+        // status only: nothing is set up before Set up docs.
+        let asked = t.asked();
+        assert!(!asked.contains(&DocsRequest::Init), "{asked:?}");
+        assert!(asked.iter().all(|r| matches!(r, DocsRequest::Status)), "{asked:?}");
     }
 
     #[test]

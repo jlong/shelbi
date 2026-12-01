@@ -1,0 +1,453 @@
+//! The Documentation pane's first run (`docs-setup-onboarding`): the two
+//! steps a project with no docs shows in the main area, in place of the
+//! document, after the Orchestrator's onboarding
+//! ([`super::onboarding`]). The state, its copy and its save are
+//! `shelbi_app::docs_onboarding`'s, shared with the TUI; this only draws it
+//! and turns clicks and keys into its calls.
+//!
+//! ```text
+//!                          ( 📄 )
+//!                 Your project’s docs
+//!    Plans, designs and decisions that you and your agents …
+//!                      [ Get started ]
+//!
+//!   Where do you want to store your docs?
+//!   You can change this later in Settings ▸ Documentation.
+//!   ┌ (●) A separate branch in this repo ──────────────────┐
+//!   │     Kept on their own orphan branch, …               │
+//!   │     Branch  [ docs/planning ]                        │
+//!   └──────────────────────────────────────────────────────┘
+//!   ┌ ( ) A folder in the repo ────────────────────────────┐
+//!   │     Kept beside the code on the default branch, …    │
+//!   │     Folder  [ docs/ ]                                │
+//!   └──────────────────────────────────────────────────────┘
+//!   ──────────────────────────────────────────────────────────
+//!                                            [ Set up docs ]
+//! ```
+//!
+//! A click on a card (its field included) chooses it; Return in a field
+//! presses Set up docs, Esc goes back to the intro. The config's read and
+//! the setup run off the UI thread; once the hub has the docs set up the
+//! view emits [`DocsSetupEvent::SetUp`], and the Documentation reads them
+//! and shows the tree with the README open.
+
+use gpui::{
+    div, prelude::*, px, AnyElement, ClickEvent, Context, Div, Entity, EventEmitter, Focusable, Subscription, Window,
+};
+use gpui_kit::component::input::{Escape, InputEvent, InputState};
+use shelbi_app::docs::DocsReply;
+use shelbi_app::docs_onboarding::{
+    self as model, DocsOnboarding, DocsSetupStep, CHOOSE_BODY, CHOOSE_TITLE, GET_STARTED, INTRO_BODY, INTRO_TITLE,
+    LOADING, SOURCES,
+};
+use shelbi_app::settings::docs::{Ask, DocsDone};
+use shelbi_app::settings::store::Store;
+use shelbi_core::DocsSource;
+
+use super::properties::input_field;
+use super::workflow_editor::error_line;
+use crate::assets::{heroicon, icons};
+use crate::elements::controls;
+use crate::elements::option_list::{self, CARD_GAP, CARD_PAD_X, CARD_PAD_Y, CARD_RADIUS};
+use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
+use crate::theme::Theme;
+
+/// The main area's inset around the steps.
+const INSET: f32 = 40.0;
+/// The intro's column.
+const INTRO_W: f32 = 520.0;
+/// Step 2's column.
+const COLUMN_W: f32 = 620.0;
+/// The intro's disc.
+const DISC: f32 = 56.0;
+
+/// A choice's card's selector.
+pub fn card_selector(source: DocsSource) -> &'static str {
+    match source {
+        DocsSource::Branch => "docs-setup-branch",
+        DocsSource::Folder => "docs-setup-folder",
+    }
+}
+
+/// A choice's field's selector (its error line is `{field}-error`).
+pub fn field_selector(source: DocsSource) -> &'static str {
+    match source {
+        DocsSource::Branch => "docs-setup-branch-field",
+        DocsSource::Folder => "docs-setup-folder-field",
+    }
+}
+
+/// What the onboarding tells the Documentation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocsSetupEvent {
+    /// The hub has the docs set up: read them, the README open.
+    SetUp,
+}
+
+/// The first run's view. See the module docs.
+pub struct DocsSetupView {
+    state: DocsOnboarding,
+    /// The branch's and the folder's fields.
+    fields: [Entity<InputState>; 2],
+    store: Store,
+    ask: Ask,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<DocsSetupEvent> for DocsSetupView {}
+
+impl DocsSetupView {
+    /// The first run, its config read through `store` at once; the setup
+    /// asks `ask`.
+    pub fn new(store: Store, ask: Ask, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let state = DocsOnboarding::new();
+        let mut subscriptions = Vec::new();
+        let fields = SOURCES.map(|source| {
+            let text = state.text(source).to_string();
+            let input = cx.new(|cx| {
+                let mut s = InputState::new(window, cx);
+                s.set_value(text, window, cx);
+                s
+            });
+            subscriptions.push(cx.subscribe_in(&input, window, move |this, input, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Change => {
+                        let text = input.read(cx).value().to_string();
+                        this.state.set_text(source, &text);
+                        this.state.choose(source);
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => this.set_up(window, cx),
+                    _ => {}
+                }
+            }));
+            input
+        });
+        let mut view = DocsSetupView { state, fields, store, ask, _subscriptions: subscriptions };
+        view.run(window, cx);
+        view
+    }
+
+    #[cfg(test)]
+    pub fn state(&self) -> &DocsOnboarding {
+        &self.state
+    }
+
+    #[cfg(test)]
+    pub fn set_ask_for_test(&mut self, ask: Ask) {
+        self.ask = ask;
+    }
+
+    /// `source`'s field.
+    pub fn input(&self, source: DocsSource) -> &Entity<InputState> {
+        match source {
+            DocsSource::Branch => &self.fields[0],
+            DocsSource::Folder => &self.fields[1],
+        }
+    }
+
+    /// Put the fields on the state's text (after its read, or a setup that
+    /// ignored typing while it ran). A value set in code sends no Change.
+    fn sync_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for source in SOURCES {
+            let text = self.state.text(source).to_string();
+            let input = self.input(source).clone();
+            if input.read(cx).value() != text.as_str() {
+                input.update(cx, |s, cx| s.set_value(text, window, cx));
+            }
+        }
+    }
+
+    pub fn get_started(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.get_started();
+        // The chosen field takes the keys, so Return sets up at once.
+        let focus = self.input(self.state.source()).read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    pub fn back(&mut self, cx: &mut Context<Self>) {
+        self.state.back();
+        cx.notify();
+    }
+
+    pub fn choose(&mut self, source: DocsSource, cx: &mut Context<Self>) {
+        self.state.choose(source);
+        cx.notify();
+    }
+
+    /// Set up docs.
+    pub fn set_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.set_up() {
+            self.run(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Run the waiting work off the UI thread.
+    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.work_due() {
+            return;
+        }
+        let work = self.state.take_work();
+        let store = self.store.clone();
+        let ask = self.ask.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            for item in work {
+                let (store, ask) = (store.clone(), ask.clone());
+                let done = cx.background_executor().spawn(async move { item.run(store.as_ref(), &ask) }).await;
+                let set_up = matches!(&done, DocsDone::SetUp { reply: Some(DocsReply::Status(s)), .. } if s.set_up);
+                let alive = this
+                    .update_in(cx, |this, window, cx| {
+                        this.state.done(done);
+                        this.sync_fields(window, cx);
+                        if set_up {
+                            cx.emit(DocsSetupEvent::SetUp);
+                        }
+                        cx.notify();
+                    })
+                    .is_ok();
+                if !alive {
+                    return;
+                }
+            }
+            this.update_in(cx, |this, window, cx| this.run(window, cx)).ok();
+        })
+        .detach();
+    }
+}
+
+impl Render for DocsSetupView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *cx.global::<Theme>();
+        self.render_steps(&theme, window, cx)
+    }
+}
+
+impl DocsSetupView {
+    /// The main area while the project has no docs.
+    fn render_steps(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let intro = self.state.step() == DocsSetupStep::Intro;
+        let step = if intro {
+            self.render_intro(theme, cx).into_any_element()
+        } else {
+            self.render_choose(theme, window, cx).into_any_element()
+        };
+        div()
+            .id("docs-setup")
+            .debug_selector(|| "docs-setup".into())
+            .flex()
+            .flex_col()
+            .size_full()
+            .min_h_0()
+            .p(px(INSET))
+            .when(intro, |d| d.pb(px(INSET * 2.0)))
+            // Esc in a field goes back to the intro.
+            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                if this.state.step() == DocsSetupStep::Choose && !this.state.busy() {
+                    this.back(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .id("docs-setup-pane")
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .items_center()
+                    .justify_center()
+                    .overflow_y_scroll()
+                    .child(step),
+            )
+            .into_any_element()
+    }
+
+    /// Step 1: the disc, the title, the intro and Get started.
+    fn render_intro(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let disc = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .size(px(DISC))
+            .rounded_full()
+            .bg(theme.search)
+            .child(heroicon(icons::DOCUMENT_TEXT).text_color(theme.accent));
+        let start = style::button("docs-setup-get-started", GET_STARTED, ButtonKind::Primary, ButtonSize::Large, false, theme)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.get_started(window, cx)));
+        div()
+            .debug_selector(|| "docs-setup-intro".into())
+            .flex()
+            .flex_col()
+            .flex_none()
+            .items_center()
+            .gap(px(24.0))
+            .w_full()
+            .max_w(px(INTRO_W))
+            .child(disc)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .w_full()
+                    .text_center()
+                    .child(
+                        div()
+                            .debug_selector(|| "docs-setup-title".into())
+                            .type_style(Type::Title)
+                            .text_color(theme.text_loud)
+                            .child(INTRO_TITLE),
+                    )
+                    .child(
+                        div()
+                            .type_style(Type::Base)
+                            .text_size(px(18.0))
+                            .line_height(px(18.0 * 1.4))
+                            .text_color(theme.muted)
+                            .child(INTRO_BODY),
+                    ),
+            )
+            .child(start)
+    }
+
+    /// Step 2: the question, the two choices and Set up docs.
+    fn render_choose(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let st = &self.state;
+        let heading = div()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .w_full()
+            .child(
+                div()
+                    .debug_selector(|| "docs-setup-title".into())
+                    .type_style(Type::Title)
+                    .text_color(theme.text_loud)
+                    .child(CHOOSE_TITLE),
+            )
+            .child(div().type_style(Type::Base).text_color(theme.muted).child(CHOOSE_BODY));
+        let cards = div()
+            .flex()
+            .flex_col()
+            .gap(px(CARD_GAP))
+            .w_full()
+            .children(SOURCES.map(|source| self.render_choice(source, theme, window, cx)));
+        let button = if st.can_set_up() {
+            style::button("docs-setup-button", st.button_label(), ButtonKind::Primary, ButtonSize::Large, false, theme)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.set_up(window, cx)))
+        } else {
+            let label = if st.loaded() || st.busy() { st.button_label() } else { LOADING };
+            style::disabled_button("docs-setup-button", label, ButtonKind::Primary, ButtonSize::Large, theme)
+        };
+        let error = st.error().map(|e| {
+            div()
+                .debug_selector(|| "docs-setup-status".into())
+                .w_full()
+                .text_right()
+                .type_style(Type::Small)
+                .text_color(theme.error)
+                .child(e.to_string())
+        });
+        div()
+            .debug_selector(|| "docs-setup-choose".into())
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(32.0))
+            .w_full()
+            .max_w(px(COLUMN_W))
+            .child(heading)
+            .child(cards)
+            .child(div().flex_none().h(px(1.0)).w_full().bg(theme.divider))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .w_full()
+                    .child(div().flex().flex_row().w_full().justify_end().child(button))
+                    .children(error),
+            )
+    }
+
+    /// A choice's card: the radio, the title, the line under it, and its
+    /// field with its error.
+    fn render_choice(&self, source: DocsSource, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let st = &self.state;
+        let picked = st.source() == source;
+        let busy = st.busy();
+        let id = card_selector(source);
+        let (input, focused) = input_field(
+            self.input(source),
+            Some(model::placeholder(source).into()),
+            true,
+            window,
+            cx,
+        );
+        let error = st.field_error(source);
+        let field = if error.is_some() {
+            controls::invalid_field(input, focused, theme)
+        } else {
+            controls::field(input, focused, theme)
+        };
+        let field_id = field_selector(source);
+        let field_row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(12.0))
+            .pt(px(8.0))
+            .child(
+                div()
+                    .w(px(52.0))
+                    .flex_none()
+                    .type_style(Type::SmallMedium)
+                    .text_color(theme.foreground)
+                    .child(model::field_label(source)),
+            )
+            .child(field.w(px(controls::FIELD_W)).debug_selector(move || field_id.into()));
+        let error = error.map(|e| error_line(format!("{field_id}-error"), &e, theme).pl(px(64.0)));
+        let tint = |of: gpui::Hsla| theme.check_fill.opacity(of.a);
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .flex()
+            .flex_row()
+            .items_start()
+            .gap(px(12.0))
+            .w_full()
+            .px(px(CARD_PAD_X))
+            .py(px(CARD_PAD_Y))
+            .rounded(px(CARD_RADIUS))
+            .border_1()
+            .border_color(if picked { theme.check_fill } else { theme.divider })
+            .bg(if picked { tint(theme.toolbar) } else { theme.toolbar.opacity(0.0) })
+            .when(busy, |d| d.opacity(0.6))
+            .when(!busy, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(if picked { tint(theme.background) } else { theme.toolbar }))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose(source, cx)))
+            })
+            .child(div().flex().flex_none().items_center().h(px(18.0)).child(option_list::radio(
+                picked,
+                format!("{id}-dot").into(),
+                theme,
+            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.0))
+                    .child(div().type_style(Type::BaseMedium).text_color(theme.text_loud).child(model::option_title(source)))
+                    .child(div().type_style(Type::Small).text_color(theme.muted).child(model::option_body(source)))
+                    .child(field_row)
+                    .children(error),
+            )
+            .into_any_element()
+    }
+}
