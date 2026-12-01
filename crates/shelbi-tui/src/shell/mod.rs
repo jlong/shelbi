@@ -2633,7 +2633,7 @@ impl ShellState {
         };
         match wake {
             shelbi_app::changes::ChangeWake::Docs { paths } => page.changed(&paths),
-            shelbi_app::changes::ChangeWake::DocsStatus { .. } => page.status_changed(),
+            shelbi_app::changes::ChangeWake::DocsStatus { status } => page.status_changed(&status),
             _ => {}
         }
     }

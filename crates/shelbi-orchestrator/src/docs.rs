@@ -1021,6 +1021,41 @@ mod tests {
         assert!(pushed.contains("Soon."), "{pushed}");
         assert!(events().contains("docs_status project=demo status=synced"), "{}", events());
 
+        // Another machine adds a document in a new folder, renames one and
+        // deletes another, and pushes. The next sync tells a subscribed
+        // client every path the pull touched (what re-reads its tree).
+        git(&env, &root, &["clone", "-q", "-b", "docs/planning", "origin.git", "other"]);
+        let other = root.join("other");
+        std::fs::create_dir_all(other.join("Research")).unwrap();
+        std::fs::write(other.join("Research/notes.md"), "# Notes\n").unwrap();
+        git(&env, &other, &["mv", "Plans/plan.md", "Plans/renamed.md"]);
+        git(&env, &other, &["rm", "-q", "README.md"]);
+        git(&env, &other, &["add", "-A"]);
+        git(&env, &other, &["commit", "-q", "-m", "elsewhere"]);
+        git(&env, &other, &["push", "-q", "origin", "docs/planning"]);
+        let sub = shelbi_state::subscribe_changes();
+        match answer("demo", DocsRequest::Sync(SyncOp::Now)) {
+            DocsReply::Status(s) => assert_eq!(s.state, SyncState::Synced, "{s:?}"),
+            other => panic!("{other:?}"),
+        }
+        let mut pulled: Vec<String> = Vec::new();
+        while let Some(change) = sub.recv_timeout(Duration::from_millis(200)) {
+            if let shelbi_state::ChangeNotification::Docs { project, paths, source } = change {
+                if project == "demo" && source == "pull" {
+                    pulled.extend(paths);
+                }
+            }
+        }
+        pulled.sort();
+        assert_eq!(pulled, vec!["Plans/plan.md", "Plans/renamed.md", "README.md", "Research/notes.md"], "{}", events());
+        match answer("demo", DocsRequest::Tree { path: None }) {
+            DocsReply::Tree(nodes) => {
+                assert!(nodes.iter().any(|n| n.path == "Research"), "{nodes:?}");
+                assert!(!nodes.iter().any(|n| n.path == "README.md"), "{nodes:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+
         stop_all();
         GIT_ENV.with(|e| e.borrow_mut().clear());
     }

@@ -194,6 +194,19 @@ pub(crate) fn stream_lines(
     frame: &str,
     stop: &AtomicBool,
     connected: &AtomicBool,
+    on_line: impl FnMut(&[u8]) -> std::result::Result<(), ()>,
+) -> StreamEnd {
+    stream_lines_opened(frame, stop, connected, || Ok(()), on_line)
+}
+
+/// [`stream_lines`], calling `on_open` once the subscription is open (before
+/// any line), so a subscriber can tell a reconnect from its first connect:
+/// what the hub announced while the stream was down never arrives.
+pub(crate) fn stream_lines_opened(
+    frame: &str,
+    stop: &AtomicBool,
+    connected: &AtomicBool,
+    mut on_open: impl FnMut() -> std::result::Result<(), ()>,
     mut on_line: impl FnMut(&[u8]) -> std::result::Result<(), ()>,
 ) -> StreamEnd {
     let Ok(path) = shelbi_state::hub_socket_path() else {
@@ -207,6 +220,9 @@ pub(crate) fn stream_lines(
         return StreamEnd::Disconnected;
     }
     connected.store(true, Ordering::SeqCst);
+    if on_open().is_err() {
+        return StreamEnd::ReceiverGone;
+    }
 
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];

@@ -167,6 +167,32 @@ fn a_far_change_line_wakes_a_remote_feed() {
     assert!(t0.elapsed() < Duration::from_secs(3), "drop took {:?}", t0.elapsed());
 }
 
+/// The far hub restarts (its docs stream drops): what it announced in
+/// between is lost, so the reopened stream says `Reconnected` and the
+/// client reads everything again. The first open says nothing.
+#[test]
+fn a_reopened_docs_stream_says_it_reconnected() {
+    use shelbi_app::docs_sub::DocsWake;
+    let far = Far::new("doc");
+    let hub = bind(&far.hub());
+    let (subscription, wakes) = remote::subscribe_docs(far.link(), "demo");
+
+    let mut sub = accept_subscriber(&hub, "demo");
+    sub.write_all(b"{\"change\":\"docs\",\"project\":\"demo\",\"paths\":[\"a.md\"],\"source\":\"pull\"}\n").unwrap();
+    assert_eq!(
+        wakes.recv_timeout(WAIT).unwrap(),
+        DocsWake::Changed { paths: vec!["a.md".into()], source: "pull".into() },
+        "the first open sends no wake of its own"
+    );
+
+    drop(sub);
+    let mut sub = accept_subscriber(&hub, "demo");
+    assert_eq!(wakes.recv_timeout(WAIT).unwrap(), DocsWake::Reconnected);
+    sub.write_all(b"{\"change\":\"docs-status\",\"project\":\"demo\",\"status\":\"synced\"}\n").unwrap();
+    assert_eq!(wakes.recv_timeout(WAIT).unwrap(), DocsWake::Status("synced".into()));
+    drop(subscription);
+}
+
 #[test]
 fn far_layout_lines_reach_a_remote_layout_subscription() {
     let far = Far::new("lay");

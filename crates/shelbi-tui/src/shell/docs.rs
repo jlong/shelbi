@@ -168,6 +168,10 @@ pub(crate) struct DocsPage {
     /// Whether the tree stands in the sidebar's column (else the nav does,
     /// with the document still in the main area).
     pub(crate) tree_open: bool,
+    /// Whether a sync just finished, from the pushed statuses: the tree
+    /// and the open document are read again then, in case the pull's
+    /// change never arrived.
+    sync_watch: shelbi_app::docs_sub::SyncWatch,
     /// Reads in flight, so a stale answer is dropped.
     tree_gen: u64,
     doc_gen: u64,
@@ -211,6 +215,7 @@ impl DocsPage {
             filtering: false,
             note: None,
             tree_open: false,
+            sync_watch: Default::default(),
             tree_gen: 0,
             doc_gen: 0,
             pending_select: None,
@@ -285,9 +290,13 @@ impl DocsPage {
         }
     }
 
-    /// The hub's sync status moved: read it again.
-    pub(crate) fn status_changed(&mut self) {
+    /// The hub's sync status moved to `status`: read it again. A sync that
+    /// just finished reads the tree and the open document too.
+    pub(crate) fn status_changed(&mut self, status: &str) {
         self.read_status();
+        if self.sync_watch.finished(status) {
+            self.changed(&[]);
+        }
     }
 
     /// While the Documentation shows, tell the hub every minute so it pulls often.
