@@ -53,7 +53,7 @@ use std::time::Duration;
 
 use gpui::{
     canvas, deferred, div, prelude::*, px, AnyElement, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    Font, FontFeatures, FontStyle, Hsla, KeyDownEvent, MouseDownEvent, Role, SharedString, Subscription, Task, Window,
+    FontFeatures, KeyDownEvent, MouseDownEvent, Role, SharedString, Subscription, Task, Window,
 };
 use shelbi_app::reachability::{ReachabilityProber, REACHABILITY_BACKOFF_MAX, REACHABILITY_CADENCE};
 use shelbi_app::settings::general::SaveStatus;
@@ -64,7 +64,7 @@ use shelbi_app::settings::workspaces::{
 use shelbi_app::source::{ProjectHandle, ProjectLink, ProjectSource};
 
 use super::settings_ui::table::{
-    action_label, column_widths, pill, Body, Cell, Column, Empty, Failure, Name, Pill, Row, RowAction,
+    self, action_label, column_widths, pill, Body, Cell, Column, Empty, Failure, Name, Pill, Row, RowAction,
     Table, TableEvent, TableState, NONE, PILLS_GAP, PILL_PAD_X, STATUS_DOT,
 };
 use super::settings_ui::{self as ui, CalloutTone, SaveIndicator, PAGE_MAX_W};
@@ -500,25 +500,10 @@ fn is_press(e: &KeyDownEvent) -> bool {
     !k.modifiers.modified() && matches!(k.key.as_str(), "enter" | "space")
 }
 
-/// `text` shaped in `ty`, for fitting a cell.
+/// `text` shaped in `ty`, for fitting a cell, as the table measures it
+/// (one line).
 fn text_width(text: &str, ty: Type, window: &Window) -> f32 {
-    let font = Font {
-        family: UI_FAMILY.into(),
-        features: FontFeatures::default(),
-        fallbacks: None,
-        weight: ty.weight(),
-        style: FontStyle::Normal,
-    };
-    let run = gpui::TextRun {
-        len: text.len(),
-        font,
-        color: Hsla::default(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let line = window.text_system().shape_line(SharedString::from(text.to_string()), px(ty.size()), &[run], None);
-    f32::from(line.width)
+    table::text_width(text, ty, UI_FAMILY, window)
 }
 
 /// The workspaces table's columns.

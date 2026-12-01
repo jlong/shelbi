@@ -21,7 +21,11 @@
 //!   16 apart, rules inset 16 between them. Hover fades in the `toolbar`
 //!   fill and the row's actions; the keyboard's row takes a tint of
 //!   `selection` and a focus ring inset 2; a press shows `background`.
-//! - **Cells**: [`Cell`], one type per column.
+//! - **Cells**: [`Cell`], one type per column. Every cell is one line: a
+//!   multi-line text (a workflow's `description: |`) has its line breaks
+//!   and runs of whitespace made single spaces as the rows come in
+//!   ([`Table::rows`]), then truncates with "…" like any long line, its
+//!   whole text in the tooltip.
 //! - **Actions**: the right-most 64, two 24pt icon buttons 8 apart, shown on
 //!   hover or selection (and while the row's menu is open), each with a
 //!   tooltip and an accessible label naming the row.
@@ -365,10 +369,44 @@ impl Cell {
         }
     }
 
+    /// The cell with its text made one line (`model::one_line`): every
+    /// cell draws on single lines, and gpui's line shaper can't take a
+    /// newline.
+    fn one_line(self) -> Cell {
+        let name = |n: Name| Name {
+            name: line(n.name),
+            badge: n.badge.map(line),
+            secondary: n.secondary.map(line),
+            ..n
+        };
+        let pill = |p: Pill| Pill { label: line(p.label), ..p };
+        match self {
+            Cell::Name(n) => Cell::Name(name(n)),
+            Cell::Text { text, secondary } => Cell::Text { text: line(text), secondary: secondary.map(line) },
+            Cell::Mono(text) => Cell::Mono(line(text)),
+            Cell::Path(text) => Cell::Path(line(text)),
+            Cell::Status { tone, label } => Cell::Status { tone, label: line(label) },
+            Cell::Pill(p) => Cell::Pill(pill(p)),
+            Cell::Pills(p) => Cell::Pills(p.into_iter().map(pill).collect()),
+            Cell::StatusGlyphs(g) => Cell::StatusGlyphs(g.into_iter().map(|(c, n)| (c, line(n))).collect()),
+            Cell::Keys(k) => Cell::Keys(k.into_iter().map(line).collect()),
+            Cell::Element { element, text } => Cell::Element { element, text: line(text) },
+            cell @ (Cell::Number(_) | Cell::Empty) => cell,
+        }
+    }
+
     /// Whether the cell draws a line under its first (and so wants a
     /// two-line row).
     fn two_line(&self) -> bool {
         matches!(self, Cell::Name(Name { secondary: Some(_), .. }) | Cell::Text { secondary: Some(_), .. })
+    }
+}
+
+/// `text` as one line, kept as it is (no copy) when it already is one.
+fn line(text: SharedString) -> SharedString {
+    match model::one_line(&text) {
+        std::borrow::Cow::Borrowed(_) => text,
+        std::borrow::Cow::Owned(line) => line.into(),
     }
 }
 
@@ -805,7 +843,13 @@ impl Table {
         }
     }
 
+    /// The rows, each cell's text made one line here, once, so every
+    /// page's tables draw (and measure, sort and wrap) single lines.
     pub fn rows(self, rows: Vec<Row>) -> Table {
+        let rows = rows
+            .into_iter()
+            .map(|row| Row { cells: row.cells.into_iter().map(Cell::one_line).collect(), ..row })
+            .collect();
         Table { rows, ..self }
     }
 
@@ -1468,7 +1512,10 @@ fn render_actions(
 }
 
 /// `text` shaped in `ty` (the UI face, or `family`), for fitting a cell.
-fn text_width(text: &str, ty: Type, family: &'static str, window: &Window) -> f32 {
+/// Measured as one line (`model::one_line`), as a cell draws it: gpui's
+/// line shaper panics on a newline, so nothing reaches it with one.
+pub(crate) fn text_width(text: &str, ty: Type, family: &'static str, window: &Window) -> f32 {
+    let text = model::one_line(text);
     let font = Font {
         family: family.into(),
         features: FontFeatures::default(),
@@ -2537,6 +2584,113 @@ mod tests {
         assert!(control.top() >= name.bottom(), "under the name when narrow: {control:?} {name:?}");
         let row = cx.debug_bounds(sel("row-palette")).unwrap();
         assert!(control.bottom() <= row.bottom() && control.right() <= row.right(), "inside its row");
+    }
+
+    /// Text with line breaks (a workflow's `description: |`), in every cell
+    /// type that carries text.
+    const MULTI: [&str; 2] = ["line one\nline two", "a\r\nb"];
+
+    fn multi_line_columns() -> Vec<Column> {
+        let col = |key, heading| Column::fixed(key, heading, 120.0).sortable();
+        vec![
+            Column::name("name", "Name").sortable(),
+            col("text", "Text"),
+            col("mono", "Mono"),
+            col("path", "Path"),
+            col("status", "Status"),
+            col("pill", "Pill"),
+            col("pills", "Pills"),
+            col("glyphs", "Glyphs"),
+            col("keys", "Keys"),
+            col("control", "Control"),
+        ]
+    }
+
+    fn multi_line_rows() -> Vec<Row> {
+        MULTI
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| {
+                let control = div().w(px(40.0)).h(px(20.0)).into_any_element();
+                Row::new(
+                    format!("row{i}"),
+                    vec![
+                        Cell::Name(Name::new(t).badge(t).secondary(format!("{t}\n{t}"))),
+                        Cell::text_over(t, t),
+                        Cell::Mono(t.into()),
+                        Cell::Path(format!("/one/{t}/three/four\n").into()),
+                        Cell::Status { tone: StatusTone::Ok, label: t.into() },
+                        Cell::Pill(Pill::neutral(t)),
+                        Cell::Pills(vec![Pill::neutral(t); 6]),
+                        Cell::StatusGlyphs(vec![(StatusCategory::Active, t.into()); 6]),
+                        Cell::Keys(vec![t.into()]),
+                        Cell::Element { element: control, text: t.into() },
+                    ],
+                )
+            })
+            .collect()
+    }
+
+    struct MultiLineHost {
+        state: Entity<TableState>,
+        width: f32,
+    }
+
+    impl Render for MultiLineHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let table = Table::new(&self.state, multi_line_columns()).rows(multi_line_rows());
+            div().size_full().p(px(20.0)).child(div().w(px(self.width)).child(table))
+        }
+    }
+
+    #[gpui::test]
+    fn every_cell_is_one_line_once_in_the_table(cx: &mut TestAppContext) {
+        let table = cx.update(|cx| {
+            let state = cx.new(|cx| TableState::new(AGENTS, cx));
+            Table::new(&state, multi_line_columns()).rows(multi_line_rows())
+        });
+        for row in &table.rows {
+            for cell in &row.cells {
+                let texts = [cell.summary(), format!("{:?}", cell.sort_value())];
+                assert!(texts.iter().all(|t| !t.contains(['\n', '\r'])), "{texts:?}");
+                if let Cell::Name(n) = cell {
+                    let parts = [Some(&n.name), n.badge.as_ref(), n.secondary.as_ref()];
+                    assert!(parts.into_iter().flatten().all(|t| !t.contains(['\n', '\r'])), "{n:?}");
+                }
+            }
+        }
+        assert_eq!(table.rows[0].cells[1].summary(), "line one line two");
+        assert_eq!(table.rows[1].cells[1].summary(), "a b");
+    }
+
+    #[gpui::test]
+    fn multi_line_text_draws_as_one_line_in_every_cell(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::resolve(ThemePreference::Dark, WindowAppearance::Dark));
+            gpui_kit::init(cx);
+        });
+        let window = cx.add_window(|_, cx| MultiLineHost { state: cx.new(|cx| TableState::new(AGENTS, cx)), width: 1100.0 });
+        let host = window.root(cx).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(gpui::size(px(1200.0), px(900.0)));
+        // Drawing it measures every cell (`text_width`), which shaped the
+        // raw text and panicked on its newline.
+        cx.run_until_parked();
+        let name = cx.debug_bounds(sel("cell-row0-name-name")).expect("the name draws");
+        assert!(name.size.height <= px(24.0), "one line, not two: {name:?}");
+        let text = cx.debug_bounds(sel("cell-row0-text")).expect("the text draws");
+        assert!(text.size.height <= px(24.0), "one line, not two: {text:?}");
+        // Sorting on each column reads the sort keys.
+        for key in ["name", "text", "mono", "path", "status", "pill", "pills", "glyphs", "keys", "control"] {
+            click(&mut cx, &format!("heading-{key}"));
+        }
+        // Narrow, the columns wrap under the name as text.
+        host.update(&mut cx, |h, cx| {
+            h.width = 520.0;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(sel("cell-row1-name-name")).is_some());
     }
 
     #[gpui::test]

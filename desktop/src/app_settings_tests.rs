@@ -1557,6 +1557,48 @@ fn the_workflows_page_lists_the_projects_workflows_and_statuses(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn a_multi_line_workflow_description_draws_as_one_line(cx: &mut TestAppContext) {
+    // `description: |` and `>` blocks, as four of this project's own
+    // workflows have: shaping one as a cell's line panicked on its newline.
+    use crate::theme::Theme;
+    use gpui::WindowAppearance;
+    use shelbi_state::ThemePreference;
+    let home = Home::with_project("page-multi-line", "alpha");
+    let with = |name: &str, description: &str| {
+        let subtask = shelbi_app::settings::workflows::fixture::SUBTASK;
+        subtask
+            .replacen("name: subtask", &format!("name: {name}"), 1)
+            .replacen("description: Focused work that merges back into a parent task.", description, 1)
+    };
+    let literal = "description: |\n  Build an app feature end to end.\n  Plan it, build it, review it.\n\n  Then ship it.";
+    let folded = "description: >\n  Update the marketing site:\n\n  copy, pages and docs.";
+    std::fs::write(home.workflows().join("feature.yaml"), with("feature", literal)).unwrap();
+    std::fs::write(home.workflows().join("site.yaml"), with("site", folded)).unwrap();
+    let description = config().workflow("feature").and_then(|w| w.description.clone()).unwrap();
+    assert!(description.contains('\n'), "the fixture's description is multi-line: {description:?}");
+
+    let mut s = Settings::open_workflows(cx);
+    for theme in [ThemePreference::Dark, ThemePreference::Light] {
+        let appearance = match theme {
+            ThemePreference::Light => WindowAppearance::Light,
+            _ => WindowAppearance::Dark,
+        };
+        s.update(|_, window, cx| {
+            cx.set_global(Theme::resolve(theme, appearance));
+            window.refresh();
+        });
+        s.settle();
+        for row in ["feature", "site"] {
+            let secondary: &'static str = Box::leak(format!("workflow-cell-{row}-workflow-secondary").into_boxed_str());
+            let line = s.bounds(secondary).unwrap_or_else(|| panic!("{row}'s description draws ({theme:?})"));
+            let name: &'static str = Box::leak(format!("workflow-cell-{row}-workflow-name").into_boxed_str());
+            let name = s.bounds(name).expect("its name draws");
+            assert!(line.size.height <= name.size.height, "one line, not several ({theme:?}): {line:?}");
+        }
+    }
+}
+
+#[gpui::test]
 fn status_edits_save_as_they_are_made(cx: &mut TestAppContext) {
     let home = Home::with_project("page-statuses", "alpha");
     let mut s = Settings::open_workflows(cx);
