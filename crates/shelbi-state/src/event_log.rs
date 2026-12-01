@@ -3395,6 +3395,37 @@ pub fn append_merge_event(
     ))
 }
 
+/// The `reason=` token on a merge that failed because the branch could not be
+/// rebased onto its merge target (see [`append_merge_conflict_event`]).
+pub const MERGE_REBASE_CONFLICT_REASON: &str = "rebase_conflict";
+
+/// Append `<rfc3339> merge task=<id> workspace=<name> base=<base> status=failed reason=rebase_conflict tip=<sha> detail=<detail>`
+/// to `~/.shelbi/events.log`: the [`append_merge_event`] failure line for the
+/// one failure a worker has to fix by hand. The branch no longer descends from
+/// `base` (a sibling merged into the parent since the worker last rebased) and
+/// rebasing it onto `base` conflicted. The explicit `reason=` lets the
+/// orchestrator tell this apart from any other failed merge and from an
+/// ordinary idle worker; `tip=` is the `origin/<base>` commit the branch has to
+/// be rebased onto (`-` when it couldn't be read).
+pub fn append_merge_conflict_event(
+    task_id: &str,
+    workspace: &str,
+    base: &str,
+    tip: Option<&str>,
+    detail: &str,
+) -> Result<()> {
+    let ts = Utc::now().to_rfc3339();
+    let task_id = sanitize_field(task_id);
+    let workspace = sanitize_field(workspace);
+    let base = sanitize_reason(base);
+    let tip = sanitize_reason(tip.unwrap_or("-"));
+    let detail = sanitize_reason(detail);
+    append_event_line(&format!(
+        "{ts} merge task={task_id} workspace={workspace} base={base} status=failed \
+         reason={MERGE_REBASE_CONFLICT_REASON} tip={tip} detail={detail}"
+    ))
+}
+
 /// Append a worktree-detach line to `~/.shelbi/events.log`. Emitted by the
 /// poller's ready-marker handoff after it promotes a task: the finishing
 /// worker's worktree is detached from the task branch so nothing holds it,
@@ -4460,6 +4491,39 @@ mod tests {
         append_issue_comment_event("demo", "fix-login", "556", None).unwrap();
         let body = std::fs::read_to_string(events_log_path().unwrap()).unwrap();
         assert!(body.contains("comment id=556 author=-"));
+
+        std::env::remove_var("SHELBI_HOME");
+    }
+
+    #[test]
+    fn merge_conflict_event_carries_a_matchable_reason_and_the_parent_tip() {
+        let _g = TEST_LOCK.lock().unwrap();
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+
+        append_merge_conflict_event(
+            "c06",
+            "hotel",
+            "jlong/settings-redesign",
+            Some("abc1234"),
+            "branch `x` does not descend",
+        )
+        .unwrap();
+        append_merge_conflict_event("c08", "charlie", "feature/x", None, "d").unwrap();
+
+        let body = std::fs::read_to_string(events_log_path().unwrap()).unwrap();
+        let lines: Vec<&str> = body.lines().collect();
+        assert_eq!(lines.len(), 2, "{body}");
+        assert!(
+            lines[0].contains(
+                " merge task=c06 workspace=hotel base=jlong/settings-redesign status=failed \
+                 reason=rebase_conflict tip=abc1234 detail=branch_`x`_does_not_descend"
+            ),
+            "{body}"
+        );
+        assert_eq!(event_field(lines[0], "reason"), Some(MERGE_REBASE_CONFLICT_REASON));
+        // An unreadable tip still leaves the field in place.
+        assert!(lines[1].contains(" reason=rebase_conflict tip=- detail=d"), "{body}");
 
         std::env::remove_var("SHELBI_HOME");
     }

@@ -273,6 +273,26 @@ pub enum Error {
     #[error("{0}")]
     Cancelled(String),
 
+    /// A hub-side merge refused a branch that doesn't descend from its merge
+    /// target (`origin/<target>` moved since the branch was last rebased, e.g.
+    /// a sibling subtask merged into the parent) because rebasing it onto the
+    /// target conflicted. Distinct from [`Error::Other`] so the ready handoff
+    /// can tell the worker to rebase by hand instead of leaving it idle.
+    /// `target_tip` is `origin/<target>`'s SHA at the time of the conflict,
+    /// when it could be read.
+    #[error(
+        "branch `{branch}` does not descend from `{target}` and could not be \
+         auto-rebased onto it (rebase conflict) — refusing to squash-merge a \
+         wrong-base branch, which could revert sibling work already on \
+         `{target}`. Rebase `{branch}` onto `{target}` by hand, resolve the \
+         conflicts, and retry the merge."
+    )]
+    RebaseConflict {
+        branch: String,
+        target: String,
+        target_tip: Option<String>,
+    },
+
     #[error("{0}")]
     Other(String),
 }

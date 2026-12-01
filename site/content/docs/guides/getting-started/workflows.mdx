@@ -645,6 +645,16 @@ is named `task/<parent-id>`. The shipped `task` workflow names branches
 `handoff` status, so the hub poller auto-advances a finished worker straight
 to `Done`, firing the merge into the parent branch.
 
+Subtasks of one parent run in parallel, so each sibling that merges moves the
+parent branch. When a subtask hands off after its parent moved, the merge
+rebases it onto the parent first. If that rebase conflicts, the merge stops
+and the subtask stays `In Progress`. Shelbi hands it back to its worker: the
+worker gets a message naming the parent branch and its new tip, with the
+steps to rebase, resolve the conflicts, re-run its checks, push, and write the
+ready marker again. The events log records
+`merge task=<id> … status=failed reason=rebase_conflict tip=<sha>`, so the
+orchestrator can tell it apart from an idle worker.
+
 ```yaml
 # workflows/subtask.yaml
 name: subtask

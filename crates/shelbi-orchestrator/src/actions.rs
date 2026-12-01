@@ -1580,13 +1580,17 @@ fn rebase_branch_onto_target(
     if !rebase.status.success() {
         // Abort so the worktree is clean for the remove that follows.
         let _ = run_in_dir(host, tmp, &["git", "rebase", "--abort"]);
-        return Err(Error::Other(format!(
-            "branch `{branch}` does not descend from `{target}` and could not be \
-             auto-rebased onto it (rebase conflict) — refusing to squash-merge a \
-             wrong-base branch, which could revert sibling work already on \
-             `{target}`. Rebase `{branch}` onto `{target}` by hand, resolve the \
-             conflicts, and retry the merge."
-        )));
+        // The tip the branch has to be rebased onto, so the worker told to do
+        // it by hand knows which parent commit it is chasing.
+        let target_tip = run_capture_stdout(host, tmp, &["git", "rev-parse", &origin_target])
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        return Err(Error::RebaseConflict {
+            branch: branch.to_string(),
+            target: target.to_string(),
+            target_tip,
+        });
     }
 
     // Push the corrected history. --force-with-lease without an expected
@@ -3556,6 +3560,16 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("subB"), "error must name the branch: {msg}");
         assert!(msg.contains("feature"), "error must name the target: {msg}");
+        // Typed, so the ready handoff can tell the worker to rebase by hand,
+        // and carrying the target tip the worker has to rebase onto.
+        match &err {
+            Error::RebaseConflict { branch, target, target_tip } => {
+                assert_eq!(branch, "subB");
+                assert_eq!(target, "feature");
+                assert_eq!(target_tip.as_deref(), Some(feature_before.as_str()));
+            }
+            other => panic!("expected Error::RebaseConflict, got {other:?}"),
+        }
 
         // origin/feature never moved — no squash commit, sibling intact.
         run_or_command_err(&Host::Local, &wt, &["git", "fetch", "origin"], || {

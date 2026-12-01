@@ -7931,6 +7931,31 @@ pub fn detach_workspace_worktree(host: &Host, worktree: &Path) -> DetachOutcome 
     DetachOutcome::Detached { from_branch }
 }
 
+/// Undo [`detach_workspace_worktree`] after a ready handoff that didn't land:
+/// put the worker's worktree back on `branch` so the worker it hands the task
+/// back to finds the branch it was working on. Only a detached HEAD is
+/// touched; a worktree already on a branch (the worker got there first) is
+/// left alone. Best-effort: `false` means the worktree is still detached (or
+/// missing), and the worker has to `git checkout` the branch itself.
+pub fn reattach_workspace_worktree(host: &Host, worktree: &Path, branch: &str) -> bool {
+    let wt_str = worktree.to_string_lossy().into_owned();
+    let head = shelbi_ssh::run_capture_with_deadline(
+        host,
+        ["git", "-C", &wt_str, "rev-parse", "--abbrev-ref", "HEAD"],
+        POLLER_GIT_DEADLINE,
+    )
+    .map(|s| s.trim().to_string());
+    match head {
+        Ok(h) if h == "HEAD" => {}
+        Ok(h) => return h == branch,
+        Err(_) => return false,
+    }
+    matches!(
+        run_git_bounded(host, ["git", "-C", &wt_str, "checkout", "-q", branch, "--"]),
+        Ok(o) if o.status.success()
+    )
+}
+
 /// Guarded [`detach_workspace_worktree`] for the **non-marker** active→handoff
 /// paths — an orchestrator heartbeat recovery, a hand `shelbi issue move`, or a
 /// board drag — that promote a card without the worker's ready marker.
