@@ -5109,7 +5109,7 @@ fn a_rename_moves_the_worktree_and_focus_follows_the_new_name(cx: &mut TestAppCo
     assert!(s.dialog().is_none());
     assert_eq!(ops.calls(), ["move This Mac alpha alpha-web"]);
     assert!(s.declared().iter().any(|w| w.name == "alpha-web"));
-    assert_eq!(s.page_focus().as_deref(), Some("edit alpha-web"));
+    assert_eq!(s.page_focus().as_deref(), Some("row alpha-web"));
 }
 
 #[gpui::test]

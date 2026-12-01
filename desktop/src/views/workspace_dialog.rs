@@ -635,6 +635,8 @@ impl WorkspaceDialog {
             .flex_col()
             .max_h_full()
             .child(dialog)
+            // The confirm's spinner, to a test: a job is out.
+            .when(busy, |d| d.child(div().absolute().size_0().debug_selector(|| "workspace-dialog-spinner".into())))
             .into_any_element()
     }
 
