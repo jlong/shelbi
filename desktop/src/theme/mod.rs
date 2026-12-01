@@ -53,6 +53,10 @@ pub struct Theme {
     colors: Palette<Hsla>,
     /// The terminal element's colors for this appearance.
     pub terminal: TerminalPalette,
+    /// The `canvas` role at this theme's contrast, opaque, as a terminal
+    /// color: the default background of a pane on
+    /// [`TerminalSurface::Canvas`] ([`Theme::terminal_palette`]).
+    canvas_rgb: TermRgb,
     /// The window opacity the surface roles carry, 0 to 1 (1 is opaque).
     opacity: f32,
     /// The contrast setting the roles were moved by, in percent (0 is the
@@ -123,10 +127,13 @@ impl Theme {
             }
         };
         let contrast = contrast.min(*contrast::CONTRAST_RANGE.end());
+        let colors = standard.with_contrast(contrast);
+        let canvas = colors.canvas.rgb;
         Self {
             preference,
             terminal,
-            colors: standard.with_contrast(contrast).map(hsla),
+            canvas_rgb: TermRgb::new(canvas.r, canvas.g, canvas.b),
+            colors: colors.map(hsla),
             opacity: 1.0,
             contrast,
             system: source,
@@ -161,6 +168,31 @@ impl Theme {
     /// grid's insets match the grid whatever the contrast.
     pub fn terminal_canvas(&self) -> Hsla {
         rgb_hsla(self.terminal.background).opacity(self.opacity)
+    }
+
+    /// The terminal colors for a pane on `surface`: [`Theme::terminal`],
+    /// with the default background the `canvas` role at this contrast for
+    /// [`TerminalSurface::Canvas`]. The ANSI sixteen, the foreground and the
+    /// cursor are the terminal's either way.
+    pub fn terminal_palette(&self, surface: TerminalSurface) -> TerminalPalette {
+        match surface {
+            TerminalSurface::Terminal => self.terminal,
+            TerminalSurface::Canvas => TerminalPalette {
+                background: self.canvas_rgb,
+                ..self.terminal
+            },
+        }
+    }
+
+    /// What a view hosting a terminal pane on `surface` paints (through
+    /// [`Theme::nested`]) so the grid's insets match the grid: the
+    /// [`terminal_canvas`](Self::terminal_canvas), or the `canvas` role.
+    /// Both are at the window's opacity.
+    pub fn terminal_surface(&self, surface: TerminalSurface) -> Hsla {
+        match surface {
+            TerminalSurface::Terminal => self.terminal_canvas(),
+            TerminalSurface::Canvas => self.canvas,
+        }
     }
 
     /// This theme in a window `opacity` (0 to 1) opaque: the window's
@@ -316,6 +348,20 @@ fn is_dark(appearance: WindowAppearance) -> bool {
 pub fn hsla(color: Rgba) -> Hsla {
     let Rgba { rgb, a } = color;
     rgba(u32::from_be_bytes([rgb.r, rgb.g, rgb.b, a])).into()
+}
+
+/// What a terminal pane's default background is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TerminalSurface {
+    /// The terminals' own (`canvas` at contrast 0, or the Omarchy theme's
+    /// terminal background): the contrast setting doesn't move it, so the
+    /// canvas around such a pane may be darker.
+    #[default]
+    Terminal,
+    /// The main area's `canvas` at the theme's contrast: the pane reads as
+    /// part of the surface it shares with the views beside it (the
+    /// Orchestrator pane next to the Issues board).
+    Canvas,
 }
 
 /// The terminal element's colors: what a session's default foreground,
@@ -704,6 +750,34 @@ mod tests {
                 let glass = t.with_opacity(0.8);
                 assert_eq!(glass.terminal, standard.terminal, "translucency doesn't move them either");
                 assert_eq!(glass.terminal_canvas().a, 0.8, "the panes' surface is the window's glass");
+            }
+        }
+    }
+
+    #[test]
+    fn a_canvas_pane_is_the_canvas_at_every_contrast_and_opacity() {
+        let omarchy = tokyo_night();
+        for source in [None, Some(omarchy)] {
+            for pref in [ThemePreference::Auto, ThemePreference::Dark, ThemePreference::Light] {
+                for system in [WindowAppearance::Dark, WindowAppearance::Light] {
+                    for contrast in [0, 25, 50, 100] {
+                        let t = Theme::resolve_in(source, pref, contrast, system);
+                        let at = format!("{source:?} {pref:?} {system:?} at {contrast}%");
+                        let canvas = t.terminal_palette(TerminalSurface::Canvas);
+                        assert_eq!(rgb_hsla(canvas.background), t.canvas, "{at}: the board's canvas");
+                        assert_eq!(t.terminal_surface(TerminalSurface::Canvas), t.canvas, "{at}");
+                        assert_eq!(
+                            TerminalPalette { background: t.terminal.background, ..canvas },
+                            t.terminal,
+                            "{at}: only the default background moves"
+                        );
+                        assert_eq!(t.terminal_palette(TerminalSurface::Terminal), t.terminal, "{at}");
+                        assert_eq!(t.terminal_surface(TerminalSurface::Terminal), t.terminal_canvas(), "{at}");
+                        let glass = t.with_opacity(0.8);
+                        assert_eq!(glass.terminal_surface(TerminalSurface::Canvas), glass.canvas, "{at}");
+                        assert_eq!(glass.terminal_palette(TerminalSurface::Canvas), canvas, "{at}: stays opaque");
+                    }
+                }
             }
         }
     }

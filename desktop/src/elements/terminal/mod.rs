@@ -123,7 +123,7 @@ pub use settings::{FontZoom, TerminalSettings};
 
 use crate::assets::{heroicon, icons, Icon};
 use crate::theme::style::{Type, Typography};
-use crate::theme::Theme;
+use crate::theme::{TerminalSurface, Theme};
 
 /// How long a viewport size must hold before it is reported to the session,
 /// so dragging the window edge sends one resize, not one per frame. The
@@ -327,6 +327,8 @@ pub struct TerminalPane {
     session_size: Size,
     /// The session program's working directory, for clicked relative paths.
     cwd: Option<PathBuf>,
+    /// What the grid's default background is ([`Self::set_surface`]).
+    surface: TerminalSurface,
     io: Option<Box<dyn SessionIo>>,
     gesture: MouseGesture,
     /// A left-button gesture began over this pane (so its drag and release
@@ -715,6 +717,7 @@ impl TerminalPane {
             view: TerminalView::new(size),
             session_size: size,
             cwd: None,
+            surface: TerminalSurface::default(),
             io: None,
             gesture: MouseGesture::new(1),
             left_down: false,
@@ -1484,6 +1487,21 @@ impl TerminalPane {
         }
     }
 
+    /// Paint the grid's default background as `surface` (the terminals' own
+    /// unless set): a host whose pane sits beside a view on the main area's
+    /// canvas (the Orchestrator pane) sets [`TerminalSurface::Canvas`] so no
+    /// seam shows between them at any contrast. ANSI colors and the cells a
+    /// program colors itself are unchanged.
+    pub fn set_surface(&mut self, surface: TerminalSurface) {
+        self.surface = surface;
+    }
+
+    /// What the grid's default background is.
+    #[cfg(test)]
+    pub(crate) fn surface(&self) -> TerminalSurface {
+        self.surface
+    }
+
     /// Set the padding the pane's host puts around it (the session view's
     /// insets, the Settings preview's), so the scrollbar runs down the
     /// padded area's right edge, over the padding. The grid is unchanged.
@@ -2231,9 +2249,10 @@ impl Render for TerminalPane {
             .on_action(cx.listener(|this, _: &crate::menus::SelectAll, _, cx| this.select_all(cx)))
             .relative()
             .size_full()
-            // The terminal's own background, which the contrast setting
-            // doesn't move (the canvas around it may be darker).
-            .bg(theme.nested(theme.terminal_canvas()))
+            // The grid's default background: the terminal's own, which the
+            // contrast setting doesn't move (the canvas around it may be
+            // darker), or the canvas for a pane that shares it.
+            .bg(theme.nested(theme.terminal_surface(self.surface)))
             .child(TerminalElement::new(cx.entity()))
             .children(search_bar)
             .children(jump)
