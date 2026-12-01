@@ -28,7 +28,11 @@
 //! `7-…`, and settings-workflow-form against
 //! `workflows/4-workflow-form.png` in the frame's 1440x1283 window,
 //! settings-properties (its sidebar against the Navigation component's
-//! State=Settings, 2252:27532) with state-properties-advanced,
+//! State=Settings, 2252:27532) with state-properties-errors (a refused
+//! interval, a failed write's callout, the ⋯ menu open), and
+//! settings-orchestrator with state-orchestrator-restarting and
+//! state-orchestrator-restart-failed (`SHELBI_VISUAL_ONLY=settings-properties`
+//! renders just those),
 //! settings-agents against `agents/1-agents-index.png`,
 //! settings-agent-details against `agents/2-agent-details.png`,
 //! settings-workspaces against the Workspaces frame 2523:8879,
@@ -2746,6 +2750,7 @@ impl Run {
         // is no focused state to draw.
         self.settings_properties();
         self.settings_terminal_states();
+        self.settings_orchestrator();
         self.settings_issues();
         self.settings_workflows();
         self.settings_agents();
@@ -2821,13 +2826,15 @@ impl Run {
         crate::theme::motion::reset_pointers();
     }
 
-    /// Settings ▸ Properties (`settings-properties-page`): the settings
-    /// sidebar as the Navigation component's State=Settings draws it
-    /// (Properties first under the project, Agents' robot, ⌃1 to ⌃9), over
-    /// the page (no frame of its own: the General page's
-    /// controls), then the page with Advanced open.
+    /// Settings ▸ Properties (`settings-redesign-c08`) on the Settings
+    /// scaffold: the fixture project's YAML as the page first draws it
+    /// (`settings-properties`), then a refused interval's error line, a
+    /// failed write's callout and the header's ⋯ menu open
+    /// (`state-properties-errors`).
     fn settings_properties(&mut self) {
         use crate::views::settings_nav::SettingsPage;
+        use shelbi_app::settings::orchestrator::SaveStatus;
+        use shelbi_app::settings::properties::Text;
         let open = |run: &mut Self| {
             let handle = run.open();
             handle
@@ -2849,9 +2856,52 @@ impl Run {
 
         let handle = open(self);
         let properties = page(self, handle);
-        properties.update(&mut self.cx, |p, cx| p.offscreen_open_advanced(cx));
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                properties.update(cx, |p, cx| {
+                    p.offscreen_enter(Text::PollInterval, "0", window, cx);
+                    p.offscreen_failed("The project's YAML changed since it was loaded.", window, cx);
+                })
+            })
+            .unwrap();
         self.settle(handle);
-        self.save(handle, "state-properties-advanced");
+        let ok = properties.read_with(&self.cx, |p, _| {
+            p.form().error(Text::PollInterval).is_some() && matches!(p.form().status(), SaveStatus::Failed(_))
+        });
+        self.expect("state-properties-errors: the interval is refused and the write failed", ok);
+        self.save(handle, "state-properties-errors");
+    }
+
+    /// Settings ▸ Orchestrator (`settings-redesign-c08`): the fixture
+    /// project's event delivery (Heartbeat), as the page first draws it,
+    /// then mid-restart (the button's Restarting…) and after a failed one
+    /// (its callout). `SHELBI_VISUAL_ONLY=settings-properties` renders
+    /// these with Properties'.
+    fn settings_orchestrator(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        // A frame's restart: none, still running, or finished with this.
+        type Restart = Option<Option<Result<(), String>>>;
+        let frames: [(&str, Restart); 3] = [
+            ("settings-orchestrator", None),
+            ("state-orchestrator-restarting", Some(None)),
+            ("state-orchestrator-restart-failed", Some(Some(Err("the orchestrator didn't hand off within 60s".into())))),
+        ];
+        for (screen, restart) in frames {
+            let handle = self.open();
+            handle
+                .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(SettingsPage::Orchestrator, window, cx))
+                .unwrap();
+            self.settle(handle);
+            if let Some(result) = restart {
+                let page = handle
+                    .update(&mut self.cx, |w, _, cx| w.offscreen_settings().map(|v| v.read(cx).orchestrator()))
+                    .unwrap()
+                    .expect("Settings is open");
+                page.update(&mut self.cx, |p, cx| p.offscreen_restart(result, cx));
+                self.settle(handle);
+            }
+            self.save(handle, screen);
+        }
     }
 
     /// Settings ▸ Terminal's states (`settings-redesign-c06`; the page as it
@@ -5138,6 +5188,12 @@ impl Run {
                 .unwrap();
             self.save(handle, "settings-terminal");
             self.settings_terminal_states();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-properties") {
+            self.settings_properties();
+            self.settings_orchestrator();
             return;
         }
 

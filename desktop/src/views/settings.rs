@@ -731,7 +731,7 @@ impl SettingsView {
     }
 
     /// The Orchestrator page's view.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "visual-check"))]
     pub(crate) fn orchestrator(&self) -> Entity<OrchestratorPage> {
         self.orchestrator.clone()
     }
@@ -1895,11 +1895,11 @@ impl Render for SettingsView {
             // The Settings scaffold (`settings_ui::page`): the page draws
             // its own scroll, column and padding.
             SettingsPage::Workspaces => page.p_0().overflow_hidden().child(self.workspaces.clone()),
-            // Its event delivery radio and Restart orchestrator.
-            SettingsPage::Orchestrator => page.child(self.orchestrator.clone()),
-            // The project YAML's own settings (no frame of its own: the
-            // General page's controls).
-            SettingsPage::Properties => page.child(self.properties.clone()),
+            // On the scaffold too: its event delivery and Restart
+            // orchestrator.
+            SettingsPage::Orchestrator => page.p_0().overflow_hidden().child(self.orchestrator.clone()),
+            // On the scaffold too: the project YAML's own settings.
+            SettingsPage::Properties => page.p_0().overflow_hidden().child(self.properties.clone()),
             // Drawn above, on its own scroll.
             SettingsPage::Issues => page.child(self.issues.clone()),
             // Where the project's docs live and its sync.
