@@ -2370,6 +2370,24 @@ impl Settings {
         self.read(|_, cx| editor.read(cx).state().map(|s| s.name().to_string()).unwrap_or_default())
     }
 
+    /// The selector of agent `agent`'s option in status `status`'s Agent
+    /// Select (its agents in order, then None).
+    fn agent_option(&self, status: &str, agent: &str) -> &'static str {
+        let editor = self.editor().expect("the editor is open");
+        let ix = self.read(|_, cx| editor.read(cx).state().unwrap().agents().iter().position(|a| a == agent)).expect("an agent");
+        Box::leak(format!("workflow-agent-{status}-option-{ix}").into_boxed_str())
+    }
+
+    /// The selector of status `id`'s option in Select `workflow-<select>`
+    /// (the workflow's statuses, in order).
+    fn status_option(&self, select: &str, id: &str) -> &'static str {
+        let editor = self.editor().expect("the editor is open");
+        let ix = self
+            .read(|_, cx| editor.read(cx).state().unwrap().workflow().statuses.iter().position(|s| s.id == id))
+            .expect("a status");
+        Box::leak(format!("workflow-{select}-option-{ix}").into_boxed_str())
+    }
+
     /// The draft's description.
     fn draft_description(&self) -> Option<String> {
         let editor = self.editor().expect("the editor is open");
@@ -2439,10 +2457,10 @@ fn edits_wait_for_save_and_discard_reverts_them(cx: &mut TestAppContext) {
     let before = home.read("task.yaml");
     let mut s = Settings::open_editor(cx, "task");
 
-    // An owner from its picker: dirty, nothing written.
-    s.click("workflow-owner-backlog");
-    assert!(s.drawn("workflow-owner-menu"));
-    s.click("workflow-owner-backlog-agent");
+    // An owner from its Select: dirty, nothing written.
+    s.click("workflow-owner-backlog-button");
+    assert!(s.drawn("workflow-owner-backlog-menu"));
+    s.click("workflow-owner-backlog-option-1");
     assert!(s.dirty() && s.drawn("workflow-editor-discard"));
     assert_eq!(home.read("task.yaml"), before);
 
@@ -2507,16 +2525,16 @@ fn statuses_and_transitions_edit_from_their_controls(cx: &mut TestAppContext) {
     let _home = Home::with_project("ed-rows", "alpha");
     let mut s = Settings::open_editor(cx, "task");
 
-    // A refused owner shows under its row; the draft is as it was.
-    s.click("workflow-owner-done");
-    s.click("workflow-owner-done-agent");
+    // A refused owner shows in its row; the draft is as it was.
+    s.click("workflow-owner-done-button");
+    s.click("workflow-owner-done-option-1");
     assert!(s.drawn("workflow-status-error-done"));
     assert!(!s.dirty());
     // Its agent first, then the owner.
-    s.click("workflow-agent-done");
-    s.click("workflow-agent-done-review");
-    s.click("workflow-owner-done");
-    s.click("workflow-owner-done-agent");
+    s.click("workflow-agent-done-button");
+    s.click(s.agent_option("done", "review"));
+    s.click("workflow-owner-done-button");
+    s.click("workflow-owner-done-option-1");
     assert!(!s.drawn("workflow-status-error-done"));
 
     // Tags typed into a row's field.
@@ -2538,9 +2556,9 @@ fn statuses_and_transitions_edit_from_their_controls(cx: &mut TestAppContext) {
     s.click("workflow-action-0-2-earlier");
     s.click("workflow-action-0-0");
     s.click("workflow-action-0-0-remove");
-    // A transition's endpoint from its picker.
-    s.click("workflow-transition-to-2");
-    s.click("workflow-transition-to-2-done");
+    // A transition's endpoint from its Select.
+    s.click("workflow-transition-to-2-button");
+    s.click(s.status_option("transition-to-2", "done"));
 
     s.click("workflow-editor-save");
     s.saved();
@@ -2624,9 +2642,12 @@ fn the_more_menu_sets_default_duplicates_and_deletes(cx: &mut TestAppContext) {
     assert_eq!(s.title(), "subtask-copy");
     assert!(home.workflows().join("subtask-copy.yaml").exists());
 
-    // Delete the copy: back to the page, its file gone.
+    // Delete the copy, confirmed: back to the page, its file gone.
     s.click("workflow-editor-more");
     s.click("workflow-editor-delete");
+    assert!(s.drawn("workflow-delete-confirm"), "asks first");
+    assert!(home.workflows().join("subtask-copy.yaml").exists());
+    s.click("workflow-delete-confirm-confirm");
     s.saved();
     assert!(!s.drawn("workflow-editor"));
     assert!(!home.workflows().join("subtask-copy.yaml").exists());
@@ -2902,8 +2923,8 @@ fn selecting_a_status_edits_it_in_the_inspector_and_the_form_sees_it(cx: &mut Te
     assert_eq!(s.read(|_, cx| tags.read(cx).value().to_string()), "review, gpu");
 
     // An edit in the Form shows in the Builder.
-    s.click("workflow-agent-done");
-    s.click("workflow-agent-done-review");
+    s.click("workflow-agent-done-button");
+    s.click(s.agent_option("done", "review"));
     s.click("workflow-editor-mode-builder");
     s.click("builder-node-done");
     assert_eq!(s.draft().status("done").unwrap().agent.as_deref(), Some("review"));

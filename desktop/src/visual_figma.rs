@@ -3144,6 +3144,23 @@ impl Run {
         }
     }
 
+    /// Just the workflow editor's frames (Builder and Form), over the same
+    /// fixture Settings ▸ Workflows writes for them
+    /// (`SHELBI_VISUAL_ONLY=workflow-editor`).
+    fn workflow_editor_frames(&mut self) {
+        let workflows = shelbi_state::workflows_dir(PROJECT).expect("the workflows directory");
+        let project_dir = workflows.parent().expect("the project directory").to_path_buf();
+        let agents = project_dir.join("agents");
+        let had_agents = agents.exists();
+        crate::views::workflows_state::fixture::write(&project_dir);
+        self.workflow_builder();
+        self.workflow_form();
+        let _ = std::fs::remove_dir_all(&workflows);
+        if !had_agents {
+            let _ = std::fs::remove_dir_all(&agents);
+        }
+    }
+
     /// The Orchestrator view's onboarding (`orch-onboarding`): the
     /// Welcome (2709:10719), Choose provider and model (2709:11068) and
     /// Review instructions (2709:11492) frames, over the fixture project's
@@ -3662,8 +3679,9 @@ impl Run {
         self.expect("settings-workflow-form: the editor holds the window", shown);
         self.save(handle, "settings-workflow-form");
 
-        let handle = open(self);
-        edit(self, handle, &|e, window, cx| {
+        // An owner changed, a refused timeout, Details and Run script open
+        // under the Transitions table; then scrolled to that table.
+        let edited: &EditFn = &|e, window, cx| {
             e.make(Change::Owner { id: "backlog".into(), owner: shelbi_core::Owner::Agent }, window, cx);
             e.make(
                 Change::Script {
@@ -3674,8 +3692,18 @@ impl Run {
                 cx,
             );
             e.offscreen_open_details(1, window, cx);
-        });
+            e.offscreen_open_script(0, window, cx);
+        };
+        let handle = open(self);
+        edit(self, handle, edited);
         self.save(handle, "state-workflow-form-edited");
+        let handle = open(self);
+        edit(self, handle, edited);
+        edit(self, handle, &|e, _, cx| {
+            e.offscreen_scroll_to(680.0);
+            cx.notify();
+        });
+        self.save(handle, "state-workflow-form-panels");
 
         let handle = open(self);
         edit(self, handle, &|e, window, cx| {
@@ -3692,6 +3720,14 @@ impl Run {
             e.offscreen_scroll_to_bottom();
         });
         self.save(handle, "state-workflow-form-bottom");
+
+        // Delete workflow asks first (Subtask: Task, the default, can't go).
+        let handle = self.open_workflow_editor("subtask");
+        self.edit_workflow(handle, &|e, window, cx| {
+            e.show_mode(crate::views::workflow_editor_state::Mode::Form, window, cx);
+            e.offscreen_ask_delete(window, cx);
+        });
+        self.save(handle, "state-workflow-form-delete-confirm");
         self.height = HEIGHT;
     }
 
@@ -5364,6 +5400,11 @@ impl Run {
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-properties") {
             self.settings_properties();
             self.settings_orchestrator();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "workflow-editor") {
+            self.workflow_editor_frames();
             return;
         }
 
