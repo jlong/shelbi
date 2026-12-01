@@ -3556,12 +3556,12 @@ impl Run {
         let handle = open(self, "developer");
         edit(self, handle, &|e, window, cx| {
             e.make(Change::Permissions(Some("acceptEdits".into())), window, cx);
-            e.offscreen_open_menu(Menu::More, cx);
+            e.offscreen_open_menu(Menu::More, window, cx);
         });
         self.save(handle, "state-agent-details-menu");
 
         let handle = open(self, "developer");
-        edit(self, handle, &|e, _, cx| e.offscreen_open_menu(Menu::Model, cx));
+        edit(self, handle, &|e, window, cx| e.offscreen_open_menu(Menu::Model, window, cx));
         self.save(handle, "state-agent-details-model");
 
         let handle = open(self, "developer");
@@ -4364,10 +4364,10 @@ impl Run {
             run.settle(handle);
             run.save(handle, screen);
         };
-        shot(self, "state-opencode-agent-models", &|e, _, cx| e.offscreen_open_menu(Menu::Model, cx));
+        shot(self, "state-opencode-agent-models", &|e, window, cx| e.offscreen_open_menu(Menu::Model, window, cx));
         shot(self, "state-opencode-agent-effort", &|e, window, cx| {
             e.make(Change::Model(Some("opencode/deepseek-v4.1-flash-free".into())), window, cx);
-            e.offscreen_open_menu(Menu::Effort, cx);
+            e.offscreen_open_menu(Menu::Effort, window, cx);
         });
         shot(self, "state-opencode-agent-disclosure", &|e, window, cx| {
             e.make(Change::Model(Some("opencode/big-pickle".into())), window, cx);

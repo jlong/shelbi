@@ -3848,7 +3848,7 @@ fn the_shared_instructions_text_area_soft_wraps(cx: &mut TestAppContext) {
     s.h.assert_area_wraps(&input, "Settings ▸ Agents' shared instructions");
 }
 
-use crate::views::agent_editor::AgentEditor;
+use crate::views::agent_editor::{AgentEditor, Menu as AgentMenu};
 use crate::views::agent_editor_state::{Change as AgentChange, Field as AgentField};
 
 impl Settings {
@@ -3886,6 +3886,27 @@ impl Settings {
 
     fn agent_title(&self) -> String {
         self.with_agent_editor(|e, _| e.state().map(|s| s.name().to_string()).unwrap_or_default())
+    }
+
+    /// Open `menu`'s Select and pick the option whose choice key is `key`.
+    fn pick_agent(&mut self, menu: AgentMenu, key: &str) {
+        let select: &'static str = match menu {
+            AgentMenu::Runner => "agent-runner",
+            AgentMenu::Model => "agent-model",
+            AgentMenu::Effort => "agent-effort",
+            AgentMenu::Permissions | AgentMenu::More => "agent-permissions",
+        };
+        if !self.drawn(Box::leak(format!("{select}-menu").into_boxed_str())) {
+            self.click(select);
+        }
+        let option = self.with_agent_editor(|e, _| e.option_selector(menu, key));
+        self.click(Box::leak(option.into_boxed_str()));
+    }
+
+    /// Whether `menu`'s option with choice key `key` is drawn.
+    fn agent_option_drawn(&mut self, menu: AgentMenu, key: &str) -> bool {
+        let option = self.with_agent_editor(|e, _| e.option_selector(menu, key));
+        self.drawn(Box::leak(option.into_boxed_str()))
     }
 
     fn agent_error(&self, field: AgentField) -> Option<String> {
@@ -3929,7 +3950,7 @@ fn the_agent_editor_takes_the_window_without_the_sidebar(cx: &mut TestAppContext
         "agent-model",
         "agent-effort",
         "agent-permissions",
-        "agent-assignment-task-in-progress",
+        "agent-assignment-row-task-in-progress",
         "agent-workflows-link",
         "agent-editor-footer",
     ] {
@@ -3963,7 +3984,7 @@ fn agent_edits_wait_for_save_and_discard_reverts_them(cx: &mut TestAppContext) {
     // A permission mode from its picker: dirty, nothing written.
     s.click("agent-permissions");
     assert!(s.drawn("agent-permissions-menu"));
-    s.click("agent-permissions-acceptEdits");
+    s.pick_agent(AgentMenu::Permissions, "acceptEdits");
     assert!(!s.drawn("agent-permissions-menu"));
     assert!(s.agent_dirty() && s.drawn("agent-editor-discard"));
     assert_eq!(std::fs::read_to_string(&yaml).unwrap(), before);
@@ -3992,22 +4013,17 @@ fn agent_edits_wait_for_save_and_discard_reverts_them(cx: &mut TestAppContext) {
 fn runner_pickers_write_their_keys_and_the_defaults_remove_them(cx: &mut TestAppContext) {
     let _home = crate::views::agents_state::tests::home_for("ad-runner", "alpha");
     let mut s = Settings::open_agent(cx, "developer");
-    s.click("agent-model");
-    s.click("agent-model-opus");
-    s.click("agent-effort");
-    s.click("agent-effort-high");
+    s.pick_agent(AgentMenu::Model, "opus");
+    s.pick_agent(AgentMenu::Effort, "high");
     s.click("agent-editor-save");
     s.saved();
     let a = agent_on_disk("developer");
     assert_eq!(a.model(shelbi_core::RunnerKind::Claude), Some("opus"));
     assert_eq!(a.reasoning_effort(shelbi_core::RunnerKind::Claude), Some(shelbi_core::ReasoningEffort::High));
 
-    s.click("agent-model");
-    s.click("agent-model-default");
-    s.click("agent-effort");
-    s.click("agent-effort-default");
-    s.click("agent-runner");
-    s.click("agent-runner-default");
+    s.pick_agent(AgentMenu::Model, "default");
+    s.pick_agent(AgentMenu::Effort, "default");
+    s.pick_agent(AgentMenu::Runner, "default");
     s.click("agent-editor-save");
     s.saved();
     let a = agent_on_disk("developer");
@@ -4015,8 +4031,7 @@ fn runner_pickers_write_their_keys_and_the_defaults_remove_them(cx: &mut TestApp
     assert_eq!(a.preferred_runner(), None);
 
     // A generic runner takes neither: both pickers are off.
-    s.click("agent-runner");
-    s.click("agent-runner-generic");
+    s.pick_agent(AgentMenu::Runner, "generic");
     s.click("agent-model");
     assert!(!s.drawn("agent-model-menu"), "no model for a generic runner");
 }
@@ -4034,8 +4049,7 @@ fn opencode_models_efforts_and_disclosure(cx: &mut TestAppContext) {
     ])));
     let mut s = Settings::open_agent(cx, "developer");
     assert!(!s.drawn("agent-runner-disclosure"), "Claude Code has none");
-    s.click("agent-runner");
-    s.click("agent-runner-opencode");
+    s.pick_agent(AgentMenu::Runner, "opencode");
     assert!(!s.drawn("agent-effort"), "no model chosen: no variants, no effort");
     for i in 0..shelbi_core::OPENCODE_DISCLOSURE.len() + 1 {
         let selector: &'static str = Box::leak(format!("agent-runner-disclosure-{i}").into_boxed_str());
@@ -4043,19 +4057,22 @@ fn opencode_models_efforts_and_disclosure(cx: &mut TestAppContext) {
     }
 
     s.click("agent-model");
-    assert!(s.drawn("agent-model-opencode/big-pickle") && s.drawn("agent-model-custom"));
-    s.click("agent-model-opencode/deepseek-v4.1-flash-free");
+    assert!(
+        s.agent_option_drawn(AgentMenu::Model, "opencode/big-pickle") && s.agent_option_drawn(AgentMenu::Model, "custom")
+    );
+    s.pick_agent(AgentMenu::Model, "opencode/deepseek-v4.1-flash-free");
     assert!(s.drawn("agent-effort"));
     s.click("agent-effort");
-    assert!(s.drawn("agent-effort-low") && s.drawn("agent-effort-max") && !s.drawn("agent-effort-medium"));
-    s.click("agent-effort-max");
-    s.click("agent-model");
-    s.click("agent-model-opencode/big-pickle");
+    let efforts = s.with_agent_editor(|e, _| e.state().unwrap().effort_choices().into_iter().map(|c| c.key).collect::<Vec<_>>());
+    assert!(efforts.contains(&"low".to_string()) && efforts.contains(&"max".to_string()));
+    assert!(!efforts.contains(&"medium".to_string()));
+    assert!(s.agent_option_drawn(AgentMenu::Effort, "low") && s.agent_option_drawn(AgentMenu::Effort, "max"));
+    s.pick_agent(AgentMenu::Effort, "max");
+    s.pick_agent(AgentMenu::Model, "opencode/big-pickle");
     assert!(!s.drawn("agent-effort"), "a model without variants hides it");
 
     // Custom model…: typed under the picker, set by Return.
-    s.click("agent-model");
-    s.click("agent-model-custom");
+    s.pick_agent(AgentMenu::Model, "custom");
     let field = s.with_agent_editor(|e, _| e.custom_model_field()).expect("the field opened");
     assert!(s.drawn("agent-custom-model"));
     s.type_into(field, "anthropic/claude-sonnet-5-5");
@@ -4126,17 +4143,18 @@ fn skills_add_and_remove_from_the_editor(cx: &mut TestAppContext) {
     let (name, description, _) = s.with_agent_editor(|e, _| e.skill_fields().unwrap());
     s.type_into(name, "triage");
     // No description: refused in the form, which stays open.
-    let add = s.bounds("agent-skill-add").unwrap();
+    let add = s.bounds("agent-skill-form-confirm").unwrap();
     s.h.cx.simulate_click(add.center(), gpui::Modifiers::none());
     s.settle();
     assert!(s.agent_error(AgentField::NewSkill).is_some() && s.drawn("agent-skill-form"));
+    assert!(s.drawn("agent-skill-form-error"), "the refusal shows in the dialog");
     s.type_into(description, "Sort new issues.");
-    let add = s.bounds("agent-skill-add").unwrap();
+    let add = s.bounds("agent-skill-form-confirm").unwrap();
     s.h.cx.simulate_click(add.center(), gpui::Modifiers::none());
     s.settle();
     assert!(!s.drawn("agent-skill-form"), "the form closes once added");
     assert_eq!(count(&s), before + 1);
-    assert!(s.drawn("agent-skill-triage"));
+    assert!(s.drawn("agent-skill-row-triage"));
     let file = agents_dir(&home).join("security").join("skills").join("triage").join("SKILL.md");
     assert!(!file.exists(), "not before Save");
     s.click("agent-editor-save");
@@ -4145,14 +4163,14 @@ fn skills_add_and_remove_from_the_editor(cx: &mut TestAppContext) {
 
     // Remove, then Save.
     s.click("agent-skill-remove-triage");
-    assert!(!s.drawn("agent-skill-triage") && s.agent_dirty());
+    assert!(!s.drawn("agent-skill-row-triage") && s.agent_dirty());
     s.click("agent-editor-save");
     s.saved();
     assert!(!file.exists());
 
     // Cancel drops the form.
     s.click("agent-add-skill");
-    s.click("agent-skill-cancel");
+    s.click("agent-skill-form-cancel");
     assert!(!s.drawn("agent-skill-form"));
 }
 
@@ -4165,7 +4183,7 @@ fn assignment_rows_open_their_workflow_and_the_link_shows_workflows(cx: &mut Tes
     s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
     s.settle();
 
-    s.click("agent-assignment-task-in-progress");
+    s.click("agent-assignment-row-task-in-progress");
     assert!(!s.drawn("agent-editor") && s.drawn("workflow-editor"));
     assert_eq!(s.title(), "task");
     // Closing it lands on Workflows, its sidebar row selected.
@@ -4183,7 +4201,7 @@ fn assignment_rows_open_their_workflow_and_the_link_shows_workflows(cx: &mut Tes
     s.key(&crate::keys::test_keys::row_spec("ctrl-6"));
     s.click("agent-edit-developer");
     s.edit_agent(|e, window, cx| e.make(AgentChange::Permissions(Some("plan".into())), window, cx));
-    s.click("agent-assignment-task-in-progress");
+    s.click("agent-assignment-row-task-in-progress");
     assert!(s.drawn("agent-leave-prompt") && !s.drawn("workflow-editor"));
     s.click("agent-leave-discard");
     assert!(s.drawn("workflow-editor"));

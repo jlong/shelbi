@@ -137,7 +137,7 @@ fn runner_preferences_map_default_choices_to_absent_keys() {
     assert!(state.models().iter().any(|m| m.starts_with("gpt")));
     assert!(state.change(Change::PreferredRunner(Some(RunnerKind::Generic))));
     assert!(!state.runner_takes_options());
-    assert!(state.options_blocked().unwrap().contains("Generic runners take no model"));
+    assert!(state.options_blocked().unwrap().contains("Generic takes no model"));
     assert!(state.model_choices().is_empty() && state.effort_choices().is_empty());
     assert!(!state.change(Change::Model(Some("opus".into()))));
     assert!(!state.change(Change::Model(Some("my-own-model".into()))), "nor a custom one");

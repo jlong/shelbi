@@ -266,13 +266,13 @@ fn a_custom_model_is_typed_and_a_generic_runner_explains_why_there_is_none() {
     press(&mut ed, key(KeyCode::Enter));
     pick(&mut ed, "Generic");
     let text = page_text(&mut ed);
-    assert!(text.contains("Generic runners take no model or reasoning effort."), "{text}");
+    assert!(text.contains("Generic takes no model or effort."), "{text}");
     for item in [Item::Model, Item::Effort] {
         go(&mut ed, item);
         press(&mut ed, key(KeyCode::Enter));
         let list = entries(&ed);
         assert_eq!(list.len(), 1);
-        assert!(list[0].inert && list[0].help.as_deref().unwrap().contains("Generic runners"));
+        assert!(list[0].inert && list[0].help.as_deref().unwrap().contains("Generic takes no model"));
         pick(&mut ed, "Nothing to choose");
         assert!(ed.modal.is_none());
     }

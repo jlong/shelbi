@@ -1,34 +1,38 @@
-//! The agent details editor (`dt-agent-details`): one agent, full window,
-//! without the sidebar, as the Settings · Agent Details frame (2405:6965)
-//! draws it. Settings ▸ Agents opens it (a row's click, its edit button, an
-//! agent just created); the window hides the settings sidebar while it
-//! shows, as it does for the workflow editor, whose shell, controls and
-//! save machinery this reuses.
+//! The agent details editor (`dt-agent-details`, redesigned in
+//! `settings-redesign` c12 after `Plans/desktop-settings-redesign.md`,
+//! "Agent editor"): one agent, full window, without the sidebar. Settings ▸
+//! Agents opens it (a row's click, its edit button, an agent just created);
+//! the window hides the settings sidebar while it shows, as it does for the
+//! workflow editor, whose titlebar pieces this reuses.
 //!
-//! **The titlebar row**: room for the traffic lights, Back, the agent's name
-//! with its badge (Default for a shipped agent as shipped, Customized once
-//! edited, none for the user's own, as on the Agents page), then Discard
-//! changes (only with unsaved edits), Save changes (disabled while there are
-//! none) and a ⋮ menu with Edit YAML, Duplicate, Reset to default and Delete.
+//! **The titlebar row** (52 tall): room for the traffic lights, Back, the
+//! agent's name with its badge (Default for a shipped agent as shipped,
+//! Customized once edited, none for the user's own, as on the Agents page),
+//! then Discard changes (only with unsaved edits), Save changes (disabled
+//! while there are none) and a ⋮ menu: Edit YAML, Open instructions.md,
+//! Duplicate, Reset to default and, after a rule, Delete agent.
 //!
-//! **The page** (scrolling): Name and Description; then two columns. Left:
-//! Instructions (`instructions.md` in a large monospace text area, with the
-//! footnote linking back to the shared instructions) and Skills (each
-//! skill's name, description and remove; Add skill opens a form under the
-//! header: a name, a description and the SKILL.md body typed in, or an
-//! existing skill folder or `.md` file chosen with Import). Right: Runner
-//! preferences (Preferred runner, Model, Reasoning effort, Permissions, each
-//! with its "default" choice first) and, under a rule, Workflow assignments:
-//! one link row per workflow status the agent runs on, opening that
-//! workflow's editor. A rule and the note on when changes apply close it.
+//! **The page** (scrolling, at most 1040 wide and centered): Name and
+//! Description; then two columns. Left: Instructions (`instructions.md` in
+//! a monospace text area, its footnote linking back to the shared
+//! instructions) and Skills (the Settings table: each skill's name over its
+//! description, Open SKILL.md and Remove on hover; Add skill opens a form
+//! dialog: a name, a description and the SKILL.md body typed in, or an
+//! existing skill folder or `.md` file chosen with Import). Right, 360 wide:
+//! Runner (a card of inline rows, each a Select: Runner, Model, Effort,
+//! Permissions, each with its "default" choice first) and Assignments (the
+//! Settings table: one row per workflow status the agent runs on, opening
+//! that workflow's editor). The note on when changes apply closes it.
 //!
 //! Every field edits a draft ([`AgentEditorState`]) through
-//! `shelbi_state::agents_config`; nothing is written until Save. Pickers
+//! `shelbi_state::agents_config`; nothing is written until Save. Selects
 //! apply when picked, text fields as typed (Name at Save, since a rename
 //! moves the agent's directory). A change the model refuses shows its
-//! message under the field it concerns. Discard reverts; Back, Esc, Edit
-//! YAML, Duplicate, an assignment row and the footnotes' links ask to save
-//! or discard unsaved edits first. Delete asks to confirm.
+//! message under the field it concerns; a failed save, open or job shows as
+//! a callout over the page. Discard reverts; Back, Esc, Edit YAML,
+//! Duplicate, an assignment row and the footnotes' links ask to save or
+//! discard unsaved edits first (Cancel, Don't save, Save). Delete agent asks
+//! to confirm in the shared confirm dialog.
 //!
 //! **Edit YAML** opens the agent's `agent.yaml` in the user's editor; when
 //! the window comes back to the front, the files are read again into a
@@ -36,47 +40,72 @@
 //! should it overwrite the hand edit).
 
 use std::sync::Arc;
-use super::harness_picker::{watch_opencode_models, CustomModel};
-use shelbi_app::harness_picker::CUSTOM_MODEL;
-use shelbi_app::source::{ProjectHandle, ProjectSource};
+
 use gpui::{
     div, prelude::*, px, AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, Focusable,
     PathPromptOptions, ScrollHandle, SharedString, Stateful, Subscription, Window,
 };
-use gpui_kit::component::input::{Escape, InputEvent, InputState, Textarea, TextareaState};
-use shelbi_core::{RunnerKind, StatusCategory};
-use shelbi_state::agents_config::{AgentsConfig, Provenance};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, Textarea, TextareaState};
+use shelbi_app::harness_picker::CUSTOM_MODEL;
+use shelbi_app::source::{ProjectHandle, ProjectSource};
+use shelbi_core::RunnerKind;
+use shelbi_state::agents_config::{AgentsConfig, Assignment};
 
 use super::agent_editor_state::{
-    run_delete, run_duplicate, run_save, AgentEditorState, AgentFile, Change, Field, Leave, SaveJob, SaveOutcome,
+    delete_title, leave_title, run_delete, run_duplicate, run_save, AgentEditorState, AgentFile, Change, Choice, Field,
+    Leave, SaveJob, SaveOutcome, APPLY_NOTE, ASSIGNMENTS_HELPER, DELETE_MESSAGE, DESCRIPTION_PLACEHOLDER, IMPORT_HELP,
+    INSTRUCTIONS_HELPER, LEAVE_MESSAGE, NOT_ASSIGNED, NOT_ASSIGNED_HINT, PROJECT_DEFAULT, PROJECT_SETTINGS,
+    RUNNER_DEFAULT, SHARED_LINK, SHARED_NOTE, SKILLS_EMPTY, SKILLS_EMPTY_HELP, SKILL_DESCRIPTION_PLACEHOLDER,
 };
 use super::agents_state::runner_label;
-use super::sidebar;
-use super::workflow_editor::{
-    dialog_overlay, discard_link, dropdown, error_line, footnote, header_button, menu_item, menu_rule, readonly_field,
-    row_button, section_title, text_field, toolbar_button, MENU_W, TITLEBAR_H,
+use super::harness_picker::{watch_opencode_models, CustomModel};
+use super::settings_ui::table::{self, action_label, Body, Cell, Column, Empty, Name, Pill, Row, RowAction, TableEvent, TableState};
+use super::settings_ui::{
+    self as ui, callout, card, confirm_dialog, footnote, form_dialog, form_field, row_inline, row_stacked, scrim, section,
+    CalloutTone, Skeleton, CONFIRM_W,
 };
-use crate::assets::{icons, Icon};
+use super::sidebar;
+use super::workflow_editor::{discard_link, dropdown, menu_item, menu_rule, toolbar_button, MENU_W, TITLEBAR_H};
+use crate::assets::{heroicon, icons};
+use crate::elements::select::{Select, SelectEvent, SelectGroup, SelectOption, SelectWidth};
 use crate::elements::terminal::metrics::PRIMARY_FAMILY;
 use crate::elements::{controls, window_drag};
-use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
+use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography, UI_FAMILY};
 use crate::theme::Theme;
 
-/// The page's inset in the window, and the gap between its rows, its
-/// columns and the left column's sections (`32`).
-const INSET: f32 = 32.0;
-const GAP: f32 = 32.0;
-/// The Name field's width (`Agent name`), and the gap to Description.
+/// The page's widest, centered in the window (it stops stretching on wide
+/// windows), and the right column's width.
+const PAGE_MAX_W: f32 = 1040.0;
+const SIDE_W: f32 = 360.0;
+/// Between the columns, and between sections (the scaffold's).
+const COLUMN_GAP: f32 = ui::SECTION_GAP;
+/// The Name field's width, and the gap to Description.
 const NAME_W: f32 = 240.0;
-const FIELD_GAP: f32 = 16.0;
-/// The right column (`Agent configuration`).
-const SIDE_W: f32 = 456.0;
-/// The instructions' text area (`# Developer`, 2405:9748).
+const FIELD_GAP: f32 = 24.0;
+/// A field's label to its control.
+const LABEL_GAP: f32 = 8.0;
+/// The instructions' text area.
 const INSTRUCTIONS_H: f32 = 410.0;
 /// The Add skill form's SKILL.md body.
 const SKILL_BODY_H: f32 = 160.0;
-/// The skills list's corners (`radius/default`).
-const SKILLS_RADIUS: f32 = 12.0;
+/// A Runner row's Select (label left, at the right column's width).
+const PICKER_W: f32 = 180.0;
+/// A Runner Select's menu, at least (model names run long).
+const PICKER_MENU_W: f32 = 240.0;
+/// The Skills head's title to its count.
+const COUNT_GAP: f32 = 8.0;
+/// A text area's own inset (about 9 across, 4 down) makes up the rest of
+/// the field's 16.
+const AREA_PAD: f32 = 16.0;
+/// An assignment row's status glyph and chevron, and their gaps.
+const GLYPH: f32 = 16.0;
+const GLYPH_GAP: f32 = 8.0;
+/// The leave prompt's padding (the confirm dialog's).
+const CONFIRM_PAD: f32 = 24.0;
+/// The table ids: their debug selectors are `agent-skill-row-<name>`,
+/// `agent-skill-open-<name>`, `agent-assignment-row-<workflow>-<status>`, ...
+const SKILLS_TABLE: &str = "agent-skill";
+const ASSIGNMENTS_TABLE: &str = "agent-assignment";
 
 /// What the editor tells the settings view.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +128,83 @@ pub enum Menu {
     Permissions,
 }
 
+/// The Runner card's Selects, in their order.
+const PICKERS: [Menu; 4] = [Menu::Runner, Menu::Model, Menu::Effort, Menu::Permissions];
+
+impl Menu {
+    /// A picker's slot in [`AgentEditor::pickers`] (More has none).
+    fn slot(self) -> Option<usize> {
+        PICKERS.iter().position(|m| *m == self)
+    }
+
+    /// A picker's Select id: its parts are `{id}-button`, `{id}-menu`,
+    /// `{id}-option-{ix}`.
+    fn id(self) -> &'static str {
+        match self {
+            Menu::Runner => "agent-runner",
+            Menu::Model => "agent-model",
+            Menu::Effort => "agent-effort",
+            Menu::Permissions => "agent-permissions",
+            Menu::More => "agent-editor-menu",
+        }
+    }
+}
+
+/// What a Runner Select shows, as last pushed to it.
+#[derive(Debug, Clone, PartialEq)]
+struct PickerSpec {
+    labels: Vec<String>,
+    /// Custom model… after the options (Model's).
+    custom: bool,
+    selected: Option<usize>,
+    /// The trigger's text when no option is current.
+    value: Option<String>,
+    enabled: bool,
+    tooltip: Option<String>,
+}
+
+/// A Runner Select: the component, what each option does (`None`: Custom
+/// model…), and what it was last shown.
+struct Picker {
+    select: Entity<Select>,
+    actions: Vec<Option<Change>>,
+    shown: Option<PickerSpec>,
+}
+
+/// What `menu`'s Select should show for `state`, and what each of its
+/// options does.
+fn picker_spec(state: &AgentEditorState, menu: Menu) -> (PickerSpec, Vec<Option<Change>>) {
+    let agent = state.agent();
+    let blocked = state.options_blocked();
+    let (choices, fallback, custom, blocked, tooltip): (Vec<Choice>, String, bool, Option<String>, Option<&str>) =
+        match menu {
+            Menu::Runner => (
+                state.runner_choices(),
+                agent.preferred_runner().map_or(PROJECT_DEFAULT, runner_label).to_string(),
+                false,
+                None,
+                Some("Preferred runner"),
+            ),
+            Menu::Model => (state.model_choices(), state.model().unwrap_or(RUNNER_DEFAULT).to_string(), true, blocked, None),
+            Menu::Effort => (state.effort_choices(), RUNNER_DEFAULT.to_string(), false, blocked, Some("Reasoning effort")),
+            Menu::Permissions | Menu::More => (state.permission_choices(), PROJECT_SETTINGS.to_string(), false, None, None),
+        };
+    let selected = choices.iter().position(|c| c.current);
+    let mut actions: Vec<Option<Change>> = choices.iter().map(|c| Some(c.change.clone())).collect();
+    if custom {
+        actions.push(None);
+    }
+    let spec = PickerSpec {
+        labels: choices.into_iter().map(|c| c.label).collect(),
+        custom,
+        selected,
+        value: selected.is_none().then_some(fallback),
+        enabled: blocked.is_none(),
+        tooltip: blocked.or(tooltip.map(str::to_string)),
+    };
+    (spec, actions)
+}
+
 /// The Add skill form's fields.
 struct SkillForm {
     name: Entity<InputState>,
@@ -119,6 +225,14 @@ pub struct AgentEditor {
     description: Entity<InputState>,
     instructions: Entity<TextareaState>,
     skill_form: Option<SkillForm>,
+    /// The Runner card's Selects: Runner, Model, Effort, Permissions.
+    pickers: [Picker; 4],
+    /// The Skills and Assignments tables' sort and keyboard row.
+    skills_table: Entity<TableState>,
+    assignments_table: Entity<TableState>,
+    /// Loading's skeleton, held back 150ms.
+    skeleton: Entity<Skeleton>,
+    /// The ⋮ menu, while it's open (a picker's is its Select's).
     menu: Option<Menu>,
     /// Where the open menu's button last painted (its own click toggles it).
     menu_anchor: style::Anchor,
@@ -151,7 +265,19 @@ impl AgentEditor {
         let name_input = cx.new(|cx| InputState::new(window, cx));
         let description = cx.new(|cx| InputState::new(window, cx));
         let instructions = cx.new(|cx| TextareaState::new(window, cx));
-        let subscriptions = vec![
+        let pickers = PICKERS.map(|menu| Picker {
+            select: cx.new(|cx| {
+                let mut s = Select::new(menu.id(), cx);
+                s.set_width(SelectWidth::Fixed(PICKER_W), cx);
+                s.set_menu_width(PICKER_MENU_W, cx);
+                s
+            }),
+            actions: Vec::new(),
+            shown: None,
+        });
+        let skills_table = cx.new(|cx| TableState::new(SKILLS_TABLE, cx));
+        let assignments_table = cx.new(|cx| TableState::new(ASSIGNMENTS_TABLE, cx));
+        let mut subscriptions = vec![
             cx.subscribe_in(&name_input, window, |this, input, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     let text = input.read(cx).value().to_string();
@@ -176,7 +302,28 @@ impl AgentEditor {
                     this.read_again(window, cx);
                 }
             }),
+            cx.subscribe_in(&skills_table, window, |this, _, event: &TableEvent, window, cx| {
+                this.skills_event(event, window, cx)
+            }),
+            cx.subscribe_in(&assignments_table, window, |this, _, event: &TableEvent, window, cx| {
+                if let TableEvent::Open(id) = event {
+                    this.open_assignment(id, window, cx);
+                }
+            }),
         ];
+        for (menu, picker) in PICKERS.into_iter().zip(&pickers) {
+            subscriptions.push(cx.subscribe_in(&picker.select, window, move |this, _, event: &SelectEvent, window, cx| {
+                match *event {
+                    SelectEvent::Picked(ix) => this.picked(menu, ix, window, cx),
+                    // A Select opening closes the ⋮ menu.
+                    SelectEvent::OpenChanged(true) => {
+                        this.menu = None;
+                        cx.notify();
+                    }
+                    SelectEvent::OpenChanged(false) => {}
+                }
+            }));
+        }
         let mut editor = AgentEditor {
             source: handle.source.clone(),
             handle: handle.clone(),
@@ -186,6 +333,10 @@ impl AgentEditor {
             description,
             instructions,
             skill_form: None,
+            pickers,
+            skills_table,
+            assignments_table,
+            skeleton: cx.new(Skeleton::new),
             menu: None,
             menu_anchor: Default::default(),
             scroll: ScrollHandle::new(),
@@ -295,6 +446,90 @@ impl AgentEditor {
     fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         self.menu = if self.menu == Some(menu) { None } else { Some(menu) };
         cx.notify();
+    }
+
+    /// Option `ix` of `menu`'s Select was picked: its change, or Custom
+    /// model….
+    fn picked(&mut self, menu: Menu, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(slot) = menu.slot() else {
+            return;
+        };
+        match self.pickers[slot].actions.get(ix).cloned() {
+            Some(Some(change)) => {
+                self.change(change, window, cx);
+            }
+            Some(None) => self.open_custom_model(window, cx),
+            None => {}
+        }
+    }
+
+    /// Show the draft in the Runner Selects: each is told only what
+    /// changed since it was last shown (a Select redraws when told).
+    fn sync_pickers(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.state.as_ref() else {
+            return;
+        };
+        for (menu, picker) in PICKERS.into_iter().zip(self.pickers.iter_mut()) {
+            let (spec, actions) = picker_spec(state, menu);
+            picker.actions = actions;
+            if picker.shown.as_ref() == Some(&spec) {
+                continue;
+            }
+            let shown = spec.clone();
+            picker.select.update(cx, |s, cx| {
+                let options = spec.labels.into_iter().map(SelectOption::new).collect();
+                let mut groups = vec![SelectGroup::new(options)];
+                if spec.custom {
+                    groups.push(SelectGroup::new(vec![SelectOption::new(CUSTOM_MODEL)]).rule_before().pinned());
+                }
+                s.set_groups(groups, cx);
+                s.set_selected(spec.selected, cx);
+                s.set_value(spec.value.map(SelectOption::new), cx);
+                s.set_enabled(spec.enabled, cx);
+                s.set_tooltip(spec.tooltip.map(SharedString::from), cx);
+            });
+            picker.shown = Some(shown);
+        }
+    }
+
+    /// Close whichever Runner Select is open. Returns whether one was.
+    fn dismiss_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(open) = self.pickers.iter().find(|p| p.select.read(cx).is_open()) else {
+            return false;
+        };
+        open.select.clone().update(cx, |s, cx| s.dismiss(window, cx));
+        true
+    }
+
+    /// A Skills table event: a row (or its pencil) opens the skill's
+    /// SKILL.md, its trash (or ⌘⌫) removes it from the draft, the empty
+    /// state's action adds one.
+    fn skills_event(&mut self, event: &TableEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            TableEvent::Open(name) | TableEvent::Action { row: name, action: "open" } => {
+                self.leave(Leave::Open(AgentFile::Skill(name.to_string())), Some(window), cx)
+            }
+            TableEvent::Action { row: name, action: "remove" } | TableEvent::Delete(name) => {
+                self.change(Change::RemoveSkill(name.to_string()), window, cx);
+            }
+            TableEvent::EmptyAction => self.open_skill_form(window, cx),
+            TableEvent::Action { .. }
+            | TableEvent::Menu(_)
+            | TableEvent::Sorted(_)
+            | TableEvent::Reordered { .. }
+            | TableEvent::Retry
+            | TableEvent::Escape => {}
+        }
+    }
+
+    /// An assignment row: open its workflow (asking first about unsaved
+    /// edits).
+    fn open_assignment(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(a) = self.state.as_ref().and_then(|s| s.assignments().into_iter().find(|a| assignment_id(a) == id))
+        else {
+            return;
+        };
+        self.leave(Leave::Workflow { name: a.workflow.clone(), status: Some(a.status.clone()) }, Some(window), cx);
     }
 
     /// Model ▸ Custom model…: a field under the picker, focused, holding
@@ -642,8 +877,15 @@ impl AgentEditor {
 #[cfg(feature = "visual-check")]
 impl AgentEditor {
     /// Open `menu` (the offscreen renders' menus).
-    pub fn offscreen_open_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
-        self.menu = Some(menu);
+    pub fn offscreen_open_menu(&mut self, menu: Menu, window: &mut Window, cx: &mut Context<Self>) {
+        match menu.slot() {
+            Some(slot) => {
+                self.sync_pickers(cx);
+                let select = self.pickers[slot].select.clone();
+                select.update(cx, |s, cx| s.open(window, cx));
+            }
+            None => self.menu = Some(menu),
+        }
         cx.notify();
     }
 
@@ -689,59 +931,177 @@ impl AgentEditor {
     pub fn skill_fields(&self) -> Option<(Entity<InputState>, Entity<InputState>, Entity<TextareaState>)> {
         self.skill_form.as_ref().map(|f| (f.name.clone(), f.description.clone(), f.body.clone()))
     }
+
+    /// The debug selector of `menu`'s option whose choice key is `key`
+    /// ("generic", "opus", "default"; "custom" is Custom model…).
+    pub fn option_selector(&self, menu: Menu, key: &str) -> String {
+        let state = self.state.as_ref().expect("loaded");
+        let choices = match menu {
+            Menu::Runner => state.runner_choices(),
+            Menu::Model => state.model_choices(),
+            Menu::Effort => state.effort_choices(),
+            Menu::Permissions | Menu::More => state.permission_choices(),
+        };
+        let ix = if key == "custom" {
+            choices.len()
+        } else {
+            choices.iter().position(|c| c.key == key).unwrap_or_else(|| panic!("{key} is one of {menu:?}'s choices"))
+        };
+        format!("{}-option-{ix}", menu.id())
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Rendering helpers
 
-/// A field's label over its control (`Agent name`: Base, 8pt above).
-fn labeled(label: &'static str, control: impl IntoElement, theme: &Theme) -> Div {
+/// An assignment row's id in the Assignments table.
+fn assignment_id(a: &Assignment) -> String {
+    format!("{}-{}", a.workflow, a.status)
+}
+
+/// A page field's label over its control (`BaseMedium`, `text_loud`, 8
+/// above the control), and its error under it.
+fn labeled(label: &'static str, control: impl IntoElement, error: Option<(String, &str)>, theme: &Theme) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(8.0))
-        .child(div().type_style(Type::Base).text_color(theme.foreground).child(label))
+        .gap(px(LABEL_GAP))
+        .child(div().type_style(Type::BaseMedium).text_color(theme.text_loud).child(label))
         .child(control)
+        .children(error.map(|(selector, e)| error_line(selector, e, theme)))
 }
 
-/// A picker's button at the column's width (the Button at Small, 32pt tall
-/// as the frame stretches it): an optional status icon, the choice, and
-/// `trailing` (the chevron) in the right icon slot.
-fn select_button(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    icon: Option<StatusCategory>,
-    trailing: Icon,
-    theme: &Theme,
-) -> Stateful<Div> {
-    // The frame's instances are the Small size stretched to the form's
-    // 32pt rows.
-    style::button_base(id, ButtonKind::Secondary, ButtonSize::Small, false, theme)
-        .h(px(style::BUTTON_H))
-        .w_full()
-        .children(icon.map(|c| style::left_slot(ButtonSize::Small, style::status_icon_large(c, theme))))
-        .child(div().flex_1().min_w_0().truncate().child(label.into()))
-        .child(style::right_icon_slot(trailing, ButtonSize::Small, theme.button_icon))
+/// A field's error line: the 16pt triangle and the message, `Small`,
+/// `error`.
+fn error_line(selector: impl Into<SharedString>, text: &str, theme: &Theme) -> Div {
+    let selector: SharedString = selector.into();
+    div()
+        .debug_selector(move || selector.to_string())
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(ui::ERROR_ICON_GAP))
+        .type_style(Type::Small)
+        .text_color(theme.error)
+        .child(
+            // The 16pt icon centered on the first 18pt line.
+            div()
+                .flex_none()
+                .py(px(1.0))
+                .child(heroicon(icons::EXCLAMATION_TRIANGLE).size(px(ui::ERROR_ICON)).text_color(theme.error)),
+        )
+        .child(div().flex_1().min_w_0().child(text.to_string()))
 }
 
-/// A link in a footnote: the footnote's color, underlined on hover.
-fn link(id: &'static str, text: &'static str) -> Stateful<Div> {
+/// A link in a footnote: the `link` color, underlined on hover.
+fn link(id: &'static str, text: &'static str, theme: &Theme) -> Stateful<Div> {
     div()
         .id(id)
         .debug_selector(move || id.into())
         .flex_none()
         .cursor_pointer()
+        .text_color(theme.link)
         .hover(|s| s.underline())
         .child(text)
 }
 
-/// A 1pt rule (`Divider`: `theme.divider` as the frame sets it).
-fn rule(theme: &Theme) -> Div {
-    div().flex_none().h(px(1.0)).w_full().bg(theme.input_border)
+/// A single-line text field over `input` in the field treatment (the
+/// `toolbar` tint in a 1px edge, the focus ring while it has the keys, the
+/// `error` edge while `invalid`), `placeholder` while empty. A `readonly`
+/// one's text can be selected and copied but not changed, and reads
+/// `muted`. `theme` is the surface's (a dialog's opaque one).
+#[allow(clippy::too_many_arguments)]
+fn text_field(
+    input: &Entity<InputState>,
+    selector: &'static str,
+    placeholder: Option<&'static str>,
+    invalid: bool,
+    readonly: bool,
+    theme: &Theme,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    let focused = input.read(cx).focus_handle(cx).is_focused(window);
+    let empty = input.read(cx).value().is_empty();
+    let content = div()
+        .relative()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .items_center()
+        .child(
+            Input::new(input)
+                .appearance(false)
+                .readonly(readonly)
+                .h_full()
+                .px_0()
+                .type_style(Type::Base)
+                .text_color(if readonly { theme.muted } else { theme.form_text }),
+        )
+        .when_some(placeholder.filter(|_| empty), |d, text| {
+            d.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .type_style(Type::Base)
+                    .text_color(theme.form_hint)
+                    .child(text),
+            )
+        });
+    let frame = if invalid {
+        controls::invalid_field(content, focused, theme)
+    } else {
+        controls::field(content, focused, theme)
+    };
+    frame.debug_selector(move || selector.into()).w_full().min_w_0()
+}
+
+/// A monospace text area over `input` in the field treatment, `height`
+/// tall, in the terminal face at 13 / 18. `theme` is the surface's.
+fn markdown_field(
+    input: &Entity<TextareaState>,
+    selector: &'static str,
+    height: f32,
+    theme: &Theme,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    let focused = input.read(cx).focus_handle(cx).is_focused(window);
+    let well = div()
+        .flex()
+        // The text area's own inset (about 9 across, 4 down) makes up the
+        // rest of the field's 16.
+        .px(px(AREA_PAD - 9.0))
+        .py(px(AREA_PAD - 4.0))
+        .font_family(PRIMARY_FAMILY)
+        .text_color(theme.form_text)
+        // On the text area itself: the component's own 1.25rem line would
+        // set 20pt lines, and its glyph measure follows its own font.
+        .child(
+            div().flex().flex_1().min_w_0().child(
+                Textarea::new(input)
+                    .appearance(false)
+                    .h_full()
+                    .font_family(PRIMARY_FAMILY)
+                    .text_size(px(13.0))
+                    .line_height(px(18.0)),
+            ),
+        );
+    controls::field_area(well, focused, theme)
+        .debug_selector(move || selector.into())
+        .flex_none()
+        .w_full()
+        .h(px(height))
 }
 
 /// A monospace text area (`Desktop/Terminal`) in the text box's edge and
-/// well, `height` tall.
+/// well, `height` tall (onboarding's instructions; the editor itself uses
+/// the field treatment, [`markdown_field`]).
 pub(super) fn markdown_area(
     input: &Entity<TextareaState>,
     selector: &'static str,
@@ -788,22 +1148,15 @@ impl Render for AgentEditor {
         let theme = *cx.global::<Theme>();
         let on_opencode = self.state.as_ref().is_some_and(|s| s.runner() == RunnerKind::OpenCode);
         watch_opencode_models(on_opencode, |this: &mut Self| &mut this.watching_models, self, cx);
+        self.sync_pickers(cx);
         let body = match self.state.as_ref() {
-            None => div()
-                .flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .type_style(Type::Small)
-                .text_color(theme.form_hint)
-                .child(self.load_error.clone().unwrap_or_else(|| "Loading…".into()))
-                .into_any_element(),
+            None => self.render_loading(&theme).into_any_element(),
             Some(_) => self.render_page(&theme, window, cx).into_any_element(),
         };
         let dialog = match self.state.as_ref() {
             Some(s) if s.prompt().is_some() => Some(self.render_prompt(&theme, cx)),
             Some(s) if s.confirming_delete() => Some(self.render_confirm_delete(&theme, cx)),
-            _ => None,
+            _ => self.skill_form.as_ref().map(|f| self.render_skill_form(f, &theme, window, cx)),
         };
         div()
             .id("agent-editor")
@@ -815,9 +1168,10 @@ impl Render for AgentEditor {
             .bg(theme.nested(theme.canvas))
             .type_style(Type::Base)
             .text_color(theme.foreground)
-            // Esc anywhere in the editor, a field's included, goes Back.
-            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
-                if this.custom_model.take().is_some() {
+            // Esc anywhere in the editor, a field's included, goes Back
+            // (an open Select closes first).
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.dismiss_picker(window, cx) || this.custom_model.take().is_some() {
                     cx.notify();
                 } else {
                     this.back(cx);
@@ -831,6 +1185,30 @@ impl Render for AgentEditor {
 }
 
 impl AgentEditor {
+    /// Before the agents have been read: the skeleton (after 150ms); a read
+    /// that failed says so in a callout.
+    fn render_loading(&self, theme: &Theme) -> impl IntoElement {
+        let content = match &self.load_error {
+            Some(e) => callout("agent-editor-load-error", CalloutTone::Error, e.clone(), theme).into_any_element(),
+            None => self.skeleton.clone().into_any_element(),
+        };
+        self.column().child(content)
+    }
+
+    /// The page's centered column, padded as Settings' pages are (40
+    /// above and either side, 80 below).
+    fn column(&self) -> Div {
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .max_w(px(PAGE_MAX_W + 2.0 * ui::PAGE_PAD_X))
+            .mx_auto()
+            .px(px(ui::PAGE_PAD_X))
+            .pt(px(ui::PAGE_PAD_TOP))
+            .pb(px(ui::PAGE_PAD_BOTTOM))
+    }
+
     /// The titlebar row: the traffic lights' room, Back, the name and its
     /// badge; Discard, Save and ⋮.
     fn render_titlebar(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
@@ -838,23 +1216,12 @@ impl AgentEditor {
         let name = state.map(|s| s.name().to_string()).unwrap_or_default();
         let dirty = state.is_some_and(AgentEditorState::is_dirty);
         let busy = state.is_some_and(AgentEditorState::busy);
-        let badge = state
-            .and_then(|s| match s.provenance() {
-                Provenance::Shipped => Some("Default"),
-                Provenance::Customized => Some("Customized"),
-                Provenance::UserCreated => None,
-            })
-            .map(|label| {
-                div()
-                    .debug_selector(move || format!("agent-editor-badge-{}", label.to_lowercase()))
-                    .flex_none()
-                    .px(px(4.0))
-                    .rounded(px(2.0))
-                    .bg(theme.workflow_badge)
-                    .type_style(Type::XSmall)
-                    .text_color(theme.workflow_badge_text)
-                    .child(label)
-            });
+        let badge = state.and_then(AgentEditorState::badge).map(|label| {
+            div()
+                .debug_selector(move || format!("agent-editor-badge-{}", label.to_lowercase()))
+                .flex_none()
+                .child(table::pill(&Pill::neutral(label), theme))
+        });
         let back = toolbar_button("agent-editor-back", icons::ARROW_LEFT, theme)
             .tooltip(style::tooltip("Back to Agents"))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.leave(Leave::Back, Some(window), cx)));
@@ -957,8 +1324,9 @@ impl AgentEditor {
             )
     }
 
-    /// The ⋮ menu: Edit YAML, Duplicate, Reset to default, Delete (the last
-    /// two disabled, with the reason, where the model refuses them).
+    /// The ⋮ menu: Edit YAML, Open instructions.md, Duplicate, Reset to
+    /// default, then Delete agent after a rule (the last two at 40%, with
+    /// the reason, where the model refuses them).
     fn more_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = *cx.global::<Theme>();
         let Some(state) = self.state.as_ref() else {
@@ -966,7 +1334,7 @@ impl AgentEditor {
         };
         let inert = |row: Stateful<Div>, why: Option<String>| match why {
             Some(why) => row
-                .opacity(0.4)
+                .opacity(ui::DISABLED_OPACITY)
                 .cursor_default()
                 .tooltip(style::tooltip(why))
                 .on_click(|_, _, cx: &mut App| cx.stop_propagation()),
@@ -978,7 +1346,7 @@ impl AgentEditor {
                 this.leave(Leave::Open(AgentFile::Manifest), Some(window), cx)
             },
         ));
-        let edit_instructions = menu_item("agent-editor-edit-instructions", "Edit instructions.md", false, &theme)
+        let open_instructions = menu_item("agent-editor-edit-instructions", "Open instructions.md", false, &theme)
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 this.leave(Leave::Open(AgentFile::Instructions), Some(window), cx)
@@ -1000,7 +1368,7 @@ impl AgentEditor {
             }))
         };
         let delete_blocked = state.delete_blocked();
-        let delete = menu_item("agent-editor-delete", "Delete", false, &theme).text_color(theme.error);
+        let delete = menu_item("agent-editor-delete", "Delete agent", false, &theme).text_color(theme.error);
         let delete = if delete_blocked.is_some() {
             inert(delete, delete_blocked)
         } else {
@@ -1015,7 +1383,7 @@ impl AgentEditor {
         };
         vec![
             edit_yaml.into_any_element(),
-            edit_instructions.into_any_element(),
+            open_instructions.into_any_element(),
             duplicate.into_any_element(),
             reset.into_any_element(),
             menu_rule(&theme).into_any_element(),
@@ -1023,22 +1391,18 @@ impl AgentEditor {
         ]
     }
 
-    /// The page, scrolling under the titlebar (`Agent details content`).
+    /// The page, scrolling under the titlebar: the callouts (a failed
+    /// save, open or job; a notice from the last save), Name and
+    /// Description, the two columns, and the note on when changes apply.
     fn render_page(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.as_ref().expect("the page draws a loaded agent");
-        let banner = state
+        let error = state
             .error_at(&Field::Save)
-            .map(|e| error_line("agent-editor-error".into(), e, theme).into_any_element())
-            .or_else(|| {
-                state.notice().map(|n| {
-                    div()
-                        .debug_selector(|| "agent-editor-notice".into())
-                        .type_style(Type::XSmall)
-                        .text_color(theme.form_hint)
-                        .child(n.to_string())
-                        .into_any_element()
-                })
-            });
+            .map(|e| callout("agent-editor-error", CalloutTone::Error, e.to_string(), theme).into_any_element());
+        let notice = state
+            .notice()
+            .map(|n| callout("agent-editor-notice", CalloutTone::Warning, n.to_string(), theme).into_any_element());
+        let callouts: Vec<AnyElement> = error.into_iter().chain(notice).collect();
         div()
             .id("agent-details")
             .debug_selector(|| "agent-details".into())
@@ -1047,19 +1411,19 @@ impl AgentEditor {
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
             .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(GAP))
-                    .p(px(INSET))
-                    .children(banner)
+                self.column()
+                    .debug_selector(|| "agent-details-column".into())
+                    .gap(px(ui::SECTION_GAP))
+                    .when(!callouts.is_empty(), |d| {
+                        d.child(div().flex().flex_col().gap(px(ui::CALLOUT_GAP)).children(callouts))
+                    })
                     .child(self.render_identity(theme, window, cx))
                     .child(
                         div()
                             .flex()
                             .flex_row()
                             .items_start()
-                            .gap(px(GAP))
+                            .gap(px(COLUMN_GAP))
                             .w_full()
                             .child(
                                 div()
@@ -1067,30 +1431,23 @@ impl AgentEditor {
                                     .flex_col()
                                     .flex_1()
                                     .min_w_0()
-                                    .gap(px(GAP))
+                                    .gap(px(ui::SECTION_GAP))
                                     .child(self.render_instructions(theme, window, cx))
-                                    .child(self.render_skills(theme, window, cx)),
+                                    .child(self.render_skills(theme, cx)),
                             )
                             .child(
                                 div()
+                                    .debug_selector(|| "agent-details-side".into())
                                     .flex()
                                     .flex_col()
                                     .flex_none()
                                     .w(px(SIDE_W))
-                                    .gap(px(GAP))
+                                    .gap(px(ui::SECTION_GAP))
                                     .child(self.render_runner(theme, window, cx))
-                                    .child(rule(theme))
                                     .child(self.render_assignments(theme, cx)),
                             ),
                     )
-                    .child(rule(theme))
-                    .child(
-                        footnote(
-                            "Changes apply to new agent sessions. Existing sessions keep their current instructions and settings.",
-                            theme,
-                        )
-                        .debug_selector(|| "agent-editor-footer".into()),
-                    ),
+                    .child(footnote(APPLY_NOTE, theme).debug_selector(|| "agent-editor-footer".into())),
             )
     }
 
@@ -1104,10 +1461,22 @@ impl AgentEditor {
             Some(why) => div()
                 .id("agent-name-locked")
                 .tooltip(style::tooltip(why))
-                .child(readonly_field(&self.name, "agent-name", cx.global::<Theme>(), window, cx))
+                .child(text_field(&self.name, "agent-name", None, false, true, theme, window, cx))
                 .into_any_element(),
-            None => text_field(&self.name, "agent-name", None, name_error.is_some(), window, cx).into_any_element(),
+            None => {
+                text_field(&self.name, "agent-name", None, name_error.is_some(), false, theme, window, cx).into_any_element()
+            }
         };
+        let description = text_field(
+            &self.description,
+            "agent-description",
+            Some(DESCRIPTION_PLACEHOLDER),
+            state.error_at(&Field::Description).is_some(),
+            false,
+            theme,
+            window,
+            cx,
+        );
         div()
             .flex()
             .flex_row()
@@ -1115,306 +1484,191 @@ impl AgentEditor {
             .gap(px(FIELD_GAP))
             .w_full()
             .child(
-                labeled("Name", name, theme)
+                labeled("Name", name, name_error.map(|e| ("agent-name-error".to_string(), e)), theme)
                     .w(px(NAME_W))
-                    .flex_none()
-                    .children(name_error.map(|e| error_line("agent-name-error".into(), e, theme))),
+                    .flex_none(),
             )
             .child(
                 labeled(
                     "Description",
-                    text_field(&self.description, "agent-description", Some("What this agent does".into()), false, window, cx),
+                    description,
+                    state.error_at(&Field::Description).map(|e| ("agent-description-error".to_string(), e)),
                     theme,
                 )
                 .flex_1()
-                .min_w_0()
-                .children(state.error_at(&Field::Description).map(|e| error_line("agent-description-error".into(), e, theme))),
+                .min_w_0(),
             )
     }
 
-    /// Instructions: the heading with its Markdown tag, the helper, the
-    /// text area and the footnote.
-    fn render_instructions(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// Instructions: the title with its Markdown tag, the description, the
+    /// text area and the footnote linking to the shared instructions.
+    fn render_instructions(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.as_ref().expect("loaded");
-        let shared = link("agent-shared-instructions-link", "Shared project instructions").on_click(cx.listener(
+        let shared = link("agent-shared-instructions-link", SHARED_LINK, theme).on_click(cx.listener(
             |this, _: &ClickEvent, window, cx| this.leave(Leave::SharedInstructions, Some(window), cx),
         ));
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .w_full()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .w_full()
-                    .child(section_title("Instructions", theme))
-                    .child(div().type_style(Type::Small).text_color(theme.form_hint).child("Markdown")),
-            )
-            .child(footnote("Define how this agent approaches a task and when its work is complete.", theme))
-            .child(markdown_area(&self.instructions, "agent-instructions", INSTRUCTIONS_H, window, cx))
-            .children(state.error_at(&Field::Instructions).map(|e| error_line("agent-instructions-error".into(), e, theme)))
-            .child(
-                footnote("", theme)
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .child(shared)
-                    .child(" are included before these instructions."),
-            )
+        let note = footnote("", theme).flex().flex_row().flex_wrap().child(shared).child(SHARED_NOTE);
+        section("agent-instructions-section", theme)
+            .title("Instructions")
+            .description(INSTRUCTIONS_HELPER)
+            .action(div().type_style(Type::Small).text_color(theme.muted).child("Markdown"))
+            .child(markdown_field(&self.instructions, "agent-instructions", INSTRUCTIONS_H, theme, window, cx))
+            .children(state.error_at(&Field::Instructions).map(|e| error_line("agent-instructions-error", e, theme)))
+            .footnote_element(note)
     }
 
-    /// Skills: the header (count, Add skill), the Add skill form while it's
-    /// open, and the list or its empty state.
-    fn render_skills(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// Skills: the head (the count, Add skill) over the table, or its empty
+    /// state.
+    fn render_skills(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let state = self.state.as_ref().expect("loaded");
         let skills = state.skills();
-        let add = header_button("agent-add-skill", Some(icons::PLUS), "Add skill", theme)
+        let add = style::small_icon_button("agent-add-skill", icons::PLUS, "Add skill", ButtonKind::Secondary, false, theme)
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_skill_form(window, cx)));
-        let header = div()
+        // The section's head, with the count after its title.
+        let head = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(COUNT_GAP))
             .w_full()
-            .child(section_title("Skills", theme))
+            .child(div().type_style(Type::BaseSemibold).text_color(theme.text_loud).child("Skills"))
             .child(
                 div()
                     .debug_selector(|| "agent-skills-count".into())
                     .flex_none()
                     .type_style(Type::Small)
-                    .text_color(theme.form_hint)
+                    .text_color(theme.muted)
                     .child(skills.len().to_string()),
             )
             .child(div().flex_1())
             .child(add);
-        let frame = || {
-            div()
-                .flex()
-                .flex_col()
-                .w_full()
-                .rounded(px(SKILLS_RADIUS))
-                .border_1()
-                .border_color(theme.input_border)
-        };
-        let list = if skills.is_empty() {
-            frame()
-                .debug_selector(|| "agent-skills-empty".into())
-                .gap(px(8.0))
-                .p(px(16.0))
-                .child(div().type_style(Type::BaseMedium).text_color(theme.foreground).child("No skills added"))
-                .child(footnote("Add reusable instructions for tasks this agent performs often.", theme))
-        } else {
-            let count = skills.len();
-            frame().debug_selector(|| "agent-skills".into()).children(skills.into_iter().enumerate().map(|(i, skill)| {
-                let name = skill.name.clone();
-                let selector = format!("agent-skill-{name}");
-                let open = {
-                    let name = name.clone();
-                    row_button(format!("agent-skill-open-{name}"), icons::PENCIL_BUTTON, false, theme)
-                        .tooltip(style::tooltip("Open SKILL.md in your editor"))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.leave(Leave::Open(AgentFile::Skill(name.clone())), Some(window), cx)
-                        }))
-                };
-                let remove = row_button(format!("agent-skill-remove-{name}"), icons::TRASH_BUTTON, false, theme)
-                    .tooltip(style::tooltip("Remove skill"))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.change(Change::RemoveSkill(name.clone()), window, cx);
-                    }));
-                let error = state.error_at(&Field::Skill(skill.name.clone()));
-                div()
-                    .debug_selector(move || selector.clone())
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(12.0))
-                    .px(px(16.0))
-                    .py(px(12.0))
-                    .when(i + 1 < count, |d| d.border_b_1().border_color(theme.input_border))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_w_0()
-                            .gap(px(2.0))
-                            .child(div().type_style(Type::BaseMedium).text_color(theme.foreground).child(skill.name.clone()))
-                            .children(skill.description.clone().map(|d| footnote(d, theme)))
-                            .children(error.map(|e| error_line(format!("agent-skill-error-{}", skill.name), e, theme))),
-                    )
-                    .child(open)
-                    .child(remove)
+        let table = table::Table::new(&self.skills_table, vec![Column::name("skill", "Skill").sortable()]);
+        let table = if skills.is_empty() {
+            table.body(Body::Empty(Empty {
+                icon: icons::DOCUMENT_TEXT,
+                title: SKILLS_EMPTY.into(),
+                hint: SKILLS_EMPTY_HELP.into(),
+                action: Some((icons::PLUS, "Add skill".into())),
             }))
+        } else {
+            table.rows(
+                skills
+                    .into_iter()
+                    .map(|skill| {
+                        let name = skill.name.clone();
+                        let mut cell = Name::new(name.clone());
+                        if let Some(d) = skill.description.clone().filter(|d| !d.trim().is_empty()) {
+                            cell = cell.secondary(d);
+                        }
+                        if let Some(e) = state.error_at(&Field::Skill(name.clone())) {
+                            cell = cell.error(e.to_string());
+                        }
+                        Row::new(name.clone(), vec![Cell::Name(cell)])
+                            .actions(vec![
+                                RowAction::new("open", icons::PENCIL_BUTTON, "Open SKILL.md", action_label("Open SKILL.md for", &name)),
+                                RowAction::new("remove", icons::TRASH_BUTTON, "Remove skill", action_label("Remove", &name)),
+                            ])
+                            .deletes(true)
+                    })
+                    .collect(),
+            )
         };
         div()
+            .debug_selector(|| "agent-skills".into())
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(ui::SECTION_HEAD_GAP))
             .w_full()
-            .child(header)
-            .children(self.skill_form.as_ref().map(|f| self.render_skill_form(f, theme, window, cx)))
-            .child(list)
+            .child(head)
+            .child(table)
     }
 
-    /// The Add skill form: a name and a description over the SKILL.md body,
-    /// Import (an existing skill), Cancel and Add skill.
-    fn render_skill_form(&self, form: &SkillForm, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// The Add skill form dialog: a name and a description over the
+    /// SKILL.md body; Import (an existing skill) on the left, Cancel and Add
+    /// skill on the right.
+    fn render_skill_form(&self, form: &SkillForm, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let state = self.state.as_ref().expect("loaded");
-        let import = style::button("agent-skill-import", "Import…", ButtonKind::Ghost, ButtonSize::Small, false, theme)
-            .tooltip(style::tooltip("Copy a skill folder (with its SKILL.md) or a .md file"))
+        let opaque = theme.opaque();
+        let import = style::button("agent-skill-import", "Import…", ButtonKind::Ghost, ButtonSize::Base, false, &opaque)
+            .tooltip(style::tooltip(IMPORT_HELP))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.import_skill(window, cx)));
-        let cancel = style::button("agent-skill-cancel", "Cancel", ButtonKind::Ghost, ButtonSize::Small, false, theme)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_skill_form(cx)));
-        let add = style::button("agent-skill-add", "Add skill", ButtonKind::Primary, ButtonSize::Small, false, theme)
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_skill(window, cx)));
-        div()
-            .debug_selector(|| "agent-skill-form".into())
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .w_full()
-            .p(px(16.0))
-            .rounded(px(SKILLS_RADIUS))
-            .border_1()
-            .border_color(theme.input_border)
+        let dialog = form_dialog("agent-skill-form", "Add skill", "Add skill", theme)
+            .destructive(import)
+            .error(state.error_at(&Field::NewSkill))
+            .on_cancel(cx.listener(|this, _: &ClickEvent, _, cx| this.close_skill_form(cx)))
+            .on_confirm(cx.listener(|this, _: &ClickEvent, window, cx| this.add_skill(window, cx)))
+            .child(form_field("agent-skill-name-field", "Name", theme).control(text_field(
+                &form.name,
+                "agent-skill-name",
+                Some("release-notes"),
+                false,
+                false,
+                &opaque,
+                window,
+                cx,
+            )))
+            .child(form_field("agent-skill-description-field", "Description", theme).control(text_field(
+                &form.description,
+                "agent-skill-description",
+                Some(SKILL_DESCRIPTION_PLACEHOLDER),
+                false,
+                false,
+                &opaque,
+                window,
+                cx,
+            )))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(FIELD_GAP))
-                    .child(
-                        labeled("Name", text_field(&form.name, "agent-skill-name", Some("release-notes".into()), false, window, cx), theme)
-                            .w(px(NAME_W))
-                            .flex_none(),
-                    )
-                    .child(
-                        labeled(
-                            "Description",
-                            text_field(
-                                &form.description,
-                                "agent-skill-description",
-                                Some("When the agent should use this skill".into()),
-                                false,
-                                window,
-                                cx,
-                            ),
-                            theme,
-                        )
-                        .flex_1()
-                        .min_w_0(),
-                    ),
-            )
-            .child(labeled("Instructions", markdown_area(&form.body, "agent-skill-body", SKILL_BODY_H, window, cx), theme))
-            .children(state.error_at(&Field::NewSkill).map(|e| error_line("agent-skill-form-error".into(), e, theme)))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(import)
-                    .child(div().flex_1())
-                    .child(cancel)
-                    .child(add),
-            )
+                form_field("agent-skill-body-field", "Instructions", theme)
+                    .control(markdown_field(&form.body, "agent-skill-body", SKILL_BODY_H, &opaque, window, cx)),
+            );
+        scrim("agent-skill-scrim", theme).child(dialog).into_any_element()
     }
 
-    /// Runner preferences: the four pickers and the footnote.
-    fn render_runner(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// Runner: a card of inline rows, one Select each (Effort only where
+    /// the runner reports efforts), the footnote on what applies and, for
+    /// OpenCode, what Shelbi adds.
+    fn render_runner(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.as_ref().expect("loaded");
-        let agent = state.agent();
-        // The shared choices: (key, label, the change, selected).
-        let items = |choices: Vec<shelbi_app::settings::agent_editor::Choice>| -> Vec<(String, String, Change, bool)> {
-            choices.into_iter().map(|c| (c.key, c.label, c.change, c.current)).collect()
+        let picker = |menu: Menu| {
+            let select = self.pickers[menu.slot().expect("a picker")].select.clone();
+            let id = menu.id();
+            div().debug_selector(move || id.into()).child(select)
         };
-        let current = |choices: &[shelbi_app::settings::agent_editor::Choice], fallback: String| {
-            choices.iter().find(|c| c.current).map_or(fallback, |c| c.label.clone())
+        let row = |menu: Menu, label: &'static str, field: Field| {
+            row_inline(format!("{}-row", menu.id()), label, theme)
+                .control(picker(menu))
+                .error(state.error_at(&field))
         };
-
-        let runners = state.runner_choices();
-        let runner_picker = self.picker(
-            Menu::Runner,
-            "agent-runner",
-            current(&runners, agent.preferred_runner().map_or("Project default", runner_label).to_string()),
-            items(runners),
-            None,
-            false,
-            theme,
-            cx,
-        );
-        let blocked = state.options_blocked();
-        let models = state.model_choices();
-        let model_picker = self.picker(
-            Menu::Model,
-            "agent-model",
-            current(&models, state.model().unwrap_or("Use runner default").to_string()),
-            items(models),
-            blocked.clone(),
-            true,
-            theme,
-            cx,
-        );
-        let efforts = state.effort_choices();
-        let effort_picker = self.picker(
-            Menu::Effort,
-            "agent-effort",
-            current(&efforts, "Use runner default".into()),
-            items(efforts),
-            blocked,
-            false,
-            theme,
-            cx,
-        );
-        let modes = state.permission_choices();
-        let permissions_picker = self.picker(
-            Menu::Permissions,
-            "agent-permissions",
-            current(&modes, "Use project settings".into()),
-            items(modes),
-            None,
-            false,
-            theme,
-            cx,
-        );
-        let note = state.runner_footnote();
-        let field = |label: &'static str, picker: Div, field: Field, selector: &'static str| {
-            labeled(label, picker, theme)
-                .w_full()
-                .children(state.error_at(&field).map(|e| error_line(selector.into(), e, theme)))
+        // Model ▸ Custom model…: the name typed under the Select, the row
+        // stacked while it's open.
+        let model = match &self.custom_model {
+            Some(custom) => row_stacked("agent-model-row", "Model", theme)
+                .control(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(LABEL_GAP))
+                        .w_full()
+                        .child(picker(Menu::Model))
+                        .child(custom.render("agent-custom-model", window, cx)),
+                )
+                .error(state.error_at(&Field::Model)),
+            None => row(Menu::Model, "Model", Field::Model),
         };
-        // Model ▸ Custom model…: the name typed under the picker.
-        let model_picker = match &self.custom_model {
-            Some(custom) => div()
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .w_full()
-                .child(model_picker)
-                .child(custom.render("agent-custom-model", window, cx)),
-            None => model_picker,
-        };
+        let rows = card("agent-runner-card", theme)
+            .child(row(Menu::Runner, "Runner", Field::Runner))
+            .child(model)
+            // OpenCode offers only the efforts its model reports: none, no
+            // row.
+            .when(state.effort_shown(), |c| c.child(row(Menu::Effort, "Effort", Field::Effort)))
+            .child(row(Menu::Permissions, "Permissions", Field::Permissions));
         // What Shelbi adds to an OpenCode agent, and its allow-all default.
         let disclosure = state.runner_disclosure();
-        div()
+        let notes = div()
             .flex()
             .flex_col()
-            .gap(px(16.0))
-            .w_full()
-            .child(section_title("Runner preferences", theme))
-            .child(footnote("Choose the runner and defaults recommended for this role.", theme))
-            .child(field("Preferred runner", runner_picker, Field::Runner, "agent-runner-error"))
-            .child(field("Model", model_picker, Field::Model, "agent-model-error"))
-            // OpenCode offers only the efforts its model reports: none, no picker.
-            .when(state.effort_shown(), |d| {
-                d.child(field("Reasoning effort", effort_picker, Field::Effort, "agent-effort-error"))
-            })
-            .child(field("Permissions", permissions_picker, Field::Permissions, "agent-permissions-error"))
-            .child(footnote(note, theme).debug_selector(|| "agent-runner-note".into()))
+            .gap(px(8.0))
+            .child(footnote(state.runner_footnote(), theme).debug_selector(|| "agent-runner-note".into()))
             .when(!disclosure.is_empty(), |d| {
                 d.child(
                     div()
@@ -1422,193 +1676,157 @@ impl AgentEditor {
                         .flex()
                         .flex_col()
                         .gap(px(8.0))
-                        .w_full()
                         .children(disclosure.into_iter().enumerate().map(|(i, line)| {
                             footnote(line, theme).debug_selector(move || format!("agent-runner-disclosure-{i}"))
                         })),
                 )
-            })
+            });
+        section("agent-runner-section", theme).title("Runner").child(rows).footnote_element(notes)
     }
 
-    /// A Runner preferences picker: its button at the column's width and,
-    /// open, its `items` (key, label, the change, selected), then "Custom
-    /// model…" when `custom` (Model's: a name typed under it). `blocked`
-    /// dims it with the reason as a tooltip.
-    #[allow(clippy::too_many_arguments)]
-    fn picker(
-        &self,
-        menu: Menu,
-        id: &'static str,
-        label: String,
-        items: Vec<(String, String, Change, bool)>,
-        blocked: Option<String>,
-        custom: bool,
-        theme: &Theme,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let button = select_button(id, label, None, style::DROPDOWN_CHEVRON, theme);
-        if let Some(why) = blocked {
-            return div().w_full().child(button.opacity(0.4).cursor_default().tooltip(style::tooltip(why)));
-        }
-        let menu_id: &'static str = match menu {
-            Menu::Runner => "agent-runner-menu",
-            Menu::Model => "agent-model-menu",
-            Menu::Effort => "agent-effort-menu",
-            Menu::Permissions => "agent-permissions-menu",
-            Menu::More => "agent-editor-menu",
-        };
-        dropdown(
-            self.menu == Some(menu),
-            &self.menu_anchor,
-            menu_id,
-            button,
-            move |cx| {
-                let theme = *cx.global::<Theme>();
-                let mut rows: Vec<AnyElement> = items
-                    .into_iter()
-                    .map(|(key, label, change, selected)| {
-                        menu_item(format!("{id}-{key}"), label, selected, &theme)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.change(change.clone(), window, cx);
-                            }))
-                            .into_any_element()
-                    })
-                    .collect();
-                if custom {
-                    rows.push(
-                        menu_item(format!("{id}-custom"), CUSTOM_MODEL, false, &theme)
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.open_custom_model(window, cx);
-                            }))
-                            .into_any_element(),
-                    );
-                }
-                rows
-            },
-            SIDE_W,
-            false,
-            move |this: &mut Self, cx| this.toggle_menu(menu, cx),
-            |this: &mut Self, _| this.menu = None,
-            cx,
-        )
-        .w_full()
-    }
-
-    /// Workflow assignments: a link row per status that runs the agent
-    /// (each opens its workflow's editor), then the footnote.
-    fn render_assignments(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+    /// Assignments: the table of the workflow statuses that run the agent
+    /// (each row opens its workflow's editor), or its empty state; the
+    /// footnote links to Workflows.
+    fn render_assignments(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.as_ref().expect("loaded");
         let assignments = state.assignments();
-        let rows: Vec<AnyElement> = if assignments.is_empty() {
-            vec![footnote("Not assigned to any workflow status.", theme)
-                .debug_selector(|| "agent-assignments-none".into())
-                .into_any_element()]
+        let table = table::Table::new(&self.assignments_table, vec![Column::name("assignment", "Workflow / status")]);
+        let table = if assignments.is_empty() {
+            table.body(Body::Empty(Empty {
+                icon: icons::QUEUE_LIST,
+                title: NOT_ASSIGNED.into(),
+                hint: NOT_ASSIGNED_HINT.into(),
+                action: None,
+            }))
         } else {
-            assignments
-                .into_iter()
-                .map(|a| {
-                    let leave = Leave::Workflow { name: a.workflow.clone(), status: Some(a.status.clone()) };
-                    select_button(
-                        format!("agent-assignment-{}-{}", a.workflow, a.status),
-                        format!("{} / {}", a.workflow, a.status_name),
-                        a.category,
-                        icons::CHEVRON_RIGHT,
-                        theme,
-                    )
-                    .tooltip(style::tooltip(format!("Open the {} workflow", a.workflow)))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.leave(leave.clone(), Some(window), cx)
-                    }))
-                    .into_any_element()
-                })
-                .collect()
-        };
-        let workflows = link("agent-workflows-link", "Workflows")
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.leave(Leave::Workflows, Some(window), cx)));
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .w_full()
-            .child(section_title("Workflow assignments", theme))
-            .child(footnote("This agent runs when a task enters the assigned status.", theme))
-            .children(rows)
-            .child(
-                footnote("Manage assignments in ", theme)
-                    .flex()
-                    .flex_row()
-                    .flex_wrap()
-                    .child(workflows)
-                    .child("."),
+            table.rows(
+                assignments
+                    .iter()
+                    .map(|a| {
+                        let text = format!("{} / {}", a.workflow, a.status_name);
+                        let tooltip = format!("Open the {} workflow", a.workflow);
+                        let element = div()
+                            .id(SharedString::from(format!("agent-assignment-{}", assignment_id(a))))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(GLYPH_GAP))
+                            .w_full()
+                            .tooltip(style::tooltip(tooltip))
+                            .children(a.category.map(|c| style::status_icon_large(c, theme).flex_none().size(px(GLYPH))))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .type_style(Type::Base)
+                                    .text_color(theme.foreground)
+                                    .child(text.clone()),
+                            )
+                            .child(heroicon(icons::CHEVRON_RIGHT).flex_none().size(px(GLYPH)).text_color(theme.icon))
+                            .into_any_element();
+                        Row::new(assignment_id(a), vec![Cell::Element { element, text: text.into() }])
+                    })
+                    .collect(),
             )
+        };
+        let workflows = link("agent-workflows-link", "Workflows", theme)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.leave(Leave::Workflows, Some(window), cx)));
+        let note = footnote("Manage in\u{a0}", theme).flex().flex_row().flex_wrap().child(workflows).child(".");
+        section("agent-assignments-section", theme)
+            .title("Assignments")
+            .description(ASSIGNMENTS_HELPER)
+            .child(table)
+            .footnote_element(note)
     }
 
-    /// The leave prompt: save or discard the unsaved edits, or stay.
+    /// The leave prompt: Don't save on the left; Cancel and Save on the
+    /// right. The confirm dialog's shape (400 wide, a `BaseSemibold` title
+    /// over a `Base` body), with a third button.
     fn render_prompt(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let name = self.state.as_ref().map(|s| s.name().to_string()).unwrap_or_default();
-        let buttons = vec![
-            style::button("agent-leave-cancel", "Cancel", ButtonKind::Ghost, ButtonSize::Base, false, theme)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if let Some(state) = this.state.as_mut() {
-                        state.cancel_prompt();
-                    }
-                    cx.notify();
-                }))
-                .into_any_element(),
-            style::button("agent-leave-discard", "Discard", ButtonKind::Secondary, ButtonSize::Base, false, theme)
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    let then = this.state.as_mut().and_then(AgentEditorState::discard_and_leave);
-                    this.skill_form = None;
-                    this.sync(true, window, cx);
-                    if let Some(then) = then {
-                        this.go(then, window, cx);
-                    }
-                    cx.notify();
-                }))
-                .into_any_element(),
-            style::button("agent-leave-save", "Save", ButtonKind::Primary, ButtonSize::Base, false, theme)
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                    let texts = this.texts(cx);
-                    let job = this.state.as_mut().and_then(|s| s.save_and_leave(texts));
-                    this.run_save(job, window, cx);
-                }))
-                .into_any_element(),
-        ];
-        dialog_overlay(
-            "agent-leave-prompt",
-            format!("Save changes to {name}?"),
-            "Your edits to this agent haven’t been saved.",
-            buttons,
-            theme,
+        let opaque = theme.opaque();
+        let cancel = style::button("agent-leave-cancel", "Cancel", ButtonKind::Ghost, ButtonSize::Base, false, &opaque)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                if let Some(state) = this.state.as_mut() {
+                    state.cancel_prompt();
+                }
+                cx.notify();
+            }));
+        let discard = style::button("agent-leave-discard", "Don’t save", ButtonKind::Secondary, ButtonSize::Base, false, &opaque)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                let then = this.state.as_mut().and_then(AgentEditorState::discard_and_leave);
+                this.skill_form = None;
+                this.sync(true, window, cx);
+                if let Some(then) = then {
+                    this.go(then, window, cx);
+                }
+                cx.notify();
+            }));
+        let save = style::button("agent-leave-save", "Save", ButtonKind::Primary, ButtonSize::Base, false, &opaque)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                let texts = this.texts(cx);
+                let job = this.state.as_mut().and_then(|s| s.save_and_leave(texts));
+                this.run_save(job, window, cx);
+            }));
+        let dialog = style::dialog(
+            div()
+                .id("agent-leave")
+                .debug_selector(|| "agent-leave".into())
+                .flex()
+                .flex_col()
+                .w(px(CONFIRM_W))
+                .max_w_full()
+                .p(px(CONFIRM_PAD))
+                .font_family(UI_FAMILY)
+                .type_style(Type::Base)
+                .occlude(),
+            &opaque,
         )
-        .into_any_element()
+        .child(
+            div()
+                .debug_selector(|| "agent-leave-title".into())
+                .type_style(Type::BaseSemibold)
+                .text_color(opaque.text_loud)
+                .child(leave_title(&name)),
+        )
+        .child(
+            div()
+                .debug_selector(|| "agent-leave-body".into())
+                .mt(px(8.0))
+                .type_style(Type::Base)
+                .text_color(opaque.foreground)
+                .child(LEAVE_MESSAGE),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .mt(px(24.0))
+                .child(discard)
+                .child(div().flex_1())
+                .child(cancel)
+                .child(save),
+        );
+        scrim("agent-leave-prompt", theme).child(dialog).into_any_element()
     }
 
-    /// Delete's confirm: what's lost, Cancel and Delete.
+    /// Delete's confirm: what's lost, Cancel and Delete agent.
     fn render_confirm_delete(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let name = self.state.as_ref().map(|s| s.name().to_string()).unwrap_or_default();
-        let buttons = vec![
-            style::button("agent-delete-cancel", "Cancel", ButtonKind::Ghost, ButtonSize::Base, false, theme)
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    if let Some(state) = this.state.as_mut() {
-                        state.cancel_delete();
-                    }
-                    cx.notify();
-                }))
-                .into_any_element(),
-            style::button("agent-delete-confirm", "Delete", ButtonKind::Danger, ButtonSize::Base, false, theme)
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.delete(window, cx)))
-                .into_any_element(),
-        ];
-        dialog_overlay(
-            "agent-delete-prompt",
-            format!("Delete {name}?"),
-            "Its instructions and skills are deleted with it. This can’t be undone.",
-            buttons,
-            theme,
-        )
-        .into_any_element()
+        let state = self.state.as_ref();
+        let name = state.map(|s| s.name().to_string()).unwrap_or_default();
+        let busy = state.is_some_and(AgentEditorState::busy);
+        let dialog = confirm_dialog("agent-delete", delete_title(&name), DELETE_MESSAGE, "Delete agent", theme)
+            .busy(busy.then_some("Deleting…"))
+            .on_cancel(cx.listener(|this, _: &ClickEvent, _, cx| {
+                if let Some(state) = this.state.as_mut() {
+                    state.cancel_delete();
+                }
+                cx.notify();
+            }))
+            .on_confirm(cx.listener(|this, _: &ClickEvent, window, cx| this.delete(window, cx)));
+        scrim("agent-delete-prompt", theme).child(dialog).into_any_element()
     }
 }
