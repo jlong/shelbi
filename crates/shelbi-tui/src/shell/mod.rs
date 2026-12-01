@@ -13329,11 +13329,11 @@ mod tests {
         let text = screen_text(&term);
         for want in [
             "Event delivery",
-            "(•) Simple heartbeat system (v1)",
-            "A periodic heartbeat keeps the orchestrator up to date.",
-            "( ) Awareness system (v2)",
+            "(•) Heartbeat",
+            "Checks in on a timer.",
+            "( ) Awareness",
             "Restart orchestrator",
-            "Applies when the orchestrator restarts.",
+            "Takes effect when the orchestrator restarts.",
         ] {
             assert!(text.contains(want), "{want:?} on the page:\n{text}");
         }
@@ -13347,7 +13347,7 @@ mod tests {
         let project = shelbi_state::load_project("proj").unwrap();
         assert_eq!(project.orchestrator.awareness, AwarenessMode::Awareness);
         draw_frame(&mut term, &mut st).unwrap();
-        assert!(screen_text(&term).contains("(•) Awareness system (v2)"));
+        assert!(screen_text(&term).contains("(•) Awareness"));
 
         // ←/→ step the radio, saving each choice.
         press(&mut st, KeyCode::Left);

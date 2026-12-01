@@ -1685,7 +1685,11 @@ fn the_orchestrator_page_saves_the_event_delivery_to_the_project_yaml(cx: &mut T
     for selector in [
         "settings-nav-orchestrator",
         "settings-page-orchestrator",
+        "settings-orchestrator-eyebrow",
+        "settings-orchestrator-title",
+        "settings-orchestrator-menu",
         "orchestrator-event-delivery",
+        "orchestrator-event-delivery-description",
         "orchestrator-mode-heartbeat",
         "orchestrator-mode-awareness",
         "orchestrator-applies",
@@ -1693,21 +1697,27 @@ fn the_orchestrator_page_saves_the_event_delivery_to_the_project_yaml(cx: &mut T
     ] {
         assert!(s.drawn(selector), "{selector}");
     }
-    // The two options, one above the other, then the note beside the button.
+    // The two option cards, one above the other, then the footnote's note
+    // with the button on its line.
     let v1 = s.bounds(mode_selector(AwarenessMode::Heartbeat)).unwrap();
     let v2 = s.bounds(mode_selector(AwarenessMode::Awareness)).unwrap();
     let note = s.bounds("orchestrator-applies").unwrap();
     let restart = s.bounds("orchestrator-restart").unwrap();
     assert!(v1.bottom() <= v2.top() && v2.bottom() <= note.top(), "in the wireframe's order");
     assert!(note.right() <= restart.left(), "the note beside the button");
+    assert!(restart.top() < note.bottom() && note.top() < restart.bottom(), "on the footnote's line");
+    assert!(s.drawn("orchestrator-mode-heartbeat-dot"), "unset is Heartbeat");
     let page = s.orchestrator();
     let mode = |s: &Settings| s.read(|_, cx| page.read(cx).form().mode());
-    assert_eq!(mode(&s), AwarenessMode::Heartbeat, "unset is v1");
+    assert_eq!(mode(&s), AwarenessMode::Heartbeat, "unset is Heartbeat");
 
     s.click("orchestrator-mode-awareness");
     s.saved();
     assert_eq!(mode(&s), AwarenessMode::Awareness);
-    assert!(s.drawn("orchestrator-status"), "Saved to … shows");
+    assert!(s.drawn("orchestrator-mode-awareness-dot"));
+    // The header says Saved; the page's old bottom line is gone.
+    assert!(s.drawn("settings-save-indicator-saved"), "the header's save indicator says Saved");
+    assert!(!s.drawn("orchestrator-status"), "no Saved to … line");
     assert_eq!(
         shelbi_state::load_project("alpha").unwrap().orchestrator.awareness,
         AwarenessMode::Awareness,
@@ -1717,6 +1727,22 @@ fn the_orchestrator_page_saves_the_event_delivery_to_the_project_yaml(cx: &mut T
     s.click("orchestrator-mode-heartbeat");
     s.saved();
     assert_eq!(shelbi_state::load_project("alpha").unwrap().orchestrator.awareness, AwarenessMode::Heartbeat);
+}
+
+#[gpui::test]
+fn the_orchestrator_pages_menu_opens_the_project_yaml(cx: &mut TestAppContext) {
+    let home = Home::with_project("orch-menu", "alpha");
+    let yaml = home.root.join("projects").join("alpha.yaml");
+    let mut s = Settings::open_orchestrator(cx);
+    let page = s.orchestrator();
+    s.click("settings-orchestrator-menu");
+    assert!(s.read(|_, cx| page.read(cx).menu_open()));
+    assert!(s.drawn("settings-orchestrator-open-file"), "Open alpha.yaml");
+    let before = crate::views::external_edit::tests::opened(&yaml);
+    s.click("settings-orchestrator-open-file");
+    s.saved();
+    assert_eq!(crate::views::external_edit::tests::opened(&yaml), before + 1);
+    assert!(!s.read(|_, cx| page.read(cx).menu_open()), "the menu closes");
 }
 
 #[gpui::test]
@@ -1737,11 +1763,24 @@ fn restart_orchestrator_asks_the_projects_daemon_once(cx: &mut TestAppContext) {
     s.click("orchestrator-restart");
     s.saved();
     assert_eq!(*calls.lock().unwrap(), ["alpha"]);
+    // "Orchestrator restarted." takes the footnote's place for 3s.
     assert!(s.drawn("orchestrator-restart-status"), "Orchestrator restarted. shows");
+    assert!(!s.drawn("orchestrator-applies"));
     assert_eq!(
         s.read(|_, cx| page.read(cx).form().restart_status().clone()),
         shelbi_app::settings::orchestrator::RestartStatus::Restarted
     );
+    s.h.cx.executor().advance_clock(crate::views::orchestrator::RESTARTED_FOR);
+    s.saved();
+    assert!(!s.read(|_, cx| page.read(cx).restarted_shown()));
+    assert!(s.drawn("orchestrator-applies"), "the note is back");
+
+    // A failed restart is a callout; the button is back to Restart.
+    s.update(|_, _, cx| page.update(cx, |p, _| p.set_restarter(std::sync::Arc::new(|_| Err("handoff refused".into())))));
+    s.click("orchestrator-restart");
+    s.saved();
+    assert!(s.drawn("orchestrator-restart-error"), "Couldn't restart the orchestrator.");
+    assert!(s.drawn("orchestrator-applies") && !s.drawn("orchestrator-restart-spinner"));
 }
 
 // ---- Settings ▸ Documentation (`docs-settings`) ---------------------------------------
@@ -1902,30 +1941,41 @@ fn the_properties_page_saves_the_project_yaml_and_refuses_bad_values(cx: &mut Te
     for selector in [
         "settings-nav-properties",
         "settings-page-properties",
-        "properties-subtitle",
+        "settings-properties-eyebrow",
+        "settings-properties-title",
+        "settings-properties-menu",
+        "properties-project",
+        "properties-polling",
         "properties-name",
         "properties-repository",
         "properties-default-branch",
         "properties-default-workflow-button",
-        "properties-advanced",
+        "properties-poll-interval",
+        "properties-reconcile-interval",
     ] {
         assert!(s.drawn(selector), "{selector}");
     }
     assert!(!s.drawn("tracker-section"), "the issue tracker has its own page");
-    assert!(!s.drawn("properties-poll-interval"), "Advanced starts closed");
+    assert!(!s.drawn("properties-advanced"), "Polling is a section, not a disclosure");
+    assert!(!s.drawn("properties-subtitle"), "the path moved to the ⋯ menu");
     assert!(!s.drawn("properties-editor-row") && !s.drawn("properties-editor-button"), "no Editor field");
-    // Top to bottom: Name, Repository, Default branch, Default workflow,
-    // Advanced.
+    // Top to bottom: Project's rows, then Polling's.
     let order = [
+        "properties-project-title",
         "properties-name",
         "properties-repository",
         "properties-default-branch",
         "properties-default-workflow-button",
-        "properties-advanced",
+        "properties-polling-title",
+        "properties-poll-interval",
+        "properties-reconcile-interval",
     ];
     for pair in order.windows(2) {
         assert!(s.above(pair[0], pair[1]), "{} above {}", pair[0], pair[1]);
     }
+    // Only the rows whose description the copy kept have one.
+    assert!(s.drawn("properties-name-description") && !s.drawn("properties-repository-description"));
+    assert!(!s.drawn("properties-poll-interval-description") && s.drawn("properties-reconcile-interval-description"));
 
     // A new name saves on Return, keeping the file's comments.
     let page = s.properties();
@@ -1936,12 +1986,11 @@ fn the_properties_page_saves_the_project_yaml_and_refuses_bad_values(cx: &mut Te
     assert!(text.starts_with("# Alpha's own notes.\n") && text.contains("name: Alpha Project"), "{text}");
     assert!(text.contains("editor: hx   # mine\n"), "editor: is kept: {text}");
     assert_eq!(shelbi_state::load_project("alpha").unwrap().display_label(), "Alpha Project");
-    assert!(s.drawn("properties-status"), "Saved to … shows");
+    assert!(s.drawn("settings-save-indicator-saved"), "the header's save indicator says Saved");
+    assert!(!s.drawn("properties-status"), "no Saved to … line");
     assert_eq!(s.read(|_, cx| page.read(cx).form().text(Text::Label).to_string()), "Alpha Project");
 
-    // A bad interval shows its error under the field and isn't written.
-    s.click("properties-advanced");
-    assert!(s.drawn("properties-poll-interval"));
+    // A bad interval shows its error on its row and isn't written.
     let poll = s.read(|_, cx| page.read(cx).input(Text::PollInterval));
     s.enter_text(poll, "0");
     s.saved();
@@ -1953,7 +2002,47 @@ fn the_properties_page_saves_the_project_yaml_and_refuses_bad_values(cx: &mut Te
     assert!(!s.drawn("properties-poll-interval-error"));
     assert_eq!(shelbi_state::load_project("alpha").unwrap().workspace_poll_interval_secs, 12);
     assert_eq!(shelbi_state::load_project("alpha").unwrap().editor.as_deref(), Some("hx"));
+
+    // ↑ steps an interval by 1; it saves on Return as typing does.
+    s.h.key("up");
+    s.settle();
+    assert_eq!(s.read(|_, cx| page.read(cx).form().text(Text::PollInterval).to_string()), "13");
+    s.h.key("enter");
+    s.saved();
+    assert_eq!(shelbi_state::load_project("alpha").unwrap().workspace_poll_interval_secs, 13);
     let _ = text_selector(Text::Label);
+}
+
+#[gpui::test]
+fn the_properties_default_workflow_is_a_select(cx: &mut TestAppContext) {
+    let _home = Home::with_project("props-select", "alpha");
+    let mut s = Settings::open_properties(cx);
+    let page = s.properties();
+    let all = s.read(|_, cx| page.read(cx).form().workflows());
+    let current = s.read(|_, cx| page.read(cx).form().default_workflow().to_string());
+    let other = all.iter().position(|w| *w != current).expect("the fixture ships more than one workflow");
+    s.click("properties-default-workflow-button");
+    assert!(s.drawn("properties-default-workflow-menu"));
+    let option: &'static str = format!("properties-default-workflow-option-{other}").leak();
+    s.click(option);
+    s.saved();
+    assert_eq!(shelbi_state::load_project("alpha").unwrap().default_workflow.as_deref(), Some(all[other].as_str()));
+    assert!(!s.drawn("properties-default-workflow-menu"), "the menu closes");
+}
+
+#[gpui::test]
+fn the_properties_pages_menu_opens_the_project_yaml(cx: &mut TestAppContext) {
+    let home = Home::with_project("props-menu", "alpha");
+    let yaml = home.root.join("projects").join("alpha.yaml");
+    let mut s = Settings::open_properties(cx);
+    let page = s.properties();
+    s.click("settings-properties-menu");
+    assert!(s.read(|_, cx| page.read(cx).menu_open()));
+    assert!(s.drawn("settings-properties-open-file"), "Open alpha.yaml");
+    let before = crate::views::external_edit::tests::opened(&yaml);
+    s.click("settings-properties-open-file");
+    s.saved();
+    assert_eq!(crate::views::external_edit::tests::opened(&yaml), before + 1);
 }
 
 // ---- Settings ▸ Issues (`linear-settings-ui`, `settings-issues-page`) -------

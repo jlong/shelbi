@@ -373,8 +373,8 @@ impl PropertiesPage {
         let muted = Style::default().fg(palette().muted);
         if typed.is_some() {
             wrapped(rows, "Enter saves; Esc puts it back.", width, muted);
-        } else {
-            wrapped(rows, &self.form.help(t), width, muted);
+        } else if let Some(help) = self.form.help(t) {
+            wrapped(rows, help, width, muted);
         }
     }
 }
