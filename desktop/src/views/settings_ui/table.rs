@@ -776,6 +776,7 @@ pub struct Table {
     draft: Option<Draft>,
     reorder: bool,
     keep_columns: bool,
+    two_line: bool,
 }
 
 impl Table {
@@ -788,6 +789,7 @@ impl Table {
             draft: None,
             reorder: false,
             keep_columns: false,
+            two_line: false,
         }
     }
 
@@ -814,6 +816,14 @@ impl Table {
     /// ANSI colors), which would otherwise wrap to text no one can edit.
     pub fn keep_columns(self) -> Table {
         Table { keep_columns: true, ..self }
+    }
+
+    /// Two-line rows (56) though no `Name` or `Text` cell has a second line:
+    /// for a table whose name column is a control cell that draws its own
+    /// (the workflow editor's statuses, a glyph and a name over its
+    /// category).
+    pub fn two_line(self) -> Table {
+        Table { two_line: true, ..self }
     }
 }
 
@@ -870,7 +880,7 @@ struct Layout<'a> {
 impl RenderOnce for Table {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        let Table { state, columns, rows, body, draft, reorder, keep_columns } = self;
+        let Table { state, columns, rows, body, draft, reorder, keep_columns, two_line } = self;
         let (id, sort, width_cell) = {
             let s = state.read(cx);
             (s.id.clone(), s.sort, s.width.clone())
@@ -895,7 +905,8 @@ impl RenderOnce for Table {
         };
         let shown_cols: Vec<&Column> = shown.iter().map(|(_, c)| *c).collect();
         let widths = column_widths(&shown_cols, width, reorder, actions);
-        let two_line = rows.iter().any(|r| r.cells.iter().any(Cell::two_line))
+        let two_line = two_line
+            || rows.iter().any(|r| r.cells.iter().any(Cell::two_line))
             || draft.as_ref().is_some_and(|d| d.error.is_some());
         let layout = Layout {
             id: id.clone(),

@@ -57,22 +57,22 @@ use super::LeaveGuard;
 
 /// The editor's copy, shared by both clients.
 pub const DESCRIPTION_PLACEHOLDER: &str = "What this workflow is for";
-pub const ALL_STATUSES_ADDED: &str =
-    "Every project status is in this workflow. Manage project statuses adds more.";
-pub const TAGS_PLACEHOLDER: &str = "Any workspace";
-pub const TRANSITIONS_HELP: &str =
-    "Run these actions in order when a task moves between statuses. Other moves have no actions.";
+pub const ALL_STATUSES_ADDED: &str = "Every project status is already here.";
+pub const TAGS_PLACEHOLDER: &str = "Any";
+pub const TRANSITIONS_HELP: &str = "Actions run in order when a task moves between these statuses.";
 /// Run script: its name in the Actions row and the add menu, its help, a
 /// command's placeholder, and its Ready fields' labels and placeholders.
 pub const RUN_SCRIPT: &str = "Run script";
-pub const RUN_HELP: &str = "Commands run in order, in the task’s worktree, after the other actions. \
-     The task must be assigned to a workspace: on an unassigned task the move fails.";
+pub const RUN_HELP: &str = "Commands run in order in the task’s worktree, after the other actions. \
+     The task must have a workspace, or the move fails.";
 pub const RUN_PLACEHOLDER: &str = "A shell command";
 pub const ADD_COMMAND: &str = "Add command";
 pub const SCRIPT_READY: (&str, &str) = ("Ready check", "Polled until it exits 0");
-pub const SCRIPT_TIMEOUT: (&str, &str) = ("Ready timeout (seconds)", "90");
+pub const SCRIPT_TIMEOUT: (&str, &str) = ("Ready timeout", "90");
+/// Ready timeout's unit, inside its field.
+pub const SCRIPT_TIMEOUT_UNIT: &str = "sec";
 pub const GIT_HELP: &str = "Use these settings when creating and merging branches for this workflow.";
-pub const PARAMS_HELP: &str = "Require these fields before a task can use this workflow.";
+pub const PARAMS_HELP: &str = "Tasks need these before they can use this workflow.";
 pub const ZEN_PROJECT_HELP: &str = "Inherit checks, CI timeout, and protected paths from this project.";
 
 /// The Zen settings picker's help for a workflow with its own `zen:`
