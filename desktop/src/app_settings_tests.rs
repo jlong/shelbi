@@ -1537,8 +1537,8 @@ fn the_workflows_page_lists_the_projects_workflows_and_statuses(cx: &mut TestApp
     let _home = Home::with_project("page-rows", "alpha");
     let mut s = Settings::open_workflows(cx);
     assert!(s.drawn("workflow-row-task") && s.drawn("workflow-row-subtask"));
-    let badge = s.bounds("workflow-default-badge").unwrap();
-    assert!(s.bounds("workflow-row-task").unwrap().contains(&badge.center()), "Task is the default");
+    assert!(s.above("workflow-row-task", "workflow-row-subtask"), "Task, the default, comes first");
+    assert!(s.drawn("workflow-cell-task-workflow-name"));
     for id in ["backlog", "todo", "in-progress", "review", "done", "canceled"] {
         let selector: &'static str = Box::leak(format!("status-row-{id}").into_boxed_str());
         assert!(s.drawn(selector), "{id}");
@@ -1568,13 +1568,13 @@ fn status_edits_save_as_they_are_made(cx: &mut TestAppContext) {
     assert_eq!(config().status("todo").unwrap().name, "Up next");
     assert!(home.read("statuses.yaml").starts_with("## The project's statuses."), "comments kept");
 
-    // Category from the picker.
+    // Category from the picker (a quiet Select: Active is its third).
     s.click("status-category-review");
-    assert!(s.drawn("status-category-menu"));
-    s.click("status-category-review-active");
+    assert!(s.drawn("status-category-review-menu"));
+    s.click("status-category-review-option-2");
     s.saved();
     assert_eq!(config().status("review").unwrap().category, shelbi_core::StatusCategory::Active);
-    assert!(!s.drawn("status-category-menu"));
+    assert!(!s.drawn("status-category-review-menu"));
 
     // Reorder by dropping a row on another's.
     s.update(|_, window, cx| page.update(cx, |p, cx| p.drop_on("canceled", "backlog", window, cx)));
@@ -1586,13 +1586,15 @@ fn status_edits_save_as_they_are_made(cx: &mut TestAppContext) {
     s.saved();
     assert!(config().status("review").is_some());
 
-    // New status: typed into the new row, then deleted.
+    // New status: typed into the draft row (at the table's top), then
+    // deleted.
     s.click("statuses-new");
-    assert!(s.drawn("status-new-name"));
+    assert!(s.drawn("status-draft"));
+    assert!(s.above("status-draft", "status-row-canceled"), "the draft row is the table's first");
     let draft = s.read(|_, cx| page.read(cx).draft_input());
     s.enter_text(draft, "QA");
     assert_eq!(config().status("qa").map(|st| st.name.clone()).as_deref(), Some("QA"));
-    assert!(!s.drawn("status-new-name"), "the new row closes");
+    assert!(!s.drawn("status-draft"), "the new row closes");
     s.click("status-delete-qa");
     s.saved();
     assert!(config().status("qa").is_none());
@@ -1639,6 +1641,7 @@ fn workflow_actions_create_duplicate_default_and_guard_delete(cx: &mut TestAppCo
     assert_eq!(s.read(|_, cx| draft.read(cx).value().to_string()), "task-copy");
     s.enter_text(draft.clone(), "task-copy");
     assert!(config().workflow("task-copy").is_some());
+    assert!(s.edited().is_empty(), "Return in the draft row opens no row's editor");
 
     // New workflow: created, then opened in the editor.
     s.click("workflows-new");
@@ -1649,10 +1652,23 @@ fn workflow_actions_create_duplicate_default_and_guard_delete(cx: &mut TestAppCo
     s.click("workflow-editor-back");
     s.saved();
 
-    // Delete one nothing uses.
+    // Delete one nothing uses: it asks first, and Cancel keeps it.
     s.click("workflow-more-hotfix");
     s.click("workflow-delete-hotfix");
+    assert!(s.drawn("workflow-confirm") && !s.drawn("workflow-menu"));
+    let title = s.read(|_, cx| {
+        page.read(cx).state().confirmation_parts(&crate::views::workflows_state::Edit::DeleteWorkflow { name: "hotfix".into() }).unwrap().0
+    });
+    assert_eq!(title, "Delete hotfix?");
+    s.click("workflow-confirm-cancel");
     s.saved();
+    assert!(!s.drawn("workflow-confirm"));
+    assert!(home.workflows().join("hotfix.yaml").exists(), "Cancel deletes nothing");
+    s.click("workflow-more-hotfix");
+    s.click("workflow-delete-hotfix");
+    s.click("workflow-confirm-confirm");
+    s.saved();
+    assert!(!s.drawn("workflow-confirm"));
     assert!(!home.workflows().join("hotfix.yaml").exists());
 }
 
@@ -2211,7 +2227,7 @@ fn a_linear_managed_catalog_is_read_only_but_its_categories_and_sync_now(cx: &mu
 
     // The category still saves.
     s.click("status-category-review");
-    s.click("status-category-review-active");
+    s.click("status-category-review-option-2");
     s.saved();
     assert_eq!(config().status("review").unwrap().category, shelbi_core::StatusCategory::Active);
     assert!(home.read("statuses.yaml").contains("managed_by: linear"));
@@ -2831,7 +2847,7 @@ fn the_builder_lays_statuses_out_in_the_catalogs_order(cx: &mut TestAppContext) 
     // Review made a Done status: within the category, the catalog's order,
     // Review beside In Progress and Done under it.
     s.click("status-category-review");
-    s.click("status-category-review-done");
+    s.click("status-category-review-option-4");
     s.saved();
     s.click("workflow-edit-task");
     let [_, _, ip, review, done, _] = nodes(&mut s);
@@ -5595,6 +5611,15 @@ fn the_statuses_table_fits_a_narrow_window(cx: &mut TestAppContext) {
     assert!(category.size.width >= px(120.0), "the picker keeps its label: {category:?}");
     let name = s.bounds("status-name-todo").unwrap();
     assert!(name.size.width >= px(100.0), "the name field keeps its room: {name:?}");
+    // Under 640 the Category column wraps under the name as the Select
+    // itself (a control column), not as a line of text.
+    assert!(category.top() >= name.bottom(), "wrapped under the name: {category:?} {name:?}");
+    assert!(s.drawn("status-category-todo-button"));
+    s.click("status-category-todo");
+    assert!(s.drawn("status-category-todo-menu"), "still a working Select");
+    s.click("status-category-todo-option-2");
+    s.saved();
+    assert_eq!(config().status("todo").unwrap().category, shelbi_core::StatusCategory::Active);
 }
 
 #[gpui::test]

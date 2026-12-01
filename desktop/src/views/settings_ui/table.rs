@@ -379,11 +379,19 @@ pub struct RowAction {
     pub open: bool,
     /// Where it paints, for a menu to hang from.
     pub anchor: Option<style::Anchor>,
+    /// Why it can't be used: it stays shown at 40%, this as its tooltip,
+    /// and a click does nothing (Delete status, for a status in use).
+    pub disabled: Option<SharedString>,
 }
 
 impl RowAction {
     pub fn new(id: &'static str, icon: Icon, tooltip: impl Into<SharedString>, label: impl Into<SharedString>) -> Self {
-        RowAction { id, icon, tooltip: tooltip.into(), label: label.into(), open: false, anchor: None }
+        RowAction { id, icon, tooltip: tooltip.into(), label: label.into(), open: false, anchor: None, disabled: None }
+    }
+
+    /// Dimmed, `why` as its tooltip; a click does nothing.
+    pub fn disabled(self, why: impl Into<SharedString>) -> Self {
+        RowAction { disabled: Some(why.into()), ..self }
     }
 
     pub fn open(self, open: bool) -> Self {
@@ -646,8 +654,13 @@ impl TableState {
         self.shown.iter().position(|r| &r.id == id)
     }
 
-    /// The rows' keys.
+    /// The rows' keys: only while the rows hold the focus themselves, not a
+    /// control inside them (a draft row's field, a quiet name field or
+    /// Select), whose Return and typing are its own.
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.body.is_focused(window) {
+            return;
+        }
         let stroke = &event.keystroke;
         let m = stroke.modifiers;
         let row = self.selected_ix().and_then(|i| self.shown.get(i).cloned());
@@ -1383,16 +1396,22 @@ fn render_actions(
         let state = state.clone();
         let row = row.clone();
         let which = action.id;
-        style::icon_button(id, action.icon, IconButtonSize::Small, action.open, theme)
+        let button = style::icon_button(id, action.icon, IconButtonSize::Small, action.open, theme)
             .role(Role::Button)
             .aria_label(action.label.clone())
-            .tooltip(style::tooltip(action.tooltip.clone()))
-            .when_some(action.anchor.as_ref(), |d, anchor| d.child(style::anchor_probe(anchor)))
-            .on_click(move |_: &ClickEvent, _, cx| {
+            .when_some(action.anchor.as_ref(), |d, anchor| d.child(style::anchor_probe(anchor)));
+        match action.disabled {
+            Some(why) => button
+                .opacity(super::DISABLED_OPACITY)
+                .cursor_default()
+                .tooltip(style::tooltip(why))
+                .on_click(|_: &ClickEvent, _, cx| cx.stop_propagation()),
+            None => button.tooltip(style::tooltip(action.tooltip.clone())).on_click(move |_: &ClickEvent, _, cx| {
                 cx.stop_propagation();
                 let event = TableEvent::Action { row: row.clone(), action: which };
                 state.update(cx, |_, cx| cx.emit(event));
-            })
+            }),
+        }
     });
     let key = SharedString::from(format!("{}-actions-{}", layout.id, row));
     let selector = key.clone();

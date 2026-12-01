@@ -3075,25 +3075,72 @@ impl Run {
     /// written for this screen only: the other screens keep the built-in
     /// workflow.
     fn settings_workflows(&mut self) {
-        use crate::views::settings_nav::SettingsPage;
+        self.settings_workflows_with(true);
+    }
+
+    /// [`Self::settings_workflows`]'s fixture around the page's frames
+    /// ([`Self::workflows_page`]), and the editor's (`editors`).
+    /// `SHELBI_VISUAL_ONLY=workflows` renders just the page's, and the
+    /// managed catalog's ([`Self::settings_statuses_managed`]).
+    fn settings_workflows_with(&mut self, editors: bool) {
         let workflows = shelbi_state::workflows_dir(PROJECT).expect("the workflows directory");
         let project_dir = workflows.parent().expect("the project directory").to_path_buf();
         let agents = project_dir.join("agents");
         let had_agents = agents.exists();
         crate::views::workflows_state::fixture::write(&project_dir);
-        let handle = self.open();
-        handle
-            .update(&mut self.cx, |w, window, cx| {
-                w.offscreen_open_settings(SettingsPage::Workflows, window, cx)
-            })
-            .unwrap();
-        self.settle(handle);
-        self.save(handle, "settings-workflows");
-        self.workflow_builder();
-        self.workflow_form();
+        self.workflows_page();
+        if editors {
+            self.workflow_builder();
+            self.workflow_form();
+        }
         let _ = std::fs::remove_dir_all(&workflows);
         if !had_agents {
             let _ = std::fs::remove_dir_all(&agents);
+        }
+    }
+
+    /// Settings ▸ Workflows' frames (settings-redesign c14), over the
+    /// fixture's workflows: the page (`settings-workflows`), a workflow's ⋮
+    /// (`state-workflows-menu`), the header's ⋯ (`state-workflows-page-menu`),
+    /// the draft rows (`state-workflows-draft`, `state-statuses-draft`) and
+    /// Delete workflow's confirm (`state-workflows-delete`).
+    fn workflows_page(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        for screen in [
+            "settings-workflows",
+            "state-workflows-menu",
+            "state-workflows-page-menu",
+            "state-workflows-draft",
+            "state-statuses-draft",
+            "state-workflows-delete",
+        ] {
+            let handle = self.open();
+            handle
+                .update(&mut self.cx, |w, window, cx| {
+                    w.offscreen_open_settings(SettingsPage::Workflows, window, cx)
+                })
+                .unwrap();
+            self.settle(handle);
+            let page = handle
+                .update(&mut self.cx, |w, _, cx| w.offscreen_settings().map(|v| v.read(cx).workflows()))
+                .unwrap()
+                .expect("Settings is open");
+            let loaded = page.read_with(&self.cx, |p, _| p.state().config().is_some());
+            self.expect(&format!("{screen}: the workflows read"), loaded);
+            handle
+                .update(&mut self.cx, |_, window, cx| {
+                    page.update(cx, |p, cx| match screen {
+                        "state-workflows-menu" => p.offscreen_open_menu("subtask", cx),
+                        "state-workflows-page-menu" => p.offscreen_open_page_menu(cx),
+                        "state-workflows-draft" => p.offscreen_draft(false, window, cx),
+                        "state-statuses-draft" => p.offscreen_draft(true, window, cx),
+                        "state-workflows-delete" => p.offscreen_confirm_delete("subtask", window, cx),
+                        _ => {}
+                    })
+                })
+                .unwrap();
+            self.settle(handle);
+            self.save(handle, screen);
         }
     }
 
@@ -4772,7 +4819,14 @@ impl Run {
             self.save(handle, screen);
         }
 
-        // Settings ▸ Workflows over a catalog Linear manages.
+        self.settings_statuses_managed();
+    }
+
+    /// Settings ▸ Workflows over a catalog Linear manages, after a Sync now
+    /// (`settings-statuses-managed`).
+    fn settings_statuses_managed(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        use shelbi_app::tracker_connect::StatusSync;
         let workflows = shelbi_state::workflows_dir(PROJECT).expect("the workflows directory");
         let project_dir = workflows.parent().expect("the project directory").to_path_buf();
         let agents = project_dir.join("agents");
@@ -5266,6 +5320,12 @@ impl Run {
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "sidebar") {
             // Just the sidebar's and the tab bar's states.
             self.sidebar_states(&orch);
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "workflows") {
+            self.settings_workflows_with(false);
+            self.settings_statuses_managed();
             return;
         }
 

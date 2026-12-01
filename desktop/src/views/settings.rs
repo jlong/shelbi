@@ -90,7 +90,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    div, point, prelude::*, px, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Image,
+    div, prelude::*, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Image,
     PathPromptOptions, ScrollHandle, SharedString, Subscription, Window,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -448,11 +448,8 @@ pub struct SettingsView {
     /// The Add machine / Configure machine dialog while it's open, and what
     /// had the keyboard before it (it gets it back).
     machine_form: Option<OpenForm>,
-    /// The page's scroll, and whether to bring the Workflows page's
-    /// Statuses into view once it has drawn (the editor's Manage project
-    /// statuses).
+    /// The page's scroll.
     scroll: ScrollHandle,
-    scroll_to_statuses: bool,
     /// False until the config has been read, so an early blur can't save
     /// blank values over it.
     loaded: bool,
@@ -629,7 +626,6 @@ impl SettingsView {
             docs,
             machine_form: None,
             scroll: ScrollHandle::new(),
-            scroll_to_statuses: false,
             loaded: false,
             theme_track: SlideTrack::shared(),
             scrollbar_track: SlideTrack::shared(),
@@ -714,7 +710,7 @@ impl SettingsView {
     #[cfg(any(test, feature = "visual-check"))]
     pub(crate) fn offscreen_scroll_to_end(&mut self, cx: &mut Context<Self>) {
         let max = self.scroll.max_offset();
-        self.scroll.set_offset(gpui::point(px(0.0), -max.y));
+        self.scroll.set_offset(gpui::point(gpui::px(0.0), -max.y));
         cx.notify();
     }
 
@@ -958,25 +954,11 @@ impl SettingsView {
                 p.load(window, cx);
             }
             p.forget_statuses_bounds();
+            if to_statuses {
+                p.scroll_to_statuses(cx);
+            }
         });
-        self.scroll_to_statuses = to_statuses;
         cx.emit(SettingsEvent::EditorClosed);
-        cx.notify();
-    }
-
-    /// Scroll the Workflows page's Statuses to the top once it has drawn.
-    fn bring_statuses_into_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(section) = self.workflows.read(cx).statuses_bounds() else {
-            // Not drawn yet: try again on the next frame.
-            cx.on_next_frame(window, |_, _, cx| cx.notify());
-            return;
-        };
-        self.scroll_to_statuses = false;
-        let top = self.scroll.bounds().top() + px(32.0);
-        let offset = self.scroll.offset();
-        let max = self.scroll.max_offset().y;
-        let y = (offset.y - (section.top() - top)).min(px(0.0)).max(-max);
-        self.scroll.set_offset(point(offset.x, y));
         cx.notify();
     }
 
@@ -1743,7 +1725,7 @@ impl SettingsView {
     /// (`--visual-views`).
     pub(crate) fn offscreen_open_tool_menu(&mut self, setting: ToolSetting, window: &mut Window, cx: &mut Context<Self>) {
         self.show_page(SettingsPage::General, cx);
-        self.scroll.set_offset(point(px(0.0), px(-10_000.0)));
+        self.scroll.set_offset(gpui::point(gpui::px(0.0), gpui::px(-10_000.0)));
         self.tool_select(setting).update(cx, |s, cx| s.open(window, cx));
     }
 
@@ -1807,9 +1789,6 @@ impl Render for SettingsView {
         }
         if let Some((editor, _)) = &self.agent_editor {
             return div().size_full().child(editor.clone()).into_any_element();
-        }
-        if self.scroll_to_statuses && self.page == SettingsPage::Workflows {
-            self.bring_statuses_into_view(window, cx);
         }
         // The segmented controls' selections slide to a new choice.
         let now = Instant::now();
@@ -1887,8 +1866,9 @@ impl Render for SettingsView {
             // The Keybindings page is on the Settings scaffold, which lays
             // out and scrolls its own column (and pins its search row).
             SettingsPage::Keybindings => page.p_0().overflow_hidden().child(self.keybindings.clone()),
-            // The Workflows frame (2301:5824): the page scrolls.
-            SettingsPage::Workflows => page.child(self.workflows.clone()),
+            // On the Settings scaffold, which lays out and scrolls its own
+            // column (and brings Statuses into view itself).
+            SettingsPage::Workflows => page.p_0().overflow_hidden().child(self.workflows.clone()),
             // The Agents page is on the Settings scaffold, which lays out
             // and scrolls its own column.
             SettingsPage::Agents => page.p_0().overflow_hidden().child(self.agents.clone()),
