@@ -37,6 +37,7 @@ pub mod load;
 pub mod machine;
 pub mod machine_readiness;
 pub mod machines_model;
+pub mod merge_conflict;
 pub mod migration;
 pub mod mutate;
 mod opencode_inbox;

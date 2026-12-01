@@ -259,9 +259,25 @@ pub fn run_gated_merge(
         Ok(None) => Ok(None),
         Err(e) => {
             let detail = e.to_string();
-            if let Err(ev) =
-                shelbi_state::append_merge_event(&task.id, workspace_label, &base, "failed", &detail)
-            {
+            // A rebase conflict gets its own matchable `reason=` here too, so
+            // the line reads the same whichever path hit it.
+            let logged = match crate::merge_conflict::RebaseConflict::from_error(&e) {
+                Some(c) => shelbi_state::append_merge_conflict_event(
+                    &task.id,
+                    workspace_label,
+                    &c.parent,
+                    c.parent_tip.as_deref(),
+                    &detail,
+                ),
+                None => shelbi_state::append_merge_event(
+                    &task.id,
+                    workspace_label,
+                    &base,
+                    "failed",
+                    &detail,
+                ),
+            };
+            if let Err(ev) = logged {
                 tracing::warn!(task = %task.id, error = %ev, "append_merge_event (failed) failed");
             }
             Err(e)

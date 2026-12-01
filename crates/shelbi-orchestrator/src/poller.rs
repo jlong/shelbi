@@ -3318,6 +3318,26 @@ pub(crate) fn maybe_apply_ready_handoff(
                         tracing::info!(workspace = %workspace.name, task = %task_id, base = %merge_base, detail = %detail, "ready-handoff merge landed");
                     }
                     Err(e) => {
+                        // The parent moved under the subtask (a sibling merged)
+                        // and the branch no longer rebases onto it cleanly. No
+                        // retry fixes that; only the worker can. Hand the task
+                        // back to it rather than retrying every tick.
+                        if let Some(conflict) =
+                            crate::merge_conflict::RebaseConflict::from_error(&e)
+                        {
+                            crate::merge_conflict::hand_back(
+                                project,
+                                workspace,
+                                machine,
+                                host,
+                                addr,
+                                &marker,
+                                &task_id,
+                                &conflict,
+                                &e.to_string(),
+                            );
+                            return;
+                        }
                         // Merge failed: leave the task in-progress and the
                         // marker in place so a transient failure (e.g. a
                         // concurrent non-fast-forward push race) retries next
@@ -13106,6 +13126,239 @@ transitions:
                 && l.contains(" in_progress -> done ")),
             "no done transition must be logged when the merge failed; log: {log:?}"
         );
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A subtask whose parent moved under it: `feature/x` is on origin, the
+    /// worker's `subtask/subtask-a` was cut from it and edits `shared.txt`,
+    /// then a sibling's change to the same line lands on `origin/feature/x`.
+    /// Rebasing the subtask onto its parent now conflicts. Returns the
+    /// project, the bare origin, the worker's worktree and the sibling tip.
+    fn conflicting_subtask_fixture(
+        home: &std::path::Path,
+    ) -> (Project, std::path::PathBuf, std::path::PathBuf, String) {
+        let work_dir = home.join("repo");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        assert!(git_in(&work_dir, &["init", "-q", "-b", "main"]).status.success());
+        assert!(git_in(&work_dir, &["config", "user.email", "test@shelbi.local"]).status.success());
+        assert!(git_in(&work_dir, &["config", "user.name", "Shelbi Test"]).status.success());
+        std::fs::write(work_dir.join("shared.txt"), "base\n").unwrap();
+        assert!(git_in(&work_dir, &["add", "shared.txt"]).status.success());
+        assert!(git_in(&work_dir, &["commit", "-q", "-m", "init"]).status.success());
+        let bare = home.join("origin.git");
+        assert!(std::process::Command::new("git")
+            .args(["init", "-q", "--bare", "-b", "main"])
+            .arg(&bare)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let bare_str = bare.to_string_lossy().into_owned();
+        assert!(git_in(&work_dir, &["remote", "add", "origin", &bare_str]).status.success());
+        assert!(git_in(&work_dir, &["push", "-q", "-u", "origin", "main"]).status.success());
+        assert!(git_in(&work_dir, &["checkout", "-q", "-b", "feature/x", "main"]).status.success());
+        assert!(git_in(&work_dir, &["push", "-q", "-u", "origin", "feature/x"]).status.success());
+
+        let project = local_project(&work_dir);
+        let wt = crate::workspace::workspace_worktree(&project.machines[0], &project.workspaces[0]);
+        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        assert!(git_in(
+            &work_dir,
+            &["worktree", "add", "-q", "-b", "subtask/subtask-a", wt.to_str().unwrap(), "feature/x"],
+        )
+        .status
+        .success());
+        std::fs::write(wt.join("shared.txt"), "subtask a\n").unwrap();
+        assert!(git_in(&wt, &["commit", "-q", "-am", "task work"]).status.success());
+
+        // A sibling merges into the parent after the subtask last rebased.
+        std::fs::write(work_dir.join("shared.txt"), "sibling\n").unwrap();
+        assert!(git_in(&work_dir, &["commit", "-q", "-am", "sibling work"]).status.success());
+        assert!(git_in(&work_dir, &["push", "-q", "origin", "feature/x"]).status.success());
+        assert!(git_in(&work_dir, &["checkout", "-q", "main"]).status.success());
+        let sibling_tip = String::from_utf8_lossy(&git_in(&bare, &["rev-parse", "feature/x"]).stdout)
+            .trim()
+            .to_string();
+
+        write_project_workflow(
+            "subtask",
+            r#"
+name: subtask
+git:
+  base_branch: feature/x
+  merge_strategy: squash
+statuses:
+  - { id: todo,        owner: agent, agent: orchestrator }
+  - { id: in-progress, owner: agent, agent: developer    }
+  - { id: done,        owner: user }
+transitions:
+  - { from: todo, to: in-progress }
+  - { from: in-progress, to: done, actions: [merge, delete_branch] }
+"#,
+        );
+        let mut task = in_progress_task("subtask-a", "alpha");
+        task.workflow = Some("subtask".into());
+        task.branch = Some("subtask/subtask-a".into());
+        shelbi_state::save_task("demo", &task, "body").unwrap();
+        (project, bare, wt, sibling_tip)
+    }
+
+    fn fresh_test_home(tag: &str) -> std::path::PathBuf {
+        let home = std::env::temp_dir().join(format!(
+            "shelbi-poller-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+        home
+    }
+
+    fn run_ready_handoff(project: &Project) {
+        maybe_apply_ready_handoff(
+            project,
+            &project.workspaces[0],
+            &project.machines[0],
+            &Host::Local,
+            &SessionTarget::slot("s", "w"),
+        );
+    }
+
+    #[test]
+    fn subtask_rebase_conflict_prompts_the_worker_and_merges_once_it_hands_off_again() {
+        // Criterion: a subtask merge that fails on `rebase_conflict` sends the
+        // worker a directive naming the parent and its new tip, the
+        // orchestrator gets a matchable event, and writing the ready marker
+        // again after a manual rebase merges normally.
+        if !git_available() {
+            eprintln!("skipping: git not on PATH");
+            return;
+        }
+        let _g = crate::test_lock::acquire();
+        let home = fresh_test_home("rebase-conflict");
+        std::env::set_var("SHELBI_HOME", &home);
+        let (project, bare, wt, sibling_tip) = conflicting_subtask_fixture(&home);
+
+        let prev = install_gh_stub_no_pr(&home);
+        // The worker's session is up (idle at its prompt): it gets a prompt.
+        crate::workspace::set_test_pane_liveness(Some(Liveness::Alive));
+        crate::merge_conflict::test_prompts::capture();
+        let marker = write_marker(&project, "subtask-a\n");
+        run_ready_handoff(&project);
+        let prompts = crate::merge_conflict::test_prompts::take();
+        crate::workspace::set_test_pane_liveness(None);
+
+        assert_eq!(
+            shelbi_state::load_task("demo", "subtask-a").unwrap().task.column,
+            Column::in_progress(),
+            "a conflicted merge must leave the task in progress",
+        );
+        assert!(
+            !marker.exists(),
+            "the marker is cleared so the hub stops retrying while the worker rebases",
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&git_in(&bare, &["rev-parse", "feature/x"]).stdout).trim(),
+            sibling_tip,
+            "the parent must not move on a refused merge",
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&git_in(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]).stdout)
+                .trim(),
+            "subtask/subtask-a",
+            "the worktree is back on the task branch for the worker",
+        );
+
+        assert_eq!(prompts.len(), 1, "exactly one directive: {prompts:?}");
+        let (ws, body) = &prompts[0];
+        assert_eq!(ws, "alpha");
+        for needle in [
+            "`feature/x` moved to",
+            &sibling_tip[..12],
+            "git rebase origin/feature/x",
+            "resolve the conflicts",
+            "git push --force-with-lease origin subtask/subtask-a",
+            &marker.to_string_lossy(),
+        ] {
+            assert!(body.contains(needle), "directive missing {needle:?}: {body}");
+        }
+        // A live worker is prompted, not also queued on the message log.
+        assert!(!wt.join(".shelbi/messages/subtask-a.log").exists());
+
+        let log = std::fs::read_to_string(shelbi_state::events_log_path().unwrap()).unwrap();
+        assert!(
+            log.lines().any(|l| l.contains(" merge task=subtask-a ")
+                && l.contains(" base=feature/x ")
+                && l.contains(" status=failed reason=rebase_conflict ")
+                && l.contains(&format!(" tip={sibling_tip} "))),
+            "a matchable rebase_conflict merge event must be emitted; log: {log:?}"
+        );
+
+        // The worker does what it was told: rebase, resolve, push, hand off.
+        assert!(git_in(&wt, &["fetch", "-q", "origin"]).status.success());
+        assert!(!git_in(&wt, &["rebase", "origin/feature/x"]).status.success());
+        std::fs::write(wt.join("shared.txt"), "sibling\nsubtask a\n").unwrap();
+        assert!(git_in(&wt, &["add", "shared.txt"]).status.success());
+        assert!(git_in(&wt, &["-c", "core.editor=true", "rebase", "--continue"]).status.success());
+        assert!(git_in(
+            &wt,
+            &["push", "-q", "--force-with-lease", "origin", "subtask/subtask-a"],
+        )
+        .status
+        .success());
+        let marker = write_marker(&project, "subtask-a\n");
+        run_ready_handoff(&project);
+        restore_home_shell(prev);
+
+        assert_eq!(
+            shelbi_state::load_task("demo", "subtask-a").unwrap().task.column,
+            Column::done(),
+            "the second handoff merges normally",
+        );
+        assert!(!marker.exists());
+        let merged = String::from_utf8_lossy(&git_in(&bare, &["show", "feature/x:shared.txt"]).stdout)
+            .to_string();
+        assert_eq!(merged, "sibling\nsubtask a\n", "the resolution lands on the parent");
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn subtask_rebase_conflict_without_a_live_session_queues_the_directive() {
+        // No session to type into: the directive goes on the worker's durable
+        // message log, which it reads when it resumes.
+        if !git_available() {
+            eprintln!("skipping: git not on PATH");
+            return;
+        }
+        let _g = crate::test_lock::acquire();
+        let home = fresh_test_home("rebase-conflict-queued");
+        std::env::set_var("SHELBI_HOME", &home);
+        let (project, _bare, wt, _sibling_tip) = conflicting_subtask_fixture(&home);
+
+        let prev = install_gh_stub_no_pr(&home);
+        crate::workspace::set_test_pane_liveness(Some(Liveness::Dead));
+        crate::merge_conflict::test_prompts::capture();
+        let marker = write_marker(&project, "subtask-a\n");
+        run_ready_handoff(&project);
+        let prompts = crate::merge_conflict::test_prompts::take();
+        crate::workspace::set_test_pane_liveness(None);
+        restore_home_shell(prev);
+
+        assert!(prompts.is_empty(), "no session to prompt: {prompts:?}");
+        assert!(!marker.exists());
+        let messages =
+            std::fs::read_to_string(wt.join(".shelbi/messages/subtask-a.log")).unwrap();
+        let line: serde_json::Value =
+            serde_json::from_str(messages.lines().next().unwrap()).unwrap();
+        assert_eq!(line["kind"], "directive");
+        let body = line["body"].as_str().unwrap();
+        assert!(body.contains("git rebase origin/feature/x"), "{body}");
 
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&home);
