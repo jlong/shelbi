@@ -1,10 +1,11 @@
-//! Settings ▸ Properties (`settings-properties-page`): the project YAML's own
+//! Settings ▸ Project (`settings-properties-page`, named Properties until
+//! `settings-project-rename`): the project YAML's own
 //! settings, over the shared
 //! [`PropertiesForm`](shelbi_app::settings::properties::PropertiesForm) the
 //! desktop app's page draws too.
 //!
 //! ```text
-//!  Properties
+//!  Project
 //!  Settings for this project, stored in ~/.shelbi/projects/shelbi.yaml.
 //!
 //!  Name

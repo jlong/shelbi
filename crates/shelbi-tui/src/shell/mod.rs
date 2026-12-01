@@ -13367,7 +13367,7 @@ mod tests {
         assert_eq!(*restarts.lock().unwrap(), vec!["proj".to_string()]);
     }
 
-    // --- Settings ▸ Properties (settings-properties-page), through the real event path --
+    // --- Settings ▸ Project (settings-properties-page), through the real event path --
 
     #[test]
     fn the_properties_page_edits_the_project_yaml_and_refuses_bad_values() {
@@ -13389,7 +13389,7 @@ mod tests {
         draw_frame(&mut term, &mut st).unwrap();
         let text = screen_text(&term);
         for want in [
-            "Properties",
+            "Project",
             "Settings for this project, stored in",
             "Name",
             "My project",

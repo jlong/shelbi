@@ -9,7 +9,7 @@
 //! each with its ⌃N. The Global section (General, Keybindings, Terminal:
 //! this Mac's `config.yaml` and `keys.yaml`), then the project section,
 //! headed by the shown project's name (the tab bar switches projects, and a
-//! switch reopens Settings on the new project): Properties, Orchestrator,
+//! switch reopens Settings on the new project): Project, Orchestrator,
 //! Agents, Issues, Documentation, Workflows and Workspaces (the tenth page,
 //! so it has no ⌃N). Both headers share one quiet style, and a 24pt gap
 //! separates the sections, with no divider. No footer: no Zen pill and no
@@ -49,7 +49,7 @@ impl PageLook for SettingsPage {
             SettingsPage::Workflows => icons::VIEW_COLUMNS,
             SettingsPage::Agents => icons::ROBOT,
             SettingsPage::Orchestrator => icons::CHAT_BUBBLE_OVAL_LEFT_ELLIPSIS,
-            SettingsPage::Properties => icons::ADJUSTMENTS_HORIZONTAL,
+            SettingsPage::Properties => icons::FOLDER,
             // The sidebar's Issues view's stack.
             SettingsPage::Issues => icons::RECTANGLE_STACK,
             SettingsPage::Docs => icons::BOOK_OPEN,
@@ -251,13 +251,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_page_has_its_own_icon_and_selector() {
+    fn every_page_has_its_own_selector_and_icon_but_project_shares_the_folder() {
         let all: Vec<_> = shelbi_app::settings::pages().collect();
         let selectors: std::collections::HashSet<_> = all.iter().map(|p| p.selector()).collect();
         assert_eq!(selectors.len(), all.len());
-        let icons: Vec<String> = all.iter().map(|p| format!("{:?}", p.icon())).collect();
+        // Project (`settings-project-rename`) took the folder Workspaces
+        // already draws, until Workspaces gets an icon of its own: the one
+        // pair that may share.
+        let icons: Vec<String> = all
+            .iter()
+            .filter(|p| **p != SettingsPage::Workspaces)
+            .map(|p| format!("{:?}", p.icon()))
+            .collect();
         let distinct: std::collections::HashSet<_> = icons.iter().collect();
-        assert_eq!(distinct.len(), all.len());
+        assert_eq!(distinct.len(), all.len() - 1);
         // This client offers every page, numbered ⌃1 to ⌃9 in sidebar order
         // (the tenth has no number).
         assert_eq!(SettingsNav::default().available(), shelbi_app::settings::PageSet::ALL);
@@ -265,8 +272,8 @@ mod tests {
             all.iter().map(|p| p.shortcut()).collect::<Vec<_>>(),
             [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Some).into_iter().chain([None]).collect::<Vec<_>>()
         );
-        // The redesign's icons: Properties' sliders, Agents' robot (John's drawing).
-        assert_eq!(SettingsPage::Properties.icon(), icons::ADJUSTMENTS_HORIZONTAL);
+        // The redesign's icons: Project's folder, Agents' robot (John's drawing).
+        assert_eq!(SettingsPage::Properties.icon(), icons::FOLDER);
         assert_eq!(SettingsPage::Agents.icon(), icons::ROBOT);
         assert_eq!(SettingsPage::Orchestrator.icon(), icons::CHAT_BUBBLE_OVAL_LEFT_ELLIPSIS);
         assert_eq!(SettingsPage::Workspaces.icon(), icons::FOLDER);

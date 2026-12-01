@@ -259,7 +259,7 @@ fn up_down_and_enter_walk_the_settings_rows(cx: &mut TestAppContext) {
     assert_eq!(
         s.selected_row(),
         Some(SettingsPage::Properties),
-        "it crosses into the project section, Properties first"
+        "it crosses into the project section, Project first"
     );
     for page in [
         SettingsPage::Orchestrator,
@@ -1983,7 +1983,7 @@ fn the_docs_page_sets_up_the_docs_and_saves_its_block(cx: &mut TestAppContext) {
     assert_eq!(asked.lock().unwrap().first(), Some(&DocsRequest::Sync(SyncOp::Now)));
 }
 
-// ---- Settings ▸ Properties (`settings-properties-page`) ---------------------
+// ---- Settings ▸ Project (`settings-properties-page`) ---------------------
 
 use crate::views::properties::{text_selector, PropertiesPage};
 use shelbi_app::settings::properties::Text;

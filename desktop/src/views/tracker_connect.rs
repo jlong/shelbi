@@ -12,7 +12,7 @@
 //! flow asks for off the UI thread through the project's
 //! [`TrackerService`]: this machine's, or the far daemon's
 //! (`far::Request::ConnectTracker` / `Linear`) for a project on another
-//! machine, as Settings ▸ Properties does. The project's current connection
+//! machine, as Settings ▸ Project does. The project's current connection
 //! is read through the window's [`ProjectHandle`] source the same way.
 //!
 //! ```text

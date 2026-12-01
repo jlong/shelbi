@@ -1,13 +1,14 @@
-//! Settings ▸ Properties (`settings-properties-page`, redesigned in
-//! `settings-redesign-c08`): the project YAML's own settings, over the shared
+//! Settings ▸ Project (`settings-properties-page`, redesigned in
+//! `settings-redesign-c08`, named Properties until `settings-project-rename`): the project YAML's own settings, over the shared
 //! [`PropertiesForm`](shelbi_app::settings::properties::PropertiesForm) the
 //! TUI's page draws too, on the Settings scaffold (`settings_ui`).
 //!
 //! ```text
 //!  My project                                                    ✓ Saved   ⋯
-//!  Properties
-//!
 //!  Project
+//!  Name, repository and defaults for this project.
+//!
+//!  Details
 //!  ┌──────────────────────────────────────────────────────────────────────────┐
 //!  │ Name                                          [ Shelbi                 ] │
 //!  │ Renaming keeps the project's ID.                                         │
@@ -54,8 +55,8 @@ use gpui::{
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use shelbi_app::settings::orchestrator::SaveStatus;
 use shelbi_app::settings::properties::{
-    self as props, PropertiesForm, Text, DEFAULT_WORKFLOW_HELP, DEFAULT_WORKFLOW_LABEL, POLLING_SECTION,
-    PROJECT_SECTION, SECONDS_UNIT, TITLE,
+    self as props, PropertiesForm, Text, DEFAULT_WORKFLOW_HELP, DEFAULT_WORKFLOW_LABEL, DESCRIPTION, DETAILS_SECTION,
+    POLLING_SECTION, SECONDS_UNIT, TITLE,
 };
 use shelbi_app::settings::tracker::UNREADABLE;
 use shelbi_app::source::{ProjectHandle, ProjectLink};
@@ -621,7 +622,9 @@ impl Render for PropertiesPage {
         if std::mem::take(&mut self.reload) {
             self.load(window, cx);
         }
-        let mut page = ui::page("settings-properties", self.eyebrow(), TITLE, &theme).save_indicator(self.save.clone());
+        let mut page = ui::page("settings-properties", self.eyebrow(), TITLE, &theme)
+            .description(DESCRIPTION)
+            .save_indicator(self.save.clone());
         if let Some(menu) = self.menu.render("settings-properties", "settings-properties-menu-panel", &self.handle.link, &theme, cx, |p: &mut Self| &mut p.menu) {
             page = page.menu(menu);
         }
@@ -633,7 +636,7 @@ impl Render for PropertiesPage {
             .child(self.workflow_row(&theme));
         let polling = ui::card("properties-polling-card", &theme)
             .children([Text::PollInterval, Text::ReconcileInterval].map(|t| self.text_row(t, &theme, window, cx)));
-        page.child(ui::section("properties-project", &theme).title(PROJECT_SECTION).child(project))
+        page.child(ui::section("properties-project", &theme).title(DETAILS_SECTION).child(project))
             .child(ui::section("properties-polling", &theme).title(POLLING_SECTION).child(polling))
     }
 }

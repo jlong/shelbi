@@ -313,7 +313,8 @@ paths on every `cargo test`.
   daemon runs as `shelbi reload` replaces the orchestrator (handoff, then a
   fresh session, workers left running). The TUI picks with Enter or ←/→ on
   a radio row and draws the note beside the button; the desktop clicks.
-- **Settings ▸ Properties** (`settings-properties-page`): both clients draw
+- **Settings ▸ Project** (`settings-properties-page`; named Properties
+  until `settings-project-rename`): both clients draw
   the page over one form (`shelbi_app::settings::properties`: Name,
   Repository, Default branch, Default workflow, and Advanced's two
   intervals, with each field's help,
@@ -330,7 +331,7 @@ paths on every `cargo test`.
   three boards (Local board, GitHub Issues, Linear), the GitHub repo or the
   Linear key, team and filters, the agent rules for an external tracker,
   and Cancel / Connect (Switch anyway after a refusal). It sits between
-  Agents and Workflows, so the project pages number Properties ⌃4 through
+  Agents and Workflows, so the project pages number Project ⌃4 through
   Workspaces ⌃9. Nothing is written until Connect; the page reads the
   project again on every visit and after a connection lands. The board's
   ⋮ ▸ Settings opens it in the desktop app; the TUI opens it for Connect to
