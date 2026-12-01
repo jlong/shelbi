@@ -56,7 +56,7 @@ use std::sync::Arc;
 
 use gpui::{
     deferred, div, point, prelude::*, px, AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
-    Focusable, FontWeight, KeyDownEvent, MouseDownEvent, Role, ScrollHandle, SharedString, Stateful, Subscription,
+    Focusable, KeyDownEvent, MouseDownEvent, Role, ScrollHandle, SharedString, Stateful, Subscription,
     Window,
 };
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
@@ -74,11 +74,10 @@ use super::workflows_state::{
     category_help, category_label, commit, prepare_statuses_yaml, prepare_workflow_yaml, Committed, Draft, Edit,
     Target, WorkflowsState, CATEGORIES, STATUSES_HELP, SYNCING, SYNC_NOW, WORKFLOWS_HELP,
 };
-use crate::assets::{heroicon, icons, Icon};
+use crate::assets::{icons, Icon};
 use crate::elements::controls;
 use crate::elements::placed::placed;
 use crate::elements::select::{Leading, Search, Select, SelectEvent, SelectGroup, SelectOption, SelectWidth};
-use crate::theme::motion::fill_layer;
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
 
@@ -148,6 +147,9 @@ pub struct WorkflowsPage {
     state: WorkflowsState,
     /// The window's project, read through its source.
     source: Arc<dyn ProjectSource>,
+    /// The project's display name for the eyebrow, as the settings sidebar
+    /// shows it (`None` until read: the ID stands in).
+    project_label: Option<String>,
     /// The window's project, saved through it (wherever it lives).
     handle: ProjectHandle,
     workflows: Entity<TableState>,
@@ -210,6 +212,7 @@ impl WorkflowsPage {
         let mut page = WorkflowsPage {
             state: WorkflowsState::new(project),
             source: handle.source.clone(),
+            project_label: None,
             handle: handle.clone(),
             workflows,
             statuses,
@@ -240,10 +243,16 @@ impl WorkflowsPage {
     /// up hand edits) and show it.
     pub fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let source = self.source.clone();
-        let read = cx.background_executor().spawn(async move { source.workflow_config() });
+        let read = cx.background_executor().spawn(async move {
+            let label = source.config_skeleton().map(|m| m.project_label);
+            (source.workflow_config(), label)
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let config = read.await;
+            let (config, label) = read.await;
             this.update_in(cx, |this, window, cx| {
+                if label.is_some() {
+                    this.project_label = label;
+                }
                 if this.state.saving() {
                     // A save in flight lands its own fresh model.
                     return;
@@ -1296,7 +1305,7 @@ impl Render for WorkflowsPage {
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_menu(Menu::Page, cx)))
         });
         let host = self.source.key().host().map(str::to_string);
-        let eyebrow = ui::eyebrow(self.state.project(), host.as_deref());
+        let eyebrow = ui::eyebrow(self.project_label.as_deref().unwrap_or(self.state.project()), host.as_deref());
         let menu = self.menu.clone().and_then(|m| self.render_menu(&m, &theme, cx));
         let confirm = self.confirm.clone().map(|name| self.render_confirm(&name, &theme, cx));
         let callouts = self.callouts(&theme, cx);
@@ -1323,166 +1332,7 @@ impl Render for WorkflowsPage {
     }
 }
 
-// ---- The page's old table kit ----------------------------------------------
-//
-// Settings ▸ Workflows, Agents and Workspaces moved to the Settings table
-// (`settings_ui::table`); the redesign's cleanup chunk (c16) deletes these
-// once nothing uses them.
-
-/// The page's titles: `Desktop/Heading`, 18 / 28 semibold.
-#[allow(dead_code)]
-const TITLE_SIZE: f32 = 18.0;
-/// A row's 24pt icon buttons (edit, ⋮, delete).
-#[allow(dead_code)]
-pub(super) const ROW_BUTTON: f32 = 24.0;
-/// A menu's gap under its button.
-#[allow(dead_code)]
-pub(super) const MENU_GAP: f32 = 6.0;
-
-/// A section's header (`Header`, 2301:5824): the title and its buttons, the
-/// helper under them.
-#[allow(dead_code)]
-pub(super) fn section_header(title: &'static str, help: &'static str, buttons: Vec<AnyElement>, theme: &Theme) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .gap(px(6.0))
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .type_style(Type::Heading)
-                        .text_size(px(TITLE_SIZE))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.text_loud)
-                        .child(title),
-                )
-                .children(buttons),
-        )
-        .child(div().type_style(Type::Small).text_color(theme.form_hint).child(help))
-}
-
-/// A bordered table (`Workflow index`, `Table`): its column headings, a
-/// rule, then its rows. The Settings frames' edge is the form controls'
-/// (`input_border`); the rule under the headings is the stronger divider.
-#[allow(dead_code)]
-pub(super) fn table(headings: Div, rows: Vec<AnyElement>, theme: &Theme) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .w_full()
-        .rounded(px(6.0))
-        .border_1()
-        .border_color(theme.input_border)
-        .child(headings.type_style(Type::SmallMedium).text_color(theme.form_hint))
-        .child(div().h(px(1.0)).bg(theme.divider_strong))
-        .children(rows)
-}
-
-/// The least a [`name_and_columns`] row's name takes beside its columns.
-#[allow(dead_code)]
-pub(crate) const NAME_BASIS: f32 = 200.0;
-
-/// A table row (or its headings) whose name takes what its fixed columns
-/// leave (Settings ▸ Agents, ▸ Workspaces): `name` grows from
-/// [`NAME_BASIS`], and `columns` sit together at its right. A table too
-/// narrow for both (a window tiled at half a screen) wraps the columns onto
-/// a line of their own under the name, where a column that can shrink
-/// (`min_w_0`) gives way before the group runs past the edge. The headings,
-/// laid out the same way, wrap at the same width, so they stay over their
-/// columns.
-#[allow(dead_code)]
-pub(super) fn name_and_columns<E: Styled + ParentElement>(
-    row: E,
-    name: Div,
-    columns: impl IntoIterator<Item = AnyElement>,
-) -> E {
-    row.flex()
-        .flex_row()
-        .flex_wrap()
-        .items_center()
-        .gap_x(px(24.0))
-        .gap_y(px(12.0))
-        .child(name.flex_grow_1().flex_basis(px(NAME_BASIS)).min_w_0())
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(24.0))
-                .min_w_0()
-                .children(columns),
-        )
-}
-
 /// A header's button: the Button component at Small with a left icon.
-pub(super) fn header_button(id: &'static str, icon: Icon, label: &'static str, theme: &Theme) -> Stateful<Div> {
+fn header_button(id: &'static str, icon: Icon, label: &'static str, theme: &Theme) -> Stateful<Div> {
     style::small_icon_button(id, icon, label, ButtonKind::Secondary, false, theme)
-}
-
-/// A row's 24pt icon button (`Delete status`): `icon` (18pt) on the
-/// overlay fill, 6pt corners; `inert` dims it and drops the pointer.
-#[allow(dead_code)]
-pub(super) fn row_button(id: impl Into<SharedString>, icon: Icon, inert: bool, theme: &Theme) -> Stateful<Div> {
-    let id: SharedString = id.into();
-    let selector = id.clone();
-    let d = div()
-        .id(id.clone())
-        .debug_selector(move || selector.to_string())
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(ROW_BUTTON))
-        .rounded(px(6.0));
-    if inert {
-        d.bg(theme.background)
-            .opacity(0.4)
-            .child(heroicon(icon).text_color(theme.icon))
-    } else {
-        fill_layer(
-            d.cursor_pointer(),
-            id,
-            px(6.0),
-            [theme.background, theme.background_hover, theme.background_active],
-        )
-        .child(heroicon(icon).text_color(theme.icon))
-    }
-}
-
-/// An error line under the row it's about.
-#[allow(dead_code)]
-pub(super) fn row_error(selector: String, text: &str, theme: &Theme) -> Div {
-    div()
-        .debug_selector(move || selector.clone())
-        .px(px(12.0))
-        .pb(px(10.0))
-        .type_style(Type::XSmall)
-        .text_color(theme.error)
-        .child(text.to_string())
-}
-
-/// A popup menu's panel (the caller places it against its button with
-/// [`placed`], which scrolls it when capped).
-#[allow(dead_code)]
-pub(super) fn popup(id: &'static str, theme: &Theme) -> Stateful<Div> {
-    style::popover(
-        div()
-            .id(id)
-            .debug_selector(move || id.into())
-            .flex()
-            .flex_col()
-            .p_1()
-            .w(px(MENU_W))
-            .overflow_y_scroll()
-            .occlude(),
-        theme,
-    )
 }

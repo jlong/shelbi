@@ -1,21 +1,19 @@
-//! The settings sidebar (`dt-settings-sections`): the Navigation component's
-//! State=Settings (2252:27532), which stands in the app sidebar's column
-//! while Settings is open, as the task panels do (`column_swap`).
+//! The settings sidebar: it stands in the app sidebar's column while
+//! Settings is open, as the task panels do (`column_swap`). Its layout is the
+//! Settings redesign's Navigation (`docs:Plans/desktop-settings-redesign.md`).
 //!
 //! It starts under the window's tab bar, like the app sidebar. Top to
 //! bottom: the header row (the back button beside the Settings title, in
 //! Large/Semibold, then Search and Toggle sidebar, as the app sidebar's),
-//! then each section:
-//! its header and its pages' nav rows, each with its ⌃N. The Global
-//! section (General, Keybindings, Terminal), then, after a divider, the
-//! project section (`dt-wf-settings-index`, frame 2301:5824): the project's
-//! name in Large/Semibold, as the app sidebar's header shows it (the tab bar switches projects, and a switch reopens Settings on
-//! the new project), over the project's pages: Properties
-//! (`settings-properties-page`), Orchestrator, Agents
-//! (`dt-agents-settings-page`, frame 2377:41040), Workspaces
-//! (`dt-workspace-settings-index`, frame 2523:8879) and Workflows. The
-//! frames' Integrations joins [`SECTIONS`] with its page. No footer: the frame draws
-//! no Zen pill and no settings gear.
+//! then each of [`SECTIONS`] in order: its header and its pages' nav rows,
+//! each with its ⌃N. The Global section (General, Keybindings, Terminal:
+//! this Mac's `config.yaml` and `keys.yaml`), then the project section,
+//! headed by the shown project's name (the tab bar switches projects, and a
+//! switch reopens Settings on the new project): Properties, Orchestrator,
+//! Agents, Issues, Documentation, Workflows and Workspaces (the tenth page,
+//! so it has no ⌃N). Both headers share one quiet style, and a 24pt gap
+//! separates the sections, with no divider. No footer: no Zen pill and no
+//! settings gear.
 //!
 //! [`SettingsNav`] (from `shelbi_app::settings`, shared with the TUI) is the
 //! toolkit-free part: the page shown and the row the keys moved to.
@@ -51,7 +49,7 @@ impl PageLook for SettingsPage {
             SettingsPage::Workflows => icons::VIEW_COLUMNS,
             SettingsPage::Agents => icons::ROBOT,
             SettingsPage::Orchestrator => icons::CHAT_BUBBLE_OVAL_LEFT_ELLIPSIS,
-            SettingsPage::Properties => icons::LIST_BULLET,
+            SettingsPage::Properties => icons::ADJUSTMENTS_HORIZONTAL,
             // The sidebar's Issues view's stack.
             SettingsPage::Issues => icons::RECTANGLE_STACK,
             SettingsPage::Docs => icons::BOOK_OPEN,
@@ -74,71 +72,41 @@ impl PageLook for SettingsPage {
     }
 }
 
-/// The section header: Base/Medium, 20pt in, 8pt above and 4pt below.
-fn section_header(label: &'static str, theme: &Theme) -> impl IntoElement {
+/// A section's header (the redesign's Navigation): "Global" and the
+/// project's name alike, in Small/Medium `muted`, 28pt tall. It sits 12pt in
+/// like the rows' column, its label on the rows' 6pt inner padding so it
+/// lines up with their icons; 8pt above the first section's and 24pt above
+/// the next (counting the rows' 8pt below), with no divider between them.
+fn section_header(label: SharedString, first: bool, project: bool, theme: &Theme) -> impl IntoElement {
     div()
         .flex()
         .flex_none()
         .px(px(12.0))
-        .pt(px(8.0))
-        .pb(px(4.0))
+        .pt(px(if first { 8.0 } else { SECTION_GAP - ROWS_PAD_Y }))
+        .when(project, |d| d.debug_selector(|| "settings-project".into()))
         .child(
             div()
                 .flex()
                 .flex_row()
+                .flex_1()
+                .min_w_0()
                 .items_center()
-                .h(px(28.0))
-                .px(px(8.0))
-                .type_style(Type::BaseMedium)
-                .text_color(theme.foreground)
+                .h(px(SECTION_HEADER_H))
+                .px(px(6.0))
+                .when(project, |d| d.debug_selector(|| "settings-project-label".into()))
+                .truncate()
+                .type_style(Type::SmallMedium)
+                .text_color(theme.muted)
                 .child(label),
         )
 }
 
-/// The project section's head (frame 2301:5825): the 1pt divider 12pt in
-/// with 8pt above and below, then the project's name where the frame's
-/// switcher sat (20pt in, 8pt above and 4pt below): the tab bar switches
-/// projects.
-fn project_header(label: SharedString, theme: &Theme) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .flex_none()
-        .child(
-            div()
-                .flex_none()
-                .px(px(12.0))
-                .py(px(8.0))
-                .child(div().h(px(1.0)).bg(theme.divider)),
-        )
-        .child(
-            div()
-                .debug_selector(|| "settings-project".into())
-                .flex()
-                .flex_row()
-                .flex_none()
-                .items_center()
-                .px(px(12.0))
-                .pt(px(8.0))
-                .pb(px(4.0))
-                .child(
-                    div()
-                        .debug_selector(|| "settings-project-label".into())
-                        .flex()
-                        .items_center()
-                        .h(px(PROJECT_ROW_H))
-                        .px(px(8.0))
-                        .min_w_0()
-                        .truncate()
-                        .type_style(Type::LargeSemibold)
-                        .text_color(theme.foreground)
-                        .child(label),
-                ),
-        )
-}
-
-/// The project name's row height (the frame's switcher trigger's).
-const PROJECT_ROW_H: f32 = 28.0;
+/// A section header's height.
+const SECTION_HEADER_H: f32 = 28.0;
+/// The space between one section's last row and the next section's header.
+const SECTION_GAP: f32 = 24.0;
+/// The rows' column's padding above its first row and below its last.
+const ROWS_PAD_Y: f32 = 8.0;
 
 /// The settings sidebar. `chip` is the sliding selection while it moves
 /// (measured on `track`); `project` is the shown project's name;
@@ -188,7 +156,8 @@ pub fn render<H: SidebarHost>(
     let inline = chip.is_none();
     let sections = SECTIONS
         .iter()
-        .map(|section| {
+        .enumerate()
+        .map(|(ix, section)| {
             let rows: Vec<_> = section
                 .pages
                 .iter()
@@ -228,9 +197,10 @@ pub fn render<H: SidebarHost>(
                     )
                 })
                 .collect();
+            let first = ix == 0;
             let header = match section.header {
-                Header::Title(title) => section_header(title, theme).into_any_element(),
-                Header::Project => project_header(project.clone(), theme).into_any_element(),
+                Header::Title(title) => section_header(title.into(), first, false, theme),
+                Header::Project => section_header(project.clone(), first, true, theme),
             };
             div()
                 .flex()
@@ -244,7 +214,8 @@ pub fn render<H: SidebarHost>(
                         .flex_none()
                         .gap(px(4.0))
                         .px(px(12.0))
-                        .py(px(8.0))
+                        .pt(px(4.0))
+                        .pb(px(ROWS_PAD_Y))
                         .children(rows),
                 )
         })
@@ -294,8 +265,8 @@ mod tests {
             all.iter().map(|p| p.shortcut()).collect::<Vec<_>>(),
             [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Some).into_iter().chain([None]).collect::<Vec<_>>()
         );
-        // The frame's icons: Properties' list, Agents' robot (John's drawing).
-        assert_eq!(SettingsPage::Properties.icon(), icons::LIST_BULLET);
+        // The redesign's icons: Properties' sliders, Agents' robot (John's drawing).
+        assert_eq!(SettingsPage::Properties.icon(), icons::ADJUSTMENTS_HORIZONTAL);
         assert_eq!(SettingsPage::Agents.icon(), icons::ROBOT);
         assert_eq!(SettingsPage::Orchestrator.icon(), icons::CHAT_BUBBLE_OVAL_LEFT_ELLIPSIS);
         assert_eq!(SettingsPage::Workspaces.icon(), icons::FOLDER);

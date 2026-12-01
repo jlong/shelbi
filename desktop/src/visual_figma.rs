@@ -103,6 +103,8 @@
 //! `prereq-checking`, `-missing`, `-fresh-mac`, `-locate`, `-ready` and
 //! `-skip` are the startup requirements check's screens before those;
 //! `SHELBI_VISUAL_ONLY=prereqs`.
+//! `state-settings-narrow-<page>` is every Settings page in a 940pt window
+//! (`SHELBI_VISUAL_ONLY=settings-narrow`), saved at that width.
 //! `SHELBI_VISUAL_ONLY=panels` renders just the Review and Workspace
 //! screens and those states; `=settings` just Settings, its state and the
 //! components; `=issues` just the board, its states and the task pane;
@@ -2715,15 +2717,20 @@ impl Run {
     }
 
     fn write_capture(&mut self, window: AnyWindowHandle, screen: &str) {
+        self.write_capture_at(window, screen, WIDTH);
+    }
+
+    /// [`Self::write_capture`] for a window `width` points wide.
+    fn write_capture_at(&mut self, window: AnyWindowHandle, screen: &str, width: u32) {
         crate::visual_sandbox::panic_if_asked(screen);
         let image = self.cx.capture_screenshot(window).expect("render to image");
         // Down to 1x, keeping the aspect: a window taller than the display
         // (the Workflow Form's 1283pt on a laptop) comes back clamped to it.
-        let image = if self.native || image.width() == WIDTH {
+        let image = if self.native || image.width() == width {
             image
         } else {
-            let height = image.height() * WIDTH / image.width();
-            image::imageops::resize(&image, WIDTH, height, image::imageops::FilterType::Triangle)
+            let height = image.height() * width / image.width();
+            image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle)
         };
         let path = self.out.join(format!("{screen}-{}.png", self.theme));
         image.save(&path).expect("save the frame");
@@ -2760,7 +2767,47 @@ impl Run {
         self.settings_feedback();
         self.settings_table();
         self.settings_controls();
+        self.settings_narrow();
         self.components();
+    }
+
+    /// `state-settings-narrow-<page>`: every Settings page in a 940pt
+    /// window (a window tiled at half a 1920pt screen), its 580pt column
+    /// under the table's 640pt wrap, so each table keeps its name and
+    /// actions and wraps the rest under the name (the redesign's cross-page
+    /// polish, settings-redesign c16). Saved at the window's own width;
+    /// checked by eye. `SHELBI_VISUAL_ONLY=settings-narrow` renders just
+    /// these.
+    fn settings_narrow(&mut self) {
+        use crate::views::settings_nav::PageLook;
+        const NARROW_W: f32 = 940.0;
+        // Agents draws the shipped agents (`settings_agents`' fixture).
+        let workflows = shelbi_state::workflows_dir(PROJECT).expect("the workflows directory");
+        let project_dir = workflows.parent().expect("the project directory").to_path_buf();
+        let agents = project_dir.join("agents");
+        let (had_agents, had_workflows) = (agents.exists(), workflows.exists());
+        crate::views::agents_state::fixture::write(&project_dir, PROJECT);
+        for page in shelbi_app::settings::pages() {
+            crate::theme::motion::reset_pointers();
+            let root = self.root();
+            let handle = self
+                .cx
+                .open_offscreen_window(size(px(NARROW_W), px(self.height as f32)), root)
+                .expect("open the offscreen window");
+            handle.update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(page, window, cx)).unwrap();
+            self.settle(handle);
+            let name = page.selector().trim_start_matches("settings-nav-");
+            let window: AnyWindowHandle = handle.into();
+            self.write_capture_at(window, &format!("state-settings-narrow-{name}"), NARROW_W as u32);
+            self.cx.update_window(window, |_, window, _| window.remove_window()).unwrap();
+            self.cx.run_until_parked();
+        }
+        if !had_workflows {
+            let _ = std::fs::remove_dir_all(&workflows);
+        }
+        if !had_agents {
+            let _ = std::fs::remove_dir_all(&agents);
+        }
     }
 
     /// `state-settings-general-*`: Settings ▸ General on the redesign's
@@ -5382,6 +5429,11 @@ impl Run {
 
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings") {
             self.settings();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-narrow") {
+            self.settings_narrow();
             return;
         }
 

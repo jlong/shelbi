@@ -32,7 +32,7 @@ use gpui::{div, prelude::*, px, AnyElement, App, Div, FocusHandle, KeyDownEvent,
 
 use crate::assets::{heroicon, Icon};
 use crate::theme::motion::fill_layer;
-use crate::theme::style::{focus_bands_past, Type, Typography};
+use crate::theme::style::{focus_bands_in, FocusColors, Type, Typography};
 use crate::theme::Theme;
 
 /// A card's corners.
@@ -217,13 +217,14 @@ impl RenderOnce for OptionList {
                     .border_color(if picked { theme.check_fill } else { theme.divider })
                     .when(interactive, |d| d.cursor_pointer());
                 // One hue for a picked card: the radio's (`check_fill`, cyan
-                // in Dark and pink in Light) on its edge and, at the chip
-                // tint (the Default button fill's opacities), as its fill.
-                // `select_fill` is cyan in both themes, so it would clash
-                // with Light's pink radio.
+                // in Dark and pink in Light) on its edge and, faintly, as its
+                // fill: at rest the `toolbar` tier (8% in Light, where the
+                // chip tint's 12% pink was loud), then the Default button's
+                // rest and hover opacities. `select_fill` is cyan in both
+                // themes, so it would clash with Light's pink radio.
                 let tint = |of: gpui::Hsla| theme.check_fill.opacity(of.a);
                 let fills = if picked {
-                    [tint(theme.background), tint(theme.background_hover), tint(theme.background_active)]
+                    [tint(theme.toolbar), tint(theme.background), tint(theme.background_hover)]
                 } else {
                     [theme.toolbar.opacity(0.0), theme.toolbar, theme.background]
                 };
@@ -253,8 +254,13 @@ impl RenderOnce for OptionList {
                     }))
                     .child(text)
                     // The keyboard's ring goes round the picked card, out
-                    // past its 1px edge.
-                    .when(focused && picked, |d| d.children(focus_bands_past(CARD_RADIUS, 1.0, &theme)))
+                    // past its 1px edge, in the card's own hue (the
+                    // checkbox's focus): the default cyan ring clashed with
+                    // Light's pink card.
+                    .when(focused && picked, |d| {
+                        let colors = FocusColors { ring: theme.check_fill, glow: theme.check_glow };
+                        d.children(focus_bands_in(CARD_RADIUS, 1.0, colors))
+                    })
                     .when_some(self.on_select.clone().filter(|_| interactive), |d, on_select| {
                         d.on_click(move |_, window, cx| on_select(ix, window, cx))
                     })

@@ -10,7 +10,7 @@
 //!                                                           └───────────────────────────┘
 //! ```
 //!
-//! A row stacks only when its control needs more than 320pt ([`stacks`]):
+//! A row stacks only when its control needs more than 320pt:
 //! a textarea, a slider with marks, the app icon tiles, a long path with
 //! buttons, an option list whose options carry descriptions. A disabled
 //! row dims only its control; its label and description stay at full
@@ -21,18 +21,12 @@ use gpui::{div, prelude::*, px, AnyElement, App, SharedString, Window};
 
 use super::{
     DISABLED_OPACITY, ERROR_ICON, ERROR_ICON_GAP, LABEL_DESCRIPTION_GAP, ROW_CONTROL_GAP, ROW_MIN_H, ROW_PAD_X,
-    ROW_PAD_Y, ROW_TEXT_MAX_W, STACK_GAP, STACK_THRESHOLD,
+    ROW_PAD_Y, ROW_TEXT_MAX_W, STACK_GAP,
 };
 use crate::assets::{heroicon, icons};
 use crate::elements::clamped_text::clamped_text;
 use crate::theme::style::{Type, Typography};
 use crate::theme::Theme;
-
-/// Whether a control `control_w` wide stacks under its row's text rather
-/// than sitting beside it.
-pub fn stacks(control_w: f32) -> bool {
-    control_w > STACK_THRESHOLD
-}
 
 /// Where a row puts its control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

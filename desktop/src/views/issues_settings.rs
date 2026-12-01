@@ -61,10 +61,24 @@ impl IssuesSettingsPage {
     /// Read the project's config off the UI thread and show it.
     pub fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let source = self.handle.source.clone();
-        let read = cx.background_executor().spawn(async move { source.workflow_config() });
+        let read = cx.background_executor().spawn(async move {
+            let label = source.config_skeleton().map(|m| m.project_label);
+            (source.workflow_config(), label)
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let config = read.await;
-            this.update_in(cx, |this, window, cx| this.loaded(config, window, cx)).ok();
+            let (config, label) = read.await;
+            this.update_in(cx, |this, window, cx| {
+                // The eyebrow names the project as the settings sidebar does.
+                if let Some(label) = label {
+                    let eyebrow = ui::eyebrow(&label, this.handle.key().host());
+                    this.tracker.update(cx, |t, cx| {
+                        let page = PageInfo { eyebrow, ..t.page().clone() };
+                        t.set_page(page, cx)
+                    });
+                }
+                this.loaded(config, window, cx)
+            })
+            .ok();
         })
         .detach();
     }

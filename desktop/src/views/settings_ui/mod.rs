@@ -40,17 +40,23 @@ mod save;
 mod section;
 pub mod table;
 
-pub use callout::{callout, Callout, CalloutTone};
-pub use dialog::{
-    confirm_dialog, form_dialog, form_field, scrim, ConfirmDialog, DialogFocus, FormDialog, FormField, CONFIRM_W,
-    FIELD_GAP, FORM_W,
-};
-pub use empty::{empty_state, skeleton, Skeleton, SKELETON_DELAY};
-pub use form_bar::{form_bar, with_form_bar, FormBar, FORM_BAR_H, UNSAVED_CHANGES};
-pub use page::{eyebrow, menu_button, page, Page};
-pub use row::{row_inline, row_stacked, stacks, RowLayout, SettingRow};
-pub use save::{save_indicator, SaveIndicator, SaveShown, SAVED_FOR};
-pub use section::{card, footnote, section, Card, Section};
+pub use callout::{callout, CalloutTone};
+pub use dialog::{confirm_dialog, form_dialog, form_field, scrim, DialogFocus, CONFIRM_W};
+pub use empty::{empty_state, Skeleton, SKELETON_DELAY};
+pub use form_bar::{form_bar, with_form_bar, FormBar};
+pub use page::{eyebrow, menu_button, page};
+pub use row::{row_inline, row_stacked};
+pub use save::SaveIndicator;
+pub use section::{card, footnote, section};
+// What only the tests and the visual frames reach for.
+#[cfg(test)]
+pub use dialog::FORM_W;
+#[cfg(feature = "visual-check")]
+pub use empty::skeleton;
+#[cfg(feature = "visual-check")]
+pub use save::save_indicator;
+#[cfg(any(test, feature = "visual-check"))]
+pub use save::SaveShown;
 
 // ---- Page ------------------------------------------------------------------
 
@@ -58,7 +64,8 @@ pub use section::{card, footnote, section, Card, Section};
 /// centered in the main area.
 pub const PAGE_MAX_W: f32 = 800.0;
 /// The least space either side of the column: below an 880pt main area the
-/// column shrinks and keeps this much on each side ([`column_width`]).
+/// column shrinks and keeps this much on each side (a 940pt window's 660pt
+/// main area gives a 580pt column).
 pub const PAGE_PAD_X: f32 = 40.0;
 /// Above the eyebrow.
 pub const PAGE_PAD_TOP: f32 = 40.0;
@@ -116,9 +123,6 @@ pub const LABEL_DESCRIPTION_GAP: f32 = 2.0;
 pub const ROW_CONTROL_GAP: f32 = 24.0;
 /// A stacked row's text to the control below it.
 pub const STACK_GAP: f32 = 12.0;
-/// The widest control an inline row holds: a control that needs more
-/// stacks ([`stacks`]).
-pub const STACK_THRESHOLD: f32 = 320.0;
 /// A disabled control's opacity (`button/disabled/opacity`).
 pub const DISABLED_OPACITY: f32 = 0.4;
 /// The error line's icon.
@@ -128,33 +132,16 @@ pub const ERROR_ICON_GAP: f32 = 6.0;
 
 /// The width an inline row gives each kind of control.
 pub mod control_w {
-    /// A Select (min [`SELECT_MIN`], max [`SELECT_MAX`]).
+    /// A Select, and the widest a Select grows to.
     pub const SELECT: f32 = 220.0;
-    pub const SELECT_MIN: f32 = 160.0;
     pub const SELECT_MAX: f32 = 280.0;
-    /// A Linear filter Select, three across in a stack.
-    pub const SELECT_FILTER: f32 = 200.0;
-    /// A segmented control hugs its items, up to this.
-    pub const SEGMENTED_MAX: f32 = 320.0;
     /// A text field.
     pub const TEXT: f32 = 280.0;
     /// A path field, its buttons inside it.
     pub const PATH: f32 = 320.0;
     /// A number field, its unit inside it.
+    #[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
     pub const NUMBER: f32 = 96.0;
-    /// A switch.
-    pub const SWITCH: f32 = 32.0;
-    /// A slider's track (its readout [`SLIDER_READOUT`] after it, 12 apart).
-    pub const SLIDER: f32 = 200.0;
-    pub const SLIDER_READOUT: f32 = 48.0;
-}
-
-/// The content column's width in a main area `main_w` wide: [`PAGE_MAX_W`]
-/// where it fits with [`PAGE_PAD_X`] either side, and the main area less
-/// that padding where it doesn't (a 940pt window's 660pt main area gives
-/// 580).
-pub fn column_width(main_w: f32) -> f32 {
-    (main_w - 2.0 * PAGE_PAD_X).clamp(0.0, PAGE_MAX_W)
 }
 
 #[cfg(test)]
@@ -166,26 +153,6 @@ mod tests {
 
     use super::*;
     use crate::theme::Theme;
-
-    #[test]
-    fn the_column_is_800_wide_until_it_would_crowd_its_40pt_margins() {
-        // The default window's 1160 main area, and anything down to 880.
-        assert_eq!(column_width(1160.0), PAGE_MAX_W);
-        assert_eq!(column_width(880.0), PAGE_MAX_W);
-        // Below 880 it shrinks and keeps 40 either side: a 940pt window's
-        // 660 main area gives 580.
-        assert_eq!(column_width(879.0), 799.0);
-        assert_eq!(column_width(660.0), 580.0);
-        assert_eq!(column_width(60.0), 0.0);
-    }
-
-    #[test]
-    fn only_a_control_wider_than_320_stacks() {
-        assert!(!stacks(control_w::SELECT));
-        assert!(!stacks(control_w::PATH));
-        assert!(!stacks(STACK_THRESHOLD));
-        assert!(stacks(STACK_THRESHOLD + 1.0));
-    }
 
     #[test]
     fn a_remote_projects_eyebrow_names_its_host() {

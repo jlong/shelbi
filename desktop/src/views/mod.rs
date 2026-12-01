@@ -146,10 +146,6 @@ pub mod task_detail;
 pub mod task_panel;
 pub mod settings;
 pub mod settings_nav;
-// No page is built on the scaffold yet (the page chunks of the Settings
-// redesign adopt it); until one is, only its tests and the visual frames use
-// parts of it (the table component too). Drop the allow once a page does.
-#[allow(dead_code, unused_imports)]
 pub mod settings_ui;
 pub mod shell_tab;
 pub mod terminal_preview;

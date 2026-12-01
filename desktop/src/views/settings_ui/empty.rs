@@ -138,6 +138,7 @@ impl Skeleton {
     }
 
     /// Whether the delay has passed and the skeleton draws.
+    #[cfg(test)]
     pub fn is_shown(&self) -> bool {
         self.shown
     }

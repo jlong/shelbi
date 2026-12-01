@@ -186,7 +186,7 @@ pub fn with_form_bar(page: impl IntoElement, bar: Option<FormBar>) -> Div {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{div, prelude::*, px, size, Context, TestAppContext, VisualTestContext, Window, WindowAppearance};
+    use gpui::{div, px, size, Context, TestAppContext, VisualTestContext, Window, WindowAppearance};
     use shelbi_app::theme::ThemePreference;
 
     use super::*;

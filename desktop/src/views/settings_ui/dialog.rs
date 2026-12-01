@@ -218,7 +218,9 @@ macro_rules! footer_builders {
             }
 
             /// Hold the confirm at 40%, inert, with `why` as its tooltip
-            /// (`None` enables it).
+            /// (`None` enables it). Only a form dialog holds its confirm
+            /// today; a confirm dialog's always runs.
+            #[allow(dead_code)]
             pub fn confirm_disabled(mut self, why: Option<impl Into<SharedString>>) -> Self {
                 self.actions.disabled = why.map(Into::into);
                 self
@@ -533,7 +535,7 @@ impl RenderOnce for FormField {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{div, prelude::*, px, size, Context, TestAppContext, VisualTestContext, Window, WindowAppearance};
+    use gpui::{div, px, size, Context, TestAppContext, VisualTestContext, Window, WindowAppearance};
     use shelbi_app::theme::ThemePreference;
 
     use super::*;

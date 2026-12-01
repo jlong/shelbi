@@ -3678,7 +3678,7 @@ fn the_agents_page_lists_the_projects_agents(cx: &mut TestAppContext) {
         "agent-row-developer",
         "agent-row-adversarial",
         "agent-cell-orchestrator-agent-name",
-        "agent-cell-developer-runner-secondary",
+        "agent-cell-developer-runner",
         "agent-status-orchestrator-backlog",
         "agent-status-orchestrator-todo",
         "agent-status-developer-in-progress",
@@ -3687,6 +3687,8 @@ fn the_agents_page_lists_the_projects_agents(cx: &mut TestAppContext) {
     ] {
         assert!(s.drawn(selector), "{selector}");
     }
+    // The runner reads alone: no "Recommended" line repeated on every row.
+    assert!(!s.drawn("agent-cell-developer-runner-secondary"));
     // Customized marks the edited shipped agents only.
     assert_eq!(s.customized_agents(), ["orchestrator", "review"]);
     // The page is on the Settings scaffold: its title, and the table at

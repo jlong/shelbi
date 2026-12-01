@@ -19,8 +19,8 @@
 //!   focused heading) cycles ascending, descending, default.
 //! - **Rows**: one height per table (56 with a secondary line, else 44),
 //!   16 apart, rules inset 16 between them. Hover fades in the `toolbar`
-//!   fill and the row's actions; the keyboard's row takes the `selection`
-//!   fill and a focus ring inset 2; a press shows `background`.
+//!   fill and the row's actions; the keyboard's row takes a tint of
+//!   `selection` and a focus ring inset 2; a press shows `background`.
 //! - **Cells**: [`Cell`], one type per column.
 //! - **Actions**: the right-most 64, two 24pt icon buttons 8 apart, shown on
 //!   hover or selection (and while the row's menu is open), each with a
@@ -114,6 +114,9 @@ const KEYCAP_GAP: f32 = 4.0;
 /// A wrapped control's heading to the control, and half of it above the
 /// line.
 const WRAPPED_CONTROL_GAP: f32 = 8.0;
+/// How much of `selection` the keyboard's row fills with: 22% slate in
+/// Dark, 16% in Light, against the hover's 10% and 8%.
+const SELECTED_TINT: f32 = 0.4;
 /// The keyboard's row's ring, inside the row.
 const SELECTED_RING_INSET: f32 = 2.0;
 /// The table's width before it has painted once.
@@ -189,6 +192,7 @@ impl Column {
 
 /// A pill's (or a badge's) tone: its chip tint and its text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(any(test, feature = "visual-check")), allow(dead_code))]
 pub enum Tone {
     Neutral,
     Success,
@@ -214,6 +218,7 @@ impl Tone {
 
 /// A `Status` cell's dot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
 pub enum StatusTone {
     /// Local, Reachable.
     Ok,
@@ -221,7 +226,6 @@ pub enum StatusTone {
     Checking,
     /// Unreachable, failed.
     Failed,
-    Neutral,
 }
 
 impl StatusTone {
@@ -230,7 +234,6 @@ impl StatusTone {
             StatusTone::Ok => theme.icon_green,
             StatusTone::Checking => theme.warning,
             StatusTone::Failed => theme.error,
-            StatusTone::Neutral => theme.icon,
         }
     }
 }
@@ -296,15 +299,19 @@ pub enum Cell {
     /// The terminal face at 13/18: IDs, branches, hosts, hex.
     Mono(SharedString),
     /// `Small`, middle-truncated to the first segment and the last two.
+    #[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
     Path(SharedString),
     /// `Base`, tabular figures, right-aligned.
     Number(i64),
+    #[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
     Status { tone: StatusTone, label: SharedString },
+    #[cfg_attr(not(any(test, feature = "visual-check")), allow(dead_code))]
     Pill(Pill),
     /// Pills 4 apart; past the column's width a `+N` pill listing the rest.
     Pills(Vec<Pill>),
     /// The board's status glyphs with their names, 12 apart, `+N` past the
     /// width.
+    #[cfg_attr(not(any(test, feature = "visual-check")), allow(dead_code))]
     StatusGlyphs(Vec<(StatusCategory, SharedString)>),
     /// Keycaps, one per chord, right-aligned.
     Keys(Vec<SharedString>),
@@ -567,6 +574,7 @@ impl TableState {
         }
     }
 
+    #[cfg(test)]
     pub fn sort(&self) -> Sort {
         self.sort
     }
@@ -585,6 +593,7 @@ impl TableState {
     }
 
     /// The keyboard's row.
+    #[cfg(test)]
     pub fn selected(&self) -> Option<&SharedString> {
         self.selected.as_ref()
     }
@@ -597,6 +606,7 @@ impl TableState {
     }
 
     /// The rows' focus (Tab from the last heading lands here).
+    #[cfg(test)]
     pub fn focus_handle(&self) -> &FocusHandle {
         &self.body
     }
@@ -622,12 +632,14 @@ impl TableState {
 
     /// Draw row `id`'s drop line as if a drag were over it.
     #[cfg(any(test, feature = "visual-check"))]
+    #[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
     pub fn preview_drop(&mut self, id: Option<SharedString>) {
         self.drop_preview = id;
     }
 
     /// Show the skeletons now rather than after their delay.
     #[cfg(any(test, feature = "visual-check"))]
+    #[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
     pub fn skip_skeleton_delay(&mut self) {
         self.loading_since = Some(Instant::now() - SKELETON_DELAY);
     }
@@ -1224,8 +1236,12 @@ fn render_row(
     } else {
         Corners::all(px(0.0))
     };
-    let rest = if selected { theme.selection } else { theme.selection.opacity(0.0) };
-    let hover = if selected { theme.selection } else { theme.toolbar };
+    // The keyboard's row: a tint of `selection` (its full strength is a slab
+    // in Dark) under the inset ring, quieter than a dialog's surface but
+    // clearly past the hover's `toolbar`.
+    let tint = theme.selection.opacity(SELECTED_TINT);
+    let rest = if selected { tint } else { tint.opacity(0.0) };
+    let hover = if selected { tint } else { theme.toolbar };
     let selector = key.clone();
     let name = row.name();
     let group = key.clone();
@@ -1872,9 +1888,11 @@ fn render_draft(layout: &Layout, draft: Draft, window: &mut Window, cx: &mut App
 /// `state-settings-table-variants`): every cell type, a sorted column, a
 /// hovered and a selected row, and every state; then the narrow wrap, the
 /// drag reorder variant and the draft row. Built over the real component
-/// with made-up rows (no page uses the table yet).
+/// with made-up rows.
 #[cfg(any(test, feature = "visual-check"))]
 pub mod gallery {
+    // The tests borrow only the agent and shortcut rows.
+    #![cfg_attr(not(feature = "visual-check"), allow(dead_code))]
     use super::*;
     use gpui::{AppContext, Subscription};
 

@@ -145,6 +145,9 @@ pub struct WorkspacesPage {
     state: WorkspacesState,
     /// The window's project, read through its source.
     source: Arc<dyn ProjectSource>,
+    /// The project's display name for the eyebrow, as the settings sidebar
+    /// shows it (`None` until read: the ID stands in).
+    project_label: Option<String>,
     /// Its link (a remote project's file opens through it).
     link: ProjectLink,
     workspaces: Entity<TableState>,
@@ -197,6 +200,7 @@ impl WorkspacesPage {
         let mut page = WorkspacesPage {
             state: WorkspacesState::new(handle.name()),
             source: handle.source.clone(),
+            project_label: None,
             link: handle.link.clone(),
             workspaces,
             machines,
@@ -224,10 +228,19 @@ impl WorkspacesPage {
     pub fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let project = self.state.project().to_string();
         let source = self.source.clone();
-        let read = cx.background_executor().spawn(async move { source.workspaces_config() });
+        let read = cx.background_executor().spawn(async move {
+            let label = source.config_skeleton().map(|m| m.project_label);
+            (source.workspaces_config(), label)
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let index = read.await;
-            this.update(cx, |this, cx| this.loaded(&project, index, cx)).ok();
+            let (index, label) = read.await;
+            this.update(cx, |this, cx| {
+                if label.is_some() {
+                    this.project_label = label;
+                }
+                this.loaded(&project, index, cx)
+            })
+            .ok();
         })
         .detach();
     }
@@ -899,7 +912,7 @@ impl Render for WorkspacesPage {
                 .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_menu(Menu::Page, cx)))
         });
         let host = self.source.key().host().map(str::to_string);
-        let eyebrow = ui::eyebrow(self.state.project(), host.as_deref());
+        let eyebrow = ui::eyebrow(self.project_label.as_deref().unwrap_or(self.state.project()), host.as_deref());
         let menu = self.menu.clone().map(|m| self.render_menu(&m, &theme, cx));
         let workspaces = self.render_workspaces(&theme, window);
         // The machines go with the config: a file that can't be read has

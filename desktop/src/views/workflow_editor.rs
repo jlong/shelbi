@@ -1562,7 +1562,7 @@ pub(super) fn text_field(
     window: &Window,
     cx: &App,
 ) -> Div {
-    field(input, selector, placeholder, invalid, false, cx.global::<Theme>(), window, cx)
+    field(input, selector, placeholder, invalid, cx.global::<Theme>(), window, cx)
 }
 
 /// [`text_field`] in a dialog: drawn from the opaque theme, as the dialog
@@ -1575,23 +1575,7 @@ pub(super) fn dialog_text_field(
     window: &Window,
     cx: &App,
 ) -> Div {
-    field(input, selector, placeholder, invalid, false, &cx.global::<Theme>().opaque(), window, cx)
-}
-
-/// [`text_field`] whose text can be selected and copied but not changed.
-/// `theme` is the one the field's surface paints from (a dialog's opaque
-/// one, [`dialog_text_field`]).
-// Unused since the agent editor moved to the field treatment (settings-redesign
-// c12); the cleanup chunk removes this kit once nothing uses it.
-#[allow(dead_code)]
-pub(super) fn readonly_field(
-    input: &Entity<InputState>,
-    selector: impl Into<SharedString>,
-    theme: &Theme,
-    window: &Window,
-    cx: &App,
-) -> Div {
-    field(input, selector, None, false, true, theme, window, cx)
+    field(input, selector, placeholder, invalid, &cx.global::<Theme>().opaque(), window, cx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1600,7 +1584,6 @@ fn field(
     selector: impl Into<SharedString>,
     placeholder: Option<SharedString>,
     invalid: bool,
-    readonly: bool,
     theme: &Theme,
     window: &Window,
     cx: &App,
@@ -1617,7 +1600,6 @@ fn field(
         .child(
             Input::new(input)
                 .appearance(false)
-                .readonly(readonly)
                 .h_full()
                 .px_0()
                 .type_style(Type::Base)

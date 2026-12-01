@@ -64,8 +64,6 @@ use crate::settings::summary::display_path;
 
 /// The page's title.
 pub const TITLE: &str = "Properties";
-/// The Issue tracker row's label.
-pub const ISSUE_TRACKER_LABEL: &str = "Issue tracker";
 /// The first section: the project's name, remote, branch and workflow.
 pub const PROJECT_SECTION: &str = "Project";
 /// The second section: the two intervals (the TUI's Advanced).
@@ -343,11 +341,6 @@ impl PropertiesForm {
             .as_deref()
             .or(self.config.as_ref().map(WorkflowConfig::default_workflow))
             .unwrap_or("")
-    }
-
-    /// The issue tracker's one-line summary (`GitHub · jlong/shelbi`).
-    pub fn issue_tracker(&self) -> Option<String> {
-        self.config.as_ref().map(|c| c.issue_tracker().summary())
     }
 
     /// Whether Advanced is open (it opens itself for an error inside it).
@@ -688,7 +681,6 @@ mod tests {
         form.saved_result(save(store.as_ref(), &next));
         assert_eq!(form.default_workflow(), other);
         assert_eq!(store.workflows().unwrap().default_workflow(), other);
-        assert_eq!(form.issue_tracker().as_deref(), Some("Files on disk"));
 
         // A failed write keeps what was typed and says why.
         form.set_text(Text::Label, "Mine");

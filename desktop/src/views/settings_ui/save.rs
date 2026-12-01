@@ -112,6 +112,7 @@ impl SaveIndicator {
     }
 
     /// What it shows now.
+    #[cfg(test)]
     pub fn shown(&self) -> SaveShown {
         self.shown
     }
@@ -161,7 +162,7 @@ impl Render for SaveIndicator {
 mod tests {
     use std::time::Duration;
 
-    use gpui::{div, prelude::*, Context, Entity, TestAppContext, VisualTestContext, Window, WindowAppearance};
+    use gpui::{div, Context, Entity, TestAppContext, VisualTestContext, Window, WindowAppearance};
     use shelbi_app::theme::ThemePreference;
 
     use super::*;

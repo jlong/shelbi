@@ -10,7 +10,7 @@
 //!  ┌──────────────────────────────────────────────────────────────────────┐
 //!  │ Agent ↓                     Runner        Statuses             Skills│
 //!  │ Orchestrator  Customized    Claude Code   ◌ Backlog  ○ To do  +1   0 │
-//!  │ Coordinates the board…      Recommended                              │
+//!  │ Coordinates the board…                                               │
 //!  └──────────────────────────────────────────────────────────────────────┘
 //!  Assign agents to statuses in Workflows.
 //!
@@ -23,8 +23,7 @@
 //! ```
 //!
 //! The agents are the Settings table ([`table`]): the name with its
-//! Customized badge over its description, the preferred runner over
-//! Recommended (when it is the recommended one), the workflow statuses
+//! Customized badge over its description, the preferred runner, the workflow statuses
 //! assigned to it (each with the workflows assigning it as a tooltip), and
 //! its skill count. Agent, Runner and Skills sort (a view: nothing is
 //! written); the default order is the model's, shipped agents first. A row
@@ -62,7 +61,7 @@ use shelbi_state::agents_config::{AgentSummary, AgentsConfig, Provenance};
 use super::agents_state::{
     commit, in_workflows, preview, runner_label, status_chips, unreadable_message, AgentsState, Committed, Confirm,
     Edit, StatusChip, Target, AGENTS_HELPER, CUSTOMIZED, DROPPED_COMMENTS, NO_SHARED, NO_SHARED_HINT, PREVIEW_LINES,
-    READ_FAILED, RECOMMENDED, SHARED_FOOTNOTE, SHARED_HELPER, SHARED_TITLE, UNSET_RUNNER,
+    READ_FAILED, SHARED_FOOTNOTE, SHARED_HELPER, SHARED_TITLE, UNSET_RUNNER,
 };
 use super::settings_ui::table::{
     self, action_label, Body, Cell, Column, Draft, Failure, Name, Pill, Row, RowAction, TableEvent, TableState,
@@ -562,8 +561,9 @@ impl AgentsPage {
         if let Some(d) = a.description.clone().filter(|d| !d.trim().is_empty()) {
             cell = cell.secondary(d);
         }
-        let runner = a.preferred_runner.map_or(UNSET_RUNNER, runner_label);
-        let runner = if a.runner_recommended { Cell::text_over(runner, RECOMMENDED) } else { Cell::text(runner) };
+        // No "Recommended" under it: every shipped agent's runner is the
+        // recommended one, so the line repeated on every row and said nothing.
+        let runner = Cell::text(a.preferred_runner.map_or(UNSET_RUNNER, runner_label));
         let chips = status_chips(&a);
         let statuses = if chips.is_empty() {
             Cell::Empty

@@ -869,7 +869,6 @@ impl Render for Slider {
 // `elements::option_list`.
 
 /// A text field in a settings row.
-#[allow(dead_code)] // Built ahead of the Settings pages that use it.
 pub const FIELD_W: f32 = 280.0;
 /// A number field, its unit inside it.
 #[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
@@ -1008,7 +1007,6 @@ pub fn number_field(
 
 /// What ↑ / ↓ move a number field by: 1, or 10 with ⇧. `None` for any
 /// other key.
-#[allow(dead_code)] // Built ahead of the Settings pages that use it.
 pub fn number_step(key: &str, shift: bool) -> Option<i64> {
     let by = if shift { 10 } else { 1 };
     match key {
@@ -1074,17 +1072,8 @@ pub struct PathField {
     theme: Theme,
 }
 
-#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
 impl PathField {
-    /// What the field reads with no path.
-    #[allow(dead_code)] // Built ahead of the Settings pages that use it.
-    pub fn missing(mut self, text: impl Into<SharedString>) -> Self {
-        self.missing = text.into();
-        self
-    }
-
     /// What Choose… runs.
-    #[allow(dead_code)] // Built ahead of the Settings pages that use it.
     pub fn on_choose(mut self, f: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static) -> Self {
         self.choose = Some(Rc::new(f));
         self
