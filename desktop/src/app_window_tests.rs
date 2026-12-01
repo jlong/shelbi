@@ -651,6 +651,88 @@ fn okay_for_a_project_the_catalog_lacks_is_an_error(cx: &mut TestAppContext) {
     assert_eq!(windows(cx), [("alpha".to_string(), 0)]);
 }
 
+/// `desktop-tab-vanishes`: a project added from the app (the wizard's Okay)
+/// keeps its tab through a switch away and back, and in what the window
+/// saves, so a relaunch brings it back. Before its open record lands (the
+/// bring-up is slow: a repo on a network drive) the window holds its tab;
+/// after, the open set keeps it.
+#[gpui::test]
+fn an_added_project_keeps_its_tab_through_a_switch_away_and_a_relaunch(cx: &mut TestAppContext) {
+    let f = tearoff_fixture(cx, &["alpha"]);
+    let h = open(cx, &f, "alpha", 0);
+    assert_eq!(cx.update(|cx| open_added_project("gamma", Some(h), cx)), Ok(()));
+    cx.run_until_parked();
+    assert_eq!(shown(cx, h), "gamma");
+    assert_eq!(tabs_of(cx, h), ["alpha", "gamma"]);
+
+    // Its bring-up began (a test window runs none: this is the hold
+    // `open_project` takes), and the user switches back to alpha before it
+    // is recorded open. A catalog read then drops nothing it holds.
+    update(cx, h, |w, window, cx| {
+        w.held_tabs.insert("gamma".into());
+        w.switch_to("alpha", window, cx);
+        w.sync_tabs(cx);
+    });
+    assert_eq!(tabs_of(cx, h), ["alpha", "gamma"], "held while it comes up");
+
+    // It comes up while the window shows alpha: recorded open, let go, and
+    // the open set keeps it from then.
+    update(cx, h, |w, _, cx| {
+        w.project_opened("gamma", Ok(true), cx);
+        w.sync_tabs(cx);
+    });
+    assert!(read(cx, h, |w, _| w.held_tabs.is_empty()));
+    assert_eq!(cx.update(|cx| cx.global::<Catalog>().open_projects()), Some(vec!["alpha".into(), "gamma".into()]));
+    update(cx, h, |w, window, cx| {
+        w.switch_to("gamma", window, cx);
+        w.switch_to("alpha", window, cx);
+        w.sync_tabs(cx);
+    });
+    assert_eq!(tabs_of(cx, h), ["alpha", "gamma"]);
+
+    // Saved with the window, and a relaunched window on those tabs keeps it.
+    cx.executor().advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    let saved = cx.update(|cx| cx.global::<Shell>().session.slots[0].state.tabs.clone());
+    assert_eq!(saved, [ProjectKey::local("alpha"), ProjectKey::local("gamma")]);
+    let again = open_at(cx, &f, "alpha", 1, frame(40.0, 40.0), &["alpha", "gamma"]);
+    update(cx, again, |w, _, cx| w.sync_tabs(cx));
+    assert_eq!(tabs_of(cx, again), ["alpha", "gamma"]);
+}
+
+/// A project that fails to come up (its config unreadable, its orchestrator
+/// failing to start) keeps its tab and shows why while it's shown, through a
+/// switch away and back, until its tab is closed.
+#[gpui::test]
+fn a_project_that_fails_to_come_up_keeps_its_tab_and_shows_why(cx: &mut TestAppContext) {
+    let f = tearoff_fixture(cx, &["alpha"]);
+    let h = open(cx, &f, "alpha", 0);
+    let failed = "couldn't bring up the orchestrator: can't read .shelbi/project.yaml".to_string();
+    update(cx, h, |w, window, cx| {
+        w.switch_to("gamma", window, cx);
+        w.held_tabs.insert("gamma".into());
+        w.project_opened("gamma", Err(failed.clone()), cx);
+    });
+    assert_eq!(read(cx, h, |w, _| w.status.as_ref().map(|s| s.to_string())), Some(failed.clone()));
+
+    update(cx, h, |w, window, cx| {
+        w.switch_to("alpha", window, cx);
+        w.sync_tabs(cx);
+    });
+    assert_eq!(tabs_of(cx, h), ["alpha", "gamma"], "never recorded open, still its tab");
+    // A failure reported after the window switched away isn't shown here.
+    update(cx, h, |w, _, cx| w.project_opened("gamma", Err(failed.clone()), cx));
+    assert_ne!(read(cx, h, |w, _| w.status.as_ref().map(|s| s.to_string())), Some(failed));
+    assert_eq!(tabs_of(cx, h), ["alpha", "gamma"]);
+
+    // Closing its tab lets it go: the open set rules it again.
+    update(cx, h, |w, window, cx| w.after_quit_project(ProjectKey::local("gamma"), window, cx));
+    assert_eq!(tabs_of(cx, h), ["alpha"]);
+    assert!(read(cx, h, |w, _| w.held_tabs.is_empty()));
+    update(cx, h, |w, _, cx| w.sync_tabs(cx));
+    assert_eq!(tabs_of(cx, h), ["alpha"]);
+}
+
 /// The primary display's visible area, as a saved frame.
 fn visible_frame(cx: &mut TestAppContext) -> Frame {
     cx.update(|cx| bounds_frame(cx.primary_display().unwrap().visible_bounds()))

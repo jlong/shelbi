@@ -2165,6 +2165,43 @@ mod open_record_tests {
         std::env::remove_var("SHELBI_HOME");
     }
 
+    /// An in-repo project is registered by `<id>/local.yaml`, with no flat
+    /// `<id>.yaml`: open, it is in the open set like a global one, or the
+    /// desktop's tabs dropped it and the daemon never polled it. Its config
+    /// isn't read: one whose committed half is missing still counts.
+    #[test]
+    fn list_open_projects_counts_in_repo_registrations() {
+        let _g = LOCK.lock().unwrap();
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        let projects = home.join("projects");
+
+        fs::write(projects.join("global.yaml"), b"").unwrap();
+        for name in ["inrepo", "closedrepo"] {
+            fs::create_dir_all(projects.join(name)).unwrap();
+            fs::write(
+                projects.join(name).join("local.yaml"),
+                "repo: /nowhere/with spaces/Repo\nmachines: []\n",
+            )
+            .unwrap();
+        }
+        // Both shapes for one id (a stale flat file beside the split): once.
+        fs::write(projects.join("both.yaml"), b"").unwrap();
+        fs::create_dir_all(projects.join("both")).unwrap();
+        fs::write(projects.join("both").join("local.yaml"), b"").unwrap();
+        for name in ["global", "inrepo", "both"] {
+            set_project_open(name, true).unwrap();
+        }
+        // A state directory with no registration (a global project's, or a
+        // leftover) is no project, open record or not.
+        set_project_open("leftover", true).unwrap();
+
+        let open = list_open_projects().unwrap();
+        assert_eq!(open, ["both", "global", "inrepo"].map(String::from).to_vec());
+
+        std::env::remove_var("SHELBI_HOME");
+    }
+
     #[test]
     fn open_flag_preserves_other_state_fields() {
         let _g = LOCK.lock().unwrap();
@@ -2824,39 +2861,54 @@ pub fn is_project_open(project: &str) -> Result<bool> {
 
 /// Every registered project currently marked open, sorted by name.
 ///
-/// Scans `~/.shelbi/projects/*.yaml` for registered project ids (the same
-/// source [`crate::list_projects`] uses) and keeps the ones whose `state.json`
-/// has `open: true`. A project whose state can't be read is treated as closed
-/// rather than aborting the scan, so one unreadable file never hides the rest
-/// of the open set. The daemon's idle-exit monitor and per-project poller
-/// manager both consume this.
+/// Scans `~/.shelbi/projects/` for registered project ids in both
+/// registration shapes (the same ones [`crate::list_projects`] and
+/// [`has_project_registration`] recognize): the flat global `<id>.yaml`, and
+/// the in-repo split's `<id>/local.yaml`. It keeps the ones whose
+/// `state.json` has `open: true`. Neither shape's config is read, so a
+/// project whose config can't be read (or is slow to, on a network drive)
+/// still counts by its open record. A project whose state can't be read is
+/// treated as closed rather than aborting the scan, so one unreadable file
+/// never hides the rest of the open set. The daemon's idle-exit monitor and
+/// per-project poller manager both consume this, and so do the clients' tabs.
 pub fn list_open_projects() -> Result<Vec<String>> {
     let dir = projects_dir()?;
     if !dir.exists() {
         return Ok(Vec::new());
     }
-    let mut open = Vec::new();
+    let mut registered = std::collections::BTreeSet::new();
     for entry in std::fs::read_dir(&dir).map_err(shelbi_core::Error::Io)? {
         let entry = match entry {
             Ok(e) => e,
             Err(_) => continue,
         };
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
-            continue;
-        }
-        let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+        // An in-repo registration: its directory, holding `local.yaml`. A
+        // global project's state directory has none, and its `<id>.yaml`
+        // counts it below.
+        let name = if path.is_dir() {
+            if !path.join("local.yaml").is_file() {
+                continue;
+            }
+            path.file_name().and_then(|s| s.to_str())
+        } else if path.extension().and_then(|e| e.to_str()) == Some("yaml") {
+            path.file_stem().and_then(|s| s.to_str())
+        } else {
             continue;
         };
-        if name.is_empty() {
-            continue;
-        }
-        if is_project_open(name).unwrap_or(false) {
-            open.push(name.to_string());
+        match name {
+            Some(name) if !name.is_empty() => {
+                registered.insert(name.to_string());
+            }
+            _ => continue,
         }
     }
-    open.sort();
-    Ok(open)
+    // A `BTreeSet`: sorted, and one entry for an id registered both ways (a
+    // stale flat file beside the split).
+    Ok(registered
+        .into_iter()
+        .filter(|name| is_project_open(name).unwrap_or(false))
+        .collect())
 }
 
 /// Compose the persistence key for a Kanban column override. The key

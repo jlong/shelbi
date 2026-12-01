@@ -252,12 +252,31 @@ impl ProjectTabs {
     /// this machine's open set, so another machine's tab stays too (its
     /// host's listing doesn't say what is open there). With `open` unknown
     /// (`None`: a catalog not yet read) nothing goes, and only `current` is
-    /// added. Whether the tabs changed.
+    /// added. Whether the tabs changed. (The window holds tabs too:
+    /// [`Self::reconcile_holding`].)
+    #[cfg(test)]
     pub fn reconcile(&mut self, open: Option<&[String]>, current: Option<&str>, elsewhere: &[String]) -> bool {
+        self.reconcile_holding(open, current, &[], elsewhere)
+    }
+
+    /// [`Self::reconcile`], keeping the tabs in `held` that are here though
+    /// their project isn't `open`: ones the window is bringing up (the open
+    /// record not written yet) or failed to bring up. It adds none.
+    pub fn reconcile_holding(
+        &mut self,
+        open: Option<&[String]>,
+        current: Option<&str>,
+        held: &[String],
+        elsewhere: &[String],
+    ) -> bool {
         let before = self.order.clone();
         if let Some(open) = open {
             self.order.retain(|p| {
-                !is_project_tab(p) || current == Some(p.as_str()) || is_remote_id(p) || open.iter().any(|o| o == p)
+                !is_project_tab(p)
+                    || current == Some(p.as_str())
+                    || is_remote_id(p)
+                    || held.contains(p)
+                    || open.iter().any(|o| o == p)
             });
             for project in open.iter().filter(|p| !elsewhere.contains(p)) {
                 self.insert(project);
@@ -377,6 +396,18 @@ mod tests {
         // The chooser has no current project.
         assert!(t.reconcile(Some(&open(&[])), None, &[]));
         assert!(t.order().is_empty());
+    }
+
+    /// A tab the window holds (its project coming up, or failed to) stays
+    /// off the open set; holding one it has no tab for adds none.
+    #[test]
+    fn a_held_tab_stays_though_its_project_is_not_open() {
+        let mut t = tabs(&["web", "sprite", "api"]);
+        let held = open(&["sprite", "docs"]);
+        assert!(t.reconcile_holding(Some(&open(&["web"])), Some("web"), &held, &[]));
+        assert_eq!(t.order(), ["web", "sprite"], "api closed, sprite held, no docs tab");
+        assert!(t.reconcile_holding(Some(&open(&["web"])), Some("web"), &[], &[]));
+        assert_eq!(t.order(), ["web"], "let go, it follows the open set");
     }
 
     #[test]
