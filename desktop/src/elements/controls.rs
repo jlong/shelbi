@@ -297,6 +297,7 @@ pub fn textarea_frame(well: Div, focused: bool, theme: &Theme) -> Div {
 
 /// A picker: `textbox` (it grows) and `button` after it, [`CONTROL_W`]
 /// wide.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))] // The components sheet draws it.
 pub fn picker(textbox: impl IntoElement, button: impl IntoElement) -> Div {
     div()
         .relative()
@@ -312,6 +313,7 @@ pub fn picker(textbox: impl IntoElement, button: impl IntoElement) -> Div {
 
 /// A form's button (a picker's Browse): the Button component's Default
 /// style at the Base size. Hover and press fade to the stronger fills.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))] // The components sheet draws it.
 pub fn form_button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
@@ -466,10 +468,12 @@ pub fn checkbox(
 pub const CHOICE_IMAGE: f32 = 64.0;
 
 /// A picture to pick: `image` at [`CHOICE_IMAGE`] in a `theme.search` well
-/// 12px around it, `name` in its tooltip (no label under it: a picked
-/// label's heavier weight would widen the tile). Picked, the well is ringed
-/// in `check_fill` with the glow around it, both laid over it, so a picked
-/// tile and an unpicked one have the same bounds.
+/// 12px around it (its debug selector `id`), `name` under it (Small,
+/// `form_text`, `text_loud` when picked: the color changes, not the weight,
+/// so nothing widens), wrapping at the well's width. Picked, the well is
+/// ringed in `check_fill` with the glow around it, both laid over it, so a
+/// picked tile and an unpicked one have the same bounds. The tile (well and
+/// name) is `{id}-tile`, and takes the click.
 pub fn icon_choice(
     id: impl Into<SharedString>,
     image: Arc<Image>,
@@ -505,14 +509,27 @@ pub fn icon_choice(
             )
             .child(glow(RADIUS, theme.check_glow))
         });
+    let tile = SharedString::from(format!("{id}-tile"));
+    let tile_selector = tile.clone();
     div()
-        .id(id)
-        .debug_selector(move || selector.to_string())
+        .id(tile)
+        .debug_selector(move || tile_selector.to_string())
         .flex()
+        .flex_col()
         .flex_none()
+        .items_center()
+        .gap(px(8.0))
+        .w(px(CHOICE_IMAGE + 24.0))
         .cursor_pointer()
-        .tooltip(tooltip(name))
-        .child(well)
+        .child(div().debug_selector(move || selector.to_string()).flex().flex_none().child(well))
+        .child(
+            div()
+                .w_full()
+                .text_center()
+                .type_style(Type::Small)
+                .text_color(if selected { theme.text_loud } else { theme.form_text })
+                .child(name.into()),
+        )
 }
 
 /// A row of [`icon_choice`]s, 16px apart (room for a picked one's glow).
@@ -522,6 +539,7 @@ pub fn icon_choices() -> Div {
 
 /// A checkbox list: its [`checkbox`]es stacked 4px apart, 4px in from top
 /// and bottom, [`CONTROL_W`] wide.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))] // The components sheet draws it.
 pub fn checkbox_list() -> Div {
     div()
         .flex()
@@ -538,8 +556,10 @@ pub const THUMB: f32 = 16.0;
 const RAIL_H: f32 = 4.0;
 /// The slider's height: the thumb with its glow's room.
 const SLIDER_H: f32 = 24.0;
+/// The slider's track in a settings row.
+const TRACK_W: f32 = 200.0;
 /// The readout's column after the track.
-const READOUT_W: f32 = 44.0;
+const READOUT_W: f32 = 48.0;
 
 /// `value` moved `delta` along `range`, stopping at its ends.
 pub fn slider_step(value: i32, delta: i32, range: &RangeInclusive<i32>) -> i32 {
@@ -572,8 +592,8 @@ pub enum SliderEvent {
     Committed(i32),
 }
 
-/// A slider: a value in `range` along a track, its readout (the value and
-/// `unit`) after it, [`CONTROL_W`] wide.
+/// A slider: a value in `range` along a 200pt track, its readout (the value
+/// and `unit`, right-aligned Small in `form_text`, 48 wide) 12 after it.
 pub struct Slider {
     id: SharedString,
     value: i32,
@@ -821,7 +841,7 @@ impl Render for Slider {
             .flex_none()
             .items_center()
             .gap(px(12.0))
-            .w(px(CONTROL_W))
+            .w(px(TRACK_W + 12.0 + READOUT_W))
             .when(self.disabled, |d| d.opacity(0.4))
             .child(track)
             .child(
@@ -829,7 +849,7 @@ impl Render for Slider {
                     .flex_none()
                     .w(px(READOUT_W))
                     .text_right()
-                    .type_style(Type::Base)
+                    .type_style(Type::Small)
                     .text_color(theme.form_text)
                     .child(format!("{}{}", self.value, self.unit)),
             )
@@ -1023,6 +1043,8 @@ pub fn path_field(id: impl Into<SharedString>, path: Option<SharedString>, theme
         choose: None,
         reset: None,
         reset_tooltip: None,
+        reset_id: None,
+        choose_id: None,
         disabled: false,
         theme: *theme,
     }
@@ -1043,6 +1065,8 @@ pub struct PathField {
     choose: Option<ClickFn>,
     reset: Option<ClickFn>,
     reset_tooltip: Option<SharedString>,
+    reset_id: Option<SharedString>,
+    choose_id: Option<SharedString>,
     disabled: bool,
     theme: Theme,
 }
@@ -1079,6 +1103,15 @@ impl PathField {
         self.disabled = disabled;
         self
     }
+
+    /// Name the reset and Choose… buttons `reset` and `choose` rather than
+    /// `{id}-reset` and `{id}-choose` (a page keeping the selectors its
+    /// tests already use).
+    pub fn part_selectors(mut self, reset: impl Into<SharedString>, choose: impl Into<SharedString>) -> Self {
+        self.reset_id = Some(reset.into());
+        self.choose_id = Some(choose.into());
+        self
+    }
 }
 
 impl RenderOnce for PathField {
@@ -1096,7 +1129,7 @@ impl RenderOnce for PathField {
         };
         let reset = self.reset.filter(|_| !self.disabled).map(|on_reset| {
             let tip = self.reset_tooltip.clone().unwrap_or_default();
-            style::icon_button(part("reset"), icons::ARROW_UTURN_LEFT, style::IconButtonSize::Small, false, &theme)
+            style::icon_button(self.reset_id.clone().unwrap_or_else(|| part("reset")), icons::ARROW_UTURN_LEFT, style::IconButtonSize::Small, false, &theme)
                 .tooltip(tooltip(tip))
                 .on_click(move |e, window, cx| on_reset(e, window, cx))
         });
@@ -1108,11 +1141,12 @@ impl RenderOnce for PathField {
             .id(field_id)
             .debug_selector(move || field_selector.to_string())
             .when_some(self.path.clone(), |d, path| d.tooltip(tooltip(path)));
+        let choose_id = self.choose_id.clone().unwrap_or_else(|| part("choose"));
         let choose = if self.disabled {
-            style::disabled_button(part("choose"), "Choose…", ButtonKind::Secondary, ButtonSize::Small, &theme)
+            style::disabled_button(choose_id, "Choose…", ButtonKind::Secondary, ButtonSize::Small, &theme)
         } else {
             let on_choose = self.choose;
-            button(part("choose"), "Choose…", ButtonKind::Secondary, ButtonSize::Small, false, &theme)
+            button(choose_id, "Choose…", ButtonKind::Secondary, ButtonSize::Small, false, &theme)
                 .when_some(on_choose, |d, f| d.on_click(move |e, window, cx| f(e, window, cx)))
         };
         let selector = id.clone();

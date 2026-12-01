@@ -2741,6 +2741,7 @@ impl Run {
                 .unwrap();
             self.save(handle, screen);
         }
+        self.settings_general_states();
         // The Shelbi CLI field is read-only (`dt-cli-path-readonly`): there
         // is no focused state to draw.
         self.settings_properties();
@@ -2754,6 +2755,36 @@ impl Run {
         self.settings_table();
         self.settings_controls();
         self.components();
+    }
+
+    /// `state-settings-general-*`: Settings ▸ General on the redesign's
+    /// scaffold (`Plans/desktop-settings-redesign.md`, "General (Global)")
+    /// past the first screen: `-end` scrolled to Tools and Notifications,
+    /// `-menu` its header ⋯ open (Open config.yaml), `-command` the Editor's
+    /// Other command… field open under its Select. Checked by eye against
+    /// the plan's wireframe.
+    fn settings_general_states(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        for screen in ["state-settings-general-end", "state-settings-general-menu", "state-settings-general-command"] {
+            let handle = self.open();
+            handle
+                .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(SettingsPage::General, window, cx))
+                .unwrap();
+            self.settle(handle);
+            handle
+                .update(&mut self.cx, |w, window, cx| {
+                    let Some(v) = w.offscreen_settings() else { return };
+                    v.update(cx, |v, cx| match screen {
+                        "state-settings-general-end" => v.offscreen_scroll_to_end(cx),
+                        "state-settings-general-menu" => v.offscreen_open_general_menu(cx),
+                        _ => v.begin_command(shelbi_app::settings::general::ToolSetting::Editor, window, cx),
+                    });
+                })
+                .unwrap();
+            self.settle(handle);
+            self.settle(handle);
+            self.save(handle, screen);
+        }
     }
 
     /// `state-settings-table` and `state-settings-table-variants`: the

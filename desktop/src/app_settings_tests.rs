@@ -460,6 +460,9 @@ fn the_cli_field_is_read_only_and_shows_the_cli_found_at_launch(cx: &mut TestApp
     assert_eq!(cli_shown(&mut s, &view), "/opt/homebrew/bin/shelbi");
 
     // A save that isn't a Browse pick never writes the path it shows.
+    // (Notifications sit below the window's fold: scroll to them.)
+    s.update(|_, _, cx| view.update(cx, |v, cx| v.offscreen_scroll_to_end(cx)));
+    s.settle();
     s.click("settings-notify-A task is ready for review");
     let saved = s.h.cx.update(|_, cx| view.read(cx).saved().clone());
     assert!(!saved.desktop.notifications.review_ready(), "the switch saved");
@@ -1129,7 +1132,7 @@ fn the_contrast_slider_restyles_the_windows_as_it_moves_and_saves(cx: &mut TestA
 }
 
 #[gpui::test]
-fn a_sliders_track_lines_up_with_its_label_and_the_thumb_overhangs_at_the_ends(cx: &mut TestAppContext) {
+fn a_sliders_track_sits_right_in_its_row_and_the_thumb_overhangs_at_the_ends(cx: &mut TestAppContext) {
     use crate::elements::controls::THUMB;
     let mut s = Settings::open(cx);
     s.open_settings();
@@ -1137,11 +1140,12 @@ fn a_sliders_track_lines_up_with_its_label_and_the_thumb_overhangs_at_the_ends(c
     let slider = s.read(|_, cx| view.read(cx).contrast_slider());
     let value = |s: &mut Settings| s.read(|_, cx| slider.read(cx).value());
     let saved = |s: &mut Settings| s.read(|_, cx| view.read(cx).saved().desktop.contrast);
-    let page = s.bounds("settings").expect("the page is drawn");
-    // The track starts on the page's text edge (its 32pt padding), where
-    // every label and helper starts, as do the other sliders.
+    // The control sits right in its row: a 200pt track, then 12 and the
+    // 48pt readout, 16 in from the row's edge. The other sliders line up.
+    let row = s.bounds("settings-general-contrast").expect("the row is drawn");
     let track = s.bounds("settings-contrast").expect("the slider is drawn");
-    assert_eq!(track.left(), page.left() + px(32.0), "the track starts on the text edge");
+    assert_eq!(track.size.width, px(200.0));
+    assert_eq!(track.right() + px(12.0 + 48.0 + 16.0), row.right());
     for selector in ["settings-window-opacity", "settings-window-blur"] {
         assert_eq!(s.bounds(selector).map(|b| (b.left(), b.size.width)), Some((track.left(), track.size.width)));
     }
@@ -1213,12 +1217,13 @@ fn the_app_icon_tiles_pick_the_icon_live_and_save_it(cx: &mut TestAppContext) {
     assert_eq!(dock_applied().last(), Some(&AppIcon::CommandGrille), "the Dock follows config.yaml");
 
     // Picking moves only the ring: each tile keeps its bounds whichever is
-    // picked (no label to turn bold and widen it), so nothing reflows.
+    // picked (its name under it changes color, not weight), so nothing
+    // reflows.
     let tiles = |s: &mut Settings| {
         TILES.map(|selector| s.bounds(selector))
     };
     let unpicked_retro = tiles(&mut s);
-    // Each tile is its well alone: the picture 12px in, no label under it.
+    // Each tile's well: the picture 12px in, its name under the well.
     let well = px(crate::elements::controls::CHOICE_IMAGE + 24.0);
     for tile in unpicked_retro {
         assert_eq!(tile.expect("the tile is drawn").size, gpui::size(well, well));
@@ -1308,7 +1313,7 @@ fn hyprland_shows_the_blur_slider(cx: &mut TestAppContext) {
     assert!(s.drawn("settings-window-blur"), "Hyprland's blur is the app's to turn off");
     assert!(!s.drawn("settings-blur-off"));
     let look = s.h.cx.update(|_, cx| WindowLook::current(cx));
-    assert_eq!(crate::views::settings::blur_help(look), crate::platform::blur::HYPRLAND_HELP);
+    assert_eq!(crate::views::settings::blur_help(look), Some(crate::platform::blur::HYPRLAND_HELP));
     assert_eq!(window_applied(&mut s), Translucency { opacity: 80, blur: 20 });
     s.click("settings-window-blur");
     s.key("home");
@@ -1336,13 +1341,14 @@ fn hyprland_s_global_blur_off_disables_the_blur_slider(cx: &mut TestAppContext) 
     s.update(|_, _, cx| translucency::set_compositor_blur_off(true, cx));
     s.settle();
     assert!(s.drawn("settings-window-blur"), "shown, not hidden");
-    assert!(s.drawn("settings-blur-off"), "the helper says why");
+    assert!(s.drawn("settings-blur-off"), "the callout says why");
     assert!(s.read(|_, cx| blur.read(cx).is_disabled()));
     assert!(!s.read(|_, cx| opacity.read(cx).is_disabled()), "transparency still works");
     let look = s.h.cx.update(|_, cx| WindowLook::current(cx));
-    let help = crate::views::settings::blur_help(look);
-    assert!(help.contains("global blur setting (decoration:blur:enabled) is off"), "{help}");
-    assert!(help.contains("omarchy hyprland window transparency glassy"), "{help}");
+    assert_eq!(crate::views::settings::blur_help(look), None, "the callout says it instead");
+    let (_, fix) = crate::platform::blur::BLUR_OFF_NOTE;
+    assert!(fix.contains("decoration:blur:enabled"), "{fix}");
+    assert!(fix.contains("omarchy hyprland window transparency glassy"), "{fix}");
     s.click("settings-window-blur");
     s.key("home");
     assert_eq!(s.read(|_, cx| blur.read(cx).value()), 20, "a disabled slider doesn't move");

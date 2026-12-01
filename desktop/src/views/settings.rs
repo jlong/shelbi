@@ -89,7 +89,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    div, point, prelude::*, px, App, Context, Entity, EventEmitter, Focusable, Image,
+    div, point, prelude::*, px, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Image,
     PathPromptOptions, ScrollHandle, SharedString, Subscription, Window,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -112,6 +112,7 @@ use super::issues_settings::IssuesSettingsPage;
 use super::docs_settings::DocsSettingsPage;
 use super::properties::PropertiesPage;
 use super::settings_nav::SettingsPage;
+use super::settings_ui::SaveIndicator;
 use super::terminal_preview;
 use super::tool_select::{self, AppIcons, ToolSelect, ToolSelectEvent};
 use super::workflow_editor::{EditorEvent, WorkflowEditor};
@@ -139,7 +140,7 @@ mod terminal;
 
 // Tests reach these by their old paths.
 #[cfg(test)]
-pub use general::{blur_help, cli_help};
+pub use general::{blur_help, cli_path_warning};
 
 /// The terminal font size a fresh install uses, in whole points.
 const DEFAULT_SIZE: u16 = DEFAULT_FONT_SIZE as u16;
@@ -449,9 +450,22 @@ pub struct SettingsView {
     /// False until the config has been read, so an early blur can't save
     /// blank values over it.
     loaded: bool,
-    /// Where the last save stands, shown under the form (shared with the
-    /// TUI's General page).
+    /// Where the last save stands (shared with the TUI's General page):
+    /// General shows it in its header's save indicator, a failure as a
+    /// callout; Terminal under its form.
     state: SaveStatus,
+    /// The General page's header save indicator, following `state`.
+    save_indicator: Entity<SaveIndicator>,
+    /// The tool whose Browse… pick was refused: `state`'s failure shows on
+    /// its row, not as a callout.
+    refused: Option<ToolSetting>,
+    /// The last tool change written, so a failed write's Retry repeats it.
+    last_tool: Option<Change>,
+    /// The notification switches' rows' keys, in [`Switch::index`] order.
+    notify_focus: [FocusHandle; 3],
+    /// Whether General's header ⋯ menu is open, and where its button is.
+    general_menu: bool,
+    general_menu_anchor: crate::theme::style::Anchor,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -612,6 +626,12 @@ impl SettingsView {
             option_track: SlideTrack::shared(),
             scrollbar_track: SlideTrack::shared(),
             state: SaveStatus::Idle,
+            save_indicator: cx.new(SaveIndicator::new),
+            refused: None,
+            last_tool: None,
+            notify_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
+            general_menu: false,
+            general_menu_anchor: Default::default(),
             _subscriptions: subscriptions,
         };
         view.follow_window_look(cx);
@@ -674,11 +694,16 @@ impl SettingsView {
         self.keybindings.clone()
     }
 
-    /// Scroll the page to its end (the visual check's lower half). Issues
-    /// scrolls its own page (`TrackerSection::offscreen_scroll_to_end`); kept
-    /// for the pages the router still scrolls.
+    /// Open General's header ⋯ menu.
     #[cfg(feature = "visual-check")]
-    #[allow(dead_code)]
+    pub(crate) fn offscreen_open_general_menu(&mut self, cx: &mut Context<Self>) {
+        self.general_menu = true;
+        cx.notify();
+    }
+
+    /// Scroll the page to its end (the visual check's lower half, and a
+    /// test reaching General's Notifications).
+    #[cfg(any(test, feature = "visual-check"))]
     pub(crate) fn offscreen_scroll_to_end(&mut self, cx: &mut Context<Self>) {
         let max = self.scroll.max_offset();
         self.scroll.set_offset(gpui::point(px(0.0), -max.y));
@@ -995,7 +1020,7 @@ impl SettingsView {
                 match cfg {
                     Ok(cfg) => this.fill(&cfg, window, cx),
                     Err(e) => {
-                        this.state = SaveStatus::Failed(format!("Couldn't read config.yaml: {e}"));
+                        this.set_state(SaveStatus::Failed(format!("Couldn't read config.yaml: {e}")), cx);
                     }
                 }
                 cx.notify();
@@ -1324,15 +1349,60 @@ impl SettingsView {
     #[cfg(test)]
     fn save_in_memory(&mut self, values: SettingsValues, cx: &mut Context<Self>) {
         values.apply(&mut self.saved);
-        self.state = SaveStatus::Saved;
+        self.last_tool = None;
+        self.set_state(SaveStatus::Saved, cx);
         cx.emit(SettingsEvent::Saved);
         cx.notify();
+    }
+
+    /// Where the last save stands now: the header's save indicator follows
+    /// it, and a new state clears a Browse… refusal's row error.
+    fn set_state(&mut self, state: SaveStatus, cx: &mut Context<Self>) {
+        self.state = state;
+        self.refused = None;
+        self.save_indicator.update(cx, |i, cx| i.follow(&self.state, cx));
+        cx.notify();
+    }
+
+    /// Retry on General's failure callout: read the config again when it
+    /// wouldn't read (`unread`), else repeat the write that failed.
+    fn retry_general(&mut self, unread: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if unread {
+            self.set_state(SaveStatus::Idle, cx);
+            self.load(window, cx);
+            return;
+        }
+        let tool = self.last_tool.take().as_ref().and_then(general::retry_change);
+        match tool {
+            Some((setting, choice)) => match self.tools.choose_tool(setting, choice) {
+                Some(change) => self.write_tool(change, cx),
+                None => self.set_state(SaveStatus::Idle, cx),
+            },
+            None => self.save(cx),
+        }
+    }
+
+    /// General's ⋯ ▸ Open config.yaml: the file in a text editor, off the UI
+    /// thread; a failure shows as the page's callout.
+    fn open_config(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        if cfg!(test) {
+            return;
+        }
+        let opened = cx.background_executor().spawn(async { general::open_config_yaml() });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = opened.await {
+                this.update(cx, |this, cx| this.set_state(SaveStatus::Failed(e), cx)).ok();
+            }
+        })
+        .detach();
     }
 
     /// Write `values` to `config.yaml` off the UI thread.
     #[cfg(not(test))]
     fn write(&mut self, values: SettingsValues, cx: &mut Context<Self>) {
-        self.state = SaveStatus::Saving;
+        self.last_tool = None;
+        self.set_state(SaveStatus::Saving, cx);
         let write = cx.background_executor().spawn(async move {
             shelbi_state::update_user_config(|cfg| values.apply(cfg))
                 .map(|_| ())
@@ -1341,13 +1411,14 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let result = write.await;
             this.update(cx, |this, cx| {
-                this.state = match result {
+                let state = match result {
                     Ok(()) => {
                         cx.emit(SettingsEvent::Saved);
                         SaveStatus::Saved
                     }
                     Err(e) => SaveStatus::Failed(e),
                 };
+                this.set_state(state, cx);
                 cx.notify();
             })
             .ok();
@@ -1546,7 +1617,8 @@ impl SettingsView {
             Ok(Some(change)) => self.write_tool(change, cx),
             Ok(None) => {}
             Err(e) => {
-                self.state = SaveStatus::Failed(e);
+                self.set_state(SaveStatus::Failed(e), cx);
+                self.refused = Some(setting);
                 cx.notify();
             }
         }
@@ -1599,7 +1671,8 @@ impl SettingsView {
     /// Write `change` (one key of `config.yaml`) off the UI thread; the
     /// pickers show it pending until it lands.
     fn write_tool(&mut self, change: Change, cx: &mut Context<Self>) {
-        self.state = SaveStatus::Saving;
+        self.last_tool = Some(change.clone());
+        self.set_state(SaveStatus::Saving, cx);
         self.sync_tools(cx);
         #[cfg(test)]
         {
@@ -1627,8 +1700,9 @@ impl SettingsView {
     /// the window refreshes the panels.
     fn tool_saved(&mut self, result: Result<UserConfig, String>, cx: &mut Context<Self>) {
         self.tools.saved_result(result);
-        self.state = self.tools.status().clone();
+        self.set_state(self.tools.status().clone(), cx);
         if self.state == SaveStatus::Saved {
+            self.last_tool = None;
             cx.emit(SettingsEvent::Saved);
             cx.emit(SettingsEvent::ToolsChanged);
         }
@@ -1753,6 +1827,18 @@ impl Render for SettingsView {
             (text.into(), color)
         });
         let shown = self.page;
+        // General is on the Settings scaffold: the page scrolls itself, its
+        // save line is the header's indicator.
+        if shown == SettingsPage::General {
+            return div()
+                .id("settings")
+                .debug_selector(|| "settings".into())
+                .size_full()
+                .bg(theme.nested(theme.canvas))
+                .child(div().absolute().size_0().debug_selector(move || page_selector(shown).into()))
+                .child(self.render_general(chips.0, window, cx))
+                .into_any_element();
+        }
         // Settings ▸ Issues draws its page on the Settings scaffold
         // (`settings_ui::page`): its own scroll, and its form bar pinned
         // to the main area's foot under it.
@@ -1784,7 +1870,7 @@ impl Render for SettingsView {
             .text_color(theme.foreground)
             .child(div().absolute().size_0().debug_selector(move || page_selector(shown).into()));
         let page = match shown {
-            SettingsPage::General => self.render_general(page, chips.0, window, cx),
+            SettingsPage::General => unreachable!("General draws on the scaffold above"),
             // The Keybindings frame (2252:28172): its own view, the list
             // scrolling under its header rather than the whole page.
             SettingsPage::Keybindings => page.overflow_hidden().child(self.keybindings.clone()),
@@ -1811,7 +1897,8 @@ impl Render for SettingsView {
         let status = status.filter(|_| {
             !matches!(
                 shown,
-                SettingsPage::Keybindings
+                SettingsPage::General
+                    | SettingsPage::Keybindings
                     | SettingsPage::Workflows
                     | SettingsPage::Agents
                     | SettingsPage::Workspaces
@@ -1859,14 +1946,13 @@ pub fn page_selector(page: SettingsPage) -> &'static str {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_cli_help_says_how_to_reach_an_install_off_the_terminals_path() {
+    fn the_cli_warning_says_how_to_reach_an_install_off_the_terminals_path() {
         let home = Some(PathBuf::from("/Users/me"));
-        let plain = super::cli_help(None, home.clone());
-        assert!(plain.contains("~/bin"), "{plain}");
-        assert_eq!(super::cli_help(Some(("/opt/homebrew/bin/shelbi".into(), true)), home.clone()), plain);
-        let off = super::cli_help(Some(("/Users/me/bin/shelbi".into(), false)), home);
-        assert!(off.contains("export PATH=\"$HOME/bin:$PATH\""), "{off}");
-        assert!(off.contains("/Users/me/bin, so"), "{off}");
+        assert_eq!(super::cli_path_warning(None, home.clone()), None);
+        assert_eq!(super::cli_path_warning(Some(("/opt/homebrew/bin/shelbi".into(), true)), home.clone()), None);
+        let (message, detail) = super::cli_path_warning(Some(("/Users/me/bin/shelbi".into(), false)), home).unwrap();
+        assert_eq!(message, "Terminals won't find shelbi: /Users/me/bin isn't on your shell's PATH.");
+        assert_eq!(detail, "Add export PATH=\"$HOME/bin:$PATH\" to ~/.zshrc or your shell's startup file.");
     }
 
     #[test]

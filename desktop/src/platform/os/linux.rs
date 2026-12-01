@@ -31,9 +31,6 @@ pub fn known_cli_dirs(home: Option<&Path>) -> Vec<PathBuf> {
 /// command, never downloaded.
 pub const INSTALLS_CLI: bool = false;
 
-/// Where the CLI is looked for besides the login `PATH`, as Settings'
-/// help line names them.
-pub const KNOWN_CLI_PLACES: &str = "in ~/.local/bin, /usr/bin, ~/.cargo/bin, or ~/bin";
 /// The words before [`INSTALL_COMMAND`].
 pub const INSTALL_LABEL: &str = "Install it from the AUR:";
 /// The same, offered after another fix.
