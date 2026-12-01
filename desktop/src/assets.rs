@@ -424,9 +424,9 @@ heroicons! {
     FOLDER_PLUS = "folder-plus";
     WRENCH_SCREWDRIVER = "wrench-screwdriver";
     VIEW_COLUMNS = "view-columns";
-    /// Settings ▸ Properties (the Navigation component's State=Settings,
-    /// 2833:34628).
-    LIST_BULLET = "list-bullet";
+    /// Settings ▸ Properties' nav row (the Settings redesign's Navigation:
+    /// a page of knobs, not a list).
+    ADJUSTMENTS_HORIZONTAL = "adjustments-horizontal";
     BARS_2 = "bars-2";
     /// The Changelog's sidebar row (the Navigation component's drawing), its
     /// palette command (the Figma palette's "Change log") and its search

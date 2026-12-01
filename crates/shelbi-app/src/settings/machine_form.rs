@@ -50,7 +50,7 @@ use shelbi_state::keymap::{Key, KeyChord, Mods};
 use super::workspaces::{tilde, MachineStatus, LOCAL_PHRASE};
 
 /// The Machine tags field's helper.
-pub const TAGS_HELP: &str = "Every workspace on this machine inherits these tags. Separate them with commas.";
+pub const TAGS_HELP: &str = "Every workspace on it gets these.";
 
 /// What the form adds or edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,10 +265,11 @@ impl MachineForm {
         out
     }
 
-    pub fn title(&self) -> &'static str {
-        match self.mode {
-            Mode::Add => "Add machine",
-            Mode::Configure { .. } => "Configure machine",
+    /// "Add machine", or "Configure {name}" (the machine as loaded).
+    pub fn title(&self) -> String {
+        match &self.mode {
+            Mode::Add => "Add machine".into(),
+            Mode::Configure { expected, .. } => format!("Configure {}", expected.name),
         }
     }
 
@@ -276,14 +277,14 @@ impl MachineForm {
     /// the project.
     pub fn description(&self) -> String {
         match &self.mode {
-            Mode::Add => "Connect another machine to run workspaces over SSH.".into(),
-            Mode::Configure { expected, workspaces } => {
+            Mode::Add => "Run workspaces on another machine over SSH.".into(),
+            Mode::Configure { workspaces, .. } => {
                 let runs = match workspaces {
-                    0 => "runs no workspaces".to_string(),
-                    1 => "runs 1 workspace".to_string(),
-                    n => format!("runs {n} workspaces"),
+                    0 => "Runs no workspaces".to_string(),
+                    1 => "Runs 1 workspace".to_string(),
+                    n => format!("Runs {n} workspaces"),
                 };
-                format!("{} {runs} for this project.", expected.name)
+                format!("{runs} for this project.")
             }
         }
     }
@@ -611,7 +612,7 @@ mod tests {
         for field in [Field::Name, Field::Host, Field::WorkDir, Field::Tags] {
             assert_eq!(f.text(field), "", "no sample values");
         }
-        assert_eq!((f.title(), f.submit_label()), ("Add machine", "Add machine"));
+        assert_eq!((f.title().as_str(), f.submit_label()), ("Add machine", "Add machine"));
         assert_eq!(f.focus(), Focus::Field(Field::Name));
         assert_eq!(f.fields_shown(), [Field::Name, Field::Host, Field::WorkDir, Field::Tags]);
     }
@@ -623,15 +624,16 @@ mod tests {
         assert_eq!(f.text(Field::Host), "build-server");
         assert_eq!(f.text(Field::WorkDir), "/home/me/my-project");
         assert_eq!(f.text(Field::Tags), "linux, gpu");
-        assert_eq!(f.description(), "Build server runs 2 workspaces for this project.");
+        assert_eq!(f.description(), "Runs 2 workspaces for this project.");
         assert_eq!(f.submit_label(), "Save changes");
+        assert_eq!(f.title(), "Configure Build server");
         assert_eq!(
             MachineForm::configure("p", &remote(), 1, None).description(),
-            "Build server runs 1 workspace for this project."
+            "Runs 1 workspace for this project."
         );
         assert_eq!(
             MachineForm::configure("p", &remote(), 0, None).description(),
-            "Build server runs no workspaces for this project."
+            "Runs no workspaces for this project."
         );
     }
 

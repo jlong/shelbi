@@ -19,9 +19,6 @@ pub fn known_cli_dirs(home: Option<&Path>) -> Vec<PathBuf> {
 /// (`platform::install`): the zip of the app alone has none.
 pub const INSTALLS_CLI: bool = true;
 
-/// Where the CLI is looked for besides the login `PATH`, as Settings'
-/// help line names them.
-pub const KNOWN_CLI_PLACES: &str = "in Homebrew, ~/.cargo/bin, or ~/bin";
 /// The words before [`INSTALL_COMMAND`].
 pub const INSTALL_LABEL: &str = "Install it with Homebrew:";
 /// The same, offered after another fix.

@@ -3,16 +3,26 @@
 //!
 //! ```text
 //!  Properties
-//!  Settings for this project, stored in ~/.shelbi/projects/shelbi.yaml.
 //!
-//!  Name             [ Shelbi                          ]
-//!  Repository       [ git@github.com:jlong/shelbi.git ]
-//!  Default branch   [ main                            ]
-//!  Default workflow [ app                           ⌄ ]
-//!  ▸ Advanced
-//!    Workspace poll interval    [ 5   ] seconds
-//!    GitHub reconcile interval  [ 900 ] seconds
+//!  Project
+//!    Name                                         [ Shelbi                ]
+//!    Renaming keeps the project's ID.
+//!    Repository                                   [ git@github.com:jlong… ]
+//!    Default branch                               [ main                  ]
+//!    Where workspace branches start, unless a workflow sets its own.
+//!    Default workflow                             [ task                ⇅ ]
+//!    For new issues that don't name one.
+//!
+//!  Polling
+//!    Check workspaces every                                   [   5   sec ]
+//!    Check GitHub for merged pull requests every              [ 900   sec ]
+//!    0 turns it off.
 //! ```
+//!
+//! The desktop draws both groups as sections. The TUI keeps Polling under
+//! an Advanced disclosure ([`ADVANCED_LABEL`], [`PropertiesForm::advanced_open`])
+//! and the file's path under the title ([`PropertiesForm::subtitle`]), where
+//! the desktop has its header's ⋯ menu.
 //!
 //! The values live beside `default_workflow:` and `orchestrator.awareness:`,
 //! so the form loads and saves them through the project's
@@ -54,12 +64,17 @@ use crate::settings::summary::display_path;
 
 /// The page's title.
 pub const TITLE: &str = "Properties";
-/// The Issue tracker row's label.
-pub const ISSUE_TRACKER_LABEL: &str = "Issue tracker";
-/// The Advanced group's disclosure.
+/// The first section: the project's name, remote, branch and workflow.
+pub const PROJECT_SECTION: &str = "Project";
+/// The second section: the two intervals (the TUI's Advanced).
+pub const POLLING_SECTION: &str = "Polling";
+/// The Advanced group's disclosure (the TUI's; the desktop shows Polling
+/// as a section).
 pub const ADVANCED_LABEL: &str = "Advanced";
-/// The unit after an interval field.
+/// The unit after an interval field (the TUI's).
 pub const SECONDS: &str = "seconds";
+/// The unit inside an interval field (the desktop's number field).
+pub const SECONDS_UNIT: &str = "sec";
 
 /// A field the page edits as text. The Default workflow is a picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -81,27 +96,32 @@ pub const TEXTS: [Text; 5] = [
 ];
 
 impl Text {
+    /// The field's label. The intervals' read as a sentence with their
+    /// value ("Check workspaces every 5 sec").
     pub fn label(self) -> &'static str {
         match self {
             Text::Label => "Name",
             Text::Repository => "Repository",
             Text::DefaultBranch => "Default branch",
-            Text::PollInterval => "Workspace poll interval",
-            Text::ReconcileInterval => "GitHub reconcile interval",
+            Text::PollInterval => "Check workspaces every",
+            Text::ReconcileInterval => "Check GitHub for merged pull requests every",
         }
     }
 
-    /// The line under the field.
-    pub fn help(self) -> &'static str {
+    /// The line under the field, where the label doesn't say it all.
+    pub fn help(self) -> Option<&'static str> {
         match self {
-            Text::Label => "Shown on the project’s tab and in the sidebar. Its ID stays the same.",
-            Text::Repository => "The project’s remote, as recorded when it was set up.",
-            Text::DefaultBranch => "Where workspace branches start, unless a workflow says otherwise.",
-            Text::PollInterval => "How often the orchestrator checks each workspace.",
-            Text::ReconcileInterval => {
-                "How often Shelbi checks GitHub for pull requests merged there. 0 turns it off."
-            }
+            Text::Label => Some("Renaming keeps the project’s ID."),
+            Text::Repository | Text::PollInterval => None,
+            Text::DefaultBranch => Some("Where workspace branches start, unless a workflow sets its own."),
+            Text::ReconcileInterval => Some("0 turns it off."),
         }
+    }
+
+    /// Whether its value is code, set in the monospace face (a remote, a
+    /// branch name).
+    pub fn mono(self) -> bool {
+        matches!(self, Text::Repository | Text::DefaultBranch)
     }
 
     /// Whether it sits under Advanced.
@@ -145,7 +165,7 @@ impl Text {
         let optional = || (!text.is_empty()).then(|| text.to_string());
         let secs = || {
             text.parse::<u64>()
-                .map_err(|_| "Enter a whole number of seconds.".to_string())
+                .map_err(|_| "Use a whole number of seconds.".to_string())
         };
         match self {
             Text::Label => p.label = optional(),
@@ -161,7 +181,7 @@ impl Text {
 /// The Default workflow picker's label.
 pub const DEFAULT_WORKFLOW_LABEL: &str = "Default workflow";
 /// Its help line.
-pub const DEFAULT_WORKFLOW_HELP: &str = "The workflow a new issue gets when it doesn’t name one.";
+pub const DEFAULT_WORKFLOW_HELP: &str = "For new issues that don’t name one.";
 
 /// The Properties page's state: the project's config as read, the fields as
 /// typed, what each field's last check said, and the save in flight.
@@ -241,7 +261,8 @@ impl PropertiesForm {
         self.config.as_ref()
     }
 
-    /// The line under the title: the file the page edits.
+    /// The line under the title: the file the page edits (the TUI's; the
+    /// desktop names it in its header's ⋯ menu).
     pub fn subtitle(&self) -> String {
         match &self.config {
             Some(c) => format!("Settings for this project, stored in {}.", display_path(c.project_path())),
@@ -270,9 +291,9 @@ impl PropertiesForm {
         }
     }
 
-    /// The help under `t`.
-    pub fn help(&self, t: Text) -> String {
-        t.help().to_string()
+    /// The help under `t`, if it has any.
+    pub fn help(&self, t: Text) -> Option<&'static str> {
+        t.help()
     }
 
     /// Type into `t`. Its last error goes until it's checked again.
@@ -320,11 +341,6 @@ impl PropertiesForm {
             .as_deref()
             .or(self.config.as_ref().map(WorkflowConfig::default_workflow))
             .unwrap_or("")
-    }
-
-    /// The issue tracker's one-line summary (`GitHub · jlong/shelbi`).
-    pub fn issue_tracker(&self) -> Option<String> {
-        self.config.as_ref().map(|c| c.issue_tracker().summary())
     }
 
     /// Whether Advanced is open (it opens itself for an error inside it).
@@ -475,7 +491,8 @@ impl PropertiesForm {
         &self.status
     }
 
-    /// The save's line on the page, if any.
+    /// The save's line on the page, if any (the TUI's; the desktop shows
+    /// the header's save indicator, and a failure as a callout).
     pub fn status_message(&self) -> Option<String> {
         match &self.status {
             SaveStatus::Idle => None,
@@ -529,6 +546,25 @@ mod tests {
     }
 
     #[test]
+    fn the_copy_matches_the_redesign() {
+        let help: Vec<Option<&str>> = TEXTS.iter().map(|t| t.help()).collect();
+        assert_eq!(
+            help,
+            [
+                Some("Renaming keeps the project’s ID."),
+                None,
+                Some("Where workspace branches start, unless a workflow sets its own."),
+                None,
+                Some("0 turns it off."),
+            ]
+        );
+        assert_eq!(DEFAULT_WORKFLOW_HELP, "For new issues that don’t name one.");
+        assert_eq!((PROJECT_SECTION, POLLING_SECTION, SECONDS_UNIT), ("Project", "Polling", "sec"));
+        let mono: Vec<Text> = TEXTS.into_iter().filter(|t| t.mono()).collect();
+        assert_eq!(mono, [Text::Repository, Text::DefaultBranch]);
+    }
+
+    #[test]
     fn nothing_saves_before_the_config_reads() {
         let mut form = PropertiesForm::default();
         assert!(!form.loaded() && !form.editable());
@@ -566,7 +602,7 @@ mod tests {
         assert!(!form.advanced_open() || form.error(Text::PollInterval).is_some());
         let next = form.commit().expect("the name saves");
         assert_eq!(form.error(Text::PollInterval), Some("Use 1 to 3600 seconds."));
-        assert_eq!(form.error(Text::ReconcileInterval), Some("Enter a whole number of seconds."));
+        assert_eq!(form.error(Text::ReconcileInterval), Some("Use a whole number of seconds."));
         assert!(form.advanced_open(), "Advanced opens on its fields' errors");
         assert!(form.saving() && form.status() == &SaveStatus::Saving);
         form.set_text(Text::Repository, "git@github.com:a/props.git");
@@ -616,7 +652,10 @@ mod tests {
         form.load(store.workflows());
         assert!(form.editable(), "a project YAML with editor: loads");
         let labels: Vec<&str> = TEXTS.iter().map(|t| t.label()).collect();
-        assert_eq!(labels, ["Name", "Repository", "Default branch", "Workspace poll interval", "GitHub reconcile interval"]);
+        assert_eq!(
+            labels,
+            ["Name", "Repository", "Default branch", "Check workspaces every", "Check GitHub for merged pull requests every"]
+        );
 
         form.set_text(Text::DefaultBranch, "trunk");
         let next = form.commit().unwrap();
@@ -642,7 +681,6 @@ mod tests {
         form.saved_result(save(store.as_ref(), &next));
         assert_eq!(form.default_workflow(), other);
         assert_eq!(store.workflows().unwrap().default_workflow(), other);
-        assert_eq!(form.issue_tracker().as_deref(), Some("Files on disk"));
 
         // A failed write keeps what was typed and says why.
         form.set_text(Text::Label, "Mine");

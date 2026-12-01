@@ -17,7 +17,7 @@ stub arms it implemented. `dt-parity-audit` removed the stub for good.
 | Doc | What it is |
 |---|---|
 | [`parity.md`](parity.md) | TUI parity: where each client shows every view-model field (guarded by a test), and the hand walk of every command in both clients |
-| [`theme.md`](theme.md) | The desktop's palette (the Figma tokens as roles, dark and light), its type styles, the terminal font, its contrast rules and exceptions, and the shared component shapes |
+| [`theme.md`](theme.md) | The desktop's palette (the Figma tokens as roles, dark and light), its type styles, the terminal font, its contrast rules and exceptions, the shared component shapes, and where the Settings design system lives |
 | [`gpui.md`](gpui.md) | The gpui channel: what is pinned and why, the breakage log, gpui quirks met along the way |
 | [`status/desktop-app.md`](status/desktop-app.md) | The umbrella: foundation, and the record of the whole effort |
 | [`status/desktop-linux.md`](status/desktop-linux.md) | The Linux port's umbrella: what runs on Linux, how it ships, and where each piece is recorded |
@@ -43,6 +43,28 @@ own:
 | `dl-packaging` | The Linux release archive and the AUR packages `shelbi-bin` and `shelbi-desktop-bin` | [`../README.md`](../README.md#on-linux-1), `packaging/aur/README.md` |
 | `dl-parity` | The parity walk on a packaged install on Omarchy, and what it fixed and filed | [`status/dl-parity.md`](status/dl-parity.md), the Omarchy columns in [`parity.md`](parity.md) |
 | `narrow-window` | The onboarding and the Settings tables lay out at half a screen (940pt): columns at most their width, Agents and Workspaces wrap their columns under the name, the Statuses and Keybindings columns shrink | [`status/narrow-window.md`](status/narrow-window.md) |
+
+## The Settings redesign (`settings-redesign`)
+
+Every Settings page, dialog and editor rebuilt on one design system (page
+scaffold, cards, setting rows, one table, one Select, save indicator,
+callouts, dialogs), presentation only: every setting keeps its field, its
+file and its behavior. The spec, the audit and the per-page copy are the
+plan `docs:Plans/desktop-settings-redesign.md`; [`theme.md`](theme.md#settings-srcviewssettings_ui)
+summarizes it. The work landed on the long-lived branch
+`jlong/settings-redesign`, one squash-merged commit per chunk; each commit
+message records its spec gaps and how they were resolved, and the before and
+after captures are in `~/.shelbi/projects/shelbi/scratch/settings-redesign/`.
+
+| Chunk | Scope |
+|---|---|
+| `c00` | `settings.rs` split: General and Terminal render from their own modules (no visual change) |
+| `c01` | The scaffold, `views/settings_ui/`: page, section, card, rows, callout, empty and loading states |
+| `c02` | The control set: `elements/select.rs`, option list, middle truncation, field, switch, path, number and color fields, keycap |
+| `c03` | The table component (`settings_ui/table.rs`) over the shared sort model `shelbi_app::settings::table` |
+| `c04` | The save indicator, confirm and form dialogs, the form bar |
+| `c05` to `c15` | The pages: General, Terminal, Keybindings, Properties and Orchestrator, Issues, Documentation, Agents, the agent editor, Workspaces, Workflows, the workflow editor's Form and Builder chrome |
+| `c16` | The settings sidebar's quiet section headers and Properties' icon; the old table kits and dead code removed; a polish pass across every page |
 
 ## Status docs by phase
 

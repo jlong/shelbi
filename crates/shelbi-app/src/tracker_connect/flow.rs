@@ -882,9 +882,14 @@ impl TrackerFlow {
         }
     }
 
-    /// "Only work on issues assigned to me (<account>)".
-    pub fn assigned_title(&self) -> String {
-        crate::tracker_connect::rules_copy::assigned_title(self.account())
+    /// "Agents start only issues assigned to <account>." (a GitHub login
+    /// as `@octocat`).
+    pub fn assigned_help(&self) -> String {
+        use crate::tracker_connect::rules_copy;
+        match self.tracker {
+            Some(Tracker::Github) => rules_copy::assigned_help(self.account().map(rules_copy::github_account).as_deref()),
+            _ => rules_copy::assigned_help(self.account()),
+        }
     }
 
     // ---- Review import ----------------------------------------------------
@@ -1678,10 +1683,10 @@ mod tests {
         flow.load(&local());
         assert_eq!(flow.rules(), DEFAULT_RULES);
         assert!(flow.connect(Tracker::Github));
-        assert_eq!(flow.assigned_title(), "Only work on issues assigned to me");
+        assert_eq!(flow.assigned_help(), "Agents start only issues assigned to you.");
         // The account comes from the GitHub check's own account read.
         answer_reads(&mut flow);
-        assert_eq!(flow.assigned_title(), "Only work on issues assigned to me (octocat)");
+        assert_eq!(flow.assigned_help(), "Agents start only issues assigned to @octocat.");
         beat(&mut flow);
         // The step's toggles are what Import writes.
         flow.set_repo("acme/app");

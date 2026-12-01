@@ -1246,7 +1246,7 @@ fn agent_table(agents: &[AgentSummary], unreadable: &[(String, String)], width: 
 }
 
 /// The status chips laid into lines at most `width` wide: `● Name` each,
-/// the dot in its category's color; Not assigned when there are none.
+/// the dot in its category's color; None when there are none.
 fn chip_lines(chips: &[StatusChip], width: usize) -> Vec<Vec<Span<'static>>> {
     if chips.is_empty() {
         return vec![vec![Span::styled(NOT_ASSIGNED, Style::default().fg(palette().muted))]];
@@ -1489,7 +1489,7 @@ mod tests {
             "● To Do",
             "● In Progress",
             "● Review",
-            "Not assigned",
+            "None",
             "Shared instructions",
             "You are working on Shelbi",
             "Edit instructions",
@@ -1511,7 +1511,7 @@ mod tests {
         let mut d = Driver::new(Some(PROJECT));
         // Cut, every column still there.
         let text = d.screen(96, 60);
-        for want in ["Agent ", "│ Preferred ru…", "│ Skills", "│ ● Backlog", "│ Not assigned", "│ ⋮"] {
+        for want in ["Agent ", "│ Preferred ru…", "│ Skills", "│ ● Backlog", "│ None", "│ ⋮"] {
             assert!(text.contains(want), "{want:?}:\n{text}");
         }
         // Narrower: Skills go, then the runner; the name and its ⋮ stay.
@@ -1638,7 +1638,7 @@ mod tests {
         d.key(KeyCode::Char('r'));
         assert!(d.page().menu_open() && d.page().state().confirm.is_none(), "nothing ran");
         let text = d.screen(120, 40);
-        assert!(text.contains("Already the shipped default."), "Reset says why:\n{text}");
+        assert!(text.contains("Already the default."), "Reset says why:\n{text}");
         d.key(KeyCode::Char('x'));
         assert!(d.page().menu_open() && d.page().state().confirm.is_none(), "nothing ran");
         let text = d.screen(120, 40);
@@ -1651,7 +1651,7 @@ mod tests {
         d.key(KeyCode::Char('m'));
         d.key(KeyCode::Char('r'));
         let text = d.screen(140, 60);
-        assert!(text.contains("your changes to them are lost"), "{text}");
+        assert!(text.contains("Reset orchestrator?") && text.contains("Your changes are"), "{text}");
         d.key(KeyCode::Enter);
         assert!(d.page().state().confirm.is_none());
         let path = home.agents().join("orchestrator/instructions.md");
@@ -1685,7 +1685,7 @@ mod tests {
         d.key(KeyCode::Char('r'));
         d.key(KeyCode::Char('m'));
         d.key(KeyCode::Char('x'));
-        assert!(d.screen(140, 60).contains("Delete docs? Its directory"));
+        assert!(d.screen(140, 60).contains("Delete docs? Its instructions and skills"));
         d.key(KeyCode::Tab);
         d.key(KeyCode::Enter);
         assert!(!home.agents().join("docs").exists());
@@ -1872,7 +1872,7 @@ mod tests {
         let (_, action) = d.s.agents_committed(id, done);
         d.apply(action);
         let text = d.screen(140, 60);
-        assert!(text.contains("The save dropped these comments: agent.yaml: ## the runner"), "{text}");
+        assert!(text.contains("Saving dropped some YAML comments. agent.yaml: ## the runner"), "{text}");
     }
 
     #[test]

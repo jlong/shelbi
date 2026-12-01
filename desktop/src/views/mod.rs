@@ -35,7 +35,9 @@
 //!   task states, with the pieces they share: **`dt-figma-task-panels`**
 //!   (`task_panel`)
 //! - Settings split into pages, with its own sidebar in the column:
-//!   **`dt-settings-sections`** (`settings_nav`)
+//!   **`dt-settings-sections`** (`settings_nav`); the redesign's scaffold
+//!   every page is built from (page, section, card, rows, callout, empty
+//!   and loading states): **`settings-redesign-c01`** (`settings_ui`)
 //! - Settings ▸ Workflows and the workflow editor: **`dt-wf-settings-index`**
 //!   (`workflows`), **`dt-wf-editor-form`** (`workflow_editor`, its Form),
 //!   **`dt-wf-editor-builder`** (`workflow_builder`, the Builder canvas over
@@ -144,6 +146,7 @@ pub mod task_detail;
 pub mod task_panel;
 pub mod settings;
 pub mod settings_nav;
+pub mod settings_ui;
 pub mod shell_tab;
 pub mod terminal_preview;
 pub mod tool_select;

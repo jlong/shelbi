@@ -2,7 +2,10 @@
 //! one page at a time (`dt-settings-sections`): General (the theme, the CLI,
 //! notifications), Keybindings (`keys.yaml`) and Terminal (the font, its
 //! size, the Option key). The settings sidebar picks the page
-//! ([`super::settings_nav`]); the view draws it.
+//! ([`super::settings_nav`]); the view routes to it. General and Terminal
+//! draw from their own modules (`settings_general.rs`,
+//! `settings_terminal.rs`) over the state this view keeps; every other page
+//! is a view of its own.
 //!
 //! Stored in `~/.shelbi/config.yaml` through `shelbi_state::user_config`:
 //!
@@ -51,9 +54,10 @@
 //!   every terminal at once (through the same `TerminalSettings` global) and
 //!   is saved; a color equal to the theme's isn't written, and Reset clears
 //!   them all. Text that isn't a color marks its field and isn't saved.
-//!   Beside the controls, a read-only terminal draws the Terminal frame's
-//!   Claude Code session ([`super::terminal_preview`]) with the font, size
-//!   and colors as they are now.
+//!   Above the controls, held under the header while the page scrolls, a
+//!   read-only terminal draws a Claude Code session
+//!   ([`super::terminal_preview`]) with the font, size and colors as they
+//!   are now.
 //!
 //! The Keybindings page is its own view ([`KeybindingsPage`]): the editor
 //! for `keys.yaml`, the key bindings both clients share. So is the project's
@@ -86,12 +90,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    div, point, prelude::*, px, App, Context, Div, Entity, EventEmitter, Focusable, Image,
+    div, prelude::*, App, Context, Entity, EventEmitter, FocusHandle, Focusable, Image,
     PathPromptOptions, ScrollHandle, SharedString, Subscription, Window,
 };
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_kit::component::input::{InputEvent, InputState};
 use shelbi_app::settings::general::{
-    theme_label, Change, GeneralForm, PickerEntry, Preferences, SaveStatus, ToolSetting, THEMES,
+    theme_label, Change, GeneralForm, PickerEntry, Preferences, SaveStatus, ToolSetting,
 };
 use shelbi_state::{
     AppIcon, DesktopConfig, DesktopNotifications, OptionAsMeta, TerminalScrollbar, ThemePreference, UserConfig,
@@ -109,6 +113,7 @@ use super::issues_settings::IssuesSettingsPage;
 use super::docs_settings::DocsSettingsPage;
 use super::properties::PropertiesPage;
 use super::settings_nav::SettingsPage;
+use super::settings_ui::SaveIndicator;
 use super::terminal_preview;
 use super::tool_select::{self, AppIcons, ToolSelect, ToolSelectEvent};
 use super::workflow_editor::{EditorEvent, WorkflowEditor};
@@ -117,61 +122,35 @@ use shelbi_app::settings::workspace_form::Outcome;
 use super::workspaces::{WorkspacesEvent, WorkspacesPage};
 use shelbi_app::settings::workspaces::Intent;
 use crate::app_icon::{self, AppIconSetting};
-use crate::assets::icons;
-use crate::elements::controls::{self, Slider, SliderEvent};
+use crate::elements::controls::{Slider, SliderEvent};
 use crate::elements::terminal::colors::{self, AnsiOverrides};
 use crate::elements::terminal::metrics::{DEFAULT_FONT_SIZE, PRIMARY_FAMILY};
 use crate::elements::terminal::settings::{FONT_SIZE_RANGE, ZOOM_RANGE};
 use crate::elements::terminal::{scrollbar, TerminalPane, TerminalSettings};
-use crate::theme::motion::{self, SharedTrack, SlideTrack};
-use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
+use crate::theme::motion::{SharedTrack, SlideTrack};
+use crate::theme::style::{Type, Typography};
 use crate::theme::window::{self as translucency, Translucency, WindowLook, BLUR_RANGE, OPACITY_RANGE};
 use crate::theme::contrast::{self, CONTRAST_RANGE};
-use crate::theme::{rgb_hsla, Theme};
+use crate::theme::Theme;
 
-/// General's App icon help: where the picked icon shows. macOS draws it in
-/// the Dock; Linux saves it into the user's icon theme, ahead of the
-/// package's own (`platform::dock_icon`).
-const APP_ICON_HELP: &str = if crate::keys::MAC {
-    "Shown in the Dock while Shelbi runs and in About. Finder, and the Dock before launch, show the app's \
-     own icon, Command Grille."
-} else {
-    "Shown in the app launcher, the window switcher and About, from your icon theme \
-     (~/.local/share/icons). Command Grille is the package's own."
-};
+// Each page with its own render code: the view routes to it.
+#[path = "settings_general.rs"]
+mod general;
+#[path = "settings_terminal.rs"]
+mod terminal;
 
-/// General's Notifications help.
-const NOTIFICATIONS_HELP: &str = if crate::keys::MAC {
-    "Not shown for what’s already on screen in the front window. macOS asks for permission the first time."
-} else {
-    "Not shown for what’s already on screen in the front window. Sent to your notification daemon \
-     (mako on Omarchy)."
-};
-
-/// Terminal's Show scrollbar help: what Automatic follows.
-const SCROLLBAR_HELP: &str = if crate::keys::MAC {
-    "Automatic follows Show scroll bars in System Settings ▸ Appearance."
-} else {
-    "Automatic follows the desktop’s overlay scroll bars setting."
-};
+// Tests reach these by their old paths.
+#[cfg(test)]
+pub use general::{blur_help, cli_path_warning};
+#[cfg(test)]
+pub use terminal::PREVIEW_H as TERMINAL_PREVIEW_H;
 
 /// The terminal font size a fresh install uses, in whole points.
 const DEFAULT_SIZE: u16 = DEFAULT_FONT_SIZE as u16;
 
-/// The size field's width (the frame's, room for `32pt`).
-const SIZE_FIELD_W: f32 = 76.0;
-
-/// The ANSI colors table's color-name column (`2263:4841`).
-const ANSI_NAME_W: f32 = 80.0;
-
-/// The gap between the Terminal page's controls and its preview, and the
-/// preview's inset inside its border (`2264:7447`).
-const PREVIEW_GAP: f32 = 32.0;
-pub(crate) const PREVIEW_INSET: f32 = 24.0;
-
-/// The Terminal frame's controls column, top to bottom (`2269:4844`): the
-/// preview is never shorter.
-const TERMINAL_COLUMN_H: f32 = 694.0;
+/// The Terminal preview's inset inside its border: the cards' 16, so the
+/// 240pt preview keeps room for the session's banner and its colors.
+pub(crate) const PREVIEW_INSET: f32 = 16.0;
 
 /// The values the view edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -401,7 +380,6 @@ pub struct SettingsView {
     page: SettingsPage,
     /// The segmented controls, measured for their selection's slide.
     theme_track: SharedTrack,
-    option_track: SharedTrack,
     scrollbar_track: SharedTrack,
     font_family: Entity<FontPicker>,
     /// The terminal font size, and the field it is typed into.
@@ -438,6 +416,9 @@ pub struct SettingsView {
     ansi_invalid: [bool; 16],
     /// The Terminal page's preview: a read-only terminal.
     preview: Entity<TerminalPane>,
+    /// What the Terminal page keeps for itself (its Option key Select, the
+    /// colors table, the header's save indicator and ⋯ menu).
+    terminal: terminal::TerminalPage,
     /// A test's view saves here, never to `~/.shelbi`.
     #[cfg(test)]
     saved: UserConfig,
@@ -467,17 +448,27 @@ pub struct SettingsView {
     /// The Add machine / Configure machine dialog while it's open, and what
     /// had the keyboard before it (it gets it back).
     machine_form: Option<OpenForm>,
-    /// The page's scroll, and whether to bring the Workflows page's
-    /// Statuses into view once it has drawn (the editor's Manage project
-    /// statuses).
+    /// The page's scroll.
     scroll: ScrollHandle,
-    scroll_to_statuses: bool,
     /// False until the config has been read, so an early blur can't save
     /// blank values over it.
     loaded: bool,
-    /// Where the last save stands, shown under the form (shared with the
-    /// TUI's General page).
+    /// Where the last save stands (shared with the TUI's General page):
+    /// General and Terminal (both `config.yaml`'s) show it in their
+    /// header's save indicator, a failure as a callout.
     state: SaveStatus,
+    /// General's and Terminal's header save indicator, following `state`.
+    save_indicator: Entity<SaveIndicator>,
+    /// The tool whose Browse… pick was refused: `state`'s failure shows on
+    /// its row, not as a callout.
+    refused: Option<ToolSetting>,
+    /// The last tool change written, so a failed write's Retry repeats it.
+    last_tool: Option<Change>,
+    /// The notification switches' rows' keys, in [`Switch::index`] order.
+    notify_focus: [FocusHandle; 3],
+    /// Whether General's header ⋯ menu is open, and where its button is.
+    general_menu: bool,
+    general_menu_anchor: crate::theme::style::Anchor,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -581,6 +572,8 @@ impl SettingsView {
                 this.follow_contrast(cx);
             }),
         ];
+        let (terminal_page, terminal_subscriptions) = terminal::TerminalPage::new(cx);
+        subscriptions.extend(terminal_subscriptions);
         for (slot, input) in ansi_inputs.iter().enumerate() {
             subscriptions.push(cx.subscribe_in(input, window, move |this, _, event: &InputEvent, window, cx| {
                 match event {
@@ -616,6 +609,7 @@ impl SettingsView {
             ansi_inputs,
             ansi_invalid: [false; 16],
             preview,
+            terminal: terminal_page,
             #[cfg(test)]
             saved: UserConfig::default(),
             #[cfg(test)]
@@ -632,12 +626,16 @@ impl SettingsView {
             docs,
             machine_form: None,
             scroll: ScrollHandle::new(),
-            scroll_to_statuses: false,
             loaded: false,
             theme_track: SlideTrack::shared(),
-            option_track: SlideTrack::shared(),
             scrollbar_track: SlideTrack::shared(),
             state: SaveStatus::Idle,
+            save_indicator: cx.new(SaveIndicator::new),
+            refused: None,
+            last_tool: None,
+            notify_focus: [cx.focus_handle(), cx.focus_handle(), cx.focus_handle()],
+            general_menu: false,
+            general_menu_anchor: Default::default(),
             _subscriptions: subscriptions,
         };
         view.follow_window_look(cx);
@@ -700,11 +698,19 @@ impl SettingsView {
         self.keybindings.clone()
     }
 
-    /// Scroll the page to its end (the visual check's lower half).
+    /// Open General's header ⋯ menu.
     #[cfg(feature = "visual-check")]
+    pub(crate) fn offscreen_open_general_menu(&mut self, cx: &mut Context<Self>) {
+        self.general_menu = true;
+        cx.notify();
+    }
+
+    /// Scroll the page to its end (the visual check's lower half, and a
+    /// test reaching General's Notifications).
+    #[cfg(any(test, feature = "visual-check"))]
     pub(crate) fn offscreen_scroll_to_end(&mut self, cx: &mut Context<Self>) {
         let max = self.scroll.max_offset();
-        self.scroll.set_offset(gpui::point(px(0.0), -max.y));
+        self.scroll.set_offset(gpui::point(gpui::px(0.0), -max.y));
         cx.notify();
     }
 
@@ -721,7 +727,7 @@ impl SettingsView {
     }
 
     /// The Orchestrator page's view.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "visual-check"))]
     pub(crate) fn orchestrator(&self) -> Entity<OrchestratorPage> {
         self.orchestrator.clone()
     }
@@ -739,7 +745,7 @@ impl SettingsView {
     }
 
     /// The Documentation page's view.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "visual-check"))]
     pub(crate) fn docs(&self) -> Entity<DocsSettingsPage> {
         self.docs.clone()
     }
@@ -819,7 +825,10 @@ impl SettingsView {
             return;
         };
         if saved {
-            self.workspaces.update(cx, |p, cx| p.load(window, cx));
+            self.workspaces.update(cx, |p, cx| {
+                p.note_saved(cx);
+                p.load(window, cx);
+            });
         }
         match form.restore.clone() {
             Some(handle) => window.focus(&handle, cx),
@@ -945,25 +954,11 @@ impl SettingsView {
                 p.load(window, cx);
             }
             p.forget_statuses_bounds();
+            if to_statuses {
+                p.scroll_to_statuses(cx);
+            }
         });
-        self.scroll_to_statuses = to_statuses;
         cx.emit(SettingsEvent::EditorClosed);
-        cx.notify();
-    }
-
-    /// Scroll the Workflows page's Statuses to the top once it has drawn.
-    fn bring_statuses_into_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(section) = self.workflows.read(cx).statuses_bounds() else {
-            // Not drawn yet: try again on the next frame.
-            cx.on_next_frame(window, |_, _, cx| cx.notify());
-            return;
-        };
-        self.scroll_to_statuses = false;
-        let top = self.scroll.bounds().top() + px(32.0);
-        let offset = self.scroll.offset();
-        let max = self.scroll.max_offset().y;
-        let y = (offset.y - (section.top() - top)).min(px(0.0)).max(-max);
-        self.scroll.set_offset(point(offset.x, y));
         cx.notify();
     }
 
@@ -1015,7 +1010,7 @@ impl SettingsView {
                 match cfg {
                     Ok(cfg) => this.fill(&cfg, window, cx),
                     Err(e) => {
-                        this.state = SaveStatus::Failed(format!("Couldn't read config.yaml: {e}"));
+                        this.set_state(SaveStatus::Failed(format!("Couldn't read config.yaml: {e}")), cx);
                     }
                 }
                 cx.notify();
@@ -1344,15 +1339,60 @@ impl SettingsView {
     #[cfg(test)]
     fn save_in_memory(&mut self, values: SettingsValues, cx: &mut Context<Self>) {
         values.apply(&mut self.saved);
-        self.state = SaveStatus::Saved;
+        self.last_tool = None;
+        self.set_state(SaveStatus::Saved, cx);
         cx.emit(SettingsEvent::Saved);
         cx.notify();
+    }
+
+    /// Where the last save stands now: the header's save indicator follows
+    /// it, and a new state clears a Browse… refusal's row error.
+    fn set_state(&mut self, state: SaveStatus, cx: &mut Context<Self>) {
+        self.state = state;
+        self.refused = None;
+        self.save_indicator.update(cx, |i, cx| i.follow(&self.state, cx));
+        cx.notify();
+    }
+
+    /// Retry on General's failure callout: read the config again when it
+    /// wouldn't read (`unread`), else repeat the write that failed.
+    fn retry_general(&mut self, unread: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if unread {
+            self.set_state(SaveStatus::Idle, cx);
+            self.load(window, cx);
+            return;
+        }
+        let tool = self.last_tool.take().as_ref().and_then(general::retry_change);
+        match tool {
+            Some((setting, choice)) => match self.tools.choose_tool(setting, choice) {
+                Some(change) => self.write_tool(change, cx),
+                None => self.set_state(SaveStatus::Idle, cx),
+            },
+            None => self.save(cx),
+        }
+    }
+
+    /// General's ⋯ ▸ Open config.yaml: the file in a text editor, off the UI
+    /// thread; a failure shows as the page's callout.
+    fn open_config(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        if cfg!(test) {
+            return;
+        }
+        let opened = cx.background_executor().spawn(async { general::open_config_yaml() });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = opened.await {
+                this.update(cx, |this, cx| this.set_state(SaveStatus::Failed(e), cx)).ok();
+            }
+        })
+        .detach();
     }
 
     /// Write `values` to `config.yaml` off the UI thread.
     #[cfg(not(test))]
     fn write(&mut self, values: SettingsValues, cx: &mut Context<Self>) {
-        self.state = SaveStatus::Saving;
+        self.last_tool = None;
+        self.set_state(SaveStatus::Saving, cx);
         let write = cx.background_executor().spawn(async move {
             shelbi_state::update_user_config(|cfg| values.apply(cfg))
                 .map(|_| ())
@@ -1361,13 +1401,14 @@ impl SettingsView {
         cx.spawn(async move |this, cx| {
             let result = write.await;
             this.update(cx, |this, cx| {
-                this.state = match result {
+                let state = match result {
                     Ok(()) => {
                         cx.emit(SettingsEvent::Saved);
                         SaveStatus::Saved
                     }
                     Err(e) => SaveStatus::Failed(e),
                 };
+                this.set_state(state, cx);
                 cx.notify();
             })
             .ok();
@@ -1566,7 +1607,8 @@ impl SettingsView {
             Ok(Some(change)) => self.write_tool(change, cx),
             Ok(None) => {}
             Err(e) => {
-                self.state = SaveStatus::Failed(e);
+                self.set_state(SaveStatus::Failed(e), cx);
+                self.refused = Some(setting);
                 cx.notify();
             }
         }
@@ -1619,7 +1661,8 @@ impl SettingsView {
     /// Write `change` (one key of `config.yaml`) off the UI thread; the
     /// pickers show it pending until it lands.
     fn write_tool(&mut self, change: Change, cx: &mut Context<Self>) {
-        self.state = SaveStatus::Saving;
+        self.last_tool = Some(change.clone());
+        self.set_state(SaveStatus::Saving, cx);
         self.sync_tools(cx);
         #[cfg(test)]
         {
@@ -1647,8 +1690,9 @@ impl SettingsView {
     /// the window refreshes the panels.
     fn tool_saved(&mut self, result: Result<UserConfig, String>, cx: &mut Context<Self>) {
         self.tools.saved_result(result);
-        self.state = self.tools.status().clone();
+        self.set_state(self.tools.status().clone(), cx);
         if self.state == SaveStatus::Saved {
+            self.last_tool = None;
             cx.emit(SettingsEvent::Saved);
             cx.emit(SettingsEvent::ToolsChanged);
         }
@@ -1681,7 +1725,7 @@ impl SettingsView {
     /// (`--visual-views`).
     pub(crate) fn offscreen_open_tool_menu(&mut self, setting: ToolSetting, window: &mut Window, cx: &mut Context<Self>) {
         self.show_page(SettingsPage::General, cx);
-        self.scroll.set_offset(point(px(0.0), px(-10_000.0)));
+        self.scroll.set_offset(gpui::point(gpui::px(0.0), gpui::px(-10_000.0)));
         self.tool_select(setting).update(cx, |s, cx| s.open(window, cx));
     }
 
@@ -1716,17 +1760,6 @@ impl SettingsView {
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
 /// The setting a tool change writes.
-/// Background blur's helper: what it does here, or, while the compositor
-/// blurs nothing (Hyprland's global blur off), why it is disabled and how to
-/// turn the blur on.
-pub fn blur_help(look: WindowLook) -> &'static str {
-    if look.compositor_blur_off {
-        crate::platform::blur::BLUR_OFF_HELP
-    } else {
-        crate::platform::blur::blur_help()
-    }
-}
-
 fn tool_setting_of(change: &Change) -> ToolSetting {
     match change {
         Change::DiffTool(_) => ToolSetting::DiffTool,
@@ -1734,53 +1767,10 @@ fn tool_setting_of(change: &Change) -> ToolSetting {
     }
 }
 
-/// A tool setting's helper line.
-fn tool_help(setting: ToolSetting) -> &'static str {
-    match setting {
-        ToolSetting::Editor => {
-            "Used by Edit in … for workspaces and reviews. A command-line editor opens as a pane; \
-             an app opens in its own window. Shared with the TUI."
-        }
-        ToolSetting::DiffTool => {
-            "Used by View Diff. A command-line tool opens as a pane; an app opens in its own window. \
-             A project's review.diff_command comes first."
-        }
-    }
-}
-
-/// An Option-key choice's segment label.
-fn option_label(value: OptionAsMeta) -> &'static str {
-    match value {
-        OptionAsMeta::Off => "Types characters",
-        OptionAsMeta::Both => "Meta",
-        OptionAsMeta::Left => "Left is Meta",
-        OptionAsMeta::Right => "Right is Meta",
-    }
-}
-
-/// An app icon tile's selector (and element id).
-fn app_icon_selector(icon: AppIcon) -> &'static str {
-    match icon {
-        AppIcon::CommandGrille => "settings-app-icon-command-grille",
-        AppIcon::Retro => "settings-app-icon-retro",
-        AppIcon::RacingS => "settings-app-icon-racing-s",
-        AppIcon::RetroRacingS => "settings-app-icon-retro-racing-s",
-    }
-}
-
-/// A scrollbar choice's segment label.
-fn scrollbar_label(value: TerminalScrollbar) -> &'static str {
-    match value {
-        TerminalScrollbar::Auto => "Automatic",
-        TerminalScrollbar::Scrolling => "When scrolling",
-        TerminalScrollbar::Always => "Always",
-    }
-}
-
-/// The size field's text: the size and its unit, as the frame writes it
-/// (`14pt`).
+/// The size field's text: the size alone (the field draws its `pt` unit
+/// inside it, after the text).
 fn size_text(size: u16) -> String {
-    format!("{size}pt")
+    size.to_string()
 }
 
 /// A typed size: a whole number of points, with or without the `pt` the
@@ -1800,9 +1790,6 @@ impl Render for SettingsView {
         if let Some((editor, _)) = &self.agent_editor {
             return div().size_full().child(editor.clone()).into_any_element();
         }
-        if self.scroll_to_statuses && self.page == SettingsPage::Workflows {
-            self.bring_statuses_into_view(window, cx);
-        }
         // The segmented controls' selections slide to a new choice.
         let now = Instant::now();
         let slide = |track: &SharedTrack, key: String| {
@@ -1816,16 +1803,8 @@ impl Render for SettingsView {
         };
         let chips = (
             slide(&self.theme_track, format!("settings-theme-{}", theme_label(self.theme))),
-            slide(&self.option_track, format!("settings-option-{}", option_label(self.option_as_meta))),
-            slide(&self.scrollbar_track, format!("settings-scrollbar-{}", scrollbar_label(self.scrollbar))),
+            slide(&self.scrollbar_track, format!("settings-scrollbar-{}", terminal::scrollbar_label(self.scrollbar))),
         );
-        let theme_chip = chips.0;
-        let chip = |label: &'static str, value: ThemePreference, current: ThemePreference, cx: &mut Context<Self>| {
-            let id = SharedString::from(format!("settings-theme-{label}"));
-            controls::segment(id.clone(), label, value == current, theme_chip.is_none(), &theme)
-                .child(motion::probe(&self.theme_track, id))
-                .on_click(cx.listener(move |this, _, window, cx| this.set_theme(value, window, cx)))
-        };
         let status: Option<(SharedString, gpui::Hsla)> = self.state.message().map(|text| {
             let color = match &self.state {
                 SaveStatus::Failed(_) => theme.error,
@@ -1833,96 +1812,41 @@ impl Render for SettingsView {
             };
             (text.into(), color)
         });
-        let current = self.theme;
-        let option_as_meta = self.option_as_meta;
-        let option_chip_slide = chips.1;
-        let option_chip = |label: &'static str, value: OptionAsMeta, cx: &mut Context<Self>| {
-            let id = SharedString::from(format!("settings-option-{label}"));
-            controls::segment(id.clone(), label, value == option_as_meta, option_chip_slide.is_none(), &theme)
-                .child(motion::probe(&self.option_track, id))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_option_as_meta(value, cx)))
-        };
-        let scrollbar = self.scrollbar;
-        let scrollbar_chip_slide = chips.2;
-        let scrollbar_chip = |value: TerminalScrollbar, cx: &mut Context<Self>| {
-            let label = scrollbar_label(value);
-            let id = SharedString::from(format!("settings-scrollbar-{label}"));
-            controls::segment(id.clone(), label, value == scrollbar, scrollbar_chip_slide.is_none(), &theme)
-                .child(motion::probe(&self.scrollbar_track, id))
-                .on_click(cx.listener(move |this, _, _, cx| this.set_scrollbar(value, cx)))
-        };
-        let floating = |bounds| motion::floating_chip(bounds, |d| controls::selected_segment(d, &theme));
-        // The size stepper: the typed field, then − and +, each dimmed (and
-        // inert) at its end of the range; ↑ / ↓ step it too.
-        let size = self.font_size;
-        let step = |id: &'static str, icon, delta: i32, cx: &mut Context<Self>| {
-            let inert = step_size(size, delta).is_none();
-            controls::form_icon_button(id, icon, inert, &theme)
-                .on_click(cx.listener(move |this, _, window, cx| this.step(delta, window, cx)))
-        };
-        let size_focused = self.font_size_input.read(cx).focus_handle(cx).is_focused(window);
-        let size_field = controls::textbox(
-            div().flex_1().min_w_0().child(
-                Input::new(&self.font_size_input)
-                    .appearance(false)
-                    .h_full()
-                    .px_0()
-                    .type_style(Type::Base)
-                    .text_color(theme.form_text),
-            ),
-            size_focused,
-            &theme,
-        )
-        .id("settings-font-size")
-        .debug_selector(|| "settings-font-size".into())
-        .w(px(SIZE_FIELD_W))
-        .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
-            this.step(1, window, cx);
-            cx.stop_propagation();
-        }))
-        .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
-            this.step(-1, window, cx);
-            cx.stop_propagation();
-        }));
-        let stepper = div()
-            .flex()
-            .flex_row()
-            .gap(px(controls::CONTROL_GAP))
-            .child(size_field)
-            .child(step("settings-font-size-down", icons::MINUS, -1, cx))
-            .child(step("settings-font-size-up", icons::PLUS, 1, cx));
-        // The disabled Textbox (the Textbox at half opacity, as the
-        // workspace dialog's Worktree location): plain text, nothing to
-        // focus or type in. Browse sets the override, Reset clears it.
-        let cli = controls::picker(
-            div()
-                .id("settings-cli-path")
-                .debug_selector(|| "settings-cli-path".into())
-                .flex_1()
-                .min_w_0()
-                .opacity(0.5)
-                .child(controls::textbox(
-                    div().flex_1().min_w_0().truncate().child(self.cli_shown(cx)),
-                    false,
-                    &theme,
-                )),
-            controls::form_button("settings-cli-browse", "Browse", &theme)
-                .on_click(cx.listener(|this, _, window, cx| this.browse_cli(window, cx))),
-        )
-        .when(!self.cli_path.trim().is_empty(), |d| {
-            d.child(
-                controls::form_button("settings-cli-reset", "Reset", &theme)
-                    .on_click(cx.listener(|this, _, _, cx| this.reset_cli(cx))),
-            )
-        });
-        let switches = self.notifications;
-        let toggle = |label: &'static str, switch: Switch, cx: &mut Context<Self>| {
-            controls::checkbox(format!("settings-notify-{label}"), label, switches.get(switch), false, &theme)
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_switch(switch, cx)))
-        };
-
-        let shown_icon = self.app_icon.unwrap_or_default();
         let shown = self.page;
+        // General is on the Settings scaffold: the page scrolls itself, its
+        // save line is the header's indicator.
+        if shown == SettingsPage::General {
+            return div()
+                .id("settings")
+                .debug_selector(|| "settings".into())
+                .size_full()
+                .bg(theme.nested(theme.canvas))
+                .child(div().absolute().size_0().debug_selector(move || page_selector(shown).into()))
+                .child(self.render_general(chips.0, window, cx))
+                .into_any_element();
+        }
+        // Settings ▸ Issues and Terminal draw their pages on the Settings
+        // scaffold (`settings_ui::page`) with their own scroll: Issues with
+        // its form bar pinned to the main area's foot, Terminal with its
+        // preview held under the header.
+        if matches!(shown, SettingsPage::Issues | SettingsPage::Terminal) {
+            let body = if shown == SettingsPage::Terminal {
+                self.render_terminal(chips.1, window, cx)
+            } else {
+                self.issues.clone().into_any_element()
+            };
+            return div()
+                .id("settings")
+                .debug_selector(|| "settings".into())
+                .relative()
+                .size_full()
+                .bg(theme.nested(theme.canvas))
+                .type_style(Type::Base)
+                .text_color(theme.foreground)
+                .child(div().absolute().size_0().debug_selector(move || page_selector(shown).into()))
+                .child(body)
+                .into_any_element();
+        }
         let page = div()
             .id("settings")
             .debug_selector(|| "settings".into())
@@ -1938,164 +1862,38 @@ impl Render for SettingsView {
             .text_color(theme.foreground)
             .child(div().absolute().size_0().debug_selector(move || page_selector(shown).into()));
         let page = match shown {
-            SettingsPage::General => page
-                .child(controls::labeled_control(
-                    "Theme",
-                    // The frame's track hugs its items (2238:25533).
-                    controls::segmented_track(&theme)
-                        .child(motion::origin_probe(&self.theme_track))
-                        .children(theme_chip.map(floating))
-                        .children(THEMES.map(|t| chip(theme_label(t), t, current, cx))),
-                    Some(theme_helper(theme.follows_omarchy().then(crate::theme::omarchy::current_name).flatten()).into()),
-                    &theme,
-                ))
-                .child(controls::labeled_control(
-                    "Contrast",
-                    self.contrast_slider.clone(),
-                    Some(
-                        "Separates text and icons from the backgrounds: darker backgrounds and brighter \
-                         text in Dark, lighter backgrounds and darker text in Light. Terminals keep their \
-                         colors."
-                            .into(),
-                    ),
-                    &theme,
-                ))
-                .child(self.render_translucency(&theme, cx))
-                .child(controls::labeled_control(
-                    "App icon",
-                    controls::icon_choices().children(AppIcon::ALL.map(|icon| {
-                        controls::icon_choice(
-                            app_icon_selector(icon),
-                            app_icon::tile_image(icon),
-                            icon.label(),
-                            icon == shown_icon,
-                            &theme,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| this.set_app_icon(icon, cx)))
-                    })),
-                    Some(APP_ICON_HELP.into()),
-                    &theme,
-                ))
-                .child(controls::labeled_control(
-                    "Shelbi CLI",
-                    cli,
-                    Some(cli_help(crate::app::running_cli(cx), std::env::var_os("HOME").map(PathBuf::from)).into()),
-                    &theme,
-                ))
-                .child(self.render_tool(ToolSetting::Editor, &theme, window, cx))
-                .child(self.render_tool(ToolSetting::DiffTool, &theme, window, cx))
-                .child(controls::labeled_control(
-                    "Notifications",
-                    controls::checkbox_list()
-                        .child(toggle(
-                            "A workspace is waiting for input or permission",
-                            Switch::WorkspaceBlocked,
-                            cx,
-                        ))
-                        .child(toggle("A task is ready for review", Switch::ReviewReady, cx))
-                        .child(toggle(
-                            "The orchestrator is waiting for an answer",
-                            Switch::OrchestratorWaiting,
-                            cx,
-                        )),
-                    Some(NOTIFICATIONS_HELP.into()),
-                    &theme,
-                )),
-            // The Keybindings frame (2252:28172): its own view, the list
-            // scrolling under its header rather than the whole page.
-            SettingsPage::Keybindings => page.overflow_hidden().child(self.keybindings.clone()),
-            // The Workflows frame (2301:5824): the page scrolls.
-            SettingsPage::Workflows => page.child(self.workflows.clone()),
-            // The Agents frame (2377:41040): the page scrolls.
-            SettingsPage::Agents => page.child(self.agents.clone()),
-            // The Workspaces frame (2523:8879): the page scrolls.
-            SettingsPage::Workspaces => page.child(self.workspaces.clone()),
-            // Its event delivery radio and Restart orchestrator.
-            SettingsPage::Orchestrator => page.child(self.orchestrator.clone()),
-            // The project YAML's own settings (no frame of its own: the
-            // General page's controls).
-            SettingsPage::Properties => page.child(self.properties.clone()),
-            // Where the project's issues live: the tracker section.
+            SettingsPage::General => unreachable!("General draws on the scaffold above"),
+            // The Keybindings page is on the Settings scaffold, which lays
+            // out and scrolls its own column (and pins its search row).
+            SettingsPage::Keybindings => page.p_0().overflow_hidden().child(self.keybindings.clone()),
+            // On the Settings scaffold, which lays out and scrolls its own
+            // column (and brings Statuses into view itself).
+            SettingsPage::Workflows => page.p_0().overflow_hidden().child(self.workflows.clone()),
+            // The Agents page is on the Settings scaffold, which lays out
+            // and scrolls its own column.
+            SettingsPage::Agents => page.p_0().overflow_hidden().child(self.agents.clone()),
+            // The Settings scaffold (`settings_ui::page`): the page draws
+            // its own scroll, column and padding.
+            SettingsPage::Workspaces => page.p_0().overflow_hidden().child(self.workspaces.clone()),
+            // On the scaffold too: its event delivery and Restart
+            // orchestrator.
+            SettingsPage::Orchestrator => page.p_0().overflow_hidden().child(self.orchestrator.clone()),
+            // On the scaffold too: the project YAML's own settings.
+            SettingsPage::Properties => page.p_0().overflow_hidden().child(self.properties.clone()),
+            // Drawn above, on its own scroll.
             SettingsPage::Issues => page.child(self.issues.clone()),
-            // Where the project's docs live and its sync.
-            SettingsPage::Docs => page.child(self.docs.clone()),
-            // The Terminal frame (2252:28494): the controls in a column the
-            // picker's width, the Option helper a line per sentence; the
-            // preview fills the rest of the page beside them.
-            SettingsPage::Terminal => page.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .gap(px(PREVIEW_GAP))
-                    .min_h(px(TERMINAL_COLUMN_H))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_none()
-                            .gap_6()
-                            .w(px(controls::CONTROL_W))
-                            .child(controls::labeled_control("Terminal font", self.font_family.clone(), None, &theme))
-                            .child(controls::labeled_control("Terminal font size", stepper, None, &theme))
-                            .child(self.render_ansi(&theme, window, cx))
-                            // Linux has no Option key setting: Alt is always Meta
-                            // in a terminal (`option_as_meta` is macOS's).
-                            .when(crate::keys::MAC, |column| column.child(
-                                controls::labeled_control(
-                                    "Option key in terminals",
-                                    controls::segmented_track(&theme)
-                                        .child(motion::origin_probe(&self.option_track))
-                                        .children(option_chip_slide.map(floating))
-                                        .child(option_chip("Types characters", OptionAsMeta::Off, cx))
-                                        .child(option_chip("Meta", OptionAsMeta::Both, cx))
-                                        .child(option_chip("Left is Meta", OptionAsMeta::Left, cx))
-                                        .child(option_chip("Right is Meta", OptionAsMeta::Right, cx)),
-                                    None,
-                                    &theme,
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .child(controls::helper(
-                                            "Characters: Option+E, E types é, as in other Mac apps.",
-                                            &theme,
-                                        ))
-                                        .child(
-                                            controls::helper(
-                                                "Meta: Option+B sends Esc B, for shell word motion and Claude Code’s \
-                                                 Option shortcuts.",
-                                                &theme,
-                                            )
-                                            .mb(px(4.0)),
-                                        )
-                                        .child(controls::helper(
-                                            "Option with Enter, the arrows, Backspace, or Delete is Meta either way.",
-                                            &theme,
-                                        )),
-                                ),
-                            ))
-                            .child(controls::labeled_control(
-                                "Show scrollbar",
-                                controls::segmented_track(&theme)
-                                    .child(motion::origin_probe(&self.scrollbar_track))
-                                    .children(scrollbar_chip_slide.map(floating))
-                                    .child(scrollbar_chip(TerminalScrollbar::Auto, cx))
-                                    .child(scrollbar_chip(TerminalScrollbar::Scrolling, cx))
-                                    .child(scrollbar_chip(TerminalScrollbar::Always, cx)),
-                                Some(SCROLLBAR_HELP.into()),
-                                &theme,
-                            )),
-                    )
-                    .child(self.render_preview(&theme)),
-            ),
+            // Where the project's docs live and its sync, on the Settings
+            // scaffold: the page draws its own scroll, column and padding.
+            SettingsPage::Docs => page.p_0().overflow_hidden().child(self.docs.clone()),
+            // Drawn above, on its own scroll.
+            SettingsPage::Terminal => page,
         };
         // `config.yaml`'s save line belongs to the pages that write it.
         let status = status.filter(|_| {
             !matches!(
                 shown,
-                SettingsPage::Keybindings
+                SettingsPage::General
+                    | SettingsPage::Keybindings
                     | SettingsPage::Workflows
                     | SettingsPage::Agents
                     | SettingsPage::Workspaces
@@ -2103,290 +1901,12 @@ impl Render for SettingsView {
                     | SettingsPage::Properties
                     | SettingsPage::Issues
                     | SettingsPage::Docs
+                    | SettingsPage::Terminal
             )
         });
         page.children(status.map(|(text, color)| div().type_style(Type::XSmall).text_color(color).child(text)))
             .into_any_element()
     }
-}
-
-impl SettingsView {
-    /// A tool setting: its picker, the command field under it while Other
-    /// command… is being typed for it, and its helper.
-    fn render_tool(&self, setting: ToolSetting, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
-        let prefix = tool_select::selector(setting);
-        let typing = self.tools.draft_setting() == Some(setting);
-        let field = typing.then(|| {
-            let focused = self.command_input.read(cx).focus_handle(cx).is_focused(window);
-            let input = Input::new(&self.command_input)
-                .appearance(false)
-                .h_full()
-                .px_0()
-                .type_style(Type::Base)
-                .text_color(theme.form_text);
-            controls::picker(
-                controls::textbox(div().flex_1().min_w_0().child(input), focused, theme)
-                    .id(SharedString::from(format!("{prefix}-command")))
-                    .debug_selector(move || format!("{prefix}-command"))
-                    .flex_1()
-                    .min_w_0()
-                    .capture_action(cx.listener(|this, _: &Escape, window, cx| {
-                        let setting = this.tools.draft_setting();
-                        this.cancel_command(cx);
-                        if let Some(setting) = setting {
-                            let focus = this.tool_select(setting).read(cx).focus_handle(cx);
-                            window.focus(&focus, cx);
-                        }
-                        cx.stop_propagation();
-                    })),
-                controls::form_button(SharedString::from(format!("{prefix}-command-save")), "Save", theme)
-                    .on_click(cx.listener(|this, _, window, cx| this.commit_command(window, cx))),
-            )
-        });
-        let help = if typing {
-            "A command line, with any flags (code --wait). Return saves it; Escape cancels; a blank \
-             command uses the default."
-        } else {
-            tool_help(setting)
-        };
-        controls::labeled_control(
-            setting.label(),
-            div().flex().flex_col().gap(px(controls::CONTROL_GAP)).child(self.tool_select(setting)).children(field),
-            Some(help.into()),
-            theme,
-        )
-    }
-
-    /// Window transparency and Background blur: a slider each, with a note
-    /// in place of their helpers while Reduce Transparency holds the
-    /// windows opaque.
-    fn render_translucency(&self, theme: &Theme, cx: &App) -> impl IntoElement {
-        let look = WindowLook::current(cx);
-        let reduced = look.reduce_transparency;
-        let help = |text: &'static str| (!reduced).then(|| SharedString::from(text));
-        let adjustable = crate::platform::blur::radius_adjustable();
-        let opacity_help = if adjustable {
-            "How much of the desktop shows through the window. 100% is opaque."
-        } else {
-            // A compositor other than Hyprland blurs by its own rules.
-            "How much of the desktop shows through the window. 100% is opaque. \
-             Your compositor blurs what shows through."
-        };
-        // Hyprland's global blur is off: the slider is disabled, and its
-        // helper says how to turn the blur on (the app never does).
-        let blur_off = look.compositor_blur_off;
-        div()
-            .flex()
-            .flex_col()
-            .gap_6()
-            .child(controls::labeled_control(
-                "Window transparency",
-                self.opacity_slider.clone(),
-                help(opacity_help),
-                theme,
-            ))
-            .when(adjustable, |d| {
-                d.child(
-                    div()
-                        .when(blur_off, |d| d.debug_selector(|| "settings-blur-off".into()))
-                        .child(controls::labeled_control(
-                            "Background blur",
-                            self.blur_slider.clone(),
-                            help(blur_help(look)),
-                            theme,
-                        )),
-                )
-            })
-            .when(reduced, |d| {
-                d.child(
-                    div()
-                        .debug_selector(|| "settings-reduce-transparency".into())
-                        .mt(px(-18.0))
-                        .child(controls::helper(crate::platform::blur::opaque_note(), theme)),
-                )
-            })
-    }
-
-    /// The ANSI colors editor (`2263:4808`): the title with Reset, the
-    /// helper, then a row per color with its regular and bold fields.
-    fn render_ansi(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let reset = if self.colors_customized() {
-            style::button("settings-ansi-reset", "Reset", ButtonKind::Secondary, ButtonSize::Small, false, theme)
-                .on_click(cx.listener(|this, _, window, cx| this.reset_colors(window, cx)))
-        } else {
-            style::disabled_button("settings-ansi-reset", "Reset", ButtonKind::Secondary, ButtonSize::Small, theme)
-        };
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(controls::CONTROL_GAP))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .type_style(Type::BaseMedium)
-                    .text_color(theme.text_loud)
-                    .child("ANSI colors"),
-            )
-            .child(reset);
-        let column = |label: &'static str| div().flex_1().min_w_0().child(label);
-        let labels = div()
-            .flex()
-            .flex_row()
-            .gap(px(12.0))
-            .type_style(Type::XSmallMedium)
-            .text_color(theme.muted)
-            .child(div().w(px(ANSI_NAME_W)).flex_none().child("Color"))
-            .child(column("Regular"))
-            .child(column("Bold"));
-        let rows = colors::NAMES.iter().enumerate().map(|(color, name)| {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .w(px(ANSI_NAME_W))
-                        .flex_none()
-                        .type_style(Type::Base)
-                        .text_color(theme.foreground)
-                        .child(*name),
-                )
-                .child(self.color_field(color, theme, window, cx))
-                .child(self.color_field(color + 8, theme, window, cx))
-        });
-        let invalid = self.ansi_invalid.contains(&true);
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .w_full()
-            .child(header)
-            .child(
-                div()
-                    .type_style(Type::XSmall)
-                    .text_color(theme.muted)
-                    .child("Regular and bold colors used by terminal applications."),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(labels)
-                    .child(div().flex().flex_col().gap(px(4.0)).children(rows)),
-            )
-            .when(invalid, |d| {
-                d.child(
-                    div()
-                        .debug_selector(|| "settings-ansi-invalid".into())
-                        .type_style(Type::XSmall)
-                        .text_color(theme.error)
-                        .child("A color is six hex digits, like #E04F52."),
-                )
-            })
-    }
-
-    /// Color field `slot`: the Textbox with the color's swatch before its
-    /// hex (`2264:4775`), in the error edge while its text isn't a color.
-    fn color_field(&self, slot: usize, theme: &Theme, window: &Window, cx: &App) -> impl IntoElement {
-        let input = &self.ansi_inputs[slot];
-        let focused = input.read(cx).focus_handle(cx).is_focused(window);
-        let swatch = div()
-            .flex_none()
-            .size(px(16.0))
-            .rounded(px(2.0))
-            .border_1()
-            .border_color(theme.divider_strong)
-            .bg(rgb_hsla(self.color(slot, cx)));
-        let content = div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_w_0()
-            .items_center()
-            .gap(px(8.0))
-            .child(swatch)
-            .child(
-                div().flex_1().min_w_0().child(
-                    Input::new(input)
-                        .appearance(false)
-                        .h_full()
-                        .px_0()
-                        .type_style(Type::Base)
-                        .text_color(theme.foreground),
-                ),
-            );
-        let field = if self.ansi_invalid[slot] {
-            controls::invalid_textbox(content, focused, theme)
-        } else {
-            controls::textbox(content, focused, theme)
-        };
-        let (name, weight) = (colors::NAMES[slot % 8], if slot < 8 { "regular" } else { "bold" });
-        let selector = format!("settings-ansi-{}-{weight}", name.to_lowercase());
-        field.debug_selector(move || selector.clone()).flex_1().min_w_0()
-    }
-
-    /// The preview (`2264:7445`): its label over the read-only terminal, in
-    /// a 1px border 24px around the grid.
-    fn render_preview(&self, theme: &Theme) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .type_style(Type::BaseMedium)
-                    .text_color(theme.text_loud)
-                    .child("Preview"),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "settings-terminal-preview".into())
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .p(px(PREVIEW_INSET))
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(theme.divider_strong)
-                    // The terminal's background, as a terminal pane on the
-                    // page shows it (the page's own glass while translucent).
-                    .bg(theme.nested(rgb_hsla(theme.terminal.background)))
-                    .overflow_hidden()
-                    .child(self.preview.clone()),
-            )
-    }
-}
-
-/// The Shelbi CLI field's helper line. `running`: the CLI the app runs and
-/// whether a terminal finds it by name; one it doesn't (an install in
-/// `~/bin` on a shell whose `PATH` lacks it) gets the line that fixes that.
-/// The app never edits shell startup files itself.
-pub fn cli_help(running: Option<(PathBuf, bool)>, home: Option<PathBuf>) -> String {
-    let mut help = format!(
-        "The `shelbi` binary the app runs, found on your login PATH, {} unless you pick one. \
-         Takes effect on the next launch.",
-        crate::platform::os::KNOWN_CLI_PLACES,
-    );
-    if let Some((cli, false)) = running {
-        let dir = cli.parent().map(|d| d.to_path_buf()).unwrap_or_default();
-        let shown = match home.as_deref().and_then(|h| dir.strip_prefix(h).ok()) {
-            Some(rest) if rest.as_os_str().is_empty() => "$HOME".to_string(),
-            Some(rest) => format!("$HOME/{}", rest.display()),
-            None => dir.display().to_string(),
-        };
-        help.push_str(&format!(
-            " Your shell's PATH doesn't include {}, so a terminal won't find shelbi: \
-             add `export PATH=\"{shown}:$PATH\"` to ~/.zshrc (or your shell's startup file).",
-            dir.display()
-        ));
-    }
-    help
 }
 
 /// What the Shelbi CLI field shows when there is no override and discovery
@@ -2419,28 +1939,16 @@ pub fn page_selector(page: SettingsPage) -> &'static str {
     }
 }
 
-/// The Theme row's helper: on Omarchy, `Auto` paints from the active
-/// Omarchy theme (named when known), and says so.
-fn theme_helper(omarchy: Option<String>) -> String {
-    let shared = "Shared with the TUI, which picks it up when it starts or opens Settings.";
-    match omarchy {
-        Some(name) if !name.is_empty() => format!("Auto follows the Omarchy theme ({name}). {shared}"),
-        Some(_) => format!("Auto follows the Omarchy theme. {shared}"),
-        None => shared.to_string(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
-    fn the_cli_help_says_how_to_reach_an_install_off_the_terminals_path() {
+    fn the_cli_warning_says_how_to_reach_an_install_off_the_terminals_path() {
         let home = Some(PathBuf::from("/Users/me"));
-        let plain = super::cli_help(None, home.clone());
-        assert!(plain.contains("~/bin"), "{plain}");
-        assert_eq!(super::cli_help(Some(("/opt/homebrew/bin/shelbi".into(), true)), home.clone()), plain);
-        let off = super::cli_help(Some(("/Users/me/bin/shelbi".into(), false)), home);
-        assert!(off.contains("export PATH=\"$HOME/bin:$PATH\""), "{off}");
-        assert!(off.contains("/Users/me/bin, so"), "{off}");
+        assert_eq!(super::cli_path_warning(None, home.clone()), None);
+        assert_eq!(super::cli_path_warning(Some(("/opt/homebrew/bin/shelbi".into(), true)), home.clone()), None);
+        let (message, detail) = super::cli_path_warning(Some(("/Users/me/bin/shelbi".into(), false)), home).unwrap();
+        assert_eq!(message, "Terminals won't find shelbi: /Users/me/bin isn't on your shell's PATH.");
+        assert_eq!(detail, "Add export PATH=\"$HOME/bin:$PATH\" to ~/.zshrc or your shell's startup file.");
     }
 
     #[test]
@@ -2557,7 +2065,7 @@ mod tests {
 
     #[test]
     fn the_size_field_shows_its_unit_and_takes_a_size_with_or_without_it() {
-        assert_eq!(size_text(14), "14pt");
+        assert_eq!(size_text(14), "14");
         assert_eq!(parse_size("14pt"), Some(14));
         assert_eq!(parse_size(" 15 "), Some(15));
         assert_eq!(parse_size("16 pt"), Some(16));

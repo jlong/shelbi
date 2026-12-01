@@ -25,6 +25,8 @@
 //! - [`general`]: the General page's appearance and editor preferences, and
 //!   where a save of them stands.
 //! - [`terminal_preview`]: the Terminal page's canned preview session.
+//! - [`table`]: the Settings table's sort model (asc, desc, then back to
+//!   the table's own order; stable) and its keyboard and fitting rules.
 //! - [`workflows`]: the Workflows page's state (the project's workflows and
 //!   status catalog, the edits it saves as they're made, and their guards).
 //! - [`keybindings`]: the Keybindings page's bindings editor.
@@ -62,6 +64,7 @@ pub mod orchestrator;
 pub mod properties;
 pub mod store;
 pub mod summary;
+pub mod table;
 pub mod terminal_preview;
 pub mod tracker;
 pub mod docs;

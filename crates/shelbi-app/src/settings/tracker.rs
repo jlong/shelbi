@@ -4,16 +4,20 @@
 //! [`TrackerForm`].
 //!
 //! ```text
-//!  Issue tracker
+//!  Tracker
 //!    ( ) Local board      ( ) GitHub Issues      (•) Linear
 //!
-//!    Linear account   Ada Lovelace <ada@…>               [Change key…]
-//!    Team *           [ ENG · Engineering        ▾ ]
-//!    Project          [ Any                      ▾ ]
-//!    Label            [ Any                      ▾ ]
-//!    Assignee         [ Me                       ▾ ]
-//!
+//!  Connection
+//!    Account          ● Ada Lovelace <ada@…>               [Change key]
+//!    Team             [ Engineering              ⇅ ]
+//!    Project          [ Any                      ⇅ ]
+//!    Label            [ Any                      ⇅ ]
+//!    Assignee         [ Me                       ⇅ ]
 //!    Shelbi shows and creates issues in ENG, project Shelbi, assigned to you.
+//!
+//!  Agent rules
+//!    Require review before work starts                              ( ●)
+//!    Only issues assigned to me                                     (● )
 //!                                                     [Cancel] [Connect]
 //! ```
 //!
@@ -42,10 +46,20 @@ use crate::tracker_connect::{
     rules_copy, ConnectError, ConnectTracker, Connected, GithubLogin, StatusSync, TrackerChoice,
 };
 
-/// The section's title and the line under it.
-pub const TITLE: &str = "Issue tracker";
-pub const HELP: &str = "Where this project's issues live. A project uses one external tracker at most: \
-     GitHub or Linear.";
+/// The page's description, and its first section's title (the boards).
+pub const HELP: &str = "Where this project's issues live.";
+pub const TITLE: &str = "Tracker";
+/// The other sections' titles: the chosen tracker's fields, the agent rules.
+pub const CONNECTION_TITLE: &str = "Connection";
+pub const RULES_TITLE: &str = "Agent rules";
+/// The header's button: the Connect to Issue Tracker window.
+pub const GUIDED_SETUP: &str = "Guided setup…";
+/// The GitHub repository field's label.
+pub const REPO_LABEL: &str = "Repository";
+/// The Linear card's line (the other boards' are the new-project flow's).
+pub const LINEAR_BODY: &str = "Issues in a Linear team.";
+/// The project's settings didn't read (the error follows it).
+pub const UNREADABLE: &str = "Couldn't read the project's settings.";
 /// The local board's choice, as Settings names it.
 pub const LOCAL_TITLE: &str = "Local board";
 /// The buttons.
@@ -64,6 +78,32 @@ pub fn choice_title(tracker: Tracker) -> &'static str {
         Tracker::FileSystem => LOCAL_TITLE,
         other => other.title(),
     }
+}
+
+/// A choice's line in Settings: what the board is.
+pub fn choice_body(tracker: Tracker) -> &'static str {
+    match tracker {
+        Tracker::FileSystem => crate::new_project::FILE_SYSTEM_BODY,
+        Tracker::Github => crate::new_project::GITHUB_BODY,
+        Tracker::Linear => LINEAR_BODY,
+    }
+}
+
+/// How a connection's outcome reads: it worked, or it worked but the
+/// statuses didn't sync.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutcomeTone {
+    Success,
+    Warning,
+}
+
+/// The last connection's outcome: one sentence, then what became of the
+/// statuses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outcome {
+    pub tone: OutcomeTone,
+    pub message: String,
+    pub detail: Option<String>,
 }
 
 /// The choices in the order Settings lists them: the local board first.
@@ -362,13 +402,13 @@ impl TrackerForm {
         }
     }
 
-    /// Flip "Always require human review before beginning work".
+    /// Flip "Require review before work starts".
     pub fn toggle_require_review(&mut self) {
         let rules = self.rules;
         self.set_rules(AgentRules { require_review: !rules.require_review, ..rules });
     }
 
-    /// Flip "Only work on issues assigned to me".
+    /// Flip "Only issues assigned to me".
     pub fn toggle_assigned_only(&mut self) {
         let rules = self.rules;
         self.set_rules(AgentRules { assigned_only: !rules.assigned_only, ..rules });
@@ -396,9 +436,13 @@ impl TrackerForm {
         }
     }
 
-    /// "Only work on issues assigned to me (<account>)".
-    pub fn assigned_title(&self) -> String {
-        rules_copy::assigned_title(self.account())
+    /// "Agents start only issues assigned to <account>." (a GitHub login
+    /// as `@octocat`).
+    pub fn assigned_help(&self) -> String {
+        match self.tracker() {
+            Tracker::Github => rules_copy::assigned_help(self.account().map(rules_copy::github_account).as_deref()),
+            _ => rules_copy::assigned_help(self.account()),
+        }
     }
 
     /// The request Connect / Save sends for `choice`: with the rules when
@@ -548,26 +592,62 @@ impl TrackerForm {
         }
     }
 
+    /// Why the choice can't be connected, refused before it ran: a
+    /// malformed repo, no team. It belongs to the field it names.
+    pub fn field_error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Why the last connection was refused (or the Linear choice didn't
+    /// pass), as a sentence.
+    pub fn refusal(&self) -> Option<String> {
+        if let Some(e) = &self.refused {
+            return Some(crate::view::title_case(e.message()));
+        }
+        match self.tracker() {
+            Tracker::Linear => self.linear().error().map(str::to_string),
+            _ => None,
+        }
+    }
+
     /// The last refusal can be overridden: the current board has issues
     /// (or couldn't be counted), and [`SWITCH_ANYWAY`] leaves them behind.
     pub fn offers_force(&self) -> bool {
         matches!(self.refused, Some(ConnectError::NotEmpty { .. } | ConnectError::Unverified { .. }))
     }
 
-    /// The line under the buttons: the connection running, or the one just
-    /// written (and what became of the statuses).
+    /// The connection just written, until the next edit: "Connected to
+    /// {summary}." and the statuses synced, or a warning that they didn't.
+    pub fn outcome(&self) -> Option<Outcome> {
+        let done = self.connected.as_ref()?;
+        let sentence = |s: &str| format!("{}.", s.trim().trim_end_matches('.'));
+        let connected = format!("Connected to {}", done.summary.trim());
+        Some(match &done.statuses {
+            StatusSync::NotNeeded => Outcome { tone: OutcomeTone::Success, message: sentence(&connected), detail: None },
+            StatusSync::Synced(what) => Outcome {
+                tone: OutcomeTone::Success,
+                message: sentence(&connected),
+                detail: Some(sentence(&format!("Statuses synced: {what}"))),
+            },
+            StatusSync::Failed(why) => Outcome {
+                tone: OutcomeTone::Warning,
+                message: "Connected, but the statuses didn't sync.".into(),
+                detail: Some(sentence(why)),
+            },
+        })
+    }
+
+    /// The line under the buttons (the TUI's): the connection running, or
+    /// the one just written ([`Self::outcome`] as one line).
     pub fn status_line(&self) -> Option<String> {
         if self.connecting {
             return Some(CONNECTING.into());
         }
-        let done = self.connected.as_ref()?;
-        let mut line = format!("Connected: {}.", done.summary.trim_end_matches('.'));
-        match &done.statuses {
-            StatusSync::NotNeeded => {}
-            StatusSync::Synced(what) => line.push_str(&format!(" Statuses synced: {what}.")),
-            StatusSync::Failed(why) => line.push_str(&format!(" The statuses didn't sync: {why}.")),
-        }
-        Some(line)
+        let o = self.outcome()?;
+        Some(match o.detail {
+            Some(detail) => format!("{} {detail}", o.message),
+            None => o.message,
+        })
     }
 
     /// The last connection written, until the next edit.
@@ -688,6 +768,7 @@ mod tests {
 
         assert!(form.submit(false).is_none());
         assert_eq!(form.error().as_deref(), Some(TEAM_REQUIRED));
+        assert_eq!((form.field_error(), form.refusal()), (Some(TEAM_REQUIRED), None), "the team's own error");
         form.select_team("ENG");
         answer_reads(&mut form);
         form.select_filter(Filter::Project, Some("Shelbi"));
@@ -706,8 +787,11 @@ mod tests {
         assert_eq!(form.primary_label(), SAVE);
         assert_eq!(
             form.status_line().as_deref(),
-            Some("Connected: Linear: ENG (Engineering). Statuses synced: 6 statuses from the Linear team.")
+            Some("Connected to Linear: ENG (Engineering). Statuses synced: 6 statuses from the Linear team.")
         );
+        let outcome = form.outcome().unwrap();
+        assert_eq!(outcome.tone, OutcomeTone::Success);
+        assert_eq!(outcome.message, "Connected to Linear: ENG (Engineering).");
     }
 
     #[test]
@@ -727,6 +811,8 @@ mod tests {
                 .into(),
         }));
         assert!(form.error().unwrap().starts_with("Project `app` has 3 issues"));
+        assert_eq!(form.refusal(), form.error(), "a refusal, not a field's error");
+        assert_eq!(form.field_error(), None);
         assert!(form.offers_force());
         assert_eq!(form.tracker(), Tracker::Linear, "the pick stays");
         let forced = form.submit(true).unwrap();
@@ -763,11 +849,11 @@ mod tests {
         assert!(!form.dirty());
 
         // The account: one read through the GitHub service.
-        assert_eq!(form.assigned_title(), "Only work on issues assigned to me");
+        assert_eq!(form.assigned_help(), "Agents start only issues assigned to you.");
         assert_eq!(form.github_due(), Some(GithubRequest::Account));
         assert_eq!(form.github_due(), None, "asked once");
         form.github_answer(crate::github_setup::fixture::answer(GithubRequest::Account));
-        assert_eq!(form.assigned_title(), "Only work on issues assigned to me (octocat)");
+        assert_eq!(form.assigned_help(), "Agents start only issues assigned to @octocat.");
 
         // A toggle is a change on the same board: Save sends it.
         form.toggle_assigned_only();

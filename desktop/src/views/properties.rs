@@ -1,60 +1,80 @@
-//! Settings ▸ Properties (`settings-properties-page`): the project YAML's own
-//! settings, over the shared
+//! Settings ▸ Properties (`settings-properties-page`, redesigned in
+//! `settings-redesign-c08`): the project YAML's own settings, over the shared
 //! [`PropertiesForm`](shelbi_app::settings::properties::PropertiesForm) the
-//! TUI's page draws too.
+//! TUI's page draws too, on the Settings scaffold (`settings_ui`).
 //!
 //! ```text
+//!  My project                                                    ✓ Saved   ⋯
 //!  Properties
-//!  Settings for this project, stored in ~/.shelbi/projects/shelbi.yaml.
 //!
-//!  Name               [ Shelbi                          ]
-//!  Repository         [ git@github.com:jlong/shelbi.git ]
-//!  Default branch     [ main                            ]
-//!  Default workflow   [ app                           ⌄ ]
-//!  ▸ Advanced
-//!     Workspace poll interval    [ 5   ] seconds
-//!     GitHub reconcile interval  [ 900 ] seconds
+//!  Project
+//!  ┌──────────────────────────────────────────────────────────────────────────┐
+//!  │ Name                                          [ Shelbi                 ] │
+//!  │ Renaming keeps the project's ID.                                         │
+//!  │╶────────────────────────────────────────────────────────────────────────╴│
+//!  │ Repository                                    [ git@github.com:jlong/sh… │
+//!  │╶────────────────────────────────────────────────────────────────────────╴│
+//!  │ Default branch                                [ main                   ] │
+//!  │ Where workspace branches start, unless a workflow sets its own.          │
+//!  │╶────────────────────────────────────────────────────────────────────────╴│
+//!  │ Default workflow                                  [ task             ⇅ ] │
+//!  │ For new issues that don't name one.                                      │
+//!  └──────────────────────────────────────────────────────────────────────────┘
+//!
+//!  Polling
+//!  ┌──────────────────────────────────────────────────────────────────────────┐
+//!  │ Check workspaces every                                     [   5   sec ] │
+//!  │╶────────────────────────────────────────────────────────────────────────╴│
+//!  │ Check GitHub for merged pull requests every                [ 900   sec ] │
+//!  │ 0 turns it off.                                                          │
+//!  └──────────────────────────────────────────────────────────────────────────┘
 //! ```
 //!
 //! The project's config is read off the UI thread through the window's
 //! source (`workflow_config`, which carries the project YAML), and read
 //! again each time the page is shown. A field saves when it's committed
-//! (Return, or focus leaving it) and a picker when a choice is made, through
-//! the window's config store (the project's daemon, here or on the far
-//! machine), as the Orchestrator and General pages' controls do. A refused
-//! value shows its error under the field and isn't written.
+//! (Return, or focus leaving it) and the Default workflow Select when a
+//! choice is made, through the window's config store (the project's daemon,
+//! here or on the far machine), as the Orchestrator and General pages'
+//! controls do. A refused value shows its error on its row and isn't
+//! written. The header's save indicator says Saving… and Saved; a failed
+//! write is a callout under the header with Retry, a file that won't read
+//! another, and the header's ⋯ menu opens the YAML ("Open {file}").
 //!
 //! The project's issue tracker has a page of its own, Settings ▸ Issues
 //! (`issues_settings.rs`).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use gpui::{
-    deferred, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Entity, FontWeight, MouseDownEvent, Role,
-    SharedString, Subscription, Window,
+    deferred, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Entity, Focusable, MouseDownEvent, SharedString,
+    Subscription, Window,
 };
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use shelbi_app::settings::orchestrator::SaveStatus;
 use shelbi_app::settings::properties::{
-    self as props, PropertiesForm, Text, ADVANCED_LABEL, DEFAULT_WORKFLOW_HELP, DEFAULT_WORKFLOW_LABEL,
-    SECONDS, TITLE,
+    self as props, PropertiesForm, Text, DEFAULT_WORKFLOW_HELP, DEFAULT_WORKFLOW_LABEL, POLLING_SECTION,
+    PROJECT_SECTION, SECONDS_UNIT, TITLE,
 };
-use shelbi_app::source::ProjectHandle;
+use shelbi_app::settings::tracker::UNREADABLE;
+use shelbi_app::source::{ProjectHandle, ProjectLink};
 use shelbi_state::workflow_config::WorkflowConfig;
 
-use super::workflow_editor::text_field;
-use crate::assets::{glyph, glyphs, heroicon, icons};
+use super::settings_ui::{self as ui, CalloutTone, SaveIndicator};
 use crate::elements::controls;
-use crate::elements::placed::{placed, MenuScroll};
+use crate::elements::placed::placed;
+use crate::elements::select::{Select, SelectEvent, SelectGroup, SelectOption};
 use crate::theme::style::{self, Anchor, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
 
-/// The page title's size (Desktop/Heading, as the Workspaces page's).
-const TITLE_SIZE: f32 = 18.0;
-/// An interval field's width.
-const NUMBER_W: f32 = 96.0;
+/// The header ⋯ menu's width (the table's row menus').
+const MENU_W: f32 = 200.0;
+/// The header ⋯ menu's gap under its button.
+const MENU_GAP: f32 = 4.0;
 
-/// A text field's selector.
+/// A text field's selector (its row's id: the row is `{selector}`, its
+/// field `{selector}-field`, its error line `{selector}-error`).
 pub fn text_selector(t: Text) -> &'static str {
     match t {
         Text::Label => "properties-name",
@@ -65,15 +85,192 @@ pub fn text_selector(t: Text) -> &'static str {
     }
 }
 
+/// The Default workflow Select's id: its trigger is
+/// `properties-default-workflow-button`, its options
+/// `properties-default-workflow-option-{ix}`.
+const WORKFLOW_SELECT: &str = "properties-default-workflow";
+
+/// The project page header's ⋯ menu, shared by Properties and Orchestrator
+/// (both write the project YAML): "Open {file}", and the callout when the
+/// file didn't open.
+#[derive(Default)]
+pub(super) struct FileMenu {
+    open: bool,
+    anchor: Anchor,
+    /// The project's YAML, once read.
+    file: Option<PathBuf>,
+    /// Why the YAML didn't open in an editor.
+    error: Option<String>,
+}
+
+impl FileMenu {
+    /// The YAML the page read (kept when a later read fails).
+    pub(super) fn set_file(&mut self, file: &std::path::Path) {
+        self.file = Some(file.to_path_buf());
+    }
+
+    /// The YAML's file name ("my-project.yaml").
+    pub(super) fn file_name(&self) -> Option<String> {
+        let file = self.file.as_ref()?;
+        Some(file.file_name().map_or_else(|| file.display().to_string(), |n| n.to_string_lossy().into_owned()))
+    }
+
+    /// Forget why the YAML last didn't open (a new visit to the page).
+    pub(super) fn clear_error(&mut self) {
+        self.error = None;
+    }
+
+    /// Whether the menu is open.
+    #[cfg(test)]
+    pub(super) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    /// Open the menu (a visual state).
+    #[cfg(feature = "visual-check")]
+    pub(super) fn offscreen_open(&mut self) {
+        self.open = true;
+    }
+
+    /// The ⋯ button and, while open, its menu. `id` prefixes its parts
+    /// (`{id}-menu`, `{id}-open-file`), `panel` is its menu's id; `get`
+    /// finds the menu on the page.
+    pub(super) fn render<V: 'static>(
+        &self,
+        id: &'static str,
+        panel: &'static str,
+        link: &ProjectLink,
+        theme: &Theme,
+        cx: &mut Context<V>,
+        get: fn(&mut V) -> &mut FileMenu,
+    ) -> Option<AnyElement> {
+        let file = self.file_name()?;
+        let button = ui::menu_button(SharedString::from(format!("{id}-menu")), self.open, theme).on_click(
+            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                let menu = get(this);
+                menu.open = !menu.open;
+                cx.notify();
+            }),
+        );
+        let menu = self.open.then(|| {
+            let link = link.clone();
+            let item = style::menu_item(SharedString::from(format!("{id}-open-file")), false, theme)
+                .child(div().flex_1().min_w_0().truncate().child(format!("Open {file}")))
+                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                    get(this).open = false;
+                    open_file(this, get, &link, window, cx);
+                    cx.notify();
+                }));
+            let panel = style::menu_panel(panel, MENU_W, theme).child(item);
+            deferred(placed(&self.anchor, panel).gap(MENU_GAP).align_right().on_dismiss(cx.listener(
+                move |this, _: &MouseDownEvent, _, cx| {
+                    get(this).open = false;
+                    cx.notify();
+                },
+            )))
+            .with_priority(1)
+        });
+        Some(
+            div()
+                .relative()
+                .child(button)
+                .child(style::anchor_probe(&self.anchor))
+                .children(menu)
+                .into_any_element(),
+        )
+    }
+
+    /// The callout when the YAML didn't open.
+    pub(super) fn callout(&self, id: &str, theme: &Theme) -> Option<AnyElement> {
+        let e = self.error.as_ref()?;
+        let file = self.file_name().unwrap_or_else(|| "the project's settings".into());
+        Some(
+            ui::callout(format!("{id}-open-error"), CalloutTone::Error, format!("Couldn't open {file}."), theme)
+                .detail(e.clone())
+                .into_any_element(),
+        )
+    }
+}
+
+/// Open {file}: the project's YAML in the user's editor, or in an editor
+/// session on the far machine for a remote project (as Settings ▸ Issues'
+/// ⋯ does). A failure shows as the menu's callout.
+fn open_file<V: 'static>(
+    this: &mut V,
+    get: fn(&mut V) -> &mut FileMenu,
+    link: &ProjectLink,
+    window: &mut Window,
+    cx: &mut Context<V>,
+) {
+    let menu = get(this);
+    let Some(path) = menu.file.clone() else { return };
+    let name = menu.file_name().unwrap_or_default();
+    menu.error = None;
+    if link.is_remote() {
+        let file = shelbi_app::far::FarFile::path(path.to_string_lossy().into_owned());
+        super::far_editor::open_from(link, file, name, cx, move |this: &mut V, e, cx| {
+            get(this).error = Some(e);
+            cx.notify();
+        });
+        return;
+    }
+    let open = cx.background_executor().spawn(async move { super::external_edit::open_file(&path) });
+    cx.spawn_in(window, async move |this, cx| {
+        if let Err(e) = open.await {
+            this.update(cx, |this, cx| {
+                get(this).error = Some(e);
+                cx.notify();
+            })
+            .ok();
+        }
+    })
+    .detach();
+}
+
+/// A settings text field around `input`: the field treatment (its error
+/// `placeholder` while it's empty, the value in the monospace face when
+/// it's code. The caller wraps it in its field (with the error edge when
+/// it's refused); the second value is whether it has focus.
+pub(super) fn input_field(
+    input: &Entity<InputState>,
+    placeholder: Option<SharedString>,
+    mono: bool,
+    window: &Window,
+    cx: &App,
+) -> (gpui::Div, bool) {
+    let theme = *cx.global::<Theme>();
+    let focused = input.read(cx).focus_handle(cx).is_focused(window);
+    let empty = input.read(cx).value().is_empty();
+    let field = Input::new(input).appearance(false).h_full().px_0().text_color(theme.form_text);
+    let field = if mono { controls::mono(field).into_any_element() } else { field.type_style(Type::Base).into_any_element() };
+    let hint = placeholder.filter(|_| empty).map(|text| {
+        let hint = div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .text_color(theme.form_hint)
+            .child(text);
+        if mono { controls::mono(hint) } else { hint.type_style(Type::Base) }
+    });
+    let content = div().relative().flex().flex_1().min_w_0().h_full().items_center().child(field).children(hint);
+    (content, focused)
+}
+
 /// The Properties page.
 pub struct PropertiesPage {
     form: PropertiesForm,
     handle: ProjectHandle,
     inputs: HashMap<Text, Entity<InputState>>,
-    /// The Default workflow menu's highlighted row, while it's open.
-    workflow_menu: Option<usize>,
-    workflow_anchor: Anchor,
-    workflow_scroll: MenuScroll,
+    workflow: Entity<Select>,
+    /// The workflows the Select lists, in its order: a pick's index names one.
+    workflows: Vec<String>,
+    /// A Default workflow pick is being written (the Select's spinner).
+    workflow_pending: bool,
+    save: Entity<SaveIndicator>,
+    menu: FileMenu,
     /// Re-read the config on the next draw (the page was shown again).
     reload: bool,
     _subscriptions: Vec<Subscription>,
@@ -95,16 +292,27 @@ impl PropertiesPage {
             }));
             inputs.insert(t, input);
         }
+        let workflow = cx.new(|cx| Select::new(WORKFLOW_SELECT, cx));
+        subscriptions.push(cx.subscribe_in(&workflow, window, |this, _, event: &SelectEvent, window, cx| {
+            if let SelectEvent::Picked(ix) = event {
+                if let Some(name) = this.workflows.get(*ix).cloned() {
+                    this.choose_workflow(&name, window, cx);
+                }
+            }
+        }));
         let mut page = PropertiesPage {
             form,
             handle: handle.clone(),
             inputs,
-            workflow_menu: None,
-            workflow_anchor: Anchor::default(),
-            workflow_scroll: MenuScroll::default(),
+            workflow,
+            workflows: Vec::new(),
+            workflow_pending: false,
+            save: cx.new(SaveIndicator::new),
+            menu: FileMenu::default(),
             reload: false,
             _subscriptions: subscriptions,
         };
+        page.sync_workflow(cx);
         // A test's page never reads the real `~/.shelbi`.
         if !cfg!(test) {
             page.load(window, cx);
@@ -125,8 +333,12 @@ impl PropertiesPage {
 
     /// The config was read (a test hands it in).
     pub fn loaded(&mut self, config: Result<WorkflowConfig, String>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(c) = &config {
+            self.menu.set_file(c.project_path());
+        }
         self.form.load(config);
         self.fill(window, cx);
+        self.sync_workflow(cx);
         cx.notify();
     }
 
@@ -140,10 +352,35 @@ impl PropertiesPage {
         }
     }
 
+    /// Point the Default workflow Select at the form: its workflows, the
+    /// current one, whether it takes a pick and whether one is being saved.
+    fn sync_workflow(&mut self, cx: &mut Context<Self>) {
+        self.workflows = self.form.workflows();
+        let current = self.workflows.iter().position(|w| w == self.form.default_workflow());
+        let options = self.workflows.iter().map(|w| SelectOption::new(w.clone())).collect();
+        let value = (current.is_none() && !self.form.default_workflow().is_empty())
+            .then(|| SelectOption::new(self.form.default_workflow().to_string()));
+        let (enabled, pending) = (self.form.editable(), self.workflow_pending);
+        self.workflow.update(cx, |s, cx| {
+            s.set_groups(vec![SelectGroup::new(options)], cx);
+            s.set_selected(current, cx);
+            s.set_value(value, cx);
+            s.set_enabled(enabled, cx);
+            s.set_pending(pending, cx);
+        });
+    }
+
+    /// The save indicator follows the form's status.
+    fn sync_save(&mut self, cx: &mut Context<Self>) {
+        let status = self.form.status().clone();
+        self.save.update(cx, |s, cx| s.follow(&status, cx));
+    }
+
     /// Re-read the config when next drawn (the page was shown again), and
-    /// forget the last visit's save line. A test's page reads no disk.
+    /// forget the last visit's save outcome. A test's page reads no disk.
     pub fn reload_when_drawn(&mut self) {
         self.form.clear_status();
+        self.menu.clear_error();
         self.reload = !cfg!(test);
     }
 
@@ -158,12 +395,32 @@ impl PropertiesPage {
         self.inputs[&t].clone()
     }
 
-    /// Open Advanced (a visual state).
+    /// Whether the header's ⋯ menu is open.
+    #[cfg(test)]
+    pub fn menu_open(&self) -> bool {
+        self.menu.is_open()
+    }
+
+    /// Type `text` into `t` and commit it (a visual state: a refused
+    /// value's error line).
     #[cfg(feature = "visual-check")]
-    pub(crate) fn offscreen_open_advanced(&mut self, cx: &mut Context<Self>) {
-        if !self.form.advanced_open() {
-            self.form.toggle_advanced();
+    pub(crate) fn offscreen_enter(&mut self, t: Text, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.inputs[&t].update(cx, |s, cx| s.set_value(text.to_string(), window, cx));
+        self.commit(window, cx);
+    }
+
+    /// Show a failed write's callout and the ⋯ menu open (a visual state):
+    /// a Repository edit whose write failed.
+    #[cfg(feature = "visual-check")]
+    pub(crate) fn offscreen_failed(&mut self, error: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let repo = "git@github.com:jlong/shelbi.git";
+        self.inputs[&Text::Repository].update(cx, |s, cx| s.set_value(repo.to_string(), window, cx));
+        self.form.set_text(Text::Repository, repo);
+        if self.form.commit().is_some() {
+            let _ = self.form.saved_result(Err(error.to_string()));
         }
+        self.menu.offscreen_open();
+        self.sync_save(cx);
         cx.notify();
     }
 
@@ -174,6 +431,19 @@ impl PropertiesPage {
             self.form.set_text(t, &text);
             cx.notify();
         }
+    }
+
+    /// ↑ / ↓ in an interval field: step its number by 1, or 10 with ⇧
+    /// (never below 0). It saves when committed, as typing does.
+    fn step(&mut self, t: Text, up: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let key = if up { "up" } else { "down" };
+        let Some(by) = controls::number_step(key, window.modifiers().shift) else { return };
+        let input = self.inputs[&t].clone();
+        let now = input.read(cx).value().trim().parse::<i64>().unwrap_or(0);
+        let next = (now + by).max(0).to_string();
+        input.update(cx, |s, cx| s.set_value(next.clone(), window, cx));
+        self.form.set_text(t, &next);
+        cx.notify();
     }
 
     /// Check the fields and save what changed.
@@ -187,10 +457,27 @@ impl PropertiesPage {
             }
         }
         let next = self.form.commit();
+        self.sync_save(cx);
         cx.notify();
         if let Some(config) = next {
             self.save(config, window, cx);
         }
+    }
+
+    /// Retry a failed write: read the file again (a write refused as stale
+    /// needs its new hash), then save what's still changed.
+    fn retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.handle.source.clone();
+        let read = cx.background_executor().spawn(async move { source.workflow_config() });
+        cx.spawn_in(window, async move |this, cx| {
+            let config = read.await;
+            this.update_in(cx, |this, window, cx| {
+                this.loaded(config, window, cx);
+                this.commit(window, cx);
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Write `config` off the UI thread; a commit queued behind it follows.
@@ -202,7 +489,10 @@ impl PropertiesPage {
             let done = save.await;
             this.update_in(cx, |this, window, cx| {
                 let next = this.form.saved_result(done);
+                this.workflow_pending = false;
                 this.fill(window, cx);
+                this.sync_workflow(cx);
+                this.sync_save(cx);
                 cx.notify();
                 // A new name shows on the tab and the sidebar header: the
                 // catalog reads it again (the shown project's model follows
@@ -224,168 +514,104 @@ impl PropertiesPage {
 
     /// Pick `name` as the default workflow.
     pub fn choose_workflow(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.workflow_menu = None;
         if let Some(config) = self.form.choose_workflow(name) {
+            self.workflow_pending = true;
             self.save(config, window, cx);
         }
+        self.sync_workflow(cx);
+        self.sync_save(cx);
         cx.notify();
     }
 
-    fn toggle_workflow_menu(&mut self, cx: &mut Context<Self>) {
-        self.workflow_menu = match self.workflow_menu {
-            Some(_) => None,
-            None if self.form.editable() => {
-                let all = self.form.workflows();
-                Some(all.iter().position(|w| w == self.form.default_workflow()).unwrap_or(0))
-            }
-            None => None,
-        };
-        cx.notify();
+    /// The eyebrow: the project's name (its ID until the YAML reads), with
+    /// its host for a remote project.
+    fn eyebrow(&self) -> String {
+        let key = self.handle.key();
+        let name = self
+            .form
+            .config()
+            .and_then(|c| c.properties().label.clone())
+            .unwrap_or_else(|| key.name.clone());
+        ui::eyebrow(&name, key.host())
     }
-}
 
-/// A label over its control, the help and the field's error under it.
-fn row(
-    selector: &'static str,
-    label: &'static str,
-    control: impl IntoElement,
-    help: String,
-    error: Option<String>,
-    theme: &Theme,
-) -> AnyElement {
-    controls::labeled_control(label, control, Some(help.into()), theme)
-        .id(selector)
-        .debug_selector(move || format!("{selector}-row"))
-        .role(Role::Group)
-        .aria_label(label)
-        .children(error.map(|e| {
-            div()
-                .debug_selector(move || format!("{selector}-error"))
-                .type_style(Type::XSmall)
-                .text_color(theme.error)
-                .child(e)
-        }))
-        .into_any_element()
-}
-
-impl PropertiesPage {
-    /// A text field's row.
-    fn text_row(&self, t: Text, theme: &Theme, window: &Window, cx: &App) -> AnyElement {
+    /// A text field's row: an inline row, its field 280 wide (an interval's
+    /// a number field with "sec" inside it).
+    fn text_row(&self, t: Text, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let selector = text_selector(t);
         let input = &self.inputs[&t];
         let placeholder = Some(SharedString::from(self.form.placeholder(t)));
         let invalid = self.form.error(t).is_some();
-        let field = text_field(input, selector, placeholder, invalid, window, cx);
-        let control = if t.numeric() {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(controls::CONTROL_GAP))
-                .child(field.w(px(NUMBER_W)).flex_none())
-                .child(div().type_style(Type::Base).text_color(theme.form_hint).child(SECONDS))
+        let (content, focused) = input_field(input, placeholder, t.mono(), window, cx);
+        let field = if t.numeric() {
+            controls::number_field(content, SECONDS_UNIT, focused, invalid, theme)
+                .capture_action(cx.listener(move |this, _: &MoveUp, window, cx| {
+                    cx.stop_propagation();
+                    this.step(t, true, window, cx);
+                }))
+                .capture_action(cx.listener(move |this, _: &MoveDown, window, cx| {
+                    cx.stop_propagation();
+                    this.step(t, false, window, cx);
+                }))
         } else {
-            div().w(px(controls::CONTROL_W)).max_w_full().child(field)
+            let field = if invalid {
+                controls::invalid_field(content, focused, theme)
+            } else {
+                controls::field(content, focused, theme)
+            };
+            field.w(px(ui::control_w::TEXT))
         };
-        row(selector, t.label(), control, self.form.help(t), self.form.error(t).map(str::to_string), theme)
+        let field_selector = format!("{selector}-field");
+        let row = ui::row_inline(selector, t.label(), theme)
+            .control(field.debug_selector(move || field_selector))
+            .error(self.form.error(t).map(str::to_string))
+            .disabled(!self.form.editable());
+        match t.help() {
+            Some(help) => row.description(help).into_any_element(),
+            None => row.into_any_element(),
+        }
     }
 
-    /// The Default workflow picker: the button with the workflow and a
-    /// chevron, the workflows floating under it while open.
-    fn workflow_row(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.workflow_menu;
-        let current = self.form.default_workflow().to_string();
-        let chevron = style::button_colors(ButtonKind::Secondary, theme).icon;
-        let button = style::button_base("properties-default-workflow-button", ButtonKind::Secondary, ButtonSize::Base, false, theme)
-            .w_full()
-            .justify_between()
-            .role(Role::ComboBox)
-            .aria_label(format!("{DEFAULT_WORKFLOW_LABEL}: {current}"))
-            .aria_expanded(open.is_some())
-            .when(!self.form.editable(), |b| b.opacity(0.6))
-            .child(div().flex_1().min_w_0().truncate().child(current.clone()))
-            .child(style::dropdown_slot(ButtonSize::Base, chevron))
-            .child(style::anchor_probe(&self.workflow_anchor))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_workflow_menu(cx)));
-        self.workflow_scroll.follow(open);
-        let menu = open.map(|highlight| {
-            let items: Vec<AnyElement> = self
-                .form
-                .workflows()
-                .into_iter()
-                .enumerate()
-                .map(|(i, name)| {
-                    let id = SharedString::from(format!("properties-workflow-{name}"));
-                    let selected = name == current;
-                    let pick = name.clone();
-                    style::menu_row(id, i == highlight, theme)
-                        .role(Role::ListBoxOption)
-                        .aria_label(name.clone())
-                        .aria_selected(selected)
-                        .child(div().flex_1().min_w_0().truncate().child(name))
-                        .children(selected.then(|| heroicon(icons::CHECK).text_color(theme.form_hint)))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.choose_workflow(&pick, window, cx);
-                        }))
-                        .into_any_element()
-                })
-                .collect();
-            let list = style::popover(
-                div()
-                    .id("properties-workflows")
-                    .debug_selector(|| "properties-workflows".into())
-                    .role(Role::ListBox)
-                    .aria_label("Workflows")
-                    .flex()
-                    .flex_col()
-                    .p_1()
-                    .overflow_y_scroll()
-                    .track_scroll(self.workflow_scroll.handle())
-                    .occlude(),
-                theme,
-            )
-            .children(items);
-            let list = placed(&self.workflow_anchor, list).match_width().on_dismiss(cx.listener(
-                |this, _: &MouseDownEvent, _, cx| {
-                    this.workflow_menu = None;
-                    cx.notify();
-                },
-            ));
-            deferred(list).with_priority(2)
-        });
-        let control = div().relative().w(px(controls::CONTROL_W)).max_w_full().child(button).children(menu);
-        row("properties-default-workflow", DEFAULT_WORKFLOW_LABEL, control, DEFAULT_WORKFLOW_HELP.into(), None, theme)
-    }
-
-    /// Advanced's disclosure: a chevron and the label.
-    fn advanced_toggle(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let open = self.form.advanced_open();
-        div()
-            .id("properties-advanced")
-            .debug_selector(|| "properties-advanced".into())
-            .role(Role::Button)
-            .aria_label(ADVANCED_LABEL)
-            .aria_expanded(open)
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .cursor_pointer()
-            .text_color(theme.form_hint)
-            .hover(|d| d.text_color(theme.text_loud))
-            // The sidebar sections' chevron, turned as theirs is.
-            .child(
-                glyph(glyphs::CHEVRON_DOWN)
-                    .text_color(theme.form_hint)
-                    .with_transformation(crate::theme::fold::chevron(if open { 1.0 } else { 0.0 })),
-            )
-            .child(div().type_style(Type::BaseMedium).text_color(theme.text_loud).child(ADVANCED_LABEL))
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                this.form.toggle_advanced();
-                cx.notify();
-            }))
+    /// The Default workflow row: the Select, 220 wide.
+    fn workflow_row(&self, theme: &Theme) -> AnyElement {
+        ui::row_inline(WORKFLOW_SELECT, DEFAULT_WORKFLOW_LABEL, theme)
+            .description(DEFAULT_WORKFLOW_HELP)
+            .control(self.workflow.clone())
             .into_any_element()
+    }
+
+    /// The callouts under the header: the YAML didn't read, the last write
+    /// failed, the YAML didn't open.
+    fn callouts(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        let file = self.menu.file_name();
+        if let Some(e) = self.form.unreadable() {
+            let retry = style::button("properties-retry-read", "Retry", ButtonKind::Secondary, ButtonSize::Small, false, theme)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.load(window, cx)));
+            let message = file.as_ref().map_or_else(|| UNREADABLE.to_string(), |f| format!("Couldn't read {f}."));
+            out.push(
+                ui::callout("properties-unreadable", CalloutTone::Error, message, theme)
+                    .detail(e.to_string())
+                    .action(retry)
+                    .into_any_element(),
+            );
+        }
+        if let SaveStatus::Failed(e) = self.form.status() {
+            let retry = style::button("properties-retry-save", "Retry", ButtonKind::Secondary, ButtonSize::Small, false, theme)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.retry(window, cx)));
+            let message = match &file {
+                Some(f) => format!("Couldn't save {f}."),
+                None => "Couldn't save the project's settings.".to_string(),
+            };
+            out.push(
+                ui::callout("properties-save-error", CalloutTone::Error, message, theme)
+                    .detail(e.clone())
+                    .action(retry)
+                    .into_any_element(),
+            );
+        }
+        out.extend(self.menu.callout("properties", theme));
+        out
     }
 }
 
@@ -395,61 +621,19 @@ impl Render for PropertiesPage {
         if std::mem::take(&mut self.reload) {
             self.load(window, cx);
         }
-        let line = |selector: &'static str, text: String, color| {
-            div()
-                .debug_selector(move || selector.into())
-                .type_style(Type::XSmall)
-                .text_color(color)
-                .child(text)
-        };
-        let unreadable = self.form.unreadable().map(|e| line("properties-unreadable", e.to_string(), theme.error));
-        let status = self.form.status_message().map(|text| {
-            let color = if matches!(self.form.status(), SaveStatus::Failed(_)) { theme.error } else { theme.form_hint };
-            line("properties-status", text, color)
-        });
-        let main = [Text::Label, Text::Repository, Text::DefaultBranch].map(|t| self.text_row(t, &theme, window, cx));
-        let advanced = self.form.advanced_open().then(|| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_6()
-                .pl(px(26.0))
-                .child(self.text_row(Text::PollInterval, &theme, window, cx))
-                .child(self.text_row(Text::ReconcileInterval, &theme, window, cx))
-        });
-        div()
-            .id("settings-properties")
-            .debug_selector(|| "settings-properties".into())
-            .flex()
-            .flex_col()
-            .w_full()
-            .gap_6()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .type_style(Type::Heading)
-                            .text_size(px(TITLE_SIZE))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme.text_loud)
-                            .child(TITLE),
-                    )
-                    .child(
-                        div()
-                            .debug_selector(|| "properties-subtitle".into())
-                            .type_style(Type::Small)
-                            .text_color(theme.form_hint)
-                            .child(self.form.subtitle()),
-                    ),
-            )
-            .children(unreadable)
-            .children(main)
-            .child(self.workflow_row(&theme, cx))
-            .child(self.advanced_toggle(&theme, cx))
-            .children(advanced)
-            .children(status)
+        let mut page = ui::page("settings-properties", self.eyebrow(), TITLE, &theme).save_indicator(self.save.clone());
+        if let Some(menu) = self.menu.render("settings-properties", "settings-properties-menu-panel", &self.handle.link, &theme, cx, |p: &mut Self| &mut p.menu) {
+            page = page.menu(menu);
+        }
+        for c in self.callouts(&theme, cx) {
+            page = page.callout(c);
+        }
+        let project = ui::card("properties-project-card", &theme)
+            .children([Text::Label, Text::Repository, Text::DefaultBranch].map(|t| self.text_row(t, &theme, window, cx)))
+            .child(self.workflow_row(&theme));
+        let polling = ui::card("properties-polling-card", &theme)
+            .children([Text::PollInterval, Text::ReconcileInterval].map(|t| self.text_row(t, &theme, window, cx)));
+        page.child(ui::section("properties-project", &theme).title(PROJECT_SECTION).child(project))
+            .child(ui::section("properties-polling", &theme).title(POLLING_SECTION).child(polling))
     }
 }

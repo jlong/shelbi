@@ -58,21 +58,23 @@ use super::LeaveGuard;
 // Copy both clients show
 
 pub const DESCRIPTION_PLACEHOLDER: &str = "What this agent does";
-pub const INSTRUCTIONS_HELPER: &str = "Define how this agent approaches a task and when its work is complete.";
-pub const SHARED_LINK: &str = "Shared project instructions";
-pub const SKILLS_EMPTY: &str = "No skills added";
-pub const SKILLS_EMPTY_HELP: &str = "Add reusable instructions for tasks this agent performs often.";
+pub const INSTRUCTIONS_HELPER: &str = "How this agent approaches a task and when it’s done.";
+/// The link to Settings ▸ Agents' shared instructions, and what follows it
+/// ("Shared instructions come first.").
+pub const SHARED_LINK: &str = "Shared instructions";
+pub const SHARED_NOTE: &str = " come first.";
+pub const SKILLS_EMPTY: &str = "No skills";
+pub const SKILLS_EMPTY_HELP: &str = "Skills are reusable instructions for tasks this agent does often.";
 pub const SKILL_DESCRIPTION_PLACEHOLDER: &str = "When the agent should use this skill";
 pub const IMPORT_HELP: &str = "Copy a skill folder (with its SKILL.md) or a .md file";
-pub const RUNNER_HELPER: &str = "Choose the runner and defaults recommended for this role.";
-pub const ASSIGNMENTS_HELPER: &str = "This agent runs when a task enters the assigned status.";
-pub const NOT_ASSIGNED: &str = "Not assigned to any workflow status.";
-pub const APPLY_NOTE: &str =
-    "Changes apply to new agent sessions. Existing sessions keep their current instructions and settings.";
+pub const ASSIGNMENTS_HELPER: &str = "Runs when a task enters one of these statuses.";
+pub const NOT_ASSIGNED: &str = "Not assigned";
+pub const NOT_ASSIGNED_HINT: &str = "Assign agents to statuses in Workflows.";
+pub const APPLY_NOTE: &str = "Changes apply to new agent sessions.";
 pub const PROJECT_DEFAULT: &str = "Project default";
 pub const RUNNER_DEFAULT: &str = "Use runner default";
 pub const PROJECT_SETTINGS: &str = "Use project settings";
-pub const LEAVE_MESSAGE: &str = "Your edits to this agent haven’t been saved.";
+pub const LEAVE_MESSAGE: &str = "Your edits haven’t been saved.";
 pub const DELETE_MESSAGE: &str = "Its instructions and skills are deleted with it. This can’t be undone.";
 pub const CONFLICT_MESSAGE: &str = "The agent’s files changed on disk since they were loaded, so the save was \
      refused. Reload them (your unsaved edits are discarded), or keep editing.";
@@ -562,7 +564,7 @@ impl AgentEditorState {
     /// neither.
     pub fn options_blocked(&self) -> Option<String> {
         (!self.runner_takes_options())
-            .then(|| format!("{} runners take no model or reasoning effort.", runner_label(self.runner())))
+            .then(|| format!("{} takes no model or effort.", runner_label(self.runner())))
     }
 
     /// The Permissions picker's choices after Use project settings: the
@@ -775,9 +777,9 @@ impl AgentEditorState {
             _ => String::new(),
         };
         if self.runner_takes_options() {
-            format!("{lead}Model and effort apply to {runner}. Project settings can override these preferences.")
+            format!("{lead}Model and effort apply to {runner}. A project’s settings can override them.")
         } else {
-            format!("{lead}{runner} runners take no model or reasoning effort. Project settings can override these preferences.")
+            format!("{lead}{runner} takes no model or effort.")
         }
     }
 

@@ -205,6 +205,7 @@ fn a_status_in_use_cant_be_deleted_and_an_unused_one_can() {
     make(&mut state, delete);
     assert!(WorkflowConfig::load(PROJECT).unwrap().status("spare").is_none());
     assert_eq!(state.confirmation(&Edit::SetDefault { name: "task".into() }), None);
+    assert_eq!(state.confirmation_parts(&Edit::SetDefault { name: "task".into() }), None);
 }
 
 #[test]
@@ -430,7 +431,14 @@ fn a_linear_managed_catalog_takes_category_edits_only_and_says_so() {
     let mut state = loaded();
     assert_eq!(state.read_only(), Some(shelbi_core::TrackerName::Linear));
     let banner = state.banner().unwrap();
-    assert!(banner.starts_with("Statuses are managed by Linear (team ENG)."), "{banner}");
+    assert!(banner.starts_with("Linear manages these statuses (team ENG)."), "{banner}");
+    assert_eq!(
+        state.banner_parts(),
+        Some((
+            "Linear manages these statuses (team ENG).".to_string(),
+            "Rename, reorder, add or remove them in Linear. Categories are still yours to set.".to_string()
+        ))
+    );
     assert!(state.delete_status_blocked("canceled").unwrap().contains("Linear"));
 
     // The catalog's own edits are refused at the row, before any save.

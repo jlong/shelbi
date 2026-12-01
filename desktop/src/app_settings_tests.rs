@@ -20,7 +20,6 @@ use shelbi_app::view::ReviewState;
 
 use super::smoke::Harness;
 use super::*;
-use crate::views::workflows::NAME_BASIS;
 use crate::elements::controls::Slider;
 use crate::views::column_swap::SLIDE;
 use crate::views::sidebar_reveal::REVEAL;
@@ -165,7 +164,10 @@ fn each_page_shows_its_controls(cx: &mut TestAppContext) {
     assert!(!s.drawn("settings-font-size") && !s.drawn("settings-open-keys"));
 
     s.key(&crate::keys::test_keys::row_spec("ctrl-2"));
-    assert!(s.drawn("settings-page-keybindings") && s.drawn("settings-open-keys"));
+    // Open keys.yaml is the header's ⋯ menu's.
+    assert!(s.drawn("settings-page-keybindings") && !s.drawn("settings-open-keys"));
+    s.click("settings-keybindings-menu");
+    assert!(s.drawn("settings-open-keys"));
     assert!(!s.drawn("settings-cli-path") && !s.drawn("settings-font-size"));
 
     s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
@@ -175,7 +177,7 @@ fn each_page_shows_its_controls(cx: &mut TestAppContext) {
             && s.drawn("settings-font-size-up")
     );
     // The Option key setting is macOS's: Linux's Alt is always Meta.
-    assert_eq!(s.drawn("settings-option-Meta"), crate::keys::MAC);
+    assert_eq!(s.drawn("settings-option-button"), crate::keys::MAC);
     assert!(!s.drawn("settings-open-keys") && !s.drawn("settings-theme-Auto"));
 
     s.key(&crate::keys::test_keys::row_spec("ctrl-9"));
@@ -461,6 +463,9 @@ fn the_cli_field_is_read_only_and_shows_the_cli_found_at_launch(cx: &mut TestApp
     assert_eq!(cli_shown(&mut s, &view), "/opt/homebrew/bin/shelbi");
 
     // A save that isn't a Browse pick never writes the path it shows.
+    // (Notifications sit below the window's fold: scroll to them.)
+    s.update(|_, _, cx| view.update(cx, |v, cx| v.offscreen_scroll_to_end(cx)));
+    s.settle();
     s.click("settings-notify-A task is ready for review");
     let saved = s.h.cx.update(|_, cx| view.read(cx).saved().clone());
     assert!(!saved.desktop.notifications.review_ready(), "the switch saved");
@@ -689,7 +694,7 @@ fn the_terminal_page_edits_colors_live_saves_them_and_resets(cx: &mut TestAppCon
     ] {
         assert!(s.drawn(selector), "{selector}");
     }
-    assert_eq!(s.drawn("settings-option-Meta"), crate::keys::MAC, "the Option key setting is macOS's");
+    assert_eq!(s.drawn("settings-option-button"), crate::keys::MAC, "the Option key setting is macOS's");
     let default_red = s.read(|_, cx| cx.global::<crate::theme::Theme>().terminal.ansi[1]);
     let text = |s: &mut Settings, slot| s.read(|_, cx| view.read(cx).color_text(slot, cx));
     assert_eq!(text(&mut s, 1), crate::elements::terminal::colors::hex(default_red));
@@ -775,6 +780,60 @@ fn the_terminal_page_picks_when_the_scrollbar_shows(cx: &mut TestAppContext) {
     );
 }
 
+/// settings-redesign c06: Terminal on the Settings scaffold. The preview
+/// sits under the header, 240 tall, and stays there while the sections
+/// (Font, Behavior, Colors) scroll under it; the size field shows the
+/// number, its unit drawn inside the field.
+#[gpui::test]
+fn the_terminal_page_holds_its_preview_over_font_behavior_and_colors(cx: &mut TestAppContext) {
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    let view = terminal_page(&mut s, shelbi_state::UserConfig::default());
+    for selector in ["settings-terminal-title", "settings-terminal-description", "settings-terminal-menu"] {
+        assert!(s.drawn(selector), "{selector}");
+    }
+    let preview = s.bounds("settings-terminal-preview").expect("the preview draws");
+    assert_eq!(preview.size.height, gpui::px(crate::views::settings::TERMINAL_PREVIEW_H));
+    let column = s.bounds("settings-terminal-column").unwrap();
+    assert_eq!(preview.size.width, column.size.width, "full width");
+    let y = |s: &mut Settings, selector| s.bounds(selector).unwrap_or_else(|| panic!("{selector}")).origin.y;
+    let (font, behavior, colors) = (
+        y(&mut s, "settings-terminal-font"),
+        y(&mut s, "settings-terminal-behavior"),
+        y(&mut s, "settings-terminal-colors"),
+    );
+    assert!(preview.origin.y < font && font < behavior && behavior < colors, "preview, then Font, Behavior, Colors");
+    assert!(s.drawn("settings-ansi-black-regular") && s.drawn("settings-colors-row-black"));
+    assert_eq!(s.read(|_, cx| view.read(cx).font_size_text(cx)), "14", "the unit is drawn inside the field");
+
+    // Scrolled to the end, the preview hasn't moved.
+    s.update(|_, _, cx| view.update(cx, |v, cx| v.scroll_terminal_to_end(cx)));
+    s.settle();
+    assert_eq!(s.bounds("settings-terminal-preview").map(|b| b.origin.y), Some(preview.origin.y));
+    assert!(y(&mut s, "settings-terminal-font") < font, "the sections scrolled");
+}
+
+/// The Option key is a Select (macOS only): a pick applies and is saved.
+#[gpui::test]
+fn the_terminal_page_picks_the_option_key_from_its_select(cx: &mut TestAppContext) {
+    if !crate::keys::MAC {
+        return;
+    }
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    let view = terminal_page(&mut s, shelbi_state::UserConfig::default());
+    s.click("settings-option-button");
+    s.key("down");
+    s.key("enter");
+    let saved = s.read(|_, cx| view.read(cx).saved().desktop.option_as_meta);
+    assert_eq!(saved, Some(shelbi_state::OptionAsMeta::Both), "Acts as Meta");
+    assert_eq!(
+        s.h.cx.update(|_, cx| TerminalSettings::current(cx).option_as_meta),
+        shelbi_state::OptionAsMeta::Both,
+        "every terminal follows at once"
+    );
+}
+
 #[gpui::test]
 fn the_terminal_page_shows_saved_colors(cx: &mut TestAppContext) {
     let mut s = Settings::open(cx);
@@ -801,7 +860,9 @@ fn the_preview_draws_the_frame_s_session_with_no_session_behind_it(cx: &mut Test
     let rows: Vec<&str> = text.lines().collect();
     assert!(rows[0].ends_with("Claude Code"), "{text}");
     assert!(text.contains("● Update(crates/shelbi-state/src/keymap/actions.rs)"), "{text}");
-    assert_eq!(rows.last().copied(), Some("? for shortcuts"), "the prompt at the foot: {text}");
+    // 240pt tall: the session's top (its colored diff), not the prompt.
+    assert!(text.contains("187 + GlobalAction::OpenPalette"), "{text}");
+    assert!(!text.contains("? for shortcuts"), "no prompt block: {text}");
     // Keys go nowhere: the screen doesn't change.
     let focus = s.read(|_, cx| gpui::Focusable::focus_handle(preview.read(cx), cx));
     s.update(|_, window, cx| window.focus(&focus, cx));
@@ -839,7 +900,7 @@ impl Settings {
 fn the_keybindings_page_lists_every_context(cx: &mut TestAppContext) {
     let mut s = Settings::open_keybindings(cx);
     for selector in [
-        "settings-open-keys",
+        "settings-keybindings-menu",
         "keybindings-search",
         "keybindings-context",
         "keybindings-reset-all",
@@ -858,8 +919,8 @@ fn the_keybindings_page_lists_every_context(cx: &mut TestAppContext) {
     let up = s.bounds("keybinding-sidebar-nav_up-key-1").unwrap();
     let k = s.bounds("keybinding-sidebar-nav_up-key-0").unwrap();
     assert!(up.origin.x < k.origin.x);
-    // The hover buttons are out of the resting layout.
-    let row = s.bounds("keybinding-sidebar-nav_up").unwrap();
+    // The keycaps, and the hover actions after them, sit inside the row.
+    let row = s.bounds("keybinding-sidebar-row-nav_up").unwrap();
     assert!(k.right() <= row.right());
 }
 
@@ -939,18 +1000,19 @@ fn the_search_and_the_context_picker_narrow_the_list(cx: &mut TestAppContext) {
         s.key(key);
     }
     assert_eq!(s.page(), Some(SettingsPage::Keybindings), "typing stays in the field");
-    assert!(s.drawn("keybinding-kanban-nav_left"));
-    assert!(!s.drawn("keybinding-sidebar-nav_up") && !s.drawn("keybindings-group-global"));
+    assert!(s.drawn("keybinding-kanban-row-nav_left"));
+    assert!(!s.drawn("keybinding-sidebar-row-nav_up") && !s.drawn("keybindings-group-global"));
     // Esc clears the search, then hands the keys back to the sidebar.
     s.key("escape");
-    assert!(s.drawn("keybinding-sidebar-nav_up"));
+    assert!(s.drawn("keybinding-sidebar-row-nav_up"));
     s.key("escape");
     assert!(s.window_focused());
     assert_eq!(s.page(), Some(SettingsPage::Keybindings));
 
     s.click("keybindings-context");
     assert!(s.page_read(|p| p.picker_open()));
-    s.click("keybindings-context-activity");
+    // Activity, after All contexts and five contexts before it.
+    s.click("keybindings-context-option-5");
     assert!(!s.page_read(|p| p.picker_open()));
     assert!(s.drawn("keybindings-group-activity"));
     assert!(!s.drawn("keybindings-group-global") && !s.drawn("keybindings-group-sidebar"));
@@ -974,7 +1036,7 @@ fn the_search_clear_button_shows_with_a_query_and_clears_it(cx: &mut TestAppCont
         s.key(key);
     }
     assert!(s.drawn("keybindings-search-clear"), "shown with a query");
-    assert!(!s.drawn("keybinding-sidebar-nav_up"));
+    assert!(!s.drawn("keybinding-sidebar-row-nav_up"));
     // The text area ends before the button, inside the box.
     let field = s.bounds("keybindings-search-field").unwrap();
     let clear = s.bounds("keybindings-search-clear").unwrap();
@@ -984,7 +1046,7 @@ fn the_search_clear_button_shows_with_a_query_and_clears_it(cx: &mut TestAppCont
 
     s.click("keybindings-search-clear");
     assert!(s.page_read(|p| p.state().query.is_empty()));
-    assert!(s.drawn("keybinding-sidebar-nav_up"), "every row is back");
+    assert!(s.drawn("keybinding-sidebar-row-nav_up"), "every row is back");
     assert!(!s.drawn("keybindings-search-clear"), "hidden again");
     assert!(search_focused(&mut s), "the keyboard stays in the field");
     assert_eq!(s.page(), Some(SettingsPage::Keybindings));
@@ -1130,7 +1192,7 @@ fn the_contrast_slider_restyles_the_windows_as_it_moves_and_saves(cx: &mut TestA
 }
 
 #[gpui::test]
-fn a_sliders_track_lines_up_with_its_label_and_the_thumb_overhangs_at_the_ends(cx: &mut TestAppContext) {
+fn a_sliders_track_sits_right_in_its_row_and_the_thumb_overhangs_at_the_ends(cx: &mut TestAppContext) {
     use crate::elements::controls::THUMB;
     let mut s = Settings::open(cx);
     s.open_settings();
@@ -1138,11 +1200,12 @@ fn a_sliders_track_lines_up_with_its_label_and_the_thumb_overhangs_at_the_ends(c
     let slider = s.read(|_, cx| view.read(cx).contrast_slider());
     let value = |s: &mut Settings| s.read(|_, cx| slider.read(cx).value());
     let saved = |s: &mut Settings| s.read(|_, cx| view.read(cx).saved().desktop.contrast);
-    let page = s.bounds("settings").expect("the page is drawn");
-    // The track starts on the page's text edge (its 32pt padding), where
-    // every label and helper starts, as do the other sliders.
+    // The control sits right in its row: a 200pt track, then 12 and the
+    // 48pt readout, 16 in from the row's edge. The other sliders line up.
+    let row = s.bounds("settings-general-contrast").expect("the row is drawn");
     let track = s.bounds("settings-contrast").expect("the slider is drawn");
-    assert_eq!(track.left(), page.left() + px(32.0), "the track starts on the text edge");
+    assert_eq!(track.size.width, px(200.0));
+    assert_eq!(track.right() + px(12.0 + 48.0 + 16.0), row.right());
     for selector in ["settings-window-opacity", "settings-window-blur"] {
         assert_eq!(s.bounds(selector).map(|b| (b.left(), b.size.width)), Some((track.left(), track.size.width)));
     }
@@ -1214,12 +1277,13 @@ fn the_app_icon_tiles_pick_the_icon_live_and_save_it(cx: &mut TestAppContext) {
     assert_eq!(dock_applied().last(), Some(&AppIcon::CommandGrille), "the Dock follows config.yaml");
 
     // Picking moves only the ring: each tile keeps its bounds whichever is
-    // picked (no label to turn bold and widen it), so nothing reflows.
+    // picked (its name under it changes color, not weight), so nothing
+    // reflows.
     let tiles = |s: &mut Settings| {
         TILES.map(|selector| s.bounds(selector))
     };
     let unpicked_retro = tiles(&mut s);
-    // Each tile is its well alone: the picture 12px in, no label under it.
+    // Each tile's well: the picture 12px in, its name under the well.
     let well = px(crate::elements::controls::CHOICE_IMAGE + 24.0);
     for tile in unpicked_retro {
         assert_eq!(tile.expect("the tile is drawn").size, gpui::size(well, well));
@@ -1309,7 +1373,7 @@ fn hyprland_shows_the_blur_slider(cx: &mut TestAppContext) {
     assert!(s.drawn("settings-window-blur"), "Hyprland's blur is the app's to turn off");
     assert!(!s.drawn("settings-blur-off"));
     let look = s.h.cx.update(|_, cx| WindowLook::current(cx));
-    assert_eq!(crate::views::settings::blur_help(look), crate::platform::blur::HYPRLAND_HELP);
+    assert_eq!(crate::views::settings::blur_help(look), Some(crate::platform::blur::HYPRLAND_HELP));
     assert_eq!(window_applied(&mut s), Translucency { opacity: 80, blur: 20 });
     s.click("settings-window-blur");
     s.key("home");
@@ -1337,13 +1401,14 @@ fn hyprland_s_global_blur_off_disables_the_blur_slider(cx: &mut TestAppContext) 
     s.update(|_, _, cx| translucency::set_compositor_blur_off(true, cx));
     s.settle();
     assert!(s.drawn("settings-window-blur"), "shown, not hidden");
-    assert!(s.drawn("settings-blur-off"), "the helper says why");
+    assert!(s.drawn("settings-blur-off"), "the callout says why");
     assert!(s.read(|_, cx| blur.read(cx).is_disabled()));
     assert!(!s.read(|_, cx| opacity.read(cx).is_disabled()), "transparency still works");
     let look = s.h.cx.update(|_, cx| WindowLook::current(cx));
-    let help = crate::views::settings::blur_help(look);
-    assert!(help.contains("global blur setting (decoration:blur:enabled) is off"), "{help}");
-    assert!(help.contains("omarchy hyprland window transparency glassy"), "{help}");
+    assert_eq!(crate::views::settings::blur_help(look), None, "the callout says it instead");
+    let (_, fix) = crate::platform::blur::BLUR_OFF_NOTE;
+    assert!(fix.contains("decoration:blur:enabled"), "{fix}");
+    assert!(fix.contains("omarchy hyprland window transparency glassy"), "{fix}");
     s.click("settings-window-blur");
     s.key("home");
     assert_eq!(s.read(|_, cx| blur.read(cx).value()), 20, "a disabled slider doesn't move");
@@ -1472,8 +1537,8 @@ fn the_workflows_page_lists_the_projects_workflows_and_statuses(cx: &mut TestApp
     let _home = Home::with_project("page-rows", "alpha");
     let mut s = Settings::open_workflows(cx);
     assert!(s.drawn("workflow-row-task") && s.drawn("workflow-row-subtask"));
-    let badge = s.bounds("workflow-default-badge").unwrap();
-    assert!(s.bounds("workflow-row-task").unwrap().contains(&badge.center()), "Task is the default");
+    assert!(s.above("workflow-row-task", "workflow-row-subtask"), "Task, the default, comes first");
+    assert!(s.drawn("workflow-cell-task-workflow-name"));
     for id in ["backlog", "todo", "in-progress", "review", "done", "canceled"] {
         let selector: &'static str = Box::leak(format!("status-row-{id}").into_boxed_str());
         assert!(s.drawn(selector), "{id}");
@@ -1503,13 +1568,13 @@ fn status_edits_save_as_they_are_made(cx: &mut TestAppContext) {
     assert_eq!(config().status("todo").unwrap().name, "Up next");
     assert!(home.read("statuses.yaml").starts_with("## The project's statuses."), "comments kept");
 
-    // Category from the picker.
+    // Category from the picker (a quiet Select: Active is its third).
     s.click("status-category-review");
-    assert!(s.drawn("status-category-menu"));
-    s.click("status-category-review-active");
+    assert!(s.drawn("status-category-review-menu"));
+    s.click("status-category-review-option-2");
     s.saved();
     assert_eq!(config().status("review").unwrap().category, shelbi_core::StatusCategory::Active);
-    assert!(!s.drawn("status-category-menu"));
+    assert!(!s.drawn("status-category-review-menu"));
 
     // Reorder by dropping a row on another's.
     s.update(|_, window, cx| page.update(cx, |p, cx| p.drop_on("canceled", "backlog", window, cx)));
@@ -1521,13 +1586,15 @@ fn status_edits_save_as_they_are_made(cx: &mut TestAppContext) {
     s.saved();
     assert!(config().status("review").is_some());
 
-    // New status: typed into the new row, then deleted.
+    // New status: typed into the draft row (at the table's top), then
+    // deleted.
     s.click("statuses-new");
-    assert!(s.drawn("status-new-name"));
+    assert!(s.drawn("status-draft"));
+    assert!(s.above("status-draft", "status-row-canceled"), "the draft row is the table's first");
     let draft = s.read(|_, cx| page.read(cx).draft_input());
     s.enter_text(draft, "QA");
     assert_eq!(config().status("qa").map(|st| st.name.clone()).as_deref(), Some("QA"));
-    assert!(!s.drawn("status-new-name"), "the new row closes");
+    assert!(!s.drawn("status-draft"), "the new row closes");
     s.click("status-delete-qa");
     s.saved();
     assert!(config().status("qa").is_none());
@@ -1574,6 +1641,7 @@ fn workflow_actions_create_duplicate_default_and_guard_delete(cx: &mut TestAppCo
     assert_eq!(s.read(|_, cx| draft.read(cx).value().to_string()), "task-copy");
     s.enter_text(draft.clone(), "task-copy");
     assert!(config().workflow("task-copy").is_some());
+    assert!(s.edited().is_empty(), "Return in the draft row opens no row's editor");
 
     // New workflow: created, then opened in the editor.
     s.click("workflows-new");
@@ -1584,10 +1652,23 @@ fn workflow_actions_create_duplicate_default_and_guard_delete(cx: &mut TestAppCo
     s.click("workflow-editor-back");
     s.saved();
 
-    // Delete one nothing uses.
+    // Delete one nothing uses: it asks first, and Cancel keeps it.
     s.click("workflow-more-hotfix");
     s.click("workflow-delete-hotfix");
+    assert!(s.drawn("workflow-confirm") && !s.drawn("workflow-menu"));
+    let title = s.read(|_, cx| {
+        page.read(cx).state().confirmation_parts(&crate::views::workflows_state::Edit::DeleteWorkflow { name: "hotfix".into() }).unwrap().0
+    });
+    assert_eq!(title, "Delete hotfix?");
+    s.click("workflow-confirm-cancel");
     s.saved();
+    assert!(!s.drawn("workflow-confirm"));
+    assert!(home.workflows().join("hotfix.yaml").exists(), "Cancel deletes nothing");
+    s.click("workflow-more-hotfix");
+    s.click("workflow-delete-hotfix");
+    s.click("workflow-confirm-confirm");
+    s.saved();
+    assert!(!s.drawn("workflow-confirm"));
     assert!(!home.workflows().join("hotfix.yaml").exists());
 }
 
@@ -1624,7 +1705,11 @@ fn the_orchestrator_page_saves_the_event_delivery_to_the_project_yaml(cx: &mut T
     for selector in [
         "settings-nav-orchestrator",
         "settings-page-orchestrator",
+        "settings-orchestrator-eyebrow",
+        "settings-orchestrator-title",
+        "settings-orchestrator-menu",
         "orchestrator-event-delivery",
+        "orchestrator-event-delivery-description",
         "orchestrator-mode-heartbeat",
         "orchestrator-mode-awareness",
         "orchestrator-applies",
@@ -1632,21 +1717,27 @@ fn the_orchestrator_page_saves_the_event_delivery_to_the_project_yaml(cx: &mut T
     ] {
         assert!(s.drawn(selector), "{selector}");
     }
-    // The two options, one above the other, then the note beside the button.
+    // The two option cards, one above the other, then the footnote's note
+    // with the button on its line.
     let v1 = s.bounds(mode_selector(AwarenessMode::Heartbeat)).unwrap();
     let v2 = s.bounds(mode_selector(AwarenessMode::Awareness)).unwrap();
     let note = s.bounds("orchestrator-applies").unwrap();
     let restart = s.bounds("orchestrator-restart").unwrap();
     assert!(v1.bottom() <= v2.top() && v2.bottom() <= note.top(), "in the wireframe's order");
     assert!(note.right() <= restart.left(), "the note beside the button");
+    assert!(restart.top() < note.bottom() && note.top() < restart.bottom(), "on the footnote's line");
+    assert!(s.drawn("orchestrator-mode-heartbeat-dot"), "unset is Heartbeat");
     let page = s.orchestrator();
     let mode = |s: &Settings| s.read(|_, cx| page.read(cx).form().mode());
-    assert_eq!(mode(&s), AwarenessMode::Heartbeat, "unset is v1");
+    assert_eq!(mode(&s), AwarenessMode::Heartbeat, "unset is Heartbeat");
 
     s.click("orchestrator-mode-awareness");
     s.saved();
     assert_eq!(mode(&s), AwarenessMode::Awareness);
-    assert!(s.drawn("orchestrator-status"), "Saved to … shows");
+    assert!(s.drawn("orchestrator-mode-awareness-dot"));
+    // The header says Saved; the page's old bottom line is gone.
+    assert!(s.drawn("settings-save-indicator-saved"), "the header's save indicator says Saved");
+    assert!(!s.drawn("orchestrator-status"), "no Saved to … line");
     assert_eq!(
         shelbi_state::load_project("alpha").unwrap().orchestrator.awareness,
         AwarenessMode::Awareness,
@@ -1656,6 +1747,22 @@ fn the_orchestrator_page_saves_the_event_delivery_to_the_project_yaml(cx: &mut T
     s.click("orchestrator-mode-heartbeat");
     s.saved();
     assert_eq!(shelbi_state::load_project("alpha").unwrap().orchestrator.awareness, AwarenessMode::Heartbeat);
+}
+
+#[gpui::test]
+fn the_orchestrator_pages_menu_opens_the_project_yaml(cx: &mut TestAppContext) {
+    let home = Home::with_project("orch-menu", "alpha");
+    let yaml = home.root.join("projects").join("alpha.yaml");
+    let mut s = Settings::open_orchestrator(cx);
+    let page = s.orchestrator();
+    s.click("settings-orchestrator-menu");
+    assert!(s.read(|_, cx| page.read(cx).menu_open()));
+    assert!(s.drawn("settings-orchestrator-open-file"), "Open alpha.yaml");
+    let before = crate::views::external_edit::tests::opened(&yaml);
+    s.click("settings-orchestrator-open-file");
+    s.saved();
+    assert_eq!(crate::views::external_edit::tests::opened(&yaml), before + 1);
+    assert!(!s.read(|_, cx| page.read(cx).menu_open()), "the menu closes");
 }
 
 #[gpui::test]
@@ -1676,11 +1783,24 @@ fn restart_orchestrator_asks_the_projects_daemon_once(cx: &mut TestAppContext) {
     s.click("orchestrator-restart");
     s.saved();
     assert_eq!(*calls.lock().unwrap(), ["alpha"]);
+    // "Orchestrator restarted." takes the footnote's place for 3s.
     assert!(s.drawn("orchestrator-restart-status"), "Orchestrator restarted. shows");
+    assert!(!s.drawn("orchestrator-applies"));
     assert_eq!(
         s.read(|_, cx| page.read(cx).form().restart_status().clone()),
         shelbi_app::settings::orchestrator::RestartStatus::Restarted
     );
+    s.h.cx.executor().advance_clock(crate::views::orchestrator::RESTARTED_FOR);
+    s.saved();
+    assert!(!s.read(|_, cx| page.read(cx).restarted_shown()));
+    assert!(s.drawn("orchestrator-applies"), "the note is back");
+
+    // A failed restart is a callout; the button is back to Restart.
+    s.update(|_, _, cx| page.update(cx, |p, _| p.set_restarter(std::sync::Arc::new(|_| Err("handoff refused".into())))));
+    s.click("orchestrator-restart");
+    s.saved();
+    assert!(s.drawn("orchestrator-restart-error"), "Couldn't restart the orchestrator.");
+    assert!(s.drawn("orchestrator-applies") && !s.drawn("orchestrator-restart-spinner"));
 }
 
 // ---- Settings ▸ Documentation (`docs-settings`) ---------------------------------------
@@ -1738,25 +1858,26 @@ fn the_docs_page_sets_up_the_docs_and_saves_its_block(cx: &mut TestAppContext) {
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut s = Settings::open_docs(cx, status.clone(), asked.clone());
     assert_eq!((s.page(), s.selected_row()), (Some(SettingsPage::Docs), Some(SettingsPage::Docs)));
+    // No docs yet: the Sync card is the empty state with Set up docs, and
+    // Storage is the setup's draft.
     for selector in [
         "settings-nav-docs",
         "settings-page-docs",
+        "settings-docs-title",
+        "docs-setup-empty",
+        "docs-sync-button",
         "docs-source",
         "docs-source-branch",
         "docs-source-folder",
         "docs-location-row",
-        "docs-auto-sync",
-        "docs-status",
-        "docs-sync-button",
     ] {
         assert!(s.drawn(selector), "{selector}");
     }
-    // The wireframe's order: source, location, auto-sync, status.
+    assert!(!s.drawn("docs-status") && !s.drawn("docs-auto-sync"), "no sync to show before setup");
     for pair in [
+        ["docs-setup-empty", "docs-source-branch"],
         ["docs-source-branch", "docs-source-folder"],
         ["docs-source-folder", "docs-location-row"],
-        ["docs-location-row", "docs-auto-sync"],
-        ["docs-auto-sync", "docs-status"],
     ] {
         assert!(s.above(pair[0], pair[1]), "{} above {}", pair[0], pair[1]);
     }
@@ -1780,6 +1901,16 @@ fn the_docs_page_sets_up_the_docs_and_saves_its_block(cx: &mut TestAppContext) {
     assert!(form(&s).set_up());
     assert_eq!(form(&s).button().0.label(), "Sync now");
     assert!(s.drawn("docs-root"));
+    // Set up: the spec's order, status first (it's what the page is
+    // opened to check), then Auto-sync, then Storage.
+    assert!(!s.drawn("docs-setup-empty"));
+    for pair in [
+        ["docs-status", "docs-auto-sync"],
+        ["docs-auto-sync", "docs-source-branch"],
+        ["docs-source-folder", "docs-location-row"],
+    ] {
+        assert!(s.above(pair[0], pair[1]), "{} above {}", pair[0], pair[1]);
+    }
 
     // The folder saves on Return; a path out of the repo is refused.
     let input = s.read(|_, cx| page.read(cx).input());
@@ -1789,7 +1920,14 @@ fn the_docs_page_sets_up_the_docs_and_saves_its_block(cx: &mut TestAppContext) {
     s.enter_text(input, "handbook");
     assert!(!s.drawn("docs-location-error"));
     assert_eq!(shelbi_state::load_project("alpha").unwrap().docs.unwrap().path.as_deref(), Some("handbook"));
-    assert!(s.drawn("docs-save-status"), "Saved to … shows");
+    // The header's indicator says Saved; no "Saved to {path}" line.
+    let shown = s.read(|_, cx| page.read(cx).save_indicator().read(cx).shown());
+    assert_eq!(shown, crate::views::settings_ui::SaveShown::Saved);
+    assert!(!s.drawn("docs-save-status"));
+    // The header's ⋯ has Open {file}.
+    s.click("settings-docs-menu");
+    assert!(s.drawn("settings-docs-open-file"));
+    s.click("settings-docs-menu");
 
     // Auto-sync off saves at once.
     s.click("docs-auto-sync");
@@ -1841,30 +1979,41 @@ fn the_properties_page_saves_the_project_yaml_and_refuses_bad_values(cx: &mut Te
     for selector in [
         "settings-nav-properties",
         "settings-page-properties",
-        "properties-subtitle",
+        "settings-properties-eyebrow",
+        "settings-properties-title",
+        "settings-properties-menu",
+        "properties-project",
+        "properties-polling",
         "properties-name",
         "properties-repository",
         "properties-default-branch",
         "properties-default-workflow-button",
-        "properties-advanced",
+        "properties-poll-interval",
+        "properties-reconcile-interval",
     ] {
         assert!(s.drawn(selector), "{selector}");
     }
     assert!(!s.drawn("tracker-section"), "the issue tracker has its own page");
-    assert!(!s.drawn("properties-poll-interval"), "Advanced starts closed");
+    assert!(!s.drawn("properties-advanced"), "Polling is a section, not a disclosure");
+    assert!(!s.drawn("properties-subtitle"), "the path moved to the ⋯ menu");
     assert!(!s.drawn("properties-editor-row") && !s.drawn("properties-editor-button"), "no Editor field");
-    // Top to bottom: Name, Repository, Default branch, Default workflow,
-    // Advanced.
+    // Top to bottom: Project's rows, then Polling's.
     let order = [
+        "properties-project-title",
         "properties-name",
         "properties-repository",
         "properties-default-branch",
         "properties-default-workflow-button",
-        "properties-advanced",
+        "properties-polling-title",
+        "properties-poll-interval",
+        "properties-reconcile-interval",
     ];
     for pair in order.windows(2) {
         assert!(s.above(pair[0], pair[1]), "{} above {}", pair[0], pair[1]);
     }
+    // Only the rows whose description the copy kept have one.
+    assert!(s.drawn("properties-name-description") && !s.drawn("properties-repository-description"));
+    assert!(!s.drawn("properties-poll-interval-description") && s.drawn("properties-reconcile-interval-description"));
 
     // A new name saves on Return, keeping the file's comments.
     let page = s.properties();
@@ -1875,12 +2024,11 @@ fn the_properties_page_saves_the_project_yaml_and_refuses_bad_values(cx: &mut Te
     assert!(text.starts_with("# Alpha's own notes.\n") && text.contains("name: Alpha Project"), "{text}");
     assert!(text.contains("editor: hx   # mine\n"), "editor: is kept: {text}");
     assert_eq!(shelbi_state::load_project("alpha").unwrap().display_label(), "Alpha Project");
-    assert!(s.drawn("properties-status"), "Saved to … shows");
+    assert!(s.drawn("settings-save-indicator-saved"), "the header's save indicator says Saved");
+    assert!(!s.drawn("properties-status"), "no Saved to … line");
     assert_eq!(s.read(|_, cx| page.read(cx).form().text(Text::Label).to_string()), "Alpha Project");
 
-    // A bad interval shows its error under the field and isn't written.
-    s.click("properties-advanced");
-    assert!(s.drawn("properties-poll-interval"));
+    // A bad interval shows its error on its row and isn't written.
     let poll = s.read(|_, cx| page.read(cx).input(Text::PollInterval));
     s.enter_text(poll, "0");
     s.saved();
@@ -1892,7 +2040,47 @@ fn the_properties_page_saves_the_project_yaml_and_refuses_bad_values(cx: &mut Te
     assert!(!s.drawn("properties-poll-interval-error"));
     assert_eq!(shelbi_state::load_project("alpha").unwrap().workspace_poll_interval_secs, 12);
     assert_eq!(shelbi_state::load_project("alpha").unwrap().editor.as_deref(), Some("hx"));
+
+    // ↑ steps an interval by 1; it saves on Return as typing does.
+    s.h.key("up");
+    s.settle();
+    assert_eq!(s.read(|_, cx| page.read(cx).form().text(Text::PollInterval).to_string()), "13");
+    s.h.key("enter");
+    s.saved();
+    assert_eq!(shelbi_state::load_project("alpha").unwrap().workspace_poll_interval_secs, 13);
     let _ = text_selector(Text::Label);
+}
+
+#[gpui::test]
+fn the_properties_default_workflow_is_a_select(cx: &mut TestAppContext) {
+    let _home = Home::with_project("props-select", "alpha");
+    let mut s = Settings::open_properties(cx);
+    let page = s.properties();
+    let all = s.read(|_, cx| page.read(cx).form().workflows());
+    let current = s.read(|_, cx| page.read(cx).form().default_workflow().to_string());
+    let other = all.iter().position(|w| *w != current).expect("the fixture ships more than one workflow");
+    s.click("properties-default-workflow-button");
+    assert!(s.drawn("properties-default-workflow-menu"));
+    let option: &'static str = format!("properties-default-workflow-option-{other}").leak();
+    s.click(option);
+    s.saved();
+    assert_eq!(shelbi_state::load_project("alpha").unwrap().default_workflow.as_deref(), Some(all[other].as_str()));
+    assert!(!s.drawn("properties-default-workflow-menu"), "the menu closes");
+}
+
+#[gpui::test]
+fn the_properties_pages_menu_opens_the_project_yaml(cx: &mut TestAppContext) {
+    let home = Home::with_project("props-menu", "alpha");
+    let yaml = home.root.join("projects").join("alpha.yaml");
+    let mut s = Settings::open_properties(cx);
+    let page = s.properties();
+    s.click("settings-properties-menu");
+    assert!(s.read(|_, cx| page.read(cx).menu_open()));
+    assert!(s.drawn("settings-properties-open-file"), "Open alpha.yaml");
+    let before = crate::views::external_edit::tests::opened(&yaml);
+    s.click("settings-properties-open-file");
+    s.saved();
+    assert_eq!(crate::views::external_edit::tests::opened(&yaml), before + 1);
 }
 
 // ---- Settings ▸ Issues (`linear-settings-ui`, `settings-issues-page`) -------
@@ -1958,10 +2146,11 @@ fn the_issues_page_connects_linear_and_can_force_a_refused_switch(cx: &mut TestA
     let _home = Home::with_project("issues-tracker", "alpha");
     let mut s = Settings::open_issues(cx);
     assert_eq!((s.page(), s.selected_row()), (Some(SettingsPage::Issues), Some(SettingsPage::Issues)));
-    for selector in ["settings-nav-issues", "settings-page-issues", "settings-issues", "issues-settings-subtitle", "tracker-section"] {
+    for selector in ["settings-nav-issues", "settings-page-issues", "settings-issues", "settings-issues-description", "tracker-section"] {
         assert!(s.drawn(selector), "{selector}");
     }
-    assert!(s.above("issues-settings-subtitle", "tracker-choice-local"), "the page's help leads");
+    assert!(s.above("settings-issues-description", "tracker-choice-local"), "the page's help leads");
+    assert!(!s.drawn("tracker-form-bar") && !s.drawn("tracker"), "no form bar until the draft differs");
     let page = s.issues();
     let section = s.read(|_, cx| page.read(cx).tracker());
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -1980,25 +2169,27 @@ fn the_issues_page_connects_linear_and_can_force_a_refused_switch(cx: &mut TestA
     // The team from its menu, then the filters show.
     s.click("tracker-linear-team");
     assert!(s.drawn("tracker-linear-team-menu"));
-    s.click("tracker-linear-team-0");
+    s.click("tracker-linear-team-option-0");
     s.saved();
     assert_eq!(s.read(|_, cx| section.read(cx).form().linear().team().to_string()), "ENG");
     assert!(s.drawn("tracker-linear-project") && s.drawn("tracker-linear-assignee"));
     s.click("tracker-linear-assignee");
-    s.click("tracker-linear-assignee-1");
+    s.click("tracker-linear-assignee-option-1");
     s.saved();
     assert!(s.drawn("tracker-linear-scope"));
 
     // The agent rules: the frame's copy, the key's owner named, and a click
     // toggles one (it saves with the connection).
     assert!(s.drawn("tracker-rules") && s.drawn("tracker-rule-review") && s.drawn("tracker-rule-assigned"));
-    assert!(s.drawn("tracker-rule-assigned-mark") && !s.drawn("tracker-rule-review-mark"));
+    assert!(s.drawn("tracker-rule-assigned-on") && s.drawn("tracker-rule-review-off"));
     assert_eq!(
-        s.read(|_, cx| section.read(cx).form().assigned_title()),
-        "Only work on issues assigned to me (Ada Lovelace <ada@example.com>)"
+        s.read(|_, cx| section.read(cx).form().assigned_help()),
+        "Agents start only issues assigned to Ada Lovelace <ada@example.com>."
     );
     s.click("tracker-rule-review");
-    assert!(s.drawn("tracker-rule-review-mark"));
+    assert!(s.drawn("tracker-rule-review-on"));
+    // The draft differs from the project: the form bar, its action Connect.
+    assert!(s.drawn("tracker") && s.drawn("tracker-action") && !s.drawn("tracker-switch"));
 
     // Connect is refused (the board has issues): the hint, and Switch anyway.
     // (Below the rules the buttons can sit past the test window's edge:
@@ -2006,7 +2197,7 @@ fn the_issues_page_connects_linear_and_can_force_a_refused_switch(cx: &mut TestA
     s.update(|_, window, cx| section.update(cx, |t, cx| t.connect(false, window, cx)));
     s.saved();
     assert!(s.read(|_, cx| section.read(cx).form().offers_force()));
-    assert!(s.drawn("tracker-error"));
+    assert!(s.drawn("tracker-error") && s.drawn("tracker-switch"), "the refusal's callout, and Switch anyway");
     // Under the refusal the button can sit below the test window's edge:
     // press it as its click does.
     s.update(|_, window, cx| section.update(cx, |t, cx| t.connect(true, window, cx)));
@@ -2018,6 +2209,8 @@ fn the_issues_page_connects_linear_and_can_force_a_refused_switch(cx: &mut TestA
     assert_eq!((conn.team.as_str(), conn.assignee.as_deref()), ("ENG", Some("me")));
     assert_eq!(asked[1].rules, Some(shelbi_core::AgentRules { require_review: true, assigned_only: true }));
     assert!(s.drawn("tracker-status") && !s.drawn("tracker-error"));
+    assert!(s.drawn("tracker-status-success"), "connected: a success callout");
+    assert!(!s.drawn("tracker"), "the form bar goes once the connection is written");
 }
 
 #[gpui::test]
@@ -2034,7 +2227,7 @@ fn a_linear_managed_catalog_is_read_only_but_its_categories_and_sync_now(cx: &mu
 
     // The category still saves.
     s.click("status-category-review");
-    s.click("status-category-review-active");
+    s.click("status-category-review-option-2");
     s.saved();
     assert_eq!(config().status("review").unwrap().category, shelbi_core::StatusCategory::Active);
     assert!(home.read("statuses.yaml").contains("managed_by: linear"));
@@ -2177,6 +2370,24 @@ impl Settings {
         self.read(|_, cx| editor.read(cx).state().map(|s| s.name().to_string()).unwrap_or_default())
     }
 
+    /// The selector of agent `agent`'s option in status `status`'s Agent
+    /// Select (its agents in order, then None).
+    fn agent_option(&self, status: &str, agent: &str) -> &'static str {
+        let editor = self.editor().expect("the editor is open");
+        let ix = self.read(|_, cx| editor.read(cx).state().unwrap().agents().iter().position(|a| a == agent)).expect("an agent");
+        Box::leak(format!("workflow-agent-{status}-option-{ix}").into_boxed_str())
+    }
+
+    /// The selector of status `id`'s option in Select `workflow-<select>`
+    /// (the workflow's statuses, in order).
+    fn status_option(&self, select: &str, id: &str) -> &'static str {
+        let editor = self.editor().expect("the editor is open");
+        let ix = self
+            .read(|_, cx| editor.read(cx).state().unwrap().workflow().statuses.iter().position(|s| s.id == id))
+            .expect("a status");
+        Box::leak(format!("workflow-{select}-option-{ix}").into_boxed_str())
+    }
+
     /// The draft's description.
     fn draft_description(&self) -> Option<String> {
         let editor = self.editor().expect("the editor is open");
@@ -2246,10 +2457,10 @@ fn edits_wait_for_save_and_discard_reverts_them(cx: &mut TestAppContext) {
     let before = home.read("task.yaml");
     let mut s = Settings::open_editor(cx, "task");
 
-    // An owner from its picker: dirty, nothing written.
-    s.click("workflow-owner-backlog");
-    assert!(s.drawn("workflow-owner-menu"));
-    s.click("workflow-owner-backlog-agent");
+    // An owner from its Select: dirty, nothing written.
+    s.click("workflow-owner-backlog-button");
+    assert!(s.drawn("workflow-owner-backlog-menu"));
+    s.click("workflow-owner-backlog-option-1");
     assert!(s.dirty() && s.drawn("workflow-editor-discard"));
     assert_eq!(home.read("task.yaml"), before);
 
@@ -2314,16 +2525,16 @@ fn statuses_and_transitions_edit_from_their_controls(cx: &mut TestAppContext) {
     let _home = Home::with_project("ed-rows", "alpha");
     let mut s = Settings::open_editor(cx, "task");
 
-    // A refused owner shows under its row; the draft is as it was.
-    s.click("workflow-owner-done");
-    s.click("workflow-owner-done-agent");
+    // A refused owner shows in its row; the draft is as it was.
+    s.click("workflow-owner-done-button");
+    s.click("workflow-owner-done-option-1");
     assert!(s.drawn("workflow-status-error-done"));
     assert!(!s.dirty());
     // Its agent first, then the owner.
-    s.click("workflow-agent-done");
-    s.click("workflow-agent-done-review");
-    s.click("workflow-owner-done");
-    s.click("workflow-owner-done-agent");
+    s.click("workflow-agent-done-button");
+    s.click(s.agent_option("done", "review"));
+    s.click("workflow-owner-done-button");
+    s.click("workflow-owner-done-option-1");
     assert!(!s.drawn("workflow-status-error-done"));
 
     // Tags typed into a row's field.
@@ -2345,9 +2556,9 @@ fn statuses_and_transitions_edit_from_their_controls(cx: &mut TestAppContext) {
     s.click("workflow-action-0-2-earlier");
     s.click("workflow-action-0-0");
     s.click("workflow-action-0-0-remove");
-    // A transition's endpoint from its picker.
-    s.click("workflow-transition-to-2");
-    s.click("workflow-transition-to-2-done");
+    // A transition's endpoint from its Select.
+    s.click("workflow-transition-to-2-button");
+    s.click(s.status_option("transition-to-2", "done"));
 
     s.click("workflow-editor-save");
     s.saved();
@@ -2431,9 +2642,12 @@ fn the_more_menu_sets_default_duplicates_and_deletes(cx: &mut TestAppContext) {
     assert_eq!(s.title(), "subtask-copy");
     assert!(home.workflows().join("subtask-copy.yaml").exists());
 
-    // Delete the copy: back to the page, its file gone.
+    // Delete the copy, confirmed: back to the page, its file gone.
     s.click("workflow-editor-more");
     s.click("workflow-editor-delete");
+    assert!(s.drawn("workflow-delete-confirm"), "asks first");
+    assert!(home.workflows().join("subtask-copy.yaml").exists());
+    s.click("workflow-delete-confirm-confirm");
     s.saved();
     assert!(!s.drawn("workflow-editor"));
     assert!(!home.workflows().join("subtask-copy.yaml").exists());
@@ -2654,7 +2868,7 @@ fn the_builder_lays_statuses_out_in_the_catalogs_order(cx: &mut TestAppContext) 
     // Review made a Done status: within the category, the catalog's order,
     // Review beside In Progress and Done under it.
     s.click("status-category-review");
-    s.click("status-category-review-done");
+    s.click("status-category-review-option-4");
     s.saved();
     s.click("workflow-edit-task");
     let [_, _, ip, review, done, _] = nodes(&mut s);
@@ -2709,8 +2923,8 @@ fn selecting_a_status_edits_it_in_the_inspector_and_the_form_sees_it(cx: &mut Te
     assert_eq!(s.read(|_, cx| tags.read(cx).value().to_string()), "review, gpu");
 
     // An edit in the Form shows in the Builder.
-    s.click("workflow-agent-done");
-    s.click("workflow-agent-done-review");
+    s.click("workflow-agent-done-button");
+    s.click(s.agent_option("done", "review"));
     s.click("workflow-editor-mode-builder");
     s.click("builder-node-done");
     assert_eq!(s.draft().status("done").unwrap().agent.as_deref(), Some("review"));
@@ -3423,6 +3637,20 @@ impl Settings {
         self.read(|w, _| w.edited_agents.clone())
     }
 
+    /// The agents the table badges Customized, by name.
+    fn customized_agents(&self) -> Vec<String> {
+        let page = self.agents();
+        self.read(|_, cx| {
+            page.read(cx)
+                .state()
+                .agents()
+                .into_iter()
+                .filter(|a| a.provenance == shelbi_state::agents_config::Provenance::Customized)
+                .map(|a| a.name)
+                .collect()
+        })
+    }
+
     /// The page's agents, by name.
     fn agent_names(&self) -> Vec<String> {
         let page = self.agents();
@@ -3449,9 +3677,8 @@ fn the_agents_page_lists_the_projects_agents(cx: &mut TestAppContext) {
         "agent-row-orchestrator",
         "agent-row-developer",
         "agent-row-adversarial",
-        "agent-customized-orchestrator",
-        "agent-customized-review",
-        "agent-recommended-developer",
+        "agent-cell-orchestrator-agent-name",
+        "agent-cell-developer-runner",
         "agent-status-orchestrator-backlog",
         "agent-status-orchestrator-todo",
         "agent-status-developer-in-progress",
@@ -3460,9 +3687,13 @@ fn the_agents_page_lists_the_projects_agents(cx: &mut TestAppContext) {
     ] {
         assert!(s.drawn(selector), "{selector}");
     }
-    assert!(!s.drawn("agent-customized-developer"), "still the shipped default");
-    let badge = s.bounds("agent-customized-orchestrator").unwrap();
-    assert!(s.bounds("agent-row-orchestrator").unwrap().contains(&badge.center()));
+    // The runner reads alone: no "Recommended" line repeated on every row.
+    assert!(!s.drawn("agent-cell-developer-runner-secondary"));
+    // Customized marks the edited shipped agents only.
+    assert_eq!(s.customized_agents(), ["orchestrator", "review"]);
+    // The page is on the Settings scaffold: its title, and the table at
+    // the column's width.
+    assert!(s.drawn("settings-agents-title") && s.drawn("agent-table"));
 
     // The footnote's link goes to Workflows, sidebar and all.
     s.click("agents-workflows-link");
@@ -3488,19 +3719,19 @@ fn a_new_agent_is_created_and_opened(cx: &mut TestAppContext) {
     let home = crate::views::agents_state::tests::home_for("page-new", "alpha");
     let mut s = Settings::open_agents(cx);
     s.click("agents-new");
-    assert!(s.drawn("agent-new-name"));
+    assert!(s.drawn("agent-draft"));
     let draft = s.read(|w, cx| match &w.route {
         Route::Settings(view) => view.read(cx).agents().read(cx).draft_input(),
         _ => unreachable!(),
     });
     s.enter_text(draft.clone(), "developer");
-    assert!(s.drawn("agent-new-error"), "a taken name stays on the new row");
+    assert!(s.drawn("agent-draft-error"), "a taken name stays on the new row");
     s.enter_text(draft, "docs");
     assert!(agents_dir(&home).join("docs").join("agent.yaml").exists());
     assert_eq!(s.edited_agents(), ["docs"], "it opens once created");
     assert_eq!(s.agent_title(), "docs");
     s.click("agent-editor-back");
-    assert!(!s.drawn("agent-new-name"), "the new row closes");
+    assert!(!s.drawn("agent-draft"), "the new row closes");
     assert!(s.drawn("agent-row-docs"));
 }
 
@@ -3538,21 +3769,59 @@ fn the_menu_duplicates_resets_and_deletes_with_their_guards(cx: &mut TestAppCont
     assert!(s.drawn("agent-confirm"));
     s.click("agent-confirm-cancel");
     assert!(!s.drawn("agent-confirm"));
-    assert!(s.drawn("agent-customized-orchestrator"));
+    assert!(s.customized_agents().contains(&"orchestrator".to_string()));
     s.click("agent-more-orchestrator");
     s.click("agent-reset-orchestrator");
-    s.click("agent-confirm-reset");
+    s.click("agent-confirm-confirm");
     s.saved();
     assert!(!std::fs::read_to_string(dir.join("orchestrator/instructions.md")).unwrap().contains("release notes"));
-    assert!(!s.drawn("agent-customized-orchestrator"), "the badge goes");
+    assert!(!s.customized_agents().contains(&"orchestrator".to_string()), "the badge goes");
 
     // The user's own agent deletes, once confirmed.
     s.click("agent-more-developer-copy");
     s.click("agent-delete-developer-copy");
-    s.click("agent-confirm-delete");
+    s.click("agent-confirm-confirm");
     s.saved();
     assert!(!dir.join("developer-copy").exists());
     assert!(!s.drawn("agent-row-developer-copy"));
+}
+
+#[gpui::test]
+fn the_agents_table_sorts_as_a_view_and_a_third_click_restores_the_shipped_order(cx: &mut TestAppContext) {
+    let home = crate::views::agents_state::tests::home_for("page-sort", "alpha");
+    let mut s = Settings::open_agents(cx);
+    assert!(s.above("agent-row-orchestrator", "agent-row-review"), "shipped order");
+    // Skills: ascending, then descending (the review agent's one skill on
+    // top), then the default order again.
+    s.click("agent-heading-skills");
+    s.click("agent-heading-skills");
+    assert!(s.above("agent-row-review", "agent-row-orchestrator"), "most skills first");
+    s.click("agent-heading-skills");
+    assert!(s.above("agent-row-orchestrator", "agent-row-review"), "back to the shipped order");
+    // Sorting writes nothing.
+    assert_eq!(s.agent_names(), ["orchestrator", "developer", "review", "qa", "security", "adversarial"]);
+    assert!(agents_dir(&home).join("orchestrator").join("agent.yaml").exists());
+}
+
+#[gpui::test]
+fn the_confirm_dialog_takes_esc_and_return(cx: &mut TestAppContext) {
+    let home = crate::views::agents_state::tests::home_for("page-confirm-keys", "alpha");
+    let dir = agents_dir(&home);
+    let mut s = Settings::open_agents(cx);
+    s.click("agent-more-orchestrator");
+    s.click("agent-reset-orchestrator");
+    assert!(s.drawn("agent-confirm") && s.drawn("agent-confirm-scrim"));
+    assert!(!s.drawn("agent-menu"), "the menu closes behind it");
+    s.h.key("escape");
+    assert!(!s.drawn("agent-confirm"), "Esc cancels");
+    assert!(std::fs::read_to_string(dir.join("orchestrator/instructions.md")).unwrap().contains("release notes"));
+
+    s.click("agent-more-orchestrator");
+    s.click("agent-reset-orchestrator");
+    s.h.key("enter");
+    s.saved();
+    assert!(!s.drawn("agent-confirm"));
+    assert!(!std::fs::read_to_string(dir.join("orchestrator/instructions.md")).unwrap().contains("release notes"));
 }
 
 #[gpui::test]
@@ -3575,7 +3844,7 @@ fn edit_yaml_on_an_agent_opens_its_manifest_and_the_page_rereads_it(cx: &mut Tes
         page.read(cx).state().agents().into_iter().find(|a| a.name == "security").and_then(|a| a.description)
     });
     assert_eq!(description.as_deref(), Some("Edited by hand"));
-    assert!(s.drawn("agent-customized-security"), "a hand edit customizes it");
+    assert!(s.customized_agents().contains(&"security".to_string()), "a hand edit customizes it");
 }
 
 #[gpui::test]
@@ -3618,7 +3887,7 @@ fn the_shared_instructions_text_area_soft_wraps(cx: &mut TestAppContext) {
     s.h.assert_area_wraps(&input, "Settings ▸ Agents' shared instructions");
 }
 
-use crate::views::agent_editor::AgentEditor;
+use crate::views::agent_editor::{AgentEditor, Menu as AgentMenu};
 use crate::views::agent_editor_state::{Change as AgentChange, Field as AgentField};
 
 impl Settings {
@@ -3656,6 +3925,27 @@ impl Settings {
 
     fn agent_title(&self) -> String {
         self.with_agent_editor(|e, _| e.state().map(|s| s.name().to_string()).unwrap_or_default())
+    }
+
+    /// Open `menu`'s Select and pick the option whose choice key is `key`.
+    fn pick_agent(&mut self, menu: AgentMenu, key: &str) {
+        let select: &'static str = match menu {
+            AgentMenu::Runner => "agent-runner",
+            AgentMenu::Model => "agent-model",
+            AgentMenu::Effort => "agent-effort",
+            AgentMenu::Permissions | AgentMenu::More => "agent-permissions",
+        };
+        if !self.drawn(Box::leak(format!("{select}-menu").into_boxed_str())) {
+            self.click(select);
+        }
+        let option = self.with_agent_editor(|e, _| e.option_selector(menu, key));
+        self.click(Box::leak(option.into_boxed_str()));
+    }
+
+    /// Whether `menu`'s option with choice key `key` is drawn.
+    fn agent_option_drawn(&mut self, menu: AgentMenu, key: &str) -> bool {
+        let option = self.with_agent_editor(|e, _| e.option_selector(menu, key));
+        self.drawn(Box::leak(option.into_boxed_str()))
     }
 
     fn agent_error(&self, field: AgentField) -> Option<String> {
@@ -3699,7 +3989,7 @@ fn the_agent_editor_takes_the_window_without_the_sidebar(cx: &mut TestAppContext
         "agent-model",
         "agent-effort",
         "agent-permissions",
-        "agent-assignment-task-in-progress",
+        "agent-assignment-row-task-in-progress",
         "agent-workflows-link",
         "agent-editor-footer",
     ] {
@@ -3733,7 +4023,7 @@ fn agent_edits_wait_for_save_and_discard_reverts_them(cx: &mut TestAppContext) {
     // A permission mode from its picker: dirty, nothing written.
     s.click("agent-permissions");
     assert!(s.drawn("agent-permissions-menu"));
-    s.click("agent-permissions-acceptEdits");
+    s.pick_agent(AgentMenu::Permissions, "acceptEdits");
     assert!(!s.drawn("agent-permissions-menu"));
     assert!(s.agent_dirty() && s.drawn("agent-editor-discard"));
     assert_eq!(std::fs::read_to_string(&yaml).unwrap(), before);
@@ -3762,22 +4052,17 @@ fn agent_edits_wait_for_save_and_discard_reverts_them(cx: &mut TestAppContext) {
 fn runner_pickers_write_their_keys_and_the_defaults_remove_them(cx: &mut TestAppContext) {
     let _home = crate::views::agents_state::tests::home_for("ad-runner", "alpha");
     let mut s = Settings::open_agent(cx, "developer");
-    s.click("agent-model");
-    s.click("agent-model-opus");
-    s.click("agent-effort");
-    s.click("agent-effort-high");
+    s.pick_agent(AgentMenu::Model, "opus");
+    s.pick_agent(AgentMenu::Effort, "high");
     s.click("agent-editor-save");
     s.saved();
     let a = agent_on_disk("developer");
     assert_eq!(a.model(shelbi_core::RunnerKind::Claude), Some("opus"));
     assert_eq!(a.reasoning_effort(shelbi_core::RunnerKind::Claude), Some(shelbi_core::ReasoningEffort::High));
 
-    s.click("agent-model");
-    s.click("agent-model-default");
-    s.click("agent-effort");
-    s.click("agent-effort-default");
-    s.click("agent-runner");
-    s.click("agent-runner-default");
+    s.pick_agent(AgentMenu::Model, "default");
+    s.pick_agent(AgentMenu::Effort, "default");
+    s.pick_agent(AgentMenu::Runner, "default");
     s.click("agent-editor-save");
     s.saved();
     let a = agent_on_disk("developer");
@@ -3785,8 +4070,7 @@ fn runner_pickers_write_their_keys_and_the_defaults_remove_them(cx: &mut TestApp
     assert_eq!(a.preferred_runner(), None);
 
     // A generic runner takes neither: both pickers are off.
-    s.click("agent-runner");
-    s.click("agent-runner-generic");
+    s.pick_agent(AgentMenu::Runner, "generic");
     s.click("agent-model");
     assert!(!s.drawn("agent-model-menu"), "no model for a generic runner");
 }
@@ -3804,8 +4088,7 @@ fn opencode_models_efforts_and_disclosure(cx: &mut TestAppContext) {
     ])));
     let mut s = Settings::open_agent(cx, "developer");
     assert!(!s.drawn("agent-runner-disclosure"), "Claude Code has none");
-    s.click("agent-runner");
-    s.click("agent-runner-opencode");
+    s.pick_agent(AgentMenu::Runner, "opencode");
     assert!(!s.drawn("agent-effort"), "no model chosen: no variants, no effort");
     for i in 0..shelbi_core::OPENCODE_DISCLOSURE.len() + 1 {
         let selector: &'static str = Box::leak(format!("agent-runner-disclosure-{i}").into_boxed_str());
@@ -3813,19 +4096,22 @@ fn opencode_models_efforts_and_disclosure(cx: &mut TestAppContext) {
     }
 
     s.click("agent-model");
-    assert!(s.drawn("agent-model-opencode/big-pickle") && s.drawn("agent-model-custom"));
-    s.click("agent-model-opencode/deepseek-v4.1-flash-free");
+    assert!(
+        s.agent_option_drawn(AgentMenu::Model, "opencode/big-pickle") && s.agent_option_drawn(AgentMenu::Model, "custom")
+    );
+    s.pick_agent(AgentMenu::Model, "opencode/deepseek-v4.1-flash-free");
     assert!(s.drawn("agent-effort"));
     s.click("agent-effort");
-    assert!(s.drawn("agent-effort-low") && s.drawn("agent-effort-max") && !s.drawn("agent-effort-medium"));
-    s.click("agent-effort-max");
-    s.click("agent-model");
-    s.click("agent-model-opencode/big-pickle");
+    let efforts = s.with_agent_editor(|e, _| e.state().unwrap().effort_choices().into_iter().map(|c| c.key).collect::<Vec<_>>());
+    assert!(efforts.contains(&"low".to_string()) && efforts.contains(&"max".to_string()));
+    assert!(!efforts.contains(&"medium".to_string()));
+    assert!(s.agent_option_drawn(AgentMenu::Effort, "low") && s.agent_option_drawn(AgentMenu::Effort, "max"));
+    s.pick_agent(AgentMenu::Effort, "max");
+    s.pick_agent(AgentMenu::Model, "opencode/big-pickle");
     assert!(!s.drawn("agent-effort"), "a model without variants hides it");
 
     // Custom model…: typed under the picker, set by Return.
-    s.click("agent-model");
-    s.click("agent-model-custom");
+    s.pick_agent(AgentMenu::Model, "custom");
     let field = s.with_agent_editor(|e, _| e.custom_model_field()).expect("the field opened");
     assert!(s.drawn("agent-custom-model"));
     s.type_into(field, "anthropic/claude-sonnet-5-5");
@@ -3896,17 +4182,18 @@ fn skills_add_and_remove_from_the_editor(cx: &mut TestAppContext) {
     let (name, description, _) = s.with_agent_editor(|e, _| e.skill_fields().unwrap());
     s.type_into(name, "triage");
     // No description: refused in the form, which stays open.
-    let add = s.bounds("agent-skill-add").unwrap();
+    let add = s.bounds("agent-skill-form-confirm").unwrap();
     s.h.cx.simulate_click(add.center(), gpui::Modifiers::none());
     s.settle();
     assert!(s.agent_error(AgentField::NewSkill).is_some() && s.drawn("agent-skill-form"));
+    assert!(s.drawn("agent-skill-form-error"), "the refusal shows in the dialog");
     s.type_into(description, "Sort new issues.");
-    let add = s.bounds("agent-skill-add").unwrap();
+    let add = s.bounds("agent-skill-form-confirm").unwrap();
     s.h.cx.simulate_click(add.center(), gpui::Modifiers::none());
     s.settle();
     assert!(!s.drawn("agent-skill-form"), "the form closes once added");
     assert_eq!(count(&s), before + 1);
-    assert!(s.drawn("agent-skill-triage"));
+    assert!(s.drawn("agent-skill-row-triage"));
     let file = agents_dir(&home).join("security").join("skills").join("triage").join("SKILL.md");
     assert!(!file.exists(), "not before Save");
     s.click("agent-editor-save");
@@ -3915,14 +4202,14 @@ fn skills_add_and_remove_from_the_editor(cx: &mut TestAppContext) {
 
     // Remove, then Save.
     s.click("agent-skill-remove-triage");
-    assert!(!s.drawn("agent-skill-triage") && s.agent_dirty());
+    assert!(!s.drawn("agent-skill-row-triage") && s.agent_dirty());
     s.click("agent-editor-save");
     s.saved();
     assert!(!file.exists());
 
     // Cancel drops the form.
     s.click("agent-add-skill");
-    s.click("agent-skill-cancel");
+    s.click("agent-skill-form-cancel");
     assert!(!s.drawn("agent-skill-form"));
 }
 
@@ -3935,7 +4222,7 @@ fn assignment_rows_open_their_workflow_and_the_link_shows_workflows(cx: &mut Tes
     s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
     s.settle();
 
-    s.click("agent-assignment-task-in-progress");
+    s.click("agent-assignment-row-task-in-progress");
     assert!(!s.drawn("agent-editor") && s.drawn("workflow-editor"));
     assert_eq!(s.title(), "task");
     // Closing it lands on Workflows, its sidebar row selected.
@@ -3953,7 +4240,7 @@ fn assignment_rows_open_their_workflow_and_the_link_shows_workflows(cx: &mut Tes
     s.key(&crate::keys::test_keys::row_spec("ctrl-6"));
     s.click("agent-edit-developer");
     s.edit_agent(|e, window, cx| e.make(AgentChange::Permissions(Some("plan".into())), window, cx));
-    s.click("agent-assignment-task-in-progress");
+    s.click("agent-assignment-row-task-in-progress");
     assert!(s.drawn("agent-leave-prompt") && !s.drawn("workflow-editor"));
     s.click("agent-leave-discard");
     assert!(s.drawn("workflow-editor"));
@@ -4150,10 +4437,10 @@ fn the_workspaces_page_lists_the_pool_then_its_machines(cx: &mut TestAppContext)
     assert!(s.drawn("workspace-tag-charlie-linux"));
     assert!(s.drawn("workspace-tags-bravo"));
     assert!(s.drawn("workspace-slot-review"));
-    let table = s.bounds("workspaces-table").unwrap();
+    let table = s.bounds("workspace-table").unwrap();
     let heading = s.bounds("machines-heading").unwrap();
     assert!(table.bottom() < heading.top(), "Machines under the table");
-    assert!(!s.drawn("workspaces-empty") && !s.drawn("workspaces-failed"));
+    assert!(!s.drawn("workspace-empty") && !s.drawn("workspace-failed"));
 }
 
 #[gpui::test]
@@ -4257,14 +4544,14 @@ fn an_empty_pool_and_a_broken_config_have_their_own_states(cx: &mut TestAppConte
     let _home = Home::with_project("ws-states", "alpha");
     let file = write_pool("alpha", "machines:\n  - name: hub\n    kind: local\n    work_dir: /tmp\nworkspaces: []\n");
     let mut s = Settings::open_workspaces(cx);
-    assert!(s.drawn("workspaces-empty"), "no workspaces yet");
+    assert!(s.drawn("workspace-empty"), "no workspaces yet");
     assert!(s.drawn("machine-row-hub") && s.drawn("machine-status-hub"));
     assert!(!s.drawn("machine-error-hub"));
 
     std::fs::write(&file, "machines: [not yaml").unwrap();
     s.load_workspaces();
     assert!(s.drawn("workspaces-error"), "a failed reread keeps the rows, with its error");
-    assert!(s.drawn("workspaces-empty"));
+    assert!(s.drawn("workspace-empty"));
 
     // A fresh page over the broken file: the error and Retry in place of
     // the table, no machines, and the rest of Settings still works.
@@ -4273,10 +4560,12 @@ fn an_empty_pool_and_a_broken_config_have_their_own_states(cx: &mut TestAppConte
     let page = s.workspaces();
     s.load_workspaces();
     assert!(s.read(|_, cx| matches!(page.read(cx).state().load(), Load::Failed(_))));
-    assert!(s.drawn("workspaces-failed") && s.drawn("workspaces-retry"));
-    assert!(!s.drawn("workspaces-table") && !s.drawn("machines-heading"));
+    assert!(s.drawn("workspace-failed") && s.drawn("workspace-retry"));
+    // The table's frame holds the failure (its callout and Retry), no rows;
+    // the machines go with the config.
+    assert!(!s.drawn("workspace-rows") && !s.drawn("machines-heading"));
     write_pool("alpha", SMALL_POOL);
-    s.click("workspaces-retry");
+    s.click("workspace-retry");
     s.saved();
     assert!(s.drawn("workspace-row-alpha") && s.drawn("machines-heading"));
 }
@@ -4314,8 +4603,8 @@ fn a_long_name_and_path_clip_inside_their_column(cx: &mut TestAppContext) {
         ),
     );
     let mut s = Settings::open_workspaces(cx);
-    let name: &'static str = Box::leak(format!("workspace-name-{long}").into_boxed_str());
-    let path: &'static str = Box::leak(format!("workspace-path-{long}").into_boxed_str());
+    let name: &'static str = Box::leak(format!("workspace-cell-{long}-workspace-name").into_boxed_str());
+    let path: &'static str = Box::leak(format!("workspace-cell-{long}-workspace-secondary").into_boxed_str());
     let tags: &'static str = Box::leak(format!("workspace-tags-{long}").into_boxed_str());
     let tags = s.bounds(tags).expect("the tags column");
     for selector in [name, path] {
@@ -4323,7 +4612,7 @@ fn a_long_name_and_path_clip_inside_their_column(cx: &mut TestAppContext) {
         assert!(b.right() < tags.left(), "{selector} stops short of the columns after it");
     }
     let row: &'static str = Box::leak(format!("workspace-row-{long}").into_boxed_str());
-    let table = s.bounds("workspaces-table").unwrap();
+    let table = s.bounds("workspace-table").unwrap();
     assert!(s.bounds(row).unwrap().right() <= table.right());
 }
 
@@ -4408,7 +4697,7 @@ fn add_machine_saves_a_validated_ssh_draft(cx: &mut TestAppContext) {
     s.type_in_form(MachineField::WorkDir, "/srv/my project");
     s.type_in_form(MachineField::Tags, "gpu, linux");
     let refreshes = s.read(|w, _| w.pool_refreshes);
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
 
     assert!(s.machine_form().is_none(), "the form closed");
@@ -4438,10 +4727,10 @@ fn configure_opens_the_machines_values_and_saves_its_tags_for_its_workspaces(cx:
     assert_eq!(s.form_text(MachineField::WorkDir), "/home/me/my-project");
     assert_eq!(s.form_text(MachineField::Tags), "linux");
     let description = s.read(|_, cx| s.form().read(cx).state().description());
-    assert_eq!(description, "Build server runs 1 workspace for this project.");
+    assert_eq!(description, "Runs 1 workspace for this project.");
 
     s.type_in_form(MachineField::Tags, "linux, gpu");
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     assert!(s.machine_form().is_none());
     let text = std::fs::read_to_string(&file).unwrap();
@@ -4464,7 +4753,7 @@ fn this_macs_form_has_no_ssh_and_chooses_its_folder(cx: &mut TestAppContext) {
     let picked = std::env::temp_dir().join("My Projects").join("app");
     s.update(|_, window, cx| form.update(cx, |f, cx| f.folder_picked(Some(&picked), window, cx)));
     s.settle();
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     let p = shelbi_state::load_project("alpha").unwrap();
     let m = p.machine("This Mac").unwrap();
@@ -4480,7 +4769,7 @@ fn a_local_tilde_expands_here_and_a_remote_one_is_refused(cx: &mut TestAppContex
     s.click("machines-add");
     s.type_in_form(MachineField::Name, "box");
     s.type_in_form(MachineField::WorkDir, "~/my project");
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     assert!(s.machine_form().is_some(), "the draft stays");
     assert!(s.drawn("machine-work-dir-error"), "never expanded against this Mac's home");
@@ -4490,7 +4779,7 @@ fn a_local_tilde_expands_here_and_a_remote_one_is_refused(cx: &mut TestAppContex
 
     s.click("machine-configure-This Mac");
     s.type_in_form(MachineField::WorkDir, "~/my project");
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     let home_dir = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
     let p = shelbi_state::load_project("alpha").unwrap();
@@ -4529,7 +4818,7 @@ fn moving_a_machine_with_an_active_workspace_is_refused(cx: &mut TestAppContext)
     let mut s = Settings::open_machines(cx, ops);
     s.click("machine-configure-Build server");
     s.type_in_form(MachineField::WorkDir, "/srv/elsewhere");
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     assert!(s.drawn("machine-form-error"), "why, over the actions");
     assert_eq!(s.form_text(MachineField::WorkDir), "/srv/elsewhere");
@@ -4538,7 +4827,7 @@ fn moving_a_machine_with_an_active_workspace_is_refused(cx: &mut TestAppContext)
     // Its rename alone is safe: its workspaces follow it.
     s.type_in_form(MachineField::WorkDir, "/home/me/my-project");
     s.type_in_form(MachineField::Name, "Builder");
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     assert!(s.machine_form().is_none());
     let p = shelbi_state::load_project("alpha").unwrap();
@@ -4554,7 +4843,7 @@ fn a_change_made_elsewhere_meanwhile_is_a_conflict(cx: &mut TestAppContext) {
     let elsewhere = std::fs::read_to_string(&file).unwrap().replace("tags: [linux]", "tags: [linux, arm]");
     std::fs::write(&file, &elsewhere).unwrap();
     s.type_in_form(MachineField::Tags, "x86");
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     assert!(s.drawn("machine-form-error"));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), elsewhere, "the other edit isn't overwritten");
@@ -4575,7 +4864,7 @@ fn cancel_and_escape_discard_the_draft(cx: &mut TestAppContext) {
     assert!(s.window_focused());
     s.click("machine-configure-Build server");
     s.type_in_form(MachineField::Tags, "zzz");
-    s.click("machine-cancel");
+    s.click("machine-form-cancel");
     assert!(s.machine_form().is_none());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
 
@@ -4684,7 +4973,7 @@ fn a_verified_draft_is_recorded_only_once_it_is_added(cx: &mut TestAppContext) {
     assert!(records.lock().unwrap().is_empty(), "an unsaved draft records nothing");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "a check writes no config");
 
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     assert!(s.machine_form().is_none());
     assert_eq!(
@@ -4725,7 +5014,7 @@ fn an_unverified_save_records_nothing(cx: &mut TestAppContext) {
     s.click("machine-test");
     s.saved();
     assert_eq!(s.check_title(), "Shelbi CLI needed");
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     assert!(shelbi_state::load_project("alpha").unwrap().machine("GPU box").is_some(), "saving isn't gated");
     assert!(records.lock().unwrap().is_empty());
@@ -4745,7 +5034,7 @@ fn a_configured_machine_verified_at_its_saved_host_is_recorded_and_an_edit_unver
         [("Build server".to_string(), "build-server".to_string(), true)]
     );
     s.type_in_form(MachineField::WorkDir, "/srv/elsewhere");
-    assert_eq!(s.check_title(), "Not checked yet", "editing the directory drops the success");
+    assert_eq!(s.check_title(), "Not checked", "editing the directory drops the success");
     s.type_in_form(MachineField::Host, "build-2");
     s.click("machine-test");
     s.saved();
@@ -4774,7 +5063,7 @@ fn closing_the_form_or_editing_its_host_stops_the_running_check(cx: &mut TestApp
     s.settle();
     assert_ne!(s.form_text(MachineField::Host), "build-server");
     assert!(flag.load(Ordering::Acquire), "an edit stops the stale check");
-    assert_eq!(s.check_title(), "Not checked yet", "and its answer is dropped");
+    assert_eq!(s.check_title(), "Not checked", "and its answer is dropped");
 
     let flag = s.press_unparked(MachineFocus::Test);
     let form = s.form();
@@ -4820,7 +5109,7 @@ fn an_in_repo_project_saves_machines_to_its_local_half(cx: &mut TestAppContext) 
     s.type_in_form(MachineField::Name, "arm box");
     s.type_in_form(MachineField::Host, "arm");
     s.type_in_form(MachineField::WorkDir, "/srv/p");
-    s.click("machine-submit");
+    s.click("machine-form-confirm");
     s.saved();
     assert!(s.machine_form().is_none());
     assert!(std::fs::read_to_string(&local).unwrap().contains("arm box"));
@@ -4959,7 +5248,7 @@ impl Settings {
     /// Which page button holds the keyboard.
     fn page_focus(&mut self) -> Option<String> {
         let page = self.workspaces();
-        self.h.cx.update(|window, cx| page.read(cx).focused(window))
+        self.h.cx.update(|window, cx| page.read(cx).focused(window, cx))
     }
 
     fn declared(&self) -> Vec<WorkspaceSpec> {
@@ -4979,14 +5268,15 @@ fn new_workspace_creates_one_through_the_shared_service(cx: &mut TestAppContext)
     assert_eq!(s.field(Ctl::Location), "/tmp/my-project/.shelbi/wt/bravo");
     assert_eq!(s.field(Ctl::Slot), "", "Automatic");
     assert!(!s.drawn("workspace-dialog-remove"), "no Remove in New");
-    // Name and Machine share the first row; the actions sit at the right.
+    // The Settings form dialog: its fields stacked, Name over Machine; the
+    // actions at the bottom right.
     let name = s.bounds("workspace-dialog-name").unwrap();
     let machine = s.bounds("workspace-dialog-machine").unwrap();
-    assert!((name.top() - machine.top()).abs() < px(1.0) && name.right() < machine.left());
+    assert!(name.bottom() < machine.top() && (name.left() - machine.left()).abs() < px(1.0));
     let panel = s.bounds("workspace-dialog").unwrap();
-    assert!((panel.size.width - px(600.0)).abs() < px(1.0));
-    let submit = s.bounds("workspace-dialog-submit").unwrap();
-    assert!((panel.right() - submit.right() - px(33.0)).abs() < px(1.5), "bottom right");
+    assert!((panel.size.width - px(crate::views::settings_ui::FORM_W)).abs() < px(1.0));
+    let submit = s.bounds("workspace-dialog-confirm").unwrap();
+    assert!((panel.right() - submit.right() - px(32.0)).abs() < px(1.5), "bottom right");
 
     s.type_in(Ctl::Name, "echo");
     assert_eq!(s.field(Ctl::Location), "/tmp/my-project/.shelbi/wt/echo", "follows the name");
@@ -4999,7 +5289,7 @@ fn new_workspace_creates_one_through_the_shared_service(cx: &mut TestAppContext)
     assert!(s.drawn("workspace-dialog-tags"), "the machine's linux is explained");
     assert!(s.with_dialog(|d, _| d.form().unwrap().inherited_note().unwrap().contains("linux")));
     s.type_in(Ctl::Slot, "0");
-    s.click("workspace-dialog-submit");
+    s.click("workspace-dialog-confirm");
     s.saved();
 
     assert!(s.dialog().is_none(), "closes on success");
@@ -5031,7 +5321,7 @@ fn edit_starts_from_the_row_and_saves_only_its_own_tags(cx: &mut TestAppContext)
     assert_eq!(charlie.tags, ["gpu"], "the machine's linux wasn't copied in");
     assert!(std::fs::read_to_string(&file).unwrap().contains("tags: [linux]"), "nor dropped from the machine");
     assert!(ops.calls().is_empty(), "tags alone are a config edit");
-    assert_eq!(s.page_focus().as_deref(), Some("edit charlie"));
+    assert_eq!(s.page_focus().as_deref(), Some("row charlie"));
 }
 
 #[gpui::test]
@@ -5044,12 +5334,12 @@ fn a_rename_moves_the_worktree_and_focus_follows_the_new_name(cx: &mut TestAppCo
     s.type_in(Ctl::Name, "alpha-web");
     assert_eq!(s.field(Ctl::Location), "/tmp/my-project/.shelbi/wt/alpha-web");
     assert!(s.with_dialog(|d, _| d.form().unwrap().location_help().starts_with("Saving moves")));
-    s.click("workspace-dialog-submit");
+    s.click("workspace-dialog-confirm");
     s.saved();
     assert!(s.dialog().is_none());
     assert_eq!(ops.calls(), ["move This Mac alpha alpha-web"]);
     assert!(s.declared().iter().any(|w| w.name == "alpha-web"));
-    assert_eq!(s.page_focus().as_deref(), Some("edit alpha-web"));
+    assert_eq!(s.page_focus().as_deref(), Some("row alpha-web"));
 }
 
 #[gpui::test]
@@ -5063,7 +5353,7 @@ fn a_refused_save_keeps_the_dialog_and_every_value(cx: &mut TestAppContext) {
     s.click("workspace-edit-charlie");
     s.type_in(Ctl::Name, "charlie-2");
     s.type_in(Ctl::Slot, "4");
-    s.click("workspace-dialog-submit");
+    s.click("workspace-dialog-confirm");
     s.saved();
     assert!(s.dialog().is_some(), "an error doesn't close it");
     assert!(s.drawn("workspace-dialog-error"));
@@ -5073,7 +5363,7 @@ fn a_refused_save_keeps_the_dialog_and_every_value(cx: &mut TestAppContext) {
 
     // A check the form makes itself shows beside its field.
     s.type_in(Ctl::Name, "alpha");
-    s.click("workspace-dialog-submit");
+    s.click("workspace-dialog-confirm");
     assert!(s.drawn("workspace-dialog-name-error"));
     assert_eq!(s.dialog_focus(), Ctl::Name);
 
@@ -5081,7 +5371,7 @@ fn a_refused_save_keeps_the_dialog_and_every_value(cx: &mut TestAppContext) {
     s.key("escape");
     assert!(s.dialog().is_none());
     assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
-    assert_eq!(s.page_focus().as_deref(), Some("edit charlie"));
+    assert_eq!(s.page_focus().as_deref(), Some("row charlie"));
 }
 
 #[gpui::test]
@@ -5159,7 +5449,7 @@ fn the_dialog_holds_the_keyboard_until_it_closes(cx: &mut TestAppContext) {
     assert_eq!(s.with_dialog(|d, _| d.form().unwrap().machine().to_string()), "Build server");
     s.key("escape");
     assert!(s.dialog().is_none());
-    assert_eq!(s.page_focus().as_deref(), Some("edit alpha"));
+    assert_eq!(s.page_focus().as_deref(), Some("row alpha"));
     // Esc on the page's button hands the keys back to the settings sidebar.
     s.key("escape");
     assert_eq!(s.page_focus(), None);
@@ -5181,7 +5471,7 @@ fn removal_confirms_refuses_work_at_risk_then_removes(cx: &mut TestAppContext) {
     // Return on the default (Cancel) does nothing destructive.
     s.key("enter");
     assert!(s.dialog().is_none());
-    assert_eq!(s.page_focus().as_deref(), Some("more alpha"));
+    assert_eq!(s.page_focus().as_deref(), Some("row alpha"));
 
     s.click("workspace-more-alpha");
     s.click("workspace-menu-remove-alpha");
@@ -5199,7 +5489,7 @@ fn removal_confirms_refuses_work_at_risk_then_removes(cx: &mut TestAppContext) {
     assert_eq!(ops.calls(), ["kill alpha", "remove This Mac alpha"]);
     assert!(!s.declared().iter().any(|w| w.name == "alpha"));
     assert!(!s.drawn("workspace-row-alpha") && s.drawn("workspace-row-charlie"));
-    assert_eq!(s.page_focus().as_deref(), Some("edit charlie"), "the next row");
+    assert_eq!(s.page_focus().as_deref(), Some("row charlie"), "the next row");
     assert_eq!(s.read(|w, _| w.pool_refreshes), 1);
 }
 
@@ -5219,7 +5509,7 @@ fn edits_remove_workspace_confirms_over_the_form(cx: &mut TestAppContext) {
     s.saved();
     assert!(s.dialog().is_none());
     assert!(ops.calls().contains(&"remove Build server charlie".to_string()), "the remote's worktree");
-    assert_eq!(s.page_focus().as_deref(), Some("edit alpha"), "the row before it, the last one gone");
+    assert_eq!(s.page_focus().as_deref(), Some("row alpha"), "the row before it, the last one gone");
 }
 
 #[gpui::test]
@@ -5307,12 +5597,14 @@ fn the_agents_table_wraps_its_columns_under_the_name_in_a_narrow_window(cx: &mut
     // One letter a line ran the row 880pt tall: the name, its description,
     // then the columns under them.
     assert!(row.size.height < px(160.0), "the row reads across: {row:?}");
-    s.assert_across("agent-row-developer", "agents-table");
-    s.assert_across("agent-edit-developer", "agents-table");
-    s.assert_across("agent-status-developer-in-progress", "agents-table");
-    let badge = s.bounds("agent-customized-orchestrator").unwrap();
-    let status = s.bounds("agent-status-orchestrator-backlog").unwrap();
-    assert!(status.top() > badge.bottom(), "the columns wrap under the name");
+    s.assert_across("agent-row-developer", "agent-table");
+    s.assert_across("agent-edit-developer", "agent-table");
+    s.assert_across("agent-cell-developer-agent-name", "agent-table");
+    // Under 640 the table keeps the name and the actions; Runner, Statuses
+    // and Skills wrap under the name as lines, so the row grows past one
+    // two-line row and no column draws on its own.
+    assert!(row.size.height > px(56.0), "the columns wrap under the name: {row:?}");
+    assert!(!s.drawn("agent-cell-developer-runner") && !s.drawn("agent-status-developer-in-progress"));
 }
 
 #[gpui::test]
@@ -5323,11 +5615,11 @@ fn the_workspaces_table_wraps_its_columns_under_the_name_in_a_narrow_window(cx: 
     s.narrow();
     let row = s.bounds("workspace-row-alpha").unwrap();
     assert!(row.size.height < px(160.0), "the row reads across: {row:?}");
-    let name = s.bounds("workspace-name-alpha").unwrap();
-    assert!(name.size.width >= px(NAME_BASIS), "the name keeps its room: {name:?}");
-    s.assert_across("workspace-row-alpha", "workspaces-table");
-    s.assert_across("workspace-tags-alpha", "workspaces-table");
-    s.assert_across("workspace-slot-alpha", "workspaces-table");
+    let name = s.bounds("workspace-cell-alpha-workspace-name").unwrap();
+    assert!(name.size.width > px(0.0), "the name draws: {name:?}");
+    s.assert_across("workspace-row-alpha", "workspace-table");
+    s.assert_across("workspace-cell-alpha-workspace-name", "workspace-table");
+    s.assert_across("machine-row-Build server", "machine-table");
 }
 
 #[gpui::test]
@@ -5342,15 +5634,33 @@ fn the_statuses_table_fits_a_narrow_window(cx: &mut TestAppContext) {
     assert!(category.size.width >= px(120.0), "the picker keeps its label: {category:?}");
     let name = s.bounds("status-name-todo").unwrap();
     assert!(name.size.width >= px(100.0), "the name field keeps its room: {name:?}");
+    // Under 640 the Category column wraps under the name as the Select
+    // itself (a control column), not as a line of text.
+    assert!(category.top() >= name.bottom(), "wrapped under the name: {category:?} {name:?}");
+    assert!(s.drawn("status-category-todo-button"));
+    s.click("status-category-todo");
+    assert!(s.drawn("status-category-todo-menu"), "still a working Select");
+    s.click("status-category-todo-option-2");
+    s.saved();
+    assert_eq!(config().status("todo").unwrap().category, shelbi_core::StatusCategory::Active);
 }
 
 #[gpui::test]
 fn the_keybindings_fit_a_narrow_window(cx: &mut TestAppContext) {
     let mut s = Settings::open_keybindings(cx);
     s.narrow();
-    s.assert_across("keybindings-group-global", "keybindings-list");
-    s.assert_across("keybinding-sidebar-nav_up", "keybindings-list");
-    s.assert_across("keybinding-sidebar-nav_up-key-0", "keybindings-list");
+    s.assert_across("keybindings-group-global", "settings-keybindings-column");
+    s.assert_across("keybinding-sidebar-row-nav_up", "keybinding-sidebar-table");
+    // Under 640 the table wraps its Shortcuts column under the action, as
+    // the keycaps themselves: each still records its own chord.
+    s.assert_across("keybinding-sidebar-nav_up-key-0", "keybinding-sidebar-row-nav_up");
+    s.assert_across("keybinding-sidebar-nav_up-key-1", "keybinding-sidebar-row-nav_up");
+    let name = s.bounds("keybinding-sidebar-cell-nav_up-action-name").unwrap();
+    let second = s.bounds("keybinding-sidebar-nav_up-key-1").unwrap();
+    assert!(second.top() >= name.bottom(), "under the action: {second:?} {name:?}");
+    s.click("keybinding-sidebar-nav_up-key-1");
+    let capture = s.page_read(|p| p.state().capture().map(|c| c.slot));
+    assert_eq!(capture, Some(shelbi_app::settings::keybindings::Slot::Chord(1)), "the second chord records");
     let window = s.bounds("keybindings").unwrap();
     assert!(window.right() <= px(HALF_SCREEN), "the page is inside the window: {window:?}");
 }

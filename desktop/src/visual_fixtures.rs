@@ -280,7 +280,7 @@ pub(crate) fn write_fixtures(home: &Path, now: DateTime<Utc>) {
     std::fs::write(
         projects.join(format!("{PROJECT}.yaml")),
         format!(
-            "name: Shelbi
+            "name: My project
 repo: ''
 default_branch: main
 orchestrator:

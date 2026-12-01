@@ -5,15 +5,14 @@
 //!
 //! ```text
 //!  Issues
-//!  Where this project's issues live. A project uses one external tracker
-//!  at most: GitHub or Linear.
+//!  Where this project's issues live.
 //!
 //!  (•) Local board
 //!  ( ) GitHub Issues
 //!  ( ) Linear
 //!  …the chosen board's fields (the GitHub repo, or `crate::linear_rows`)…
-//!  [ ] Always require human review before beginning work
-//!  [ ] Only work on issues assigned to me
+//!  [ ] Require review before work starts
+//!  [ ] Only issues assigned to me
 //!  [ Cancel ]  [ Connect ]
 //! ```
 //!
@@ -484,7 +483,7 @@ impl IssuesPage {
                     field = field.caret(Some(input.caret()));
                 }
                 field_rows(&mut rows, np::GITHUB_REPO_LABEL, field, on(Item::Repo), !t.editable(), at(Item::Repo), width);
-                wrapped(&mut rows, np::GITHUB_BODY, width, muted);
+                wrapped(&mut rows, np::GITHUB_NEEDS, width, muted);
             }
             Tracker::Linear => {
                 let focus = match items.get(self.cursor) {
@@ -519,10 +518,10 @@ impl IssuesPage {
             // The agent rules: a checkbox each, its help under it.
             rows.push(Row::blank());
             let rules = t.rules();
-            let assigned = t.assigned_title();
+            let assigned = t.assigned_help();
             for (item, checked, title, help) in [
                 (Item::RequireReview, rules.require_review, rules_copy::REVIEW_TITLE, rules_copy::REVIEW_HELP),
-                (Item::AssignedOnly, rules.assigned_only, assigned.as_str(), rules_copy::ASSIGNED_HELP),
+                (Item::AssignedOnly, rules.assigned_only, rules_copy::ASSIGNED_TITLE, assigned.as_str()),
             ] {
                 let mut style = Style::default().fg(if t.editable() { palette().white } else { palette().muted });
                 if on(item) {

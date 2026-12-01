@@ -28,7 +28,11 @@
 //! `7-…`, and settings-workflow-form against
 //! `workflows/4-workflow-form.png` in the frame's 1440x1283 window,
 //! settings-properties (its sidebar against the Navigation component's
-//! State=Settings, 2252:27532) with state-properties-advanced,
+//! State=Settings, 2252:27532) with state-properties-errors (a refused
+//! interval, a failed write's callout, the ⋯ menu open), and
+//! settings-orchestrator with state-orchestrator-restarting and
+//! state-orchestrator-restart-failed (`SHELBI_VISUAL_ONLY=settings-properties`
+//! renders just those),
 //! settings-agents against `agents/1-agents-index.png`,
 //! settings-agent-details against `agents/2-agent-details.png`,
 //! settings-workspaces against the Workspaces frame 2523:8879,
@@ -51,8 +55,16 @@
 //! `machines-review-selected`), Settings' (`state-keybindings-*`: the bindings editor's capture,
 //! conflict, search, picker and customized states; `state-workflow-form-*`:
 //! the workflow editor edited, its leave prompt, and its form's foot;
-//! `state-agents-*`: an agent's ⋮ menu, a reset waiting to be confirmed,
-//! and the shared instructions' editor; `state-agent-details-*`: the agent
+//! `state-settings-scaffold*`: the Settings redesign's scaffold, every
+//! piece in a main area 1160 and 660 wide, checked by eye against the spec;
+//! `state-settings-{saving,saved,form-bar*,confirm*,form-dialog}`: its save
+//! indicator, form bar and dialogs;
+//! `state-settings-controls-*`: the redesign's control set, each control in
+//! its states, and its Selects open (`SHELBI_VISUAL_ONLY=settings-controls`
+//! renders just those);
+//! `state-agents-*`: an agent's ⋮ menu, a reset waiting in the confirm
+//! dialog, Duplicate's draft row, and the shared instructions' editor
+//! (`SHELBI_VISUAL_ONLY=agents` renders just Agents and the agent editor); `state-agent-details-*`: the agent
 //! editor edited with its ⋮ menu open, its Model picker, the Add skill
 //! form, its leave prompt, a user agent with skills, and its Delete
 //! confirm;
@@ -91,6 +103,8 @@
 //! `prereq-checking`, `-missing`, `-fresh-mac`, `-locate`, `-ready` and
 //! `-skip` are the startup requirements check's screens before those;
 //! `SHELBI_VISUAL_ONLY=prereqs`.
+//! `state-settings-narrow-<page>` is every Settings page in a 940pt window
+//! (`SHELBI_VISUAL_ONLY=settings-narrow`), saved at that width.
 //! `SHELBI_VISUAL_ONLY=panels` renders just the Review and Workspace
 //! screens and those states; `=settings` just Settings, its state and the
 //! components; `=issues` just the board, its states and the task pane;
@@ -468,6 +482,953 @@ impl gpui::Render for Sheet {
                     .child(checkbox(false, false)),
             ),
         }
+    }
+}
+
+// ---- the Settings scaffold --------------------------------------------------
+
+/// The `state-settings-scaffold*` frames: the Settings redesign's scaffold
+/// (`views::settings_ui`) in a main area as wide as the default window's
+/// (1160) or a 940pt window's (660), each piece over stand-in controls
+/// (the redesign's own controls come with its Controls chunk). No Figma
+/// frame: checked by eye against `Plans/desktop-settings-redesign.md`.
+const SCAFFOLD_FRAMES: [(&str, ScaffoldFrame, f32, f32); 3] = [
+    ("state-settings-scaffold", ScaffoldFrame::Rows, 1160.0, 1024.0),
+    ("state-settings-scaffold-states", ScaffoldFrame::States, 1160.0, 1024.0),
+    ("state-settings-scaffold-narrow", ScaffoldFrame::Rows, 660.0, 1024.0),
+];
+
+/// What a scaffold frame shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScaffoldFrame {
+    /// The header with every action, the three callout tones, a card of
+    /// inline rows (an error row and a disabled row among them) and a
+    /// stacked row.
+    Rows,
+    /// The empty state, the skeleton, and a section with a footnote.
+    States,
+}
+
+struct ScaffoldSheet(ScaffoldFrame);
+
+impl gpui::Render for ScaffoldSheet {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use crate::assets::{heroicon, icons};
+        use crate::elements::controls;
+        use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
+        use crate::views::settings_ui::{self as ui, control_w, CalloutTone};
+        use gpui::{div, IntoElement, ParentElement, Styled};
+        let theme = *cx.global::<crate::theme::Theme>();
+        let small = |id: &'static str, label: &'static str, icon| {
+            style::content_button(id, ButtonContent::label(label).left(icon), ButtonKind::Secondary, ButtonSize::Small, false, &theme)
+        };
+        let small_plain = |id: &'static str, label: &'static str| {
+            style::button(id, label, ButtonKind::Secondary, ButtonSize::Small, false, &theme)
+        };
+        let value = |s: &'static str| div().flex_1().min_w_0().truncate().child(s);
+        let select = |id: &'static str, label: &'static str| {
+            style::content_button(
+                id,
+                ButtonContent::label(label).right(icons::CHEVRON_UP_DOWN),
+                ButtonKind::Secondary,
+                ButtonSize::Base,
+                false,
+                &theme,
+            )
+            .w(px(control_w::SELECT))
+            .justify_between()
+        };
+        let body = match self.0 {
+            ScaffoldFrame::Rows => {
+                let saved = div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(4.0))
+                    .type_style(Type::Small)
+                    .text_color(theme.muted)
+                    .child(heroicon(icons::CHECK).size(px(16.0)).text_color(theme.muted))
+                    .child("Saved");
+                let segments = controls::segmented_track(&theme)
+                    .child(controls::segment("scaffold-auto", "Auto", true, true, &theme))
+                    .child(controls::segment("scaffold-dark", "Dark", false, true, &theme))
+                    .child(controls::segment("scaffold-light", "Light", false, true, &theme));
+                ui::page("settings-scaffold", "My project", "Agents", &theme)
+                    .description("Roles, instructions and skills for this project's agents.")
+                    .action(small("settings-scaffold-new", "New agent", icons::PLUS))
+                    .save_indicator(saved)
+                    .menu(ui::menu_button("settings-scaffold-menu", false, &theme))
+                    .callout(
+                        ui::callout("settings-scaffold-error", CalloutTone::Error, "Couldn't save config.yaml.", &theme)
+                            .detail("Permission denied (os error 13).")
+                            .action(small_plain("settings-scaffold-retry", "Retry")),
+                    )
+                    .callout(
+                        ui::callout("settings-scaffold-warning", CalloutTone::Warning, "Linear manages these statuses.", &theme)
+                            .detail("Rename or reorder them in Linear. Shelbi follows on the next sync."),
+                    )
+                    .callout(
+                        ui::callout("settings-scaffold-success", CalloutTone::Success, "Connected to Linear.", &theme)
+                            .detail("Issues sync from the Acme workspace."),
+                    )
+                    .child(
+                        ui::section("settings-scaffold-appearance", &theme)
+                            .title("Appearance")
+                            .description("How Shelbi looks on this Mac.")
+                            .action(small_plain("settings-scaffold-reset", "Reset colors"))
+                            .footnote("Changes apply to every open window.")
+                            .child(
+                                ui::card("settings-scaffold-card", &theme)
+                                    .child(
+                                        ui::row_inline("settings-scaffold-theme", "Theme", &theme)
+                                            .description("Auto follows your system appearance.")
+                                            .control(segments),
+                                    )
+                                    .child(
+                                        ui::row_inline("settings-scaffold-editor", "Editor", &theme)
+                                            .description("Opens files from the review panel.")
+                                            .control(select("settings-scaffold-editor-select", "Zed")),
+                                    )
+                                    .child(
+                                        ui::row_inline("settings-scaffold-poll", "Poll interval", &theme)
+                                            .description("How long Shelbi waits between checks of each workspace.")
+                                            .error(Some("Use 1 to 3600 seconds."))
+                                            .control(
+                                                controls::invalid_textbox(value("0"), false, &theme)
+                                                    .w(px(control_w::NUMBER)),
+                                            ),
+                                    )
+                                    .child(
+                                        ui::row_inline("settings-scaffold-diff", "Diff tool", &theme)
+                                            .description("Install a diff tool to choose one. Shelbi looks on your PATH.")
+                                            .disabled(true)
+                                            .control(select("settings-scaffold-diff-select", "None found")),
+                                    )
+                                    .child(
+                                        ui::row_inline("settings-scaffold-branch", "Default branch", &theme)
+                                            .control(
+                                                controls::textbox(value("main"), false, &theme).w(px(control_w::TEXT)),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        ui::section("settings-scaffold-shared", &theme).title("Shared instructions").child(
+                            ui::card("settings-scaffold-stacked-card", &theme).child(
+                                ui::row_stacked("settings-scaffold-preamble", "Instructions", &theme)
+                                    .description("Included before every agent's own instructions.")
+                                    .control(
+                                        controls::textarea_box(
+                                            div().h(px(72.0)).child(
+                                                "Follow the project's conventions. Run the fast checks before handing off.",
+                                            ),
+                                            false,
+                                            &theme,
+                                        )
+                                        .w_full(),
+                                    ),
+                            ),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            ScaffoldFrame::States => ui::page("settings-scaffold", "Global", "Workspaces", &theme)
+                .description("Where agents work: a worktree each, on this Mac or another machine.")
+                .menu(ui::menu_button("settings-scaffold-menu", true, &theme))
+                .child(
+                    ui::section("settings-scaffold-empty", &theme)
+                        .title("Workspaces")
+                        .action(small("settings-scaffold-new", "New workspace", icons::PLUS))
+                        .child(ui::card("settings-scaffold-empty-card", &theme).child(ui::empty_state(
+                            "settings-scaffold-empty-state",
+                            icons::FOLDER,
+                            "No workspaces yet",
+                            "Workspaces give each agent its own worktree.",
+                            Some(small("settings-scaffold-empty-new", "New workspace", icons::PLUS).into_any_element()),
+                            &theme,
+                        ))),
+                )
+                .child(
+                    ui::section("settings-scaffold-loading", &theme)
+                        .title("Machines")
+                        .description("Checked when the page opens.")
+                        .footnote("Shown only once a read has taken 150ms.")
+                        .child(ui::skeleton(&theme)),
+                )
+                .into_any_element(),
+        };
+        div().size_full().bg(theme.canvas).child(body)
+    }
+}
+
+// ---- the Settings redesign's save feedback and dialogs ----------------------
+
+/// The Settings redesign's save indicator, form bar and dialogs
+/// (`views::settings_ui`, chunk 4), each over a page in a main area as wide
+/// as the default window's (1160) or a 940pt window's (660). Fields are
+/// stand-ins in the spec's field treatment (the real controls come with the
+/// Controls chunk). No Figma frame: checked by eye against
+/// `Plans/desktop-settings-redesign.md`.
+const FEEDBACK_FRAMES: [(&str, FeedbackFrame, f32, f32); 8] = [
+    ("state-settings-saving", FeedbackFrame::Saving, 1160.0, 1024.0),
+    ("state-settings-saved", FeedbackFrame::Saved, 1160.0, 1024.0),
+    ("state-settings-form-bar", FeedbackFrame::FormBar, 1160.0, 1024.0),
+    ("state-settings-form-bar-refused", FeedbackFrame::FormBarRefused, 1160.0, 1024.0),
+    ("state-settings-form-bar-narrow", FeedbackFrame::FormBarBusy, 660.0, 1024.0),
+    ("state-settings-confirm", FeedbackFrame::Confirm, 1160.0, 1024.0),
+    ("state-settings-confirm-refused", FeedbackFrame::ConfirmRefused, 1160.0, 1024.0),
+    ("state-settings-form-dialog", FeedbackFrame::FormDialog, 1160.0, 1024.0),
+];
+
+/// What a feedback frame shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeedbackFrame {
+    /// General with a write in flight: "Saving…" in the header.
+    Saving,
+    /// General just after a write landed: "Saved".
+    Saved,
+    /// Issues with a draft: the form bar's Unsaved changes, Cancel, Connect.
+    FormBar,
+    /// The same after Connect was refused: Switch anyway left of them.
+    FormBarRefused,
+    /// Connect running ("Connecting…"), in a 940pt window's main area.
+    FormBarBusy,
+    /// Agents with Delete waiting to be confirmed.
+    Confirm,
+    /// Workspaces with Remove refused, its reason under the body.
+    ConfirmRefused,
+    /// Workspaces with a workspace's form dialog open.
+    FormDialog,
+}
+
+struct FeedbackSheet(FeedbackFrame);
+
+impl gpui::Render for FeedbackSheet {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use crate::assets::icons;
+        use crate::elements::controls;
+        use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
+        use crate::views::settings_ui::{self as ui, control_w, SaveShown};
+        use gpui::{div, IntoElement, ParentElement, Styled};
+        let theme = *cx.global::<crate::theme::Theme>();
+        let frame = self.0;
+        // The spec's field treatment: the `toolbar` tint, a 1px
+        // `input_border` edge, 6 corners.
+        let field = |text: &'static str, placeholder: bool| {
+            let dialog = theme.opaque();
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .h(px(32.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(dialog.input_border)
+                .bg(dialog.toolbar)
+                .type_style(Type::Base)
+                .text_color(if placeholder { dialog.form_hint } else { dialog.form_text })
+                .child(div().flex_1().min_w_0().truncate().child(text))
+        };
+        let select = |id: &'static str, label: &'static str| {
+            style::content_button(
+                id,
+                ButtonContent::label(label).right(icons::CHEVRON_UP_DOWN),
+                ButtonKind::Secondary,
+                ButtonSize::Base,
+                false,
+                &theme,
+            )
+            .justify_between()
+        };
+        let small = |id: &'static str, label: &'static str, icon| {
+            style::content_button(id, ButtonContent::label(label).left(icon), ButtonKind::Secondary, ButtonSize::Small, false, &theme)
+        };
+        let small_plain = |id: &'static str, label: &'static str| {
+            style::button(id, label, ButtonKind::Secondary, ButtonSize::Small, false, &theme)
+        };
+        let menu = || ui::menu_button("settings-feedback-menu", false, &theme);
+
+        let page = match frame {
+            FeedbackFrame::Saving | FeedbackFrame::Saved => {
+                let shown = if frame == FeedbackFrame::Saving { SaveShown::Saving } else { SaveShown::Saved };
+                let segments = controls::segmented_track(&theme)
+                    .child(controls::segment("feedback-auto", "Auto", false, true, &theme))
+                    .child(controls::segment("feedback-dark", "Dark", true, true, &theme))
+                    .child(controls::segment("feedback-light", "Light", false, true, &theme));
+                ui::page("settings-feedback", "Global", "General", &theme)
+                    .description("How Shelbi looks and works on this Mac.")
+                    .save_indicator(ui::save_indicator("settings-save-indicator", shown, &theme))
+                    .menu(menu())
+                    .child(
+                        ui::section("settings-feedback-appearance", &theme).title("Appearance").child(
+                            ui::card("settings-feedback-card", &theme)
+                                .child(
+                                    ui::row_inline("settings-feedback-theme", "Theme", &theme)
+                                        .description("Auto follows your system appearance.")
+                                        .control(segments),
+                                )
+                                .child(
+                                    ui::row_inline("settings-feedback-editor", "Editor", &theme)
+                                        .description("Opens files from the review panel.")
+                                        .control(select("settings-feedback-editor-select", "Zed").w(px(control_w::SELECT))),
+                                ),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            FeedbackFrame::FormBar | FeedbackFrame::FormBarRefused | FeedbackFrame::FormBarBusy => {
+                let rule = |id: &'static str, label: &'static str, description: &'static str, on: bool| {
+                    ui::row_inline(id, label, &theme).description(description).control(controls::switch(on, &theme))
+                };
+                let page = ui::page("settings-feedback", "My project", "Issues", &theme)
+                    .description("Where this project's issues live.")
+                    .action(small_plain("settings-feedback-guided", "Guided setup…"))
+                    .menu(menu())
+                    .child(
+                        ui::section("settings-feedback-connection", &theme).title("Connection").child(
+                            ui::card("settings-feedback-connection-card", &theme).child(
+                                ui::row_inline("settings-feedback-repo", "Repository", &theme)
+                                    .description("Needs the GitHub CLI (gh), signed in.")
+                                    .control(field("jlong/shelbi", false).w(px(control_w::TEXT))),
+                            ),
+                        ),
+                    )
+                    .child(
+                        ui::section("settings-feedback-rules", &theme).title("Agent rules").child(
+                            ui::card("settings-feedback-rules-card", &theme)
+                                .child(rule(
+                                    "settings-feedback-review",
+                                    "Require review before work starts",
+                                    "Agents wait until someone moves an issue out of the backlog, even in Zen mode.",
+                                    true,
+                                ))
+                                .child(rule(
+                                    "settings-feedback-assigned",
+                                    "Only issues assigned to me",
+                                    "Agents start only issues assigned to @jlong.",
+                                    false,
+                                )),
+                        ),
+                    );
+                let noop = |_: &gpui::ClickEvent, _: &mut gpui::Window, _: &mut gpui::App| {};
+                let bar = ui::form_bar("settings-form-bar", "Connect", &theme)
+                    .on_cancel(noop)
+                    .on_action(noop)
+                    .switch_anyway((frame == FeedbackFrame::FormBarRefused).then_some(noop))
+                    .busy((frame == FeedbackFrame::FormBarBusy).then_some("Connecting…"));
+                ui::with_form_bar(page, Some(bar)).into_any_element()
+            }
+            FeedbackFrame::Confirm => {
+                let agent = |id: &'static str, name: &'static str, role: &'static str| {
+                    ui::row_inline(id, name, &theme).description(role)
+                };
+                let page = ui::page("settings-feedback", "My project", "Agents", &theme)
+                    .description("Roles, instructions and skills for this project's agents.")
+                    .action(small("settings-feedback-new", "New agent", icons::PLUS))
+                    .menu(menu())
+                    .child(
+                        ui::section("settings-feedback-agents", &theme).title("Agents").child(
+                            ui::card("settings-feedback-agents-card", &theme)
+                                .child(agent("settings-feedback-developer", "developer", "Implements a task on its branch."))
+                                .child(agent("settings-feedback-reviewer", "reviewer", "Reviews a branch before it merges.")),
+                        ),
+                    );
+                let dialog = ui::confirm_dialog(
+                    "settings-confirm",
+                    "Delete reviewer?",
+                    "Its instructions and skills are deleted. This can't be undone.",
+                    "Delete agent",
+                    &theme,
+                );
+                div()
+                    .relative()
+                    .size_full()
+                    .child(page)
+                    .child(ui::scrim("settings-confirm-scrim", &theme).child(dialog))
+                    .into_any_element()
+            }
+            FeedbackFrame::ConfirmRefused | FeedbackFrame::FormDialog => {
+                let workspace = |id: &'static str, name: &'static str, machine: &'static str| {
+                    ui::row_inline(id, name, &theme).description(machine)
+                };
+                let page = ui::page("settings-feedback", "My project", "Workspaces", &theme)
+                    .description("Where agents work: a worktree each, on this Mac or another machine.")
+                    .action(small("settings-feedback-new", "New workspace", icons::PLUS))
+                    .menu(menu())
+                    .child(
+                        ui::section("settings-feedback-workspaces", &theme).title("Workspaces").child(
+                            ui::card("settings-feedback-workspaces-card", &theme)
+                                .child(workspace("settings-feedback-alpha", "alpha", "This Mac"))
+                                .child(workspace("settings-feedback-charlie", "charlie", "This Mac")),
+                        ),
+                    );
+                let dialog = if frame == FeedbackFrame::ConfirmRefused {
+                    ui::confirm_dialog(
+                        "settings-confirm",
+                        "Remove charlie?",
+                        "Its session stops and its worktree at ~/Workspaces/shelbi/.shelbi/wt/charlie on this Mac is \
+                         deleted. Branches stay in the repository.",
+                        "Remove workspace",
+                        &theme,
+                    )
+                    .error(Some("charlie is working on settings-redesign-c04. Finish or stop that task first; nothing was removed."))
+                    .into_any_element()
+                } else {
+                    let remove = style::button(
+                        "settings-form-dialog-remove",
+                        "Remove workspace",
+                        ButtonKind::Danger,
+                        ButtonSize::Base,
+                        false,
+                        &theme.opaque(),
+                    );
+                    ui::form_dialog("settings-form-dialog", "Edit charlie", "Save changes", &theme)
+                        .description("Where it runs and which work it gets.")
+                        .destructive(remove)
+                        .focus(Some(ui::DialogFocus::Confirm))
+                        .child(ui::form_field("settings-form-dialog-name", "Name", &theme).control(field("charlie", false)))
+                        .child(
+                            ui::form_field("settings-form-dialog-machine", "Machine", &theme)
+                                .control(select("settings-form-dialog-machine-select", "This Mac").w_full()),
+                        )
+                        .child(
+                            ui::form_field("settings-form-dialog-tags", "Tags", &theme)
+                                .helper("Workflows use tags to pick a workspace.")
+                                .control(field("None", true)),
+                        )
+                        .child(
+                            ui::form_field("settings-form-dialog-worktree", "Worktree", &theme)
+                                .helper("Set by the machine's directory and the name.")
+                                .control(field("~/Workspaces/shelbi/.shelbi/wt/charlie", false).opacity(0.5)),
+                        )
+                        .child(
+                            ui::form_field("settings-form-dialog-slot", "Slot", &theme)
+                                .helper("For per-workspace ports in workflows.")
+                                .control(field("Automatic (2)", true).w(px(control_w::TEXT))),
+                        )
+                        .into_any_element()
+                };
+                div()
+                    .relative()
+                    .size_full()
+                    .child(page)
+                    .child(ui::scrim("settings-dialog-scrim", &theme).child(dialog))
+                    .into_any_element()
+            }
+        };
+        div().size_full().bg(theme.canvas).child(page)
+    }
+}
+
+// ---- the Settings controls --------------------------------------------------
+
+/// The `state-settings-controls*` frames: the Settings redesign's control
+/// set (`elements::select`, `elements::option_list`, the Settings controls
+/// in `elements::controls`) in a 1160pt main area, each control in its
+/// states on the scaffold's rows. `-menus` opens Selects (groups with
+/// headings, a rule and app icons; the font list with its search, each
+/// family in its own face; a quiet Select in a table row). Hover is held
+/// with [`crate::theme::motion::hold_pointer`] where a control fades its
+/// fill; a group hover (a quiet Select's row, a switch's row) can't be
+/// held offscreen. No Figma frame: checked by eye against
+/// `Plans/desktop-settings-redesign.md`.
+const CONTROLS_FRAMES: [(&str, ControlsFrame, f32, f32); 5] = [
+    ("state-settings-controls-select", ControlsFrame::Selects, 1160.0, 1024.0),
+    ("state-settings-controls-fields", ControlsFrame::Fields, 1160.0, 1024.0),
+    ("state-settings-controls-paths", ControlsFrame::Paths, 1160.0, 1024.0),
+    ("state-settings-controls-options", ControlsFrame::Options, 1160.0, 1024.0),
+    ("state-settings-controls-menus", ControlsFrame::Menus, 1160.0, 1024.0),
+];
+
+/// What a controls frame shows (each fits a display: a taller offscreen
+/// window is clamped to the screen).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ControlsFrame {
+    /// The Select closed in each state, and the switch rows.
+    Selects,
+    /// Text fields (the field treatment), number fields and the stepper.
+    Fields,
+    /// Path fields, color fields and keycaps.
+    Paths,
+    /// Option lists, plain (focused, a card hovered), with icons, disabled.
+    Options,
+    /// Selects open.
+    Menus,
+}
+
+/// The controls frame's view: its Selects (entities, as a page holds them)
+/// and the option list's focus.
+struct ControlsSheet {
+    frame: ControlsFrame,
+    selects: Vec<gpui::Entity<crate::elements::select::Select>>,
+    list_focus: gpui::FocusHandle,
+}
+
+impl ControlsSheet {
+    /// The Selects each frame draws: `(id, value, groups, configure)`.
+    fn new(frame: ControlsFrame, cx: &mut gpui::Context<Self>) -> Self {
+        use crate::assets::icons;
+        use crate::elements::select::{Leading, Search, Select, SelectGroup, SelectOption, SelectWidth};
+        let tools = || {
+            vec![
+                SelectGroup::new(vec![SelectOption::new("Default ($EDITOR or vim)").detail("nvim")]),
+                SelectGroup::new(vec![
+                    SelectOption::new("Neovim").detail("nvim"),
+                    SelectOption::new("Helix").detail("hx"),
+                ])
+                .heading("Terminal"),
+                SelectGroup::new(vec![
+                    SelectOption::new("Zed").leading(Leading::Icon(icons::COMMAND_LINE)),
+                    SelectOption::new("Visual Studio Code").leading(Leading::Loading),
+                ])
+                .heading("Applications"),
+                SelectGroup::new(vec![SelectOption::new("Browse…"), SelectOption::new("Other command…")])
+                    .rule_before()
+                    .pinned(),
+            ]
+        };
+        let fonts = || {
+            let family = |f: &str| SelectOption::new(f.to_string()).family(f.to_string());
+            vec![
+                SelectGroup::new(vec![family("Source Code Pro"), family("Geist Mono")]),
+                SelectGroup::new(["Menlo", "Monaco", "SF Mono", "Courier New", "Andale Mono"].map(family).to_vec())
+                    .rule_before(),
+            ]
+        };
+        let make = |cx: &mut gpui::Context<Self>, id: &'static str, f: &dyn Fn(&mut Select, &mut gpui::Context<Select>)| {
+            cx.new(|cx| {
+                let mut s = Select::new(id, cx);
+                f(&mut s, cx);
+                s
+            })
+        };
+        let selects = match frame {
+            ControlsFrame::Selects => vec![
+                make(cx, "settings-controls-select-rest", &|s, cx| {
+                    s.set_groups(tools(), cx);
+                    s.set_selected(Some(3), cx);
+                }),
+                make(cx, "settings-controls-select-hover", &|s, cx| {
+                    s.set_groups(tools(), cx);
+                    s.set_selected(Some(1), cx);
+                }),
+                make(cx, "settings-controls-select-pending", &|s, cx| {
+                    s.set_groups(tools(), cx);
+                    s.set_selected(Some(2), cx);
+                    s.set_pending(true, cx);
+                }),
+                make(cx, "settings-controls-select-disabled", &|s, cx| {
+                    s.set_groups(tools(), cx);
+                    s.set_placeholder("None found", cx);
+                    s.set_enabled(false, cx);
+                }),
+                make(cx, "settings-controls-select-error", &|s, cx| {
+                    s.set_groups(fonts(), cx);
+                    s.set_value(Some(SelectOption::new("Berkeley Mono")), cx);
+                    s.set_invalid(true, cx);
+                }),
+                make(cx, "settings-controls-select-placeholder", &|s, cx| {
+                    s.set_groups(tools(), cx);
+                }),
+            ],
+            ControlsFrame::Fields | ControlsFrame::Paths | ControlsFrame::Options => Vec::new(),
+            ControlsFrame::Menus => vec![
+                make(cx, "settings-controls-menu-tools", &|s, cx| {
+                    s.set_groups(tools(), cx);
+                    s.set_selected(Some(3), cx);
+                    s.set_menu_width(320.0, cx);
+                }),
+                make(cx, "settings-controls-menu-font", &|s, cx| {
+                    s.set_groups(fonts(), cx);
+                    s.set_selected(Some(0), cx);
+                    s.set_value(Some(SelectOption::new("Source Code Pro").family("Source Code Pro")), cx);
+                    s.set_search(Search::Always, "Search fonts", cx);
+                    s.set_note(Some("Finding installed fonts…".into()), cx);
+                }),
+                make(cx, "settings-controls-menu-quiet", &|s, cx| {
+                    s.set_groups(vec![SelectGroup::new(
+                        ["Backlog", "To do", "In progress", "Review", "Done"].map(SelectOption::new).to_vec(),
+                    )],
+                    cx);
+                    s.set_selected(Some(2), cx);
+                    s.set_quiet(Some("settings-controls-table-row-0".into()), cx);
+                    s.set_width(SelectWidth::Fixed(160.0), cx);
+                }),
+                make(cx, "settings-controls-menu-quiet-rest", &|s, cx| {
+                    s.set_groups(vec![SelectGroup::new(
+                        ["Backlog", "To do", "In progress", "Review", "Done"].map(SelectOption::new).to_vec(),
+                    )],
+                    cx);
+                    s.set_selected(Some(4), cx);
+                    s.set_quiet(Some("settings-controls-table-row-1".into()), cx);
+                    s.set_width(SelectWidth::Fixed(160.0), cx);
+                }),
+            ],
+        };
+        ControlsSheet { frame, selects, list_focus: cx.focus_handle() }
+    }
+
+    /// Open the menus (`-menus`), or focus the option list (the states).
+    fn settle(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) {
+        match self.frame {
+            ControlsFrame::Options => window.focus(&self.list_focus, cx),
+            ControlsFrame::Selects | ControlsFrame::Fields | ControlsFrame::Paths => {}
+            ControlsFrame::Menus => {
+                for select in self.selects.iter().take(3) {
+                    select.update(cx, |s, cx| s.open(window, cx));
+                }
+            }
+        }
+    }
+}
+
+impl gpui::Render for ControlsSheet {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use crate::assets::icons;
+        use crate::elements::controls;
+        use crate::elements::option_list::{option_list, OptionItem};
+        use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
+        use crate::views::settings_ui::{self as ui, control_w};
+        use gpui::{div, InteractiveElement, IntoElement, ParentElement, Styled};
+        let theme = *cx.global::<crate::theme::Theme>();
+        let text = |s: &'static str| div().flex_1().min_w_0().truncate().child(s);
+        let hint = |s: &'static str| div().flex_1().min_w_0().truncate().text_color(theme.form_hint).child(s);
+        let row = |id: &'static str, label: &'static str| ui::row_inline(id, label, &theme);
+        let page = |title: &'static str, description: &'static str| {
+            ui::page("settings-controls", "Global", title, &theme).description(description)
+        };
+        let s = &self.selects;
+        let body = match self.frame {
+            ControlsFrame::Selects => {
+                let switch_row = |id: &'static str, label: &'static str, on: bool, focused: bool, disabled: bool| {
+                    let group: gpui::SharedString = id.into();
+                    let description = if disabled {
+                        "Allow notifications for Shelbi in System Settings first."
+                    } else {
+                        "Waiting for input or a permission."
+                    };
+                    // Inert here: the frame holds no focus for each row.
+                    controls::toggle_row(
+                        id,
+                        &self.list_focus,
+                        true,
+                        row(id, label)
+                            .description(description)
+                            .disabled(disabled)
+                            .control(controls::settings_switch(format!("{id}-switch"), on, focused, Some(group), &theme)),
+                        |_, _| {},
+                    )
+                };
+                page("Select and switch", "The Select closed in its states, then switch rows.")
+                    .child(
+                        ui::section("settings-controls-selects", &theme).title("Select").child(
+                            ui::card("settings-controls-selects-card", &theme)
+                                .child(row("settings-controls-r-rest", "At rest").description("An app with its icon.").control(s[0].clone()))
+                                .child(row("settings-controls-r-hover", "Hovered").control(s[1].clone()))
+                                .child(
+                                    row("settings-controls-r-pending", "Pending")
+                                        .description("A pick on its way to disk.")
+                                        .control(s[2].clone()),
+                                )
+                                .child(
+                                    row("settings-controls-r-disabled", "Disabled")
+                                        .description("Install a diff tool to choose one.")
+                                        .control(s[3].clone()),
+                                )
+                                .child(
+                                    row("settings-controls-r-error", "Error")
+                                        .error(Some("Berkeley Mono isn't installed. Shelbi uses Source Code Pro."))
+                                        .control(s[4].clone()),
+                                )
+                                .child(row("settings-controls-r-placeholder", "Placeholder").control(s[5].clone())),
+                        ),
+                    )
+                    .child(
+                        ui::section("settings-controls-switches", &theme)
+                            .title("Switch")
+                            .description("The whole row toggles, and Space toggles it from the keyboard.")
+                            .child(
+                                ui::card("settings-controls-switch-card", &theme)
+                                    .child(switch_row("settings-controls-sw-on", "On", true, false, false))
+                                    .child(switch_row("settings-controls-sw-off", "Off", false, false, false))
+                                    .child(switch_row("settings-controls-sw-focus", "Focused", true, true, false))
+                                    .child(switch_row("settings-controls-sw-disabled", "Disabled", false, false, true)),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            ControlsFrame::Fields => {
+                let icon_button = |id: &'static str, icon| controls::form_icon_button(id, icon, false, &theme);
+                let w = |d: gpui::Div| d.w(px(control_w::TEXT));
+                page("Text and number fields", "The field treatment: the toolbar tint in the input edge.")
+                    .child(
+                        ui::section("settings-controls-fields", &theme).title("Text field").child(
+                            ui::card("settings-controls-fields-card", &theme)
+                                .child(row("settings-controls-f-rest", "Text").control(w(controls::field(text("Fix the flaky test"), false, &theme))))
+                                .child(row("settings-controls-f-hint", "Placeholder").control(w(controls::field(hint("Branch to cut from"), false, &theme))))
+                                .child(row("settings-controls-f-focus", "Focused").control(w(controls::field(text("main"), true, &theme))))
+                                .child(
+                                    row("settings-controls-f-mono", "Code")
+                                        .description("Branch names, owner/repo, IDs and commands are monospace.")
+                                        .control(w(controls::field(controls::mono(text("jlong/settings-redesign")), false, &theme))),
+                                )
+                                .child(
+                                    row("settings-controls-f-error", "Error")
+                                        .error(Some("Use letters, digits and dashes."))
+                                        .control(w(controls::invalid_field(controls::mono(text("in progress")), false, &theme))),
+                                )
+                                .child(
+                                    ui::row_stacked("settings-controls-f-area", "Multi-line", &theme).control(
+                                        controls::field_area(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(6.0))
+                                                .h(px(72.0))
+                                                .type_style(Type::Base)
+                                                .text_color(theme.form_text)
+                                                .child("Follow the project's conventions. Run the fast checks before handing off."),
+                                            false,
+                                            &theme,
+                                        )
+                                        .w_full(),
+                                    ),
+                                ),
+                        ),
+                    )
+                    .child(
+                        ui::section("settings-controls-numbers", &theme).title("Number field and stepper").child(
+                            ui::card("settings-controls-numbers-card", &theme)
+                                .child(
+                                    row("settings-controls-n-rest", "Interval")
+                                        .description("↑ and ↓ step by 1, with ⇧ by 10.")
+                                        .control(controls::number_field(text("30"), "sec", false, false, &theme)),
+                                )
+                                .child(row("settings-controls-n-focus", "Focused").control(controls::number_field(text("30"), "sec", true, false, &theme)))
+                                .child(
+                                    row("settings-controls-n-error", "Error")
+                                        .error(Some("Use 1 to 3600 seconds."))
+                                        .control(controls::number_field(text("0"), "sec", false, true, &theme)),
+                                )
+                                .child(row("settings-controls-n-stepper", "Size").control(controls::stepper(
+                                    controls::number_field(text("14"), "pt", false, false, &theme),
+                                    icon_button("settings-controls-n-down", icons::MINUS),
+                                    icon_button("settings-controls-n-up", icons::PLUS),
+                                ))),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            ControlsFrame::Paths => {
+                let path = "/Users/jlong/Workspaces/shelbi/.shelbi/wt/charlie/target/debug/shelbi";
+                let color = |id: &'static str, hex: u32, text: &'static str, focused: bool, invalid: bool| {
+                    controls::color_field(
+                        id,
+                        (!invalid).then(|| gpui::rgb(hex).into()),
+                        text,
+                        &self.list_focus,
+                        focused,
+                        invalid,
+                        &theme,
+                    )
+                };
+                page("Path, color and keys", "Path fields cut in the middle; colors and chords.")
+                    .child(
+                        ui::section("settings-controls-paths", &theme).title("Path field").child(
+                            ui::card("settings-controls-paths-card", &theme)
+                                .child(
+                                    row("settings-controls-p-found", "Found")
+                                        .description("Found on your login PATH unless you choose one.")
+                                        .control(controls::path_field("settings-controls-p-found-field", Some("/opt/homebrew/bin/shelbi".into()), &theme)),
+                                )
+                                .child(
+                                    row("settings-controls-p-chosen", "Chosen")
+                                        .description("Cut in the middle, the whole path in a tooltip.")
+                                        .control(
+                                            controls::path_field("settings-controls-p-chosen-field", Some(path.into()), &theme)
+                                                .on_reset("Use the one found automatically", |_, _, _| {}),
+                                        ),
+                                )
+                                .child(row("settings-controls-p-missing", "Not found").control(controls::path_field("settings-controls-p-missing-field", None, &theme)))
+                                .child(
+                                    row("settings-controls-p-disabled", "Disabled")
+                                        .control(controls::path_field("settings-controls-p-disabled-field", Some(path.into()), &theme).disabled(true)),
+                                ),
+                        ),
+                    )
+                    .child(
+                        ui::section("settings-controls-colors", &theme).title("Color field").child(
+                            ui::card("settings-controls-colors-card", &theme)
+                                .child(row("settings-controls-c-rest", "Red").control(color("settings-controls-c-rest-field", 0xe04f52, "#E04F52", false, false)))
+                                .child(row("settings-controls-c-focus", "Focused").control(color("settings-controls-c-focus-field", 0x62cdf6, "#62CDF6", true, false)))
+                                .child(
+                                    row("settings-controls-c-error", "Error")
+                                        .error(Some("Use six hex digits, like #E04F52."))
+                                        .control(color("settings-controls-c-error-field", 0, "#E04F5", false, true)),
+                                ),
+                        ),
+                    )
+                    .child(
+                        ui::section("settings-controls-keys", &theme).title("Keycaps").child(
+                            ui::card("settings-controls-keys-card", &theme)
+                                .child(
+                                    row("settings-controls-k-chords", "Command palette").control(
+                                        controls::keycaps()
+                                            .child(controls::keycap("settings-controls-k-1", Some("⌘P"), false, &theme))
+                                            .child(controls::keycap("settings-controls-k-2", Some("⌃⇧P"), false, &theme)),
+                                    ),
+                                )
+                                .child(
+                                    row("settings-controls-k-recording", "Recording")
+                                        .control(controls::keycaps().child(controls::keycap("settings-controls-k-3", None, true, &theme))),
+                                )
+                                .child(
+                                    row("settings-controls-k-none", "Unbound")
+                                        .control(controls::keycaps().child(controls::keycap("settings-controls-k-4", None, false, &theme))),
+                                ),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            ControlsFrame::Options => {
+                let option = |label: &'static str, description: &'static str| OptionItem::new(label).description(description);
+                page("Option list", "Radio cards, 8 apart.")
+                    .child(
+                        ui::section("settings-controls-options", &theme)
+                            .title("Plain")
+                            .description("Focused, so the picked card wears the ring. The middle card is hovered.")
+                            .child(
+                                option_list(
+                                    "settings-controls-o-plain",
+                                    vec![
+                                        option("Claude Code", "Runs the orchestrator in Claude Code."),
+                                        option("Codex", "Runs the orchestrator in Codex."),
+                                        option("Other", "A command you give."),
+                                    ],
+                                    0,
+                                    &theme,
+                                )
+                                .focus(&self.list_focus),
+                            ),
+                    )
+                    .child(
+                        ui::section("settings-controls-options-icons", &theme).title("With icons").child(option_list(
+                            "settings-controls-o-icons",
+                            vec![
+                                OptionItem::new("GitHub").description("Issues on the repository.").icon(icons::GITHUB),
+                                OptionItem::new("Linear").description("Issues in a Linear team.").icon(icons::LINEAR),
+                                OptionItem::new("Local board").description("Issues as files in this project.").icon(icons::FOLDER),
+                            ],
+                            1,
+                            &theme,
+                        )),
+                    )
+                    .child(
+                        ui::section("settings-controls-options-disabled", &theme).title("Disabled").child(
+                            option_list(
+                                "settings-controls-o-disabled",
+                                vec![option("Git repository", "Docs live in the repository."), option("This Mac", "Docs live in Shelbi's home.")],
+                                0,
+                                &theme,
+                            )
+                            .disabled(true),
+                        ),
+                    )
+                    .into_any_element()
+            }
+            ControlsFrame::Menus => {
+                let table_row = |ix: usize, name: &'static str, select: gpui::AnyElement| {
+                    let id = gpui::SharedString::from(format!("settings-controls-table-row-{ix}"));
+                    div()
+                        .id(id.clone())
+                        .group(id)
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(16.0))
+                        .h(px(44.0))
+                        .px(px(16.0))
+                        .child(div().w(px(200.0)).type_style(Type::BaseMedium).text_color(theme.text_loud).child(name))
+                        .child(select)
+                };
+                let new_status = style::content_button(
+                    "settings-controls-new",
+                    ButtonContent::label("New status").left(icons::PLUS),
+                    ButtonKind::Secondary,
+                    ButtonSize::Small,
+                    false,
+                    &theme,
+                );
+                page("Select menus", "Groups and a rule, a search row, and the quiet variant.")
+                    .child(
+                        ui::section("settings-controls-menus", &theme).title("Open").child(
+                            div()
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .gap(px(40.0))
+                                .h(px(380.0))
+                                .child(div().w(px(360.0)).child(s[0].clone()))
+                                .child(div().w(px(260.0)).child(s[1].clone())),
+                        ),
+                    )
+                    .child(
+                        ui::section("settings-controls-quiet", &theme)
+                            .title("Quiet, in a table")
+                            .description("No fill or chevron at rest; the full control while open.")
+                            .action(new_status)
+                            .child(
+                                ui::card("settings-controls-table", &theme)
+                                    .child(table_row(1, "At rest", s[3].clone().into_any_element()))
+                                    .child(table_row(0, "Open", s[2].clone().into_any_element())),
+                            ),
+                    )
+                    .into_any_element()
+            }
+        };
+        div().size_full().bg(theme.canvas).child(body)
+    }
+}
+
+impl Run {
+    /// The Settings redesign's control set (`state-settings-controls*`, see
+    /// [`CONTROLS_FRAMES`]), each frame in a window the main area's size.
+    fn settings_controls(&mut self) {
+        for (screen, frame, w, h) in CONTROLS_FRAMES {
+            crate::theme::motion::reset_pointers();
+            // Held hovered: a Select's trigger and an option card.
+            crate::theme::motion::hold_pointer("settings-controls-select-hover-button", false);
+            crate::theme::motion::hold_pointer("settings-controls-o-plain-1", false);
+            let handle = self
+                .cx
+                .open_offscreen_window(size(px(w), px(h)), move |_, cx| cx.new(|cx| ControlsSheet::new(frame, cx)))
+                .expect("open the offscreen window");
+            handle
+                .update(&mut self.cx, |sheet, window, cx| sheet.settle(window, cx))
+                .expect("settle the sheet");
+            let window: AnyWindowHandle = handle.into();
+            for _ in 0..3 {
+                self.cx.run_until_parked();
+                self.cx
+                    .update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+            }
+            let image = self.cx.capture_screenshot(window).expect("render to image");
+            let image = if self.native || image.width() == w as u32 {
+                image
+            } else {
+                let height = image.height() * w as u32 / image.width();
+                image::imageops::resize(&image, w as u32, height, image::imageops::FilterType::Triangle)
+            };
+            let path = self.out.join(format!("{screen}-{}.png", self.theme));
+            image.save(&path).expect("save the frame");
+            println!("saved {} ({}x{})", path.display(), image.width(), image.height());
+            self.cx
+                .update_window(window, |_, window, _| window.remove_window())
+                .unwrap();
+            self.cx.run_until_parked();
+        }
+        crate::theme::motion::reset_pointers();
     }
 }
 
@@ -1756,15 +2717,20 @@ impl Run {
     }
 
     fn write_capture(&mut self, window: AnyWindowHandle, screen: &str) {
+        self.write_capture_at(window, screen, WIDTH);
+    }
+
+    /// [`Self::write_capture`] for a window `width` points wide.
+    fn write_capture_at(&mut self, window: AnyWindowHandle, screen: &str, width: u32) {
         crate::visual_sandbox::panic_if_asked(screen);
         let image = self.cx.capture_screenshot(window).expect("render to image");
         // Down to 1x, keeping the aspect: a window taller than the display
         // (the Workflow Form's 1283pt on a laptop) comes back clamped to it.
-        let image = if self.native || image.width() == WIDTH {
+        let image = if self.native || image.width() == width {
             image
         } else {
-            let height = image.height() * WIDTH / image.width();
-            image::imageops::resize(&image, WIDTH, height, image::imageops::FilterType::Triangle)
+            let height = image.height() * width / image.width();
+            image::imageops::resize(&image, width, height, image::imageops::FilterType::Triangle)
         };
         let path = self.out.join(format!("{screen}-{}.png", self.theme));
         image.save(&path).expect("save the frame");
@@ -1777,7 +2743,6 @@ impl Run {
         // Settings frame, 2165:545).
         for (page, screen) in [
             (SettingsPage::General, "settings-general"),
-            (SettingsPage::Keybindings, "settings-keybindings"),
             (SettingsPage::Terminal, "settings-terminal"),
         ] {
             let handle = self.open();
@@ -1786,23 +2751,137 @@ impl Run {
                 .unwrap();
             self.save(handle, screen);
         }
+        self.settings_general_states();
         // The Shelbi CLI field is read-only (`dt-cli-path-readonly`): there
         // is no focused state to draw.
         self.settings_properties();
+        self.settings_terminal_states();
+        self.settings_orchestrator();
+        self.settings_issues();
+        self.settings_docs();
         self.settings_workflows();
         self.settings_agents();
         self.settings_workspaces();
-        self.keybindings_states();
+        self.settings_keybindings();
+        self.settings_scaffold();
+        self.settings_feedback();
+        self.settings_table();
+        self.settings_controls();
+        self.settings_narrow();
         self.components();
     }
 
-    /// Settings ▸ Properties (`settings-properties-page`): the settings
-    /// sidebar as the Navigation component's State=Settings draws it
-    /// (Properties first under the project, Agents' robot, ⌃1 to ⌃9), over
-    /// the page (no frame of its own: the General page's
-    /// controls), then the page with Advanced open.
+    /// `state-settings-narrow-<page>`: every Settings page in a 940pt
+    /// window (a window tiled at half a 1920pt screen), its 580pt column
+    /// under the table's 640pt wrap, so each table keeps its name and
+    /// actions and wraps the rest under the name (the redesign's cross-page
+    /// polish, settings-redesign c16). Saved at the window's own width;
+    /// checked by eye. `SHELBI_VISUAL_ONLY=settings-narrow` renders just
+    /// these.
+    fn settings_narrow(&mut self) {
+        use crate::views::settings_nav::PageLook;
+        const NARROW_W: f32 = 940.0;
+        // Agents draws the shipped agents (`settings_agents`' fixture).
+        let workflows = shelbi_state::workflows_dir(PROJECT).expect("the workflows directory");
+        let project_dir = workflows.parent().expect("the project directory").to_path_buf();
+        let agents = project_dir.join("agents");
+        let (had_agents, had_workflows) = (agents.exists(), workflows.exists());
+        crate::views::agents_state::fixture::write(&project_dir, PROJECT);
+        for page in shelbi_app::settings::pages() {
+            crate::theme::motion::reset_pointers();
+            let root = self.root();
+            let handle = self
+                .cx
+                .open_offscreen_window(size(px(NARROW_W), px(self.height as f32)), root)
+                .expect("open the offscreen window");
+            handle.update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(page, window, cx)).unwrap();
+            self.settle(handle);
+            let name = page.selector().trim_start_matches("settings-nav-");
+            let window: AnyWindowHandle = handle.into();
+            self.write_capture_at(window, &format!("state-settings-narrow-{name}"), NARROW_W as u32);
+            self.cx.update_window(window, |_, window, _| window.remove_window()).unwrap();
+            self.cx.run_until_parked();
+        }
+        if !had_workflows {
+            let _ = std::fs::remove_dir_all(&workflows);
+        }
+        if !had_agents {
+            let _ = std::fs::remove_dir_all(&agents);
+        }
+    }
+
+    /// `state-settings-general-*`: Settings ▸ General on the redesign's
+    /// scaffold (`Plans/desktop-settings-redesign.md`, "General (Global)")
+    /// past the first screen: `-end` scrolled to Tools and Notifications,
+    /// `-menu` its header ⋯ open (Open config.yaml), `-command` the Editor's
+    /// Other command… field open under its Select. Checked by eye against
+    /// the plan's wireframe.
+    fn settings_general_states(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        for screen in ["state-settings-general-end", "state-settings-general-menu", "state-settings-general-command"] {
+            let handle = self.open();
+            handle
+                .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(SettingsPage::General, window, cx))
+                .unwrap();
+            self.settle(handle);
+            handle
+                .update(&mut self.cx, |w, window, cx| {
+                    let Some(v) = w.offscreen_settings() else { return };
+                    v.update(cx, |v, cx| match screen {
+                        "state-settings-general-end" => v.offscreen_scroll_to_end(cx),
+                        "state-settings-general-menu" => v.offscreen_open_general_menu(cx),
+                        _ => v.begin_command(shelbi_app::settings::general::ToolSetting::Editor, window, cx),
+                    });
+                })
+                .unwrap();
+            self.settle(handle);
+            self.settle(handle);
+            self.save(handle, screen);
+        }
+    }
+
+    /// `state-settings-table` and `state-settings-table-variants`: the
+    /// Settings table component (`views/settings_ui/table.rs`) on sheets of
+    /// its own, before any page draws it. The first: every cell type, a
+    /// sorted column, a hovered row (actions shown), the keyboard's row,
+    /// then empty, loading and failed; the second: the narrow wrap (a menu
+    /// held open), the reorder variant's handle and drop line, and the draft
+    /// row with its error. `SHELBI_VISUAL_ONLY=settings-table` renders just
+    /// these.
+    fn settings_table(&mut self) {
+        use crate::views::settings_ui::table::gallery::{hold_hover, Sheet, TableGallery, SHEET_H, SHEET_W};
+        for (sheet, screen) in [
+            (Sheet::Cells, "state-settings-table"),
+            (Sheet::Variants, "state-settings-table-variants"),
+        ] {
+            crate::theme::motion::reset_pointers();
+            hold_hover(sheet);
+            let handle = self
+                .cx
+                .open_offscreen_window(size(px(SHEET_W), px(SHEET_H)), move |window, cx| {
+                    cx.new(|cx| TableGallery::new(sheet, window, cx))
+                })
+                .expect("open the offscreen window");
+            let window: AnyWindowHandle = handle.into();
+            self.settle_sheet(window);
+            self.write_sized(window, screen, SHEET_W as u32);
+            self.cx
+                .update_window(window, |_, window, _| window.remove_window())
+                .unwrap();
+            self.cx.run_until_parked();
+        }
+        crate::theme::motion::reset_pointers();
+    }
+
+    /// Settings ▸ Properties (`settings-redesign-c08`) on the Settings
+    /// scaffold: the fixture project's YAML as the page first draws it
+    /// (`settings-properties`), then a refused interval's error line, a
+    /// failed write's callout and the header's ⋯ menu open
+    /// (`state-properties-errors`).
     fn settings_properties(&mut self) {
         use crate::views::settings_nav::SettingsPage;
+        use shelbi_app::settings::orchestrator::SaveStatus;
+        use shelbi_app::settings::properties::Text;
         let open = |run: &mut Self| {
             let handle = run.open();
             handle
@@ -1824,9 +2903,218 @@ impl Run {
 
         let handle = open(self);
         let properties = page(self, handle);
-        properties.update(&mut self.cx, |p, cx| p.offscreen_open_advanced(cx));
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                properties.update(cx, |p, cx| {
+                    p.offscreen_enter(Text::PollInterval, "0", window, cx);
+                    p.offscreen_failed("The project's YAML changed since it was loaded.", window, cx);
+                })
+            })
+            .unwrap();
         self.settle(handle);
-        self.save(handle, "state-properties-advanced");
+        let ok = properties.read_with(&self.cx, |p, _| {
+            p.form().error(Text::PollInterval).is_some() && matches!(p.form().status(), SaveStatus::Failed(_))
+        });
+        self.expect("state-properties-errors: the interval is refused and the write failed", ok);
+        self.save(handle, "state-properties-errors");
+    }
+
+    /// Settings ▸ Orchestrator (`settings-redesign-c08`): the fixture
+    /// project's event delivery (Heartbeat), as the page first draws it,
+    /// then mid-restart (the button's Restarting…) and after a failed one
+    /// (its callout). `SHELBI_VISUAL_ONLY=settings-properties` renders
+    /// these with Properties'.
+    fn settings_orchestrator(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        // A frame's restart: none, still running, or finished with this.
+        type Restart = Option<Option<Result<(), String>>>;
+        let frames: [(&str, Restart); 3] = [
+            ("settings-orchestrator", None),
+            ("state-orchestrator-restarting", Some(None)),
+            ("state-orchestrator-restart-failed", Some(Some(Err("the orchestrator didn't hand off within 60s".into())))),
+        ];
+        for (screen, restart) in frames {
+            let handle = self.open();
+            handle
+                .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(SettingsPage::Orchestrator, window, cx))
+                .unwrap();
+            self.settle(handle);
+            if let Some(result) = restart {
+                let page = handle
+                    .update(&mut self.cx, |w, _, cx| w.offscreen_settings().map(|v| v.read(cx).orchestrator()))
+                    .unwrap()
+                    .expect("Settings is open");
+                page.update(&mut self.cx, |p, cx| p.offscreen_restart(result, cx));
+                self.settle(handle);
+            }
+            self.save(handle, screen);
+        }
+    }
+
+    /// Settings ▸ Terminal's states (`settings-redesign-c06`; the page as it
+    /// opens is `settings-terminal`): the sections scrolled under the held
+    /// preview with a customized color and one that isn't a color
+    /// (`state-settings-terminal-scrolled`), and the Option key's Select open
+    /// (`state-settings-terminal-option`, the Mac's).
+    /// `SHELBI_VISUAL_ONLY=settings-terminal` renders these and that.
+    fn settings_terminal_states(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        let screens: &[&str] = if crate::keys::MAC {
+            &["state-settings-terminal-scrolled", "state-settings-terminal-option"]
+        } else {
+            &["state-settings-terminal-scrolled"]
+        };
+        for &screen in screens {
+            let handle = self.open();
+            handle
+                .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(SettingsPage::Terminal, window, cx))
+                .unwrap();
+            self.settle(handle);
+            handle
+                .update(&mut self.cx, |w, window, cx| {
+                    if let Some(v) = w.offscreen_settings() {
+                        v.update(cx, |v, cx| match screen {
+                            "state-settings-terminal-option" => v.offscreen_open_option_select(window, cx),
+                            _ => v.offscreen_terminal_edited(window, cx),
+                        });
+                    }
+                })
+                .unwrap();
+            self.settle(handle);
+            self.settle(handle);
+            self.save(handle, screen);
+        }
+    }
+
+    /// Settings ▸ Documentation (`settings-redesign-c10`), over the fixture
+    /// project's YAML with a `docs:` block of the frame's own and a hub
+    /// that answers with a fixed status: set up on its orphan branch and
+    /// synced 2 minutes ago (`settings-docs`); a project with no docs yet
+    /// (`settings-docs-setup`); a folder whose last sync failed, its pull
+    /// request open and a refused folder typed (`settings-docs-folder`).
+    /// `SHELBI_VISUAL_ONLY=settings-docs` renders just these.
+    fn settings_docs(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        use shelbi_app::docs::{DocsReply, DocsStatus, SyncState};
+        use shelbi_core::{DocsConfig, DocsSource, DocsSyncMode};
+        let synced = (chrono::Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
+        for screen in ["settings-docs", "settings-docs-setup", "settings-docs-folder"] {
+            let (block, status) = match screen {
+                "settings-docs" => (
+                    Some(DocsConfig {
+                        source: DocsSource::Branch,
+                        branch: Some("docs/planning".into()),
+                        path: None,
+                        sync: DocsSyncMode::Auto,
+                    }),
+                    DocsStatus {
+                        set_up: true,
+                        state: SyncState::Synced,
+                        auto: true,
+                        source: "branch".into(),
+                        branch: "docs/planning".into(),
+                        root: "/Users/jlong/.shelbi/projects/shelbi/docs".into(),
+                        last_synced: Some(synced.clone()),
+                        ..DocsStatus::not_set_up()
+                    },
+                ),
+                "settings-docs-setup" => (None, DocsStatus::not_set_up()),
+                _ => (
+                    Some(DocsConfig {
+                        source: DocsSource::Folder,
+                        branch: None,
+                        path: Some("docs".into()),
+                        sync: DocsSyncMode::Manual,
+                    }),
+                    DocsStatus {
+                        set_up: true,
+                        state: SyncState::Error("git push was rejected (non-fast-forward)".into()),
+                        auto: false,
+                        source: "folder".into(),
+                        root: "/Users/jlong/Workspaces/shelbi/docs".into(),
+                        last_synced: Some(synced.clone()),
+                        pull_request: Some("https://github.com/jlong/shelbi/pull/2531".into()),
+                        ..DocsStatus::not_set_up()
+                    },
+                ),
+            };
+            let handle = self.open();
+            handle
+                .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(SettingsPage::Docs, window, cx))
+                .unwrap();
+            self.settle(handle);
+            let page = handle
+                .update(&mut self.cx, |w, _, cx| w.offscreen_settings().map(|v| v.read(cx).docs()))
+                .unwrap()
+                .expect("Settings is open");
+            let ask: shelbi_app::settings::docs::Ask = Arc::new(move |_| DocsReply::Status(status.clone()));
+            handle
+                .update(&mut self.cx, |_, window, cx| {
+                    page.update(cx, |p, cx| p.offscreen_ports(block, ask, window, cx))
+                })
+                .unwrap();
+            let loaded = self.wait(handle, Duration::from_secs(10), |cx| {
+                page.read_with(cx, |p, _| p.form().config().is_some() && p.form().hub().is_some())
+            });
+            self.expect(&format!("{screen}: the config and the hub's status read"), loaded);
+            if screen == "settings-docs-folder" {
+                handle
+                    .update(&mut self.cx, |_, window, cx| page.update(cx, |p, cx| p.offscreen_type("../out", window, cx)))
+                    .unwrap();
+                self.settle(handle);
+            }
+            self.save(handle, screen);
+        }
+    }
+
+    /// Settings ▸ Issues (`settings-redesign-c09`): the local board as the
+    /// fixture project reads (`settings-issues`), and a GitHub draft over
+    /// it, the form bar showing (`settings-issues-github`). The Linear
+    /// states are `linear_windows`' `settings-tracker-*`.
+    /// `SHELBI_VISUAL_ONLY=settings-issues` renders these and those.
+    fn settings_issues(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        use shelbi_app::add_project_wizard::Tracker;
+        for screen in ["settings-issues", "settings-issues-github"] {
+            let handle = self.open();
+            handle
+                .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(SettingsPage::Issues, window, cx))
+                .unwrap();
+            self.settle(handle);
+            let page = handle
+                .update(&mut self.cx, |w, _, cx| w.offscreen_settings().map(|v| v.read(cx).issues()))
+                .unwrap()
+                .expect("Settings is open");
+            let section = page.read_with(&self.cx, |p, _| p.tracker());
+            if screen == "settings-issues-github" {
+                handle
+                    .update(&mut self.cx, |_, window, cx| {
+                        section.update(cx, |s, cx| {
+                            s.set_service(shelbi_app::settings::tracker::TrackerService {
+                                connect: Arc::new(|_| {
+                                    Err(shelbi_app::tracker_connect::ConnectError::Failed("offscreen".into()))
+                                }),
+                                linear: Arc::new(shelbi_app::linear_setup::fixture::answer),
+                                github: Arc::new(shelbi_app::github_setup::fixture::answer),
+                                sync_statuses: Arc::new(|| shelbi_app::tracker_connect::StatusSync::NotNeeded),
+                                preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
+                                local_issues: Arc::new(|| Ok(0)),
+                                move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
+                            });
+                            s.select(Tracker::Github, window, cx);
+                            s.offscreen_type_repo("jlong/shelbi", window, cx);
+                        })
+                    })
+                    .unwrap();
+                self.settle(handle);
+            }
+            let ok = section.read_with(&self.cx, |s, _| match screen {
+                "settings-issues-github" => s.form().dirty(),
+                _ => s.form().loaded() && s.form().tracker() == Tracker::FileSystem,
+            });
+            self.expect(&format!("{screen}: the section's state"), ok);
+            self.save(handle, screen);
+        }
     }
 
     /// Settings ▸ Workflows (the Index frame, 2301:5824, reference
@@ -1834,20 +3122,84 @@ impl Run {
     /// written for this screen only: the other screens keep the built-in
     /// workflow.
     fn settings_workflows(&mut self) {
-        use crate::views::settings_nav::SettingsPage;
+        self.settings_workflows_with(true);
+    }
+
+    /// [`Self::settings_workflows`]'s fixture around the page's frames
+    /// ([`Self::workflows_page`]), and the editor's (`editors`).
+    /// `SHELBI_VISUAL_ONLY=workflows` renders just the page's, and the
+    /// managed catalog's ([`Self::settings_statuses_managed`]).
+    fn settings_workflows_with(&mut self, editors: bool) {
         let workflows = shelbi_state::workflows_dir(PROJECT).expect("the workflows directory");
         let project_dir = workflows.parent().expect("the project directory").to_path_buf();
         let agents = project_dir.join("agents");
         let had_agents = agents.exists();
         crate::views::workflows_state::fixture::write(&project_dir);
-        let handle = self.open();
-        handle
-            .update(&mut self.cx, |w, window, cx| {
-                w.offscreen_open_settings(SettingsPage::Workflows, window, cx)
-            })
-            .unwrap();
-        self.settle(handle);
-        self.save(handle, "settings-workflows");
+        self.workflows_page();
+        if editors {
+            self.workflow_builder();
+            self.workflow_form();
+        }
+        let _ = std::fs::remove_dir_all(&workflows);
+        if !had_agents {
+            let _ = std::fs::remove_dir_all(&agents);
+        }
+    }
+
+    /// Settings ▸ Workflows' frames (settings-redesign c14), over the
+    /// fixture's workflows: the page (`settings-workflows`), a workflow's ⋮
+    /// (`state-workflows-menu`), the header's ⋯ (`state-workflows-page-menu`),
+    /// the draft rows (`state-workflows-draft`, `state-statuses-draft`) and
+    /// Delete workflow's confirm (`state-workflows-delete`).
+    fn workflows_page(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        for screen in [
+            "settings-workflows",
+            "state-workflows-menu",
+            "state-workflows-page-menu",
+            "state-workflows-draft",
+            "state-statuses-draft",
+            "state-workflows-delete",
+        ] {
+            let handle = self.open();
+            handle
+                .update(&mut self.cx, |w, window, cx| {
+                    w.offscreen_open_settings(SettingsPage::Workflows, window, cx)
+                })
+                .unwrap();
+            self.settle(handle);
+            let page = handle
+                .update(&mut self.cx, |w, _, cx| w.offscreen_settings().map(|v| v.read(cx).workflows()))
+                .unwrap()
+                .expect("Settings is open");
+            let loaded = page.read_with(&self.cx, |p, _| p.state().config().is_some());
+            self.expect(&format!("{screen}: the workflows read"), loaded);
+            handle
+                .update(&mut self.cx, |_, window, cx| {
+                    page.update(cx, |p, cx| match screen {
+                        "state-workflows-menu" => p.offscreen_open_menu("subtask", cx),
+                        "state-workflows-page-menu" => p.offscreen_open_page_menu(cx),
+                        "state-workflows-draft" => p.offscreen_draft(false, window, cx),
+                        "state-statuses-draft" => p.offscreen_draft(true, window, cx),
+                        "state-workflows-delete" => p.offscreen_confirm_delete("subtask", window, cx),
+                        _ => {}
+                    })
+                })
+                .unwrap();
+            self.settle(handle);
+            self.save(handle, screen);
+        }
+    }
+
+    /// Just the workflow editor's frames (Builder and Form), over the same
+    /// fixture Settings ▸ Workflows writes for them
+    /// (`SHELBI_VISUAL_ONLY=workflow-editor`).
+    fn workflow_editor_frames(&mut self) {
+        let workflows = shelbi_state::workflows_dir(PROJECT).expect("the workflows directory");
+        let project_dir = workflows.parent().expect("the project directory").to_path_buf();
+        let agents = project_dir.join("agents");
+        let had_agents = agents.exists();
+        crate::views::workflows_state::fixture::write(&project_dir);
         self.workflow_builder();
         self.workflow_form();
         let _ = std::fs::remove_dir_all(&workflows);
@@ -1900,9 +3252,11 @@ impl Run {
     /// (`agents_state::fixture`: the shipped six, the orchestrator and the
     /// review agent customized, the Workflows fixture assigning them), and
     /// its states no frame draws (`state-agents-*`, checked by eye): the
-    /// orchestrator's ⋮ menu (Delete disabled, Reset offered), a delete
-    /// waiting to be confirmed, and the shared instructions' editor. Written
-    /// for these screens only.
+    /// orchestrator's ⋮ menu (Delete disabled, Reset offered), a reset
+    /// waiting in the confirm dialog, Duplicate's draft row with the header
+    /// saying Saved, and the shared instructions' editor. Since the
+    /// Settings redesign the page is on its scaffold, so `settings-agents`
+    /// no longer matches the Figma frame. Written for these screens only.
     fn settings_agents(&mut self) {
         use crate::views::agents_state::Confirm;
         use crate::views::settings_nav::SettingsPage;
@@ -1937,10 +3291,25 @@ impl Run {
 
         let handle = open(self);
         let agents_page = page(self, handle);
-        agents_page.update(&mut self.cx, |p, cx| {
-            p.offscreen_ask(Confirm::Reset("orchestrator".into()), cx)
-        });
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                agents_page.update(cx, |p, cx| p.offscreen_ask(Confirm::Reset("orchestrator".into()), window, cx))
+            })
+            .unwrap();
         self.save(handle, "state-agents-confirm");
+
+        // Duplicate's draft row at the table's top, the header saying Saved.
+        let handle = open(self);
+        let agents_page = page(self, handle);
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                agents_page.update(cx, |p, cx| {
+                    p.offscreen_draft(Some("developer"), window, cx);
+                    p.offscreen_saved(cx);
+                })
+            })
+            .unwrap();
+        self.save(handle, "state-agents-draft");
 
         let handle = open(self);
         let agents_page = page(self, handle);
@@ -1964,7 +3333,9 @@ impl Run {
     /// box, which answers reachable. The frame's names, paths and slots are
     /// its own sample data; the layout and styling are what compare. Its
     /// states no frame draws (`state-workspaces-*`, checked by eye): the gpu
-    /// box unreachable, and a workspace's ⋮ menu.
+    /// box unreachable, a workspace's ⋮ menu, the header's ⋯ menu and the
+    /// header's Saved. Since the Settings redesign the page follows
+    /// `docs:Plans/desktop-settings-redesign.md`, not the Figma frame.
     ///
     /// Then its dialogs (`dt-workspace-settings-forms`): New workspace
     /// (2528:9683) and Edit workspace over alpha (2526:9184), and, checked by
@@ -1984,6 +3355,10 @@ impl Run {
             ("settings-workspaces-edit", up(), "Reachable", false, Some(Intent::EditWorkspace("alpha".into()))),
             ("state-workspaces-new-picker", up(), "Reachable", true, Some(Intent::NewWorkspace)),
             ("state-workspaces-remove", up(), "Reachable", false, Some(Intent::RemoveWorkspace("alpha".into()))),
+            // The header's ⋯ (Open the pool's file), and Saved after a
+            // dialog's change (settings-redesign c13).
+            ("state-workspaces-page-menu", up(), "Reachable", false, None),
+            ("state-workspaces-saved", up(), "Reachable", false, None),
         ] {
             crate::views::machines::stub_reachability(reachability);
             let handle = self.open();
@@ -2018,6 +3393,10 @@ impl Run {
                     self.settle(handle);
                 }
                 None if menu => page.update(&mut self.cx, |p, cx| p.offscreen_open_menu("alpha", cx)),
+                None if screen == "state-workspaces-page-menu" => {
+                    page.update(&mut self.cx, |p, cx| p.offscreen_open_page_menu(cx))
+                }
+                None if screen == "state-workspaces-saved" => page.update(&mut self.cx, |p, cx| p.offscreen_saved(cx)),
                 None => {}
             }
             self.save(handle, screen);
@@ -2288,12 +3667,12 @@ impl Run {
         let handle = open(self, "developer");
         edit(self, handle, &|e, window, cx| {
             e.make(Change::Permissions(Some("acceptEdits".into())), window, cx);
-            e.offscreen_open_menu(Menu::More, cx);
+            e.offscreen_open_menu(Menu::More, window, cx);
         });
         self.save(handle, "state-agent-details-menu");
 
         let handle = open(self, "developer");
-        edit(self, handle, &|e, _, cx| e.offscreen_open_menu(Menu::Model, cx));
+        edit(self, handle, &|e, window, cx| e.offscreen_open_menu(Menu::Model, window, cx));
         self.save(handle, "state-agent-details-model");
 
         let handle = open(self, "developer");
@@ -2347,8 +3726,9 @@ impl Run {
         self.expect("settings-workflow-form: the editor holds the window", shown);
         self.save(handle, "settings-workflow-form");
 
-        let handle = open(self);
-        edit(self, handle, &|e, window, cx| {
+        // An owner changed, a refused timeout, Details and Run script open
+        // under the Transitions table; then scrolled to that table.
+        let edited: &EditFn = &|e, window, cx| {
             e.make(Change::Owner { id: "backlog".into(), owner: shelbi_core::Owner::Agent }, window, cx);
             e.make(
                 Change::Script {
@@ -2359,8 +3739,18 @@ impl Run {
                 cx,
             );
             e.offscreen_open_details(1, window, cx);
-        });
+            e.offscreen_open_script(0, window, cx);
+        };
+        let handle = open(self);
+        edit(self, handle, edited);
         self.save(handle, "state-workflow-form-edited");
+        let handle = open(self);
+        edit(self, handle, edited);
+        edit(self, handle, &|e, _, cx| {
+            e.offscreen_scroll_to(680.0);
+            cx.notify();
+        });
+        self.save(handle, "state-workflow-form-panels");
 
         let handle = open(self);
         edit(self, handle, &|e, window, cx| {
@@ -2377,6 +3767,14 @@ impl Run {
             e.offscreen_scroll_to_bottom();
         });
         self.save(handle, "state-workflow-form-bottom");
+
+        // Delete workflow asks first (Subtask: Task, the default, can't go).
+        let handle = self.open_workflow_editor("subtask");
+        self.edit_workflow(handle, &|e, window, cx| {
+            e.show_mode(crate::views::workflow_editor_state::Mode::Form, window, cx);
+            e.offscreen_ask_delete(window, cx);
+        });
+        self.save(handle, "state-workflow-form-delete-confirm");
         self.height = HEIGHT;
     }
 
@@ -2558,10 +3956,25 @@ impl Run {
         std::fs::write(workflows.join("statuses.yaml"), crate::views::workflows_state::fixture::STATUSES).unwrap();
     }
 
-    /// The Keybindings page's states no frame draws (`state-keybindings-*`,
-    /// checked by eye): a keycap capturing, a capture adding a chord, a
-    /// conflict held, the search and the context picker, and customized
-    /// bindings (Reset all enabled).
+    /// Settings ▸ Keybindings (`settings-keybindings`) and its states
+    /// (`SHELBI_VISUAL_ONLY=keybindings` renders just these).
+    fn settings_keybindings(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        let handle = self.open();
+        handle
+            .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(SettingsPage::Keybindings, window, cx))
+            .unwrap();
+        self.save(handle, "settings-keybindings");
+        self.keybindings_states();
+    }
+
+    /// The Keybindings page's states (`state-keybindings-*`, checked by eye
+    /// against the redesign's spec): a keycap capturing, a capture adding a
+    /// chord, a conflict held, the search, the context picker, customized
+    /// bindings (Reset all enabled, the rows' dots and their hover actions),
+    /// a binding macOS takes first (its callout), a `keys.yaml` that doesn't
+    /// parse, a search matching nothing, the ⋯ menu, "Saved", and the page
+    /// scrolled with its search row pinned.
     fn keybindings_states(&mut self) {
         use crate::views::keybindings::KeybindingsPage;
         use shelbi_app::settings::keybindings::Slot;
@@ -2584,13 +3997,22 @@ impl Run {
                 }),
             ),
             ("search", Box::new(|p, window, cx| p.offscreen_search("column", window, cx))),
-            ("picker", Box::new(|p, _, cx| p.offscreen_open_picker(cx))),
+            ("picker", Box::new(|p, window, cx| p.offscreen_open_picker(window, cx))),
             (
                 "customized",
                 Box::new(|p, _, cx| {
                     p.offscreen_show("defaults:\n  sidebar:\n    nav_up: [w, up]\n    refresh: []\n", cx)
                 }),
             ),
+            (
+                "reserved",
+                Box::new(|p, _, cx| p.offscreen_show("defaults:\n  global:\n    focus_sidebar: [super-h]\n", cx)),
+            ),
+            ("error", Box::new(|p, _, cx| p.offscreen_show("defaults: [unclosed\n", cx))),
+            ("empty", Box::new(|p, window, cx| p.offscreen_search("zzzz", window, cx))),
+            ("menu", Box::new(|p, _, cx| p.offscreen_open_menu(cx))),
+            ("saved", Box::new(|p, _, cx| p.offscreen_saved(cx))),
+            ("scrolled", Box::new(|p, _, cx| p.offscreen_scroll(420.0, cx))),
         ];
         for (name, act) in states {
             let handle = self.open();
@@ -3072,10 +4494,10 @@ impl Run {
             run.settle(handle);
             run.save(handle, screen);
         };
-        shot(self, "state-opencode-agent-models", &|e, _, cx| e.offscreen_open_menu(Menu::Model, cx));
+        shot(self, "state-opencode-agent-models", &|e, window, cx| e.offscreen_open_menu(Menu::Model, window, cx));
         shot(self, "state-opencode-agent-effort", &|e, window, cx| {
             e.make(Change::Model(Some("opencode/deepseek-v4.1-flash-free".into())), window, cx);
-            e.offscreen_open_menu(Menu::Effort, cx);
+            e.offscreen_open_menu(Menu::Effort, window, cx);
         });
         shot(self, "state-opencode-agent-disclosure", &|e, window, cx| {
             e.make(Change::Model(Some("opencode/big-pickle".into())), window, cx);
@@ -3470,20 +4892,24 @@ impl Run {
                 }
             });
             self.expect(&format!("{screen}: the section's state"), ok);
-            // The section sits under the page's other fields.
+            // The Linear fields and the rules run past the window: the page's
+            // end, its form bar pinned under it.
             handle
-                .update(&mut self.cx, |w, _, cx| {
-                    if let Some(v) = w.offscreen_settings() {
-                        v.update(cx, |v, cx| v.offscreen_scroll_to_end(cx));
-                    }
-                })
+                .update(&mut self.cx, |_, _, cx| section.update(cx, |s, cx| s.offscreen_scroll_to_end(cx)))
                 .unwrap();
             self.settle(handle);
             self.settle(handle);
             self.save(handle, screen);
         }
 
-        // Settings ▸ Workflows over a catalog Linear manages.
+        self.settings_statuses_managed();
+    }
+
+    /// Settings ▸ Workflows over a catalog Linear manages, after a Sync now
+    /// (`settings-statuses-managed`).
+    fn settings_statuses_managed(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        use shelbi_app::tracker_connect::StatusSync;
         let workflows = shelbi_state::workflows_dir(PROJECT).expect("the workflows directory");
         let project_dir = workflows.parent().expect("the project directory").to_path_buf();
         let agents = project_dir.join("agents");
@@ -3714,6 +5140,72 @@ impl Run {
     /// `components/<name>-<theme>.png`, beside the page's
     /// `components/<name>.png` (Light). Light sits on the page's `#f5f5f5`,
     /// Dark on the canvas.
+    /// The Settings redesign's save indicator, form bar and dialogs (see
+    /// [`FEEDBACK_FRAMES`]), each frame in a window the main area's size.
+    fn settings_feedback(&mut self) {
+        for (screen, frame, w, h) in FEEDBACK_FRAMES {
+            crate::theme::motion::reset_pointers();
+            let handle = self
+                .cx
+                .open_offscreen_window(size(px(w), px(h)), move |_, cx| cx.new(|_| FeedbackSheet(frame)))
+                .expect("open the offscreen window");
+            let window: AnyWindowHandle = handle.into();
+            for _ in 0..3 {
+                self.cx.run_until_parked();
+                self.cx
+                    .update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+            }
+            let image = self.cx.capture_screenshot(window).expect("render to image");
+            let image = if self.native || image.width() == w as u32 {
+                image
+            } else {
+                let height = image.height() * w as u32 / image.width();
+                image::imageops::resize(&image, w as u32, height, image::imageops::FilterType::Triangle)
+            };
+            let path = self.out.join(format!("{screen}-{}.png", self.theme));
+            image.save(&path).expect("save the frame");
+            println!("saved {} ({}x{})", path.display(), image.width(), image.height());
+            self.cx
+                .update_window(window, |_, window, _| window.remove_window())
+                .unwrap();
+            self.cx.run_until_parked();
+        }
+    }
+
+    /// The Settings redesign's scaffold (`state-settings-scaffold*`, see
+    /// [`SCAFFOLD_FRAMES`]), each frame in a window the main area's size.
+    fn settings_scaffold(&mut self) {
+        for (screen, frame, w, h) in SCAFFOLD_FRAMES {
+            crate::theme::motion::reset_pointers();
+            let handle = self
+                .cx
+                .open_offscreen_window(size(px(w), px(h)), move |_, cx| cx.new(|_| ScaffoldSheet(frame)))
+                .expect("open the offscreen window");
+            let window: AnyWindowHandle = handle.into();
+            for _ in 0..3 {
+                self.cx.run_until_parked();
+                self.cx
+                    .update_window(window, |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+            }
+            let image = self.cx.capture_screenshot(window).expect("render to image");
+            let image = if self.native || image.width() == w as u32 {
+                image
+            } else {
+                let height = image.height() * w as u32 / image.width();
+                image::imageops::resize(&image, w as u32, height, image::imageops::FilterType::Triangle)
+            };
+            let path = self.out.join(format!("{screen}-{}.png", self.theme));
+            image.save(&path).expect("save the frame");
+            println!("saved {} ({}x{})", path.display(), image.width(), image.height());
+            self.cx
+                .update_window(window, |_, window, _| window.remove_window())
+                .unwrap();
+            self.cx.run_until_parked();
+        }
+    }
+
     fn components(&mut self) {
         let dir = self.out.join("components");
         std::fs::create_dir_all(&dir).expect("create the components directory");
@@ -3914,8 +5406,68 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "workflows") {
+            self.settings_workflows_with(false);
+            self.settings_statuses_managed();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-table") {
+            self.settings_table();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-controls") {
+            self.settings_controls();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "keybindings") {
+            self.settings_keybindings();
+            return;
+        }
+
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings") {
             self.settings();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-narrow") {
+            self.settings_narrow();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-terminal") {
+            let handle = self.open();
+            handle
+                .update(&mut self.cx, |w, window, cx| {
+                    w.offscreen_open_settings(crate::views::settings_nav::SettingsPage::Terminal, window, cx)
+                })
+                .unwrap();
+            self.save(handle, "settings-terminal");
+            self.settings_terminal_states();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-properties") {
+            self.settings_properties();
+            self.settings_orchestrator();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "workflow-editor") {
+            self.workflow_editor_frames();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-issues") {
+            self.settings_issues();
+            self.linear_windows();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-docs") {
+            self.settings_docs();
             return;
         }
 

@@ -10,14 +10,21 @@
 //! edits), Save changes (disabled while there are none) and a ⋮ menu with
 //! Edit YAML, Duplicate, Set as default and Delete.
 //!
-//! **The Form** (`4-workflow-form.png`, scrolling): Name, Description and
-//! Initial status; the Statuses table (a drag handle, the status, its Owner
-//! and Agent pickers, its Workspace tags and delete) with Manage project
-//! statuses and Add status; the Transitions (From, To, the actions as chips
-//! with a menu each and a + to add one, Details, delete) with Add
-//! transition; Git (Base branch, Branch name, Merge strategy); Review (the
-//! review mode, and its recipe's fields when it runs the branch);
-//! Automation (Zen settings, Required task fields); and Delete workflow.
+//! **The Form** (`Plans/desktop-settings-redesign.md`, "Workflow editor"):
+//! the Settings scaffold inside, a centered column 960 wide (wider than a
+//! page, for its tables) with no title (the titlebar holds the name), its
+//! sections 40 apart. Details (Name, Description, Initial status, a card of
+//! inline rows); Statuses, on the Settings table (a drag handle, the
+//! status, its Owner and Agent as quiet Selects, its Workspace tags as a
+//! quiet field, Remove on hover) with Manage statuses and Add status;
+//! Transitions, on the table too (From and To as quiet Selects, the actions
+//! as pills with a menu each and a + to add one, Details and Delete on
+//! hover) with Add transition, and under the table any open Details and
+//! Run script; Git (Base branch, Branch name, Merge strategy); Review (the
+//! mode as an option list, and its recipe's fields when it runs the
+//! branch); Automation (Required fields, Zen settings); and a Danger zone
+//! whose Delete workflow asks first. Neither table sorts: their order is
+//! the workflow's.
 //! **The Builder** (`workflow_builder`, `dt-wf-editor-builder`) draws the
 //! same draft as a graph; the editor opens on it.
 //!
@@ -28,7 +35,7 @@
 //! Its editor opens under the row (Edit in the chip's menu, or picking it
 //! from +): the commands one field each, dragged by their handles to
 //! reorder, Add command, Ready check and Ready timeout, Done. Remove clears
-//! all three keys.
+//! all three keys. In the Form it opens under the Transitions table.
 //!
 //! Every field edits a draft ([`EditorState`]) through
 //! `shelbi_state::workflow_config`; nothing is written until Save. Pickers
@@ -43,39 +50,50 @@
 //! draft; a draft edited meanwhile is kept, and its save is refused should
 //! it overwrite the hand edit (the model's check for files changed on disk).
 //!
-//! A transition's **Details** open under its row on every row, empty or
-//! not: the keys the row can't show (`target`, `url`). The button takes the
-//! Select style when the transition sets either.
+//! A transition's **Details** (its row's gear, on hover) open under the
+//! table: the keys the row can't show (`target`, `url`).
 
-use std::sync::Arc;
-use shelbi_app::source::{ProjectHandle, ProjectSource};
 use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
-    deferred, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
-    MouseDownEvent, Pixels, Point, ScrollHandle, SharedString, Stateful, Subscription, Window,
+    canvas, deferred, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
+    KeyDownEvent, MouseDownEvent, Pixels, Point, ScrollHandle, SharedString, Stateful, Subscription, Window,
 };
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
-use shelbi_core::{Owner, StatusCategory, TransitionAction};
+use shelbi_app::settings::workflows::{Edit, WorkflowsState};
+use shelbi_app::source::{ProjectHandle, ProjectSource};
+use shelbi_core::{Owner, TransitionAction};
 use shelbi_state::workflow_config::WorkflowConfig;
 
-use super::workflow_editor_state::{
-    action_label, owner_label, run_delete, run_duplicate, run_save, strategy_label, Change, DetailsForm, EditorState,
-    Field, GitForm, Leave, Mode, ReviewForm, ReviewMode, SaveJob, SaveOutcome, ScriptForm, TextForm, ACTIONS,
-    ADD_COMMAND, DETAILS_TARGET, DETAILS_URL, RUN_HELP, RUN_PLACEHOLDER, RUN_SCRIPT, SCRIPT_READY, SCRIPT_TIMEOUT,
-    STRATEGIES,
+use super::settings_ui::table::{self, action_label as row_label, Body, Cell, Column, Empty, Row, RowAction, Table, TableEvent, TableState};
+use super::settings_ui::{
+    callout, card, confirm_dialog, control_w, footnote as ui_footnote, row_inline, row_stacked, scrim, section,
+    CalloutTone, DialogFocus, Skeleton, CARD_RADIUS, CONFIRM_W, ERROR_ICON, ERROR_ICON_GAP, FOOTNOTE_GAP,
+    LABEL_DESCRIPTION_GAP, PAGE_PAD_BOTTOM, PAGE_PAD_TOP, PAGE_PAD_X, ROW_CONTROL_GAP, ROW_PAD_X, ROW_PAD_Y,
+    ROW_TEXT_MAX_W, SECTION_GAP, SECTION_HEAD_GAP, SECTION_TITLE_DESCRIPTION_GAP, STACK_GAP,
 };
 use super::sidebar;
 use super::workflow_builder::ActionGhost;
 use super::workflow_builder_state::BuilderState;
+use super::workflow_editor_state::{
+    action_label, owner_label, run_delete, run_duplicate, run_save, strategy_label, zen_custom_help, Change,
+    DetailsForm, EditorState, Field, GitForm, Leave, Mode, ReviewForm, ReviewMode, SaveJob, SaveOutcome, ScriptForm,
+    TextForm, ACTIONS, ADD_COMMAND, ALL_STATUSES_ADDED, DESCRIPTION_PLACEHOLDER, DETAILS_TARGET, DETAILS_URL,
+    PARAMS_HELP, REVIEW_FIELDS, RUN_HELP, RUN_PLACEHOLDER, RUN_SCRIPT, SCRIPT_READY, SCRIPT_TIMEOUT,
+    SCRIPT_TIMEOUT_UNIT, STRATEGIES, TAGS_PLACEHOLDER, TRANSITIONS_HELP, ZEN_PROJECT_HELP,
+};
 use super::workflow_graph::Pt;
 use super::workflows_state::category_label;
 use crate::assets::{glyph, glyphs, heroicon, icons, Icon};
 use crate::elements::controls;
+use crate::elements::option_list::{option_list, OptionItem};
 use crate::elements::placed::placed;
+use crate::elements::select::{Leading, Select, SelectEvent, SelectGroup, SelectOption, SelectWidth};
 use crate::elements::window_drag;
 use crate::theme::motion::fill_layer;
-use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
+use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, IconButtonSize, Type, Typography};
 use crate::theme::Theme;
 
 /// The titlebar row (the Header component): 52pt, its content starting
@@ -83,27 +101,43 @@ use crate::theme::Theme;
 pub(super) const TITLEBAR_H: f32 = 52.0;
 /// The Header's toolbar buttons (Back, ⋮).
 const TOOLBAR_BUTTON: f32 = 32.0;
-/// The form's inset in the window and the gap between its sections.
-const INSET: f32 = 32.0;
-const SECTION_GAP: f32 = 24.0;
-/// The identity and Git rows' narrow fields (Name, Initial status, Base
-/// branch, Merge strategy), and the gap between a row's fields.
-const FIELD_W: f32 = 200.0;
-const FIELD_GAP: f32 = 16.0;
-/// Review mode and Zen settings.
-const WIDE_PICKER_W: f32 = 320.0;
-/// The status table's columns (`Workflow Status Row`, 2276:1492).
-const HANDLE_W: f32 = 24.0;
-const STATUS_W: f32 = 264.0;
-const OWNER_W: f32 = 160.0;
-const AGENT_W: f32 = 224.0;
-/// A transition row's From and To pickers, its arrow, and its Details
-/// button's column (`Workflow Transition Row`, 2277:1519).
-const ENDPOINT_W: f32 = 200.0;
-const ARROW_W: f32 = 16.0;
-const DETAILS_W: f32 = 67.0;
-/// A table row's buttons (delete, add an action).
+/// The Form's column: wider than a Settings page (800), for its tables.
+const FORM_MAX_W: f32 = 960.0;
+/// The tables' ids: their debug selectors are `workflow-status-row-<id>`,
+/// `workflow-status-delete-<id>`, `workflow-transition-row-<n>`,
+/// `workflow-transition-details-<n>`, ...
+const STATUS_TABLE: &str = "workflow-status";
+const TRANSITION_TABLE: &str = "workflow-transition";
+/// The Workflow statuses table's fixed columns (Status takes the rest).
+const OWNER_W: f32 = 140.0;
+const AGENT_W: f32 = 180.0;
+const TAGS_W: f32 = 200.0;
+/// The Transitions table's From column (its Select, then the arrow 16
+/// after it) and To column (its Select).
+const FROM_SELECT_W: f32 = 152.0;
+const ARROW_GAP: f32 = 16.0;
+const FROM_W: f32 = FROM_SELECT_W + ARROW_GAP + 16.0;
+const TO_W: f32 = 168.0;
+/// How far a quiet control's value sits in from its edge (a Select's 12,
+/// a field's 8 inside its 1pt edge): a table cell shifts the control out by
+/// it, so the value lines up with the column's heading.
+const SELECT_PAD: f32 = 12.0;
+const FIELD_PAD: f32 = 9.0;
+/// A Run script command's drag handle.
 const ROW_BUTTON: f32 = 24.0;
+/// The cards under the Transitions table (their selectors).
+const DETAILS_CARD: &str = "workflow-details";
+const SCRIPT_CARD: &str = "workflow-script";
+/// The room kept under a card scrolled into view.
+const REVEAL_MARGIN: f32 = 24.0;
+/// The destructive action's words (the ⋮ item, the Danger zone, the
+/// confirm).
+const DELETE_WORKFLOW: &str = "Delete workflow";
+/// A status's Remove, and why the last one can't go.
+const REMOVE_STATUS: &str = "Remove from this workflow";
+const ONLY_STATUS: &str = "A workflow needs at least one status";
+/// Under the Workflow statuses table.
+const STATUSES_FOOTNOTE: &str = "Owner applies when Zen is off. Tags limit which workspaces qualify.";
 /// A menu's width, and its gap under its button.
 pub(super) const MENU_W: f32 = 200.0;
 pub(super) const MENU_GAP: f32 = 6.0;
@@ -123,7 +157,6 @@ pub enum EditorEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Menu {
     More,
-    InitialStatus,
     AddStatus,
     Owner(String),
     Agent(String),
@@ -134,9 +167,6 @@ pub(super) enum Menu {
     /// Transition `.0`'s Run script chip.
     Script(usize),
     AddAction(usize),
-    MergeStrategy,
-    ReviewMode,
-    Zen,
     // The Builder's (`workflow_builder`).
     BuilderAddStatus,
     Zoom,
@@ -150,38 +180,6 @@ pub(super) enum Menu {
     NewAddAction,
     /// The transition inspector's action at `.1` of transition `.0`.
     BuilderAction(usize, usize),
-}
-
-/// A status row being dragged by its handle.
-#[derive(Debug, Clone)]
-pub struct WorkflowStatusDrag {
-    pub id: String,
-    name: SharedString,
-}
-
-/// The row that follows the pointer during a drag.
-struct DragGhost {
-    name: SharedString,
-}
-
-impl Render for DragGhost {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
-        style::popover(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .px(px(12.0))
-                .h(px(32.0))
-                .type_style(Type::Base)
-                .text_color(theme.text_loud),
-            &theme,
-        )
-        .child(heroicon(icons::BARS_2).text_color(theme.icon))
-        .child(self.name.clone())
-    }
 }
 
 /// The open Details panel's fields.
@@ -218,6 +216,20 @@ struct ReviewInputs {
     workdir: Entity<InputState>,
 }
 
+/// A Workflow statuses row's quiet Selects: its Owner and Agent.
+struct StatusSelects {
+    owner: Entity<Select>,
+    agent: Entity<Select>,
+    _subscriptions: [Subscription; 2],
+}
+
+/// A Transitions row's quiet Selects: its From and To.
+struct TransitionSelects {
+    from: Entity<Select>,
+    to: Entity<Select>,
+    _subscriptions: [Subscription; 2],
+}
+
 /// The workflow editor.
 pub struct WorkflowEditor {
     /// The window's project, read through its source.
@@ -238,6 +250,31 @@ pub struct WorkflowEditor {
     pub(super) tags: HashMap<String, (Entity<InputState>, Subscription)>,
     details: Option<Details>,
     pub(super) script: Option<Script>,
+    /// The Form card just opened under the Transitions table (its
+    /// selector), to scroll into view at its next paint ([`WorkflowEditor::reveal_probe`]).
+    reveal: Option<&'static str>,
+    /// The Form's Selects: Initial status, Merge strategy, each status's
+    /// Owner and Agent (by id), each transition's From and To (by index).
+    initial_select: Entity<Select>,
+    strategy_select: Entity<Select>,
+    status_selects: HashMap<String, StatusSelects>,
+    transition_selects: Vec<TransitionSelects>,
+    /// What the Selects last showed, so they're only set again when the
+    /// draft changes under them.
+    selects_shown: Option<String>,
+    /// The Form's two tables.
+    statuses_table: Entity<TableState>,
+    transitions_table: Entity<TableState>,
+    /// The option lists' keyboard focus (Review mode, Zen settings).
+    review_focus: FocusHandle,
+    zen_focus: FocusHandle,
+    /// The skeleton while the workflow loads.
+    loading: Entity<Skeleton>,
+    /// The Delete workflow confirm is up, and the button the keyboard is
+    /// on.
+    confirm_delete: bool,
+    dialog_button: DialogFocus,
+    dialog_focus: FocusHandle,
     pub(super) menu: Option<Menu>,
     /// Where the open menu's button last painted (its own click toggles it).
     menu_anchor: style::Anchor,
@@ -309,6 +346,59 @@ impl WorkflowEditor {
                 }
             }));
         }
+        let initial_select = cx.new(|cx| Select::new("workflow-initial-status-select", cx));
+        let strategy_select = cx.new(|cx| {
+            let mut s = Select::new("workflow-merge-strategy-select", cx);
+            s.set_groups(vec![SelectGroup::new(STRATEGIES.iter().map(|&m| SelectOption::new(strategy_label(m))).collect())], cx);
+            s
+        });
+        subscriptions.push(cx.subscribe_in(&initial_select, window, |this, _, event: &SelectEvent, window, cx| {
+            let SelectEvent::Picked(ix) = *event else { return };
+            let id = this.state.as_ref().and_then(|s| s.workflow().statuses.get(ix)).map(|s| s.id.clone());
+            if let Some(id) = id {
+                this.change(Change::InitialStatus(id), window, cx);
+            }
+        }));
+        subscriptions.push(cx.subscribe_in(&strategy_select, window, |this, _, event: &SelectEvent, window, cx| {
+            let SelectEvent::Picked(ix) = *event else { return };
+            let Some(&merge_strategy) = STRATEGIES.get(ix) else { return };
+            let form = GitForm {
+                base_branch: this.base_branch.read(cx).value().to_string(),
+                branch: this.branch.read(cx).value().to_string(),
+                merge_strategy,
+            };
+            this.change(Change::Git(form), window, cx);
+        }));
+        let statuses_table = cx.new(|cx| TableState::new(STATUS_TABLE, cx));
+        let transitions_table = cx.new(|cx| TableState::new(TRANSITION_TABLE, cx));
+        subscriptions.push(cx.subscribe_in(&statuses_table, window, |this, _, event: &TableEvent, window, cx| {
+            match event {
+                TableEvent::Reordered { dragged, onto } => this.drop_status(dragged, onto, window, cx),
+                TableEvent::Action { row, action: "delete" } | TableEvent::Delete(row)
+                    if this.state.as_ref().is_some_and(|s| s.workflow().statuses.len() > 1) =>
+                {
+                    this.change(Change::RemoveStatus(row.to_string()), window, cx);
+                }
+                _ => {}
+            }
+        }));
+        subscriptions.push(cx.subscribe_in(&transitions_table, window, |this, _, event: &TableEvent, window, cx| {
+            let index = |row: &SharedString| row.parse::<usize>().ok();
+            match event {
+                TableEvent::Action { row, action: "details" } => {
+                    if let Some(i) = index(row) {
+                        this.toggle_details(i, window, cx);
+                    }
+                }
+                TableEvent::Action { row, action: "delete" } | TableEvent::Delete(row) => {
+                    if let Some(i) = index(row) {
+                        this.change(Change::RemoveTransition(i), window, cx);
+                    }
+                }
+                TableEvent::EmptyAction => this.change(Change::AddTransition, window, cx),
+                _ => {}
+            }
+        }));
         let mut editor = WorkflowEditor {
             source: handle.source.clone(),
             handle: handle.clone(),
@@ -323,6 +413,20 @@ impl WorkflowEditor {
             tags: HashMap::new(),
             details: None,
             script: None,
+            reveal: None,
+            initial_select,
+            strategy_select,
+            status_selects: HashMap::new(),
+            transition_selects: Vec::new(),
+            selects_shown: None,
+            statuses_table,
+            transitions_table,
+            review_focus: cx.focus_handle(),
+            zen_focus: cx.focus_handle(),
+            loading: cx.new(Skeleton::new),
+            confirm_delete: false,
+            dialog_button: DialogFocus::Confirm,
+            dialog_focus: cx.focus_handle(),
             menu: None,
             menu_anchor: Default::default(),
             scroll: ScrollHandle::new(),
@@ -567,6 +671,7 @@ impl WorkflowEditor {
             state.mode = mode;
         }
         self.menu = None;
+        self.reveal = None;
         self.sync(false, window, cx);
         cx.notify();
     }
@@ -773,13 +878,60 @@ impl WorkflowEditor {
         .detach();
     }
 
-    /// Delete the workflow (refused while open issues use it) and close.
+    /// Ask before deleting the workflow: the confirm dialog, its Delete
+    /// workflow under the keyboard.
+    fn ask_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        if self.state.as_ref().is_none_or(|s| s.delete_blocked().is_some()) {
+            cx.notify();
+            return;
+        }
+        self.confirm_delete = true;
+        self.dialog_button = DialogFocus::Confirm;
+        window.focus(&self.dialog_focus, cx);
+        cx.notify();
+    }
+
+    fn cancel_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.as_ref().is_some_and(EditorState::busy) {
+            return;
+        }
+        self.confirm_delete = false;
+        window.blur(cx);
+        cx.notify();
+    }
+
+    /// The confirm's keys: Esc cancels, Return presses the button the
+    /// keyboard is on, Tab and the arrows move between the two.
+    fn dialog_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "escape" => self.cancel_delete(window, cx),
+            "enter" => match self.dialog_button {
+                DialogFocus::Confirm => self.delete(window, cx),
+                DialogFocus::Cancel => self.cancel_delete(window, cx),
+            },
+            "tab" | "left" | "right" => {
+                self.dialog_button = match self.dialog_button {
+                    DialogFocus::Confirm => DialogFocus::Cancel,
+                    DialogFocus::Cancel => DialogFocus::Confirm,
+                };
+                cx.notify();
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    /// Delete the workflow (refused while open issues use it) and close; a
+    /// failure closes the confirm and shows over the Form.
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         let Some(state) = self.state.as_mut() else {
             return;
         };
         if state.delete_blocked().is_some() {
+            self.confirm_delete = false;
+            cx.notify();
             return;
         }
         let name = state.name().to_string();
@@ -791,6 +943,7 @@ impl WorkflowEditor {
         cx.spawn_in(window, async move |this, cx| {
             let done = job.await;
             this.update(cx, |this, cx| {
+                this.confirm_delete = false;
                 match done {
                     Ok(()) => cx.emit(EditorEvent::Close),
                     Err(e) => {
@@ -805,6 +958,149 @@ impl WorkflowEditor {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Give the Form's Selects the draft's statuses, agents and picks: made
+    /// for statuses and transitions new to it, dropped for those gone, and
+    /// set only when what they show has changed.
+    fn sync_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(state) = self.state.as_ref() else {
+            return;
+        };
+        let statuses = state.workflow().statuses.clone();
+        let transitions: Vec<(String, String)> = state.transitions().iter().map(|t| (t.from.clone(), t.to.clone())).collect();
+        let agents = state.agents();
+        let initial = state.initial_status().map(|s| s.id.clone());
+        let strategy = state.git_form().merge_strategy;
+        let initial_invalid = state.error_at(&Field::InitialStatus).is_some();
+        let shown = format!("{statuses:?}|{transitions:?}|{agents:?}|{initial:?}|{strategy:?}|{initial_invalid}");
+        if self.selects_shown.as_deref() == Some(shown.as_str()) {
+            return;
+        }
+        self.selects_shown = Some(shown);
+
+        // The statuses as options, each after its board glyph.
+        let status_options: Vec<SelectOption> = statuses
+            .iter()
+            .map(|s| {
+                let category = s.category;
+                SelectOption::new(s.name.clone())
+                    .leading(Leading::Custom(Rc::new(move |theme: &Theme| style::status_icon(category, theme).into_any_element())))
+            })
+            .collect();
+        let position = |id: &str| statuses.iter().position(|s| s.id == id);
+        let pick_status = |select: &Entity<Select>, id: &str, cx: &mut Context<Self>| {
+            let at = position(id);
+            let options = status_options.clone();
+            let missing = at.is_none().then(|| SelectOption::new(id.to_string()));
+            select.update(cx, |s, cx| {
+                s.set_groups(vec![SelectGroup::new(options)], cx);
+                s.set_selected(at, cx);
+                s.set_value(missing, cx);
+            });
+        };
+
+        pick_status(&self.initial_select.clone(), initial.as_deref().unwrap_or_default(), cx);
+        self.initial_select.update(cx, |s, cx| s.set_invalid(initial_invalid, cx));
+        let strategy_at = STRATEGIES.iter().position(|&m| m == strategy);
+        self.strategy_select.update(cx, |s, cx| s.set_selected(strategy_at, cx));
+
+        // Each status's Owner and Agent.
+        self.status_selects.retain(|id, _| statuses.iter().any(|s| &s.id == id));
+        let agent_options: Vec<SelectOption> =
+            agents.iter().map(|a| SelectOption::new(a.clone())).chain([SelectOption::new(table::NONE)]).collect();
+        for s in &statuses {
+            if !self.status_selects.contains_key(&s.id) {
+                let selects = self.status_selects_for(&s.id, window, cx);
+                self.status_selects.insert(s.id.clone(), selects);
+            }
+            let selects = &self.status_selects[&s.id];
+            let owner_at = [Owner::User, Owner::Agent].iter().position(|&o| o == s.owner);
+            let agent_at = match &s.agent {
+                Some(a) => agents.iter().position(|x| x == a),
+                None => Some(agents.len()),
+            };
+            let missing = s.agent.clone().filter(|_| agent_at.is_none()).map(SelectOption::new);
+            let options = agent_options.clone();
+            selects.owner.update(cx, |sel, cx| sel.set_selected(owner_at, cx));
+            selects.agent.update(cx, |sel, cx| {
+                sel.set_groups(vec![SelectGroup::new(options)], cx);
+                sel.set_selected(agent_at, cx);
+                sel.set_value(missing, cx);
+            });
+        }
+
+        // Each transition's From and To.
+        self.transition_selects.truncate(transitions.len());
+        while self.transition_selects.len() < transitions.len() {
+            let selects = self.transition_selects_for(self.transition_selects.len(), window, cx);
+            self.transition_selects.push(selects);
+        }
+        for (selects, (from, to)) in self.transition_selects.iter().zip(&transitions) {
+            let (from_select, to_select) = (selects.from.clone(), selects.to.clone());
+            pick_status(&from_select, from, cx);
+            pick_status(&to_select, to, cx);
+        }
+    }
+
+    /// A quiet Select in a table row (its fill and chevron show while the
+    /// pointer is on row `row` of `table`), as wide as its cell.
+    fn quiet_select(id: String, table: &str, row: &str, cx: &mut Context<Self>) -> Entity<Select> {
+        let group: SharedString = format!("{table}-row-{row}").into();
+        cx.new(|cx| {
+            let mut s = Select::new(id, cx);
+            s.set_quiet(Some(group), cx);
+            s.set_width(SelectWidth::Full, cx);
+            s.set_menu_width(MENU_W, cx);
+            s
+        })
+    }
+
+    /// Status `id`'s Owner and Agent, their picks made through the draft.
+    fn status_selects_for(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> StatusSelects {
+        let owner = Self::quiet_select(format!("workflow-owner-{id}"), STATUS_TABLE, id, cx);
+        owner.update(cx, |s, cx| {
+            s.set_groups(vec![SelectGroup::new([Owner::User, Owner::Agent].iter().map(|&o| SelectOption::new(owner_label(o))).collect())], cx)
+        });
+        let agent = Self::quiet_select(format!("workflow-agent-{id}"), STATUS_TABLE, id, cx);
+        let row = id.to_string();
+        let on_owner = cx.subscribe_in(&owner, window, move |this, _, event: &SelectEvent, window, cx| {
+            let SelectEvent::Picked(ix) = *event else { return };
+            if let Some(&owner) = [Owner::User, Owner::Agent].get(ix) {
+                this.change(Change::Owner { id: row.clone(), owner }, window, cx);
+            }
+        });
+        let row = id.to_string();
+        let on_agent = cx.subscribe_in(&agent, window, move |this, _, event: &SelectEvent, window, cx| {
+            let SelectEvent::Picked(ix) = *event else { return };
+            let agents = this.state.as_ref().map(EditorState::agents).unwrap_or_default();
+            let agent = agents.get(ix).cloned();
+            if agent.is_some() || ix == agents.len() {
+                this.change(Change::Agent { id: row.clone(), agent }, window, cx);
+            }
+        });
+        StatusSelects { owner, agent, _subscriptions: [on_owner, on_agent] }
+    }
+
+    /// Transition `index`'s From and To, their picks made through the draft.
+    fn transition_selects_for(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) -> TransitionSelects {
+        let row = index.to_string();
+        let from = Self::quiet_select(format!("workflow-transition-from-{index}"), TRANSITION_TABLE, &row, cx);
+        let to = Self::quiet_select(format!("workflow-transition-to-{index}"), TRANSITION_TABLE, &row, cx);
+        let status_at = |this: &Self, ix: usize| this.state.as_ref().and_then(|s| s.workflow().statuses.get(ix)).map(|s| s.id.clone());
+        let on_from = cx.subscribe_in(&from, window, move |this, _, event: &SelectEvent, window, cx| {
+            let SelectEvent::Picked(ix) = *event else { return };
+            if let Some(status) = status_at(this, ix) {
+                this.change(Change::From { index, status }, window, cx);
+            }
+        });
+        let on_to = cx.subscribe_in(&to, window, move |this, _, event: &SelectEvent, window, cx| {
+            let SelectEvent::Picked(ix) = *event else { return };
+            if let Some(status) = status_at(this, ix) {
+                this.change(Change::To { index, status }, window, cx);
+            }
+        });
+        TransitionSelects { from, to, _subscriptions: [on_from, on_to] }
     }
 
     /// Open (or close) transition `index`'s Details.
@@ -827,6 +1123,7 @@ impl WorkflowEditor {
             url: url.0,
             _subscriptions: vec![target.1, url.1],
         });
+        self.reveal_in_form(DETAILS_CARD);
         cx.notify();
     }
 
@@ -862,7 +1159,49 @@ impl WorkflowEditor {
             }
         }
         self.script = Some(Script { index, commands, ready: ready.0, timeout: timeout.0, _subscriptions: vec![ready.1, timeout.1] });
+        self.reveal_in_form(SCRIPT_CARD);
         cx.notify();
+    }
+
+    /// Over `card`: at the paint after it opened ([`Self::reveal`]),
+    /// scroll the Form until its bottom (and [`REVEAL_MARGIN`]) shows,
+    /// never so far that its top leaves the view.
+    fn reveal_probe(&self, card: &'static str, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
+        let scroll = self.scroll.clone();
+        canvas(
+            move |bounds, _, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    if this.reveal != Some(card) {
+                        return;
+                    }
+                    this.reveal = None;
+                    let viewport = scroll.bounds();
+                    let below = (bounds.bottom() - viewport.bottom()).as_f32() + REVEAL_MARGIN;
+                    let room = (bounds.top() - viewport.top()).as_f32();
+                    let by = below.min(room);
+                    if by > 0.0 {
+                        let mut offset = scroll.offset();
+                        offset.y = px((offset.y.as_f32() - by).max(-scroll.max_offset().y.as_f32()));
+                        scroll.set_offset(offset);
+                        cx.notify();
+                    }
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// In the Form, scroll `card` (just opened under the Transitions
+    /// table, maybe below the fold) into view at its next paint.
+    fn reveal_in_form(&mut self, card: &'static str) {
+        if self.state.as_ref().is_some_and(|s| s.mode == Mode::Form) {
+            self.reveal = Some(card);
+        }
     }
 
     /// Edit (or, open, Done) in Run script's chip menu.
@@ -939,6 +1278,24 @@ impl WorkflowEditor {
     #[cfg(feature = "visual-check")]
     pub fn offscreen_open_details(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.toggle_details(index, window, cx);
+    }
+
+    /// Open transition `index`'s Run script, as its pill's Edit does.
+    #[cfg(feature = "visual-check")]
+    pub fn offscreen_open_script(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_script(index, false, window, cx);
+    }
+
+    /// Ask to delete the workflow, as Delete workflow does.
+    #[cfg(feature = "visual-check")]
+    pub fn offscreen_ask_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask_delete(window, cx);
+    }
+
+    /// Scroll the form `y` points down from its top.
+    #[cfg(feature = "visual-check")]
+    pub fn offscreen_scroll_to(&mut self, y: f32) {
+        self.scroll.set_offset(gpui::point(px(0.0), px(-y)));
     }
 
     /// Scroll the form to its foot.
@@ -1053,48 +1410,6 @@ impl WorkflowEditor {
 // ---------------------------------------------------------------------------
 // Rendering helpers
 
-/// A section's title: Base semibold, loud.
-pub(super) fn section_title(text: &'static str, theme: &Theme) -> Div {
-    div()
-        .flex_none()
-        .type_style(Type::BaseSemibold)
-        .text_color(theme.text_loud)
-        .child(text)
-}
-
-/// A section's header: its title and count, then its buttons at the right.
-fn section_header(title: &'static str, count: usize, buttons: Vec<AnyElement>, theme: &Theme) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(8.0))
-        .w_full()
-        .child(section_title(title, theme))
-        .child(
-            div()
-                .flex_none()
-                .type_style(Type::Small)
-                .text_color(theme.form_hint)
-                .child(count.to_string()),
-        )
-        .child(div().flex_1())
-        .children(buttons)
-}
-
-/// A field's label over its control, the helper under it (the Labeled
-/// Control component, without its 640pt cap: the form's fields span the
-/// row).
-fn labeled(label: &'static str, control: impl IntoElement, help: Option<SharedString>, theme: &Theme) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(div().type_style(Type::Base).text_color(theme.text_loud).child(label))
-        .child(control)
-        .children(help.map(|h| controls::helper(h, theme)))
-}
-
 /// A small helper or footnote line: Small in `form_hint`.
 pub(super) fn footnote(text: impl Into<SharedString>, theme: &Theme) -> Div {
     div().type_style(Type::Small).text_color(theme.form_hint).child(text.into())
@@ -1112,28 +1427,6 @@ pub(super) fn error_line(selector: String, text: &str, theme: &Theme) -> Div {
 /// A header's button: the Button at Small, with an optional left icon.
 pub(super) fn header_button(id: impl Into<SharedString>, icon: Option<Icon>, label: &'static str, theme: &Theme) -> Stateful<Div> {
     style::content_button(id, ButtonContent::label(label).left(icon), ButtonKind::Secondary, ButtonSize::Small, false, theme)
-}
-
-/// A row's 24pt icon button (delete, add an action): `icon` (18pt) on the
-/// overlay fill.
-pub(super) fn row_button(id: impl Into<SharedString>, icon: Icon, inert: bool, theme: &Theme) -> Stateful<Div> {
-    let id: SharedString = id.into();
-    let selector = id.clone();
-    let d = div()
-        .id(id.clone())
-        .debug_selector(move || selector.to_string())
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .size(px(ROW_BUTTON))
-        .rounded(px(6.0));
-    if inert {
-        d.bg(theme.background).opacity(0.4).child(heroicon(icon).text_color(theme.icon))
-    } else {
-        fill_layer(d.cursor_pointer(), id, px(6.0), [theme.background, theme.background_hover, theme.background_active])
-            .child(heroicon(icon).text_color(theme.icon))
-    }
 }
 
 /// A toolbar button (Back, ⋮): 32pt, 8pt corners, the icon brightening
@@ -1154,23 +1447,6 @@ pub(super) fn toolbar_button(id: &'static str, icon: Icon, theme: &Theme) -> Sta
         .cursor_pointer();
     fill_layer(d, id, radius, [theme.background.opacity(0.0), theme.background_hover, theme.background_active])
         .child(heroicon(icon).text_color(theme.icon).group_hover(id, move |s| s.text_color(loud)))
-}
-
-/// A picker's button: the Button (Small in a row, Base in the form), an
-/// optional status icon, the choice, and a chevron.
-pub(super) fn picker_button(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    icon: Option<StatusCategory>,
-    small: bool,
-    theme: &Theme,
-) -> Stateful<Div> {
-    let size = if small { ButtonSize::Small } else { ButtonSize::Base };
-    let chevron = style::button_colors(ButtonKind::Secondary, theme).icon;
-    style::button_base(id, ButtonKind::Secondary, size, false, theme)
-        .children(icon.map(|c| style::left_slot(size, style::status_icon(c, theme))))
-        .child(div().flex_1().min_w_0().truncate().child(label.into()))
-        .child(style::dropdown_slot(size, chevron))
 }
 
 /// A popup menu's panel: it scrolls when [`placed`] caps it.
@@ -1286,7 +1562,7 @@ pub(super) fn text_field(
     window: &Window,
     cx: &App,
 ) -> Div {
-    field(input, selector, placeholder, invalid, false, cx.global::<Theme>(), window, cx)
+    field(input, selector, placeholder, invalid, cx.global::<Theme>(), window, cx)
 }
 
 /// [`text_field`] in a dialog: drawn from the opaque theme, as the dialog
@@ -1299,20 +1575,7 @@ pub(super) fn dialog_text_field(
     window: &Window,
     cx: &App,
 ) -> Div {
-    field(input, selector, placeholder, invalid, false, &cx.global::<Theme>().opaque(), window, cx)
-}
-
-/// [`text_field`] whose text can be selected and copied but not changed.
-/// `theme` is the one the field's surface paints from (a dialog's opaque
-/// one, [`dialog_text_field`]).
-pub(super) fn readonly_field(
-    input: &Entity<InputState>,
-    selector: impl Into<SharedString>,
-    theme: &Theme,
-    window: &Window,
-    cx: &App,
-) -> Div {
-    field(input, selector, None, false, true, theme, window, cx)
+    field(input, selector, placeholder, invalid, &cx.global::<Theme>().opaque(), window, cx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1321,7 +1584,6 @@ fn field(
     selector: impl Into<SharedString>,
     placeholder: Option<SharedString>,
     invalid: bool,
-    readonly: bool,
     theme: &Theme,
     window: &Window,
     cx: &App,
@@ -1338,7 +1600,6 @@ fn field(
         .child(
             Input::new(input)
                 .appearance(false)
-                .readonly(readonly)
                 .h_full()
                 .px_0()
                 .type_style(Type::Base)
@@ -1390,42 +1651,6 @@ pub(super) fn discard_link(id: &'static str, theme: &Theme) -> Stateful<Div> {
         .child("Discard changes")
 }
 
-/// A dialog over the editor (the leave prompt, a confirm): `title`, `body`
-/// and its `buttons` at the right, on the scrim.
-pub(super) fn dialog_overlay(
-    id: &'static str,
-    title: impl Into<SharedString>,
-    body: impl Into<SharedString>,
-    buttons: Vec<AnyElement>,
-    theme: &Theme,
-) -> Div {
-    let panel = style::dialog(
-        div()
-            .id(id)
-            .debug_selector(move || id.into())
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .w(px(PROMPT_W))
-            .p(px(16.0))
-            .occlude(),
-        theme,
-    )
-    .child(div().type_style(Type::BaseSemibold).text_color(theme.text_loud).child(title.into()))
-    .child(footnote(body, theme))
-    .child(div().flex().flex_row().justify_end().gap(px(8.0)).pt(px(8.0)).children(buttons));
-    div()
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(theme.scrim)
-        .child(panel)
-}
-
 impl WorkflowEditor {
     /// `button` with `menu`'s items floating under it while it's open.
     pub(super) fn dropdown(
@@ -1454,7 +1679,8 @@ impl WorkflowEditor {
         )
     }
 
-    /// [`text_field`].
+    /// A text field with the Settings field treatment, filling its row (the
+    /// Builder's inspector).
     pub(super) fn text_field(
         &self,
         input: &Entity<InputState>,
@@ -1464,27 +1690,50 @@ impl WorkflowEditor {
         window: &Window,
         cx: &App,
     ) -> Div {
-        text_field(input, selector, placeholder, invalid, window, cx)
+        let placeholder = placeholder.unwrap_or_default();
+        self.settings_field(input, selector, Some(placeholder.as_ref()), invalid, false, window, cx)
+    }
+
+    /// A Settings text field over `input`: the field treatment (the
+    /// `toolbar` tint, a 1px `input_border` edge, the focus ring), its
+    /// `placeholder` while empty, the `error` edge when `invalid`, and the
+    /// terminal face when its value is code (`mono`: branches, commands).
+    /// It fills its parent; a row sets its width.
+    #[allow(clippy::too_many_arguments)]
+    fn settings_field(
+        &self,
+        input: &Entity<InputState>,
+        selector: impl Into<SharedString>,
+        placeholder: Option<&str>,
+        invalid: bool,
+        mono: bool,
+        window: &Window,
+        cx: &App,
+    ) -> Div {
+        let theme = cx.global::<Theme>();
+        let focused = input.read(cx).focus_handle(cx).is_focused(window);
+        let content = placeholder_input(input, placeholder.unwrap_or_default(), mono, theme, cx);
+        let selector: SharedString = selector.into();
+        let field = if invalid {
+            controls::invalid_field(content, focused, theme)
+        } else {
+            controls::field(content, focused, theme)
+        };
+        field.debug_selector(move || selector.to_string()).w_full().min_w_0()
     }
 }
 
 impl Render for WorkflowEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
+        self.sync_selects(window, cx);
         let body = match self.state.as_ref() {
-            None => div()
-                .flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .type_style(Type::Small)
-                .text_color(theme.form_hint)
-                .child(self.load_error.clone().unwrap_or_else(|| "Loading…".into()))
-                .into_any_element(),
+            None => self.render_loading(&theme).into_any_element(),
             Some(state) if state.mode == Mode::Builder => self.render_builder(&theme, window, cx).into_any_element(),
             Some(_) => self.render_form(&theme, window, cx).into_any_element(),
         };
-        let prompt = self.state.as_ref().and_then(EditorState::prompt).map(|_| self.render_prompt(&theme, cx));
+        let prompt = self.state.as_ref().and_then(EditorState::prompt).map(|_| self.render_prompt(&theme, cx).into_any_element());
+        let confirm = self.confirm_delete.then(|| self.render_confirm(&theme, cx).into_any_element());
         div()
             .id("workflow-editor")
             .debug_selector(|| "workflow-editor".into())
@@ -1496,13 +1745,18 @@ impl Render for WorkflowEditor {
             .type_style(Type::Base)
             .text_color(theme.foreground)
             // Esc anywhere in the editor, a field's included, goes Back.
-            .capture_action(cx.listener(|this, _: &Escape, _, cx| {
-                this.back(cx);
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.confirm_delete {
+                    this.cancel_delete(window, cx);
+                } else {
+                    this.back(cx);
+                }
                 cx.stop_propagation();
             }))
             .child(self.render_titlebar(&theme, cx))
             .child(body)
             .children(prompt)
+            .children(confirm)
     }
 }
 
@@ -1633,8 +1887,9 @@ impl WorkflowEditor {
             )
     }
 
-    /// The ⋮ menu: Edit YAML, Duplicate, Set as default, Delete (disabled,
-    /// with the reason, for the default and the only workflow).
+    /// The ⋮ menu: Edit YAML, Duplicate, Set as default, then Delete
+    /// workflow under a rule (disabled, with the reason, for the default
+    /// and the only workflow; confirmed in a dialog otherwise).
     fn more_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let theme = *cx.global::<Theme>();
         let Some(state) = self.state.as_ref() else {
@@ -1674,13 +1929,13 @@ impl WorkflowEditor {
             ))
         };
         let blocked = state.delete_blocked();
-        let delete = menu_item("workflow-editor-delete", "Delete", false, &theme).text_color(theme.error);
+        let delete = menu_item("workflow-editor-delete", DELETE_WORKFLOW, false, &theme).text_color(theme.error);
         let delete = if blocked.is_some() {
             inert(delete, blocked)
         } else {
             delete.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 cx.stop_propagation();
-                this.delete(window, cx)
+                this.ask_delete(window, cx)
             }))
         };
         vec![
@@ -1692,453 +1947,255 @@ impl WorkflowEditor {
         ]
     }
 
-    /// The Form, scrolling under the titlebar.
-    fn render_form(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = self.state.as_ref().expect("the form draws a loaded workflow");
-        let banner = state
-            .error_at(&Field::Save)
-            .map(|e| error_line("workflow-editor-error".into(), e, theme).into_any_element())
-            .or_else(|| {
-                state.notice().map(|n| {
-                    div()
-                        .debug_selector(|| "workflow-editor-notice".into())
-                        .type_style(Type::XSmall)
-                        .text_color(theme.form_hint)
-                        .child(n.to_string())
-                        .into_any_element()
-                })
-            });
-        div()
-            .id("workflow-form")
-            .debug_selector(|| "workflow-form".into())
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(SECTION_GAP))
-                    .p(px(INSET))
-                    .children(banner)
-                    .child(self.render_identity(theme, window, cx))
-                    .child(self.render_statuses(theme, window, cx))
-                    .child(self.render_transitions(theme, window, cx))
-                    .child(div().h(px(1.0)).w_full().bg(theme.divider_strong))
-                    .child(self.render_git(theme, window, cx))
-                    .child(self.render_review(theme, window, cx))
-                    .child(self.render_automation(theme, window, cx))
-                    .child(self.render_management(theme, cx)),
-            )
+    /// Before the workflow has loaded: the skeleton (after its delay), or
+    /// why it couldn't be read.
+    fn render_loading(&self, theme: &Theme) -> impl IntoElement {
+        let content = match &self.load_error {
+            Some(e) => callout("workflow-editor-load-error", CalloutTone::Error, e.clone(), theme).into_any_element(),
+            None => card("workflow-editor-loading", theme).child(self.loading.clone()).into_any_element(),
+        };
+        form_column(div().id("workflow-form-loading"), None, vec![content])
     }
 
-    /// Name, Description and Initial status.
-    fn render_identity(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// The Form, scrolling under the titlebar: a centered 960 column of
+    /// sections 40 apart (Details, Statuses, Transitions, Git, Review,
+    /// Automation, Danger zone), any callout over them.
+    fn render_form(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = self.state.as_ref().expect("the form draws a loaded workflow");
+        let error = state
+            .error_at(&Field::Save)
+            .map(|e| callout("workflow-editor-error", CalloutTone::Error, e.to_string(), theme).into_any_element());
+        let notice = state
+            .notice()
+            .map(|n| callout("workflow-editor-notice", CalloutTone::Warning, n.to_string(), theme).into_any_element());
+        let sections: Vec<AnyElement> = error
+            .into_iter()
+            .chain(notice)
+            .chain([
+                self.render_details(theme, window, cx).into_any_element(),
+                self.render_statuses(theme, window, cx).into_any_element(),
+                self.render_transitions(theme, window, cx).into_any_element(),
+                self.render_git(theme, window, cx).into_any_element(),
+                self.render_review(theme, window, cx).into_any_element(),
+                self.render_automation(theme, window, cx).into_any_element(),
+                self.render_danger(theme, cx).into_any_element(),
+            ])
+            .collect();
+        form_column(div().id("workflow-form").debug_selector(|| "workflow-form".into()), Some(&self.scroll), sections)
+    }
+
+    /// Details: Name, Description and Initial status.
+    fn render_details(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.as_ref().expect("loaded");
-        let initial = state.initial_status().cloned();
+        let name_error = state.error_at(&Field::Name);
+        let name = self
+            .settings_field(&self.name, "workflow-name-field", None, name_error.is_some(), false, window, cx)
+            .w(px(control_w::TEXT));
+        let description = self
+            .settings_field(&self.description, "workflow-description-field", Some(DESCRIPTION_PLACEHOLDER), false, false, window, cx)
+            .w(px(control_w::TEXT));
+        section("settings-workflow-details", theme).title("Details").child(
+            card("settings-workflow-details-card", theme)
+                .child(row_inline("workflow-name", "Name", theme).control(name).error(name_error))
+                .child(
+                    row_inline("workflow-description", "Description", theme)
+                        .control(description)
+                        .error(state.error_at(&Field::Description)),
+                )
+                .child(
+                    row_inline("workflow-initial-status", "Initial status", theme)
+                        .control(self.initial_select.clone())
+                        .error(state.error_at(&Field::InitialStatus)),
+                ),
+        )
+    }
+
+    /// The Statuses section: its head (the count, Manage statuses, Add
+    /// status), the table, the footnote.
+    fn render_statuses(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = self.state.as_ref().expect("loaded");
         let statuses = state.workflow().statuses.clone();
-        let picker = self.dropdown(
-            Menu::InitialStatus,
-            "workflow-initial-status-menu",
-            picker_button(
-                "workflow-initial-status",
-                initial.as_ref().map(|s| s.name.clone()).unwrap_or_default(),
-                initial.as_ref().map(|s| s.category),
-                false,
-                theme,
-            )
-            .w(px(FIELD_W)),
+        let manage = header_button("workflow-manage-statuses", None, "Manage statuses", theme).on_click(
+            cx.listener(|this, _: &ClickEvent, window, cx| this.leave(Leave::ManageStatuses, Some(window), cx)),
+        );
+        let addable = state.addable_statuses();
+        let add = self.dropdown(
+            Menu::AddStatus,
+            "workflow-add-status-menu",
+            header_button("workflow-add-status", Some(icons::PLUS), "Add status", theme),
             |cx| {
                 let theme = *cx.global::<Theme>();
-                statuses
+                if addable.is_empty() {
+                    // Nothing left to add: say so.
+                    return vec![div()
+                        .debug_selector(|| "workflow-add-status-none".into())
+                        .px_2()
+                        .py(px(6.0))
+                        .type_style(Type::Small)
+                        .text_color(theme.muted)
+                        .child(ALL_STATUSES_ADDED)
+                        .into_any_element()];
+                }
+                addable
                     .iter()
                     .map(|s| {
                         let id = s.id.clone();
-                        style::menu_row(format!("workflow-initial-status-{id}"), initial.as_ref().is_some_and(|i| i.id == id), &theme)
+                        style::menu_row(format!("workflow-add-status-{id}"), false, &theme)
                             .child(style::status_icon(s.category, &theme))
                             .child(s.name.clone())
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.change(Change::InitialStatus(id.clone()), window, cx)
+                                this.change(Change::AddStatus(id.clone()), window, cx)
                             }))
                             .into_any_element()
                     })
                     .collect()
             },
-            FIELD_W,
+            MENU_W + 40.0,
             cx,
         );
-        let name_error = state.error_at(&Field::Name);
-        let field_error = |field: Field, selector: &'static str| {
-            state.error_at(&field).map(|e| error_line(selector.into(), e, theme))
-        };
-        div()
-            .flex()
-            .flex_row()
-            .items_start()
-            .gap(px(FIELD_GAP))
-            .w_full()
-            .child(
-                labeled(
-                    "Name",
-                    self.text_field(&self.name, "workflow-name", None, name_error.is_some(), window, cx),
-                    None,
-                    theme,
-                )
-                .w(px(FIELD_W))
-                .flex_none()
-                .children(name_error.map(|e| error_line("workflow-name-error".into(), e, theme))),
-            )
-            .child(
-                labeled(
-                    "Description",
-                    self.text_field(&self.description, "workflow-description", Some("What this workflow is for".into()), false, window, cx),
-                    None,
-                    theme,
-                )
-                .flex_1()
-                .min_w_0()
-                .children(field_error(Field::Description, "workflow-description-error")),
-            )
-            .child(
-                labeled("Initial status", picker, None, theme)
-                    .w(px(FIELD_W))
-                    .flex_none()
-                    .children(field_error(Field::InitialStatus, "workflow-initial-status-error")),
-            )
-    }
-
-    /// The Statuses section: its header, the table, the footnote.
-    fn render_statuses(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let state = self.state.as_ref().expect("loaded");
-        let statuses = state.workflow().statuses.clone();
-        let manage = header_button("workflow-manage-statuses", None, "Manage project statuses", theme).on_click(
-            cx.listener(|this, _: &ClickEvent, window, cx| this.leave(Leave::ManageStatuses, Some(window), cx)),
-        );
-        let addable = state.addable_statuses();
-        let add = self
-            .dropdown(
-                Menu::AddStatus,
-                "workflow-add-status-menu",
-                header_button("workflow-add-status", Some(icons::PLUS), "Add status", theme),
-                |cx| {
-                    let theme = *cx.global::<Theme>();
-                    if addable.is_empty() {
-                        // Nothing left to add: say so, and where new ones come from.
-                        return vec![div()
-                            .debug_selector(|| "workflow-add-status-none".into())
-                            .px_2()
-                            .py(px(6.0))
-                            .type_style(Type::Small)
-                            .text_color(theme.form_hint)
-                            .child("Every project status is in this workflow. Manage project statuses adds more.")
-                            .into_any_element()];
-                    }
-                    addable
-                        .iter()
-                        .map(|s| {
-                            let id = s.id.clone();
-                            style::menu_row(format!("workflow-add-status-{id}"), false, &theme)
-                                .child(style::status_icon(s.category, &theme))
-                                .child(s.name.clone())
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    this.change(Change::AddStatus(id.clone()), window, cx)
-                                }))
-                                .into_any_element()
-                        })
-                        .collect()
-                },
-                MENU_W + 40.0,
-                cx,
-            )
-            .into_any_element();
-        let headings = div()
-            .flex()
-            .flex_row()
-            .gap(px(12.0))
-            .px(px(8.0))
-            .py(px(4.0))
-            .type_style(Type::XSmall)
-            .text_color(theme.form_hint)
-            .child(div().w(px(HANDLE_W)).flex_none())
-            .child(div().w(px(STATUS_W)).flex_none().child("Status"))
-            .child(div().w(px(OWNER_W)).flex_none().child("Owner"))
-            .child(div().w(px(AGENT_W)).flex_none().child("Agent"))
-            .child(div().flex_1().min_w_0().child("Workspace tags"))
-            .child(div().w(px(ROW_BUTTON)).flex_none());
-        let rows: Vec<AnyElement> = statuses
+        let only = statuses.len() <= 1;
+        let rows: Vec<Row> = statuses
             .iter()
-            .map(|s| self.render_status_row(s, statuses.len(), theme, window, cx))
-            .collect();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .w_full()
-            .child(section_header(
-                "Statuses",
-                statuses.len(),
-                vec![manage.into_any_element(), add],
-                theme,
-            ))
-            .children(state.error_at(&Field::Statuses).map(|e| error_line("workflow-statuses-error".into(), e, theme)))
-            .child(
-                div()
-                    .debug_selector(|| "workflow-statuses-table".into())
-                    .flex()
-                    .flex_col()
-                    .w_full()
-                    .rounded(px(6.0))
-                    .border_1()
-                    .border_color(theme.input_border)
-                    .child(headings)
-                    .child(div().h(px(1.0)).bg(theme.divider_strong))
-                    .children(rows),
-            )
-            .child(footnote(
-                "Owner applies when Zen is off. Agent selects automation; tags limit eligible workspaces.",
-                theme,
-            ))
-    }
-
-    fn render_status_row(
-        &self,
-        s: &shelbi_core::WorkflowStatus,
-        count: usize,
-        theme: &Theme,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let state = self.state.as_ref().expect("loaded");
-        let id = s.id.clone();
-        let handle = {
-            let drag = WorkflowStatusDrag {
-                id: id.clone(),
-                name: s.name.clone().into(),
-            };
-            div()
-                .id(SharedString::from(format!("workflow-status-handle-{id}")))
-                .debug_selector({
-                    let id = id.clone();
-                    move || format!("workflow-status-handle-{id}")
-                })
-                .flex()
-                .flex_none()
-                .justify_center()
-                .w(px(HANDLE_W - 4.0))
-                .cursor_grab()
-                .child(heroicon(icons::BARS_2).text_color(theme.icon))
-                .on_drag(drag, |drag: &WorkflowStatusDrag, _offset, _window, cx: &mut App| {
-                    let name = drag.name.clone();
-                    cx.new(|_| DragGhost { name })
-                })
-        };
-        let identity = div()
-            .flex()
-            .flex_row()
-            .flex_none()
-            .items_center()
-            .gap(px(8.0))
-            .w(px(STATUS_W))
-            .child(status_icon(s.category, theme))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(2.0))
-                    .child(div().truncate().type_style(Type::BaseMedium).text_color(theme.text_loud).child(s.name.clone()))
-                    .child(div().truncate().type_style(Type::XSmall).text_color(theme.form_hint).child(category_label(s.category))),
-            );
-        let owner = {
-            let current = s.owner;
-            let row = id.clone();
-            self.dropdown(
-                Menu::Owner(id.clone()),
-                "workflow-owner-menu",
-                picker_button(format!("workflow-owner-{id}"), owner_label(current), None, true, theme).w(px(OWNER_W)),
-                move |cx| {
-                    let theme = *cx.global::<Theme>();
-                    [Owner::User, Owner::Agent]
-                        .into_iter()
-                        .map(|o| {
-                            let row = row.clone();
-                            menu_item(format!("workflow-owner-{row}-{}", owner_label(o).to_lowercase()), owner_label(o), o == current, &theme)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    this.change(Change::Owner { id: row.clone(), owner: o }, window, cx)
-                                }))
-                                .into_any_element()
-                        })
-                        .collect()
-                },
-                OWNER_W,
-                cx,
-            )
-        };
-        let agent = {
-            let current = s.agent.clone();
-            let row = id.clone();
-            let agents = state.agents();
-            self.dropdown(
-                Menu::Agent(id.clone()),
-                "workflow-agent-menu",
-                picker_button(format!("workflow-agent-{id}"), current.clone().unwrap_or_else(|| "None".into()), None, true, theme)
-                    .w(px(AGENT_W)),
-                move |cx| {
-                    let theme = *cx.global::<Theme>();
-                    agents
-                        .into_iter()
-                        .map(Some)
-                        .chain([None])
-                        .map(|a| {
-                            let row = row.clone();
-                            let key = a.clone().unwrap_or_else(|| "none".into());
-                            let label = a.clone().unwrap_or_else(|| "None".into());
-                            menu_item(format!("workflow-agent-{row}-{key}"), label, a == current, &theme)
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    this.change(Change::Agent { id: row.clone(), agent: a.clone() }, window, cx)
-                                }))
-                                .into_any_element()
-                        })
-                        .collect()
-                },
-                AGENT_W,
-                cx,
-            )
-        };
-        let tags = self
-            .tags
-            .get(&id)
-            .map(|(input, _)| {
-                self.text_field(input, format!("workflow-tags-{id}"), Some("Any workspace".into()), false, window, cx)
-                    .flex_1()
-            });
-        let delete = {
-            let only = count <= 1;
-            let button = row_button(format!("workflow-status-delete-{id}"), icons::TRASH_BUTTON, only, theme);
-            if only {
-                button.tooltip(style::tooltip("A workflow needs at least one status"))
-            } else {
-                let id = id.clone();
-                button
-                    .tooltip(style::tooltip("Remove from this workflow"))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.change(Change::RemoveStatus(id.clone()), window, cx)
-                    }))
-            }
-        };
-        let onto = id.clone();
-        let hover = *theme;
-        let row = div()
-            .id(SharedString::from(format!("workflow-status-row-{id}")))
-            .debug_selector({
-                let id = id.clone();
-                move || format!("workflow-status-row-{id}")
+            .map(|s| {
+                let id = s.id.clone();
+                let group: SharedString = format!("{STATUS_TABLE}-row-{id}").into();
+                let selects = self.status_selects.get(&id);
+                let control = |select: Option<&Entity<Select>>, text: String| match select {
+                    Some(select) => Cell::Element { element: flush(select.clone(), SELECT_PAD).into_any_element(), text: text.into() },
+                    None => Cell::text(text),
+                };
+                let tags = match self.tags.get(&id) {
+                    Some((input, _)) => Cell::Element {
+                        element: flush(
+                            quiet_field(input, format!("workflow-tags-{id}"), TAGS_PLACEHOLDER, &group, theme, window, cx),
+                            FIELD_PAD,
+                        )
+                        .into_any_element(),
+                        text: s.tags.join(", ").into(),
+                    },
+                    None => Cell::Empty,
+                };
+                let cells = vec![
+                    Cell::Element {
+                        element: status_cell(s, state.error_at(&Field::Status(id.clone())), theme).into_any_element(),
+                        text: s.name.clone().into(),
+                    },
+                    control(selects.map(|s| &s.owner), owner_label(s.owner).to_string()),
+                    control(selects.map(|s| &s.agent), s.agent.clone().unwrap_or_else(|| table::NONE.into())),
+                    tags,
+                ];
+                let tooltip = if only { ONLY_STATUS } else { REMOVE_STATUS };
+                Row::new(id.clone(), cells)
+                    .inert()
+                    .deletes(!only)
+                    .actions(vec![RowAction::new("delete", icons::TRASH_BUTTON, tooltip, row_label("Remove", &s.name))])
             })
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(12.0))
-            .p(px(12.0))
-            .drag_over::<WorkflowStatusDrag>(move |st, _, _, _| st.bg(hover.background))
-            .on_drop(cx.listener(move |this, drag: &WorkflowStatusDrag, window, cx| {
-                this.drop_status(&drag.id, &onto, window, cx)
-            }))
-            .child(handle)
-            .child(identity)
-            .child(owner)
-            .child(agent)
-            .children(tags)
-            .child(delete);
-        let error = state
-            .error_at(&Field::Status(id.clone()))
-            .map(|e| error_line(format!("workflow-status-error-{id}"), e, theme).px(px(12.0)).pb(px(10.0)));
-        div().flex().flex_col().child(row).children(error).into_any_element()
+            .collect();
+        let columns = vec![
+            Column::name("status", "Status"),
+            Column::fixed("owner", "Owner", OWNER_W),
+            Column::fixed("agent", "Agent", AGENT_W),
+            Column::fixed("tags", "Workspace tags", TAGS_W),
+        ];
+        let table = Table::new(&self.statuses_table, columns).rows(rows).reorder(true).two_line();
+        let content = state
+            .error_at(&Field::Statuses)
+            .map(|e| error_line_row("workflow-statuses-error", e, theme).into_any_element())
+            .into_iter()
+            .chain([div().debug_selector(|| "workflow-statuses-table".into()).w_full().child(table).into_any_element()])
+            .collect();
+        counted_section(
+            "workflow-statuses",
+            "Statuses",
+            statuses.len(),
+            None,
+            vec![manage.into_any_element(), add.into_any_element()],
+            content,
+            Some(STATUSES_FOOTNOTE),
+            theme,
+        )
     }
 
-    /// The Transitions section.
-    fn render_transitions(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// The Transitions section: its head, the table, and under it any
+    /// row's error, Details and Run script.
+    fn render_transitions(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.as_ref().expect("loaded");
         let count = state.transitions().len();
         let add = header_button("workflow-add-transition", Some(icons::PLUS), "Add transition", theme).on_click(
             cx.listener(|this, _: &ClickEvent, window, cx| this.change(Change::AddTransition, window, cx)),
         );
-        let headings = div()
-            .flex()
-            .flex_row()
-            .gap(px(12.0))
-            .px(px(8.0))
-            .type_style(Type::XSmall)
-            .text_color(theme.form_hint)
-            .child(div().w(px(ENDPOINT_W)).flex_none().child("From"))
-            .child(div().w(px(ARROW_W)).flex_none())
-            .child(div().w(px(ENDPOINT_W)).flex_none().child("To"))
-            .child(div().flex_1().min_w_0().child("Actions"))
-            .child(div().w(px(DETAILS_W)).flex_none())
-            .child(div().w(px(ROW_BUTTON)).flex_none());
-        let rows: Vec<AnyElement> = (0..count).map(|i| self.render_transition_row(i, theme, window, cx)).collect();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .w_full()
-            .child(section_header("Transitions", count, vec![add.into_any_element()], theme))
-            .child(footnote(
-                "Run these actions in order when a task moves between statuses. Other moves have no actions.",
-                theme,
-            ))
-            .children(state.error_at(&Field::Transitions).map(|e| error_line("workflow-transitions-error".into(), e, theme)))
-            .when(count > 0, |d| d.child(headings))
-            .child(div().debug_selector(|| "workflow-transitions".into()).flex().flex_col().w_full().children(rows))
+        let columns = vec![
+            Column::fixed("from", "From", FROM_W),
+            Column::fixed("to", "To", TO_W),
+            Column::name("actions", "Actions"),
+        ];
+        let rows: Vec<Row> = (0..count).map(|i| self.transition_row(i, theme, cx)).collect();
+        let table = Table::new(&self.transitions_table, columns);
+        let table = if count == 0 {
+            table.body(Body::Empty(Empty {
+                icon: icons::ARROWS_RIGHT_LEFT,
+                title: "No transitions".into(),
+                hint: "Moves between statuses run no actions until you add one.".into(),
+                action: Some((icons::PLUS, "Add transition".into())),
+            }))
+        } else {
+            table.rows(rows)
+        };
+        let name = |id: &str| state.status(id).map(|s| s.name.clone()).unwrap_or_else(|| id.to_string());
+        let errors: Vec<AnyElement> = state
+            .transitions()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, t)| {
+                state.error_at(&Field::Transition(i)).map(|e| {
+                    let text = format!("{} → {}: {e}", name(&t.from), name(&t.to));
+                    error_line_row(&format!("workflow-transition-error-{i}"), &text, theme).into_any_element()
+                })
+            })
+            .collect();
+        let details = self.details.as_ref().map(|d| self.render_details_panel(d, theme, window, cx));
+        let script = self.script.as_ref().map(|s| self.render_script(s, false, theme, window, cx));
+        let content = state
+            .error_at(&Field::Transitions)
+            .map(|e| error_line_row("workflow-transitions-error", e, theme).into_any_element())
+            .into_iter()
+            .chain([div().debug_selector(|| "workflow-transitions".into()).w_full().child(table).into_any_element()])
+            .chain(errors)
+            .chain(details)
+            .chain(script)
+            .collect();
+        counted_section(
+            "workflow-transitions-section",
+            "Transitions",
+            count,
+            Some(TRANSITIONS_HELP),
+            vec![add.into_any_element()],
+            content,
+            None,
+            theme,
+        )
     }
 
-    fn render_transition_row(&self, index: usize, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// Transition `index`'s row: From → To, its actions as pills (each a
+    /// menu) and the + to add one; Details and Delete on hover.
+    fn transition_row(&self, index: usize, theme: &Theme, cx: &mut Context<Self>) -> Row {
         let state = self.state.as_ref().expect("loaded");
         let t = state.transitions()[index].clone();
-        let statuses = state.workflow().statuses.clone();
-        let endpoint = |menu: Menu, which: &'static str, current: String, cx: &mut Context<Self>| {
-            let status = statuses.iter().find(|s| s.id == current).cloned();
-            let list = statuses.clone();
-            let make = menu.clone();
-            self.dropdown(
-                menu,
-                "workflow-transition-status-menu",
-                picker_button(
-                    format!("workflow-transition-{which}-{index}"),
-                    status.as_ref().map(|s| s.name.clone()).unwrap_or(current.clone()),
-                    status.as_ref().map(|s| s.category),
-                    true,
-                    theme,
-                )
-                .w(px(ENDPOINT_W)),
-                move |cx| {
-                    let theme = *cx.global::<Theme>();
-                    list.iter()
-                        .map(|s| {
-                            let id = s.id.clone();
-                            let make = make.clone();
-                            style::menu_row(format!("workflow-transition-{which}-{index}-{id}"), s.id == current, &theme)
-                                .child(style::status_icon(s.category, &theme))
-                                .child(s.name.clone())
-                                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                    let change = match make {
-                                        Menu::From(index) => Change::From { index, status: id.clone() },
-                                        _ => Change::To { index, status: id.clone() },
-                                    };
-                                    this.change(change, window, cx)
-                                }))
-                                .into_any_element()
-                        })
-                        .collect()
-                },
-                ENDPOINT_W,
-                cx,
-            )
+        let name = |id: &str| state.status(id).map(|s| s.name.clone()).unwrap_or_else(|| id.to_string());
+        let selects = self.transition_selects.get(index);
+        let endpoint = |select: Option<&Entity<Select>>, text: String| match select {
+            Some(select) => flush(select.clone(), SELECT_PAD).into_any_element(),
+            None => div().child(text).into_any_element(),
         };
-        let from = endpoint(Menu::From(index), "from", t.from.clone(), cx);
-        let to = endpoint(Menu::To(index), "to", t.to.clone(), cx);
-        let chips: Vec<AnyElement> = t
+        let from = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(ARROW_GAP))
+            .child(div().flex_none().w(px(FROM_SELECT_W)).child(endpoint(selects.map(|s| &s.from), name(&t.from))))
+            .child(heroicon(icons::ARROW_RIGHT_BUTTON).size(px(16.0)).text_color(theme.icon));
+        let to = div().w(px(TO_W)).child(endpoint(selects.map(|s| &s.to), name(&t.to)));
+        let pills: Vec<AnyElement> = t
             .actions
             .iter()
             .enumerate()
@@ -2152,7 +2209,7 @@ impl WorkflowEditor {
             self.dropdown(
                 Menu::AddAction(index),
                 "workflow-add-action-menu",
-                row_button(format!("workflow-add-action-{index}"), icons::PLUS_BUTTON, false, theme)
+                style::icon_button(format!("workflow-add-action-{index}"), icons::PLUS_BUTTON, IconButtonSize::Small, false, theme)
                     .tooltip(style::tooltip("Add an action")),
                 move |cx| {
                     let theme = *cx.global::<Theme>();
@@ -2179,77 +2236,38 @@ impl WorkflowEditor {
                 cx,
             )
         });
-        let open = self.details.as_ref().is_some_and(|d| d.index == index);
-        let kind = if open || state.has_details(index) { ButtonKind::Select } else { ButtonKind::Secondary };
-        let details = style::button(format!("workflow-transition-details-{index}"), "Details", kind, ButtonSize::Small, false, theme)
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.toggle_details(index, window, cx)));
-        let delete = row_button(format!("workflow-transition-delete-{index}"), icons::TRASH_BUTTON, false, theme)
-            .tooltip(style::tooltip("Delete transition"))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.change(Change::RemoveTransition(index), window, cx)));
-        let row = div()
-            .debug_selector(move || format!("workflow-transition-row-{index}"))
+        let summary: Vec<&str> = t.actions.iter().map(|&a| action_label(a)).collect();
+        let actions = div()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(12.0))
-            .p(px(12.0))
-            .child(from)
-            .child(
-                div()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .w(px(ARROW_W))
-                    .child(heroicon(icons::ARROW_RIGHT_BUTTON).text_color(theme.icon)),
-            )
-            .child(to)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(8.0))
-                    .children(chips)
-                    .children(script)
-                    .children(add_action),
-            )
-            .child(details)
-            .child(delete);
-        let error = state
-            .error_at(&Field::Transition(index))
-            .map(|e| error_line(format!("workflow-transition-error-{index}"), e, theme).px(px(12.0)).pb(px(10.0)));
-        let script = self
-            .script
-            .as_ref()
-            .filter(|s| s.index == index)
-            .map(|s| self.render_script(s, false, theme, window, cx).mx(px(12.0)).mb(px(12.0)));
-        let panel = self
-            .details
-            .as_ref()
-            .filter(|d| d.index == index)
-            .map(|d| self.render_details(d, theme, window, cx));
-        div().flex().flex_col().child(row).children(error).children(script).children(panel).into_any_element()
+            .gap(px(table::PILLS_GAP))
+            .min_w_0()
+            .children(pills)
+            .children(script)
+            .children(add_action);
+        let label = format!("{} to {}", name(&t.from), name(&t.to));
+        let details_open = self.details.as_ref().is_some_and(|d| d.index == index);
+        Row::new(index.to_string(), vec![
+            Cell::Element { element: from.into_any_element(), text: name(&t.from).into() },
+            Cell::Element { element: to.into_any_element(), text: name(&t.to).into() },
+            Cell::Element { element: actions.into_any_element(), text: summary.join(", ").into() },
+        ])
+        .inert()
+        .deletes(true)
+        .actions(vec![
+            RowAction::new("details", icons::COG_6_TOOTH, "Details", row_label("Details for", &label)).open(details_open),
+            RowAction::new("delete", icons::TRASH_BUTTON, "Delete transition", row_label("Delete", &label)),
+        ])
     }
 
-    /// Run script's chip, after the actions: its menu edits or removes it.
+    /// Run script's pill, after the actions: its menu edits or removes it.
     fn script_chip(&self, index: usize, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let open = self.script.as_ref().is_some_and(|s| s.index == index);
-        let button = style::content_button(
-            format!("workflow-script-{index}"),
-            ButtonContent::label(RUN_SCRIPT).dropdown(),
-            if open { ButtonKind::Select } else { ButtonKind::Secondary },
-            ButtonSize::Small,
-            false,
-            theme,
-        )
-        .whitespace_nowrap();
         self.dropdown(
             Menu::Script(index),
             "workflow-script-menu",
-            button,
+            action_pill(format!("workflow-script-{index}"), RUN_SCRIPT, open, theme),
             move |cx| {
                 let theme = *cx.global::<Theme>();
                 vec![
@@ -2268,105 +2286,8 @@ impl WorkflowEditor {
         )
     }
 
-    /// The open Run script's editor (under its Form row, or in the
-    /// Builder's inspector, `narrow`): what it does, its commands (a drag
-    /// handle, the command, remove), Add command, Ready check and Ready
-    /// timeout, Done.
-    pub(super) fn render_script(&self, script: &Script, narrow: bool, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let rows: Vec<AnyElement> = script
-            .commands
-            .iter()
-            .enumerate()
-            .map(|(slot, (input, _))| {
-                let id = |part: &str| -> SharedString { format!("workflow-script-command-{slot}-{part}").into() };
-                let label: SharedString = match input.read(cx).value().trim() {
-                    "" => RUN_PLACEHOLDER.into(),
-                    text => text.to_string().into(),
-                };
-                let handle_id = id("handle");
-                let handle = div()
-                    .id(handle_id.clone())
-                    .debug_selector(move || handle_id.to_string())
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .justify_center()
-                    .size(px(ROW_BUTTON))
-                    .cursor_grab()
-                    .child(heroicon(icons::BARS_2).text_color(theme.icon))
-                    .on_drag(CommandDrag { slot, label }, |drag: &CommandDrag, _, _, cx: &mut App| {
-                        let label = drag.label.clone();
-                        cx.new(|_| ActionGhost { label })
-                    });
-                let remove = row_button(id("remove"), icons::X_MARK_BUTTON, false, theme)
-                    .tooltip(style::tooltip("Remove command"))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_command(slot, cx)));
-                let row_id = id("row");
-                let hover = *theme;
-                div()
-                    .id(row_id.clone())
-                    .debug_selector(move || row_id.to_string())
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .w_full()
-                    .rounded(px(6.0))
-                    .drag_over::<CommandDrag>(move |st, _, _, _| st.bg(hover.background))
-                    .on_drop(cx.listener(move |this, drag: &CommandDrag, _, cx| this.move_command(drag.slot, slot, cx)))
-                    .child(handle)
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(16.0))
-                            .type_style(Type::Small)
-                            .text_color(theme.form_hint)
-                            .child(format!("{}", slot + 1)),
-                    )
-                    .child(self.text_field(input, id("field"), Some(RUN_PLACEHOLDER.into()), false, window, cx).flex_1().min_w_0())
-                    .child(remove)
-                    .into_any_element()
-            })
-            .collect();
-        let add = header_button("workflow-script-add", Some(icons::PLUS), ADD_COMMAND, theme)
-            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_command(window, cx)));
-        let commands = div().flex().flex_col().gap(px(8.0)).w_full().children(rows).child(div().flex().flex_row().child(add));
-        let (ready_label, ready_hint) = SCRIPT_READY;
-        let (timeout_label, timeout_hint) = SCRIPT_TIMEOUT;
-        let ready = labeled(ready_label, self.text_field(&script.ready, "workflow-script-ready", Some(ready_hint.into()), false, window, cx), None, theme);
-        let timeout =
-            labeled(timeout_label, self.text_field(&script.timeout, "workflow-script-timeout", Some(timeout_hint.into()), false, window, cx), None, theme);
-        let readiness = if narrow {
-            div().flex().flex_col().gap(px(12.0)).child(ready).child(timeout)
-        } else {
-            div().flex().flex_row().gap(px(FIELD_GAP)).child(ready.flex_1().min_w_0()).child(timeout.w(px(FIELD_W)))
-        };
-        let done = style::button("workflow-script-done", "Done", ButtonKind::Secondary, ButtonSize::Small, false, theme)
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_script(cx)));
-        div()
-            .debug_selector(|| "workflow-script".into())
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .p(px(if narrow { 12.0 } else { 16.0 }))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(theme.input_border)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(div().type_style(Type::BaseSemibold).text_color(theme.text_loud).child(RUN_SCRIPT))
-                    .child(footnote(RUN_HELP, theme)),
-            )
-            .child(commands)
-            .child(readiness)
-            .child(div().flex().flex_row().justify_end().child(done))
-    }
-
-    /// An action's chip: its name over a chevron, its menu swapping it for
-    /// another action, moving it, or removing it.
+    /// An action's pill: its menu swaps it for another action, moves it, or
+    /// removes it.
     fn action_chip(
         &self,
         index: usize,
@@ -2378,19 +2299,11 @@ impl WorkflowEditor {
     ) -> Div {
         let others: Vec<TransitionAction> = ACTIONS.into_iter().filter(|a| *a == action || !actions.contains(a)).collect();
         let last = actions.len() - 1;
-        let button = style::content_button(
-            format!("workflow-action-{index}-{slot}"),
-            ButtonContent::label(action_label(action)).dropdown(),
-            ButtonKind::Secondary,
-            ButtonSize::Small,
-            false,
-            theme,
-        )
-        .whitespace_nowrap();
+        let open = self.menu.as_ref() == Some(&Menu::Action(index, slot));
         self.dropdown(
             Menu::Action(index, slot),
             "workflow-action-menu",
-            button,
+            action_pill(format!("workflow-action-{index}-{slot}"), action_label(action), open, theme),
             move |cx| {
                 let theme = *cx.global::<Theme>();
                 let mut items: Vec<AnyElement> = others
@@ -2437,261 +2350,254 @@ impl WorkflowEditor {
         )
     }
 
-    /// A transition's Details, under its row: its target branch and URL.
-    fn render_details(&self, d: &Details, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let field = |label: &'static str, input: &Entity<InputState>, selector: &'static str, placeholder: &'static str, cx: &App| {
-            labeled(label, self.text_field(input, selector, Some(placeholder.into()), false, window, cx), None, theme)
+    /// The transition a panel under the table is about: "In progress →
+    /// Review".
+    fn transition_label(&self, index: usize) -> String {
+        let Some(state) = self.state.as_ref() else {
+            return String::new();
         };
-        div()
-            .debug_selector(|| "workflow-details".into())
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .mx(px(12.0))
-            .mb(px(12.0))
-            .p(px(16.0))
-            .rounded(px(6.0))
-            .border_1()
-            .border_color(theme.input_border)
-            .child(
+        let name = |id: &str| state.status(id).map(|s| s.name.clone()).unwrap_or_else(|| id.to_string());
+        state.transitions().get(index).map(|t| format!("{} → {}", name(&t.from), name(&t.to))).unwrap_or_default()
+    }
+
+    /// A transition's Details, under the table: its target branch and URL.
+    fn render_details_panel(&self, d: &Details, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let target = self
+            .settings_field(&d.target, "workflow-details-target", Some(DETAILS_TARGET.1), false, true, window, cx)
+            .w(px(control_w::TEXT));
+        let url = self
+            .settings_field(&d.url, "workflow-details-url", Some(DETAILS_URL.1), false, true, window, cx)
+            .w(px(control_w::TEXT));
+        let index = d.index;
+        let done = style::button("workflow-details-done", "Done", ButtonKind::Secondary, ButtonSize::Small, false, theme)
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.toggle_details(index, window, cx)));
+        let card = card(DETAILS_CARD, theme)
+            .child(panel_head("Details", self.transition_label(d.index), None, done, theme))
+            .child(row_inline("workflow-details-target-row", DETAILS_TARGET.0, theme).control(target))
+            .child(row_inline("workflow-details-url-row", DETAILS_URL.0, theme).control(url));
+        div().relative().w_full().child(card).child(self.reveal_probe(DETAILS_CARD, cx)).into_any_element()
+    }
+
+    /// The open Run script's editor: under the Transitions table (a card of
+    /// rows), or in the Builder's inspector (`narrow`, stacked). Its
+    /// commands (a drag handle, the command, remove) and Add command, then
+    /// Ready check and Ready timeout, and Done.
+    pub(super) fn render_script(&self, script: &Script, narrow: bool, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let rows: Vec<AnyElement> = script
+            .commands
+            .iter()
+            .enumerate()
+            .map(|(slot, (input, _))| {
+                let id = |part: &str| -> SharedString { format!("workflow-script-command-{slot}-{part}").into() };
+                let label: SharedString = match input.read(cx).value().trim() {
+                    "" => RUN_PLACEHOLDER.into(),
+                    text => text.to_string().into(),
+                };
+                let handle_id = id("handle");
+                let handle = div()
+                    .id(handle_id.clone())
+                    .debug_selector(move || handle_id.to_string())
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .justify_center()
+                    .size(px(ROW_BUTTON))
+                    .cursor_grab()
+                    .child(heroicon(icons::BARS_2).size(px(16.0)).text_color(theme.icon))
+                    .on_drag(CommandDrag { slot, label }, |drag: &CommandDrag, _, _, cx: &mut App| {
+                        let label = drag.label.clone();
+                        cx.new(|_| ActionGhost { label })
+                    });
+                let remove = style::icon_button(id("remove"), icons::X_MARK_BUTTON, IconButtonSize::Small, false, theme)
+                    .tooltip(style::tooltip("Remove command"))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.remove_command(slot, cx)));
+                let row_id = id("row");
+                let hover = *theme;
                 div()
+                    .id(row_id.clone())
+                    .debug_selector(move || row_id.to_string())
                     .flex()
                     .flex_row()
-                    .gap(px(FIELD_GAP))
-                    .child(field(DETAILS_TARGET.0, &d.target, "workflow-details-target", DETAILS_TARGET.1, cx).w(px(WIDE_PICKER_W)))
-                    .child(field(DETAILS_URL.0, &d.url, "workflow-details-url", DETAILS_URL.1, cx).flex_1().min_w_0()),
-            )
+                    .items_center()
+                    .gap(px(8.0))
+                    .w_full()
+                    .rounded(px(6.0))
+                    .drag_over::<CommandDrag>(move |st, _, _, _| st.bg(hover.background))
+                    .on_drop(cx.listener(move |this, drag: &CommandDrag, _, cx| this.move_command(drag.slot, slot, cx)))
+                    .child(handle)
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(16.0))
+                            .type_style(Type::Small)
+                            .text_color(theme.muted)
+                            .child(format!("{}", slot + 1)),
+                    )
+                    .child(self.settings_field(input, id("field"), Some(RUN_PLACEHOLDER), false, true, window, cx).flex_1().min_w_0())
+                    .child(remove)
+                    .into_any_element()
+            })
+            .collect();
+        let add = header_button("workflow-script-add", Some(icons::PLUS), ADD_COMMAND, theme)
+            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.add_command(window, cx)));
+        let commands = div().flex().flex_col().gap(px(8.0)).w_full().children(rows).child(div().flex().flex_row().child(add));
+        let (ready_label, ready_hint) = SCRIPT_READY;
+        let (timeout_label, timeout_hint) = SCRIPT_TIMEOUT;
+        let ready = self.settings_field(&script.ready, "workflow-script-ready", Some(ready_hint), false, true, window, cx);
+        let timeout_focused = script.timeout.read(cx).focus_handle(cx).is_focused(window);
+        let timeout = controls::number_field(
+            placeholder_input(&script.timeout, timeout_hint, false, theme, cx),
+            SCRIPT_TIMEOUT_UNIT,
+            timeout_focused,
+            false,
+            theme,
+        )
+        .debug_selector(|| "workflow-script-timeout".into());
+        let done = style::button("workflow-script-done", "Done", ButtonKind::Secondary, ButtonSize::Small, false, theme)
+            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close_script(cx)));
+        if narrow {
+            // The Builder's inspector: stacked, in a bordered box.
+            return div()
+                .debug_selector(|| "workflow-script".into())
+                .flex()
+                .flex_col()
+                .gap(px(16.0))
+                .p(px(12.0))
+                .rounded(px(CARD_RADIUS))
+                .border_1()
+                .border_color(theme.divider)
+                .child(stacked_text(RUN_SCRIPT, Some(RUN_HELP), theme))
+                .child(commands)
+                .child(div().flex().flex_col().gap(px(STACK_GAP)).child(stacked_text(ready_label, None, theme)).child(ready))
+                .child(div().flex().flex_col().gap(px(STACK_GAP)).child(stacked_text(timeout_label, None, theme)).child(timeout))
+                .child(div().flex().flex_row().justify_end().child(done))
+                .into_any_element();
+        }
+        let card = card(SCRIPT_CARD, theme)
+            .child(panel_head(RUN_SCRIPT, self.transition_label(script.index), Some(RUN_HELP), done, theme))
+            .child(div().px(px(ROW_PAD_X)).py(px(ROW_PAD_Y)).child(commands))
+            .child(row_inline("workflow-script-ready-row", ready_label, theme).control(ready.w(px(control_w::TEXT))))
+            .child(row_inline("workflow-script-timeout-row", timeout_label, theme).control(timeout));
+        div().relative().w_full().child(card).child(self.reveal_probe(SCRIPT_CARD, cx)).into_any_element()
     }
 
     /// Git: Base branch, Branch name, Merge strategy, over the project's
     /// values.
-    fn render_git(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_git(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.as_ref().expect("loaded");
         let project = state.project_git().clone();
-        let current = state.git_form().merge_strategy;
-        let strategy = self.dropdown(
-            Menu::MergeStrategy,
-            "workflow-merge-strategy-menu",
-            picker_button("workflow-merge-strategy", strategy_label(current), None, false, theme).w(px(FIELD_W)),
-            move |cx| {
-                let theme = *cx.global::<Theme>();
-                STRATEGIES
-                    .into_iter()
-                    .map(|s| {
-                        menu_item(format!("workflow-merge-strategy-{}", s.as_str()), strategy_label(s), s == current, &theme)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                let form = GitForm {
-                                    base_branch: this.base_branch.read(cx).value().to_string(),
-                                    branch: this.branch.read(cx).value().to_string(),
-                                    merge_strategy: s,
-                                };
-                                this.change(Change::Git(form), window, cx)
-                            }))
-                            .into_any_element()
-                    })
-                    .collect()
-            },
-            FIELD_W,
-            cx,
-        );
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .w_full()
-            .child(section_title("Git", theme))
+        let base = self
+            .settings_field(&self.base_branch, "workflow-base-branch", Some(&*project.base_branch), false, true, window, cx)
+            .w(px(control_w::TEXT));
+        let branch = self
+            .settings_field(&self.branch, "workflow-branch-name", Some(&*project.branch), false, true, window, cx)
+            .w(px(control_w::TEXT));
+        section("workflow-git", theme)
+            .title("Git")
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(FIELD_GAP))
-                    .w_full()
-                    .child(
-                        labeled(
-                            "Base branch",
-                            self.text_field(&self.base_branch, "workflow-base-branch", Some(project.base_branch.into()), false, window, cx),
-                            None,
-                            theme,
-                        )
-                        .w(px(FIELD_W))
-                        .flex_none(),
-                    )
-                    .child(
-                        labeled(
-                            "Branch name",
-                            self.text_field(&self.branch, "workflow-branch-name", Some(project.branch.into()), false, window, cx),
-                            None,
-                            theme,
-                        )
-                        .flex_1()
-                        .min_w_0(),
-                    )
-                    .child(labeled("Merge strategy", strategy, None, theme).w(px(FIELD_W)).flex_none()),
+                card("workflow-git-card", theme)
+                    .child(row_inline("workflow-base-branch-row", "Base branch", theme).control(base))
+                    .child(row_inline("workflow-branch-name-row", "Branch name", theme).control(branch))
+                    .child(row_inline("workflow-merge-strategy", "Merge strategy", theme).control(self.strategy_select.clone())),
             )
-            .children(state.error_at(&Field::Git).map(|e| error_line("workflow-git-error".into(), e, theme)))
-            .child(footnote(
-                "Use these settings when creating and merging branches for this workflow.",
-                theme,
-            ))
+            .children(state.error_at(&Field::Git).map(|e| error_line_row("workflow-git-error", e, theme)))
     }
 
     /// Review: the mode, and the recipe's fields when it runs the branch.
-    fn render_review(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_review(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.as_ref().expect("loaded");
         let mode = state.review_mode();
-        let picker = self.dropdown(
-            Menu::ReviewMode,
-            "workflow-review-mode-menu",
-            picker_button("workflow-review-mode", mode.label(), None, false, theme).w(px(WIDE_PICKER_W)),
-            move |cx| {
-                let theme = *cx.global::<Theme>();
-                [ReviewMode::DiffOnly, ReviewMode::Serve]
-                    .into_iter()
-                    .map(|m| {
-                        let key = if m == ReviewMode::Serve { "serve" } else { "diff" };
-                        menu_item(format!("workflow-review-mode-{key}"), m.label(), m == mode, &theme)
-                            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                                this.change(Change::ReviewMode(m), window, cx)
-                            }))
-                            .into_any_element()
-                    })
-                    .collect()
-            },
-            WIDE_PICKER_W,
-            cx,
-        );
-        let field = |label: &'static str, input: &Entity<InputState>, selector: &'static str, placeholder: &'static str, cx: &App| {
-            labeled(label, self.text_field(input, selector, Some(placeholder.into()), false, window, cx), None, theme)
-                .flex_1()
-                .min_w_0()
-        };
-        let recipe = (mode == ReviewMode::Serve).then(|| {
-            div()
-                .debug_selector(|| "workflow-review-recipe".into())
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .w_full()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(FIELD_GAP))
-                        .child(field("Serve command", &self.review.serve, "workflow-review-serve", "npm run dev -- -p $SLOT", cx))
-                        .child(field("URL", &self.review.url, "workflow-review-url", "http://localhost:$SLOT", cx)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(FIELD_GAP))
-                        .child(field("Setup", &self.review.setup, "workflow-review-setup", "npm install", cx))
-                        .child(field("Ready check", &self.review.ready, "workflow-review-ready", "curl -sf http://localhost:$SLOT", cx))
-                        .child(field("Working directory", &self.review.workdir, "workflow-review-workdir", "The worktree’s root", cx)),
-                )
+        let modes = [ReviewMode::DiffOnly, ReviewMode::Serve];
+        let this = cx.entity().downgrade();
+        let options = option_list(
+            "workflow-review-mode-options",
+            modes.iter().map(|m| OptionItem::new(m.label()).description(m.help())).collect(),
+            modes.iter().position(|m| *m == mode).unwrap_or(0),
+            theme,
+        )
+        .focus(&self.review_focus)
+        .on_select(move |ix, window, cx| {
+            let _ = this.update(cx, |this, cx| this.change(Change::ReviewMode(modes[ix]), window, cx));
         });
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .w_full()
-            .child(section_title("Review", theme))
-            .child(labeled("Review mode", picker, Some(mode.help().into()), theme).w(px(WIDE_PICKER_W)))
-            .children(recipe)
-            .children(state.error_at(&Field::Review).map(|e| error_line("workflow-review-error".into(), e, theme)))
+        let mut rows = card("workflow-review-card", theme).child(row_stacked("workflow-review-mode", "Review mode", theme).control(options));
+        if mode == ReviewMode::Serve {
+            let fields = [
+                (&self.review.serve, "workflow-review-serve", REVIEW_FIELDS[0]),
+                (&self.review.url, "workflow-review-url", REVIEW_FIELDS[3]),
+                (&self.review.setup, "workflow-review-setup", REVIEW_FIELDS[1]),
+                (&self.review.ready, "workflow-review-ready", REVIEW_FIELDS[2]),
+                (&self.review.workdir, "workflow-review-workdir", REVIEW_FIELDS[4]),
+            ];
+            for (input, selector, (label, placeholder)) in fields {
+                let field = self.settings_field(input, selector, Some(placeholder), false, true, window, cx).w(px(control_w::TEXT));
+                rows = rows.child(row_inline(format!("{selector}-row"), label, theme).control(field));
+            }
+        }
+        section("workflow-review", theme)
+            .title("Review")
+            .child(div().debug_selector(|| "workflow-review-recipe".into()).w_full().child(rows))
+            .children(state.error_at(&Field::Review).map(|e| error_line_row("workflow-review-error", e, theme)))
     }
 
-    /// Automation: Zen settings and Required task fields.
-    fn render_automation(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    /// Automation: Required fields, then Zen settings (its options stack,
+    /// so they go last in the card).
+    fn render_automation(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.as_ref().expect("loaded");
+        let params_error = state.error_at(&Field::RequiredParams);
+        let params = self
+            .settings_field(&self.params, "workflow-required-params-field", Some("None"), params_error.is_some(), true, window, cx)
+            .w(px(control_w::TEXT));
+        // Custom is offered only to a workflow that sets its own Zen
+        // settings (in its YAML), as before.
         let custom = state.zen_override();
-        let (label, help): (SharedString, SharedString) = match &custom {
-            None => (
-                "Use project settings".into(),
-                "Inherit checks, CI timeout, and protected paths from this project.".into(),
-            ),
-            Some(what) => (
-                "Custom".into(),
-                format!("This workflow sets its own {what} in its YAML file.").into(),
-            ),
-        };
-        let has_custom = custom.is_some();
-        let zen = self.dropdown(
-            Menu::Zen,
-            "workflow-zen-menu",
-            picker_button("workflow-zen", label, None, false, theme).w(px(WIDE_PICKER_W)),
-            move |cx| {
-                let theme = *cx.global::<Theme>();
-                let mut items = vec![menu_item("workflow-zen-project", "Use project settings", !has_custom, &theme)
-                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.change(Change::InheritZen, window, cx)))
-                    .into_any_element()];
-                if has_custom {
-                    items.push(
-                        menu_item("workflow-zen-custom", "Custom", true, &theme)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.menu = None;
-                                cx.notify();
-                            }))
-                            .into_any_element(),
-                    );
+        let mut zen = vec![OptionItem::new("Use project settings").description(ZEN_PROJECT_HELP)];
+        if let Some(what) = &custom {
+            zen.push(OptionItem::new("Custom").description(zen_custom_help(what)));
+        }
+        let this = cx.entity().downgrade();
+        let zen = option_list("workflow-zen-options", zen, usize::from(custom.is_some()), theme)
+            .focus(&self.zen_focus)
+            .on_select(move |ix, window, cx| {
+                if ix == 0 {
+                    let _ = this.update(cx, |this, cx| this.change(Change::InheritZen, window, cx));
                 }
-                items
-            },
-            WIDE_PICKER_W,
-            cx,
-        );
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .w_full()
-            .child(section_title("Automation", theme))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_start()
-                    .gap(px(FIELD_GAP))
-                    .w_full()
-                    .child(
-                        labeled("Zen settings", zen, Some(help), theme)
-                            .w(px(WIDE_PICKER_W))
-                            .flex_none()
-                            .children(state.error_at(&Field::Zen).map(|e| error_line("workflow-zen-error".into(), e, theme))),
-                    )
-                    .child(
-                        labeled(
-                            "Required task fields",
-                            self.text_field(&self.params, "workflow-required-params", Some("None".into()), false, window, cx),
-                            Some("Require these fields before a task can use this workflow.".into()),
-                            theme,
-                        )
-                        .flex_1()
-                        .min_w_0()
-                        .children(
-                            state
-                                .error_at(&Field::RequiredParams)
-                                .map(|e| error_line("workflow-required-params-error".into(), e, theme)),
-                        ),
-                    ),
-            )
+            });
+        section("workflow-automation", theme).title("Automation").child(
+            card("workflow-automation-card", theme)
+                .child(
+                    row_inline("workflow-required-params", "Required fields", theme)
+                        .description(PARAMS_HELP)
+                        .control(params)
+                        .error(params_error),
+                )
+                .child(
+                    row_stacked("workflow-zen", "Zen settings", theme)
+                        .control(zen)
+                        .error(state.error_at(&Field::Zen)),
+                ),
+        )
     }
 
-    /// Delete workflow, at the form's foot.
-    fn render_management(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
+    /// Danger zone: Delete workflow, confirmed in a dialog; held, with the
+    /// reason, for the default and the only workflow.
+    fn render_danger(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.as_ref().expect("loaded");
         let blocked = state.delete_blocked();
-        let button = match blocked {
-            Some(why) => style::disabled_button("workflow-delete", "Delete workflow", ButtonKind::Danger, ButtonSize::Base, theme)
-                .tooltip(style::tooltip(why)),
-            None => style::button("workflow-delete", "Delete workflow", ButtonKind::Danger, ButtonSize::Base, false, theme)
-                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.delete(window, cx))),
+        let button = match &blocked {
+            Some(why) => style::disabled_button("workflow-delete", DELETE_WORKFLOW, ButtonKind::Danger, ButtonSize::Base, theme)
+                .tooltip(style::tooltip(why.clone())),
+            None => style::button("workflow-delete", DELETE_WORKFLOW, ButtonKind::Danger, ButtonSize::Base, false, theme)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.ask_delete(window, cx))),
         };
-        div().flex().flex_row().w_full().child(button)
+        let row = row_inline("workflow-delete-row", DELETE_WORKFLOW, theme).control(button);
+        let row = match blocked {
+            Some(why) => row.description(why),
+            None => row,
+        };
+        section("workflow-danger", theme).title("Danger zone").child(card("workflow-danger-card", theme).child(row))
     }
 
-    /// The leave prompt: save or discard the unsaved edits, or stay.
+    /// The leave prompt: save the unsaved edits, don't, or stay.
     fn render_prompt(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let name = self.state.as_ref().map(|s| s.name().to_string()).unwrap_or_default();
         let buttons = vec![
@@ -2703,7 +2609,7 @@ impl WorkflowEditor {
                     cx.notify();
                 }))
                 .into_any_element(),
-            style::button("workflow-leave-discard", "Discard", ButtonKind::Secondary, ButtonSize::Base, false, theme)
+            style::button("workflow-leave-discard", "Don’t save", ButtonKind::Secondary, ButtonSize::Base, false, theme)
                 .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                     let then = this.state.as_mut().and_then(EditorState::discard_and_leave);
                     this.sync(true, window, cx);
@@ -2721,23 +2627,316 @@ impl WorkflowEditor {
                 }))
                 .into_any_element(),
         ];
-        dialog_overlay(
-            "workflow-leave-prompt",
-            format!("Save changes to {name}?"),
-            "Your edits to this workflow haven’t been saved.",
-            buttons,
-            theme,
+        let theme = theme.opaque();
+        let panel = style::dialog(
+            div()
+                .id("workflow-leave-prompt")
+                .debug_selector(|| "workflow-leave-prompt".into())
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .w(px(CONFIRM_W))
+                .p(px(24.0))
+                .occlude(),
+            &theme,
         )
+        .child(div().type_style(Type::BaseSemibold).text_color(theme.text_loud).child(format!("Save changes to {name}?")))
+        .child(div().type_style(Type::Base).text_color(theme.foreground).child("Your edits haven’t been saved."))
+        .child(div().flex().flex_row().justify_end().gap(px(8.0)).pt(px(16.0)).children(buttons));
+        scrim("workflow-leave-scrim", &theme).child(panel)
+    }
+
+    /// The confirm before Delete workflow, with the shared model's words.
+    fn render_confirm(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let name = self.state.as_ref().map(|s| s.name().to_string()).unwrap_or_default();
+        let busy = self.state.as_ref().is_some_and(EditorState::busy);
+        let dialog = confirm_dialog("workflow-delete-confirm", format!("Delete {name}?"), delete_body(&name), DELETE_WORKFLOW, theme)
+            .focus(Some(self.dialog_button))
+            .busy(busy.then_some("Deleting…"))
+            .on_cancel(cx.listener(|this, _: &ClickEvent, window, cx| this.cancel_delete(window, cx)))
+            .on_confirm(cx.listener(|this, _: &ClickEvent, window, cx| this.delete(window, cx)));
+        scrim("workflow-delete-confirm-scrim", theme)
+            .track_focus(&self.dialog_focus)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| this.dialog_key(event, window, cx)))
+            .child(dialog)
     }
 }
 
-/// A status's board icon in the rows' 20pt frame.
-pub(super) fn status_icon(category: StatusCategory, theme: &Theme) -> Div {
+/// What deleting workflow `name` does: the shared model's confirmation
+/// ([`WorkflowsState::confirmation`]) after its question, which the
+/// dialog's title asks.
+fn delete_body(name: &str) -> String {
+    let text = WorkflowsState::new("")
+        .confirmation(&Edit::DeleteWorkflow { name: name.to_string() })
+        .unwrap_or_default();
+    match text.split_once("? ") {
+        Some((_, body)) => body.to_string(),
+        None => text,
+    }
+}
+
+/// The Form's scrolling body: `sections` in a column at most
+/// [`FORM_MAX_W`] wide, centered, at least [`PAGE_PAD_X`] from either side
+/// (40 above, 80 below), [`SECTION_GAP`] apart.
+fn form_column(body: Stateful<Div>, scroll: Option<&ScrollHandle>, sections: Vec<AnyElement>) -> Stateful<Div> {
+    let body = body.flex_1().min_h_0().overflow_y_scroll();
+    let body = match scroll {
+        Some(scroll) => body.track_scroll(scroll),
+        None => body,
+    };
+    body.child(
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .w_full()
+            .px(px(PAGE_PAD_X))
+            .pt(px(PAGE_PAD_TOP))
+            .pb(px(PAGE_PAD_BOTTOM))
+            .child(
+                div()
+                    .debug_selector(|| "workflow-form-column".into())
+                    .flex()
+                    .flex_col()
+                    .gap(px(SECTION_GAP))
+                    .w_full()
+                    .max_w(px(FORM_MAX_W))
+                    .children(sections),
+            ),
+    )
+}
+
+/// A section whose title carries a count ("Statuses 6"): the title, the
+/// count in `muted`, the description under them and the `actions` at the
+/// right; then `content`, and the footnote 8 under it. The same spacing as
+/// [`section`] (whose title is text only).
+#[allow(clippy::too_many_arguments)]
+fn counted_section(
+    id: &'static str,
+    title: &'static str,
+    count: usize,
+    description: Option<&'static str>,
+    actions: Vec<AnyElement>,
+    content: Vec<AnyElement>,
+    footnote: Option<&'static str>,
+    theme: &Theme,
+) -> Div {
+    let text = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .gap(px(SECTION_TITLE_DESCRIPTION_GAP))
+        .child(
+            div()
+                .debug_selector(move || format!("{id}-title"))
+                .flex()
+                .flex_row()
+                .items_baseline()
+                .gap(px(8.0))
+                .child(div().type_style(Type::BaseSemibold).text_color(theme.text_loud).child(title))
+                .child(div().type_style(Type::Small).text_color(theme.muted).child(count.to_string())),
+        )
+        .children(description.map(|d| {
+            div()
+                .debug_selector(move || format!("{id}-description"))
+                .type_style(Type::Small)
+                .text_color(theme.muted)
+                .child(d)
+        }));
+    let head = div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .justify_between()
+        .gap(px(16.0))
+        .child(text)
+        .child(div().flex().flex_row().flex_none().items_center().gap(px(8.0)).children(actions));
     div()
+        .debug_selector(move || id.to_string())
+        .flex()
+        .flex_col()
+        .gap(px(SECTION_HEAD_GAP))
+        .child(head)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(FOOTNOTE_GAP))
+                .children(content)
+                .children(footnote.map(|f| ui_footnote(f, theme))),
+        )
+}
+
+/// `control` in a table cell, shifted left by `pad` so its value (not its
+/// quiet frame) lines up with the heading over it.
+fn flush(control: impl IntoElement, pad: f32) -> Div {
+    div().relative().left(px(-pad)).w_full().child(control)
+}
+
+/// An error about a section rather than one row (Git, Review, a
+/// transition): `Small`, `error`, after the 16pt warning icon, as a row's
+/// error line draws.
+fn error_line_row(selector: &str, text: &str, theme: &Theme) -> Div {
+    let selector = selector.to_string();
+    div()
+        .debug_selector(move || selector.clone())
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(ERROR_ICON_GAP))
+        .type_style(Type::Small)
+        .text_color(theme.error)
+        .child(heroicon(icons::EXCLAMATION_TRIANGLE).flex_none().size(px(ERROR_ICON)).text_color(theme.error))
+        .child(div().flex_1().min_w_0().child(text.to_string()))
+}
+
+/// A label over its description, as a stacked row draws them (the Builder's
+/// inspector, and Run script there).
+pub(super) fn stacked_text(label: &'static str, help: Option<&'static str>, theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(LABEL_DESCRIPTION_GAP))
+        .child(div().type_style(Type::BaseMedium).text_color(theme.text_loud).child(label))
+        .children(help.map(|h| div().type_style(Type::Small).text_color(theme.muted).child(h)))
+}
+
+/// The head row of a panel under the Transitions table: its title and the
+/// transition it's about, an optional description, and its action (Done).
+fn panel_head(title: &'static str, about: String, description: Option<&'static str>, action: impl IntoElement, theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_start()
+        .gap(px(ROW_CONTROL_GAP))
+        .px(px(ROW_PAD_X))
+        .py(px(ROW_PAD_Y))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .gap(px(LABEL_DESCRIPTION_GAP))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_baseline()
+                        .gap(px(8.0))
+                        .child(div().type_style(Type::BaseMedium).text_color(theme.text_loud).child(title))
+                        .child(div().truncate().type_style(Type::Small).text_color(theme.muted).child(about)),
+                )
+                .children(description.map(|d| div().max_w(px(ROW_TEXT_MAX_W)).type_style(Type::Small).text_color(theme.muted).child(d))),
+        )
+        .child(div().flex_none().child(action))
+}
+
+/// A transition's action as a pill (20 tall, `XSmallMedium`, the neutral
+/// chip) that opens its menu; held while `open`.
+fn action_pill(id: impl Into<SharedString>, label: &'static str, open: bool, theme: &Theme) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    let selector = id.clone();
+    let d = div()
+        .id(id.clone())
+        .debug_selector(move || selector.to_string())
         .flex()
         .flex_none()
         .items_center()
-        .justify_center()
-        .size(px(20.0))
-        .child(style::status_icon_large(category, theme))
+        .h(px(table::PILL_H))
+        .px(px(table::PILL_PAD_X))
+        .rounded(px(table::PILL_RADIUS))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .type_style(Type::XSmallMedium)
+        .text_color(theme.form_text)
+        .child(label);
+    let rest = if open { theme.background_active } else { theme.background };
+    fill_layer(d, id, px(table::PILL_RADIUS), [rest, theme.background_hover, theme.background_active])
+}
+
+/// A Workflow statuses row's Status: the board glyph, the name over its
+/// category (or the row's error, in `error`).
+fn status_cell(s: &shelbi_core::WorkflowStatus, error: Option<&str>, theme: &Theme) -> Div {
+    let id = s.id.clone();
+    let second = match error {
+        Some(e) => div()
+            .debug_selector(move || format!("workflow-status-error-{id}"))
+            .truncate()
+            .type_style(Type::Small)
+            .text_color(theme.error)
+            .child(e.to_string()),
+        None => div().truncate().type_style(Type::Small).text_color(theme.muted).child(category_label(s.category)),
+    };
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(8.0))
+        .min_w_0()
+        .child(div().flex_none().child(style::status_icon(s.category, theme)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(div().truncate().type_style(Type::BaseMedium).text_color(theme.text_loud).child(s.name.clone()))
+                .child(second),
+        )
+}
+
+/// `input` with no appearance of its own, `placeholder` (`form_hint`) over
+/// it while it's empty: what a field frame holds.
+fn placeholder_input(input: &Entity<InputState>, placeholder: &str, mono: bool, theme: &Theme, cx: &App) -> Div {
+    let empty = input.read(cx).value().is_empty();
+    let text = Input::new(input).appearance(false).h_full().px_0().type_style(Type::Base).text_color(theme.form_text);
+    let text = if mono { controls::mono(text) } else { text };
+    let hint = div()
+        .absolute()
+        .left_0()
+        .top_0()
+        .h_full()
+        .flex()
+        .items_center()
+        .type_style(Type::Base)
+        .text_color(theme.form_hint)
+        .child(placeholder.to_string());
+    let hint = if mono { controls::mono(hint) } else { hint };
+    div()
+        .relative()
+        .flex()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .items_center()
+        .child(text)
+        .when(empty && !placeholder.is_empty(), |d| d.child(hint))
+}
+
+/// A text field in a table cell, the quiet variant: no fill and no edge at
+/// rest, the field's fill and edge while the pointer is on its row
+/// (`group`), and the whole field, its ring included, while focused.
+fn quiet_field(
+    input: &Entity<InputState>,
+    selector: String,
+    placeholder: &str,
+    group: &SharedString,
+    theme: &Theme,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    let focused = input.read(cx).focus_handle(cx).is_focused(window);
+    let content = placeholder_input(input, placeholder, false, theme, cx);
+    let field = if focused {
+        controls::field(content, true, theme)
+    } else {
+        let (fill, edge) = (theme.toolbar, theme.input_border);
+        controls::field(content, false, theme)
+            .bg(gpui::transparent_black())
+            .border_color(gpui::transparent_black())
+            .group_hover(group.clone(), move |s| s.bg(fill).border_color(edge))
+    };
+    field.debug_selector(move || selector.clone()).w_full().min_w_0()
 }

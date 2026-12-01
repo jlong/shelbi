@@ -465,7 +465,7 @@ impl KeybindingsState {
     pub fn conflict_message(&self, conflict: &Conflict) -> String {
         let keys = (self.spell)(&conflict.chord);
         format!(
-            "{keys} is already {}. Press {keys} again to move it here, or Esc to keep it there.",
+            "{keys} is already {}. Press it again to move it here, or Esc to keep it.",
             conflict.other.label()
         )
     }
@@ -830,7 +830,7 @@ mod tests {
         assert_eq!(conflict, Conflict { chord: chord("r"), other: REFRESH });
         assert_eq!(
             s.conflict_message(&conflict),
-            "r is already Refresh. Press r again to move it here, or Esc to keep it there."
+            "r is already Refresh. Press it again to move it here, or Esc to keep it."
         );
         assert!(s.capture().is_some(), "still capturing");
         assert!(!s.saving(), "nothing saved yet");

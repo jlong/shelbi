@@ -152,7 +152,8 @@ fn rules_review_import_and_board(
     assert_eq!(f.flow(|f| f.heading()), format!("How should agents handle issues created in {name}?"));
     assert_eq!(f.flow(|f| f.subheading()), format!("These rules apply only to new issues imported from {name}."));
     assert!(f.drawn("tracker-rule-review-on") && f.drawn("tracker-rule-assigned-on"), "both rules start on");
-    assert!(f.flow(|f| f.assigned_title()).starts_with("Only work on issues assigned to me ("), "names the account");
+    assert!(f.flow(|f| f.assigned_help()).starts_with("Agents start only issues assigned to "), "names the account");
+    assert!(!f.flow(|f| f.assigned_help()).ends_with("to you."), "the account, once known");
     // A click on a card flips its switch; the review rule goes off.
     f.click("tracker-rule-review");
     assert!(f.drawn("tracker-rule-review-off") && f.drawn("tracker-rule-assigned-on"));

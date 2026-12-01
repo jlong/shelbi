@@ -185,7 +185,7 @@ The Figma text styles, all Geist (`assets/fonts/geist/` bundles 400, 500,
 | Segmented control | The Segmented Control component (`elements::controls::segmented_track` / `segment`): a `search` track, 4px in, 10px corners; items 24px, 12px across, Base in `form_text`, a fill fading in on hover; the selected one Base medium and loud on the canvas with `shadow/raised card`'s drops (`selected_segment`), which slides between items. Activity's kind filter is its own (below) |
 | Activity filters | The Activity frame's own: kind segments in a bare row 4px apart (no track), 24px, 8px across, X-Small, muted, the selected one `selection` and loud; then, 16px on, the pickers: `search`'s fill, a 14px icon (the small Heroicons, `icons::FUNNEL_SMALL`, `USER_SMALL`: 1.5px stroke at 14px, as Figma draws them), 8px, an X-Small label, no chevron, icon and label in `log_text` (`filter_segment`, `filter_dropdown`) |
 | Icon button | 24 or 32px square, the icon role at rest, the hover fill fading in and a loud icon on hover, the overlay fill while active |
-| Labeled control | The Labeled Control component (`labeled_control`): the label (Base, loud), the control, then an optional helper (X-Small, `form_hint`), 6px apart, at most 640px wide. Every Settings row |
+| Labeled control | The Labeled Control component (`labeled_control`): the label (Base, loud), the control, then an optional helper (X-Small, `form_hint`), 6px apart, at most 640px wide. Kept for the components sheet; Settings rows are the redesign's (below) |
 | Textbox | The Textbox component (`textbox`): 32px, the `textbox` well (5px corners, 8px across) inside a 1px `input_border` (6px corners), Base in `form_text`, a placeholder in `form_hint`; focused, the edge is `focus_ring` with a 3px `focus_glow` band just outside it, and the caret is `focus_ring` |
 | Picker | The Picker component (`picker`): a growing textbox, 8px, a form button; 400px. The font picker ("Choose font") and the Shelbi CLI ("Browse") |
 | Form button | `form_button`: the Button component's Default style at the Base size. `form_icon_button`: its 32px square Icon Button, the 20px icon in `button_icon` (the size stepper's − and +) |
@@ -205,6 +205,53 @@ The Figma text styles, all Geist (`assets/fonts/geist/` bundles 400, 500,
 The screens' layouts (row heights, paddings, which style each label takes)
 follow the Figma frames screen by screen in the later `dt-figma-*` tasks;
 this foundation sets the palette, the type styles and the shared shapes.
+Settings is the exception: it follows its own design system (next).
+
+## Settings (`src/views/settings_ui/`)
+
+Settings no longer follows the Figma frames. Its spec is the Settings
+redesign plan, `docs:Plans/desktop-settings-redesign.md` (read it with
+`shelbi docs read Plans/desktop-settings-redesign.md`): "The Settings design
+system" holds every pt value, type style and color role, "Copy rules" the
+wording, "Table component" the one table, and "Navigation" the settings
+sidebar. Every page, dialog and editor in Settings is built from
+`views/settings_ui` (page, section, card, rows, callout, empty and loading
+states, save indicator, dialogs, form bar, table) and the controls in
+`elements/` (`select`, `option_list`, `middle_truncate`, the field, switch,
+path, number and color fields in `controls`). In short:
+
+- **No new roles.** Settings draws only from roles above: cards and tables
+  are a 1px `divider` frame with 10px corners and no fill, so they sit on the
+  glass without a tint pass; row rules are `divider`, inset 16px.
+- **Type**: five styles. Page title `Title` (24 / 32) in `text_loud`; section
+  titles `BaseSemibold`; row labels and table names `BaseMedium`; values and
+  cells `Base`; descriptions, footnotes and errors `Small` in `muted` (or
+  `error`); table headings, units and keycaps `XSmallMedium`. `form_hint` is
+  for placeholders only.
+- **Fields** take the field treatment: the `toolbar` tint, a 1px
+  `input_border` edge, 6px corners, not the near-black `textbox` well. Code
+  values (branches, IDs, hex) are in the terminal face at 13pt.
+- **Layout**: an 800px column (40px clear either side when narrower), 40px
+  above the eyebrow and 80px below the last section, 32px from the header to
+  the first section and 40px between sections; spacing only from 2, 4, 6, 8,
+  12, 16, 24, 32, 40 and 80.
+- **The sidebar's section headers** ("Global" and the project's name alike)
+  are `SmallMedium` in `muted`, 28px tall, with a 24px gap and no divider
+  between sections.
+- **Two hues in Light, by job.** What is picked (the nav chip's icon, a
+  switch, a radio, an option card, a table's customized dot) wears the
+  accent, pink in Light (`icon/select`, `checkbox/select`); what acts or has
+  focus (Primary buttons such as Connect, the focus ring) stays cyan
+  (`button/primary`, `focus/default`), as in every other screen. Settings
+  doesn't recolor the Primary style: it is the app-wide Button component's,
+  and a pink Primary would be a new role. An option card's focus ring is
+  the exception: it takes its card's hue, since a cyan ring round a pink
+  card clashed.
+- **Selection** in a table is a tint of `selection` (40% of it) under a
+  focus ring inset 2; hover is the lighter `toolbar` fill.
+
+The `settings-*` and `state-*` visual frames (`SHELBI_VISUAL_ONLY=settings`)
+are the reference renders; `figma-diff.sh` divergence on them is expected.
 
 ## Motion (`src/theme/motion.rs`)
 

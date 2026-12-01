@@ -54,11 +54,11 @@ const SUGGESTED: [&str; 26] = [
 
 /// The Worktree location's helper while the path is the one the workspace
 /// has.
-pub const LOCATION_HELP: &str = "Determined by the machine’s project directory and workspace name.";
+pub const LOCATION_HELP: &str = "Set by the machine’s directory and the name.";
 /// The Tags field's helper.
-pub const TAGS_HELP: &str = "Tags help workflows find a workspace with the right capabilities.";
+pub const TAGS_HELP: &str = "Workflows use tags to pick a workspace.";
 /// The Slot field's helper.
-pub const SLOT_HELP: &str = "Used by workflows for per-workspace ports. Leave empty for automatic numbering.";
+pub const SLOT_HELP: &str = "For per-workspace ports in workflows.";
 /// What automatic numbering is, where there's room to say it (the TUI's
 /// form): the fallback [`Project::workspace_slot`] resolves an empty slot to.
 pub const SLOT_AUTOMATIC_HELP: &str =
@@ -381,20 +381,18 @@ impl WorkspaceForm {
         self.mode == Mode::New
     }
 
-    pub fn title(&self) -> &'static str {
-        if self.is_new() {
-            "New workspace"
-        } else {
-            "Edit workspace"
+    /// "New workspace", or "Edit {name}" (the workspace as loaded).
+    pub fn title(&self) -> String {
+        match &self.mode {
+            Mode::New => "New workspace".into(),
+            Mode::Edit { original } => format!("Edit {}", original.name),
         }
     }
 
     pub fn description(&self) -> String {
         match &self.mode {
-            Mode::New => "Add a workspace so another agent can work in parallel.".into(),
-            Mode::Edit { original } => {
-                format!("Configure where {} runs and how Shelbi assigns work to it.", original.name)
-            }
+            Mode::New => "Another agent can work in parallel in it.".into(),
+            Mode::Edit { .. } => "Where it runs and which work it gets.".into(),
         }
     }
 
@@ -538,10 +536,7 @@ impl WorkspaceForm {
             return None;
         }
         let tags = machine.tags.join(", ");
-        Some(format!(
-            "It also gets {tags} from {}. Change those in the machine’s settings.",
-            machine.name
-        ))
+        Some(format!("Also gets {tags} from {}.", machine.name))
     }
 
     /// Whether Edit's draft differs from the workspace as loaded (New always
@@ -783,7 +778,7 @@ impl WorkspaceForm {
         let mut errors = Errors::default();
         let name = self.trimmed_name().to_string();
         if name.is_empty() {
-            errors.name = Some("Enter a name for the workspace.".into());
+            errors.name = Some("Name the workspace.".into());
         }
         let slot = pool::parse_slot(&self.slot).map_err(|e| errors.add(&e)).ok().flatten();
         let tags = split_tags(&self.tags);
@@ -891,16 +886,21 @@ impl RemoveConfirm {
         format!("Remove {}?", self.expected.name)
     }
 
-    /// What removal does.
+    /// What removal does, then when Shelbi won't do it: two short
+    /// paragraphs (the desktop's confirm sets them apart).
+    pub fn paragraphs(&self) -> [String; 2] {
+        [
+            format!(
+                "Its session stops and its worktree at {} on {} is deleted. Branches stay in the repository.",
+                self.location, self.expected.machine
+            ),
+            "Shelbi won’t remove it while it has an active task or unpushed work.".into(),
+        ]
+    }
+
+    /// [`RemoveConfirm::paragraphs`] as one run of text.
     pub fn body(&self) -> String {
-        let name = &self.expected.name;
-        let machine = &self.expected.machine;
-        format!(
-            "Shelbi stops {name}’s session, deletes its worktree at {} on {machine}, and removes {name} from \
-             this project. Its branches stay in the repository. If {name} has an active task, or work in its \
-             worktree that isn’t committed and pushed, Shelbi won’t remove it.",
-            self.location
-        )
+        self.paragraphs().join(" ")
     }
 
     pub fn busy(&self) -> bool {
@@ -1078,8 +1078,8 @@ mod tests {
     #[test]
     fn edit_starts_from_the_workspace_as_configured() {
         let form = edit_form("delta");
-        assert_eq!(form.title(), "Edit workspace");
-        assert_eq!(form.description(), "Configure where delta runs and how Shelbi assigns work to it.");
+        assert_eq!(form.title(), "Edit delta");
+        assert_eq!(form.description(), "Where it runs and which work it gets.");
         assert_eq!(form.machine(), "Build server");
         assert_eq!(form.tags(), "gpu, linux", "its own tags");
         assert_eq!(form.slot(), "", "no explicit slot");
@@ -1160,7 +1160,7 @@ mod tests {
         assert_eq!(form.errors().name, None, "typing clears its message");
         form.set_slot("");
         assert_eq!(form.submit(), Action::Stay);
-        assert_eq!(form.errors().name.as_deref(), Some("Enter a name for the workspace."));
+        assert_eq!(form.errors().name.as_deref(), Some("Name the workspace."));
     }
 
     #[test]
