@@ -12830,7 +12830,7 @@ mod tests {
         // Off the table: dark again.
         st.handle_event(Event::Mouse(moved(x, y)));
         draw_frame(&mut term, &mut st).unwrap();
-        let (hx, hy) = find_on_screen(&term, "Configure the statuses").unwrap();
+        let (hx, hy) = find_on_screen(&term, "The statuses, agents and").unwrap();
         assert!(st.settings.hover_moved(Some((hx, hy))), "leaving the table moves the hover");
         st.handle_event(Event::Mouse(moved(hx, hy)));
         draw_frame(&mut term, &mut st).unwrap();
@@ -13842,7 +13842,7 @@ mod tests {
             st.settings.workflows().state().is_some_and(|s| s.config().is_some())
         });
         let text = capture_screen(&mut st, "settings-statuses-managed");
-        assert!(text.contains("Statuses are managed by Linear (team ENG)."), "{text}");
+        assert!(text.contains("Linear manages these statuses (team ENG)."), "{text}");
         assert!(text.contains("Sync now") && !text.contains("New status") && !text.contains("Renaming a status"), "{text}");
 
         // Into the page, onto the review row: Enter changes its category,

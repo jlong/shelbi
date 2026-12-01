@@ -24,13 +24,11 @@ use shelbi_state::workflow_config::{
     ConfigError, StatusSummary, UnreadableWorkflow, WorkflowConfig, WorkflowSummary,
 };
 
-/// The Workflows section's helper.
-pub const WORKFLOWS_HELP: &str =
-    "Configure the statuses, agents, and transitions for each kind of work.";
+/// The Workflows page's description (the TUI's Workflows section helper).
+pub const WORKFLOWS_HELP: &str = "The statuses, agents and transitions for each kind of work.";
 
 /// The Statuses section's helper.
-pub const STATUSES_HELP: &str = "Work transitions through statuses in workflows. Configure the \
-     statuses, agents, and transitions for each kind of work.";
+pub const STATUSES_HELP: &str = "Every workflow picks from these. Renaming keeps the ID.";
 
 /// The note under the status table.
 pub const RENAME_NOTE: &str =
@@ -45,15 +43,20 @@ pub const SYNCING: &str = "Syncing…";
 /// `statuses.yaml`): the statuses come from there, and only each one's
 /// category is edited here.
 pub fn managed_banner(tracker: TrackerName, team: Option<&str>) -> String {
+    let (title, detail) = managed_banner_parts(tracker, team);
+    format!("{title} {detail}")
+}
+
+/// [`managed_banner`] as a callout's two lines: what manages the statuses,
+/// then what that means here.
+pub fn managed_banner_parts(tracker: TrackerName, team: Option<&str>) -> (String, String) {
     let name = tracker_label(tracker);
-    let whose = match team {
-        Some(team) => format!("{name} (team {team})"),
-        None => name.to_string(),
+    let title = match team {
+        Some(team) => format!("{name} manages these statuses (team {team})."),
+        None => format!("{name} manages these statuses."),
     };
-    format!(
-        "Statuses are managed by {whose}. Rename, reorder, add or remove them in {name}; Shelbi syncs \
-         automatically. Each status's category is still yours to set."
-    )
+    let detail = format!("Rename, reorder, add or remove them in {name}. Categories are still yours to set.");
+    (title, detail)
 }
 
 /// A tracker's name in prose.
@@ -333,6 +336,13 @@ impl WorkflowsState {
         Some(managed_banner(tracker, team.as_deref()))
     }
 
+    /// [`Self::banner`] as a callout's two lines.
+    pub fn banner_parts(&self) -> Option<(String, String)> {
+        let tracker = self.read_only()?;
+        let team = self.config.as_ref().and_then(|c| c.issue_tracker().target.clone());
+        Some(managed_banner_parts(tracker, team.as_deref()))
+    }
+
     /// Start "Sync now" (the host runs the tracker service's
     /// `sync_statuses` off the UI thread and answers [`Self::synced`]).
     /// False while one runs, or when the catalog isn't managed.
@@ -560,6 +570,29 @@ impl WorkflowsState {
                 Some(format!(
                     "Delete status {name} ({id})? It is removed from statuses.yaml."
                 ))
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Self::confirmation`] as a confirm dialog's title and body: "Delete
+    /// {name}?" over what happens.
+    pub fn confirmation_parts(&self, edit: &Edit) -> Option<(String, String)> {
+        match edit {
+            Edit::DeleteWorkflow { name } => Some((
+                format!("Delete {name}?"),
+                format!(
+                    "Its file, workflows/{name}.yaml, is removed. Issues that finished on it keep its name."
+                ),
+            )),
+            Edit::DeleteStatus { id } => {
+                let name = self
+                    .config
+                    .as_ref()
+                    .and_then(|c| c.status(id))
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                Some((format!("Delete {name}?"), "It is removed from statuses.yaml.".to_string()))
             }
             _ => None,
         }
