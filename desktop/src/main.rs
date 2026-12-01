@@ -225,7 +225,22 @@ fn usage(problem: &str) -> ! {
     std::process::exit(2);
 }
 
+/// Why the app never runs itself as the hub daemon: its executable is the
+/// app, not the `shelbi` CLI.
+const NOT_THE_CLI: &str = "the Shelbi app can't start the hub daemon itself: it starts one \
+     through the `shelbi` CLI it found, and hasn't found one yet";
+
+/// Refuse every on-demand daemon start that would re-run this binary
+/// (`<app> daemon`, a second app instance that never answers the hub socket
+/// and outlives the run). Bootstrap's launcher, naming the CLI, still runs.
+fn refuse_starting_itself_as_daemon() {
+    shelbi_state::refuse_current_exe_daemon(NOT_THE_CLI);
+}
+
 fn main() {
+    // Before anything can reach shared code that starts a daemon on demand:
+    // every mode (the app, the visual checks, the benches) runs this binary.
+    refuse_starting_itself_as_daemon();
     // ssh running the app as its askpass program (exactly `<app> "<prompt>"`,
     // with `SHELBI_ASKPASS_HELPER=1` and `SSH_ASKPASS_REQUIRE` set) when a remote connection wants a password:
     // show the dialog and exit, before any logging, window or state.
@@ -485,7 +500,13 @@ fn init_logging() {
 
 #[cfg(test)]
 mod tests {
-    use super::is_cli_command;
+    use super::{is_cli_command, refuse_starting_itself_as_daemon, NOT_THE_CLI};
+
+    #[test]
+    fn the_app_refuses_to_run_itself_as_the_daemon() {
+        refuse_starting_itself_as_daemon();
+        assert_eq!(shelbi_state::current_exe_daemon_refusal(), Some(NOT_THE_CLI));
+    }
 
     #[test]
     fn the_clis_commands_are_never_taken_for_a_project() {
