@@ -72,7 +72,10 @@ pub const CONTROL_W: f32 = 400.0;
 pub const CONTROL_GAP: f32 = 8.0;
 
 /// A labeled control: `label`, then `control`, then `help` when given.
-/// Further lines (a warning under the helper) go in as children.
+/// Further lines (a warning under the helper) go in as children. Only the
+/// components sheet draws it now that the Settings pages use
+/// `settings_ui`'s rows.
+#[cfg_attr(not(feature = "visual-check"), allow(dead_code))]
 pub fn labeled_control(
     label: impl Into<SharedString>,
     control: impl IntoElement,

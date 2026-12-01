@@ -749,7 +749,7 @@ impl SettingsView {
     }
 
     /// The Documentation page's view.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "visual-check"))]
     pub(crate) fn docs(&self) -> Entity<DocsSettingsPage> {
         self.docs.clone()
     }
@@ -1902,8 +1902,9 @@ impl Render for SettingsView {
             SettingsPage::Properties => page.p_0().overflow_hidden().child(self.properties.clone()),
             // Drawn above, on its own scroll.
             SettingsPage::Issues => page.child(self.issues.clone()),
-            // Where the project's docs live and its sync.
-            SettingsPage::Docs => page.child(self.docs.clone()),
+            // Where the project's docs live and its sync, on the Settings
+            // scaffold: the page draws its own scroll, column and padding.
+            SettingsPage::Docs => page.p_0().overflow_hidden().child(self.docs.clone()),
             // Drawn above, on its own scroll.
             SettingsPage::Terminal => page,
         };
