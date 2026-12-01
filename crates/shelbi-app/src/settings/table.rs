@@ -1,7 +1,8 @@
 //! The Settings table's toolkit-free half: how a table is sorted, and the
 //! small decisions its rows make that don't need a toolkit (which row the
 //! keyboard moves to, which row a typed letter jumps to, how a long path
-//! shortens, how many pills fit before a `+N`).
+//! shortens, how many pills fit before a `+N`, how a cell's text becomes
+//! one line).
 //!
 //! A sort is a view, never a write. A table starts in its default order
 //! (the order its rows come in: shipped agents first, config order, ...).
@@ -16,6 +17,7 @@
 //! The desktop's table component (`desktop/src/views/settings_ui/table.rs`)
 //! draws over this; the TUI may adopt it later.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 /// A sortable column, named by the table that declares it (`"agent"`,
@@ -273,6 +275,25 @@ pub fn path_shortenings(path: &str) -> Vec<String> {
     out
 }
 
+/// `text` as one line, for a cell (or anything else drawn on a single
+/// line): line breaks and runs of whitespace become one space, and the ends
+/// are trimmed. A multi-line description (a YAML `|` or `>` block) reads as
+/// its words in order, cut with "…" like any long line. Borrowed when the
+/// text is already one line, the common case.
+pub fn one_line(text: &str) -> Cow<'_, str> {
+    let mut prev_space = true; // a leading space isn't one line either
+    let clean = text.chars().all(|c| {
+        let ok = if c == ' ' { !prev_space } else { !c.is_whitespace() };
+        prev_space = c == ' ';
+        ok
+    }) && !text.ends_with(' ');
+    if clean {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.split_whitespace().collect::<Vec<_>>().join(" "))
+    }
+}
+
 /// How many of a row of items (pills, status glyphs) fit in `room`, `gap`
 /// apart, leaving room for the `+N` item after them when some don't fit.
 /// `widths` are the items' widths in order; `overflow(n)` is the width of
@@ -304,6 +325,26 @@ mod tests {
 
     const NAME: SortKey = SortKey("name");
     const SKILLS: SortKey = SortKey("skills");
+
+    #[test]
+    fn one_line_joins_lines_and_collapses_whitespace() {
+        assert_eq!(one_line("line one\nline two"), "line one line two");
+        assert_eq!(one_line("a\r\nb"), "a b");
+        assert_eq!(one_line("A feature,\n  built\tand\u{2028}shipped.\n"), "A feature, built and shipped.");
+        assert_eq!(one_line("  padded  "), "padded");
+        assert_eq!(one_line("\n\n"), "");
+        assert_eq!(one_line(""), "");
+        assert!(!one_line("x\ny").contains(['\n', '\r']));
+    }
+
+    #[test]
+    fn one_line_borrows_text_that_is_already_one_line() {
+        assert!(matches!(one_line("Build and ship a feature."), Cow::Borrowed(_)));
+        assert!(matches!(one_line("x"), Cow::Borrowed(_)));
+        assert!(matches!(one_line("two  spaces"), Cow::Owned(_)));
+        assert!(matches!(one_line(" lead"), Cow::Owned(_)));
+        assert!(matches!(one_line("trail "), Cow::Owned(_)));
+    }
 
     #[test]
     fn a_heading_cycles_ascending_descending_then_default() {

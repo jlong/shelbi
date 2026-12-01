@@ -50,8 +50,7 @@ use std::sync::Arc;
 
 use gpui::{
     deferred, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, Focusable,
-    FocusHandle, Font, FontFeatures, FontStyle, FontWeight, Hsla, KeyDownEvent, SharedString, Stateful, Subscription,
-    Window,
+    FocusHandle, FontWeight, KeyDownEvent, SharedString, Stateful, Subscription, Window,
 };
 use gpui_kit::component::input::{Escape, InputEvent, InputState, Textarea, TextareaState};
 use shelbi_app::settings::general::SaveStatus;
@@ -858,25 +857,10 @@ fn blocked_item(id: String, label: &'static str, why: String, theme: &Theme) -> 
         .on_click(|_, _, cx: &mut App| cx.stop_propagation())
 }
 
-/// `text`'s width in `Small` (fitting the statuses to their column).
+/// `text`'s width in `Small` (fitting the statuses to their column), as
+/// the table measures it (one line).
 fn small_width(text: &str, window: &Window) -> f32 {
-    let ty = Type::Small;
-    let run = gpui::TextRun {
-        len: text.len(),
-        font: Font {
-            family: UI_FAMILY.into(),
-            features: FontFeatures::default(),
-            fallbacks: None,
-            weight: ty.weight(),
-            style: FontStyle::Normal,
-        },
-        color: Hsla::default(),
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let line = window.text_system().shape_line(SharedString::from(text.to_string()), px(ty.size()), &[run], None);
-    f32::from(line.width)
+    table::text_width(text, Type::Small, UI_FAMILY, window)
 }
 
 /// The Statuses cell: the table's status glyphs (the board's 16pt glyph and
