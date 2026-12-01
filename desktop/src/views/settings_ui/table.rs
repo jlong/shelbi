@@ -31,7 +31,8 @@
 //!   the page, a letter jumps to the next row whose name starts with it.
 //! - **Narrow**: under 640 the table keeps its name and action columns; the
 //!   other columns wrap under the name as `Small` `muted` "Runner: Claude
-//!   Code" lines. It never scrolls sideways.
+//!   Code" lines (a column marked `wraps_as_control`, as its heading and
+//!   the control itself, so it stays usable). It never scrolls sideways.
 //! - **States**: loading (three skeleton rows, after 150ms), empty (icon,
 //!   line, hint, action), failed (a callout with Retry).
 //! - **Reorder** (Statuses): a `BARS_2` handle on hover at the far left; the
@@ -110,6 +111,9 @@ pub const STATUS_DOT: f32 = 6.0;
 pub const KEYCAP_H: f32 = 24.0;
 pub const KEYCAP_MIN_W: f32 = 32.0;
 const KEYCAP_GAP: f32 = 4.0;
+/// A wrapped control's heading to the control, and half of it above the
+/// line.
+const WRAPPED_CONTROL_GAP: f32 = 8.0;
 /// The keyboard's row's ring, inside the row.
 const SELECTED_RING_INSET: f32 = 2.0;
 /// The table's width before it has painted once.
@@ -142,17 +146,27 @@ pub struct Column {
     pub width: Width,
     pub align: Align,
     pub sortable: bool,
+    /// Narrow, its cells (controls) wrap under the name as themselves
+    /// rather than as a line of text ([`Column::wraps_as_control`]).
+    pub control: bool,
 }
 
 impl Column {
     /// The `Name` column: grows, left.
     pub fn name(key: &'static str, heading: &'static str) -> Column {
-        Column { key: SortKey(key), heading, width: Width::Grow, align: Align::Left, sortable: false }
+        Column { key: SortKey(key), heading, width: Width::Grow, align: Align::Left, sortable: false, control: false }
     }
 
     /// A fixed column, left.
     pub fn fixed(key: &'static str, heading: &'static str, width: f32) -> Column {
-        Column { key: SortKey(key), heading, width: Width::Fixed(width), align: Align::Left, sortable: false }
+        Column {
+            key: SortKey(key),
+            heading,
+            width: Width::Fixed(width),
+            align: Align::Left,
+            sortable: false,
+            control: false,
+        }
     }
 
     /// Right-aligned (`Number`, `Keys`).
@@ -163,6 +177,13 @@ impl Column {
     /// Its heading sorts the table.
     pub fn sortable(self) -> Column {
         Column { sortable: true, ..self }
+    }
+
+    /// Its cells are controls (`Cell::Element`: keycaps, a quiet Select):
+    /// under [`NARROW_W`] they wrap under the name as the control itself,
+    /// so it stays usable, not as a line of text.
+    pub fn wraps_as_control(self) -> Column {
+        Column { control: true, ..self }
     }
 }
 
@@ -289,8 +310,9 @@ pub enum Cell {
     Keys(Vec<SharedString>),
     /// "None" in `muted`.
     Empty,
-    /// A control (a quiet Select or text field), with the text it sorts by
-    /// and wraps as when narrow.
+    /// A control (a quiet Select or text field, keycaps), with the text it
+    /// sorts by and wraps as when narrow (or, in a column marked
+    /// `wraps_as_control`, the control itself).
     Element { element: AnyElement, text: SharedString },
 }
 
@@ -1250,11 +1272,22 @@ fn render_row(
     for ((ix, column), width) in layout.shown.iter().zip(&layout.widths) {
         let cell = cells.get_mut(*ix).and_then(Option::take).unwrap_or(Cell::Empty);
         let content = if layout.narrow {
+            // A control column's cell (a quiet Select, the keycaps) wraps
+            // as itself, so it stays usable; every other cell as a line of
+            // text.
             let lines: Vec<AnyElement> = layout
                 .wrapped
                 .iter()
-                .filter_map(|(i, c)| cells.get(*i).and_then(Option::as_ref).map(|cell| (c, cell)))
-                .map(|(c, cell)| wrapped_line(c, cell, theme))
+                .filter_map(|(i, c)| {
+                    let wrapped = cells.get_mut(*i)?;
+                    match wrapped.take() {
+                        Some(Cell::Element { element, .. }) if c.control => Some(wrapped_control(c, element, theme)),
+                        other => {
+                            *wrapped = other;
+                            wrapped.as_ref().map(|cell| wrapped_line(c, cell, theme))
+                        }
+                    }
+                })
                 .collect();
             div()
                 .flex()
@@ -1308,6 +1341,30 @@ fn wrapped_line(column: &Column, cell: &Cell, theme: &Theme) -> AnyElement {
         .text_color(theme.muted)
         .truncate()
         .child(line)
+        .into_any_element()
+}
+
+/// A wrapped control column's cell (`Cell::Element`): its heading, as a
+/// wrapped line's, then the control itself rather than its text, so a quiet
+/// Select or a keycap still takes a click under the name.
+fn wrapped_control(column: &Column, element: AnyElement, theme: &Theme) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(WRAPPED_CONTROL_GAP))
+        .mt(px(WRAPPED_CONTROL_GAP / 2.0))
+        .min_w_0()
+        .when(!column.heading.is_empty(), |d| {
+            d.child(
+                div()
+                    .flex_none()
+                    .type_style(Type::Small)
+                    .text_color(theme.muted)
+                    .child(format!("{}:", column.heading)),
+            )
+        })
+        .child(div().flex().flex_row().min_w_0().child(element))
         .into_any_element()
 }
 
@@ -2376,6 +2433,62 @@ mod tests {
         let row = cx.debug_bounds(sel("row-developer")).unwrap();
         assert!(row.right() <= table.right(), "never wider than the table: {row:?} in {table:?}");
         assert!(row.size.height > px(ROW_H_TWO_LINE), "the wrapped lines grow the row");
+    }
+
+    /// A table whose second column is a control (`Cell::Element`).
+    struct ControlHost {
+        state: Entity<TableState>,
+        width: f32,
+    }
+
+    impl Render for ControlHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let control = div()
+                .id("control")
+                .debug_selector(|| format!("{AGENTS}-control"))
+                .w(px(60.0))
+                .h(px(24.0))
+                .into_any_element();
+            let table = Table::new(
+                &self.state,
+                vec![
+                    Column::name("action", "Action"),
+                    Column::fixed("shortcuts", "Shortcuts", 240.0).right().wraps_as_control(),
+                ],
+            )
+            .rows(vec![Row::new(
+                "palette",
+                vec![Cell::Name(Name::new("Open command palette")), Cell::Element { element: control, text: "⌃P".into() }],
+            )]);
+            div().size_full().p(px(20.0)).child(div().w(px(self.width)).child(table))
+        }
+    }
+
+    #[gpui::test]
+    fn a_narrow_table_wraps_a_control_as_itself(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_global(Theme::resolve(ThemePreference::Dark, WindowAppearance::Dark));
+            gpui_kit::init(cx);
+        });
+        let window = cx.add_window(|_, cx| ControlHost { state: cx.new(|cx| TableState::new(AGENTS, cx)), width: 800.0 });
+        let host = window.root(cx).unwrap();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_resize(gpui::size(px(1200.0), px(900.0)));
+        cx.run_until_parked();
+        let name = cx.debug_bounds(sel("cell-palette-action-name")).expect("the name draws");
+        let control = cx.debug_bounds(sel("control")).expect("the control draws in its column");
+        assert!(control.left() > name.right(), "beside the name at 800");
+
+        host.update(&mut cx, |h, cx| {
+            h.width = 520.0;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let name = cx.debug_bounds(sel("cell-palette-action-name")).unwrap();
+        let control = cx.debug_bounds(sel("control")).expect("the control still draws, not its text");
+        assert!(control.top() >= name.bottom(), "under the name when narrow: {control:?} {name:?}");
+        let row = cx.debug_bounds(sel("row-palette")).unwrap();
+        assert!(control.bottom() <= row.bottom() && control.right() <= row.right(), "inside its row");
     }
 
     #[gpui::test]

@@ -2736,7 +2736,6 @@ impl Run {
         // Settings frame, 2165:545).
         for (page, screen) in [
             (SettingsPage::General, "settings-general"),
-            (SettingsPage::Keybindings, "settings-keybindings"),
             (SettingsPage::Terminal, "settings-terminal"),
         ] {
             let handle = self.open();
@@ -2755,7 +2754,7 @@ impl Run {
         self.settings_workflows();
         self.settings_agents();
         self.settings_workspaces();
-        self.keybindings_states();
+        self.settings_keybindings();
         self.settings_scaffold();
         self.settings_feedback();
         self.settings_table();
@@ -3745,10 +3744,25 @@ impl Run {
         std::fs::write(workflows.join("statuses.yaml"), crate::views::workflows_state::fixture::STATUSES).unwrap();
     }
 
-    /// The Keybindings page's states no frame draws (`state-keybindings-*`,
-    /// checked by eye): a keycap capturing, a capture adding a chord, a
-    /// conflict held, the search and the context picker, and customized
-    /// bindings (Reset all enabled).
+    /// Settings ▸ Keybindings (`settings-keybindings`) and its states
+    /// (`SHELBI_VISUAL_ONLY=keybindings` renders just these).
+    fn settings_keybindings(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        let handle = self.open();
+        handle
+            .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(SettingsPage::Keybindings, window, cx))
+            .unwrap();
+        self.save(handle, "settings-keybindings");
+        self.keybindings_states();
+    }
+
+    /// The Keybindings page's states (`state-keybindings-*`, checked by eye
+    /// against the redesign's spec): a keycap capturing, a capture adding a
+    /// chord, a conflict held, the search, the context picker, customized
+    /// bindings (Reset all enabled, the rows' dots and their hover actions),
+    /// a binding macOS takes first (its callout), a `keys.yaml` that doesn't
+    /// parse, a search matching nothing, the ⋯ menu, "Saved", and the page
+    /// scrolled with its search row pinned.
     fn keybindings_states(&mut self) {
         use crate::views::keybindings::KeybindingsPage;
         use shelbi_app::settings::keybindings::Slot;
@@ -3771,13 +3785,22 @@ impl Run {
                 }),
             ),
             ("search", Box::new(|p, window, cx| p.offscreen_search("column", window, cx))),
-            ("picker", Box::new(|p, _, cx| p.offscreen_open_picker(cx))),
+            ("picker", Box::new(|p, window, cx| p.offscreen_open_picker(window, cx))),
             (
                 "customized",
                 Box::new(|p, _, cx| {
                     p.offscreen_show("defaults:\n  sidebar:\n    nav_up: [w, up]\n    refresh: []\n", cx)
                 }),
             ),
+            (
+                "reserved",
+                Box::new(|p, _, cx| p.offscreen_show("defaults:\n  global:\n    focus_sidebar: [super-h]\n", cx)),
+            ),
+            ("error", Box::new(|p, _, cx| p.offscreen_show("defaults: [unclosed\n", cx))),
+            ("empty", Box::new(|p, window, cx| p.offscreen_search("zzzz", window, cx))),
+            ("menu", Box::new(|p, _, cx| p.offscreen_open_menu(cx))),
+            ("saved", Box::new(|p, _, cx| p.offscreen_saved(cx))),
+            ("scrolled", Box::new(|p, _, cx| p.offscreen_scroll(420.0, cx))),
         ];
         for (name, act) in states {
             let handle = self.open();
@@ -5171,6 +5194,11 @@ impl Run {
 
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-controls") {
             self.settings_controls();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "keybindings") {
+            self.settings_keybindings();
             return;
         }
 

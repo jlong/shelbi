@@ -324,12 +324,10 @@ pub struct ShortcutConflict {
 }
 
 impl ShortcutConflict {
-    /// One line for the settings view.
+    /// The Keybindings page's callout: the consequence first, then who
+    /// takes the chord (the action it's bound to is the callout's detail).
     pub fn message(&self) -> String {
-        format!(
-            "{}.{} is bound to {}, which {} uses for {}: it won't reach Shelbi.",
-            self.mode, self.action, self.chord, RESERVED_OWNER, self.reserved_by
-        )
+        format!("{} won't reach Shelbi: {} uses it for {}.", self.chord, RESERVED_OWNER, self.reserved_by)
     }
 }
 
@@ -1454,7 +1452,7 @@ mod tests {
         );
         assert_eq!(
             conflicts[0].message(),
-            "global.open_palette is bound to ⌘W, which macOS uses for Close Window: it won't reach Shelbi."
+            "⌘W won't reach Shelbi: macOS uses it for Close Window."
         );
         let tree = build(&fixture(), &km, WindowFacts::default());
         assert_eq!(find(&tree, "Command Palette").shortcut, None);
@@ -1581,7 +1579,7 @@ mod tests {
         assert_eq!(conflicts.len(), 1);
         assert_eq!(
             conflicts[0].message(),
-            "global.open_palette is bound to Ctrl+Shift+W, which the desktop uses for Close Window: it won't reach Shelbi."
+            "Ctrl+Shift+W won't reach Shelbi: the desktop uses it for Close Window."
         );
         // And a reserved chord never labels a menu item.
         assert_eq!(menu_shortcut(&chord("ctrl-shift-w")), None);

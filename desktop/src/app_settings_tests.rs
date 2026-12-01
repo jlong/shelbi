@@ -164,7 +164,10 @@ fn each_page_shows_its_controls(cx: &mut TestAppContext) {
     assert!(!s.drawn("settings-font-size") && !s.drawn("settings-open-keys"));
 
     s.key(&crate::keys::test_keys::row_spec("ctrl-2"));
-    assert!(s.drawn("settings-page-keybindings") && s.drawn("settings-open-keys"));
+    // Open keys.yaml is the header's ⋯ menu's.
+    assert!(s.drawn("settings-page-keybindings") && !s.drawn("settings-open-keys"));
+    s.click("settings-keybindings-menu");
+    assert!(s.drawn("settings-open-keys"));
     assert!(!s.drawn("settings-cli-path") && !s.drawn("settings-font-size"));
 
     s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
@@ -897,7 +900,7 @@ impl Settings {
 fn the_keybindings_page_lists_every_context(cx: &mut TestAppContext) {
     let mut s = Settings::open_keybindings(cx);
     for selector in [
-        "settings-open-keys",
+        "settings-keybindings-menu",
         "keybindings-search",
         "keybindings-context",
         "keybindings-reset-all",
@@ -916,8 +919,8 @@ fn the_keybindings_page_lists_every_context(cx: &mut TestAppContext) {
     let up = s.bounds("keybinding-sidebar-nav_up-key-1").unwrap();
     let k = s.bounds("keybinding-sidebar-nav_up-key-0").unwrap();
     assert!(up.origin.x < k.origin.x);
-    // The hover buttons are out of the resting layout.
-    let row = s.bounds("keybinding-sidebar-nav_up").unwrap();
+    // The keycaps, and the hover actions after them, sit inside the row.
+    let row = s.bounds("keybinding-sidebar-row-nav_up").unwrap();
     assert!(k.right() <= row.right());
 }
 
@@ -997,18 +1000,19 @@ fn the_search_and_the_context_picker_narrow_the_list(cx: &mut TestAppContext) {
         s.key(key);
     }
     assert_eq!(s.page(), Some(SettingsPage::Keybindings), "typing stays in the field");
-    assert!(s.drawn("keybinding-kanban-nav_left"));
-    assert!(!s.drawn("keybinding-sidebar-nav_up") && !s.drawn("keybindings-group-global"));
+    assert!(s.drawn("keybinding-kanban-row-nav_left"));
+    assert!(!s.drawn("keybinding-sidebar-row-nav_up") && !s.drawn("keybindings-group-global"));
     // Esc clears the search, then hands the keys back to the sidebar.
     s.key("escape");
-    assert!(s.drawn("keybinding-sidebar-nav_up"));
+    assert!(s.drawn("keybinding-sidebar-row-nav_up"));
     s.key("escape");
     assert!(s.window_focused());
     assert_eq!(s.page(), Some(SettingsPage::Keybindings));
 
     s.click("keybindings-context");
     assert!(s.page_read(|p| p.picker_open()));
-    s.click("keybindings-context-activity");
+    // Activity, after All contexts and five contexts before it.
+    s.click("keybindings-context-option-5");
     assert!(!s.page_read(|p| p.picker_open()));
     assert!(s.drawn("keybindings-group-activity"));
     assert!(!s.drawn("keybindings-group-global") && !s.drawn("keybindings-group-sidebar"));
@@ -1032,7 +1036,7 @@ fn the_search_clear_button_shows_with_a_query_and_clears_it(cx: &mut TestAppCont
         s.key(key);
     }
     assert!(s.drawn("keybindings-search-clear"), "shown with a query");
-    assert!(!s.drawn("keybinding-sidebar-nav_up"));
+    assert!(!s.drawn("keybinding-sidebar-row-nav_up"));
     // The text area ends before the button, inside the box.
     let field = s.bounds("keybindings-search-field").unwrap();
     let clear = s.bounds("keybindings-search-clear").unwrap();
@@ -1042,7 +1046,7 @@ fn the_search_clear_button_shows_with_a_query_and_clears_it(cx: &mut TestAppCont
 
     s.click("keybindings-search-clear");
     assert!(s.page_read(|p| p.state().query.is_empty()));
-    assert!(s.drawn("keybinding-sidebar-nav_up"), "every row is back");
+    assert!(s.drawn("keybinding-sidebar-row-nav_up"), "every row is back");
     assert!(!s.drawn("keybindings-search-clear"), "hidden again");
     assert!(search_focused(&mut s), "the keyboard stays in the field");
     assert_eq!(s.page(), Some(SettingsPage::Keybindings));
@@ -5561,9 +5565,18 @@ fn the_statuses_table_fits_a_narrow_window(cx: &mut TestAppContext) {
 fn the_keybindings_fit_a_narrow_window(cx: &mut TestAppContext) {
     let mut s = Settings::open_keybindings(cx);
     s.narrow();
-    s.assert_across("keybindings-group-global", "keybindings-list");
-    s.assert_across("keybinding-sidebar-nav_up", "keybindings-list");
-    s.assert_across("keybinding-sidebar-nav_up-key-0", "keybindings-list");
+    s.assert_across("keybindings-group-global", "settings-keybindings-column");
+    s.assert_across("keybinding-sidebar-row-nav_up", "keybinding-sidebar-table");
+    // Under 640 the table wraps its Shortcuts column under the action, as
+    // the keycaps themselves: each still records its own chord.
+    s.assert_across("keybinding-sidebar-nav_up-key-0", "keybinding-sidebar-row-nav_up");
+    s.assert_across("keybinding-sidebar-nav_up-key-1", "keybinding-sidebar-row-nav_up");
+    let name = s.bounds("keybinding-sidebar-cell-nav_up-action-name").unwrap();
+    let second = s.bounds("keybinding-sidebar-nav_up-key-1").unwrap();
+    assert!(second.top() >= name.bottom(), "under the action: {second:?} {name:?}");
+    s.click("keybinding-sidebar-nav_up-key-1");
+    let capture = s.page_read(|p| p.state().capture().map(|c| c.slot));
+    assert_eq!(capture, Some(shelbi_app::settings::keybindings::Slot::Chord(1)), "the second chord records");
     let window = s.bounds("keybindings").unwrap();
     assert!(window.right() <= px(HALF_SCREEN), "the page is inside the window: {window:?}");
 }

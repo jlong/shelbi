@@ -1884,9 +1884,9 @@ impl Render for SettingsView {
             .child(div().absolute().size_0().debug_selector(move || page_selector(shown).into()));
         let page = match shown {
             SettingsPage::General => unreachable!("General draws on the scaffold above"),
-            // The Keybindings frame (2252:28172): its own view, the list
-            // scrolling under its header rather than the whole page.
-            SettingsPage::Keybindings => page.overflow_hidden().child(self.keybindings.clone()),
+            // The Keybindings page is on the Settings scaffold, which lays
+            // out and scrolls its own column (and pins its search row).
+            SettingsPage::Keybindings => page.p_0().overflow_hidden().child(self.keybindings.clone()),
             // The Workflows frame (2301:5824): the page scrolls.
             SettingsPage::Workflows => page.child(self.workflows.clone()),
             // The Agents page is on the Settings scaffold, which lays out
