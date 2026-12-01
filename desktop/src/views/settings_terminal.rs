@@ -4,20 +4,23 @@
 //! beside them, held in view while they scroll (the scaffold's aside).
 //!
 //! ```text
-//!  Global                                                       ✓ Saved   ⋯
-//!  Terminal
-//!  Font, colors and keys for every terminal in Shelbi.
-//!  Font                                         Preview
-//!  Family [Select] · Size [14 pt][−][+]         ┌─────────────────────────┐
-//!  Behavior                                     │ the read-only preview,  │
-//!  Option key [Select] · Scrollbar [segmented]  │ the main area's height  │
-//!  Colors                       [Reset colors]  │                         │
-//!  Color / Regular / Bold table                 └─────────────────────────┘
+//!  Global                         ✓ Saved  ⋯   ┌─────────────────────────┐
+//!  Terminal                                    │ the read-only preview,  │
+//!  Font, colors and keys for every terminal…   │ from the header's top   │
+//!                                              │ to the main area's foot │
+//!  Font                                        │                         │
+//!  Family [Select] · Size [14 pt][−][+]        │                         │
+//!  Behavior                                    │                         │
+//!  Option key [Select] · Scrollbar [segmented] │                         │
+//!  Colors                      [Reset colors]  │                         │
+//!  Color / Regular / Bold table                └─────────────────────────┘
 //! ```
 //!
-//! In a main area too narrow for both columns (`settings_ui::aside_width`)
-//! the page is one column: the preview, 240 tall and untitled, pinned under
-//! the header over the sections.
+//! The header (and its ⋯ menu) sits over the settings' column only. In a
+//! main area too narrow for both columns (`settings_ui::aside_width`) the
+//! page is one column: the header spans it, and the preview, 240 tall,
+//! is pinned under it over the sections. The preview is untitled either
+//! way.
 //!
 //! The state these controls edit, and its saves, belong to the settings
 //! view ([`super`]); this draws the page, and keeps what only it needs
@@ -204,7 +207,7 @@ impl SettingsView {
             .description(DESCRIPTION)
             .save_indicator(self.save_indicator.clone())
             .menu(self.terminal_menu(&theme, cx))
-            .aside("Preview", self.render_preview(&theme), PREVIEW_H, &self.terminal.width)
+            .aside(self.render_preview(&theme), PREVIEW_H, &self.terminal.width)
             .track_scroll(&self.terminal.scroll);
         if let Some(failure) = config_failure(&self.state).map(str::to_string) {
             let (message, detail) = failure_parts(&failure);

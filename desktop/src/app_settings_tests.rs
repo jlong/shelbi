@@ -781,10 +781,11 @@ fn the_terminal_page_picks_when_the_scrollbar_shows(cx: &mut TestAppContext) {
 }
 
 /// terminal-settings-two-column: in a 1440pt window, Terminal's sections
-/// (Font, Behavior, Colors) sit in a column with the preview beside them
-/// under its "Preview" title, the header spanning both; the preview fills
-/// the column's height and holds still while the sections scroll. The
-/// size field shows the number, its unit drawn inside the field.
+/// (Font, Behavior, Colors) sit in a column with the preview beside them.
+/// terminal-settings-header-left: the header (and its ⋯ menu) sits over the
+/// sections' column only, and the untitled preview runs from the header's
+/// top to 40 above the main area's foot, holding still while the sections
+/// scroll. The size field shows the number, its unit drawn inside the field.
 #[gpui::test]
 fn the_terminal_page_sets_its_preview_beside_font_behavior_and_colors(cx: &mut TestAppContext) {
     use crate::views::settings_ui as ui;
@@ -799,17 +800,20 @@ fn the_terminal_page_sets_its_preview_beside_font_behavior_and_colors(cx: &mut T
     assert!(!s.drawn("settings-terminal-pinned"), "nothing is pinned over the sections");
     let preview = s.bounds("settings-terminal-preview").expect("the preview draws");
     let aside = s.bounds("settings-terminal-aside").expect("the aside column");
-    let title = s.bounds("settings-terminal-aside-title").expect("the Preview title");
+    assert!(!s.drawn("settings-terminal-aside-title"), "the preview is untitled");
     let column = s.bounds("settings-terminal-column").unwrap();
     let header = s.bounds("settings-terminal-header").unwrap();
     let font = s.bounds("settings-terminal-font").unwrap();
     let colors = s.bounds("settings-terminal-colors").unwrap();
     let main = s.bounds("settings-terminal").unwrap();
+    let menu = s.bounds("settings-terminal-menu").unwrap();
 
-    // The header spans both columns.
+    // The header sits over the sections' column only, its ⋯ menu at that
+    // column's right edge.
     assert_eq!(header.size.width, column.size.width);
-    assert_eq!(column.origin.x, font.origin.x);
-    assert_eq!(column.origin.x + column.size.width, aside.origin.x + aside.size.width);
+    assert_eq!((column.origin.x, column.size.width), (font.origin.x, font.size.width));
+    assert_eq!(menu.origin.x + menu.size.width, font.origin.x + font.size.width);
+    assert!(header.origin.y < font.origin.y);
     // Side by side: the sections left, the aside right, 40 apart.
     let gap = aside.origin.x - (font.origin.x + font.size.width);
     assert_eq!(gap, px(ui::ASIDE_GAP));
@@ -817,12 +821,13 @@ fn the_terminal_page_sets_its_preview_beside_font_behavior_and_colors(cx: &mut T
     assert!(font.size.width >= px(ui::SECTIONS_MIN_W) && aside.size.width >= px(ui::ASIDE_MIN_W));
     let expected = ui::aside_width(f32::from(main.size.width)).expect("a 1440pt window has two columns");
     assert_eq!(aside.size.width, px(expected));
-    // The Preview title sits level with Font's, the preview under it fills
-    // the column to 40 above the main area's foot.
-    assert_eq!(title.origin.y, font.origin.y);
+    // The preview starts level with the header's top and fills the column
+    // to 40 above the main area's foot.
+    assert_eq!(preview.origin.y, header.origin.y);
+    assert_eq!(aside.origin.y, header.origin.y);
+    assert_eq!(header.origin.y, main.origin.y + px(ui::PAGE_PAD_TOP));
     assert_eq!(preview.origin.x, aside.origin.x);
     assert_eq!(preview.size.width, aside.size.width);
-    assert!(preview.origin.y > title.origin.y);
     assert_eq!(
         preview.origin.y + preview.size.height,
         main.origin.y + main.size.height - px(ui::ASIDE_PAD_BOTTOM)
@@ -840,6 +845,14 @@ fn the_terminal_page_sets_its_preview_beside_font_behavior_and_colors(cx: &mut T
     assert_eq!(s.bounds("settings-terminal-preview"), Some(preview));
     assert_eq!(s.bounds("settings-terminal-column"), Some(column), "the header stays");
     assert!(y(&mut s, "settings-terminal-font") < font.origin.y, "the sections scrolled");
+
+    // The ⋯ menu opens under its button, right-aligned to it, clear of the
+    // preview.
+    s.click("settings-terminal-menu");
+    let panel = s.bounds("settings-terminal-menu-panel").expect("the menu opens");
+    assert_eq!(panel.origin.x + panel.size.width, menu.origin.x + menu.size.width);
+    assert!(panel.origin.y > menu.origin.y + menu.size.height);
+    assert!(s.drawn("settings-terminal-open-file"));
 }
 
 /// settings-redesign c06's one column, in a window too narrow for two: the
