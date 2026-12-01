@@ -68,7 +68,7 @@ use crate::elements::terminal::session::{self as pane_session, Connected};
 use crate::elements::terminal::{scrollbar, PaneEvent, TerminalPane};
 use crate::refresh::SessionSink;
 use crate::theme::style::{Type, Typography};
-use crate::theme::Theme;
+use crate::theme::{TerminalSurface, Theme};
 
 /// How often a pane waiting out its restart backoff re-asks the controller
 /// (the TUI asks once per event-loop turn). Only runs while waiting.
@@ -291,6 +291,10 @@ pub struct SessionView {
     /// the host's frame says otherwise).
     inset_top: f32,
     inset_bottom: f32,
+    /// What the live pane's default background is: the orchestrator's sits
+    /// on the main area's canvas, as the Issues board beside it does; every
+    /// other session keeps the terminals' own.
+    surface: TerminalSurface,
     /// The daemon supervisor's reason a dead orchestrator is not coming back
     /// (the sidebar model's `orchestrator_status`); the orchestrator view's
     /// placeholder names it while the session is down.
@@ -350,6 +354,7 @@ impl SessionView {
             inset_x: TERMINAL_INSET_X,
             inset_top: TERMINAL_INSET_Y,
             inset_bottom: TERMINAL_INSET_Y,
+            surface: TerminalSurface::Terminal,
             supervisor_status: None,
             slot: Slot::Empty,
             restart: RestartController::default(),
@@ -373,7 +378,17 @@ impl SessionView {
         sink: Option<SessionSink>,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new(project, SessionRef::Orchestrator, "orch", window, deps, sink, cx)
+        let mut view = Self::new(project, SessionRef::Orchestrator, "orch", window, deps, sink, cx);
+        // One surface with the Issues board beside it: the board's canvas, at
+        // the contrast setting, not the terminal's own background.
+        view.surface = TerminalSurface::Canvas;
+        view
+    }
+
+    /// What the live pane's default background is.
+    #[cfg(test)]
+    pub(crate) fn surface(&self) -> TerminalSurface {
+        self.surface
     }
 
     /// What the view does when its session dies (default [`OnDeath::Restart`]).
@@ -737,9 +752,11 @@ impl SessionView {
                         window.focused(cx).is_none_or(|now| now == old)
                     });
                 let far = self.deps.connector.far_files();
+                let surface = self.surface;
                 let pane = cx.new(|cx| {
                     let mut pane = TerminalPane::attached_to(connected, window, cx);
                     pane.set_far_files(far);
+                    pane.set_surface(surface);
                     pane
                 });
                 let pane_focus = pane.read(cx).focus_handle(cx);
@@ -1032,9 +1049,10 @@ impl Render for SessionView {
             });
             return root
                 .relative()
-                // The grid's insets are the terminal's background, not the
-                // canvas the contrast setting moves.
-                .bg(theme.nested(theme.terminal_canvas()))
+                // The grid's insets are the pane's default background: the
+                // terminal's own (which the contrast setting doesn't move),
+                // or the canvas for the orchestrator.
+                .bg(theme.nested(theme.terminal_surface(self.surface)))
                 .pl(gpui::px(self.inset_x))
                 .pr(gpui::px(self.inset_x))
                 .pt(gpui::px(self.inset_top))
@@ -1377,6 +1395,15 @@ mod tests {
             h.session.relaunches.lock().unwrap().is_empty(),
             "a plain show runs no relaunch step"
         );
+    }
+
+    #[gpui::test]
+    fn the_orchestrator_pane_sits_on_the_canvas(cx: &mut TestAppContext) {
+        let mut h = open(cx, vec![Outcome::Live(Size::new(80, 24))]);
+        assert_eq!(h.chat.read_with(&h.cx, |c, _| c.surface()), TerminalSurface::Canvas);
+        h.update(|c, cx| c.show(cx));
+        let surface = h.chat.read_with(&h.cx, |c, cx| c.pane().unwrap().read(cx).surface());
+        assert_eq!(surface, TerminalSurface::Canvas, "the Issues board's surface, not the terminal's");
     }
 
     #[gpui::test]

@@ -37,7 +37,7 @@ use gpui::{
     ScrollWheelEvent, ShapedLine, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle,
     Window,
 };
-use shelbi_term::render::{CursorShape, Underline};
+use shelbi_term::render::{CursorShape, Rgb as TermRgb, Underline};
 use shelbi_term::Size;
 
 use super::{boxdraw, highlights};
@@ -161,7 +161,11 @@ impl Element for TerminalElement {
         let started = Instant::now();
         // The theme's terminal colors, with the ANSI colors the user changed.
         let surfaces = *cx.global::<Theme>();
-        let theme = surfaces.terminal.with_ansi(&self.pane.read(cx).settings.ansi);
+        let (own, theme) = {
+            let pane = self.pane.read(cx);
+            let own = surfaces.terminal_palette(pane.surface);
+            (own.background, own.with_ansi(&pane.settings.ansi))
+        };
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
         let held = super::ResizeHold::holds(window, cx);
@@ -444,7 +448,7 @@ impl Element for TerminalElement {
             hitbox,
             started,
             rows_rebuilt,
-            background: default_background(&surfaces, palette.background()),
+            background: default_background(&surfaces, own, palette.background()),
             quads,
             lines,
             box_quads,
@@ -533,15 +537,16 @@ impl Element for TerminalElement {
 }
 
 /// What the grid's default background paints in a window drawn with
-/// `theme`: the color itself while the window is opaque; while it is
-/// translucent, nothing when it is the theme's own (the canvas the pane sits
-/// on is the terminal's background, already at the window's opacity), and a
-/// program's own (OSC 11) at the window's opacity. Cells with a color of
-/// their own stay opaque, as in Ghostty.
-pub(crate) fn default_background(theme: &Theme, background: Hsla) -> Hsla {
+/// `theme`, for a pane whose own default background is `own` (its
+/// [`TerminalSurface`](crate::theme::TerminalSurface)'s): the color itself
+/// while the window is opaque; while it is translucent, nothing when it is
+/// `own` (the canvas the pane sits on is that color, already at the window's
+/// opacity), and a program's own (OSC 11) at the window's opacity. Cells
+/// with a color of their own stay opaque, as in Ghostty.
+pub(crate) fn default_background(theme: &Theme, own: TermRgb, background: Hsla) -> Hsla {
     if !theme.translucent() {
         background
-    } else if background == rgb_hsla(theme.terminal.background) {
+    } else if background == rgb_hsla(own) {
         background.opacity(0.0)
     } else {
         background.opacity(theme.opacity())
@@ -652,4 +657,29 @@ fn shape_run(
         &runs,
         force_width,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::TerminalSurface;
+    use gpui::WindowAppearance;
+    use shelbi_app::theme::ThemePreference;
+
+    #[test]
+    fn the_default_background_is_the_glass_on_either_surface() {
+        let opaque = Theme::resolve_with(ThemePreference::Dark, 50, WindowAppearance::Dark);
+        for surface in [TerminalSurface::Terminal, TerminalSurface::Canvas] {
+            let own = opaque.terminal_palette(surface).background;
+            assert_eq!(default_background(&opaque, own, rgb_hsla(own)), rgb_hsla(own), "{surface:?}");
+            let glass = opaque.with_opacity(0.8);
+            assert_eq!(default_background(&glass, own, rgb_hsla(own)).a, 0.0, "{surface:?}: no second coat");
+            // A program's own background (OSC 11) still paints, at the glass.
+            let program = rgb_hsla(TermRgb::hex(0x102030));
+            assert_eq!(default_background(&glass, own, program), program.opacity(0.8), "{surface:?}");
+        }
+        // The orchestrator's grid on the contrast-moved canvas: the board's.
+        let canvas = opaque.terminal_palette(TerminalSurface::Canvas).background;
+        assert_eq!(default_background(&opaque, canvas, rgb_hsla(canvas)), opaque.canvas);
+    }
 }
