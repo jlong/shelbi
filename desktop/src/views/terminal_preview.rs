@@ -1,9 +1,13 @@
 //! Settings ▸ Terminal's preview: the shared preview session
-//! ([`shelbi_app::settings::terminal_preview`], the Terminal frame's
-//! (`2264:7445`) Claude Code session as a canned ANSI byte stream), which a
-//! read-only terminal pane ([`TerminalPane::canned`]) draws with the real
-//! terminal element, so it shows the font, the size and the ANSI colors as
-//! every terminal would.
+//! ([`shelbi_app::settings::terminal_preview`], a Claude Code session as a
+//! canned ANSI byte stream), which a read-only terminal pane
+//! ([`TerminalPane::canned`]) draws with the real terminal element, so it
+//! shows the font, the size and the ANSI colors as every terminal would.
+//!
+//! The preview is 240pt tall at the top of the page, so at most sizes its
+//! grid is shorter than the session: it shows the session's top (the
+//! banner, the request and the colored diff) rather than the prompt block
+//! at its foot ([`fitted`](shelbi_app::settings::terminal_preview::fitted)).
 //!
 //! [`TerminalPane::canned`]: crate::elements::terminal::TerminalPane::canned
 
@@ -11,7 +15,7 @@ use shelbi_term::Size;
 
 /// The stream for a `size` grid, drawn from a clear screen.
 pub fn stream(size: Size) -> Vec<u8> {
-    shelbi_app::settings::terminal_preview::stream(size.cols, size.rows)
+    shelbi_app::settings::terminal_preview::fitted(size.cols, size.rows)
 }
 
 #[cfg(test)]
@@ -72,17 +76,29 @@ mod tests {
     }
 
     #[test]
-    fn a_short_grid_puts_the_prompt_after_the_transcript() {
+    fn a_grid_shorter_than_the_session_keeps_the_short_one_with_its_prompt() {
         let size = Size::new(80, 30);
-        let mut view = TerminalView::new(size);
-        view.feed(&stream(size));
-        // Scrolled: the hint is the last row and nothing was cut off.
+        let view = screen(size);
         let rows = rows(&view);
+        assert_eq!(rows[0], " ▐▛███▜▌    Claude Code");
+        assert_eq!(rows[4], "❯ Add Ctrl+K as another command palette shortcut.");
         assert_eq!(rows.last().map(String::as_str), Some("? for shortcuts"));
         let cursor = view.emulator().grid().cursor.point;
         assert_eq!((cursor.line.0, cursor.column.0), (26, 2), "the cursor waits in the prompt");
-        assert_eq!(rows[rows.len() - 5], "─".repeat(80));
-        assert_eq!(rows[rows.len() - 7], "✻ Worked for 38s");
+    }
+
+    #[test]
+    fn the_240pt_preview_shows_the_session_s_top_with_no_cursor() {
+        // About ten rows: the 240pt preview at 14pt.
+        let size = Size::new(80, 10);
+        let view = screen(size);
+        let rows = rows(&view);
+        assert_eq!(rows[0], " ▐▛███▜▌    Claude Code", "the banner stays in view");
+        assert_eq!(rows[4], "❯ Add Ctrl+K as another command palette shortcut.");
+        assert!(rows[9].starts_with("● Bash"), "{rows:?}");
+        assert!(!rows.iter().any(|r| r.contains("? for shortcuts")), "no prompt block");
+        assert_eq!(cell(&view, "     187 -", 5).0, Color::Named(NamedColor::Red));
+        assert!(view.emulator().cursor().is_none(), "the cursor is hidden");
     }
 
     #[test]

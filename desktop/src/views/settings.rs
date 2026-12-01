@@ -54,9 +54,10 @@
 //!   every terminal at once (through the same `TerminalSettings` global) and
 //!   is saved; a color equal to the theme's isn't written, and Reset clears
 //!   them all. Text that isn't a color marks its field and isn't saved.
-//!   Beside the controls, a read-only terminal draws the Terminal frame's
-//!   Claude Code session ([`super::terminal_preview`]) with the font, size
-//!   and colors as they are now.
+//!   Above the controls, held under the header while the page scrolls, a
+//!   read-only terminal draws a Claude Code session
+//!   ([`super::terminal_preview`]) with the font, size and colors as they
+//!   are now.
 //!
 //! The Keybindings page is its own view ([`KeybindingsPage`]): the editor
 //! for `keys.yaml`, the key bindings both clients share. So is the project's
@@ -141,12 +142,15 @@ mod terminal;
 // Tests reach these by their old paths.
 #[cfg(test)]
 pub use general::{blur_help, cli_path_warning};
+#[cfg(test)]
+pub use terminal::PREVIEW_H as TERMINAL_PREVIEW_H;
 
 /// The terminal font size a fresh install uses, in whole points.
 const DEFAULT_SIZE: u16 = DEFAULT_FONT_SIZE as u16;
 
-/// The Terminal preview's inset inside its border (`2264:7447`).
-pub(crate) const PREVIEW_INSET: f32 = 24.0;
+/// The Terminal preview's inset inside its border: the cards' 16, so the
+/// 240pt preview keeps room for the session's banner and its colors.
+pub(crate) const PREVIEW_INSET: f32 = 16.0;
 
 /// The values the view edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -376,7 +380,6 @@ pub struct SettingsView {
     page: SettingsPage,
     /// The segmented controls, measured for their selection's slide.
     theme_track: SharedTrack,
-    option_track: SharedTrack,
     scrollbar_track: SharedTrack,
     font_family: Entity<FontPicker>,
     /// The terminal font size, and the field it is typed into.
@@ -413,6 +416,9 @@ pub struct SettingsView {
     ansi_invalid: [bool; 16],
     /// The Terminal page's preview: a read-only terminal.
     preview: Entity<TerminalPane>,
+    /// What the Terminal page keeps for itself (its Option key Select, the
+    /// colors table, the header's save indicator and ⋯ menu).
+    terminal: terminal::TerminalPage,
     /// A test's view saves here, never to `~/.shelbi`.
     #[cfg(test)]
     saved: UserConfig,
@@ -451,10 +457,10 @@ pub struct SettingsView {
     /// blank values over it.
     loaded: bool,
     /// Where the last save stands (shared with the TUI's General page):
-    /// General shows it in its header's save indicator, a failure as a
-    /// callout; Terminal under its form.
+    /// General and Terminal (both `config.yaml`'s) show it in their
+    /// header's save indicator, a failure as a callout.
     state: SaveStatus,
-    /// The General page's header save indicator, following `state`.
+    /// General's and Terminal's header save indicator, following `state`.
     save_indicator: Entity<SaveIndicator>,
     /// The tool whose Browse… pick was refused: `state`'s failure shows on
     /// its row, not as a callout.
@@ -569,6 +575,8 @@ impl SettingsView {
                 this.follow_contrast(cx);
             }),
         ];
+        let (terminal_page, terminal_subscriptions) = terminal::TerminalPage::new(cx);
+        subscriptions.extend(terminal_subscriptions);
         for (slot, input) in ansi_inputs.iter().enumerate() {
             subscriptions.push(cx.subscribe_in(input, window, move |this, _, event: &InputEvent, window, cx| {
                 match event {
@@ -604,6 +612,7 @@ impl SettingsView {
             ansi_inputs,
             ansi_invalid: [false; 16],
             preview,
+            terminal: terminal_page,
             #[cfg(test)]
             saved: UserConfig::default(),
             #[cfg(test)]
@@ -623,7 +632,6 @@ impl SettingsView {
             scroll_to_statuses: false,
             loaded: false,
             theme_track: SlideTrack::shared(),
-            option_track: SlideTrack::shared(),
             scrollbar_track: SlideTrack::shared(),
             state: SaveStatus::Idle,
             save_indicator: cx.new(SaveIndicator::new),
@@ -1777,10 +1785,10 @@ fn tool_setting_of(change: &Change) -> ToolSetting {
     }
 }
 
-/// The size field's text: the size and its unit, as the frame writes it
-/// (`14pt`).
+/// The size field's text: the size alone (the field draws its `pt` unit
+/// inside it, after the text).
 fn size_text(size: u16) -> String {
-    format!("{size}pt")
+    size.to_string()
 }
 
 /// A typed size: a whole number of points, with or without the `pt` the
@@ -1816,7 +1824,6 @@ impl Render for SettingsView {
         };
         let chips = (
             slide(&self.theme_track, format!("settings-theme-{}", theme_label(self.theme))),
-            slide(&self.option_track, format!("settings-option-{}", terminal::option_label(self.option_as_meta))),
             slide(&self.scrollbar_track, format!("settings-scrollbar-{}", terminal::scrollbar_label(self.scrollbar))),
         );
         let status: Option<(SharedString, gpui::Hsla)> = self.state.message().map(|text| {
@@ -1839,10 +1846,16 @@ impl Render for SettingsView {
                 .child(self.render_general(chips.0, window, cx))
                 .into_any_element();
         }
-        // Settings ▸ Issues draws its page on the Settings scaffold
-        // (`settings_ui::page`): its own scroll, and its form bar pinned
-        // to the main area's foot under it.
-        if shown == SettingsPage::Issues {
+        // Settings ▸ Issues and Terminal draw their pages on the Settings
+        // scaffold (`settings_ui::page`) with their own scroll: Issues with
+        // its form bar pinned to the main area's foot, Terminal with its
+        // preview held under the header.
+        if matches!(shown, SettingsPage::Issues | SettingsPage::Terminal) {
+            let body = if shown == SettingsPage::Terminal {
+                self.render_terminal(chips.1, window, cx)
+            } else {
+                self.issues.clone().into_any_element()
+            };
             return div()
                 .id("settings")
                 .debug_selector(|| "settings".into())
@@ -1852,7 +1865,7 @@ impl Render for SettingsView {
                 .type_style(Type::Base)
                 .text_color(theme.foreground)
                 .child(div().absolute().size_0().debug_selector(move || page_selector(shown).into()))
-                .child(self.issues.clone())
+                .child(body)
                 .into_any_element();
         }
         let page = div()
@@ -1891,7 +1904,8 @@ impl Render for SettingsView {
             SettingsPage::Issues => page.child(self.issues.clone()),
             // Where the project's docs live and its sync.
             SettingsPage::Docs => page.child(self.docs.clone()),
-            SettingsPage::Terminal => self.render_terminal(page, chips.1, chips.2, window, cx),
+            // Drawn above, on its own scroll.
+            SettingsPage::Terminal => page,
         };
         // `config.yaml`'s save line belongs to the pages that write it.
         let status = status.filter(|_| {
@@ -1906,6 +1920,7 @@ impl Render for SettingsView {
                     | SettingsPage::Properties
                     | SettingsPage::Issues
                     | SettingsPage::Docs
+                    | SettingsPage::Terminal
             )
         });
         page.children(status.map(|(text, color)| div().type_style(Type::XSmall).text_color(color).child(text)))
@@ -2069,7 +2084,7 @@ mod tests {
 
     #[test]
     fn the_size_field_shows_its_unit_and_takes_a_size_with_or_without_it() {
-        assert_eq!(size_text(14), "14pt");
+        assert_eq!(size_text(14), "14");
         assert_eq!(parse_size("14pt"), Some(14));
         assert_eq!(parse_size(" 15 "), Some(15));
         assert_eq!(parse_size("16 pt"), Some(16));

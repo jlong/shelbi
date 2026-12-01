@@ -174,7 +174,7 @@ fn each_page_shows_its_controls(cx: &mut TestAppContext) {
             && s.drawn("settings-font-size-up")
     );
     // The Option key setting is macOS's: Linux's Alt is always Meta.
-    assert_eq!(s.drawn("settings-option-Meta"), crate::keys::MAC);
+    assert_eq!(s.drawn("settings-option-button"), crate::keys::MAC);
     assert!(!s.drawn("settings-open-keys") && !s.drawn("settings-theme-Auto"));
 
     s.key(&crate::keys::test_keys::row_spec("ctrl-9"));
@@ -691,7 +691,7 @@ fn the_terminal_page_edits_colors_live_saves_them_and_resets(cx: &mut TestAppCon
     ] {
         assert!(s.drawn(selector), "{selector}");
     }
-    assert_eq!(s.drawn("settings-option-Meta"), crate::keys::MAC, "the Option key setting is macOS's");
+    assert_eq!(s.drawn("settings-option-button"), crate::keys::MAC, "the Option key setting is macOS's");
     let default_red = s.read(|_, cx| cx.global::<crate::theme::Theme>().terminal.ansi[1]);
     let text = |s: &mut Settings, slot| s.read(|_, cx| view.read(cx).color_text(slot, cx));
     assert_eq!(text(&mut s, 1), crate::elements::terminal::colors::hex(default_red));
@@ -777,6 +777,60 @@ fn the_terminal_page_picks_when_the_scrollbar_shows(cx: &mut TestAppContext) {
     );
 }
 
+/// settings-redesign c06: Terminal on the Settings scaffold. The preview
+/// sits under the header, 240 tall, and stays there while the sections
+/// (Font, Behavior, Colors) scroll under it; the size field shows the
+/// number, its unit drawn inside the field.
+#[gpui::test]
+fn the_terminal_page_holds_its_preview_over_font_behavior_and_colors(cx: &mut TestAppContext) {
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    let view = terminal_page(&mut s, shelbi_state::UserConfig::default());
+    for selector in ["settings-terminal-title", "settings-terminal-description", "settings-terminal-menu"] {
+        assert!(s.drawn(selector), "{selector}");
+    }
+    let preview = s.bounds("settings-terminal-preview").expect("the preview draws");
+    assert_eq!(preview.size.height, gpui::px(crate::views::settings::TERMINAL_PREVIEW_H));
+    let column = s.bounds("settings-terminal-column").unwrap();
+    assert_eq!(preview.size.width, column.size.width, "full width");
+    let y = |s: &mut Settings, selector| s.bounds(selector).unwrap_or_else(|| panic!("{selector}")).origin.y;
+    let (font, behavior, colors) = (
+        y(&mut s, "settings-terminal-font"),
+        y(&mut s, "settings-terminal-behavior"),
+        y(&mut s, "settings-terminal-colors"),
+    );
+    assert!(preview.origin.y < font && font < behavior && behavior < colors, "preview, then Font, Behavior, Colors");
+    assert!(s.drawn("settings-ansi-black-regular") && s.drawn("settings-colors-row-black"));
+    assert_eq!(s.read(|_, cx| view.read(cx).font_size_text(cx)), "14", "the unit is drawn inside the field");
+
+    // Scrolled to the end, the preview hasn't moved.
+    s.update(|_, _, cx| view.update(cx, |v, cx| v.scroll_terminal_to_end(cx)));
+    s.settle();
+    assert_eq!(s.bounds("settings-terminal-preview").map(|b| b.origin.y), Some(preview.origin.y));
+    assert!(y(&mut s, "settings-terminal-font") < font, "the sections scrolled");
+}
+
+/// The Option key is a Select (macOS only): a pick applies and is saved.
+#[gpui::test]
+fn the_terminal_page_picks_the_option_key_from_its_select(cx: &mut TestAppContext) {
+    if !crate::keys::MAC {
+        return;
+    }
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    let view = terminal_page(&mut s, shelbi_state::UserConfig::default());
+    s.click("settings-option-button");
+    s.key("down");
+    s.key("enter");
+    let saved = s.read(|_, cx| view.read(cx).saved().desktop.option_as_meta);
+    assert_eq!(saved, Some(shelbi_state::OptionAsMeta::Both), "Acts as Meta");
+    assert_eq!(
+        s.h.cx.update(|_, cx| TerminalSettings::current(cx).option_as_meta),
+        shelbi_state::OptionAsMeta::Both,
+        "every terminal follows at once"
+    );
+}
+
 #[gpui::test]
 fn the_terminal_page_shows_saved_colors(cx: &mut TestAppContext) {
     let mut s = Settings::open(cx);
@@ -803,7 +857,9 @@ fn the_preview_draws_the_frame_s_session_with_no_session_behind_it(cx: &mut Test
     let rows: Vec<&str> = text.lines().collect();
     assert!(rows[0].ends_with("Claude Code"), "{text}");
     assert!(text.contains("● Update(crates/shelbi-state/src/keymap/actions.rs)"), "{text}");
-    assert_eq!(rows.last().copied(), Some("? for shortcuts"), "the prompt at the foot: {text}");
+    // 240pt tall: the session's top (its colored diff), not the prompt.
+    assert!(text.contains("187 + GlobalAction::OpenPalette"), "{text}");
+    assert!(!text.contains("? for shortcuts"), "no prompt block: {text}");
     // Keys go nowhere: the screen doesn't change.
     let focus = s.read(|_, cx| gpui::Focusable::focus_handle(preview.read(cx), cx));
     s.update(|_, window, cx| window.focus(&focus, cx));

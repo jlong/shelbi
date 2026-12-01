@@ -740,11 +740,20 @@ pub struct Table {
     body: Body,
     draft: Option<Draft>,
     reorder: bool,
+    keep_columns: bool,
 }
 
 impl Table {
     pub fn new(state: &Entity<TableState>, columns: Vec<Column>) -> Table {
-        Table { state: state.clone(), columns, rows: Vec::new(), body: Body::Rows, draft: None, reorder: false }
+        Table {
+            state: state.clone(),
+            columns,
+            rows: Vec::new(),
+            body: Body::Rows,
+            draft: None,
+            reorder: false,
+            keep_columns: false,
+        }
     }
 
     pub fn rows(self, rows: Vec<Row>) -> Table {
@@ -763,6 +772,13 @@ impl Table {
     /// on hover, the drop line, [`TableEvent::Reordered`].
     pub fn reorder(self, reorder: bool) -> Table {
         Table { reorder, ..self }
+    }
+
+    /// Never wrap the columns under the name when narrow: for a table whose
+    /// columns are controls that fit a narrow column as they are (Terminal's
+    /// ANSI colors), which would otherwise wrap to text no one can edit.
+    pub fn keep_columns(self) -> Table {
+        Table { keep_columns: true, ..self }
     }
 }
 
@@ -819,13 +835,13 @@ struct Layout<'a> {
 impl RenderOnce for Table {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        let Table { state, columns, rows, body, draft, reorder } = self;
+        let Table { state, columns, rows, body, draft, reorder, keep_columns } = self;
         let (id, sort, width_cell) = {
             let s = state.read(cx);
             (s.id.clone(), s.sort, s.width.clone())
         };
         let width = width_cell.get().unwrap_or(FIRST_WIDTH);
-        let narrow = width < NARROW_W;
+        let narrow = width < NARROW_W && !keep_columns;
         let focused = state.read(cx).body.is_focused(window);
 
         let order = model::order(&rows, sort, |row, key| {
