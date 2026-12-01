@@ -563,6 +563,9 @@ pub(super) fn table(headings: Div, rows: Vec<AnyElement>, theme: &Theme) -> Div 
 }
 
 /// The least a [`name_and_columns`] row's name takes beside its columns.
+// Agents and Workspaces moved to the Settings table; the redesign's
+// cleanup chunk (c16) deletes these helpers once nothing uses them.
+#[allow(dead_code)]
 pub(crate) const NAME_BASIS: f32 = 200.0;
 
 /// A table row (or its headings) whose name takes what its fixed columns
@@ -573,6 +576,7 @@ pub(crate) const NAME_BASIS: f32 = 200.0;
 /// (`min_w_0`) gives way before the group runs past the edge. The headings,
 /// laid out the same way, wrap at the same width, so they stay over their
 /// columns.
+#[allow(dead_code)]
 pub(super) fn name_and_columns<E: Styled + ParentElement>(
     row: E,
     name: Div,
