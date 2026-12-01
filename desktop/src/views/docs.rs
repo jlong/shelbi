@@ -34,7 +34,9 @@
 //! link ([`shelbi_app::docs::ask`]): this machine's hub, or the far one for a
 //! remote project tab. While the Documentation shows, its pushed changes
 //! ([`shelbi_app::docs_sub`]) re-read the tree, the open document and the
-//! footer's sync status, so `shelbi docs new` shows up within moments; the
+//! footer's sync status, so `shelbi docs new` shows up within moments. A
+//! finished sync and a reconnected stream read the tree again too, so a
+//! pull's change the stream missed (the hub restarted) still shows. The
 //! view also tells the hub it is shown ([`SyncOp::Active`]), so the hub
 //! pulls on its faster clock.
 //!
@@ -66,7 +68,7 @@ use shelbi_app::settings::store::Store;
 use shelbi_app::settings::docs::{self as wk, Ask, Tone, DocsForm};
 use shelbi_app::source::ProjectHandle;
 use shelbi_app::docs::{Author, NodeKind, SyncOp, DocsReply, DocsRequest, DocsStatus};
-use shelbi_app::docs_sub::DocsWake;
+use shelbi_app::docs_sub::{DocsWake, SyncWatch};
 use shelbi_app::docs_tree::{TreeRow, DocsTree};
 use shelbi_app::docs_tree_edit::{self as edit, DropAt};
 use shelbi_core::DocsSource;
@@ -200,6 +202,9 @@ pub struct DocsView {
     /// The project's machine is this one (Reveal in Finder needs it).
     local: bool,
     tree: DocsTree,
+    /// Whether a sync just finished, from the pushed statuses: the tree is
+    /// read again then.
+    sync_watch: SyncWatch,
     /// The hub's answer to the last Status: `None` before one lands.
     status: Option<Result<DocsStatus, String>>,
     /// Why the tree couldn't be read.
@@ -333,6 +338,7 @@ impl DocsView {
             store,
             local,
             tree: DocsTree::new(),
+            sync_watch: SyncWatch::default(),
             status: None,
             tree_error: None,
             notice: None,
@@ -531,7 +537,22 @@ impl DocsView {
                         }
                     }
                 }
-                DocsWake::Status(_) => status = true,
+                DocsWake::Status(word) => {
+                    status = true;
+                    // A sync just finished: read the tree (and the open
+                    // document) again even if its pull's change never
+                    // arrived. Once per sync, not per status.
+                    if self.sync_watch.finished(&word) {
+                        tree = true;
+                        doc |= self.open.is_some();
+                    }
+                }
+                // The stream was down: what the hub said meanwhile is lost.
+                DocsWake::Reconnected => {
+                    status = true;
+                    tree = true;
+                    doc |= self.open.is_some();
+                }
                 DocsWake::Open(path) => {
                     if let Some(path) = path {
                         self.reveal(&path, window, cx);
@@ -2974,6 +2995,69 @@ pub(crate) mod tests {
         // A status change reads the status (its last-synced time) again.
         t.update(|v, window, cx| v.woke(vec![DocsWake::Status("syncing".into())], window, cx));
         assert!(t.asked().contains(&DocsRequest::Status));
+    }
+
+    /// A pull the stream never announced (the hub restarted between the
+    /// pull and the client's reconnect): the sync finishing, and the
+    /// stream coming back, each read the tree again, keeping the reader's
+    /// place.
+    #[gpui::test]
+    fn a_pull_the_stream_missed_shows_once_the_sync_finishes_or_it_reconnects(cx: &mut TestAppContext) {
+        let mut t = T::open(cx, FakeHub::sample());
+        t.update(|v, window, cx| {
+            v.tree.set_expanded(["Plans".to_string(), "Plans/Archive".to_string(), "Research".to_string()]);
+            v.tree.select_path("Plans/opencode-integration.md");
+            v.open_doc("Plans/opencode-integration.md", window, cx);
+        });
+        assert_eq!(t.selected().as_deref(), Some("Plans/opencode-integration.md"));
+        t.asked();
+
+        // Status alone reads no tree: only a sync that just finished does.
+        t.update(|v, window, cx| v.woke(vec![DocsWake::Status("synced".into())], window, cx));
+        t.update(|v, window, cx| v.woke(vec![DocsWake::Status("syncing".into())], window, cx));
+        let asked = t.asked();
+        assert!(!asked.iter().any(|r| matches!(r, DocsRequest::Tree { .. })), "{asked:?}");
+
+        // Another machine added, renamed, deleted and edited; its pull's
+        // `Changed` never arrives.
+        {
+            let mut hub = t.hub.lock().unwrap();
+            hub.entries.insert("Research/notes.md".into(), (false, "Notes".into(), "# Notes\n".into()));
+            let moved = hub.entries.remove("Plans/awareness-v2.md").unwrap();
+            hub.entries.insert("Plans/awareness-v3.md".into(), (false, "Awareness v3".into(), moved.2));
+            hub.entries.remove("README.md");
+            hub.entries.get_mut("Plans/opencode-integration.md").unwrap().2 = "# OpenCode integration\n\nPulled.\n".into();
+        }
+        t.update(|v, window, cx| v.woke(vec![DocsWake::Status("synced".into())], window, cx));
+        let titles = t.titles();
+        assert_eq!(
+            titles,
+            ["Plans", "Archive", "Old plan", "Awareness v3", "OpenCode integration", "Research", "Notes"],
+            "added, renamed and deleted, the open folders still open"
+        );
+        assert_eq!(t.selected().as_deref(), Some("Plans/opencode-integration.md"), "the selection stays");
+        let editor = t.read(|v| v.doc_editor()).unwrap();
+        assert_eq!(editor.read_with(&t.cx, |e, _| e.text().to_string()), "# OpenCode integration\n\nPulled.\n");
+        // Once per sync: the next status reads no tree.
+        t.asked();
+        t.update(|v, window, cx| v.woke(vec![DocsWake::Status("synced".into())], window, cx));
+        assert!(!t.asked().iter().any(|r| matches!(r, DocsRequest::Tree { .. })));
+
+        // The stream drops and comes back: everything is read again. The
+        // open document went away meanwhile: it closes, and nothing breaks.
+        {
+            let mut hub = t.hub.lock().unwrap();
+            hub.entries.remove("Plans/opencode-integration.md");
+            hub.entries.insert("Plans/late.md".into(), (false, "Late".into(), "# Late\n".into()));
+        }
+        t.update(|v, window, cx| v.woke(vec![DocsWake::Reconnected], window, cx));
+        let asked = t.asked();
+        assert!(asked.contains(&DocsRequest::Status), "{asked:?}");
+        assert!(t.titles().contains(&"Late".to_string()));
+        assert!(!t.titles().contains(&"OpenCode integration".to_string()));
+        assert_eq!(t.read(|v| v.open_path().map(str::to_string)), None);
+        assert!(t.read(|v| v.tree.is_expanded("Plans/Archive")));
+        assert!(t.drawn("docs-row-Plans/late.md"));
     }
 
     #[gpui::test]

@@ -136,6 +136,26 @@ fn a_hub_change_refreshes_the_tree_and_the_open_document() {
     assert!(screen.contains("An agent was here."), "{screen}");
 }
 
+/// A pull whose `docs` change never arrived (the hub restarted between
+/// the pull and the reconnect): the sync finishing reads the tree again.
+#[test]
+fn a_finished_sync_reads_the_tree_again() {
+    let (mut st, docs) = docs_state();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut workers = recording_workers_factory(Arc::new(Mutex::new(Vec::new())))("proj");
+    workers.change_rx = rx;
+    st.workers = Some(workers);
+    enter_docs(&mut st);
+    settle_docs(&mut st);
+    docs.lock().unwrap().docs.insert("Pulled.md".into(), "# Pulled\n".into());
+    for status in ["syncing", "synced"] {
+        tx.send(shelbi_app::changes::ChangeWake::DocsStatus { status: status.into() }).unwrap();
+    }
+    st.drain_change_wakes();
+    settle_docs(&mut st);
+    assert!(st.docs.as_ref().unwrap().tree.node("Pulled.md").is_some());
+}
+
 #[test]
 fn e_queues_the_editor_and_its_save_goes_through_the_hub() {
     let (mut st, docs) = docs_state();

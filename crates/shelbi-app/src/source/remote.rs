@@ -528,9 +528,16 @@ pub fn subscribe_docs(
         let (project, stop, open) = (project.to_string(), stop.clone(), open.clone());
         spawn("shelbi-remote-docs", move || {
             let connected = AtomicBool::new(false);
-            line_loop(&*link, &project, &stop, &open, &connected, |buf| {
-                crate::docs_sub::drain_lines(buf, &project, &tx)
-            })
+            let mut opens = crate::docs_sub::Opens::default();
+            line_loop_opened(
+                &*link,
+                &project,
+                &stop,
+                &open,
+                &connected,
+                || opens.opened(&tx),
+                |buf| crate::docs_sub::drain_lines(buf, &project, &tx),
+            )
         })
     };
     (ChangeSubscription::remote(stop, handles.into_iter().collect(), vec![open]), rx)
@@ -565,6 +572,20 @@ fn line_loop(
     stop: &AtomicBool,
     open: &OpenStream,
     connected: &AtomicBool,
+    drain: impl FnMut(&mut Vec<u8>) -> Result<(), ()>,
+) {
+    line_loop_opened(link, project, stop, open, connected, || Ok(()), drain)
+}
+
+/// [`line_loop`], calling `on_open` each time the far stream opens (before
+/// any line), so a subscriber can tell a reconnect from its first connect.
+fn line_loop_opened(
+    link: &dyn RelayLink,
+    project: &str,
+    stop: &AtomicBool,
+    open: &OpenStream,
+    connected: &AtomicBool,
+    mut on_open: impl FnMut() -> Result<(), ()>,
     mut drain: impl FnMut(&mut Vec<u8>) -> Result<(), ()>,
 ) {
     while !stop.load(Ordering::SeqCst) {
@@ -577,6 +598,10 @@ fn line_loop(
         if let Ok((mut reader, _writer, shutdown)) = halves {
             open.set(shutdown);
             connected.store(true, Ordering::SeqCst);
+            if on_open().is_err() {
+                connected.store(false, Ordering::SeqCst);
+                return;
+            }
             let mut buf = Vec::new();
             let mut chunk = [0u8; 4096];
             loop {
