@@ -336,7 +336,7 @@ pub struct WorkflowConfig {
     /// The project YAML's `orchestrator.awareness:` (Settings ▸ Orchestrator),
     /// saved through the same project-file write as `default_workflow:`.
     awareness: AwarenessMode,
-    /// The project YAML's own settings (Settings ▸ Properties), saved
+    /// The project YAML's own settings (Settings ▸ Project), saved
     /// through the same project-file write.
     properties: Properties,
     /// The project YAML's `docs:` block (Settings ▸ Documentation, `shelbi docs
@@ -588,7 +588,7 @@ impl WorkflowConfig {
         self.awareness
     }
 
-    /// The project YAML's own settings (Settings ▸ Properties), as edited.
+    /// The project YAML's own settings (Settings ▸ Project), as edited.
     pub fn properties(&self) -> &Properties {
         &self.properties
     }
@@ -954,7 +954,7 @@ impl WorkflowConfig {
     }
 
     /// Make `workflow` the one tasks without a `workflow:` use.
-    /// Replace the project YAML's own settings (Settings ▸ Properties).
+    /// Replace the project YAML's own settings (Settings ▸ Project).
     /// Refuses values [`project_properties::check`] refuses (the first
     /// problem's message).
     pub fn set_properties(&self, properties: Properties) -> Result<Self> {

@@ -1,4 +1,4 @@
-//! The project YAML's own settings, as Settings ▸ Properties edits them: the
+//! The project YAML's own settings, as Settings ▸ Project edits them: the
 //! human label (`name:`), the repository (`github_url:`), the default branch
 //! and the two poll intervals.
 //!

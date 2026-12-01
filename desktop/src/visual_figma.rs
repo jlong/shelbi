@@ -27,11 +27,11 @@
 //! -new,-added} against `workflows/2-builder.png`, `3-…`, `5-…`, `6-…` and
 //! `7-…`, and settings-workflow-form against
 //! `workflows/4-workflow-form.png` in the frame's 1440x1283 window,
-//! settings-properties (its sidebar against the Navigation component's
-//! State=Settings, 2252:27532) with state-properties-errors (a refused
+//! settings-project (its sidebar against the Navigation component's
+//! State=Settings, 2252:27532) with state-project-errors (a refused
 //! interval, a failed write's callout, the ⋯ menu open), and
 //! settings-orchestrator with state-orchestrator-restarting and
-//! state-orchestrator-restart-failed (`SHELBI_VISUAL_ONLY=settings-properties`
+//! state-orchestrator-restart-failed (`SHELBI_VISUAL_ONLY=settings-project`
 //! renders just those),
 //! settings-agents against `agents/1-agents-index.png`,
 //! settings-agent-details against `agents/2-agent-details.png`,
@@ -2754,7 +2754,7 @@ impl Run {
         self.settings_general_states();
         // The Shelbi CLI field is read-only (`dt-cli-path-readonly`): there
         // is no focused state to draw.
-        self.settings_properties();
+        self.settings_project();
         self.settings_terminal_states();
         self.settings_orchestrator();
         self.settings_issues();
@@ -2873,12 +2873,12 @@ impl Run {
         crate::theme::motion::reset_pointers();
     }
 
-    /// Settings ▸ Properties (`settings-redesign-c08`) on the Settings
+    /// Settings ▸ Project (`settings-redesign-c08`) on the Settings
     /// scaffold: the fixture project's YAML as the page first draws it
-    /// (`settings-properties`), then a refused interval's error line, a
+    /// (`settings-project`), then a refused interval's error line, a
     /// failed write's callout and the header's ⋯ menu open
-    /// (`state-properties-errors`).
-    fn settings_properties(&mut self) {
+    /// (`state-project-errors`).
+    fn settings_project(&mut self) {
         use crate::views::settings_nav::SettingsPage;
         use shelbi_app::settings::orchestrator::SaveStatus;
         use shelbi_app::settings::properties::Text;
@@ -2898,8 +2898,8 @@ impl Run {
         };
         let handle = open(self);
         let loaded = page(self, handle).read_with(&self.cx, |p, _| p.form().editable());
-        self.expect("settings-properties: the project's YAML reads", loaded);
-        self.save(handle, "settings-properties");
+        self.expect("settings-project: the project's YAML reads", loaded);
+        self.save(handle, "settings-project");
 
         let handle = open(self);
         let properties = page(self, handle);
@@ -2915,15 +2915,15 @@ impl Run {
         let ok = properties.read_with(&self.cx, |p, _| {
             p.form().error(Text::PollInterval).is_some() && matches!(p.form().status(), SaveStatus::Failed(_))
         });
-        self.expect("state-properties-errors: the interval is refused and the write failed", ok);
-        self.save(handle, "state-properties-errors");
+        self.expect("state-project-errors: the interval is refused and the write failed", ok);
+        self.save(handle, "state-project-errors");
     }
 
     /// Settings ▸ Orchestrator (`settings-redesign-c08`): the fixture
     /// project's event delivery (Heartbeat), as the page first draws it,
     /// then mid-restart (the button's Restarting…) and after a failed one
-    /// (its callout). `SHELBI_VISUAL_ONLY=settings-properties` renders
-    /// these with Properties'.
+    /// (its callout). `SHELBI_VISUAL_ONLY=settings-project` renders
+    /// these with Project's.
     fn settings_orchestrator(&mut self) {
         use crate::views::settings_nav::SettingsPage;
         // A frame's restart: none, still running, or finished with this.
@@ -5449,8 +5449,8 @@ impl Run {
             return;
         }
 
-        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-properties") {
-            self.settings_properties();
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-project") {
+            self.settings_project();
             self.settings_orchestrator();
             return;
         }

@@ -31,7 +31,7 @@
 //!   status catalog, the edits it saves as they're made, and their guards).
 //! - [`keybindings`]: the Keybindings page's bindings editor.
 //! - [`agents`]: the Agents page's state (its rows, guards, and saves).
-//! - [`properties`]: the Properties page's form over the project YAML's own
+//! - [`properties`]: the Project page's form over the project YAML's own
 //!   settings (its label, repository, default branch and workflow, editor,
 //!   and the poll intervals), with its validation and save.
 //! - [`tracker`]: the Issues page's form (where the project's issues live,
@@ -124,7 +124,7 @@ impl SettingsPage {
             SettingsPage::Workflows => "Workflows",
             SettingsPage::Agents => "Agents",
             SettingsPage::Orchestrator => "Orchestrator",
-            SettingsPage::Properties => "Properties",
+            SettingsPage::Properties => "Project",
             SettingsPage::Issues => "Issues",
             SettingsPage::Docs => "Documentation",
         }
@@ -598,7 +598,7 @@ mod tests {
     #[test]
     fn the_pages_are_numbered_in_order() {
         let all: Vec<_> = pages().collect();
-        // Properties leads the project section, then Orchestrator, Agents,
+        // Project leads the project section, then Orchestrator, Agents,
         // Issues, Documentation, Workflows, Workspaces.
         assert_eq!(
             all,
@@ -621,6 +621,9 @@ mod tests {
             [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Some).into_iter().chain([None]).collect::<Vec<_>>()
         );
         assert_eq!(SettingsPage::for_shortcut(4), Some(SettingsPage::Properties));
+        // The project's own page is named Project (`settings-project-rename`;
+        // it was Properties, the enum's name still).
+        assert_eq!(SettingsPage::Properties.label(), "Project");
         assert_eq!(SettingsPage::for_shortcut(5), Some(SettingsPage::Orchestrator));
         assert_eq!(SettingsPage::for_shortcut(6), Some(SettingsPage::Agents));
         assert_eq!(SettingsPage::for_shortcut(7), Some(SettingsPage::Issues));
@@ -716,7 +719,7 @@ mod tests {
             (SettingsPage::Workspaces, SettingsPage::Workspaces)
         );
         assert!(!nav.activate(), "already shown");
-        // Properties leads the project section: one up from Orchestrator,
+        // Project leads the project section: one up from Orchestrator,
         // one down from Terminal.
         nav.select(SettingsPage::Orchestrator);
         nav.step(false);

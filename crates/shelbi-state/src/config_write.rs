@@ -36,7 +36,7 @@ pub enum Surface {
     /// The status catalog, the workflow files and the project YAML's
     /// `default_workflow:` (Settings ▸ Workflows and the workflow editor),
     /// its `orchestrator.awareness:` (Settings ▸ Orchestrator) and its own
-    /// settings (Settings ▸ Properties).
+    /// settings (Settings ▸ Project).
     Workflows,
     /// The agent directories and the shared preamble (Settings ▸ Agents and
     /// the agent editor).
