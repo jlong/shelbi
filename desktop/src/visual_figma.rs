@@ -2751,6 +2751,7 @@ impl Run {
         self.settings_terminal_states();
         self.settings_orchestrator();
         self.settings_issues();
+        self.settings_docs();
         self.settings_workflows();
         self.settings_agents();
         self.settings_workspaces();
@@ -2934,6 +2935,87 @@ impl Run {
                 .unwrap();
             self.settle(handle);
             self.settle(handle);
+            self.save(handle, screen);
+        }
+    }
+
+    /// Settings ▸ Documentation (`settings-redesign-c10`), over the fixture
+    /// project's YAML with a `docs:` block of the frame's own and a hub
+    /// that answers with a fixed status: set up on its orphan branch and
+    /// synced 2 minutes ago (`settings-docs`); a project with no docs yet
+    /// (`settings-docs-setup`); a folder whose last sync failed, its pull
+    /// request open and a refused folder typed (`settings-docs-folder`).
+    /// `SHELBI_VISUAL_ONLY=settings-docs` renders just these.
+    fn settings_docs(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        use shelbi_app::docs::{DocsReply, DocsStatus, SyncState};
+        use shelbi_core::{DocsConfig, DocsSource, DocsSyncMode};
+        let synced = (chrono::Utc::now() - chrono::Duration::minutes(2)).to_rfc3339();
+        for screen in ["settings-docs", "settings-docs-setup", "settings-docs-folder"] {
+            let (block, status) = match screen {
+                "settings-docs" => (
+                    Some(DocsConfig {
+                        source: DocsSource::Branch,
+                        branch: Some("docs/planning".into()),
+                        path: None,
+                        sync: DocsSyncMode::Auto,
+                    }),
+                    DocsStatus {
+                        set_up: true,
+                        state: SyncState::Synced,
+                        auto: true,
+                        source: "branch".into(),
+                        branch: "docs/planning".into(),
+                        root: "/Users/jlong/.shelbi/projects/shelbi/docs".into(),
+                        last_synced: Some(synced.clone()),
+                        ..DocsStatus::not_set_up()
+                    },
+                ),
+                "settings-docs-setup" => (None, DocsStatus::not_set_up()),
+                _ => (
+                    Some(DocsConfig {
+                        source: DocsSource::Folder,
+                        branch: None,
+                        path: Some("docs".into()),
+                        sync: DocsSyncMode::Manual,
+                    }),
+                    DocsStatus {
+                        set_up: true,
+                        state: SyncState::Error("git push was rejected (non-fast-forward)".into()),
+                        auto: false,
+                        source: "folder".into(),
+                        root: "/Users/jlong/Workspaces/shelbi/docs".into(),
+                        last_synced: Some(synced.clone()),
+                        pull_request: Some("https://github.com/jlong/shelbi/pull/2531".into()),
+                        ..DocsStatus::not_set_up()
+                    },
+                ),
+            };
+            let handle = self.open();
+            handle
+                .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(SettingsPage::Docs, window, cx))
+                .unwrap();
+            self.settle(handle);
+            let page = handle
+                .update(&mut self.cx, |w, _, cx| w.offscreen_settings().map(|v| v.read(cx).docs()))
+                .unwrap()
+                .expect("Settings is open");
+            let ask: shelbi_app::settings::docs::Ask = Arc::new(move |_| DocsReply::Status(status.clone()));
+            handle
+                .update(&mut self.cx, |_, window, cx| {
+                    page.update(cx, |p, cx| p.offscreen_ports(block, ask, window, cx))
+                })
+                .unwrap();
+            let loaded = self.wait(handle, Duration::from_secs(10), |cx| {
+                page.read_with(cx, |p, _| p.form().config().is_some() && p.form().hub().is_some())
+            });
+            self.expect(&format!("{screen}: the config and the hub's status read"), loaded);
+            if screen == "settings-docs-folder" {
+                handle
+                    .update(&mut self.cx, |_, window, cx| page.update(cx, |p, cx| p.offscreen_type("../out", window, cx)))
+                    .unwrap();
+                self.settle(handle);
+            }
             self.save(handle, screen);
         }
     }
@@ -5228,6 +5310,11 @@ impl Run {
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-issues") {
             self.settings_issues();
             self.linear_windows();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-docs") {
+            self.settings_docs();
             return;
         }
 

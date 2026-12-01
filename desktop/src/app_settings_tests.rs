@@ -1842,25 +1842,26 @@ fn the_docs_page_sets_up_the_docs_and_saves_its_block(cx: &mut TestAppContext) {
     let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut s = Settings::open_docs(cx, status.clone(), asked.clone());
     assert_eq!((s.page(), s.selected_row()), (Some(SettingsPage::Docs), Some(SettingsPage::Docs)));
+    // No docs yet: the Sync card is the empty state with Set up docs, and
+    // Storage is the setup's draft.
     for selector in [
         "settings-nav-docs",
         "settings-page-docs",
+        "settings-docs-title",
+        "docs-setup-empty",
+        "docs-sync-button",
         "docs-source",
         "docs-source-branch",
         "docs-source-folder",
         "docs-location-row",
-        "docs-auto-sync",
-        "docs-status",
-        "docs-sync-button",
     ] {
         assert!(s.drawn(selector), "{selector}");
     }
-    // The wireframe's order: source, location, auto-sync, status.
+    assert!(!s.drawn("docs-status") && !s.drawn("docs-auto-sync"), "no sync to show before setup");
     for pair in [
+        ["docs-setup-empty", "docs-source-branch"],
         ["docs-source-branch", "docs-source-folder"],
         ["docs-source-folder", "docs-location-row"],
-        ["docs-location-row", "docs-auto-sync"],
-        ["docs-auto-sync", "docs-status"],
     ] {
         assert!(s.above(pair[0], pair[1]), "{} above {}", pair[0], pair[1]);
     }
@@ -1884,6 +1885,16 @@ fn the_docs_page_sets_up_the_docs_and_saves_its_block(cx: &mut TestAppContext) {
     assert!(form(&s).set_up());
     assert_eq!(form(&s).button().0.label(), "Sync now");
     assert!(s.drawn("docs-root"));
+    // Set up: the spec's order, status first (it's what the page is
+    // opened to check), then Auto-sync, then Storage.
+    assert!(!s.drawn("docs-setup-empty"));
+    for pair in [
+        ["docs-status", "docs-auto-sync"],
+        ["docs-auto-sync", "docs-source-branch"],
+        ["docs-source-folder", "docs-location-row"],
+    ] {
+        assert!(s.above(pair[0], pair[1]), "{} above {}", pair[0], pair[1]);
+    }
 
     // The folder saves on Return; a path out of the repo is refused.
     let input = s.read(|_, cx| page.read(cx).input());
@@ -1893,7 +1904,14 @@ fn the_docs_page_sets_up_the_docs_and_saves_its_block(cx: &mut TestAppContext) {
     s.enter_text(input, "handbook");
     assert!(!s.drawn("docs-location-error"));
     assert_eq!(shelbi_state::load_project("alpha").unwrap().docs.unwrap().path.as_deref(), Some("handbook"));
-    assert!(s.drawn("docs-save-status"), "Saved to … shows");
+    // The header's indicator says Saved; no "Saved to {path}" line.
+    let shown = s.read(|_, cx| page.read(cx).save_indicator().read(cx).shown());
+    assert_eq!(shown, crate::views::settings_ui::SaveShown::Saved);
+    assert!(!s.drawn("docs-save-status"));
+    // The header's ⋯ has Open {file}.
+    s.click("settings-docs-menu");
+    assert!(s.drawn("settings-docs-open-file"));
+    s.click("settings-docs-menu");
 
     // Auto-sync off saves at once.
     s.click("docs-auto-sync");

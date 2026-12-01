@@ -13562,7 +13562,7 @@ mod tests {
         let text = capture_screen(&mut st, "settings-docs-not-set-up");
         for want in [
             "📖  Documentation      8",
-            "Where this project's docs live",
+            "Plans, designs and decisions",
             "(•) Orphan branch",
             "( ) Repo folder",
             "Branch",
