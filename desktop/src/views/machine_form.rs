@@ -1,16 +1,17 @@
-//! The Add machine and Configure machine dialogs (`dt-machine-settings-forms`,
-//! Figma "Settings · Workspaces · Add machine" 2526:9557 and "Configure
-//! machine" 2528:9870), opened from Settings ▸ Workspaces' Add machine and a
-//! machine's Configure. [`machine_form_state`](super::machine_form_state)
-//! holds the draft, what each key does and what the connection check shows;
-//! this view paints it and does the toolkit's part.
+//! The Add machine and Configure {name} dialogs
+//! (`docs:Plans/desktop-settings-redesign.md`, "Workspaces (project)"),
+//! opened from Settings ▸ Workspaces' Add machine and a machine's row.
+//! [`machine_form_state`](super::machine_form_state) holds the draft, what
+//! each key does and what the connection check shows; this view paints it
+//! and does the toolkit's part.
 //!
-//! The 600pt dialog, over the window's scrim (the window draws it,
-//! [`render_layer`], centered over the main area): the title and what the
-//! form is about; Name and SSH host side by side (this Mac's form has Name
-//! alone); the SSH help; Project directory (this Mac's with Choose…, the
-//! native folder chooser); Machine tags; for an SSH machine the connection
-//! check and its footnote; a rule; Cancel and Add machine / Save changes.
+//! The Settings form dialog ([`settings_ui::form_dialog`]), over the
+//! window's scrim (the window draws it, [`render_layer`], centered over the
+//! main area): the title and what the form is about; Name; for an SSH
+//! machine its SSH host (in the code face); Project directory (this Mac's
+//! with Choose…, the native folder chooser, inside the field); Tags; for an
+//! SSH machine the connection check panel; Cancel and Add machine / Save
+//! changes.
 //!
 //! The blocking work is the [`Engine`]'s, off the UI thread: a save runs the
 //! shared machine service (`pool_admin::add_machine` / `update_machine`), a
@@ -39,7 +40,7 @@ use std::sync::Arc;
 
 use gpui::{
     div, prelude::*, px, AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
-    FontWeight, Global, Pixels, Stateful, Subscription, Window,
+    Global, Pixels, Role, SharedString, Stateful, Subscription, Window,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 pub use shelbi_app::settings::machine_check::CheckStop;
@@ -50,22 +51,15 @@ use shelbi_orchestrator::pool_admin::{self, MachineChange, PoolError};
 use super::machine_form_state::{
     Action, Check, Field, Focus, MachineForm, ReadinessRequest, SaveRequest, Tone,
 };
-use super::workflow_editor::{dialog_text_field, footnote};
+use super::settings_ui::{self as ui, DialogFocus};
+use super::workspace_dialog::text_field;
+use shelbi_app::settings::machine_form::TAGS_HELP;
 use crate::assets::{heroicon, icons};
 use crate::elements::spinner;
 use crate::keys::chord_from_keystroke;
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
 
-/// The dialog's width (the frames').
-pub const DIALOG_W: f32 = 600.0;
-/// Its inset and the gap between its blocks.
-const DIALOG_PAD: f32 = 32.0;
-const DIALOG_GAP: f32 = 24.0;
-/// Its corners (`radius/default`).
-const DIALOG_RADIUS: f32 = 12.0;
-/// The least room kept above and below it in a short window.
-const DIALOG_MARGIN: f32 = 24.0;
 /// The connection check's status icon.
 const CHECK_ICON: f32 = 16.0;
 
@@ -179,7 +173,7 @@ impl MachineFormView {
         let name = input(Field::Name, "Machine name", window, cx);
         let host = input(Field::Host, "Hostname or SSH alias", window, cx);
         let work_dir = input(Field::WorkDir, "Path on the machine", window, cx);
-        let tags = input(Field::Tags, "Comma-separated tags", window, cx);
+        let tags = input(Field::Tags, "Comma-separated", window, cx);
         let mut subscriptions = Vec::new();
         for (entity, field) in [
             (&name, Field::Name),
@@ -471,59 +465,23 @@ impl Focusable for MachineFormView {
 /// form is open. A press on the scrim does nothing (Cancel and Esc
 /// dismiss); none reaches the window under it.
 pub fn render_layer(form: Entity<MachineFormView>, main_left: Pixels, theme: &Theme) -> AnyElement {
-    div()
-        .id("machine-form-layer")
-        .debug_selector(|| "machine-form-layer".into())
-        .absolute()
-        .top_0()
-        .left_0()
-        .size_full()
-        .occlude()
-        .bg(theme.scrim)
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .pl(main_left)
-        .py(px(DIALOG_MARGIN))
+    ui::scrim("machine-form-layer", theme)
+        .pl(main_left + px(SCRIM_ROOM))
         .font_family("Geist")
         .type_style(Type::Base)
         .child(form)
         .into_any_element()
 }
 
-/// A field's label over its control, and its helper (or the service's
-/// error) under it.
-fn labeled(label: &'static str, control: impl IntoElement, under: Option<AnyElement>, theme: &Theme) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        .w_full()
-        .min_w_0()
-        .child(div().type_style(Type::SmallMedium).text_color(theme.foreground).child(label))
-        .child(control)
-        .children(under)
-}
-
-/// A helper line, or the field's error in its place.
-fn helper_or_error(selector: &'static str, help: Option<&'static str>, error: Option<&str>, theme: &Theme) -> Option<AnyElement> {
-    match error {
-        Some(e) => Some(
-            div()
-                .debug_selector(move || format!("{selector}-error"))
-                .type_style(Type::Small)
-                .text_color(theme.error)
-                .child(e.to_string())
-                .into_any_element(),
-        ),
-        None => help.map(|h| footnote(h, theme).into_any_element()),
-    }
-}
+/// The scrim's room around a dialog (`settings_ui::scrim`'s padding).
+const SCRIM_ROOM: f32 = 40.0;
 
 impl MachineFormView {
+    /// Field `field`'s text field: the field treatment, in the code face
+    /// for the host and the directory.
     fn field(&self, field: Field, selector: &'static str, window: &Window, cx: &App) -> Div {
-        dialog_text_field(self.input(field), selector, None, self.state.field_error(field).is_some(), window, cx)
+        let mono = matches!(field, Field::Host | Field::WorkDir);
+        text_field(self.input(field), selector, None, self.state.field_error(field).is_some(), false, mono, window, cx)
     }
 
     fn button(&self, id: &'static str, label: &'static str, focus: Focus, kind: ButtonKind, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -533,8 +491,17 @@ impl MachineFormView {
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.click(focus, window, cx)))
     }
 
-    /// The connection check region: what's known for the draft's host and
-    /// directory, and its buttons.
+    /// The keyboard's footer button, for its ring.
+    fn footer_focus(&self) -> Option<DialogFocus> {
+        match self.state.focus() {
+            Focus::Cancel if self.keyboard => Some(DialogFocus::Cancel),
+            Focus::Submit if self.keyboard => Some(DialogFocus::Confirm),
+            _ => None,
+        }
+    }
+
+    /// The connection check panel: what's known for the draft's host and
+    /// directory, and its buttons, in a card's frame.
     fn render_check(&self, cx: &mut Context<Self>) -> Div {
         let theme = cx.global::<Theme>().opaque();
         let panel = self.state.panel();
@@ -547,12 +514,12 @@ impl MachineFormView {
         let icon: AnyElement = match panel.tone {
             Tone::Idle => heroicon(icons::SIGNAL_SLASH)
                 .size(px(CHECK_ICON))
-                .text_color(theme.form_hint)
+                .text_color(theme.icon)
                 .into_any_element(),
-            Tone::Busy => spinner::spinner_sized("machine-check-spinner", theme.form_hint, CHECK_ICON).into_any_element(),
+            Tone::Busy => spinner::spinner_sized("machine-check-spinner", theme.muted, CHECK_ICON).into_any_element(),
             Tone::Success => heroicon(icons::CHECK)
                 .size(px(CHECK_ICON))
-                .text_color(theme.green)
+                .text_color(theme.success)
                 .into_any_element(),
             Tone::Warning => warning(theme.warning),
             Tone::Error => warning(theme.error),
@@ -575,31 +542,43 @@ impl MachineFormView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(16.0))
+            .gap(px(12.0))
             .w_full()
-            .p(px(16.0))
-            .rounded(px(6.0))
-            .bg(theme.textbox)
-            .child(div().flex().flex_none().items_center().justify_center().size(px(CHECK_ICON)).child(icon))
+            .py(px(12.0))
+            .px(px(16.0))
+            .rounded(px(ui::CARD_RADIUS))
+            .border_1()
+            .border_color(theme.divider)
+            // The 16pt icon on the title's 18pt line.
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .self_start()
+                    .items_center()
+                    .justify_center()
+                    .size(px(CHECK_ICON))
+                    .mt(px(1.0))
+                    .child(icon),
+            )
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .flex_1()
                     .min_w_0()
-                    .gap(px(4.0))
+                    .gap(px(2.0))
                     .type_style(Type::Small)
                     .child(
                         div()
                             .debug_selector(|| "machine-check-title".into())
-                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.text_loud)
                             .child(title),
                     )
                     .child(
                         div()
                             .debug_selector(|| "machine-check-detail".into())
-                            .text_color(theme.form_hint)
+                            .text_color(theme.muted)
                             .child(detail),
                     ),
             )
@@ -612,164 +591,71 @@ impl Render for MachineFormView {
         // A dialog: opaque over a translucent window, its fields too.
         let theme = cx.global::<Theme>().opaque();
         let remote = self.state.remote();
-        let heading = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .w_full()
-            .child(
-                div()
-                    .debug_selector(|| "machine-form-title".into())
-                    .type_style(Type::Heading)
-                    .text_size(px(18.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.text_loud)
-                    .child(self.state.title()),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "machine-form-description".into())
-                    .type_style(Type::Small)
-                    .text_color(theme.form_hint)
-                    .child(self.state.description()),
-            );
-        let name = labeled(
-            "Name",
-            self.field(Field::Name, "machine-name", window, cx),
-            helper_or_error("machine-name", None, self.state.field_error(Field::Name), &theme),
-            &theme,
-        );
-        let identity = if remote {
-            let host = labeled(
-                "SSH host",
-                self.field(Field::Host, "machine-host", window, cx),
-                helper_or_error("machine-host", None, self.state.field_error(Field::Host), &theme),
-                &theme,
-            );
-            div()
-                .flex()
-                .flex_row()
-                .items_start()
-                .gap(px(16.0))
-                .w_full()
-                .child(name.flex_1())
-                .child(host.flex_1())
-        } else {
-            name
-        };
-        let work_dir_field = self.field(Field::WorkDir, "machine-work-dir", window, cx);
+        let name = ui::form_field("machine-name", "Name", &theme)
+            .control(self.field(Field::Name, "machine-name-input", window, cx))
+            .error(self.state.field_error(Field::Name).map(str::to_string));
+        let host = remote.then(|| {
+            ui::form_field("machine-host", "SSH host", &theme)
+                .helper("Uses your SSH config and keys.")
+                .control(self.field(Field::Host, "machine-host-input", window, cx))
+                .error(self.state.field_error(Field::Host).map(str::to_string))
+        });
+        let work_dir_field = self.field(Field::WorkDir, "machine-work-dir-input", window, cx);
+        // This Mac's directory: Choose… (the folder chooser) inside the
+        // field's right edge.
         let work_dir_control = if remote {
             work_dir_field.into_any_element()
         } else {
             let browse = self.button("machine-browse", "Choose…", Focus::Browse, ButtonKind::Secondary, cx);
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
+                .relative()
                 .w_full()
-                .child(div().flex_1().min_w_0().child(work_dir_field))
-                .child(browse)
+                .child(work_dir_field.pr(px(2.0 + BROWSE_W)))
+                .child(div().absolute().top(px(2.0)).right(px(2.0)).child(browse))
                 .into_any_element()
         };
-        let work_dir = labeled(
-            "Project directory",
-            work_dir_control,
-            helper_or_error(
-                "machine-work-dir",
-                Some("The root project directory on this machine."),
-                self.state.field_error(Field::WorkDir),
-                &theme,
-            ),
-            &theme,
-        );
-        let tags = labeled(
-            "Machine tags",
-            self.field(Field::Tags, "machine-tags", window, cx),
-            helper_or_error(
-                "machine-tags",
-                Some("Inherited by every workspace on this machine."),
-                self.state.field_error(Field::Tags),
-                &theme,
-            ),
-            &theme,
-        );
-        let error = self.state.error().map(|e| {
-            div()
-                .debug_selector(|| "machine-form-error".into())
-                .w_full()
-                .type_style(Type::Small)
-                .text_color(theme.error)
-                .child(e.to_string())
-        });
-        let cancel = self.button("machine-cancel", "Cancel", Focus::Cancel, ButtonKind::Secondary, cx);
+        let work_dir = ui::form_field("machine-work-dir", "Project directory", &theme)
+            .control(work_dir_control)
+            .error(self.state.field_error(Field::WorkDir).map(str::to_string));
+        let tags = ui::form_field("machine-tags", "Tags", &theme)
+            .helper(TAGS_HELP)
+            .control(self.field(Field::Tags, "machine-tags-input", window, cx))
+            .error(self.state.field_error(Field::Tags).map(str::to_string));
         let label = self.state.submit_label();
-        let submit = if self.state.saving() {
-            style::disabled_button("machine-submit", label, ButtonKind::Primary, ButtonSize::Small, &theme)
-        } else {
-            self.button("machine-submit", label, Focus::Submit, ButtonKind::Primary, cx)
-        };
-        let actions = div()
-            .flex()
-            .flex_row()
-            .flex_none()
-            .items_center()
-            .gap(px(8.0))
-            .w_full()
-            .child(div().flex_1())
-            .when(self.state.saving(), |d| {
-                d.child(spinner::spinner_sized("machine-saving", theme.form_hint, CHECK_ICON))
-            })
-            .child(cancel)
-            .child(submit);
-        let body = div()
-            .id("machine-form-body")
-            .flex()
-            .flex_col()
-            .flex_shrink(1.0)
-            .min_h_0()
-            .gap(px(DIALOG_GAP))
-            .w_full()
-            .overflow_y_scroll()
-            .child(heading)
-            .child(identity)
-            .when(remote, |d| {
-                d.child(footnote(
-                    "Use a hostname or an alias from your SSH config. Your existing SSH keys and settings are observed.",
-                    &theme,
-                ))
-            })
+        let saving = self.state.saving();
+        let me = cx.weak_entity();
+        let me2 = me.clone();
+        let dialog = ui::form_dialog("machine-form", self.state.title(), label, &theme)
+            .description(self.state.description())
+            .child(name)
+            .children(host)
             .child(work_dir)
             .child(tags)
-            .when(remote, |d| {
-                d.child(self.render_check(cx)).child(footnote(
-                    "Shelbi checks the remote CLI and offers to install a compatible version when needed.",
-                    &theme,
-                ))
+            .when(remote, |d| d.child(self.render_check(cx)))
+            .error(self.state.error().map(str::to_string))
+            .focus(self.footer_focus())
+            .busy(saving.then_some(label))
+            .on_cancel(move |_, window, cx| {
+                me.update(cx, |this, cx| this.click(Focus::Cancel, window, cx)).ok();
             })
-            .children(error);
+            .on_confirm(move |_, window, cx| {
+                me2.update(cx, |this, cx| this.click(Focus::Submit, window, cx)).ok();
+            });
         div()
-            .id("machine-form")
-            .debug_selector(|| "machine-form".into())
+            .id("machine-form-root")
             .track_focus(&self.focus)
+            .role(Role::Dialog)
+            .aria_label(SharedString::from(self.state.title()))
             .flex()
             .flex_col()
             .flex_none()
             .max_h_full()
-            .gap(px(DIALOG_GAP))
-            .w(px(DIALOG_W))
-            .p(px(DIALOG_PAD))
-            .rounded(px(DIALOG_RADIUS))
-            .border_1()
-            .border_color(theme.divider)
-            .bg(theme.canvas)
-            .shadow(style::dialog_shadow(&theme))
-            .text_color(theme.foreground)
-            .child(body)
-            .child(div().flex_none().h(px(1.0)).w_full().bg(theme.divider))
-            .child(actions)
+            .child(dialog)
     }
 }
+
+/// Choose…'s room inside the directory field (a Small button).
+const BROWSE_W: f32 = 76.0;
 
 #[cfg(test)]
 pub(crate) mod tests {

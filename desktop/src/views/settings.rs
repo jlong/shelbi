@@ -796,7 +796,10 @@ impl SettingsView {
             return;
         };
         if saved {
-            self.workspaces.update(cx, |p, cx| p.load(window, cx));
+            self.workspaces.update(cx, |p, cx| {
+                p.note_saved(cx);
+                p.load(window, cx);
+            });
         }
         match form.restore.clone() {
             Some(handle) => window.focus(&handle, cx),
@@ -1790,8 +1793,9 @@ impl Render for SettingsView {
             // The Agents page is on the Settings scaffold, which lays out
             // and scrolls its own column.
             SettingsPage::Agents => page.p_0().overflow_hidden().child(self.agents.clone()),
-            // The Workspaces frame (2523:8879): the page scrolls.
-            SettingsPage::Workspaces => page.child(self.workspaces.clone()),
+            // The Settings scaffold (`settings_ui::page`): the page draws
+            // its own scroll, column and padding.
+            SettingsPage::Workspaces => page.p_0().overflow_hidden().child(self.workspaces.clone()),
             // Its event delivery radio and Restart orchestrator.
             SettingsPage::Orchestrator => page.child(self.orchestrator.clone()),
             // The project YAML's own settings (no frame of its own: the

@@ -14194,7 +14194,7 @@ workspaces:
         }
         draw_frame(&mut term, &mut st).unwrap();
         let screen = format!("{:?}", term.backend().buffer());
-        assert!(screen.contains("It also gets linux from devbox"), "inherited tags show apart");
+        assert!(screen.contains("Also gets linux from devbox"), "inherited tags show apart");
         assert!(screen.contains("/home/u/proj/.shelbi/wt/zeta"), "the derived location");
         assert_eq!(home.text(), before, "nothing written before Create");
         press(&mut st, KeyCode::Enter);
@@ -14244,7 +14244,7 @@ workspaces:
         // Down to alpha, edit, type, Esc: nothing written.
         press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Enter);
-        assert_eq!(st.settings.workspaces().form().unwrap().title(), "Edit workspace");
+        assert_eq!(st.settings.workspaces().form().unwrap().title(), "Edit alpha");
         type_key(&mut st, 'x');
         press(&mut st, KeyCode::Esc);
         assert!(st.settings.workspaces().form().is_none());
@@ -14408,7 +14408,7 @@ workspaces:
             press(st, KeyCode::Down);
         }
         press(st, KeyCode::Enter);
-        assert_eq!(st.settings.workspaces().machine_form().expect("the form opens").title(), "Configure machine");
+        assert!(st.settings.workspaces().machine_form().expect("the form opens").title().starts_with("Configure "));
     }
 
     fn add_machine_from_the_keyboard(in_repo: bool) {

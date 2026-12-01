@@ -304,6 +304,9 @@ pub struct WorkspacesState {
     load: Load,
     /// A reread failed after a good read: the rows stay, the error shows.
     error: Option<String>,
+    /// That reread's own error, without the sentence around it (the
+    /// desktop's callout says the sentence itself).
+    reread: Option<String>,
     /// A note under the header (where an Edit went).
     notice: Option<String>,
     /// The prober's latest results, by [`probe_key`].
@@ -316,6 +319,7 @@ impl WorkspacesState {
             project: project.to_string(),
             load: Load::Loading,
             error: None,
+            reread: None,
             notice: None,
             reachability: HashMap::new(),
         }
@@ -342,6 +346,12 @@ impl WorkspacesState {
         self.error.as_deref()
     }
 
+    /// The reread's error alone, while [`WorkspacesState::error`] is a
+    /// failed reread's (not an Edit's or a vanished machine's).
+    pub fn reread_error(&self) -> Option<&str> {
+        self.reread.as_deref()
+    }
+
     pub fn notice(&self) -> Option<&str> {
         self.notice.as_deref()
     }
@@ -353,6 +363,7 @@ impl WorkspacesState {
     /// Show `error` over the rows (an Edit that couldn't open its file).
     pub fn set_error(&mut self, error: String) {
         self.error = Some(error);
+        self.reread = None;
     }
 
     /// Retry after a failure: back to reading.
@@ -361,6 +372,7 @@ impl WorkspacesState {
             self.load = Load::Loading;
         }
         self.error = None;
+        self.reread = None;
     }
 
     /// A read for `project` landed. Returns whether the rows changed from an
@@ -373,17 +385,20 @@ impl WorkspacesState {
         match (read, &self.load) {
             (Ok(index), Load::Loaded(before)) => {
                 self.error = None;
+                self.reread = None;
                 let changed = *before != index;
                 self.load = Load::Loaded(index);
                 changed
             }
             (Ok(index), _) => {
                 self.error = None;
+                self.reread = None;
                 self.load = Load::Loaded(index);
                 false
             }
             (Err(e), Load::Loaded(_)) => {
                 self.error = Some(format!("Couldn’t read the workspaces again: {e}"));
+                self.reread = Some(e);
                 false
             }
             (Err(e), _) => {
@@ -652,8 +667,9 @@ mod tests {
         assert!(!state.loaded("my-project", Err("gone".into())));
         assert!(state.index().is_some(), "the rows stay");
         assert!(state.error().unwrap().contains("gone"));
+        assert_eq!(state.reread_error(), Some("gone"), "the error alone, for the desktop's callout");
         assert!(!state.loaded("my-project", Ok(index())), "the same rows");
-        assert_eq!(state.error(), None);
+        assert_eq!((state.error(), state.reread_error()), (None, None));
     }
 
     #[test]
