@@ -780,22 +780,85 @@ fn the_terminal_page_picks_when_the_scrollbar_shows(cx: &mut TestAppContext) {
     );
 }
 
-/// settings-redesign c06: Terminal on the Settings scaffold. The preview
-/// sits under the header, 240 tall, and stays there while the sections
-/// (Font, Behavior, Colors) scroll under it; the size field shows the
-/// number, its unit drawn inside the field.
+/// terminal-settings-two-column: in a 1440pt window, Terminal's sections
+/// (Font, Behavior, Colors) sit in a column with the preview beside them
+/// under its "Preview" title, the header spanning both; the preview fills
+/// the column's height and holds still while the sections scroll. The
+/// size field shows the number, its unit drawn inside the field.
 #[gpui::test]
-fn the_terminal_page_holds_its_preview_over_font_behavior_and_colors(cx: &mut TestAppContext) {
+fn the_terminal_page_sets_its_preview_beside_font_behavior_and_colors(cx: &mut TestAppContext) {
+    use crate::views::settings_ui as ui;
     let mut s = Settings::open(cx);
+    s.h.cx.simulate_resize(gpui::size(px(1440.0), px(900.0)));
+    s.settle();
     s.open_settings();
     let view = terminal_page(&mut s, shelbi_state::UserConfig::default());
     for selector in ["settings-terminal-title", "settings-terminal-description", "settings-terminal-menu"] {
         assert!(s.drawn(selector), "{selector}");
     }
+    assert!(!s.drawn("settings-terminal-pinned"), "nothing is pinned over the sections");
+    let preview = s.bounds("settings-terminal-preview").expect("the preview draws");
+    let aside = s.bounds("settings-terminal-aside").expect("the aside column");
+    let title = s.bounds("settings-terminal-aside-title").expect("the Preview title");
+    let column = s.bounds("settings-terminal-column").unwrap();
+    let header = s.bounds("settings-terminal-header").unwrap();
+    let font = s.bounds("settings-terminal-font").unwrap();
+    let colors = s.bounds("settings-terminal-colors").unwrap();
+    let main = s.bounds("settings-terminal").unwrap();
+
+    // The header spans both columns.
+    assert_eq!(header.size.width, column.size.width);
+    assert_eq!(column.origin.x, font.origin.x);
+    assert_eq!(column.origin.x + column.size.width, aside.origin.x + aside.size.width);
+    // Side by side: the sections left, the aside right, 40 apart.
+    let gap = aside.origin.x - (font.origin.x + font.size.width);
+    assert_eq!(gap, px(ui::ASIDE_GAP));
+    assert_eq!(colors.size.width, font.size.width, "Colors in the sections' column");
+    assert!(font.size.width >= px(ui::SECTIONS_MIN_W) && aside.size.width >= px(ui::ASIDE_MIN_W));
+    let expected = ui::aside_width(f32::from(main.size.width)).expect("a 1440pt window has two columns");
+    assert_eq!(aside.size.width, px(expected));
+    // The Preview title sits level with Font's, the preview under it fills
+    // the column to 40 above the main area's foot.
+    assert_eq!(title.origin.y, font.origin.y);
+    assert_eq!(preview.origin.x, aside.origin.x);
+    assert_eq!(preview.size.width, aside.size.width);
+    assert!(preview.origin.y > title.origin.y);
+    assert_eq!(
+        preview.origin.y + preview.size.height,
+        main.origin.y + main.size.height - px(ui::ASIDE_PAD_BOTTOM)
+    );
+    assert!(preview.size.height > px(crate::views::settings::TERMINAL_PREVIEW_H));
+    let y = |s: &mut Settings, selector| s.bounds(selector).unwrap_or_else(|| panic!("{selector}")).origin.y;
+    let (behavior, colors_y) = (y(&mut s, "settings-terminal-behavior"), y(&mut s, "settings-terminal-colors"));
+    assert!(font.origin.y < behavior && behavior < colors_y, "Font, Behavior, Colors");
+    assert!(s.drawn("settings-ansi-black-regular") && s.drawn("settings-colors-row-black"));
+    assert_eq!(s.read(|_, cx| view.read(cx).font_size_text(cx)), "14", "the unit is drawn inside the field");
+
+    // Scrolled to the end, the preview hasn't moved.
+    s.update(|_, _, cx| view.update(cx, |v, cx| v.scroll_terminal_to_end(cx)));
+    s.settle();
+    assert_eq!(s.bounds("settings-terminal-preview"), Some(preview));
+    assert_eq!(s.bounds("settings-terminal-column"), Some(column), "the header stays");
+    assert!(y(&mut s, "settings-terminal-font") < font.origin.y, "the sections scrolled");
+}
+
+/// settings-redesign c06's one column, in a window too narrow for two: the
+/// preview sits under the header, 240 tall, untitled and full width, and
+/// stays there while the sections (Font, Behavior, Colors) scroll under it.
+/// Widening the window puts it beside them.
+#[gpui::test]
+fn a_narrow_window_holds_the_terminal_preview_over_font_behavior_and_colors(cx: &mut TestAppContext) {
+    let mut s = Settings::open(cx);
+    s.narrow();
+    s.open_settings();
+    let view = terminal_page(&mut s, shelbi_state::UserConfig::default());
+    assert!(!s.drawn("settings-terminal-aside") && !s.drawn("settings-terminal-aside-title"));
     let preview = s.bounds("settings-terminal-preview").expect("the preview draws");
     assert_eq!(preview.size.height, gpui::px(crate::views::settings::TERMINAL_PREVIEW_H));
     let column = s.bounds("settings-terminal-column").unwrap();
     assert_eq!(preview.size.width, column.size.width, "full width");
+    let pinned = s.bounds("settings-terminal-pinned").expect("pinned under the header");
+    assert_eq!(pinned, preview);
     let y = |s: &mut Settings, selector| s.bounds(selector).unwrap_or_else(|| panic!("{selector}")).origin.y;
     let (font, behavior, colors) = (
         y(&mut s, "settings-terminal-font"),
@@ -803,14 +866,21 @@ fn the_terminal_page_holds_its_preview_over_font_behavior_and_colors(cx: &mut Te
         y(&mut s, "settings-terminal-colors"),
     );
     assert!(preview.origin.y < font && font < behavior && behavior < colors, "preview, then Font, Behavior, Colors");
-    assert!(s.drawn("settings-ansi-black-regular") && s.drawn("settings-colors-row-black"));
-    assert_eq!(s.read(|_, cx| view.read(cx).font_size_text(cx)), "14", "the unit is drawn inside the field");
+    let font_w = s.bounds("settings-terminal-font").unwrap().size.width;
+    assert_eq!(font_w, column.size.width, "the sections take the column");
 
     // Scrolled to the end, the preview hasn't moved.
     s.update(|_, _, cx| view.update(cx, |v, cx| v.scroll_terminal_to_end(cx)));
     s.settle();
     assert_eq!(s.bounds("settings-terminal-preview").map(|b| b.origin.y), Some(preview.origin.y));
     assert!(y(&mut s, "settings-terminal-font") < font, "the sections scrolled");
+
+    // A wide window: beside them.
+    s.h.cx.simulate_resize(gpui::size(px(1440.0), px(900.0)));
+    s.settle();
+    assert!(s.drawn("settings-terminal-aside") && !s.drawn("settings-terminal-pinned"));
+    let (preview, font) = (s.bounds("settings-terminal-preview").unwrap(), s.bounds("settings-terminal-font").unwrap());
+    assert!(preview.origin.x > font.origin.x + font.size.width, "the preview right of the sections");
 }
 
 /// The Option key is a Select (macOS only): a pick applies and is saved.
@@ -852,6 +922,8 @@ fn the_terminal_page_shows_saved_colors(cx: &mut TestAppContext) {
 #[gpui::test]
 fn the_preview_draws_the_frame_s_session_with_no_session_behind_it(cx: &mut TestAppContext) {
     let mut s = Settings::open(cx);
+    // One column: the preview pinned 240 tall over the sections.
+    s.narrow();
     s.open_settings();
     let view = terminal_page(&mut s, shelbi_state::UserConfig::default());
     s.settle();
@@ -868,6 +940,45 @@ fn the_preview_draws_the_frame_s_session_with_no_session_behind_it(cx: &mut Test
     s.update(|_, window, cx| window.focus(&focus, cx));
     s.key("x");
     assert_eq!(s.read(|_, cx| preview.read(cx).terminal_text()), text);
+}
+
+/// Beside the sections the preview is the main area's height: the session
+/// from its banner, on the grid's first row, to its prompt block at the
+/// grid's foot. Opened wide, the grid's first size is the column's (the
+/// page draws nothing until it knows its width, so the terminal is never
+/// sized for the one-column box first); grown from one column to two, it's
+/// drawn again at the new size once the resize settles.
+#[gpui::test]
+fn the_preview_beside_the_sections_draws_the_session_down_to_its_prompt(cx: &mut TestAppContext) {
+    let mut s = Settings::open(cx);
+    s.h.cx.simulate_resize(gpui::size(px(1440.0), px(900.0)));
+    s.settle();
+    s.open_settings();
+    let view = terminal_page(&mut s, shelbi_state::UserConfig::default());
+    s.settle();
+    let preview = s.read(|_, cx| view.read(cx).preview());
+    let full_session = |s: &mut Settings| {
+        assert!(s.drawn("settings-terminal-aside"));
+        let text = s.read(|_, cx| preview.read(cx).terminal_text());
+        let rows: Vec<String> = text.lines().map(str::to_string).collect();
+        assert!(rows.len() > 20, "the column's height: {}", rows.len());
+        assert!(rows[0].ends_with("Claude Code"), "the banner on the first row: {text}");
+        assert_eq!(rows.last().map(String::as_str), Some("? for shortcuts"), "the prompt at the foot: {text}");
+    };
+    full_session(&mut s);
+
+    s.narrow();
+    s.h.cx.executor().advance_clock(Duration::from_millis(200));
+    s.settle();
+    assert!(s.drawn("settings-terminal-pinned"));
+    let text = s.read(|_, cx| preview.read(cx).terminal_text());
+    assert!(!text.contains("? for shortcuts"), "240 tall: the session's top: {text}");
+
+    s.h.cx.simulate_resize(gpui::size(px(1440.0), px(900.0)));
+    s.settle();
+    s.h.cx.executor().advance_clock(Duration::from_millis(200));
+    s.settle();
+    full_session(&mut s);
 }
 
 // --- the Keybindings page (`dt-settings-keybindings-editor`) ----------------

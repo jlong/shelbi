@@ -1,18 +1,23 @@
-//! Settings ▸ Terminal on the Settings scaffold (`settings_ui`): the live
-//! preview pinned under the header, then Font (family, size), Behavior (the
-//! Option key on the Mac, the scrollbar) and Colors (the ANSI colors table).
+//! Settings ▸ Terminal on the Settings scaffold (`settings_ui`): Font
+//! (family, size), Behavior (the Option key on the Mac, the scrollbar) and
+//! Colors (the ANSI colors table) in a column, the live preview in a column
+//! beside them, held in view while they scroll (the scaffold's aside).
 //!
 //! ```text
-//!  Global                                                ✓ Saved   ⋯
+//!  Global                                                       ✓ Saved   ⋯
 //!  Terminal
 //!  Font, colors and keys for every terminal in Shelbi.
-//!  ┌──────────────────────────────────────────────────────────────────┐
-//!  │ the read-only preview, 240 tall, held while the page scrolls     │
-//!  └──────────────────────────────────────────────────────────────────┘
-//!  Font          Family [Select] · Size [14 pt][−][+]
-//!  Behavior      Option key [Select] · Scrollbar [segmented]
-//!  Colors        [Reset colors] · Color / Regular / Bold table
+//!  Font                                         Preview
+//!  Family [Select] · Size [14 pt][−][+]         ┌─────────────────────────┐
+//!  Behavior                                     │ the read-only preview,  │
+//!  Option key [Select] · Scrollbar [segmented]  │ the main area's height  │
+//!  Colors                       [Reset colors]  │                         │
+//!  Color / Regular / Bold table                 └─────────────────────────┘
 //! ```
+//!
+//! In a main area too narrow for both columns (`settings_ui::aside_width`)
+//! the page is one column: the preview, 240 tall and untitled, pinned under
+//! the header over the sections.
 //!
 //! The state these controls edit, and its saves, belong to the settings
 //! view ([`super`]); this draws the page, and keeps what only it needs
@@ -62,7 +67,8 @@ pub const COLOR_INVALID: &str = "Use six hex digits, like #E04F52.";
 /// Reset colors' tooltip while there is nothing to reset.
 pub const NOTHING_TO_RESET: &str = "No colors are customized";
 
-/// The preview's height: it stays under the header while the page scrolls.
+/// The preview's height in one column, pinned under the header while the
+/// sections scroll.
 pub const PREVIEW_H: f32 = 240.0;
 
 /// The Color column (the swatch and the name), so Regular and Bold sit
@@ -135,6 +141,9 @@ pub struct TerminalPage {
     menu_anchor: style::Anchor,
     /// The sections' scroll (the header and preview stay put).
     scroll: ScrollHandle,
+    /// The main area's width, which puts the preview beside the sections
+    /// or over them.
+    width: ui::PageWidth,
 }
 
 impl TerminalPage {
@@ -169,13 +178,15 @@ impl TerminalPage {
             menu_open: false,
             menu_anchor: Default::default(),
             scroll: ScrollHandle::new(),
+            width: ui::PageWidth::default(),
         };
         (page, subscriptions)
     }
 }
 
 impl SettingsView {
-    /// The Terminal page, on its own scroll under its pinned preview.
+    /// The Terminal page: its sections on their own scroll beside the
+    /// preview (or under it, in a narrow main area).
     /// `scrollbar_chip_slide`: the Scrollbar's sliding selection while it
     /// moves to a new choice.
     pub(super) fn render_terminal(
@@ -193,7 +204,7 @@ impl SettingsView {
             .description(DESCRIPTION)
             .save_indicator(self.save_indicator.clone())
             .menu(self.terminal_menu(&theme, cx))
-            .pinned(self.render_preview(&theme))
+            .aside("Preview", self.render_preview(&theme), PREVIEW_H, &self.terminal.width)
             .track_scroll(&self.terminal.scroll);
         if let Some(failure) = config_failure(&self.state).map(str::to_string) {
             let (message, detail) = failure_parts(&failure);
@@ -266,14 +277,14 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// The preview: the read-only terminal, 240 tall and full width, in a
-    /// 1px `divider` edge over the terminal's own background.
+    /// The preview: the read-only terminal, filling the box the page gives
+    /// it (the aside's column, or 240 tall over the sections), in a 1px
+    /// `divider` edge over the terminal's own background.
     fn render_preview(&self, theme: &Theme) -> impl IntoElement {
         div()
             .debug_selector(|| "settings-terminal-preview".into())
             .flex()
-            .w_full()
-            .h(px(PREVIEW_H))
+            .size_full()
             .p(px(super::PREVIEW_INSET))
             .rounded(px(ui::CARD_RADIUS))
             .border_1()
@@ -390,7 +401,10 @@ impl SettingsView {
         let columns = vec![
             Column::fixed("color", "Color", COLOR_COLUMN_W),
             Column::fixed("regular", "Regular", controls::COLOR_W),
-            Column::name("bold", "Bold"),
+            // Fixed rather than growing (a growing column is at least
+            // `table::NAME_MIN_W`), so the table fits the sections' column
+            // beside the preview; it draws the same either way.
+            Column::fixed("bold", "Bold", controls::COLOR_W),
         ];
         let rows = colors::NAMES
             .iter()

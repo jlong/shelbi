@@ -104,7 +104,11 @@
 //! `-skip` are the startup requirements check's screens before those;
 //! `SHELBI_VISUAL_ONLY=prereqs`.
 //! `state-settings-narrow-<page>` is every Settings page in a 940pt window
-//! (`SHELBI_VISUAL_ONLY=settings-narrow`), saved at that width.
+//! (`SHELBI_VISUAL_ONLY=settings-narrow`), saved at that width; Terminal's
+//! states are there too (`state-settings-narrow-terminal-scrolled`,
+//! `-option`, with `SHELBI_VISUAL_ONLY=settings-terminal`), and again in the
+//! narrowest window that keeps Terminal's two columns
+//! (`state-settings-tightest-terminal`, `-scrolled`, `-option`).
 //! `SHELBI_VISUAL_ONLY=panels` renders just the Review and Workspace
 //! screens and those states; `=settings` just Settings, its state and the
 //! components; `=issues` just the board, its states and the task pane;
@@ -161,6 +165,14 @@ use crate::visual_fixtures::*;
 /// screens and their panels' states; `=settings` only Settings; `=issues`
 /// only the board and the task pane.
 const ONLY_VAR: &str = "SHELBI_VISUAL_ONLY";
+
+/// The narrow Settings frames' window (`state-settings-narrow-*`): a
+/// window tiled at half a 1920pt screen.
+const SETTINGS_NARROW_W: f32 = 940.0;
+/// The narrowest window whose Settings ▸ Terminal keeps the preview beside
+/// the sections (`settings_ui::aside_width`: a 1120pt main area beside the
+/// 280pt Settings nav), for `state-settings-tightest-terminal*`.
+const SETTINGS_TWO_COLUMN_MIN_W: f32 = 1400.0;
 /// The reference PNGs' size, in points.
 const WIDTH: u32 = 1440;
 const HEIGHT: u32 = 1024;
@@ -2079,6 +2091,14 @@ impl Run {
             if let Some(v) = reminders {
                 v.update(&mut self.cx, |v, cx| v.poll(cx));
             }
+            // Settings ▸ Terminal's preview reports its new size after a
+            // debounce (its first frame is drawn before the page knows its
+            // width, beside the sections or over them): report it now.
+            let settings = handle.update(&mut self.cx, |w, _, _| w.offscreen_settings()).unwrap();
+            if let Some(v) = settings {
+                let pane = v.read_with(&self.cx, |v, _| v.preview());
+                pane.update(&mut self.cx, |p, _| p.offscreen_flush_resize());
+            }
             self.now.set(self.now.get() + Duration::from_secs(1));
             self.cx
                 .update_window(window, |_, window, cx| window.draw(cx).clear(cx))
@@ -2780,7 +2800,7 @@ impl Run {
     /// these.
     fn settings_narrow(&mut self) {
         use crate::views::settings_nav::PageLook;
-        const NARROW_W: f32 = 940.0;
+        const NARROW_W: f32 = SETTINGS_NARROW_W;
         // Agents draws the shipped agents (`settings_agents`' fixture).
         let workflows = shelbi_state::workflows_dir(PROJECT).expect("the workflows directory");
         let project_dir = workflows.parent().expect("the project directory").to_path_buf();
@@ -2952,11 +2972,17 @@ impl Run {
     }
 
     /// Settings ▸ Terminal's states (`settings-redesign-c06`; the page as it
-    /// opens is `settings-terminal`): the sections scrolled under the held
+    /// opens is `settings-terminal`): the sections scrolled beside the held
     /// preview with a customized color and one that isn't a color
     /// (`state-settings-terminal-scrolled`), and the Option key's Select open
-    /// (`state-settings-terminal-option`, the Mac's).
-    /// `SHELBI_VISUAL_ONLY=settings-terminal` renders these and that.
+    /// (`state-settings-terminal-option`, the Mac's). Each again in the
+    /// narrow window, where the preview is held over the sections instead
+    /// (`state-settings-narrow-terminal-scrolled`, `-option`; the page as it
+    /// opens there is `settings_narrow`'s `state-settings-narrow-terminal`).
+    /// And in the narrowest window that keeps two columns, with the page as
+    /// it opens there (`state-settings-tightest-terminal`, `-scrolled`,
+    /// `-option`). `SHELBI_VISUAL_ONLY=settings-terminal` renders these and
+    /// that.
     fn settings_terminal_states(&mut self) {
         use crate::views::settings_nav::SettingsPage;
         let screens: &[&str] = if crate::keys::MAC {
@@ -2964,8 +2990,26 @@ impl Run {
         } else {
             &["state-settings-terminal-scrolled"]
         };
-        for &screen in screens {
-            let handle = self.open();
+        // The 1440pt window, the narrowest that keeps two columns (its
+        // page as it opens too), and the narrow one-column window.
+        // A window's width and its frames' name prefix (`None`: the
+        // 1440pt window, the frames as named), and its frames.
+        type Frames<'a> = (Option<(f32, &'a str)>, &'a [&'a str]);
+        let windows: [Frames; 3] = [
+            (None, screens),
+            (Some((SETTINGS_TWO_COLUMN_MIN_W, "state-settings-tightest-")), &["settings-terminal", screens[0], "state-settings-terminal-option"][..screens.len() + 1]),
+            (Some((SETTINGS_NARROW_W, "state-settings-narrow-")), screens),
+        ];
+        for (width, screen) in windows.into_iter().flat_map(|(w, s)| s.iter().map(move |s| (w, *s))) {
+            let handle = if let Some((w, _)) = width {
+                crate::theme::motion::reset_pointers();
+                let root = self.root();
+                self.cx
+                    .open_offscreen_window(size(px(w), px(self.height as f32)), root)
+                    .expect("open the offscreen window")
+            } else {
+                self.open()
+            };
             handle
                 .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(SettingsPage::Terminal, window, cx))
                 .unwrap();
@@ -2974,6 +3018,7 @@ impl Run {
                 .update(&mut self.cx, |w, window, cx| {
                     if let Some(v) = w.offscreen_settings() {
                         v.update(cx, |v, cx| match screen {
+                            "settings-terminal" => {}
                             "state-settings-terminal-option" => v.offscreen_open_option_select(window, cx),
                             _ => v.offscreen_terminal_edited(window, cx),
                         });
@@ -2982,7 +3027,15 @@ impl Run {
                 .unwrap();
             self.settle(handle);
             self.settle(handle);
-            self.save(handle, screen);
+            if let Some((w, prefix)) = width {
+                let window: AnyWindowHandle = handle.into();
+                let name = format!("{prefix}{}", screen.trim_start_matches("state-settings-").trim_start_matches("settings-"));
+                self.write_capture_at(window, &name, w as u32);
+                self.cx.update_window(window, |_, window, _| window.remove_window()).unwrap();
+                self.cx.run_until_parked();
+            } else {
+                self.save(handle, screen);
+            }
         }
     }
 

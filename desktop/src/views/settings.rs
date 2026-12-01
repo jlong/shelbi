@@ -674,8 +674,9 @@ impl SettingsView {
         self.color_committed(slot, window, cx);
     }
 
-    /// The Terminal page's preview pane.
-    #[cfg(test)]
+    /// The Terminal page's preview pane (tests, and `--visual-figma`'s
+    /// settle, which reports its debounced resizes).
+    #[cfg(any(test, feature = "visual-check"))]
     pub fn preview(&self) -> Entity<TerminalPane> {
         self.preview.clone()
     }
