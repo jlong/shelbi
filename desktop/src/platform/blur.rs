@@ -160,7 +160,7 @@ mod consts {
 /// `WAYLAND_DISPLAY`, gpui's X11 backend) nothing promises a compositor, so
 /// the windows stay opaque, as they do when the desktop asks for high
 /// contrast ([`super::desktop_settings`]).
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 mod imp {
     use super::super::hyprland;
 
@@ -206,7 +206,7 @@ mod imp {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 mod consts {
     #[cfg_attr(test, allow(unused_imports))]
     pub use super::imp::{blur_help, compositor_blur_off, observe_compositor_blur, radius_adjustable};
@@ -219,6 +219,46 @@ mod consts {
         } else {
             ("Transparency needs a Wayland session, so windows are opaque.", None)
         }
+    }
+}
+
+/// Windows: a translucent window is gpui's `Transparent` background (DWM's
+/// accent policy), and the radius has no system call to follow: gpui's
+/// `Blurred` is acrylic at one fixed strength. So there is no slider, and a
+/// contrast theme makes every window opaque.
+#[cfg(windows)]
+mod imp {
+    pub fn set_blur_radius(_window: &gpui::Window, _radius: u8) {}
+
+    pub fn reduce_transparency() -> bool {
+        super::super::desktop_settings::values().high_contrast
+    }
+}
+
+#[cfg(windows)]
+mod consts {
+    /// No radius to set (see the Windows `imp`).
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn radius_adjustable() -> bool {
+        false
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn blur_help() -> Option<&'static str> {
+        None
+    }
+
+    pub fn compositor_blur_off() -> bool {
+        false
+    }
+
+    pub fn observe_compositor_blur(_changed: futures::channel::mpsc::UnboundedSender<()>) {}
+
+    pub fn opaque_note() -> (&'static str, Option<&'static str>) {
+        (
+            "A contrast theme is on, so windows are opaque.",
+            Some("Settings ▸ Accessibility ▸ Contrast themes."),
+        )
     }
 }
 
@@ -259,8 +299,8 @@ pub fn radius_adjustable() -> bool {
 }
 
 /// Background blur's description under Hyprland, with its blur on (on
-/// macOS it has none: the label and the readout say it).
-#[cfg_attr(all(not(test), target_os = "macos"), allow(dead_code))]
+/// macOS and Windows it has none: the label and the readout say it).
+#[cfg_attr(all(not(test), any(target_os = "macos", windows)), allow(dead_code))]
 pub const HYPRLAND_HELP: &str = "Uses Hyprland's blur size.";
 
 /// The callout under General's Appearance card while Hyprland's global blur

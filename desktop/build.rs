@@ -21,8 +21,6 @@ mod licenses;
 /// (the same repository's Apache License); Lucide's icons ship inside
 /// gpui-kit-assets.
 const LICENSES: licenses::Config = licenses::Config {
-    root: None,
-    subject: "the app",
     long_tail_skip: &[
         "alacritty_terminal",
         "nucleo-matcher",
@@ -40,11 +38,35 @@ const LICENSES: licenses::Config = licenses::Config {
         ("gpui-base", "LICENSE-APACHE"),
         ("gpui-kit-assets", "LICENSE-LUCIDE"),
     ],
+    ..WINDOWS_LICENSES
+};
+
+/// The same on Windows, where option-ext doesn't ship (it comes in through
+/// the dirs crate, which GPUI's font loading links on macOS and Linux only).
+const WINDOWS_LICENSES: licenses::Config = licenses::Config {
+    root: None,
+    subject: "the app",
+    long_tail_skip: &[
+        "alacritty_terminal",
+        "nucleo-matcher",
+        "portable-pty",
+        "gpui-pre",
+        "gpui-kit",
+    ],
+    featured_files: &[
+        ("alacritty_terminal", "LICENSE-APACHE"),
+        ("nucleo-matcher", "LICENSE"),
+        ("portable-pty", "LICENSE.md"),
+        ("gpui-pre", "LICENSE-APACHE"),
+        ("gpui-base", "LICENSE-APACHE"),
+        ("gpui-kit-assets", "LICENSE-LUCIDE"),
+    ],
     rerun_if_changed: &["Cargo.lock", "Cargo.toml", "../crates/shelbi-app/build_support/licenses.rs"],
 };
 
 fn main() {
-    licenses::generate(&LICENSES);
+    let windows = std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    licenses::generate(if windows { &WINDOWS_LICENSES } else { &LICENSES });
     println!("cargo:rerun-if-changed=macos/Info.plist");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         let plist = std::path::Path::new(&std::env::var("CARGO_MANIFEST_DIR").unwrap())

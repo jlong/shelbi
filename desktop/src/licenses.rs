@@ -123,15 +123,19 @@ fn build() -> Vec<Entry> {
             "ISC License",
             TABLE.text("gpui-kit-assets", "LICENSE-LUCIDE"),
         ),
-        entry(
-            "option-ext",
-            "MPL 2.0",
-            format!("Simon Ochsenreither · Rust library {}", TABLE.version("option-ext")),
-            "A helper inside the dirs crate, which GPUI's font loading uses to find your font folders.",
-            "https://github.com/soc/option-ext",
-            "Mozilla Public License 2.0",
-            TABLE.text("option-ext", "LICENSE.txt"),
-        ),
+    ]);
+    // GPUI's font loading links the dirs crate on macOS and Linux only.
+    #[cfg(not(windows))]
+    list.push(entry(
+        "option-ext",
+        "MPL 2.0",
+        format!("Simon Ochsenreither · Rust library {}", TABLE.version("option-ext")),
+        "A helper inside the dirs crate, which GPUI's font loading uses to find your font folders.",
+        "https://github.com/soc/option-ext",
+        "Mozilla Public License 2.0",
+        TABLE.text("option-ext", "LICENSE.txt"),
+    ));
+    list.extend([
         entry(
             "Source Code Pro",
             "SIL OFL 1.1",
@@ -233,6 +237,7 @@ mod tests {
         assert!(text("Heroicons").contains("Tailwind Labs"));
         assert!(text("Lucide").contains("ISC License") && text("Lucide").contains("Lucide Icons and Contributors"));
         assert!(text("nucleo-matcher").starts_with("Mozilla Public License Version 2.0"));
+        #[cfg(not(windows))]
         assert!(text("option-ext").starts_with("Mozilla Public License Version 2.0"));
         assert!(text("portable-pty").contains("Wez Furlong"));
         assert!(text("termwiz").contains("Copyright (c) 2018 Wez Furlong"));
@@ -245,7 +250,9 @@ mod tests {
     #[test]
     fn the_list_is_what_ships() {
         let mut featured = shared::SHARED_FEATURED.to_vec();
-        featured.extend(["option-ext", "gpui-pre", "gpui-kit"]);
+        featured.extend(["gpui-pre", "gpui-kit"]);
+        #[cfg(not(windows))]
+        featured.push("option-ext");
         for name in featured.iter().chain(&["gpui-kit-assets"]) {
             assert!(SHIPPED.iter().any(|c| c.name == *name), "{name} doesn't ship");
         }
@@ -311,7 +318,9 @@ mod tests {
         assert_eq!(found("").len(), entries().len());
         assert_eq!(found("geist"), ["Geist", "Geist Mono"]);
         assert!(found("ofl").contains(&"Source Code Pro"));
-        assert!(found("mpl").contains(&"nucleo-matcher") && found("mpl").contains(&"option-ext"));
+        assert!(found("mpl").contains(&"nucleo-matcher"));
+        #[cfg(not(windows))]
+        assert!(found("mpl").contains(&"option-ext"));
         assert_eq!(found("serde"), ["Rust crates"], "a long-tail crate finds its entry");
         assert!(found("zzzz-nothing").is_empty());
     }

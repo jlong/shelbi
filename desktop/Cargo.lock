@@ -6340,6 +6340,7 @@ dependencies = [
  "tracing-subscriber",
  "ttf-parser",
  "unicode-width",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

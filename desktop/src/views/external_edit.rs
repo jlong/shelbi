@@ -70,7 +70,7 @@ pub fn launch_at(editor: &str, file: &Path, line: Option<u32>, column: Option<u3
     let mut parts = editor.split_whitespace();
     let program = parts.next().unwrap_or("vim").to_string();
     let mut args: Vec<String> = parts.map(str::to_string).collect();
-    let base = program.rsplit('/').next().unwrap_or(&program).to_string();
+    let base = program_base(&program);
     let file = file.to_string_lossy().into_owned();
     let at = |sep: &str| match (line, column) {
         (Some(l), Some(c)) => format!("{file}:{l}{sep}{c}"),
@@ -237,6 +237,25 @@ fn modified(path: &Path) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
+/// The editor's name, which picks its line syntax: the program's last path
+/// part. On Windows a `\` separates parts too, and a runnable extension
+/// (`code.cmd`, `subl.exe`) isn't part of the name.
+fn program_base(program: &str) -> String {
+    #[cfg(windows)]
+    {
+        let name = program.rsplit(['/', '\\']).next().unwrap_or(program);
+        let lower = name.to_ascii_lowercase();
+        [".exe", ".cmd", ".bat"]
+            .iter()
+            .find_map(|ext| lower.strip_suffix(ext).map(|stem| name[..stem.len()].to_string()))
+            .unwrap_or_else(|| name.to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        program.rsplit('/').next().unwrap_or(program).to_string()
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -289,6 +308,18 @@ pub(crate) mod tests {
             }
         );
         assert_eq!(launch_choice(&"vim".into(), file, None, None), launch_at("vim", file, None, None));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_editor_path_keeps_its_line_syntax() {
+        let file = Path::new(r"C:\w\a.rs");
+        let Launch::Direct { args, .. } = launch_at(r"C:\Users\me\scoop\shims\code.cmd", file, Some(7), None) else {
+            panic!("VS Code runs as a GUI child")
+        };
+        assert_eq!(args, ["--goto", r"C:\w\a.rs:7"]);
+        assert_eq!(program_base(r"C:\tools\Subl.EXE"), "Subl");
+        assert_eq!(program_base("nvim"), "nvim");
     }
 
     #[test]

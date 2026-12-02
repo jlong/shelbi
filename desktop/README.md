@@ -1,7 +1,7 @@
 # Shelbi desktop
 
-The native desktop client for Shelbi, on macOS and on Linux (Omarchy and
-other Wayland desktops), built with [gpui](https://www.gpui.rs/).
+The native desktop client for Shelbi, on macOS, on Linux (Omarchy and
+other Wayland desktops) and on Windows, built with [gpui](https://www.gpui.rs/).
 It is a sibling of the TUI (`crates/shelbi-tui`) at feature parity: both
 render over `shelbi-app` (navigation, the command registry, view models,
 background refresh) and talk to the same daemon and sessions. The plan is
@@ -157,7 +157,8 @@ you gave in `~/.shelbi/feedback.json`, and
 
 ## Build and run
 
-macOS on Apple silicon (macOS 15 or later), or Linux under Wayland.
+macOS on Apple silicon (macOS 15 or later), Linux under Wayland, or Windows
+10 (1803) or later.
 
 ```sh
 cd desktop
@@ -287,6 +288,48 @@ stub the app writes lists it as comments. Making it rebindable in
 
 `.github/workflows/desktop-linux-ci.yml` builds, lints and tests `desktop/`
 on Linux for every pull request that touches it or the shared crates.
+
+### On Windows
+
+The same commands build and run it on Windows 10 version 1803 or later
+(the MSVC toolchain, as the root README says for the CLI), for local
+projects; SSH remotes from a Windows hub aren't supported yet, as in the
+CLI. There are no Windows packages yet: build both from source. What
+differs sits behind `src/platform/os/windows.rs` and a few
+`#[cfg(windows)]` siblings of the Linux modules:
+
+- The CLI is `shelbi.exe`, found on `PATH` (Windows has no login shell, so
+  the app's own environment is the user's), then in
+  `%USERPROFILE%\.cargo\bin` and `~\bin`. The app never downloads one: a
+  missing or old CLI names `cargo install --locked --git
+  https://github.com/jlong/shelbi shelbi` (`--force` to upgrade).
+- Links, files and folders open through the shell's associations
+  (`ShellExecuteW`); a file type with none (YAML, usually) opens in
+  Notepad. A terminal editor runs through Git for Windows' `sh.exe` in a
+  new console window, which closes when the editor exits.
+- Settings' Browse… is the common Open dialog, starting in `C:\Program
+  Files` and listing programs. The tool pickers show no app icons yet.
+- Reduce Motion follows Settings ▸ Accessibility ▸ Visual effects ▸
+  Animation effects; a contrast theme makes every window opaque. A
+  translucent window is gpui's DWM transparency, with no blur slider (gpui
+  has no radius to set on Windows); the terminals' scroll bars are classic,
+  not overlay.
+- Notifications carry the AppUserModelID `dev.shelbi.Desktop`. The taskbar
+  icon is the executable's, and an unpackaged build has none, so Settings'
+  app icon isn't applied yet.
+- Settings ▸ Terminal's font picker lists the system's monospaced families
+  (read by fontdb); drops and pasted images land in
+  `%LOCALAPPDATA%\shelbi-desktop\drops`.
+- Keys are Linux's: every app chord is Ctrl+Shift+key (the table above),
+  with no menu bar; the confirmations are the app's own dialog.
+- The app is a console-subsystem program for now, so launched from
+  Explorer it opens a console window beside its own. Switching to the GUI
+  subsystem needs every child process the app and the shared crates start
+  to pass `CREATE_NO_WINDOW` first, or each would flash a console.
+
+`.github/workflows/desktop-windows-ci.yml` builds, lints and tests
+`desktop/` on Windows for every pull request that touches it or the shared
+crates.
 
 ## Its own workspace
 

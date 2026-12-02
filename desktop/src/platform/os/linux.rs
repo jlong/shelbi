@@ -43,6 +43,11 @@ pub const UPGRADE_COMMAND: &str = "yay -Syu shelbi-bin";
 /// the same version.
 pub const APP_UPGRADE_COMMAND: &str = "yay -Syu shelbi-desktop-bin shelbi-bin";
 
+/// The `curl` the update check runs (a dependency of the package).
+pub fn curl() -> PathBuf {
+    PathBuf::from("/usr/bin/curl")
+}
+
 /// Where Settings' Browse… starts: the executables.
 pub const BROWSE_START: &str = "/usr/bin";
 
