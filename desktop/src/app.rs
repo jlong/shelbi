@@ -138,7 +138,7 @@ use shelbi_app::session::remote::RemoteSessionConnector;
 use shelbi_app::source::{ProjectHandle, ProjectKey, ProjectSource};
 use crate::elements::terminal::{ResizeHold, TerminalSettings};
 use crate::keys::{
-    chord_from_keystroke, font_zoom, is_new_window, nav_chord, overlay_chord, paste_chords, NavChord,
+    chord_from_keystroke, font_zoom, is_new_tab, is_new_window, nav_chord, overlay_chord, paste_chords, NavChord,
 };
 use crate::menus;
 use crate::notify;
@@ -356,20 +356,35 @@ fn window_with_tab(key: &ProjectKey, cx: &App) -> Option<WindowHandle<ShelbiWind
         .find(|h| h.read(cx).is_ok_and(|w| w.tabs.contains(&id)))
 }
 
-/// File ▸ New Window: another window on `project`, cascaded off the
-/// frontmost one (on its display, taking its sidebar width and collapse), in
-/// the lowest free slot. `None` when the window couldn't open (logged).
+/// Another window on `project`, cascaded off the frontmost one
+/// ([`cascade_off_frontmost`]). `None` when the window couldn't open
+/// (logged).
 pub fn open_new_window(project: &str, cx: &mut App) -> Option<WindowHandle<ShelbiWindow>> {
-    open_new_window_on(&ProjectKey::local(project), None, cx)
+    let (slot, state, bounds) = cascade_off_frontmost(cx);
+    open_window(project, slot, state, bounds, cx)
 }
 
-/// [`open_new_window`] on `key`'s project, here or (with its `host`, when
-/// open) on another machine.
-fn open_new_window_on(
-    key: &ProjectKey,
-    host: Option<RemoteWindow>,
-    cx: &mut App,
-) -> Option<WindowHandle<ShelbiWindow>> {
+/// File ▸ New Window (⌘N): another window whose only tab is a New tab on the
+/// launch screen, cascaded off the frontmost one ([`cascade_off_frontmost`]),
+/// whatever that one shows. A pick there lands as one on any New tab does
+/// ([`new_tab_chose`]). It opens on the app's [`Ready`] that [`Shell`] keeps,
+/// as every later window does: no second bootstrap. `None` when the window
+/// couldn't open (logged).
+pub fn open_new_tab_window(cx: &mut App) -> Option<WindowHandle<ShelbiWindow>> {
+    let (slot, state, bounds) = cascade_off_frontmost(cx);
+    let handle = open_window_as(Opening::Blank, slot, state, bounds, cx)?;
+    let _ = handle.update(cx, |w, window, cx| {
+        w.open_new_tab(window, cx);
+        window.activate_window();
+    });
+    Some(handle)
+}
+
+/// Where a new window opens: the lowest free slot, and a frame cascaded off
+/// the frontmost window (on its display, taking its sidebar width and
+/// collapse). No frame when no window is open (the slot's saved one, else
+/// centered).
+fn cascade_off_frontmost(cx: &mut App) -> (usize, WindowState, Option<Bounds<gpui::Pixels>>) {
     let mut state = WindowState::default();
     let mut cascade = None;
     if let Some(from) = frontmost(cx) {
@@ -391,7 +406,7 @@ fn open_new_window_on(
         b.origin.y += px(CASCADE);
         b
     });
-    open_window_on(key, host, slot, state, bounds, cx)
+    (slot, state, bounds)
 }
 
 /// A project picked on the launch window: the window already showing it
@@ -2578,7 +2593,8 @@ impl ShelbiWindow {
             inputs.other_projects.clone(),
             inputs.edit_targets.clone(),
         );
-        // This client opens windows: File ▸ New Window and the palette's.
+        // This client opens windows: File ▸ New Window and the palette's,
+        // each on a New tab, so from the chooser too.
         model.multi_window = true;
         // It has the launch screen and the Connect to Remote Session dialog.
         model.launch_screen = true;
@@ -2605,15 +2621,14 @@ impl ShelbiWindow {
             })
             .collect();
         if self.chooser {
-            // No project: only what needs none (switch, add, detach, quit
-            // Shelbi).
+            // No project: only what needs none (switch, add, a new window,
+            // detach, quit Shelbi).
             model.project = None;
             model.views.clear();
             model.workspaces.clear();
             model.reviews.clear();
             model.edit_targets.clear();
             model.open_others.clear();
-            model.multi_window = false;
             model.shell_workspace = None;
         }
         model
@@ -3299,6 +3314,16 @@ impl ShelbiWindow {
         self.record_slot(cx);
         self.sync_menus(cx);
         cx.notify();
+    }
+
+    /// File ▸ New Tab (⌘T), Switch Project… with no project named: the
+    /// window's New tab ([`Self::open_new_tab`]). Not over the chooser with
+    /// no tab bar (a window opened on no project), which lists the projects
+    /// already.
+    fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.chooser || self.on_projectless_tab() {
+            self.open_new_tab(window, cx);
+        }
     }
 
     /// The New tab shows with nothing over it: the keyboard is its launch
@@ -4213,26 +4238,15 @@ impl ShelbiWindow {
             }
             // In place: this window becomes the target's.
             HostCall::SwitchProject(project) => self.switch_to(&project, window, cx),
-            HostCall::NewWindow => {
-                if !self.chooser {
-                    // On the same machine's project (over its host's link
-                    // for one on another).
-                    let key = self.project_handle.key().clone();
-                    let host = self.remote().cloned();
-                    // After this update, so the new window's first frame
-                    // isn't nested in ours.
-                    cx.defer(move |cx| {
-                        open_new_window_on(&key, host, cx);
-                    });
-                }
-            }
+            // A window on a New tab, whatever this one shows (a project
+            // here or on another machine, a New tab, the chooser). After this
+            // update, so the new window's first frame isn't nested in ours.
+            HostCall::NewWindow => cx.defer(|cx| {
+                open_new_tab_window(cx);
+            }),
             // Switch Project… with no project named: the New tab's launch
             // screen lists them (the chooser already does).
-            HostCall::OpenNewTab => {
-                if !self.chooser || self.on_projectless_tab() {
-                    self.open_new_tab(window, cx);
-                }
-            }
+            HostCall::OpenNewTab => self.new_tab(window, cx),
             // Leave, keeping every session and agent running.
             HostCall::Detach => cx.quit(),
             HostCall::DetachOthers => self.detach_others(cx),
@@ -5752,14 +5766,14 @@ impl ShelbiWindow {
             .collect()
     }
 
-    /// Select the `n`th tab (⌘N), as a click on it does.
+    /// Select the `n`th tab (⌘1 to ⌘9), as a click on it does.
     fn select_tab(&mut self, n: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(project) = self.tabs.nth(n).filter(|p| !self.shows(p)).map(str::to_string) {
             self.select_tab_named(project, window, cx);
         }
     }
 
-    /// A tab picked (a click, ⌘N): a project's switches through the
+    /// A tab picked (a click, ⌘1 to ⌘9): a project's switches through the
     /// registry; the New tab and a shell's are the window's own.
     fn select_tab_named(&mut self, project: String, window: &mut Window, cx: &mut Context<Self>) {
         if project == NEW_TAB {
@@ -7485,6 +7499,7 @@ impl ShelbiWindow {
             }
             MenuAction::App(command) => match command {
                 AppCommand::Settings => self.open_settings(None, window, cx),
+                AppCommand::NewTab => self.new_tab(window, cx),
                 AppCommand::CloseWindow => self.close_window(window, cx),
                 AppCommand::Minimize => window.minimize_window(),
                 AppCommand::Zoom => window.zoom_window(),
@@ -7555,10 +7570,17 @@ impl ShelbiWindow {
         let Some(chord) = chord else {
             return;
         };
-        // File ▸ New Window, ahead of a focused terminal or the chooser.
+        // File ▸ New Window and New Tab, ahead of a focused terminal or the
+        // chooser.
         if is_new_window(&chord) {
             self.run(CommandKind::NewWindow, window, cx);
             cx.stop_propagation();
+            return;
+        }
+        if is_new_tab(&chord) {
+            self.new_tab(window, cx);
+            cx.stop_propagation();
+            cx.notify();
             return;
         }
         // The New tab's launch screen took its own keys (↑↓, Return) before
@@ -7843,6 +7865,7 @@ fn takes_from_terminal(keymaps: &Keymaps, chord: shelbi_state::keymap::KeyChord)
         Some(GlobalAction::FocusSidebar | GlobalAction::FocusMain | GlobalAction::ZenToggle)
     ) || crate::keys::opens_palette(keymaps, &chord)
         || is_new_window(&chord)
+        || is_new_tab(&chord)
         || font_zoom(&chord).is_some()
         || window_chord(keymaps, &chord).is_some()
 }
@@ -9028,8 +9051,13 @@ mod tests {
             chord_from_keystroke(&ks).unwrap()
         };
         // The palette chord (⌘K, Ctrl+Shift+K), the Zen toggle.
-        for spec in ["cmd-k", "alt-z"] {
+        // So are New Tab and New Window (⌘T ⌘N, Ctrl+Shift+T Ctrl+Shift+N).
+        for spec in ["cmd-k", "alt-z", "cmd-t", "cmd-n"] {
             assert!(takes_from_terminal(&keymaps, chord(spec)), "{spec}");
+        }
+        if crate::keys::MAC {
+            // ⌘⇧N was New Window's; a terminal program may have it now.
+            assert!(!takes_from_terminal(&keymaps, chord("cmd-shift-n")));
         }
         // Ctrl+H back to the sidebar, Ctrl+L to the main area, the palette:
         // the window's on macOS. On Linux the terminal keeps every plain

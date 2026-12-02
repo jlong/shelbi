@@ -48,7 +48,7 @@ fn mixed(cx: &mut TestAppContext, tag: &str) -> (Fixture, FarHost, WindowHandle<
     (f, far, a)
 }
 
-/// The tab calls the tap took (a click, ⌘N), performed.
+/// The tab calls the tap took (a click, ⌘1 to ⌘9), performed.
 fn perform_taken(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> Vec<HostCall> {
     let calls = read(cx, h, |w, _| w.tap.as_ref().unwrap().borrow_mut().drain(..).collect::<Vec<_>>());
     for call in calls.clone() {

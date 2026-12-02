@@ -126,7 +126,7 @@ pub(super) fn windows(cx: &mut TestAppContext) -> Vec<(String, usize)> {
     })
 }
 
-fn taken(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>) -> Vec<HostCall> {
+pub(super) fn taken(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>) -> Vec<HostCall> {
     cx.update(|cx| {
         let tap = handle.read(cx).unwrap().tap.clone().unwrap();
         let calls = std::mem::take(&mut *tap.borrow_mut());
@@ -279,9 +279,11 @@ fn a_restored_workspace_the_project_no_longer_has_gives_way_to_the_chat(cx: &mut
 #[gpui::test]
 fn new_window_opens_a_second_window_that_switches_on_its_own(cx: &mut TestAppContext) {
     let f = fixture(cx);
+    super::new_tab_tests::launch_deps(cx);
     let a = open(cx, &f, "alpha", 0);
     update(cx, a, |w, window, cx| w.perform(HostCall::NewWindow, window, cx));
-    assert_eq!(windows(cx), [("alpha".to_string(), 0), ("alpha".to_string(), 1)]);
+    // On a New tab (`app_new_tab_tests`), not on alpha.
+    assert_eq!(windows(cx), [("alpha".to_string(), 0), (String::new(), 1)]);
     assert_eq!(cx.update(|cx| cx.windows().len()), 2);
     let b = cx.update(|cx| cx.global::<Shell>().windows[1].handle);
     // Its frame cascades off the first's.
@@ -299,7 +301,7 @@ fn new_window_opens_a_second_window_that_switches_on_its_own(cx: &mut TestAppCon
     let slots = cx.update(|cx| cx.global::<Shell>().session.slots.clone());
     assert_eq!(slots[0].project, Some(ProjectKey::local("alpha")));
     assert_eq!(slots[1].project, Some(ProjectKey::local("beta")));
-    // ⌘⇧N is on the command, and the palette offers it.
+    // ⌘N is on the command, and the palette offers it.
     assert!(read(cx, a, |w, _| w.command_model().multi_window));
     assert_eq!(
         CommandKind::from_id("action:new-window"),
@@ -403,7 +405,8 @@ fn quitting_the_shown_project_keeps_the_window(cx: &mut TestAppContext) {
     assert_eq!(taken(cx, h), [HostCall::SwitchProject("beta".into())]);
     let model = read(cx, h, |w, _| w.command_model());
     assert_eq!(model.project, None);
-    assert!(!model.multi_window);
+    // New Window needs none: it opens on a New tab.
+    assert!(model.multi_window);
     // Picking one leaves the chooser.
     update(cx, h, |w, window, cx| w.switch_to("alpha", window, cx));
     assert!(!read(cx, h, |w, _| w.chooser));

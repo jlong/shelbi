@@ -71,8 +71,9 @@ pub enum CommandKind {
     /// remote sessions. Offered only by a client that has the screen
     /// ([`CommandModel::launch_screen`]).
     ShowLaunchScreen,
-    /// Open another window on the current project. Offered only by a client
-    /// that has windows to open ([`CommandModel::multi_window`]).
+    /// Open another window, on the client's launch screen (the desktop's New
+    /// tab). Offered only by a client that has windows to open
+    /// ([`CommandModel::multi_window`]), with or without a project.
     NewWindow,
     /// Open this remote window's project in its terminal view: the far
     /// machine's TUI over `ssh -t`, the window a host on another version
@@ -820,7 +821,7 @@ impl CommandRegistry {
                 kind: CommandKind::NewWindow,
                 entry_kind: EntryKind::Action,
                 decoration: None,
-                subtitle: Some("Open another window on this project".to_string()),
+                subtitle: Some("Open another window on a New tab".to_string()),
                 shortcut: None,
                 hidden_until_query: true,
             });

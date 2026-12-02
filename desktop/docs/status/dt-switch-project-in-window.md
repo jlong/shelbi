@@ -40,7 +40,8 @@ File ▸ New Window (⌘⇧N) ──▶ a second window on the current project, 
   window showing a project posts its notifications, so none comes twice.
 - **New Window** (`CommandKind::NewWindow`, registry id `action:new-window`):
   offered only to a multi-window client (`CommandModel::multi_window`, which
-  only the desktop sets). The window takes ⌘⇧N itself (`keys::NEW_WINDOW`),
+  only the desktop sets). The window takes ⌘N itself (⌘⇧N until
+  `desktop-new-tab-window-shortcuts`, which also opens it on a New tab),
   ahead of a focused terminal; the File menu shows it on the item. The new
   window takes the lowest free slot and the frontmost window's sidebar width
   and collapse.

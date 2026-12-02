@@ -223,16 +223,28 @@ pub fn opens_palette(keymaps: &shelbi_state::keymap::Keymaps, chord: &KeyChord) 
     shelbi_app::overlay::opens_palette(keymaps, chord) || *chord == palette_chord()
 }
 
-/// File ▸ New Window as this platform binds it: ⌘⇧N on macOS, Ctrl+Shift+N
+/// File ▸ New Window as this platform binds it: ⌘N on macOS, Ctrl+Shift+N
 /// on Linux. The window takes it before a focused terminal can
 /// (`crate::app`), and the menu shows it on the item.
 pub fn new_window_chord() -> KeyChord {
-    app_chord("shift-super-n")
+    app_chord("super-n")
 }
 
 /// Whether `chord` is [`new_window_chord`].
 pub fn is_new_window(chord: &KeyChord) -> bool {
     new_window_chord().canonical() == chord.canonical()
+}
+
+/// File ▸ New Tab as this platform binds it: ⌘T on macOS, Ctrl+Shift+T on
+/// Linux. Like [`new_window_chord`], the window takes it before a focused
+/// terminal can, and the menu shows it on the item.
+pub fn new_tab_chord() -> KeyChord {
+    app_chord("super-t")
+}
+
+/// Whether `chord` is [`new_tab_chord`].
+pub fn is_new_tab(chord: &KeyChord) -> bool {
+    new_tab_chord().canonical() == chord.canonical()
 }
 
 /// The terminal font zoom chords (View ▸ Bigger / Smaller / Actual Size), as
@@ -292,6 +304,7 @@ pub fn app_shortcuts() -> Vec<AppShortcut> {
     };
     push("Command palette", Some(palette_chord()));
     push("Settings", fixed_chord(AppCommand::Settings));
+    push("New tab", Some(new_tab_chord()));
     push("New window", Some(new_window_chord()));
     push("Close window", fixed_chord(AppCommand::CloseWindow));
     push("Quit Shelbi (agents keep running)", fixed_chord(AppCommand::QuitClient));
@@ -768,26 +781,36 @@ mod tests {
     }
 
     #[test]
-    fn cmd_shift_n_is_new_window() {
+    fn cmd_n_is_new_window_and_cmd_t_is_new_tab() {
         let chord = |spec: &str| chord_from_keystroke(&test_keys::app_keystroke(spec)).unwrap();
-        assert!(is_new_window(&chord("cmd-shift-n")));
+        assert!(is_new_window(&chord("cmd-n")));
+        assert!(is_new_tab(&chord("cmd-t")));
+        assert!(!is_new_tab(&chord("cmd-n")));
+        assert!(!is_new_window(&chord("cmd-t")));
         assert!(!is_new_window(&chord("ctrl-n")));
+        assert!(!is_new_tab(&chord("ctrl-t")));
         if MAC {
-            assert!(!is_new_window(&chord("cmd-n")));
+            // ⌘⇧N is no longer the window's: the docs tree's New Folder.
+            assert!(!is_new_window(&chord("cmd-shift-n")));
             assert!(!is_new_window(&chord("ctrl-shift-n")));
+            assert!(!is_new_tab(&chord("cmd-shift-t")));
         } else {
             // Super is Hyprland's.
-            assert!(!is_new_window(&chord_from_keystroke(&ks("cmd-shift-n", Some("n"))).unwrap()));
+            assert!(!is_new_window(&chord_from_keystroke(&ks("cmd-n", Some("n"))).unwrap()));
+            assert!(!is_new_tab(&chord_from_keystroke(&ks("cmd-t", Some("t"))).unwrap()));
         }
     }
 
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn ctrl_shift_n_is_new_window_on_linux() {
-        let chord = |spec| chord_from_keystroke(&ks(spec, Some("n"))).unwrap();
-        assert!(is_new_window(&chord("ctrl-shift-n")));
-        assert!(!is_new_window(&chord("ctrl-n")), "the terminal's");
-        assert!(!is_new_window(&chord("cmd-shift-n")), "Hyprland's");
+    fn ctrl_shift_n_and_t_are_new_window_and_new_tab_on_linux() {
+        let chord = |spec, key| chord_from_keystroke(&ks(spec, Some(key))).unwrap();
+        assert!(is_new_window(&chord("ctrl-shift-n", "n")));
+        assert!(!is_new_window(&chord("ctrl-n", "n")), "the terminal's");
+        assert!(!is_new_window(&chord("cmd-n", "n")), "Hyprland's");
+        assert!(is_new_tab(&chord("ctrl-shift-t", "t")));
+        assert!(!is_new_tab(&chord("ctrl-t", "t")), "the terminal's");
+        assert!(!is_new_tab(&chord("cmd-t", "t")), "Hyprland's");
     }
 
     #[test]

@@ -235,6 +235,7 @@ pub fn run_app_command(command: AppCommand, cx: &mut App) -> bool {
             TerminalSettings::zoom(FontZoom::ActualSize, cx);
         }
         AppCommand::Settings
+        | AppCommand::NewTab
         | AppCommand::CloseWindow
         | AppCommand::Minimize
         | AppCommand::Zoom
@@ -368,7 +369,7 @@ mod tests {
 
     #[test]
     fn every_platform_chord_binds_as_the_key_arrives() {
-        // The fixed chords, New Window, the font zoom and the palette chord,
+        // The fixed chords, New Tab and New Window, the font zoom and the palette chord,
         // as this platform spells them: each gpui keystroke reads back as
         // its chord (on Linux through `keys::normalized`, since gpui reports
         // Ctrl+Shift+, as `ctrl-<`).

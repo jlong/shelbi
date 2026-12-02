@@ -89,6 +89,9 @@ pub enum AppCommand {
     ShowAll,
     /// Close this client: every window, nothing stops (⌘Q).
     QuitClient,
+    /// File ▸ New Tab (⌘T): the window's New tab, as the tab bar's `+`
+    /// opens it. The client's own: the TUI has no tabs.
+    NewTab,
     CloseWindow,
     Minimize,
     Zoom,
@@ -121,12 +124,13 @@ pub struct Shortcut {
 
 impl AppCommand {
     /// Every client action, in menu order.
-    pub const ALL: [AppCommand; 21] = [
+    pub const ALL: [AppCommand; 22] = [
         AppCommand::Settings,
         AppCommand::Hide,
         AppCommand::HideOthers,
         AppCommand::ShowAll,
         AppCommand::QuitClient,
+        AppCommand::NewTab,
         AppCommand::CloseWindow,
         AppCommand::Minimize,
         AppCommand::Zoom,
@@ -154,6 +158,7 @@ impl AppCommand {
             AppCommand::HideOthers => "menu:hide-others",
             AppCommand::ShowAll => "menu:show-all",
             AppCommand::QuitClient => "menu:quit-client",
+            AppCommand::NewTab => "menu:new-tab",
             AppCommand::CloseWindow => "menu:close-window",
             AppCommand::Minimize => "menu:minimize",
             AppCommand::Zoom => "menu:zoom",
@@ -387,6 +392,12 @@ pub fn font_zoom_shortcut(command: AppCommand) -> Option<Shortcut> {
         _ => return None,
     };
     shortcut(&crate::keys::font_zoom_chord(step))
+}
+
+/// File ▸ New Tab's shortcut (⌘T, Ctrl+Shift+T on Linux). The window takes
+/// the chord itself (`crate::keys::new_tab_chord`); here it labels the item.
+pub fn new_tab_shortcut(command: AppCommand) -> Option<Shortcut> {
+    (command == AppCommand::NewTab).then(|| shortcut(&crate::keys::new_tab_chord())).flatten()
 }
 
 /// A [`FIXED_SHORTCUTS`] entry's shortcut on this platform.
@@ -661,10 +672,13 @@ fn file_menu<'a, I: Iterator<Item = &'a Command>>(
             _ => {}
         }
     }
-    // ⌘⇧N (Ctrl+Shift+N on Linux): the window takes the chord itself
-    // (`crate::keys::new_window_chord`); here it labels the item.
+    // ⌘N (Ctrl+Shift+N on Linux): the window takes the chord itself
+    // (`crate::keys::new_window_chord`); here it labels the item. A new
+    // window opens on a New tab.
     let new_window = shortcut(&crate::keys::new_window_chord());
     let mut items = vec![
+        // ⌘T: a New tab in this window, as the tab bar's `+` opens.
+        app("New Tab", AppCommand::NewTab),
         slot("action:new-window", "New Window", new_window),
         // The launch window: the projects here and the recent remote
         // sessions.
@@ -889,7 +903,9 @@ fn app_item(title: &str, command: AppCommand) -> MenuItemSpec {
         action: MenuAction::App(command),
         enabled: true,
         checked: false,
-        shortcut: fixed_shortcut(command).or_else(|| font_zoom_shortcut(command)),
+        shortcut: fixed_shortcut(command)
+            .or_else(|| font_zoom_shortcut(command))
+            .or_else(|| new_tab_shortcut(command)),
     }
 }
 
@@ -1189,9 +1205,12 @@ mod tests {
         let mut model = fixture();
         model.remote_host = Some("devbox".into());
         let tree = build(&model, &Keymaps::default(), WindowFacts::default());
-        for title in ["Add Project\u{2026}", "Quit Shelbi and Stop All Agents\u{2026}", "New Window"] {
+        for title in ["Add Project\u{2026}", "Quit Shelbi and Stop All Agents\u{2026}"] {
             assert!(!find(&tree, title).enabled, "{title} is disabled in a remote window");
         }
+        // New Window and New Tab open New tabs: nothing of the far project's.
+        assert!(find(&tree, "New Window").enabled);
+        assert!(find(&tree, "New Tab").enabled);
         assert!(find(&tree, "Quit Project\u{2026}").enabled, "the far project quits over the link");
         // View ▸ Open in Terminal View keeps the far TUI reachable.
         assert!(find(&tree, "Open in Terminal View").enabled);
@@ -1256,12 +1275,13 @@ mod tests {
     // The macOS spellings; Linux's are `linux_*` below.
     #[cfg(target_os = "macos")]
     #[test]
-    fn file_opens_a_new_window_on_cmd_shift_n() {
+    fn file_opens_a_new_tab_on_cmd_t_and_a_new_window_on_cmd_n() {
         let tree = build(&fixture(), &defaults(), WindowFacts::default());
         let file = tree.menu("File").unwrap();
         assert_eq!(
-            titles(&file.items)[..10],
+            titles(&file.items)[..11],
             [
+                "New Tab",
                 "New Window",
                 "Show Launch Screen",
                 "-",
@@ -1274,15 +1294,16 @@ mod tests {
                 "Open Project ▸",
             ]
         );
+        let item = find(&tree, "New Tab");
+        assert!(item.enabled);
+        assert_eq!(item.action, MenuAction::App(AppCommand::NewTab));
+        let shortcut = item.shortcut.as_ref().unwrap();
+        assert_eq!((shortcut.keystroke.as_str(), shortcut.display.as_str()), ("cmd-t", "⌘T"));
         let item = find(&tree, "New Window");
         assert!(item.enabled);
         assert_eq!(item.action, MenuAction::Command("action:new-window".into()));
         let shortcut = item.shortcut.as_ref().unwrap();
-        if cfg!(target_os = "macos") {
-            assert_eq!((shortcut.keystroke.as_str(), shortcut.display.as_str()), ("shift-cmd-n", "⇧⌘N"));
-        } else {
-            assert_eq!(KeyChord::parse(&shortcut.keystroke).map(|c| c.canonical()), KeyChord::parse("ctrl-shift-n").map(|c| c.canonical()));
-        }
+        assert_eq!((shortcut.keystroke.as_str(), shortcut.display.as_str()), ("cmd-n", "⌘N"));
     }
 
     #[test]
@@ -1478,6 +1499,7 @@ mod tests {
         let commands: Vec<AppCommand> = entries.iter().map(|e| e.command).collect();
         for want in [
             AppCommand::QuitClient,
+            AppCommand::NewTab,
             AppCommand::CloseWindow,
             AppCommand::Zoom,
             AppCommand::ToggleSidebar,
@@ -1527,6 +1549,8 @@ mod tests {
         assert_eq!((settings.keystroke.as_str(), settings.display.as_str()), ("ctrl-<", "Ctrl+Shift+,"));
         let new_window = find(&tree, "New Window").shortcut.clone().unwrap();
         assert_eq!((new_window.keystroke.as_str(), new_window.display.as_str()), ("ctrl-shift-n", "Ctrl+Shift+N"));
+        let new_tab = find(&tree, "New Tab").shortcut.clone().unwrap();
+        assert_eq!((new_tab.keystroke.as_str(), new_tab.display.as_str()), ("ctrl-shift-t", "Ctrl+Shift+T"));
         let focus = find(&tree, "Focus Sidebar").shortcut.clone().unwrap();
         assert_eq!(focus.display, "Ctrl+Shift+H");
         for (title, keystroke, display) in [

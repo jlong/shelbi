@@ -442,7 +442,6 @@ fn what_a_remote_window_cant_do_yet_is_refused_with_the_reason(cx: &mut TestAppC
     for kind in [
         CommandKind::QuitShelbi,
         CommandKind::AddProject,
-        CommandKind::NewWindow,
     ] {
         update(cx, handle, |w, _, _| w.banner = None);
         run(cx, handle, kind.clone());
@@ -451,7 +450,9 @@ fn what_a_remote_window_cant_do_yet_is_refused_with_the_reason(cx: &mut TestAppC
         assert_eq!(banner.as_deref(), Some(reason.as_str()), "{kind:?}");
         assert!(!overlay, "{kind:?} opened nothing");
     }
-    // No window opened beside it (New Window, the Add Project wizard).
+    // No window opened beside it (the Add Project wizard). New Window isn't
+    // refused: it opens on a New tab, nothing of the far project's.
+    assert_eq!(remote_window::command_unavailable(&CommandKind::NewWindow, HOST), None);
     assert_eq!(cx.update(|cx| shelbi_windows(cx)).len(), 1);
 
     // The palette lists them with the reason; the menus draw them disabled.

@@ -507,3 +507,118 @@ fn keys_left_on_the_window_go_back_to_the_new_tab(cx: &mut TestAppContext) {
     assert_eq!(cx.update(|cx| launch.read(cx).selected()), 1, "the launch screen got none of them");
     assert!(read(cx, h, |w, _| w.overlay.is_some()));
 }
+
+/// File ▸ New Tab and New Window (`desktop-new-tab-window-shortcuts`): ⌘T
+/// adds the New tab the `+` makes, ⌘N opens a window whose only tab is one
+/// (Ctrl+Shift+T and Ctrl+Shift+N on Linux).
+fn press(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, mac: &str) {
+    draw(cx, h);
+    vcx(cx, h).simulate_keystrokes(&crate::keys::test_keys::app_spec(mac));
+    cx.run_until_parked();
+}
+
+fn menu(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, target: menus::tree::MenuAction) {
+    update(cx, h, |w, window, cx| {
+        w.menu_invoke(&menus::MenuInvoke { target, generation: 0 }, window, cx)
+    });
+    cx.run_until_parked();
+}
+
+/// The windows past `before`, in the order they opened.
+fn opened_after(cx: &mut TestAppContext, before: usize) -> Vec<WindowHandle<ShelbiWindow>> {
+    cx.update(|cx| cx.global::<Shell>().windows.iter().skip(before).map(|w| w.handle).collect())
+}
+
+/// ⌘N as the window runs it: the tap records the registry's New Window
+/// (`HostCall::NewWindow`), which then performs as the app would.
+fn new_window(cx: &mut TestAppContext, from: WindowHandle<ShelbiWindow>) -> WindowHandle<ShelbiWindow> {
+    let before = windows(cx).len();
+    press(cx, from, "cmd-n");
+    assert_eq!(super::window_tests::taken(cx, from), [HostCall::NewWindow]);
+    update(cx, from, |w, window, cx| w.perform(HostCall::NewWindow, window, cx));
+    cx.run_until_parked();
+    let opened = opened_after(cx, before);
+    assert_eq!(opened.len(), 1, "one window opened");
+    draw(cx, opened[0]);
+    opened[0]
+}
+
+#[gpui::test]
+fn command_t_adds_the_new_tab_and_selects_it(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let h = open(cx, &f, "alpha", 0);
+    update(cx, h, |w, window, cx| w.switch_to("beta", window, cx));
+    press(cx, h, "cmd-t");
+    assert_eq!(tabs_of(cx, h), ["alpha", "beta", NEW_TAB], "the `+`'s New tab");
+    assert!(on_new_tab(cx, h), "selected");
+    assert!(drawn(cx, h, "tab-new-tab"));
+    assert!(!drawn(cx, h, "tab-plus"), "the `+` became it");
+    // Again: a window has one New tab, and ⌘T comes back to it.
+    update(cx, h, |w, window, cx| w.switch_to("alpha", window, cx));
+    press(cx, h, "cmd-t");
+    assert_eq!(tabs_of(cx, h), ["alpha", "beta", NEW_TAB]);
+    assert!(on_new_tab(cx, h));
+    // File ▸ New Tab does the same.
+    update(cx, h, |w, window, cx| w.close_new_tab(false, window, cx));
+    assert_eq!(tabs_of(cx, h), ["alpha", "beta"]);
+    menu(cx, h, menus::tree::MenuAction::App(menus::tree::AppCommand::NewTab));
+    assert_eq!(tabs_of(cx, h), ["alpha", "beta", NEW_TAB]);
+    assert!(on_new_tab(cx, h));
+}
+
+#[gpui::test]
+fn command_t_over_a_focused_terminal_still_adds_the_new_tab(cx: &mut TestAppContext) {
+    let f = setup(cx);
+    let h = open(cx, &f, "alpha", 0);
+    // The chat's terminal has the keys: the window takes ⌘T and ⌘N from it.
+    update(cx, h, |w, window, cx| w.focus_main(window, cx));
+    draw(cx, h);
+    let keymaps = read(cx, h, |w, _| w.keymaps.clone());
+    for chord in [crate::keys::new_tab_chord(), crate::keys::new_window_chord()] {
+        assert!(takes_from_terminal(&keymaps, chord), "{chord:?}");
+    }
+    press(cx, h, "cmd-t");
+    assert!(on_new_tab(cx, h));
+}
+
+#[gpui::test]
+fn command_n_opens_a_window_on_a_new_tab_from_any_window(cx: &mut TestAppContext) {
+    let f = tearoff_fixture(cx, &["alpha", "beta"]);
+    launch_deps(cx);
+    let a = open(cx, &f, "alpha", 0);
+    let b = new_window(cx, a);
+    assert_eq!(tabs_of(cx, b), [NEW_TAB], "its only tab");
+    assert!(on_new_tab(cx, b), "showing the launch screen");
+    assert!(drawn(cx, b, "tab-new-tab"));
+    assert_eq!(tabs_of(cx, a), ["alpha"], "the first window is as it was");
+    assert_eq!(shown(cx, a), "alpha");
+    // Cascaded off the first.
+    let (pa, pb) = cx.update(|cx| {
+        let mut at = |h: WindowHandle<ShelbiWindow>| {
+            h.update(cx, |_, window, _| window.window_bounds().get_bounds().origin).unwrap()
+        };
+        (at(a), at(b))
+    });
+    assert_eq!((pb.x - pa.x, pb.y - pa.y), (px(CASCADE), px(CASCADE)));
+    // From a window on its New tab, and more than once.
+    let c = new_window(cx, b);
+    assert_eq!(tabs_of(cx, c), [NEW_TAB]);
+    assert!(on_new_tab(cx, c));
+    let d = new_window(cx, a);
+    assert!(on_new_tab(cx, d));
+    assert_eq!(windows(cx).len(), 4);
+    // File ▸ New Window runs the same command.
+    menu(cx, a, menus::tree::MenuAction::Command("action:new-window".into()));
+    assert_eq!(super::window_tests::taken(cx, a), [HostCall::NewWindow]);
+
+    // A project picked there opens in the New tab's place.
+    chose(cx, b, NewTabChoice::Project("beta".into()));
+    assert_eq!(tabs_of(cx, b), ["beta"]);
+    assert_eq!(shown(cx, b), "beta");
+    // One open in another window: that window comes up on it, and this
+    // window, its New tab its only tab, goes.
+    chose(cx, c, NewTabChoice::Project("alpha".into()));
+    assert_eq!(shown(cx, a), "alpha");
+    assert!(cx.update(|cx| c.read(cx).is_err()), "the window closed");
+    assert_eq!(windows(cx).len(), 3);
+}
