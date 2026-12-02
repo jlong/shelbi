@@ -5830,3 +5830,57 @@ fn the_keybindings_fit_a_narrow_window(cx: &mut TestAppContext) {
     let window = s.bounds("keybindings").unwrap();
     assert!(window.right() <= px(HALF_SCREEN), "the page is inside the window: {window:?}");
 }
+
+// ---- Track in the tracker (`tpw-ui`, `Plans/tracker-per-workflow.md` D3) ----
+
+#[gpui::test]
+fn the_track_switch_hides_without_a_tracker(cx: &mut TestAppContext) {
+    let _home = Home::with_project("ed-track-none", "alpha");
+    let mut s = Settings::open_editor(cx, "subtask");
+    assert!(!s.drawn("workflow-tracked"), "no tracker: no switch");
+}
+
+#[gpui::test]
+fn the_track_switch_saves_the_setting_and_the_note_offers_the_move(cx: &mut TestAppContext) {
+    use crate::views::workflow_editor_state::{OpenIssue, MOVE_NOT_BUILT};
+    let home = Home::with_project("ed-track", "alpha");
+    crate::views::workflows_state::fixture::write_linear_project(&home.root.join("projects"), "alpha");
+    let mut s = Settings::open_editor(cx, "subtask");
+    assert!(s.drawn("workflow-tracked") && s.drawn("workflow-tracked-row-label"));
+    let tracked = |s: &Settings| {
+        let editor = s.editor().expect("the editor is open");
+        s.read(|_, cx| editor.read(cx).state().is_some_and(|st| st.tracked()))
+    };
+    assert!(tracked(&s));
+    assert!(!s.drawn("workflow-tracked-note"), "nothing out of place");
+
+    s.click("workflow-tracked");
+    assert!(!tracked(&s) && s.dirty());
+    s.click("workflow-editor-save");
+    s.saved();
+    assert!(!on_disk("subtask").tracked);
+    assert!(home.read("subtask.yaml").contains("\ntracked: false\n"));
+
+    let issue = |id: &str| OpenIssue {
+        id: id.into(),
+        workflow: "subtask".into(),
+        status: "todo".into(),
+        home: shelbi_state::IssueHome::Tracker {
+            backend: shelbi_core::IssueTrackerBackend::Linear,
+            identifier: Some(id.to_uppercase()),
+            url: None,
+        },
+    };
+    let issues = vec![issue("eng-1"), issue("eng-2")];
+    s.edit(move |e, _, cx| e.set_open_issues(issues, cx));
+    assert!(s.drawn("workflow-tracked-note") && s.drawn("workflow-move-issues"));
+    s.click("workflow-move-issues");
+    s.saved();
+    assert_eq!(s.error_at(Field::Tracked).as_deref(), Some(MOVE_NOT_BUILT), "the stub says so until tpw-move");
+
+    s.click("workflow-tracked");
+    s.click("workflow-editor-save");
+    s.saved();
+    assert!(on_disk("subtask").tracked);
+    assert!(!home.read("subtask.yaml").contains("tracked"));
+}

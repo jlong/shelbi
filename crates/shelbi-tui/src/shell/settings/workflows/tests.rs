@@ -651,3 +651,22 @@ fn the_page_and_its_modals_read_in_light() {
         }
     });
 }
+
+/// With a tracker, a column names it and says where each workflow's new
+/// issues go; without one there is no such column
+/// (`Plans/tracker-per-workflow.md` [D3]).
+#[test]
+fn a_tracker_column_shows_tracked_or_local_only_with_a_tracker() {
+    let home = Home::new("tracked-col");
+    let screen = render(&mut page(), 120, 30);
+    assert!(!screen.contains("Linear") && !screen.contains("Tracked"), "{screen}");
+
+    fixture::write_linear_project(&shelbi_state::projects_dir().unwrap(), PROJECT);
+    let sub = home.read("subtask.yaml").replace("statuses:\n", "tracked: false\nstatuses:\n");
+    std::fs::write(home.workflows().join("subtask.yaml"), sub).unwrap();
+    let screen = render(&mut page(), 120, 30);
+    let line = |name: &str| screen.lines().find(|l| l.contains(name)).unwrap_or_default().to_string();
+    assert!(line("Workflow ").trim_end().ends_with("Linear"), "{screen}");
+    assert!(line("task  Default").contains("│ Tracked"), "{screen}");
+    assert!(line("subtask ").contains("│ Local"), "{screen}");
+}

@@ -3966,6 +3966,7 @@ impl ShellState {
             let done = settings::EditorDone::Loaded(
                 Err(format!("couldn't start the work: {e}")),
                 shelbi_app::settings::workflow_editor::ProjectGit::default(),
+                None,
             );
             self.editor_landed(&ticket, done);
         }

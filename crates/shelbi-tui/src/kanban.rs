@@ -2585,6 +2585,7 @@ fn render_column(
         lines.push(card_meta_line(
             &tf.task,
             app.input.ownership.owner(&tf.tracker_assignees).as_ref(),
+            &tf.home,
             &app.input.workflows,
             app.task_workflow_name(&tf.task),
             show_card_workflow_label,
@@ -3108,6 +3109,7 @@ pub(crate) fn estimate_bar_spans(progress: &shelbi_app::estimate::EstimateProgre
 fn card_meta_line(
     task: &Issue,
     owner: Option<&TrackerOwner>,
+    home: &shelbi_state::IssueHome,
     workflows: &[Workflow],
     workflow_name: &str,
     show_workflow_name: bool,
@@ -3123,6 +3125,25 @@ fn card_meta_line(
         let mark = truncate(&owner.label(), max_text);
         used += mark.chars().count();
         spans.push(Span::styled(mark, Style::default().fg(palette().ansi_yellow)));
+    }
+
+    // A tracked card shows the tracker's mark and its identifier (`◆
+    // ENG-482`, `● #123`) before the workflow; a local one shows nothing
+    // (`Plans/tracker-per-workflow.md` [D16], U5).
+    if let Some((backend, id)) = shelbi_app::view::tracker_tag(home) {
+        let sep = usize::from(!spans.is_empty());
+        let remaining = max_text.saturating_sub(used + sep);
+        if remaining > 0 {
+            if sep == 1 {
+                spans.push(Span::raw(" "));
+            }
+            let tag = truncate(&format!("{} {id}", tracker_glyph(backend)), remaining);
+            used += sep + tag.chars().count();
+            let mut chars = tag.chars();
+            let glyph: String = chars.next().into_iter().collect();
+            spans.push(Span::styled(glyph, Style::default().fg(tracker_color(backend))));
+            spans.push(Span::styled(chars.collect::<String>(), Style::default().fg(palette().foreground)));
+        }
     }
 
     if show_workflow_name {
@@ -3162,6 +3183,23 @@ fn card_meta_line(
         return Line::raw("");
     }
     Line::from(spans)
+}
+
+/// A tracker's mark on a card's meta line.
+fn tracker_glyph(backend: shelbi_core::IssueTrackerBackend) -> char {
+    match backend {
+        shelbi_core::IssueTrackerBackend::Linear => '◆',
+        shelbi_core::IssueTrackerBackend::Github => '●',
+        shelbi_core::IssueTrackerBackend::Jira | shelbi_core::IssueTrackerBackend::FileSystem => '◇',
+    }
+}
+
+/// The mark's color: Linear's violet, GitHub's plain foreground.
+fn tracker_color(backend: shelbi_core::IssueTrackerBackend) -> ratatui::style::Color {
+    match backend {
+        shelbi_core::IssueTrackerBackend::Linear => palette().ansi_magenta,
+        _ => palette().foreground,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -7215,7 +7253,7 @@ transitions:
     fn card_meta_line_blank_for_default_only() {
         let task = task_with_params("t", None, &[]);
         let workflows = vec![default_workflow()];
-        let line = card_meta_line(&task, None, &workflows, "default", false, 40);
+        let line = card_meta_line(&task, None, &shelbi_state::IssueHome::Local, &workflows, "default", false, 40);
         assert_eq!(line_text(&line), "");
     }
 
@@ -7229,20 +7267,47 @@ transitions:
         let task = task_with_params("t", None, &[]);
         let workflows = vec![default_workflow()];
         let theirs = TrackerOwner::Other(vec!["alice".into()]);
-        let line = card_meta_line(&task, Some(&theirs), &workflows, "default", false, 40);
+        let line = card_meta_line(&task, Some(&theirs), &shelbi_state::IssueHome::Local, &workflows, "default", false, 40);
         assert_eq!(line_text(&line), "@alice");
         let line =
-            card_meta_line(&task, Some(&TrackerOwner::Unassigned), &workflows, "default", false, 40);
+            card_meta_line(&task, Some(&TrackerOwner::Unassigned), &shelbi_state::IssueHome::Local, &workflows, "default", false, 40);
         assert_eq!(line_text(&line), "unassigned");
-        let line = card_meta_line(&task, Some(&TrackerOwner::Me), &workflows, "default", false, 40);
+        let line = card_meta_line(&task, Some(&TrackerOwner::Me), &shelbi_state::IssueHome::Local, &workflows, "default", false, 40);
         assert_eq!(line_text(&line), "");
+    }
+
+    /// A tracked card shows the tracker's mark and identifier before the
+    /// workflow; a local card is drawn as it always was (U5).
+    #[test]
+    fn card_meta_line_marks_tracked_cards_only() {
+        let task = task_with_params("t", None, &[]);
+        let workflows = vec![default_workflow()];
+        let linear = shelbi_state::IssueHome::Tracker {
+            backend: shelbi_core::IssueTrackerBackend::Linear,
+            identifier: Some("ENG-482".into()),
+            url: None,
+        };
+        let line = card_meta_line(&task, None, &linear, &workflows, "default", true, 40);
+        assert_eq!(line_text(&line), "◆ ENG-482  default ");
+        let theirs = TrackerOwner::Other(vec!["sam".into()]);
+        let line = card_meta_line(&task, Some(&theirs), &linear, &workflows, "default", false, 40);
+        assert_eq!(line_text(&line), "@sam ◆ ENG-482");
+        let github = shelbi_state::IssueHome::Tracker {
+            backend: shelbi_core::IssueTrackerBackend::Github,
+            identifier: Some("#123".into()),
+            url: None,
+        };
+        let line = card_meta_line(&task, None, &github, &workflows, "default", false, 40);
+        assert_eq!(line_text(&line), "● #123");
+        let line = card_meta_line(&task, None, &shelbi_state::IssueHome::Local, &workflows, "default", true, 40);
+        assert_eq!(line_text(&line), " default ");
     }
 
     #[test]
     fn card_meta_line_shows_default_badge_when_multiple_workflows() {
         let task = task_with_params("t", None, &[]);
         let workflows = vec![default_workflow(), workflow_with_git("feature-task", None)];
-        let line = card_meta_line(&task, None, &workflows, "default", true, 40);
+        let line = card_meta_line(&task, None, &shelbi_state::IssueHome::Local, &workflows, "default", true, 40);
         assert_eq!(line_text(&line), " default ");
     }
 
@@ -7252,7 +7317,7 @@ transitions:
     fn card_meta_line_shows_workflow_badge_without_git_block() {
         let task = task_with_params("t", Some("design-review"), &[]);
         let workflows = vec![default_workflow(), workflow_with_git("design-review", None)];
-        let line = card_meta_line(&task, None, &workflows, "design-review", true, 40);
+        let line = card_meta_line(&task, None, &shelbi_state::IssueHome::Local, &workflows, "design-review", true, 40);
         assert_eq!(line_text(&line), " design-review ");
     }
 
@@ -7267,7 +7332,7 @@ transitions:
             "feature-task",
             Some("feature/{{feature}}"),
         )];
-        let line = card_meta_line(&task, None, &workflows, "feature-task", true, 60);
+        let line = card_meta_line(&task, None, &shelbi_state::IssueHome::Local, &workflows, "feature-task", true, 60);
         // Two spaces between badge and branch: the badge's own trailing
         // padding (bg-filled) plus a plain separator space.
         assert_eq!(line_text(&line), " feature-task  ⎇ feature/auth-rewrite");
@@ -7284,7 +7349,7 @@ transitions:
             "feature-task",
             Some("feature/{{feature}}"),
         )];
-        let line = card_meta_line(&task, None, &workflows, "feature-task", false, 60);
+        let line = card_meta_line(&task, None, &shelbi_state::IssueHome::Local, &workflows, "feature-task", false, 60);
         assert_eq!(line_text(&line), "⎇ feature/dashboard-v2");
     }
 
@@ -7299,7 +7364,7 @@ transitions:
             "feature-task",
             Some("feature/{{feature}}"),
         )];
-        let line = card_meta_line(&task, None, &workflows, "feature-task", false, 60);
+        let line = card_meta_line(&task, None, &shelbi_state::IssueHome::Local, &workflows, "feature-task", false, 60);
         assert_eq!(line_text(&line), "⎇ shelbi/t");
     }
 
@@ -7311,10 +7376,10 @@ transitions:
         let task = task_with_params("t", Some("feature-release"), &[]);
         let workflows = vec![workflow_with_git("feature-release", Some("main"))];
         // Show badge path: drop the branch, keep the badge.
-        let with_name = card_meta_line(&task, None, &workflows, "feature-release", true, 60);
+        let with_name = card_meta_line(&task, None, &shelbi_state::IssueHome::Local, &workflows, "feature-release", true, 60);
         assert_eq!(line_text(&with_name), " feature-release ");
         // No badge path: nothing left worth showing → blank.
-        let without_name = card_meta_line(&task, None, &workflows, "feature-release", false, 60);
+        let without_name = card_meta_line(&task, None, &shelbi_state::IssueHome::Local, &workflows, "feature-release", false, 60);
         assert_eq!(line_text(&without_name), "");
     }
 
@@ -7331,9 +7396,9 @@ transitions:
             "feature-task",
             Some("feature/{{feature}}"),
         )];
-        let with_name = card_meta_line(&task, None, &workflows, "feature-task", true, 60);
+        let with_name = card_meta_line(&task, None, &shelbi_state::IssueHome::Local, &workflows, "feature-task", true, 60);
         assert_eq!(line_text(&with_name), " feature-task ");
-        let without_name = card_meta_line(&task, None, &workflows, "feature-task", false, 60);
+        let without_name = card_meta_line(&task, None, &shelbi_state::IssueHome::Local, &workflows, "feature-task", false, 60);
         assert_eq!(line_text(&without_name), "");
     }
 
@@ -7355,7 +7420,7 @@ transitions:
             "feature-task",
             Some("feature/{{feature}}"),
         )];
-        let line = card_meta_line(&task, None, &workflows, "feature-task", true, 20);
+        let line = card_meta_line(&task, None, &shelbi_state::IssueHome::Local, &workflows, "feature-task", true, 20);
         let text = line_text(&line);
         assert!(text.chars().count() <= 20, "overflows width: {text:?}");
         assert!(text.ends_with('…'), "should end with ellipsis: {text:?}");
@@ -7851,8 +7916,8 @@ transitions:
 
         // Both tasks live in the same project-wide `Todo` status, but
         // each resolves against its OWN workflow's `git:` template.
-        let fe_line = card_meta_line(&fe_task, None, &workflows, "frontend", true, 60);
-        let be_line = card_meta_line(&be_task, None, &workflows, "backend", true, 60);
+        let fe_line = card_meta_line(&fe_task, None, &shelbi_state::IssueHome::Local, &workflows, "frontend", true, 60);
+        let be_line = card_meta_line(&be_task, None, &shelbi_state::IssueHome::Local, &workflows, "backend", true, 60);
         assert_eq!(line_text(&fe_line), " frontend  ⎇ feature/fe-login");
         assert_eq!(line_text(&be_line), " backend  ⎇ feature/be-login");
     }

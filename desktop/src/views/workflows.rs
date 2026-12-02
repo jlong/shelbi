@@ -71,7 +71,7 @@ use super::settings_ui::table::{
 };
 use super::settings_ui::{self as ui, CalloutTone, DialogFocus, SaveIndicator};
 use super::workflows_state::{
-    category_help, category_label, commit, prepare_statuses_yaml, prepare_workflow_yaml, Committed, Draft, Edit,
+    category_help, category_label, commit, prepare_statuses_yaml, prepare_workflow_yaml, tracked_label, Committed, Draft, Edit,
     Target, WorkflowsState, CATEGORIES, STATUSES_HELP, SYNCING, SYNC_NOW, WORKFLOWS_HELP,
 };
 use crate::assets::{icons, Icon};
@@ -752,12 +752,18 @@ fn category_glyph(category: StatusCategory) -> Leading {
 }
 
 /// The workflows table's columns: each sorts.
-fn workflow_columns() -> Vec<Column> {
-    vec![
+fn workflow_columns(tracker: Option<&'static str>) -> Vec<Column> {
+    let mut columns = vec![
         Column::name("workflow", "Workflow").sortable(),
         Column::fixed("statuses", "Statuses", COUNT_W).right().sortable(),
         Column::fixed("transitions", "Transitions", COUNT_W).right().sortable(),
-    ]
+    ];
+    // With a tracker, where each workflow's new issues go, headed by the
+    // tracker's name (`Plans/tracker-per-workflow.md` [D3]).
+    if let Some(tracker) = tracker {
+        columns.push(Column::fixed("tracked", tracker, COUNT_W).sortable());
+    }
+    columns
 }
 
 /// The statuses table's columns: none sorts (the order is the catalog's).
@@ -823,7 +829,8 @@ impl WorkflowsPage {
     /// The workflows table: loading until the first read lands, its failure
     /// with Retry if that read failed, else the rows (the draft row on top).
     fn render_workflows(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let table = Table::new(&self.workflows, workflow_columns());
+        let tracker = self.state.tracker();
+        let table = Table::new(&self.workflows, workflow_columns(tracker));
         let table = match (self.state.config(), self.state.error_at(&Target::Page)) {
             (None, Some(e)) => {
                 let (message, detail) = split_message(e);
@@ -872,10 +879,11 @@ impl WorkflowsPage {
             (None, Some(d)) if !d.trim().is_empty() => cell.secondary(d.clone()),
             _ => cell,
         };
-        Row::new(
-            name.clone(),
-            vec![Cell::Name(cell), Cell::Number(w.statuses as i64), Cell::Number(w.transitions as i64)],
-        )
+        let mut cells = vec![Cell::Name(cell), Cell::Number(w.statuses as i64), Cell::Number(w.transitions as i64)];
+        if self.state.tracker().is_some() {
+            cells.push(Cell::Text { text: tracked_label(w.tracked).into(), secondary: None });
+        }
+        Row::new(name.clone(), cells)
         .actions(vec![
             RowAction::new("edit", icons::PENCIL_BUTTON, "Edit workflow", action_label("Edit", &name)),
             self.more_action(&name),
@@ -892,7 +900,11 @@ impl WorkflowsPage {
             .error_at(&Target::Workflow(name.to_string()))
             .map(str::to_string)
             .unwrap_or_else(|| format!("Can’t be edited here: {error}"));
-        Row::new(name.to_string(), vec![Cell::Name(Name::new(name.to_string()).error(message)), Cell::Empty, Cell::Empty])
+        let mut cells = vec![Cell::Name(Name::new(name.to_string()).error(message)), Cell::Empty, Cell::Empty];
+        if self.state.tracker().is_some() {
+            cells.push(Cell::Empty);
+        }
+        Row::new(name.to_string(), cells)
             .inert()
             .actions(vec![self.more_action(name)])
             .menu(true)

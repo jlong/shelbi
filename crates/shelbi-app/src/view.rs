@@ -918,7 +918,28 @@ pub struct BoardFilters {
     pub search: String,
 }
 
+/// A card's tracker mark (`Plans/tracker-per-workflow.md` [D16], U5): for an
+/// issue that lives in the tracker, its backend (the client draws its mark)
+/// and its identifier (`ENG-482`, `#123`; the tracker's name when the store
+/// gave none). `None` for a local issue, which is drawn as a card always was.
+pub fn tracker_tag(home: &IssueHome) -> Option<(shelbi_core::IssueTrackerBackend, String)> {
+    let backend = home.backend()?;
+    let text = match home.identifier() {
+        Some(id) => id.to_string(),
+        None => crate::settings::workflows::tracker_title(backend)
+            .unwrap_or(backend.as_str())
+            .to_string(),
+    };
+    Some((backend, text))
+}
+
 impl IssueCard {
+    /// The card's tracker mark and identifier, or `None` for a local card
+    /// ([`tracker_tag`]).
+    pub fn tracker_tag(&self) -> Option<(shelbi_core::IssueTrackerBackend, String)> {
+        tracker_tag(&self.home)
+    }
+
     /// Whether the board offers to start this card: always on a filesystem
     /// board, and on a remote tracker only when it's assigned to the user
     /// (starting someone else's takes the explicit `issue start --take`).
@@ -1826,6 +1847,20 @@ impl NewTaskMenu {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tracked_issue_is_tagged_with_its_identifier_and_a_local_one_is_not() {
+        use shelbi_core::IssueTrackerBackend::{Github, Linear};
+        let tracker = |backend, identifier: Option<&str>| IssueHome::Tracker {
+            backend,
+            identifier: identifier.map(str::to_string),
+            url: None,
+        };
+        assert_eq!(super::tracker_tag(&IssueHome::Local), None);
+        assert_eq!(super::tracker_tag(&tracker(Linear, Some("ENG-482"))), Some((Linear, "ENG-482".into())));
+        assert_eq!(super::tracker_tag(&tracker(Github, Some("#123"))), Some((Github, "#123".into())));
+        assert_eq!(super::tracker_tag(&tracker(Linear, None)), Some((Linear, "Linear".into())));
+    }
+
     use super::*;
     use shelbi_core::Issue;
     use std::collections::BTreeMap;

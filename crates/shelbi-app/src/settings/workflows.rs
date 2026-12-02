@@ -17,7 +17,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 
-use shelbi_core::{StatusCategory, TrackerName};
+use shelbi_core::{IssueTrackerBackend, StatusCategory, TrackerName};
 
 use super::store::ConfigStore;
 use shelbi_state::workflow_config::{
@@ -63,6 +63,29 @@ pub fn managed_banner_parts(tracker: TrackerName, team: Option<&str>) -> (String
 pub fn tracker_label(tracker: TrackerName) -> &'static str {
     match tracker {
         TrackerName::Linear => "Linear",
+    }
+}
+
+/// The connected issue tracker's name in prose (`Linear`, `GitHub`), or
+/// `None` on a project with only Shelbi's own board: a workflow's `tracked`
+/// setting means nothing there, so neither the list's column nor the editor's
+/// switch shows (`Plans/tracker-per-workflow.md` [D3]).
+pub fn tracker_title(backend: IssueTrackerBackend) -> Option<&'static str> {
+    match backend {
+        IssueTrackerBackend::FileSystem => None,
+        IssueTrackerBackend::Github => Some("GitHub"),
+        IssueTrackerBackend::Jira => Some("Jira"),
+        IssueTrackerBackend::Linear => Some("Linear"),
+    }
+}
+
+/// A workflow's cell in the list's tracker column: where new issues on it
+/// go.
+pub fn tracked_label(tracked: bool) -> &'static str {
+    if tracked {
+        "Tracked"
+    } else {
+        "Local"
     }
 }
 
@@ -327,6 +350,12 @@ impl WorkflowsState {
     /// [`managed_banner`] and [`SYNC_NOW`].
     pub fn read_only(&self) -> Option<TrackerName> {
         self.config.as_ref().and_then(WorkflowConfig::statuses_read_only)
+    }
+
+    /// The connected tracker's name (the list's tracker column heading), or
+    /// `None` with no tracker (or no config yet): the column doesn't show.
+    pub fn tracker(&self) -> Option<&'static str> {
+        self.config.as_ref().and_then(|c| tracker_title(c.issue_tracker().backend))
     }
 
     /// The banner over a managed catalog (`None` when it isn't managed).
