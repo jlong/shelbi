@@ -216,7 +216,6 @@ pub fn command_unavailable(kind: &CommandKind, host: &str) -> Option<String> {
         CommandKind::DetachOtherClients => {
             format!("Detaching {host}'s other clients isn't available in a remote window.")
         }
-        CommandKind::NewWindow => "Another window on a remote project isn't available yet.".to_string(),
         CommandKind::OpenEditor { .. }
         | CommandKind::ShowView(_)
         | CommandKind::ToggleZen
@@ -230,6 +229,8 @@ pub fn command_unavailable(kind: &CommandKind, host: &str) -> Option<String> {
         | CommandKind::SwitchProject { .. }
         | CommandKind::ConnectRemote
         | CommandKind::ShowLaunchScreen
+        // A window on a New tab: nothing of the remote project's.
+        | CommandKind::NewWindow
         | CommandKind::OpenTerminalView
         // A shell on this machine; the registry offers a remote window only
         // the home folder's.
@@ -370,7 +371,6 @@ mod tests {
             CommandKind::AddProject,
             CommandKind::QuitShelbi,
             CommandKind::DetachOtherClients,
-            CommandKind::NewWindow,
         ];
         for kind in unavailable {
             let reason = command_unavailable(&kind, "jlong@devbox").unwrap_or_else(|| panic!("{kind:?}"));
@@ -393,6 +393,8 @@ mod tests {
             CommandKind::OpenEditor {
                 target: crate::exec::EditTarget::ZenMode,
             },
+            // A window on a New tab, nothing of the far project's.
+            CommandKind::NewWindow,
         ] {
             assert_eq!(command_unavailable(&kind, "devbox"), None, "{kind:?}");
         }

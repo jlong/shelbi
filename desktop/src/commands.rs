@@ -29,7 +29,7 @@ pub trait CommandHost {
     fn issue_command(&mut self, kind: &CommandKind);
     /// Switch this window to `project` (in place: no new window).
     fn switch_project(&mut self, project: &str);
-    /// Open another window on this window's project.
+    /// Open another window, on a New tab.
     fn new_window(&mut self);
     /// Show the project switcher.
     fn open_project_switcher(&mut self);

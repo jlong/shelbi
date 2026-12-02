@@ -286,8 +286,9 @@ Seen while running it; none of these block the build:
   the source window the press's moves past its edges, so tearing off itself
   works. The tab menu's **Move to Window** (other windows by title, then New
   Window) moves a tab into another window, on both OSes.
-- **File ▸ New Window is Ctrl+Shift+N** (`keys::NEW_WINDOW`): Hyprland
-  binds Super+Shift+N.
+- **File ▸ New Window is Ctrl+Shift+N, New Tab Ctrl+Shift+T**
+  (`keys::new_window_chord`, `keys::new_tab_chord`): Hyprland binds the
+  Super chords, and a terminal keeps plain Ctrl+N and Ctrl+T.
 - **Tool pickers.** On Linux an editor or diff app is a desktop entry
   (`shelbi_state::tools`: each `KnownApp`'s `desktop_ids`, found in the XDG
   `applications` folders, opened by its `Exec` line), and its picker icon is

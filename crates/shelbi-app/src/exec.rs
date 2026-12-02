@@ -69,8 +69,9 @@ pub enum Effect {
     ConnectRemote,
     /// Show the launch screen (a client-local view; nothing stops).
     ShowLaunchScreen,
-    /// Open another window on `project` (a multi-window client only; the
-    /// registry never offers it to the TUI).
+    /// Open another window (a multi-window client only; the registry never
+    /// offers it to the TUI). The desktop opens it on a New tab, not on
+    /// `project`.
     NewWindow { project: String },
     /// Open `project`, a project on another machine shown in a native
     /// window, in its terminal view: that machine's own Shelbi over `ssh -t`

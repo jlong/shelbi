@@ -1222,8 +1222,6 @@ impl MenuAction {
     /// The key that does the same in the tree.
     fn hint(self) -> &'static str {
         match self {
-            MenuAction::NewDocument if cfg!(target_os = "macos") => "⌘N",
-            MenuAction::NewDocument => "Ctrl+N",
             MenuAction::NewFolder if cfg!(target_os = "macos") => "⇧⌘N",
             MenuAction::NewFolder => "Ctrl+Shift+N",
             MenuAction::Rename => "F2",
@@ -1256,7 +1254,6 @@ pub enum TreeKey {
     Open,
     Rename,
     Delete,
-    NewDocument,
     NewFolder,
     Filter,
     Undo,
@@ -1281,7 +1278,9 @@ impl TreeKey {
             ("space", false, false) => TreeKey::Open,
             ("f2", false, false) => TreeKey::Rename,
             ("delete", false, false) | ("backspace", true, false) => TreeKey::Delete,
-            ("n", true, false) => TreeKey::NewDocument,
+            // ⌘N is New Window everywhere (the window's): New Document is
+            // the button's and the menu's. ⇧⌘N, no longer a window chord,
+            // stays New Folder.
             ("n", true, true) => TreeKey::NewFolder,
             ("f", true, false) => TreeKey::Filter,
             ("z", true, false) => TreeKey::Undo,
@@ -1334,7 +1333,6 @@ impl DocsView {
                 Some(p) => self.delete(&p, window, cx),
                 None => return false,
             },
-            TreeKey::NewDocument => self.create(NodeKind::Document, window, cx),
             TreeKey::NewFolder => self.create(NodeKind::Folder, window, cx),
             TreeKey::Filter => self.filter.update(cx, |s, cx| s.focus(window, cx)),
             TreeKey::Undo => {
@@ -2597,13 +2595,16 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
-    fn cmd_n_makes_a_document_in_the_selected_folder_and_renames_it(cx: &mut TestAppContext) {
+    fn new_document_makes_one_in_the_selected_folder_and_renames_it(cx: &mut TestAppContext) {
         let mut t = T::open(cx, FakeHub::sample());
         t.update(|v, _, _| {
             v.tree.select_path("Plans/opencode-integration.md");
         });
         t.asked();
+        // ⌘N is the window's New Window: the tree leaves it alone.
         t.keys(if cfg!(target_os = "macos") { "cmd-n" } else { "ctrl-n" });
+        assert!(!t.asked().iter().any(|r| matches!(r, DocsRequest::New { .. })));
+        t.update(|v, window, cx| v.create(NodeKind::Document, window, cx));
         let asked = t.asked();
         assert!(asked.contains(&DocsRequest::New {
             path: "Plans/Untitled.md".into(),
@@ -2613,7 +2614,7 @@ pub(crate) mod tests {
         }));
         assert_eq!(t.read(|v| v.renaming().map(str::to_string)).as_deref(), Some("Plans/Untitled.md"));
         assert_eq!(t.read(|v| v.open_path().map(str::to_string)).as_deref(), Some("Plans/Untitled.md"));
-        // ⇧⌘N: a folder, ahead of the window's New Window.
+        // ⇧⌘N: a folder.
         t.keys("escape");
         t.keys(if cfg!(target_os = "macos") { "cmd-shift-n" } else { "ctrl-shift-n" });
         assert!(t.asked().iter().any(|r| matches!(r, DocsRequest::New { path, .. } if path == "Plans/New Folder")));
@@ -3012,6 +3013,7 @@ pub(crate) mod tests {
         assert_eq!(TreeKey::of("backspace", true, false, false), Some(TreeKey::Delete));
         assert_eq!(TreeKey::of("backspace", false, false, false), None, "a plain ⌫ is the filter's");
         assert_eq!(TreeKey::of("n", true, true, false), Some(TreeKey::NewFolder));
+        assert_eq!(TreeKey::of("n", true, false, false), None, "⌘N is New Window");
         assert_eq!(TreeKey::of("n", false, false, false), None);
         assert_eq!(TreeKey::of("down", false, false, true), None);
     }
