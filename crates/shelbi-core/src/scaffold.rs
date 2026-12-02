@@ -674,6 +674,23 @@ agent_runners:
     }
 
     #[test]
+    fn scaffolded_workflows_are_tracked_with_no_tracked_line() {
+        // Every shipped workflow defaults to tracked, and `tracked: true` is
+        // never written (Plans/tracker-per-workflow.md D1).
+        let shipped = [
+            default_workflow_yaml().unwrap(),
+            task_workflow_yaml().unwrap(),
+            subtask_workflow_yaml().unwrap(),
+            new_workflow_yaml(&crate::default_workflow()).unwrap(),
+        ];
+        for yaml in shipped {
+            assert!(!yaml.contains("tracked:"), "{yaml}");
+            assert!(Workflow::from_yaml_str(&yaml).unwrap().tracked, "{yaml}");
+            assert!(Workflow::from_yaml_str(&uncomment(&yaml)).unwrap().tracked);
+        }
+    }
+
+    #[test]
     fn task_workflow_yaml_ships_active_transitions_and_git_and_uncomments_cleanly() {
         let yaml = task_workflow_yaml().unwrap();
         assert!(yaml.contains("https://shelbi.dev/docs/configuration/workflow"));

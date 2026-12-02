@@ -1074,11 +1074,11 @@ impl AgentRules {
     }
 }
 
-fn default_true() -> bool {
+pub(crate) fn default_true() -> bool {
     true
 }
 
-fn is_true(v: &bool) -> bool {
+pub(crate) fn is_true(v: &bool) -> bool {
     *v
 }
 

@@ -52,14 +52,44 @@ pub fn run(project_opt: Option<String>, cmd: WorkflowCmd) -> Result<()> {
 fn list(project: &str) -> Result<()> {
     let workflows = shelbi_state::list_workflows(project).map_err(|e| anyhow!(e))?;
     let dir = shelbi_state::workflows_dir(project).map_err(|e| anyhow!(e))?;
+    let tracker = has_tracker(project);
     for wf in &workflows {
         let on_disk = dir.join(format!("{}.yaml", wf.name)).exists();
-        let marker = if on_disk { " " } else { "·" };
-        let summary = format!("{} statuses", wf.statuses.len());
-        let desc = wf.description.as_deref().unwrap_or("");
-        println!("{marker} {:<20} {:<14} {desc}", wf.name, summary);
+        println!("{}", list_line(wf, on_disk, tracker));
     }
     Ok(())
+}
+
+/// One `workflow list` row. With an issue tracker connected it gains a
+/// `tracked` / `local` column saying where new issues on the workflow go.
+fn list_line(wf: &Workflow, on_disk: bool, tracker: bool) -> String {
+    let marker = if on_disk { " " } else { "·" };
+    let summary = format!("{} statuses", wf.statuses.len());
+    let desc = wf.description.as_deref().unwrap_or("");
+    let line = if tracker {
+        format!("{marker} {:<20} {:<14} {:<8} {desc}", wf.name, summary, home(wf))
+    } else {
+        format!("{marker} {:<20} {:<14} {desc}", wf.name, summary)
+    };
+    line.trim_end().to_string()
+}
+
+/// Where new issues on `wf` live when the project has a tracker.
+fn home(wf: &Workflow) -> &'static str {
+    if wf.tracked {
+        "tracked"
+    } else {
+        "local"
+    }
+}
+
+/// True when the project has a remote issue tracker (Linear, GitHub), the
+/// only case where a workflow's `tracked` setting means anything. A project
+/// whose config can't be read is treated as having none.
+fn has_tracker(project: &str) -> bool {
+    shelbi_state::load_project_tracker(project)
+        .map(|t| t.backend.is_remote())
+        .unwrap_or(false)
 }
 
 fn show(project: &str, name: &str) -> Result<()> {
@@ -77,6 +107,9 @@ fn show(project: &str, name: &str) -> Result<()> {
     } else {
         bail!("workflow `{name}` not found at {}", path.display());
     };
+    if has_tracker(project) {
+        println!("new issues: {}\n", home(&workflow));
+    }
     print_table(&workflow, &statuses);
     Ok(())
 }
@@ -325,6 +358,29 @@ statuses:
         assert_eq!(wf, default_workflow());
 
         std::env::remove_var("EDITOR");
+        std::env::remove_var("SHELBI_HOME");
+    }
+
+    #[test]
+    fn list_shows_tracked_or_local_only_with_a_tracker() {
+        let mut wf = default_workflow();
+        let plain = list_line(&wf, true, false);
+        assert!(!plain.contains("tracked") && !plain.contains("local"), "{plain}");
+        let tracked = list_line(&wf, true, true);
+        assert!(tracked.contains(" tracked "), "{tracked}");
+        wf.tracked = false;
+        assert_eq!(list_line(&wf, true, false), plain);
+        let local = list_line(&wf, true, true);
+        assert!(local.contains(" local "), "{local}");
+        assert_eq!(local.replace(" local  ", " tracked"), tracked);
+    }
+
+    #[test]
+    fn a_project_without_a_tracker_config_has_none() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        assert!(!has_tracker("p"));
         std::env::remove_var("SHELBI_HOME");
     }
 
