@@ -98,6 +98,15 @@ Pass `--status todo` to skip triage when you're already sure.
 | `--workflow <NAME>` | string | project default | Workflow this issue runs under. Names a file in `workflows/<NAME>.yaml`. Omit to inherit the project's default workflow. |
 | `--branch <BRANCH>` | string | generated at dispatch | Pre-fill the issue's `branch:` frontmatter field. Omit to let the orchestrator generate `<prefix>/<task-id>` from workflow config, project config, or your GitHub username; supply a value to point the issue at an existing branch (the *release issue* pattern). |
 | `--top` | flag | off | Land the new issue at the top of its status's queue instead of the end. |
+| `--local` | flag | off | With an issue tracker connected, keep this issue on Shelbi's board only, even when its workflow is tracked. Ignored when the project has no tracker. Can't be combined with `--tracked`. |
+| `--tracked` | flag | off | With an issue tracker connected, create this issue in the tracker (Linear or GitHub), even when its workflow keeps issues local. Ignored when the project has no tracker. Can't be combined with `--local`. |
+
+With neither flag, the issue's workflow decides where it lives: a workflow
+with `tracked: false` keeps its issues on Shelbi's board, and any other
+workflow creates them in the tracker. Both kinds share one board and one set of
+ids. A local issue can't take an id in the tracker's own shape (`42` on GitHub,
+`ENG-42` on Linear): a generated id gets `-local` appended, and an explicit
+`--id` in that shape is refused.
 
 ## list
 

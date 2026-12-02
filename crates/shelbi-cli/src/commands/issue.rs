@@ -243,6 +243,14 @@ pub struct AddArgs {
     /// New task dialog sends the same for its "Top of queue" priority.
     #[arg(long)]
     pub top: bool,
+    /// Keep this issue on Shelbi's board only, even when its workflow is
+    /// tracked in the project's issue tracker. Ignored with no tracker.
+    #[arg(long, conflicts_with = "tracked")]
+    pub local: bool,
+    /// Create this issue in the project's issue tracker (Linear or GitHub),
+    /// even when its workflow keeps issues local. Ignored with no tracker.
+    #[arg(long, conflicts_with = "local")]
+    pub tracked: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -597,6 +605,11 @@ fn add(project: &str, args: AddArgs) -> Result<()> {
         workflow: args.workflow,
         branch: args.branch,
         top: args.top,
+        tracked: match (args.local, args.tracked) {
+            (true, _) => Some(false),
+            (_, true) => Some(true),
+            _ => None,
+        },
     };
     mutate_client::run_mutation(project, "", MutationKind::Add(Box::new(spec)))
 }
@@ -1750,6 +1763,8 @@ mod tests {
             workflow: None,
             branch: None,
             top: false,
+            local: false,
+            tracked: false,
         }
     }
 
@@ -2617,6 +2632,7 @@ workspaces:
             backend: IssueTrackerBackend::Linear,
             identifier: Some(identifier.into()),
             url: Some(format!("https://linear.app/acme/issue/{identifier}")),
+            rank: None,
         }
     }
 

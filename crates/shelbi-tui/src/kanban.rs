@@ -7286,6 +7286,7 @@ transitions:
             backend: shelbi_core::IssueTrackerBackend::Linear,
             identifier: Some("ENG-482".into()),
             url: None,
+            rank: None,
         };
         let line = card_meta_line(&task, None, &linear, &workflows, "default", true, 40);
         assert_eq!(line_text(&line), "◆ ENG-482  default ");
@@ -7296,6 +7297,7 @@ transitions:
             backend: shelbi_core::IssueTrackerBackend::Github,
             identifier: Some("#123".into()),
             url: None,
+            rank: None,
         };
         let line = card_meta_line(&task, None, &github, &workflows, "default", false, 40);
         assert_eq!(line_text(&line), "● #123");

@@ -299,6 +299,7 @@ fn map_to_kind(m: &Mutation) -> Result<(String, String, MutationKind), ExecError
                 workflow: workflow.clone(),
                 branch: None,
                 top: *top,
+                tracked: None,
             })),
         ),
         Mutation::PrioritizeIssue {

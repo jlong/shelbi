@@ -3883,6 +3883,7 @@ impl Run {
                     backend: shelbi_core::IssueTrackerBackend::Linear,
                     identifier: Some(format!("ENG-{n}")),
                     url: None,
+                    rank: None,
                 },
             }
         }
@@ -6360,7 +6361,12 @@ impl Run {
                             } else {
                                 (shelbi_core::IssueTrackerBackend::Linear, format!("ENG-{}", 470 + n))
                             };
-                            tf.home = shelbi_state::IssueHome::Tracker { backend, identifier: Some(identifier), url: None };
+                            tf.home = shelbi_state::IssueHome::Tracker {
+                                backend,
+                                identifier: Some(identifier),
+                                url: None,
+                                rank: None,
+                            };
                         }
                     }
                     v.state_mut().apply_reads(Some(read), None);

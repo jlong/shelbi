@@ -59,16 +59,30 @@ pub fn resolve_issue_store(
     // so reads are served from a process-local snapshot and refreshed off the
     // caller's thread; `file_system` goes straight to disk, where a cache would
     // only add staleness. See [`crate::issue_cache`].
+    //
+    // A tracker project's board is two stores (`Plans/tracker-per-workflow.md`
+    // D6): the cached tracker and the local `tasks/` board beside it, as one.
     if cfg.backend.is_remote() {
-        return Ok(Box::new(crate::issue_cache::CachedIssueStore::new(
-            store, project, cfg,
-        )));
+        let cached = crate::issue_cache::CachedIssueStore::new(store, project, cfg);
+        return Ok(Box::new(crate::SplitStore::new(project, Box::new(cached))));
     }
     Ok(store)
 }
 
+/// A tracker project's tracker half behind the process cache, without the
+/// local half: for a reader that adds the local issues itself.
+pub(crate) fn cached_tracker_store(
+    project: &str,
+    cfg: &IssueTrackerConfig,
+) -> Result<Box<dyn IssueStore>> {
+    let store = build_store(project, cfg)?;
+    Ok(Box::new(crate::issue_cache::CachedIssueStore::new(store, project, cfg)))
+}
+
 /// The **uncached** store for `cfg` (validated first): a migration's two
-/// sides, whose "already there?" check must be a genuine read of each.
+/// sides, whose "already there?" check must be a genuine read of each. For a
+/// tracker project this is the tracker alone, never its local half: a
+/// migration moves the tracker's issues, and the local ones are already local.
 pub fn raw_issue_store(project: &str, cfg: &IssueTrackerConfig) -> Result<Box<dyn IssueStore>> {
     build_store(project, cfg)
 }
@@ -130,7 +144,8 @@ pub fn issue_store_for(project: &str) -> Result<Box<dyn IssueStore>> {
 /// each tick must be a genuine backend read (and publish to `board-index.json`),
 /// never a value served from — or deferred to — an in-process snapshot. Every
 /// other consumer keeps reading through the cache; this one path owns the live
-/// fetch.
+/// fetch. For a tracker project it is the tracker alone: the index the daemon
+/// publishes is the tracker's board, and readers add the local half from disk.
 pub fn raw_issue_store_for(project: &str) -> Result<Box<dyn IssueStore>> {
     let cfg = crate::load_project(project)?.issue_tracker;
     build_store(project, &cfg)
@@ -175,6 +190,12 @@ pub struct NewIssue {
     /// Explicit position within the destination column. `None` appends to the
     /// end (priority = current column length), matching `shelbi task add`.
     pub priority: Option<u32>,
+    /// Where a project with a tracker creates the issue: `Some(true)` in the
+    /// tracker, `Some(false)` on Shelbi's own board (`issue add --tracked` /
+    /// `--local`). `None` lets the issue's workflow decide (its `tracked`
+    /// setting). Only a [`crate::SplitStore`] reads it: a single store has
+    /// one place to put the issue.
+    pub tracked: Option<bool>,
 }
 
 impl NewIssue {
@@ -200,6 +221,7 @@ impl NewIssue {
             pr: None,
             params: BTreeMap::new(),
             priority: None,
+            tracked: None,
         }
     }
 }
@@ -342,6 +364,10 @@ pub enum IssueChange {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Cursor {
     watermark: Option<DateTime<Utc>>,
+    /// A [`crate::SplitStore`]'s local half's own watermark, so a busy local
+    /// board can't advance the tracker's (and hide a tracker edit made in
+    /// between). `None` reads as `watermark`. Every other store ignores it.
+    local: Option<DateTime<Utc>>,
 }
 
 impl Cursor {
@@ -349,7 +375,7 @@ impl Cursor {
     /// `poll_changes(&Cursor::start())` returns no changes and a cursor set to
     /// the current board high-water mark, so only genuinely later edits surface.
     pub fn start() -> Self {
-        Self { watermark: None }
+        Self { watermark: None, local: None }
     }
 
     /// Construct a cursor pinned at an explicit watermark (persisted across
@@ -357,12 +383,29 @@ impl Cursor {
     pub fn at(watermark: DateTime<Utc>) -> Self {
         Self {
             watermark: Some(watermark),
+            local: None,
         }
     }
 
     /// The watermark timestamp, if this cursor has advanced past `start`.
     pub fn watermark(&self) -> Option<DateTime<Utc>> {
         self.watermark
+    }
+
+    /// A composite cursor: the tracker half at `tracker`, the local half at
+    /// `local` ([`crate::SplitStore`]).
+    pub(crate) fn split(tracker: Option<DateTime<Utc>>, local: Option<DateTime<Utc>>) -> Self {
+        Self { watermark: tracker, local }
+    }
+
+    /// The local half's watermark: its own when set, else the shared one.
+    pub(crate) fn local_watermark(&self) -> Option<DateTime<Utc>> {
+        self.local.or(self.watermark)
+    }
+
+    /// This cursor as one half sees it: its watermark alone.
+    pub(crate) fn half(watermark: Option<DateTime<Utc>>) -> Self {
+        Self { watermark, local: None }
     }
 }
 
@@ -784,6 +827,27 @@ pub trait IssueStore {
     /// Everything that changed since `since`, plus the cursor to pass next time.
     fn poll_changes(&self, since: &Cursor) -> Result<(Vec<IssueChange>, Cursor)>;
 
+    /// The cursor a watcher starts from after reading `board` as its baseline:
+    /// the board's high-water `updated_at`, so the next
+    /// [`poll_changes`](IssueStore::poll_changes) reports only later edits. A
+    /// [`crate::SplitStore`] keeps a watermark per half.
+    fn seed_cursor(&self, board: &[IssueFile]) -> Cursor {
+        board
+            .iter()
+            .map(|tf| tf.task.updated_at)
+            .max()
+            .map(Cursor::at)
+            .unwrap_or_else(Cursor::start)
+    }
+
+    /// Whether `id` has the shape of the tracker's own fallback ids (a bare
+    /// number on GitHub, `<team-key>-<number>` on Linear), which a new local
+    /// issue must not take (plan D8): the tracker could mint the same id
+    /// later. Always `false` for a store with no tracker.
+    fn is_native_id(&self, _id: &str) -> bool {
+        false
+    }
+
     /// An issue's comments, oldest first.
     fn list_comments(&self, id: &str) -> Result<Vec<IssueComment>>;
 
@@ -798,6 +862,10 @@ pub trait IssueStore {
 #[derive(Debug, Clone)]
 pub struct FileSystemStore {
     project: String,
+    /// Whether [`IssueStore::add`] checks `depends_on` against this board.
+    /// Off for the local half of a [`crate::SplitStore`], which checks the
+    /// union of both halves itself (a local issue may depend on a tracker one).
+    check_deps: bool,
 }
 
 impl FileSystemStore {
@@ -805,6 +873,17 @@ impl FileSystemStore {
     pub fn new(project: impl Into<String>) -> Self {
         Self {
             project: project.into(),
+            check_deps: true,
+        }
+    }
+
+    /// The local half of a [`crate::SplitStore`]: dependencies are checked
+    /// by the split store, over both halves. Also the store for a reader that
+    /// wants a tracker project's local issues alone (their frontmatter owners).
+    pub fn local_half(project: impl Into<String>) -> Self {
+        Self {
+            project: project.into(),
+            check_deps: false,
         }
     }
 
@@ -868,7 +947,7 @@ impl IssueStore for FileSystemStore {
         // Reject self-references, unknown dep ids, and cycles before the card
         // lands — the same guard `shelbi task add` ran, now the store's job so
         // every `add` caller (and every backend) enforces it.
-        if !issue.depends_on.is_empty() {
+        if self.check_deps && !issue.depends_on.is_empty() {
             let existing = crate::list_tasks(&self.project)?;
             crate::validate_depends_on(&issue, &existing)?;
         }
@@ -1058,7 +1137,7 @@ impl IssueStore for FileSystemStore {
             }
         }
 
-        Ok((changes, Cursor { watermark: high }))
+        Ok((changes, Cursor::half(high)))
     }
 
     fn list_comments(&self, id: &str) -> Result<Vec<IssueComment>> {

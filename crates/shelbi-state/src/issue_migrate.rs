@@ -352,8 +352,17 @@ fn new_issue_from(tf: &IssueFile) -> NewIssue {
         zen: tf.task.zen.clone(),
         launch: tf.task.launch.clone(),
         pr: tf.task.pr.clone(),
-        params: tf.task.params.clone(),
+        // A local issue's merged-column rank orders it among tracker issues on
+        // Shelbi's board; it means nothing in another store.
+        params: tf
+            .task
+            .params
+            .iter()
+            .filter(|(k, _)| k.as_str() != shelbi_core::ISSUE_RANK_KEY)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
         priority: Some(tf.task.priority),
+        tracked: None,
     }
 }
 

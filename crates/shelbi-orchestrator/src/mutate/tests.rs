@@ -230,6 +230,7 @@ fn apply_add_lands_at_the_end_by_default_and_at_the_top_when_asked() {
             workflow: None,
             branch: None,
             top,
+            tracked: None,
         }))
     };
 
@@ -446,6 +447,7 @@ fn apply_add_into_a_ready_status_wakes_the_orchestrator_but_backlog_stays_quiet(
             workflow: None,
             branch: None,
             top: false,
+            tracked: None,
         })),
         &mut sink,
         &mut recheck,
@@ -468,6 +470,7 @@ fn apply_add_into_a_ready_status_wakes_the_orchestrator_but_backlog_stays_quiet(
             workflow: None,
             branch: None,
             top: false,
+            tracked: None,
         })),
         &mut sink,
         &mut no_recheck(),
@@ -513,6 +516,7 @@ fn apply_add_top_into_a_non_default_status_lands_at_slot_zero() {
             workflow: None,
             branch: None,
             top: true,
+            tracked: None,
         })),
         &mut sink,
         &mut no_recheck(),
@@ -1684,4 +1688,99 @@ fn store_set_assignee(project: &str, id: &str, workspace: &str) {
             },
         )
         .unwrap();
+}
+
+// --- one board from two stores (`Plans/tracker-per-workflow.md` D6, D8) ------
+
+fn add_spec(title: &str, id: Option<&str>, tracked: Option<bool>) -> MutationKind {
+    MutationKind::Add(Box::new(AddSpec {
+        title: title.into(),
+        id: id.map(str::to_string),
+        status: "todo".into(),
+        body: None,
+        depends_on: vec![],
+        prefers_machine: None,
+        workflow: None,
+        branch: None,
+        top: false,
+        tracked,
+    }))
+}
+
+#[test]
+fn with_no_tracker_local_and_tracked_are_accepted_and_ignored() {
+    let _g = crate::test_lock::acquire();
+    let home = fresh_home();
+    std::env::set_var("SHELBI_HOME", &home);
+
+    let mut sink = RecordingSink::default();
+    // `--tracked` with nothing to track in: a plain local issue, and a
+    // GitHub-shaped id is fine (no tracker reserves it).
+    let note = apply("p", "", &add_spec("Forty two", Some("42"), Some(true)), &mut sink, &mut no_recheck())
+        .unwrap();
+    assert_eq!(note.id, "42");
+    let note = apply("p", "", &add_spec("Plain", None, Some(false)), &mut sink, &mut no_recheck()).unwrap();
+    assert_eq!(note.id, "plain");
+    assert!(shelbi_state::task_path("p", "42").unwrap().exists());
+    assert!(shelbi_state::task_path("p", "plain").unwrap().exists());
+
+    std::env::remove_var("SHELBI_HOME");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn a_local_issue_on_a_github_project_never_takes_a_github_id() {
+    let _g = crate::test_lock::acquire();
+    let home = fresh_home();
+    std::env::set_var("SHELBI_HOME", &home);
+    let projects = shelbi_state::projects_dir().unwrap();
+    let yaml = std::fs::read_to_string(projects.join("p.yaml")).unwrap();
+    std::fs::write(
+        projects.join("p.yaml"),
+        format!("{yaml}issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(projects.join("p/tasks")).unwrap();
+    // GitHub holds one issue, `taken` (#9); nothing else.
+    let taken = r#"{"number":9,"title":"Taken","state":"OPEN","stateReason":null,"createdAt":"2026-08-01T00:00:00Z","updatedAt":"2026-08-02T00:00:00Z","body":"","assignees":{"nodes":[]},"labels":{"nodes":[{"name":"shelbi:id/taken"},{"name":"shelbi:status/todo"}]}}"#;
+    shelbi_state::set_test_gh_runner(move |args: &[&str]| {
+        let joined = args.join(" ");
+        if joined.contains("IdSearch") {
+            let nodes = if joined.contains("shelbi:id/taken") { r#"[{"number":9}]"# } else { "[]" };
+            return Ok(format!(r#"{{"data":{{"rateLimit":{{"remaining":4999}},"search":{{"nodes":{nodes}}}}}}}"#));
+        }
+        if joined.contains("IssuesByNumber") {
+            return Ok(format!(r#"{{"data":{{"rateLimit":{{"remaining":4999}},"repository":{{"i0":{taken}}}}}}}"#));
+        }
+        if joined.contains("graphql") {
+            return Ok(format!(r#"{{"data":{{"rateLimit":{{"remaining":4999}},"repository":{{"issue":{taken}}}}}}}"#));
+        }
+        if joined.contains("repos/owner/repo/issues/9") {
+            return Ok(r#"{"number":9,"title":"Taken","body":"","state":"open","labels":[{"name":"shelbi:id/taken"},{"name":"shelbi:status/todo"}],"created_at":"2026-08-01T00:00:00Z","updated_at":"2026-08-02T00:00:00Z"}"#.to_string());
+        }
+        Ok(String::new())
+    });
+
+    let mut sink = RecordingSink::default();
+    // A slug in GitHub's shape gets `-local`.
+    let note = apply("p", "", &add_spec("42", None, Some(false)), &mut sink, &mut no_recheck()).unwrap();
+    assert_eq!(note.id, "42-local");
+    assert!(shelbi_state::task_path("p", "42-local").unwrap().exists());
+    // An explicit id in that shape is refused, naming the way out.
+    let err = apply("p", "", &add_spec("Forty three", Some("43"), Some(false)), &mut sink, &mut no_recheck())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("use `43-local`"), "{err}");
+    // One namespace: an id GitHub holds is taken for a local issue too, and a
+    // generated one steps past it.
+    let err = apply("p", "", &add_spec("Taken", Some("taken"), Some(false)), &mut sink, &mut no_recheck())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("already exists"), "{err}");
+    let note = apply("p", "", &add_spec("Taken", None, Some(false)), &mut sink, &mut no_recheck()).unwrap();
+    assert_eq!(note.id, "taken-2");
+
+    shelbi_state::clear_test_gh_runner();
+    std::env::remove_var("SHELBI_HOME");
+    let _ = std::fs::remove_dir_all(&home);
 }

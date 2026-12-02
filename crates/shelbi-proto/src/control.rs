@@ -135,6 +135,12 @@ pub struct AddSpec {
     /// older client's request still parses (and adds at the end).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub top: bool,
+    /// Where a project with an issue tracker creates the issue: `Some(true)`
+    /// in the tracker (`--tracked`), `Some(false)` on Shelbi's own board
+    /// (`--local`), `None` as its workflow's `tracked` setting says. Ignored
+    /// with no tracker. Defaulted so an older client's request still parses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracked: Option<bool>,
 }
 
 /// A non-interactive edit. The `$EDITOR` path and reading piped stdin / a

@@ -567,12 +567,28 @@ pub fn read_board_with_cfg(project: &str, cfg: &IssueTrackerConfig) -> Result<Bo
         let store = crate::issue_store::build_store(project, cfg)?;
         return Ok(BoardState::Warm(store.list_open()?));
     }
-    Ok(board_state_from_index(project, cfg, cfg.refresh_interval_secs()))
+    with_local_half(project, board_state_from_index(project, cfg, cfg.refresh_interval_secs()))
 }
 
-/// Re-resolve every issue's `assigned_to` in `board` from the local assignment
-/// overlay, for a **remote** backend. A no-op for a `file_system` backend, whose
-/// assignment lives in the card frontmatter the board was read from.
+/// A tracker project's board is the published (tracker-only) index plus the
+/// local issues on disk (`Plans/tracker-per-workflow.md` D6), in one merged
+/// order. Freshness is the tracker half's: a cold index stays cold.
+fn with_local_half(project: &str, state: BoardState) -> Result<BoardState> {
+    Ok(match state {
+        BoardState::Cold => BoardState::Cold,
+        BoardState::Warm(t) => {
+            BoardState::Warm(crate::split_store::merge_halves(crate::split_store::local_open(project)?, t))
+        }
+        BoardState::Stale(t) => {
+            BoardState::Stale(crate::split_store::merge_halves(crate::split_store::local_open(project)?, t))
+        }
+    })
+}
+
+/// Re-resolve every tracker issue's `assigned_to` in `board` from the local
+/// assignment overlay, for a **remote** backend. A no-op for a `file_system`
+/// backend, and for a tracker project's local issues: their assignment lives in
+/// the card frontmatter the board was read from, which the overlay never holds.
 ///
 /// On a remote (GitHub) board, assignment is local routing that lives only in
 /// the overlay (`assignments/<id>`); the published index's `assigned_to` is a
@@ -591,7 +607,13 @@ pub fn fold_assignment_overlay(project: &str, cfg: &IssueTrackerConfig, board: &
     let Ok(overlay) = crate::task_assignments(project) else {
         return;
     };
-    for tf in board.iter_mut() {
+    // A local issue is one whose home says so and whose card is on disk: an
+    // index entry never names a local issue, whatever home it was stamped with.
+    let on_disk = |id: &str| crate::task_path(project, id).is_ok_and(|p| p.exists());
+    for tf in board
+        .iter_mut()
+        .filter(|tf| !(tf.home.is_local() && on_disk(&tf.task.id)))
+    {
         tf.task.assigned_to = overlay.get(&tf.task.id).cloned();
     }
 }
@@ -815,7 +837,11 @@ pub fn read_board_report_with_cfg(project: &str, cfg: &IssueTrackerConfig) -> Re
             freshness: BoardFreshness::local(),
         });
     }
-    Ok(remote_board_report(project, cfg))
+    let report = remote_board_report(project, cfg);
+    Ok(BoardReport {
+        state: with_local_half(project, report.state)?,
+        freshness: report.freshness,
+    })
 }
 
 /// Build the [`BoardReport`] for a remote project from its published index, or —
@@ -863,7 +889,8 @@ fn remote_board_report(project: &str, cfg: &IssueTrackerConfig) -> BoardReport {
     // poller action — only the daemon-owned index yields `Warm` for a remote
     // project. A genuinely empty cache stays Cold so a bare CLI's own
     // Cold-fallback (a direct backend read) still fires.
-    match crate::issue_store::resolve_issue_store(project, cfg).and_then(|s| s.list_state()) {
+    // The tracker half only: the caller adds the local issues.
+    match crate::issue_store::cached_tracker_store(project, cfg).and_then(|s| s.list_state()) {
         Ok(BoardState::Warm(board)) | Ok(BoardState::Stale(board)) => BoardReport {
             state: BoardState::Stale(board),
             freshness: BoardFreshness {
@@ -1474,16 +1501,22 @@ mod tests {
         // The fold must report the overlay owner, and an id with no overlay
         // marker (accepted / bounced) resolves to no owner.
         let _iso = IsolatedHome::new("fold");
-        let mut loaded = issue("loaded", "review", 0);
+        let mut loaded = tracked(issue("loaded", "review", 0));
         loaded.task.assigned_to = Some("alpha".into());
-        let mut cleared = issue("cleared", "review", 0);
+        let mut cleared = tracked(issue("cleared", "review", 0));
         cleared.task.assigned_to = Some("review".into());
         crate::set_task_assignment("proj", "loaded", Some("review")).unwrap();
+        // A tracker project's local issue: its frontmatter owner is the
+        // record, which the overlay never holds.
+        let mut local = issue("local", "todo", 0);
+        local.task.assigned_to = Some("beta".into());
+        crate::save_task("proj", &local.task, "").unwrap();
 
-        let mut board = vec![loaded.clone(), cleared.clone()];
+        let mut board = vec![loaded.clone(), cleared.clone(), local];
         fold_assignment_overlay("proj", &github_cfg(), &mut board);
         assert_eq!(board[0].task.assigned_to.as_deref(), Some("review"));
         assert_eq!(board[1].task.assigned_to, None);
+        assert_eq!(board[2].task.assigned_to.as_deref(), Some("beta"), "a local owner survives");
 
         // A file_system board keeps its frontmatter owners untouched.
         let mut board = vec![loaded, cleared];
@@ -1681,6 +1714,7 @@ mod tests {
             backend: shelbi_core::IssueTrackerBackend::Github,
             identifier: Some("#7".into()),
             url: Some("https://github.com/owner/repo/issues/7".into()),
+            rank: None,
         };
         let mut tracked = issue("a", "todo", 0);
         tracked.home = home.clone();
@@ -1951,6 +1985,53 @@ mod tests {
         let _iso = IsolatedHome::new("markstale-none");
         mark_board_index_stale("proj", Some(1), Some(2)).unwrap();
         assert!(read_board_index("proj").is_none(), "nothing to mark before the first tick");
+    }
+
+    /// `tf` as a GitHub issue (the home every GitHub read stamps).
+    fn tracked(mut tf: IssueFile) -> IssueFile {
+        tf.home = crate::IssueHome::Tracker {
+            backend: IssueTrackerBackend::Github,
+            identifier: Some("#1".into()),
+            url: None,
+            rank: None,
+        };
+        tf
+    }
+
+    #[test]
+    fn a_tracker_projects_board_read_adds_its_local_issues_from_disk() {
+        // The published index is the tracker's board alone; the local half is
+        // read from `tasks/` on every read, so a local card's move shows on the
+        // next read with no index republish (and no daemon restart).
+        let _iso = IsolatedHome::new("split-read");
+        write_board_index("proj", &index_aged(vec![tracked(issue("gh-a", "todo", 0))], 0, false))
+            .unwrap();
+        let mut mine = issue("mine", "todo", 0).task;
+        mine.assigned_to = Some("beta".into());
+        crate::save_task("proj", &mine, "").unwrap();
+        crate::save_task("proj", &issue("shipped", "done", 0).task, "").unwrap();
+
+        let read = |status: &str| -> Vec<String> {
+            let report = read_board_report_with_cfg("proj", &github_cfg()).unwrap();
+            let BoardState::Warm(mut board) = report.state else {
+                panic!("a fresh index reads warm");
+            };
+            fold_assignment_overlay("proj", &github_cfg(), &mut board);
+            board
+                .into_iter()
+                .filter(|tf| tf.task.column.as_str() == status)
+                .map(|tf| format!("{}:{}", tf.task.id, tf.task.assigned_to.unwrap_or_default()))
+                .collect()
+        };
+        assert_eq!(read("todo"), ["gh-a:", "mine:beta"], "the local card follows the tracker's");
+        assert!(read("done").is_empty(), "history is not on the open board");
+
+        let mut moved = crate::load_task("proj", "mine").unwrap().task;
+        moved.column = shelbi_core::Column::in_progress();
+        crate::save_task("proj", &moved, "").unwrap();
+        assert_eq!(read("todo"), ["gh-a:"]);
+        assert_eq!(read("in-progress"), ["mine:beta"]);
+        assert_eq!(read_board_index("proj").unwrap().board.len(), 1, "index untouched");
     }
 
     #[test]

@@ -65,6 +65,7 @@ pub mod agents_config;
 pub mod issue_auth;
 pub mod issue_migrate;
 pub mod issue_store;
+pub mod split_store;
 pub mod keymap;
 pub mod linear_client;
 pub mod linear_statuses;
@@ -143,6 +144,7 @@ pub use issue_store::{
     raw_issue_store, resolve_issue_store, BoardRead, BoardState, ClosedPage, Cursor, FileSystemStore, IssueChange,
     IssueComment, IssueFields, IssueStore, NewIssue, PrioMove, StatusMove,
 };
+pub use split_store::{issue_matches_search, new_issue_tracked, SplitStore};
 pub use orchestrator_setup::{mark_orchestrator_onboarded, orchestrator_onboarded};
 pub use ownership::{OwnershipGate, TrackerOwner};
 pub use project_paths::ProjectPaths;
@@ -3159,7 +3161,11 @@ pub struct IssueFile {
 }
 
 /// Where an issue lives (plan `Plans/tracker-per-workflow.md` D5).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Equality is where the issue lives: a tracker issue's [`rank`](Self::rank)
+/// is ordering data (the board compares order through `priority`), so it is
+/// left out.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum IssueHome {
     /// On Shelbi's board only: the filesystem store's `tasks/<id>.md`.
@@ -3175,8 +3181,30 @@ pub enum IssueHome {
         /// The issue's page on the tracker.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<String>,
+        /// The tracker's own order value, when it has one apart from
+        /// `priority`: Linear's `sortOrder`. A column shared with local issues
+        /// is ordered in this space (plan D7), which stays put when another
+        /// card leaves the column, where `priority` (a 0-based rank) shifts.
+        /// `None` on GitHub, whose stored `priority` is its order value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rank: Option<f64>,
     },
 }
+
+impl PartialEq for IssueHome {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (IssueHome::Local, IssueHome::Local) => true,
+            (
+                IssueHome::Tracker { backend: b1, identifier: i1, url: u1, .. },
+                IssueHome::Tracker { backend: b2, identifier: i2, url: u2, .. },
+            ) => b1 == b2 && i1 == i2 && u1 == u2,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for IssueHome {}
 
 impl IssueHome {
     pub fn is_local(&self) -> bool {
@@ -3204,6 +3232,14 @@ impl IssueHome {
         match self {
             IssueHome::Local => None,
             IssueHome::Tracker { url, .. } => url.as_deref(),
+        }
+    }
+
+    /// The tracker's own order value ([`IssueHome::Tracker::rank`]).
+    pub fn rank(&self) -> Option<f64> {
+        match self {
+            IssueHome::Local => None,
+            IssueHome::Tracker { rank, .. } => *rank,
         }
     }
 }
@@ -4229,6 +4265,20 @@ pub fn set_task_priority(project: &str, id: &str, new_priority: u32) -> Result<(
     let item = col.remove(from);
     col.insert(to, item);
     write_column_order(project, &col)
+}
+
+/// Set (or clear) a local issue's merged-column rank ([`Issue::rank`]) under
+/// the task lock, bumping `updated_at` like any reorder. A no-op when it is
+/// already `rank`. Only a [`SplitStore`] ranks local issues.
+pub(crate) fn set_task_rank(project: &str, id: &str, rank: Option<f64>) -> Result<()> {
+    hub_version::ensure_daemon_matches_for_mutation()?;
+    let _lock = lock_tasks(project)?;
+    let mut tf = load_task(project, id)?;
+    if !tf.task.set_rank(rank) {
+        return Ok(());
+    }
+    tf.task.updated_at = chrono::Utc::now();
+    save_task_unlocked(project, &tf.task, &tf.body)
 }
 
 /// Persist only the `branch:` field on task `id`, under the per-project
