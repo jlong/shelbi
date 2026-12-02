@@ -9220,6 +9220,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
             task,
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 
@@ -14076,6 +14077,7 @@ transitions:
             task,
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 

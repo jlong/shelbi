@@ -3759,6 +3759,7 @@ esac
             task: t,
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }]);
         idx.repo = Some(shelbi_state::github_board_repo("owner/repo"));
         shelbi_state::write_board_index("zen-open", &idx).unwrap();
@@ -15923,6 +15924,7 @@ mod scan_tests {
             task,
             body: body.into(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 
@@ -15933,6 +15935,7 @@ mod scan_tests {
             task,
             body: body.into(),
             tracker_assignees: assignees.iter().map(|s| s.to_string()).collect(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 

@@ -4113,6 +4113,7 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
                 },
                 body: String::new(),
                 tracker_assignees: Vec::new(),
+                home: shelbi_state::IssueHome::Local,
             }
         };
         let mut idx = shelbi_state::BoardIndex::fresh(vec![
@@ -5029,6 +5030,7 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
             },
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         };
         let mut idx = shelbi_state::BoardIndex::fresh(vec![open]);
         idx.repo = Some(shelbi_state::github_board_repo("owner/repo"));

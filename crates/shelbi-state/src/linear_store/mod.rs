@@ -307,6 +307,7 @@ impl LinearStore {
                 task,
                 body: issue.description.clone().unwrap_or_default(),
                 tracker_assignees: issue.assignee.iter().map(user_token).collect(),
+                home: linear_home(&issue),
             },
             closed: is_closed_state(&issue.state),
             uuid: issue.id.clone(),
@@ -1315,6 +1316,16 @@ fn finish(mut rows: Vec<Row>, assignments: &BTreeMap<String, String>) -> (Vec<Is
         .collect();
     let board = rows.into_iter().map(|r| fold(r.tf, assignments)).collect();
     (board, numbers)
+}
+
+/// The home of an issue read from Linear: its identifier (`ENG-123`) and page.
+fn linear_home(issue: &LinearIssue) -> crate::IssueHome {
+    let present = |s: &str| (!s.is_empty()).then(|| s.to_string());
+    crate::IssueHome::Tracker {
+        backend: shelbi_core::IssueTrackerBackend::Linear,
+        identifier: present(&issue.identifier),
+        url: present(&issue.url),
+    }
 }
 
 fn fold(mut tf: IssueFile, assignments: &BTreeMap<String, String>) -> IssueFile {

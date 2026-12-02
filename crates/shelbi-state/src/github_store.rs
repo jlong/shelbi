@@ -1272,6 +1272,7 @@ impl IssueStore for GitHubStore {
             // straight off the POST response so the published card is Zen-eligible
             // immediately rather than waiting for the next board refresh.
             tracker_assignees: created.assignees.iter().map(|u| u.login.clone()).collect(),
+            home: github_home(&self.repo, created.number),
         };
         // GitHub silently drops an assignee the account may not assign (no push
         // access), so the create lands unassigned: say so rather than leaving the
@@ -1899,7 +1900,7 @@ impl GitHubStore {
     /// closed one.
     fn to_issue_file(&self, gh: GhIssue) -> IssueFile {
         let column = gh.column(|| self.initial_status_column(&gh));
-        gh.into_issue_file(column)
+        gh.into_issue_file(column, &self.repo)
     }
 
     /// Resolve a shelbi id to the raw GitHub issue (number + fields), or `None`.
@@ -4077,6 +4078,18 @@ fn sort_board(issues: &mut [IssueFile]) {
     });
 }
 
+/// The home of an issue read from `repo`: GitHub, `#<number>`, and its page.
+/// The store reads one repo on github.com (the same link its duplicate-label
+/// error gives), so the url is built rather than read: the GraphQL board query
+/// carries no url, and building it keeps every read path's home identical.
+fn github_home(repo: &str, number: i64) -> crate::IssueHome {
+    crate::IssueHome::Tracker {
+        backend: shelbi_core::IssueTrackerBackend::Github,
+        identifier: Some(format!("#{number}")),
+        url: Some(format!("https://github.com/{repo}/issues/{number}")),
+    }
+}
+
 /// Fold the current local assignment overlay onto one issue — the workspace
 /// that owns it, or `None`. Shared by the cold and incremental board reads so
 /// ownership is refreshed every tick regardless of GitHub `updatedAt`.
@@ -4984,8 +4997,9 @@ impl GhIssue {
     /// interpreted `column` is supplied by the caller (via
     /// [`GitHubStore::to_issue_file`]) so an unlabeled-open issue's initial
     /// status is resolved with project context rather than hardcoded here.
-    fn into_issue_file(self, column: Column) -> IssueFile {
+    fn into_issue_file(self, column: Column, repo: &str) -> IssueFile {
         let (prose, meta) = self.split_meta_or_warn();
+        let home = github_home(repo, self.number);
         let id = self.resolve_id(&meta);
         // GitHub's native assignee logins — the read-only ownership signal the Zen
         // scan gates on. Distinct from `Issue::assigned_to` (local workspace
@@ -5016,6 +5030,7 @@ impl GhIssue {
             task,
             body: prose,
             tracker_assignees,
+            home,
         }
     }
 }
@@ -5903,6 +5918,47 @@ mod tests {
         let list_calls = issues_list_calls(&calls);
         assert_eq!(list_calls.len(), 1);
         assert!(list_calls[0].contains("state=all"), "{}", list_calls[0]);
+    }
+
+    /// The home every GitHub read stamps on `owner/repo#<n>`.
+    fn gh_home(n: i64) -> crate::IssueHome {
+        crate::IssueHome::Tracker {
+            backend: shelbi_core::IssueTrackerBackend::Github,
+            identifier: Some(format!("#{n}")),
+            url: Some(format!("https://github.com/owner/repo/issues/{n}")),
+        }
+    }
+
+    #[test]
+    fn every_read_path_says_the_issue_lives_on_github_with_its_number_and_url() {
+        let _home = HomeGuard::new("home-every-read");
+        let issues = r#"{"number":7,"title":"T","body":"","state":"open","labels":[{"name":"shelbi:id/t"},{"name":"shelbi:status/todo"}],"created_at":"2026-08-01T00:00:00Z","updated_at":"2026-08-02T00:00:00Z"}"#;
+        let store = store_with(issues, "");
+        let reads: Vec<(&str, Vec<IssueFile>)> = vec![
+            ("list", store.list().unwrap()),
+            ("list_open", store.list_open().unwrap()),
+            ("list_in_status", store.list_in_status(&Column::todo()).unwrap()),
+            ("list_state", store.list_state().unwrap().into_issues()),
+            ("get", store.get("t").unwrap().into_iter().collect()),
+            ("fetch_many", store.fetch_many(&["t"]).unwrap()),
+            ("fetch_many_partial", store.fetch_many_partial(&["t"]).unwrap().0),
+        ];
+        for (path, read) in reads {
+            assert_eq!(read.len(), 1, "{path}");
+            assert_eq!(read[0].home, gh_home(7), "{path}");
+        }
+
+        let older = Cursor::at("2026-08-01T12:00:00Z".parse::<DateTime<Utc>>().unwrap());
+        let (changes, _) = store.poll_changes(&older).unwrap();
+        let upserted: Vec<&IssueFile> = changes
+            .iter()
+            .filter_map(|c| match c {
+                IssueChange::Upserted(tf) => Some(&**tf),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(upserted.len(), 1);
+        assert_eq!(upserted[0].home, gh_home(7), "poll_changes");
     }
 
     #[test]
@@ -9454,6 +9510,7 @@ mod tests {
             task,
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: crate::IssueHome::Local,
         }
     }
 
@@ -9479,6 +9536,8 @@ mod tests {
         assert_eq!(read.board[1].task.workflow.as_deref(), Some("app"));
         assert_eq!(read.board[1].task.priority, 2);
         assert_eq!(read.board[1].body, "Prose here.");
+        assert_eq!(read.board[0].home, gh_home(3), "the board index knows each home");
+        assert_eq!(read.board[1].home, gh_home(7));
         // createdAt is carried, not collapsed onto updatedAt.
         assert_ne!(
             read.board[1].task.created_at,
@@ -10028,6 +10087,8 @@ mod tests {
         assert_eq!(page.issues[0].task.id, "shipped");
         assert_eq!(page.issues[0].task.column, Column::done());
         assert_eq!(page.issues[1].task.column, Column::canceled());
+        assert_eq!(page.issues[0].home, gh_home(40), "closed history knows its home");
+        assert_eq!(page.issues[1].home, gh_home(39));
         // A next page is offered.
         assert_eq!(page.next_cursor.as_deref(), Some("PAGE2"));
         assert_eq!(page.remaining, Some(4999));
@@ -10326,6 +10387,7 @@ mod tests {
             task,
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: crate::IssueHome::Local,
         }
     }
 
@@ -10387,6 +10449,7 @@ mod tests {
 
         let tf = store.fetch(7).unwrap().expect("issue exists");
         assert_eq!(tf.task.id, "foo");
+        assert_eq!(tf.home, gh_home(7));
         assert_eq!(tf.task.column, Column::in_progress());
         assert_eq!(tf.body, "Fresh body");
         let rest = rest_calls(&calls);
@@ -11364,6 +11427,9 @@ mod tests {
         assert_eq!(store.cached_number("newcard"), Some(99));
         let idx = crate::board_index::read_board_index("test-project").expect("index present");
         assert_eq!(idx.numbers.get("newcard"), Some(&99));
+        // The card published from the create knows its home.
+        let published = idx.board.iter().find(|tf| tf.task.id == "newcard").expect("published");
+        assert_eq!(published.home, gh_home(99));
 
         // Resolving the id now takes the create number — no GraphQL search.
         assert_eq!(store.resolve_number("newcard").unwrap(), Some(99));

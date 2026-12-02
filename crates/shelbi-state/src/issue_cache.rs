@@ -630,6 +630,7 @@ mod tests {
             task,
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: crate::IssueHome::Local,
         }
     }
 

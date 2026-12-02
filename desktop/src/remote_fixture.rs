@@ -96,6 +96,7 @@ pub fn issue(id: &str, status: &str) -> IssueFile {
         },
         body: format!("Body of {id}"),
         tracker_assignees: Vec::new(),
+        home: shelbi_state::IssueHome::Local,
     }
 }
 
