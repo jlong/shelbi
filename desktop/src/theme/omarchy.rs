@@ -272,9 +272,10 @@ pub fn terminal(c: &ThemeColors, palette: &Palette) -> TerminalPalette {
 // ---- The live theme ---------------------------------------------------------
 
 /// Omarchy's state directory ([`reader::state_dir`]). Never in a test
-/// build: tests paint the built-in palette whatever the machine runs.
+/// build: tests paint the built-in palette whatever the machine runs. Never
+/// on Windows, which Omarchy doesn't run on.
 pub fn state_dir() -> Option<PathBuf> {
-    if cfg!(test) {
+    if cfg!(test) || cfg!(windows) {
         return None;
     }
     reader::state_dir()

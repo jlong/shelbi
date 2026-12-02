@@ -412,7 +412,7 @@ impl Bootstrap {
     /// Start bootstrap on its own thread. The receiver yields every state, then
     /// (after `Ready`) at most one [`BootstrapEvent::RelaunchRequired`].
     // The app spawns with a client id (`spawn_as`); tests use this.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(all(test, unix)), allow(dead_code))]
     pub fn spawn(
         platform: impl Platform + Send + 'static,
         app_version: String,
@@ -463,7 +463,33 @@ mod tests {
     /// location (Homebrew on macOS, `~/.local/bin` on Linux), off the
     /// scripted login `PATH`.
     fn known_cli() -> PathBuf {
-        discovery::known_locations(Some(Path::new("/Users/me")))[0].join(discovery::CLI_NAME)
+        discovery::known_locations(Some(&home()))[0].join(discovery::CLI_NAME)
+    }
+
+    /// An absolute path under this OS's root (`/` or `C:\`).
+    fn abs(rel: &str) -> PathBuf {
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        rel.split('/').fold(PathBuf::from(root), |p, part| p.join(part))
+    }
+
+    /// The scripted machine's home.
+    fn home() -> PathBuf {
+        abs("Users/me")
+    }
+
+    /// Where the scripted install puts the CLI: `~/bin`.
+    fn installed_cli() -> PathBuf {
+        home().join("bin").join(discovery::CLI_NAME)
+    }
+
+    /// A `PATH` value listing `dirs`, with this OS's separator.
+    fn path_of(dirs: &[PathBuf]) -> String {
+        std::env::join_paths(dirs).unwrap().to_string_lossy().into_owned()
+    }
+
+    /// The scripted login `PATH`'s directories.
+    fn login_dirs() -> Vec<PathBuf> {
+        vec![abs("usr/bin"), abs("bin")]
     }
 
     /// A scripted machine: every answer is a field.
@@ -488,7 +514,7 @@ mod tests {
     impl Scripted {
         fn healthy(daemon_version: &str) -> Self {
             Self {
-                path: "/usr/bin:/bin".into(),
+                path: path_of(&login_dirs()),
                 setting: Ok(None),
                 executables: vec![known_cli()],
                 cli_version: Some(daemon_version.into()),
@@ -499,7 +525,7 @@ mod tests {
                     daemon_version: daemon_version.into(),
                 }),
                 started_with: None,
-                installs: vec![Ok(PathBuf::from("/Users/me/bin/shelbi"))],
+                installs: vec![Ok(installed_cli())],
                 installed: 0,
                 may_install: true,
             }
@@ -524,7 +550,7 @@ mod tests {
             self.setting.clone()
         }
         fn home_dir(&self) -> Option<PathBuf> {
-            Some(PathBuf::from("/Users/me"))
+            Some(home())
         }
         fn is_executable(&self, path: &Path) -> bool {
             self.executables.iter().any(|p| p == path)
@@ -594,7 +620,9 @@ mod tests {
         let (cli, env) = p.started_with.unwrap();
         assert_eq!(cli, known_cli());
         // The CLI's directory joins the login PATH for the app's children.
-        assert_eq!(env["PATH"], format!("/usr/bin:/bin:{}", known_cli().parent().unwrap().display()));
+        let mut dirs = login_dirs();
+        dirs.push(known_cli().parent().unwrap().to_path_buf());
+        assert_eq!(env["PATH"], path_of(&dirs));
         assert_eq!(p.installed, 0, "a found CLI is never installed over");
         assert!(!ready.on_login_path, "the known location isn't on this login PATH");
         assert_eq!(ready.automatic.as_ref(), Some(&ready.cli.path), "discovery found it");
@@ -603,31 +631,29 @@ mod tests {
     #[test]
     fn the_login_path_is_searched() {
         let mut p = Scripted::healthy("0.10.0");
-        p.path = "/Users/me/.local/bin:/usr/bin".into();
-        p.executables = vec![
-            PathBuf::from("/Users/me/.local/bin/shelbi"),
-            known_cli(),
-        ];
+        let local = home().join(".local").join("bin");
+        p.path = path_of(&[local.clone(), abs("usr/bin")]);
+        p.executables = vec![local.join(discovery::CLI_NAME), known_cli()];
         let (_, end) = run_scripted(&mut p, "0.10.0");
         let BootstrapState::Ready(ready) = end else {
             panic!("expected Ready")
         };
-        assert_eq!(ready.cli.path, PathBuf::from("/Users/me/.local/bin/shelbi"));
+        assert_eq!(ready.cli.path, local.join(discovery::CLI_NAME));
         assert_eq!(ready.cli.source, CliSource::LoginPath);
         assert!(ready.on_login_path);
-        assert_eq!(ready.env["PATH"], "/Users/me/.local/bin:/usr/bin", "already there");
+        assert_eq!(ready.env["PATH"], path_of(&[local, abs("usr/bin")]), "already there");
     }
 
     #[test]
     fn the_setting_overrides_discovery() {
         let mut p = Scripted::healthy("0.10.0");
         p.setting = Ok(Some(PathBuf::from("~/dev/shelbi")));
-        p.executables.push(PathBuf::from("/Users/me/dev/shelbi"));
+        p.executables.push(home().join("dev").join("shelbi"));
         let (_, end) = run_scripted(&mut p, "0.10.0");
         let BootstrapState::Ready(ready) = end else {
             panic!("expected Ready")
         };
-        assert_eq!(ready.cli.path, PathBuf::from("/Users/me/dev/shelbi"));
+        assert_eq!(ready.cli.path, home().join("dev").join("shelbi"));
         assert_eq!(ready.cli.source, CliSource::Setting);
         // What Settings shows once the override is cleared: the search
         // without it, never the override itself.
@@ -656,7 +682,9 @@ mod tests {
         let BootstrapState::Failed(Failure::CliNotFound(nf)) = end else {
             panic!("expected CliNotFound")
         };
-        assert_eq!(nf.searched.len(), 6, "{:?}", nf.searched);
+        // The login PATH's two, then the known locations it doesn't list.
+        let searched = if cfg!(windows) { 4 } else { 6 };
+        assert_eq!(nf.searched.len(), searched, "{:?}", nf.searched);
         assert_eq!(
             nf.config_error.as_deref(),
             Some("config.yaml: bad indentation")
@@ -678,13 +706,15 @@ mod tests {
             panic!("expected Ready, got {end:?}")
         };
         assert_eq!(p.installed, 1);
-        assert_eq!(ready.cli.path, PathBuf::from("/Users/me/bin/shelbi"));
+        assert_eq!(ready.cli.path, installed_cli());
         assert_eq!(ready.cli.source, CliSource::KnownLocation);
         assert!(!ready.on_login_path, "the terminal needs ~/bin on its PATH");
         // The daemon starts from the installed CLI, which its children find.
         let (cli, env) = p.started_with.take().unwrap();
-        assert_eq!(cli, PathBuf::from("/Users/me/bin/shelbi"));
-        assert_eq!(env["PATH"], "/usr/bin:/bin:/Users/me/bin");
+        assert_eq!(cli, installed_cli());
+        let mut dirs = login_dirs();
+        dirs.push(home().join("bin"));
+        assert_eq!(env["PATH"], path_of(&dirs));
 
         // The next launch finds it: no second install.
         let (seen, end) = run_scripted(&mut p, "0.10.0");
@@ -698,7 +728,7 @@ mod tests {
         let mut p = Scripted::fresh("0.10.0");
         p.installs = vec![
             Err(InstallError::new(InstallErrorKind::Network, "offline")),
-            Ok(PathBuf::from("/Users/me/bin/shelbi")),
+            Ok(installed_cli()),
         ];
         let (seen, end) = run_scripted(&mut p, "0.10.0");
         assert_eq!(seen, ["env", "cli", "install", "install", "install", "failed"]);
@@ -722,7 +752,7 @@ mod tests {
         let BootstrapState::Failed(Failure::CliNotFound(nf)) = end else {
             panic!("expected CliNotFound")
         };
-        assert_eq!(nf.setting, Some(PathBuf::from("/Users/me/dev/shelbi")));
+        assert_eq!(nf.setting, Some(home().join("dev").join("shelbi")));
         assert_eq!(p.installed, 0);
     }
 

@@ -33,7 +33,7 @@
 //! [`FarHost::restore_link`] take the host off the network and back.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use shelbi_core::platform::ipc::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -182,7 +182,7 @@ fn run_session(root: &Path, name: &str, cols: u16, rows: u16) -> PathBuf {
         rows: rows.max(1),
         task: None,
         raw_output_log: false,
-        child_argv: vec!["/bin/cat".into()],
+        child_argv: far_cat(),
         manage_daemon: false,
     };
     std::thread::spawn(move || shelbi_session::run(args));
@@ -194,6 +194,17 @@ fn run_session(root: &Path, name: &str, cols: u16, rows: u16) -> PathBuf {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     sock
+}
+
+/// The far pane's program: `cat`. Windows has no `/bin/cat`; Git's `sh.exe`
+/// puts its own `cat` on `PATH`.
+fn far_cat() -> Vec<String> {
+    if cfg!(windows) {
+        let sh = shelbi_core::platform::posix_shell().to_string_lossy().into_owned();
+        vec![sh, "-c".into(), "exec cat".into()]
+    } else {
+        vec!["/bin/cat".into()]
+    }
 }
 
 /// An open issue on the far board.

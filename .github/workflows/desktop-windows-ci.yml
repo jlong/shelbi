@@ -1,0 +1,74 @@
+name: desktop-windows-ci
+
+# Build, lint, and test the gpui desktop app (`desktop/`, its own Cargo
+# workspace) on Windows, on every pull request that can change it: the app,
+# the shared crates and vendored emulator it builds from by path, the
+# plugins `shelbi-orchestrator` embeds, and this file. The Windows twin of
+# `desktop-linux-ci.yml`; the macOS job (`desktop-ci.yml`) stays manual.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'desktop/**'
+      - 'crates/**'
+      - 'vendor/**'
+      - 'plugins/**'
+      - '.github/workflows/desktop-windows-ci.yml'
+  pull_request:
+    paths:
+      - 'desktop/**'
+      - 'crates/**'
+      - 'vendor/**'
+      - 'plugins/**'
+      - '.github/workflows/desktop-windows-ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: desktop-windows-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  desktop-windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      # Git for Windows' system config sets `core.autocrlf=true`; the test
+      # fixtures compare bytes, so turn it off as macOS/Linux have it (before
+      # the checkout, so the sources are LF too).
+      - name: Configure git
+        working-directory: .
+        run: |
+          git config --global user.email "ci@shelbi.local"
+          git config --global user.name "shelbi CI"
+          git config --global core.autocrlf false
+          git config --global commit.gpgsign false
+
+      - uses: actions/checkout@v4
+
+      # Install exactly the toolchain `desktop/rust-toolchain.toml` pins (with
+      # its clippy component); rustup reads the file from the working
+      # directory, so every later cargo step uses it too.
+      - name: Install the pinned toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo clippy --version
+
+      - name: Cache desktop/target
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop
+          key: windows
+
+      - name: Build
+        run: cargo build --locked
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      # The view tests run on gpui's headless test platform.
+      - name: Test
+        timeout-minutes: 45
+        run: cargo test --locked

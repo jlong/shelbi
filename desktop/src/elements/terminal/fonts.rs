@@ -207,7 +207,7 @@ mod coretext {
 /// Off macOS the families come from fontconfig (`fc-list`, the
 /// `fontconfig` package the Linux app depends on), one line per face:
 /// the family's first name and its spacing.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 mod coretext {
     pub fn installed() -> super::InstalledFonts {
         std::process::Command::new("fc-list")
@@ -220,12 +220,34 @@ mod coretext {
     }
 }
 
+/// On Windows the families come from the system font folders, read by
+/// fontdb (already the rotated labels' system font source): a family is
+/// monospaced when any of its faces says so (`post` table's fixed pitch).
+#[cfg(windows)]
+mod coretext {
+    pub fn installed() -> super::InstalledFonts {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let mut fonts = super::InstalledFonts::default();
+        for face in db.faces() {
+            let Some((family, _)) = face.families.first() else {
+                continue;
+            };
+            if face.monospaced {
+                fonts.monospace.insert(family.clone());
+            }
+            fonts.all.insert(family.clone());
+        }
+        fonts
+    }
+}
+
 /// `fc-list --format '%{family[0]}\t%{spacing}\n'`'s lines as families. A
 /// family is monospaced when any face says so: spacing 90 (dual), 100
 /// (mono) or 110 (charcell), or, for the variable faces that leave spacing
 /// out (Noto Sans Mono), "Mono" among the words of its name. An emoji
 /// family never is.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 fn parse_fc_list(text: &str) -> InstalledFonts {
     let mut fonts = InstalledFonts::default();
     for line in text.lines() {

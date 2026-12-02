@@ -1,8 +1,9 @@
 //! A native open panel that starts in a given folder, for Settings' Browse…
 //! in the Editor and Diff tool pickers: gpui's `prompt_for_paths` can't name
 //! the folder it opens in, and these start in `/Applications` on macOS
-//! (`NSOpenPanel`) and `/usr/bin` on Linux (the XDG Desktop Portal's file
-//! chooser, `platform::os::BROWSE_START`).
+//! (`NSOpenPanel`), `/usr/bin` on Linux (the XDG Desktop Portal's file
+//! chooser) and `C:\Program Files` on Windows (the common Open dialog;
+//! `platform::os::BROWSE_START`).
 //!
 //! It chooses files only. An `.app` is a package, which the panel treats as
 //! a file, so apps and executables are both choosable; what a pick becomes
@@ -58,7 +59,7 @@ pub fn choose_file(start: &Path, message: &str) -> oneshot::Receiver<Option<Path
 /// receiver gets the chosen file, or `None` when the user cancels or there
 /// is no portal (which is logged). The request runs on a thread of its own:
 /// the portal answers when the user does.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn choose_file(start: &Path, message: &str) -> oneshot::Receiver<Option<PathBuf>> {
     let (tx, rx) = oneshot::channel();
     let (start, message) = (start.to_path_buf(), message.to_string());
@@ -77,7 +78,7 @@ pub fn choose_file(start: &Path, message: &str) -> oneshot::Receiver<Option<Path
     rx
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 async fn portal_choose_file(start: &Path, message: &str) -> Result<Option<PathBuf>, ashpd::Error> {
     use ashpd::desktop::file_chooser::OpenFileRequest;
     let request = OpenFileRequest::default()
@@ -97,9 +98,60 @@ async fn portal_choose_file(start: &Path, message: &str) -> Result<Option<PathBu
     }
 }
 
+/// Show the common Open dialog (`GetOpenFileNameW`) in `start`, titled with
+/// `message` and listing programs first; the receiver gets the chosen file,
+/// or `None` when the user cancels. The dialog is modal to nothing and runs
+/// on a thread of its own, so the app keeps drawing while it is up.
+#[cfg(windows)]
+pub fn choose_file(start: &Path, message: &str) -> oneshot::Receiver<Option<PathBuf>> {
+    let (tx, rx) = oneshot::channel();
+    let (start, message) = (start.to_path_buf(), message.to_string());
+    let spawned = std::thread::Builder::new()
+        .name("shelbi-desktop-file-chooser".into())
+        .spawn(move || {
+            let _ = tx.send(open_file_dialog(&start, &message));
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(%e, "couldn't start the file chooser");
+    }
+    rx
+}
+
+#[cfg(windows)]
+fn open_file_dialog(start: &Path, message: &str) -> Option<PathBuf> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let start = wide(start.as_os_str());
+    let title = wide(std::ffi::OsStr::new(message));
+    // Pairs of label and pattern, each NUL-ended, the list ended by a second
+    // NUL.
+    let filter: Vec<u16> = "Programs (*.exe)\0*.exe\0All files (*.*)\0*.*\0\0".encode_utf16().collect();
+    let mut file = vec![0u16; 32 * 1024];
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = file.as_mut_ptr();
+    ofn.nMaxFile = file.len() as u32;
+    ofn.lpstrInitialDir = start.as_ptr();
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    // SAFETY: every pointer in `ofn` is to a buffer that outlives the call,
+    // and `nMaxFile` is `file`'s length.
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let len = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&file[..len])))
+}
+
 /// The local path a `file://` URI names (percent-decoded); `None` for any
 /// other URI.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 pub fn file_uri_path(uri: &str) -> Option<PathBuf> {
     let rest = uri.strip_prefix("file://")?;
     // `file:///x` has an empty host; `file://localhost/x` names this one.

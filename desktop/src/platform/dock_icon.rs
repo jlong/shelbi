@@ -82,7 +82,7 @@ pub fn apply(icon: AppIcon) {
 /// so a launch with the same icon writes nothing; the theme folder's time is
 /// touched so icon caches look again. Shells that cache icons until a restart
 /// show it from their next.
-#[cfg(all(not(target_os = "macos"), not(test)))]
+#[cfg(all(unix, not(target_os = "macos"), not(test)))]
 pub fn apply(icon: AppIcon) {
     let Some(dir) = user_hicolor() else {
         return;
@@ -99,12 +99,22 @@ pub fn apply(icon: AppIcon) {
     }
 }
 
+/// Windows: the taskbar shows the window's icon, which gpui loads once from
+/// the executable's icon resource; an unpackaged `cargo build` has none, so
+/// the taskbar shows the generic one. Changing it at run time
+/// (`WM_SETICON` on every window) isn't wired up yet, so the setting is
+/// kept but not shown.
+#[cfg(all(windows, not(test)))]
+pub fn apply(icon: AppIcon) {
+    tracing::debug!(?icon, bytes = png(icon).len(), "the taskbar icon isn't set at run time on Windows");
+}
+
 /// The sizes the user's hicolor theme gets the icon at.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
+#[cfg_attr(not(all(unix, not(target_os = "macos"))), allow(dead_code))]
 pub const HICOLOR_SIZES: [u32; 8] = [16, 24, 32, 48, 64, 128, 256, 512];
 
 /// `$XDG_DATA_HOME/icons/hicolor` (`~/.local/share/icons/hicolor`).
-#[cfg(all(not(target_os = "macos"), not(test)))]
+#[cfg(all(unix, not(target_os = "macos"), not(test)))]
 fn user_hicolor() -> Option<std::path::PathBuf> {
     let data = std::env::var_os("XDG_DATA_HOME")
         .filter(|d| !d.is_empty())
@@ -113,7 +123,7 @@ fn user_hicolor() -> Option<std::path::PathBuf> {
     Some(data.join("icons/hicolor"))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 mod linux {
     use std::path::{Path, PathBuf};
 
@@ -187,7 +197,7 @@ pub(crate) mod tests {
 
     /// On Linux the icon lands in the user's hicolor theme at every size,
     /// once: the same icon again writes nothing, another replaces it.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn the_icon_installs_into_the_hicolor_theme_at_every_size() {
         let dir = std::env::temp_dir().join(format!("shelbi-hicolor-{}", std::process::id()));

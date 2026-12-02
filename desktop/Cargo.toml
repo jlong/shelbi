@@ -171,6 +171,23 @@ ashpd = { version = "0.13", default-features = false, features = ["async-io", "f
 # (`platform::dock_icon`). Already in the tree (`--visual-check`'s).
 image = { version = "0.25", default-features = false, features = ["png"] }
 
+# Windows: `platform::os` opens files and URLs through the shell's
+# associations (`ShellExecuteW`), Settings' Browse… is the common Open
+# dialog (`platform::open_panel`), and `platform::desktop_settings` reads
+# Reduce Motion and high contrast from `SystemParametersInfoW`; the
+# Builder's cost test counts its thread's CPU cycles
+# (`QueryThreadCycleTime`). The version the shared crates use (the root
+# workspace's `windows-sys`).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
 [features]
 # `cargo run --features visual-check -- --visual-check <dir>`: render the
 # terminal element offscreen (gpui's Metal render-to-image, no screen or

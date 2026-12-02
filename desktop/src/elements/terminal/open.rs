@@ -78,8 +78,16 @@ mod tests {
         std::fs::create_dir_all(dir.join("w/src")).unwrap();
         std::fs::write(dir.join("w/src/main.rs"), "fn main() {}\n").unwrap();
         let log = dir.join("argv.log");
+        #[cfg(unix)]
         let editor = dir.join("bin/code");
+        #[cfg(unix)]
         shelbi_state::test_support::write_executable(&editor, format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n", log.display()));
+        // Windows runs no `#!` script by path; VS Code's own launcher there
+        // is `code.cmd`, a batch file.
+        #[cfg(windows)]
+        let editor = dir.join("bin").join("code.cmd");
+        #[cfg(windows)]
+        std::fs::write(&editor, format!("@echo %*> \"{}\"\r\n", log.display())).unwrap();
 
         let cwd = Some(dir.join("w"));
         let mut child = open_path_with(&editor.to_string_lossy().as_ref().into(), "src/main.rs", Some(42), Some(5), cwd.clone(), None)
@@ -87,7 +95,7 @@ mod tests {
             .expect("a GUI editor runs as a child");
         assert!(child.wait().unwrap().success());
         let argv = std::fs::read_to_string(&log).unwrap();
-        let file = dir.join("w/src/main.rs");
+        let file = dir.join("w").join("src/main.rs");
         assert_eq!(argv.trim(), format!("--goto {}:42:5", file.display()));
 
         // A path that doesn't exist opens nothing.
