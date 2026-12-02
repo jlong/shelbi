@@ -14,13 +14,13 @@
 //! tolerated. Threads and `std::sync::mpsc` only, like [`crate::refresh`].
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use shelbi_core::platform::ipc::UnixStream;
 use shelbi_state::ChangeNotification;
 
 /// A refresh-worthy change, forwarded to the client. A workspace change carries

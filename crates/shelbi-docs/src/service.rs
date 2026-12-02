@@ -677,7 +677,14 @@ impl DocsService {
         let changed = {
             let _engine = lock(&self.shared.engine);
             op()?;
-            self.shared.rescan_locked()
+            let changed = self.shared.rescan_locked();
+            // Note who made it before the engine is free again: a cycle
+            // already waiting on the lock may commit this change before
+            // `announce` runs, and must credit it.
+            if !changed.is_empty() {
+                self.shared.note_by(source);
+            }
+            changed
         };
         self.shared.announce(changed, source);
         Ok(())
@@ -726,12 +733,13 @@ impl Shared {
             return;
         }
         if source != ChangeSource::Pull {
+            // Who made it was noted under the engine lock (`note_by`).
             let mut s = lock(&self.sched);
-            s.by.insert(match source {
-                ChangeSource::Agent => "agent",
-                _ => "person",
-            });
-            if s.dirty_at.is_none() {
+            // A running cycle clears `dirty_at` when it ends if it still holds
+            // the mark the cycle started with, and its commit may already be
+            // behind this change: re-mark it so the change isn't dropped from
+            // the commit clock.
+            if s.dirty_at.is_none() || s.running {
                 s.dirty_at = Some(Instant::now());
             }
             if s.status == SyncStatus::Synced {
@@ -741,6 +749,19 @@ impl Shared {
             self.wake.notify_all();
         }
         self.sink.changed(&changed, source);
+    }
+
+    /// Remember who made a change, for the next commit's trailer. Called
+    /// while the engine lock is held, so a cycle can't commit the change
+    /// before its author is known.
+    fn note_by(&self, source: ChangeSource) {
+        if source == ChangeSource::Pull {
+            return;
+        }
+        lock(&self.sched).by.insert(match source {
+            ChangeSource::Agent => "agent",
+            _ => "person",
+        });
     }
 
     /// Who made the changes waiting to be committed, forgotten as the
@@ -860,7 +881,11 @@ fn run(shared: &Shared) {
             drop(s);
             let changed = {
                 let _engine = lock(&shared.engine);
-                shared.rescan_locked()
+                let changed = shared.rescan_locked();
+                if !changed.is_empty() {
+                    shared.note_by(ChangeSource::Local);
+                }
+                changed
             };
             shared.announce(changed, ChangeSource::Local);
             continue;
@@ -966,7 +991,7 @@ fn scan(root: &Path) -> HashMap<String, u64> {
             } else if let Ok(bytes) = std::fs::read(&path) {
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 bytes.hash(&mut h);
-                out.insert(rel.to_string_lossy().replace('\\', "/"), h.finish());
+                out.insert(crate::fs::paths::rel_to_slash(rel), h.finish());
             }
         }
     }

@@ -13,6 +13,10 @@
 //! a child that acquires a pty as its controlling terminal before running the
 //! capture, and keeping the binary single-test keeps that fork clear of other
 //! test threads.
+//!
+//! Unix only: controlling terminals, job-control signals, `fork` and `openpty`
+//! have no Windows counterpart.
+#![cfg(unix)]
 
 use std::time::{Duration, Instant};
 

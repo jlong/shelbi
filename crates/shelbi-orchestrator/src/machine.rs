@@ -1689,7 +1689,7 @@ mod tests {
 
         // Fake rc file that extends PATH, like a real .zshrc/.bashrc.
         let rc = dir.join("fake_rc");
-        std::fs::write(&rc, format!("export PATH=\"{}:$PATH\"\n", bindir.display())).unwrap();
+        std::fs::write(&rc, format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bindir))).unwrap();
 
         // Stub login shell: source the rc file, then run the `-c` command.
         let stub_shell = dir.join("login_shell");
@@ -1700,7 +1700,7 @@ mod tests {
 
         // Run the probe script with SHELL pointed at the stub, and a PATH that
         // does NOT include `bindir`, so only the login-shell step can find it.
-        let out = std::process::Command::new("/bin/sh")
+        let out = std::process::Command::new(shelbi_core::platform::posix_shell())
             .arg("-c")
             .arg(probe_script())
             .env("SHELL", &stub_shell)

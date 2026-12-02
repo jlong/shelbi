@@ -453,8 +453,9 @@ mod tests {
             &script,
             r#"
 import { appendFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 const [pluginPath, wt, log] = process.argv.slice(2);
-const plugin = (await import(pluginPath)).default;
+const plugin = (await import(pathToFileURL(pluginPath).href)).default;
 const api = {
   location: { directory: wt },
   session: {

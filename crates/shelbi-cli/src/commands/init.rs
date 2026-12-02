@@ -228,7 +228,7 @@ fn canonical_root(cwd: &Path, root: &Path) -> Result<PathBuf> {
     if !root.is_dir() {
         bail!("project root {} is not a directory", root.display());
     }
-    std::fs::canonicalize(&root).with_context(|| format!("resolving project root {}", root.display()))
+    shelbi_core::platform::canonicalize(&root).with_context(|| format!("resolving project root {}", root.display()))
 }
 
 /// Walk from `start` up to the filesystem root looking for a

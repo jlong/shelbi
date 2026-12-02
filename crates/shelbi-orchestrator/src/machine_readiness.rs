@@ -1452,7 +1452,7 @@ mod tests {
             return;
         }
         let root = tempfile::tempdir().unwrap();
-        let root_path = root.path().canonicalize().unwrap();
+        let root_path = shelbi_core::platform::canonicalize(root.path()).unwrap();
         let repo = root_path.join("my project");
         std::fs::create_dir_all(repo.join("sub")).unwrap();
         let init = std::process::Command::new("git")
@@ -1462,7 +1462,7 @@ mod tests {
             .unwrap();
         assert!(init.success());
         let run = |dir: &std::path::Path| {
-            let out = std::process::Command::new("/bin/sh")
+            let out = std::process::Command::new(shelbi_core::platform::posix_shell())
                 .arg("-c")
                 .arg(readiness_script(&dir.to_string_lossy()))
                 .env("SHELL", "/bin/sh")

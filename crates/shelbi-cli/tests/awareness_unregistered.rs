@@ -6,8 +6,6 @@
 //!
 //! Each test runs the real binary under its own `SHELBI_ROOT`, with no daemon.
 
-#![cfg(unix)]
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 

@@ -136,7 +136,7 @@ pub fn list_folders(parent: &Path) -> Result<Vec<Folder>, FsError> {
         folders.push(Folder {
             name: display_name,
             path: folder_root.to_string_lossy().into_owned(),
-            relative_path: relative.to_string_lossy().into_owned(),
+            relative_path: crate::fs::paths::rel_to_slash(&relative),
             icon,
             description,
         });

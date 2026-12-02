@@ -450,7 +450,7 @@ fn probe_session_beacon(
 /// the push is durable on disk regardless of whether the timer arms.
 fn notify_daemon_message_pushed(project: &str, task_id: &str, msg_id: &str) {
     use std::io::Write;
-    use std::os::unix::net::UnixStream;
+    use shelbi_core::platform::ipc::UnixStream;
     use std::time::Duration;
 
     let sock = match shelbi_state::hub_socket_path() {
@@ -698,6 +698,7 @@ mod tests {
     }
 
     /// The beacon line the SessionStart hook writes for a running `pid`.
+    #[cfg(unix)]
     fn beacon_for(pid: u32) -> String {
         let out = std::process::Command::new("sh")
             .arg("-c")
@@ -723,6 +724,9 @@ mod tests {
     /// session. A dead one isn't, and neither is a running process with a
     /// different start time: that's the OS reusing the pid, which `kill -0`
     /// alone would have called alive.
+    // Unix only: needs procps/BSD `ps -o lstart=`; Git Bash's `ps` has no `-o`
+    // (there the SessionStart hook writes `unverified`, covered below).
+    #[cfg(unix)]
     #[test]
     fn probe_follows_the_session_not_the_pid() {
         let tmp = probe_dir("session");
@@ -775,6 +779,9 @@ mod tests {
     /// A session already running when this binary landed still has the old
     /// tail and no beacon. Its live tail counts; a stale lock doesn't, and
     /// neither does a pid the OS reused for something else.
+    // Unix only: needs `ps -ww -o command=`, which Git Bash's `ps` lacks, and
+    // predates Windows support (no pre-beacon sessions exist there).
+    #[cfg(unix)]
     #[test]
     fn probe_honors_a_live_tail_from_before_the_cursor() {
         let tmp = probe_dir("legacy");

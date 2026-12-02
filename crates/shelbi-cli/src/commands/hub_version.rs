@@ -167,7 +167,7 @@ mod tests {
     use super::*;
     use crate::commands::test_support::{EnvGuard, ENV_LOCK};
     use std::io::{Read, Write};
-    use std::os::unix::net::UnixListener;
+    use shelbi_core::platform::ipc::UnixListener;
 
     /// RAII: point `SHELBI_HUB_SOCK` at a path for the test's duration.
     fn hub_sock_guard(path: &std::path::Path) -> EnvGuard {
@@ -179,7 +179,7 @@ mod tests {
 
     fn short_sock(tag: &str) -> std::path::PathBuf {
         // macOS caps Unix-socket paths at ~104 bytes; keep it short.
-        std::path::PathBuf::from(format!("/tmp/shb-{tag}-{}.sock", std::process::id()))
+        crate::commands::test_support::sock_dir().join(format!("shb-{tag}-{}.sock", std::process::id()))
     }
 
     /// Serve exactly one empty probe connection, answering with `hello_line`

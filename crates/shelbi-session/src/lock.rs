@@ -6,16 +6,16 @@
 //! exclusively, so the session is **dead** and its directory is stale state to
 //! reap.
 //!
-//! This is a thin, Unix-only wrapper today. Windows gets a byte-range lock or a
-//! named mutex behind the same `SessionLock` / [`is_held`] seam when the session
-//! backend is ported there; the rest of the session code only sees these two
-//! entry points.
+//! The lock itself is `shelbi_core::platform`'s: `flock` on Unix, a whole-file
+//! `LockFileEx` byte-range lock on Windows. Both are per open file, shared
+//! locks coexist, and both are released when the holder closes the file or
+//! exits, which is all this module relies on.
 
 use std::fs::{File, OpenOptions};
-use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use shelbi_core::platform::{self, LockKind};
 
 /// An acquired, exclusive lock on a session's `lock` file. Dropping it (which
 /// happens when the session process exits, by any path) releases the lock, and
@@ -41,14 +41,15 @@ impl SessionLock {
             .truncate(false)
             .open(path)
             .with_context(|| format!("opening lock file {}", path.display()))?;
-        // SAFETY: flock on a valid open fd. LOCK_NB so a collision is an error,
-        // not a hang.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("another live session holds {}", path.display()));
+        // Non-blocking, so a collision is an error, not a hang.
+        match platform::try_lock_file(&file, LockKind::Exclusive) {
+            Ok(true) => Ok(Self { _file: file }),
+            Ok(false) => Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                .with_context(|| format!("another live session holds {}", path.display())),
+            Err(e) => {
+                Err(e).with_context(|| format!("another live session holds {}", path.display()))
+            }
         }
-        Ok(Self { _file: file })
     }
 }
 
@@ -69,15 +70,14 @@ pub fn is_held(path: &Path) -> bool {
     // read it as dead. With an exclusive probe, whichever prober lost the race
     // saw the winner's momentary lock as "held", and a dead session read as
     // alive (`phantom-working-dead-session`).
-    let fd = file.as_raw_fd();
-    let got = unsafe { libc::flock(fd, libc::LOCK_SH | libc::LOCK_NB) } == 0;
-    if got {
-        unsafe {
-            libc::flock(fd, libc::LOCK_UN);
+    match platform::try_lock_file(&file, LockKind::Shared) {
+        Ok(true) => {
+            let _ = platform::unlock_file(&file);
+            false
         }
-        false
-    } else {
-        true
+        // Denied (or the lock call itself failed, as the old `flock != 0` test
+        // also read it): held.
+        _ => true,
     }
 }
 
@@ -107,8 +107,8 @@ mod tests {
         let path = dir.path().join("lock");
         std::fs::write(&path, b"").unwrap();
         let other = OpenOptions::new().read(true).write(true).open(&path).unwrap();
-        let rc = unsafe { libc::flock(other.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
-        assert_eq!(rc, 0, "a concurrent prober takes the shared lock");
+        let got = platform::try_lock_file(&other, LockKind::Shared).unwrap();
+        assert!(got, "a concurrent prober takes the shared lock");
         assert!(!is_held(&path), "a prober's lock is not a live session");
     }
 

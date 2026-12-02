@@ -238,11 +238,7 @@ fn command(binary: &Path, env: Option<&BTreeMap<String, String>>, dir: &Path) ->
         }
     }
     cmd.env("OPENCODE_DISABLE_AUTOUPDATE", "1");
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    shelbi_core::platform::new_process_group(&mut cmd);
     cmd
 }
 

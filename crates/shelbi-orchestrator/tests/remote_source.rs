@@ -7,10 +7,8 @@
 //! on the same disk. Every `ProjectSource` query's answer must be equal.
 //! No SSH, no daemon, nothing of the real `~/.shelbi` or the real hub.
 
-#![cfg(unix)]
-
 use std::fmt::Debug;
-use std::os::unix::net::UnixStream;
+use shelbi_core::platform::ipc::UnixStream;
 use std::sync::{Arc, Mutex};
 
 use serde::Serialize;

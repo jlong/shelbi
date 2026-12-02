@@ -129,6 +129,8 @@ fn claude_awareness_orchestrator_argv_is_frozen() {
 /// The OpenCode orchestrator's launch, awareness (v2) and heartbeat (v1):
 /// instructions and skill through the config layer, the project's own
 /// session, and (v2) the plugin playing the orchestrator.
+// The goldens hold `/`-joined worktree paths; Windows joins with `\`.
+#[cfg(unix)]
 #[test]
 fn opencode_orchestrator_argv_is_frozen() {
     let opencode = AgentRunnerSpec { command: "opencode".into(), ..claude_runner() };

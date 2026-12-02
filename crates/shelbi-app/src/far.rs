@@ -163,11 +163,26 @@ pub fn link_candidates(path: &str, cwd: Option<&std::path::Path>) -> Vec<String>
     let Some(cwd) = cwd else {
         return Vec::new();
     };
-    let mut out = vec![cwd.join(path).to_string_lossy().into_owned()];
+    let mut out = vec![far_join(cwd, path)];
     if let Some(rest) = path.strip_prefix("a/").or_else(|| path.strip_prefix("b/")) {
-        out.push(cwd.join(rest).to_string_lossy().into_owned());
+        out.push(far_join(cwd, rest));
     }
     out
+}
+
+/// `rest` under the far directory `cwd`. A far path is POSIX, so on a
+/// Windows hub it is joined with `/`, not this machine's `\`.
+fn far_join(cwd: &std::path::Path, rest: &str) -> String {
+    if cfg!(windows) {
+        let base = cwd.to_string_lossy();
+        if base.is_empty() || base.ends_with('/') {
+            format!("{base}{rest}")
+        } else {
+            format!("{base}/{rest}")
+        }
+    } else {
+        cwd.join(rest).to_string_lossy().into_owned()
+    }
 }
 
 /// The largest file a drop uploads (the relay `put`'s cap).

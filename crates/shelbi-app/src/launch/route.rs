@@ -154,7 +154,7 @@ mod tests {
     #[test]
     fn a_listening_hub_socket_reads_as_running() {
         let sandbox = Sandbox::new("route-listening");
-        let listener = std::os::unix::net::UnixListener::bind(sandbox.hub_sock()).unwrap();
+        let listener = shelbi_core::platform::ipc::UnixListener::bind(sandbox.hub_sock()).unwrap();
         // Answer one probe with a line that isn't a hello (an older daemon):
         // still a daemon, so still running.
         let answer = std::thread::spawn(move || {

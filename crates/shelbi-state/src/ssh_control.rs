@@ -20,8 +20,6 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -56,7 +54,12 @@ pub fn ensure_ssh_control_dir() -> Result<()> {
     fs::create_dir_all(&dir)?;
     // 0700: the sockets are only meaningful to the local user; opening
     // the directory up would let another local user hijack the master.
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    }
+    // Windows: the directory inherits the per-user ACL of `$SHELBI_HOME`.
     Ok(())
 }
 
@@ -99,25 +102,26 @@ pub fn remote_hub_socket_path() -> PathBuf {
 fn remote_hub_socket_token() -> &'static str {
     static TOKEN: OnceLock<String> = OnceLock::new();
     TOKEN.get_or_init(|| {
-        let uid = unsafe { libc::getuid() };
+        // The uid on Unix (unchanged token), the account name on Windows.
+        let user = shelbi_core::platform::user_tag();
         let pid = std::process::id();
         let start = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        format_remote_hub_socket_token(uid, pid, start)
+        format_remote_hub_socket_token(&user, pid, start)
     })
 }
 
 /// Format the remote landing-socket identity token from the **current
-/// process's** uid, pid, and start instant. Kept pure (no globals) so a test
+/// process's** user tag (uid on Unix), pid, and start instant. Kept pure (no globals) so a test
 /// can prove the token is a function of live process identity — the fix for
 /// issue #319's stale-id wedge: a restarted daemon (new pid, later start)
 /// mints a fresh token and can never reuse a dead process's id. The pid is
 /// folded together with the start instant so that even a pid reused after a
 /// restart still yields a distinct token.
-fn format_remote_hub_socket_token(uid: u32, pid: u32, start: u128) -> String {
-    format!("{uid}-{pid}-{start:x}")
+fn format_remote_hub_socket_token(user: &str, pid: u32, start: u128) -> String {
+    format!("{user}-{pid}-{start:x}")
 }
 
 /// Daemon PID file: `$SHELBI_HOME/shelbi.pid`. Used by the cleanup
@@ -141,7 +145,7 @@ pub fn daemon_pid_file_path() -> Result<PathBuf> {
 /// version handshake.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DaemonPidRecord {
-    pub pid: libc::pid_t,
+    pub pid: i32,
     pub start_time: Option<u64>,
     pub version: Option<String>,
 }
@@ -165,7 +169,7 @@ pub fn read_daemon_pid_record() -> Result<Option<DaemonPidRecord>> {
         Err(e) => return Err(shelbi_core::Error::Io(e)),
     };
     let mut fields = text.split_whitespace();
-    let pid = match fields.next().and_then(|f| f.parse::<libc::pid_t>().ok()) {
+    let pid = match fields.next().and_then(|f| f.parse::<i32>().ok()) {
         Some(p) => p,
         None => return Ok(None),
     };
@@ -181,7 +185,7 @@ pub fn read_daemon_pid_record() -> Result<Option<DaemonPidRecord>> {
 /// Read just the PID stored in `$SHELBI_HOME/shelbi.pid`. Thin wrapper
 /// over [`read_daemon_pid_record`] for callers that don't need the
 /// identity token. Returns `Ok(None)` on a missing or torn file.
-pub fn read_daemon_pid() -> Result<Option<libc::pid_t>> {
+pub fn read_daemon_pid() -> Result<Option<i32>> {
     Ok(read_daemon_pid_record()?.map(|r| r.pid))
 }
 
@@ -194,7 +198,7 @@ pub fn read_daemon_pid() -> Result<Option<libc::pid_t>> {
 /// crate ships the single workspace version, so it equals the daemon
 /// binary's semver. An unreadable start-time is written as `-` so the
 /// version keeps a stable field position.
-pub fn write_daemon_pid(pid: libc::pid_t) -> Result<()> {
+pub fn write_daemon_pid(pid: i32) -> Result<()> {
     let path = daemon_pid_file_path()?;
     let version = env!("CARGO_PKG_VERSION");
     let body = match process_start_time(pid) {
@@ -217,21 +221,13 @@ pub fn remove_daemon_pid_file() -> Result<()> {
 }
 
 /// Does a process with `pid` currently exist? Implemented via
-/// `kill(pid, 0)` — POSIX's standard "no-op signal, but still does the
-/// permission/existence check." A `0` return means yes, the process is
-/// alive (or at least known to the kernel). `ESRCH` means no such
-/// process; `EPERM` means it exists but we can't signal it (treated as
-/// alive — different user, but still a real process).
-pub fn is_process_alive(pid: libc::pid_t) -> bool {
-    if pid <= 0 {
-        return false;
+/// [`shelbi_core::platform::pid_alive`] (`kill(pid, 0)` on Unix, where
+/// `EPERM` counts as alive: a different user's process is still real).
+pub fn is_process_alive(pid: i32) -> bool {
+    match u32::try_from(pid) {
+        Ok(pid) => shelbi_core::platform::pid_alive(pid),
+        Err(_) => false,
     }
-    // SAFETY: kill(pid, 0) is signal-safe and only reads kernel state.
-    let rc = unsafe { libc::kill(pid, 0) };
-    if rc == 0 {
-        return true;
-    }
-    io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// A per-process start-time token, used to distinguish a genuine live
@@ -245,7 +241,7 @@ pub fn is_process_alive(pid: libc::pid_t) -> bool {
 /// be read; callers treat that as "identity unknown" and fall back to a
 /// bare liveness probe rather than guessing.
 #[cfg(target_os = "macos")]
-fn process_start_time(pid: libc::pid_t) -> Option<u64> {
+fn process_start_time(pid: i32) -> Option<u64> {
     if pid <= 0 {
         return None;
     }
@@ -279,7 +275,7 @@ fn process_start_time(pid: libc::pid_t) -> Option<u64> {
 /// contain spaces or `)`, so we split on the *last* `)` before tokenising
 /// the remaining, space-clean fields — `starttime` is the 20th of those.
 #[cfg(target_os = "linux")]
-fn process_start_time(pid: libc::pid_t) -> Option<u64> {
+fn process_start_time(pid: i32) -> Option<u64> {
     if pid <= 0 {
         return None;
     }
@@ -290,10 +286,17 @@ fn process_start_time(pid: libc::pid_t) -> Option<u64> {
     after_comm.split_whitespace().nth(19)?.parse::<u64>().ok()
 }
 
+/// Windows: the process creation time, from
+/// [`shelbi_core::platform::process_start_time`].
+#[cfg(windows)]
+fn process_start_time(pid: i32) -> Option<u64> {
+    shelbi_core::platform::process_start_time(u32::try_from(pid).ok().filter(|&p| p > 0)?)
+}
+
 /// Fallback for platforms where we don't have a start-time probe: report
 /// identity as unknown so callers degrade to a bare liveness check.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn process_start_time(_pid: libc::pid_t) -> Option<u64> {
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+fn process_start_time(_pid: i32) -> Option<u64> {
     None
 }
 
@@ -345,7 +348,7 @@ pub fn recorded_daemon_is_same_process(rec: &DaemonPidRecord) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CmCleanupOutcome {
     /// Another live shelbi process owns the CMs; we left them alone.
-    SkippedAnotherDaemon { pid: libc::pid_t },
+    SkippedAnotherDaemon { pid: i32 },
     /// Scanned the dir; `removed` is the count of orphaned socket
     /// files we unlinked, `kept` the count of sockets still answering
     /// a `connect()` (live masters).
@@ -363,7 +366,7 @@ pub enum CmCleanupOutcome {
 /// Live sockets (connect succeeded) are left in place. Non-socket
 /// files in the directory are skipped silently — a stray text file
 /// shouldn't keep the daemon from starting.
-pub fn cleanup_stale_control_masters(self_pid: libc::pid_t) -> Result<CmCleanupOutcome> {
+pub fn cleanup_stale_control_masters(self_pid: i32) -> Result<CmCleanupOutcome> {
     if let Some(rec) = read_daemon_pid_record()? {
         if rec.pid != self_pid && is_recorded_daemon_alive(&rec) {
             return Ok(CmCleanupOutcome::SkippedAnotherDaemon { pid: rec.pid });
@@ -371,7 +374,9 @@ pub fn cleanup_stale_control_masters(self_pid: libc::pid_t) -> Result<CmCleanupO
     }
 
     let dir = ssh_control_dir()?;
-    if !dir.exists() {
+    // SSH remotes (and so ControlMasters) aren't supported yet when the hub
+    // runs on Windows: there is nothing of ours to prune.
+    if cfg!(windows) || !dir.exists() {
         return Ok(CmCleanupOutcome::Scanned {
             removed: 0,
             kept: 0,
@@ -421,9 +426,8 @@ pub fn cleanup_stale_control_masters(self_pid: libc::pid_t) -> Result<CmCleanupO
 /// `false` on any stat error so the cleanup loop treats "we don't
 /// know" as "leave it alone."
 fn is_socket(path: &std::path::Path) -> bool {
-    use std::os::unix::fs::FileTypeExt;
     fs::symlink_metadata(path)
-        .map(|m| m.file_type().is_socket())
+        .map(|m| shelbi_core::platform::is_socket_file(&m))
         .unwrap_or(false)
 }
 
@@ -433,7 +437,7 @@ fn is_socket(path: &std::path::Path) -> bool {
 /// error (permission denied, etc.) is conservatively treated as
 /// "alive" so we don't unlink something we can't even probe.
 fn is_socket_alive(path: &std::path::Path) -> bool {
-    match UnixStream::connect(path) {
+    match shelbi_core::platform::ipc::UnixStream::connect(path) {
         Ok(_) => true,
         Err(e) => !matches!(
             e.kind(),
@@ -718,6 +722,9 @@ pub fn remote_hub_endpoint(
 mod tests {
     use super::*;
     use crate::test_lock::LOCK as TEST_LOCK;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    #[cfg(unix)]
     use std::os::unix::net::UnixListener;
     use std::sync::MutexGuard;
 
@@ -732,10 +739,15 @@ mod tests {
     /// (SUN_LEN), and `std::env::temp_dir()` lands under
     /// `/var/folders/.../T/` which leaves no room for our `ssh/` +
     /// `user@host` suffix. `/tmp/` plus a brief slug keeps us well
-    /// under the limit on every supported platform.
+    /// under the limit on every supported platform. Windows has no `/tmp`;
+    /// its temp dir is short enough.
     fn fresh_home() -> PathBuf {
-        let p = PathBuf::from(format!(
-            "/tmp/shls-{}-{:x}",
+        #[cfg(unix)]
+        let tmp = PathBuf::from("/tmp");
+        #[cfg(not(unix))]
+        let tmp = std::env::temp_dir();
+        let p = tmp.join(format!(
+            "shls-{}-{:x}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -755,6 +767,7 @@ mod tests {
         std::env::remove_var("SHELBI_HOME");
     }
 
+    #[cfg(unix)] // file modes
     #[test]
     fn ensure_ssh_control_dir_creates_missing_dir_with_0700() {
         let _g = lock_test();
@@ -773,6 +786,7 @@ mod tests {
         std::env::remove_var("SHELBI_HOME");
     }
 
+    #[cfg(unix)] // file modes
     #[test]
     fn ensure_ssh_control_dir_is_idempotent_and_reasserts_perms() {
         let _g = lock_test();
@@ -803,7 +817,7 @@ mod tests {
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
         let tpl = ssh_control_path_template().unwrap();
-        assert!(tpl.ends_with("/ssh/%C"), "got: {tpl}");
+        assert!(tpl.ends_with(&format!("{}ssh/%C", std::path::MAIN_SEPARATOR)), "got: {tpl}");
         std::env::remove_var("SHELBI_HOME");
     }
 
@@ -815,7 +829,7 @@ mod tests {
         // (classic env-var test flake — see #319-adjacent CI red).
         let _g = lock_test();
         std::env::remove_var("SHELBI_REMOTE_HUB_SOCK");
-        let uid = unsafe { libc::getuid() };
+        let uid = shelbi_core::platform::user_tag();
         let path = remote_hub_socket_path();
         let s = path.to_string_lossy();
         assert!(
@@ -841,7 +855,7 @@ mod tests {
         // The token is a pure function of (uid, pid, start), so a fresh process
         // (new pid and/or later start) can only ever mint a fresh token.
         assert_eq!(
-            format_remote_hub_socket_token(1002, 2009629, 0x18bfca46d7fbdc7c),
+            format_remote_hub_socket_token("1002", 2009629, 0x18bfca46d7fbdc7c),
             "1002-2009629-18bfca46d7fbdc7c",
             "token layout is <uid>-<pid>-<start:x>"
         );
@@ -849,14 +863,14 @@ mod tests {
         // A different pid — the shape of a daemon restart — yields a different
         // token, so the id cannot survive the restart unchanged.
         assert_ne!(
-            format_remote_hub_socket_token(1002, 2009629, 0x18bfca46d7fbdc7c),
-            format_remote_hub_socket_token(1002, 2009630, 0x18bfca46d7fbdc7c),
+            format_remote_hub_socket_token("1002", 2009629, 0x18bfca46d7fbdc7c),
+            format_remote_hub_socket_token("1002", 2009630, 0x18bfca46d7fbdc7c),
         );
         // And a reused pid with a later start still diverges, so even PID
         // recycling after a restart can't collide onto a dead process's path.
         assert_ne!(
-            format_remote_hub_socket_token(1002, 2009629, 0x18bfca46d7fbdc7c),
-            format_remote_hub_socket_token(1002, 2009629, 0x18bfca46d7fbdc7d),
+            format_remote_hub_socket_token("1002", 2009629, 0x18bfca46d7fbdc7c),
+            format_remote_hub_socket_token("1002", 2009629, 0x18bfca46d7fbdc7d),
         );
 
         // The live token is minted from THIS process's pid — proving the
@@ -902,22 +916,24 @@ mod tests {
     #[test]
     fn is_process_alive_recognizes_self_and_pid_one() {
         // Self is always alive — kill(getpid(), 0) succeeds.
-        assert!(is_process_alive(std::process::id() as libc::pid_t));
+        assert!(is_process_alive(std::process::id() as i32));
         // pid 1 (init) is always present on a running system. On
         // macOS launchd / on Linux systemd. EPERM here is treated as
-        // alive by design.
+        // alive by design. (Windows has no pid 1.)
+        #[cfg(unix)]
         assert!(is_process_alive(1));
         // Sentinel: 0 and negatives never refer to a real process.
         assert!(!is_process_alive(0));
         assert!(!is_process_alive(-1));
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))] // no start-time probe elsewhere
     #[test]
     fn process_start_time_is_readable_and_stable_for_self() {
         // On the platforms we support (macOS/Linux) our own start-time
         // must be readable — the identity check depends on it. A second
         // read is stable (the value doesn't drift for a live process).
-        let self_pid = std::process::id() as libc::pid_t;
+        let self_pid = std::process::id() as i32;
         let a = process_start_time(self_pid);
         assert!(a.is_some(), "own start-time should be readable");
         assert_eq!(a, process_start_time(self_pid), "start-time must be stable");
@@ -926,6 +942,7 @@ mod tests {
         assert_eq!(process_start_time(-1), None);
     }
 
+    #[cfg(any(target_os = "macos", target_os = "linux", windows))] // no start-time probe elsewhere
     #[test]
     fn write_daemon_pid_records_start_time_for_a_live_process() {
         let _g = lock_test();
@@ -933,7 +950,7 @@ mod tests {
         std::env::set_var("SHELBI_HOME", &home);
         // Writing OUR pid captures a start-time token (we're alive), so
         // the record round-trips with identity present.
-        let self_pid = std::process::id() as libc::pid_t;
+        let self_pid = std::process::id() as i32;
         write_daemon_pid(self_pid).unwrap();
         let rec = read_daemon_pid_record().unwrap().unwrap();
         assert_eq!(rec.pid, self_pid);
@@ -975,6 +992,7 @@ mod tests {
         std::env::remove_var("SHELBI_HOME");
     }
 
+    #[cfg(unix)] // ControlMaster sockets
     #[test]
     fn recycled_pid_with_wrong_identity_is_treated_as_stale() {
         let _g = lock_test();
@@ -996,7 +1014,7 @@ mod tests {
         // bare kill-0 check would treat this as "another daemon" and skip
         // cleanup forever (Shelbi ContextStore
         // docs/planning:reviews/adversarial-2026-07/state-runtime.md F5).
-        let self_pid = std::process::id() as libc::pid_t;
+        let self_pid = std::process::id() as i32;
         let real = process_start_time(self_pid).expect("own start-time readable");
         let bogus = real ^ 0xDEAD_BEEF;
         assert_ne!(bogus, real);
@@ -1018,6 +1036,7 @@ mod tests {
         std::env::remove_var("SHELBI_HOME");
     }
 
+    #[cfg(unix)] // ControlMaster sockets
     #[test]
     fn genuine_live_daemon_with_matching_identity_is_detected() {
         let _g = lock_test();
@@ -1034,7 +1053,7 @@ mod tests {
 
         // Record this process with its true start-time — a genuine live
         // daemon. write_daemon_pid captures the matching identity token.
-        let self_pid = std::process::id() as libc::pid_t;
+        let self_pid = std::process::id() as i32;
         write_daemon_pid(self_pid).unwrap();
 
         // A different caller PID → identity check fires, start-times match,
@@ -1049,6 +1068,7 @@ mod tests {
         std::env::remove_var("SHELBI_HOME");
     }
 
+    #[cfg(unix)] // ControlMaster sockets
     #[test]
     fn cleanup_removes_orphan_keeps_live_and_skips_when_another_daemon() {
         let _g = lock_test();
@@ -1082,7 +1102,7 @@ mod tests {
         fs::write(&stray, "not a socket").unwrap();
 
         // No PID file → cleanup proceeds.
-        let outcome = cleanup_stale_control_masters(std::process::id() as libc::pid_t).unwrap();
+        let outcome = cleanup_stale_control_masters(std::process::id() as i32).unwrap();
         assert_eq!(
             outcome,
             CmCleanupOutcome::Scanned {
@@ -1101,7 +1121,7 @@ mod tests {
             let _l = UnixListener::bind(&orphan2).unwrap();
         }
         write_daemon_pid(1).unwrap();
-        let outcome = cleanup_stale_control_masters(std::process::id() as libc::pid_t).unwrap();
+        let outcome = cleanup_stale_control_masters(std::process::id() as i32).unwrap();
         assert_eq!(outcome, CmCleanupOutcome::SkippedAnotherDaemon { pid: 1 });
         // Orphan still present — we didn't touch the dir.
         assert!(orphan2.exists());
@@ -1111,7 +1131,7 @@ mod tests {
         // recorded PID forces is_process_alive() to false; the existing
         // orphan is then unlinked.
         write_daemon_pid(0).unwrap();
-        let outcome = cleanup_stale_control_masters(std::process::id() as libc::pid_t).unwrap();
+        let outcome = cleanup_stale_control_masters(std::process::id() as i32).unwrap();
         // orphan2 should be removed; live still alive.
         assert!(matches!(
             outcome,
@@ -1134,13 +1154,13 @@ mod tests {
         std::env::remove_var("SHELBI_HUB_SOCK");
         let spec = reverse_forward_spec().unwrap();
         let s = spec.to_string_lossy().into_owned();
-        let uid = unsafe { libc::getuid() };
+        let uid = shelbi_core::platform::user_tag();
         assert!(
             s.starts_with(&format!("/tmp/shelbi-hub-{uid}-")),
             "got: {s}"
         );
         assert!(s.contains(".sock:"), "got: {s}");
-        assert!(s.ends_with("/hub.sock"), "got: {s}");
+        assert!(s.ends_with(&format!("{}hub.sock", std::path::MAIN_SEPARATOR)), "got: {s}");
         std::env::remove_var("SHELBI_HOME");
     }
 
@@ -1154,7 +1174,7 @@ mod tests {
         let s = spec.to_string_lossy().into_owned();
         // `127.0.0.1:<port>:<hub.sock>` — remote-TCP → local-Unix `-R` form.
         assert!(s.starts_with("127.0.0.1:47105:"), "got: {s}");
-        assert!(s.ends_with("/hub.sock"), "got: {s}");
+        assert!(s.ends_with(&format!("{}hub.sock", std::path::MAIN_SEPARATOR)), "got: {s}");
         std::env::remove_var("SHELBI_HOME");
     }
 

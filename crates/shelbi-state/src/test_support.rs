@@ -1,6 +1,8 @@
 //! Helpers for tests in this crate and its consumers (`test-support`).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 /// Write `body` to `path` as an executable (0755) stub a test is about to
 /// run, without ever holding the stub open for writing in this process.
@@ -23,6 +25,18 @@ use std::path::{Path, PathBuf};
 /// own inode).
 ///
 /// Panics on any failure: it's test scaffolding.
+///
+/// On Windows there is no mode bit and no ETXTBSY, so this is a plain write;
+/// a `#!/bin/sh` stub there still can't be spawned directly (run it through
+/// `shelbi_core::platform::posix_shell()`).
+#[cfg(not(unix))]
+pub fn write_executable(path: impl AsRef<Path>, body: impl AsRef<[u8]>) {
+    let path = path.as_ref();
+    std::fs::write(path, body).unwrap_or_else(|e| panic!("write stub {}: {e}", path.display()));
+}
+
+/// See the Windows variant above for the contract.
+#[cfg(unix)]
 pub fn write_executable(path: impl AsRef<Path>, body: impl AsRef<[u8]>) {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -65,6 +79,7 @@ pub fn write_executable(path: impl AsRef<Path>, body: impl AsRef<[u8]>) {
 
 /// `cp` by absolute path: tests point `PATH` at stub-only directories, so a
 /// bare `cp` lookup isn't reliable while they run.
+#[cfg(unix)]
 fn cp_binary() -> PathBuf {
     ["/bin/cp", "/usr/bin/cp"]
         .into_iter()
@@ -73,7 +88,8 @@ fn cp_binary() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("cp"))
 }
 
-#[cfg(test)]
+// These exec `#!/bin/sh` stubs directly and check the 0755 mode.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

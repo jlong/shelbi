@@ -5,6 +5,7 @@
 //! as best effort). The hook side of the channel is tested where the hooks live,
 //! in `shelbi_orchestrator::workspace`.
 
+// Unix only: runs the real hooks, which verify sessions with procps `ps -o lstart=` (Git Bash's `ps` has no `-o`).
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -22,7 +23,7 @@ struct Home {
 impl Home {
     fn new(tag: &str, column: &str) -> Self {
         let pid = std::process::id();
-        let path = PathBuf::from(format!("/tmp/shb-msg-{tag}-{pid}"));
+        let path = tmp_dir().join(format!("shb-msg-{tag}-{pid}"));
         let _ = std::fs::remove_dir_all(&path);
         for dir in ["projects/p/tasks", "projects/p/questions/t", "repo/.shelbi/wt/dev", "tmp"] {
             std::fs::create_dir_all(path.join(dir)).unwrap();
@@ -302,3 +303,6 @@ fn messages_flow_through_the_real_hooks_until_the_session_dies() {
     assert!(err.contains("no_session"), "{err}");
     assert_eq!(drain(), "", "a refused message must not wait in the log");
 }
+
+mod common;
+use common::tmp_dir;

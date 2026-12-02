@@ -5,8 +5,11 @@
 //!
 //! Each test runs the real binary under its own `SHELBI_ROOT`, with no
 //! daemon, so the sessions it starts live in that root's `sessions/`.
-
-#![cfg(unix)]
+//!
+//! The `SHELL=/bin/sh` the tests set is harmless on Windows: the runner runs
+//! the job line with Git for Windows' `sh.exe` there regardless of `$SHELL`,
+//! and the variable only reaches the job's environment, where that `sh` reads
+//! `/bin/sh` as its own path.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -22,7 +25,7 @@ struct Root {
 
 impl Root {
     fn new(tag: &str) -> Self {
-        let path = PathBuf::from("/tmp").join(format!("sj-{tag}-{}", std::process::id()));
+        let path = tmp_dir().join(format!("sj-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         let projects = shelbi_state::projects_dir_in(&path);
         std::fs::create_dir_all(projects.join("demo/jobs")).unwrap();
@@ -76,9 +79,7 @@ impl Drop for Root {
         // session records), then remove the root.
         for s in self.sessions() {
             if s.alive && s.meta.pid > 1 {
-                unsafe {
-                    libc::kill(s.meta.pid as libc::pid_t, libc::SIGTERM);
-                }
+                let _ = shelbi_core::platform::send_signal(s.meta.pid, shelbi_core::platform::signal::SIGTERM);
             }
         }
         let _ = std::fs::remove_dir_all(&self.path);
@@ -175,3 +176,6 @@ impl Root {
         self.command(&args).output().unwrap()
     }
 }
+
+mod common;
+use common::tmp_dir;

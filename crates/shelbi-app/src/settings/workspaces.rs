@@ -152,7 +152,8 @@ impl PoolIndex {
     pub fn build(project: &Project, home: Option<&Path>) -> PoolIndex {
         let local = |kind: MachineKind, path: &Path| match kind {
             MachineKind::Local => tilde(path, home),
-            MachineKind::Ssh => path.display().to_string(),
+            // A far path is POSIX: `/`-separated from a Windows hub too.
+            MachineKind::Ssh => crate::add_project_wizard::slashed(path),
         };
         let workspaces = project
             .workspaces

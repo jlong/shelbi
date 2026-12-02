@@ -356,10 +356,11 @@ impl RemoteListing {
     }
 }
 
-/// The user this process runs as: `$USER`, else `$LOGNAME`, else `id -un`.
+/// The user this process runs as: `$USER`, else `$LOGNAME`, else `id -un`
+/// (Windows: else `%USERNAME%`, which is always set there).
 fn local_user() -> String {
-    ["USER", "LOGNAME"]
-        .iter()
+    let vars: &[&str] = if cfg!(windows) { &["USER", "LOGNAME", "USERNAME"] } else { &["USER", "LOGNAME"] };
+    vars.iter()
         .filter_map(|v| std::env::var(v).ok())
         .map(|u| u.trim().to_string())
         .find(|u| !u.is_empty())
@@ -401,6 +402,8 @@ pub struct OpenSsh;
 
 impl SshTransport for OpenSsh {
     fn run(&self, host: &str, script: &str, deadline: Duration) -> std::io::Result<SshOutput> {
+        // Unsupported on a Windows hub; [`transport_error`] shows it as is.
+        shelbi_ssh::ssh_supported()?;
         let auth = SshAuth::detect().for_host(host);
         let argv = step_command(host, script, &auth, remote_control_path().as_deref());
         let mut cmd = Command::new(&argv[0]);
@@ -630,7 +633,7 @@ impl SshRemote {
         let out = self
             .transport
             .run(&host, &probe_script(), STEP_DEADLINE)
-            .map_err(|e| unreachable(&host, &e.to_string()))?;
+            .map_err(|e| transport_error(&host, &e))?;
         parse_probe(&host, &out, &self.local_version)
     }
 }
@@ -662,7 +665,7 @@ impl RemoteConnector for SshRemote {
         let out = self
             .transport
             .run(&host, &start_script(), START_DEADLINE)
-            .map_err(|e| unreachable(&host, &e.to_string()))?;
+            .map_err(|e| transport_error(&host, &e))?;
         if let Some(error) = classify_ssh_failure(&host, &out) {
             return Err(error);
         }
@@ -792,6 +795,15 @@ pub fn classify_ssh_failure(host: &str, out: &SshOutput) -> Option<RemoteError> 
         return Some(unreachable(host, &reason()));
     }
     None
+}
+
+/// A transport that couldn't run `ssh`: the host is unreachable, unless ssh
+/// isn't supported here at all (a Windows hub), which no retry fixes.
+fn transport_error(host: &str, e: &std::io::Error) -> RemoteError {
+    if e.kind() == std::io::ErrorKind::Unsupported {
+        return RemoteError::Failed(e.to_string());
+    }
+    unreachable(host, &e.to_string())
 }
 
 fn unreachable(host: &str, reason: &str) -> RemoteError {

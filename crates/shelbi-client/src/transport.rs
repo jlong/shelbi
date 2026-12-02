@@ -15,10 +15,27 @@
 
 use std::io::{Read, Write};
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::time::Duration;
 
+use shelbi_core::platform::ipc::UnixStream;
+
 use crate::error::ClientError;
+
+/// Connect to the local socket at `path`, failing with `NotFound` when there
+/// is no socket file. Unix's connect already does; Windows' AF_UNIX connect to
+/// a missing path fails with a different error, and callers (the attach retry,
+/// discovery's "still binding" read) rely on `NotFound` meaning "not bound yet".
+pub(crate) fn connect_local(path: &Path) -> std::io::Result<UnixStream> {
+    #[cfg(windows)]
+    if std::fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no socket at {}", path.display()),
+        ));
+    }
+    UnixStream::connect(path)
+}
 
 /// A [`Read`] whose reads can be bounded by a timeout. Used only to bound the
 /// hello handshake so a channel that accepts the connection but never answers

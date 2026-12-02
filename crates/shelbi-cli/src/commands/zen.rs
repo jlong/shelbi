@@ -46,6 +46,33 @@ use shelbi_state::{
 
 use crate::commands::require_project;
 
+/// Windows' form of the Unix `install_probe_signal_cleanup` below (same
+/// contract): the cleanup runs on a polling thread instead of a signal
+/// iterator, which `signal_hook` doesn't offer here.
+#[cfg(not(unix))]
+fn install_probe_signal_cleanup() {
+    use signal_hook::consts::{SIGINT, SIGTERM};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    // No signal iterator on Windows: the handlers record which one arrived and
+    // a thread polls for it.
+    let got = Arc::new(AtomicUsize::new(0));
+    for sig in [SIGINT, SIGTERM] {
+        if signal_hook::flag::register_usize(sig, Arc::clone(&got), sig as usize).is_err() {
+            return;
+        }
+    }
+    std::thread::spawn(move || loop {
+        let sig = got.load(Ordering::SeqCst);
+        if sig != 0 {
+            zen::cleanup_registered_probe_worktrees();
+            std::process::exit(128 + sig as i32);
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    });
+}
+
 /// Install a one-shot SIGINT/SIGTERM handler that clears any probe worktree
 /// this `shelbi zen probe` process still owns, then exits on the conventional
 /// `128 + signum` code. Without it, interrupting a probe mid-run leaks the
@@ -55,6 +82,7 @@ use crate::commands::require_project;
 /// async-signal handler — so it may safely take locks and spawn the `git`
 /// removal subprocess. A failure to register the handler is non-fatal: the
 /// startup sweep remains the backstop.
+#[cfg(unix)]
 fn install_probe_signal_cleanup() {
     use signal_hook::consts::{SIGINT, SIGTERM};
     use signal_hook::iterator::Signals;

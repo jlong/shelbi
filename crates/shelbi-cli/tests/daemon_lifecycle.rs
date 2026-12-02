@@ -12,7 +12,7 @@
 
 use std::io::Write;
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
+use shelbi_core::platform::ipc::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -33,7 +33,7 @@ struct Home {
 
 impl Home {
     fn new(tag: &str) -> Self {
-        let path = PathBuf::from(format!("/tmp/shb-dlt-{tag}-{}", std::process::id()));
+        let path = tmp_dir().join(format!("shb-dlt-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(path.join(PROJECTS)).unwrap();
         Self { path }
@@ -212,3 +212,6 @@ fn worker_event_still_lands_over_hub_sock() {
         String::from_utf8_lossy(&buf)
     );
 }
+
+mod common;
+use common::tmp_dir;

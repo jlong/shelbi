@@ -6,6 +6,7 @@
 
 use std::fs::DirBuilder;
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -34,7 +35,7 @@ impl TempDir {
                 .map_or(0, |d| d.subsec_nanos());
             let n = COUNTER.fetch_add(1, Ordering::Relaxed);
             let path = root.join(format!("{prefix}{pid}-{nanos}-{n}"));
-            match DirBuilder::new().mode(0o700).create(&path) {
+            match owner_only_dir_builder().create(&path) {
                 Ok(()) => return Ok(Self { path, keep: false }),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
@@ -42,6 +43,18 @@ impl TempDir {
         }
     }
 
+}
+
+fn owner_only_dir_builder() -> DirBuilder {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    // Windows: the per-user temp dir's ACL already keeps others out.
+    builder
+}
+
+impl TempDir {
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
@@ -93,6 +106,8 @@ mod tests {
         assert_eq!(path.parent().unwrap(), std::env::temp_dir().as_path());
     }
 
+    // Unix modes; Windows relies on the temp dir's per-user ACL.
+    #[cfg(unix)]
     #[test]
     fn dir_is_owner_only() {
         use std::os::unix::fs::PermissionsExt;

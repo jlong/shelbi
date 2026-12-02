@@ -131,18 +131,15 @@ fn resolve_installed_shelbi(
             return Some(path);
         }
     }
-    std::env::split_paths(&path_var?)
-        .map(|dir| dir.join("shelbi"))
-        .find(|cand| is_executable_file(cand))
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var?).collect();
+    // `find_on_path` also tries `shelbi.exe` (PATHEXT) on Windows.
+    shelbi_state::tools::find_on_path("shelbi", &dirs)
 }
 
-/// Whether `path` is a regular file with an execute bit set.
+/// Whether `path` is runnable: a regular file with an execute bit on Unix, one
+/// with a PATHEXT extension on Windows.
 fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    match std::fs::metadata(path) {
-        Ok(md) => md.is_file() && md.permissions().mode() & 0o111 != 0,
-        Err(_) => false,
-    }
+    shelbi_state::tools::is_executable_file(path)
 }
 
 /// Start the daemon by running `<installed-shelbi> __ensure-daemon` detached.
@@ -165,17 +162,10 @@ fn start_daemon(exe: &Path) {
     for (k, v) in daemon_spawn_env() {
         cmd.env(k, v);
     }
-    // SAFETY: `setsid` is async-signal-safe and touches no shared state; it runs
-    // in the forked child before exec. Ignore its error (a freshly forked child
-    // is never already a group leader, so it does not fail in practice).
-    unsafe {
-        use std::os::unix::process::CommandExt;
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    let _ = cmd.spawn();
+    // `setsid` before exec on Unix (its error ignored: a freshly forked child is
+    // never already a group leader); a new process group with no console on
+    // Windows, out of the launcher's job object where the job allows it.
+    let _ = shelbi_core::platform::spawn_detached(&mut cmd);
 }
 
 /// The explicit environment handed to the `__ensure-daemon` helper: the captured
@@ -277,28 +267,36 @@ mod tests {
         // A non-executable `shelbi` earlier on PATH must be skipped...
         std::fs::write(noexec_dir.join("shelbi"), b"#!/bin/sh\n").unwrap();
         // ...in favour of the executable one later on PATH.
-        let exe = bin_dir.join("shelbi");
+        // Windows runs a file by its extension, not an execute bit.
+        let exe = bin_dir.join(if cfg!(windows) { "shelbi.exe" } else { "shelbi" });
         shelbi_state::test_support::write_executable(&exe, b"#!/bin/sh\n");
+        // Windows paths compare case-insensitively, and the PATH lookup spells
+        // the extension as PATHEXT does (`.EXE`).
+        let key = |p: Option<PathBuf>| {
+            p.map(|p| p.to_string_lossy().into_owned())
+                .map(|s| if cfg!(windows) { s.to_lowercase() } else { s })
+        };
+        let want = key(Some(exe.clone()));
 
         let path = std::env::join_paths([noexec_dir.as_path(), bin_dir.as_path()]).unwrap();
         assert_eq!(
-            resolve_installed_shelbi(None, Some(path.clone())).as_deref(),
-            Some(exe.as_path()),
+            key(resolve_installed_shelbi(None, Some(path.clone()))),
+            want,
             "PATH lookup picks the executable shelbi"
         );
 
         // An explicit, executable SHELBI_BIN wins outright.
         assert_eq!(
-            resolve_installed_shelbi(Some(exe.clone().into_os_string()), None).as_deref(),
-            Some(exe.as_path()),
+            key(resolve_installed_shelbi(Some(exe.clone().into_os_string()), None)),
+            want,
             "an executable SHELBI_BIN override is honored"
         );
 
         // A non-executable SHELBI_BIN falls through to the PATH search.
         let noexec_bin = noexec_dir.join("shelbi").into_os_string();
         assert_eq!(
-            resolve_installed_shelbi(Some(noexec_bin), Some(path)).as_deref(),
-            Some(exe.as_path()),
+            key(resolve_installed_shelbi(Some(noexec_bin), Some(path))),
+            want,
             "a non-executable override falls back to PATH"
         );
 

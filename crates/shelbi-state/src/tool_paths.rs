@@ -50,15 +50,24 @@ pub fn install_path_extension() {
 mod tests {
     use super::*;
 
+    /// `p` as an absolute path: Windows needs a drive for `/opt/...` to be one.
+    fn abs(p: &str) -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(format!("C:{p}"))
+        } else {
+            PathBuf::from(p)
+        }
+    }
+
     #[test]
     fn dirs_are_the_parents_in_order_once_each() {
         let mut paths = ToolPaths::default();
-        paths.set("gh", Some("/opt/x/bin/gh".into()));
-        paths.set("codex", Some("/opt/x/bin/codex".into()));
-        paths.set("git", Some("/usr/local/git/bin/git".into()));
+        paths.set("gh", Some(abs("/opt/x/bin/gh")));
+        paths.set("codex", Some(abs("/opt/x/bin/codex")));
+        paths.set("git", Some(abs("/usr/local/git/bin/git")));
         // Relative paths say nothing about a directory to search.
         paths.set("brew", Some("brew".into()));
-        assert_eq!(dirs(&paths), vec![PathBuf::from("/usr/local/git/bin"), PathBuf::from("/opt/x/bin")]);
+        assert_eq!(dirs(&paths), vec![abs("/usr/local/git/bin"), abs("/opt/x/bin")]);
     }
 
     #[test]

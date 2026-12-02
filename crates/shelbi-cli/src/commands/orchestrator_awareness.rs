@@ -305,14 +305,21 @@ fn deliver(
 pub(super) fn run_stream(project: &str, max_lifetime: Option<Duration>, json: bool) -> Result<()> {
     ensure_registered(project)?;
     let signal = Arc::new(AtomicUsize::new(0));
-    for sig in [SIGTERM, SIGHUP, SIGINT] {
+    for sig in TERM_SIGNALS {
         signal_hook::flag::register_usize(sig, Arc::clone(&signal), sig as usize)
             .map_err(|e| anyhow!("failed to install signal handler {sig}: {e}"))?;
     }
     let self_pid = shelbi_state::claim_event_follower(project).map_err(|e| anyhow!(e))?;
     let mut print = |batch: &Batch| print_batch(batch, json);
-    let parent = std::os::unix::process::parent_id();
-    let reader_alive = || std::os::unix::process::parent_id() == parent;
+    // Unix reparents an orphan, so a changed parent pid means the reader left.
+    #[cfg(unix)]
+    let reader_alive = {
+        let parent = std::os::unix::process::parent_id();
+        move || std::os::unix::process::parent_id() == parent
+    };
+    // Windows never reparents; a gone reader shows as the next write failing.
+    #[cfg(not(unix))]
+    let reader_alive = || true;
     let outcome = stream_loop(project, max_lifetime, &signal, STREAM_POLL, &reader_alive, &mut print);
     let _ = shelbi_state::release_event_follower(project, self_pid);
     match outcome {

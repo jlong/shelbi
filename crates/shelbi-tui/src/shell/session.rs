@@ -918,7 +918,7 @@ pub(crate) mod tests {
             task: None,
             raw_output_log: false,
             child_argv: vec![
-                "/bin/sh".into(),
+                shelbi_core::platform::posix_shell().to_string_lossy().into_owned(),
                 "-c".into(),
                 "stty raw -echo 2>/dev/null; exec cat".into(),
             ],
@@ -946,7 +946,7 @@ pub(crate) mod tests {
     impl Drop for CatCleanup {
         fn drop(&mut self) {
             if let Ok((conn, _)) = Connection::open(&self.sock, None, capability::ALL) {
-                let _ = conn.kill(Some(libc::SIGKILL));
+                let _ = conn.kill(Some(shelbi_core::platform::signal::SIGKILL));
             }
             std::env::remove_var("SHELBI_HOME");
         }
@@ -1285,7 +1285,7 @@ pub(crate) mod tests {
         // since landing on the zombie would have failed the connect
         // (`rt-re-entering-a-review-fails-to-attach`).
         use shelbi_session::lock::SessionLock;
-        use std::os::unix::net::UnixListener;
+        use shelbi_core::platform::ipc::UnixListener;
 
         let _lock = crate::test_support::ENV_LOCK
             .lock()
@@ -1426,7 +1426,7 @@ pub(crate) mod tests {
             task: None,
             raw_output_log: false,
             child_argv: vec![
-                "/bin/sh".into(),
+                shelbi_core::platform::posix_shell().to_string_lossy().into_owned(),
                 "-c".into(),
                 "stty raw -echo 2>/dev/null; sleep 0.4; exit 7".into(),
             ],
@@ -1546,7 +1546,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_session_that_accepts_but_never_answers_ends_in_failed_not_connecting() {
-        use std::os::unix::net::UnixListener;
+        use shelbi_core::platform::ipc::UnixListener;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("sock");
         let listener = UnixListener::bind(&sock).unwrap();

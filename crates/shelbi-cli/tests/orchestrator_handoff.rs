@@ -9,6 +9,7 @@
 //! The tests share the process environment (`SHELBI_HOME`), so they run one at
 //! a time.
 
+// Unix only: the orchestrator runner is a `#!/bin/sh` stub executable.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -45,7 +46,7 @@ impl Sandbox {
         let serial = SERIAL.lock().unwrap_or_else(|p| p.into_inner());
         // Short and under /tmp: session sockets live under the home, and macOS
         // caps a socket path at 104 bytes.
-        let home = PathBuf::from(format!("/tmp/shb-oh{tag}-{}", std::process::id()));
+        let home = tmp_dir().join(format!("shb-oh{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         let agent_dir = home.join("projects/p/agents/orchestrator");
         std::fs::create_dir_all(&agent_dir).unwrap();
@@ -236,3 +237,6 @@ fn reload_carries_the_handoff_to_the_replacement_orchestrator() {
     assert!(events.contains("project=p handoff outcome=written"), "{events}");
     assert!(events.contains("project=p handoff outcome=injected stage=launch"), "{events}");
 }
+
+mod common;
+use common::tmp_dir;

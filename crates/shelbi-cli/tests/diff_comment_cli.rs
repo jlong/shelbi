@@ -1,10 +1,8 @@
 //! `shelbi diff comment`, as an agent runs it: straight to the store on the hub,
 //! and through the hub's socket from a pane that has its address.
 
-#![cfg(unix)]
-
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::net::UnixListener;
+use shelbi_core::platform::ipc::UnixListener;
 use std::process::{Command, Output};
 
 use shelbi_app::diff::comments::{Anchor, Author, AuthorKind, Comment, CommentOp};

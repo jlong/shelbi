@@ -5,8 +5,6 @@
 //!
 //! Each test runs the real binary under its own `SHELBI_ROOT`, with no daemon.
 
-#![cfg(unix)]
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -116,7 +114,11 @@ fn seed(root: &Root) {
             rfc(2)
         ),
     );
-    let log = |id: &str| root.job_dir(id).join("output.log").display().to_string();
+    // JSON-escaped (a Windows path's backslashes), without the quotes.
+    let log = |id: &str| {
+        let quoted = serde_json::to_string(&root.job_dir(id).join("output.log").display().to_string()).unwrap();
+        quoted[1..quoted.len() - 1].to_string()
+    };
     root.write(
         "jobs/history.json",
         &format!(

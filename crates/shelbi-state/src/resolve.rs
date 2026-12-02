@@ -34,7 +34,7 @@ pub struct ProjectRoot {
     pub name: String,
     /// The `work_dir` exactly as written in the YAML.
     pub work_dir: PathBuf,
-    /// `work_dir` run through [`fs::canonicalize`], resolving symlinks.
+    /// `work_dir` run through [`shelbi_core::platform::canonicalize`], resolving symlinks.
     /// `None` when the path no longer exists on disk — such a project is
     /// excluded from resolution and surfaced as a warning by `shelbi
     /// reload`.
@@ -85,7 +85,7 @@ pub fn project_roots() -> Result<Vec<ProjectRoot>> {
             if machine.kind != MachineKind::Local {
                 continue;
             }
-            let canonical = fs::canonicalize(&machine.work_dir).ok();
+            let canonical = shelbi_core::platform::canonicalize(&machine.work_dir).ok();
             out.push(ProjectRoot {
                 name: id.clone(),
                 work_dir: machine.work_dir.clone(),
@@ -232,7 +232,7 @@ fn registered_local_work_dirs(name: &str) -> Result<Vec<PathBuf>> {
     let mut push_local = |machines: &[Machine]| {
         for m in machines {
             if m.kind == MachineKind::Local {
-                if let Ok(canonical) = fs::canonicalize(&m.work_dir) {
+                if let Ok(canonical) = shelbi_core::platform::canonicalize(&m.work_dir) {
                     out.push(canonical);
                 }
             }
@@ -297,7 +297,7 @@ struct InRepoHit {
 /// ancestor config — or the registry fallback in [`resolve_project_for_cwd`] —
 /// can still resolve the project.
 fn walk_up_for_in_repo(cwd: &Path) -> Result<Option<InRepoHit>> {
-    let start = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let start = shelbi_core::platform::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let mut cur: Option<&Path> = Some(&start);
     while let Some(dir) = cur {
         let candidate = dir.join(".shelbi").join("project.yaml");
@@ -333,7 +333,7 @@ fn match_root(cwd: &Path, roots: &[ProjectRoot]) -> Option<String> {
     // Canonicalize the start so the comparison is symlink-stable on both
     // sides. If cwd itself can't be canonicalized (e.g. it was deleted out
     // from under us) fall back to the literal path.
-    let start = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let start = shelbi_core::platform::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
 
     // Walking up from cwd visits the deepest directory first, so the first
     // ancestor that equals any root's canonical work_dir is the deepest
@@ -527,6 +527,7 @@ mod tests {
         std::env::remove_var("SHELBI_HOME");
     }
 
+    #[cfg(unix)] // creating a symlink needs privilege on Windows
     #[test]
     fn symlinked_project_root_resolves() {
         let _g = TEST_LOCK.lock().unwrap();
@@ -666,7 +667,7 @@ mod tests {
                 assert_eq!(name, "shelbi");
                 assert_eq!(
                     config_path,
-                    fs::canonicalize(&repo)
+                    shelbi_core::platform::canonicalize(&repo)
                         .unwrap()
                         .join(".shelbi/project.yaml"),
                 );
@@ -739,6 +740,7 @@ mod tests {
         std::env::remove_var("SHELBI_HOME");
     }
 
+    #[cfg(unix)] // creating a symlink needs privilege on Windows
     #[test]
     fn walkup_through_symlink_resolves_to_in_repo_project() {
         let _g = TEST_LOCK.lock().unwrap();

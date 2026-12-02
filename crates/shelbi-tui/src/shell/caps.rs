@@ -87,9 +87,11 @@ impl Caps {
     /// still quantizes correctly because the outer terminal does, so the worst
     /// case is a true-color escape the multiplexer itself downsamples.
     pub fn detect_fast() -> Self {
+        let modern = modern_windows_terminal();
         Caps {
             kitty: false,
-            truecolor: truecolor_from_env(std::env::var("COLORTERM").ok().as_deref()),
+            truecolor: truecolor_from_env(std::env::var("COLORTERM").ok().as_deref())
+                || modern == Some(true),
             nested: detect_nesting(
                 std::env::var("TMUX").ok().as_deref(),
                 std::env::var("STY").ok().as_deref(),
@@ -97,7 +99,7 @@ impl Caps {
             emoji: emoji_from_env(
                 std::env::var("TERM").ok().as_deref(),
                 locale_from_env().as_deref(),
-            ),
+            ) && modern != Some(false),
         }
     }
 
@@ -114,6 +116,18 @@ impl Caps {
             None => KEYBOARD_NOTICE_GENERIC,
         })
     }
+}
+
+/// On Windows, whether the shell runs in a terminal that draws truecolor and
+/// emoji: Windows Terminal (`WT_SESSION`, which sets no `COLORTERM`) or one
+/// that names itself in `TERM_PROGRAM` (VS Code's). The legacy console host
+/// sets neither and is assumed to manage neither. `None` off Windows.
+fn modern_windows_terminal() -> Option<bool> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let set = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
+    Some(set("WT_SESSION") || set("TERM_PROGRAM"))
 }
 
 /// The locale that governs character handling, POSIX order: `LC_ALL`, then
@@ -155,6 +169,7 @@ pub(crate) struct Probe {
 }
 
 /// The id the graphics query asks about (any id: the query stores nothing).
+#[cfg_attr(not(unix), allow(dead_code))]
 const GRAPHICS_QUERY_ID: u32 = 31;
 
 /// Whether to ask the terminal about kitty graphics at all: not inside tmux or
@@ -169,6 +184,7 @@ pub(crate) fn graphics_wanted(nested: Option<Nesting>, term_program: Option<&str
 /// nothing is stored) when `graphics`, then the progressive-flags query
 /// `CSI ? u`, then primary device attributes `CSI c`, which every terminal
 /// answers and so ends the reply.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn probe_query(graphics: bool) -> Vec<u8> {
     let mut q = Vec::new();
     if graphics {
@@ -212,9 +228,15 @@ pub(crate) fn probe_terminal(timeout: std::time::Duration, graphics: bool) -> Pr
     read_probe_reply(libc::STDIN_FILENO, timeout)
 }
 
+/// Windows: no round-trip. crossterm reads the console's input records there,
+/// so a reply to the query would arrive as typed keys rather than bytes to
+/// parse. Those records carry every key with its modifiers (Shift+Enter,
+/// Ctrl+Space, Ctrl+H apart from Backspace), which is what `keyboard` stands
+/// for, so it's reported as supported. Graphics stay off: Windows Terminal
+/// doesn't speak the kitty graphics protocol, so images are placeholders.
 #[cfg(not(unix))]
 pub(crate) fn probe_terminal(_timeout: std::time::Duration, _graphics: bool) -> Probe {
-    Probe::default()
+    Probe { keyboard: true, graphics: false }
 }
 
 /// Read bytes from `fd` until the terminal's reply ends (its device
@@ -280,6 +302,8 @@ fn read_probe_reply(fd: std::os::unix::io::RawFd, timeout: std::time::Duration) 
 /// attributes with `CSI ? … c`, which ends the reply. Sequences are read
 /// whole, so a `u` or `c` inside the graphics reply's text decides nothing.
 /// Anything else (a key typed meanwhile, another reply) is skipped.
+// Only the Unix probe asks; the parser and query are tested everywhere.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn parse_probe_reply(buf: &[u8]) -> (Probe, bool) {
     let mut probe = Probe::default();
     let mut i = 0;
