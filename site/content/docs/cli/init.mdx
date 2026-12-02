@@ -39,8 +39,9 @@ project records the detected branch and remote.
 Nothing is written until every step is answered. Then Shelbi checks that every
 place it writes to is usable, initializes Git if you accepted that, and
 creates the project with an **empty workspace pool**: the orchestrator sets the
-pool up on first boot by asking how many workspaces and which naming scheme you
-want, then creating each one (on the runner you chose) with
+pool up on first boot by asking how many dev workspaces and which naming scheme
+you want, and how many review workspaces (at least one) and what to call them,
+then creating each one (on the runner you chose) with
 [`shelbi workspace add`](/docs/cli/workspace). Run `shelbi` interactively for
 that first-boot interview.
 

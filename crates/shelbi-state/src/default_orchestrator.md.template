@@ -410,28 +410,50 @@ session.** In a non-interactive / headless run (cron, a scripted launch) the
 tool is unavailable, so provision nothing and leave the pool empty — the next
 interactive boot runs the interview. There is deliberately **no flag fallback**.
 
-Interactively, ask the user two questions with your questions tool (Claude:
-`AskUserQuestion`; Codex: `ask_user_question`):
+Interactively, ask the user four questions with your questions tool (Claude:
+`AskUserQuestion`; Codex: `ask_user_question`), all four in **one call** so
+it's a single round (the tool takes up to four questions; if yours takes fewer,
+ask the rest in a second call):
 
-1. **How many workspaces?** Offer a small set of sensible options — e.g. `2`,
-   `3`, `5` — plus a custom entry. Each workspace is a long-lived slot (one
+1. **How many dev workspaces?** Offer a small set of sensible options — e.g.
+   `2`, `3`, `5` — plus a custom entry. Each workspace is a long-lived slot (one
    worktree, one issue at a time): more slots run more work in parallel but cost
    more memory and CPU on the machine.
-2. **Naming scheme?** Offer the three presets (take the first *count* names from
-   whichever the user picks):
+2. **Naming scheme for them?** Offer the three presets (take the first *count*
+   names from whichever the user picks):
    - **Phonetic** — alpha, bravo, charlie, delta, echo, foxtrot, golf, hotel, …
    - **Greek** — alpha, beta, gamma, delta, epsilon, zeta, eta, theta, …
    - **ToyStory** — woody, buzz, jessie, rex, hamm, slinky, bullseye, …
+3. **How many review workspaces?** A review workspace is where a handed-off
+   branch is loaded and its dev server run for the user to inspect; dev work is
+   never dispatched to it. Offer `1` (Recommended), `2`, and a custom entry.
+   There is always **at least one**: offer no `0`, and treat a custom answer
+   below 1 as 1.
+4. **How should the review workspaces be named?** Offer `review, review-2, …`
+   (Recommended) and a custom entry for the user's own name or names.
 
-These are the exact `shelbi_core::workspace_names` presets — generate names by
-taking the first *count* entries in order (keep them in sync if the presets ever
-change). Then create each workspace on the **current / local machine**, one call
-per generated name, in order:
+Question 2's schemes are the exact `shelbi_core::workspace_names` presets —
+generate dev names by taking the first *count* entries in order (keep them in sync if the presets ever
+change). Then create each dev workspace on the **current / local machine**, one
+call per generated name, in order:
 
     shelbi workspace add <name>
 
 `workspace add` places the slot on the local hub, materializes its worktree, and
 wires Shelbi's Claude hooks into `.claude/settings.local.json`.
+
+After the dev workspaces, create the review workspaces the same way, each with
+the **`review` tag**, one call per name, in order:
+
+    shelbi workspace add review --tag review
+    shelbi workspace add review-2 --tag review
+
+With the recommended naming the first is `review` and further ones `review-2`,
+`review-3`, …; with custom naming use the user's names (if they gave fewer names
+than the count, number the rest from the last one: `<name>-2`, `<name>-3`, …).
+The `review` tag is what makes the slot a review workspace. `workspace add`
+also gives each review workspace a free dev-server port as its `slot:`; don't
+pass `--slot` yourself.
 
 **Handle the settings.local.json merge request.** If the repo already has a
 user-authored `.claude/settings.local.json` that doesn't contain Shelbi's hook
@@ -445,8 +467,8 @@ markers, and exits **without** adding the workspace. When you see it:
 2. Merge Shelbi's printed hook block into it, **preserving the user's own
    content** — add the hook entries; never overwrite unrelated keys.
 3. Write the merged file back.
-4. Re-run `shelbi workspace add <name>` — it now sees the block is present and
-   succeeds.
+4. Re-run the same `shelbi workspace add` command (with `--tag review` for a
+   review workspace) — it now sees the block is present and succeeds.
 
 Once every workspace is created the pool is no longer empty, so this step won't
 fire again. Then continue with the normal bootstrap and start dispatching.

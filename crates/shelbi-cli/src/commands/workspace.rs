@@ -40,6 +40,10 @@ pub enum WorkspaceCmd {
     /// materialize its worktree (wiring Shelbi's Claude hooks into
     /// `.claude/settings.local.json`). Refuses a name that already exists or
     /// slug-collides with an existing workspace.
+    ///
+    /// `--tag review` makes it a review slot: dev dispatch skips it, and a
+    /// handed-off branch is loaded onto it for you to inspect. A review slot
+    /// added without `--slot` is given a free dev-server port (4310 and up).
     Add {
         /// Name for the new workspace (task-id character set: lowercase
         /// letters, digits, `-`, `_`).
@@ -47,6 +51,15 @@ pub enum WorkspaceCmd {
         /// Machine to place the workspace on. Defaults to the local hub.
         #[arg(long)]
         machine: Option<String>,
+        /// Tag the workspace (repeatable), e.g. `--tag review` for a review
+        /// slot. Written as the entry's `tags:`.
+        #[arg(long = "tag", value_name = "TAG")]
+        tags: Vec<String>,
+        /// The workspace's slot, `$SLOT` to workflow commands. On a review
+        /// slot it is the dev-server port. Omitted: a review slot gets a free
+        /// port, any other workspace its position on the machine.
+        #[arg(long)]
+        slot: Option<u32>,
         /// Retired: a workspace no longer selects a runner — the dispatched
         /// agent owns runner/model resolution. Accepted-and-ignored so an
         /// existing script keeps working; will be removed in a later release.
@@ -99,6 +112,8 @@ pub fn run(project_opt: Option<String>, cmd: WorkspaceCmd) -> Result<()> {
         WorkspaceCmd::Add {
             name,
             machine,
+            tags,
+            slot,
             runner,
         } => {
             if runner.is_some() {
@@ -107,7 +122,13 @@ pub fn run(project_opt: Option<String>, cmd: WorkspaceCmd) -> Result<()> {
                      runner; the dispatched agent owns runner/model resolution"
                 );
             }
-            add(&project, &name, machine.as_deref())
+            let req = pool_admin::AddWorkspace {
+                name,
+                machine,
+                tags,
+                slot,
+            };
+            add(&project, req)
         }
         WorkspaceCmd::Rm { name, force } => rm(&project, &name, force),
         WorkspaceCmd::List => list(&project),
@@ -127,22 +148,18 @@ pub fn run(project_opt: Option<String>, cmd: WorkspaceCmd) -> Result<()> {
 /// [`SETTINGS_MERGE_REQUIRED_EXIT`] without having added the name, so when the
 /// orchestrator merges the hooks and re-runs `workspace add <name>`, the
 /// name-collision guard doesn't refuse the re-run.
-fn add(project: &str, name: &str, machine: Option<&str>) -> Result<()> {
-    let req = pool_admin::AddWorkspace {
-        name: name.to_string(),
-        machine: machine.map(str::to_string),
-        tags: Vec::new(),
-        slot: None,
-    };
+///
+/// A review-tagged workspace added without a slot is given a free dev-server
+/// port first ([`pool_admin::with_review_port`]).
+fn add(project: &str, req: pool_admin::AddWorkspace) -> Result<()> {
+    let req = pool_admin::with_review_port(project, req).map_err(|e| anyhow!(e))?;
+    let name = req.name.as_str();
     match pool_admin::add_workspace(project, &req) {
         Ok(added) => {
             if added.hooks == pool_admin::HooksOutcome::SelfHealed {
                 eprintln!("{}", orch_workspace::settings_selfheal_notice(name));
             }
-            println!(
-                "✓ added workspace `{name}` (machine {})",
-                added.workspace.machine
-            );
+            println!("{}", added_line(&added.workspace));
             Ok(())
         }
         Err(PoolError::HooksMergeRequired { message, .. }) => {
@@ -155,6 +172,19 @@ fn add(project: &str, name: &str, machine: Option<&str>) -> Result<()> {
         }
         Err(e) => Err(anyhow!(e)),
     }
+}
+
+/// The confirmation `workspace add` prints: the name and machine, plus the
+/// tags and explicit slot when it has them.
+fn added_line(w: &WorkspaceSpec) -> String {
+    let mut details = format!("machine {}", w.machine);
+    if !w.tags.is_empty() {
+        details.push_str(&format!(", tags {}", w.tags.join(", ")));
+    }
+    if let Some(slot) = w.slot {
+        details.push_str(&format!(", slot {slot}"));
+    }
+    format!("✓ added workspace `{}` ({details})", w.name)
 }
 
 /// `shelbi workspace rm <name>` — remove a workspace from the pool and tear
@@ -709,6 +739,55 @@ mod tests {
     use super::*;
     use crate::commands::test_support::ENV_LOCK as TEST_LOCK;
     use std::path::PathBuf;
+
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(subcommand)]
+        cmd: WorkspaceCmd,
+    }
+
+    fn parse_add(args: &[&str]) -> (String, Option<String>, Vec<String>, Option<u32>) {
+        use clap::Parser;
+        let argv = std::iter::once("workspace").chain(args.iter().copied());
+        match Cli::try_parse_from(argv).unwrap().cmd {
+            WorkspaceCmd::Add { name, machine, tags, slot, .. } => (name, machine, tags, slot),
+            other => panic!("parsed as {other:?}"),
+        }
+    }
+
+    #[test]
+    fn add_takes_repeatable_tags_and_a_slot() {
+        assert_eq!(
+            parse_add(&["add", "review", "--tag", "review", "--tag", "gpu", "--slot", "4400"]),
+            ("review".into(), None, vec!["review".into(), "gpu".into()], Some(4400))
+        );
+    }
+
+    #[test]
+    fn add_without_tags_parses_as_before() {
+        assert_eq!(
+            parse_add(&["add", "alpha", "--machine", "hub"]),
+            ("alpha".into(), Some("hub".into()), Vec::new(), None)
+        );
+    }
+
+    #[test]
+    fn added_line_is_unchanged_for_a_plain_workspace_and_names_tags_and_slot() {
+        let mut w = WorkspaceSpec {
+            name: "alpha".into(),
+            machine: "hub".into(),
+            tags: Vec::new(),
+            slot: None,
+        };
+        assert_eq!(added_line(&w), "✓ added workspace `alpha` (machine hub)");
+        w.name = "review".into();
+        w.tags = vec!["review".into()];
+        w.slot = Some(4310);
+        assert_eq!(
+            added_line(&w),
+            "✓ added workspace `review` (machine hub, tags review, slot 4310)"
+        );
+    }
 
     fn fresh_home() -> PathBuf {
         let p = std::env::temp_dir().join(format!(

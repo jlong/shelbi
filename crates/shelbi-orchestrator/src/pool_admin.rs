@@ -195,6 +195,34 @@ pub fn add_workspace_with(
     Ok(change(&saved, &p, &spec.name, None, None, hooks, Vec::new()))
 }
 
+/// `req`, with a dev-server port as its slot when it adds a review workspace
+/// without one (a review slot's slot is its port; see
+/// [`shelbi_core::pool::REVIEW_PORT_BASE`]). The port is the lowest from the
+/// base up that no workspace in any registered project has as its explicit
+/// slot, so two projects' review slots don't serve on the same port. Any
+/// other request comes back unchanged. A registered project that fails to
+/// load is skipped.
+pub fn with_review_port(project: &str, mut req: AddWorkspace) -> Result<AddWorkspace> {
+    if req.slot.is_some() {
+        return Ok(req);
+    }
+    let (p, _) = load(project)?;
+    if !shelbi_core::pool::adds_review_workspace(&p, &req) {
+        return Ok(req);
+    }
+    let mut taken: std::collections::BTreeSet<u32> = p.workspaces.iter().filter_map(|w| w.slot).collect();
+    for other in shelbi_state::list_projects().unwrap_or_default() {
+        if other.name == project {
+            continue;
+        }
+        if let Ok(o) = PoolConfig::load(&other.name) {
+            taken.extend(o.workspaces().iter().filter_map(|w| w.slot));
+        }
+    }
+    req.slot = Some(shelbi_core::pool::free_review_port(&taken));
+    Ok(req)
+}
+
 /// Edit a workspace. Tags and slot alone are a config edit; a new name or
 /// machine is a lifecycle change (see the module docs).
 pub fn update_workspace(project: &str, req: &UpdateWorkspace) -> Result<WorkspaceChange> {

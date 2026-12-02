@@ -71,7 +71,7 @@ slots* the orchestrator routes work to. That gives you:
 A new project starts with an empty pool however you create it (`shelbi
 project add`, `shelbi init`, or the apps' Add project), and the orchestrator
 asks how many workspaces you want on its first boot, creating each on the
-runner you chose. Add or remove workspaces later with `shelbi workspace add <name>` /
+runner you chose, plus at least one review workspace (a slot tagged `review`). Add or remove workspaces later with `shelbi workspace add <name>` /
 `shelbi workspace rm <name>`, or in Settings ▸ Workspaces. (`rm` refuses a
 workspace with an active issue or unpushed work unless you pass `--force`.)
 
