@@ -310,13 +310,13 @@ The umbrella's own body is the integration pass: run an end-to-end mixed board a
 
 ## For the user
 
-Each has a recommendation; the plan above is written to it.
+Answered by the user on 2026-12-02. The phases below follow these answers.
 
-- **U1. What happens to the Linear issue when one is made local?** (a) cancel it with a comment and hide it (recommended: reversible, and teammates see why it went), (b) delete it, (c) leave it open in Linear. Affects tpw-move only.
-- **U2. Flipping a workflow to local: per-issue moves only, or also a "Move these N issues" bulk action?** Recommended: per-issue only in v1, with the note in the editor counting what is left. A bulk action is a small follow-up on the same move code if you want it.
-- **U3. Should a local subtask leave any trace in Linear?** For example, a comment on the tracked parent when the subtask merges, or a `3 of 5 subtasks done` rollup. Recommended: none in v1; keeping subtasks out of Linear is the point.
-- **U4. Should local workflows be able to use statuses Linear doesn't have?** Recommended: no in v1 (D15). Every local status is a Linear status, so a move never needs a mapping.
-- **U5. Mark local cards, tracked cards, or both?** Recommended: both (D16), since on a mixed board neither kind is the obvious default.
+- **U1. Making a tracker issue local: cancel it and hide it.** It's canceled in Linear (closed as not planned on GitHub) with a comment saying it moved, stamped `moved: local`, and hidden from Shelbi's board. This was the recommendation; tpw-move does it as planned.
+- **U2. Bulk move: add one.** The user chose to have it, which changes the recommendation. When a workflow's `tracked` setting is flipped and open issues on that workflow live in the other place, the workflow editor offers **Move these N issues** (to local when turned off, to the tracker when turned on). It runs the same per-issue move (D12) over each issue in turn, skips `active` issues (a worker is on them) and reports which ones it skipped, and never fires without that explicit action: flipping the switch alone still moves nothing (D10 stands). The CLI gets `shelbi workflow move-issues <workflow> --to local|tracker`. This is part of **tpw-move** (CLI and core) and **tpw-ui** (the editor action).
+- **U3. A local subtask leaves no trace on its Linear parent.** This was the recommendation; no rollup and no comment.
+- **U4. Local workflows can't use statuses the tracker doesn't have.** The user didn't answer this one, so the recommendation stands (D15).
+- **U5. Cards: only tracked cards are marked.** This changes D16. Tracked cards show the tracker's mark and identifier (`◆ ENG-482`, GitHub's mark and `#123`). Local cards look exactly as filesystem cards do today, with no `Local` tag. Remove the `⌂ Local` tags from the board wireframe in section 6; the card menu actions are unchanged.
 
 ## Deferred
 
