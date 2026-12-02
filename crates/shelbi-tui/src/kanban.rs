@@ -6164,6 +6164,7 @@ transitions:
             zen: None,
             review: None,
             default_estimate: None,
+            tracked: true,
         }
     }
 
@@ -6236,6 +6237,7 @@ transitions:
             zen: None,
             review: None,
             default_estimate: None,
+            tracked: true,
         }
     }
 
@@ -7197,6 +7199,7 @@ transitions:
             zen: None,
             review: None,
             default_estimate: None,
+            tracked: true,
         }
     }
 

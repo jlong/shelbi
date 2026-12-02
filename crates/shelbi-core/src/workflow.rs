@@ -154,6 +154,17 @@ pub struct Workflow {
         with = "crate::duration::serde_compact::option"
     )]
     pub default_estimate: Option<std::time::Duration>,
+
+    /// Whether new issues on this workflow are filed in the project's issue
+    /// tracker (Linear, GitHub) or kept on Shelbi's own board (`tracked:
+    /// false`). Inert with no tracker connected, and kept in the file so
+    /// connecting one later honours it. Defaults to `true`; only `false` is
+    /// ever written (`Plans/tracker-per-workflow.md` [D1]).
+    #[serde(
+        default = "crate::model::default_true",
+        skip_serializing_if = "crate::model::is_true"
+    )]
+    pub tracked: bool,
 }
 
 impl Workflow {
@@ -962,6 +973,7 @@ pub fn default_workflow() -> Workflow {
         zen: None,
         review: None,
         default_estimate: None,
+        tracked: true,
     }
 }
 
@@ -1080,6 +1092,7 @@ pub fn task_workflow() -> Workflow {
         zen: None,
         review: None,
         default_estimate: None,
+        tracked: true,
     }
 }
 
@@ -1178,6 +1191,7 @@ pub fn subtask_workflow() -> Workflow {
         zen: None,
         review: None,
         default_estimate: None,
+        tracked: true,
     }
 }
 
@@ -1745,6 +1759,8 @@ struct RawWorkflow {
     review: Option<ReviewServe>,
     #[serde(default, with = "crate::duration::serde_compact::option")]
     default_estimate: Option<std::time::Duration>,
+    #[serde(default = "crate::model::default_true")]
+    tracked: bool,
 }
 
 #[derive(Deserialize)]
@@ -1848,6 +1864,7 @@ fn convert_raw_workflow(raw: RawWorkflow) -> crate::Result<(Workflow, Vec<Status
             zen: raw.zen,
             review: raw.review,
             default_estimate: raw.default_estimate,
+            tracked: raw.tracked,
         },
         migrations,
     ))
@@ -2024,6 +2041,26 @@ statuses:
   - { id: done,        name: Done,       category: done,     owner: user  }
   - { id: canceled,    name: Canceled,   category: archived, owner: user  }
 "#;
+
+    #[test]
+    fn tracked_defaults_true_and_only_false_is_written() {
+        let wf = Workflow::from_yaml_str(DEFAULT_YAML).unwrap();
+        assert!(wf.tracked, "an absent key reads as tracked");
+        let yaml = yaml_serde::to_string(&wf).unwrap();
+        assert!(!yaml.contains("tracked"), "{yaml}");
+
+        let untracked = DEFAULT_YAML.replace("statuses:\n", "tracked: false\nstatuses:\n");
+        let wf = Workflow::from_yaml_str(&untracked).unwrap();
+        assert!(!wf.tracked);
+        let yaml = yaml_serde::to_string(&wf).unwrap();
+        assert!(yaml.contains("\ntracked: false\n"), "{yaml}");
+        assert!(!Workflow::from_yaml_str(&yaml).unwrap().tracked);
+
+        let explicit = DEFAULT_YAML.replace("statuses:\n", "tracked: true\nstatuses:\n");
+        let wf = Workflow::from_yaml_str(&explicit).unwrap();
+        assert!(wf.tracked);
+        assert!(!yaml_serde::to_string(&wf).unwrap().contains("tracked"));
+    }
 
     #[test]
     fn parses_the_default_workflow_yaml() {
@@ -3296,6 +3333,7 @@ statuses:
             zen: None,
             review: None,
             default_estimate: None,
+            tracked: true,
         };
         let err = wf.validate().unwrap_err();
         match &err {

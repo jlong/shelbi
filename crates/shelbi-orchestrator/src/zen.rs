@@ -16830,6 +16830,7 @@ mod dry_run_tests {
             zen: None,
             review: None,
             default_estimate: None,
+            tracked: true,
         }
     }
 
