@@ -15,7 +15,9 @@
 //! (`tui-workflow-editor-builder`).
 //!
 //! **The Form** scrolls under it, one focusable row per control, in the
-//! desktop's sections: Workflow (Name, Description, Initial status);
+//! desktop's sections: Workflow (Name, Description, Initial status, and on a
+//! project with a tracker the `[x] Track in Linear` checkbox, its note and
+//! Move these N issues);
 //! Statuses (each status with its owner, agent and workspace tags; Add
 //! status; Manage project statuses); Transitions (each `from → to`, its
 //! actions in order, its Run script last when it has one, Add action (the
@@ -62,8 +64,9 @@ use ratatui::{
 };
 use shelbi_app::settings::store::Local;
 use shelbi_app::settings::workflow_editor::{
-    action_label, owner_label, run_delete, run_duplicate, run_save, strategy_label, zen_custom_help, Change,
-    EditorState, Field, GitForm, Leave, Mode, ProjectGit, ReviewMode, SaveJob, SaveOutcome, TextForm,
+    action_label, open_issues, owner_label, run_delete, run_duplicate, run_move, run_save, strategy_label,
+    track_help, track_label, zen_custom_help, Change, EditorState, Field, GitForm, Leave, Mode, MoveJob,
+    MoveOutcome, MoveTo, OpenIssue, ProjectGit, ReviewMode, SaveJob, SaveOutcome, TextForm,
     ACTIONS, ADD_COMMAND, ALL_STATUSES_ADDED, DESCRIPTION_PLACEHOLDER, DETAILS_TARGET, DETAILS_URL,
     GIT_HELP, PARAMS_HELP, REVIEW_FIELDS, RUN_HELP, RUN_PLACEHOLDER, RUN_SCRIPT, SCRIPT_READY, SCRIPT_TIMEOUT,
     STRATEGIES, TAGS_PLACEHOLDER, TRANSITIONS_HELP, ZEN_PROJECT_HELP,
@@ -128,6 +131,10 @@ pub(crate) enum Item {
     Actions,
     Text(Text),
     InitialStatus,
+    /// The Track in Linear checkbox (a project with a tracker only).
+    Tracked,
+    /// Its note's Move these N issues.
+    MoveIssues,
     Status(String),
     AddStatus,
     ManageStatuses,
@@ -195,7 +202,9 @@ impl Item {
     fn section(&self) -> Section {
         match self {
             Item::Back | Item::View | Item::Save | Item::Discard | Item::Actions => Section::Header,
-            Item::Text(Text::Name | Text::Description) | Item::InitialStatus => Section::Workflow,
+            Item::Text(Text::Name | Text::Description) | Item::InitialStatus | Item::Tracked | Item::MoveIssues => {
+                Section::Workflow
+            }
             Item::Text(Text::Tags(_)) | Item::Status(_) | Item::AddStatus | Item::ManageStatuses => Section::Statuses,
             Item::Transition(_)
             | Item::Action(..)
@@ -281,6 +290,8 @@ enum Act {
     MoveRun(usize, bool),
     MoveStatus(String, bool),
     MoveAction(usize, usize, bool),
+    /// Move these N issues.
+    MoveIssues,
     Leave(Leave),
     Save,
     Discard,
@@ -348,8 +359,11 @@ pub(crate) enum EditorAction {
 /// Background work the shell runs off the input loop
 /// ([`run_work`]), and hands back under the editor's ticket.
 pub(crate) enum EditorWork {
-    /// Read `project`'s workflow config (and its `git:` defaults).
+    /// Read `project`'s workflow config (and its `git:` defaults, and its
+    /// open issues for the Track note).
     Load { project: String },
+    /// Move these N issues, then read the board again.
+    Move(MoveJob),
     Save(SaveJob),
     Duplicate { base: WorkflowConfig, name: String, copy: String },
     Delete { base: WorkflowConfig, name: String },
@@ -357,7 +371,8 @@ pub(crate) enum EditorWork {
 
 /// What [`EditorWork`] did.
 pub(crate) enum EditorDone {
-    Loaded(Result<WorkflowConfig, String>, ProjectGit),
+    Loaded(Result<WorkflowConfig, String>, ProjectGit, Option<Vec<OpenIssue>>),
+    Moved(MoveTo, MoveOutcome, Option<Vec<OpenIssue>>),
     Saved(SaveOutcome),
     Duplicated(Result<WorkflowConfig, String>, String),
     Deleted(Result<(), String>),
@@ -371,12 +386,12 @@ pub(crate) fn run_work(work: EditorWork, read: &dyn Fn(&str) -> Result<WorkflowC
             let config = read(&project);
             // A test's shell has no SHELBI_HOME unless it set one: the
             // defaults, rather than the real ~/.shelbi.
-            let git = if cfg!(test) && std::env::var_os("SHELBI_HOME").is_none() {
-                ProjectGit::default()
-            } else {
-                ProjectGit::load(&project)
-            };
-            EditorDone::Loaded(config, git)
+            let git = if no_home() { ProjectGit::default() } else { ProjectGit::load(&project) };
+            EditorDone::Loaded(config, git, read_open_issues(&project))
+        }
+        EditorWork::Move(job) => {
+            let outcome = run_move(&job);
+            EditorDone::Moved(job.to, outcome, read_open_issues(&job.project))
         }
         EditorWork::Save(job) => {
             let store = Local { project: job.project().to_string() };
@@ -392,6 +407,20 @@ pub(crate) fn run_work(work: EditorWork, read: &dyn Fn(&str) -> Result<WorkflowC
             EditorDone::Deleted(run_delete(base, &name, &store))
         }
     }
+}
+
+/// A test's shell with no `SHELBI_HOME` of its own: nothing reads the real
+/// `~/.shelbi`.
+fn no_home() -> bool {
+    cfg!(test) && std::env::var_os("SHELBI_HOME").is_none()
+}
+
+/// `project`'s open issues, for the Track note (`None`: not read).
+fn read_open_issues(project: &str) -> Option<Vec<OpenIssue>> {
+    if no_home() {
+        return None;
+    }
+    open_issues(&shelbi_app::board::read_open_board(project))
 }
 
 /// What landing work asks of Settings.
@@ -418,6 +447,8 @@ pub(crate) struct WorkflowEditorPage {
     /// The editor's reads, and its save / duplicate / delete.
     load: Job<()>,
     job: Job<()>,
+    /// Move these N issues.
+    moves: Job<()>,
     pending: Option<(Ticket, EditorWork)>,
     /// What the text fields hold (possibly refused text), the open Run
     /// script's commands among them.
@@ -455,6 +486,7 @@ impl WorkflowEditorPage {
             load_error: None,
             load: Job::default(),
             job: Job::default(),
+            moves: Job::default(),
             pending: None,
             texts: TextForm::default(),
             details: None,
@@ -544,8 +576,11 @@ impl WorkflowEditorPage {
     /// Edit `state` from here on: every field shows it.
     fn show(&mut self, mut state: EditorState) {
         state.mode = self.state.as_ref().map_or(OPENS_ON, |s| s.mode);
-        if let Some(git) = self.state.as_ref().map(|s| s.project_git().clone()) {
-            state.set_project_git(git);
+        if let Some(old) = self.state.as_ref() {
+            state.set_project_git(old.project_git().clone());
+            if state.known_issues().is_none() {
+                state.set_open_issues(old.known_issues().map(<[OpenIssue]>::to_vec));
+            }
         }
         self.name = state.name().to_string();
         self.state = Some(state);
@@ -700,6 +735,12 @@ impl WorkflowEditorPage {
             return out;
         }
         out.extend([Item::Text(Text::Name), Item::Text(Text::Description), Item::InitialStatus]);
+        if state.tracker().is_some() {
+            out.push(Item::Tracked);
+            if state.move_label().is_some() {
+                out.push(Item::MoveIssues);
+            }
+        }
         for s in &state.workflow().statuses {
             out.push(Item::Status(s.id.clone()));
         }
@@ -765,6 +806,8 @@ impl WorkflowEditorPage {
             Item::Actions => Act::Actions,
             Item::Text(t) => Act::Type(t.clone()),
             Item::InitialStatus => Act::Pick(Pick::InitialStatus),
+            Item::Tracked => Act::Change(Change::Tracked(!self.state.as_ref().is_some_and(EditorState::tracked))),
+            Item::MoveIssues => Act::MoveIssues,
             Item::Status(id) => Act::StatusMenu(id.clone()),
             Item::AddStatus => Act::Pick(Pick::AddStatus),
             Item::ManageStatuses => Act::Leave(Leave::ManageStatuses),
@@ -878,6 +921,13 @@ impl WorkflowEditorPage {
                 if to < n {
                     self.change(Change::MoveAction { index: i, slot, to });
                     self.select_item(&Item::Action(i, to));
+                }
+            }
+            Act::MoveIssues => {
+                if let Some(job) = self.state.as_mut().and_then(EditorState::begin_move) {
+                    let ticket = self.moves.begin(Some(&self.project));
+                    self.pending = Some((ticket, EditorWork::Move(job)));
+                    return EditorAction::Work;
                 }
             }
             Act::Leave(leave) => return self.leave(leave),
@@ -1320,7 +1370,17 @@ impl WorkflowEditorPage {
     /// dropped: `None`.
     pub(crate) fn landed(&mut self, ticket: &Ticket, done: EditorDone) -> Option<Landed> {
         match done {
-            EditorDone::Loaded(config, git) => {
+            EditorDone::Moved(to, outcome, open) => {
+                if !self.moves.complete(ticket, Ok(())) {
+                    return None;
+                }
+                let state = self.state.as_mut()?;
+                state.moved(to, outcome);
+                state.set_open_issues(open);
+                self.clamp();
+                Some(Landed::Stay)
+            }
+            EditorDone::Loaded(config, git, open) => {
                 if !self.load.complete(ticket, Ok(())) {
                     return None;
                 }
@@ -1330,6 +1390,7 @@ impl WorkflowEditorPage {
                             let name = self.name.clone();
                             let mut state = EditorState::new(config, &name);
                             state.set_project_git(git);
+                            state.set_open_issues(open);
                             self.show(state);
                         }
                         Ok(_) => self.load_error = Some(format!("There is no workflow named {}.", self.name)),
@@ -1338,6 +1399,7 @@ impl WorkflowEditorPage {
                     return Some(Landed::Stay);
                 };
                 state.set_project_git(git);
+                state.set_open_issues(open);
                 // A draft with edits (or a save running) keeps them; its
                 // save will be refused should it overwrite a hand edit.
                 if state.is_dirty() || state.busy() {
@@ -2003,6 +2065,27 @@ impl WorkflowEditorPage {
         field_errors(&mut rows, Field::Name);
         field_errors(&mut rows, Field::Description);
         field_errors(&mut rows, Field::InitialStatus);
+        // Track in Linear (a project with a tracker only): the checkbox, what
+        // it means, and the note on issues living in the other place.
+        if let Some(tracker) = state.tracker() {
+            rows.push(Row::blank());
+            let tracked = state.tracked();
+            let text = format!("{}{}", if tracked { "[x] " } else { "[ ] " }, track_label(tracker));
+            let line = plain_line(&text, selected(&Item::Tracked), width, Style::default().fg(palette().white));
+            rows.push(Row { action: index(&Item::Tracked), ..Row::text(line) });
+            wrapped(&mut rows, &format!("      {}", track_help(tracker, tracked)), width, muted);
+            if let Some(note) = state.track_note() {
+                wrapped(&mut rows, &format!("      {note}"), width, muted);
+            }
+            if let Some(label) = state.move_label() {
+                let button = Button::secondary(&label).focused(on(&Item::MoveIssues)).enabled(!state.moving());
+                button_rows(&mut rows, &[(button, index(&Item::MoveIssues))], width, Align::Left);
+            }
+            if let Some(note) = state.move_note() {
+                wrapped(&mut rows, note, width, Style::default().fg(palette().green));
+            }
+            field_errors(&mut rows, Field::Tracked);
+        }
 
         // Statuses.
         rows.push(Row::blank());

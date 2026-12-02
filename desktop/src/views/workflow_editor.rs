@@ -14,7 +14,9 @@
 //! the Settings scaffold inside, a centered column 960 wide (wider than a
 //! page, for its tables) with no title (the titlebar holds the name), its
 //! sections 40 apart. Details (Name, Description, Initial status, a card of
-//! inline rows); Statuses, on the Settings table (a drag handle, the
+//! inline rows; on a project with a tracker, a Track in Linear switch whose
+//! row a note follows while open issues on the workflow live in the other
+//! place, with Move these N issues); Statuses, on the Settings table (a drag handle, the
 //! status, its Owner and Agent as quiet Selects, its Workspace tags as a
 //! quiet field, Remove on hover) with Manage statuses and Add status;
 //! Transitions, on the table too (From and To as quiet Selects, the actions
@@ -59,7 +61,7 @@ use std::sync::Arc;
 
 use gpui::{
     canvas, deferred, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, MouseDownEvent, Pixels, Point, ScrollHandle, SharedString, Stateful, Subscription, Window,
+    KeyDownEvent, MouseDownEvent, Pixels, Point, Role, ScrollHandle, SharedString, Stateful, Subscription, Window,
 };
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use shelbi_app::settings::workflows::{Edit, WorkflowsState};
@@ -78,7 +80,8 @@ use super::sidebar;
 use super::workflow_builder::ActionGhost;
 use super::workflow_builder_state::BuilderState;
 use super::workflow_editor_state::{
-    action_label, owner_label, run_delete, run_duplicate, run_save, strategy_label, zen_custom_help, Change,
+    action_label, open_issues, owner_label, run_delete, run_duplicate, run_move, run_save, strategy_label,
+    track_help, track_label, zen_custom_help, Change, OpenIssue,
     DetailsForm, EditorState, Field, GitForm, Leave, Mode, ReviewForm, ReviewMode, SaveJob, SaveOutcome, ScriptForm,
     TextForm, ACTIONS, ADD_COMMAND, ALL_STATUSES_ADDED, DESCRIPTION_PLACEHOLDER, DETAILS_TARGET, DETAILS_URL,
     PARAMS_HELP, REVIEW_FIELDS, RUN_HELP, RUN_PLACEHOLDER, RUN_SCRIPT, SCRIPT_READY, SCRIPT_TIMEOUT,
@@ -268,6 +271,8 @@ pub struct WorkflowEditor {
     /// The option lists' keyboard focus (Review mode, Zen settings).
     review_focus: FocusHandle,
     zen_focus: FocusHandle,
+    /// The Track in Linear switch's row.
+    track_focus: FocusHandle,
     /// The skeleton while the workflow loads.
     loading: Entity<Skeleton>,
     /// The Delete workflow confirm is up, and the button the keyboard is
@@ -423,6 +428,7 @@ impl WorkflowEditor {
             transitions_table,
             review_focus: cx.focus_handle(),
             zen_focus: cx.focus_handle(),
+            track_focus: cx.focus_handle(),
             loading: cx.new(Skeleton::new),
             confirm_delete: false,
             dialog_button: DialogFocus::Confirm,
@@ -463,8 +469,65 @@ impl WorkflowEditor {
                 .ok();
             })
             .detach();
+            editor.read_open_issues(cx);
         }
         editor
+    }
+
+    /// Read the board's open issues off the UI thread, for the Track note.
+    fn read_open_issues(&mut self, cx: &mut Context<Self>) {
+        let source = self.source.clone();
+        let read = cx.background_executor().spawn(async move { open_issues(&source.open_board()) });
+        cx.spawn(async move |this, cx| {
+            let open = read.await;
+            this.update(cx, |this, cx| {
+                if let Some(state) = this.state.as_mut() {
+                    state.set_open_issues(open);
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The board's open issues as `issues`, for a test or an offscreen
+    /// render (no board read).
+    #[cfg(any(test, feature = "visual-check"))]
+    pub fn set_open_issues(&mut self, issues: Vec<OpenIssue>, cx: &mut Context<Self>) {
+        if let Some(state) = self.state.as_mut() {
+            state.set_open_issues(Some(issues));
+        }
+        cx.notify();
+    }
+
+    /// Move these N issues: the shared move off the UI thread, then the
+    /// board read again so the note's count follows.
+    fn move_issues(&mut self, cx: &mut Context<Self>) {
+        let Some(job) = self.state.as_mut().and_then(EditorState::begin_move) else {
+            return;
+        };
+        let source = self.source.clone();
+        let work = cx.background_executor().spawn(async move {
+            let outcome = run_move(&job);
+            let open = if cfg!(test) { None } else { open_issues(&source.open_board()) };
+            (job.to, outcome, open)
+        });
+        cx.spawn(async move |this, cx| {
+            let (to, outcome, open) = work.await;
+            this.update(cx, |this, cx| {
+                if let Some(state) = this.state.as_mut() {
+                    state.moved(to, outcome);
+                    if open.is_some() {
+                        state.set_open_issues(open);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Read the workflow config off the UI thread and edit `name`.
@@ -489,9 +552,15 @@ impl WorkflowEditor {
     /// Edit `state` from here on: every field shows it.
     fn show(&mut self, state: EditorState, window: &mut Window, cx: &mut Context<Self>) {
         let git = self.state.as_ref().map(|s| s.project_git().clone());
+        let open = self.state.as_ref().and_then(|s| s.known_issues().map(<[OpenIssue]>::to_vec));
         self.state = Some(state);
         if let (Some(state), Some(git)) = (self.state.as_mut(), git) {
             state.set_project_git(git);
+        }
+        if let (Some(state), Some(open)) = (self.state.as_mut(), open) {
+            if state.known_issues().is_none() {
+                state.set_open_issues(Some(open));
+            }
         }
         self.details = None;
         self.script = None;
@@ -2006,8 +2075,67 @@ impl WorkflowEditor {
                     row_inline("workflow-initial-status", "Initial status", theme)
                         .control(self.initial_select.clone())
                         .error(state.error_at(&Field::InitialStatus)),
-                ),
+                )
+                .children(self.render_track(theme, window, cx)),
         )
+    }
+
+    /// Track in Linear (a project with a tracker only): the switch's row,
+    /// then, while open issues on the workflow live in the other place (or a
+    /// move ran), the note with Move these N issues.
+    fn render_track(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let state = self.state.as_ref()?;
+        let tracker = state.tracker()?;
+        let tracked = state.tracked();
+        let id = "workflow-tracked";
+        let label = track_label(tracker);
+        let switch = controls::settings_switch(id, tracked, self.track_focus.is_focused(window), Some(id.into()), theme);
+        let content = row_inline(format!("{id}-row"), label.clone(), theme)
+            .description(track_help(tracker, tracked))
+            .control(switch);
+        let this = cx.entity().downgrade();
+        let row = controls::toggle_row(id, &self.track_focus, false, content, move |window, cx| {
+            let _ = this.update(cx, |this, cx| this.change(Change::Tracked(!tracked), window, cx));
+        })
+        .role(Role::Switch)
+        .aria_label(SharedString::from(label))
+        .aria_selected(tracked);
+
+        let error = state.error_at(&Field::Tracked).map(str::to_string);
+        let text = error.clone().or_else(|| state.track_note()).or_else(|| state.move_note().map(str::to_string));
+        let button = state.move_label().map(|label| {
+            let id = "workflow-move-issues";
+            let kind = ButtonKind::Secondary;
+            let button = if state.moving() {
+                style::disabled_button(id, label, kind, ButtonSize::Small, theme)
+            } else {
+                style::button(id, label, kind, ButtonSize::Small, false, theme)
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.move_issues(cx)))
+            };
+            button.flex_none()
+        });
+        let note = (text.is_some() || button.is_some()).then(|| {
+            div()
+                .debug_selector(|| "workflow-tracked-note".into())
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(ROW_CONTROL_GAP))
+                .w_full()
+                .px(px(ROW_PAD_X))
+                .pb(px(ROW_PAD_Y))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .max_w(px(ROW_TEXT_MAX_W))
+                        .type_style(Type::Small)
+                        .text_color(if error.is_some() { theme.error } else { theme.muted })
+                        .children(text),
+                )
+                .children(button.map(|b| b.ml_auto()))
+        });
+        Some(div().flex().flex_col().w_full().child(row).children(note).into_any_element())
     }
 
     /// The Statuses section: its head (the count, Manage statuses, Add

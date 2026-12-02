@@ -141,6 +141,7 @@ fn the_index_shows_counts_default_and_usage() {
                 statuses: 5,
                 transitions: shelbi_core::subtask_workflow().transitions.unwrap().len(),
                 is_default: false,
+                tracked: true,
             },
             WorkflowSummary {
                 name: "task".into(),
@@ -148,6 +149,7 @@ fn the_index_shows_counts_default_and_usage() {
                 statuses: 6,
                 transitions: 4,
                 is_default: true,
+                tracked: true,
             },
         ]
     );

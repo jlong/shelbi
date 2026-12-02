@@ -103,6 +103,11 @@
 //! `prereq-checking`, `-missing`, `-fresh-mac`, `-locate`, `-ready` and
 //! `-skip` are the startup requirements check's screens before those;
 //! `SHELBI_VISUAL_ONLY=prereqs`.
+//! `state-workflows-tracked`, `state-workflow-form-tracked` and
+//! `state-issues-tracked{,-github}` are a tracker connected
+//! (`Plans/tracker-per-workflow.md` D3, D16): the workflows list's Linear
+//! column, the editor's Track in Linear switch with its note, and the board's
+//! tracked cards (`SHELBI_VISUAL_ONLY=tracked`, with the issues frames).
 //! `state-settings-narrow-<page>` is every Settings page in a 940pt window
 //! (`SHELBI_VISUAL_ONLY=settings-narrow`), saved at that width; Terminal's
 //! states are there too (`state-settings-narrow-terminal-scrolled`,
@@ -3206,6 +3211,7 @@ impl Run {
         if editors {
             self.workflow_builder();
             self.workflow_form();
+            self.workflows_tracked();
         }
         let _ = std::fs::remove_dir_all(&workflows);
         if !had_agents {
@@ -3843,6 +3849,51 @@ impl Run {
         });
         self.save(handle, "state-workflow-form-delete-confirm");
         self.height = HEIGHT;
+    }
+
+    /// The fixture project with Linear connected and Subtask untracked
+    /// (`Plans/tracker-per-workflow.md` [D3], checked by eye): the list's
+    /// Linear column (`state-workflows-tracked`) and the editor's Track in
+    /// Linear switch, off, with the note on Subtask's two open issues still
+    /// in Linear and Move these 2 issues (`state-workflow-form-tracked`).
+    fn workflows_tracked(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        use crate::views::workflow_editor_state::{Mode, OpenIssue};
+        let yaml_path = shelbi_state::projects_dir().unwrap().join(format!("{PROJECT}.yaml"));
+        let yaml = std::fs::read_to_string(&yaml_path).expect("the project's YAML");
+        std::fs::write(&yaml_path, format!("{yaml}issue_tracker:\n  backend: linear\n  linear:\n    team: ENG\n")).unwrap();
+        let subtask_path = shelbi_state::workflows_dir(PROJECT).unwrap().join("subtask.yaml");
+        let subtask = std::fs::read_to_string(&subtask_path).expect("the fixture's subtask");
+        std::fs::write(&subtask_path, subtask.replacen("statuses:\n", "tracked: false\nstatuses:\n", 1)).unwrap();
+
+        let handle = self.open();
+        handle
+            .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(SettingsPage::Workflows, window, cx))
+            .unwrap();
+        self.settle(handle);
+        self.save(handle, "state-workflows-tracked");
+
+        let handle = self.open_workflow_editor("subtask");
+        fn linear(n: u32) -> OpenIssue {
+            OpenIssue {
+                id: format!("eng-{n}"),
+                workflow: "subtask".into(),
+                status: "todo".into(),
+                home: shelbi_state::IssueHome::Tracker {
+                    backend: shelbi_core::IssueTrackerBackend::Linear,
+                    identifier: Some(format!("ENG-{n}")),
+                    url: None,
+                },
+            }
+        }
+        self.edit_workflow(handle, &|e, window, cx| {
+            e.show_mode(Mode::Form, window, cx);
+            e.set_open_issues(vec![linear(482), linear(490)], cx);
+        });
+        self.save(handle, "state-workflow-form-tracked");
+
+        std::fs::write(&yaml_path, yaml).unwrap();
+        std::fs::write(&subtask_path, subtask).unwrap();
     }
 
     /// A fresh window with Settings ▸ Workflows' workflow `name` open in the
@@ -5553,6 +5604,17 @@ impl Run {
             return;
         }
 
+        // A tracker connected: the workflows list's column, the editor's
+        // Track switch and the board's tracked cards (tpw-ui).
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "tracked") {
+            let workflows = shelbi_state::workflows_dir(PROJECT).expect("the workflows directory");
+            crate::views::workflows_state::fixture::write(workflows.parent().expect("the project directory"));
+            self.workflows_tracked();
+            let _ = std::fs::remove_dir_all(&workflows);
+            self.issues();
+            return;
+        }
+
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "about") {
             self.about_windows();
             return;
@@ -6279,6 +6341,37 @@ impl Run {
         if let (Some(board), _, _) = self.views(handle) {
             board.update(&mut self.cx, |v, cx| {
                 v.state_mut().mode = crate::views::board_state::Mode::Board;
+                cx.notify();
+            });
+        }
+
+        // Tracked cards (`Plans/tracker-per-workflow.md` [D16], U5, checked
+        // by eye): the board's issues as Linear's (and, for the frame, two as
+        // GitHub's) carry the tracker's mark and identifier; every fourth
+        // stays local, drawn as before. Then the plain read again.
+        for (screen, github) in [("state-issues-tracked", false), ("state-issues-tracked-github", true)] {
+            if let (Some(board), _, _) = self.views(handle) {
+                board.update(&mut self.cx, |v, cx| {
+                    let mut read = shelbi_app::board::read_open_board(PROJECT);
+                    if let shelbi_app::board::BoardOutcome::Warm { base_tasks, .. } = &mut read.board {
+                        for (n, tf) in base_tasks.iter_mut().enumerate().filter(|(n, _)| n % 4 != 3) {
+                            let (backend, identifier) = if github {
+                                (shelbi_core::IssueTrackerBackend::Github, format!("#{}", 120 + n))
+                            } else {
+                                (shelbi_core::IssueTrackerBackend::Linear, format!("ENG-{}", 470 + n))
+                            };
+                            tf.home = shelbi_state::IssueHome::Tracker { backend, identifier: Some(identifier), url: None };
+                        }
+                    }
+                    v.state_mut().apply_reads(Some(read), None);
+                    cx.notify();
+                });
+            }
+            self.capture(handle, screen);
+        }
+        if let (Some(board), _, _) = self.views(handle) {
+            board.update(&mut self.cx, |v, cx| {
+                v.state_mut().apply_reads(Some(shelbi_app::board::read_open_board(PROJECT)), None);
                 cx.notify();
             });
         }

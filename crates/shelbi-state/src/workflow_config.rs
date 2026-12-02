@@ -219,6 +219,8 @@ pub struct WorkflowSummary {
     pub statuses: usize,
     pub transitions: usize,
     pub is_default: bool,
+    /// Whether new issues on it go to the project's tracker (`tracked:`).
+    pub tracked: bool,
 }
 
 /// One row of the index's status table.
@@ -644,6 +646,7 @@ impl WorkflowConfig {
                 statuses: w.statuses.len(),
                 transitions: w.transitions.as_ref().map_or(0, Vec::len),
                 is_default: w.name == self.default_workflow,
+                tracked: w.tracked,
             })
             .collect()
     }

@@ -41,18 +41,25 @@
 //!   the Actions row (`run` runs after the git actions). The row shows it
 //!   while the transition sets any of the three ([`EditorState::has_script`]),
 //!   the add menu offers it otherwise; Remove clears all three.
+//! - **Track in Linear** (or GitHub) is `tracked:` (`Plans/tracker-per-workflow.md`
+//!   [D3]): on is the default and no key, off writes `tracked: false`. It
+//!   shows only on a project with a tracker. It decides where *new* issues on
+//!   the workflow go; flipping it moves nothing ([D10]). Under it, a note
+//!   counts the workflow's open issues that live in the other place, with
+//!   **Move these N issues** ([`EditorState::begin_move`], U2).
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use shelbi_core::{
-    GitConfig, MergeStrategy, Owner, ProjectStatus, ReviewServe, Transition, TransitionAction, Workflow,
-    WorkflowStatus,
+    GitConfig, IssueTrackerBackend, MergeStrategy, Owner, ProjectStatus, ReviewServe, StatusCategory, Transition,
+    TransitionAction, Workflow, WorkflowStatus,
 };
 use shelbi_state::workflow_config::{ConfigError, Saved, WorkflowConfig};
+use shelbi_state::IssueHome;
 
 use super::store::{save_workflows, ConfigStore};
-use super::workflows::sentence;
+use super::workflows::{sentence, tracker_title};
 use super::LeaveGuard;
 
 /// The editor's copy, shared by both clients.
@@ -80,6 +87,46 @@ pub const ZEN_PROJECT_HELP: &str = "Inherit checks, CI timeout, and protected pa
 pub fn zen_custom_help(what: &str) -> String {
     format!("This workflow sets its own {what} in its YAML file.")
 }
+
+/// The Track switch's label: `Track in Linear`, named for the tracker.
+pub fn track_label(tracker: &str) -> String {
+    format!("Track in {tracker}")
+}
+
+/// What the Track switch's setting means, on and off.
+pub fn track_help(tracker: &str, tracked: bool) -> String {
+    if tracked {
+        format!("New issues on this workflow are created in {tracker}.")
+    } else {
+        let others = match tracker {
+            "GitHub" => "GitHub repository".to_string(),
+            "Jira" => "Jira project".to_string(),
+            other => format!("{other} team"),
+        };
+        format!("New issues on this workflow stay on Shelbi’s board. Nobody else on the {others} sees them.")
+    }
+}
+
+/// The note under the Track switch: how many open issues on the workflow
+/// live in the other place than the setting says (`tracked`: they're local;
+/// not: they're in the tracker).
+pub fn mismatch_note(tracker: &str, tracked: bool, count: usize) -> String {
+    let (issues, are) = if count == 1 { ("issue", "is") } else { ("issues", "are") };
+    let place = if tracked { "local".to_string() } else { format!("in {tracker}") };
+    format!("{count} open {issues} on this workflow {are} {place}.")
+}
+
+/// The note's button.
+pub fn move_button(count: usize) -> String {
+    if count == 1 {
+        "Move this issue".to_string()
+    } else {
+        format!("Move these {count} issues")
+    }
+}
+
+/// The note's button while the move runs.
+pub const MOVING: &str = "Moving…";
 
 /// A Details field's label and placeholder, in the panel's order.
 pub const DETAILS_TARGET: (&str, &str) = ("Target branch", "The workflow’s base branch");
@@ -185,6 +232,8 @@ pub enum Field {
     Review,
     Zen,
     RequiredParams,
+    /// The Track switch and its note (a move that failed).
+    Tracked,
     /// The titlebar: a save, a duplicate or a delete that failed.
     Save,
 }
@@ -429,6 +478,8 @@ pub enum Change {
     RequiredParams(String),
     /// Drop the workflow's `zen:` override.
     InheritZen,
+    /// The Track switch: whether new issues go to the tracker (`tracked:`).
+    Tracked(bool),
     SetDefault,
 }
 
@@ -459,6 +510,7 @@ impl Change {
             Change::ReviewMode(_) | Change::Review(_) => Field::Review,
             Change::RequiredParams(_) => Field::RequiredParams,
             Change::InheritZen => Field::Zen,
+            Change::Tracked(_) => Field::Tracked,
         }
     }
 }
@@ -526,6 +578,104 @@ pub fn run_delete(base: WorkflowConfig, name: &str, store: &dyn ConfigStore) -> 
         .map_err(|e| message(&e))
 }
 
+/// One open issue as the Track note counts it: its id, its workflow (its own,
+/// else the project's default), its status and where it lives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenIssue {
+    pub id: String,
+    pub workflow: String,
+    pub status: String,
+    pub home: IssueHome,
+}
+
+/// The open issues on `read`'s board, for the Track note; `None` while the
+/// board isn't loaded (cold, or the read failed): the note doesn't show
+/// rather than count nothing.
+pub fn open_issues(read: &crate::board::BoardRead) -> Option<Vec<OpenIssue>> {
+    let crate::board::BoardOutcome::Warm { base_tasks, .. } = &read.board else {
+        return None;
+    };
+    let default = read
+        .project
+        .as_ref()
+        .map_or(shelbi_core::DEFAULT_WORKFLOW_NAME, |p| p.default_workflow_name.as_str());
+    Some(
+        base_tasks
+            .iter()
+            .map(|tf| OpenIssue {
+                id: tf.task.id.clone(),
+                workflow: tf.task.workflow.clone().unwrap_or_else(|| default.to_string()),
+                status: tf.task.column.as_str().to_string(),
+                home: tf.home.clone(),
+            })
+            .collect(),
+    )
+}
+
+/// Where Move these N issues sends them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MoveTo {
+    /// Onto Shelbi's own board (the switch is off).
+    Local,
+    /// Into the tracker (the switch is on).
+    Tracker,
+}
+
+/// A bulk move to run off the UI thread ([`run_move`]): the workflow's
+/// open issues that live in the other place than its setting says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveJob {
+    pub project: String,
+    pub workflow: String,
+    pub to: MoveTo,
+    pub ids: Vec<String>,
+}
+
+/// What a bulk move did: the ids it moved, and those it skipped with why
+/// (an active issue: a worker is on it).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MovedIssues {
+    pub moved: Vec<String>,
+    pub skipped: Vec<(String, String)>,
+}
+
+/// A bulk move's result, or why it failed.
+pub type MoveOutcome = Result<MovedIssues, String>;
+
+/// What [`run_move`] says until the per-issue move exists.
+pub const MOVE_NOT_BUILT: &str = "Moving issues between the tracker and Shelbi’s board isn’t available yet.";
+
+/// Run a bulk move, off the UI thread.
+///
+/// A stub: the move itself (the core of `shelbi workflow move-issues`, the
+/// per-issue move run over each issue in turn, skipping active ones) lands
+/// with `tpw-move` (`Plans/tracker-per-workflow.md` U2), which fills this in
+/// (and routes a far project's move through its hub). Until then it moves
+/// nothing and says so.
+pub fn run_move(job: &MoveJob) -> MoveOutcome {
+    let _ = job;
+    Err(MOVE_NOT_BUILT.to_string())
+}
+
+/// The note a finished move leaves under the switch.
+pub fn moved_note(tracker: &str, to: MoveTo, report: &MovedIssues) -> String {
+    let n = report.moved.len();
+    let place = match to {
+        MoveTo::Local => "Shelbi’s board".to_string(),
+        MoveTo::Tracker => tracker.to_string(),
+    };
+    let mut note = match n {
+        0 => "Moved no issues.".to_string(),
+        1 => format!("Moved 1 issue to {place}."),
+        n => format!("Moved {n} issues to {place}."),
+    };
+    for (id, why) in &report.skipped {
+        let why = sentence(why.trim().trim_end_matches('.'));
+        note.push_str(&format!(" Skipped {id}: {why}."));
+    }
+    note
+}
+
 fn message(e: &ConfigError) -> String {
     match e {
         ConfigError::Conflict(_) | ConfigError::ChangedOn { .. } => {
@@ -563,6 +713,13 @@ pub struct EditorState {
     busy: bool,
     /// The files changed on disk under the last save: Discard reloads.
     stale: bool,
+    /// The board's open issues, once read ([`EditorState::set_open_issues`]):
+    /// the Track note counts those on this workflow.
+    open: Option<Vec<OpenIssue>>,
+    /// A bulk move is running.
+    moving: bool,
+    /// What the last bulk move did.
+    move_note: Option<String>,
 }
 
 impl EditorState {
@@ -584,6 +741,9 @@ impl EditorState {
             guard: LeaveGuard::default(),
             busy: false,
             stale: false,
+            open: None,
+            moving: false,
+            move_note: None,
         }
     }
 
@@ -807,6 +967,119 @@ impl EditorState {
     }
 
     // -----------------------------------------------------------------------
+    // Track in the tracker
+
+    /// The connected tracker's name (`Linear`, `GitHub`), or `None` on a
+    /// project with only Shelbi's board: the Track switch doesn't show.
+    pub fn tracker(&self) -> Option<&'static str> {
+        tracker_title(self.draft.issue_tracker().backend)
+    }
+
+    /// The connected tracker's backend, when there is one.
+    pub fn tracker_backend(&self) -> Option<IssueTrackerBackend> {
+        let backend = self.draft.issue_tracker().backend;
+        tracker_title(backend).map(|_| backend)
+    }
+
+    /// The draft's `tracked:` setting.
+    pub fn tracked(&self) -> bool {
+        self.workflow().tracked
+    }
+
+    /// The board's open issues, read off the UI thread ([`open_issues`]);
+    /// `None` hides the note.
+    pub fn set_open_issues(&mut self, open: Option<Vec<OpenIssue>>) {
+        self.open = open;
+    }
+
+    /// The board's open issues as last read (`None` before the first read).
+    pub fn known_issues(&self) -> Option<&[OpenIssue]> {
+        self.open.as_deref()
+    }
+
+    /// The workflow's open issues that live in the other place than the
+    /// draft's setting says: local ones while it's on, tracker ones while it's
+    /// off. Empty without a tracker or before the board is read.
+    pub fn mismatched(&self) -> Vec<&OpenIssue> {
+        let (Some(_), Some(open)) = (self.tracker(), self.open.as_ref()) else {
+            return Vec::new();
+        };
+        let tracked = self.tracked();
+        let closed = |status: &str| {
+            self.draft
+                .status(status)
+                .is_some_and(|s| matches!(s.category, StatusCategory::Done | StatusCategory::Archived))
+        };
+        open.iter()
+            .filter(|i| i.workflow == self.name && i.home.is_local() == tracked && !closed(&i.status))
+            .collect()
+    }
+
+    /// The note under the switch, while any of the workflow's open issues
+    /// live in the other place ([`mismatch_note`]).
+    pub fn track_note(&self) -> Option<String> {
+        let tracker = self.tracker()?;
+        let n = self.mismatched().len();
+        (n > 0).then(|| mismatch_note(tracker, self.tracked(), n))
+    }
+
+    /// The note's button: Move these N issues, or Moving… while one runs.
+    /// `None` when the note doesn't show.
+    pub fn move_label(&self) -> Option<String> {
+        if self.moving {
+            return Some(MOVING.to_string());
+        }
+        self.track_note()?;
+        Some(move_button(self.mismatched().len()))
+    }
+
+    pub fn moving(&self) -> bool {
+        self.moving
+    }
+
+    /// What the last bulk move did, until the next one starts.
+    pub fn move_note(&self) -> Option<&str> {
+        self.move_note.as_deref()
+    }
+
+    /// Start Move these N issues: the mismatched issues, to where the draft's
+    /// setting says. `None` while one runs or when there's nothing to move.
+    /// It never runs without this explicit action: flipping the switch alone
+    /// moves nothing (`Plans/tracker-per-workflow.md` [D10]).
+    pub fn begin_move(&mut self) -> Option<MoveJob> {
+        if self.moving {
+            return None;
+        }
+        let ids: Vec<String> = self.mismatched().iter().map(|i| i.id.clone()).collect();
+        if ids.is_empty() {
+            return None;
+        }
+        self.clear_error(&Field::Tracked);
+        self.move_note = None;
+        self.moving = true;
+        Some(MoveJob {
+            project: self.base.project().to_string(),
+            workflow: self.name.clone(),
+            to: if self.tracked() { MoveTo::Tracker } else { MoveTo::Local },
+            ids,
+        })
+    }
+
+    /// A bulk move landed: its note, or its error at the switch. The client
+    /// reads the board again ([`EditorState::set_open_issues`]) so the count
+    /// follows.
+    pub fn moved(&mut self, to: MoveTo, outcome: MoveOutcome) {
+        self.moving = false;
+        match outcome {
+            Ok(report) => {
+                let tracker = self.tracker().unwrap_or("the tracker");
+                self.move_note = Some(moved_note(tracker, to, &report));
+            }
+            Err(e) => self.set_error(Field::Tracked, sentence(&e)),
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Editing
 
     /// Make `change` to the draft. A refusal leaves the draft as it was
@@ -901,6 +1174,7 @@ impl EditorState {
             }
             Change::RequiredParams(text) => c.set_required_params(w, split_list(text)),
             Change::InheritZen => c.update_workflow(w, |wf| wf.zen = None),
+            Change::Tracked(tracked) => c.set_tracked(w, *tracked),
             Change::SetDefault => c.set_default_workflow(w),
         };
         made.map_err(|e| message(&e))
@@ -1111,9 +1385,14 @@ impl EditorState {
     fn reset(&mut self, config: WorkflowConfig, name: &str) {
         let mode = self.mode;
         let git = std::mem::take(&mut self.project_git);
+        let open = self.open.take();
+        let (moving, move_note) = (self.moving, self.move_note.take());
         *self = EditorState::new(config, name);
         self.mode = mode;
         self.project_git = git;
+        self.open = open;
+        self.moving = moving;
+        self.move_note = move_note;
     }
 
     /// Put the loaded model back. Returns whether the files must be read

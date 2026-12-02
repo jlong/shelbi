@@ -482,3 +482,42 @@ fn an_unmanaged_catalog_has_no_banner_and_no_sync() {
     assert!(!state.begin_sync());
     drop(home);
 }
+
+/// The list's tracker column (`Plans/tracker-per-workflow.md` [D3]): named
+/// for the tracker, absent without one; each row's `tracked` setting.
+#[test]
+fn the_tracker_column_is_named_for_the_tracker_and_absent_without_one() {
+    let home = Home::new("tracked");
+    assert_eq!(loaded().tracker(), None);
+
+    fixture::write_linear_project(&shelbi_state::projects_dir().unwrap(), PROJECT);
+    let sub = std::fs::read_to_string(home.workflows().join("subtask.yaml")).unwrap();
+    std::fs::write(home.workflows().join("subtask.yaml"), sub.replace("statuses:\n", "tracked: false\nstatuses:\n"))
+        .unwrap();
+    let state = loaded();
+    assert_eq!(state.tracker(), Some("Linear"));
+    let tracked: Vec<(String, &str)> = state
+        .workflows()
+        .into_iter()
+        .map(|w| (w.name, shelbi_app::settings::workflows::tracked_label(w.tracked)))
+        .collect();
+    assert_eq!(tracked, vec![("task".to_string(), "Tracked"), ("subtask".to_string(), "Local")]);
+    assert_eq!(
+        shelbi_app::settings::workflows::tracker_title(shelbi_core::IssueTrackerBackend::Github),
+        Some("GitHub")
+    );
+}
+
+/// The Track note's input: the board's open issues with their workflow and
+/// home, read as the board reads them.
+#[test]
+fn open_issues_carry_their_workflow_and_home() {
+    let _home = Home::new("open-issues");
+    save_issue("lab", "subtask", shelbi_core::Column::todo());
+    let read = shelbi_app::board::read_open_board(PROJECT);
+    let open = shelbi_app::settings::workflow_editor::open_issues(&read).expect("a warm board");
+    let lab = open.iter().find(|i| i.id == "lab").expect("the issue");
+    assert_eq!(lab.workflow, "subtask");
+    assert_eq!(lab.status, "todo");
+    assert!(lab.home.is_local());
+}

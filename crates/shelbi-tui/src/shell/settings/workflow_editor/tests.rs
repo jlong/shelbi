@@ -733,3 +733,83 @@ fn renders_without_panicking_at_tiny_sizes() {
 }
 
 mod builder;
+
+/// Track in Linear (`Plans/tracker-per-workflow.md` [D3]): a checkbox on a
+/// project with a tracker only, named for it; Enter flips it and Save writes
+/// `tracked: false` (and removes the key when it's back on).
+#[test]
+fn the_track_checkbox_shows_with_a_tracker_and_saves_the_setting() {
+    let _home = Home::new("ed-track");
+    let ed = editor("subtask");
+    assert!(!ed.items().contains(&Item::Tracked), "no tracker: no checkbox");
+    let text = rows_text(&ed);
+    assert!(!text.contains("Track in"), "{text}");
+
+    shelbi_app::settings::workflows::fixture::write_linear_project(&shelbi_state::projects_dir().unwrap(), PROJECT);
+    let mut ed = editor("subtask");
+    let text = rows_text(&ed);
+    assert!(text.contains("[x] Track in Linear"), "{text}");
+    assert!(text.contains("New issues on this workflow are created in Linear."), "{text}");
+
+    go(&mut ed, Item::Tracked);
+    press(&mut ed, key(KeyCode::Enter));
+    let text = rows_text(&ed);
+    assert!(text.contains("[ ] Track in Linear"), "{text}");
+    assert!(text.contains("Nobody else on the Linear team sees them."), "{text}");
+    press(&mut ed, ctrl('s'));
+    drain(&mut ed);
+    assert!(!on_disk("subtask").tracked);
+    let yaml = std::fs::read_to_string(shelbi_state::project_dir(PROJECT).unwrap().join("workflows/subtask.yaml")).unwrap();
+    assert!(yaml.contains("\ntracked: false\n"), "{yaml}");
+
+    go(&mut ed, Item::Tracked);
+    press(&mut ed, key(KeyCode::Enter));
+    press(&mut ed, ctrl('s'));
+    drain(&mut ed);
+    assert!(on_disk("subtask").tracked);
+    let yaml = std::fs::read_to_string(shelbi_state::project_dir(PROJECT).unwrap().join("workflows/subtask.yaml")).unwrap();
+    assert!(!yaml.contains("tracked"), "{yaml}");
+}
+
+/// The note counts the workflow's open issues living in the other place, and
+/// Move these N issues runs the shared move (a stub until tpw-move: it says
+/// so at the checkbox).
+#[test]
+fn the_track_note_offers_to_move_the_issues() {
+    let _home = Home::new("ed-track-move");
+    shelbi_app::settings::workflows::fixture::write_linear_project(&shelbi_state::projects_dir().unwrap(), PROJECT);
+    let mut ed = editor("task");
+    let tracked = |id: &str| shelbi_app::settings::workflow_editor::OpenIssue {
+        id: id.into(),
+        workflow: "task".into(),
+        status: "todo".into(),
+        home: shelbi_state::IssueHome::Tracker {
+            backend: shelbi_core::IssueTrackerBackend::Linear,
+            identifier: Some(id.to_uppercase()),
+            url: None,
+        },
+    };
+    ed.state.as_mut().unwrap().set_open_issues(Some(vec![tracked("eng-1"), tracked("eng-2")]));
+    assert!(!ed.items().contains(&Item::MoveIssues), "on: nothing out of place");
+    go(&mut ed, Item::Tracked);
+    press(&mut ed, key(KeyCode::Enter));
+    let text = rows_text(&ed);
+    assert!(text.contains("2 open issues on this workflow are in Linear."), "{text}");
+    assert!(text.contains("Move these 2 issues"), "{text}");
+
+    go(&mut ed, Item::MoveIssues);
+    assert_eq!(press(&mut ed, key(KeyCode::Enter)), EditorAction::Work);
+    assert!(ed.state().unwrap().moving());
+    drain(&mut ed);
+    assert!(!ed.state().unwrap().moving());
+    let text = rows_text(&ed);
+    assert!(text.contains("isn’t available yet"), "{text}");
+}
+
+fn rows_text(ed: &WorkflowEditorPage) -> String {
+    ed.rows(100)
+        .into_iter()
+        .map(|r| r.line.spans.iter().map(|s| s.content.to_string()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
