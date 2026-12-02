@@ -1228,6 +1228,47 @@ mod tests {
     }
 
     #[test]
+    fn every_read_path_says_a_file_system_issue_is_local() {
+        let _g = TEST_LOCK.lock().unwrap();
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        let store = FileSystemStore::new("p");
+        store.add(spec("a", Column::todo())).unwrap();
+        store.add(spec("b", Column::done())).unwrap();
+
+        let reads: Vec<(&str, Vec<IssueFile>)> = vec![
+            ("list", store.list().unwrap()),
+            ("list_open", store.list_open().unwrap()),
+            ("list_closed", store.list_closed().unwrap()),
+            ("list_in_status", store.list_in_status(&Column::todo()).unwrap()),
+            ("list_state", store.list_state().unwrap().into_issues()),
+            ("get", store.get("a").unwrap().into_iter().collect()),
+            ("fetch_many", store.fetch_many(&["a", "b"]).unwrap()),
+            ("fetch_many_partial", store.fetch_many_partial(&["a"]).unwrap().0),
+            ("closed_page", store.closed_page(None).unwrap().issues),
+        ];
+        for (path, read) in reads {
+            assert!(!read.is_empty(), "{path}");
+            for tf in read {
+                assert_eq!(tf.home, crate::IssueHome::Local, "{path}: {}", tf.task.id);
+            }
+        }
+        let long_ago = Cursor::at(chrono::Utc::now() - chrono::Duration::hours(1));
+        let (changes, _) = store.poll_changes(&long_ago).unwrap();
+        let upserted: Vec<IssueFile> = changes
+            .into_iter()
+            .filter_map(|c| match c {
+                IssueChange::Upserted(tf) => Some(*tf),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(upserted.len(), 2, "poll_changes reports both");
+        assert!(upserted.iter().all(|tf| tf.home.is_local()), "poll_changes");
+
+        std::env::remove_var("SHELBI_HOME");
+    }
+
+    #[test]
     fn add_rejects_duplicate_id() {
         let _g = TEST_LOCK.lock().unwrap();
         let home = fresh_home();

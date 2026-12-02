@@ -1196,6 +1196,7 @@ mod tests {
                 task,
                 body: "Body".into(),
                 tracker_assignees: Vec::new(),
+                home: shelbi_state::IssueHome::Local,
             }],
             &statuses,
             rules,

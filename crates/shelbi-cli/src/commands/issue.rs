@@ -10,7 +10,7 @@
 //! callers can treat `priority` as a stable position index.
 
 use anyhow::{anyhow, bail, Context, Result};
-use clap::{Args as ClapArgs, Subcommand};
+use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 use shelbi_state::IssueStore;
 use shelbi_core::{
     default_workflow, Column, Issue, IssueTrackerBackend, Owner, StatusCategory, Workflow,
@@ -41,6 +41,10 @@ pub enum IssueCmd {
         /// the project sets none). Composes with `--column` and `--ready`.
         #[arg(long, value_name = "NAME")]
         workflow: Option<String>,
+        /// How to print: `text` (the board, by status) or `json` (one array of
+        /// issues in board order, each with its `home`, for agents and scripts).
+        #[arg(long, value_enum, default_value_t = ListFormat::Text)]
+        format: ListFormat,
     },
     /// Print an issue's frontmatter + body, plus the resolved status of each
     /// `depends_on` entry.
@@ -373,7 +377,8 @@ pub fn run(project_opt: Option<String>, cmd: IssueCmd) -> Result<()> {
             status,
             ready,
             workflow,
-        } => list(&project, status.as_deref(), ready, workflow.as_deref()),
+            format,
+        } => list(&project, status.as_deref(), ready, workflow.as_deref(), format),
         IssueCmd::Show { id } => show(&project, &id),
         IssueCmd::Depends(args) => depends(&project, args),
         IssueCmd::Move {
@@ -638,7 +643,57 @@ fn read_piped_stdin() -> Result<Option<String>> {
 /// column with counts and owner badges. Extracted so the bootstrap
 /// snapshot doesn't fork a second copy of the render code.
 pub(crate) fn print_board(project: &str) -> Result<()> {
-    list(project, None, false, None)
+    list(project, None, false, None, ListFormat::Text)
+}
+
+/// How `issue list` prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ListFormat {
+    /// The board, column by column.
+    Text,
+    /// One JSON array of issues in board order.
+    Json,
+}
+
+/// One issue as `issue list --format json` prints it.
+#[derive(Debug, serde::Serialize)]
+struct ListedIssue<'a> {
+    id: &'a str,
+    title: &'a str,
+    status: &'a str,
+    priority: u32,
+    /// The resolved workflow name (the project default when the issue names
+    /// none).
+    workflow: String,
+    /// The workspace the issue is assigned to.
+    assigned_to: Option<&'a str>,
+    depends_on: &'a [String],
+    blocked: bool,
+    /// Where the issue lives: `{"kind":"local"}`, or `{"kind":"tracker",
+    /// "backend":"linear","identifier":"ENG-482","url":"…"}`.
+    home: &'a shelbi_state::IssueHome,
+}
+
+fn render_json_list(
+    issues: &[&shelbi_state::IssueFile],
+    workflow_name: impl Fn(&Issue) -> String,
+    blocked: impl Fn(&Issue) -> bool,
+) -> Result<String> {
+    let rows: Vec<ListedIssue<'_>> = issues
+        .iter()
+        .map(|tf| ListedIssue {
+            id: &tf.task.id,
+            title: &tf.task.title,
+            status: tf.task.column.as_str(),
+            priority: tf.task.priority,
+            workflow: workflow_name(&tf.task),
+            assigned_to: tf.task.assigned_to.as_deref(),
+            depends_on: &tf.task.depends_on,
+            blocked: blocked(&tf.task),
+            home: &tf.home,
+        })
+        .collect();
+    Ok(serde_json::to_string_pretty(&rows)?)
 }
 
 fn list(
@@ -646,19 +701,21 @@ fn list(
     status_filter: Option<&str>,
     ready: bool,
     workflow_filter: Option<&str>,
+    format: ListFormat,
 ) -> Result<()> {
     let project_yaml = shelbi_state::load_project(project).ok();
     // String-compare against the project-aware resolver so a filter of the
     // configured default matches issues with no `workflow:` field.
+    let workflow_name = |issue: &Issue| -> String {
+        project_yaml
+            .as_ref()
+            .map(|p| shelbi_state::resolve_task_workflow_name(p, issue))
+            .unwrap_or_else(|| issue.workflow_or_default())
+            .to_string()
+    };
     let matches_workflow = |issue: &Issue| -> bool {
         match workflow_filter {
-            Some(name) => {
-                project_yaml
-                    .as_ref()
-                    .map(|p| shelbi_state::resolve_task_workflow_name(p, issue))
-                    .unwrap_or_else(|| issue.workflow_or_default())
-                    == name
-            }
+            Some(name) => workflow_name(issue) == name,
             None => true,
         }
     };
@@ -688,6 +745,12 @@ fn list(
     if ready {
         let mut ready_tasks = shelbi_state::list_ready(project).map_err(|e| anyhow!(e))?;
         ready_tasks.retain(|tf| matches_workflow(&tf.task));
+        if format == ListFormat::Json {
+            // Every ready issue is unblocked by definition.
+            let refs: Vec<_> = ready_tasks.iter().collect();
+            println!("{}", render_json_list(&refs, workflow_name, |_| false)?);
+            return Ok(());
+        }
         if ready_tasks.is_empty() {
             println!("(no ready todo items)");
             return Ok(());
@@ -726,7 +789,7 @@ fn list(
             .collect(),
         None => super::read_open_board_for_cli(project)?,
     };
-    if all.is_empty() {
+    if all.is_empty() && format == ListFormat::Text {
         println!("(no issues yet)");
         return Ok(());
     }
@@ -748,6 +811,21 @@ fn list(
         }
     }
     cols.sort_by(|a, b| (a.board_order(), a.as_str()).cmp(&(b.board_order(), b.as_str())));
+    if format == ListFormat::Json {
+        let listed: Vec<&shelbi_state::IssueFile> = cols
+            .iter()
+            .filter(|col| filter.as_ref().is_none_or(|want| want == *col))
+            .flat_map(|col| {
+                all.iter()
+                    .filter(move |tf| &tf.task.column == col && matches_workflow(&tf.task))
+            })
+            .collect();
+        println!(
+            "{}",
+            render_json_list(&listed, workflow_name, |issue| issue.is_blocked(&columns))?
+        );
+        return Ok(());
+    }
     for col in &cols {
         if let Some(want) = &filter {
             if want != col {
@@ -789,6 +867,23 @@ fn render_shown(project: &str, tf: &mut shelbi_state::IssueFile) -> Result<Strin
     shelbi_state::render_task_file(tf).map_err(|e| anyhow!(e))
 }
 
+/// `issue show`'s home line for a tracker issue: its Shelbi id, then the
+/// tracker's identifier and url (`id: x  linear: ENG-482  https://…`). `None`
+/// for a local issue.
+fn home_line(tf: &shelbi_state::IssueFile) -> Option<String> {
+    let backend = tf.home.backend()?;
+    let mut line = format!("id: {}  {backend}:", tf.task.id);
+    if let Some(identifier) = tf.home.identifier() {
+        line.push(' ');
+        line.push_str(identifier);
+    }
+    if let Some(url) = tf.home.url() {
+        line.push_str("  ");
+        line.push_str(url);
+    }
+    Some(line)
+}
+
 /// `issue list`'s owner column for an unassigned issue that starting would
 /// claim (`issue_tracker.agent_rules.assigned_only` off).
 const OWNER_CLAIM_ON_START: &str = "claim on start";
@@ -805,6 +900,15 @@ fn show(project: &str, id: &str) -> Result<()> {
         .ok_or_else(|| anyhow!("issue `{id}` not found"))?;
     let text = render_shown(project, &mut tf)?;
     print!("{text}");
+
+    // Footer: where a tracker issue lives, by the tracker's own name and link
+    // (`→ id: x  linear: ENG-482  https://…`). A local issue has none.
+    if let Some(line) = home_line(&tf) {
+        if !text.ends_with('\n') {
+            println!();
+        }
+        println!("→ {line}");
+    }
 
     // Footer: tracker ownership, on a remote tracker only (a filesystem board
     // has none). Says when the issue isn't the user's and how to claim it.
@@ -1685,18 +1789,22 @@ mod tests {
         }
 
         // Workflow filter alone — should not error.
-        list("p", None, false, Some("research")).unwrap();
-        list("p", None, false, Some("default")).unwrap();
-        list("p", None, false, Some("nonexistent")).unwrap();
+        list("p", None, false, Some("research"), ListFormat::Text).unwrap();
+        list("p", None, false, Some("default"), ListFormat::Text).unwrap();
+        list("p", None, false, Some("nonexistent"), ListFormat::Text).unwrap();
 
         // Composes with --column.
-        list("p", Some("todo"), false, Some("research")).unwrap();
-        list("p", Some("backlog"), false, Some("research")).unwrap();
+        list("p", Some("todo"), false, Some("research"), ListFormat::Text).unwrap();
+        list("p", Some("backlog"), false, Some("research"), ListFormat::Text).unwrap();
 
         // Composes with --ready.
-        list("p", None, true, Some("research")).unwrap();
-        list("p", None, true, Some("default")).unwrap();
-        list("p", None, true, Some("nonexistent")).unwrap();
+        list("p", None, true, Some("research"), ListFormat::Text).unwrap();
+        list("p", None, true, Some("default"), ListFormat::Text).unwrap();
+        list("p", None, true, Some("nonexistent"), ListFormat::Text).unwrap();
+
+        // And prints JSON, with or without --ready.
+        list("p", None, false, Some("research"), ListFormat::Json).unwrap();
+        list("p", None, true, None, ListFormat::Json).unwrap();
 
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&home);
@@ -2504,11 +2612,67 @@ workspaces:
 
     // --- occupancy guard: live board, not the dispatch-only snapshot ----------
 
+    fn linear_home(identifier: &str) -> shelbi_state::IssueHome {
+        shelbi_state::IssueHome::Tracker {
+            backend: IssueTrackerBackend::Linear,
+            identifier: Some(identifier.into()),
+            url: Some(format!("https://linear.app/acme/issue/{identifier}")),
+        }
+    }
+
+    #[test]
+    fn show_names_a_tracker_issue_by_its_identifier_and_url_and_a_local_one_by_nothing() {
+        let tracked = shelbi_state::IssueFile {
+            home: linear_home("ENG-482"),
+            ..issue_file(task_in(Column::todo(), "tpw"))
+        };
+        assert_eq!(
+            home_line(&tracked).as_deref(),
+            Some("id: tpw  linear: ENG-482  https://linear.app/acme/issue/ENG-482")
+        );
+        assert_eq!(home_line(&issue_file(task_in(Column::todo(), "scratch"))), None);
+    }
+
+    #[test]
+    fn list_json_carries_each_issues_home() {
+        let tracked = shelbi_state::IssueFile {
+            home: linear_home("ENG-482"),
+            ..issue_file(task_in(Column::todo(), "tpw"))
+        };
+        let local = issue_file(Issue {
+            depends_on: vec!["tpw".into()],
+            ..task_in(Column::todo(), "scratch")
+        });
+        let text = render_json_list(
+            &[&tracked, &local],
+            |issue| issue.workflow_or_default().to_string(),
+            |issue| !issue.depends_on.is_empty(),
+        )
+        .unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(rows[0]["id"], "tpw");
+        assert_eq!(
+            rows[0]["home"],
+            serde_json::json!({
+                "kind": "tracker",
+                "backend": "linear",
+                "identifier": "ENG-482",
+                "url": "https://linear.app/acme/issue/ENG-482",
+            })
+        );
+        assert_eq!(rows[0]["status"], "todo");
+        assert_eq!(rows[0]["blocked"], false);
+        assert_eq!(rows[1]["home"], serde_json::json!({ "kind": "local" }));
+        assert_eq!(rows[1]["blocked"], true);
+        assert_eq!(rows[1]["depends_on"], serde_json::json!(["tpw"]));
+    }
+
     fn issue_file(task: Issue) -> shelbi_state::IssueFile {
         shelbi_state::IssueFile {
             task,
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 

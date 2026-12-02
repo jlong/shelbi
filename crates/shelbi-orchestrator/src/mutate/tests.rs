@@ -604,6 +604,7 @@ fn issue_file(t: Issue) -> shelbi_state::IssueFile {
         task: t,
         body: String::new(),
         tracker_assignees: Vec::new(),
+        home: shelbi_state::IssueHome::Local,
     }
 }
 

@@ -454,6 +454,77 @@ fn the_board_is_exactly_the_issues_matching_the_filters() {
     assert!(store.get("eng-1").unwrap().is_some());
 }
 
+/// The home every Linear read stamps on `ENG-<n>`.
+fn eng_home(n: u32) -> crate::IssueHome {
+    crate::IssueHome::Tracker {
+        backend: shelbi_core::IssueTrackerBackend::Linear,
+        identifier: Some(format!("ENG-{n}")),
+        url: Some(format!("https://linear.app/acme/issue/ENG-{n}")),
+    }
+}
+
+#[test]
+fn every_read_path_says_the_issue_lives_in_linear_with_its_identifier_and_url() {
+    let env = env();
+    let sim = &env.sim;
+    let open = sim.seed("open", "state-todo", 1.0, json!({}));
+    sim.seed("done", "state-done", 1.0, json!({}));
+    let store = env.eng();
+    let check = |path: &str, tf: &IssueFile| {
+        let n = if tf.task.id == "eng-1" { 1 } else { 2 };
+        assert_eq!(tf.home, eng_home(n), "{path}: {}", tf.task.id);
+    };
+
+    for tf in store.list().unwrap() {
+        check("list", &tf);
+    }
+    for tf in store.list_open().unwrap() {
+        check("list_open", &tf);
+    }
+    for tf in store.list_closed().unwrap() {
+        check("list_closed", &tf);
+    }
+    for tf in store.list_in_status(&Column::todo()).unwrap() {
+        check("list_in_status", &tf);
+    }
+    for tf in store.list_state().unwrap().into_issues() {
+        check("list_state", &tf);
+    }
+    check("get", &store.get("eng-1").unwrap().unwrap());
+    for tf in store.fetch_many(&["eng-1", "eng-2"]).unwrap() {
+        check("fetch_many", &tf);
+    }
+    for tf in store.fetch_many_partial(&["eng-1"]).unwrap().0 {
+        check("fetch_many_partial", &tf);
+    }
+    let closed = store.closed_page(None).unwrap();
+    assert_eq!(ids(&closed.issues), ["eng-2"]);
+    check("closed_page", &closed.issues[0]);
+    for tf in store.refresh_board(None, &[]).unwrap().board {
+        check("refresh_board", &tf);
+    }
+
+    let (_, cursor) = store.poll_changes(&Cursor::start()).unwrap();
+    sim.edit(&open, |i| i["state"] = state("state-review"));
+    let (changes, _) = store.poll_changes(&cursor).unwrap();
+    let upserted: Vec<&IssueFile> = changes
+        .iter()
+        .filter_map(|c| match c {
+            IssueChange::Upserted(tf) => Some(&**tf),
+            _ => None,
+        })
+        .collect();
+    assert!(!upserted.is_empty(), "the move is reported");
+    for tf in upserted {
+        check("poll_changes", tf);
+    }
+
+    // A write hands back the same home it reads.
+    store.add(spec("named", Column::todo())).unwrap();
+    let named = store.get("named").unwrap().unwrap();
+    assert_eq!(named.home, eng_home(3));
+}
+
 #[test]
 fn search_is_linears_full_text_search_scoped_by_the_filters_and_pages_by_cursor() {
     let env = env();

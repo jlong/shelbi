@@ -67,7 +67,12 @@ pub const BOARD_INDEX_FILE: &str = "board-index.json";
 /// v1 index cold means the daemon refetches the board (now selecting assignees)
 /// and the viewer login on the next tick, instead of the stale file masquerading
 /// as "nothing is owned by the user".
-pub const BOARD_INDEX_SCHEMA_VERSION: u32 = 2;
+///
+/// Bumped 2 → 3 when each [`IssueFile`] gained `home` (where the issue lives,
+/// with its tracker identifier and url): a v2 index carries none, so every
+/// tracker issue would read back as local. A v2 index reads cold and the daemon
+/// refills it on its next tick.
+pub const BOARD_INDEX_SCHEMA_VERSION: u32 = 3;
 
 /// The host-qualified repository identity stamped on a board index for a GitHub
 /// `owner/repo` selector: `github.com/<owner>/<repo>`. github.com is the only
@@ -1170,6 +1175,7 @@ mod tests {
             task,
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: crate::IssueHome::Local,
         }
     }
 
@@ -1650,6 +1656,51 @@ mod tests {
             read_board_with_cfg("proj", &github_cfg()).unwrap(),
             BoardState::Cold
         ));
+    }
+
+    #[test]
+    fn a_v2_index_from_before_issues_knew_their_home_reads_cold() {
+        // A v2 index carries no `home`, so every tracker issue in it would read
+        // back as local. The bump to v3 makes it serve nothing until the daemon
+        // refills it.
+        let _iso = IsolatedHome::new("pre-home");
+        let mut idx = index_aged(vec![issue("a", "todo", 0)], 0, false);
+        idx.schema_version = 2;
+        write_board_index("proj", &idx).unwrap();
+        assert_eq!(read_board_index("proj").unwrap().board[0].home, crate::IssueHome::Local);
+        assert!(matches!(
+            read_board_with_cfg("proj", &github_cfg()).unwrap(),
+            BoardState::Cold
+        ));
+    }
+
+    #[test]
+    fn an_issues_home_round_trips_through_the_index() {
+        let _iso = IsolatedHome::new("home-round-trip");
+        let home = crate::IssueHome::Tracker {
+            backend: shelbi_core::IssueTrackerBackend::Github,
+            identifier: Some("#7".into()),
+            url: Some("https://github.com/owner/repo/issues/7".into()),
+        };
+        let mut tracked = issue("a", "todo", 0);
+        tracked.home = home.clone();
+        write_board_index("proj", &index_aged(vec![tracked, issue("b", "todo", 1)], 0, false)).unwrap();
+        let raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(board_index_path("proj").unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(
+            raw["board"][0]["home"],
+            serde_json::json!({
+                "kind": "tracker",
+                "backend": "github",
+                "identifier": "#7",
+                "url": "https://github.com/owner/repo/issues/7",
+            })
+        );
+        assert!(raw["board"][1].get("home").is_none(), "a local issue writes no home");
+        let board = read_board_with_cfg("proj", &github_cfg()).unwrap().into_issues();
+        assert_eq!(board[0].home, home);
+        assert_eq!(board[1].home, crate::IssueHome::Local);
     }
 
     #[test]

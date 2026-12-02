@@ -590,6 +590,7 @@ workspaces:
             },
             body: format!("body of {id}"),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 

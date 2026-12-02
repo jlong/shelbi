@@ -860,6 +860,7 @@ mod tests {
             task: task_on(id, "review-1", column),
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         };
         let mut idx = shelbi_state::BoardIndex::fresh(vec![
             issue("t-rev", Column::review()),

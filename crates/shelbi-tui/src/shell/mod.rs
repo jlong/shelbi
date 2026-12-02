@@ -8232,6 +8232,7 @@ mod tests {
             },
             body: "## Summary\n\nWarm the application cache during startup.".into(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         };
         st.review = Some(ReviewInterface::new(
             "proj",
@@ -14778,6 +14779,7 @@ workspaces:
             },
             body: "Match the desktop's settings.".into(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 

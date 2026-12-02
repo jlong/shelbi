@@ -272,6 +272,7 @@ mod tests {
             },
             body: body.into(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 

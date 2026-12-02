@@ -368,6 +368,7 @@ mod tests {
             task: task(Some("b"), None),
             body: String::new(),
             tracker_assignees: vec![],
+            home: crate::IssueHome::Local,
         }];
         fold_with(&c, &mut board);
         assert_eq!(board[0].task.pr.as_ref().map(|p| p.number), Some(7));

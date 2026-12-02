@@ -19,7 +19,8 @@ use shelbi_core::{Column, IssuePr, Machine, MachineKind, Reachability, StatusCat
 use shelbi_palette::{Decoration, DecorationColor};
 use shelbi_state::machine_state::MachineRecord;
 use shelbi_state::{
-    ErrorLogEntry, IssueFile, TrackerOwner, WorkspaceState, WorkspaceStatus, ZenModeState,
+    ErrorLogEntry, IssueFile, IssueHome, TrackerOwner, WorkspaceState, WorkspaceStatus,
+    ZenModeState,
 };
 
 use crate::board::{self, BoardInput, BoardRules, WorkspaceFilter};
@@ -876,6 +877,9 @@ pub struct IssueCard {
     /// (no ownership). A card that isn't the user's is marked, and isn't offered
     /// to start ([`IssueCard::startable`]).
     pub tracker_owner: Option<TrackerOwner>,
+    /// Where the issue lives: Shelbi's board ([`IssueHome::Local`]) or the
+    /// tracker, with its identifier (`ENG-123`, `#123`) and url.
+    pub home: IssueHome,
     pub priority: u32,
     /// Dependency badges, in `depends_on` order.
     pub depends_on: Vec<DepBadge>,
@@ -1170,6 +1174,7 @@ fn card_for(
         workflow_name,
         assignee: task.assigned_to.clone(),
         tracker_owner: input.ownership.owner(&tf.tracker_assignees),
+        home: tf.home.clone(),
         priority: task.priority,
         depends_on: task
             .depends_on
@@ -1852,6 +1857,7 @@ mod tests {
             task,
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 

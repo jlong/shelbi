@@ -3725,6 +3725,7 @@ mod tests {
             },
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 
@@ -4894,6 +4895,7 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
                 },
                 body: String::new(),
                 tracker_assignees: Vec::new(),
+                home: shelbi_state::IssueHome::Local,
             }
         }];
         app.popover = Some(TaskPopover {
@@ -6201,6 +6203,7 @@ transitions:
             },
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 
