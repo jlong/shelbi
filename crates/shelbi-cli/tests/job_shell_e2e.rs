@@ -151,7 +151,9 @@ fn a_job_runs_in_its_own_session_with_a_terminal_and_keeps_its_log() {
 #[test]
 fn cancel_stops_a_running_job_through_its_session() {
     let root = Root::new("cancel");
-    ok(&root.run_job(&["sh", "-c", "echo started; sleep 60; echo never"]));
+    // A sleep this run alone starts, so a leftover can be found by its line.
+    let sleep = format!("sleep 60.{:05}", std::process::id() % 100_000);
+    ok(&root.run_job(&["sh", "-c", &format!("echo started; {sleep}; echo never")]));
     let dir = root.job_dir("j1");
     wait_for("the job to start", Duration::from_secs(30), || {
         std::fs::read_to_string(dir.join("output.log"))
@@ -167,6 +169,33 @@ fn cancel_stops_a_running_job_through_its_session() {
     assert!(!log.contains("never"), "the command was stopped: {log}");
     let listed = ok(&root.command(&["job", "list", "--all", "--json"]).output().unwrap());
     assert!(listed.contains("\"canceled\""), "{listed}");
+    // The whole tree went with the session, not just the runner: on Windows
+    // a group kill that followed parent pids left this sleep running.
+    #[cfg(windows)]
+    wait_for("the job's sleep to be gone", Duration::from_secs(10), || {
+        let left = running_sleeps(sleep.trim_start_matches("sleep "));
+        left.is_empty().then_some(())
+    });
+}
+
+/// The command lines of running `sleep.exe` processes whose arguments are
+/// `args`.
+#[cfg(windows)]
+fn running_sleeps(args: &str) -> Vec<String> {
+    let out = Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-CimInstance Win32_Process -Filter \"Name='sleep.exe'\" | ForEach-Object { $_.CommandLine }",
+        ])
+        .output()
+        .expect("powershell lists processes");
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| line.trim_end().ends_with(args))
+        .map(str::to_string)
+        .collect()
 }
 
 impl Root {

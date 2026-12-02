@@ -19,7 +19,9 @@
 //!   (`TerminateProcess`), and a group signal terminates the whole tree
 //!   (`taskkill /T /F`). The signal number is otherwise ignored so the session
 //!   protocol's `Kill { signal }` frame keeps one meaning on the wire; signal 0
-//!   keeps its Unix meaning of "probe, don't touch".
+//!   keeps its Unix meaning of "probe, don't touch". A child whose whole tree
+//!   must go (a session's child, a job's command) is kept in a [`ProcessJob`]
+//!   instead, which reaches every descendant without following pids.
 //! * **Detaching** a spawn means a new process group with no console window
 //!   (`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`), the nearest analogue of
 //!   `setsid`: the child outlives its launcher and gets no console Ctrl+C.
@@ -113,7 +115,7 @@ pub fn send_signal(pid: u32, sig: i32) -> io::Result<()> {
 /// exited (and whose pid may since have been reused) can be missed or, rarely,
 /// a stranger adopted. Callers that hold a pid across time verify it first
 /// (see [`process_start_time`]); a Job Object per spawned tree is the robust
-/// replacement if this ever needs to be exact.
+/// replacement where this needs to be exact: see [`ProcessJob`].
 pub fn signal_group(pgid: u32, sig: i32) -> io::Result<()> {
     if pgid <= 1 {
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -129,17 +131,88 @@ pub fn detach_command(cmd: &mut Command) {
 }
 
 /// [`detach_command`] and spawn, for a child that must outlive its launcher
-/// (a session, the hub daemon, its watchdog).
+/// (a session, the hub daemon, its watchdog). Its standard streams and
+/// environment come from `how` (see [`Detached`]), not from `cmd`.
 ///
 /// On Windows, a launcher inside a kill-on-close job object (some terminals,
 /// CI runners, IDEs) would take every child down with it when it exits, so the
 /// spawn first asks to leave the job (`CREATE_BREAKAWAY_FROM_JOB`). A job that
-/// forbids breakaway refuses that spawn with access denied; then it is retried
+/// forbids breakaway refuses that with access denied. Inside a Shelbi
+/// session's own [`ProcessJob`] (which forbids it, see there) the child is then
+/// created with the session process as its parent instead, which puts it
+/// outside that job: [`SESSION_PARENT_ENV`] names that process, and it is used
+/// only while its start time still matches. Anywhere else the spawn is retried
 /// inside the job, which is the best that job allows. On Unix this is
 /// [`detach_command`] plus `spawn`.
-pub fn spawn_detached(cmd: &mut Command) -> io::Result<std::process::Child> {
+pub fn spawn_detached(cmd: &mut Command, how: Detached) -> io::Result<DetachedChild> {
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null());
+    match &how.stderr {
+        Some(file) => cmd.stderr(file.try_clone()?),
+        None => cmd.stderr(std::process::Stdio::null()),
+    };
+    if let Some(env) = &how.env {
+        cmd.env_clear();
+        cmd.envs(env.iter().map(|(k, v)| (k, v)));
+    }
     detach_command(cmd);
-    imp::spawn_detached(cmd)
+    imp::spawn_detached(cmd, &how)
+}
+
+/// What a [`spawn_detached`] child gets besides its command line: stdin and
+/// stdout are always null; stderr is null unless [`stderr`](Self::stderr)
+/// names a file; the environment is this process's (with whatever `cmd`
+/// changes) unless [`env`](Self::env) gives the whole of it.
+///
+/// Stated here rather than on the `Command` because a `Command` can't report
+/// its stdio or whether its environment was cleared, and on Windows the child
+/// may be created by hand (see [`spawn_detached`]).
+#[derive(Debug, Default)]
+pub struct Detached {
+    env: Option<Vec<(std::ffi::OsString, std::ffi::OsString)>>,
+    stderr: Option<File>,
+}
+
+impl Detached {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Exactly these variables, nothing inherited.
+    pub fn env<K, V>(mut self, vars: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: Into<std::ffi::OsString>,
+        V: Into<std::ffi::OsString>,
+    {
+        self.env = Some(vars.into_iter().map(|(k, v)| (k.into(), v.into())).collect());
+        self
+    }
+
+    /// Write stderr to `file`.
+    pub fn stderr(mut self, file: File) -> Self {
+        self.stderr = Some(file);
+        self
+    }
+}
+
+/// A child [`spawn_detached`] started: std's `Child` on Unix. On Windows a
+/// small stand-in with the same `id`, `try_wait` and `wait`, since the child
+/// may have been created by hand (with another process as its parent), and
+/// std can't wrap a process handle it didn't create.
+#[cfg(unix)]
+pub type DetachedChild = std::process::Child;
+#[cfg(windows)]
+pub use imp::DetachedChild;
+
+/// The variable a Windows session sets in its child's environment, naming
+/// itself (`<pid>:<start time>`, see [`process_start_time`]) as the parent a
+/// [`spawn_detached`] from inside its [`ProcessJob`] creates the child under.
+pub const SESSION_PARENT_ENV: &str = "SHELBI_SESSION_PARENT";
+
+/// This process, as a value for [`SESSION_PARENT_ENV`]. `None` when its start
+/// time can't be read (and always on Unix, which has no use for it).
+pub fn session_parent_value() -> Option<String> {
+    let pid = std::process::id();
+    process_start_time(pid).map(|start| format!("{pid}:{start}"))
 }
 
 /// Put a child in a new process group it leads (Unix `process_group(0)`,
@@ -147,6 +220,36 @@ pub fn spawn_detached(cmd: &mut Command) -> io::Result<std::process::Child> {
 pub fn new_process_group(cmd: &mut Command) {
     imp::new_process_group(cmd)
 }
+
+/// A Windows Job Object that holds one spawned child and everything it starts,
+/// so the whole tree can be stopped at once: the Windows stand-in for the Unix
+/// process group such a child leads.
+///
+/// Membership is inherited by every process the child creates, so unlike
+/// [`signal_group`] it reaches a process started a moment before the kill and
+/// one whose parent already exited, and it never follows a recycled pid to a
+/// stranger.
+///
+/// The job is **kill-on-close**: dropping it, or the holder exiting (even by a
+/// crash), terminates whatever is still in it, the way a Unix PTY child hears
+/// SIGHUP when its session goes. Only the process holding the job is tied to
+/// it, never the launcher above that, so a session still outlives the client
+/// that started it; and the handle isn't inherited, so the child can't keep
+/// its own job alive.
+///
+/// Breakaway is **not** allowed. Git for Windows' MSYS runtime asks to break
+/// away on every process it starts whenever the job permits it, so a job that
+/// allowed breakaway would keep only the first `sh` and lose everything that
+/// `sh` runs. Shelbi's own detached children (a session or hub daemon an agent
+/// starts) still leave, as a `setsid` child leaves its group on Unix: inside a
+/// session [`spawn_detached`] creates them with the session process as their
+/// parent, which is outside this job.
+///
+/// A child joins after it is spawned ([`assign`](ProcessJob::assign)): a
+/// process it starts in that first instant, before the assignment, would be
+/// missed, so callers assign as soon as the spawn returns.
+#[cfg(windows)]
+pub use imp::ProcessJob;
 
 /// A short, stable tag for the current user, for naming per-user paths
 /// (socket directories, temp files). The numeric uid on Unix; the account
@@ -305,7 +408,7 @@ mod imp {
         cmd.process_group(0);
     }
 
-    pub fn spawn_detached(cmd: &mut Command) -> io::Result<std::process::Child> {
+    pub fn spawn_detached(cmd: &mut Command, _how: &super::Detached) -> io::Result<std::process::Child> {
         cmd.spawn()
     }
 
@@ -414,6 +517,7 @@ mod imp {
     use std::fs::File;
     use std::io;
     use std::os::windows::io::AsRawHandle;
+    use std::os::windows::ffi::OsStrExt;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
@@ -430,6 +534,106 @@ mod imp {
         PROCESS_TERMINATE,
     };
     use windows_sys::Win32::System::IO::OVERLAPPED;
+
+    /// See [`super::ProcessJob`].
+    #[derive(Debug)]
+    pub struct ProcessJob(HANDLE);
+
+    // SAFETY: a job handle names a kernel object; any thread may use it.
+    unsafe impl Send for ProcessJob {}
+    unsafe impl Sync for ProcessJob {}
+
+    impl ProcessJob {
+        /// A new, empty, kill-on-close job that forbids breakaway.
+        pub fn new() -> io::Result<Self> {
+            use windows_sys::Win32::System::JobObjects::{
+                CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+                JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            };
+            // SAFETY: null attributes (a handle that isn't inherited), no name.
+            let h = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+            if h.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let job = ProcessJob(h);
+            // SAFETY: plain data; only the limit flags are set.
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            info.BasicLimitInformation.LimitFlags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            // SAFETY: the handle is ours; `info` is the struct this class names.
+            let ok = unsafe {
+                SetInformationJobObject(
+                    job.0,
+                    JobObjectExtendedLimitInformation,
+                    &info as *const _ as *const _,
+                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(job)
+        }
+
+        /// Put the process behind `process` (a handle with set-quota and
+        /// terminate rights, as a spawn returns) in this job. Processes it
+        /// starts from then on join too.
+        pub fn assign(&self, process: std::os::windows::io::RawHandle) -> io::Result<()> {
+            use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+            // SAFETY: both handles are valid for the call.
+            if unsafe { AssignProcessToJobObject(self.0, process as HANDLE) } != 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+
+        /// Terminate every process in the job now (exit code 1, as
+        /// [`super::send_signal`] uses). The job stays usable, and an empty
+        /// job is not an error.
+        pub fn terminate(&self) -> io::Result<()> {
+            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+            // SAFETY: the handle is ours and open.
+            if unsafe { TerminateJobObject(self.0, 1) } != 0 {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        }
+
+        /// How many processes are in the job and still running.
+        pub fn active_processes(&self) -> io::Result<u32> {
+            use windows_sys::Win32::System::JobObjects::{
+                JobObjectBasicAccountingInformation, QueryInformationJobObject,
+                JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+            };
+            // SAFETY: plain data the call fills.
+            let mut info: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: the handle is ours; `info` is the struct this class names.
+            let ok = unsafe {
+                QueryInformationJobObject(
+                    self.0,
+                    JobObjectBasicAccountingInformation,
+                    &mut info as *mut _ as *mut _,
+                    std::mem::size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(info.ActiveProcesses)
+        }
+    }
+
+    impl Drop for ProcessJob {
+        fn drop(&mut self) {
+            // SAFETY: the handle is ours and still open. Closing the last
+            // handle kills what is left in the job (kill-on-close).
+            unsafe { CloseHandle(self.0) };
+        }
+    }
 
     /// An owned process handle, closed on drop.
     struct Proc(HANDLE);
@@ -560,19 +764,373 @@ mod imp {
         cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
     }
 
-    pub fn spawn_detached(cmd: &mut Command) -> io::Result<std::process::Child> {
+    pub fn spawn_detached(cmd: &mut Command, how: &super::Detached) -> io::Result<DetachedChild> {
         use windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB;
-        const DETACHED: u32 = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
         // `creation_flags` replaces rather than ORs, so each attempt sets the
         // full set.
         cmd.creation_flags(DETACHED | CREATE_BREAKAWAY_FROM_JOB);
         match cmd.spawn() {
+            Ok(child) => Ok(DetachedChild(Detached::Std(child))),
             Err(e) if e.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                // In a job that forbids breakaway. A Shelbi session's job is
+                // left through the session process; any other job keeps it.
+                if let Some(parent) = session_parent() {
+                    match spawn_under(&parent, cmd, how) {
+                        Ok(child) => return Ok(child),
+                        Err(e) => tracing::warn!(
+                            error = %e,
+                            "detached spawn under the session process failed; spawning inside the job"
+                        ),
+                    }
+                }
                 cmd.creation_flags(DETACHED);
-                cmd.spawn()
+                cmd.spawn().map(|child| DetachedChild(Detached::Std(child)))
             }
-            other => other,
+            Err(e) => Err(e),
         }
+    }
+
+    const DETACHED: u32 = CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+
+    /// See [`super::DetachedChild`].
+    #[derive(Debug)]
+    pub struct DetachedChild(Detached);
+
+    #[derive(Debug)]
+    enum Detached {
+        /// Spawned by std (outside any job, or inside a job that kept it).
+        Std(std::process::Child),
+        /// Created by hand under the session process.
+        Raw { process: std::os::windows::io::OwnedHandle, pid: u32 },
+    }
+
+    impl DetachedChild {
+        pub fn id(&self) -> u32 {
+            match &self.0 {
+                Detached::Std(child) => child.id(),
+                Detached::Raw { pid, .. } => *pid,
+            }
+        }
+
+        pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+            match &mut self.0 {
+                Detached::Std(child) => child.try_wait(),
+                Detached::Raw { process, .. } => raw_wait(process.as_raw_handle() as HANDLE, 0),
+            }
+        }
+
+        pub fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+            match &mut self.0 {
+                Detached::Std(child) => child.wait(),
+                Detached::Raw { process, .. } => {
+                    use windows_sys::Win32::System::Threading::INFINITE;
+                    raw_wait(process.as_raw_handle() as HANDLE, INFINITE)
+                        .map(|status| status.expect("an infinite wait ends with an exit"))
+                }
+            }
+        }
+    }
+
+    /// Wait up to `ms` for `process` to exit, then read its exit code. The
+    /// handle being signalled is what says it exited, never the code itself:
+    /// a process may exit with 259 (`STILL_ACTIVE`).
+    fn raw_wait(process: HANDLE, ms: u32) -> io::Result<Option<std::process::ExitStatus>> {
+        use std::os::windows::process::ExitStatusExt;
+        use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::GetExitCodeProcess;
+        // SAFETY: the handle is open with SYNCHRONIZE (a creation handle has
+        // all rights).
+        match unsafe { WaitForSingleObject(process, ms) } {
+            WAIT_OBJECT_0 => {
+                let mut code = 0u32;
+                // SAFETY: as above, and the out-param is ours.
+                if unsafe { GetExitCodeProcess(process, &mut code) } == 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(Some(std::process::ExitStatus::from_raw(code)))
+            }
+            WAIT_FAILED => Err(io::Error::last_os_error()),
+            _ => Ok(None),
+        }
+    }
+
+    /// The session process named by [`super::SESSION_PARENT_ENV`], opened to
+    /// create a process under and to copy handles into, when it is still the
+    /// process the variable was written for.
+    fn session_parent() -> Option<Proc> {
+        use windows_sys::Win32::System::Threading::PROCESS_CREATE_PROCESS;
+        let value = std::env::var(super::SESSION_PARENT_ENV).ok()?;
+        let (pid, start) = value.split_once(':')?;
+        let (pid, start): (u32, u64) = (pid.parse().ok()?, start.parse().ok()?);
+        if pid <= 4 || pid == std::process::id() {
+            return None;
+        }
+        const PROCESS_DUP_HANDLE: u32 = 0x0040;
+        let parent = Proc::open(
+            pid,
+            PROCESS_CREATE_PROCESS | PROCESS_DUP_HANDLE | PROCESS_QUERY_LIMITED_INFORMATION,
+        )
+        .ok()?;
+        // Checked on the open handle, so the pid can't be reused in between.
+        (start_time_of(parent.0) == Some(start)).then_some(parent)
+    }
+
+    /// Handles copied into another process for a child to inherit there,
+    /// closed in that process again when dropped (the child holds its own
+    /// copies by then, or was never created).
+    struct RemoteHandles<'a> {
+        process: &'a Proc,
+        handles: Vec<HANDLE>,
+    }
+
+    impl RemoteHandles<'_> {
+        /// Copy `local` into the process, inheritable; returns the copy's value
+        /// there.
+        fn copy(&mut self, local: HANDLE) -> io::Result<HANDLE> {
+            use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+            use windows_sys::Win32::System::Threading::GetCurrentProcess;
+            let mut remote: HANDLE = std::ptr::null_mut();
+            // SAFETY: `local` is open in this process; the target process
+            // handle has PROCESS_DUP_HANDLE.
+            let ok = unsafe {
+                DuplicateHandle(
+                    GetCurrentProcess(),
+                    local,
+                    self.process.0,
+                    &mut remote,
+                    0,
+                    1,
+                    DUPLICATE_SAME_ACCESS,
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            self.handles.push(remote);
+            Ok(remote)
+        }
+    }
+
+    impl Drop for RemoteHandles<'_> {
+        fn drop(&mut self) {
+            use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_CLOSE_SOURCE};
+            for &h in &self.handles {
+                // SAFETY: closes our copy inside the other process; no new
+                // handle is made.
+                unsafe {
+                    DuplicateHandle(
+                        self.process.0,
+                        h,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        0,
+                        0,
+                        DUPLICATE_CLOSE_SOURCE,
+                    )
+                };
+            }
+        }
+    }
+
+    /// Create `cmd` (as [`super::spawn_detached`] set it up, with `how`'s
+    /// stdio and environment) as a child of `parent`. It joins `parent`'s jobs,
+    /// not this process's, and inherits only its three stdio handles.
+    fn spawn_under(parent: &Proc, cmd: &Command, how: &super::Detached) -> io::Result<DetachedChild> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::Threading::{
+            CreateProcessW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
+            UpdateProcThreadAttribute, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+            LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            PROC_THREAD_ATTRIBUTE_PARENT_PROCESS, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+        };
+
+        let mut command_line = command_line(cmd);
+        let mut environment = environment_block(cmd, how);
+        let cwd = match cmd.get_current_dir() {
+            Some(dir) => dir.to_path_buf(),
+            None => std::env::current_dir()?,
+        };
+        let cwd: Vec<u16> = cwd.as_os_str().encode_wide().chain(Some(0)).collect();
+
+        // The child's stdio, copied into the parent: it inherits from there.
+        let null = File::options().read(true).write(true).open("NUL")?;
+        let mut remote = RemoteHandles { process: parent, handles: Vec::new() };
+        let null_remote = remote.copy(null.as_raw_handle() as HANDLE)?;
+        let err_remote = match &how.stderr {
+            Some(file) => remote.copy(file.as_raw_handle() as HANDLE)?,
+            None => null_remote,
+        };
+        let mut inherit = vec![null_remote];
+        if err_remote != null_remote {
+            inherit.push(err_remote);
+        }
+
+        let mut size = 0usize;
+        // SAFETY: a size query; it fails by design and fills `size`.
+        unsafe { InitializeProcThreadAttributeList(std::ptr::null_mut(), 2, 0, &mut size) };
+        let mut buf = vec![0u8; size];
+        let list = buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+        // SAFETY: `buf` is the size the query asked for.
+        if unsafe { InitializeProcThreadAttributeList(list, 2, 0, &mut size) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        struct List(LPPROC_THREAD_ATTRIBUTE_LIST);
+        impl Drop for List {
+            fn drop(&mut self) {
+                // SAFETY: initialized above, deleted once.
+                unsafe { DeleteProcThreadAttributeList(self.0) };
+            }
+        }
+        let list = List(list);
+        let parent_handle: HANDLE = parent.0;
+        // SAFETY: the values outlive the CreateProcessW call below
+        // (`parent_handle` and `inherit` live to the end of this function).
+        unsafe {
+            if UpdateProcThreadAttribute(
+                list.0,
+                0,
+                PROC_THREAD_ATTRIBUTE_PARENT_PROCESS as usize,
+                &parent_handle as *const HANDLE as *const _,
+                std::mem::size_of::<HANDLE>(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            ) == 0
+                || UpdateProcThreadAttribute(
+                    list.0,
+                    0,
+                    PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                    inherit.as_ptr() as *const _,
+                    inherit.len() * std::mem::size_of::<HANDLE>(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+
+        // SAFETY: plain data.
+        let mut si: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = null_remote;
+        si.StartupInfo.hStdOutput = null_remote;
+        si.StartupInfo.hStdError = err_remote;
+        si.lpAttributeList = list.0;
+        // SAFETY: plain data the call fills.
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: every buffer is NUL-terminated and alive for the call; the
+        // stdio handles are valid in the parent, where inheritance reads them.
+        let ok = unsafe {
+            CreateProcessW(
+                std::ptr::null(),
+                command_line.as_mut_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | DETACHED,
+                environment.as_mut_ptr() as *const _,
+                cwd.as_ptr(),
+                &si.StartupInfo,
+                &mut pi,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: both handles are new and ours.
+        unsafe { CloseHandle(pi.hThread) };
+        let process = unsafe { OwnedHandle::from_raw_handle(pi.hProcess as _) };
+        Ok(DetachedChild(Detached::Raw { process, pid: pi.dwProcessId }))
+    }
+
+    /// The process start time behind an open handle (as [`process_start_time`]).
+    fn start_time_of(process: HANDLE) -> Option<u64> {
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::GetProcessTimes;
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: the handle is open with query rights; the out-params are ours.
+        if unsafe { GetProcessTimes(process, &mut created, &mut exited, &mut kernel, &mut user) } == 0 {
+            return None;
+        }
+        Some(((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
+    }
+
+    /// `cmd`'s program and arguments as one Windows command line, quoted the
+    /// way the C runtime splits it back (as std quotes them).
+    pub(super) fn command_line(cmd: &Command) -> Vec<u16> {
+        let mut line = Vec::new();
+        push_quoted(&mut line, cmd.get_program(), true);
+        for arg in cmd.get_args() {
+            line.push(b' ' as u16);
+            push_quoted(&mut line, arg, false);
+        }
+        line.push(0);
+        line
+    }
+
+    fn push_quoted(line: &mut Vec<u16>, arg: &std::ffi::OsStr, force: bool) {
+        let wide: Vec<u16> = arg.encode_wide().collect();
+        let needs = force
+            || wide.is_empty()
+            || wide.iter().any(|&c| c == b' ' as u16 || c == b'\t' as u16 || c == b'"' as u16);
+        if !needs {
+            line.extend_from_slice(&wide);
+            return;
+        }
+        line.push(b'"' as u16);
+        let mut backslashes = 0usize;
+        for &c in &wide {
+            if c == b'\\' as u16 {
+                backslashes += 1;
+            } else {
+                if c == b'"' as u16 {
+                    // Each backslash before a quote, and the quote, escaped.
+                    line.extend(std::iter::repeat_n(b'\\' as u16, backslashes + 1));
+                }
+                backslashes = 0;
+            }
+            line.push(c);
+        }
+        // Backslashes before the closing quote, doubled.
+        line.extend(std::iter::repeat_n(b'\\' as u16, backslashes));
+        line.push(b'"' as u16);
+    }
+
+    /// The child's environment block: `how`'s whole environment, or this
+    /// process's with `cmd`'s changes; without [`super::SESSION_PARENT_ENV`],
+    /// which names a parent only for processes inside that session's job.
+    fn environment_block(cmd: &Command, how: &super::Detached) -> Vec<u16> {
+        use std::collections::BTreeMap;
+        use std::ffi::OsString;
+        // Windows variable names are case-insensitive; keyed by upper case.
+        let mut vars: BTreeMap<String, (OsString, OsString)> = BTreeMap::new();
+        let key = |k: &std::ffi::OsStr| k.to_string_lossy().to_uppercase();
+        if how.env.is_none() {
+            for (k, v) in std::env::vars_os() {
+                vars.insert(key(&k), (k, v));
+            }
+        }
+        for (k, v) in cmd.get_envs() {
+            match v {
+                Some(v) => vars.insert(key(k), (k.to_os_string(), v.to_os_string())),
+                None => vars.remove(&key(k)),
+            };
+        }
+        vars.remove(&super::SESSION_PARENT_ENV.to_uppercase());
+        let mut block = Vec::new();
+        for (k, v) in vars.values() {
+            block.extend(k.encode_wide());
+            block.push(b'=' as u16);
+            block.extend(v.encode_wide());
+            block.push(0);
+        }
+        if block.is_empty() {
+            block.push(0);
+        }
+        block.push(0);
+        block
     }
 
     pub fn user_tag() -> String {
@@ -741,6 +1299,219 @@ mod tests {
         let err = signal_group(std::process::id(), signal::SIGKILL).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(signal_group(std::process::id(), 0).is_ok(), "0 is a probe, not a kill");
+    }
+
+    /// Wait up to ten seconds for `done`.
+    #[cfg(windows)]
+    fn eventually(mut done: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !done() {
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        true
+    }
+
+    /// A grandchild whose parent already exited (no parent-pid link leads to
+    /// it any more) still goes when the job is terminated.
+    #[cfg(windows)]
+    #[test]
+    fn a_process_job_reaches_an_orphaned_grandchild() {
+        use std::io::Write;
+        use std::os::windows::io::AsRawHandle;
+        use std::process::Stdio;
+        let job = ProcessJob::new().unwrap();
+        // `cmd` waits for its input, so it joins before it starts anything.
+        let mut parent = Command::new("cmd")
+            .arg("/Q")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        job.assign(parent.as_raw_handle()).unwrap();
+        {
+            let stdin = parent.stdin.as_mut().unwrap();
+            writeln!(stdin, "start /B ping -n 60 127.0.0.1 >NUL").unwrap();
+            writeln!(stdin, "exit").unwrap();
+        }
+        assert!(parent.wait().unwrap().success());
+        assert!(
+            eventually(|| job.active_processes().unwrap() == 1),
+            "the grandchild outlived its parent, in the job"
+        );
+        job.terminate().unwrap();
+        assert!(eventually(|| job.active_processes().unwrap() == 0), "the job is empty");
+    }
+
+    /// What [`a_detached_spawn_from_inside_a_session_job_outlives_the_job`]
+    /// runs inside the job: when told to, waits for its go-ahead on stdin
+    /// (by then it is in the job), starts a detached `ping` and prints its
+    /// pid. A plain run of the suite does nothing here.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "a helper, run by another test"]
+    fn detached_spawn_helper() {
+        if std::env::var_os("SHELBI_TEST_DETACH_HELPER").is_none() {
+            return;
+        }
+        let mut go = String::new();
+        std::io::stdin().read_line(&mut go).unwrap();
+        if let Some(path) = std::env::var_os("SHELBI_TEST_DETACH_STDERR") {
+            // A short child writing its one variable to the stderr file.
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "echo %ONLY_VAR% %PATH%x 1>&2"]);
+            let how = Detached::new()
+                .env([("ONLY_VAR", "from the spawn"), ("SystemRoot", "C:\\Windows")])
+                .stderr(File::create(path).unwrap());
+            let mut child = spawn_detached(&mut cmd, how).unwrap();
+            println!("detached pid {}", child.id());
+            child.wait().unwrap();
+            return;
+        }
+        let mut cmd = Command::new("ping");
+        cmd.args(["-n", "60", "127.0.0.1"]);
+        let child = spawn_detached(&mut cmd, Detached::new()).unwrap();
+        println!("detached pid {}", child.id());
+    }
+
+    /// The pid [`detached_spawn_helper`] printed, once it has exited. Read a
+    /// line at a time: a child std spawned inherits the helper's stdout pipe,
+    /// so the pipe's end only comes when the ping's does.
+    #[cfg(windows)]
+    fn detached_pid(helper: &mut std::process::Child) -> u32 {
+        use std::io::BufRead;
+        let stdout = std::io::BufReader::new(helper.stdout.take().unwrap());
+        let mut seen = Vec::new();
+        for line in stdout.lines() {
+            let line = line.unwrap();
+            if let Some(pid) = line.strip_prefix("detached pid ").and_then(|p| p.trim().parse().ok()) {
+                helper.wait().unwrap();
+                return pid;
+            }
+            seen.push(line);
+        }
+        panic!("no detached pid in {seen:?}");
+    }
+
+    /// A session's job forbids breakaway, yet a session or hub daemon an
+    /// agent starts must outlive that session: `spawn_detached` creates it
+    /// under the session process (here, this test), outside the job.
+    #[cfg(windows)]
+    #[test]
+    fn a_detached_spawn_from_inside_a_session_job_outlives_the_job() {
+        use std::io::Write;
+        use std::os::windows::io::AsRawHandle;
+        use std::process::Stdio;
+        let job = ProcessJob::new().unwrap();
+        let mut helper = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "platform::tests::detached_spawn_helper", "--ignored", "--nocapture"])
+            .env("SHELBI_TEST_DETACH_HELPER", "1")
+            .env(SESSION_PARENT_ENV, session_parent_value().unwrap())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        job.assign(helper.as_raw_handle()).unwrap();
+        writeln!(helper.stdin.take().unwrap(), "go").unwrap();
+        let pid = detached_pid(&mut helper);
+        let start = process_start_time(pid).expect("the detached child is running");
+        drop(job);
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let survived = process_start_time(pid) == Some(start);
+        let _ = send_signal(pid, signal::SIGKILL);
+        assert!(survived, "the detached child outlived the job it was started from");
+    }
+
+    /// A child created under the session parent still gets the stderr file
+    /// and exactly the environment it was given.
+    #[cfg(windows)]
+    #[test]
+    fn a_detached_spawn_under_the_session_keeps_its_stderr_and_env() {
+        use std::io::Write;
+        use std::os::windows::io::AsRawHandle;
+        use std::process::Stdio;
+        let dir = std::env::temp_dir().join(format!("shelbi-detach-err-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("stderr.log");
+        let job = ProcessJob::new().unwrap();
+        let mut helper = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "platform::tests::detached_spawn_helper", "--ignored", "--nocapture"])
+            .env("SHELBI_TEST_DETACH_HELPER", "1")
+            .env("SHELBI_TEST_DETACH_STDERR", &log)
+            .env(SESSION_PARENT_ENV, session_parent_value().unwrap())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        job.assign(helper.as_raw_handle()).unwrap();
+        writeln!(helper.stdin.take().unwrap(), "go").unwrap();
+        detached_pid(&mut helper);
+        let text = std::fs::read_to_string(&log).unwrap();
+        // `%PATH%` stays literal: the variable isn't set in that environment.
+        assert_eq!(text.trim(), "from the spawn %PATH%x");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without a session parent, a spawn inside a job that forbids breakaway
+    /// stays in the job, as before: nothing else can take it out.
+    #[cfg(windows)]
+    #[test]
+    fn a_detached_spawn_inside_a_foreign_job_stays_in_it() {
+        use std::io::Write;
+        use std::os::windows::io::AsRawHandle;
+        use std::process::Stdio;
+        let job = ProcessJob::new().unwrap();
+        let mut helper = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "platform::tests::detached_spawn_helper", "--ignored", "--nocapture"])
+            .env("SHELBI_TEST_DETACH_HELPER", "1")
+            .env_remove(SESSION_PARENT_ENV)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        job.assign(helper.as_raw_handle()).unwrap();
+        writeln!(helper.stdin.take().unwrap(), "go").unwrap();
+        let pid = detached_pid(&mut helper);
+        // The ping, and the hidden console host its console comes with.
+        assert!(job.active_processes().unwrap() >= 1, "the ping is in the job");
+        let start = process_start_time(pid);
+        drop(job);
+        assert!(
+            eventually(|| process_start_time(pid) != start),
+            "closing the job ended the ping"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn command_lines_quote_as_the_c_runtime_splits_them() {
+        let mut cmd = Command::new(r"C:\Program Files\x.exe");
+        cmd.args(["plain", "two words", "", r#"say "hi""#, r"trail\", r"C:\dir\"]);
+        let line = String::from_utf16(&imp::command_line(&cmd)).unwrap();
+        assert_eq!(
+            line.trim_end_matches('\0'),
+            r#""C:\Program Files\x.exe" plain "two words" "" "say \"hi\"" trail\ C:\dir\"#
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dropping_a_process_job_ends_what_is_in_it() {
+        use std::os::windows::io::AsRawHandle;
+        let job = ProcessJob::new().unwrap();
+        let mut child = Command::new("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        job.assign(child.as_raw_handle()).unwrap();
+        let start = std::time::Instant::now();
+        drop(job);
+        // Kill-on-close's exit code isn't ours to choose; the timing shows it.
+        child.wait().unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(30), "kill-on-close ended the child");
     }
 
     #[cfg(windows)]
