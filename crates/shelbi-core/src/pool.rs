@@ -320,6 +320,36 @@ pub fn parse_slot(input: &str) -> Result<Option<u32>> {
     })
 }
 
+/// The tag that marks a workspace as a review slot: excluded from dev
+/// dispatch, and where a handed-off branch is loaded for the user to inspect.
+pub const REVIEW_TAG: &str = "review";
+
+/// The first dev-server port a review workspace is given when it's added
+/// without a slot. A review slot's `slot:` IS its port: the workflow's
+/// `review:` recipe substitutes it for `$SLOT` / `$PORT` and the review pane
+/// gets it as `PORT`. The positional default
+/// ([`Project::workspace_slot`]) is not used there, so a review workspace
+/// with no explicit slot can't serve.
+pub const REVIEW_PORT_BASE: u32 = 4310;
+
+/// Whether the workspace `req` would add is a review slot: `review` among its
+/// own tags or its machine's (the [effective tags](Project::effective_tags)).
+pub fn adds_review_workspace(p: &Project, req: &AddWorkspace) -> bool {
+    req.tags.iter().any(|t| t.trim() == REVIEW_TAG)
+        || resolve_add_machine(p, req.machine.as_deref())
+            .ok()
+            .and_then(|m| p.machine(&m).map(|m| m.tags.iter().any(|t| t == REVIEW_TAG)))
+            .unwrap_or(false)
+}
+
+/// The lowest port from [`REVIEW_PORT_BASE`] up that no slot in `taken`
+/// already uses.
+pub fn free_review_port(taken: &std::collections::BTreeSet<u32>) -> u32 {
+    (REVIEW_PORT_BASE..)
+        .find(|port| !taken.contains(port))
+        .unwrap_or(REVIEW_PORT_BASE)
+}
+
 /// `name` is a valid workspace name, free in `p` (ignoring `except`, the
 /// workspace being renamed) both exactly and by slug.
 fn check_workspace_name(p: &Project, name: &str, except: Option<&str>) -> Result<()> {

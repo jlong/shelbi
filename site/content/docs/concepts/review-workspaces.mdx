@@ -70,7 +70,9 @@ The port is the review workspace's explicit `slot:` value (e.g. `slot: 3000`).
 A review slot without `slot:` (like the `review` slot `shelbi init` creates)
 leaves `$SLOT` / `$PORT` unresolved, and the Review agent stops and reports the
 misconfiguration instead of serving. Give every review slot a port-valued
-`slot:`.
+`slot:`. `shelbi workspace add <name> --tag review` does this for you (and so
+does the orchestrator's first-boot setup, which uses it): it gives the new slot
+the lowest free port from `4310` up.
 
 ```yaml
 # workflows/task.yaml

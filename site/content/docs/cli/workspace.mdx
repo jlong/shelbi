@@ -14,8 +14,9 @@ project's pool starts depends on how it was created: `shelbi project add`,
 while `shelbi init` without `-y` and the app's Add project form write two hub
 workspaces, `dev` and a review slot named `review`. If a project's pool is
 empty, the orchestrator provisions it on
-first boot (asking how many workspaces and which naming scheme) and adds each
-slot with `shelbi workspace add <name>`. Beyond that you use these
+first boot (asking how many dev and review workspaces and how to name them) and
+adds each slot with `shelbi workspace add <name>`, a review slot with
+`--tag review`. Beyond that you use these
 commands to observe (what's idle or working, which agent is loaded where), grow
 or shrink the pool (`add` / `rm`), and intervene (stop a pane to release a stuck
 issue). A slot no longer selects a runner: runner/model resolution is owned by
@@ -86,6 +87,27 @@ the slot. Merge the hooks and re-run the same command.
 | --- | --- | --- | --- |
 | `<NAME>` | string | — | Name for the new workspace (positional, required): lowercase letters, digits, `-`, `_`. |
 | `--machine <MACHINE>` | string | local hub | Machine to place the workspace on, as declared under `machines:`. |
+| `--tag <TAG>` | string, repeatable | none | Tag the workspace; written as its `tags:`. `--tag review` makes it a [review workspace](/docs/concepts/review-workspaces). |
+| `--slot <SLOT>` | number | see below | The workspace's slot, `$SLOT` to workflow commands. On a review workspace it is the dev-server port. |
+
+A review workspace needs a port as its `slot:`, so when you add one without
+`--slot`, `add` gives it the lowest free port from `4310` up (a port no
+workspace in any of your projects already has as its slot). Any other workspace
+added without `--slot` gets no `slot:` and uses its position on the machine.
+
+```bash
+shelbi workspace add review --tag review
+```
+
+writes:
+
+```yaml
+- name: review
+  machine: hub
+  tags:
+  - review
+  slot: 4310
+```
 
 ## rm
 

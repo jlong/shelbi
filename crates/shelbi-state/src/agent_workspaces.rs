@@ -2320,6 +2320,42 @@ After green, run `shelbi zen pr-merge <pr-number> --match-head-commit <head_sha>
         );
     }
 
+    /// The first-boot interview provisions the dev pool AND at least one
+    /// `review`-tagged workspace, in one questions-tool round, so a new
+    /// project has a slot to load a handed-off branch onto.
+    #[test]
+    fn orchestrator_template_first_boot_interview_creates_review_workspaces() {
+        let t = DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+        let start = t.find("## First-boot workspace provisioning").unwrap();
+        let end = start + t[start..].find("<!-- shelbi:heartbeat -->").unwrap();
+        let section = &t[start..end];
+        for needle in [
+            "four questions",
+            "**one call**",
+            "**How many dev workspaces?**",
+            "**Naming scheme for them?**",
+            "**How many review workspaces?**",
+            "`1` (Recommended)",
+            "**at least one**: offer no `0`",
+            "**How should the review workspaces be named?**",
+            "`review, review-2, …`",
+            "shelbi workspace add <name>",
+            "shelbi workspace add review --tag review",
+            "shelbi workspace add review-2 --tag review",
+            "After the dev workspaces",
+            "There is deliberately **no flag fallback**",
+            "provision nothing",
+            "----- BEGIN shelbi hook template -----",
+        ] {
+            assert!(section.contains(needle), "first-boot section lacks {needle:?}");
+        }
+        // Dev workspaces are created before review ones.
+        assert!(
+            section.find("shelbi workspace add <name>").unwrap()
+                < section.find("shelbi workspace add review --tag review").unwrap()
+        );
+    }
+
     /// Phase 5 (review-workspaces §8/§9/§15/§16): the orchestrator prompt must
     /// carry the auto-load trigger, the pending-load queue vocabulary, and the
     /// Zen carve-out so a copy edit can't quietly drop the flow that makes

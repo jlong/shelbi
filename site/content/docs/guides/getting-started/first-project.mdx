@@ -176,7 +176,8 @@ two committers, and global otherwise.
 Shelbi then creates the project: its config (declaring the local `hub`
 machine), the default agents, and the shipped `task` and `subtask` workflows.
 The **workspace pool starts empty**: the orchestrator provisions it on first
-boot, asking how many workspaces and which naming scheme you want and creating
+boot, asking how many dev workspaces and which naming scheme you want, and how
+many review workspaces (at least one, named `review` by default), then creating
 each with `shelbi workspace add`.
 
 ## Land on the dashboard

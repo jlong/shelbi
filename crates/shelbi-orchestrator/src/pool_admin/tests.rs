@@ -1,7 +1,7 @@
 use super::*;
 use shelbi_core::Column;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -1160,4 +1160,88 @@ fn a_live_add_deploys_the_hook_scripts_and_excludes_shelbi() {
         let status = String::from_utf8_lossy(&out.stdout);
         assert!(!status.contains(".shelbi"), "{}: {status}", dir.display());
     }
+}
+
+// ---------------------------------------------------------------------------
+// Review workspaces
+
+#[test]
+fn a_review_tagged_add_writes_tags_review_and_routes_as_a_review_slot() {
+    let home = Home::global(GLOBAL);
+    let req = with_review_port(PROJECT, add_req("review", None, &["review"], None)).unwrap();
+    let added = add_workspace_with(&Script::default(), PROJECT, &req).unwrap();
+    assert_eq!(added.workspace.tags, vec!["review"]);
+    let text = home.text();
+    assert!(
+        text.contains("- name: review\n    machine: hub\n    tags:\n    - review\n"),
+        "{text}"
+    );
+    // Same as a hand-written `tags: [review]` entry: in the review pool, out
+    // of the untagged dev pool.
+    let p = shelbi_state::load_project(PROJECT).unwrap();
+    let ws = p.workspace("review").unwrap();
+    assert!(p.effective_tags(ws).contains("review"));
+    let review: BTreeSet<String> = ["review".to_string()].into_iter().collect();
+    let names: Vec<&str> = p.workspaces_matching(&review).iter().map(|w| w.name.as_str()).collect();
+    assert_eq!(names, vec!["review"]);
+    // The comments and unknown keys the add didn't touch survive.
+    assert!(text.contains("# Remote box."), "{text}");
+    assert!(text.contains("hand_key: keep"), "{text}");
+}
+
+#[test]
+fn repeated_tags_are_all_written() {
+    let home = Home::global(GLOBAL);
+    add_workspace_with(&Script::default(), PROJECT, &add_req("charlie", None, &["review", "gpu"], Some(4400)))
+        .unwrap();
+    let ws = home.pool().workspace("charlie").unwrap().clone();
+    assert_eq!(ws.tags, vec!["review", "gpu"]);
+    assert_eq!(ws.slot, Some(4400));
+}
+
+#[test]
+fn a_review_workspace_without_a_slot_gets_the_first_free_port() {
+    let _home = Home::global(GLOBAL);
+    let req = with_review_port(PROJECT, add_req("review", None, &["review"], None)).unwrap();
+    assert_eq!(req.slot, Some(shelbi_core::pool::REVIEW_PORT_BASE));
+    assert_eq!(req.slot, Some(4310));
+}
+
+#[test]
+fn the_review_port_skips_slots_taken_in_this_and_other_projects() {
+    let home = Home::global(&GLOBAL.replace("    slot: 0\n", "    slot: 4310\n"));
+    let other = shelbi_state::projects_dir().unwrap().join("other.yaml");
+    fs::write(
+        &other,
+        "repo: /tmp/other\ndefault_branch: main\norchestrator: { runner: claude }\n\
+         agent_runners: { claude: { command: claude } }\n\
+         machines:\n  - { name: hub, kind: local, work_dir: /tmp/other }\n\
+         workspaces:\n  - { name: review, machine: hub, tags: [review], slot: 4311 }\n",
+    )
+    .unwrap();
+    let req = with_review_port(PROJECT, add_req("review", None, &["review"], None)).unwrap();
+    assert_eq!(req.slot, Some(4312));
+    // A second review slot in the same project, once the first is declared.
+    add_workspace_with(&Script::default(), PROJECT, &req).unwrap();
+    let next = with_review_port(PROJECT, add_req("review-2", None, &["review"], None)).unwrap();
+    assert_eq!(next.slot, Some(4313));
+    drop(home);
+}
+
+#[test]
+fn the_review_port_leaves_explicit_slots_and_dev_workspaces_alone() {
+    let _home = Home::global(GLOBAL);
+    let explicit = with_review_port(PROJECT, add_req("review", None, &["review"], Some(0))).unwrap();
+    assert_eq!(explicit.slot, Some(0));
+    let dev = with_review_port(PROJECT, add_req("charlie", None, &["gpu"], None)).unwrap();
+    assert_eq!(dev.slot, None);
+}
+
+#[test]
+fn a_workspace_on_a_review_tagged_machine_gets_a_port() {
+    let _home = Home::global(&GLOBAL.replace("    forward: tcp\n", "    forward: tcp\n    tags: [review]\n"));
+    let req = with_review_port(PROJECT, add_req("charlie", Some("devbox"), &[], None)).unwrap();
+    assert_eq!(req.slot, Some(4310));
+    let req = with_review_port(PROJECT, add_req("charlie", None, &[], None)).unwrap();
+    assert_eq!(req.slot, None, "hub isn't review-tagged");
 }
