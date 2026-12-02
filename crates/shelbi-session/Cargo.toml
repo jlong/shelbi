@@ -25,6 +25,10 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+# `procinfo`'s executable-path lookup (QueryFullProcessImageNameW).
+windows-sys = { workspace = true }
+
 [dev-dependencies]
 tempfile = "3"
 # `test_support::write_executable` for stubs a test executes.

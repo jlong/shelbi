@@ -8,6 +8,7 @@ pub mod integration;
 pub mod login_env;
 pub mod model;
 pub mod opencode;
+pub mod platform;
 pub mod process_group;
 pub mod placeholders;
 pub mod pool;

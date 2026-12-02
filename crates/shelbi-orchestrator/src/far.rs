@@ -174,7 +174,10 @@ fn resolve(project: &str, file: &FarFile) -> Result<(PathBuf, Option<u32>), Stri
 /// syntax the common terminal editors take.
 pub fn editor_argv(path: &Path, line: Option<u32>, configured: &str) -> Vec<String> {
     const SCRIPT: &str = r#"e=${3:-${EDITOR:-vim}}; b=${e%% *}; b=${b##*/}; case "$b" in vi|vim|nvim|nano|emacs|emacsclient|micro|kak|joe|ne|mg) exec $e ${2:+"+$2"} "$1";; hx|helix) exec $e "$1${2:+:$2}";; *) exec $e "$1";; esac"#;
+    #[cfg(unix)]
     let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
+    #[cfg(windows)]
+    let shell = crate::local_login_shell();
     vec![
         shell,
         "-lc".into(),
@@ -215,9 +218,7 @@ mod tests {
 
         // The script picks each editor's line syntax.
         let run = |editor: &str, line: &str| {
-            let out = std::process::Command::new("/bin/sh")
-                .arg("-c")
-                .arg(argv[2].replace("exec $e", "echo $e"))
+            let out = shelbi_core::platform::sh_command(&argv[2].replace("exec $e", "echo $e"))
                 .args(["shelbi-edit", "/f", line, editor])
                 .output()
                 .unwrap();

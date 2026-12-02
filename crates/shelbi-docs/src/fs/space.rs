@@ -949,6 +949,9 @@ mod tests {
         assert_eq!(entries.len(), 1);
     }
 
+    // Unix-only: it makes a file unreadable with `chmod 000`, which has no
+    // Windows equivalent short of rewriting the file's ACL.
+    #[cfg(unix)]
     #[test]
     fn an_unreadable_space_does_not_hide_the_readable_ones() {
         // The sandbox failure this guards: a space whose security-scoped

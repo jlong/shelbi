@@ -580,7 +580,7 @@ fn registration_is_for(slug: &str, root: &Path, mode: ConfigMode) -> bool {
         let dir = Path::new(dir);
         dir == root
             || matches!(
-                (dir.canonicalize(), root.canonicalize()),
+                (shelbi_core::platform::canonicalize(dir), shelbi_core::platform::canonicalize(root)),
                 (Ok(a), Ok(b)) if a == b
             )
     };
@@ -1495,7 +1495,7 @@ mod tests {
         files: std::collections::BTreeMap<String, String>,
         home: &Path,
     ) -> std::collections::BTreeMap<String, String> {
-        let real = home.canonicalize().unwrap().display().to_string();
+        let real = shelbi_core::platform::canonicalize(home).unwrap().display().to_string();
         let given = home.display().to_string();
         files.into_iter().map(|(k, v)| (k, v.replace(&real, "<home>").replace(&given, "<home>"))).collect()
     }
@@ -1668,7 +1668,7 @@ mod tests {
         scaffold(&resolved, ConfigMode::Global, &IssueTrackerConfig::default(), &mut out)
             .unwrap();
 
-        let yaml = home.join("projects/acme.yaml");
+        let yaml = home.join("projects").join("acme.yaml");
         let workflow = shelbi_state::workflow_path("acme", shelbi_core::TASK_WORKFLOW_NAME).unwrap();
         let subtask =
             shelbi_state::workflow_path("acme", shelbi_core::SUBTASK_WORKFLOW_NAME).unwrap();

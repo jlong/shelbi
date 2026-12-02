@@ -40,10 +40,10 @@
 //! running.
 
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 
+use shelbi_core::platform::ipc::UnixStream;
 use shelbi_proto::control::{self, ClientMsg, DetachSelector, MutationError, ServerMsg};
 use shelbi_proto::{ProtoError, RelayFrame, RelayService, SessionOpenError, SessionTarget};
 
@@ -319,7 +319,7 @@ pub(crate) fn open(
 /// A connected far socket and its read half for the forwarder.
 fn connect(path: Option<&std::path::Path>, what: &str) -> Result<(UnixStream, UnixStream), String> {
     let path = path.ok_or_else(|| format!("the {what} service isn't available on this relay"))?;
-    let sock = UnixStream::connect(path)
+    let sock = crate::transport::connect_local(path)
         .map_err(|e| format!("the daemon isn't running (connect {}: {e})", path.display()))?;
     let read = sock.try_clone().map_err(|e| format!("clone socket: {e}"))?;
     Ok((sock, read))
@@ -368,12 +368,24 @@ pub fn put_file_name(file: &str) -> String {
     }
 }
 
+/// A `DirBuilder` for owner-only directories (mode 0700). On Windows a new
+/// directory inherits the per-user ACL of its parent, which is already private.
+fn private_dir_builder() -> std::fs::DirBuilder {
+    #[allow(unused_mut)]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+}
+
 /// A fresh, private directory under `root` for one dropped file.
 fn fresh_put_dir(root: &std::path::Path) -> io::Result<std::path::PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(root)?;
+    private_dir_builder().recursive(true).create(root)?;
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
@@ -384,7 +396,7 @@ fn fresh_put_dir(root: &std::path::Path) -> io::Result<std::path::PathBuf> {
         nanos,
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    private_dir_builder().create(&dir)?;
     Ok(dir)
 }
 

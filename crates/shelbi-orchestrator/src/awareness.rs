@@ -582,15 +582,10 @@ impl<F: Fn() -> bool> AwarenessProbe for LiveProbe<F> {
 /// Whether `pid` names a running process. `EPERM` means it exists but belongs
 /// to someone else: still running.
 pub fn pid_alive(pid: u32) -> bool {
-    let Ok(pid) = i32::try_from(pid) else {
-        return false;
-    };
-    if pid <= 0 {
+    if i32::try_from(pid).is_err() {
         return false;
     }
-    // SAFETY: signal 0 performs only the existence and permission checks.
-    let rc = unsafe { libc::kill(pid, 0) };
-    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    shelbi_core::platform::pid_alive(pid)
 }
 
 /// Every open task in an `active`-category status (resolved through the
@@ -954,16 +949,17 @@ pub fn cancel_job(project: &str, id: &str) -> Result<Option<Job>> {
             // absent (still running) and the leader is alive.
             let running = matches!(awareness::read_job_result(project, id), Ok(None));
             if running && pid > 1 && is_job_runner(pid as u32, id) {
-                // SAFETY: plain kill(2) on the negated pgid of our own runner.
-                unsafe {
-                    libc::kill(-pid, libc::SIGTERM);
-                }
+                use shelbi_core::platform::{self, signal};
+                let _ = platform::signal_group(pid as u32, signal::SIGTERM);
             }
         }
         // A runner that hasn't recorded its pid yet is reached through its
         // session, by the job's exact session name: the session sends its
         // child's group SIGTERM, which the runner passes on to the command.
-        if job.runner_pid.is_none() && matches!(awareness::read_job_result(project, id), Ok(None)) {
+        // On Windows that is always the way (see `is_job_runner`): the
+        // session's kill ends the runner's whole tree.
+        let via_session = job.runner_pid.is_none() || cfg!(windows);
+        if via_session && matches!(awareness::read_job_result(project, id), Ok(None)) {
             let name = job_session_name(project, id);
             if let Err(e) = SessionProcessBackend.signal_by_name(&shelbi_core::Host::Local, &name, None) {
                 tracing::warn!(project, job = %id, error = %e, "job session not signalled");
@@ -975,6 +971,17 @@ pub fn cancel_job(project: &str, id: &str) -> Result<Option<Job>> {
 
 /// Whether `pid` is still this job's `shelbi __job-exec <id>` runner, read
 /// from the process table, so a recycled pid is never signalled.
+///
+/// Windows has no `ps` to read a process's arguments from, so a pid is never
+/// trusted there; `cancel_job` reaches the runner through its session.
+#[cfg(windows)]
+fn is_job_runner(_pid: u32, _id: &str) -> bool {
+    false
+}
+
+/// Whether `pid` is still this job's `shelbi __job-exec <id>` runner, read
+/// from the process table, so a recycled pid is never signalled.
+#[cfg(unix)]
 fn is_job_runner(pid: u32, id: &str) -> bool {
     if !pid_alive(pid) {
         return false;

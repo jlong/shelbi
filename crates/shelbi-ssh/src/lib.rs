@@ -17,6 +17,138 @@ use shelbi_core::Host;
 
 pub mod askpass;
 
+/// What every SSH entry point reports on a hub where SSH remotes are off.
+pub const SSH_UNSUPPORTED: &str =
+    "SSH remotes are not yet supported when the Shelbi hub runs on Windows";
+
+/// The one switch for SSH remotes on this hub platform; every SSH entry point
+/// in this crate checks it. Windows OpenSSH has no ControlMaster multiplexing
+/// (every Shelbi ssh carries `ControlMaster=auto`/`ControlPath`, which it
+/// rejects) and the askpass helper is macOS-only, so on Windows the entry
+/// points return this error instead of spawning an ssh doomed to fail. Bringing
+/// SSH remotes to a Windows hub starts by lifting this check.
+pub fn ssh_supported() -> std::io::Result<()> {
+    if cfg!(windows) {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, SSH_UNSUPPORTED))
+    } else {
+        Ok(())
+    }
+}
+
+/// [`ssh_supported`] for a call bound for `host`: local always runs.
+fn check_host(host: &Host) -> std::io::Result<()> {
+    match host {
+        Host::Local => Ok(()),
+        Host::Ssh { .. } => ssh_supported(),
+    }
+}
+
+/// The program a local argv's head names, resolved for this platform.
+///
+/// Shelbi runs small POSIX commands on a workspace's host (`sh -c`, `cat`,
+/// `rm`, `test`, `mkdir`, `find`, ...), the same argv for the local machine and
+/// an SSH one. On Windows none of those are on a stock `PATH`: they ship with
+/// Git for Windows beside its `sh.exe`, and only `git.exe`'s directory is put
+/// on `PATH`. So on Windows `sh` becomes
+/// [`posix_shell`](shelbi_core::platform::posix_shell), and any other bare
+/// name `PATH` can't find (or finds only under `%SystemRoot%`, where `find`,
+/// `sort` and `timeout` are unrelated Windows tools) is looked up beside it.
+/// On Unix, and for anything with a path, the head is used as given.
+fn local_program(head: &OsStr) -> std::ffi::OsString {
+    #[cfg(windows)]
+    if let Some(found) = windows_local_program(head) {
+        return found;
+    }
+    head.to_os_string()
+}
+
+#[cfg(windows)]
+fn windows_local_program(head: &OsStr) -> Option<std::ffi::OsString> {
+    let name = head.to_str()?;
+    if name.contains(['/', '\\']) {
+        return None;
+    }
+    let sh = shelbi_core::platform::posix_shell();
+    if name == "sh" {
+        return Some(sh.into_os_string());
+    }
+    // The poller runs these argvs every cycle, and each lookup stats a file in
+    // every `PATH` directory, so answers are kept per name. They depend only on
+    // `PATH` (the Git dirs come from the cached `posix_shell`), so a changed
+    // `PATH` starts the cache over.
+    type Cache = (std::ffi::OsString, std::collections::HashMap<String, Option<std::ffi::OsString>>);
+    static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let (cached_path, found) = cache.get_or_insert_with(|| (path.clone(), Default::default()));
+        if *cached_path != path {
+            *cached_path = path.clone();
+            found.clear();
+        }
+        if let Some(hit) = found.get(name) {
+            return hit.clone();
+        }
+    }
+    let resolved = resolve_windows_program(name, &sh, &path);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_path, found)) = cache.as_mut() {
+        if *cached_path == path {
+            found.insert(name.to_string(), resolved.clone());
+        }
+    }
+    resolved
+}
+
+/// The uncached lookup behind [`windows_local_program`], for a bare `name`
+/// other than `sh`, under the given `PATH` value.
+#[cfg(windows)]
+fn resolve_windows_program(name: &str, sh: &std::path::Path, path: &OsStr) -> Option<std::ffi::OsString> {
+    let path_dirs: Vec<_> = std::env::split_paths(path).collect();
+    let on_path = shelbi_state::tools::find_on_path(name, &path_dirs);
+    if on_path.as_deref().is_some_and(|p| !is_windows_system_path(p)) {
+        return None;
+    }
+    // `sh.exe` sits in `<git>\bin` or `<git>\usr\bin`; the coreutils in
+    // `<git>\usr\bin`.
+    let sh_dir = sh.parent()?;
+    let mut dirs = vec![sh_dir.to_path_buf()];
+    if let Some(root) = sh_dir.parent() {
+        dirs.push(root.join("usr").join("bin"));
+    }
+    shelbi_state::tools::find_on_path(name, &dirs).map(|p| p.into_os_string())
+}
+
+/// Whether `path` is inside `%SystemRoot%` (`C:\Windows`).
+#[cfg(windows)]
+fn is_windows_system_path(path: &std::path::Path) -> bool {
+    let Some(root) = std::env::var_os("SystemRoot").filter(|r| !r.is_empty()) else {
+        return false;
+    };
+    let root = root.to_string_lossy().to_lowercase();
+    path.to_string_lossy().to_lowercase().starts_with(&root)
+}
+
+/// What the infallible builders ([`build_command`], [`build_pty_command`])
+/// hand back for an SSH host when [`ssh_supported`] refuses: a command that
+/// prints [`SSH_UNSUPPORTED`] to stderr and exits 255 (ssh's own failure code),
+/// so a caller that spawns it surfaces the reason rather than an ssh
+/// option error.
+fn unsupported_ssh_command() -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new("cmd.exe");
+        // Raw so cmd sees the line as written; the message has no metacharacters.
+        cmd.raw_arg(format!("/D /C 1>&2 echo {SSH_UNSUPPORTED}& exit /b 255"));
+        cmd
+    }
+    #[cfg(not(windows))]
+    {
+        shelbi_core::platform::sh_command(&format!("echo '{SSH_UNSUPPORTED}' >&2; exit 255"))
+    }
+}
+
 /// An ambient cancellation scope installed on a thread for the duration of a
 /// daemon job (`shelbi_orchestrator::cancel`). While it is set, the otherwise
 /// *unbounded* entry points ([`run`], [`run_capture`]) run with the scope's
@@ -360,11 +492,14 @@ where
             let (head, tail) = argv
                 .split_first()
                 .expect("build_command requires at least one argv element");
-            let mut cmd = Command::new(head.as_ref());
+            let mut cmd = Command::new(local_program(head.as_ref()));
             cmd.args(tail.iter().map(|s| s.as_ref()));
             cmd
         }
         Host::Ssh { host } => {
+            if ssh_supported().is_err() {
+                return unsupported_ssh_command();
+            }
             let mut cmd = Command::new("ssh");
             apply_ssh_control_opts(&mut cmd, host);
             cmd.arg(host);
@@ -398,11 +533,14 @@ where
             let (head, tail) = argv
                 .split_first()
                 .expect("build_pty_command requires at least one argv element");
-            let mut cmd = Command::new(head.as_ref());
+            let mut cmd = Command::new(local_program(head.as_ref()));
             cmd.args(tail.iter().map(|s| s.as_ref()));
             cmd
         }
         Host::Ssh { host } => {
+            if ssh_supported().is_err() {
+                return unsupported_ssh_command();
+            }
             let mut cmd = Command::new("ssh");
             apply_ssh_control_opts(&mut cmd, host);
             cmd.arg("-t");
@@ -456,6 +594,7 @@ pub fn sign_in(
     let Host::Ssh { host: hostname } = host else {
         return Ok(());
     };
+    ssh_supported().map_err(|e| SignInError::Unreachable(e.to_string()))?;
     if master_alive(hostname) {
         return Ok(());
     }
@@ -536,6 +675,7 @@ where
     // Honor an ambient cancellation scope (a daemon job): bound the call on the
     // scope's deadline and kill it on cancellation. No scope → unbounded, as
     // before.
+    check_host(host)?;
     if let Some(scope) = current_cancel_scope() {
         return run_with_deadline_cancellable(host, argv, scope.deadline, Some(&scope.cancel));
     }
@@ -626,6 +766,7 @@ where
     match host {
         Host::Local => run(host, argv),
         Host::Ssh { host } => {
+            ssh_supported()?;
             let mut cmd = build_no_forward_command(host, argv);
             tracing::debug!(?cmd, host = %host, "ssh::run_no_multiplex");
             cmd.output()
@@ -711,6 +852,58 @@ where
 /// that a fast probe isn't slowed noticeably; large enough not to spin.
 const DEADLINE_POLL: Duration = Duration::from_millis(15);
 
+/// How long [`run_with_deadline`] waits for its output readers once the child
+/// is gone (killed, or exited on Windows) before returning what they have.
+/// Their pipes close as soon as the last process holding a write end exits,
+/// which is normally at once. A process outside the killed tree can still hold
+/// one: a daemon that left the process group, or (Windows) an unrelated child
+/// another thread spawned with handle inheritance at the moment ours were
+/// inheritable. Waiting on that would block for the holder's whole life, which
+/// is the unbounded hang the deadline exists to prevent.
+const READER_GRACE: Duration = Duration::from_secs(2);
+
+/// A pipe drained on its own thread into a shared buffer, so the bytes read
+/// so far can be taken without waiting for end-of-file.
+struct Drain {
+    buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl Drain {
+    fn spawn(mut pipe: impl std::io::Read + Send + 'static) -> Self {
+        let buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (tx, done) = std::sync::mpsc::channel();
+        let sink = std::sync::Arc::clone(&buf);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => sink.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(());
+        });
+        Drain { buf, done }
+    }
+
+    /// The bytes read, after end-of-file or, with `until`, by that instant at
+    /// the latest (the reader thread is then left to finish on its own).
+    fn finish(self, until: Option<std::time::Instant>) -> Vec<u8> {
+        match until {
+            None => {
+                let _ = self.done.recv();
+            }
+            Some(until) => {
+                let _ = self.done.recv_timeout(until.saturating_duration_since(std::time::Instant::now()));
+            }
+        }
+        std::mem::take(&mut *self.buf.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
 /// Run a command like [`run`], but bound its total wall-clock time: if the
 /// child hasn't exited within `deadline` it is killed and the call returns
 /// `ErrorKind::TimedOut`.
@@ -755,6 +948,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    check_host(host)?;
     let mut cmd = build_command(host, argv);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -764,35 +958,18 @@ where
     // shell leaves its grandchildren (`cargo test` and everything it spawned)
     // running — and, worse, still holding the write ends of our stdout/stderr
     // pipes, so the reader threads below never see EOF and the deadline path
-    // blocks until the orphans finish anyway. `process_group(0)` makes the
-    // child a group leader (pgid == pid); we signal `-pid` on timeout.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    // blocks until the orphans finish anyway. The child leads its group
+    // (pgid == pid); a timeout signals the group (on Windows, the tree).
+    shelbi_core::platform::new_process_group(&mut cmd);
     tracing::debug!(?cmd, host = ?host, ?deadline, "ssh::run_with_deadline");
     let mut child = cmd.spawn()?;
     // Capture the pid now, while the child is unreaped, so the normal-exit
     // branch below can signal its process group without first re-reading an
     // id the reap may have freed.
-    #[cfg(unix)]
     let pid = child.id();
 
-    let mut stdout_pipe = child.stdout.take().expect("stdout was piped");
-    let mut stderr_pipe = child.stderr.take().expect("stderr was piped");
-    let stdout_reader = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        let _ = stdout_pipe.read_to_end(&mut buf);
-        buf
-    });
-    let stderr_reader = std::thread::spawn(move || {
-        use std::io::Read;
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.read_to_end(&mut buf);
-        buf
-    });
+    let stdout_reader = Drain::spawn(child.stdout.take().expect("stdout was piped"));
+    let stderr_reader = Drain::spawn(child.stderr.take().expect("stderr was piped"));
 
     let start = std::time::Instant::now();
     let status = loop {
@@ -807,10 +984,11 @@ where
             // child's process group (pgid == the leader's pid, captured above;
             // `ESRCH` when the group is already empty, which is the common
             // clean case). The pattern mirrors the timeout branch below.
+            // Not on Windows: there the group is the leader's process tree,
+            // which `taskkill /T` can no longer walk once the leader is gone,
+            // so the call would only cost a spawn.
             #[cfg(unix)]
-            unsafe {
-                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-            }
+            let _ = shelbi_core::platform::signal_group(pid, shelbi_core::platform::signal::SIGKILL);
             break status;
         }
         let timed_out = start.elapsed() >= deadline;
@@ -820,28 +998,24 @@ where
             // exited in the gap), then reap so the long-lived hub daemon
             // doesn't accumulate zombies. The group signal reaches any
             // grandchildren the child spawned; `child.kill()` is the fallback
-            // for the (non-unix / group-setup-failed) case where we only have
-            // the direct child. A cancellation kills the same way a deadline
-            // does — the only difference is the error kind we report.
-            #[cfg(unix)]
-            {
-                // Safety: `kill(2)` with a negative pid signals the process
-                // group; no memory is touched. `child.id()` is the group
-                // leader's pid because we set `process_group(0)` above.
-                unsafe {
-                    libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-                }
-            }
+            // for the group-setup-failed case where we only have the direct
+            // child. A cancellation kills the same way a deadline does — the
+            // only difference is the error kind we report. `pid` leads the
+            // group because of `new_process_group` above.
+            let _ = shelbi_core::platform::signal_group(pid, shelbi_core::platform::signal::SIGKILL);
             let _ = child.kill();
             let _ = child.wait();
-            // The kill closed the pipes, so the readers see EOF and finish.
-            let _ = stdout_reader.join();
+            // The kill normally closed the pipes, so the readers see EOF and
+            // finish; a holder outside the tree can't keep us here past
+            // `READER_GRACE` (see there).
+            let until = std::time::Instant::now() + READER_GRACE;
+            let _ = stdout_reader.finish(Some(until));
             // Surface whatever the child wrote to stderr *before* the kill —
             // a Tailscale-SSH web-auth wedge, for instance, prints its
             // "To authenticate, visit …" line and then parks, and that line is
             // the actionable diagnostic. Without folding it in, the timeout
             // error would be as blank as the `exit 255` case this task fixes.
-            let partial = stderr_reader.join().unwrap_or_default();
+            let partial = stderr_reader.finish(Some(until));
             let partial = String::from_utf8_lossy(&partial);
             let partial = partial.trim();
             if cancelled && !timed_out {
@@ -861,8 +1035,13 @@ where
         }
         std::thread::sleep(DEADLINE_POLL);
     };
-    let stdout = stdout_reader.join().unwrap_or_default();
-    let stderr = stderr_reader.join().unwrap_or_default();
+    // Unix killed any group member still holding the pipes above, so EOF is
+    // near; a plain wait keeps every byte. Windows can't reach a grandchild
+    // once the leader is gone, so a backgrounded one (or a foreign inheritor)
+    // would hold the readers for its whole life: bound the wait there.
+    let until = cfg!(windows).then(|| std::time::Instant::now() + READER_GRACE);
+    let stdout = stdout_reader.finish(until);
+    let stderr = stderr_reader.finish(until);
     Ok(Output {
         status,
         stdout,
@@ -951,6 +1130,7 @@ where
         .collect::<Vec<_>>()
         .join(" ");
 
+    check_host(host).map_err(shelbi_core::Error::Io)?;
     let mut cmd = build_command(host, &argv);
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1040,6 +1220,9 @@ fn drop_master(hostname: &str) {
 /// file or directory` when the socket is gone); we fall back to stdout and
 /// then to the exit status so the caller always gets a non-empty string.
 fn master_check(hostname: &str) -> String {
+    if let Err(e) = ssh_supported() {
+        return e.to_string();
+    }
     let mut cmd = Command::new("ssh");
     for o in control_path_opt() {
         cmd.arg(o);
@@ -1074,6 +1257,9 @@ fn master_check(hostname: &str) -> String {
 /// master is dead has no listener behind it, so keeping the entry would both
 /// point workers at a dead port and let the next sweep miscount it as occupied.
 pub fn master_alive(hostname: &str) -> bool {
+    if ssh_supported().is_err() {
+        return false;
+    }
     let mut cmd = Command::new("ssh");
     for o in control_path_opt() {
         cmd.arg(o);
@@ -1848,6 +2034,7 @@ pub fn recheck_reverse_forward(
         Host::Local => return Ok(()),
         Host::Ssh { host } => host,
     };
+    ssh_supported().map_err(shelbi_core::Error::Io)?;
     let _ = shelbi_state::effective_forward(hostname, configured);
     if !claim_forward_check(hostname, interval) {
         return Ok(());
@@ -1885,6 +2072,7 @@ pub fn ensure_reverse_forward(
         Host::Local => return Ok(()),
         Host::Ssh { host } => host.clone(),
     };
+    ssh_supported().map_err(shelbi_core::Error::Io)?;
     // Serialize this host's master (re)creation against every other process —
     // the daemon poller, the TUI, a `task start` CLI — so a concurrent
     // drop_master + reopen here can't tear the master out from under another
@@ -2045,6 +2233,31 @@ mod tests {
         }
     }
 
+    /// The POSIX shell local tests run their scripts through (Git for Windows'
+    /// `sh.exe` on Windows, where `sh`, `echo` and `sleep` aren't on a bare PATH).
+    fn sh() -> String {
+        shelbi_core::platform::posix_shell().to_string_lossy().into_owned()
+    }
+
+    /// `sh -c script` as an argv for [`run`] and friends.
+    fn sh_argv(script: &str) -> Vec<String> {
+        vec![sh(), "-c".into(), script.into()]
+    }
+
+    /// An exit status with exit code `code`.
+    fn exit_status(code: i32) -> std::process::ExitStatus {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(code << 8)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::ExitStatusExt;
+            std::process::ExitStatus::from_raw(code as u32)
+        }
+    }
+
     fn ssh_test_env() -> SshTestEnv {
         let lock = SSH_TEST_ENV_LOCK
             .lock()
@@ -2058,11 +2271,74 @@ mod tests {
     #[test]
     fn local_command_args() {
         let cmd = build_command(&Host::Local, ["echo", "hi"]);
-        assert_eq!(cmd.get_program(), "echo");
+        // Windows resolves the POSIX tool to Git's copy (`...\usr\bin\echo.exe`).
+        let program = std::path::Path::new(cmd.get_program());
+        assert_eq!(program.file_stem().and_then(|s| s.to_str()), Some("echo"));
         let args: Vec<_> = cmd.get_args().collect();
         assert_eq!(args, vec!["hi"]);
     }
 
+    /// Local POSIX argv resolve on Windows: `sh` to Git's, and coreutils from
+    /// beside it, including `find` over Windows' unrelated `find.exe`.
+    #[test]
+    fn local_sh_and_coreutils_run() {
+        let out = run(&Host::Local, ["sh", "-c", "echo hi"]).unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hi");
+        assert!(run(&Host::Local, ["test", "-d", "."]).unwrap().status.success());
+        assert!(run(&Host::Local, ["find", ".", "-maxdepth", "0"]).unwrap().status.success());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ssh_refuses_on_windows() {
+        let _env = ssh_test_env();
+        let host = Host::Ssh {
+            host: "devbox".into(),
+        };
+        let off = |e: std::io::Error| {
+            assert_eq!(e.kind(), std::io::ErrorKind::Unsupported);
+            assert_eq!(e.to_string(), SSH_UNSUPPORTED);
+        };
+        off(run(&host, ["true"]).unwrap_err());
+        off(run_with_deadline(&host, ["true"], Duration::from_secs(5)).unwrap_err());
+        off(run_no_multiplex(&host, ["true"]).unwrap_err());
+        off(run_resilient(&host, ["true"]).unwrap_err());
+        let core_off = |e: shelbi_core::Error| {
+            assert!(e.to_string().contains(SSH_UNSUPPORTED), "{e}");
+        };
+        core_off(run_capture(&host, ["true"]).unwrap_err());
+        core_off(run_with_stdin(&host, ["cat"], b"x").unwrap_err());
+        core_off(ensure_reverse_forward(&host, None).unwrap_err());
+        core_off(recheck_reverse_forward(&host, None, Duration::ZERO).unwrap_err());
+        assert_eq!(
+            sign_in(&host, None, Duration::from_secs(5)),
+            Err(SignInError::Unreachable(SSH_UNSUPPORTED.into()))
+        );
+        assert!(!master_alive("devbox"));
+
+        // The infallible builders hand back a stand-in that says why.
+        for mut cmd in [build_command(&host, ["true"]), build_pty_command(&host, ["vi"])] {
+            let out = cmd.output().expect("the stand-in runs");
+            assert_eq!(out.status.code(), Some(255));
+            assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), SSH_UNSUPPORTED);
+            assert!(annotated_stderr(&host, &Output { stderr: Vec::new(), ..out })
+                .contains(SSH_UNSUPPORTED));
+        }
+
+        let mut child = std::process::Command::new(sh())
+            .args(["-c", "true"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        off(askpass::wait_for_output(child.stdout.as_ref().unwrap(), None, Duration::from_secs(1))
+            .unwrap_err());
+        child.wait().unwrap();
+    }
+
+    // The ssh-argv tests below are Unix-only: on Windows `build_command` hands
+    // back the SSH-off stand-in (see `ssh_refuses_on_windows`).
+    #[cfg(unix)]
     #[test]
     fn ssh_command_args() {
         // Held across both the actual build and the `expected` rebuild below so
@@ -2086,6 +2362,7 @@ mod tests {
         assert_eq!(args, expected);
     }
 
+    #[cfg(unix)] // SSH off on Windows: the builder returns the stand-in.
     #[test]
     fn ssh_pty_command_uses_t_flag() {
         // Held across both the actual build and the `expected` rebuild below so
@@ -2106,6 +2383,7 @@ mod tests {
         assert_eq!(args, expected);
     }
 
+    #[cfg(unix)] // SSH off on Windows: the builder returns the stand-in.
     #[test]
     fn ssh_command_args_include_reverse_forward() {
         let _env = ssh_test_env();
@@ -2165,6 +2443,7 @@ mod tests {
         assert!(!batch.iter().any(|a| a == "BatchMode=no"));
     }
 
+    #[cfg(unix)] // SSH off on Windows: the builder returns the stand-in.
     #[test]
     fn background_ssh_never_asks() {
         // Every command the hub's polling builds stays in batch mode and
@@ -2188,9 +2467,8 @@ mod tests {
 
     #[test]
     fn a_sign_in_failure_says_which() {
-        use std::os::unix::process::ExitStatusExt;
         let out = |code: i32, stderr: &str| Output {
-            status: std::process::ExitStatus::from_raw(code << 8),
+            status: exit_status(code),
             stdout: Vec::new(),
             stderr: stderr.as_bytes().to_vec(),
         };
@@ -2213,7 +2491,7 @@ mod tests {
 
     #[test]
     fn echo_runs_locally() {
-        let out = run(&Host::Local, ["echo", "shelbi"]).expect("echo failed");
+        let out = run(&Host::Local, sh_argv("echo shelbi")).expect("echo failed");
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "shelbi");
     }
@@ -2221,6 +2499,7 @@ mod tests {
     /// Extract the words `ssh` would join with spaces and send to the
     /// remote login shell: everything after the `--` separator in the argv
     /// `build_command` hands to the local `ssh` binary.
+    #[cfg(unix)]
     fn remote_wire(host: &Host, argv: &[&str]) -> String {
         let cmd = build_command(host, argv);
         let parts: Vec<String> = cmd
@@ -2234,6 +2513,7 @@ mod tests {
         parts[dd + 1..].join(" ")
     }
 
+    #[cfg(unix)] // SSH off on Windows: the builder returns the stand-in.
     #[test]
     fn ssh_argv_survives_remote_shell_byte_for_byte() {
         let _env = ssh_test_env();
@@ -2256,7 +2536,7 @@ mod tests {
             "$HOME",
         ];
         let wire = remote_wire(&host, &args);
-        let out = std::process::Command::new("sh")
+        let out = std::process::Command::new(sh())
             .arg("-c")
             .arg(&wire)
             .output()
@@ -2271,7 +2551,7 @@ mod tests {
 
     #[test]
     fn run_with_deadline_returns_output_for_a_fast_child() {
-        let out = run_with_deadline(&Host::Local, ["echo", "shelbi"], Duration::from_secs(10))
+        let out = run_with_deadline(&Host::Local, sh_argv("echo shelbi"), Duration::from_secs(10))
             .expect("fast echo must not time out");
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "shelbi");
@@ -2293,7 +2573,7 @@ mod tests {
         let start = std::time::Instant::now();
         let err = run_with_deadline_cancellable(
             &Host::Local,
-            ["sleep", "30"],
+            sh_argv("exec sleep 30"),
             // A deadline far longer than the cancellation, so we prove the
             // *cancel* path (not the deadline) is what killed the child.
             Duration::from_secs(30),
@@ -2319,13 +2599,13 @@ mod tests {
             assert!(current_cancel_scope().is_some());
             let start = std::time::Instant::now();
             // No cancellation tripped → the scope's deadline bounds it.
-            let err = run(&Host::Local, ["sleep", "30"]).expect_err("scope deadline must fire");
+            let err = run(&Host::Local, sh_argv("exec sleep 30")).expect_err("scope deadline must fire");
             assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "err: {err}");
             assert!(start.elapsed() < Duration::from_secs(5));
         }
         assert!(current_cancel_scope().is_none(), "scope cleared on guard drop");
         // Outside any scope, `run` is unbounded as before (a fast child is fine).
-        let out = run(&Host::Local, ["echo", "ok"]).expect("unscoped run works");
+        let out = run(&Host::Local, sh_argv("echo ok")).expect("unscoped run works");
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
     }
 
@@ -2335,7 +2615,7 @@ mod tests {
         // connection (spawns fine) and then never exits. The deadline must
         // kill it and surface TimedOut — well before the child's own 30s.
         let start = std::time::Instant::now();
-        let err = run_with_deadline(&Host::Local, ["sleep", "30"], Duration::from_millis(200))
+        let err = run_with_deadline(&Host::Local, sh_argv("exec sleep 30"), Duration::from_millis(200))
             .expect_err("hung child must time out");
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "err: {err}");
         assert!(
@@ -2345,7 +2625,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn run_with_deadline_kills_the_whole_process_group() {
         // The real hub failure: the timed-out command is a *shell* that has
@@ -2359,7 +2638,7 @@ mod tests {
             &Host::Local,
             // `exec` would make sleep the direct child; we deliberately keep
             // the shell as the leader and sleep as a distinct grandchild.
-            ["sh", "-c", "sleep 30"],
+            sh_argv("sleep 30"),
             Duration::from_millis(200),
         )
         .expect_err("hung grandchild must time out");
@@ -2371,6 +2650,8 @@ mod tests {
         );
     }
 
+    // Unix-only: Windows can't reach a grandchild once its parent (the group
+    // leader) has exited, so the normal-exit path there skips the group kill.
     #[cfg(unix)]
     #[test]
     fn run_with_deadline_does_not_block_on_a_backgrounded_grandchild() {
@@ -2405,7 +2686,7 @@ mod tests {
         // that *did* answer (e.g. ssh exiting 255 with its diagnostic).
         let out = run_with_deadline(
             &Host::Local,
-            ["sh", "-c", "echo denied >&2; exit 255"],
+            sh_argv("echo denied >&2; exit 255"),
             Duration::from_secs(10),
         )
         .expect("child ran to completion");
@@ -2418,7 +2699,7 @@ mod tests {
         // `cat` echoes stdin to stdout — round-trips embedded newlines so
         // we know multi-line payloads survive the pipe end-to-end.
         let payload = "line one\nline two\nline three";
-        let out = run_with_stdin(&Host::Local, ["cat"], payload.as_bytes()).expect("cat failed");
+        let out = run_with_stdin(&Host::Local, sh_argv("cat"), payload.as_bytes()).expect("cat failed");
         assert_eq!(out, payload);
     }
 
@@ -2432,7 +2713,7 @@ mod tests {
         let payload = vec![b'x'; 1 << 20]; // 1 MiB, well over any pipe buffer
         let err = run_with_stdin(
             &Host::Local,
-            ["sh", "-c", "echo boom >&2; exit 7"],
+            sh_argv("echo boom >&2; exit 7"),
             &payload,
         )
         .expect_err("expected failure from instantly-dying child");
@@ -2484,7 +2765,7 @@ mod tests {
             .map(|a| escape_for_wire(OsStr::new(a)))
             .collect::<Vec<_>>()
             .join(" ");
-        let mut cmd = std::process::Command::new("/bin/sh");
+        let mut cmd = std::process::Command::new(sh());
         cmd.arg("-c").arg(line);
         if let Some(path) = path {
             cmd.env("PATH", path);
@@ -2496,6 +2777,9 @@ mod tests {
         run_probe_script_on(None, script, args)
     }
 
+    // Unix-only: it checks socket mode bits and a /tmp socket, and the probe
+    // only ever runs on a remote (Unix) host.
+    #[cfg(unix)]
     #[test]
     fn unix_probe_script_tells_a_live_listener_from_a_stale_socket() {
         use std::os::unix::fs::PermissionsExt;
@@ -2521,7 +2805,7 @@ mod tests {
         );
 
         // root ignores the mode bits, so this shape is only visible unprivileged.
-        if unsafe { libc::geteuid() } != 0 {
+        if !shelbi_core::platform::is_root() {
             std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o400)).unwrap();
             assert_eq!(
                 run_probe_script(UNIX_FORWARD_PROBE, &[sock_str]),
@@ -2543,7 +2827,11 @@ mod tests {
         );
     }
 
+    // The PATH-restricted probe tests below are Unix-only: they build their
+    // PATH from symlinks and bind Unix sockets the remote-only probe connects to.
+
     /// The first executable file named `bin` on `$PATH`, as a shell finds it.
+    #[cfg(unix)]
     fn find_on_path(bin: &str) -> Option<std::path::PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         std::env::split_paths(&std::env::var_os("PATH")?)
@@ -2553,6 +2841,7 @@ mod tests {
 
     /// A `PATH` holding `sh` and `perl` but no `python3`, or `None` if this
     /// machine has no perl to link.
+    #[cfg(unix)]
     fn perl_only_path(dir: &std::path::Path) -> Option<String> {
         let perl = find_on_path("perl")?;
         std::fs::create_dir_all(dir).unwrap();
@@ -2561,6 +2850,7 @@ mod tests {
         Some(dir.to_str().unwrap().to_string())
     }
 
+    #[cfg(unix)]
     #[test]
     fn probe_scripts_fall_back_to_perl_without_python() {
         let dir = std::path::PathBuf::from(format!("/tmp/shpp-{}", std::process::id()));
@@ -2595,6 +2885,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn probe_scripts_trust_what_they_can_see_when_no_tool_is_available() {
         let dir = std::path::PathBuf::from(format!("/tmp/shpn-{}", std::process::id()));
@@ -2740,18 +3031,18 @@ mod tests {
     fn cleanup_hit_eperm_detects_operation_not_permitted() {
         // A cleanup that exits nonzero with "Operation not permitted" on stderr
         // is the Tailscale-SSH fingerprint.
-        let eperm = std::process::Command::new("sh")
+        let eperm = std::process::Command::new(sh())
             .arg("-c")
             .arg("echo \"rm: cannot remove '/tmp/x.sock': Operation not permitted\" >&2; exit 1")
             .output();
         assert!(cleanup_hit_eperm(&eperm));
 
         // A clean success is not EPERM.
-        let ok = std::process::Command::new("sh").arg("-c").arg("true").output();
+        let ok = std::process::Command::new(sh()).arg("-c").arg("true").output();
         assert!(!cleanup_hit_eperm(&ok));
 
         // A different failure (e.g. ordinary error) is not EPERM either.
-        let other = std::process::Command::new("sh")
+        let other = std::process::Command::new(sh())
             .arg("-c")
             .arg("echo 'some other error' >&2; exit 1")
             .output();
@@ -2932,7 +3223,7 @@ mod tests {
     fn annotated_stderr_passes_through_a_real_diagnostic() {
         // When the child actually wrote to stderr, we return it verbatim —
         // the annotation only kicks in on the blank case.
-        let output = std::process::Command::new("sh")
+        let output = std::process::Command::new(sh())
             .arg("-c")
             .arg("echo 'Permission denied (publickey).' >&2; exit 255")
             .output()
@@ -2947,7 +3238,7 @@ mod tests {
         // Acceptance: given an Output with status 255 and empty stderr, the
         // formatter produces an annotated (non-blank) message. Local host so
         // the test is hermetic (no ssh spawn), but the code path is identical.
-        let output = std::process::Command::new("sh")
+        let output = std::process::Command::new(sh())
             .arg("-c")
             .arg("exit 255")
             .output()
@@ -2964,7 +3255,7 @@ mod tests {
     fn annotated_stderr_leaves_a_successful_command_empty() {
         // A success with no stderr has nothing to explain — don't manufacture
         // a spurious annotation (or spawn an `ssh -O check`) on the happy path.
-        let output = std::process::Command::new("true").output().expect("true failed");
+        let output = output_from("true");
         assert!(annotated_stderr(&Host::Local, &output).is_empty());
     }
 
@@ -2972,7 +3263,7 @@ mod tests {
     fn describe_failure_carries_exit_code_and_annotation() {
         // The hand-rolled-message path (git branch cut) gets both the status
         // and a non-blank tail from one call.
-        let output = std::process::Command::new("sh")
+        let output = std::process::Command::new(sh())
             .arg("-c")
             .arg("exit 255")
             .output()
@@ -2991,7 +3282,7 @@ mod tests {
         // error, not discarded.
         let err = run_with_deadline(
             &Host::Local,
-            ["sh", "-c", "echo 'To authenticate, visit https://…' >&2; sleep 30"],
+            sh_argv("echo 'To authenticate, visit https://…' >&2; sleep 30"),
             Duration::from_millis(300),
         )
         .expect_err("hung child must time out");
@@ -3074,7 +3365,7 @@ mod tests {
     /// Build an [`Output`] from a local `sh -c` so the mux-failure classifier
     /// can be exercised without a real ssh transport.
     fn output_from(script: &str) -> Output {
-        std::process::Command::new("sh")
+        std::process::Command::new(sh())
             .arg("-c")
             .arg(script)
             .output()
@@ -3240,7 +3531,7 @@ mod tests {
     fn run_resilient_local_passes_through_without_recovery() {
         // Local has no multiplexed transport — resilient is a plain run, and a
         // success comes straight back.
-        let out = run_resilient(&Host::Local, ["echo", "shelbi"]).expect("echo failed");
+        let out = run_resilient(&Host::Local, sh_argv("echo shelbi")).expect("echo failed");
         assert!(out.status.success());
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "shelbi");
     }
@@ -3250,7 +3541,7 @@ mod tests {
         // A first-attempt success must NOT run the cleanup closure (there is no
         // partial state to unwind on the happy path).
         let mut cleaned = 0;
-        let out = run_resilient_with_cleanup(&Host::Local, ["true"], || cleaned += 1)
+        let out = run_resilient_with_cleanup(&Host::Local, sh_argv("true"), || cleaned += 1)
             .expect("true failed");
         assert!(out.status.success());
         assert_eq!(cleaned, 0, "cleanup must not fire on a clean first attempt");

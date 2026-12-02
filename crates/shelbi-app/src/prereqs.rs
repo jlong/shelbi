@@ -99,13 +99,19 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum Platform {
     Mac,
     Linux,
+    /// Windows: no Homebrew, and Git for Windows' `sh.exe` is a requirement
+    /// ([`Tool::PosixShell`]). Its screen copy is Linux's.
+    Windows,
 }
 
 impl Platform {
-    /// The platform this build runs on (anything but macOS reads as Linux).
+    /// The platform this build runs on (anything but macOS and Windows reads
+    /// as Linux).
     pub fn current() -> Platform {
         if cfg!(target_os = "macos") {
             Platform::Mac
+        } else if cfg!(windows) {
+            Platform::Windows
         } else {
             Platform::Linux
         }
@@ -126,15 +132,16 @@ pub enum Client {
 /// commands, for `count` missing tools.
 pub fn missing_body(platform: Platform, client: Client, count: usize) -> &'static str {
     let one = count == 1;
-    match (client, platform, one) {
-        (Client::Desktop, Platform::Mac, false) => MISSING_BODY_MAC,
-        (Client::Desktop, Platform::Mac, true) => MISSING_ONE_BODY_MAC,
-        (Client::Desktop, Platform::Linux, false) => MISSING_BODY_LINUX,
-        (Client::Desktop, Platform::Linux, true) => MISSING_ONE_BODY_LINUX,
-        (Client::Tui, Platform::Mac, false) => MISSING_BODY_TUI_MAC,
-        (Client::Tui, Platform::Mac, true) => MISSING_ONE_BODY_TUI_MAC,
-        (Client::Tui, Platform::Linux, false) => MISSING_BODY_TUI_LINUX,
-        (Client::Tui, Platform::Linux, true) => MISSING_ONE_BODY_TUI_LINUX,
+    let mac = platform == Platform::Mac;
+    match (client, mac, one) {
+        (Client::Desktop, true, false) => MISSING_BODY_MAC,
+        (Client::Desktop, true, true) => MISSING_ONE_BODY_MAC,
+        (Client::Desktop, false, false) => MISSING_BODY_LINUX,
+        (Client::Desktop, false, true) => MISSING_ONE_BODY_LINUX,
+        (Client::Tui, true, false) => MISSING_BODY_TUI_MAC,
+        (Client::Tui, true, true) => MISSING_ONE_BODY_TUI_MAC,
+        (Client::Tui, false, false) => MISSING_BODY_TUI_LINUX,
+        (Client::Tui, false, true) => MISSING_ONE_BODY_TUI_LINUX,
     }
 }
 
@@ -146,12 +153,15 @@ pub enum Tool {
     GithubCli,
     /// Claude Code, Codex or OpenCode: any one satisfies it.
     Agent,
+    /// Windows only: the POSIX `sh` Shelbi runs shell commands with
+    /// ([`shelbi_core::platform::posix_shell`], Git for Windows' `sh.exe`).
+    PosixShell,
 }
 
 impl Tool {
     /// The order the checks run in (and the rows show, while nothing that
     /// others depend on is missing).
-    pub const CHECK_ORDER: [Tool; 4] = [Tool::Git, Tool::GithubCli, Tool::Agent, Tool::Homebrew];
+    pub const CHECK_ORDER: [Tool; 5] = [Tool::Git, Tool::PosixShell, Tool::GithubCli, Tool::Agent, Tool::Homebrew];
 
     /// The row's heading.
     pub fn name(self) -> &'static str {
@@ -160,6 +170,7 @@ impl Tool {
             Tool::Homebrew => "Homebrew",
             Tool::GithubCli => "GitHub CLI",
             Tool::Agent => "Coding agent",
+            Tool::PosixShell => "POSIX shell",
         }
     }
 
@@ -170,12 +181,18 @@ impl Tool {
             Tool::Homebrew => &[Binary::Brew],
             Tool::GithubCli => &[Binary::Gh],
             Tool::Agent => &[Binary::Claude, Binary::Codex, Binary::OpenCode],
+            Tool::PosixShell => &[Binary::Sh],
         }
     }
 
-    /// Whether the tool is checked on `platform` (Homebrew is macOS-only).
+    /// Whether the tool is checked on `platform` (Homebrew is macOS-only,
+    /// the POSIX shell row Windows-only: elsewhere `/bin/sh` is always there).
     pub fn applies(self, platform: Platform) -> bool {
-        !(self == Tool::Homebrew && platform == Platform::Linux)
+        match self {
+            Tool::Homebrew => platform == Platform::Mac,
+            Tool::PosixShell => platform == Platform::Windows,
+            _ => true,
+        }
     }
 
     /// What breaks without it (the skip confirmation's line).
@@ -185,6 +202,7 @@ impl Tool {
             Tool::Homebrew => "Nothing breaks, but you'll need to install the other tools yourself.",
             Tool::GithubCli => "Shelbi can't open pull requests, sync GitHub issues, or follow CI.",
             Tool::Agent => "Workspaces have no agent to run, so no task can start.",
+            Tool::PosixShell => "Shelbi can't run agents, workflow actions or hooks.",
         }
     }
 
@@ -227,6 +245,11 @@ impl Tool {
             (Tool::Git, Platform::Linux) => {
                 "Not found on your PATH. Install git with your package manager, then check again."
             }
+            (Tool::Git, Platform::Windows) => "Not found on your PATH. Install Git for Windows, then check again.",
+            (Tool::PosixShell, _) => {
+                "Shelbi runs shell commands with the sh.exe that comes with Git for Windows. \
+                 Install Git for Windows, or set SHELBI_SH to an sh.exe, then check again."
+            }
             (Tool::Homebrew, _) => {
                 "Shelbi installs the other tools with Homebrew. Install Git first, then run:"
             }
@@ -235,6 +258,7 @@ impl Tool {
             (Tool::GithubCli, Platform::Linux) => {
                 "Not found on your PATH. Install it with your package manager; GitHub's guide covers each one:"
             }
+            (Tool::GithubCli, Platform::Windows) => "Not found on your PATH. Install it with winget, then check again.",
             (Tool::Agent, _) => {
                 "Shelbi runs your agents with Claude Code, Codex or OpenCode (2.3 or later). Install any one."
             }
@@ -253,6 +277,9 @@ impl Tool {
         match (self, platform) {
             (Tool::Git, Platform::Mac) => vec![one(Binary::Git, "xcode-select --install")],
             (Tool::Git, Platform::Linux) => Vec::new(),
+            (Tool::Git, Platform::Windows) => vec![one(Binary::Git, WINGET_GIT)],
+            (Tool::PosixShell, _) => vec![one(Binary::Sh, WINGET_GIT)],
+            (Tool::GithubCli, Platform::Windows) => vec![one(Binary::Gh, "winget install --id GitHub.cli -e")],
             (Tool::Homebrew, _) => vec![one(Binary::Brew, BREW_INSTALL)],
             (Tool::GithubCli, Platform::Mac) => vec![one(Binary::Gh, "brew install gh")],
             (Tool::GithubCli, Platform::Linux) => vec![one(Binary::Gh, "https://github.com/cli/cli#installation")],
@@ -261,7 +288,7 @@ impl Tool {
                 agent(Binary::Codex, "brew install --cask codex"),
                 agent(Binary::OpenCode, shelbi_core::OPENCODE_INSTALL),
             ],
-            (Tool::Agent, Platform::Linux) => vec![
+            (Tool::Agent, Platform::Linux | Platform::Windows) => vec![
                 agent(Binary::Claude, "npm install -g @anthropic-ai/claude-code"),
                 agent(Binary::Codex, "npm install -g @openai/codex"),
                 agent(Binary::OpenCode, shelbi_core::OPENCODE_INSTALL),
@@ -269,6 +296,9 @@ impl Tool {
         }
     }
 }
+
+/// Git for Windows (which carries `sh.exe`) from winget.
+pub const WINGET_GIT: &str = "winget install --id Git.Git -e";
 
 /// Homebrew's official install command.
 pub const BREW_INSTALL: &str =
@@ -283,6 +313,8 @@ pub enum Binary {
     Claude,
     Codex,
     OpenCode,
+    /// The POSIX shell ([`Tool::PosixShell`]).
+    Sh,
 }
 
 impl Binary {
@@ -295,6 +327,7 @@ impl Binary {
             Binary::Claude => "claude",
             Binary::Codex => "codex",
             Binary::OpenCode => "opencode",
+            Binary::Sh => "sh",
         }
     }
 
@@ -307,6 +340,7 @@ impl Binary {
             Binary::Claude => "Claude Code",
             Binary::Codex => "Codex",
             Binary::OpenCode => "OpenCode",
+            Binary::Sh => "POSIX shell",
         }
     }
 }
@@ -480,8 +514,8 @@ impl Prereqs {
     /// needs Git's Command Line Tools and installs the rest); otherwise
     /// Homebrew last. Linux has no Homebrew row.
     pub fn tools(&self) -> Vec<Tool> {
-        let order: [Tool; 4] = if self.is_missing(Tool::Git) || self.is_missing(Tool::Homebrew) {
-            [Tool::Git, Tool::Homebrew, Tool::GithubCli, Tool::Agent]
+        let order: [Tool; 5] = if self.is_missing(Tool::Git) || self.is_missing(Tool::Homebrew) {
+            [Tool::Git, Tool::PosixShell, Tool::Homebrew, Tool::GithubCli, Tool::Agent]
         } else {
             Tool::CHECK_ORDER
         };
@@ -647,10 +681,26 @@ pub fn resolve(binary: Binary, located: &ToolPaths, platform: Platform, probe: &
     probe
         .path_dirs()
         .into_iter()
-        .filter(|d| d.is_absolute())
-        .map(|d| d.join(binary.command()))
+        .filter(|d| rooted(d))
+        .flat_map(|d| candidates(&d, binary.command()))
         .find(|p| probe.is_executable(p) && !is_git_stub(binary, p, platform, probe))
         .map(|p| (p, false))
+}
+
+/// Whether `path` is a full path. On Windows a rooted path without a drive
+/// (`\tools\git.exe`) counts too: it is on the current drive.
+fn rooted(path: &Path) -> bool {
+    path.is_absolute() || (cfg!(windows) && path.has_root())
+}
+
+/// The files in `dir` that would run as `command`: the bare name, and on
+/// Windows the name with each runnable extension (`git.exe`, `claude.cmd`).
+fn candidates(dir: &Path, command: &str) -> Vec<PathBuf> {
+    let mut out = vec![dir.join(command)];
+    if cfg!(windows) {
+        out.extend([".exe", ".cmd", ".bat"].map(|ext| dir.join(format!("{command}{ext}"))));
+    }
+    out
 }
 
 /// Check one tool: Found with the first binary that's there (its version
@@ -658,6 +708,9 @@ pub fn resolve(binary: Binary, located: &ToolPaths, platform: Platform, probe: &
 /// since one below [`shelbi_core::OPENCODE_MIN_VERSION`] is Unsupported:
 /// Shelbi's plugin does nothing on it.
 pub fn check_tool(tool: Tool, located: &ToolPaths, platform: Platform, probe: &dyn Probe, versions: bool) -> RowState {
+    if tool == Tool::PosixShell {
+        return check_posix_shell(located, platform, probe);
+    }
     for &binary in tool.binaries() {
         if let Some((path, was_located)) = resolve(binary, located, platform, probe) {
             let output = if versions || binary == Binary::OpenCode {
@@ -680,6 +733,28 @@ pub fn check_tool(tool: Tool, located: &ToolPaths, platform: Platform, probe: &d
         }
     }
     RowState::Missing
+}
+
+/// The POSIX shell row: the `sh` Shelbi will actually run
+/// ([`shelbi_core::platform::posix_shell`]: `$SHELBI_SH`, else Git for
+/// Windows' `sh.exe`), else one on the `PATH`. It never asks `sh --version`
+/// (a POSIX `sh` has none).
+fn check_posix_shell(located: &ToolPaths, platform: Platform, probe: &dyn Probe) -> RowState {
+    let shell = shelbi_core::platform::posix_shell();
+    let found = if shell.is_absolute() && probe.is_executable(&shell) {
+        Some((shell, false))
+    } else {
+        resolve(Binary::Sh, located, platform, probe)
+    };
+    match found {
+        Some((path, located)) => RowState::Found(Found {
+            binary: Binary::Sh,
+            path,
+            version: None,
+            located,
+        }),
+        None => RowState::Missing,
+    }
 }
 
 /// An unsupported OpenCode row's detail, over its upgrade command.
@@ -741,7 +816,7 @@ pub fn validate_located(
         return Err(format!("Enter the path to the {} executable.", command(tool.binaries()[0])));
     }
     let path = expand_tilde(Path::new(input), home);
-    if !path.is_absolute() {
+    if !rooted(&path) {
         return Err("Enter a full path, starting with / or ~.".to_string());
     }
     let binary = match tool {

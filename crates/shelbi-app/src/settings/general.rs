@@ -260,7 +260,14 @@ impl ToolPicker {
 /// `~` or `~/…` typed at the start of a path, expanded to the home folder
 /// (as a shell would); anything else as typed.
 pub fn expand_home(text: &str) -> std::path::PathBuf {
-    let home = || std::env::var_os("HOME").map(std::path::PathBuf::from);
+    // Windows has no `$HOME` by default: its profile folder.
+    let home = || {
+        if cfg!(windows) {
+            shelbi_core::home_dir()
+        } else {
+            std::env::var_os("HOME").map(std::path::PathBuf::from)
+        }
+    };
     match text.strip_prefix('~') {
         Some("") => home().unwrap_or_else(|| text.into()),
         Some(rest) if rest.starts_with('/') => match home() {
@@ -1055,6 +1062,13 @@ mod tests {
         std::fs::write(app.join("Contents/Info.plist"), "").unwrap();
         let exe = dir.join("mydiff");
         shelbi_state::test_support::write_executable(&exe, "#!/bin/sh\n");
+        // Windows runs a file by its extension, not a mode bit.
+        #[cfg(windows)]
+        let exe = {
+            let runnable = exe.with_extension("cmd");
+            std::fs::rename(&exe, &runnable).unwrap();
+            runnable
+        };
 
         let mut f = loaded(ThemePreference::Dark, None, None);
         assert_eq!(
@@ -1063,7 +1077,12 @@ mod tests {
         );
         f.saved_result(Ok(UserConfig { editor: Some(ToolChoice::app(&app)), ..UserConfig::default() }));
         assert_eq!(f.picker(ToolSetting::Editor).current_label(), "Fancy");
-        let exe_choice = ToolChoice::Command(exe.to_string_lossy().into_owned());
+        // A command runs through sh, so a Windows path's `\` comes quoted.
+        let exe_choice = if cfg!(windows) {
+            ToolChoice::Command(shelbi_core::shell_escape(&exe.to_string_lossy()))
+        } else {
+            ToolChoice::Command(exe.to_string_lossy().into_owned())
+        };
         assert_eq!(f.browse(ToolSetting::DiffTool, &exe), Ok(Some(Change::DiffTool(Some(exe_choice)))));
         f.saved_result(Err("nope".into()));
         assert!(f.browse(ToolSetting::DiffTool, &dir.join("missing")).unwrap_err().contains("doesn't exist"));
@@ -1100,7 +1119,11 @@ mod tests {
 
     #[test]
     fn home_expands_only_at_the_start() {
-        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+        let home = if cfg!(windows) {
+            shelbi_core::home_dir().unwrap()
+        } else {
+            std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
+        };
         assert_eq!(expand_home("~"), home);
         assert_eq!(expand_home("~/Applications/Zed.app"), home.join("Applications/Zed.app"));
         assert_eq!(expand_home("/a/~/b"), std::path::PathBuf::from("/a/~/b"));

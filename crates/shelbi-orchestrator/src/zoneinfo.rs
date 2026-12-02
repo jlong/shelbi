@@ -568,6 +568,7 @@ mod tests {
             .unwrap()
     }
 
+    #[cfg(unix)]
     fn zone(name: &str) -> Zone {
         Zone::load(name).unwrap_or_else(|| panic!("system zone {name} should load"))
     }
@@ -579,6 +580,8 @@ mod tests {
         }
     }
 
+    // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
+    #[cfg(unix)]
     #[test]
     fn los_angeles_across_both_dst_changes() {
         let la = zone("America/Los_Angeles");
@@ -609,6 +612,8 @@ mod tests {
         );
     }
 
+    // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
+    #[cfg(unix)]
     #[test]
     fn london_across_both_dst_changes() {
         let london = zone("Europe/London");
@@ -633,6 +638,8 @@ mod tests {
         );
     }
 
+    // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
+    #[cfg(unix)]
     #[test]
     fn tokyo_has_no_dst() {
         let tokyo = zone("Asia/Tokyo");
@@ -649,6 +656,8 @@ mod tests {
         );
     }
 
+    // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
+    #[cfg(unix)]
     #[test]
     fn far_future_instants_follow_the_footer_rule() {
         // Year 2200 is past every file's transition table (fat files stop at
@@ -868,6 +877,8 @@ mod tests {
         assert_eq!(Zone::load_from(dir.path(), "Big"), None);
     }
 
+    // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
+    #[cfg(unix)]
     #[test]
     fn rejects_truncated_and_foreign_files() {
         assert_eq!(Zone::parse_tzif(b""), None);
@@ -893,8 +904,11 @@ mod tests {
     /// was removed: `<zone> <utc seconds> <offset from then on>`. The first
     /// row per zone is the offset on 2000-01-01. Past-only, so a newer
     /// system tzdata (which revises future rules) still matches.
+    #[cfg(unix)]
     const CHRONO_TZ_TRANSITIONS: &str = include_str!("zoneinfo/chrono_tz_transitions.txt");
 
+    // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
+    #[cfg(unix)]
     #[test]
     fn matches_recorded_chrono_tz_transitions() {
         let mut zones: Vec<(&str, Vec<(i64, i32)>)> = Vec::new();

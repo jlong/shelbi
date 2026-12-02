@@ -11,14 +11,14 @@
 //! and it stays alive and serving on its socket with nothing holding it open.
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
+use shelbi_core::platform::ipc::UnixStream;
 use std::time::{Duration, Instant};
 
 use shelbi_proto::{Frame, Hello};
 use shelbi_session::SpawnSpec;
 
 fn alive(pid: i32) -> bool {
-    unsafe { libc::kill(pid, 0) == 0 }
+    shelbi_core::platform::pid_alive(pid as u32)
 }
 
 fn wait_for<T>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T> {
@@ -49,7 +49,11 @@ fn detached_session_outlives_its_launcher_and_keeps_serving() {
         rows: 24,
         task: None,
         raw_output_log: false,
-        child_argv: vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()],
+        child_argv: vec![
+            shelbi_core::platform::posix_shell().to_string_lossy().into_owned(),
+            "-c".into(),
+            "exec sleep 30".into(),
+        ],
     };
 
     let exe = env!("CARGO_BIN_EXE_shelbi");
@@ -73,8 +77,9 @@ fn detached_session_outlives_its_launcher_and_keeps_serving() {
     // terminal close cannot deliver SIGHUP to it. (On a logind host where the
     // spawn uses `systemd-run --scope`, the leader is the scope, not this pid;
     // that path is skipped here — this asserts the portable setsid recipe.)
-    let sid = unsafe { libc::getsid(pid) };
-    if sid == pid {
+    // Windows has no sessions; a detached spawn there is its own process group.
+    #[cfg(unix)]
+    if unsafe { libc::getsid(pid) } == pid {
         // setsid recipe: confirmed own session.
     } else {
         // systemd-run recipe (Linux/logind): the pid is the scope launcher. We
@@ -114,6 +119,7 @@ fn detached_session_outlives_its_launcher_and_keeps_serving() {
     // its own pid and differs from ours. If that ever fails to hold we kill just
     // the pid rather than SIGKILL our own process group — a mis-aimed group kill
     // here would take the whole `cargo test` process (the runner) down.
+    #[cfg(unix)]
     unsafe {
         let pgid = libc::getpgid(pid);
         let own = libc::getpgid(0);
@@ -123,6 +129,9 @@ fn detached_session_outlives_its_launcher_and_keeps_serving() {
             libc::kill(pid, libc::SIGKILL);
         }
     }
+    // Windows: the session's pid roots its tree, never ours.
+    #[cfg(windows)]
+    let _ = shelbi_core::platform::signal_group(pid as u32, shelbi_core::platform::signal::SIGKILL);
     // Give it a moment to die so the temp dirs can be removed cleanly.
     wait_for(Duration::from_secs(5), || (!alive(pid)).then_some(()));
 }

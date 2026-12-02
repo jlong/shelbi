@@ -3092,12 +3092,9 @@ fn run_gh_raw(token: &SecretToken, args: &[&str], deadline: Duration) -> Result<
         .stderr(Stdio::piped());
     // Own process group so the deadline can SIGKILL the whole tree. See the
     // fn doc; `process_group(0)` makes the child a group leader (pgid == pid),
-    // which the timeout signals as `-pid`.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    // which the timeout signals as `-pid`. (Windows: its own process group,
+    // whose tree the timeout terminates.)
+    shelbi_core::platform::new_process_group(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| Error::Command {
         cmd: cmd_str(),
@@ -3135,14 +3132,11 @@ fn run_gh_raw(token: &SecretToken, args: &[&str], deadline: Duration) -> Result<
             // Deadline blown. Kill the whole process group (best-effort — the
             // child may have exited in the gap), then reap so the long-lived hub
             // daemon doesn't accumulate zombies.
-            #[cfg(unix)]
-            {
-                // Safety: `kill(2)` with a negative pid signals the process
-                // group and touches no memory; `child.id()` is the group leader.
-                unsafe {
-                    libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-                }
-            }
+            // `child.id()` is the group leader.
+            let _ = shelbi_core::platform::signal_group(
+                child.id(),
+                shelbi_core::platform::signal::SIGKILL,
+            );
             let _ = child.kill();
             let _ = child.wait();
             // The kill closed the pipes, so the readers see EOF and finish.

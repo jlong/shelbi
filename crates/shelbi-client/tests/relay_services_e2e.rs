@@ -10,7 +10,6 @@
 //! `changes` service never forwarding client bytes to `hub.sock`.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
@@ -19,6 +18,7 @@ use std::time::Duration;
 use shelbi_client::relay::services::subscribe_line;
 use shelbi_client::relay::{QueryHandler, DATA_CHUNK};
 use shelbi_client::{ClientError, RelayChannel, RelayServices, RelayStream, Transport};
+use shelbi_core::platform::ipc::{UnixListener, UnixStream};
 use shelbi_proto::control::{
     self, ClientMsg, DetachSelector, MutationError, ServerMsg, CONTROL_PROTOCOL_VERSION,
 };

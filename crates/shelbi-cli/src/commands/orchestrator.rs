@@ -16,9 +16,21 @@ use std::path::PathBuf;
 use anyhow::{anyhow, Result};
 use clap::Subcommand;
 use serde::Serialize;
-use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::consts::{SIGINT, SIGTERM};
+#[cfg(unix)]
+use signal_hook::consts::SIGHUP;
+// Windows has no SIGHUP to catch; the number still names a cause in tests.
+#[cfg(all(not(unix), test))]
+use shelbi_core::platform::signal::SIGHUP;
 
 use super::{ensure_registered, require_project};
+
+/// The catchable termination signals the feed and the awareness stream end
+/// cleanly on.
+#[cfg(unix)]
+const TERM_SIGNALS: [i32; 3] = [SIGTERM, SIGHUP, SIGINT];
+#[cfg(not(unix))]
+const TERM_SIGNALS: [i32; 2] = [SIGTERM, SIGINT];
 
 #[path = "orchestrator_awareness.rs"]
 mod awareness;
@@ -294,7 +306,7 @@ fn run_feed(project: &str, max_lifetime: Option<Duration>) -> Result<()> {
     // stream. Each handler records its own signal number so the notice can name
     // the cause; the loop polls the flag every FEED_POLL.
     let signal = Arc::new(AtomicUsize::new(0));
-    for sig in [SIGTERM, SIGHUP, SIGINT] {
+    for sig in TERM_SIGNALS {
         signal_hook::flag::register_usize(sig, Arc::clone(&signal), sig as usize).map_err(|e| {
             anyhow!("failed to install signal handler {sig} for the event feed: {e}")
         })?;
@@ -2785,7 +2797,6 @@ workspaces: []\n";
     }
 
     fn hold_events_log_lock() -> HeldEventsLogLock {
-        use std::os::unix::io::AsRawFd;
         let path = events_log_lock_path();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -2797,8 +2808,8 @@ workspaces: []\n";
             .truncate(false)
             .open(&path)
             .unwrap();
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        assert_eq!(rc, 0, "test could not grab the events.log lock");
+        shelbi_core::platform::lock_file(&file, shelbi_core::platform::LockKind::Exclusive)
+            .expect("test could not grab the events.log lock");
         HeldEventsLogLock { _file: file }
     }
 

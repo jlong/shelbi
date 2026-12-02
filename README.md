@@ -76,6 +76,19 @@ setup wizard, then launches the TUI. See
 workspace machine. Shelbi runs its own sessions, so no terminal multiplexer is
 required; it also runs fine inside tmux or Screen if you prefer one.
 
+### Windows
+
+The CLI and TUI run on Windows 10 version 1803 or later, for local workspaces
+only for now: SSH remotes from a Windows hub aren't supported yet. There are no
+prebuilt Windows packages yet, so build from source (see
+[Contributing](#contributing)).
+
+- [Git for Windows](https://gitforwindows.org) is required. Shelbi runs agent
+  launch lines, workflow actions and hooks with its `sh.exe`; set `SHELBI_SH`
+  to use a different POSIX shell.
+- The shell tab opens `SHELBI_SHELL` when set, else PowerShell 7 (`pwsh`), else
+  Windows PowerShell.
+
 ## Documentation
 
 The docs at [shelbi.dev](https://shelbi.dev) are the source of truth.
@@ -107,6 +120,10 @@ cargo build
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
+
+On Windows, build with the MSVC Rust toolchain (`x86_64-pc-windows-msvc`, the
+rustup default there, plus the Visual Studio C++ build tools) and Git for
+Windows installed. The same root commands apply; the desktop app is macOS only.
 
 See [AGENTS.md](AGENTS.md) for the crate layout and contributor conventions,
 and [desktop/README.md](desktop/README.md) for the desktop app.

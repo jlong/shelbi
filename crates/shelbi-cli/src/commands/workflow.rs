@@ -159,8 +159,8 @@ fn write_starter(path: &Path, name: &str) -> Result<()> {
 }
 
 fn open_editor(path: &Path) -> Result<()> {
-    let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".to_string());
-    let status = std::process::Command::new(&editor).arg(path).status()?;
+    let editor = std::env::var("EDITOR").unwrap_or_else(|_| super::DEFAULT_EDITOR.to_string());
+    let status = std::process::Command::new(super::program_on_path(&editor)).arg(path).status()?;
     if !status.success() {
         bail!("{editor} exited with {status}");
     }
@@ -301,12 +301,12 @@ statuses:
     #[test]
     fn edit_cmd_materializes_default_when_missing_but_does_not_spawn_editor_in_test() {
         // We can't realistically launch $EDITOR from a unit test. Drive
-        // the materialize-then-open path by pointing EDITOR at /usr/bin/true
+        // the materialize-then-open path by pointing EDITOR at a no-op (`true`)
         // so the spawn step is a successful no-op.
         let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
-        std::env::set_var("EDITOR", "/usr/bin/true");
+        std::env::set_var("EDITOR", crate::commands::test_support::noop_editor());
 
         edit_cmd("p", "default").unwrap();
 

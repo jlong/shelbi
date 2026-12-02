@@ -209,11 +209,7 @@ fn command(binary: &Path, path_env: Option<&std::ffi::OsStr>, dir: &Path) -> Com
     if let Some(path) = path_env {
         cmd.env("PATH", path);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    shelbi_core::platform::new_process_group(&mut cmd);
     cmd
 }
 

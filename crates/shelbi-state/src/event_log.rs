@@ -65,13 +65,12 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use shelbi_core::platform::ipc::UnixStream;
 
 use shelbi_core::{Column, IntegrationMode, Result, StatusCategory, DEFAULT_WORKFLOW_NAME};
 
@@ -602,26 +601,45 @@ fn optional_metadata(path: &Path) -> Result<Option<fs::Metadata>> {
 }
 
 fn metadata_matches_rotation_source(
+    path: &Path,
     metadata: &fs::Metadata,
     rotation: &EventLogRotation,
 ) -> bool {
     metadata.len() == rotation.old_len
-        && metadata_has_rotation_source_identity(metadata, rotation)
+        && metadata_has_rotation_source_identity(path, metadata, rotation)
 }
 
 fn metadata_is_pre_rename_source(
+    path: &Path,
     metadata: &fs::Metadata,
     rotation: &EventLogRotation,
 ) -> bool {
     metadata.len() >= rotation.old_len
-        && metadata_has_rotation_source_identity(metadata, rotation)
+        && metadata_has_rotation_source_identity(path, metadata, rotation)
 }
 
+/// An identity that can't be read never matches the journal's.
 fn metadata_has_rotation_source_identity(
+    path: &Path,
     metadata: &fs::Metadata,
     rotation: &EventLogRotation,
 ) -> bool {
-    metadata.dev() == rotation.old_dev && metadata.ino() == rotation.old_ino
+    file_identity(path, metadata).is_ok_and(|id| id == (rotation.old_dev, rotation.old_ino))
+}
+
+/// The `(device, inode)` pair that names a file across a rename, read from
+/// the metadata already in hand.
+#[cfg(unix)]
+fn file_identity(_path: &Path, metadata: &fs::Metadata) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+/// Windows: std's accessors for it are unstable, so open the file and ask
+/// [`shelbi_core::platform::file_identity`] (volume serial, file index).
+#[cfg(not(unix))]
+fn file_identity(path: &Path, _metadata: &fs::Metadata) -> std::io::Result<(u64, u64)> {
+    shelbi_core::platform::file_identity(&fs::File::open(path)?)
 }
 
 fn recover_event_log_rotation(path: &Path, index: &mut EventLogIndex) -> Result<()> {
@@ -647,10 +665,10 @@ fn recover_event_log_rotation(path: &Path, index: &mut EventLogIndex) -> Result<
     let rotated_metadata = optional_metadata(&rotated)?;
     let current_is_source = current_metadata
         .as_ref()
-        .is_some_and(|metadata| metadata_is_pre_rename_source(metadata, &rotation));
+        .is_some_and(|metadata| metadata_is_pre_rename_source(path, metadata, &rotation));
     let rotated_is_source = rotated_metadata
         .as_ref()
-        .is_some_and(|metadata| metadata_matches_rotation_source(metadata, &rotation));
+        .is_some_and(|metadata| metadata_matches_rotation_source(&rotated, metadata, &rotation));
 
     if index.current_base == new_base && index.previous_base == Some(rotation.old_base) {
         if !rotated_is_source {
@@ -1434,48 +1452,68 @@ fn event_follower_lock_path(project: &str) -> Result<PathBuf> {
     Ok(project_dir(project)?.join("event-follower.lock"))
 }
 
-/// Is `pid` a live process we could signal? `kill(pid, 0)` runs the
-/// existence/permission check without delivering a signal: rc 0 or `EPERM`
-/// (alive but not ours) both mean live; `ESRCH` means gone.
-#[cfg(unix)]
+/// Is `pid` a live process we could signal? `kill(pid, 0)` on Unix: rc 0 or
+/// `EPERM` (alive but not ours) both mean live; `ESRCH` means gone.
 fn process_is_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if rc == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-fn process_is_alive(_pid: u32) -> bool {
-    false
+    shelbi_core::platform::pid_alive(pid)
 }
 
 /// Ask a prior follower to stop. SIGTERM, not SIGKILL: the feed installs a
 /// handler that turns it into a clean, message-bearing exit and releases its
 /// claim. A missed signal is still covered — the prior follower self-exits when
-/// its next [`event_follower_owner`] check no longer names it.
-#[cfg(unix)]
+/// its next [`event_follower_owner`] check no longer names it. (On Windows the
+/// "signal" terminates it outright, which is why [`claim_event_follower`] only
+/// sends it once [`is_recorded_follower`] has matched the start time.)
 fn signal_terminate(pid: u32) {
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGTERM);
-    }
+    let _ = shelbi_core::platform::send_signal(pid, shelbi_core::platform::signal::SIGTERM);
 }
 
-#[cfg(not(unix))]
-fn signal_terminate(_pid: u32) {}
-
 fn read_follower_pid(path: &Path) -> Result<Option<u32>> {
+    Ok(read_follower_record(path)?.map(|(pid, _)| pid))
+}
+
+/// The registry's pid (first line) and, when present, the follower's start
+/// time (second line, written on Windows only; see [`follower_record`]).
+fn read_follower_record(path: &Path) -> Result<Option<(u32, Option<u64>)>> {
     match fs::read_to_string(path) {
         // A garbled/empty registry reads as "no owner" rather than an error:
         // the worst case is one redundant claim, never a wedged follower.
-        Ok(text) => Ok(text.trim().parse().ok()),
+        Ok(text) => {
+            let mut lines = text.lines().map(str::trim);
+            let pid = lines.next().and_then(|l| l.parse().ok());
+            let start = lines.next().and_then(|l| l.parse().ok());
+            Ok(pid.map(|p| (p, start)))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(shelbi_core::Error::Io(e)),
     }
+}
+
+/// The registry body naming this process. On Windows it carries the start time
+/// too, because there the takeover "signal" is `TerminateProcess`: a recorded
+/// pid that a dead follower left behind may since belong to anything, and
+/// killing it on liveness alone could take out an unrelated process. Unix
+/// writes the bare pid as before; SIGTERM to a recycled pid is the same risk
+/// the rest of Unix Shelbi already accepts for its pid files.
+fn follower_record(pid: u32) -> String {
+    match shelbi_core::platform::process_start_time(pid) {
+        Some(start) => format!("{pid}\n{start}"),
+        None => pid.to_string(),
+    }
+}
+
+/// Whether the live `pid` is the follower that wrote the registry. Unix keeps
+/// its liveness-only check. Windows requires the recorded start time to match;
+/// a record without one is unverifiable and is left to exit on its own, which
+/// it does at its next [`event_follower_owner`] check.
+#[cfg(unix)]
+fn is_recorded_follower(_pid: u32, _start: Option<u64>) -> bool {
+    true
+}
+
+#[cfg(not(unix))]
+fn is_recorded_follower(pid: u32, start: Option<u64>) -> bool {
+    start.is_some() && shelbi_core::platform::process_start_time(pid) == start
 }
 
 /// Claim single-consumer ownership of a project's event follower for the
@@ -1493,12 +1531,12 @@ pub fn claim_event_follower(project: &str) -> Result<u32> {
     let self_pid = std::process::id();
     let path = event_follower_path(project)?;
     let _lock = acquire_file_lock(&event_follower_lock_path(project)?)?;
-    if let Some(prior) = read_follower_pid(&path)? {
-        if prior != self_pid && process_is_alive(prior) {
+    if let Some((prior, start)) = read_follower_record(&path)? {
+        if prior != self_pid && process_is_alive(prior) && is_recorded_follower(prior, start) {
             signal_terminate(prior);
         }
     }
-    atomic_write(&path, self_pid.to_string().as_bytes())?;
+    atomic_write(&path, follower_record(self_pid).as_bytes())?;
     Ok(self_pid)
 }
 
@@ -3731,7 +3769,9 @@ pub fn emit_event_body(body: &str) -> Result<()> {
     let sock = crate::hub_socket_path()?;
     match try_emit_via_socket(&sock, body) {
         Ok(()) => return Ok(()),
-        Err(e) if !should_retry(&e) => {
+        // Windows' AF_UNIX doesn't report a missing socket file as NotFound,
+        // so check for the file itself there.
+        Err(e) if !should_retry(&e) || (cfg!(windows) && !sock.exists()) => {
             // No socket file at all (NotFound) — daemon isn't installed
             // or hasn't been started yet. Skip the retry sleep entirely;
             // 500ms isn't going to summon a daemon and the pane teardown
@@ -3974,7 +4014,7 @@ fn pending_rotation_is_post_rename_or_ambiguous(path: &Path) -> bool {
         Err(_) => return true,
     };
     match fs::metadata(path) {
-        Ok(metadata) => !metadata_is_pre_rename_source(&metadata, &rotation),
+        Ok(metadata) => !metadata_is_pre_rename_source(path, &metadata, &rotation),
         Err(_) => true,
     }
 }
@@ -4241,12 +4281,15 @@ fn maybe_rotate_events_log(
         losses = rotation_losses(lagging, previous_base, index.current_base);
     }
 
+    let (old_dev, old_ino) = file_identity(path, &metadata).map_err(|e| {
+        EventLogRotationFailure::BeforeRename(shelbi_core::Error::Io(e))
+    })?;
     let journal = EventLogRotation {
         version: EVENT_LOG_INDEX_VERSION,
         old_base: index.current_base,
         old_len: len,
-        old_dev: metadata.dev(),
-        old_ino: metadata.ino(),
+        old_dev,
+        old_ino,
     };
     let journal_bytes = serde_json::to_vec(&journal).map_err(|e| {
         EventLogRotationFailure::BeforeRename(shelbi_core::Error::Other(format!(
@@ -4271,7 +4314,7 @@ fn maybe_rotate_events_log(
             crate::annotate_io_error(&rotated, error),
         ))
     })?;
-    if !metadata_matches_rotation_source(&rotated_metadata, &journal) {
+    if !metadata_matches_rotation_source(&rotated, &rotated_metadata, &journal) {
         return Err(EventLogRotationFailure::AfterRename(
             shelbi_core::Error::Other(
                 "event-log source changed across rename; refusing to commit its index".into(),
@@ -4345,8 +4388,8 @@ mod tests {
     use super::*;
     use crate::test_lock::LOCK as TEST_LOCK;
     use chrono::DateTime;
+    use shelbi_core::platform::ipc::UnixListener;
     use std::io::BufRead;
-    use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
 
     fn fresh_home() -> PathBuf {
@@ -4399,12 +4442,13 @@ mod tests {
 
     fn journal_for(path: &Path, old_base: u64) -> EventLogRotation {
         let metadata = std::fs::metadata(path).unwrap();
+        let (old_dev, old_ino) = file_identity(path, &metadata).unwrap();
         EventLogRotation {
             version: EVENT_LOG_INDEX_VERSION,
             old_base,
             old_len: metadata.len(),
-            old_dev: metadata.dev(),
-            old_ino: metadata.ino(),
+            old_dev,
+            old_ino,
         }
     }
 
@@ -4778,8 +4822,8 @@ mod tests {
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
 
-        let sock = PathBuf::from(format!(
-            "/tmp/sb-cb-{}-{}.sock",
+        let sock = test_tmp().join(format!(
+            "sb-cb-{}-{}.sock",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4827,8 +4871,8 @@ mod tests {
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
 
-        let sock = PathBuf::from(format!(
-            "/tmp/sb-cbr-{}-{}.sock",
+        let sock = test_tmp().join(format!(
+            "sb-cbr-{}-{}.sock",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -6387,7 +6431,6 @@ mod tests {
     #[test]
     fn emit_event_body_prefers_socket_when_daemon_is_up() {
         use std::io::BufRead;
-        use std::os::unix::net::UnixListener;
         let _g = TEST_LOCK.lock().unwrap();
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
@@ -6436,11 +6479,11 @@ mod tests {
         std::env::remove_var("SHELBI_HOME");
     }
 
+    #[cfg(unix)] // file modes
     #[test]
     fn append_task_event_uses_socket_when_direct_append_is_permission_denied() {
         use std::io::BufRead;
         use std::os::unix::fs::PermissionsExt;
-        use std::os::unix::net::UnixListener;
         let _g = TEST_LOCK.lock().unwrap();
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
@@ -6504,7 +6547,6 @@ mod tests {
     #[test]
     fn emit_event_body_falls_back_when_daemon_never_acks() {
         use std::io::BufRead;
-        use std::os::unix::net::UnixListener;
         let _g = TEST_LOCK.lock().unwrap();
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
@@ -6549,9 +6591,18 @@ mod tests {
     /// keeps us well under, and the PID + tag still gives parallel
     /// isolation across test binaries.
     fn short_test_socket(tag: &str) -> PathBuf {
-        let p = PathBuf::from(format!("/tmp/shb-{}-{tag}.sock", std::process::id()));
+        let p = test_tmp().join(format!("shb-{}-{tag}.sock", std::process::id()));
         let _ = std::fs::remove_file(&p);
         p
+    }
+
+    /// A short scratch dir for socket paths: `/tmp` (see above), or the temp
+    /// dir on Windows, which has no `/tmp`.
+    fn test_tmp() -> PathBuf {
+        #[cfg(unix)]
+        return PathBuf::from("/tmp");
+        #[cfg(not(unix))]
+        return std::env::temp_dir();
     }
 
     /// Phase 3 fallback: when no daemon is listening on the configured
@@ -8005,6 +8056,47 @@ mod tests {
         let pid = claim_event_follower("fol").unwrap();
         assert_eq!(pid, std::process::id());
         assert_eq!(event_follower_owner("fol").unwrap(), Some(pid));
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    /// Windows: takeover terminates the prior follower outright, so a live pid
+    /// is only killed when its start time matches the record. A record without
+    /// one, or with another process's, leaves that process running (a real
+    /// follower then exits itself on its next owner check).
+    #[cfg(windows)]
+    #[test]
+    fn event_follower_claim_never_kills_an_unverified_pid() {
+        let _g = TEST_LOCK.lock().unwrap();
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "300", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let prior = child.id();
+        let start = shelbi_core::platform::process_start_time(prior).unwrap();
+        let path = event_follower_path("fol").unwrap();
+        for body in [prior.to_string(), format!("{prior}\n{}", start + 1)] {
+            atomic_write(&path, body.as_bytes()).unwrap();
+            assert_eq!(event_follower_owner("fol").unwrap(), Some(prior));
+            claim_event_follower("fol").unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(child.try_wait().unwrap().is_none(), "record {body:?} must not kill pid {prior}");
+        }
+        // The claim records this process with its start time.
+        let own = std::process::id();
+        let own_start = shelbi_core::platform::process_start_time(own).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), format!("{own}\n{own_start}"));
+        assert_eq!(event_follower_owner("fol").unwrap(), Some(own));
+
+        // A verified record is taken over.
+        atomic_write(&path, format!("{prior}\n{start}").as_bytes()).unwrap();
+        claim_event_follower("fol").unwrap();
+        let _ = child.wait();
 
         std::env::remove_var("SHELBI_HOME");
         let _ = fs::remove_dir_all(&home);

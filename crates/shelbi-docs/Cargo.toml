@@ -34,3 +34,5 @@ notify = "8"
 
 [dev-dependencies]
 static_assertions = "1.1"
+# Canonicalizes test tempdirs without Windows' `\\?\` prefix, which git rejects.
+dunce = { workspace = true }

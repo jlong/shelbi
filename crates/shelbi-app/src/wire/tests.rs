@@ -635,7 +635,8 @@ fn changelog_data_round_trips() {
         error: Some("unreadable entry".into()),
         stamp: ChangelogStamp {
             entries: 4,
-            modified: Some(UNIX_EPOCH + Duration::new(1_793_000_000, 5)),
+            // 500ns: Windows keeps SystemTime in 100ns ticks.
+            modified: Some(UNIX_EPOCH + Duration::new(1_793_000_000, 500)),
         },
         releases: vec![shelbi_app_release()],
         releases_error: Some("releases.label: unknown placeholder".into()),
@@ -649,7 +650,7 @@ fn changelog_data_round_trips() {
             "error": "unreadable entry",
             "stamp": {
                 "entries": 4,
-                "modified": { "secs_since_epoch": 1_793_000_000u64, "nanos_since_epoch": 5 }
+                "modified": { "secs_since_epoch": 1_793_000_000u64, "nanos_since_epoch": 500 }
             },
             "releases": [{
                 "tag": "v0.14.0",

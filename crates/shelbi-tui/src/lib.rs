@@ -54,6 +54,8 @@ pub(crate) mod test_support {
     #[used]
     #[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
     #[cfg_attr(target_os = "linux", link_section = ".init_array")]
+    // The CRT's C++ initializer table: run before main, as on Unix.
+    #[cfg_attr(windows, link_section = ".CRT$XCU")]
     static MOUNT_SHARED_HOME: extern "C" fn() = {
         extern "C" fn mount() {
             shelbi_state::mount_shared_test_home();
@@ -72,6 +74,17 @@ pub(crate) mod test_support {
         }
         let expected = format!("shelbi-test-home-{}", std::process::id());
         assert!(root.unwrap().ends_with(expected));
+    }
+
+    /// A short directory for test homes and sockets: `/tmp` on Unix, since
+    /// macOS limits Unix-domain socket paths to roughly 104 bytes and its
+    /// per-user `temp_dir` is long; the temp dir elsewhere.
+    pub fn short_tmp() -> PathBuf {
+        if cfg!(unix) {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        }
     }
 
     /// Serializes any test that mutates the process-global `SHELBI_HOME`

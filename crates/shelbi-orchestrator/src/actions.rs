@@ -4564,7 +4564,7 @@ exit 0
         );
         std::fs::write(
             stub.path().join(".profile"),
-            format!("export PATH=\"{}:$PATH\"\n", bin.display()),
+            format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
         )
         .unwrap();
 
@@ -4675,7 +4675,7 @@ exit 0
         shelbi_state::test_support::write_executable(bin.join("gh"), "#!/bin/sh\nexit 0\n");
         std::fs::write(
             stub.path().join(".profile"),
-            format!("export PATH=\"{}:$PATH\"\n", bin.display()),
+            format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
         )
         .unwrap();
 
@@ -4779,7 +4779,7 @@ transitions:
         shelbi_state::test_support::write_executable(bin.join("gh"), script);
         std::fs::write(
             stub.path().join(".profile"),
-            format!("export PATH=\"{}:$PATH\"\n", bin.display()),
+            format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
         )
         .unwrap();
         let prev_shell = std::env::var_os("SHELL");

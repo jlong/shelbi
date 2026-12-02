@@ -661,8 +661,11 @@ mod tests {
         std::fs::create_dir_all(dir.join("Fancy.app/Contents")).unwrap();
         std::fs::write(dir.join("Fancy.app/Contents/Info.plist"), "").unwrap();
         std::fs::create_dir_all(dir.join("bin")).unwrap();
-        let exe = dir.join("bin/mydiff");
-        shelbi_state::test_support::write_executable(&exe, "#!/bin/sh\n");
+        // Windows takes a program by its extension, not a mode bit.
+        let name = if cfg!(windows) { "mydiff.exe" } else { "mydiff" };
+        shelbi_state::test_support::write_executable(dir.join("bin").join(name), "#!/bin/sh\n");
+        // As typed and completed: `/`-joined on every platform.
+        let exe = std::path::PathBuf::from(format!("{}/bin/{name}", dir.display()));
 
         let mut f = form();
         let mut layer = ToolLayer { layer: Some(Layer::Browse(Browse::new(ToolSetting::Editor, &f))), ..ToolLayer::default() };
@@ -674,7 +677,10 @@ mod tests {
         layer.key(&mut f, key(KeyCode::Tab), nav(false));
         assert_eq!(layer.browse_text().unwrap().0, exe.display().to_string());
         let change = layer.key(&mut f, key(KeyCode::Enter), nav(true));
-        assert_eq!(change, Some(Change::Editor(Some(ToolChoice::Command(exe.display().to_string())))));
+        // Saved as a shell word: a Windows path's backslashes get it quoted.
+        let saved = exe.display().to_string();
+        let saved = if saved.contains('\\') { format!("'{saved}'") } else { saved };
+        assert_eq!(change, Some(Change::Editor(Some(ToolChoice::Command(saved)))));
         assert!(!layer.is_open());
         f.saved_result(Err("nope".into()));
 

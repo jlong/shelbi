@@ -40,8 +40,27 @@ use crate::session::{ConnectFailure, Connected, Connector, GridSize, SessionRef}
 /// The launch screen's button.
 pub const OPEN_SHELL_LABEL: &str = "Open Shell";
 
-/// The shell when `$SHELL` names none.
-pub const FALLBACK_SHELL: &str = if cfg!(target_os = "macos") { "/bin/zsh" } else { "/bin/sh" };
+/// The shell when `$SHELL` names none (on Windows, when neither
+/// `$SHELBI_SHELL` nor `pwsh.exe` on PATH does).
+pub const FALLBACK_SHELL: &str = if cfg!(target_os = "macos") {
+    "/bin/zsh"
+} else if cfg!(windows) {
+    "powershell.exe"
+} else {
+    "/bin/sh"
+};
+
+/// The user's interactive shell on Windows: `$SHELBI_SHELL`, else `pwsh.exe`
+/// on PATH (PowerShell 7), else `None` ([`FALLBACK_SHELL`]). There is no
+/// `$SHELL` convention there.
+#[cfg(windows)]
+fn windows_shell() -> Option<PathBuf> {
+    if let Some(shell) = std::env::var_os("SHELBI_SHELL").filter(|s| !s.is_empty()) {
+        return Some(PathBuf::from(shell));
+    }
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    shelbi_state::tools::find_on_path("pwsh.exe", &dirs)
+}
 
 /// What ending a shell sends its process group: a hangup, as closing a
 /// terminal does (an interactive shell ignores the session's default
@@ -121,7 +140,11 @@ pub struct ShellSpec {
 impl ShellSpec {
     /// The user's login shell (`$SHELL`, else [`FALLBACK_SHELL`]) in their
     /// home folder (`$HOME`, else `/`).
+    /// On Windows: [`windows_shell`] in `%USERPROFILE%`.
     pub fn login() -> Self {
+        #[cfg(windows)]
+        return Self::from_env(windows_shell(), std::env::var_os("USERPROFILE").map(PathBuf::from));
+        #[cfg(not(windows))]
         Self::from_env(std::env::var_os("SHELL").map(PathBuf::from), std::env::var_os("HOME").map(PathBuf::from))
     }
 
@@ -181,9 +204,16 @@ impl ShellSpec {
         }
     }
 
-    /// The command the session runs: the shell, as a login shell.
+    /// The command the session runs: the shell, as a login shell. Windows
+    /// shells have no login mode (`powershell.exe` rejects `-l`), so there it
+    /// is the shell alone.
     pub fn argv(&self) -> Vec<String> {
-        vec![self.shell.to_string_lossy().into_owned(), "-l".to_string()]
+        let shell = self.shell.to_string_lossy().into_owned();
+        if cfg!(windows) {
+            vec![shell]
+        } else {
+            vec![shell, "-l".to_string()]
+        }
     }
 
     /// The [`SessionRef`] a view of the shell shows (its notices name the
@@ -338,7 +368,11 @@ mod tests {
     #[test]
     fn the_shell_is_shell_as_a_login_shell_in_home() {
         let spec = ShellSpec::from_env(Some("/usr/local/bin/fish".into()), Some("/Users/me".into()));
-        assert_eq!(spec.argv(), ["/usr/local/bin/fish", "-l"]);
+        if cfg!(windows) {
+            assert_eq!(spec.argv(), ["/usr/local/bin/fish"]);
+        } else {
+            assert_eq!(spec.argv(), ["/usr/local/bin/fish", "-l"]);
+        }
         assert_eq!(spec.cwd, PathBuf::from("/Users/me"));
         assert_eq!(spec.name(), "fish");
         assert_eq!(spec.target(), SessionRef::Workspace("fish".into()));

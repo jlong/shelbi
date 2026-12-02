@@ -184,7 +184,7 @@ fn login_shell_argv(host: &Host, script: &str) -> Vec<String> {
 /// installed on the remote.
 pub(crate) fn login_shell_prefix(host: &Host) -> (String, &'static str) {
     let shell = match host {
-        Host::Local => std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
+        Host::Local => crate::local_login_shell(),
         Host::Ssh { .. } => "$SHELL".to_string(),
     };
     (shell, "-lc")
@@ -1799,6 +1799,8 @@ mod tests {
         assert!(message.contains("mergeCommit.oid"), "{message}");
     }
 
+    // $SHELL is ignored on Windows (see local_login_shell).
+    #[cfg(unix)]
     #[test]
     fn login_shell_prefix_local_uses_shell_env() {
         let _guard = crate::test_lock::acquire();
@@ -1813,6 +1815,15 @@ mod tests {
         assert_eq!(flag, "-lc");
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn login_shell_prefix_local_is_the_posix_shell_on_windows() {
+        let (shell, flag) = login_shell_prefix(&Host::Local);
+        assert_eq!(shell, shelbi_core::platform::posix_shell().to_string_lossy());
+        assert_eq!(flag, "-lc");
+    }
+
+    #[cfg(unix)]
     #[test]
     fn login_shell_prefix_local_defaults_when_shell_unset() {
         let _guard = crate::test_lock::acquire();
@@ -1912,6 +1923,7 @@ mod tests {
     /// `ssh` argv builder and then a local `sh -c` standing in for the
     /// remote login shell. Returns the words after `--` joined the way ssh
     /// would send them to the remote.
+    #[cfg(unix)]
     fn ssh_login_shell_wire(host: &Host, script: &str) -> String {
         let cmd = shelbi_ssh::build_command(host, login_shell_argv(host, script));
         let parts: Vec<String> = cmd
@@ -1930,6 +1942,8 @@ mod tests {
     /// exact wire through a local `sh -c` (with `$SHELL` forced to `/bin/sh`
     /// for hermeticity) and assert both the `$SHELL` expansion and the `&&`
     /// survive: only if the whole chain holds does the second clause run.
+    // The SSH argv builder refuses on a Windows hub (no SSH remotes there).
+    #[cfg(unix)]
     #[test]
     fn ssh_login_shell_script_round_trips_through_remote_shell() {
         let _home = crate::test_lock::isolated_home();
@@ -1946,7 +1960,7 @@ mod tests {
             shelbi_agent::shell_escape(&dir)
         );
         let wire = ssh_login_shell_wire(&host, &script);
-        let out = std::process::Command::new("sh")
+        let out = std::process::Command::new(shelbi_core::platform::posix_shell())
             .arg("-c")
             .arg(&wire)
             .env("SHELL", "/bin/sh")
@@ -1971,6 +1985,8 @@ mod tests {
     /// reintroduced a pre-escape, the script would arrive at the remote
     /// wrapped in an extra layer of quotes and `sh -c` would echo the quote
     /// characters back. Assert the payload comes through byte-for-byte.
+    // The SSH argv builder refuses on a Windows hub (no SSH remotes there).
+    #[cfg(unix)]
     #[test]
     fn ssh_login_shell_script_is_not_double_escaped() {
         let _home = crate::test_lock::isolated_home();
@@ -1979,7 +1995,7 @@ mod tests {
         };
         let script = "printf %s hello-world";
         let wire = ssh_login_shell_wire(&host, script);
-        let out = std::process::Command::new("sh")
+        let out = std::process::Command::new(shelbi_core::platform::posix_shell())
             .arg("-c")
             .arg(&wire)
             .env("SHELL", "/bin/sh")

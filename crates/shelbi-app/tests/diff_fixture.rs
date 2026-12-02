@@ -40,7 +40,7 @@ fn git_in(path: &Path, args: &[&str]) -> String {
 impl Repo {
     fn new() -> Repo {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().canonicalize().unwrap();
+        let path = shelbi_core::platform::canonicalize(dir.path()).unwrap();
         let repo = Repo { _dir: dir, path };
         repo.git(&["init", "-q", "-b", "main"]);
         repo.git(&["config", "user.name", "Fixture"]);
@@ -215,9 +215,14 @@ fn empty_files_mode_changes_and_awkward_paths() {
     repo.write("empty file.txt", "");
     repo.write("sp\u{e9}cial/fil\u{e9}.txt", "x\n");
     repo.write("a b/c d.txt", "x\n");
-    let mode = fs::metadata(repo.path.join("script.sh")).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::mode(&mode);
+    #[cfg(unix)]
     fs::set_permissions(repo.path.join("script.sh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // Windows files have no execute bit: set the mode in the index instead.
+    #[cfg(windows)]
+    {
+        repo.git(&["add", "-A"]);
+        repo.git(&["update-index", "--chmod=+x", "script.sh"]);
+    }
     repo.commit("shapes");
     let cs = repo.review();
     assert_eq!(file(&cs, "empty file.txt").status, FileStatus::Added);
@@ -405,7 +410,8 @@ fn blame_reads_lines_and_says_whats_uncommitted() {
 
 /// A `ssh` on `PATH` that does what ssh does: drops its options and the host,
 /// and hands the rest to a shell as one line. A command that survives this has
-/// survived the wire.
+/// survived the wire. Unix only: ssh from a Windows hub isn't supported.
+#[cfg(unix)]
 fn fake_ssh() {
     static ONCE: OnceLock<PathBuf> = OnceLock::new();
     ONCE.get_or_init(|| {
@@ -437,6 +443,7 @@ fn scratch_home() -> &'static Path {
 }
 
 #[test]
+#[cfg(unix)] // over ssh: unsupported from a Windows hub
 fn over_ssh_the_same_read_gives_the_same_changeset() {
     fake_ssh();
     scratch_home();
@@ -462,7 +469,7 @@ fn project_on(name: &str, workspace: &str, repo: &Repo, machine: &str) {
     let work_dir = tempfile::tempdir().unwrap().keep();
     let wt = work_dir.join(".shelbi").join("wt");
     fs::create_dir_all(&wt).unwrap();
-    std::os::unix::fs::symlink(&repo.path, wt.join(workspace)).unwrap();
+    link_dir(&repo.path, &wt.join(workspace));
     fs::write(
         shelbi_state::projects_dir().unwrap().join(format!("{name}.yaml")),
         format!(
@@ -472,6 +479,18 @@ fn project_on(name: &str, workspace: &str, repo: &Repo, machine: &str) {
         ),
     )
     .unwrap();
+}
+
+/// `link` pointing at the directory `target`: a symlink, or on Windows a
+/// junction (which, unlike a symlink there, needs no privilege).
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    {
+        let out = Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(target).output().unwrap();
+        assert!(out.status.success(), "mklink /J: {}", String::from_utf8_lossy(&out.stderr));
+    }
 }
 
 #[test]
@@ -558,6 +577,7 @@ fn a_far_daemons_answer_survives_the_wire() {
 }
 
 #[test]
+#[cfg(unix)] // over ssh: unsupported from a Windows hub
 fn a_workspace_on_another_machine_reads_through_its_host() {
     fake_ssh();
     let repo = Repo::with_base(&[("a.txt", TEN)]);

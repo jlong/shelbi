@@ -64,13 +64,21 @@ pub fn run(cmd: Vec<String>) -> anyhow::Result<()> {
             });
         }
     }
+    // Windows: its own process group, out of the pane's Ctrl+C. Teardown's group
+    // signal there is `taskkill /T` on this pid, which takes the whole tree.
+    #[cfg(not(unix))]
+    shelbi_core::platform::new_process_group(&mut command);
 
     let mut child = command
         .spawn()
         .map_err(|e| anyhow::anyhow!("shelbi __review-serve: failed to start `{program}`: {e}"))?;
 
-    // setsid made the child a session + group leader, so pgid == pid.
-    record_pgid(child.id() as i32);
+    // setsid made the child a session + group leader, so pgid == pid. On
+    // Windows the start time rides along so teardown can tell this server from
+    // a later process that reuses its pid (always `None` on Unix, which keeps
+    // the one-line record).
+    let pid = child.id();
+    record_pgid(pid as i32, shelbi_core::platform::process_start_time(pid));
 
     let status = child.wait()?;
     // Clean exit: drop the record so a later teardown doesn't chase a dead
@@ -79,17 +87,23 @@ pub fn run(cmd: Vec<String>) -> anyhow::Result<()> {
     std::process::exit(status.code().unwrap_or(1));
 }
 
-/// Persist the launched server's pgid to `$SHELBI_REVIEW_PGID_FILE`.
+/// Persist the launched server's pgid (and start time, when known) to
+/// `$SHELBI_REVIEW_PGID_FILE`, in the format
+/// [`shelbi_state::read_review_serve_record`] reads.
 /// Best-effort: a write failure just means this server won't be auto-reaped on
 /// teardown (the pre-fix behavior), so it must never abort the launch.
-fn record_pgid(pgid: i32) {
+fn record_pgid(pgid: i32, start_time: Option<u64>) {
     let Some(path) = pgid_file() else {
         return;
     };
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let _ = std::fs::write(&path, format!("{pgid}\n"));
+    let body = match start_time {
+        Some(start) => format!("{pgid}\n{start}\n"),
+        None => format!("{pgid}\n"),
+    };
+    let _ = std::fs::write(&path, body);
 }
 
 /// Remove the pgid record on a clean exit. Best-effort and idempotent.

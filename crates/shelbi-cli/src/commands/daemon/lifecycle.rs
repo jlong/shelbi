@@ -13,6 +13,7 @@
 //! daemon, respawning the old binary after a restart and keeping a daemon alive
 //! with no project open.
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::fs;
 use std::path::PathBuf;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -221,13 +222,85 @@ fn say_waiting_for_jobs() {
     );
 }
 
+/// [`shelbi_state::stop_daemon_with`]: SIGTERM, a bounded drain, then SIGKILL.
+#[cfg(not(windows))]
+fn stop_daemon_with(on_draining: &mut dyn FnMut()) -> shelbi_core::Result<shelbi_state::StopOutcome> {
+    shelbi_state::stop_daemon_with(on_draining)
+}
+
+/// On Windows a "signal" terminates outright, so first ask the daemon over its
+/// stop event ([`super::stop_event`]) and give it the same bounded drain a
+/// SIGTERM gets on Unix. Whatever is still running after that goes through
+/// [`shelbi_state::stop_daemon_with`], which terminates it.
+#[cfg(windows)]
+fn stop_daemon_with(on_draining: &mut dyn FnMut()) -> shelbi_core::Result<shelbi_state::StopOutcome> {
+    let asked = request_graceful_stop(on_draining);
+    match shelbi_state::stop_daemon_with(on_draining)? {
+        shelbi_state::StopOutcome::NotRunning => Ok(match asked {
+            Some(pid) => shelbi_state::StopOutcome::Stopped { pid },
+            None => shelbi_state::StopOutcome::NotRunning,
+        }),
+        other => Ok(other),
+    }
+}
+
+/// Set the stop event of this root's recorded daemon and wait (bounded) for it
+/// to exit. Only the pid [`shelbi_state::stop_daemon_with`] would itself signal
+/// is asked: the record must still name that process and, when the hub socket
+/// answers, answer as it. Returns the pid it asked.
+#[cfg(windows)]
+fn request_graceful_stop(on_draining: &mut dyn FnMut()) -> Option<i32> {
+    use shelbi_state::DaemonProbe;
+    /// Mirrors shelbi-state's stop deadlines: a daemon that keeps answering is
+    /// draining jobs; one silent this long is wedged.
+    const SILENT_DEADLINE: Duration = Duration::from_secs(8);
+    const NOTICE_AFTER: Duration = Duration::from_secs(1);
+    let draining_deadline = shelbi_state::DAEMON_JOB_DRAIN + SILENT_DEADLINE;
+
+    // Nothing up under this root (its lock free, its socket silent): a record
+    // here names no daemon of this root's, whatever pid it holds.
+    let probe = shelbi_state::probe_daemon_hello();
+    if !shelbi_state::daemon_lock_held() && matches!(probe, DaemonProbe::NotRunning) {
+        return None;
+    }
+    let record = shelbi_state::read_daemon_pid_record().ok().flatten()?;
+    if !shelbi_state::recorded_daemon_is_same_process(&record) {
+        return None;
+    }
+    if let DaemonProbe::Hello(hello) = probe {
+        if hello.pid.is_some_and(|p| i32::try_from(p).ok() != Some(record.pid)) {
+            return None;
+        }
+    }
+    if !super::stop_event::request(u32::try_from(record.pid).ok()?) {
+        return None;
+    }
+    let start = Instant::now();
+    let mut last_answered = start;
+    let mut noticed = false;
+    while shelbi_state::recorded_daemon_is_same_process(&record) && shelbi_state::daemon_lock_held() {
+        if matches!(shelbi_state::probe_daemon_hello(), DaemonProbe::Hello(_)) {
+            last_answered = Instant::now();
+            if !noticed && start.elapsed() >= NOTICE_AFTER {
+                noticed = true;
+                on_draining();
+            }
+        }
+        if last_answered.elapsed() >= SILENT_DEADLINE || start.elapsed() >= draining_deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Some(record.pid)
+}
+
 /// Stop this root's daemon without starting a new one. Signals only the pid in
 /// this root's `shelbi.pid` (see [`shelbi_state::stop_daemon`]). Sessions keep
 /// running: they outlive the daemon, and the next client (or a session's
 /// watchdog, while a project is open) starts a fresh daemon that finds them.
 pub(super) fn stop() -> Result<()> {
     let pid_file = shelbi_state::daemon_pid_file_path()?;
-    match shelbi_state::stop_daemon_with(&mut say_waiting_for_jobs).context("stopping the hub daemon")? {
+    match stop_daemon_with(&mut say_waiting_for_jobs).context("stopping the hub daemon")? {
         shelbi_state::StopOutcome::Stopped { pid } => {
             println!("✓ stopped the hub daemon (pid {pid}, from {})", pid_file.display());
             Ok(())
@@ -254,7 +327,7 @@ pub(super) fn restart() -> Result<()> {
         println!("✓ retired leftover supervisor unit {}", path.display());
     }
 
-    match shelbi_state::stop_daemon_with(&mut say_waiting_for_jobs).context("stopping the running hub daemon")? {
+    match stop_daemon_with(&mut say_waiting_for_jobs).context("stopping the running hub daemon")? {
         shelbi_state::StopOutcome::Stopped { pid } => {
             println!("✓ stopped the running hub daemon (pid {pid})");
         }

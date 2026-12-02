@@ -662,7 +662,7 @@ impl Input for StdinInput {
             std::env::var("EDITOR").ok().as_deref(),
             std::env::var("VISUAL").ok().as_deref(),
         );
-        let status = std::process::Command::new(&argv[0])
+        let status = std::process::Command::new(super::program_on_path(&argv[0]))
             .args(&argv[1..])
             .status()
             .map_err(|e| Failure::failed(format!("couldn't start the editor `{}`: {e}", argv[0])))?;
@@ -691,9 +691,37 @@ fn stdin_ready(wait: std::time::Duration) -> bool {
     n > 0 && fds.revents & (libc::POLLIN | libc::POLLHUP) != 0
 }
 
-#[cfg(not(unix))]
-fn stdin_ready(_wait: std::time::Duration) -> bool {
-    true
+/// Windows has no `poll` on a pipe: peek it until bytes (or its end) show up.
+/// Anything but a pipe (a file, `NUL`) can't be held open empty, so it's ready.
+#[cfg(windows)]
+fn stdin_ready(wait: std::time::Duration) -> bool {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
+    use windows_sys::Win32::System::Console::{GetStdHandle, STD_INPUT_HANDLE};
+    use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+
+    // SAFETY: GetStdHandle/GetFileType take plain values; the handle is the
+    // process's own stdin, not closed here.
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE || unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
+        return true;
+    }
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        let mut avail = 0u32;
+        // SAFETY: a pipe handle; null buffers ask only for the byte count.
+        let ok = unsafe {
+            PeekNamedPipe(handle, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut())
+        };
+        // A failed peek is a closed writer: the read sees its end at once.
+        if ok == 0 || avail > 0 {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
 }
 
 pub use shelbi_app::docs::editor_argv;

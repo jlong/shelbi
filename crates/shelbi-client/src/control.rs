@@ -12,7 +12,6 @@
 //! does not depend on); [`ControlClient::connect`] takes a ready path.
 
 use std::io::{BufReader, Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -62,7 +61,7 @@ impl ControlClient {
     /// Connect to the control socket at `path`, send the client hello, and read
     /// the daemon's hello. Errors on a control-protocol mismatch.
     pub fn connect(path: &Path, client_version: &str) -> Result<Self, ClientError> {
-        let stream = UnixStream::connect(path)?;
+        let stream = crate::transport::connect_local(path)?;
         let read_half = stream.try_clone()?;
         Self::over(Box::new(read_half), Box::new(stream), client_version)
     }
@@ -503,15 +502,9 @@ pub fn retry_through_drain<C, T, E>(
 /// falls back to `"localhost"` if the lookup fails. Trimmed of a trailing dot
 /// and kept whole (not split on `.`), so a fully-qualified name is preserved.
 pub fn hostname() -> String {
-    // `gethostname` into a buffer; POSIX guarantees HOST_NAME_MAX fits well
-    // under 256. Not NUL-guaranteed on truncation, so we cap at the first NUL.
-    let mut buf = [0u8; 256];
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
-    if rc != 0 {
+    let Some(name) = shelbi_core::platform::hostname() else {
         return "localhost".to_string();
-    }
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let name = String::from_utf8_lossy(&buf[..end]);
+    };
     let name = name.trim().trim_end_matches('.');
     if name.is_empty() {
         "localhost".to_string()

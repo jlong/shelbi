@@ -26,7 +26,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
-use std::os::unix::net::{UnixListener, UnixStream};
+use shelbi_core::platform::ipc::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -486,7 +486,6 @@ fn now_rfc3339() -> String {
 /// [`serve`] to run on its own thread.
 pub(super) fn bind(path: &std::path::Path) -> anyhow::Result<UnixListener> {
     use anyhow::Context;
-    use std::os::unix::fs::PermissionsExt;
     // A stale socket from a crashed daemon blocks bind; the hub's single-instance
     // lock guarantees we are the only daemon, so removing it is safe.
     let _ = std::fs::remove_file(path);
@@ -499,13 +498,16 @@ pub(super) fn bind(path: &std::path::Path) -> anyhow::Result<UnixListener> {
     // (EACCES). Harmless for a lone daemon process, but in the test binary many
     // threads create board/home dirs in parallel — see the rt-cli test env-lock
     // race. `0o077` yields the identical 0600 socket while leaving 0700 dirs.
-    let prev_umask = unsafe { libc::umask(0o077) };
-    let bind_result = UnixListener::bind(path);
-    unsafe { libc::umask(prev_umask) };
+    let bind_result = shelbi_core::platform::with_umask(0o077, || UnixListener::bind(path));
     let listener =
         bind_result.with_context(|| format!("binding control socket at {}", path.display()))?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("chmod 600 {}", path.display()))?;
+    // Windows: the socket inherits its directory's per-user ACL.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("chmod 600 {}", path.display()))?;
+    }
     Ok(listener)
 }
 
@@ -1180,7 +1182,7 @@ mod tests {
     use shelbi_core::Column;
     use shelbi_proto::control::{ExpectedState, MutationKind};
     use std::net::Shutdown;
-    use std::os::unix::net::UnixStream;
+    use shelbi_core::platform::ipc::UnixStream;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AOrd};
     use std::sync::Barrier;
@@ -1345,7 +1347,8 @@ mod tests {
     }
 
     fn serve_bg(state: ControlState, tag: &str) -> Served {
-        let sock = PathBuf::from(format!("/tmp/shb-ctlu-{}-{tag}.sock", std::process::id()));
+        let sock = crate::commands::test_support::sock_dir()
+            .join(format!("shb-ctlu-{}-{tag}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock);
         let listener = bind(&sock).unwrap();
         let stop = Arc::new(AtomicBool::new(false));

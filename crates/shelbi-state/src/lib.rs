@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
+use shelbi_core::platform::{self, LockKind};
 use shelbi_core::{
     validate_agent_id, validate_branch, validate_project_name, validate_task_id, Agent, Column,
     Project, Result, Session, Issue,
@@ -83,7 +84,7 @@ pub mod session_lost;
 mod ssh_control;
 pub mod supervision_relaunch;
 pub mod supervision_status;
-#[cfg(all(unix, any(test, feature = "test-support")))]
+#[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
 pub mod tools;
 pub mod tool_paths;
@@ -282,7 +283,7 @@ pub use workspace_status::{
     clear_observation_degraded, mark_observation_degraded, observation_degraded,
     observation_degraded_path, clear_review_serve_pgid, clear_workspace_status, control_socket_path, hub_socket_path,
     load_workspace_status, parse_orchestrator_title_state, parse_pane_title_marker,
-    parse_pane_title_state, read_review_serve_pgid, rehome_review_serve_pgid_path,
+    parse_pane_title_state, read_review_serve_pgid, read_review_serve_record, rehome_review_serve_pgid_path,
     review_serve_pgid_path, save_workspace_status, workspace_status_path, workspaces_dir,
     read_turn_end_wake, waiting_jobs, PaneMarker, TurnEndWake, WorkspaceState, WorkspaceStatus,
     JOB_REPORT_GRACE, REVIEW_SERVE_PGID_FILE_ENV, WORKSPACE_ENV,
@@ -901,18 +902,11 @@ fn open_lock_file(lock_path: &Path) -> Result<fs::File> {
 
 pub(crate) fn acquire_file_lock(lock_path: &Path) -> Result<FileLockGuard> {
     let file = open_lock_file(lock_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        loop {
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-            if rc == 0 {
-                break;
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(shelbi_core::Error::Io(err));
-            }
+    loop {
+        match platform::lock_file(&file, LockKind::Exclusive) {
+            Ok(()) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(shelbi_core::Error::Io(err)),
         }
     }
     Ok(FileLockGuard { _file: file })
@@ -942,42 +936,34 @@ pub(crate) fn acquire_file_lock_deadline(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Option<FileLockGuard>> {
     let file = open_lock_file(lock_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        loop {
-            if cancelled() {
+    loop {
+        if cancelled() {
+            return Ok(None);
+        }
+        if let Some(deadline) = deadline {
+            if Instant::now() >= deadline {
                 return Ok(None);
             }
-            if let Some(deadline) = deadline {
-                if Instant::now() >= deadline {
-                    return Ok(None);
-                }
+        }
+        match platform::try_lock_file(&file, LockKind::Exclusive) {
+            Ok(true) => break,
+            // Held by another descriptor — wait a beat, then re-check.
+            Ok(false) => {}
+            // A signal interrupted the syscall. Deliberately do NOT
+            // silently re-issue: fall through to the cancel/deadline
+            // re-check so a delivered SIGTERM ends the wait.
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(shelbi_core::Error::Io(err)),
+        }
+        // Never overshoot the deadline by a full interval.
+        let nap = match deadline {
+            Some(deadline) => {
+                FILE_LOCK_RETRY_INTERVAL.min(deadline.saturating_duration_since(Instant::now()))
             }
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                break;
-            }
-            let err = std::io::Error::last_os_error();
-            match err.kind() {
-                // Held by another descriptor — wait a beat, then re-check.
-                std::io::ErrorKind::WouldBlock => {}
-                // A signal interrupted the syscall. Deliberately do NOT
-                // silently re-issue: fall through to the cancel/deadline
-                // re-check so a delivered SIGTERM ends the wait.
-                std::io::ErrorKind::Interrupted => {}
-                _ => return Err(shelbi_core::Error::Io(err)),
-            }
-            // Never overshoot the deadline by a full interval.
-            let nap = match deadline {
-                Some(deadline) => {
-                    FILE_LOCK_RETRY_INTERVAL.min(deadline.saturating_duration_since(Instant::now()))
-                }
-                None => FILE_LOCK_RETRY_INTERVAL,
-            };
-            if !nap.is_zero() {
-                std::thread::sleep(nap);
-            }
+            None => FILE_LOCK_RETRY_INTERVAL,
+        };
+        if !nap.is_zero() {
+            std::thread::sleep(nap);
         }
     }
     Ok(Some(FileLockGuard { _file: file }))
@@ -990,18 +976,11 @@ pub(crate) fn acquire_file_lock_deadline(
 /// cargo target while excluding the exclusive cap-cleanup that would clear it.
 pub(crate) fn acquire_file_lock_shared(lock_path: &Path) -> Result<FileLockGuard> {
     let file = open_lock_file(lock_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        loop {
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH) };
-            if rc == 0 {
-                break;
-            }
-            let err = std::io::Error::last_os_error();
-            if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(shelbi_core::Error::Io(err));
-            }
+    loop {
+        match platform::lock_file(&file, LockKind::Shared) {
+            Ok(()) => break,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(shelbi_core::Error::Io(err)),
         }
     }
     Ok(FileLockGuard { _file: file })
@@ -1018,22 +997,14 @@ pub(crate) fn try_acquire_file_lock_exclusive(
     lock_path: &Path,
 ) -> Result<Option<FileLockGuard>> {
     let file = open_lock_file(lock_path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        loop {
-            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-            if rc == 0 {
-                break;
-            }
-            let err = std::io::Error::last_os_error();
-            match err.kind() {
-                // Held by another descriptor — report "in use" to the caller.
-                std::io::ErrorKind::WouldBlock => return Ok(None),
-                // A signal interrupted the non-blocking syscall; just retry it.
-                std::io::ErrorKind::Interrupted => continue,
-                _ => return Err(shelbi_core::Error::Io(err)),
-            }
+    loop {
+        match platform::try_lock_file(&file, LockKind::Exclusive) {
+            Ok(true) => break,
+            // Held by another descriptor — report "in use" to the caller.
+            Ok(false) => return Ok(None),
+            // A signal interrupted the non-blocking syscall; just retry it.
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(err) => return Err(shelbi_core::Error::Io(err)),
         }
     }
     Ok(Some(FileLockGuard { _file: file }))

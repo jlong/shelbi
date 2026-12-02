@@ -906,9 +906,11 @@ fn changing_a_machine_location_refuses_to_orphan_worktrees() {
         fields: machine_fields("hub", MachineKind::Local, None, dir),
     };
     let before = home.text();
+    // A local machine's directory: absolute in this OS's terms.
+    let elsewhere = std::env::temp_dir().join("elsewhere").to_string_lossy().into_owned();
 
     let orphaning = Script::default().with_worktree("hub", "alpha", WorktreeState::Clean);
-    let err = update_machine_with(&orphaning, PROJECT, &to("/tmp/elsewhere")).unwrap_err();
+    let err = update_machine_with(&orphaning, PROJECT, &to(&elsewhere)).unwrap_err();
     assert!(matches!(&err, PoolError::Unsafe(m) if m.contains("orphan")), "{err}");
     assert_eq!(home.text(), before);
 
@@ -916,13 +918,13 @@ fn changing_a_machine_location_refuses_to_orphan_worktrees() {
         sessions: HashMap::from([("bravo".to_string(), SessionState::Alive { user_shell: false })]),
         ..Default::default()
     };
-    let err = update_machine_with(&busy, PROJECT, &to("/tmp/elsewhere")).unwrap_err();
+    let err = update_machine_with(&busy, PROJECT, &to(&elsewhere)).unwrap_err();
     assert!(matches!(&err, PoolError::Unsafe(m) if m.contains("live session")), "{err}");
     assert_eq!(home.text(), before);
 
     // No worktrees yet: nothing to orphan.
-    update_machine_with(&Script::default(), PROJECT, &to("/tmp/elsewhere")).unwrap();
-    assert_eq!(home.pool().machine("hub").unwrap().work_dir, PathBuf::from("/tmp/elsewhere"));
+    update_machine_with(&Script::default(), PROJECT, &to(&elsewhere)).unwrap();
+    assert_eq!(home.pool().machine("hub").unwrap().work_dir, PathBuf::from(&elsewhere));
 }
 
 #[test]

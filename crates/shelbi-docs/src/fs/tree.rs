@@ -144,7 +144,7 @@ fn list_level(
             continue;
         }
         nodes.push(FolderTreeNode {
-            relative_path: relative.to_string_lossy().into_owned(),
+            relative_path: crate::fs::paths::rel_to_slash(&relative),
             name: name.to_string(),
             path: path.clone(),
             has_children: has_child_dir(&path, space_root, ignore),
@@ -217,7 +217,7 @@ fn walk(
 
         let children = walk(&path, space_root, ignore, folder_order);
         nodes.push(FolderTreeNode {
-            relative_path: relative.to_string_lossy().into_owned(),
+            relative_path: crate::fs::paths::rel_to_slash(&relative),
             name: name.to_string(),
             path,
             has_children: !children.is_empty(),
@@ -229,7 +229,7 @@ fn walk(
         String::new()
     } else {
         dir.strip_prefix(space_root)
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(crate::fs::paths::rel_to_slash)
             .unwrap_or_default()
     };
     sort_level(&mut nodes, folder_order, &parent_relative);

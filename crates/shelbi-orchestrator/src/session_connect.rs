@@ -75,7 +75,7 @@ pub fn open_transport(project: &str, target: &SessionRef) -> Result<Box<dyn Tran
             exited: sessions.iter().any(|s| s.meta.name == want),
         });
     };
-    let sock = std::os::unix::net::UnixStream::connect(&session.sock)
+    let sock = shelbi_core::platform::ipc::UnixStream::connect(&session.sock)
         .map_err(|e| failed(format!("connect {}: {e}", session.sock.display())))?;
     Ok(Box::new(LocalTransport(sock)))
 }

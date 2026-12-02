@@ -1,6 +1,7 @@
 //! End-to-end tests of the full session protocol: `shelbi-client`'s
 //! [`Connection`] driving a real [`shelbi_session::run`] process over a Unix
-//! socket, with a genuine PTY and a `/bin/sh` child.
+//! socket, with a genuine PTY and a POSIX `sh` child (`/bin/sh`; Git for
+//! Windows' `sh.exe` under ConPTY on Windows).
 //!
 //! These cover the `rt-protocol-client` acceptance criteria: every request and
 //! event end to end, sequence-numbered output with ordered `resized`, a slow
@@ -13,11 +14,11 @@
 //! env var, so the whole file runs under one serial lock.
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use shelbi_client::{Connection, SessionEvent};
+use shelbi_core::platform::{self, ipc::{UnixListener, UnixStream}};
 use shelbi_proto::{
     capability, decode_any, AnyFrame, ExtFrame, Frame, Hello, PROTOCOL_VERSION,
 };
@@ -52,6 +53,25 @@ fn wait_for<T>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T>
     }
 }
 
+/// The POSIX shell the test children run under: `/bin/sh` on Unix, Git for
+/// Windows' `sh.exe` on Windows.
+fn sh() -> String {
+    platform::posix_shell().to_string_lossy().into_owned()
+}
+
+/// A child argv running `script` under [`sh`].
+fn sh_c(script: &str) -> Vec<String> {
+    vec![sh(), "-c".to_string(), script.to_string()]
+}
+
+/// An idle child whose terminal echoes what is typed. On Unix the tty line
+/// discipline echoes for any child. A ConPTY console echoes only while a
+/// program is reading it, so on Windows the child has to read (`cat`).
+#[cfg(unix)]
+const ECHO_IDLE: &str = "exec sleep 30";
+#[cfg(windows)]
+const ECHO_IDLE: &str = "exec cat";
+
 /// A running in-process session, with its on-disk paths.
 struct Session {
     paths: SessionPaths,
@@ -60,7 +80,7 @@ struct Session {
 }
 
 impl Session {
-    fn start(name: &str, cols: u16, rows: u16, child_argv: &[&str]) -> Self {
+    fn start(name: &str, cols: u16, rows: u16, child_argv: Vec<String>) -> Self {
         let home = tempfile::tempdir().expect("tempdir");
         std::env::set_var("SHELBI_HOME", home.path());
         let id = shelbi_session::layout::derive_id_now(name);
@@ -73,7 +93,7 @@ impl Session {
             rows,
             task: None,
             raw_output_log: false,
-            child_argv: child_argv.iter().map(|s| s.to_string()).collect(),
+            child_argv,
             // No daemon watchdog in-process: it loops reading the global
             // `$SHELBI_HOME` this harness mutates per test, which would be a
             // data race (see `RunArgs::manage_daemon`).
@@ -107,7 +127,7 @@ impl Session {
         if let Ok(mut s) = UnixStream::connect(self.sock()) {
             let _ = s.write_all(
                 &Frame::Kill(shelbi_proto::Kill {
-                    signal: Some(libc::SIGKILL),
+                    signal: Some(platform::signal::SIGKILL),
                 })
                 .encode()
                 .unwrap(),
@@ -125,7 +145,7 @@ impl Drop for Session {
             if let Ok(mut s) = UnixStream::connect(self.sock()) {
                 let _ = s.write_all(
                     &Frame::Kill(shelbi_proto::Kill {
-                        signal: Some(libc::SIGKILL),
+                        signal: Some(platform::signal::SIGKILL),
                     })
                     .encode()
                     .unwrap(),
@@ -243,7 +263,7 @@ fn read_any(stream: &mut UnixStream, buf: &mut Vec<u8>) -> Option<AnyFrame> {
 #[test]
 fn handshake_announces_the_full_capability_set() {
     let _g = serial();
-    let mut sess = Session::start("demo/ws/caps", 80, 24, &["/bin/sh", "-c", "exec sleep 30"]);
+    let mut sess = Session::start("demo/ws/caps", 80, 24, sh_c("exec sleep 30"));
     let (conn, _events) = sess.client();
     assert_eq!(conn.session_protocol_version(), PROTOCOL_VERSION);
     for cap in capability::ALL {
@@ -261,7 +281,7 @@ fn attach_replays_a_snapshot_then_streams_live_output() {
         "demo/ws/attach",
         80,
         24,
-        &["/bin/sh", "-c", "printf READYMARK; exec sleep 30"],
+        sh_c(&format!("printf READYMARK; {ECHO_IDLE}")),
     );
     let (conn, events) = sess.client();
 
@@ -306,7 +326,7 @@ fn output_is_sequenced_and_resized_arrives_in_order() {
         "demo/ws/seq",
         80,
         24,
-        &["/bin/sh", "-c", "exec sleep 30"],
+        sh_c(ECHO_IDLE),
     );
     let (conn, events) = sess.client();
     conn.attach(None).unwrap();
@@ -344,7 +364,7 @@ fn slow_client_is_dropped_to_a_resync_without_stalling_others() {
         "demo/ws/slow",
         80,
         24,
-        &["/bin/sh", "-c", "while :; do printf 'flood-line-of-output\\n'; done"],
+        sh_c("while :; do printf 'flood-line-of-output\\n'; done"),
     );
 
     // A normal, draining client — must keep receiving despite the slow one.
@@ -409,7 +429,7 @@ fn concurrent_input_from_two_clients_is_never_interleaved() {
         "demo/ws/arb",
         200,
         50,
-        &["/bin/sh", "-c", "stty raw -echo 2>/dev/null; exec cat"],
+        sh_c("stty raw -echo 2>/dev/null; exec cat"),
     );
 
     let (observer, obs_events) = sess.client();
@@ -489,7 +509,7 @@ fn concurrent_input_from_two_clients_is_never_interleaved() {
 #[test]
 fn most_recently_active_client_size_wins_debounced() {
     let _g = serial();
-    let mut sess = Session::start("demo/ws/size", 80, 24, &["/bin/sh", "-c", "exec sleep 30"]);
+    let mut sess = Session::start("demo/ws/size", 80, 24, sh_c("exec sleep 30"));
     let (a, _ae) = sess.client();
     let (b, _be) = sess.client();
     a.attach(None).unwrap();
@@ -535,7 +555,7 @@ fn pushed_events_are_gated_by_announced_capabilities() {
         "demo/ws/events",
         80,
         24,
-        &["/bin/sh", "-c", "while :; do printf '\\033]0;NEWTITLE\\007'; sleep 0.2; done"],
+        sh_c("while :; do printf '\\033]0;NEWTITLE\\007'; sleep 0.2; done"),
     );
 
     // One client that understands events, one that announced none of them.
@@ -546,8 +566,10 @@ fn pushed_events_are_gated_by_announced_capabilities() {
     bare.attach(None).unwrap();
 
     // The full client receives the title (and the bell) events.
+    // Wait for the child's title, not just any: ConPTY first reports its own
+    // (the shell's path) on Windows.
     let title = recv_until(&full_events, DEADLINE, |ev| match ev {
-        SessionEvent::Title(t) => Some(t.clone()),
+        SessionEvent::Title(t) if t == "NEWTITLE" => Some(t.clone()),
         _ => None,
     });
     assert_eq!(title.as_deref(), Some("NEWTITLE"), "a title-capable client gets the title event");
@@ -568,7 +590,7 @@ fn info_snapshot_setmeta_and_detach_work() {
         "demo/ws/reqs",
         90,
         30,
-        &["/bin/sh", "-c", "printf HELLOINFO; exec sleep 30"],
+        sh_c("printf HELLOINFO; exec sleep 30"),
     );
     let (conn, events) = sess.client();
 
@@ -578,7 +600,7 @@ fn info_snapshot_setmeta_and_detach_work() {
     assert_eq!(info.rows, 30);
     assert_eq!(info.name, "demo/ws/reqs");
     assert!(info.child_running);
-    assert_eq!(info.argv.first().map(String::as_str), Some("/bin/sh"));
+    assert_eq!(info.argv.first(), Some(&sh()));
 
     // snapshot: the visible screen text. Poll rather than taking a single shot:
     // the reader thread may not have fed the child's first output into the
@@ -629,7 +651,7 @@ fn paste_uses_bracketed_paste_when_the_program_enabled_it() {
         "demo/ws/paste",
         80,
         24,
-        &["/bin/sh", "-c", "stty raw -echo 2>/dev/null; printf '\\033[?2004h'; exec cat"],
+        sh_c("stty raw -echo 2>/dev/null; printf '\\033[?2004h'; exec cat"),
     );
     let (conn, events) = sess.client();
     conn.attach(None).unwrap();
@@ -640,13 +662,16 @@ fn paste_uses_bracketed_paste_when_the_program_enabled_it() {
     std::thread::sleep(Duration::from_millis(200));
 
     conn.paste("pasted-text").unwrap();
+    // The child echoes the bracketed-paste wrapper the session added. ConPTY's
+    // input parser consumes the wrapper before the child reads, so on Windows
+    // only the pasted text itself can come back.
+    let needle: &[u8] = if cfg!(windows) { b"pasted-text" } else { b"\x1b[200~" };
     let mut out: Vec<u8> = Vec::new();
     let found = recv_until(&events, DEADLINE, |ev| {
         if let SessionEvent::Output { data, .. } = ev {
             out.extend_from_slice(data);
         }
-        // The child echoes the bracketed-paste wrapper the session added.
-        out.windows(6).any(|w| w == b"\x1b[200~").then_some(())
+        out.windows(needle.len()).any(|w| w == needle).then_some(())
     });
     assert!(
         found.is_some(),
@@ -659,7 +684,7 @@ fn paste_uses_bracketed_paste_when_the_program_enabled_it() {
 #[test]
 fn session_answers_a_keepalive_ping_with_a_pong() {
     let _g = serial();
-    let mut sess = Session::start("demo/ws/ka", 80, 24, &["/bin/sh", "-c", "exec sleep 30"]);
+    let mut sess = Session::start("demo/ws/ka", 80, 24, sh_c("exec sleep 30"));
     let mut raw = UnixStream::connect(sess.sock()).unwrap();
     raw.set_read_timeout(Some(DEADLINE)).unwrap();
     raw.write_all(
@@ -686,14 +711,14 @@ fn session_answers_a_keepalive_ping_with_a_pong() {
 #[test]
 fn exited_event_is_pushed_when_the_child_dies() {
     let _g = serial();
-    let mut sess = Session::start("demo/ws/exit", 80, 24, &["/bin/sh", "-c", "exec sleep 30"]);
+    let mut sess = Session::start("demo/ws/exit", 80, 24, sh_c("exec sleep 30"));
     let (conn, events) = sess.client();
     conn.attach(None).unwrap();
     recv_until(&events, DEADLINE, |ev| {
         matches!(ev, SessionEvent::Resync { .. }).then_some(())
     });
     // Kill the child; the session pushes the frozen-core exited event.
-    conn.kill(Some(libc::SIGKILL)).unwrap();
+    conn.kill(Some(platform::signal::SIGKILL)).unwrap();
     let exited = recv_until(&events, DEADLINE, |ev| match ev {
         SessionEvent::Exited(e) => Some(e.clone()),
         _ => None,
@@ -726,7 +751,7 @@ fn client_falls_back_to_core_when_a_capability_was_not_announced() {
     // paste as a core Input frame, not a Paste ext frame.
     let dir = tempfile::tempdir().unwrap();
     let sock = dir.path().join("mock.sock");
-    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let listener = UnixListener::bind(&sock).unwrap();
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         stream.set_read_timeout(Some(DEADLINE)).unwrap();
@@ -767,7 +792,7 @@ fn client_falls_back_to_core_when_a_capability_was_not_announced() {
 #[test]
 fn discovery_lists_sessions_and_reaps_dead_directories() {
     let _g = serial();
-    let mut sess = Session::start("demo/ws/disco", 80, 24, &["/bin/sh", "-c", "exec sleep 30"]);
+    let mut sess = Session::start("demo/ws/disco", 80, 24, sh_c("exec sleep 30"));
     let root = sess.paths.dir.parent().unwrap().to_path_buf();
 
     // A dead session directory: meta.json + an unheld lock file.
@@ -815,6 +840,18 @@ fn discovery_lists_sessions_and_reaps_dead_directories() {
 /// session's per-connection handler — and both show up here. Portable across the
 /// crate's platforms: Linux exposes `/proc/self/fd`, macOS `/dev/fd`. The read
 /// opens one transient fd, counted identically every call so deltas cancel.
+/// On Windows, the process's open handle count (sockets and thread handles
+/// included).
+#[cfg(windows)]
+fn open_fd_count() -> usize {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+    let mut n = 0u32;
+    // SAFETY: the pseudo-handle needs no closing; `n` is ours.
+    unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut n) };
+    n as usize
+}
+
+#[cfg(unix)]
 fn open_fd_count() -> usize {
     for dir in ["/proc/self/fd", "/dev/fd"] {
         if let Ok(rd) = std::fs::read_dir(dir) {
@@ -838,7 +875,7 @@ fn dropping_a_throwaway_connection_leaks_nothing() {
     // the channel down so both ends wind up; 200 open/request/drop cycles then
     // leave the fd count flat.
     let _g = serial();
-    let mut sess = Session::start("demo/ws/dropconn", 80, 24, &["/bin/sh", "-c", "exec sleep 60"]);
+    let mut sess = Session::start("demo/ws/dropconn", 80, 24, sh_c("exec sleep 60"));
 
     // One open + request + drop, mirroring a backend poll.
     let cycle = |sess: &Session| {
@@ -923,7 +960,7 @@ fn live_thread_count() -> Option<usize> {
 #[ignore = "timed soak; run explicitly to capture live fd/thread numbers"]
 fn live_review_poll_soak_stays_flat() {
     let _g = serial();
-    let mut sess = Session::start("demo/ws/soak", 80, 24, &["/bin/sh", "-c", "exec sleep 600"]);
+    let mut sess = Session::start("demo/ws/soak", 80, 24, sh_c("exec sleep 600"));
 
     let poll = |sess: &Session| {
         let (conn, _events) = sess.client();

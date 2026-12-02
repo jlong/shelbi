@@ -11,7 +11,9 @@ pub mod detach;
 pub mod diff_comment;
 pub mod events;
 pub mod guard;
+pub mod hub_send;
 pub mod hub_version;
+pub mod win_shims;
 pub mod init;
 pub mod issue;
 mod issue_editor;
@@ -169,7 +171,7 @@ pub(crate) fn read_open_board_for_cli(project: &str) -> Result<Vec<shelbi_state:
 /// argument-handling and precedence rules stay in one place (F14).
 pub fn launch_editor(path: &Path) -> Result<()> {
     let (program, args) = resolve_editor_command();
-    let status = std::process::Command::new(&program)
+    let status = std::process::Command::new(program_on_path(&program))
         .args(&args)
         .arg(path)
         .status()
@@ -196,7 +198,29 @@ pub fn resolve_editor_command() -> (String, Vec<String>) {
             }
         }
     }
-    ("vi".to_string(), Vec::new())
+    (DEFAULT_EDITOR.to_string(), Vec::new())
+}
+
+/// The editor when neither `$VISUAL` nor `$EDITOR` names one: POSIX `vi`, or
+/// Notepad on Windows, which has no `vi` on its `PATH`.
+#[cfg(not(windows))]
+pub const DEFAULT_EDITOR: &str = "vi";
+#[cfg(windows)]
+pub const DEFAULT_EDITOR: &str = "notepad";
+
+/// `program` as [`std::process::Command::new`] should get it. Windows runs only
+/// `.exe` files by bare name, so an editor installed as `code.cmd` is looked up
+/// on `PATH` with `PATHEXT` there; elsewhere the name is used as is.
+pub fn program_on_path(program: &str) -> std::path::PathBuf {
+    #[cfg(windows)]
+    if !program.contains(['/', '\\']) {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let dirs: Vec<_> = std::env::split_paths(&path).collect();
+        if let Some(found) = shelbi_state::tools::find_on_path(program, &dirs) {
+            return found;
+        }
+    }
+    std::path::PathBuf::from(program)
 }
 
 #[cfg(test)]
@@ -209,8 +233,8 @@ mod editor_tests {
         let _g = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         std::env::remove_var("EDITOR");
         std::env::remove_var("VISUAL");
-        // Nothing set → POSIX `vi`, no args.
-        assert_eq!(resolve_editor_command(), ("vi".to_string(), vec![]));
+        // Nothing set → POSIX `vi` (Notepad on Windows), no args.
+        assert_eq!(resolve_editor_command(), (super::DEFAULT_EDITOR.to_string(), vec![]));
 
         // Multi-word EDITOR splits into program + args.
         std::env::set_var("EDITOR", "code --wait");
@@ -357,6 +381,46 @@ pub(crate) mod test_support {
     /// red test into dozens. Recovering the guard from the poison keeps the
     /// seed failure isolated to the one test that actually failed.
     pub static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// A short directory for test sockets: `/tmp` on Unix, where macOS caps a
+    /// socket path near 104 bytes; the temp dir on Windows, which has no `/tmp`.
+    pub fn sock_dir() -> PathBuf {
+        #[cfg(unix)]
+        return PathBuf::from("/tmp");
+        #[cfg(not(unix))]
+        return std::env::temp_dir();
+    }
+
+    /// An `$EDITOR` value that exits 0 and leaves the file alone.
+    pub fn noop_editor() -> String {
+        #[cfg(unix)]
+        return "/usr/bin/true".to_string();
+        // No `true` on a Windows PATH: a one-line batch file stands in.
+        #[cfg(not(unix))]
+        {
+            let path = std::env::temp_dir().join(format!("shelbi-noop-editor-{}.cmd", std::process::id()));
+            if !path.exists() {
+                std::fs::write(&path, "@exit /b 0\r\n").unwrap();
+            }
+            path.to_string_lossy().into_owned()
+        }
+    }
+
+    /// An `$EDITOR` value that runs the sh script `script` on the file
+    /// (`sh <script> <file>`). On Windows a batch file next to it runs the
+    /// script through Git's `sh`, whose path has a space an `$EDITOR` split on
+    /// whitespace would cut.
+    pub fn sh_editor(script: &Path) -> String {
+        #[cfg(unix)]
+        return format!("sh {}", script.display());
+        #[cfg(not(unix))]
+        {
+            let wrapper = script.with_extension("cmd");
+            let sh = shelbi_core::platform::posix_shell();
+            std::fs::write(&wrapper, format!("@\"{}\" \"{}\" %*\r\n", sh.display(), script.display())).unwrap();
+            wrapper.to_string_lossy().into_owned()
+        }
+    }
 
     /// Restores process environment variables on drop.
     ///

@@ -42,7 +42,7 @@ impl Repo {
     /// `a.txt` and `bin.dat` on `main`, on a `feature` branch cut from it.
     fn new() -> Repo {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().canonicalize().unwrap();
+        let path = shelbi_core::platform::canonicalize(dir.path()).unwrap();
         let repo = Repo { _dir: dir, path };
         repo.git(&["init", "-q", "-b", "main"]);
         repo.git(&["config", "user.name", "Fixture"]);
@@ -279,6 +279,7 @@ fn every_shape_of_file_reverts() {
 }
 
 #[test]
+#[cfg(unix)] // Windows file names can't hold `*` or `"`
 fn a_file_named_like_a_pattern_reverts_only_itself() {
     let repo = Repo::new();
     repo.write("a*", "star\n");

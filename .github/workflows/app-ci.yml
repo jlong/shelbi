@@ -92,6 +92,69 @@ jobs:
       - name: Check that the tests left the Shelbi home alone
         run: scripts/ci/check-test-home.sh --verify
 
+  # The CLI and TUI on Windows (local workspaces; SSH remotes from a Windows hub
+  # are not supported yet). Sessions run on ConPTY through portable-pty, local
+  # protocols over AF_UNIX sockets, and shell strings through Git for Windows'
+  # `sh.exe`, which the runner image already carries.
+  windows:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+
+      # Git for Windows' system config sets `core.autocrlf=true`; the suites'
+      # git fixtures compare bytes, so turn it off as macOS/Linux have it.
+      - name: Configure git
+        run: |
+          git config --global user.email "ci@shelbi.local"
+          git config --global user.name "shelbi CI"
+          git config --global core.autocrlf false
+          git config --global commit.gpgsign false
+
+      - name: Build
+        run: cargo build --workspace
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        timeout-minutes: 30
+        run: cargo test --workspace
+
+      # Windows' form of `scripts/ci/check-test-home.sh --verify`: the runner's
+      # profile starts with no Shelbi state, so anything under `.shelbi` now came
+      # from a test or a `shelbi` binary one spawned. Shelbi finds the home via
+      # `USERPROFILE` here; `HOME` is checked too in case a shell exported one.
+      - name: Check that the tests left the Shelbi home alone
+        shell: pwsh
+        run: |
+          $homes = @($env:USERPROFILE, $env:HOME) | Where-Object { $_ } | Select-Object -Unique
+          $failed = $false
+          foreach ($h in $homes) {
+            $dir = Join-Path $h '.shelbi'
+            $leaked = @(Get-ChildItem -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue)
+            if ($leaked.Count -gt 0) {
+              Write-Host "::error::the test run wrote into the Shelbi home at ${dir}:"
+              $leaked | ForEach-Object { Write-Host $_.FullName }
+              Write-Host "Every test must run under its own SHELBI_HOME or SHELBI_ROOT, and every"
+              Write-Host "shelbi binary a test spawns must be given one."
+              $failed = $true
+            } else {
+              Write-Host "ok: the test run left $dir alone"
+            }
+          }
+          if ($failed) { exit 1 }
+
   # Nesting smoke: the single-process TUI is an ordinary full-screen program, so
   # it must launch, render, and tear down cleanly inside tmux and inside GNU
   # Screen (the `$TMUX` branching that used to special-case this is gone). The

@@ -653,7 +653,7 @@ mod tests {
     /// host, prints fields [`parse_remote_env_probe`] reads back.
     #[test]
     fn remote_probe_script_round_trips_through_a_shell() {
-        let out = std::process::Command::new("sh")
+        let out = std::process::Command::new(shelbi_core::platform::posix_shell())
             .args(["-c", &remote_env_probe_script()])
             .env("SHELL", "/bin/sh")
             .env("OPENCODE_CONFIG_CONTENT", r#"{"theme":"a b"}"#)
@@ -847,8 +847,9 @@ mod tests {
             &script,
             r#"
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 const [pluginPath, wt] = process.argv.slice(2);
-const plugin = (await import(pluginPath)).default;
+const plugin = (await import(pathToFileURL(pluginPath).href)).default;
 const api = () => ({
   location: { directory: wt },
   session: { get: async () => ({}), synthetic: async () => {} },
@@ -921,6 +922,9 @@ console.log(JSON.stringify(out));
     /// and prompt-submit answers in as context; a turn's end asks the stop
     /// hook, sends a block back as a queued prompt, and never blocks the turn
     /// that answers it. Subagent turns are ignored. Skipped without `node`.
+    // Unix only: the fake `shelbi` is a `#!/bin/sh` script, which Node's
+    // `execFile`/`spawn` can't start on Windows (no shebangs there).
+    #[cfg(unix)]
     #[test]
     fn orchestrator_plugin_runs_the_awareness_contract() {
         use std::io::{BufRead, BufReader, Write};
@@ -974,8 +978,9 @@ esac
             r#"
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+import { pathToFileURL } from "node:url";
 const [pluginPath, dir, log] = process.argv.slice(2);
-const plugin = (await import(pluginPath)).default;
+const plugin = (await import(pathToFileURL(pluginPath).href)).default;
 const events = [];
 let wake = () => {};
 const record = (call) => async (input) => {
@@ -1130,6 +1135,9 @@ input.on("close", () => { stop?.(); setTimeout(() => process.exit(0), 100); });
     /// a fake hub socket, and checks the `runner-state` reports it sends. An
     /// OpenCode release that renames an event the plugin relies on breaks
     /// this sequence once the fixture is re-recorded. Skipped without `node`.
+    // Unix only: Node on Windows reads a `listen`/`connect` path as a named
+    // pipe, so the plugin can't reach an AF_UNIX hub socket there (a known gap).
+    #[cfg(unix)]
     #[test]
     fn opencode_plugin_replays_recorded_events() {
         if std::process::Command::new("node").arg("--version").output().is_err() {
@@ -1156,6 +1164,7 @@ input.on("close", () => { stop?.(); setTimeout(() => process.exit(0), 100); });
             r#"
 import net from "node:net";
 import { readFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
 const [pluginPath, wt, fixture, sock] = process.argv.slice(2);
 const events = readFileSync(fixture, "utf8")
   .split("\n")
@@ -1175,7 +1184,7 @@ const hub = net.createServer((c) => {
 await new Promise((r) => hub.listen(sock, r));
 let replayed;
 const done = new Promise((r) => (replayed = r));
-const plugin = (await import(pluginPath)).default;
+const plugin = (await import(pathToFileURL(pluginPath).href)).default;
 const api = {
   location: { directory: wt },
   session: {

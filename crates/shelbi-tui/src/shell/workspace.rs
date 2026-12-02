@@ -358,8 +358,9 @@ impl WorkspaceInterface {
         self.content.pump_output(ring)
     }
 
-    /// The content view's current [`MainState`] (test accessor).
-    #[cfg(test)]
+    /// The content view's current [`MainState`] (test accessor; only the Unix
+    /// PTY tests read it).
+    #[cfg(all(test, unix))]
     pub(crate) fn content_state(&self) -> MainState<'_> {
         self.content.state()
     }

@@ -18,7 +18,9 @@
 //! 5. on child exit (or SIGTERM/SIGHUP) kills the child's **process group**,
 //!    pushes the `exited` event, writes `exit.json` (naming the signal and, when
 //!    the kernel reports it, the sending pid and its command) and `final.txt`,
-//!    and exits.
+//!    and exits. Windows has no signals: there the group kill terminates the
+//!    child's process tree, and a session stops via a `kill` frame (which ends
+//!    the child) or by being terminated outright.
 //!
 //! ## Output ordering and sizing
 //!
@@ -30,7 +32,6 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::os::unix::net::UnixListener;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -39,6 +40,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+use shelbi_core::platform::{self, ipc::UnixListener, signal};
 use shelbi_proto::{ExtFrame, Frame, Output, Resized};
 
 use crate::emulator::{EmuEvent, Emulator};
@@ -78,6 +80,7 @@ static TERM_SIGNAL: AtomicI32 = AtomicI32::new(0);
 /// `exit.json` is what turns "every session died at once" into a culprit.
 static TERM_SENDER: AtomicI32 = AtomicI32::new(0);
 
+#[cfg(unix)]
 extern "C" fn on_terminate(
     sig: libc::c_int,
     info: *mut libc::siginfo_t,
@@ -96,6 +99,7 @@ extern "C" fn on_terminate(
 
 /// The sending pid carried in a `SA_SIGINFO` signal's `siginfo_t`, or `0` when
 /// the kernel didn't supply one. Async-signal-safe: a plain field read.
+#[cfg(unix)]
 fn signal_sender_pid(info: *const libc::siginfo_t) -> i32 {
     if info.is_null() {
         return 0;
@@ -188,14 +192,21 @@ pub struct Shared {
     pub meta: Mutex<Meta>,
     /// Where `meta.json` and friends live.
     paths: SessionPaths,
-    /// The PTY master, kept for `resize`.
-    master: Mutex<Box<dyn MasterPty + Send>>,
+    /// The PTY master, kept for `resize`. Always `Some` on Unix; on Windows the
+    /// teardown takes it to close the pseudoconsole (see `close_pty_and_drain`).
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     /// The child's stdin (PTY master write side). Responder replies and client
     /// input/paste both go here; the mutex keeps each write whole (input
     /// arbitration).
     writer: Mutex<Box<dyn Write + Send>>,
-    /// The child's process group id, for group kill.
-    child_pgid: libc::pid_t,
+    /// The child's process group id, for group kill. On Windows, the child's
+    /// pid: the root of the process tree a group kill terminates.
+    child_pgid: i32,
+    /// Terminates the child itself through its process handle, which (unlike a
+    /// pid) can't be recycled. Windows only: the tree kill by pid there can miss
+    /// a child that is mid-exit, and the handle never does.
+    #[cfg(windows)]
+    killer: Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
     /// Connected clients the reader broadcasts output to.
     pub clients: ClientRegistry,
 }
@@ -318,12 +329,14 @@ impl Shared {
     /// reflow at the same point) and an out-of-band `event-resized`.
     fn apply_resize(&self, cols: u16, rows: u16) {
         if let Ok(master) = self.master.lock() {
-            let _ = master.resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            });
+            if let Some(master) = master.as_ref() {
+                let _ = master.resize(PtySize {
+                    rows,
+                    cols,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                });
+            }
         }
         // Resize the emulator and emit the in-band marker under the output gate
         // (lock order gate -> emu, as in `emit_and_feed`), so the emulator
@@ -403,17 +416,36 @@ impl Shared {
     /// ours; we refuse pgid 0/1 (every process / init) and our own group so a
     /// failed-to-detach child can never take the session — or a test harness —
     /// down with it.
+    ///
+    /// Windows has no process groups or signals: any signal terminates the
+    /// child's whole process tree (`taskkill /T`), then the child itself through
+    /// its handle.
     pub fn kill_child_group(&self, signal: Option<i32>) {
-        let sig = signal.unwrap_or(libc::SIGTERM);
+        let sig = signal.unwrap_or(signal::SIGTERM);
         if self.child_pgid <= 1 {
             return;
         }
-        let own_pgid = unsafe { libc::getpgid(0) };
-        if self.child_pgid == own_pgid {
-            return;
+        #[cfg(unix)]
+        {
+            let own_pgid = unsafe { libc::getpgid(0) };
+            if self.child_pgid == own_pgid {
+                return;
+            }
+            unsafe {
+                libc::killpg(self.child_pgid, sig);
+            }
         }
-        unsafe {
-            libc::killpg(self.child_pgid, sig);
+        #[cfg(windows)]
+        {
+            if self.child_pgid as u32 == std::process::id() {
+                return;
+            }
+            // Tree first: taskkill finds descendants through their parent, so
+            // it must run while the child is still alive.
+            let _ = platform::signal_group(self.child_pgid as u32, sig);
+            if let Ok(mut killer) = self.killer.lock() {
+                let _ = killer.kill();
+            }
         }
     }
 }
@@ -510,13 +542,17 @@ pub fn run(args: RunArgs) -> Result<()> {
     // cleanly when the child exits.
     drop(pair.slave);
 
-    let child_pid = child.process_id().unwrap_or(0) as libc::pid_t;
+    let child_pid = child.process_id().unwrap_or(0) as i32;
     // portable-pty puts the child in its own session (setsid), so pgid == pid.
+    #[cfg(unix)]
     let child_pgid = if child_pid > 0 {
         unsafe { libc::getpgid(child_pid) }
     } else {
         -1
     };
+    // No groups on Windows: the child's pid roots the tree a group kill reaps.
+    #[cfg(windows)]
+    let child_pgid = if child_pid > 0 { child_pid } else { -1 };
 
     let reader = pair
         .master
@@ -540,9 +576,11 @@ pub fn run(args: RunArgs) -> Result<()> {
         sizing_cv: Condvar::new(),
         meta: Mutex::new(meta),
         paths: paths.clone(),
-        master: Mutex::new(pair.master),
+        master: Mutex::new(Some(pair.master)),
         writer: Mutex::new(writer),
         child_pgid,
+        #[cfg(windows)]
+        killer: Mutex::new(child.clone_killer()),
         clients: ClientRegistry::default(),
     });
 
@@ -554,7 +592,7 @@ pub fn run(args: RunArgs) -> Result<()> {
     };
 
     // --- background threads ---------------------------------------------
-    spawn_reader_thread(shared.clone(), reader, raw_log);
+    let reader_thread = spawn_reader_thread(shared.clone(), reader, raw_log);
     spawn_resize_debouncer(shared.clone());
     spawn_keepalive_thread(shared.clone());
 
@@ -570,7 +608,7 @@ pub fn run(args: RunArgs) -> Result<()> {
 
     // --- teardown --------------------------------------------------------
     // Reap the whole group in case the child left anything behind.
-    shared.kill_child_group(Some(libc::SIGTERM));
+    shared.kill_child_group(Some(signal::SIGTERM));
 
     // Mark the session as exiting on disk *before* anyone hears `exited`: from
     // here until `exit.json` lands (after the flush grace and `final.txt`) the
@@ -580,6 +618,15 @@ pub fn run(args: RunArgs) -> Result<()> {
     // (`client-connect-skips-exited-sessions`). Best-effort: a failed write
     // only reopens that narrow window.
     let _ = std::fs::write(paths.exiting(), b"");
+
+    // A ConPTY keeps its output pipe open after the child exits, and may still
+    // hold the child's last output, until the pseudoconsole is closed. Close it
+    // and let the reader drain to EOF, so clients see all output before
+    // `exited` and `final.txt` has it. (On Unix the PTY hits EOF on its own.)
+    #[cfg(windows)]
+    close_pty_and_drain(&shared, reader_thread);
+    #[cfg(unix)]
+    drop(reader_thread);
 
     // Push the frozen-core `exited` event, then give writers a moment to flush.
     shared.clients.broadcast_exited(shelbi_proto::Exited {
@@ -668,8 +715,8 @@ impl TerminateCause {
 /// A readable name for the signals a session host handles; the number otherwise.
 fn signal_name(sig: i32) -> String {
     match sig {
-        libc::SIGTERM => "SIGTERM".to_string(),
-        libc::SIGHUP => "SIGHUP".to_string(),
+        signal::SIGTERM => "SIGTERM".to_string(),
+        signal::SIGHUP => "SIGHUP".to_string(),
         other => format!("signal {other}"),
     }
 }
@@ -683,9 +730,9 @@ fn wait_for_child(
             // Resolve the sender before the 100ms grace below: a short-lived
             // sender (`kill`, `pkill`) is gone soon after it signals.
             let cause = TerminateCause::observe();
-            shared.kill_child_group(Some(libc::SIGTERM));
+            shared.kill_child_group(Some(signal::SIGTERM));
             thread::sleep(Duration::from_millis(100));
-            shared.kill_child_group(Some(libc::SIGKILL));
+            shared.kill_child_group(Some(signal::SIGKILL));
             let _ = child.wait();
             return cause.into_exit();
         }
@@ -717,7 +764,11 @@ fn wait_for_child(
 /// the emulator, answer queries, surface title/bell events, retain bytes,
 /// optionally log, and emit sequenced output. Runs until the PTY closes (child
 /// exit), after which the thread ends.
-fn spawn_reader_thread(shared: Arc<Shared>, mut reader: Box<dyn Read + Send>, mut raw_log: RawLog) {
+fn spawn_reader_thread(
+    shared: Arc<Shared>,
+    mut reader: Box<dyn Read + Send>,
+    mut raw_log: RawLog,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut responder = Responder::new(shared.kitty.clone(), shared.colors.clone());
         // Split the live stream only where the parser is at rest, so every
@@ -741,7 +792,27 @@ fn spawn_reader_thread(shared: Arc<Shared>, mut reader: Box<dyn Read + Send>, mu
         if !tail.is_empty() {
             process_output(&shared, &mut responder, &mut raw_log, &tail);
         }
-    });
+    })
+}
+
+/// How long teardown waits for a closing ConPTY to flush and the reader to hit
+/// EOF. Bounded so a wedged conhost can't keep the session from exiting.
+#[cfg(windows)]
+const PTY_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Close the pseudoconsole and wait (bounded) for the reader to drain it.
+///
+/// Closing a ConPTY makes conhost flush what it still holds and close the
+/// output pipe; only then does the reader see EOF. The close runs on its own
+/// thread because `ClosePseudoConsole` can block until conhost exits.
+#[cfg(windows)]
+fn close_pty_and_drain(shared: &Arc<Shared>, reader: thread::JoinHandle<()>) {
+    let master = shared.master.lock().ok().and_then(|mut m| m.take());
+    thread::spawn(move || drop(master));
+    let deadline = std::time::Instant::now() + PTY_DRAIN_TIMEOUT;
+    while !reader.is_finished() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Process one rest-aligned chunk of child output: emit it as a sequenced frame
@@ -901,11 +972,19 @@ fn is_transient_accept_error(e: &std::io::Error) -> bool {
 /// doesn't hot-spin. These have no stable [`std::io::ErrorKind`], so match the
 /// raw OS error.
 fn is_resource_exhaustion(e: &std::io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(libc::EMFILE) | Some(libc::ENFILE))
+    // `WSAEMFILE` on Windows.
+    platform::is_fd_exhaustion(e)
 }
+
+/// Windows has no SIGTERM/SIGHUP to catch: a session is stopped by a `Kill`
+/// frame (which kills the child, and the session winds down from there) or by
+/// being terminated outright, which no handler could observe.
+#[cfg(windows)]
+fn install_signal_handlers() {}
 
 /// Route SIGTERM/SIGHUP to [`on_terminate`] as `SA_SIGINFO` handlers, so the
 /// sender's pid is available to record.
+#[cfg(unix)]
 fn install_signal_handlers() {
     for sig in [libc::SIGTERM, libc::SIGHUP] {
         // SAFETY: a zeroed `sigaction` is a valid starting value; we set the
@@ -966,12 +1045,16 @@ mod tests {
         assert!(is_transient_accept_error(&Error::from(ErrorKind::Interrupted)));
         assert!(is_transient_accept_error(&Error::from(ErrorKind::WouldBlock)));
         // Descriptor exhaustion is transient too — and flagged for a backoff.
-        let emfile = Error::from_raw_os_error(libc::EMFILE);
-        assert!(is_transient_accept_error(&emfile));
-        assert!(is_resource_exhaustion(&emfile));
-        let enfile = Error::from_raw_os_error(libc::ENFILE);
-        assert!(is_transient_accept_error(&enfile));
-        assert!(is_resource_exhaustion(&enfile));
+        #[cfg(unix)]
+        let exhaustion = [libc::EMFILE, libc::ENFILE];
+        // WSAEMFILE: Winsock's "too many open sockets".
+        #[cfg(windows)]
+        let exhaustion = [10024];
+        for code in exhaustion {
+            let err = Error::from_raw_os_error(code);
+            assert!(is_transient_accept_error(&err));
+            assert!(is_resource_exhaustion(&err));
+        }
     }
 
     #[test]
@@ -980,7 +1063,11 @@ mod tests {
         // An unrecoverable listener error (e.g. the fd is no longer a socket):
         // not transient, so the loop exits the process instead of spinning or
         // silently abandoning the listener.
+        #[cfg(unix)]
         let fatal = Error::from_raw_os_error(libc::ENOTSOCK);
+        // WSAENOTSOCK.
+        #[cfg(windows)]
+        let fatal = Error::from_raw_os_error(10038);
         assert!(!is_transient_accept_error(&fatal));
         assert!(!is_resource_exhaustion(&fatal));
     }

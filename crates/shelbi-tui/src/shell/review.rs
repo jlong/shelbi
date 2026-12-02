@@ -1036,7 +1036,7 @@ mod tests {
     use crate::shell::session::{ConnectFailure, Connected, RetryPolicy};
     use shelbi_app::review::diff_load::DIFF_LOAD_TIMEOUT;
     use crossterm::event::KeyModifiers;
-    use std::os::unix::net::UnixListener;
+    use shelbi_core::platform::ipc::UnixListener;
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
@@ -1066,12 +1066,18 @@ mod tests {
             use shelbi_proto::capability;
             match Connection::open(&self.sock, None, capability::ALL) {
                 Ok(_) => Err(ConnectFailure::Message("unexpected hello".into())),
-                // A refused (or absent) socket is the transient "still starting"
-                // signal the worker retries — exactly LiveConnector's mapping.
+                // A refused (or absent, or torn-down) socket is the transient
+                // "still starting" signal the worker retries — exactly
+                // LiveConnector's mapping. Windows' AF_UNIX can report a dead
+                // socket file as a reset rather than a refusal.
                 Err(ClientError::Io(e))
                     if matches!(
                         e.kind(),
-                        std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                        std::io::ErrorKind::NotFound
+                            | std::io::ErrorKind::ConnectionRefused
+                            | std::io::ErrorKind::NotConnected
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionReset
                     ) =>
                 {
                     Err(ConnectFailure::Starting(

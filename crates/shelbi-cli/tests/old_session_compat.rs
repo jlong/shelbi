@@ -116,7 +116,7 @@ fn exercise_frozen_core(rel: &Release) {
         rows: 24,
         task: None,
         raw_output_log: false,
-        child_argv: vec!["/bin/sh".into(), "-c".into(), "exec cat".into()],
+        child_argv: vec![sh(), "-c".into(), "exec cat".into()],
     };
     let spawned =
         spawn_with_exe(&rel.exe, &spec).unwrap_or_else(|e| panic!("[{label}] spawn session: {e}"));
@@ -128,7 +128,7 @@ fn exercise_frozen_core(rel: &Release) {
     impl Drop for Guard {
         fn drop(&mut self) {
             if let Ok((conn, _events)) = Connection::open(&self.sock, None, capability::ALL) {
-                let _ = conn.kill(Some(libc::SIGKILL));
+                let _ = conn.kill(Some(shelbi_core::platform::signal::SIGKILL));
             }
             std::env::remove_var("SHELBI_HOME");
         }
@@ -240,7 +240,7 @@ fn exercise_frozen_core(rel: &Release) {
     //    stream with an Exited event. (The session reaps through portable-pty,
     //    which collapses a signal death into an exit code, so the harness
     //    asserts the event is delivered, not its exact code/signal shape.)
-    conn.kill(Some(libc::SIGKILL))
+    conn.kill(Some(shelbi_core::platform::signal::SIGKILL))
         .unwrap_or_else(|e| panic!("[{label}] kill: {e}"));
     let exited = wait_for(Duration::from_secs(10), || {
         while let Some(ev) = events.try_recv() {
@@ -258,4 +258,9 @@ fn exercise_frozen_core(rel: &Release) {
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// The POSIX shell, as an argv string.
+fn sh() -> String {
+    shelbi_core::platform::posix_shell().to_string_lossy().into_owned()
 }

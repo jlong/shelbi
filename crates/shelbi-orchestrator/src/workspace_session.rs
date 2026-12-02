@@ -202,7 +202,7 @@ pub fn ensure_content_session(
         rows,
         task,
         raw_output_log: false,
-        child_argv: vec!["sh".into(), "-c".into(), command],
+        child_argv: vec![crate::local_posix_sh().into(), "-c".into(), command],
     };
     backend.spawn_session_to_attach(spec)
 }
@@ -322,7 +322,7 @@ pub fn ensure_user_shell(project_name: &str, workspace: &str) -> Result<()> {
         return Ok(());
     }
     let worktree = crate::workspace::workspace_worktree(machine, ws);
-    let local_shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    let local_shell = crate::local_login_shell();
     let (cwd, child_argv) = user_shell_command(
         host.is_ssh(),
         &worktree,
