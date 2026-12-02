@@ -10,12 +10,12 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::Command;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use crate::{hub_socket_path, probe_daemon_hello, DaemonProbe};
-use shelbi_core::platform::{self, LockKind};
+use shelbi_core::platform::{self, DetachedChild, LockKind};
 use shelbi_core::{Error, Result};
 
 /// How long [`ensure_daemon_running`] waits for a freshly spawned daemon to
@@ -288,27 +288,25 @@ pub fn ensure_daemon_running_with(
 /// Launch `<exe> daemon` as a detached background process in its own session,
 /// so it outlives the launching client and a launching `ssh`/terminal does not
 /// hang on its stdio.
-fn spawn_daemon_detached(launcher: &DaemonLauncher) -> std::io::Result<Child> {
+fn spawn_daemon_detached(launcher: &DaemonLauncher) -> std::io::Result<DetachedChild> {
     let mut cmd = Command::new(&launcher.exe);
-    cmd.arg("daemon").stdin(Stdio::null()).stdout(Stdio::null());
-    match &launcher.stderr_log {
-        Some(path) => {
-            if let Some(dir) = path.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            cmd.stderr(std::fs::File::create(path)?);
+    cmd.arg("daemon");
+    // stdin and stdout are null; stderr goes to the launcher's log, if any.
+    let mut how = platform::Detached::new();
+    if let Some(path) = &launcher.stderr_log {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
         }
-        None => {
-            cmd.stderr(Stdio::null());
-        }
+        how = how.stderr(std::fs::File::create(path)?);
     }
     if let Some(env) = &launcher.env {
-        cmd.env_clear().envs(env);
+        how = how.env(env.clone());
     }
     // Detach into a new session so a quitting client's process-group kill (and
     // the controlling terminal going away) never reaches the daemon (and, on
-    // Windows, out of the launcher's job object where the job allows it).
-    platform::spawn_detached(&mut cmd)
+    // Windows, out of the launcher's job object where the job allows it, and
+    // out of a Shelbi session's job when an agent's command starts it).
+    platform::spawn_detached(&mut cmd, how)
 }
 
 /// Block until the hub socket answers or `deadline` elapses. `child` is the
@@ -316,7 +314,7 @@ fn spawn_daemon_detached(launcher: &DaemonLauncher) -> std::io::Result<Child> {
 /// [`ensure_daemon_running_with`]), and it is reaped either way so a
 /// long-lived client never collects zombies.
 fn wait_for_socket(
-    mut child: Option<Child>,
+    mut child: Option<DetachedChild>,
     deadline: Duration,
 ) -> std::result::Result<(), DaemonStartError> {
     let start = Instant::now();

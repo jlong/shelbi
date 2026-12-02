@@ -207,6 +207,12 @@ pub struct Shared {
     /// a child that is mid-exit, and the handle never does.
     #[cfg(windows)]
     killer: Mutex<Box<dyn portable_pty::ChildKiller + Send + Sync>>,
+    /// The Job Object holding the child and everything it starts (Windows):
+    /// what a group kill terminates, and kill-on-close, so the tree also goes
+    /// if this session dies. `None` only if the job couldn't be made or
+    /// joined; the group kill then falls back to `taskkill /T`.
+    #[cfg(windows)]
+    job: Option<platform::ProcessJob>,
     /// Connected clients the reader broadcasts output to.
     pub clients: ClientRegistry,
 }
@@ -417,9 +423,9 @@ impl Shared {
     /// failed-to-detach child can never take the session — or a test harness —
     /// down with it.
     ///
-    /// Windows has no process groups or signals: any signal terminates the
-    /// child's whole process tree (`taskkill /T`), then the child itself through
-    /// its handle.
+    /// Windows has no process groups or signals: any signal but 0 terminates
+    /// the child's Job Object, which holds every process it started, then the
+    /// child itself through its handle.
     pub fn kill_child_group(&self, signal: Option<i32>) {
         let sig = signal.unwrap_or(signal::SIGTERM);
         if self.child_pgid <= 1 {
@@ -437,12 +443,19 @@ impl Shared {
         }
         #[cfg(windows)]
         {
-            if self.child_pgid as u32 == std::process::id() {
+            if sig == 0 || self.child_pgid as u32 == std::process::id() {
                 return;
             }
-            // Tree first: taskkill finds descendants through their parent, so
-            // it must run while the child is still alive.
-            let _ = platform::signal_group(self.child_pgid as u32, sig);
+            match &self.job {
+                Some(job) => {
+                    let _ = job.terminate();
+                }
+                // Tree first: taskkill finds descendants through their parent,
+                // so it must run while the child is still alive.
+                None => {
+                    let _ = platform::signal_group(self.child_pgid as u32, sig);
+                }
+            }
             if let Ok(mut killer) = self.killer.lock() {
                 let _ = killer.kill();
             }
@@ -533,11 +546,23 @@ pub fn run(args: RunArgs) -> Result<()> {
     for (k, v) in shelbi_core::session_child_env() {
         cmd.env(k, v);
     }
+    // Windows: name this process as the parent a detached spawn from inside
+    // the child's job is created under, so a session or hub daemon an agent
+    // starts outlives this one (see `platform::spawn_detached`).
+    #[cfg(windows)]
+    if let Some(value) = platform::session_parent_value() {
+        cmd.env(platform::SESSION_PARENT_ENV, value);
+    }
 
     let mut child = pair
         .slave
         .spawn_command(cmd)
         .map_err(|e| anyhow::anyhow!("spawning child failed: {e}"))?;
+    // Into its job before it can start anything of its own (see
+    // `platform::ProcessJob`). The job lives in this session, not the client
+    // that launched it.
+    #[cfg(windows)]
+    let job = child_job(&*child);
     // Our copy of the slave is no longer needed; drop it so the PTY collapses
     // cleanly when the child exits.
     drop(pair.slave);
@@ -581,6 +606,8 @@ pub fn run(args: RunArgs) -> Result<()> {
         child_pgid,
         #[cfg(windows)]
         killer: Mutex::new(child.clone_killer()),
+        #[cfg(windows)]
+        job,
         clients: ClientRegistry::default(),
     });
 
@@ -718,6 +745,21 @@ fn signal_name(sig: i32) -> String {
         signal::SIGTERM => "SIGTERM".to_string(),
         signal::SIGHUP => "SIGHUP".to_string(),
         other => format!("signal {other}"),
+    }
+}
+
+/// A new Job Object with `child` in it, or `None` (logged) when either step
+/// fails, leaving the group kill to `taskkill /T`.
+#[cfg(windows)]
+fn child_job(child: &(dyn portable_pty::Child + Send + Sync)) -> Option<platform::ProcessJob> {
+    let handle = child.as_raw_handle()?;
+    let job = platform::ProcessJob::new().and_then(|job| job.assign(handle).map(|()| job));
+    match job {
+        Ok(job) => Some(job),
+        Err(e) => {
+            eprintln!("shelbi session: child not in a job object ({e}); a group kill falls back to taskkill");
+            None
+        }
     }
 }
 
