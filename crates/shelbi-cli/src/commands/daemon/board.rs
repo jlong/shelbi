@@ -85,6 +85,11 @@ pub(super) struct BoardRefresher {
     /// refresh already serializes every other project — the per-project lock only
     /// guards a tick against a concurrent socket refresh of that one project.
     locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// Per project, the local issue ids a [`heal_leftovers`] pass found to be
+    /// genuinely local (no copy of them in the tracker), so a steady board
+    /// costs no tracker reads. Lives as long as the daemon: a restart checks
+    /// each open local issue once more.
+    verified_local: Arc<Mutex<HashMap<String, std::collections::HashSet<String>>>>,
 }
 
 impl BoardRefresher {
@@ -112,7 +117,16 @@ impl BoardRefresher {
         let _g = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         sync_linear_statuses(project, interval_secs.is_none());
         let store = shelbi_state::raw_issue_store_for(project).map_err(|e| anyhow!(e))?;
-        refresh_with_store(project, store.as_ref(), interval_secs)
+        let outcome = refresh_with_store(project, store.as_ref(), interval_secs)?;
+        // A governed tick, never a `refresh-board` its caller waits on.
+        if interval_secs.is_some() {
+            let mut verified = self
+                .verified_local
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            heal_leftovers(project, store.as_ref(), verified.entry(project.to_string()).or_default());
+        }
+        Ok(outcome)
     }
 
     /// Refresh now and return just the new `fetched_at` — the `refresh-board`
@@ -137,6 +151,48 @@ impl BoardRefresher {
     fn tick(&self, project: &str, tier: &BudgetTier, interval_secs: u64) {
         handle_tick_result(project, self.refresh(project, Some(interval_secs)), tier);
     }
+}
+
+/// Archive the files a migration left on `project`'s local board once the
+/// tracker holds copies of them ([`shelbi_state::heal_migrated_leftovers`]),
+/// so an old copy of an issue the tracker has since closed never comes back
+/// as live local work. Runs after a successful tick, against the index it
+/// just published; disclosed with one `migrated-leftovers` line on
+/// events.log. Best-effort: a failure is logged and the next tick retries.
+fn heal_leftovers(project: &str, store: &dyn IssueStore, verified: &mut std::collections::HashSet<String>) {
+    let published = board_index::read_board_index(project).map(|i| i.board).unwrap_or_default();
+    match shelbi_state::heal_migrated_leftovers(project, store, &published, verified, Utc::now()) {
+        Ok(Some(archived)) => {
+            tracing::info!(
+                project,
+                count = archived.ids.len(),
+                dir = %archived.dir.display(),
+                "shelbi daemon: archived issue files a migration left on the local board",
+            );
+            let body = leftovers_event_line(project, &archived);
+            if let Err(e) = shelbi_state::append_external_event(&body) {
+                tracing::debug!(project, error = %e, "shelbi daemon: failed to append migrated-leftovers event");
+            }
+            shelbi_state::publish_change(shelbi_state::ChangeNotification::Board {
+                project: project.to_string(),
+            });
+        }
+        Ok(None) => {}
+        Err(e) => tracing::debug!(project, error = %e, "shelbi daemon: migrated-leftovers pass failed"),
+    }
+}
+
+/// The events.log line for an archive pass: the archive directory's name
+/// (beside `tasks/`) and the first few ids, so the line stays one short
+/// record however many files moved.
+fn leftovers_event_line(project: &str, archived: &shelbi_state::ArchivedLeftovers) -> String {
+    const SHOWN: usize = 5;
+    let dir = archived.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mut ids = archived.ids.iter().take(SHOWN).cloned().collect::<Vec<_>>().join(",");
+    if archived.ids.len() > SHOWN {
+        ids.push_str(&format!(",+{}", archived.ids.len() - SHOWN));
+    }
+    format!("project={project} migrated-leftovers archived={} dir={dir} ids={ids}", archived.ids.len())
 }
 
 /// A Linear project's status catalog follows the team's workflow states: a
@@ -858,6 +914,21 @@ mod tests {
     use shelbi_state::IssueFile;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    #[test]
+    fn a_leftovers_line_names_the_archive_and_caps_the_ids() {
+        let archived = |n: usize| shelbi_state::ArchivedLeftovers {
+            dir: PathBuf::from("/home/me/.shelbi/projects/my app/tasks.migrated-2026-12-02"),
+            ids: (0..n).map(|i| format!("issue-{i}")).collect(),
+        };
+        assert_eq!(
+            leftovers_event_line("app", &archived(2)),
+            "project=app migrated-leftovers archived=2 dir=tasks.migrated-2026-12-02 ids=issue-0,issue-1"
+        );
+        let many = leftovers_event_line("app", &archived(589));
+        assert!(many.ends_with("ids=issue-0,issue-1,issue-2,issue-3,issue-4,+584"), "{many}");
+        assert!(!many.contains("my app"), "only the archive's name, never a path with spaces: {many}");
+    }
 
     /// A fake store returning a fixed open board and counting `list_open`
     /// calls, so a test can drive the refresh without a real backend.

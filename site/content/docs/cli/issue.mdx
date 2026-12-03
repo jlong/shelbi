@@ -492,6 +492,16 @@ After the migration completes, switch the project's `issue_tracker.backend` to t
 new backend. See [GitHub Issues backend](/docs/concepts/github-issues#migrating-between-backends)
 and [`shelbi tracker`](/docs/cli/tracker) for Linear.
 
+**The copied files leave the board.** A migration from `file_system` copies each
+`tasks/<id>.md` into the tracker and leaves the file where it is, since the
+project still reads it until you switch. Once the project reads the tracker,
+`tasks/` holds only the issues a workflow keeps local, so a copied file there
+would show in place of its tracker copy, as a stale local issue. The hub's next
+board refresh moves every file the tracker now holds a copy of into
+`tasks.migrated-<date>/` beside `tasks/` (comments included) and logs a
+`migrated-leftovers` line on `events.log`. Nothing is deleted. A migration run
+into the tracker the project already reads archives its copied files itself.
+
 ```bash
 # Preview, then move a local board onto a Linear team.
 shelbi issue-store migrate --to linear --linear-team ENG

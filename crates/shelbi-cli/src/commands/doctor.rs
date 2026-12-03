@@ -107,8 +107,11 @@ pub fn run(project: Option<String>) -> Result<()> {
 }
 
 /// Name every id that both Shelbi's board and the tracker hold
-/// (`Plans/tracker-per-workflow.md` D8). Only edits made outside Shelbi can
-/// cause one; the board shows the local issue and leaves the tracker copy off.
+/// (`Plans/tracker-per-workflow.md` D8). The board shows the local issue and
+/// leaves the tracker copy off. A file a migration copied into the tracker is
+/// the usual cause, and the hub archives those on its next board refresh
+/// ([`shelbi_state::heal_migrated_leftovers`]); what stays is an edit made
+/// outside Shelbi.
 fn report_id_collisions(project: &str, cfg: &shelbi_core::IssueTrackerConfig) {
     let Some(index) =
         shelbi_state::read_valid_board_index(project, shelbi_state::expected_board_repo(cfg).as_deref())
@@ -129,7 +132,9 @@ fn id_collision_lines(collisions: &[(String, shelbi_state::IssueHome)]) -> Vec<S
         return Vec::new();
     }
     let mut out = vec![format!(
-        "Issue ids held twice ({}): the board shows the local issue and leaves the tracker's off",
+        "Issue ids held twice ({}): the board shows the local issue and leaves the tracker's off \
+         (a file a migration copied into the tracker is archived out of tasks/ by the hub's next \
+         board refresh)",
         collisions.len()
     )];
     for (id, home) in collisions {

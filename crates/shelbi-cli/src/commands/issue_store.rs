@@ -183,8 +183,19 @@ fn migrate(project: &str, args: &MigrateArgs) -> Result<()> {
     report_plan_counts(&plan, source_name, target_name);
     report_remaps(&plan);
 
+    // Copying into the tracker the project already reads leaves the copied
+    // files on its local board, where they'd shadow their tracker copies.
+    let archives = source_name == IssueTrackerBackend::FileSystem
+        && target_name.is_remote()
+        && cfg.backend == target_name
+        && args.github_repo.is_none()
+        && args.linear_team.is_none();
+
     if plan.is_empty() {
         println!("Nothing to migrate — {target_name} already holds every issue.");
+        if archives {
+            archive_copied(project, &source, &target, target_name, args.apply)?;
+        }
         return Ok(());
     }
 
@@ -262,7 +273,9 @@ fn migrate(project: &str, args: &MigrateArgs) -> Result<()> {
                 created.len(),
                 plan.already_present.len()
             );
-            if cfg.backend != target_name {
+            if archives {
+                archive_copied(project, &source, &target, target_name, true)?;
+            } else if cfg.backend != target_name {
                 println!("{}", switch_hint(target_name));
             }
             Ok(())
@@ -287,6 +300,50 @@ fn migrate(project: &str, args: &MigrateArgs) -> Result<()> {
     }
 }
 
+/// Archive the local files whose issues `target` (the tracker the project
+/// reads) now holds copies of, out of `tasks/` into `tasks.migrated-<date>/`
+/// ([`shelbi_state::archive_local_issues`]); without `apply`, only say how many
+/// there are. The hub's board refresh does the same for a project that
+/// switched after its migration.
+fn archive_copied(
+    project: &str,
+    source: &Side,
+    target: &Side,
+    target_name: IssueTrackerBackend,
+    apply: bool,
+) -> Result<()> {
+    let local = source.store().list().map_err(|e| anyhow!(e))?;
+    let tracker = target.store().list().map_err(|e| anyhow!(e))?;
+    let ids = shelbi_state::leftover_ids(&local, &tracker);
+    if ids.is_empty() {
+        return Ok(());
+    }
+    if !apply {
+        println!(
+            "{} file(s) in tasks/ are copies of issues {target_name} now holds. Re-run with \
+             --apply to archive them out of the board.",
+            ids.len()
+        );
+        return Ok(());
+    }
+    if let Some(archived) =
+        shelbi_state::archive_local_issues(project, &ids, chrono::Utc::now()).map_err(|e| anyhow!(e))?
+    {
+        println!("{}", archived_line(&archived, target_name));
+    }
+    Ok(())
+}
+
+/// What an archive moved, for the migrate report.
+fn archived_line(archived: &shelbi_state::ArchivedLeftovers, target: IssueTrackerBackend) -> String {
+    format!(
+        "Archived {} copied file(s) out of tasks/ into {}: {target} holds those issues now, so \
+         they no longer show on the board as local issues.",
+        archived.ids.len(),
+        archived.dir.display()
+    )
+}
+
 /// How to point the project at the board it was just migrated to.
 fn switch_hint(target: IssueTrackerBackend) -> String {
     let how = match target {
@@ -297,9 +354,14 @@ fn switch_hint(target: IssueTrackerBackend) -> String {
         IssueTrackerBackend::Github => {
             "set `issue_tracker.backend: github` with its `github:` block, or connect it in Settings"
         }
-        _ => "set `issue_tracker.backend: file_system`",
+        _ => return "The project still reads its old board; to switch it, set \
+                     `issue_tracker.backend: file_system`."
+            .to_string(),
     };
-    format!("The project still reads its old board; to switch it, {how}.")
+    format!(
+        "The project still reads its old board; to switch it, {how}. Once it reads {target}, \
+         the hub archives the copied files out of tasks/ (into tasks.migrated-<date>/)."
+    )
 }
 
 /// The cards written in another status than their source's.

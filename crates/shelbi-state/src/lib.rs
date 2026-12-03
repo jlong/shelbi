@@ -67,6 +67,7 @@ pub mod issue_migrate;
 pub mod issue_move;
 pub mod issue_store;
 pub mod split_store;
+pub mod migrated_leftovers;
 pub mod keymap;
 pub mod linear_client;
 pub mod linear_statuses;
@@ -151,6 +152,7 @@ pub use issue_move::{
     issue_workflow_tracked, local_issues_staying, move_issue_home, move_refusal, workflow_move_candidates, HomeTarget,
     MovedHome,
 };
+pub use migrated_leftovers::{archive_local_issues, heal_migrated_leftovers, leftover_ids, ArchivedLeftovers};
 pub use split_store::{issue_is_local, issue_matches_search, moved_away, new_issue_tracked, SplitStore};
 pub use orchestrator_setup::{mark_orchestrator_onboarded, orchestrator_onboarded};
 pub use ownership::{OwnershipGate, TrackerOwner};
@@ -3260,7 +3262,7 @@ fn tasks_lock_path(project: &str) -> Result<PathBuf> {
     Ok(project_dir(project)?.join("tasks.lock"))
 }
 
-fn lock_tasks(project: &str) -> Result<FileLockGuard> {
+pub(crate) fn lock_tasks(project: &str) -> Result<FileLockGuard> {
     acquire_file_lock(&tasks_lock_path(project)?)
 }
 
