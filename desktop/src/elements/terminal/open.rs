@@ -95,6 +95,11 @@ mod tests {
             .expect("a GUI editor runs as a child");
         assert!(child.wait().unwrap().success());
         let argv = std::fs::read_to_string(&log).unwrap();
+        // `echo %*` shows any quotes Rust put around an argument for a batch
+        // file (it quotes a path with a `~`, as a short temp path has); the
+        // editor's own launcher takes them off.
+        #[cfg(windows)]
+        let argv = argv.replace('"', "");
         let file = dir.join("w").join("src/main.rs");
         assert_eq!(argv.trim(), format!("--goto {}:42:5", file.display()));
 
