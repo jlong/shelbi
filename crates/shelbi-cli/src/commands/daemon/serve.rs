@@ -1352,10 +1352,14 @@ fn handle_request_clarification(msg: &Message) -> Result<()> {
     Ok(())
 }
 
-/// The workspace the daemon-published board index has `task_id` assigned to.
-/// Best-effort: a missing index or unassigned task leaves the question's
-/// `workspace` unset.
+/// The workspace the daemon-published board index has `task_id` assigned to,
+/// or for an issue on Shelbi's own board, its card. Best-effort: a missing
+/// index or unassigned task leaves the question's `workspace` unset.
 fn assigned_workspace(project: &str, task_id: &str) -> Option<String> {
+    use shelbi_state::IssueStore as _;
+    if let Ok(Some(tf)) = shelbi_state::FileSystemStore::local_half(project).get(task_id) {
+        return tf.task.assigned_to;
+    }
     shelbi_state::board_index::read_board_index(project)?
         .board
         .into_iter()

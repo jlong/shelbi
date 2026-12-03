@@ -1027,12 +1027,13 @@ fn plan_issue_reconcile(
 /// only surfaces edits made strictly after the snapshot.
 fn seed_issue_reconcile(store: &dyn IssueStore) -> shelbi_core::Result<(Cursor, HashMap<String, Column>)> {
     let board = store.list()?;
-    let high = board.iter().map(|tf| tf.task.updated_at).max();
+    // The store picks the watermark: a split board keeps one per half.
+    let cursor = store.seed_cursor(&board);
     let seen = board
         .into_iter()
         .map(|tf| (tf.task.id, tf.task.column))
         .collect();
-    Ok((high.map(Cursor::at).unwrap_or_else(Cursor::start), seen))
+    Ok((cursor, seen))
 }
 
 /// Choose the reconcile pass's next interval, mirroring the heartbeat's

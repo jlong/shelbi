@@ -627,6 +627,7 @@ fn issue(id: &str, workflow: &str, status: &str, tracked: bool) -> OpenIssue {
                 backend: shelbi_core::IssueTrackerBackend::Linear,
                 identifier: Some(id.to_uppercase()),
                 url: None,
+                rank: None,
             }
         } else {
             shelbi_state::IssueHome::Local

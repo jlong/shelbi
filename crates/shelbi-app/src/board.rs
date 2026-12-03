@@ -279,10 +279,8 @@ pub fn show_card_workflow_label(workflow_count: usize, workflow_filtered: bool) 
 /// word of `query` appears, ignoring case, in the card's title, id or branch
 /// (words may match different fields). A blank query matches every card.
 pub fn card_matches_search(title: &str, id: &str, branch: Option<&str>, query: &str) -> bool {
-    let haystack = format!("{title}\n{id}\n{}", branch.unwrap_or_default()).to_lowercase();
-    query
-        .split_whitespace()
-        .all(|word| haystack.contains(&word.to_lowercase()))
+    // The same matcher a tracker project's search runs over its local issues.
+    shelbi_state::issue_matches_search(title, id, branch, query)
 }
 
 /// The branch a card's meta line shows: the task's own `branch` once the

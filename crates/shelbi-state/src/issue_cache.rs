@@ -513,6 +513,10 @@ impl IssueStore for CachedIssueStore {
         self.inner.viewer_login()
     }
 
+    fn is_native_id(&self, id: &str) -> bool {
+        self.inner.is_native_id(id)
+    }
+
     fn claim(&self, id: &str) -> Result<Vec<String>> {
         let out = self.inner.claim(id)?;
         self.invalidate();

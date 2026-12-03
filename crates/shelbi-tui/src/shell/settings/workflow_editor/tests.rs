@@ -787,6 +787,7 @@ fn the_track_note_offers_to_move_the_issues() {
             backend: shelbi_core::IssueTrackerBackend::Linear,
             identifier: Some(id.to_uppercase()),
             url: None,
+            rank: None,
         },
     };
     ed.state.as_mut().unwrap().set_open_issues(Some(vec![tracked("eng-1"), tracked("eng-2")]));

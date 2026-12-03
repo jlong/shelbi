@@ -5869,6 +5869,7 @@ fn the_track_switch_saves_the_setting_and_the_note_offers_the_move(cx: &mut Test
             backend: shelbi_core::IssueTrackerBackend::Linear,
             identifier: Some(id.to_uppercase()),
             url: None,
+            rank: None,
         },
     };
     let issues = vec![issue("eng-1"), issue("eng-2")];

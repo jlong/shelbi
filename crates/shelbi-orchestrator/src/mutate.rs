@@ -596,6 +596,18 @@ pub(crate) fn workspace_busy_with_other(
             .into_issue());
     }
 
+    // A tracker project's local issues carry their assignment in frontmatter,
+    // read straight from disk like a `file_system` board's.
+    let local = shelbi_state::FileSystemStore::local_half(project)
+        .list_open()
+        .map_err(MutateError::backend)?;
+    if let Some(task) = shelbi_state::BoardOccupancy::from_board(&project_yaml, local)
+        .of_other_than(workspace_name, exclude_id)
+        .into_issue()
+    {
+        return Ok(Some(task));
+    }
+
     // Remote backend: the local assignment overlay is the authoritative routing
     // record. Every dispatch writes it synchronously, so it never lags the way
     // the daemon's published index can.

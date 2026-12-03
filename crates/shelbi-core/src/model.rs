@@ -2738,6 +2738,33 @@ impl Issue {
         self.workflow.as_deref().unwrap_or(DEFAULT_WORKFLOW_NAME)
     }
 
+    /// A local issue's place in a column it shares with tracker issues, in the
+    /// tracker's rank space (plan `Plans/tracker-per-workflow.md` D7): sorting
+    /// a merged column by rank, where a tracker issue's rank is its
+    /// `priority`, gives the column's one order. Stored as the `rank:`
+    /// frontmatter key, so it rides [`Issue::params`]; `None` when the issue
+    /// was never ranked against tracker issues (every issue of a project with
+    /// no tracker).
+    pub fn rank(&self) -> Option<f64> {
+        self.params.get(ISSUE_RANK_KEY).and_then(yaml_serde::Value::as_f64)
+    }
+
+    /// Set (or, with `None`, clear) [`Issue::rank`]. Returns whether it changed.
+    pub fn set_rank(&mut self, rank: Option<f64>) -> bool {
+        if self.rank() == rank {
+            return false;
+        }
+        match rank {
+            Some(r) => {
+                self.params.insert(ISSUE_RANK_KEY.to_string(), yaml_serde::Value::from(r));
+            }
+            None => {
+                self.params.remove(ISSUE_RANK_KEY);
+            }
+        }
+        true
+    }
+
     /// A single string-valued param, or `None` when the key is absent or
     /// its value isn't a YAML string. Use this for frontmatter fields that
     /// are contractually strings (`agent:`, `{{var}}` sources) — a
@@ -2793,7 +2820,7 @@ impl Issue {
                     field: key.clone(),
                     suggestion,
                 });
-            } else if !value.is_string() {
+            } else if !value.is_string() && !(key == ISSUE_RANK_KEY && value.is_number()) {
                 out.push(ParamDiagnostic::NonStringValue {
                     field: key.clone(),
                     kind: yaml_value_kind(value),
@@ -2803,6 +2830,11 @@ impl Issue {
         out
     }
 }
+
+/// The frontmatter key holding a local issue's merged-column rank
+/// ([`Issue::rank`]). A number, so it is never a `{{var}}` source, and
+/// [`Issue::validate_params`] doesn't report it.
+pub const ISSUE_RANK_KEY: &str = "rank";
 
 /// The *optional* typed fields on [`Issue`] that a hand-authored frontmatter
 /// might misspell into an anonymous [`Issue::params`] entry.

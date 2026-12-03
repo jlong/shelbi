@@ -707,7 +707,34 @@ impl std::fmt::Display for IssueSearchError {
 /// `searchIssues` scoped by the project's filters
 /// ([`crate::LinearStore::search_issues`]). Never touches the process board
 /// cache; [`IssueSearchError::Unsupported`] for a tracker with no remote search.
+///
+/// The issues a tracker project keeps on Shelbi's own board are matched in
+/// process ([`crate::issue_matches_search`]) and lead the first page, counted
+/// in its total; a tracker copy of a local id is dropped (plan D8).
 pub fn search_issues(
+    project: &str,
+    query: &str,
+    page: u32,
+) -> std::result::Result<IssueSearchPage, IssueSearchError> {
+    let mut found = search_tracker(project, query, page)?;
+    if page <= 1 {
+        let local = crate::split_store::search_local_issues(project, query)
+            .map_err(|e| IssueSearchError::Failed(e.to_string()))?;
+        if !local.is_empty() {
+            let ids: std::collections::HashSet<&str> =
+                local.iter().map(|tf| tf.task.id.as_str()).collect();
+            let before = found.issues.len();
+            found.issues.retain(|tf| !ids.contains(tf.task.id.as_str()));
+            let dropped = (before - found.issues.len()) as u64;
+            found.total_count = found.total_count.saturating_sub(dropped) + local.len() as u64;
+            found.issues.splice(0..0, local);
+        }
+    }
+    Ok(found)
+}
+
+/// The tracker half of [`search_issues`].
+fn search_tracker(
     project: &str,
     query: &str,
     page: u32,
@@ -1296,6 +1323,12 @@ impl IssueStore for GitHubStore {
 
     fn viewer_login(&self) -> Option<String> {
         self.resolve_viewer_login()
+    }
+
+    fn is_native_id(&self, id: &str) -> bool {
+        // An issue with no Shelbi metadata and no `shelbi:id/*` label reads as
+        // its bare number.
+        !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
     }
 
     fn claim(&self, id: &str) -> Result<Vec<String>> {
@@ -4087,6 +4120,7 @@ fn github_home(repo: &str, number: i64) -> crate::IssueHome {
         backend: shelbi_core::IssueTrackerBackend::Github,
         identifier: Some(format!("#{number}")),
         url: Some(format!("https://github.com/{repo}/issues/{number}")),
+        rank: None,
     }
 }
 
@@ -5546,7 +5580,7 @@ fn strip_code_fence(inner: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Reshape one canned REST issue object (the first non-blank JSONL line, or
@@ -5555,7 +5589,7 @@ mod tests {
     /// This lets the existing REST-shaped fake runners keep driving `get` now
     /// that it resolves through GraphQL: a `search` gets the issue's number, a
     /// single or aliased `Issue` gets the mapped node.
-    fn rest_to_graphql(args: &[&str], rest_issue: &str) -> String {
+    pub(crate) fn rest_to_graphql(args: &[&str], rest_issue: &str) -> String {
         let joined = args.join(" ");
         let first = rest_issue
             .lines()
@@ -5926,6 +5960,7 @@ mod tests {
             backend: shelbi_core::IssueTrackerBackend::Github,
             identifier: Some(format!("#{n}")),
             url: Some(format!("https://github.com/owner/repo/issues/{n}")),
+            rank: None,
         }
     }
 
@@ -10203,13 +10238,13 @@ mod tests {
     /// overlay reads land in a temp dir, never the real `~/.shelbi`) that also
     /// resets the process-global issue caches. Holds the crate test lock because
     /// `set_var` and the caches are process-global.
-    struct HomeGuard {
+    pub(crate) struct HomeGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
         prev: Option<String>,
         home: std::path::PathBuf,
     }
     impl HomeGuard {
-        fn new(tag: &str) -> Self {
+        pub(crate) fn new(tag: &str) -> Self {
             let lock = crate::test_lock::LOCK
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());

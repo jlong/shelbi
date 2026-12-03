@@ -1854,6 +1854,7 @@ mod tests {
             backend,
             identifier: identifier.map(str::to_string),
             url: None,
+            rank: None,
         };
         assert_eq!(super::tracker_tag(&IssueHome::Local), None);
         assert_eq!(super::tracker_tag(&tracker(Linear, Some("ENG-482"))), Some((Linear, "ENG-482".into())));

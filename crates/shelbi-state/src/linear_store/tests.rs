@@ -113,7 +113,7 @@ impl Sim {
     }
 
     /// Seed an issue straight into the team (as if made in Linear).
-    fn seed(&self, title: &str, state_id: &str, sort: f64, extra: Value) -> String {
+    pub(crate) fn seed(&self, title: &str, state_id: &str, sort: f64, extra: Value) -> String {
         let mut w = self.w();
         let n = w.next_number;
         w.next_number += 1;
@@ -460,6 +460,7 @@ fn eng_home(n: u32) -> crate::IssueHome {
         backend: shelbi_core::IssueTrackerBackend::Linear,
         identifier: Some(format!("ENG-{n}")),
         url: Some(format!("https://linear.app/acme/issue/ENG-{n}")),
+        rank: None,
     }
 }
 
