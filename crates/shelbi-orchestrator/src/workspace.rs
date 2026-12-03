@@ -5504,7 +5504,7 @@ fn splice_orchestrator_handoff(composed: &str, handoff: &str) -> String {
 }
 
 /// Write `instructions` to `<root>/.claude/agent-instructions.md` so the
-/// orchestrator's claude launch can `--append-system-prompt "$(cat …)"` from it
+/// orchestrator's claude launch can read it with `--append-system-prompt-file`
 /// (the worker path no longer stages this file — see [`deploy_agent_context`]).
 /// Mirrors [`write_worktree_text`]'s local-vs-remote split.
 pub fn deploy_agent_instructions(host: &Host, worktree: &Path, instructions: &str) -> Result<()> {

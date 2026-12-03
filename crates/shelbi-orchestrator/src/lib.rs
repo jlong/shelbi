@@ -1272,8 +1272,12 @@ fn launch_with_bootstrap(
             );
         }
         let launch = shelbi_agent::launch_command(&resolved);
+        // Claude reads the instructions file itself. Inlining it with
+        // `"$(cat …)"` put the whole composed prompt (70+ KB) on the command
+        // line, past Windows' ~32 KB limit, so the spawn failed with
+        // "Argument list too long" before claude ever started.
         format!(
-            "{launch} --append-system-prompt \"$(cat {rel})\" {prompt}",
+            "{launch} --append-system-prompt-file {rel} {prompt}",
             rel = shelbi_agent::shell_escape(ORCH_AGENT_INSTRUCTIONS_REL),
             prompt = shelbi_agent::shell_escape(bootstrap_prompt),
         )

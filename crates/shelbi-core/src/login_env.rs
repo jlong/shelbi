@@ -137,9 +137,7 @@ fn capture_platform_env() -> Option<BTreeMap<String, String>> {
 
 #[cfg(windows)]
 fn capture_platform_env() -> Option<BTreeMap<String, String>> {
-    let mut env = fallback_env();
-    normalize_path_key(&mut env);
-    Some(env)
+    Some(fallback_env())
 }
 
 /// Windows names are case-insensitive and the block usually spells it `Path`.
@@ -168,8 +166,13 @@ fn login_shell() -> String {
 /// its environment carries at least `PATH`/`HOME`/`USER`/`SHELL`/`LANG` — enough
 /// for the spawned agent to find its binary. This is strictly better than the
 /// empty map a failed capture used to yield, which left a child with no `PATH`.
+/// On Windows its search path is filed as `PATH` ([`normalize_path_key`]).
 fn fallback_env() -> BTreeMap<String, String> {
-    std::env::vars().collect()
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    #[cfg(windows)]
+    normalize_path_key(&mut env);
+    env
 }
 
 /// Run `shell -l -i -c env` with a hard deadline and parse its output.
@@ -388,6 +391,11 @@ pub fn current_shelbi_exe() -> Option<PathBuf> {
 /// already has the exe dir somewhere on `PATH`; this just moves it to the front
 /// without duplicating it.
 pub fn pin_shelbi_binary(env: &mut BTreeMap<String, String>, exe: &Path) {
+    // A raw `std::env::vars()` map on Windows usually spells it `Path`. Read
+    // as `PATH` only, it would look empty, and the pin would replace the
+    // whole search path with the exe's folder (losing `git`, `sh`, `claude`).
+    #[cfg(windows)]
+    normalize_path_key(env);
     env.insert(
         SHELBI_BIN_VAR.to_string(),
         exe.to_string_lossy().into_owned(),
@@ -719,6 +727,21 @@ mod tests {
         env.insert("Path".to_string(), "/usr/bin".to_string());
         normalize_path_key(&mut env);
         assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert!(!env.contains_key("Path"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pin_keeps_a_path_the_windows_env_spells_path() {
+        // `std::env::vars()` on Windows usually yields `Path`. The pin must
+        // extend that search path, not replace it with the exe's folder alone.
+        let mut env = BTreeMap::new();
+        env.insert("Path".to_string(), r"C:\Program Files\Git\cmd;C:\Windows".to_string());
+        pin_shelbi_binary(&mut env, Path::new(r"C:\shelbi\target\debug\shelbi.exe"));
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some(r"C:\shelbi\target\debug;C:\Program Files\Git\cmd;C:\Windows")
+        );
         assert!(!env.contains_key("Path"));
     }
 
