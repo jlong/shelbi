@@ -4,379 +4,20 @@
 //! Workspace reads (viewer, teams, states, members) come from the bundled
 //! fixtures (`tests/fixtures/linear/`).
 
-use std::collections::{BTreeMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
+use chrono::{Duration as ChronoDuration, Utc};
 use serde_json::{json, Value};
 use shelbi_core::{Column, IssuePr, LinearConnection};
 
 use super::*;
 use crate::issue_store::{IssueFields, NewIssue, PrioMove};
-use crate::linear_client::{
-    fixture, test_home, LinearRequest, LinearResponse, LinearRunner, RetryPolicy,
-};
+use crate::linear_client::{test_home, LinearResponse, LinearRunner};
 use crate::ownership::{OwnershipGate, TrackerOwner};
 use crate::SecretToken;
 
-// --- the simulator -------------------------------------------------------------
+pub(crate) use crate::tracker_sim::linear::{state, t0, user, Fault, Sim};
 
-/// What the runner does with the next request for an operation.
-enum Fault {
-    /// Answer with this response instead.
-    Reply(LinearResponse),
-    /// Apply the request, then fail as a timeout (the write landed, the
-    /// response was lost).
-    ApplyThenTimeout,
-    /// Fail as a timeout without applying anything.
-    Timeout,
-}
-
-#[derive(Default)]
-pub(crate) struct World {
-    pub(crate) issues: Vec<Value>,
-    pub(crate) comments: BTreeMap<String, Vec<Value>>,
-    calls: Vec<LinearRequest>,
-    faults: BTreeMap<String, VecDeque<Fault>>,
-    next_number: i64,
-    clock: i64,
-}
-
-/// The stateful Linear simulator, shared with other modules' tests (a
-/// migration onto Linear from another backend).
-#[derive(Clone)]
-pub(crate) struct Sim(Arc<Mutex<World>>);
-
-fn t0() -> DateTime<Utc> {
-    Utc.with_ymd_and_hms(2026, 11, 10, 0, 0, 0).unwrap()
-}
-
-fn states() -> Vec<Value> {
-    let v: Value = serde_json::from_str(fixture("TeamStates").unwrap()).unwrap();
-    v["data"]["team"]["states"]["nodes"].as_array().unwrap().clone()
-}
-
-fn state(id: &str) -> Value {
-    let s = states().into_iter().find(|s| s["id"] == id).expect("known state");
-    json!({ "id": s["id"], "name": s["name"], "type": s["type"] })
-}
-
-fn user(id: &str) -> Value {
-    let v: Value = serde_json::from_str(fixture("TeamMembers").unwrap()).unwrap();
-    let u = v["data"]["team"]["members"]["nodes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|u| u["id"] == id)
-        .cloned()
-        .expect("known member");
-    json!({ "id": u["id"], "name": u["name"], "displayName": u["displayName"], "email": u["email"] })
-}
-
-impl Sim {
-    pub(crate) fn new() -> Self {
-        let world = World {
-            next_number: 1,
-            ..Default::default()
-        };
-        Sim(Arc::new(Mutex::new(world)))
-    }
-
-    pub(crate) fn w(&self) -> std::sync::MutexGuard<'_, World> {
-        self.0.lock().unwrap()
-    }
-
-    pub(crate) fn client(&self) -> LinearClient {
-        let sim = self.clone();
-        let runner: LinearRunner = Arc::new(move |req, _| sim.answer(req));
-        LinearClient::with_runner(
-            SecretToken::new("lin_api_sim".into(), crate::issue_auth::TokenSource::Keychain),
-            runner,
-        )
-        .retry_policy(RetryPolicy {
-            attempts: 2,
-            base_delay: std::time::Duration::ZERO,
-        })
-    }
-
-    fn fault(&self, op: &str, fault: Fault) {
-        self.w().faults.entry(op.into()).or_default().push_back(fault);
-    }
-
-    fn calls(&self, op: &str) -> Vec<LinearRequest> {
-        self.w().calls.iter().filter(|c| c.operation == op).cloned().collect()
-    }
-
-    fn tick(w: &mut World) -> String {
-        w.clock += 1;
-        (t0() + ChronoDuration::seconds(w.clock)).to_rfc3339()
-    }
-
-    /// Seed an issue straight into the team (as if made in Linear).
-    fn seed(&self, title: &str, state_id: &str, sort: f64, extra: Value) -> String {
-        let mut w = self.w();
-        let n = w.next_number;
-        w.next_number += 1;
-        let at = Self::tick(&mut w);
-        let mut issue = json!({
-            "id": format!("uuid-{n}"),
-            "identifier": format!("ENG-{n}"),
-            "number": n,
-            "title": title,
-            "description": "",
-            "sortOrder": sort,
-            "url": format!("https://linear.app/acme/issue/ENG-{n}"),
-            "createdAt": at,
-            "updatedAt": at,
-            "archivedAt": null,
-            "state": state(state_id),
-            "assignee": user("user-ada"),
-            "labels": { "nodes": [] },
-            "project": null,
-            "attachments": { "nodes": [] },
-            "team": { "id": "team-eng" },
-        });
-        if let Value::Object(extra) = extra {
-            for (k, v) in extra {
-                issue[k] = v;
-            }
-        }
-        let id = issue["id"].as_str().unwrap().to_string();
-        w.issues.push(issue);
-        id
-    }
-
-    /// Change an issue in place (as if edited in Linear), bumping updatedAt.
-    fn edit(&self, uuid: &str, f: impl FnOnce(&mut Value)) {
-        let mut w = self.w();
-        let at = Self::tick(&mut w);
-        let issue = w.issues.iter_mut().find(|i| i["id"] == uuid).unwrap();
-        f(issue);
-        issue["updatedAt"] = json!(at);
-    }
-
-    fn issue(&self, uuid: &str) -> Value {
-        self.w().issues.iter().find(|i| i["id"] == uuid).cloned().unwrap()
-    }
-
-    fn answer(&self, req: &LinearRequest) -> std::result::Result<LinearResponse, TransportFailure> {
-        let fault = {
-            let mut w = self.w();
-            w.calls.push(req.clone());
-            w.faults.get_mut(&req.operation).and_then(VecDeque::pop_front)
-        };
-        match fault {
-            Some(Fault::Reply(r)) => return Ok(r),
-            Some(Fault::Timeout) => return Err(TransportFailure::Timeout("sim".into())),
-            Some(Fault::ApplyThenTimeout) => {
-                let _ = self.apply(req);
-                return Err(TransportFailure::Timeout("sim".into()));
-            }
-            None => {}
-        }
-        Ok(LinearResponse::ok(self.apply(req).to_string()))
-    }
-
-    fn apply(&self, req: &LinearRequest) -> Value {
-        let v = &req.variables;
-        let data = match req.operation.as_str() {
-            "Issues" => self.issues(v),
-            "SearchIssues" => self.search(v),
-            "IssueCreate" => self.create(v),
-            "IssueUpdate" => {
-                let issue = self.update(v["id"].as_str().unwrap(), &v["input"]);
-                json!({ "issueUpdate": { "success": true, "issue": issue } })
-            }
-            "AttachmentCreate" => {
-                let att = self.attach(&v["input"]);
-                json!({ "attachmentCreate": { "success": true, "attachment": att } })
-            }
-            "IssueComments" => self.comments(v),
-            "CommentCreate" => self.comment(&v["input"]),
-            op => {
-                let body: Value = serde_json::from_str(fixture(op).expect("fixture")).unwrap();
-                return body;
-            }
-        };
-        json!({ "data": data })
-    }
-
-    fn issues(&self, v: &Value) -> Value {
-        let w = self.w();
-        let mut hits: Vec<&Value> = w
-            .issues
-            .iter()
-            .filter(|i| v["includeArchived"] == true || i["archivedAt"].is_null())
-            .filter(|i| v["filter"].is_null() || eval(i, &v["filter"]))
-            .collect();
-        let key = if v["orderBy"] == "updatedAt" { "updatedAt" } else { "createdAt" };
-        hits.sort_by(|a, b| b[key].as_str().cmp(&a[key].as_str()).then(b["number"].as_i64().cmp(&a["number"].as_i64())));
-        let start: usize = v["after"].as_str().map(|c| c.parse().unwrap()).unwrap_or(0);
-        let first = v["first"].as_u64().unwrap_or(50) as usize;
-        let page: Vec<Value> = hits.iter().skip(start).take(first).map(|i| (*i).clone()).collect();
-        let end = start + page.len();
-        json!({ "issues": { "nodes": page, "pageInfo": {
-            "hasNextPage": end < hits.len(), "endCursor": end.to_string() } } })
-    }
-
-    /// `searchIssues`: a case-insensitive substring match on title or
-    /// description within the filter, newest first, with `totalCount`.
-    fn search(&self, v: &Value) -> Value {
-        let term = v["term"].as_str().unwrap().to_lowercase();
-        let w = self.w();
-        let mut hits: Vec<&Value> = w
-            .issues
-            .iter()
-            .filter(|i| i["archivedAt"].is_null())
-            .filter(|i| v["filter"].is_null() || eval(i, &v["filter"]))
-            .filter(|i| {
-                ["title", "description"]
-                    .iter()
-                    .any(|f| i[*f].as_str().unwrap_or("").to_lowercase().contains(&term))
-            })
-            .collect();
-        hits.sort_by(|a, b| b["number"].as_i64().cmp(&a["number"].as_i64()));
-        let start: usize = v["after"].as_str().map(|c| c.parse().unwrap()).unwrap_or(0);
-        let first = v["first"].as_u64().unwrap_or(50) as usize;
-        let page: Vec<Value> = hits.iter().skip(start).take(first).map(|i| (*i).clone()).collect();
-        let end = start + page.len();
-        json!({ "searchIssues": { "totalCount": hits.len(), "nodes": page, "pageInfo": {
-            "hasNextPage": end < hits.len(), "endCursor": end.to_string() } } })
-    }
-
-    fn create(&self, v: &Value) -> Value {
-        let input = &v["input"];
-        let mut w = self.w();
-        let n = w.next_number;
-        w.next_number += 1;
-        let at = Self::tick(&mut w);
-        let labels: Vec<Value> = input["labelIds"]
-            .as_array()
-            .map(|ls| ls.iter().map(|l| json!({ "id": l })).collect())
-            .unwrap_or_default();
-        let issue = json!({
-            "id": input["id"],
-            "identifier": format!("ENG-{n}"),
-            "number": n,
-            "title": input["title"],
-            "description": input["description"],
-            "sortOrder": input["sortOrder"],
-            "url": format!("https://linear.app/acme/issue/ENG-{n}"),
-            "createdAt": at,
-            "updatedAt": at,
-            "archivedAt": null,
-            "state": state(input["stateId"].as_str().unwrap()),
-            "assignee": input["assigneeId"].as_str().map(user),
-            "labels": { "nodes": labels },
-            "project": input["projectId"].as_str().map(|p| json!({ "id": p })),
-            "attachments": { "nodes": [] },
-            "team": { "id": input["teamId"] },
-        });
-        w.issues.push(issue.clone());
-        drop(w);
-        let mut data = json!({ "issueCreate": { "success": true, "issue": issue } });
-        if !v["attachment"].is_null() {
-            data["attachmentCreate"] = json!({ "success": true, "attachment": self.attach(&v["attachment"]) });
-        }
-        data
-    }
-
-    fn update(&self, id: &str, input: &Value) -> Value {
-        let mut w = self.w();
-        let at = Self::tick(&mut w);
-        let issue = w
-            .issues
-            .iter_mut()
-            .find(|i| i["id"] == id || i["identifier"] == id)
-            .expect("issue to update");
-        for (k, val) in input.as_object().unwrap() {
-            match k.as_str() {
-                "stateId" => issue["state"] = state(val.as_str().unwrap()),
-                "assigneeId" => issue["assignee"] = user(val.as_str().unwrap()),
-                other => issue[other] = val.clone(),
-            }
-        }
-        issue["updatedAt"] = json!(at);
-        issue.clone()
-    }
-
-    fn attach(&self, input: &Value) -> Value {
-        let mut w = self.w();
-        let issue = w
-            .issues
-            .iter_mut()
-            .find(|i| i["id"] == input["issueId"])
-            .expect("issue to attach to");
-        let att = json!({
-            "id": format!("att-{}", input["url"].as_str().unwrap()),
-            "url": input["url"],
-            "metadata": input["metadata"],
-        });
-        let nodes = issue["attachments"]["nodes"].as_array_mut().unwrap();
-        nodes.retain(|a| a["url"] != input["url"]);
-        nodes.push(att.clone());
-        att
-    }
-
-    fn comments(&self, v: &Value) -> Value {
-        let w = self.w();
-        let nodes: Vec<Value> = w
-            .comments
-            .get(v["id"].as_str().unwrap())
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|c| v["filter"].is_null() || eval(c, &v["filter"]))
-            .collect();
-        json!({ "issue": { "comments": { "nodes": nodes,
-            "pageInfo": { "hasNextPage": false, "endCursor": null } } } })
-    }
-
-    fn comment(&self, input: &Value) -> Value {
-        let mut w = self.w();
-        let at = Self::tick(&mut w);
-        let c = json!({ "id": input["id"], "body": input["body"], "createdAt": at, "user": user("user-ada") });
-        let issue_id = input["issueId"].as_str().unwrap().to_string();
-        w.comments.entry(issue_id.clone()).or_default().push(c.clone());
-        if let Some(i) = w.issues.iter_mut().find(|i| i["id"] == issue_id) {
-            i["updatedAt"] = json!(at);
-        }
-        json!({ "commentCreate": { "success": true, "comment": c } })
-    }
-}
-
-/// Evaluate the subset of Linear's filter language the store sends.
-fn eval(value: &Value, filter: &Value) -> bool {
-    let Some(conds) = filter.as_object() else {
-        return true;
-    };
-    conds.iter().all(|(k, cond)| match k.as_str() {
-        "and" => cond.as_array().unwrap().iter().all(|c| eval(value, c)),
-        "eq" => same(value, cond),
-        "in" => cond.as_array().unwrap().iter().any(|c| same(value, c)),
-        "nin" => !cond.as_array().unwrap().iter().any(|c| same(value, c)),
-        "gt" => match (value.as_f64(), cond.as_f64()) {
-            (Some(a), Some(b)) => a > b,
-            _ => date(value) > date(cond),
-        },
-        "startsWith" => value.as_str().is_some_and(|s| s.starts_with(cond.as_str().unwrap())),
-        "endsWith" => value.as_str().is_some_and(|s| s.ends_with(cond.as_str().unwrap())),
-        "some" => value.as_array().is_some_and(|a| a.iter().any(|e| eval(e, cond))),
-        "labels" | "attachments" => eval(&value[k]["nodes"], cond),
-        field => !value[field].is_null() && eval(&value[field], cond),
-    })
-}
-
-fn same(a: &Value, b: &Value) -> bool {
-    match (a.as_f64(), b.as_f64()) {
-        (Some(x), Some(y)) => x == y,
-        _ => a == b,
-    }
-}
-
-fn date(v: &Value) -> DateTime<Utc> {
-    v.as_str().unwrap().parse().unwrap()
-}
 
 // --- fixtures -----------------------------------------------------------------
 
@@ -452,6 +93,78 @@ fn the_board_is_exactly_the_issues_matching_the_filters() {
     // Outside the filters is absent, even by id.
     assert!(store.get("eng-2").unwrap().is_none());
     assert!(store.get("eng-1").unwrap().is_some());
+}
+
+/// The home every Linear read stamps on `ENG-<n>`.
+fn eng_home(n: u32) -> crate::IssueHome {
+    crate::IssueHome::Tracker {
+        backend: shelbi_core::IssueTrackerBackend::Linear,
+        identifier: Some(format!("ENG-{n}")),
+        url: Some(format!("https://linear.app/acme/issue/ENG-{n}")),
+        rank: None,
+    }
+}
+
+#[test]
+fn every_read_path_says_the_issue_lives_in_linear_with_its_identifier_and_url() {
+    let env = env();
+    let sim = &env.sim;
+    let open = sim.seed("open", "state-todo", 1.0, json!({}));
+    sim.seed("done", "state-done", 1.0, json!({}));
+    let store = env.eng();
+    let check = |path: &str, tf: &IssueFile| {
+        let n = if tf.task.id == "eng-1" { 1 } else { 2 };
+        assert_eq!(tf.home, eng_home(n), "{path}: {}", tf.task.id);
+    };
+
+    for tf in store.list().unwrap() {
+        check("list", &tf);
+    }
+    for tf in store.list_open().unwrap() {
+        check("list_open", &tf);
+    }
+    for tf in store.list_closed().unwrap() {
+        check("list_closed", &tf);
+    }
+    for tf in store.list_in_status(&Column::todo()).unwrap() {
+        check("list_in_status", &tf);
+    }
+    for tf in store.list_state().unwrap().into_issues() {
+        check("list_state", &tf);
+    }
+    check("get", &store.get("eng-1").unwrap().unwrap());
+    for tf in store.fetch_many(&["eng-1", "eng-2"]).unwrap() {
+        check("fetch_many", &tf);
+    }
+    for tf in store.fetch_many_partial(&["eng-1"]).unwrap().0 {
+        check("fetch_many_partial", &tf);
+    }
+    let closed = store.closed_page(None).unwrap();
+    assert_eq!(ids(&closed.issues), ["eng-2"]);
+    check("closed_page", &closed.issues[0]);
+    for tf in store.refresh_board(None, &[]).unwrap().board {
+        check("refresh_board", &tf);
+    }
+
+    let (_, cursor) = store.poll_changes(&Cursor::start()).unwrap();
+    sim.edit(&open, |i| i["state"] = state("state-review"));
+    let (changes, _) = store.poll_changes(&cursor).unwrap();
+    let upserted: Vec<&IssueFile> = changes
+        .iter()
+        .filter_map(|c| match c {
+            IssueChange::Upserted(tf) => Some(&**tf),
+            _ => None,
+        })
+        .collect();
+    assert!(!upserted.is_empty(), "the move is reported");
+    for tf in upserted {
+        check("poll_changes", tf);
+    }
+
+    // A write hands back the same home it reads.
+    store.add(spec("named", Column::todo())).unwrap();
+    let named = store.get("named").unwrap().unwrap();
+    assert_eq!(named.home, eng_home(3));
 }
 
 #[test]

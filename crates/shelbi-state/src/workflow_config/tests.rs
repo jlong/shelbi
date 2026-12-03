@@ -141,6 +141,7 @@ fn the_index_shows_counts_default_and_usage() {
                 statuses: 5,
                 transitions: shelbi_core::subtask_workflow().transitions.unwrap().len(),
                 is_default: false,
+                tracked: true,
             },
             WorkflowSummary {
                 name: "task".into(),
@@ -148,6 +149,7 @@ fn the_index_shows_counts_default_and_usage() {
                 statuses: 6,
                 transitions: 4,
                 is_default: true,
+                tracked: true,
             },
         ]
     );
@@ -594,6 +596,59 @@ fn description_and_default_edits() {
         load().set_default_workflow("nope").unwrap_err(),
         ConfigError::UnknownWorkflow("nope".into())
     );
+}
+
+#[test]
+fn an_untracked_workflow_round_trips_and_tracked_is_never_written() {
+    let home = Home::new();
+    // A shipped workflow has no `tracked:` line and loads as tracked.
+    let task_before = home.read("task.yaml");
+    assert!(!task_before.contains("tracked:"), "{task_before}");
+    assert!(load().workflow("task").unwrap().tracked);
+
+    // A hand-written `tracked: false` loads as untracked, and a save that
+    // edits something else keeps it (and the comment beside it) as written.
+    let lab = "\
+## Design lab.
+name: lab
+description: Quick exploration.
+tracked: false   # never filed in the tracker
+statuses:
+  - { id: backlog, owner: user }
+  - { id: in-progress, owner: agent, agent: developer }
+  - { id: done, owner: user }
+";
+    home.write("lab.yaml", lab);
+    let cfg = load();
+    assert!(!cfg.workflow("lab").unwrap().tracked);
+    assert!(save(&cfg).written.is_empty());
+    save(&cfg.set_description("lab", Some("Scratch work.")).unwrap());
+    assert_eq!(
+        home.read("lab.yaml"),
+        lab.replace("Quick exploration.", "Scratch work.")
+    );
+    assert!(!load().workflow("lab").unwrap().tracked);
+
+    // Turning it back on drops the line rather than writing `tracked: true`.
+    save(&load().set_tracked("lab", true).unwrap());
+    let text = home.read("lab.yaml");
+    assert!(!text.contains("tracked"), "{text}");
+    assert!(load().workflow("lab").unwrap().tracked);
+
+    // Turning a shipped workflow off writes one line and nothing else; on
+    // again restores the file exactly.
+    save(&load().set_tracked("task", false).unwrap());
+    let off = home.read("task.yaml");
+    assert_eq!(off.matches("tracked: false\n").count(), 1, "{off}");
+    assert_eq!(off.replace("tracked: false\n", ""), task_before);
+    assert!(!load().workflow("task").unwrap().tracked);
+    save(&load().set_tracked("task", true).unwrap());
+    assert_eq!(home.read("task.yaml"), task_before);
+
+    // A new workflow written untracked carries the line from the start.
+    save(&load().create_workflow("notes", None).unwrap().set_tracked("notes", false).unwrap());
+    assert!(home.read("notes.yaml").contains("\ntracked: false\n"));
+    assert!(!load().workflow("notes").unwrap().tracked);
 }
 
 #[test]

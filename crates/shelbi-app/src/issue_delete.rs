@@ -5,7 +5,9 @@
 //! the daemon's `delete` mutation): the filesystem board removes the issue,
 //! and a tracker that can't delete does its nearest durable effect instead
 //! (`shelbi_state`'s stores). So the menu row and the confirm describe that
-//! effect, never a delete the tracker didn't do ([`DeleteEffect`]).
+//! effect, never a delete the tracker didn't do ([`DeleteEffect`]). The
+//! effect follows each issue's home: on a tracker project an issue kept local
+//! is deleted outright, as on a filesystem board.
 //!
 //! An issue a workspace is working on (an active status) isn't offered:
 //! deleting it would strand the worker ([`delete_refusal`]).
@@ -34,6 +36,13 @@ impl DeleteEffect {
             IssueTrackerBackend::Linear => DeleteEffect::Cancel,
             IssueTrackerBackend::FileSystem | IssueTrackerBackend::Jira => DeleteEffect::Delete,
         }
+    }
+
+    /// The effect `delete` has on an issue living at `home`: a local issue
+    /// (even on a tracker project) is removed, a tracker issue gets its
+    /// tracker's effect.
+    pub fn for_home(home: &shelbi_state::IssueHome) -> Self {
+        home.backend().map_or(DeleteEffect::Delete, Self::for_tracker)
     }
 
     /// The menu row that asks for it (it opens a confirm, so it ends in `…`).
@@ -104,9 +113,16 @@ impl DeleteEffect {
     }
 }
 
-/// What deleting an issue on `input`'s board does.
-pub fn effect(input: &BoardInput) -> DeleteEffect {
-    DeleteEffect::for_tracker(input.tracker)
+/// What deleting issue `id` on `input`'s board does, by where the issue lives
+/// (plan `Plans/tracker-per-workflow.md` D14): a local issue's file is removed
+/// even on a tracker project, and a tracker issue gets its tracker's effect.
+/// An id the board doesn't carry takes the board's tracker.
+pub fn effect(input: &BoardInput, id: &str) -> DeleteEffect {
+    let tasks = input.tasks();
+    match tasks.iter().find(|tf| tf.task.id == id) {
+        Some(tf) => DeleteEffect::for_home(&tf.home),
+        None => DeleteEffect::for_tracker(input.tracker),
+    }
 }
 
 /// Why issue `id` can't be deleted now, when it can't (the row is drawn
@@ -122,7 +138,7 @@ pub fn delete_refusal(input: &BoardInput, id: &str) -> Option<String> {
         return None;
     }
     let name = status.map_or_else(|| tf.task.column.default_status_name().to_string(), |st| st.name.clone());
-    let verb = match effect(input) {
+    let verb = match effect(input, id) {
         DeleteEffect::Delete => "deleting",
         DeleteEffect::CloseNotPlanned => "closing",
         DeleteEffect::Cancel => "canceling",
@@ -162,6 +178,7 @@ mod tests {
             },
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 
@@ -192,21 +209,42 @@ mod tests {
     #[test]
     fn each_tracker_says_what_its_delete_really_does() {
         let fs = input(IssueTrackerBackend::FileSystem, Vec::new());
-        assert_eq!(effect(&fs), DeleteEffect::Delete);
-        assert_eq!(effect(&fs).menu_label(), "Delete issue…");
-        assert_eq!(effect(&fs).confirm_title("Fix it"), "Delete “Fix it”?");
-        assert!(effect(&fs).confirm_body().contains("can’t be undone"));
+        assert_eq!(effect(&fs, "t"), DeleteEffect::Delete);
+        assert_eq!(effect(&fs, "t").menu_label(), "Delete issue…");
+        assert_eq!(effect(&fs, "t").confirm_title("Fix it"), "Delete “Fix it”?");
+        assert!(effect(&fs, "t").confirm_body().contains("can’t be undone"));
 
-        let gh = effect(&input(IssueTrackerBackend::Github, Vec::new()));
+        let gh = effect(&input(IssueTrackerBackend::Github, Vec::new()), "t");
         assert_eq!(gh, DeleteEffect::CloseNotPlanned);
         assert_eq!(gh.menu_label(), "Close issue…");
         assert_eq!(gh.confirm_label(), "Close issue");
         assert!(gh.confirm_body().contains("closes the issue as not planned on GitHub"));
 
-        let linear = effect(&input(IssueTrackerBackend::Linear, Vec::new()));
+        let linear = effect(&input(IssueTrackerBackend::Linear, Vec::new()), "t");
         assert_eq!(linear, DeleteEffect::Cancel);
         assert_eq!(linear.menu_label(), "Move to Canceled…");
         assert!(linear.confirm_body().contains("Canceled status in Linear"));
+    }
+
+    #[test]
+    fn a_tracker_projects_local_issue_is_deleted_and_its_tracker_issues_canceled() {
+        let mut tracked = issue("eng-1", Column::todo());
+        tracked.home = shelbi_state::IssueHome::Tracker {
+            backend: IssueTrackerBackend::Linear,
+            identifier: Some("ENG-1".into()),
+            url: None,
+            rank: None,
+        };
+        let board = input(IssueTrackerBackend::Linear, vec![tracked, issue("scratch", Column::todo())]);
+        assert_eq!(effect(&board, "eng-1"), DeleteEffect::Cancel);
+        assert_eq!(effect(&board, "scratch"), DeleteEffect::Delete);
+        assert_eq!(effect(&board, "scratch").menu_label(), "Delete issue…");
+
+        let mut busy = issue("busy", Column::in_progress());
+        busy.home = shelbi_state::IssueHome::Local;
+        let board = input(IssueTrackerBackend::Github, vec![busy]);
+        let why = delete_refusal(&board, "busy").unwrap();
+        assert!(why.contains("before deleting it"), "a local issue is deleted: {why}");
     }
 
     #[test]

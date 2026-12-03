@@ -26,23 +26,39 @@ pub(crate) fn add(
     _recheck: Recheck<'_>,
 ) -> Result<String, MutateError> {
     let column = Column::from_str(&spec.status).map_err(MutateError::backend)?;
+    if let Some(name) = spec.workflow.as_deref() {
+        validate_workflow_name(name).map_err(MutateError::backend)?;
+    }
+    let store = issue_store(project)?;
+    // Where the issue goes (`Plans/tracker-per-workflow.md` D10): `--local` /
+    // `--tracked`, else the workflow's `tracked` setting. With no tracker every
+    // issue is local and both flags are accepted and ignored.
+    let tracker_connected = shelbi_state::load_project(project)
+        .is_ok_and(|p| p.issue_tracker.backend.is_remote());
+    let tracked = tracker_connected
+        .then(|| {
+            spec.tracked
+                .unwrap_or_else(|| shelbi_state::new_issue_tracked(project, spec.workflow.as_deref()))
+        });
+    // A new local issue on a tracker project may not take the tracker's own id
+    // shapes (D8): the tracker could mint the same id for an issue later.
+    let reserved = |id: &str| tracked == Some(false) && store.is_native_id(id);
     let id = match &spec.id {
         Some(id) => {
             validate_task_id(id).map_err(MutateError::backend)?;
-            if shelbi_state::task_path(project, id)
-                .map_err(MutateError::backend)?
-                .exists()
-            {
+            if reserved(id) {
+                return Err(MutateError::Backend(format!(
+                    "issue id `{id}` has the shape of an issue tracker id, which a local issue \
+                     can't take; use `{id}-local`"
+                )));
+            }
+            if id_taken(project, store.as_ref(), tracker_connected, id)? {
                 return Err(MutateError::Backend(format!("issue id `{id}` already exists")));
             }
             id.clone()
         }
-        None => generate_unique_id(project, &spec.title)?,
+        None => generate_unique_id(project, store.as_ref(), tracker_connected, &spec.title, &reserved)?,
     };
-
-    if let Some(name) = spec.workflow.as_deref() {
-        validate_workflow_name(name).map_err(MutateError::backend)?;
-    }
     // Body precedence is resolved on the client into `spec.body`; here it is
     // simply "use it, or default to the title".
     let body = match &spec.body {
@@ -50,7 +66,6 @@ pub(crate) fn add(
         None => format!("{}\n", spec.title),
     };
 
-    let store = issue_store(project)?;
     let new = shelbi_state::NewIssue {
         id: id.clone(),
         title: spec.title.clone(),
@@ -65,13 +80,16 @@ pub(crate) fn add(
         launch: None,
         params: std::collections::BTreeMap::new(),
         priority: None,
+        tracked,
     };
     let (created, tracker_assignees) =
         store.add_with_assignees(new).map_err(MutateError::backend)?;
     // On a remote tracker the create assigns the issue to the user; when that
     // didn't take (an unresolved login, or the tracker dropped the assignee) the
-    // issue still exists, but say so: the orchestrator won't start it.
-    if let Ok(project_yaml) = shelbi_state::load_project(project) {
+    // issue still exists, but say so: the orchestrator won't start it. An
+    // issue created local (kept off the tracker) is always the user's.
+    let local = shelbi_state::issue_is_local(project, &created.id);
+    if let (false, Ok(project_yaml)) = (local, shelbi_state::load_project(project)) {
         if let Some(warning) = shelbi_state::ownership::creation_warning(
             &project_yaml.issue_tracker,
             store.as_ref(),
@@ -290,6 +308,20 @@ pub(crate) fn edit(
     }
 
     sink.out(&format!("✓ {id} edited ({fields_csv})"));
+    // A workflow never moves an issue between the tracker and Shelbi's board
+    // (`Plans/tracker-per-workflow.md` D11): say so when the new one's
+    // setting disagrees with where the issue lives.
+    if fields.contains(&"workflow") {
+        if let Some(note) = shelbi_state::issue_move::workflow_change_note(project, &after, after.task.workflow.as_deref()) {
+            let verb = if after.home.is_local() { "track" } else { "untrack" };
+            sink.warn(&format!("note: {note} (`shelbi issue {verb} {id}`)"));
+        }
+    }
+    if spec.frontmatter.get("task").is_some_and(Option::is_some) {
+        if let Some(warning) = shelbi_state::split_store::local_parent_warning(project, &after) {
+            sink.warn(&warning);
+        }
+    }
     if task_column_is_active(project, &tf.task) {
         sink.warn(&format!(
             "warning: `{id}` is in an active status ({}) — this edit will NOT reach the \
@@ -512,18 +544,46 @@ fn resolve_workflow_quiet(project: &str, issue: &Issue) -> Option<Workflow> {
     shelbi_state::load_workflow(project, name).ok()
 }
 
-/// Slugify a title to a kebab-case id, appending `-2`, `-3`, … on collision.
-fn generate_unique_id(project: &str, title: &str) -> Result<String, MutateError> {
-    let base = slugify(title);
+/// Whether `id` is already an issue: a card on Shelbi's board, or (with a
+/// tracker connected) an issue in the tracker. One id namespace across both
+/// (`Plans/tracker-per-workflow.md` D8).
+fn id_taken(
+    project: &str,
+    store: &dyn shelbi_state::IssueStore,
+    tracker_connected: bool,
+    id: &str,
+) -> Result<bool, MutateError> {
+    if shelbi_state::task_path(project, id)
+        .map_err(MutateError::backend)?
+        .exists()
+    {
+        return Ok(true);
+    }
+    Ok(tracker_connected && store.get(id).map_err(MutateError::backend)?.is_some())
+}
+
+/// Slugify a title to a kebab-case id, appending `-2`, `-3`, … on collision
+/// with an issue in either half of the board. A slug `reserved` says has a
+/// tracker's id shape gets `-local` first.
+fn generate_unique_id(
+    project: &str,
+    store: &dyn shelbi_state::IssueStore,
+    tracker_connected: bool,
+    title: &str,
+    reserved: &dyn Fn(&str) -> bool,
+) -> Result<String, MutateError> {
+    let mut base = slugify(title);
     if base.is_empty() {
         return Err(MutateError::Backend(format!(
             "could not generate id from title `{title}` — pass --id explicitly"
         )));
     }
-    let issues = shelbi_state::tasks_dir(project).map_err(MutateError::backend)?;
+    if reserved(&base) {
+        base.push_str("-local");
+    }
     let mut candidate = base.clone();
     let mut n: u32 = 2;
-    while issues.join(format!("{candidate}.md")).exists() {
+    while id_taken(project, store, tracker_connected, &candidate)? {
         candidate = format!("{base}-{n}");
         n += 1;
     }

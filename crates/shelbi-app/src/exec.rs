@@ -201,6 +201,13 @@ pub enum Mutation {
     /// Delete an issue (`shelbi issue rm`): a remote tracker that can't
     /// delete closes or cancels it ([`crate::issue_delete::DeleteEffect`]).
     DeleteIssue { project: String, id: String },
+    /// Move an issue between the project's tracker and Shelbi's own board
+    /// (`shelbi issue track` / `untrack`, [`crate::issue_home`]).
+    MoveIssueHome {
+        project: String,
+        id: String,
+        to: crate::issue_home::IssueHomeTarget,
+    },
     /// Toggle Zen Mode for a project.
     ToggleZen { project: String },
     /// Create and open a new project: the answers the host's new-project

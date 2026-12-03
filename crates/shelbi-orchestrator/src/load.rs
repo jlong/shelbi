@@ -522,10 +522,11 @@ pub fn autoload_review_queue(project_name: &str) -> Result<Vec<AutoLoadedReview>
     // Only the user's own issues are auto-loaded: on a shared remote tracker a
     // teammate's card reaching review is theirs to load, not this hub's (the
     // shared ownership gate, index-only so the tick adds no tracker request).
+    // A local issue on a tracker project is always the user's.
     let ownership = shelbi_state::ownership::gate_from_index(project_name, &project.issue_tracker)?;
     let eligible: Vec<IssueFile> = review_tasks
         .into_iter()
-        .filter(|tf| ownership.allows(&tf.tracker_assignees))
+        .filter(|tf| ownership.for_issue(tf).allows(&tf.tracker_assignees))
         .filter(|tf| {
             let workflow = shelbi_state::load_task_workflow(project_name, &project, &tf.task)
                 .unwrap_or_else(|_| shelbi_core::default_workflow());
@@ -1312,6 +1313,7 @@ mod tests {
             task,
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 
@@ -1602,6 +1604,7 @@ mod tests {
             task,
             body: "body".into(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 

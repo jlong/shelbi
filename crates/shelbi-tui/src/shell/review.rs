@@ -1119,6 +1119,7 @@ mod tests {
             },
             body: "## Summary\n\nFix the broken login so sessions persist.".into(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 

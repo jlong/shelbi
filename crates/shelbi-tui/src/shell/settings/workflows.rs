@@ -40,7 +40,7 @@ use ratatui::{
     Frame,
 };
 use shelbi_app::settings::workflows::{
-    category_help, category_label, Committed, Draft, Edit, Target, WorkflowsState, CATEGORIES,
+    category_help, category_label, tracked_label, Committed, Draft, Edit, Target, WorkflowsState, CATEGORIES,
     RENAME_NOTE, STATUSES_HELP, SYNCING, SYNC_NOW, WORKFLOWS_HELP,
 };
 use shelbi_app::settings::{Job, Ticket};
@@ -1004,7 +1004,7 @@ impl WorkflowsPage {
         rows.push(Row::blank());
         let workflows = state.workflows();
         let unreadable = state.unreadable();
-        let table = workflow_table(&workflows, unreadable);
+        let table = workflow_table(&workflows, unreadable, state.tracker());
         let table = table.selected(picked(index, workflows.len() + unreadable.len()), focused);
         let errors: Vec<Option<&str>> = workflows
             .iter()
@@ -1352,13 +1352,20 @@ pub(super) fn table_rows(
 /// description under it), Statuses, Transitions. A workflow file that
 /// doesn't read is a row saying why. Transitions go first when it's
 /// narrow, then Statuses.
-fn workflow_table(workflows: &[WorkflowSummary], unreadable: &[UnreadableWorkflow]) -> Table {
-    let mut table = Table::new(vec![
+fn workflow_table(workflows: &[WorkflowSummary], unreadable: &[UnreadableWorkflow], tracker: Option<&str>) -> Table {
+    // With a tracker, a column says where each workflow's new issues go
+    // (`Plans/tracker-per-workflow.md` [D3]); the counts go before it when
+    // the width runs out.
+    let shift = u8::from(tracker.is_some());
+    let mut columns = vec![
         Column::new("Workflow").min(10).max(60).fill(),
-        Column::new("Statuses").min(8).max(10).drop(1),
-        Column::new("Transitions").min(11).max(12).drop(2),
-    ])
-    .empty("No workflows yet. New workflow adds one.");
+        Column::new("Statuses").min(8).max(10).drop(1 + shift),
+        Column::new("Transitions").min(11).max(12).drop(2 + shift),
+    ];
+    if let Some(tracker) = tracker {
+        columns.push(Column::new(tracker).min(7).max(8).drop(1));
+    }
+    let mut table = Table::new(columns).empty("No workflows yet. New workflow adds one.");
     let count = |n: usize| Cell::text(n.to_string(), Style::default().fg(palette().foreground));
     for w in workflows {
         let mut name = vec![Span::styled(w.name.clone(), Style::default().fg(palette().white).add_modifier(Modifier::BOLD))];
@@ -1373,7 +1380,12 @@ fn workflow_table(workflows: &[WorkflowSummary], unreadable: &[UnreadableWorkflo
         if let Some(d) = w.description.as_deref().filter(|d| !d.is_empty()) {
             cell = cell.and(d.to_string(), Style::default().fg(palette().muted));
         }
-        table.push(vec![cell, count(w.statuses), count(w.transitions)]);
+        let mut cells = vec![cell, count(w.statuses), count(w.transitions)];
+        if tracker.is_some() {
+            let style = Style::default().fg(if w.tracked { palette().foreground } else { palette().muted });
+            cells.push(Cell::text(tracked_label(w.tracked), style));
+        }
+        table.push(cells);
     }
     for u in unreadable {
         let red = Style::default().fg(palette().red);

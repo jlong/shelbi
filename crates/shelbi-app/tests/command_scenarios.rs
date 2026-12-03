@@ -328,7 +328,8 @@ fn scenario_for(kind: &CommandKind) -> &'static str {
         | CommandKind::AddIssue { .. }
         | CommandKind::PrioritizeIssue { .. }
         | CommandKind::SetIssueWorkflow { .. }
-        | CommandKind::DeleteIssue { .. } => "board_mutations_carry_the_project",
+        | CommandKind::DeleteIssue { .. }
+        | CommandKind::MoveIssueHome { .. } => "board_mutations_carry_the_project",
     }
 }
 
@@ -1183,6 +1184,30 @@ fn board_mutations_carry_the_project() {
             Mutation::DeleteIssue {
                 project: s(PROJECT),
                 id: s("T-1"),
+            },
+        ),
+        // The card menu's and issue pane's Move to Linear / Make local:
+        // the daemon's move-home, `shelbi issue track` / `untrack`'s path.
+        (
+            CommandKind::MoveIssueHome {
+                id: s("T-1"),
+                to: shelbi_app::issue_home::IssueHomeTarget::Tracker,
+            },
+            Mutation::MoveIssueHome {
+                project: s(PROJECT),
+                id: s("T-1"),
+                to: shelbi_app::issue_home::IssueHomeTarget::Tracker,
+            },
+        ),
+        (
+            CommandKind::MoveIssueHome {
+                id: s("ENG-4"),
+                to: shelbi_app::issue_home::IssueHomeTarget::Local,
+            },
+            Mutation::MoveIssueHome {
+                project: s(PROJECT),
+                id: s("ENG-4"),
+                to: shelbi_app::issue_home::IssueHomeTarget::Local,
             },
         ),
     ] {

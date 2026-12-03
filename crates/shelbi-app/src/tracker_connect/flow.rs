@@ -357,6 +357,9 @@ pub struct TrackerFlow {
     preview_for: Option<TrackerChoice>,
     /// The local board's issues, and whether Import moves them first.
     local: LocalIssues,
+    /// Local issues on workflows that keep them on Shelbi's board: the
+    /// move leaves them, and the card says so.
+    staying: usize,
     move_on: bool,
     moving: Move,
     /// The connection is a forced switch (the move was turned off): a
@@ -397,6 +400,7 @@ impl Default for TrackerFlow {
             preview: Preview::Idle,
             preview_for: None,
             local: LocalIssues::Idle,
+            staying: 0,
             move_on: true,
             moving: Move::Idle,
             force: false,
@@ -961,12 +965,15 @@ impl TrackerFlow {
     }
 
     /// The answer to a [`FlowRequest::LocalIssues`].
-    pub fn local_answer(&mut self, result: Result<usize, String>) {
+    pub fn local_answer(&mut self, result: Result<crate::tracker_connect::LocalIssueCount, String>) {
         if self.local != LocalIssues::Loading {
             return;
         }
         self.local = match result {
-            Ok(n) => LocalIssues::Counted(n),
+            Ok(count) => {
+                self.staying = count.staying;
+                LocalIssues::Counted(count.moving)
+            }
             Err(why) => LocalIssues::Unknown(why),
         };
     }
@@ -1026,11 +1033,21 @@ impl TrackerFlow {
 
     /// The card's help: what happens to the local issues, on or off.
     pub fn move_help(&self) -> String {
-        if self.move_on {
+        let help = if self.move_on {
             move_copy::card_on(self.move_count(), &self.move_target())
         } else {
             move_copy::card_off(self.move_count())
+        };
+        match move_copy::staying(self.staying) {
+            Some(staying) => format!("{help} {staying}"),
+            None => help,
         }
+    }
+
+    /// How many local issues stay on Shelbi's board whatever the card says,
+    /// because their workflow keeps its issues local.
+    pub fn staying(&self) -> usize {
+        self.staying
     }
 
     fn tracker_title(&self) -> &'static str {
@@ -1591,7 +1608,7 @@ mod tests {
                     flow.preview_answer(&choice, answer)
                 }
                 // An empty local board unless a test says otherwise.
-                FlowRequest::LocalIssues => flow.local_answer(Ok(0)),
+                FlowRequest::LocalIssues => flow.local_answer(Ok(Default::default())),
                 FlowRequest::Connect(c) => panic!("no connection yet: {c:?}"),
                 FlowRequest::Move(c) => panic!("no move yet: {c:?}"),
             }
@@ -1642,6 +1659,11 @@ mod tests {
     /// Review your first import with `local` answering the local board's
     /// count (the preview read too).
     fn at_review_with(tracker: Tracker, local: Result<usize, String>) -> TrackerFlow {
+        at_review_counted(tracker, local.map(crate::tracker_connect::LocalIssueCount::moving))
+    }
+
+    /// [`at_review_with`] with the count split into moving and staying.
+    fn at_review_counted(tracker: Tracker, local: Result<crate::tracker_connect::LocalIssueCount, String>) -> TrackerFlow {
         let mut flow = TrackerFlow::new();
         flow.load(&self::local());
         connect(&mut flow, tracker);
@@ -2097,7 +2119,7 @@ mod tests {
         let choice = TrackerChoice::Github { repo: "acme/app".into() };
         assert_eq!(flow.due(), Some(FlowRequest::Preview(choice.clone())));
         assert_eq!(flow.due(), Some(FlowRequest::LocalIssues), "and the local board's count");
-        flow.local_answer(Ok(0));
+        flow.local_answer(Ok(Default::default()));
         assert_eq!(flow.due(), None, "asked once");
         assert!(!flow.ready(), "Import waits for the count");
         assert_eq!(flow.primary_label().as_deref(), Some(IMPORT));
@@ -2116,7 +2138,7 @@ mod tests {
         flow.back();
         flow.advance();
         assert_eq!(flow.due(), Some(FlowRequest::LocalIssues), "only the local board is counted again");
-        flow.local_answer(Ok(0));
+        flow.local_answer(Ok(Default::default()));
         assert_eq!(flow.due(), None);
         assert_eq!(flow.expected(), Some(64));
         flow.back();
@@ -2209,6 +2231,7 @@ mod tests {
             moved: vec![issue("a", "A"), issue("b", "B"), issue("c", "C")],
             already: 0,
             comments: 2,
+            staying: 0,
         }));
         assert_eq!(flow.move_line(), Some((true, "Moved 3 local issues to Linear".to_string())));
         assert_eq!(
@@ -2219,6 +2242,35 @@ mod tests {
         flow.connected(Ok(connected()));
         assert_eq!(flow.error(), None);
         assert_eq!(flow.primary(), Action::ViewBoard);
+    }
+
+    #[test]
+    fn the_move_card_says_how_many_stay_on_local_workflows() {
+        let count = crate::tracker_connect::LocalIssueCount { moving: 12, staying: 3 };
+        let mut flow = at_review_counted(Tracker::Linear, Ok(count));
+        assert!(flow.offers_move());
+        assert_eq!(flow.move_title(), "Move your 12 local issues to Linear");
+        assert_eq!(
+            flow.move_help(),
+            "They're created in ENG first, keeping their status, so nothing is left behind. \
+             3 issues on local workflows stay on Shelbi's board."
+        );
+        assert_eq!(flow.staying(), 3);
+        flow.set_move(false);
+        assert!(flow.move_help().ends_with(" 3 issues on local workflows stay on Shelbi's board."));
+
+        // Every local issue on a local workflow: nothing to move, no card.
+        let flow = at_review_counted(Tracker::Linear, Ok(crate::tracker_connect::LocalIssueCount { moving: 0, staying: 2 }));
+        assert!(!flow.offers_move());
+    }
+
+    #[test]
+    fn a_local_count_reads_from_an_older_hubs_bare_number() {
+        use crate::tracker_connect::LocalIssueCount;
+        assert_eq!(serde_json::from_str::<LocalIssueCount>("4").unwrap(), LocalIssueCount::moving(4));
+        let split = LocalIssueCount { moving: 2, staying: 1 };
+        let json = serde_json::to_string(&split).unwrap();
+        assert_eq!(serde_json::from_str::<LocalIssueCount>(&json).unwrap(), split);
     }
 
     #[test]
@@ -2326,7 +2378,7 @@ mod tests {
         flow.primary();
         let choice = flow.wanted().unwrap();
         assert_eq!(flow.due(), Some(FlowRequest::Move(choice.clone())));
-        flow.moved(Ok(crate::tracker_connect::Moved { moved: vec![issue("a", "A")], already: 2, comments: 0 }));
+        flow.moved(Ok(crate::tracker_connect::Moved { moved: vec![issue("a", "A")], already: 2, comments: 0, staying: 0 }));
         assert_eq!(flow.move_line(), Some((true, "Moved 3 local issues to Linear".to_string())));
         let Some(FlowRequest::Connect(req)) = flow.due() else { panic!("the switch") };
         assert!(!req.force);

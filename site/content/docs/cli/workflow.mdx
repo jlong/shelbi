@@ -47,6 +47,16 @@ verbatim over several lines.
   task                 6 statuses     Branch work with a review gate: the default track shipped with every project.
 ```
 
+On a project connected to Linear or GitHub, each row gains a column after the
+status count saying where new issues on the workflow go: `tracked` (created in
+the tracker) or `local` (kept on Shelbi's board). See
+[`tracked`](/docs/configuration/workflow#tracked).
+
+```text
+  subtask              5 statuses     local    A piece of a parent task, squash-merged into the parent's branch with no PR or review.
+  task                 6 statuses     tracked  Branch work with a review gate: the default track shipped with every project.
+```
+
 On a legacy project with no workflow files, `list` shows a single code-built
 `default` row marked `·`. As soon as any workflow file exists, only on-disk
 files are listed.
@@ -60,7 +70,8 @@ shelbi workflow show <NAME>
 Print the workflow's per-status table: `STATUS`, `OWNER`, and `AGENT` for
 each status, in the canonical `statuses.yaml` order (statuses the workflow
 doesn't declare are dropped). Any missing name other than `default` errors
-with the resolved file path.
+with the resolved file path. On a project connected to Linear or GitHub, the
+table is preceded by `new issues: tracked` or `new issues: local`.
 
 `show default` prints the legacy built-in from code whenever there's no
 `default.yaml`, even on a project where `default` resolves to `task` everywhere
@@ -106,6 +117,32 @@ The materialize-`default` path is for legacy projects that predate `task` and
 stops `default` from aliasing to `task`, so issues and settings that name
 `default` would switch to that legacy copy (which has no transitions or git
 actions).
+
+## move-issues
+
+```text
+shelbi workflow move-issues <NAME> --to local|tracker
+```
+
+Move the workflow's open issues that live somewhere other than its
+[`tracked`](/docs/configuration/workflow#tracked) setting (the **Track in
+Linear** or **Track in GitHub** switch) says: onto Shelbi's own board
+(`--to local`) or into the project's tracker (`--to tracker`). Each moves as
+[`shelbi issue track` / `untrack`](/docs/cli/issue#track--untrack) moves it,
+keeping its id, branch, status and comments. Issues a workspace is working on
+are skipped and listed, and the last line counts what moved and what was
+skipped. Changing the setting alone moves nothing; the workflow editor's
+**Move these N issues** runs this same move.
+
+| Flag | Type | Default | Description |
+| --- | --- | --- | --- |
+| `<NAME>` | string | none | Workflow name (positional, required). |
+| `--to <TO>` | `local` \| `tracker` | none | Required. `local`: onto Shelbi's own board. `tracker`: into the project's issue tracker. |
+
+```text
+skipped design-lab-header: Stop alpha first
+moved 3 issues to Linear, skipped 1
+```
 
 ## Examples
 

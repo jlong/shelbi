@@ -78,7 +78,12 @@ use crate::error::ProtoError;
 /// v10 adds [`MutationKind::Delete`]: `shelbi issue rm` and the desktop issue
 /// pane's Delete issue go through the daemon's per-issue queue, one code path
 /// for both (a remote tracker closes or cancels where it can't delete).
-pub const CONTROL_PROTOCOL_VERSION: u32 = 10;
+///
+/// v11 adds [`MutationKind::MoveHome`]: `shelbi issue track|untrack`, the
+/// board's Move to Linear / Make local and a workflow's Move these N issues
+/// move an issue between a tracker project's tracker and its local board on
+/// the hub, through the same per-issue queue.
+pub const CONTROL_PROTOCOL_VERSION: u32 = 11;
 
 /// Upper bound on a single control frame. Generous enough for a large issue body
 /// in an `edit`/`add`, far below the session [`crate::MAX_FRAME_LEN`].
@@ -135,6 +140,12 @@ pub struct AddSpec {
     /// older client's request still parses (and adds at the end).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub top: bool,
+    /// Where a project with an issue tracker creates the issue: `Some(true)`
+    /// in the tracker (`--tracked`), `Some(false)` on Shelbi's own board
+    /// (`--local`), `None` as its workflow's `tracked` setting says. Ignored
+    /// with no tracker. Defaulted so an older client's request still parses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracked: Option<bool>,
 }
 
 /// A non-interactive edit. The `$EDITOR` path and reading piped stdin / a
@@ -234,6 +245,20 @@ pub enum MutationKind {
     /// removes it, and a remote tracker that can't delete does the nearest
     /// durable thing (GitHub closes it as not planned, Linear cancels it).
     Delete,
+    /// Move the issue between a tracker project's two homes, keeping its id
+    /// (`shelbi issue track` / `untrack`): into the tracker, or onto
+    /// Shelbi's own board (the tracker copy canceled and hidden).
+    MoveHome { to: IssueHomeTarget },
+}
+
+/// Where [`MutationKind::MoveHome`] sends an issue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IssueHomeTarget {
+    /// Onto Shelbi's own board.
+    Local,
+    /// Into the project's issue tracker.
+    Tracker,
 }
 
 impl MutationKind {
@@ -250,6 +275,7 @@ impl MutationKind {
             MutationKind::Reject { .. } => "reject",
             MutationKind::Prioritize { .. } => "prioritize",
             MutationKind::Delete => "delete",
+            MutationKind::MoveHome { .. } => "move-home",
         }
     }
 }
@@ -903,6 +929,23 @@ mod tests {
         let (back, _): (ClientMsg, usize) = decode(&bytes).unwrap();
         assert_eq!(back, msg);
         assert_eq!(MutationKind::Delete.verb(), "delete");
+    }
+
+    #[test]
+    fn round_trips_a_move_home_request() {
+        for to in [IssueHomeTarget::Local, IssueHomeTarget::Tracker] {
+            let msg = ClientMsg::Mutate(MutationRequest {
+                request_id: 4,
+                project: "p".into(),
+                id: "lab".into(),
+                expected: None,
+                kind: MutationKind::MoveHome { to },
+            });
+            let bytes = encode(&msg).unwrap();
+            let (back, _): (ClientMsg, usize) = decode(&bytes).unwrap();
+            assert_eq!(back, msg);
+        }
+        assert_eq!(MutationKind::MoveHome { to: IssueHomeTarget::Local }.verb(), "move-home");
     }
 
     #[test]

@@ -278,6 +278,7 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
             task,
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 

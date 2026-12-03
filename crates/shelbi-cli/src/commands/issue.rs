@@ -10,12 +10,12 @@
 //! callers can treat `priority` as a stable position index.
 
 use anyhow::{anyhow, bail, Context, Result};
-use clap::{Args as ClapArgs, Subcommand};
+use clap::{Args as ClapArgs, Subcommand, ValueEnum};
 use shelbi_state::IssueStore;
 use shelbi_core::{
     default_workflow, Column, Issue, IssueTrackerBackend, Owner, StatusCategory, Workflow,
 };
-use shelbi_proto::control::{AddSpec, EditSpec, MutationKind, SubOp};
+use shelbi_proto::control::{AddSpec, EditSpec, IssueHomeTarget, MutationKind, SubOp};
 
 use super::{mutate_client, require_project};
 use shelbi_state::awareness;
@@ -41,6 +41,10 @@ pub enum IssueCmd {
         /// the project sets none). Composes with `--column` and `--ready`.
         #[arg(long, value_name = "NAME")]
         workflow: Option<String>,
+        /// How to print: `text` (the board, by status) or `json` (one array of
+        /// issues in board order, each with its `home`, for agents and scripts).
+        #[arg(long, value_enum, default_value_t = ListFormat::Text)]
+        format: ListFormat,
     },
     /// Print an issue's frontmatter + body, plus the resolved status of each
     /// `depends_on` entry.
@@ -175,6 +179,15 @@ pub enum IssueCmd {
     /// Delete an issue. A tracker that can't delete does the nearest thing:
     /// a GitHub issue is closed as not planned, a Linear one is canceled.
     Rm { id: String },
+    /// Move a local issue into the project's tracker (GitHub, Linear),
+    /// keeping its id, branch, status and comments. Refused while a
+    /// workspace is working on it.
+    Track { id: String },
+    /// Move a tracker issue onto Shelbi's own board, keeping its id, branch,
+    /// status and comments. The tracker copy is canceled (closed as not
+    /// planned on GitHub) with a comment saying so, and hidden from the
+    /// board. `shelbi issue track` moves it back.
+    Untrack { id: String },
     /// Post a comment on an issue. Works against whichever issue-tracker
     /// backend the project is configured for (`file_system` by default,
     /// `github` for issues in a repo).
@@ -239,6 +252,14 @@ pub struct AddArgs {
     /// New task dialog sends the same for its "Top of queue" priority.
     #[arg(long)]
     pub top: bool,
+    /// Keep this issue on Shelbi's board only, even when its workflow is
+    /// tracked in the project's issue tracker. Ignored with no tracker.
+    #[arg(long, conflicts_with = "tracked")]
+    pub local: bool,
+    /// Create this issue in the project's issue tracker (Linear or GitHub),
+    /// even when its workflow keeps issues local. Ignored with no tracker.
+    #[arg(long, conflicts_with = "local")]
+    pub tracked: bool,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -373,7 +394,8 @@ pub fn run(project_opt: Option<String>, cmd: IssueCmd) -> Result<()> {
             status,
             ready,
             workflow,
-        } => list(&project, status.as_deref(), ready, workflow.as_deref()),
+            format,
+        } => list(&project, status.as_deref(), ready, workflow.as_deref(), format),
         IssueCmd::Show { id } => show(&project, &id),
         IssueCmd::Depends(args) => depends(&project, args),
         IssueCmd::Move {
@@ -436,6 +458,8 @@ pub fn run(project_opt: Option<String>, cmd: IssueCmd) -> Result<()> {
         IssueCmd::Prio(args) => prio(&project, args),
         IssueCmd::Edit(args) => edit(&project, args),
         IssueCmd::Rm { id } => rm(&project, &id),
+        IssueCmd::Track { id } => move_home(&project, &id, IssueHomeTarget::Tracker),
+        IssueCmd::Untrack { id } => move_home(&project, &id, IssueHomeTarget::Local),
         IssueCmd::Comment { id, text } => comment(&project, &id, &text),
     }
 }
@@ -592,6 +616,11 @@ fn add(project: &str, args: AddArgs) -> Result<()> {
         workflow: args.workflow,
         branch: args.branch,
         top: args.top,
+        tracked: match (args.local, args.tracked) {
+            (true, _) => Some(false),
+            (_, true) => Some(true),
+            _ => None,
+        },
     };
     mutate_client::run_mutation(project, "", MutationKind::Add(Box::new(spec)))
 }
@@ -638,7 +667,62 @@ fn read_piped_stdin() -> Result<Option<String>> {
 /// column with counts and owner badges. Extracted so the bootstrap
 /// snapshot doesn't fork a second copy of the render code.
 pub(crate) fn print_board(project: &str) -> Result<()> {
-    list(project, None, false, None)
+    list(project, None, false, None, ListFormat::Text)
+}
+
+/// How `issue list` prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ListFormat {
+    /// The board, column by column.
+    Text,
+    /// One JSON array of issues in board order.
+    Json,
+}
+
+/// One issue as `issue list --format json` prints it.
+#[derive(Debug, serde::Serialize)]
+struct ListedIssue<'a> {
+    id: &'a str,
+    title: &'a str,
+    status: &'a str,
+    priority: u32,
+    /// The resolved workflow name (the project default when the issue names
+    /// none).
+    workflow: String,
+    /// The workspace the issue is assigned to.
+    assigned_to: Option<&'a str>,
+    depends_on: &'a [String],
+    blocked: bool,
+    /// Where the issue lives: `{"kind":"local"}`, or `{"kind":"tracker",
+    /// "backend":"linear","identifier":"ENG-482","url":"…"}`. Only on a
+    /// project with a tracker connected, where an issue can live in either.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    home: Option<&'a shelbi_state::IssueHome>,
+}
+
+/// `issues` as `issue list --format json` prints them. `tracker` is whether
+/// the project has a tracker connected (each row then names its home).
+fn render_json_list(
+    issues: &[&shelbi_state::IssueFile],
+    tracker: bool,
+    workflow_name: impl Fn(&Issue) -> String,
+    blocked: impl Fn(&Issue) -> bool,
+) -> Result<String> {
+    let rows: Vec<ListedIssue<'_>> = issues
+        .iter()
+        .map(|tf| ListedIssue {
+            id: &tf.task.id,
+            title: &tf.task.title,
+            status: tf.task.column.as_str(),
+            priority: tf.task.priority,
+            workflow: workflow_name(&tf.task),
+            assigned_to: tf.task.assigned_to.as_deref(),
+            depends_on: &tf.task.depends_on,
+            blocked: blocked(&tf.task),
+            home: tracker.then_some(&tf.home),
+        })
+        .collect();
+    Ok(serde_json::to_string_pretty(&rows)?)
 }
 
 fn list(
@@ -646,48 +730,72 @@ fn list(
     status_filter: Option<&str>,
     ready: bool,
     workflow_filter: Option<&str>,
+    format: ListFormat,
 ) -> Result<()> {
     let project_yaml = shelbi_state::load_project(project).ok();
     // String-compare against the project-aware resolver so a filter of the
     // configured default matches issues with no `workflow:` field.
+    let workflow_name = |issue: &Issue| -> String {
+        project_yaml
+            .as_ref()
+            .map(|p| shelbi_state::resolve_task_workflow_name(p, issue))
+            .unwrap_or_else(|| issue.workflow_or_default())
+            .to_string()
+    };
     let matches_workflow = |issue: &Issue| -> bool {
         match workflow_filter {
-            Some(name) => {
-                project_yaml
-                    .as_ref()
-                    .map(|p| shelbi_state::resolve_task_workflow_name(p, issue))
-                    .unwrap_or_else(|| issue.workflow_or_default())
-                    == name
-            }
+            Some(name) => workflow_name(issue) == name,
             None => true,
         }
     };
 
-    // On a remote tracker each row carries an Owner column (`me`, `@login`,
-    // `unassigned`) so a shared board shows whose work each issue is; a
-    // filesystem board has no ownership and lists exactly as before. The gate
-    // reads the login from the board index, with no API call.
+    // On a remote tracker each row carries a Board column (`linear`,
+    // `github`, or `local` for an issue kept off the tracker) and an Owner
+    // column (`me`, `@login`, `unassigned`) so a shared board shows where each
+    // issue lives and whose work it is; a filesystem board has no ownership
+    // and lists exactly as before. The gate reads the login from the board
+    // index, with no API call.
+    let tracker = project_yaml
+        .as_ref()
+        .is_some_and(|p| p.issue_tracker.backend.is_remote());
     let ownership = project_yaml
         .as_ref()
         .and_then(|p| shelbi_state::ownership::gate_from_index(project, &p.issue_tracker).ok())
         .unwrap_or(shelbi_state::OwnershipGate::Unrestricted);
     let rules = project_yaml.as_ref().map(|p| p.issue_tracker.agent_rules).unwrap_or_default();
+    let board_col = |tf: &shelbi_state::IssueFile| -> String {
+        if tracker {
+            format!("{:<7} ", board_label(&tf.home))
+        } else {
+            String::new()
+        }
+    };
     // An unassigned issue that starting would claim (the `assigned_only` agent
     // rule is off) reads `claim on start`, so the column still says which
-    // issues Shelbi may start.
+    // issues Shelbi may start. A local issue has no tracker owner (it is
+    // always the user's), so its cell is blank.
     let owner_col = |tf: &shelbi_state::IssueFile| -> String {
-        if ownership.claims_on_start(&rules, &tf.tracker_assignees) {
+        let gate = ownership.for_issue(tf);
+        if gate.claims_on_start(&rules, &tf.tracker_assignees) {
             return format!("{:<16} ", OWNER_CLAIM_ON_START);
         }
-        ownership
-            .owner(&tf.tracker_assignees)
-            .map(|o| format!("{:<16} ", o.label()))
-            .unwrap_or_default()
+        match gate.owner(&tf.tracker_assignees) {
+            Some(o) => format!("{:<16} ", o.label()),
+            None if tracker => format!("{:<16} ", ""),
+            None => String::new(),
+        }
     };
+    let cols_for = |tf: &shelbi_state::IssueFile| format!("{}{}", board_col(tf), owner_col(tf));
 
     if ready {
         let mut ready_tasks = shelbi_state::list_ready(project).map_err(|e| anyhow!(e))?;
         ready_tasks.retain(|tf| matches_workflow(&tf.task));
+        if format == ListFormat::Json {
+            // Every ready issue is unblocked by definition.
+            let refs: Vec<_> = ready_tasks.iter().collect();
+            println!("{}", render_json_list(&refs, tracker, workflow_name, |_| false)?);
+            return Ok(());
+        }
         if ready_tasks.is_empty() {
             println!("(no ready todo items)");
             return Ok(());
@@ -699,7 +807,7 @@ fn list(
                 .as_deref()
                 .map(|w| format!("  [{w}]"))
                 .unwrap_or_default();
-            println!("  {:<28} {}{}{owner}", tf.task.id, owner_col(tf), tf.task.title);
+            println!("  {:<28} {}{}{owner}", tf.task.id, cols_for(tf), tf.task.title);
         }
         return Ok(());
     }
@@ -726,7 +834,7 @@ fn list(
             .collect(),
         None => super::read_open_board_for_cli(project)?,
     };
-    if all.is_empty() {
+    if all.is_empty() && format == ListFormat::Text {
         println!("(no issues yet)");
         return Ok(());
     }
@@ -748,6 +856,21 @@ fn list(
         }
     }
     cols.sort_by(|a, b| (a.board_order(), a.as_str()).cmp(&(b.board_order(), b.as_str())));
+    if format == ListFormat::Json {
+        let listed: Vec<&shelbi_state::IssueFile> = cols
+            .iter()
+            .filter(|col| filter.as_ref().is_none_or(|want| want == *col))
+            .flat_map(|col| {
+                all.iter()
+                    .filter(move |tf| &tf.task.column == col && matches_workflow(&tf.task))
+            })
+            .collect();
+        println!(
+            "{}",
+            render_json_list(&listed, tracker, workflow_name, |issue| issue.is_blocked(&columns))?
+        );
+        return Ok(());
+    }
     for col in &cols {
         if let Some(want) = &filter {
             if want != col {
@@ -774,7 +897,7 @@ fn list(
             println!(
                 "  {:<28} {}{}{owner}{badge}",
                 tf.task.id,
-                owner_col(tf),
+                cols_for(tf),
                 tf.task.title
             );
         }
@@ -787,6 +910,31 @@ fn list(
 fn render_shown(project: &str, tf: &mut shelbi_state::IssueFile) -> Result<String> {
     shelbi_state::pr_status::fold(project, std::slice::from_mut(tf));
     shelbi_state::render_task_file(tf).map_err(|e| anyhow!(e))
+}
+
+/// `issue show`'s home line for a tracker issue: its Shelbi id, then the
+/// tracker's identifier and url (`id: x  linear: ENG-482  https://…`). `None`
+/// for a local issue.
+fn home_line(tf: &shelbi_state::IssueFile) -> Option<String> {
+    let backend = tf.home.backend()?;
+    let mut line = format!("id: {}  {backend}:", tf.task.id);
+    if let Some(identifier) = tf.home.identifier() {
+        line.push(' ');
+        line.push_str(identifier);
+    }
+    if let Some(url) = tf.home.url() {
+        line.push_str("  ");
+        line.push_str(url);
+    }
+    Some(line)
+}
+
+/// `issue list`'s Board column on a tracker project: the tracker an issue
+/// lives in (`linear`, `github`), or `local` for one kept off it.
+fn board_label(home: &shelbi_state::IssueHome) -> String {
+    home.backend()
+        .map(|b| b.to_string())
+        .unwrap_or_else(|| "local".to_string())
 }
 
 /// `issue list`'s owner column for an unassigned issue that starting would
@@ -806,10 +954,27 @@ fn show(project: &str, id: &str) -> Result<()> {
     let text = render_shown(project, &mut tf)?;
     print!("{text}");
 
+    // Footer: where a tracker issue lives, by the tracker's own name and link
+    // (`→ id: x  linear: ENG-482  https://…`). A local issue has none.
+    if let Some(line) = home_line(&tf) {
+        if !text.ends_with('\n') {
+            println!();
+        }
+        println!("→ {line}");
+    }
+
     // Footer: tracker ownership, on a remote tracker only (a filesystem board
     // has none). Says when the issue isn't the user's and how to claim it.
     let project_yaml = shelbi_state::load_project(project).map_err(|e| anyhow!(e))?;
-    let gate = shelbi_state::ownership::dispatch_gate(&project_yaml.issue_tracker, store.as_ref());
+    // A local issue (kept off the tracker) has no tracker owner: it is always
+    // the user's, and resolving the login for it would cost a lookup for
+    // nothing.
+    let project_gate = if tf.home.is_local() {
+        shelbi_state::OwnershipGate::Unrestricted
+    } else {
+        shelbi_state::ownership::dispatch_gate(&project_yaml.issue_tracker, store.as_ref())
+    };
+    let gate = project_gate.for_issue(&tf);
     if let Some(owner) = gate.owner(&tf.tracker_assignees) {
         if !text.ends_with('\n') {
             println!();
@@ -1479,6 +1644,30 @@ where
     ops
 }
 
+/// What a zero-flag `issue edit` opens.
+#[derive(Debug, PartialEq, Eq)]
+enum EditTarget {
+    /// The issue's own file, in `$EDITOR`.
+    File(std::path::PathBuf),
+    /// A local copy of a tracker issue, written back on save.
+    Tracker,
+}
+
+/// What a zero-flag `issue edit <id>` opens, by the issue's home: a local issue
+/// (a filesystem board's, or one a tracker project keeps on Shelbi's board) is
+/// its `tasks/<id>.md`, opened as is; a tracker issue is edited through a local
+/// copy. On a filesystem board an id with no file is not found.
+fn edit_target(project: &str, id: &str, backend: IssueTrackerBackend) -> Result<EditTarget> {
+    let path = shelbi_state::task_path(project, id).map_err(|e| anyhow!(e))?;
+    if path.exists() {
+        return Ok(EditTarget::File(path));
+    }
+    if backend != IssueTrackerBackend::FileSystem {
+        return Ok(EditTarget::Tracker);
+    }
+    bail!("issue `{id}` not found")
+}
+
 /// `shelbi issue edit` — resolve the body source (client-side stdin / file read
 /// / `$EDITOR`), then build an [`EditSpec`] and run the mutation. Substitution
 /// application, append composition, field validation, and the write live in
@@ -1499,20 +1688,16 @@ fn edit(project: &str, args: EditArgs) -> Result<()> {
     // Zero-flag invocation opens the issue in `$EDITOR`. Any field flag (or a
     // piped body) switches to non-interactive mode.
     if !edit_has_field_flags(&args, &stdin_body) {
-        // Only the file backend has a file to open. Any other backend's issue
-        // lives on its tracker, so the editor works on a local copy of it.
         let backend = shelbi_state::load_project(project)
             .map_err(|e| anyhow!(e))?
             .issue_tracker
             .backend;
-        if backend != IssueTrackerBackend::FileSystem {
-            return super::issue_editor::edit_on_tracker(project, &args.id, args.reason);
-        }
-        let path = shelbi_state::task_path(project, &args.id).map_err(|e| anyhow!(e))?;
-        if !path.exists() {
-            bail!("issue `{}` not found", args.id);
-        }
-        return super::launch_editor(&path);
+        return match edit_target(project, &args.id, backend)? {
+            EditTarget::File(path) => super::launch_editor(&path),
+            EditTarget::Tracker => {
+                super::issue_editor::edit_on_tracker(project, &args.id, args.reason)
+            }
+        };
     }
     if args.prefers_machine.is_some() && args.no_prefers_machine {
         bail!("--prefers-machine and --no-prefers-machine are mutually exclusive");
@@ -1588,6 +1773,13 @@ fn rm(project: &str, id: &str) -> Result<()> {
     mutate_client::run_mutation(project, id, MutationKind::Delete)
 }
 
+/// `shelbi issue track` / `untrack`: through the daemon, the same move the
+/// board's Move to Linear / Make local sends ([`shelbi_orchestrator::mutate`]'s
+/// `move-home`).
+fn move_home(project: &str, id: &str, to: IssueHomeTarget) -> Result<()> {
+    mutate_client::run_mutation(project, id, MutationKind::MoveHome { to })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1646,6 +1838,8 @@ mod tests {
             workflow: None,
             branch: None,
             top: false,
+            local: false,
+            tracked: false,
         }
     }
 
@@ -1685,18 +1879,22 @@ mod tests {
         }
 
         // Workflow filter alone — should not error.
-        list("p", None, false, Some("research")).unwrap();
-        list("p", None, false, Some("default")).unwrap();
-        list("p", None, false, Some("nonexistent")).unwrap();
+        list("p", None, false, Some("research"), ListFormat::Text).unwrap();
+        list("p", None, false, Some("default"), ListFormat::Text).unwrap();
+        list("p", None, false, Some("nonexistent"), ListFormat::Text).unwrap();
 
         // Composes with --column.
-        list("p", Some("todo"), false, Some("research")).unwrap();
-        list("p", Some("backlog"), false, Some("research")).unwrap();
+        list("p", Some("todo"), false, Some("research"), ListFormat::Text).unwrap();
+        list("p", Some("backlog"), false, Some("research"), ListFormat::Text).unwrap();
 
         // Composes with --ready.
-        list("p", None, true, Some("research")).unwrap();
-        list("p", None, true, Some("default")).unwrap();
-        list("p", None, true, Some("nonexistent")).unwrap();
+        list("p", None, true, Some("research"), ListFormat::Text).unwrap();
+        list("p", None, true, Some("default"), ListFormat::Text).unwrap();
+        list("p", None, true, Some("nonexistent"), ListFormat::Text).unwrap();
+
+        // And prints JSON, with or without --ready.
+        list("p", None, false, Some("research"), ListFormat::Json).unwrap();
+        list("p", None, true, None, ListFormat::Json).unwrap();
 
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&home);
@@ -2504,11 +2702,109 @@ workspaces:
 
     // --- occupancy guard: live board, not the dispatch-only snapshot ----------
 
+    fn linear_home(identifier: &str) -> shelbi_state::IssueHome {
+        shelbi_state::IssueHome::Tracker {
+            backend: IssueTrackerBackend::Linear,
+            identifier: Some(identifier.into()),
+            url: Some(format!("https://linear.app/acme/issue/{identifier}")),
+            rank: None,
+        }
+    }
+
+    #[test]
+    fn show_names_a_tracker_issue_by_its_identifier_and_url_and_a_local_one_by_nothing() {
+        let tracked = shelbi_state::IssueFile {
+            home: linear_home("ENG-482"),
+            ..issue_file(task_in(Column::todo(), "tpw"))
+        };
+        assert_eq!(
+            home_line(&tracked).as_deref(),
+            Some("id: tpw  linear: ENG-482  https://linear.app/acme/issue/ENG-482")
+        );
+        assert_eq!(home_line(&issue_file(task_in(Column::todo(), "scratch"))), None);
+    }
+
+    #[test]
+    fn list_json_carries_each_issues_home() {
+        let tracked = shelbi_state::IssueFile {
+            home: linear_home("ENG-482"),
+            ..issue_file(task_in(Column::todo(), "tpw"))
+        };
+        let local = issue_file(Issue {
+            depends_on: vec!["tpw".into()],
+            ..task_in(Column::todo(), "scratch")
+        });
+        let text = render_json_list(
+            &[&tracked, &local],
+            true,
+            |issue| issue.workflow_or_default().to_string(),
+            |issue| !issue.depends_on.is_empty(),
+        )
+        .unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(rows[0]["id"], "tpw");
+        assert_eq!(
+            rows[0]["home"],
+            serde_json::json!({
+                "kind": "tracker",
+                "backend": "linear",
+                "identifier": "ENG-482",
+                "url": "https://linear.app/acme/issue/ENG-482",
+            })
+        );
+        assert_eq!(rows[0]["status"], "todo");
+        assert_eq!(rows[0]["blocked"], false);
+        assert_eq!(rows[1]["home"], serde_json::json!({ "kind": "local" }));
+        assert_eq!(rows[1]["blocked"], true);
+        assert_eq!(rows[1]["depends_on"], serde_json::json!(["tpw"]));
+
+        // A project with no tracker: every issue is local, so no row says so.
+        let text = render_json_list(&[&local], false, |_| "task".into(), |_| false).unwrap();
+        let rows: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(rows[0].get("home").is_none(), "{text}");
+    }
+
+    #[test]
+    fn edit_opens_a_local_issues_file_and_a_tracker_issue_through_a_copy() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        shelbi_state::save_task("p", &task_in(Column::todo(), "scratch"), "").unwrap();
+        let file = shelbi_state::task_path("p", "scratch").unwrap();
+
+        // A tracker project's local issue opens its own file.
+        assert_eq!(
+            edit_target("p", "scratch", IssueTrackerBackend::Linear).unwrap(),
+            EditTarget::File(file.clone())
+        );
+        // Its tracker issues (no file) go through a local copy.
+        assert_eq!(
+            edit_target("p", "eng-1", IssueTrackerBackend::Linear).unwrap(),
+            EditTarget::Tracker
+        );
+        // A filesystem board opens the file, and has no tracker to fall to.
+        assert_eq!(
+            edit_target("p", "scratch", IssueTrackerBackend::FileSystem).unwrap(),
+            EditTarget::File(file)
+        );
+        assert!(edit_target("p", "nope", IssueTrackerBackend::FileSystem).is_err());
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn the_board_column_names_the_tracker_or_local() {
+        assert_eq!(board_label(&linear_home("ENG-482")), "linear");
+        assert_eq!(board_label(&shelbi_state::IssueHome::Local), "local");
+    }
+
     fn issue_file(task: Issue) -> shelbi_state::IssueFile {
         shelbi_state::IssueFile {
             task,
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 

@@ -109,6 +109,8 @@ pub use fake::{
     clear_test_linear_runner, fixture, set_test_linear_runner, test_keychain_value,
     test_runner_installed, FakeLinear, FakeLinearGuard, FakeReply, FAKE_API_KEY,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use fake::install_runner;
 
 #[cfg(test)]
 pub(crate) mod test_home {

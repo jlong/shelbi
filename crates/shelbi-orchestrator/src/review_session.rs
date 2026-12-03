@@ -77,7 +77,8 @@ pub fn content_session_name(project_name: &str, slot: &str, role: ReviewContentR
 
 /// The review slot (workspace name) a review-column task is loaded on, resolved
 /// the same way [`crate::review_ui::review_layout_state`] does: the local
-/// assignment overlay for a remote backend, the card's `assigned_to` otherwise.
+/// assignment overlay for a tracker issue, the card's `assigned_to` for a local
+/// one.
 /// `None` when the task is not a review-column task pinned to a review-tagged
 /// slot — nothing to manage.
 fn resolve_review_slot(project_name: &str, project: &Project, task_id: &str) -> Result<Option<String>> {
@@ -88,7 +89,10 @@ fn resolve_review_slot(project_name: &str, project: &Project, task_id: &str) -> 
     if tf.task.column != Column::review() {
         return Ok(None);
     }
-    let owner = if project.issue_tracker.backend.is_remote() {
+    // By the issue's home: a tracker issue's slot lives in the overlay, a
+    // local issue's (a filesystem board, or one kept off the tracker) in its
+    // frontmatter.
+    let owner = if project.issue_tracker.backend.is_remote() && !tf.home.is_local() {
         shelbi_state::task_assignments(project_name)
             .unwrap_or_default()
             .get(task_id)

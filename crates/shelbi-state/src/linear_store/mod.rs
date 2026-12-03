@@ -307,6 +307,7 @@ impl LinearStore {
                 task,
                 body: issue.description.clone().unwrap_or_default(),
                 tracker_assignees: issue.assignee.iter().map(user_token).collect(),
+                home: linear_home(&issue),
             },
             closed: is_closed_state(&issue.state),
             uuid: issue.id.clone(),
@@ -971,6 +972,16 @@ impl IssueStore for LinearStore {
         self.viewer(&ctx).ok().map(|v| user_token(&v))
     }
 
+    fn is_native_id(&self, id: &str) -> bool {
+        // The team key from the resolved filters (cached in `linear.json`), else
+        // the configured team when it is itself the key.
+        let key = self
+            .ctx()
+            .map(|ctx| ctx.filters.team_key)
+            .unwrap_or_else(|_| self.conn.team.trim().to_string());
+        is_team_number_id(id, &key)
+    }
+
     fn claim(&self, id: &str) -> Result<Vec<String>> {
         let ctx = self.ctx()?;
         let issue = self.require(&ctx, id)?;
@@ -1315,6 +1326,33 @@ fn finish(mut rows: Vec<Row>, assignments: &BTreeMap<String, String>) -> (Vec<Is
         .collect();
     let board = rows.into_iter().map(|r| fold(r.tf, assignments)).collect();
     (board, numbers)
+}
+
+/// Whether `id` is `<team_key>-<number>`, ignoring case: the id Linear's
+/// fallback gives an issue with no Shelbi metadata (its lowercased identifier).
+fn is_team_number_id(id: &str, team_key: &str) -> bool {
+    let key = team_key.trim();
+    if key.is_empty() || id.len() <= key.len() + 1 {
+        return false;
+    }
+    let (Some(head), Some(rest)) = (id.get(..key.len()), id.get(key.len()..)) else {
+        return false;
+    };
+    head.eq_ignore_ascii_case(key)
+        && rest
+            .strip_prefix('-')
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The home of an issue read from Linear: its identifier (`ENG-123`) and page.
+fn linear_home(issue: &LinearIssue) -> crate::IssueHome {
+    let present = |s: &str| (!s.is_empty()).then(|| s.to_string());
+    crate::IssueHome::Tracker {
+        backend: shelbi_core::IssueTrackerBackend::Linear,
+        identifier: present(&issue.identifier),
+        url: present(&issue.url),
+        rank: Some(issue.sort_order),
+    }
 }
 
 fn fold(mut tf: IssueFile, assignments: &BTreeMap<String, String>) -> IssueFile {

@@ -17,6 +17,14 @@
 //! closed** ([`OwnershipGate::FailClosed`]): starting an issue we can't prove is
 //! the user's is the one outcome this exists to prevent. Never fail open.
 //!
+//! On a tracker project some issues can stay **local** (`IssueHome::Local`,
+//! plan `Plans/tracker-per-workflow.md` D13): they live in Shelbi's own
+//! `tasks/` files, not on the shared tracker, so nobody else can be working on
+//! them and they are always the user's. A decision about one issue therefore
+//! takes the project's gate narrowed to that issue ([`OwnershipGate::for_issue`]):
+//! [`OwnershipGate::Unrestricted`] for a local issue, the login gate for a
+//! tracker one.
+//!
 //! A human can claim an issue explicitly with `shelbi issue start <id> --take`
 //! ([`ensure_owned_for_dispatch`] with `take`), which assigns it to them on the
 //! tracker first. The orchestrator never passes that override on its own.
@@ -105,7 +113,22 @@ fn at_logins(logins: &[String]) -> String {
         .join(", ")
 }
 
+/// The gate a local issue answers to, whatever the project's gate is.
+static UNRESTRICTED: OwnershipGate = OwnershipGate::Unrestricted;
+
 impl OwnershipGate {
+    /// This (project) gate narrowed to one issue: [`OwnershipGate::Unrestricted`]
+    /// for a local issue (it lives on Shelbi's own board, so it is always the
+    /// user's), this gate unchanged for an issue that lives in the tracker.
+    /// Every per-issue ownership decision goes through it (plan D13).
+    pub fn for_issue(&self, tf: &IssueFile) -> &OwnershipGate {
+        if tf.home.is_local() {
+            &UNRESTRICTED
+        } else {
+            self
+        }
+    }
+
     /// Whether an issue carrying these tracker assignees passes the gate.
     pub fn allows(&self, tracker_assignees: &[String]) -> bool {
         match self {
@@ -303,7 +326,8 @@ pub enum Claim {
 }
 
 /// The one ownership check every dispatch path runs before starting `tf`:
-/// `Ok` when the issue is the user's (or the board has no ownership); with
+/// `Ok` when the issue is the user's (or it has no ownership: a filesystem
+/// board, or a local issue on a tracker project); with
 /// `take`, an issue that isn't yet is first assigned to the user on the
 /// tracker. `Err` is the user-facing refusal. Only an explicit human request
 /// passes `take`; automatic dispatch never does. With the project's
@@ -316,6 +340,11 @@ pub fn ensure_owned_for_dispatch(
     tf: &IssueFile,
     take: bool,
 ) -> std::result::Result<Claim, String> {
+    if tf.home.is_local() {
+        // A local issue has no tracker-side owner: it is always the user's,
+        // and there is no tracker login to resolve for it.
+        return Ok(Claim::NotNeeded);
+    }
     let gate = dispatch_gate(cfg, store);
     match &gate {
         OwnershipGate::Unrestricted => return Ok(Claim::NotNeeded),
@@ -356,7 +385,9 @@ pub fn ensure_owned_for_dispatch(
 /// A warning when an issue Shelbi just created on a remote tracker did not end
 /// up assigned to the user (the login was unresolved, or the tracker dropped
 /// the assignee), so the create still lands but the user learns why it won't
-/// be dispatched. `None` when it is theirs, or the board has no ownership.
+/// be dispatched. `None` when it is theirs, or the board has no ownership. Only
+/// for an issue created in the tracker: one a tracker project created local
+/// has no tracker owner, so its caller doesn't ask.
 pub fn creation_warning(
     cfg: &IssueTrackerConfig,
     store: &dyn IssueStore,
@@ -384,8 +415,11 @@ pub fn creation_warning(
 
 /// The `owner=` token for task `task_id`'s event lines, read with no API call
 /// from the board index (its assignees and the viewer login). `None` on a
-/// filesystem board, or when the open index doesn't carry the issue (a terminal
-/// card, or one created since the last tick), so the token is simply omitted.
+/// filesystem board, for a local issue on a tracker project (it lives in
+/// `tasks/`, not the tracker's index, and is always the user's: the template
+/// reads a line with no `owner=` that way), or when the open index doesn't
+/// carry the issue (a terminal card, or one created since the last tick), so
+/// the token is simply omitted.
 ///
 /// An unassigned issue that starting would claim (the project's
 /// `assigned_only` rule is off) gets a second token, `owner=unassigned
@@ -394,6 +428,11 @@ pub fn creation_warning(
 pub fn event_owner_token(project: &str, task_id: &str) -> Option<String> {
     let cfg = crate::load_project(project).ok()?.issue_tracker;
     if !cfg.backend.is_remote() {
+        return None;
+    }
+    // A local issue lives on disk, never in the tracker's index; an id both
+    // halves hold is the local one's (plan D8).
+    if crate::issue_is_local(project, task_id) {
         return None;
     }
     let tf = crate::indexed_issue(project, &cfg, task_id)?;
@@ -518,6 +557,60 @@ mod tests {
         // The filesystem board is unrestricted whatever the rules.
         assert!(OwnershipGate::Unrestricted.startable(&on, &logins(&["alice"])));
         assert!(!OwnershipGate::Unrestricted.claims_on_start(&off, &[]), "no login, no claim");
+    }
+
+    fn issue_at(id: &str, home: crate::IssueHome, assignees: &[&str]) -> IssueFile {
+        let task: shelbi_core::Issue = yaml_serde::from_str(&format!(
+            "id: {id}\ntitle: {id}\ncolumn: todo\npriority: 0\n\
+             created_at: 2026-01-01T00:00:00Z\nupdated_at: 2026-01-01T00:00:00Z\n"
+        ))
+        .unwrap();
+        IssueFile { task, body: String::new(), tracker_assignees: logins(assignees), home }
+    }
+
+    fn linear_home() -> crate::IssueHome {
+        crate::IssueHome::Tracker {
+            backend: IssueTrackerBackend::Linear,
+            identifier: Some("ENG-1".into()),
+            url: None,
+            rank: None,
+        }
+    }
+
+    #[test]
+    fn a_local_issue_answers_to_no_gate_and_a_tracker_issue_to_the_projects() {
+        let gate = OwnershipGate::RequireAssignee("octocat".into());
+        let local = issue_at("scratch", crate::IssueHome::Local, &[]);
+        let theirs = issue_at("eng-1", linear_home(), &["alice"]);
+        assert_eq!(*gate.for_issue(&local), OwnershipGate::Unrestricted);
+        assert_eq!(gate.for_issue(&local).owner(&local.tracker_assignees), None);
+        assert!(gate.for_issue(&local).startable(&AgentRules::default(), &[]));
+        assert_eq!(*gate.for_issue(&theirs), gate);
+        assert!(!gate.for_issue(&theirs).allows(&theirs.tracker_assignees));
+        // An unresolved login fails tracker issues closed, never local work.
+        assert!(OwnershipGate::FailClosed.for_issue(&local).allows(&[]));
+        assert!(!OwnershipGate::FailClosed.for_issue(&theirs).allows(&theirs.tracker_assignees));
+    }
+
+    /// A local `ready` issue on a Linear project dispatches with "Only work on
+    /// issues assigned to me" on, without resolving a login; an unassigned
+    /// Linear issue beside it is refused.
+    #[test]
+    fn dispatch_lets_a_local_issue_through_with_assigned_only_on() {
+        let cfg = IssueTrackerConfig {
+            backend: IssueTrackerBackend::Linear,
+            linear: Some(shelbi_core::LinearConnection::for_team("ENG")),
+            agent_rules: AgentRules::default(),
+            ..Default::default()
+        };
+        assert!(cfg.agent_rules.assigned_only);
+        // A store that knows no login: the tracker gate fails closed.
+        let store = crate::FileSystemStore::local_half("p");
+        let local = issue_at("scratch", crate::IssueHome::Local, &[]);
+        assert_eq!(ensure_owned_for_dispatch(&cfg, &store, &local, false), Ok(Claim::NotNeeded));
+        let tracked = issue_at("eng-1", linear_home(), &[]);
+        let refused = ensure_owned_for_dispatch(&cfg, &store, &tracked, false).unwrap_err();
+        assert!(refused.contains("not assigned to anyone"), "{refused}");
     }
 
     #[test]

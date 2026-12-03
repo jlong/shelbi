@@ -36,6 +36,7 @@ fn read(status: &str, secs: i64, title: &str, body: &str) -> IssueFile {
         },
         body: body.into(),
         tracker_assignees: Vec::new(),
+        home: shelbi_state::IssueHome::Local,
     }
 }
 

@@ -707,7 +707,34 @@ impl std::fmt::Display for IssueSearchError {
 /// `searchIssues` scoped by the project's filters
 /// ([`crate::LinearStore::search_issues`]). Never touches the process board
 /// cache; [`IssueSearchError::Unsupported`] for a tracker with no remote search.
+///
+/// The issues a tracker project keeps on Shelbi's own board are matched in
+/// process ([`crate::issue_matches_search`]) and lead the first page, counted
+/// in its total; a tracker copy of a local id is dropped (plan D8).
 pub fn search_issues(
+    project: &str,
+    query: &str,
+    page: u32,
+) -> std::result::Result<IssueSearchPage, IssueSearchError> {
+    let mut found = search_tracker(project, query, page)?;
+    if page <= 1 {
+        let local = crate::split_store::search_local_issues(project, query)
+            .map_err(|e| IssueSearchError::Failed(e.to_string()))?;
+        if !local.is_empty() {
+            let ids: std::collections::HashSet<&str> =
+                local.iter().map(|tf| tf.task.id.as_str()).collect();
+            let before = found.issues.len();
+            found.issues.retain(|tf| !ids.contains(tf.task.id.as_str()));
+            let dropped = (before - found.issues.len()) as u64;
+            found.total_count = found.total_count.saturating_sub(dropped) + local.len() as u64;
+            found.issues.splice(0..0, local);
+        }
+    }
+    Ok(found)
+}
+
+/// The tracker half of [`search_issues`].
+fn search_tracker(
     project: &str,
     query: &str,
     page: u32,
@@ -1272,6 +1299,7 @@ impl IssueStore for GitHubStore {
             // straight off the POST response so the published card is Zen-eligible
             // immediately rather than waiting for the next board refresh.
             tracker_assignees: created.assignees.iter().map(|u| u.login.clone()).collect(),
+            home: github_home(&self.repo, created.number),
         };
         // GitHub silently drops an assignee the account may not assign (no push
         // access), so the create lands unassigned: say so rather than leaving the
@@ -1295,6 +1323,12 @@ impl IssueStore for GitHubStore {
 
     fn viewer_login(&self) -> Option<String> {
         self.resolve_viewer_login()
+    }
+
+    fn is_native_id(&self, id: &str) -> bool {
+        // An issue with no Shelbi metadata and no `shelbi:id/*` label reads as
+        // its bare number.
+        !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
     }
 
     fn claim(&self, id: &str) -> Result<Vec<String>> {
@@ -1899,7 +1933,7 @@ impl GitHubStore {
     /// closed one.
     fn to_issue_file(&self, gh: GhIssue) -> IssueFile {
         let column = gh.column(|| self.initial_status_column(&gh));
-        gh.into_issue_file(column)
+        gh.into_issue_file(column, &self.repo)
     }
 
     /// Resolve a shelbi id to the raw GitHub issue (number + fields), or `None`.
@@ -4077,6 +4111,19 @@ fn sort_board(issues: &mut [IssueFile]) {
     });
 }
 
+/// The home of an issue read from `repo`: GitHub, `#<number>`, and its page.
+/// The store reads one repo on github.com (the same link its duplicate-label
+/// error gives), so the url is built rather than read: the GraphQL board query
+/// carries no url, and building it keeps every read path's home identical.
+fn github_home(repo: &str, number: i64) -> crate::IssueHome {
+    crate::IssueHome::Tracker {
+        backend: shelbi_core::IssueTrackerBackend::Github,
+        identifier: Some(format!("#{number}")),
+        url: Some(format!("https://github.com/{repo}/issues/{number}")),
+        rank: None,
+    }
+}
+
 /// Fold the current local assignment overlay onto one issue — the workspace
 /// that owns it, or `None`. Shared by the cold and incremental board reads so
 /// ownership is refreshed every tick regardless of GitHub `updatedAt`.
@@ -4984,8 +5031,9 @@ impl GhIssue {
     /// interpreted `column` is supplied by the caller (via
     /// [`GitHubStore::to_issue_file`]) so an unlabeled-open issue's initial
     /// status is resolved with project context rather than hardcoded here.
-    fn into_issue_file(self, column: Column) -> IssueFile {
+    fn into_issue_file(self, column: Column, repo: &str) -> IssueFile {
         let (prose, meta) = self.split_meta_or_warn();
+        let home = github_home(repo, self.number);
         let id = self.resolve_id(&meta);
         // GitHub's native assignee logins — the read-only ownership signal the Zen
         // scan gates on. Distinct from `Issue::assigned_to` (local workspace
@@ -5016,6 +5064,7 @@ impl GhIssue {
             task,
             body: prose,
             tracker_assignees,
+            home,
         }
     }
 }
@@ -5531,90 +5580,10 @@ fn strip_code_fence(inner: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    /// Reshape one canned REST issue object (the first non-blank JSONL line, or
-    /// `""` for "no issue") into the GraphQL response the reworked `get` /
-    /// `fetch` / `search` path expects, dispatching on the query name in `args`.
-    /// This lets the existing REST-shaped fake runners keep driving `get` now
-    /// that it resolves through GraphQL: a `search` gets the issue's number, a
-    /// single or aliased `Issue` gets the mapped node.
-    fn rest_to_graphql(args: &[&str], rest_issue: &str) -> String {
-        let joined = args.join(" ");
-        let first = rest_issue
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .trim();
-        let value: Option<serde_json::Value> =
-            serde_json::from_str(first).ok().filter(serde_json::Value::is_object);
-        if joined.contains("IdSearch") {
-            let number = value
-                .as_ref()
-                .and_then(|v| v.get("number"))
-                .and_then(serde_json::Value::as_i64);
-            return match number {
-                Some(n) => format!(
-                    r#"{{"data":{{"rateLimit":{{"remaining":4999}},"search":{{"nodes":[{{"number":{n}}}]}}}}}}"#
-                ),
-                None => r#"{"data":{"rateLimit":{"remaining":4999},"search":{"nodes":[]}}}"#
-                    .to_string(),
-            };
-        }
-        let node = value.as_ref().map(rest_issue_to_gql_node);
-        if joined.contains("IssuesByNumber") {
-            return match node {
-                Some(n) => format!(
-                    r#"{{"data":{{"rateLimit":{{"remaining":4999}},"repository":{{"i0":{n}}}}}}}"#
-                ),
-                None => r#"{"data":{"rateLimit":{"remaining":4999},"repository":{}}}"#.to_string(),
-            };
-        }
-        match node {
-            Some(n) => format!(
-                r#"{{"data":{{"rateLimit":{{"remaining":4999}},"repository":{{"issue":{n}}}}}}}"#
-            ),
-            None => r#"{"data":{"rateLimit":{"remaining":4999},"repository":{"issue":null}}}"#
-                .to_string(),
-        }
-    }
-
-    /// Map a REST issue object onto the GraphQL node shape [`GhIssueNode`] parses
-    /// (camelCase keys, `labels { nodes { name } }`, upper-cased `state`).
-    fn rest_issue_to_gql_node(v: &serde_json::Value) -> String {
-        let label_nodes: Vec<serde_json::Value> = v
-            .get("labels")
-            .and_then(|l| l.as_array())
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(|l| serde_json::json!({ "name": l.get("name").cloned().unwrap_or(serde_json::Value::Null) }))
-            .collect();
-        // Map the REST `assignees: [{login}]` array onto the GraphQL
-        // `assignees { nodes { login } }` shape so the GraphQL board path carries
-        // tracker assignees through in tests exactly as the live reader does.
-        let assignee_nodes: Vec<serde_json::Value> = v
-            .get("assignees")
-            .and_then(|a| a.as_array())
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(|a| serde_json::json!({ "login": a.get("login").cloned().unwrap_or(serde_json::Value::Null) }))
-            .collect();
-        serde_json::json!({
-            "number": v.get("number").cloned().unwrap_or(serde_json::json!(0)),
-            "title": v.get("title").cloned().unwrap_or(serde_json::json!("")),
-            "state": v.get("state").and_then(|s| s.as_str()).unwrap_or("open").to_uppercase(),
-            "stateReason": v.get("state_reason").cloned().unwrap_or(serde_json::Value::Null),
-            "createdAt": v.get("created_at").cloned().unwrap_or(serde_json::json!("2026-01-01T00:00:00Z")),
-            "updatedAt": v.get("updated_at").cloned().unwrap_or(serde_json::json!("2026-01-01T00:00:00Z")),
-            "body": v.get("body").cloned().unwrap_or(serde_json::json!("")),
-            "assignees": { "nodes": assignee_nodes },
-            "labels": { "nodes": label_nodes },
-        })
-        .to_string()
-    }
+    pub(crate) use crate::tracker_sim::github::rest_to_graphql;
 
     /// Build a store whose `gh` runner dispatches on the endpoint path in the
     /// args, returning canned JSONL. `issues_json` answers the issues endpoint;
@@ -5903,6 +5872,48 @@ mod tests {
         let list_calls = issues_list_calls(&calls);
         assert_eq!(list_calls.len(), 1);
         assert!(list_calls[0].contains("state=all"), "{}", list_calls[0]);
+    }
+
+    /// The home every GitHub read stamps on `owner/repo#<n>`.
+    fn gh_home(n: i64) -> crate::IssueHome {
+        crate::IssueHome::Tracker {
+            backend: shelbi_core::IssueTrackerBackend::Github,
+            identifier: Some(format!("#{n}")),
+            url: Some(format!("https://github.com/owner/repo/issues/{n}")),
+            rank: None,
+        }
+    }
+
+    #[test]
+    fn every_read_path_says_the_issue_lives_on_github_with_its_number_and_url() {
+        let _home = HomeGuard::new("home-every-read");
+        let issues = r#"{"number":7,"title":"T","body":"","state":"open","labels":[{"name":"shelbi:id/t"},{"name":"shelbi:status/todo"}],"created_at":"2026-08-01T00:00:00Z","updated_at":"2026-08-02T00:00:00Z"}"#;
+        let store = store_with(issues, "");
+        let reads: Vec<(&str, Vec<IssueFile>)> = vec![
+            ("list", store.list().unwrap()),
+            ("list_open", store.list_open().unwrap()),
+            ("list_in_status", store.list_in_status(&Column::todo()).unwrap()),
+            ("list_state", store.list_state().unwrap().into_issues()),
+            ("get", store.get("t").unwrap().into_iter().collect()),
+            ("fetch_many", store.fetch_many(&["t"]).unwrap()),
+            ("fetch_many_partial", store.fetch_many_partial(&["t"]).unwrap().0),
+        ];
+        for (path, read) in reads {
+            assert_eq!(read.len(), 1, "{path}");
+            assert_eq!(read[0].home, gh_home(7), "{path}");
+        }
+
+        let older = Cursor::at("2026-08-01T12:00:00Z".parse::<DateTime<Utc>>().unwrap());
+        let (changes, _) = store.poll_changes(&older).unwrap();
+        let upserted: Vec<&IssueFile> = changes
+            .iter()
+            .filter_map(|c| match c {
+                IssueChange::Upserted(tf) => Some(&**tf),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(upserted.len(), 1);
+        assert_eq!(upserted[0].home, gh_home(7), "poll_changes");
     }
 
     #[test]
@@ -6691,6 +6702,11 @@ mod tests {
         assert_eq!(token("nobody").as_deref(), Some("unassigned"));
         // An issue the open index doesn't carry gets no token.
         assert_eq!(token("missing"), None);
+        // Nor does a local issue (kept off the tracker): it is always the
+        // user's, which a line with no `owner=` already says.
+        std::fs::create_dir_all(crate::project_dir("gp").unwrap()).unwrap();
+        crate::save_task("gp", &idx_issue("scratch", "todo", "2026-01-01T00:00:00Z").task, "").unwrap();
+        assert_eq!(token("scratch"), None);
 
         // With "Only work on issues assigned to me" off, an unassigned line
         // says starting it claims it; `owner=` itself is unchanged.
@@ -9454,6 +9470,7 @@ mod tests {
             task,
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: crate::IssueHome::Local,
         }
     }
 
@@ -9479,6 +9496,8 @@ mod tests {
         assert_eq!(read.board[1].task.workflow.as_deref(), Some("app"));
         assert_eq!(read.board[1].task.priority, 2);
         assert_eq!(read.board[1].body, "Prose here.");
+        assert_eq!(read.board[0].home, gh_home(3), "the board index knows each home");
+        assert_eq!(read.board[1].home, gh_home(7));
         // createdAt is carried, not collapsed onto updatedAt.
         assert_ne!(
             read.board[1].task.created_at,
@@ -10028,6 +10047,8 @@ mod tests {
         assert_eq!(page.issues[0].task.id, "shipped");
         assert_eq!(page.issues[0].task.column, Column::done());
         assert_eq!(page.issues[1].task.column, Column::canceled());
+        assert_eq!(page.issues[0].home, gh_home(40), "closed history knows its home");
+        assert_eq!(page.issues[1].home, gh_home(39));
         // A next page is offered.
         assert_eq!(page.next_cursor.as_deref(), Some("PAGE2"));
         assert_eq!(page.remaining, Some(4999));
@@ -10142,13 +10163,13 @@ mod tests {
     /// overlay reads land in a temp dir, never the real `~/.shelbi`) that also
     /// resets the process-global issue caches. Holds the crate test lock because
     /// `set_var` and the caches are process-global.
-    struct HomeGuard {
+    pub(crate) struct HomeGuard {
         _lock: std::sync::MutexGuard<'static, ()>,
         prev: Option<String>,
         home: std::path::PathBuf,
     }
     impl HomeGuard {
-        fn new(tag: &str) -> Self {
+        pub(crate) fn new(tag: &str) -> Self {
             let lock = crate::test_lock::LOCK
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
@@ -10326,6 +10347,7 @@ mod tests {
             task,
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: crate::IssueHome::Local,
         }
     }
 
@@ -10387,6 +10409,7 @@ mod tests {
 
         let tf = store.fetch(7).unwrap().expect("issue exists");
         assert_eq!(tf.task.id, "foo");
+        assert_eq!(tf.home, gh_home(7));
         assert_eq!(tf.task.column, Column::in_progress());
         assert_eq!(tf.body, "Fresh body");
         let rest = rest_calls(&calls);
@@ -11364,6 +11387,9 @@ mod tests {
         assert_eq!(store.cached_number("newcard"), Some(99));
         let idx = crate::board_index::read_board_index("test-project").expect("index present");
         assert_eq!(idx.numbers.get("newcard"), Some(&99));
+        // The card published from the create knows its home.
+        let published = idx.board.iter().find(|tf| tf.task.id == "newcard").expect("published");
+        assert_eq!(published.home, gh_home(99));
 
         // Resolving the id now takes the create number — no GraphQL search.
         assert_eq!(store.resolve_number("newcard").unwrap(), Some(99));

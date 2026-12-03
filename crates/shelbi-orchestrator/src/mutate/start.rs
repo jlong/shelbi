@@ -196,7 +196,7 @@ pub(crate) fn start(
         None => recheck()?,
         Some(own) => {
             let actual = super::current_state(project, id)?;
-            if super::is_stale_change(project, &own, &actual) {
+            if super::is_stale_change(project, id, &own, &actual) {
                 return Err(MutateError::Stale { expected: own, actual });
             }
         }

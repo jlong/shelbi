@@ -544,7 +544,8 @@ pub fn place(kind: &CommandKind) -> Placement {
         | CommandKind::AddIssue { .. }
         | CommandKind::PrioritizeIssue { .. }
         | CommandKind::SetIssueWorkflow { .. }
-        | CommandKind::DeleteIssue { .. } => Placement::Board,
+        | CommandKind::DeleteIssue { .. }
+        | CommandKind::MoveIssueHome { .. } => Placement::Board,
         CommandKind::OpenIssue { .. } | CommandKind::OpenChangelogEntry { .. } | CommandKind::OpenDoc { .. } => {
             Placement::Search
         }
