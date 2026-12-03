@@ -360,7 +360,7 @@ mod monitor {
 /// lives in the [`monitor`] module.
 mod imp {
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
+    use std::process::Command;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use std::time::{Duration, Instant};
@@ -452,11 +452,10 @@ mod imp {
         mut cmd: Command,
         settle: Duration,
     ) -> std::result::Result<(), String> {
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        // Its own session (setsid; a detached process group on Windows).
-        let mut child = shelbi_core::platform::spawn_detached(&mut cmd).map_err(|e| format!("spawn failed: {e}"))?;
+        // Null stdio; its own session (setsid; a detached process group on Windows).
+        let how = shelbi_core::platform::Detached::new();
+        let mut child = shelbi_core::platform::spawn_detached(&mut cmd, how)
+            .map_err(|e| format!("spawn failed: {e}"))?;
         let deadline = Instant::now() + settle;
         while Instant::now() < deadline {
             if let Ok(Some(status)) = child.try_wait() {

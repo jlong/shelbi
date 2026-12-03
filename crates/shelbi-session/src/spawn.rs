@@ -113,24 +113,34 @@ pub fn spawn_detached_with_exe(
     // The session process gets the explicit, scrubbed login environment — never
     // the launcher's — with `exe` pinned as its `shelbi` (the launcher may not be
     // `shelbi` itself: the desktop app spawns sessions too).
-    cmd.env_clear();
-    cmd.envs(shelbi_core::session_child_env_for(exe));
+    let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = shelbi_core::session_child_env_for(exe)
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
     // Propagate only Shelbi's own state-root overrides, so the session resolves
     // the same `~/.shelbi` the launcher is operating under (honors `--root` /
     // `$SHELBI_HOME` and keeps tests isolated). Everything else stays scrubbed.
     for key in ["SHELBI_HOME", "SHELBI_ROOT"] {
         if let Some(val) = std::env::var_os(key) {
-            cmd.env(key, val);
+            env.push((key.into(), val));
         }
     }
 
     // `detached_command` already detached it; on Windows the spawn also leaves
-    // the launcher's job object where allowed, so the session outlives a
-    // terminal that kills its job on close.
+    // the launcher's job object where allowed, and a session started from
+    // inside another session's job leaves that job too (see
+    // `platform::spawn_detached`), so the session outlives both.
     #[cfg(unix)]
-    let spawned = cmd.spawn();
+    let spawned = {
+        cmd.env_clear();
+        cmd.envs(env);
+        cmd.spawn()
+    };
     #[cfg(windows)]
-    let spawned = shelbi_core::platform::spawn_detached(&mut cmd);
+    let spawned = {
+        let how = shelbi_core::platform::Detached::new().env(env);
+        shelbi_core::platform::spawn_detached(&mut cmd, how)
+    };
     let child = spawned.with_context(|| format!("spawning detached session {}", paths.id))?;
     Ok(SpawnedSession::from(&paths, child.id()))
 }

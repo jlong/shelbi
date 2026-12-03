@@ -109,7 +109,10 @@ pub fn run_job_exec(project: &str, id: &str, argv: &[String]) -> Result<()> {
     }
     let mut env = take_job_env(project, id);
     if let Some(env) = env.as_mut() {
-        for key in TERMINAL_VARS {
+        // The session parent too (Windows): the snapshot's would name
+        // whichever session ran `job run`, not the one this job runs in.
+        let session_parent = cfg!(windows).then_some(shelbi_core::platform::SESSION_PARENT_ENV);
+        for key in TERMINAL_VARS.into_iter().chain(session_parent) {
             match std::env::var(key) {
                 Ok(value) => env.insert(key.to_string(), value),
                 Err(_) => env.remove(key),
@@ -246,6 +249,17 @@ fn run_in_pty(
         .slave
         .spawn_command(cmd)
         .map_err(|e| format!("could not start `{program}`: {e}"))?;
+    // The command and everything it starts go in a Job Object this runner
+    // holds, kill-on-close: whether the runner is ended (a cancel) or simply
+    // returns, nothing the command left running outlives it, the way a Unix
+    // PTY's hangup reaches the command's group.
+    #[cfg(windows)]
+    let _job = child.as_raw_handle().and_then(|handle| {
+        shelbi_core::platform::ProcessJob::new()
+            .and_then(|job| job.assign(handle).map(|()| job))
+            .map_err(|e| tracing::warn!(error = %e, "job command not in a job object"))
+            .ok()
+    });
     // Only the command holds the terminal now, so it closes when the command
     // (and anything it left running on it) is gone.
     drop(pair.slave);

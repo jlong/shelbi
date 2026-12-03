@@ -32,7 +32,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Base interval between daemon-liveness checks. A crashed daemon is back within
@@ -154,18 +154,13 @@ fn is_executable_file(path: &Path) -> bool {
 /// session can't reach it mid-flight.
 fn start_daemon(exe: &Path) {
     let mut cmd = Command::new(exe);
-    cmd.arg("__ensure-daemon")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    cmd.env_clear();
-    for (k, v) in daemon_spawn_env() {
-        cmd.env(k, v);
-    }
+    cmd.arg("__ensure-daemon");
+    // Null stdio; exactly this environment.
+    let how = shelbi_core::platform::Detached::new().env(daemon_spawn_env());
     // `setsid` before exec on Unix (its error ignored: a freshly forked child is
     // never already a group leader); a new process group with no console on
     // Windows, out of the launcher's job object where the job allows it.
-    let _ = shelbi_core::platform::spawn_detached(&mut cmd);
+    let _ = shelbi_core::platform::spawn_detached(&mut cmd, how);
 }
 
 /// The explicit environment handed to the `__ensure-daemon` helper: the captured
