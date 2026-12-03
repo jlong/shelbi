@@ -2176,8 +2176,11 @@ zen:
         std::fs::write(home.join("projects/demo.yaml"), "repo: /tmp/demo\n").unwrap();
         let orch_dir = home.join("projects/demo/agents/orchestrator");
         std::fs::create_dir_all(&orch_dir).unwrap();
+        // Built from the template as it stood before the local-issue guidance,
+        // which is what this heal still produces.
+        let pre_local = crate::commands::config_upgrade::pre_local_issues_template();
         let legacy = crate::commands::config_upgrade::TRACKER_OWNERSHIP_REWRITES.iter().fold(
-            shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS.to_string(),
+            pre_local.clone(),
             |acc, (legacy, new)| acc.replacen(new, legacy, 1),
         );
         let path = orch_dir.join("instructions.md");
@@ -2196,7 +2199,7 @@ zen:
             "nothing applied: {applied:?}",
         );
         let healed = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(healed, shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS);
+        assert_eq!(healed, pre_local);
 
         let log = std::fs::read_to_string(shelbi_state::events_log_path().unwrap())
             .unwrap_or_default();

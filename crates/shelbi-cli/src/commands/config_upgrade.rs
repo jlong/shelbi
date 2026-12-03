@@ -444,6 +444,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         sniff_orchestrator_body_title_heading(entry, &text, out);
         sniff_tracker_ownership_dispatch(entry, &text, out);
         sniff_claim_on_start_dispatch(entry, &text, out);
+        sniff_orchestrator_local_issues(entry, &text, out);
         sniff_orchestrator_changelog(entry, &text, out);
         sniff_orchestrator_docs(entry, &text, out);
         sniff_orchestrator_changelog_attachments(entry, &text, out);
@@ -1471,6 +1472,134 @@ fn sniff_claim_on_start_dispatch(entry: &InventoryEntry, text: &str, out: &mut V
          the shipped default template.",
         locate_line_containing(text, "to_category=ready"),
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Orchestrator guidance on local issues (a workflow's `tracked` setting, and
+// `issue add --local` / `--tracked`, keep some issues off the tracker)
+
+/// Code for an orchestrator copy that predates local issues on a tracker
+/// project.
+pub(crate) const ORCH_LOCAL_ISSUES_CODE: &str = "ORCH_LOCAL_ISSUES_GUIDANCE_MISSING";
+
+/// What the shipped guidance carries; a copy containing it is current.
+pub(crate) const ORCH_LOCAL_ISSUES_MARKER: &str = "issue add --local";
+
+/// Flag orchestrator instructions that don't know an issue on a tracker
+/// project can stay local. Without the guidance the orchestrator files every
+/// new issue in Linear or GitHub (even scratch work nobody asked to track),
+/// passes `--tracked` to subtasks, and reads a task line with no `owner=` as
+/// a filesystem board only.
+///
+/// The fix spans user-forkable prose (the new-work rule, the ownership
+/// paragraph, the command reference, and `zenmode.md`), so it routes to
+/// [`Classification::NeedsJudgment`]. Only copies that teach `shelbi issue
+/// add` are in scope; a copy carrying the marker never fires, so the sniff is
+/// idempotent.
+fn sniff_orchestrator_local_issues(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    if text.contains(ORCH_LOCAL_ISSUES_MARKER) || !text.contains("shelbi issue add") {
+        return;
+    }
+    out.push(finding(
+        entry,
+        Classification::NeedsJudgment,
+        ORCH_LOCAL_ISSUES_CODE,
+        "orchestrator instructions don't know that an issue on a tracker project can stay \
+         local (a workflow marked `local`, or `shelbi issue add --local`), so every new issue \
+         is filed in Linear or GitHub even when the user never asked to track it, and a task \
+         line with no `owner=` is read as a filesystem board only",
+        "Under `## How to decide`, after the New work request rule, add: when the project has \
+         an issue tracker, file work the user hasn't asked to track there (a quick experiment, \
+         design-lab or scratch work, your own notes) on a workflow `shelbi workflow list` marks \
+         `local`, or with `shelbi issue add --local`; don't create a tracker issue only to have \
+         something to manage; file work the user wants tracked, and anything they named a \
+         tracker issue for, as tracked; when unsure, ask once; a subtask follows the subtask \
+         workflow's own setting, so don't pass `--tracked` to one unless the user asked. In the \
+         ready-dispatch ownership paragraph, say a line with no `owner=` is a local issue (a \
+         filesystem board, or an issue kept off the tracker), and every local issue is yours. \
+         In `## Tool surface`, list `--local` / `--tracked` on `shelbi issue add`, `shelbi \
+         workflow list` (marks each workflow `tracked` or `local`), and `shelbi issue \
+         track|untrack <id>` and `shelbi workflow move-issues <workflow> --to local|tracker` \
+         (only when the user asks); in the `zen scan` entry, say local issues on a tracker \
+         project are always eligible. In `zenmode.md`, add the same sentence after the note \
+         that the scan excludes issues not assigned to you. Mirror the shipped default \
+         templates.",
+        locate_line_containing(text, "shelbi issue add"),
+    ));
+}
+
+/// Each passage the local-issue guidance changed in the shipped
+/// orchestrator template, as `(before, after)`. Reversing them rebuilds
+/// the template as it shipped before local issues, which the older
+/// ownership and `claim=on_start` heals still produce (their legacy
+/// passages are fixed text), and which the local-issue sniffer must flag.
+#[cfg(test)]
+pub(crate) const LOCAL_ISSUES_TEMPLATE_EDITS: [(&str, &str); 4] = [
+    (
+        "  `ready` reaches your feed too. On a remote tracker every task line carries\n  \
+         `owner=`: dispatch only `owner=me`, and silently skip `owner=other:<login>`\n  \
+         (a teammate's) and `owner=unassigned` (`shelbi issue start` refuses them\n  \
+         anyway). The user claims such an issue with `shelbi issue start <id>\n  \
+         --take` or by assigning it on the tracker; never pass `--take` yourself. A\n  \
+         line with no `owner=` is from a filesystem board, where every issue is\n  \
+         yours.\n",
+        "  `ready` reaches your feed too. On a remote tracker every tracked issue's\n  \
+         task line carries `owner=`: dispatch only `owner=me`, and silently skip\n  \
+         `owner=other:<login>` (a teammate's) and `owner=unassigned` (`shelbi issue\n  \
+         start` refuses them anyway). The user claims such an issue with `shelbi\n  \
+         issue start <id> --take` or by assigning it on the tracker; never pass\n  \
+         `--take` yourself. A line with no `owner=` is a local issue (a filesystem\n  \
+         board, or an issue kept off the tracker), and every local issue is yours.\n",
+    ),
+    (
+        "- `shelbi issue add \"Title\"` — create an issue in `backlog` (the default).\n",
+        "- `shelbi issue add \"Title\" [--local|--tracked]` — create an issue in\n  \
+         `backlog` (the default). With an issue tracker connected, the workflow's\n  \
+         setting decides whether a new issue lives in the tracker or stays on\n  \
+         Shelbi's board; `--local` / `--tracked` override it for this one issue.\n  \
+         With no tracker both are accepted and ignored.\n\
+         - `shelbi workflow list` — the project's workflows; with an issue tracker\n  \
+         connected each is marked `tracked` or `local`.\n\
+         - `shelbi issue track <id>` / `shelbi issue untrack <id>` — move one issue\n  \
+         into the tracker, or make it local. `shelbi workflow move-issues\n  \
+         <workflow> --to local|tracker` moves a workflow's open issues. Only when\n  \
+         the user asks.\n",
+    ),
+    (
+        "  don't second-guess ownership. Both `zen scan` and the heartbeat `zen_eligible`\n  \
+         count apply this filter identically.\n",
+        "  don't second-guess ownership. Local issues on a tracker project (kept off the\n  \
+         tracker) are always yours and always eligible. Both `zen scan` and the\n  \
+         heartbeat `zen_eligible` count apply this filter identically.\n",
+    ),
+    (
+        "  auto-promote your own backlog entries.)\n",
+        "  auto-promote your own backlog entries.)\n\n  \
+         **Local or tracked.** When the project has an issue tracker (Linear or\n  \
+         GitHub), decide where each new issue lives. File work the user hasn't\n  \
+         asked to track there (a quick experiment, design-lab or scratch work,\n  \
+         your own notes) on a workflow `shelbi workflow list` marks `local`, or\n  \
+         with `shelbi issue add --local`. Don't create a tracker issue only to have\n  \
+         something to manage: a local issue is on the board and dispatches like\n  \
+         any other. File work the user wants tracked, and anything they named a\n  \
+         tracker issue for, as tracked (a `tracked` workflow, or `--tracked`).\n  \
+         When unsure which they want, ask once. A subtask follows the subtask\n  \
+         workflow's own setting; don't pass `--tracked` to a subtask unless the\n  \
+         user asked for it. Moving an existing issue (`shelbi issue track` /\n  \
+         `untrack`, `shelbi workflow move-issues`) is only on the user's word.\n",
+    ),
+];
+
+/// The shipped orchestrator template as it stood before the local-issue
+/// guidance.
+#[cfg(test)]
+pub(crate) fn pre_local_issues_template() -> String {
+    LOCAL_ISSUES_TEMPLATE_EDITS
+        .iter()
+        .fold(shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS.to_string(), |acc, (before, after)| {
+            assert!(acc.contains(after), "shipped template lacks: {after}");
+            acc.replacen(after, before, 1)
+        })
 }
 
 // ---------------------------------------------------------------------------
@@ -4104,6 +4233,12 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
              user-owned), so the release-marker guidance can't be merged in mechanically without \
              risking local edits; the orchestrator refreshes its own copy instead."
         }
+        ORCH_LOCAL_ISSUES_CODE => {
+            "These are prose instructions a project may have forked and customized (the \
+             new-work rule, the ownership paragraph, the command reference and `zenmode.md`), so \
+             the local-issue guidance can't be merged in mechanically without risking local \
+             edits; the orchestrator refreshes its own copy instead."
+        }
         ORCH_JOB_ESTIMATE_CODE => {
             "These are prose instructions a project may have forked and customized, so the job \
              estimate guidance and the job `overdue` reaction rule can't be merged in \
@@ -5980,6 +6115,59 @@ My own rule: keep bodies short.
         );
     }
 
+    // ---- orchestrator local-issue guidance -------------------------------
+
+    #[test]
+    fn local_issues_sniffer_fires_on_the_old_template_and_not_the_new_one() {
+        let old = pre_local_issues_template();
+        assert!(!old.contains(ORCH_LOCAL_ISSUES_MARKER));
+        let mut out = Vec::new();
+        sniff_orchestrator_local_issues(&orch_entry(), &old, &mut out);
+        assert_eq!(codes(&out), vec![ORCH_LOCAL_ISSUES_CODE]);
+        assert_eq!(out[0].classification, Classification::NeedsJudgment);
+        // The finding names every edit, the zenmode sentence included.
+        for needle in [
+            "issue add --local",
+            "--tracked",
+            "a line with no `owner=` is a local issue",
+            "issue \
+             track|untrack",
+            "move-issues",
+            "zenmode.md",
+        ] {
+            let needle = needle.split_whitespace().collect::<Vec<_>>().join(" ");
+            let fix = out[0].proposed_fix.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(fix.contains(&needle), "proposed fix doesn't name {needle:?}: {fix}");
+        }
+        assert_ne!(
+            needs_judgment_rationale(ORCH_LOCAL_ISSUES_CODE),
+            needs_judgment_rationale("NO_SUCH_CODE"),
+            "the code has its own rationale"
+        );
+
+        let shipped = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+        assert!(shipped.contains(ORCH_LOCAL_ISSUES_MARKER));
+        let mut out = Vec::new();
+        sniff_orchestrator_local_issues(&orch_entry(), shipped, &mut out);
+        assert!(out.is_empty(), "{:?}", codes(&out));
+
+        // Out of scope without `shelbi issue add`.
+        let mut out = Vec::new();
+        sniff_orchestrator_local_issues(&orch_entry(), "# Orchestrator\n", &mut out);
+        assert!(out.is_empty());
+    }
+
+    /// The shipped zen mode file carries the matching sentence the finding
+    /// names, so a fresh project's two files agree.
+    #[test]
+    fn shipped_zenmode_says_local_issues_are_always_eligible() {
+        let zen = shelbi_state::DEFAULT_ZENMODE.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            zen.contains("Local issues on a tracker project (issues kept off the tracker) are always yours, so they are always eligible."),
+            "zenmode.md lacks the local-issue sentence"
+        );
+    }
+
     // ---- orchestrator tracker-ownership dispatch rules ------------------
 
     /// The shipped template as it stood before the tracker-ownership rule: each
@@ -5988,7 +6176,7 @@ My own rule: keep bodies short.
     fn legacy_ownership_template() -> String {
         TRACKER_OWNERSHIP_REWRITES
             .iter()
-            .fold(shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS.to_string(), |acc, (legacy, new)| {
+            .fold(pre_local_issues_template(), |acc, (legacy, new)| {
                 acc.replacen(new, legacy, 1)
             })
     }
@@ -6004,7 +6192,7 @@ My own rule: keep bodies short.
 
         // The heal reproduces exactly what Shelbi ships, and is idempotent.
         let healed = apply_tracker_ownership_rewrites(&legacy);
-        assert_eq!(healed, shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS);
+        assert_eq!(healed, pre_local_issues_template());
         let mut again = Vec::new();
         sniff_tracker_ownership_dispatch(&orch_entry(), &healed, &mut again);
         assert!(again.is_empty(), "healed text still trips the sniffer: {:?}", codes(&again));
@@ -6039,7 +6227,7 @@ My own rule: keep bodies short.
     /// the sniffer and the rewrite table can't diverge from what Shelbi ships.
     #[test]
     fn shipped_default_template_carries_the_tracker_ownership_rule() {
-        let shipped = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+        let shipped = &pre_local_issues_template();
         assert!(shipped.contains(TRACKER_OWNERSHIP_MARKER));
         for (legacy, new) in TRACKER_OWNERSHIP_REWRITES {
             assert!(shipped.contains(new), "shipped template lacks: {new}");
@@ -6059,7 +6247,7 @@ My own rule: keep bodies short.
 
     fn legacy_claim_template() -> String {
         let (legacy, new) = CLAIM_ON_START_REWRITE;
-        shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS.replacen(new, legacy, 1)
+        pre_local_issues_template().replacen(new, legacy, 1)
     }
 
     #[test]
@@ -6070,7 +6258,7 @@ My own rule: keep bodies short.
         sniff_claim_on_start_dispatch(&orch_entry(), &legacy, &mut out);
         assert_eq!(codes(&out), vec![CLAIM_ON_START_AUTOHEAL_CODE]);
         let healed = apply_claim_on_start_rewrite(&legacy);
-        assert_eq!(healed, shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS);
+        assert_eq!(healed, pre_local_issues_template());
         let mut again = Vec::new();
         sniff_claim_on_start_dispatch(&orch_entry(), &healed, &mut again);
         assert!(again.is_empty(), "{:?}", codes(&again));
@@ -6085,7 +6273,7 @@ My own rule: keep bodies short.
         sniff_claim_on_start_dispatch(&orch_entry(), &older, &mut out);
         assert_eq!(codes(&out), vec![CLAIM_ON_START_AUTOHEAL_CODE]);
         let healed = apply_claim_on_start_rewrite(&apply_tracker_ownership_rewrites(&older));
-        assert_eq!(healed, shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS);
+        assert_eq!(healed, pre_local_issues_template());
     }
 
     #[test]
@@ -6107,7 +6295,7 @@ My own rule: keep bodies short.
 
     #[test]
     fn shipped_default_template_carries_the_claim_on_start_rule() {
-        let shipped = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+        let shipped = &pre_local_issues_template();
         assert!(shipped.contains(CLAIM_ON_START_REWRITE.1));
         assert!(shipped.contains(shelbi_state::ownership::CLAIM_ON_START), "the token the daemon writes");
         let mut out = Vec::new();
