@@ -439,15 +439,12 @@ pub fn move_issue_with(
         }
     }
 
-    // A task leaving handoff by any other route than a landing (bounced back to
-    // work, canceled) has ended its Zen flow: what the probe pinned no longer
-    // describes it, and the next handoff probes afresh.
-    if moved.is_some()
-        && workflow.status(&to_status).map(|s| s.category) != Some(StatusCategory::Handoff)
-    {
-        if let Err(error) = shelbi_state::zen_flow::forget(project, id) {
-            tracing::warn!(task = id, %error, "Zen flow record not cleared");
-        }
+    // A task leaving handoff (bounced back to work, canceled, landed) or
+    // arriving in it with a new version of its branch has ended its Zen flow:
+    // what the probe pinned no longer describes it, and the next handoff
+    // probes afresh. Only a move between two handoff statuses keeps it.
+    if moved.is_some() && crate::zen_flow::move_ends_flow(&workflow, &from_status, &to_status) {
+        crate::zen_flow::forget_superseded(project, id);
     }
 
     // Non-marker active→handoff move (an orchestrator heartbeat recovery, a

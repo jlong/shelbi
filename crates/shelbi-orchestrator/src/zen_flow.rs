@@ -11,7 +11,7 @@
 //! A flow step that can't update the record only warns, because the record
 //! failing to advance leaves the task short of green, and that refuses.
 
-use shelbi_core::{Error, Host, Issue, Project, Result};
+use shelbi_core::{Error, Host, Issue, Project, Result, StatusCategory, Workflow};
 use shelbi_state::zen_flow::{self, ZenFlowPhase, ZenFlowRecord};
 use shelbi_state::ZenModeState;
 
@@ -133,6 +133,38 @@ pub(crate) fn note_ci_verdict(
 /// The flow for `task_id` is over: it landed, or the task left review.
 pub(crate) fn finish(project: &Project, task_id: &str) {
     if let Err(e) = zen_flow::forget(&project.name, task_id) {
+        tracing::warn!(task = task_id, error = %e, "Zen flow record not cleared");
+    }
+}
+
+/// Whether a move from `from` to `to` ends the task's flow. Every move does
+/// except one between two handoff statuses (`review -> qa`), which keeps the
+/// same branch version under review.
+///
+/// Leaving handoff (a bounce, a cancel, a landing) ends it, since what the
+/// probe pinned no longer describes the task. So does arriving in handoff from
+/// anywhere else: a probe only ever runs on a handoff task, so a record still
+/// here pinned an earlier version of the branch, and the rework that followed
+/// moved the PR's head past the commit CI graded. Kept, it made the next
+/// `merge` refuse a green head ("head moved after CI went green").
+pub(crate) fn move_ends_flow(workflow: &Workflow, from: &str, to: &str) -> bool {
+    let is_handoff = |status: &str| {
+        workflow.status(status).map(|s| s.category) == Some(StatusCategory::Handoff)
+    };
+    !(is_handoff(from) && is_handoff(to))
+}
+
+/// Drop `task_id`'s flow record because the task's branch has a new version
+/// (a ready handoff pushed one) or a move [`move_ends_flow`] says ends the
+/// flow. The next probe starts afresh. A failure only warns, since the push or
+/// move it follows already happened.
+///
+/// A bounce out of review that doesn't go through the board (a review reject,
+/// an agent's transition marker) deliberately keeps the record until that next
+/// handoff: its push asks [`published_integration`] whether origin's tip is the
+/// integration commit Shelbi published, so it can replace it with the fix.
+pub(crate) fn forget_superseded(project_name: &str, task_id: &str) {
+    if let Err(e) = zen_flow::forget(project_name, task_id) {
         tracing::warn!(task = task_id, error = %e, "Zen flow record not cleared");
     }
 }
@@ -270,4 +302,35 @@ fn refusal(task_id: &str, detail: String) -> Error {
         "refusing to land `{task_id}`: {detail}. Nothing was merged. Re-run `shelbi zen probe \
          {task_id}` and restart the pinned PR flow, or merge the PR by hand to override"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_move_between_two_handoff_statuses_keeps_the_flow() {
+        let workflow = Workflow::from_yaml_str(
+            r#"
+name: gated
+statuses:
+  - { id: todo,        name: Todo,        category: ready,   owner: agent, agent: orchestrator }
+  - { id: in-progress, name: In Progress, category: active,  owner: agent, agent: developer }
+  - { id: review,      name: Review,      category: handoff, owner: user }
+  - { id: qa,          name: QA,          category: handoff, owner: user }
+  - { id: done,        name: Done,        category: done,    owner: user }
+"#,
+        )
+        .unwrap();
+
+        // The same branch version stays under review.
+        assert!(!move_ends_flow(&workflow, "review", "qa"));
+        // A bounce, a landing.
+        assert!(move_ends_flow(&workflow, "review", "todo"));
+        assert!(move_ends_flow(&workflow, "qa", "in-progress"));
+        assert!(move_ends_flow(&workflow, "review", "done"));
+        // A new version arrives for review.
+        assert!(move_ends_flow(&workflow, "in-progress", "review"));
+        assert!(move_ends_flow(&workflow, "todo", "qa"));
+    }
 }

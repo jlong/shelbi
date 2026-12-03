@@ -4704,6 +4704,10 @@ esac
         /// Only the Zen flow record (a commit published before `pr-create`
         /// recorded its push).
         FlowRecordOnly,
+        /// Everything `pr-create` writes, plus a flow record that went green:
+        /// the whole pinned flow ran on the first version of the branch before
+        /// the review bounced it (`app-icon`, PR #14).
+        GreenFlow,
     }
 
     /// What `pr-create` publishes for a reviewed head that sits right on the
@@ -4753,12 +4757,13 @@ esac
     /// that head is never a fast-forward of it. With `foreign` a commit nobody
     /// recorded lands on top of the integration commit before the handoff.
     /// Returns (task column after the handoff, origin tip, local fix tip,
-    /// foreign tip, `events.log`).
+    /// foreign tip, `events.log`, whether a Zen flow record outlived the
+    /// handoff).
     fn bounce_after_pr_create(
         provenance: BounceProvenance,
         integration: Integration,
         foreign: bool,
-    ) -> (Column, String, String, Option<String>, String) {
+    ) -> (Column, String, String, Option<String>, String, bool) {
         let (base, origin, worktree) = setup_repo(true);
         let reviewed_head = task_branch_head(&worktree);
         // The first handoff detached the finished worktree.
@@ -4788,27 +4793,33 @@ esac
 
         let log_path = shelbi_state::events_log_path().unwrap();
         let sidecar = crate::workspace::pushed_tip_marker_in(&worktree);
+        let save_flow = |phase| {
+            shelbi_state::zen_flow::save(
+                PROJECT_NAME,
+                &shelbi_state::zen_flow::ZenFlowRecord {
+                    task_id: task().id,
+                    repository: identity.repository.clone(),
+                    repository_id: identity.repository_id.clone(),
+                    base_branch: identity.base_branch.clone(),
+                    base_sha: identity.base_sha.clone(),
+                    integration_sha: Some(identity.integration_sha.clone()),
+                    head_sha: identity.head_sha.clone(),
+                    published_head_sha: identity.head_sha.clone(),
+                    phase,
+                },
+            )
+            .unwrap();
+        };
         match provenance {
             BounceProvenance::AsRecorded => {}
             BounceProvenance::EventsLogOnly => std::fs::remove_file(&sidecar).unwrap(),
             BounceProvenance::FlowRecordOnly => {
                 std::fs::remove_file(&sidecar).unwrap();
                 std::fs::write(&log_path, "").unwrap();
-                shelbi_state::zen_flow::save(
-                    PROJECT_NAME,
-                    &shelbi_state::zen_flow::ZenFlowRecord {
-                        task_id: task().id,
-                        repository: identity.repository.clone(),
-                        repository_id: identity.repository_id.clone(),
-                        base_branch: identity.base_branch.clone(),
-                        base_sha: identity.base_sha.clone(),
-                        integration_sha: Some(identity.integration_sha.clone()),
-                        head_sha: identity.head_sha.clone(),
-                        published_head_sha: identity.head_sha.clone(),
-                        phase: shelbi_state::zen_flow::ZenFlowPhase::Published { pr: 42 },
-                    },
-                )
-                .unwrap();
+                save_flow(shelbi_state::zen_flow::ZenFlowPhase::Published { pr: 42 });
+            }
+            BounceProvenance::GreenFlow => {
+                save_flow(shelbi_state::zen_flow::ZenFlowPhase::CiGreen { pr: 42 });
             }
         }
 
@@ -4854,12 +4865,15 @@ esac
 
         let column = store.get(&bounced.id).unwrap().unwrap().task.column;
         let log = std::fs::read_to_string(&log_path).unwrap_or_default();
-        (column, remote_head(&origin), fix, foreign_tip, log)
+        let flow_left = shelbi_state::zen_flow::load(PROJECT_NAME, &bounced.id)
+            .unwrap()
+            .is_some();
+        (column, remote_head(&origin), fix, foreign_tip, log, flow_left)
     }
 
     fn assert_bounce_hands_off(provenance: BounceProvenance) {
         let _lock = crate::test_lock::acquire();
-        let (column, origin_tip, fix, _, log) =
+        let (column, origin_tip, fix, _, log, flow_left) =
             bounce_after_pr_create(provenance, Integration::Distinct, false);
         assert_eq!(column, Column::review(), "{provenance:?}: the fix must hand off; log: {log}");
         assert_eq!(origin_tip, fix, "{provenance:?}: origin must carry the worker's fix");
@@ -4872,6 +4886,10 @@ esac
         assert!(
             !log.contains(" kind=clarification "),
             "{provenance:?}: no push-blocked question; log: {log}"
+        );
+        assert!(
+            !flow_left,
+            "{provenance:?}: the new handoff ends the earlier version's Zen flow"
         );
     }
 
@@ -4891,9 +4909,18 @@ esac
     }
 
     #[test]
+    fn bounce_after_green_ci_drops_the_stale_pin_at_the_next_handoff() {
+        // `app-icon`: the pinned flow went green on the first version, the
+        // review bounced it, and the fix moved the PR's head. A pin left in
+        // place made the human's Accept refuse a head the hub's CI poller had
+        // already reported green ("head moved after CI went green").
+        assert_bounce_hands_off(BounceProvenance::GreenFlow);
+    }
+
+    #[test]
     fn bounce_after_pr_create_fast_forwards_when_the_integration_is_the_head() {
         let _lock = crate::test_lock::acquire();
-        let (column, origin_tip, fix, _, log) =
+        let (column, origin_tip, fix, _, log, _) =
             bounce_after_pr_create(BounceProvenance::AsRecorded, Integration::SameAsHead, false);
         assert_eq!(column, Column::review(), "the fix must hand off; log: {log}");
         assert_eq!(origin_tip, fix, "origin must carry the worker's fix");
@@ -4937,7 +4964,7 @@ esac
     #[test]
     fn bounce_after_pr_create_still_refuses_a_foreign_commit() {
         let _lock = crate::test_lock::acquire();
-        let (column, origin_tip, fix, foreign, log) =
+        let (column, origin_tip, fix, foreign, log, _) =
             bounce_after_pr_create(BounceProvenance::AsRecorded, Integration::Distinct, true);
         let foreign = foreign.unwrap();
         assert_eq!(column, Column::in_progress(), "a foreign commit must block the handoff");
@@ -7907,6 +7934,25 @@ transitions:
                 "a refusal keeps the record, so the next try refuses too"
             );
             flow.assert_refused("merge", "head moved after CI went green");
+        }
+
+        #[test]
+        fn a_reworked_branch_lands_once_its_new_handoff_drops_the_old_pin() {
+            // The review bounced a green flow and the worker's fix moved the
+            // head. Until the fix hands off, the old pin still refuses.
+            let flow = Flow::new(false);
+            let graded = flow.run_to_green();
+            flow.push_to_origin(TASK_BRANCH);
+            flow.assert_refused("merge", "head moved after CI went green");
+
+            // The handoff of the fix ends the earlier version's flow, so the
+            // Accept that follows merges like any landing Zen hasn't probed.
+            crate::zen_flow::forget_superseded(PROJECT_NAME, &task().id);
+            flow.move_to_done("merge").unwrap().expect("the edge merges");
+
+            let calls = flow.merge_calls();
+            assert_eq!(calls.len(), 1, "{calls:?}");
+            assert!(!calls[0].contains(&graded.integration_sha), "{calls:?}");
         }
 
         #[test]
