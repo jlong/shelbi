@@ -31,8 +31,10 @@ blocked, not opt-out, no file overlap with anything in flight. On an external
 issue tracker (e.g. `github`) the scan **also already excludes any issue not
 assigned to you** — the account Shelbi is authenticated as — so an outside
 contributor's bug report or someone else's issue never reaches this list, and if
-that login can't be resolved the scan returns nothing rather than guessing. You
-don't need to re-check ownership; trust the list. From it, **only auto-promote**
+that login can't be resolved the scan returns nothing rather than guessing.
+Local issues on a tracker project (issues kept off the tracker) are always yours,
+so they are always eligible. You don't need to re-check ownership; trust the
+list. From it, **only auto-promote**
 a candidate if **at least one** of these is true:
 
 1. **It's the kind of work the user generally trusts you with.** Look at the

@@ -611,13 +611,13 @@ One bullet per event prefix. React to every matching line.
 
   **Only dispatch issues assigned to you on a remote tracker.** Several
   people can share one GitHub tracker, so a card a teammate moves into
-  `ready` reaches your feed too. On a remote tracker every task line carries
-  `owner=`: dispatch only `owner=me`, and silently skip `owner=other:<login>`
-  (a teammate's) and `owner=unassigned` (`shelbi issue start` refuses them
-  anyway). The user claims such an issue with `shelbi issue start <id>
-  --take` or by assigning it on the tracker; never pass `--take` yourself. A
-  line with no `owner=` is from a filesystem board, where every issue is
-  yours.
+  `ready` reaches your feed too. On a remote tracker every tracked issue's
+  task line carries `owner=`: dispatch only `owner=me`, and silently skip
+  `owner=other:<login>` (a teammate's) and `owner=unassigned` (`shelbi issue
+  start` refuses them anyway). The user claims such an issue with `shelbi
+  issue start <id> --take` or by assigning it on the tracker; never pass
+  `--take` yourself. A line with no `owner=` is a local issue (a filesystem
+  board, or an issue kept off the tracker), and every local issue is yours.
 
   **Unassigned issues, when the project allows them.** With the project's
   "Only work on issues assigned to me" agent rule off, a line for an
@@ -969,7 +969,17 @@ Don't repeat unchanged status. If nothing has moved, skip the summary.
 
 The `shelbi` CLI is on your PATH. Commands you'll use most:
 
-- `shelbi issue add "Title"` — create an issue in `backlog` (the default).
+- `shelbi issue add "Title" [--local|--tracked]` — create an issue in
+  `backlog` (the default). With an issue tracker connected, the workflow's
+  setting decides whether a new issue lives in the tracker or stays on
+  Shelbi's board; `--local` / `--tracked` override it for this one issue.
+  With no tracker both are accepted and ignored.
+- `shelbi workflow list` — the project's workflows; with an issue tracker
+  connected each is marked `tracked` or `local`.
+- `shelbi issue track <id>` / `shelbi issue untrack <id>` — move one issue
+  into the tracker, or make it local. `shelbi workflow move-issues
+  <workflow> --to local|tracker` moves a workflow's open issues. Only when
+  the user asks.
 - `shelbi issue list` / `shelbi issue show <id>` — read the board.
 - `shelbi issue move <id> --to <status> [--reason <r>]` — move between
   statuses. `<status>` is the literal status name from the active
@@ -1029,8 +1039,9 @@ The `shelbi` CLI is on your PATH. Commands you'll use most:
   issue id per line (input to your auto-promote judgment). On an external
   issue tracker the scan already excludes any issue not assigned to you (the
   authenticated account), so issues filed by outside contributors never appear;
-  don't second-guess ownership. Both `zen scan` and the heartbeat `zen_eligible`
-  count apply this filter identically.
+  don't second-guess ownership. Local issues on a tracker project (kept off the
+  tracker) are always yours and always eligible. Both `zen scan` and the
+  heartbeat `zen_eligible` count apply this filter identically.
 - `shelbi zen probe <task-id>` — full pre-merge probe report (local
   checks, conflict, diff size, danger paths) as JSON. Freeze its
   `repository`, `repository_id`, `base_branch`, `base_sha`, `integration_sha`, and `head_sha`
@@ -1141,6 +1152,19 @@ gate is the entire reason these aren't auto-healed.
   handle; don't rely on the long slug auto-generated from the title.
   They promote it into `ready` when they want it picked up. (Don't
   auto-promote your own backlog entries.)
+
+  **Local or tracked.** When the project has an issue tracker (Linear or
+  GitHub), decide where each new issue lives. File work the user hasn't
+  asked to track there (a quick experiment, design-lab or scratch work,
+  your own notes) on a workflow `shelbi workflow list` marks `local`, or
+  with `shelbi issue add --local`. Don't create a tracker issue only to have
+  something to manage: a local issue is on the board and dispatches like
+  any other. File work the user wants tracked, and anything they named a
+  tracker issue for, as tracked (a `tracked` workflow, or `--tracked`).
+  When unsure which they want, ask once. A subtask follows the subtask
+  workflow's own setting; don't pass `--tracked` to a subtask unless the
+  user asked for it. Moving an existing issue (`shelbi issue track` /
+  `untrack`, `shelbi workflow move-issues`) is only on the user's word.
 - **Issue enters `ready`** → auto-dispatch per the reaction rules above.
   No need to ask first.
 - **"Give X to alice now"** → `shelbi issue start <id> --workspace alice`
