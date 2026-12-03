@@ -70,8 +70,9 @@ pub fn resolve_issue_store(
 }
 
 /// A tracker project's tracker half behind the process cache, without the
-/// local half: for a reader that adds the local issues itself.
-pub(crate) fn cached_tracker_store(
+/// local half: for a reader that adds the local issues itself, or one that is
+/// about the tracker alone (the poller's tracker-change reconcile).
+pub fn cached_tracker_store(
     project: &str,
     cfg: &IssueTrackerConfig,
 ) -> Result<Box<dyn IssueStore>> {

@@ -337,9 +337,11 @@ pub struct Pending {
     /// The daemon acknowledged it; the card stays pending until a read shows
     /// the change (so a read already in flight can't flash the old state).
     pub acked: bool,
-    /// A delete: once acked the card leaves the board, until a read shows it
-    /// gone (or, on a tracker that closes rather than deletes, revised).
-    pub deleting: bool,
+    /// A delete, and what it does to this card (decided when it was sent,
+    /// since the card may be off the board by the time it lands): once acked
+    /// the card leaves the board, until a read shows it gone (or, on a
+    /// tracker that closes rather than deletes, revised).
+    pub deleting: Option<DeleteEffect>,
     /// The acked change this one follows, put back if this one fails, so the
     /// card keeps the state its landed change produced.
     prev: Option<Box<Pending>>,
@@ -639,7 +641,7 @@ impl BoardState {
         let tasks = if self.pending.is_empty() { Vec::new() } else { self.input.tasks() };
         for (id, p) in &self.pending {
             // An acked delete: the card is gone from the board.
-            if p.deleting && p.acked {
+            if p.deleting.is_some() && p.acked {
                 if let Some((c, r)) = self.model.position(id) {
                     self.model.columns[c].cards.remove(r);
                 }
@@ -947,16 +949,18 @@ impl BoardState {
         out
     }
 
-    /// What deleting an issue does on this board's tracker.
-    pub fn delete_effect(&self) -> DeleteEffect {
-        issue_delete::effect(&self.input)
+    /// What deleting issue `id` does: removes a local issue, and on a
+    /// tracker issue whatever its tracker does instead.
+    pub fn delete_effect(&self, id: &str) -> DeleteEffect {
+        issue_delete::effect(&self.input, id)
     }
 
-    /// The More menu's row text for `action`: Delete's says what the
-    /// tracker really does (Close issue… on GitHub).
-    pub fn pane_action_label(&self, action: PaneAction) -> &'static str {
+    /// An action menu's row text for `action` on issue `id`: Delete's says
+    /// what it really does to that issue (Close issue… on a GitHub issue,
+    /// Delete issue… on one kept local).
+    pub fn pane_action_label(&self, id: &str, action: PaneAction) -> &'static str {
         match action {
-            PaneAction::Delete => self.delete_effect().menu_label(),
+            PaneAction::Delete => self.delete_effect(id).menu_label(),
             other => other.label(),
         }
     }
@@ -999,7 +1003,7 @@ impl BoardState {
         let Mode::ConfirmDelete { id } = &self.mode else {
             return None;
         };
-        let effect = self.delete_effect();
+        let effect = self.delete_effect(id);
         let title = self.model.card(id).map_or_else(|| id.clone(), |c| c.title.clone());
         Some(DeleteConfirm {
             id: id.clone(),
@@ -2130,7 +2134,7 @@ impl BoardState {
                 (id.clone(), format!("Moving to the {workflow} workflow…"), None, None)
             }
             CommandKind::DeleteIssue { id } => {
-                (id.clone(), self.delete_effect().progress_label().to_string(), None, None)
+                (id.clone(), self.delete_effect(id).progress_label().to_string(), None, None)
             }
             CommandKind::AddIssue { title, .. } => {
                 if self.pending.contains_key(ADD_KEY) {
@@ -2155,7 +2159,7 @@ impl BoardState {
                         to_workflow: None,
                         renumbers: Vec::new(),
                         acked: false,
-                        deleting: false,
+                        deleting: None,
                         prev: None,
                     },
                 );
@@ -2247,7 +2251,10 @@ impl BoardState {
                 to_workflow,
                 renumbers,
                 acked: false,
-                deleting: matches!(kind, CommandKind::DeleteIssue { .. }),
+                deleting: match kind {
+                    CommandKind::DeleteIssue { id } => Some(self.delete_effect(id)),
+                    _ => None,
+                },
                 prev,
             },
         );
@@ -2311,9 +2318,9 @@ impl BoardState {
         result: Result<Option<ExpectedState>, ExecError>,
     ) -> Vec<Intent> {
         let released = self.release_held(id);
-        let deleting = self.pending.get(id).is_some_and(|p| p.deleting);
+        let deleting = self.pending.get(id).and_then(|p| p.deleting);
         match result {
-            Ok(_) if deleting => {
+            Ok(_) if deleting.is_some() => {
                 // Done: the card leaves the board (the read catches up
                 // later), and the pane on it closes, the board's selection
                 // on its neighbour.
@@ -2328,7 +2335,8 @@ impl BoardState {
                 if self.pane.as_deref() == Some(id) {
                     self.close_pane();
                 }
-                self.status = Some(self.delete_effect().done_line(id));
+                let effect = deleting.unwrap_or_else(|| self.delete_effect(id));
+                self.status = Some(effect.done_line(id));
                 self.rebuild();
             }
             Ok(landed) => {
@@ -2362,8 +2370,8 @@ impl BoardState {
                 };
                 if id == ADD_KEY {
                     self.status = Some(format!("add failed: {message}"));
-                } else if deleting {
-                    self.status = Some(format!("{id}: {}: {message}", self.delete_effect().failed_line()));
+                } else if let Some(effect) = deleting {
+                    self.status = Some(format!("{id}: {}: {message}", effect.failed_line()));
                     self.notices.insert(id.to_string(), message);
                 } else {
                     self.status = Some(format!("{id}: {message}"));
@@ -2804,7 +2812,7 @@ pub(crate) mod tests {
     fn start_is_withheld_from_a_teammates_card_on_a_remote_tracker() {
         // A shared remote tracker: `A` is the user's, `B` a teammate's. `s`
         // starts `A`, but on `B` it shows the `--take` hint instead.
-        let (mut a, mut theirs) = (issue("A", "todo"), issue("B", "todo"));
+        let (mut a, mut theirs) = (on_github(issue("A", "todo")), on_github(issue("B", "todo")));
         a.tracker_assignees = vec!["octocat".into()];
         theirs.tracker_assignees = vec!["alice".into()];
         let mut r = read(vec![a, theirs]);
@@ -3680,7 +3688,7 @@ pub(crate) mod tests {
     fn delete_asks_first_and_cancel_or_esc_leaves_the_issue() {
         let mut b = board(vec![issue("A", "todo"), issue("B", "todo")]);
         b.open_detail("A");
-        assert_eq!(b.pane_action_label(PaneAction::Delete), "Delete issue…");
+        assert_eq!(b.pane_action_label("A", PaneAction::Delete), "Delete issue…");
         assert_eq!(b.pane_action_refusal(PaneAction::Delete), None);
         assert!(ask_delete(&mut b, "A").is_empty(), "nothing is sent yet");
         assert_eq!(b.mode, Mode::ConfirmDelete { id: "A".into() });
@@ -3819,15 +3827,28 @@ pub(crate) mod tests {
         );
     }
 
+    /// `issue(id, status)` living in GitHub.
+    fn on_github(mut tf: IssueFile) -> IssueFile {
+        tf.home = shelbi_state::IssueHome::Tracker {
+            backend: shelbi_core::IssueTrackerBackend::Github,
+            identifier: None,
+            url: None,
+            rank: None,
+        };
+        tf
+    }
+
     #[test]
     fn a_github_board_closes_rather_than_deletes_and_says_so() {
         let mut b = fresh_board();
-        let mut r = read(vec![issue("A", "todo"), issue("B", "todo")]);
+        let mut r = read(vec![on_github(issue("A", "todo")), issue("B", "todo")]);
         r.project.as_mut().unwrap().tracker = shelbi_core::IssueTrackerBackend::Github;
         b.apply_open(r);
         b.apply_closed(None);
         b.open_detail("A");
-        assert_eq!(b.pane_action_label(PaneAction::Delete), "Close issue…");
+        assert_eq!(b.pane_action_label("A", PaneAction::Delete), "Close issue…");
+        // B is kept local: deleting it removes it, as on a filesystem board.
+        assert_eq!(b.pane_action_label("B", PaneAction::Delete), "Delete issue…");
         ask_delete(&mut b, "A");
         let confirm = b.delete_confirm().unwrap();
         assert_eq!(confirm.title, "Close “Issue A”?");
@@ -3841,12 +3862,35 @@ pub(crate) mod tests {
         assert_eq!(b.status.as_deref(), Some("A closed as not planned"));
         assert_eq!(ids_in(&b, "todo"), ["B"]);
         // The read showing it closed (revised) settles it where GitHub has it.
-        let mut closed = issue("A", "done");
+        let mut closed = on_github(issue("A", "done"));
         closed.task.updated_at = chrono::Utc::now();
         let mut r = read(vec![issue("B", "todo"), closed]);
         r.project.as_mut().unwrap().tracker = shelbi_core::IssueTrackerBackend::Github;
         b.apply_open(r);
         assert!(b.pending("A").is_none());
+    }
+
+    #[test]
+    fn a_local_issue_on_a_tracker_board_is_deleted_and_says_so() {
+        let mut b = fresh_board();
+        let mut r = read(vec![on_github(issue("A", "todo")), issue("B", "todo")]);
+        r.project.as_mut().unwrap().tracker = shelbi_core::IssueTrackerBackend::Github;
+        b.apply_open(r);
+        b.apply_closed(None);
+        ask_delete(&mut b, "B");
+        let confirm = b.delete_confirm().unwrap();
+        assert_eq!(confirm.title, "Delete “Issue B”?");
+        assert_eq!(confirm.confirm, "Delete");
+        let kind = CommandKind::DeleteIssue { id: "B".into() };
+        assert_eq!(b.confirm_delete(), vec![Intent::Command(kind.clone())]);
+        assert_eq!(b.begin_mutation(&kind).map(|_| ()), Ok(()));
+        assert_eq!(b.pending("B").map(|p| p.label.as_str()), Some("Deleting…"));
+        // The read drops it before the answer lands: the words stay a delete's.
+        let mut r = read(vec![on_github(issue("A", "todo"))]);
+        r.project.as_mut().unwrap().tracker = shelbi_core::IssueTrackerBackend::Github;
+        b.apply_open(r);
+        b.answer("B", Ok(None));
+        assert_eq!(b.status.as_deref(), Some("B deleted"));
     }
 
     fn ids_in(b: &BoardState, status: &str) -> Vec<String> {

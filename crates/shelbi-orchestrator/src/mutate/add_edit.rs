@@ -85,8 +85,10 @@ pub(crate) fn add(
         store.add_with_assignees(new).map_err(MutateError::backend)?;
     // On a remote tracker the create assigns the issue to the user; when that
     // didn't take (an unresolved login, or the tracker dropped the assignee) the
-    // issue still exists, but say so: the orchestrator won't start it.
-    if let Ok(project_yaml) = shelbi_state::load_project(project) {
+    // issue still exists, but say so: the orchestrator won't start it. An
+    // issue created local (kept off the tracker) is always the user's.
+    let local = shelbi_state::issue_is_local(project, &created.id);
+    if let (false, Ok(project_yaml)) = (local, shelbi_state::load_project(project)) {
         if let Some(warning) = shelbi_state::ownership::creation_warning(
             &project_yaml.issue_tracker,
             store.as_ref(),

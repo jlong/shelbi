@@ -1194,7 +1194,11 @@ fn maybe_reconcile_issues(
         return;
     }
 
-    let store = match shelbi_state::issue_store_for_project(project) {
+    // The tracker half only: this pass reconciles moves made on the tracker
+    // (a teammate, Linear's GitHub integration), while a local issue's moves
+    // are Shelbi's own and already wrote their events. So a tracker project's
+    // local issues are neither seeded nor reconciled here.
+    let store = match shelbi_state::cached_tracker_store(&project.name, &project.issue_tracker) {
         Ok(s) => s,
         Err(e) => {
             tracing::debug!(project = %project.name, error = %e, "issue-reconcile: store resolve failed");
@@ -5649,7 +5653,8 @@ fn maybe_dispatch_parked_active_gates(project: &Project) {
         if !workflow.is_agent_active_gate(status_id) {
             continue;
         }
-        if !ownership.allows(&tf.tracker_assignees) {
+        // A local issue on a tracker project is always the user's.
+        if !ownership.for_issue(&tf).allows(&tf.tracker_assignees) {
             continue;
         }
         // An operator-parked task stays down — dispatching it is the churn loop
@@ -6139,12 +6144,12 @@ fn assigned_review_task_for(project: &Project, workspace_name: &str) -> Assigned
 /// The review-column task on `board` pinned to `workspace_name`.
 fn review_task_on_board(
     project: &Project,
-    board: Vec<shelbi_state::IssueFile>,
+    mut board: Vec<shelbi_state::IssueFile>,
     workspace_name: &str,
 ) -> Option<String> {
-    // Resolve ownership through the local assignment overlay for a remote
-    // backend, NOT the `assigned_to` the index carries. On a remote (GitHub)
-    // board, assignment lives in the daemon's overlay marker files, never on the
+    // Resolve a tracker issue's owner through the local assignment overlay,
+    // NOT the `assigned_to` the index carries. On a remote (GitHub) board,
+    // assignment lives in the daemon's overlay marker files, never on the
     // remote; the index's `assigned_to` is a cached fold of that overlay from the
     // last publish. A review load persists the slot assignment to the overlay
     // (`set_fields` -> `set_task_assignment`) *before* spawning the pane, but an
@@ -6152,26 +6157,18 @@ fn review_task_on_board(
     // published index for a refresh cycle — or indefinitely, since a delta tick
     // only re-reads issues GitHub reports as touched. Trusting the index alone
     // reports the dev slot that handed the card off (or `None`) for a freshly
-    // loaded review slot, and the reaper kills its still-booting pane. Reading the
-    // overlay directly resolves the slot the same way `issue show` does, before
-    // the index catches up. A `file_system` backend keeps assignment in the card
-    // frontmatter (the overlay is empty), so it falls back to the board's value.
-    let overlay = if project.issue_tracker.backend.is_remote() {
-        shelbi_state::task_assignments(&project.name).unwrap_or_default()
-    } else {
-        std::collections::BTreeMap::new()
-    };
-    let owner_is_slot = |tf: &shelbi_state::IssueFile| -> bool {
-        let owner = if project.issue_tracker.backend.is_remote() {
-            overlay.get(&tf.task.id).map(String::as_str)
-        } else {
-            tf.task.assigned_to.as_deref()
-        };
-        owner == Some(workspace_name)
-    };
+    // loaded review slot, and the reaper kills its still-booting pane. Folding
+    // the overlay resolves the slot the same way `issue show` does, before the
+    // index catches up. A local issue (a `file_system` board, or one kept off
+    // the tracker) keeps its assignment in the card frontmatter, which the fold
+    // leaves as read: the owner follows the issue's home.
+    shelbi_state::fold_assignment_overlay(&project.name, &project.issue_tracker, &mut board);
     board
         .into_iter()
-        .find(|tf| tf.task.column == Column::review() && owner_is_slot(tf))
+        .find(|tf| {
+            tf.task.column == Column::review()
+                && tf.task.assigned_to.as_deref() == Some(workspace_name)
+        })
         .map(|tf| tf.task.id)
 }
 
@@ -14163,10 +14160,17 @@ transitions:
         idx.viewer_login = read.viewer_login;
         shelbi_state::write_board_index("lin", &idx).unwrap();
 
+        // An issue kept local beside it (plan `Plans/tracker-per-workflow.md`):
+        // its moves are Shelbi's own, so this pass never reports them.
+        shelbi_state::save_task("lin", &todo_task("scratch"), "").unwrap();
+
         // First sweep: the baseline (ENG-1 in todo), nothing emitted.
         let mut schedule = IssueReconcileSchedule::default();
         maybe_reconcile_issues(&project, &mut schedule, || true);
         assert!(schedule.seeded);
+        let mut scratch = todo_task("scratch");
+        scratch.column = Column::in_progress();
+        shelbi_state::save_task("lin", &scratch, "").unwrap();
 
         // Someone moves ENG-1 to In Progress in Linear.
         let mut moved: serde_json::Value = serde_json::from_str(fixture("Issues").unwrap()).unwrap();
@@ -14186,6 +14190,7 @@ transitions:
         assert!(line.contains("todo -> in_progress"), "{line}");
         assert!(line.contains("project=lin"), "{line}");
         assert!(line.ends_with(" owner=me"), "ada's own issue: {line}");
+        assert!(!log.contains("task=scratch"), "the local issue is not reconciled:\n{log}");
         // The poll asked Linear only for issues updated past the watermark.
         let poll = fake.calls_for("Issues").pop().unwrap();
         assert_eq!(poll.var("filter")["updatedAt"]["gt"], "2026-11-04T10:00:00+00:00");

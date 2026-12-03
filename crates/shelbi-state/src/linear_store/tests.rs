@@ -155,7 +155,7 @@ impl Sim {
         issue["updatedAt"] = json!(at);
     }
 
-    fn issue(&self, uuid: &str) -> Value {
+    pub(crate) fn issue(&self, uuid: &str) -> Value {
         self.w().issues.iter().find(|i| i["id"] == uuid).cloned().unwrap()
     }
 

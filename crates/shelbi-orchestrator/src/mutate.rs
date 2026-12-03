@@ -194,8 +194,14 @@ pub fn current_state(project: &str, id: &str) -> Result<ExpectedState, MutateErr
 /// self-write, not a conflict. So on a remote board a pure revision bump with an
 /// unchanged status is NOT stale — only a status change is. (This is the
 /// "`issue start` right after `issue move` fails with a stale-revision
-/// conflict" bug.)
-pub fn is_stale_change(project: &str, expected: &ExpectedState, actual: &ExpectedState) -> bool {
+/// conflict" bug.) Which kind of revision issue `id` has follows its home: a
+/// local issue on a tracker project is a file like any filesystem board's.
+pub fn is_stale_change(
+    project: &str,
+    id: &str,
+    expected: &ExpectedState,
+    actual: &ExpectedState,
+) -> bool {
     if actual.status != expected.status {
         return true;
     }
@@ -203,19 +209,20 @@ pub fn is_stale_change(project: &str, expected: &ExpectedState, actual: &Expecte
         return false;
     }
     // Same status, revision moved. Count it stale only where the revision is a
-    // reliable token (a local board); on a remote board it is a self-write.
-    revision_is_authoritative(project)
+    // reliable token (a local issue); on a tracker issue it is a self-write.
+    revision_is_authoritative(project, id)
 }
 
-/// Is the issue `updated_at` a reliable concurrency token for `project`? True
-/// for a local filesystem board (bumped exactly on a field change), false for a
-/// remote board whose `updatedAt` Shelbi's own writes bump out of band. On a
-/// config-read error, fall back to the strict (historical) behavior and treat
-/// the revision as authoritative — but the caller reaches here only after
-/// [`current_state`] already loaded the store, so a load failure is unlikely.
-fn revision_is_authoritative(project: &str) -> bool {
+/// Is issue `id`'s `updated_at` a reliable concurrency token? True for a local
+/// issue (a filesystem board's, or one a tracker project keeps local: bumped
+/// exactly on a field change), false for a tracker issue whose `updatedAt`
+/// Shelbi's own writes bump out of band. On a config-read error, fall back to
+/// the strict (historical) behavior and treat the revision as authoritative —
+/// but the caller reaches here only after [`current_state`] already loaded the
+/// store, so a load failure is unlikely.
+fn revision_is_authoritative(project: &str, id: &str) -> bool {
     match shelbi_state::load_project(project) {
-        Ok(p) => !p.issue_tracker.backend.is_remote(),
+        Ok(p) => !p.issue_tracker.backend.is_remote() || shelbi_state::issue_is_local(project, id),
         Err(_) => true,
     }
 }
@@ -428,7 +435,15 @@ fn apply_delete(
     if let Err(e) = shelbi_state::clear_zen_demotion(project, id) {
         sink.warn(&format!("warning: clearing Zen's record of `{id}` failed: {e}"));
     }
-    sink.out(&format!("✓ {id} deleted"));
+    // Say what it did to this issue: a local one (a filesystem board's, or
+    // one a tracker project keeps local) is gone; a tracker can't delete, so
+    // its issue got its nearest durable effect.
+    let done = match tf.home.backend() {
+        Some(shelbi_core::IssueTrackerBackend::Linear) => "moved to Canceled",
+        Some(shelbi_core::IssueTrackerBackend::Github) => "closed as not planned",
+        _ => "deleted",
+    };
+    sink.out(&format!("✓ {id} {done}"));
     Ok(())
 }
 

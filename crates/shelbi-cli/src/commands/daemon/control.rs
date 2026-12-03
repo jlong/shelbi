@@ -788,7 +788,7 @@ fn run_job(origin: u64, req: MutationRequest, state: ControlState, tx: Outbox) {
     // self-write, not a conflict — see `mutate::is_stale_change`.
     if let Some(expected) = req.expected.clone() {
         match mutate::current_state(&req.project, &req.id) {
-            Ok(actual) if mutate::is_stale_change(&req.project, &expected, &actual) => {
+            Ok(actual) if mutate::is_stale_change(&req.project, &req.id, &expected, &actual) => {
                 let _ = tx.send(ServerMsg::Failed {
                     request_id,
                     error: MutationError::Stale { expected, actual },
@@ -820,7 +820,7 @@ fn run_job(origin: u64, req: MutationRequest, state: ControlState, tx: Outbox) {
             return Ok(());
         };
         let actual = mutate::current_state(&project, &id)?;
-        if mutate::is_stale_change(&project, &expected, &actual) {
+        if mutate::is_stale_change(&project, &id, &expected, &actual) {
             return Err(mutate::MutateError::Stale { expected, actual });
         }
         Ok(())

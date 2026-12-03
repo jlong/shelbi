@@ -558,16 +558,18 @@ impl ActivityMetaCache {
     }
 }
 
-/// Resolve the `wanted` ids the daemon-published board index already carries,
-/// removing them from `wanted`. A remote board's open issues are all in the index
-/// (title, branch, and the assignment overlay folded on top), so an open id's
-/// [`REMOTE_META_TTL`] refresh is a local file read rather than a GraphQL call;
-/// only closed history (frozen once fetched) and ids the index doesn't know yet
-/// reach the network. Without this, every open id the feed referenced was
-/// re-fetched every 15s for as long as the TUI stayed open. A `file_system`
-/// board, or a missing / mismatched index, leaves `wanted` untouched.
-/// Returns whether the board is remote (what's left of `wanted` then waits
-/// on the network).
+/// Resolve the `wanted` ids a tracker project already holds without a tracker
+/// call, removing them from `wanted`: its local issues from their files (plan
+/// `Plans/tracker-per-workflow.md`: disk for local ids, whatever their status),
+/// and its tracker issues from the daemon-published board index. A remote
+/// board's open issues are all in the index (title, branch, and the assignment
+/// overlay folded on top), so an open id's [`REMOTE_META_TTL`] refresh is a
+/// local file read rather than a GraphQL call; only closed history (frozen once
+/// fetched) and ids the index doesn't know yet reach the network. Without
+/// this, every open id the feed referenced was re-fetched every 15s for as long
+/// as the TUI stayed open. A `file_system` board, or a missing / mismatched
+/// index, leaves `wanted` untouched. Returns whether the board is remote
+/// (what's left of `wanted` then waits on the network).
 fn serve_open_ids_from_index(
     project_name: &str,
     wanted: &mut Vec<String>,
@@ -581,6 +583,25 @@ fn serve_open_ids_from_index(
     if !cfg.backend.is_remote() {
         return false;
     }
+    // Local issues: their files, kept fresh by `mtime` like a filesystem
+    // board's.
+    let local: Vec<&str> = wanted
+        .iter()
+        .map(String::as_str)
+        .filter(|id| shelbi_state::issue_is_local(project_name, id))
+        .collect();
+    if !local.is_empty() {
+        use shelbi_state::IssueStore as _;
+        let store = shelbi_state::FileSystemStore::local_half(project_name);
+        if let Ok(found) = store.fetch_many(&local) {
+            let found: HashMap<String, shelbi_state::IssueFile> =
+                found.into_iter().map(|tf| (tf.task.id.clone(), tf)).collect();
+            serve_from(project_name, wanted, found, cache, now);
+        }
+    }
+    if wanted.is_empty() {
+        return true;
+    }
     let Ok(state) = shelbi_state::read_board_with_cfg(project_name, cfg) else {
         return true;
     };
@@ -589,8 +610,20 @@ fn serve_open_ids_from_index(
         return true;
     }
     shelbi_state::fold_assignment_overlay(project_name, cfg, &mut board);
-    let mut by_id: HashMap<String, shelbi_state::IssueFile> =
+    let by_id: HashMap<String, shelbi_state::IssueFile> =
         board.into_iter().map(|tf| (tf.task.id.clone(), tf)).collect();
+    serve_from(project_name, wanted, by_id, cache, now);
+    true
+}
+
+/// Cache each `wanted` id that `by_id` holds, removing it from `wanted`.
+fn serve_from(
+    project_name: &str,
+    wanted: &mut Vec<String>,
+    mut by_id: HashMap<String, shelbi_state::IssueFile>,
+    cache: &mut ActivityMetaCache,
+    now: Instant,
+) {
     wanted.retain(|id| {
         let Some(tf) = by_id.remove(id) else {
             return true;
@@ -612,7 +645,6 @@ fn serve_open_ids_from_index(
         );
         false
     });
-    true
 }
 
 /// How far one resolve pass may reach for titles.

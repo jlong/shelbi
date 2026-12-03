@@ -184,6 +184,27 @@ fn a_mixed_linear_board_lists_moves_comments_and_orders_across_both_halves() {
     assert_eq!(got.len(), 3);
 }
 
+/// Delete follows the home (plan D14): a local card's file goes and the
+/// tracker is never touched; a Linear card is canceled there, as on an
+/// all-Linear board.
+#[test]
+fn deleting_a_local_card_removes_its_file_and_leaves_the_tracker_alone() {
+    let env = linear_env();
+    let uuid = env.sim.seed("Linear one", "state-todo", 1.0, json!({}));
+    let store = env.store();
+    store.add(spec("scratch", Column::todo(), false)).unwrap();
+    let before = env.sim.issue(&uuid);
+
+    store.delete("scratch").unwrap();
+    assert!(!crate::task_path("p", "scratch").unwrap().exists(), "the local file is gone");
+    assert!(store.get("scratch").unwrap().is_none());
+    assert_eq!(env.sim.issue(&uuid), before, "the Linear issue is untouched");
+    assert_eq!(env.sim.w().issues.len(), 1, "nothing was created or removed in Linear");
+
+    store.delete("eng-1").unwrap();
+    assert_eq!(env.sim.issue(&uuid)["state"]["type"], "canceled", "a tracked card is canceled");
+}
+
 #[test]
 fn ids_are_one_namespace_across_both_halves() {
     let env = linear_env();
