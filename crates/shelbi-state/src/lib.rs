@@ -64,6 +64,7 @@ pub use issue_cache::seed_board_snapshot_for_test;
 pub mod agents_config;
 pub mod issue_auth;
 pub mod issue_migrate;
+pub mod issue_move;
 pub mod issue_store;
 pub mod split_store;
 pub mod keymap;
@@ -144,7 +145,11 @@ pub use issue_store::{
     raw_issue_store, resolve_issue_store, BoardRead, BoardState, ClosedPage, Cursor, FileSystemStore, IssueChange,
     IssueComment, IssueFields, IssueStore, NewIssue, PrioMove, StatusMove,
 };
-pub use split_store::{issue_is_local, issue_matches_search, new_issue_tracked, SplitStore};
+pub use issue_move::{
+    issue_workflow_tracked, local_issues_staying, move_issue_home, move_refusal, workflow_move_candidates, HomeTarget,
+    MovedHome,
+};
+pub use split_store::{issue_is_local, issue_matches_search, moved_away, new_issue_tracked, SplitStore};
 pub use orchestrator_setup::{mark_orchestrator_onboarded, orchestrator_onboarded};
 pub use ownership::{OwnershipGate, TrackerOwner};
 pub use project_paths::ProjectPaths;

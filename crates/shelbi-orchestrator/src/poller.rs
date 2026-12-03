@@ -1233,7 +1233,11 @@ fn maybe_reconcile_issues(
 
     // Steady state: pull the delta since the watermark and reconcile it.
     match store.poll_changes(&schedule.cursor) {
-        Ok((changes, next_cursor)) => {
+        Ok((mut changes, next_cursor)) => {
+            // A tracker issue made local was canceled there by Shelbi's own
+            // move, and the local issue is the one on the board: its cancel
+            // isn't a move to reconcile.
+            changes.retain(|c| !matches!(c, IssueChange::Upserted(tf) if shelbi_state::moved_away(tf)));
             // The hub-vs-external discriminator: the status each task's most
             // recent event-log transition landed it in. A github board move whose
             // target the log already records was made by shelbi itself (the

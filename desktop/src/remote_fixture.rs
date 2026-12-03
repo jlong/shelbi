@@ -269,6 +269,7 @@ fn far_services(asked: Arc<Mutex<FarAsked>>) -> shelbi_orchestrator::far::FarSer
                     moved: vec![shelbi_app::tracker_connect::MovedIssue { id: "a".into(), title: "A".into() }],
                     already: 1,
                     comments: 0,
+                    staying: 0,
                 })
             }
         }),
@@ -278,7 +279,7 @@ fn far_services(asked: Arc<Mutex<FarAsked>>) -> shelbi_orchestrator::far::FarSer
                 return Err(ConnectError::NotEmpty {
                     from: shelbi_core::IssueTrackerBackend::FileSystem,
                     to: req.choice.backend(),
-                    issues: shelbi_orchestrator::tracker_connect::local_issues(project),
+                    issues: shelbi_orchestrator::tracker_connect::local_issues(project).moving,
                     message: "the local board has issues".into(),
                 });
             }

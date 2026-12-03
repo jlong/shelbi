@@ -37,6 +37,25 @@ pub enum WorkflowCmd {
     /// and the name is `default`, the built-in default is materialized
     /// first so the user has something concrete to tweak.
     Edit { name: String },
+    /// Move the workflow's open issues that live in the other place than
+    /// its Track in tracker setting says: onto Shelbi's board (`--to
+    /// local`) or into the tracker (`--to tracker`). Each keeps its id,
+    /// branch and comments; one a workspace is working on is skipped and
+    /// reported. Changing the setting alone moves nothing.
+    MoveIssues {
+        name: String,
+        #[arg(long, value_enum)]
+        to: MoveIssuesTo,
+    },
+}
+
+/// Where `shelbi workflow move-issues` sends them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum MoveIssuesTo {
+    /// Onto Shelbi's own board.
+    Local,
+    /// Into the project's issue tracker.
+    Tracker,
 }
 
 pub fn run(project_opt: Option<String>, cmd: WorkflowCmd) -> Result<()> {
@@ -46,7 +65,60 @@ pub fn run(project_opt: Option<String>, cmd: WorkflowCmd) -> Result<()> {
         WorkflowCmd::Show { name } => show(&project, &name),
         WorkflowCmd::New { name, edit } => new(&project, &name, edit),
         WorkflowCmd::Edit { name } => edit_cmd(&project, &name),
+        WorkflowCmd::MoveIssues { name, to } => move_issues(&project, &name, to),
     }
+}
+
+/// `shelbi workflow move-issues`: the workflow editor's Move these N issues
+/// (`shelbi_app::settings::workflow_editor::run_move`), each issue through
+/// the daemon's move-home as `shelbi issue track` / `untrack` send it.
+/// Issues a workspace is working on are skipped up front, with why.
+fn move_issues(project: &str, name: &str, to: MoveIssuesTo) -> Result<()> {
+    use shelbi_app::settings::workflow_editor::{run_move, MoveJob, MoveTo};
+    shelbi_state::load_workflow(project, name).map_err(|e| anyhow!(e))?;
+    let (target, move_to) = match to {
+        MoveIssuesTo::Local => (shelbi_state::HomeTarget::Local, MoveTo::Local),
+        MoveIssuesTo::Tracker => (shelbi_state::HomeTarget::Tracker, MoveTo::Tracker),
+    };
+    let candidates = shelbi_state::workflow_move_candidates(project, name, target).map_err(|e| anyhow!(e))?;
+    let mut skipped = Vec::new();
+    let mut ids = Vec::new();
+    for tf in &candidates {
+        match shelbi_state::move_refusal(project, tf) {
+            Some(why) => skipped.push((tf.task.id.clone(), why)),
+            None => ids.push(tf.task.id.clone()),
+        }
+    }
+    let job = MoveJob { project: project.to_string(), workflow: name.to_string(), to: move_to, ids };
+    let send = |m: &shelbi_app::Mutation| {
+        let shelbi_app::Mutation::MoveIssueHome { id, to, .. } = m else {
+            return Err("not a move".to_string());
+        };
+        super::mutate_client::run_mutation(project, id, shelbi_proto::control::MutationKind::MoveHome { to: *to })
+            .map_err(|e| e.to_string())
+    };
+    let mut report = run_move(&job, &send).map_err(|e| anyhow!(e))?;
+    for (id, why) in &skipped {
+        eprintln!("skipped {id}: {why}");
+    }
+    for (id, why) in &report.skipped {
+        eprintln!("skipped {id}: {why}");
+    }
+    skipped.append(&mut report.skipped);
+    let place = match move_to {
+        MoveTo::Local => "Shelbi's board",
+        MoveTo::Tracker => shelbi_state::load_project_tracker(project)
+            .map(|t| shelbi_state::issue_move::tracker_title(t.backend))
+            .unwrap_or("the tracker"),
+    };
+    println!("{}", move_summary(report.moved.len(), skipped.len(), place));
+    Ok(())
+}
+
+/// The last line of `shelbi workflow move-issues`.
+fn move_summary(moved: usize, skipped: usize, place: &str) -> String {
+    let issues = |n: usize| if n == 1 { "1 issue".to_string() } else { format!("{n} issues") };
+    format!("moved {} to {place}, skipped {}", issues(moved), skipped)
 }
 
 fn list(project: &str) -> Result<()> {
@@ -224,6 +296,12 @@ fn validate_workflow_name(name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn move_issues_ends_with_its_counts() {
+        assert_eq!(super::move_summary(3, 1, "Linear"), "moved 3 issues to Linear, skipped 1");
+        assert_eq!(super::move_summary(1, 0, "Shelbi's board"), "moved 1 issue to Shelbi's board, skipped 0");
+    }
+
     use super::*;
     use crate::commands::test_support::ENV_LOCK as TEST_LOCK;
     use std::path::PathBuf;

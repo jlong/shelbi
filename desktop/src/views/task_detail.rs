@@ -1118,7 +1118,7 @@ pub(super) fn action_hint(view: &IssuesView, action: PaneAction) -> String {
         PaneAction::Assign => "a".into(),
         PaneAction::EditDescription => "e".into(),
         PaneAction::OpenInEditor => "⇧E".into(),
-        PaneAction::CopyBranch => String::new(),
+        PaneAction::CopyBranch | PaneAction::MoveHome => String::new(),
         PaneAction::Delete => crate::keys::app_label("super-backspace"),
     }
 }

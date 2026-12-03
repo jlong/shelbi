@@ -243,6 +243,10 @@ pub fn handle_popover_key(app: &mut KanbanApp, key: KeyEvent, km: &Keymaps) {
         // Stays open: the browser takes over, and the sheet is still here on
         // the way back. A card with no PR says so (the hint is suppressed).
         Some(PopoverAction::OpenPr) => app.open_popover_pr(),
+        // `t`: Move to Linear / Make local. A fixed key outside keys.yaml
+        // (as the board's `m` and `/` are), so no config upgrade is needed;
+        // a binding the user gave `t` wins.
+        None if key.code == KeyCode::Char('t') && key.modifiers.is_empty() => app.popover_move_home(),
         None => {}
     }
 }
@@ -550,6 +554,75 @@ mod tests {
         assert_eq!(app.take_open_url().as_deref(), Some(url));
         assert_eq!(app.take_open_url(), None, "asked once");
         assert!(app.popover_is_open());
+    }
+
+    /// A Linear board with `tasks`, the popover open on `open`.
+    fn linear_board(tasks: Vec<IssueFile>, open: &str) -> KanbanApp {
+        use shelbi_app::board::{BoardOutcome, BoardProject, BoardRead};
+        let mut app = KanbanApp::new("demo");
+        app.input.apply_open(BoardRead {
+            project: Some(BoardProject {
+                default_workflow_name: "default".into(),
+                display_name: None,
+                workspaces: Vec::new(),
+                ownership: shelbi_state::OwnershipGate::Unrestricted,
+                remote_search: false,
+                tracker: shelbi_core::IssueTrackerBackend::Linear,
+                connection: None,
+            }),
+            state_snapshot: None,
+            workflows: Ok(vec![shelbi_core::default_workflow()]),
+            project_statuses: Ok(shelbi_core::default_project_statuses()),
+            board: BoardOutcome::Warm { banner: None, base_tasks: tasks },
+            estimates: None,
+        });
+        app.tasks = app.input.tasks();
+        app.popover = Some(TaskPopover { task_id: open.into(), scroll: 0, pr_row: None });
+        app
+    }
+
+    #[test]
+    fn t_moves_the_popovers_card_between_linear_and_the_local_board() {
+        use shelbi_app::issue_home::IssueHomeTarget;
+        let _g = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let km = fresh_keymaps();
+        let mut linear = task_file("eng-4", Column::todo());
+        linear.home = shelbi_state::IssueHome::Tracker {
+            backend: shelbi_core::IssueTrackerBackend::Linear,
+            identifier: Some("ENG-4".into()),
+            url: None,
+            rank: None,
+        };
+        let mut busy = task_file("busy", Column::in_progress());
+        busy.task.assigned_to = Some("alpha".into());
+        let tasks = vec![task_file("lab", Column::todo()), linear, busy];
+
+        let mut app = linear_board(tasks.clone(), "lab");
+        handle_popover_key(&mut app, key(KeyCode::Char('t')), &km);
+        assert_eq!(
+            app.take_command(),
+            Some(shelbi_app::CommandKind::MoveIssueHome { id: "lab".into(), to: IssueHomeTarget::Tracker })
+        );
+        assert_eq!(app.take_command(), None, "asked once");
+
+        let mut app = linear_board(tasks.clone(), "eng-4");
+        handle_popover_key(&mut app, key(KeyCode::Char('t')), &km);
+        assert_eq!(
+            app.take_command(),
+            Some(shelbi_app::CommandKind::MoveIssueHome { id: "eng-4".into(), to: IssueHomeTarget::Local })
+        );
+
+        // A card a workspace is working on stays, and says why.
+        let mut app = linear_board(tasks, "busy");
+        handle_popover_key(&mut app, key(KeyCode::Char('t')), &km);
+        assert_eq!(app.take_command(), None);
+        assert!(app.status_line.contains("Stop alpha first"), "{}", app.status_line);
+        assert!(app.popover_is_open());
+
+        // Without a tracker there's nowhere to move.
+        let mut app = app_with_pr_card(None);
+        handle_popover_key(&mut app, key(KeyCode::Char('t')), &km);
+        assert_eq!(app.take_command(), None);
     }
 
     #[test]

@@ -341,6 +341,11 @@ pub fn apply(
             let store = issue_store(project)?;
             Ok(change_note(store.as_ref(), project, id, kind.verb()))
         }
+        MutationKind::MoveHome { to } => {
+            apply_move_home(project, id, *to, sink, recheck)?;
+            let store = issue_store(project)?;
+            Ok(change_note(store.as_ref(), project, id, kind.verb()))
+        }
     }
 }
 
@@ -444,6 +449,59 @@ fn apply_delete(
         _ => "deleted",
     };
     sink.out(&format!("✓ {id} {done}"));
+    Ok(())
+}
+
+// --- move home -------------------------------------------------------------
+
+/// Move `id` between the project's tracker and Shelbi's own board (`shelbi
+/// issue track` / `untrack`, the board's Move to Linear / Make local, a
+/// workflow's Move these N issues): [`shelbi_state::move_issue_home`], which
+/// keeps the id and refuses an issue a workspace is working on.
+fn apply_move_home(
+    project: &str,
+    id: &str,
+    to: shelbi_proto::control::IssueHomeTarget,
+    sink: &mut dyn OutputSink,
+    recheck: Recheck<'_>,
+) -> Result<(), MutateError> {
+    use shelbi_proto::control::IssueHomeTarget;
+    let store = issue_store(project)?;
+    let tf = load_issue(store.as_ref(), id)?;
+    let target = match to {
+        IssueHomeTarget::Local => shelbi_state::HomeTarget::Local,
+        IssueHomeTarget::Tracker => shelbi_state::HomeTarget::Tracker,
+    };
+    if let Some(why) = shelbi_state::move_refusal(project, &tf) {
+        return Err(MutateError::Backend(format!(
+            "`{id}` can't move while a workspace is working on it. {why}."
+        )));
+    }
+    // Irreversible on a tracker (an issue created there, or canceled).
+    recheck()?;
+    let done = shelbi_state::move_issue_home(project, id, target).map_err(MutateError::backend)?;
+    for w in &done.warnings {
+        sink.warn(&format!("warning: {w}"));
+    }
+    let tracker = shelbi_state::load_project_tracker(project)
+        .map(|t| shelbi_state::issue_move::tracker_title(t.backend))
+        .unwrap_or("the tracker");
+    let comments = match done.comments {
+        0 => String::new(),
+        1 => " with its comment".to_string(),
+        n => format!(" with its {n} comments"),
+    };
+    match done.to {
+        shelbi_state::HomeTarget::Tracker => {
+            let named = done.identifier.as_deref().map(|i| format!(" as {i}")).unwrap_or_default();
+            let how = if done.reopened { "reopened in" } else { "moved to" };
+            sink.out(&format!("✓ {id} {how} {tracker}{named}{comments}"));
+        }
+        shelbi_state::HomeTarget::Local => {
+            let from = done.identifier.as_deref().map(|i| format!("; {i} canceled there")).unwrap_or_default();
+            sink.out(&format!("✓ {id} moved to Shelbi's board{comments}{from}"));
+        }
+    }
     Ok(())
 }
 

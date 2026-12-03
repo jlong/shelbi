@@ -137,7 +137,7 @@ pub struct TrackerService {
     pub preview: Arc<dyn Fn(crate::tracker_connect::TrackerChoice) -> Result<crate::tracker_connect::ImportPreview, String> + Send + Sync>,
     /// How many issues the project's local board holds (Review your first
     /// import's move card).
-    pub local_issues: Arc<dyn Fn() -> Result<usize, String> + Send + Sync>,
+    pub local_issues: Arc<dyn Fn() -> Result<crate::tracker_connect::LocalIssueCount, String> + Send + Sync>,
     /// Move the local board's issues into a connection before switching to
     /// it (`shelbi issue-store migrate --apply`, with comments).
     pub move_issues: Arc<dyn Fn(crate::tracker_connect::TrackerChoice) -> Result<crate::tracker_connect::Moved, crate::tracker_connect::MoveFailed> + Send + Sync>,

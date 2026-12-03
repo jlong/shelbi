@@ -22,7 +22,7 @@ use crate::SecretToken;
 // --- the simulator -------------------------------------------------------------
 
 /// What the runner does with the next request for an operation.
-enum Fault {
+pub(crate) enum Fault {
     /// Answer with this response instead.
     Reply(LinearResponse),
     /// Apply the request, then fail as a timeout (the write landed, the
@@ -99,7 +99,7 @@ impl Sim {
         })
     }
 
-    fn fault(&self, op: &str, fault: Fault) {
+    pub(crate) fn fault(&self, op: &str, fault: Fault) {
         self.w().faults.entry(op.into()).or_default().push_back(fault);
     }
 

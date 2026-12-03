@@ -48,6 +48,7 @@ use shelbi_app::board::{
 };
 use shelbi_app::board_search::{BoardSearch, SearchRequest, SearchWorker};
 use shelbi_app::issue_delete::{self, DeleteEffect};
+use shelbi_app::issue_home;
 use shelbi_app::issue_edit::{self, Field, SaveJob, SaveStatus, SharedEdits, Snapshot};
 use shelbi_app::task_properties::{
     self, PriorityChoice, QueuePosition, StatusChoice, WorkflowChoice,
@@ -186,6 +187,11 @@ pub enum PaneAction {
     OpenWorkspace,
     OpenPr,
     CopyBranch,
+    /// Move the issue between the project's tracker and Shelbi's own board
+    /// (Move to Linear / Make local, [`shelbi_app::issue_home`]): on a
+    /// tracker project only, named for where it goes
+    /// ([`BoardState::pane_action_label`]).
+    MoveHome,
     /// Delete the issue, after a confirm: last, below a divider, in the
     /// danger color. What it says depends on the tracker
     /// ([`BoardState::pane_action_label`]).
@@ -204,6 +210,7 @@ impl PaneAction {
             PaneAction::OpenWorkspace => "Open workspace",
             PaneAction::OpenPr => "Open pull request",
             PaneAction::CopyBranch => "Copy branch name",
+            PaneAction::MoveHome => "Move to the tracker",
             PaneAction::Delete => "Delete issue…",
         }
     }
@@ -220,6 +227,7 @@ impl PaneAction {
             PaneAction::OpenWorkspace => "workspace",
             PaneAction::OpenPr => "pr",
             PaneAction::CopyBranch => "copy-branch",
+            PaneAction::MoveHome => "move-home",
             PaneAction::Delete => "delete",
         }
     }
@@ -342,6 +350,9 @@ pub struct Pending {
     /// the card leaves the board, until a read shows it gone (or, on a
     /// tracker that closes rather than deletes, revised).
     pub deleting: Option<DeleteEffect>,
+    /// What the status line says once it lands: a Move to Linear / Make
+    /// local's done line, or what a workflow change didn't move (D11).
+    pub landed_note: Option<String>,
     /// The acked change this one follows, put back if this one fails, so the
     /// card keeps the state its landed change produced.
     prev: Option<Box<Pending>>,
@@ -383,6 +394,7 @@ impl MutationJob {
             | Mutation::AddIssue { .. }
             | Mutation::PrioritizeIssue { .. }
             | Mutation::DeleteIssue { .. }
+            | Mutation::MoveIssueHome { .. }
             | Mutation::EditIssue { workflow: Some(_), .. })) => Some(m),
             _ => None,
         }
@@ -945,6 +957,9 @@ impl BoardState {
         if card.branch.is_some() {
             out.push(PaneAction::CopyBranch);
         }
+        if issue_home::target(&self.input, id).is_some() {
+            out.push(PaneAction::MoveHome);
+        }
         out.push(PaneAction::Delete);
         out
     }
@@ -961,6 +976,10 @@ impl BoardState {
     pub fn pane_action_label(&self, id: &str, action: PaneAction) -> &'static str {
         match action {
             PaneAction::Delete => self.delete_effect(id).menu_label(),
+            PaneAction::MoveHome => match issue_home::target(&self.input, id) {
+                Some(to) => issue_home::label(to, self.input.tracker),
+                None => PaneAction::MoveHome.label(),
+            },
             other => other.label(),
         }
     }
@@ -977,6 +996,9 @@ impl BoardState {
     pub fn action_refusal(&self, id: &str, action: PaneAction) -> Option<String> {
         match action {
             PaneAction::Delete => issue_delete::delete_refusal(&self.input, id).or_else(|| {
+                self.change_in_progress(id).then(|| "A change to this issue is still in progress.".to_string())
+            }),
+            PaneAction::MoveHome => issue_home::move_refusal(&self.input, id).or_else(|| {
                 self.change_in_progress(id).then(|| "A change to this issue is still in progress.".to_string())
             }),
             _ => None,
@@ -996,6 +1018,21 @@ impl BoardState {
         }
         self.mode = Mode::ConfirmDelete { id: id.to_string() };
         Vec::new()
+    }
+
+    /// Move to Linear / Make local: sent at once (it keeps the issue's id,
+    /// branch and comments, and moving back is the same row), or a refused
+    /// move says why.
+    fn move_home(&mut self, id: &str) -> Vec<Intent> {
+        let Some(to) = issue_home::target(&self.input, id) else {
+            self.status = Some(format!("{id} is no longer on the board"));
+            return Vec::new();
+        };
+        if let Some(why) = self.action_refusal(id, PaneAction::MoveHome) {
+            self.status = Some(why);
+            return Vec::new();
+        }
+        vec![Intent::Command(CommandKind::MoveIssueHome { id: id.to_string(), to })]
     }
 
     /// The delete confirm, while it is up: what it names and says.
@@ -1135,6 +1172,7 @@ impl BoardState {
             }
             PaneAction::OpenPr => self.open_pr(&id),
             PaneAction::Delete => self.begin_delete(&id),
+            PaneAction::MoveHome => self.move_home(&id),
             PaneAction::CopyBranch => match self.model.card(&id).and_then(|c| c.branch.clone()) {
                 Some(branch) => {
                     self.status = Some(format!("copied {branch}"));
@@ -2136,6 +2174,7 @@ impl BoardState {
             CommandKind::DeleteIssue { id } => {
                 (id.clone(), self.delete_effect(id).progress_label().to_string(), None, None)
             }
+            CommandKind::MoveIssueHome { id, to } => (id.clone(), issue_home::progress_label(*to).to_string(), None, None),
             CommandKind::AddIssue { title, .. } => {
                 if self.pending.contains_key(ADD_KEY) {
                     self.status = Some("an issue is already being added".into());
@@ -2160,6 +2199,7 @@ impl BoardState {
                         renumbers: Vec::new(),
                         acked: false,
                         deleting: None,
+                        landed_note: None,
                         prev: None,
                     },
                 );
@@ -2255,6 +2295,11 @@ impl BoardState {
                     CommandKind::DeleteIssue { id } => Some(self.delete_effect(id)),
                     _ => None,
                 },
+                landed_note: match kind {
+                    CommandKind::MoveIssueHome { id, to } => Some(issue_home::done_line(id, *to, self.input.tracker)),
+                    CommandKind::SetIssueWorkflow { id, workflow } => issue_home::workflow_note(&self.input, id, workflow),
+                    _ => None,
+                },
                 prev,
             },
         );
@@ -2319,6 +2364,7 @@ impl BoardState {
     ) -> Vec<Intent> {
         let released = self.release_held(id);
         let deleting = self.pending.get(id).and_then(|p| p.deleting);
+        let landed_note = self.pending.get(id).and_then(|p| p.landed_note.clone());
         match result {
             Ok(_) if deleting.is_some() => {
                 // Done: the card leaves the board (the read catches up
@@ -2354,6 +2400,9 @@ impl BoardState {
                 }
                 if id == ADD_KEY {
                     self.status = Some("issue added".into());
+                }
+                if let Some(note) = landed_note {
+                    self.status = Some(note);
                 }
             }
             Err(e) => {
@@ -3836,6 +3885,48 @@ pub(crate) mod tests {
             rank: None,
         };
         tf
+    }
+
+    #[test]
+    fn the_card_menu_and_pane_move_an_issue_between_github_and_the_local_board() {
+        use shelbi_app::issue_home::IssueHomeTarget;
+        let mut b = fresh_board();
+        let mut busy = issue("W", "in-progress");
+        busy.task.assigned_to = Some("alpha".into());
+        let mut r = read(vec![on_github(issue("A", "todo")), issue("B", "todo"), busy]);
+        r.project.as_mut().unwrap().tracker = shelbi_core::IssueTrackerBackend::Github;
+        b.apply_open(r);
+        b.apply_closed(None);
+
+        // Named for where each goes, just above Delete.
+        let actions = b.actions("A");
+        assert_eq!(actions[actions.len() - 2..], [PaneAction::MoveHome, PaneAction::Delete]);
+        assert_eq!(b.pane_action_label("A", PaneAction::MoveHome), "Make local");
+        assert_eq!(b.pane_action_label("B", PaneAction::MoveHome), "Move to GitHub");
+
+        // The pane's More menu sends `issue untrack`'s move at once.
+        b.open_detail("A");
+        let ix = b.pane_actions().iter().position(|a| *a == PaneAction::MoveHome).unwrap();
+        let kind = CommandKind::MoveIssueHome { id: "A".into(), to: IssueHomeTarget::Local };
+        assert_eq!(b.choose_pane_action(ix), vec![Intent::Command(kind.clone())]);
+        assert_eq!(b.begin_mutation(&kind).map(|_| ()), Ok(()));
+        assert_eq!(b.pending("A").map(|p| p.label.as_str()), Some("Making local…"));
+        b.answer("A", Ok(None));
+        assert_eq!(b.status.as_deref(), Some("A made local"));
+
+        // The card menu offers the same row; one a workspace works on is
+        // listed dimmed, and says why.
+        let why = b.action_refusal("W", PaneAction::MoveHome).expect("W is being worked on");
+        assert_eq!(why, "A workspace is working on this issue. Stop alpha first.");
+        b.mode = Mode::CardMenu { id: "W".into(), cursor: None };
+        let ix = b.actions("W").iter().position(|a| *a == PaneAction::MoveHome).unwrap();
+        assert!(b.choose_card_action(ix).is_empty());
+        assert_eq!(b.status.as_deref(), Some(why.as_str()));
+
+        // No tracker, no row.
+        let mut fs = fresh_board();
+        fs.apply_open(read(vec![issue("B", "todo")]));
+        assert!(!fs.actions("B").contains(&PaneAction::MoveHome));
     }
 
     #[test]

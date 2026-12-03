@@ -107,6 +107,21 @@ stops `default` from aliasing to `task`, so issues and settings that name
 `default` would switch to that legacy copy (which has no transitions or git
 actions).
 
+## move-issues
+
+```text
+shelbi workflow move-issues <NAME> --to local|tracker
+```
+
+Move the workflow's open issues that live somewhere other than its **Track in
+tracker** setting says: onto Shelbi's own board (`--to local`) or into the
+project's tracker (`--to tracker`). Each moves as
+[`shelbi issue track` / `untrack`](/docs/cli/issue#track--untrack) moves it,
+keeping its id, branch, status and comments. Issues a workspace is working on
+are skipped and listed, and the last line counts what moved and what was
+skipped. Changing the setting alone moves nothing; the workflow editor's
+**Move these N issues** runs this same move.
+
 ## Examples
 
 See every workflow declared in the project:

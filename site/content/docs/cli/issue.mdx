@@ -404,6 +404,28 @@ destroying its history, move it to `canceled` instead.
 
 </Callout>
 
+## track / untrack
+
+```text
+shelbi issue track <ID>
+shelbi issue untrack <ID>
+```
+
+On a project connected to GitHub or Linear, move one issue between the tracker
+and Shelbi's own board. Its id, branch, status and comments come with it.
+`track` creates the issue in the tracker, with the project's filters applied,
+then removes the local copy; if the create fails, the local issue stays where
+it was. `untrack` writes the issue to Shelbi's board first, then cancels the
+tracker copy (Linear's Canceled status, or closed as not planned on GitHub)
+with a comment saying it moved. The board hides that canceled copy, and a
+later `track` reopens it rather than making a second one.
+
+An issue a workspace is working on doesn't move: stop the workspace first.
+The board's card menu and issue pane run the same move as **Move to Linear**
+(or GitHub) and **Make local**. Changing an issue's workflow never moves it;
+to move every issue on a workflow, use
+[`shelbi workflow move-issues`](/docs/cli/workflow#move-issues).
+
 ## comment
 
 ```text

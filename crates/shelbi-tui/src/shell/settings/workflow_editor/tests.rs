@@ -51,10 +51,22 @@ fn retype(ed: &mut WorkflowEditorPage, text: &str) {
 
 /// Run the editor's waiting work, as the shell does off the UI thread.
 /// Returns what the last landing asked.
+/// The daemon a test's moves reach: every issue moves but `eng-2`, which a
+/// workspace is working on.
+fn test_send(m: &shelbi_app::Mutation) -> Result<(), String> {
+    match m {
+        shelbi_app::Mutation::MoveIssueHome { id, .. } if id == "eng-2" => {
+            Err("`eng-2` can't move while a workspace is working on it. Stop alpha first.".into())
+        }
+        shelbi_app::Mutation::MoveIssueHome { .. } => Ok(()),
+        other => panic!("a workflow editor test sent {other:?}"),
+    }
+}
+
 fn drain(ed: &mut WorkflowEditorPage) -> Option<Landed> {
     let mut last = None;
     while let Some((ticket, work)) = ed.take_work() {
-        let done = run_work(work, &load);
+        let done = run_work_with(work, &load, &test_send);
         last = ed.landed(&ticket, done);
     }
     last
@@ -772,8 +784,8 @@ fn the_track_checkbox_shows_with_a_tracker_and_saves_the_setting() {
 }
 
 /// The note counts the workflow's open issues living in the other place, and
-/// Move these N issues runs the shared move (a stub until tpw-move: it says
-/// so at the checkbox).
+/// Move these N issues runs the shared move: each issue through the daemon,
+/// one a workspace is working on skipped and said.
 #[test]
 fn the_track_note_offers_to_move_the_issues() {
     let _home = Home::new("ed-track-move");
@@ -804,7 +816,7 @@ fn the_track_note_offers_to_move_the_issues() {
     drain(&mut ed);
     assert!(!ed.state().unwrap().moving());
     let text = rows_text(&ed);
-    assert!(text.contains("isn’t available yet"), "{text}");
+    assert!(text.contains("Moved 1 issue to Shelbi’s board. Skipped eng-2: Stop alpha first."), "{text}");
 }
 
 fn rows_text(ed: &WorkflowEditorPage) -> String {

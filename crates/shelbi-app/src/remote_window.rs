@@ -252,7 +252,8 @@ pub fn command_unavailable(kind: &CommandKind, host: &str) -> Option<String> {
         | CommandKind::ConnectTracker
         | CommandKind::PrioritizeIssue { .. }
         | CommandKind::SetIssueWorkflow { .. }
-        | CommandKind::DeleteIssue { .. } => return None,
+        | CommandKind::DeleteIssue { .. }
+        | CommandKind::MoveIssueHome { .. } => return None,
     };
     Some(reason)
 }

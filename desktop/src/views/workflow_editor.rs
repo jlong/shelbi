@@ -234,11 +234,22 @@ struct TransitionSelects {
 }
 
 /// The workflow editor.
+/// How the editor sends a move-home mutation ([`WorkflowEditor::mover`]).
+pub type Mover = Arc<dyn Fn(&shelbi_app::Mutation) -> Result<(), String> + Send + Sync>;
+
+/// The daemon behind `link`: each mutation sent and its answer awaited.
+fn link_mover(link: shelbi_app::source::ProjectLink) -> Mover {
+    Arc::new(move |m| link.mutate(m, None, &mut |_, _| {}).map(|_| ()).map_err(|e| e.to_string()))
+}
+
 pub struct WorkflowEditor {
     /// The window's project, read through its source.
     source: Arc<dyn ProjectSource>,
     /// The window's project, saved through it (wherever it lives).
     handle: ProjectHandle,
+    /// Sends one issue's move to the project's daemon (Move these N
+    /// issues): the handle's link, which routes a far project's to its hub.
+    mover: Mover,
     /// `None` until the workflow config has loaded.
     pub(super) state: Option<EditorState>,
     load_error: Option<String>,
@@ -407,6 +418,7 @@ impl WorkflowEditor {
         let mut editor = WorkflowEditor {
             source: handle.source.clone(),
             handle: handle.clone(),
+            mover: link_mover(handle.link.clone()),
             state: None,
             load_error: None,
             name: name_input,
@@ -501,6 +513,13 @@ impl WorkflowEditor {
         cx.notify();
     }
 
+    /// Send Move these N issues' mutations through `mover` instead of the
+    /// project's daemon.
+    #[cfg(test)]
+    pub fn set_mover(&mut self, mover: Mover) {
+        self.mover = mover;
+    }
+
     /// Move these N issues: the shared move off the UI thread, then the
     /// board read again so the note's count follows.
     fn move_issues(&mut self, cx: &mut Context<Self>) {
@@ -508,8 +527,9 @@ impl WorkflowEditor {
             return;
         };
         let source = self.source.clone();
+        let mover = self.mover.clone();
         let work = cx.background_executor().spawn(async move {
-            let outcome = run_move(&job);
+            let outcome = run_move(&job, &*mover);
             let open = if cfg!(test) { None } else { open_issues(&source.open_board()) };
             (job.to, outcome, open)
         });

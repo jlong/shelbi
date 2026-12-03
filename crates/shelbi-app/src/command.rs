@@ -151,6 +151,11 @@ pub enum CommandKind {
     /// delete it closes or cancels the issue instead
     /// ([`crate::issue_delete::DeleteEffect`]). Never listed in the palette.
     DeleteIssue { id: String },
+    /// Move an issue between the project's tracker and Shelbi's own board,
+    /// as `shelbi issue track` / `untrack` do (the card menu's and issue
+    /// pane's Move to Linear / Make local, [`crate::issue_home`]). Never
+    /// listed in the palette.
+    MoveIssueHome { id: String, to: crate::issue_home::IssueHomeTarget },
 }
 
 /// A registry command: metadata + typed arguments. Built by the registry
@@ -203,6 +208,7 @@ impl Command {
                 | CommandKind::PrioritizeIssue { .. }
                 | CommandKind::SetIssueWorkflow { .. }
                 | CommandKind::DeleteIssue { .. }
+                | CommandKind::MoveIssueHome { .. }
         )
     }
 
@@ -342,6 +348,11 @@ impl CommandKind {
             CommandKind::DeleteIssue { id } => Effect::Mutate(Mutation::DeleteIssue {
                 project: p(),
                 id: id.clone(),
+            }),
+            CommandKind::MoveIssueHome { id, to } => Effect::Mutate(Mutation::MoveIssueHome {
+                project: p(),
+                id: id.clone(),
+                to: *to,
             }),
         }
     }

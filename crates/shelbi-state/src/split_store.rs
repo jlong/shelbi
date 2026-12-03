@@ -31,6 +31,12 @@
 //! one (only possible through edits made outside Shelbi), the local issue wins
 //! and the tracker copy is left off the board; `shelbi doctor` names both
 //! ([`id_collisions`]).
+//!
+//! **A tracker issue made local stays behind, hidden.** Making a tracker
+//! issue local cancels it in the tracker and stamps `moved: local` into its
+//! Shelbi metadata (`Plans/tracker-per-workflow.md` U1, [`crate::issue_move`]).
+//! Such a copy ([`moved_away`]) is never on the board: every read here drops
+//! it, whether or not the local issue is still there.
 
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -97,7 +103,7 @@ impl SplitStore {
         cards.extend(
             tracker
                 .into_iter()
-                .filter(|tf| !local_ids.contains(&tf.task.id))
+                .filter(|tf| !local_ids.contains(&tf.task.id) && !moved_away(tf))
                 .map(Card::tracker),
         );
         cards.sort_by(|a, b| cmp_cards(&a.tf, &b.tf));
@@ -326,7 +332,7 @@ fn cmp_cards(a: &IssueFile, b: &IssueFile) -> Ordering {
 pub fn merge_halves(local: Vec<IssueFile>, tracker: Vec<IssueFile>) -> Vec<IssueFile> {
     let local_ids: HashSet<String> = local.iter().map(|tf| tf.task.id.clone()).collect();
     let mut all = local;
-    all.extend(tracker.into_iter().filter(|tf| !local_ids.contains(&tf.task.id)));
+    all.extend(tracker.into_iter().filter(|tf| !local_ids.contains(&tf.task.id) && !moved_away(tf)));
     all.sort_by(|a, b| {
         a.task
             .column
@@ -353,7 +359,7 @@ pub fn merge_halves(local: Vec<IssueFile>, tracker: Vec<IssueFile>) -> Vec<Issue
 fn merge_history(local: Vec<IssueFile>, tracker: Vec<IssueFile>) -> Vec<IssueFile> {
     let local_ids: HashSet<String> = local.iter().map(|tf| tf.task.id.clone()).collect();
     let mut all = local;
-    all.extend(tracker.into_iter().filter(|tf| !local_ids.contains(&tf.task.id)));
+    all.extend(tracker.into_iter().filter(|tf| !local_ids.contains(&tf.task.id) && !moved_away(tf)));
     all.sort_by(|a, b| b.task.updated_at.cmp(&a.task.updated_at).then(a.task.id.cmp(&b.task.id)));
     all
 }
@@ -415,6 +421,12 @@ fn spread(lo: Option<f64>, hi: Option<f64>, n: usize) -> Vec<f64> {
         .collect()
 }
 
+/// Whether `tf` is a tracker issue that was made local (`moved: local` in its
+/// Shelbi metadata): canceled in the tracker, and kept off Shelbi's board.
+pub fn moved_away(tf: &IssueFile) -> bool {
+    !tf.home.is_local() && tf.task.param_str(shelbi_core::ISSUE_MOVED_KEY) == Some(shelbi_core::ISSUE_MOVED_LOCAL)
+}
+
 /// Whether issue `id` lives on `project`'s local board (its `tasks/<id>.md`
 /// exists): the routing fact a [`SplitStore`] reads an issue's home from, for a
 /// caller that has the id but not the issue. A malformed id lives nowhere
@@ -472,7 +484,7 @@ pub fn id_collisions(project: &str, tracker_board: &[IssueFile]) -> Result<Vec<(
         .collect();
     let mut out: Vec<(String, IssueHome)> = tracker_board
         .iter()
-        .filter(|tf| !tf.home.is_local() && local.contains(&tf.task.id))
+        .filter(|tf| !tf.home.is_local() && !moved_away(tf) && local.contains(&tf.task.id))
         .map(|tf| (tf.task.id.clone(), tf.home.clone()))
         .collect();
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -569,7 +581,7 @@ impl IssueStore for SplitStore {
         let (local, tracker): (Vec<&str>, Vec<&str>) = ids.iter().partition(|id| self.is_local(id));
         let mut out = self.local.fetch_many(&local)?;
         if !tracker.is_empty() {
-            out.extend(self.tracker.fetch_many(&tracker)?);
+            out.extend(self.tracker.fetch_many(&tracker)?.into_iter().filter(|tf| !moved_away(tf)));
         }
         Ok(out)
     }
@@ -579,7 +591,7 @@ impl IssueStore for SplitStore {
         let (mut out, mut failed) = self.local.fetch_many_partial(&local)?;
         if !tracker.is_empty() {
             let (more, more_failed) = self.tracker.fetch_many_partial(&tracker)?;
-            out.extend(more);
+            out.extend(more.into_iter().filter(|tf| !moved_away(tf)));
             failed.extend(more_failed);
         }
         Ok((out, failed))
@@ -598,7 +610,7 @@ impl IssueStore for SplitStore {
         if self.is_local(id) {
             return self.local.get(id);
         }
-        self.tracker.get(id)
+        Ok(self.tracker.get(id)?.filter(|tf| !moved_away(tf)))
     }
 
     fn add(&self, spec: NewIssue) -> Result<Issue> {
@@ -777,6 +789,8 @@ impl IssueStore for SplitStore {
         let (local_changes, local) = self
             .local
             .poll_changes(&Cursor::half(since.local_watermark()))?;
+        // A tracker copy made local is off the board, its cancel included.
+        changes.retain(|c| !matches!(c, IssueChange::Upserted(tf) if moved_away(tf)));
         if !local_changes.is_empty() {
             // A tracker copy of a local id is off the board (D8).
             changes.retain(|c| match c {
