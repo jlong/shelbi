@@ -262,17 +262,17 @@ Umbrella **`tracker-per-workflow`** on the `task` workflow (branch `jlong/tracke
 
 The umbrella's own body is the integration pass: run an end-to-end mixed board against `FakeLinear` and the `gh` stub, then hand off.
 
-- [ ] **tpw-config**: the `tracked` workflow setting, no behaviour yet.
+- [x] **tpw-config**: the `tracked` workflow setting, no behaviour yet.
   - `Workflow.tracked: bool` (default true, omitted when true) in `shelbi-core`, round-trips through `WorkflowConfig` and `save_workflows`; an absent key reads true; `tracked: true` is never written.
   - `shelbi workflow list` / `show` print `tracked` / `local` when the project has a tracker.
   - Tests: YAML round-trip both ways; a scaffolded project's workflows have no `tracked:` line.
-- [ ] **tpw-home**: every issue knows its home, no routing yet.
+- [x] **tpw-home**: every issue knows its home, no routing yet.
   - `IssueHome` on `IssueFile` (D5); `FileSystemStore`, `GitHubStore` and `LinearStore` set it on every read path (`list*`, `get`, `fetch_many*`, `closed_page`, `poll_changes`), with identifier and url for tracker issues.
   - `board-index.json` schema bump; a pre-bump index reads cold.
   - `IssueCard.home` in `shelbi_app::view`, a `desktop/docs/parity.md` row (`parity_doc.rs` passes).
   - `issue show` prints the identifier and url; `issue list --format json` has `home`.
   - Tests per store; FakeLinear and gh-stub fixtures assert identifier and url.
-- [ ] **tpw-split-store**: one board from two stores (needs tpw-config, tpw-home).
+- [x] **tpw-split-store**: one board from two stores (needs tpw-config, tpw-home).
   - `SplitStore` per the D6 table; `build_store` returns it when a tracker is connected; `raw_issue_store_for` and the daemon keep the tracker half only.
   - `read_board_with_cfg` unions; `fold_assignment_overlay` folds tracker-home issues only (a test that a local issue's `assigned_to` survives the fold); occupancy unions.
   - `issue add`: home from `--local` / `--tracked`, else the workflow's `tracked`; id uniqueness over both halves; reserved local id shapes (D8); dependency validation over the union (D9).
@@ -281,13 +281,13 @@ The umbrella's own body is the integration pass: run an end-to-end mixed board a
   - The `tasks/` change watch runs for tracker projects (a local move reaches a client without a restart).
   - Doctor reports an id held by both halves; the board shows the local one.
   - Tests: a mixed project on FakeLinear and on the gh stub: add one of each, list, move, prioritize, comment, subtask (local) under a tracked parent resolves `base_branch` and `resolve_pr_target`.
-- [ ] **tpw-ownership**: every per-issue decision follows the home (needs tpw-split-store).
+- [x] **tpw-ownership**: every per-issue decision follows the home (needs tpw-split-store).
   - `OwnershipGate::for_issue`; the sites in section 6's table (zen scan, `require_review`, start, resume, review load, active-gate pass, review slot owner, `revision_is_authoritative`, list/show owner, activity ids) use it.
   - Local task lines carry no `owner=`; a local `ready` issue is dispatched with the "Only work on issues assigned to me" rule on.
   - Delete vs cancel per card (CLI, desktop, TUI); `issue edit` opens `$EDITOR` for a local issue in a tracker project.
   - Poller reconcile runs over the tracker half and emits no line for local issues.
   - Tests: zen scan on a mixed board admits the local issue and a `me` tracker issue, skips an `other:` one; deleting a local card removes its file and leaves the tracker untouched.
-- [ ] **tpw-move**: move one issue between homes (needs tpw-ownership).
+- [x] **tpw-move**: move one issue between homes (needs tpw-ownership).
   - `shelbi issue track <id>` / `untrack <id>`; `MutationKind::MoveHome` (protocol bump; far clients route through the hub).
   - Local to tracker: filters applied, id kept, comments and `pr` carried, local file removed only after the create succeeds.
   - Tracker to local: file written first, then the tracker issue canceled / closed with the comment and `moved: local` metadata; the tracker store hides it.
@@ -296,16 +296,16 @@ The umbrella's own body is the integration pass: run an end-to-end mixed board a
   - Tracker connect moves only tracked-workflow issues and says how many stay local.
   - `issue edit --workflow` / the board's workflow picker warn when the new workflow's setting disagrees with the issue's home (D11).
   - Tests: a round trip local, Linear, local keeps id, branch, comments and status.
-- [ ] **tpw-ui**: the setting and the marks in both clients (needs tpw-config, tpw-home; can land beside tpw-split-store).
+- [x] **tpw-ui**: the setting and the marks in both clients (needs tpw-config, tpw-home; can land beside tpw-split-store).
   - Workflow editor switch row (D3) in desktop and TUI, hidden without a tracker, label named for the backend; the "N open issues are in Linear" note.
   - Settings ▸ Workflows list column; desktop and TUI.
   - Card marks (D16) in both clients; desktop visual check in light and dark.
   - Each client's registry smoke test still passes.
-- [ ] **tpw-orchestrator**: instructions and upgrade (needs tpw-split-store).
+- [x] **tpw-orchestrator**: instructions and upgrade (needs tpw-split-store).
   - Template edits in section 7; `--local` / `--tracked` documented in `issue add --help`.
   - `ORCH_LOCAL_ISSUES_GUIDANCE_MISSING` NeedsJudgment sniffer with a test that it fires on the old template and not the new one.
   - The awareness-instructions marker blocks stay balanced (the template's existing marker-block tests pass).
-- [ ] **tpw-docs**: site docs (after the rest).
+- [x] **tpw-docs**: site docs (after the rest).
   - `site/content/docs/concepts/linear.mdx` and the GitHub concept page: a "Keeping work local" section; the workflow configuration reference gains `tracked`; CLI pages for `issue track|untrack` and the new `issue add` flags. No em dashes. `npm run lint && npm run build` pass.
 
 ## For the user
