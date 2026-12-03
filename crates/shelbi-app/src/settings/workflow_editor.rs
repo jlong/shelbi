@@ -642,19 +642,47 @@ pub struct MovedIssues {
 /// A bulk move's result, or why it failed.
 pub type MoveOutcome = Result<MovedIssues, String>;
 
-/// What [`run_move`] says until the per-issue move exists.
-pub const MOVE_NOT_BUILT: &str = "Moving issues between the tracker and Shelbi’s board isn’t available yet.";
+impl MoveTo {
+    /// The daemon's name for it.
+    pub fn target(self) -> crate::issue_home::IssueHomeTarget {
+        match self {
+            MoveTo::Local => crate::issue_home::IssueHomeTarget::Local,
+            MoveTo::Tracker => crate::issue_home::IssueHomeTarget::Tracker,
+        }
+    }
+}
 
-/// Run a bulk move, off the UI thread.
-///
-/// A stub: the move itself (the core of `shelbi workflow move-issues`, the
-/// per-issue move run over each issue in turn, skipping active ones) lands
-/// with `tpw-move` (`Plans/tracker-per-workflow.md` U2), which fills this in
-/// (and routes a far project's move through its hub). Until then it moves
-/// nothing and says so.
-pub fn run_move(job: &MoveJob) -> MoveOutcome {
-    let _ = job;
-    Err(MOVE_NOT_BUILT.to_string())
+/// Run a bulk move, off the UI thread: the core of `shelbi workflow
+/// move-issues` (`Plans/tracker-per-workflow.md` U2). Each issue moves on
+/// its own through `send` (the project's daemon, which routes a far
+/// project's to its hub): `shelbi issue track` / `untrack`'s move-home
+/// mutation. One that's refused (a workspace is working on it) or fails is
+/// reported as skipped with why, and the rest still move.
+pub fn run_move(job: &MoveJob, send: &dyn Fn(&crate::Mutation) -> Result<(), String>) -> MoveOutcome {
+    let mut report = MovedIssues::default();
+    for id in &job.ids {
+        let mutation = crate::Mutation::MoveIssueHome {
+            project: job.project.clone(),
+            id: id.clone(),
+            to: job.to.target(),
+        };
+        match send(&mutation) {
+            Ok(()) => report.moved.push(id.clone()),
+            Err(why) => report.skipped.push((id.clone(), skip_reason(id, &why))),
+        }
+    }
+    Ok(report)
+}
+
+/// A refusal's reason without the issue it names, which the note already
+/// does: "`eng-2` can't move while a workspace is working on it. Stop
+/// alpha first." reads "Stop alpha first".
+fn skip_reason(id: &str, why: &str) -> String {
+    let lead = format!("`{id}` can't move while a workspace is working on it.");
+    match why.find(&lead) {
+        Some(at) => why[at + lead.len()..].trim().to_string(),
+        None => why.trim().to_string(),
+    }
 }
 
 /// The note a finished move leaves under the switch.

@@ -594,6 +594,7 @@ impl ActiveOverlay {
                     scroll,
                     keymaps.as_ref(),
                     *style,
+                    None,
                 );
             }
         }

@@ -2302,7 +2302,7 @@ fn recording_service(asked: Arc<Mutex<Vec<ConnectTracker>>>) -> TrackerService {
         github: Arc::new(shelbi_app::github_setup::fixture::answer),
         sync_statuses: Arc::new(|| StatusSync::NotNeeded),
         preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
-        local_issues: Arc::new(|| Ok(0)),
+        local_issues: Arc::new(|| Ok(Default::default())),
         move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
     }
 }
@@ -5842,7 +5842,7 @@ fn the_track_switch_hides_without_a_tracker(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_track_switch_saves_the_setting_and_the_note_offers_the_move(cx: &mut TestAppContext) {
-    use crate::views::workflow_editor_state::{OpenIssue, MOVE_NOT_BUILT};
+    use crate::views::workflow_editor_state::OpenIssue;
     let home = Home::with_project("ed-track", "alpha");
     crate::views::workflows_state::fixture::write_linear_project(&home.root.join("projects"), "alpha");
     let mut s = Settings::open_editor(cx, "subtask");
@@ -5875,9 +5875,34 @@ fn the_track_switch_saves_the_setting_and_the_note_offers_the_move(cx: &mut Test
     let issues = vec![issue("eng-1"), issue("eng-2")];
     s.edit(move |e, _, cx| e.set_open_issues(issues, cx));
     assert!(s.drawn("workflow-tracked-note") && s.drawn("workflow-move-issues"));
+    // The move goes issue by issue through the project's daemon: one a
+    // workspace is working on is refused there, and the rest move.
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mover: crate::views::workflow_editor::Mover = std::sync::Arc::new({
+        let sent = sent.clone();
+        move |m: &shelbi_app::Mutation| {
+            sent.lock().unwrap().push(m.clone());
+            match m {
+                shelbi_app::Mutation::MoveIssueHome { id, .. } if id == "eng-2" => {
+                    Err("`eng-2` can't move while a workspace is working on it. Stop alpha first.".into())
+                }
+                _ => Ok(()),
+            }
+        }
+    });
+    s.edit(move |e, _, _| e.set_mover(mover));
     s.click("workflow-move-issues");
     s.saved();
-    assert_eq!(s.error_at(Field::Tracked).as_deref(), Some(MOVE_NOT_BUILT), "the stub says so until tpw-move");
+    let to = shelbi_app::issue_home::IssueHomeTarget::Local;
+    assert_eq!(
+        *sent.lock().unwrap(),
+        ["eng-1", "eng-2"].map(|id| shelbi_app::Mutation::MoveIssueHome { project: "alpha".into(), id: id.into(), to }).to_vec(),
+        "each issue made local"
+    );
+    assert_eq!(s.error_at(Field::Tracked), None);
+    let editor = s.editor().expect("the editor is open");
+    let note = s.read(|_, cx| editor.read(cx).state().and_then(|st| st.move_note().map(str::to_string)));
+    assert_eq!(note.as_deref(), Some("Moved 1 issue to Shelbi’s board. Skipped eng-2: Stop alpha first."));
 
     s.click("workflow-tracked");
     s.click("workflow-editor-save");

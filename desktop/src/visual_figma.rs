@@ -3170,7 +3170,7 @@ impl Run {
                                 github: Arc::new(shelbi_app::github_setup::fixture::answer),
                                 sync_statuses: Arc::new(|| shelbi_app::tracker_connect::StatusSync::NotNeeded),
                                 preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
-                                local_issues: Arc::new(|| Ok(0)),
+                                local_issues: Arc::new(|| Ok(Default::default())),
                                 move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
                             });
                             s.select(Tracker::Github, window, cx);
@@ -4387,7 +4387,7 @@ impl Run {
             github: Arc::new(shelbi_app::github_setup::fixture::answer),
             sync_statuses: Arc::new(|| StatusSync::NotNeeded),
             preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
-            local_issues: Arc::new(|| Ok(0)),
+            local_issues: Arc::new(|| Ok(Default::default())),
             move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
         };
         let github = IssueTrackerConfig {
@@ -4501,7 +4501,7 @@ impl Run {
         ];
         for (screen, tracker, edit, steps, local) in later {
             let mut service = writes.clone();
-            service.local_issues = Arc::new(move || Ok(local));
+            service.local_issues = Arc::new(move || Ok(shelbi_app::tracker_connect::LocalIssueCount::moving(local)));
             service.move_issues = Arc::new(move |_| {
                 Ok(shelbi_app::tracker_connect::Moved {
                     moved: (0..local)
@@ -4509,6 +4509,7 @@ impl Run {
                         .collect(),
                     already: 0,
                     comments: 0,
+                    staying: 0,
                 })
             });
             let handle = self
@@ -4959,7 +4960,7 @@ impl Run {
             github: Arc::new(shelbi_app::github_setup::fixture::answer),
             sync_statuses: Arc::new(|| StatusSync::NotNeeded),
             preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
-            local_issues: Arc::new(|| Ok(0)),
+            local_issues: Arc::new(|| Ok(Default::default())),
             move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
         };
         let tracker_states: [(&str, Answer, bool, bool); 3] = [

@@ -15,7 +15,7 @@ use shelbi_state::IssueStore;
 use shelbi_core::{
     default_workflow, Column, Issue, IssueTrackerBackend, Owner, StatusCategory, Workflow,
 };
-use shelbi_proto::control::{AddSpec, EditSpec, MutationKind, SubOp};
+use shelbi_proto::control::{AddSpec, EditSpec, IssueHomeTarget, MutationKind, SubOp};
 
 use super::{mutate_client, require_project};
 use shelbi_state::awareness;
@@ -179,6 +179,15 @@ pub enum IssueCmd {
     /// Delete an issue. A tracker that can't delete does the nearest thing:
     /// a GitHub issue is closed as not planned, a Linear one is canceled.
     Rm { id: String },
+    /// Move a local issue into the project's tracker (GitHub, Linear),
+    /// keeping its id, branch, status and comments. Refused while a
+    /// workspace is working on it.
+    Track { id: String },
+    /// Move a tracker issue onto Shelbi's own board, keeping its id, branch,
+    /// status and comments. The tracker copy is canceled (closed as not
+    /// planned on GitHub) with a comment saying so, and hidden from the
+    /// board. `shelbi issue track` moves it back.
+    Untrack { id: String },
     /// Post a comment on an issue. Works against whichever issue-tracker
     /// backend the project is configured for (`file_system` by default,
     /// `github` for issues in a repo).
@@ -449,6 +458,8 @@ pub fn run(project_opt: Option<String>, cmd: IssueCmd) -> Result<()> {
         IssueCmd::Prio(args) => prio(&project, args),
         IssueCmd::Edit(args) => edit(&project, args),
         IssueCmd::Rm { id } => rm(&project, &id),
+        IssueCmd::Track { id } => move_home(&project, &id, IssueHomeTarget::Tracker),
+        IssueCmd::Untrack { id } => move_home(&project, &id, IssueHomeTarget::Local),
         IssueCmd::Comment { id, text } => comment(&project, &id, &text),
     }
 }
@@ -1760,6 +1771,13 @@ fn edit(project: &str, args: EditArgs) -> Result<()> {
 /// pane's Delete issue sends ([`shelbi_orchestrator::mutate`]'s `delete`).
 fn rm(project: &str, id: &str) -> Result<()> {
     mutate_client::run_mutation(project, id, MutationKind::Delete)
+}
+
+/// `shelbi issue track` / `untrack`: through the daemon, the same move the
+/// board's Move to Linear / Make local sends ([`shelbi_orchestrator::mutate`]'s
+/// `move-home`).
+fn move_home(project: &str, id: &str, to: IssueHomeTarget) -> Result<()> {
+    mutate_client::run_mutation(project, id, MutationKind::MoveHome { to })
 }
 
 #[cfg(test)]

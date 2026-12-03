@@ -879,7 +879,7 @@ mod tests {
             github: Arc::new(shelbi_app::github_setup::fixture::answer),
             sync_statuses: Arc::new(|| StatusSync::NotNeeded),
             preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
-            local_issues: Arc::new(|| Ok(0)),
+            local_issues: Arc::new(|| Ok(Default::default())),
             move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
         }
     }
@@ -1216,11 +1216,11 @@ mod tests {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let moves = Arc::new(Mutex::new(Vec::new()));
         let mut service = recording(asked.clone());
-        service.local_issues = Arc::new(|| Ok(3));
+        service.local_issues = Arc::new(|| Ok(shelbi_app::tracker_connect::LocalIssueCount::moving(3)));
         let record = moves.clone();
         service.move_issues = Arc::new(move |choice| {
             record.lock().unwrap().push(choice);
-            Ok(shelbi_app::tracker_connect::Moved { moved: Vec::new(), already: 3, comments: 0 })
+            Ok(shelbi_app::tracker_connect::Moved { moved: Vec::new(), already: 3, comments: 0, staying: 0 })
         });
         let mut r = local(cx, service, IssueTrackerConfig::default());
         to_review(&mut r);
@@ -1240,7 +1240,7 @@ mod tests {
     fn the_move_off_forces_the_switch_and_no_card_without_local_issues(cx: &mut TestAppContext) {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let mut service = recording(asked.clone());
-        service.local_issues = Arc::new(|| Ok(1));
+        service.local_issues = Arc::new(|| Ok(shelbi_app::tracker_connect::LocalIssueCount::moving(1)));
         service.move_issues = Arc::new(|_| panic!("the move is off"));
         let mut r = local(cx, service, IssueTrackerConfig::default());
         to_review(&mut r);
@@ -1262,7 +1262,7 @@ mod tests {
     fn a_move_that_stops_shows_why_with_try_again_and_back(cx: &mut TestAppContext) {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let mut service = recording(asked.clone());
-        service.local_issues = Arc::new(|| Ok(2));
+        service.local_issues = Arc::new(|| Ok(shelbi_app::tracker_connect::LocalIssueCount::moving(2)));
         let tries = Arc::new(Mutex::new(0));
         let counter = tries.clone();
         service.move_issues = Arc::new(move |_| {
@@ -1276,7 +1276,7 @@ mod tests {
                     reason: "GitHub refused the write".into(),
                 })
             } else {
-                Ok(shelbi_app::tracker_connect::Moved { moved: Vec::new(), already: 2, comments: 0 })
+                Ok(shelbi_app::tracker_connect::Moved { moved: Vec::new(), already: 2, comments: 0, staying: 0 })
             }
         });
         let mut r = local(cx, service, IssueTrackerConfig::default());

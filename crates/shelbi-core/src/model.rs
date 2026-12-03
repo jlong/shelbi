@@ -2836,6 +2836,15 @@ impl Issue {
 /// [`Issue::validate_params`] doesn't report it.
 pub const ISSUE_RANK_KEY: &str = "rank";
 
+/// The tracker-metadata key a tracker issue carries once it was made local
+/// (`Plans/tracker-per-workflow.md` U1): `moved: local`. Its tracker copy is
+/// canceled (closed as not planned on GitHub) and kept off Shelbi's board,
+/// so only the local issue shows. Never on a local issue.
+pub const ISSUE_MOVED_KEY: &str = "moved";
+
+/// The value of [`ISSUE_MOVED_KEY`] on a tracker issue made local.
+pub const ISSUE_MOVED_LOCAL: &str = "local";
+
 /// The *optional* typed fields on [`Issue`] that a hand-authored frontmatter
 /// might misspell into an anonymous [`Issue::params`] entry.
 /// [`Issue::validate_params`] warns when an extra key is a single edit away

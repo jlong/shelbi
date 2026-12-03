@@ -381,6 +381,19 @@ pub(crate) enum EditorDone {
 /// Run `work` (blocking: off the input loop). `read` reads a project's
 /// workflow config (the shell's Workflows reader, which tests replace).
 pub(crate) fn run_work(work: EditorWork, read: &dyn Fn(&str) -> Result<WorkflowConfig, String>) -> EditorDone {
+    let send = |m: &shelbi_app::Mutation| {
+        shelbi_app::execute_mutation(m, &mut |_, _| {}).map(|_| ()).map_err(|e| e.to_string())
+    };
+    run_work_with(work, read, &send)
+}
+
+/// [`run_work`], Move these N issues' moves sent through `send` (the
+/// daemon's, unless a test answers them).
+pub(crate) fn run_work_with(
+    work: EditorWork,
+    read: &dyn Fn(&str) -> Result<WorkflowConfig, String>,
+    send: &dyn Fn(&shelbi_app::Mutation) -> Result<(), String>,
+) -> EditorDone {
     match work {
         EditorWork::Load { project } => {
             let config = read(&project);
@@ -390,7 +403,7 @@ pub(crate) fn run_work(work: EditorWork, read: &dyn Fn(&str) -> Result<WorkflowC
             EditorDone::Loaded(config, git, read_open_issues(&project))
         }
         EditorWork::Move(job) => {
-            let outcome = run_move(&job);
+            let outcome = run_move(&job, send);
             EditorDone::Moved(job.to, outcome, read_open_issues(&job.project))
         }
         EditorWork::Save(job) => {

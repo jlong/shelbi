@@ -702,22 +702,44 @@ fn the_note_counts_open_issues_living_in_the_other_place() {
     assert_eq!(state.move_label().as_deref(), Some(MOVING));
     assert!(state.begin_move().is_none(), "one at a time");
 
-    // Until tpw-move lands the move itself, the stub refuses and says so at
-    // the switch.
-    let outcome = run_move(&job);
-    assert_eq!(outcome, Err(MOVE_NOT_BUILT.to_string()));
+    // The move runs each issue through the daemon's move-home in turn: one
+    // a workspace is working on is refused there and reported as skipped,
+    // and the rest still move.
+    let sent = std::cell::RefCell::new(Vec::new());
+    let send = |m: &shelbi_app::Mutation| {
+        sent.borrow_mut().push(m.clone());
+        match m {
+            shelbi_app::Mutation::MoveIssueHome { id, .. } if id == "eng-2" => {
+                Err("`eng-2` can't move while a workspace is working on it. Stop alpha first.".to_string())
+            }
+            _ => Ok(()),
+        }
+    };
+    let outcome = run_move(&job, &send);
+    let to = shelbi_app::issue_home::IssueHomeTarget::Local;
+    assert_eq!(
+        *sent.borrow(),
+        ["eng-1", "eng-2"]
+            .map(|id| shelbi_app::Mutation::MoveIssueHome { project: PROJECT.into(), id: id.into(), to })
+            .to_vec(),
+        "every mismatched issue, made local"
+    );
+    assert_eq!(
+        outcome,
+        Ok(MovedIssues { moved: vec!["eng-1".into()], skipped: vec![("eng-2".into(), "Stop alpha first.".into())] })
+    );
     state.moved(job.to, outcome);
     assert!(!state.moving());
-    assert_eq!(state.error_at(&Field::Tracked), Some(MOVE_NOT_BUILT));
+    assert_eq!(state.error_at(&Field::Tracked), None);
+    assert_eq!(state.move_note(), Some("Moved 1 issue to Shelbi’s board. Skipped eng-2: Stop alpha first."));
 
-    // A move that ran reports what it did and what it skipped.
+    // A move that can't run at all says so at the switch.
+    let job = state.begin_move().unwrap();
+    state.moved(job.to, Err("couldn't reach the project's machine".into()));
+    assert_eq!(state.error_at(&Field::Tracked), Some("Couldn't reach the project's machine"));
     let job = state.begin_move().unwrap();
     assert_eq!(state.error_at(&Field::Tracked), None);
-    state.moved(
-        job.to,
-        Ok(MovedIssues { moved: vec!["eng-1".into()], skipped: vec![("eng-2".into(), "Stop alpha first".into())] }),
-    );
-    assert_eq!(state.move_note(), Some("Moved 1 issue to Shelbi’s board. Skipped eng-2: Stop alpha first."));
+    assert_eq!(job.to, MoveTo::Local);
 
     // Nothing is moved by the switch alone, and an unread board shows no note.
     state.set_open_issues(None);

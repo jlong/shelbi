@@ -71,6 +71,10 @@ pub struct KanbanApp {
     /// A page the board asked to open (the popover's pull request). The host
     /// drains it ([`Self::take_open_url`]): the shell owns the opener.
     open_url: Option<String>,
+    /// A registry command the board asked to run (the popover's Move to
+    /// Linear / Make local). The host drains it ([`Self::take_command`]) and
+    /// runs it through its command path.
+    command: Option<shelbi_app::CommandKind>,
     /// Screen-space rects for each rendered card cell, written each frame
     /// by the renderer and read by the mouse-click handler to map a click
     /// back to a (column, row) pair.
@@ -430,6 +434,7 @@ impl KanbanApp {
             status_line: String::new(),
             popover: None,
             open_url: None,
+            command: None,
             card_hits: Vec::new(),
             workspace_dropdown: None,
             filter_chip_hit: None,
@@ -668,6 +673,39 @@ impl KanbanApp {
     /// The page the board asked to open since the last call.
     pub fn take_open_url(&mut self) -> Option<String> {
         self.open_url.take()
+    }
+
+    /// The popover's Move to Linear / Make local (`t`): move the open card
+    /// between the tracker and Shelbi's board, keeping its id
+    /// ([`shelbi_app::issue_home`]). Refused, on the status line, for a
+    /// card a workspace is working on or a closed one, and on a project
+    /// without a tracker.
+    pub fn popover_move_home(&mut self) {
+        let Some(id) = self.popover.as_ref().map(|p| p.task_id.clone()) else {
+            return;
+        };
+        let Some(to) = shelbi_app::issue_home::target(&self.input, &id) else {
+            self.status_line = "this project has no issue tracker to move it to".to_string();
+            return;
+        };
+        if let Some(why) = shelbi_app::issue_home::move_refusal(&self.input, &id) {
+            self.status_line = format!("{id}: {why}");
+            return;
+        }
+        self.status_line = format!("{id}: {}", shelbi_app::issue_home::progress_label(to));
+        self.command = Some(shelbi_app::CommandKind::MoveIssueHome { id, to });
+    }
+
+    /// The popover's move hint: "Move to Linear" / "Make local", when the
+    /// open card can move at all.
+    fn popover_move_label(&self, tf: &IssueFile) -> Option<String> {
+        let to = shelbi_app::issue_home::target(&self.input, &tf.task.id)?;
+        Some(shelbi_app::issue_home::label(to, self.input.tracker).to_string())
+    }
+
+    /// The command the board asked to run since the last call.
+    pub fn take_command(&mut self) -> Option<shelbi_app::CommandKind> {
+        self.command.take()
     }
 
     pub fn popover_scroll_up(&mut self) {
@@ -3317,6 +3355,7 @@ fn render_popover(f: &mut Frame, app: &mut KanbanApp, area: Rect) {
     let style = app.display_style();
     let owner = tf.as_ref().and_then(|tf| app.input.tracker_owner(tf));
     let estimate = tf.as_ref().and_then(|tf| app.input.estimate(&tf.task.id));
+    let move_label = tf.as_ref().and_then(|tf| app.popover_move_label(tf));
     let Some(pop) = app.popover.as_mut() else {
         return;
     };
@@ -3330,6 +3369,7 @@ fn render_popover(f: &mut Frame, app: &mut KanbanApp, area: Rect) {
         &mut pop.scroll,
         &app.keymaps,
         style,
+        move_label.as_deref(),
     );
 }
 
@@ -3343,7 +3383,8 @@ fn render_popover(f: &mut Frame, app: &mut KanbanApp, area: Rect) {
 /// caller has no gate); `estimate` its estimate while it has one (`None` where
 /// the caller has no board); `columns` resolves dependency labels; `scroll` is clamped against the wrapped
 /// body height in place. Returns where the pull-request row landed, when there
-/// is one to open, for the caller's click map.
+/// is one to open, for the caller's click map. `move_label` is the card's
+/// Move to Linear / Make local (`t`), where the caller offers it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_task_popover_into(
     f: &mut Frame,
@@ -3355,6 +3396,7 @@ pub(crate) fn render_task_popover_into(
     scroll: &mut u16,
     keymaps: &Keymaps,
     style: DisplayStyle,
+    move_label: Option<&str>,
 ) -> Option<Rect> {
     let (header_lines, body_text, title) = match tf {
         Some(tf) => (
@@ -3456,6 +3498,10 @@ pub(crate) fn render_task_popover_into(
             "      {}  open PR",
             fc(km.popover.first_chord_for(PopoverAction::OpenPr)),
         ));
+    }
+    // Routed outside keys.yaml (like the board's `m` and `/`): a fixed key.
+    if let Some(label) = move_label {
+        hint_text.push_str(&format!("      t  {}", label.to_lowercase()));
     }
     let hint = Line::from(Span::styled(
         hint_text,
@@ -4349,6 +4395,7 @@ mod tests {
                     &mut scroll,
                     &keymaps,
                     DisplayStyle::Mac,
+                    None,
                 );
             })
             .unwrap();

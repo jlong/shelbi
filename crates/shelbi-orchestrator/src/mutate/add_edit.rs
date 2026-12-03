@@ -307,6 +307,15 @@ pub(crate) fn edit(
     }
 
     sink.out(&format!("✓ {id} edited ({fields_csv})"));
+    // A workflow never moves an issue between the tracker and Shelbi's board
+    // (`Plans/tracker-per-workflow.md` D11): say so when the new one's
+    // setting disagrees with where the issue lives.
+    if fields.contains(&"workflow") {
+        if let Some(note) = shelbi_state::issue_move::workflow_change_note(project, &after, after.task.workflow.as_deref()) {
+            let verb = if after.home.is_local() { "track" } else { "untrack" };
+            sink.warn(&format!("note: {note} (`shelbi issue {verb} {id}`)"));
+        }
+    }
     if spec.frontmatter.get("task").is_some_and(Option::is_some) {
         if let Some(warning) = shelbi_state::split_store::local_parent_warning(project, &after) {
             sink.warn(&warning);
