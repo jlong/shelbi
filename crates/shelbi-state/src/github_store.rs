@@ -6782,6 +6782,11 @@ pub(crate) mod tests {
         assert_eq!(token("nobody").as_deref(), Some("unassigned"));
         // An issue the open index doesn't carry gets no token.
         assert_eq!(token("missing"), None);
+        // Nor does a local issue (kept off the tracker): it is always the
+        // user's, which a line with no `owner=` already says.
+        std::fs::create_dir_all(crate::project_dir("gp").unwrap()).unwrap();
+        crate::save_task("gp", &idx_issue("scratch", "todo", "2026-01-01T00:00:00Z").task, "").unwrap();
+        assert_eq!(token("scratch"), None);
 
         // With "Only work on issues assigned to me" off, an unassigned line
         // says starting it claims it; `owner=` itself is unchanged.

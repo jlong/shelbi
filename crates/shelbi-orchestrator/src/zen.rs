@@ -15782,25 +15782,33 @@ pub fn mechanically_eligible_from(
 }
 
 /// [`mechanically_eligible_from`] under the project's agent rules
-/// (`issue_tracker.agent_rules`). On a remote tracker (any gate but
+/// (`issue_tracker.agent_rules`). For an issue that lives on a remote tracker
+/// (its gate, [`OwnershipGate::for_issue`], is anything but
 /// [`OwnershipGate::Unrestricted`]):
 ///
-/// - `require_review` on: nothing is eligible. Every tracker issue waits in
+/// - `require_review` on: it is never eligible. Every tracker issue waits in
 ///   backlog for a human to move it to a ready status (which still
 ///   dispatches as normal), whoever it is assigned to.
 /// - `assigned_only` off: an unassigned backlog issue is eligible too (its
 ///   start claims it); a teammate's never is.
 ///
-/// The filesystem board ignores both.
+/// A filesystem board ignores both, and so does a local issue on a tracker
+/// project (plan `Plans/tracker-per-workflow.md` D13): it is always the
+/// user's and follows filesystem-board semantics.
 pub fn mechanically_eligible_with(
     tasks: &[shelbi_state::IssueFile],
     demoted: &std::collections::HashSet<String>,
     ownership: &OwnershipGate,
     rules: &shelbi_core::AgentRules,
 ) -> Vec<String> {
-    if rules.require_review && *ownership != OwnershipGate::Unrestricted {
-        return Vec::new();
-    }
+    // Whether this one issue may be promoted under the ownership rules.
+    let owned = |tf: &shelbi_state::IssueFile| {
+        let gate = ownership.for_issue(tf);
+        if *gate == OwnershipGate::Unrestricted {
+            return true;
+        }
+        !rules.require_review && gate.startable(rules, &tf.tracker_assignees)
+    };
     let columns: std::collections::HashMap<String, Column> = tasks
         .iter()
         .map(|tf| (tf.task.id.clone(), tf.task.column.clone()))
@@ -15819,11 +15827,12 @@ pub fn mechanically_eligible_with(
         .filter(|tf| !zen_disabled(&tf.task))
         .filter(|tf| !demoted.contains(&tf.task.id))
         .filter(|tf| !file_overlaps_in_flight(&tf.body, &in_flight_bodies))
-        // Ownership gate: on an external tracker, only backlog issues assigned
-        // to the authenticated user survive (plus unassigned ones with the
-        // `assigned_only` rule off; nothing survives when that login is
-        // unresolved — `FailClosed`). No-op on the filesystem backend.
-        .filter(|tf| ownership.startable(rules, &tf.tracker_assignees))
+        // Ownership gate: of the issues on an external tracker, only backlog
+        // issues assigned to the authenticated user survive (plus unassigned
+        // ones with the `assigned_only` rule off; none with `require_review`
+        // on, nor when that login is unresolved — `FailClosed`). No-op on the
+        // filesystem backend and for a local issue.
+        .filter(|tf| owned(tf))
         .map(|tf| &tf.task)
         .collect();
 
@@ -15928,15 +15937,25 @@ mod scan_tests {
         }
     }
 
-    /// An `IssueFile` carrying external-tracker assignee logins — for the
-    /// ownership-gate tests.
+    /// An `IssueFile` that lives on an external tracker, carrying its tracker
+    /// assignee logins — for the ownership-gate tests.
     fn tf_assigned(task: Issue, body: &str, assignees: &[&str]) -> IssueFile {
         IssueFile {
             task,
             body: body.into(),
             tracker_assignees: assignees.iter().map(|s| s.to_string()).collect(),
-            home: shelbi_state::IssueHome::Local,
+            home: shelbi_state::IssueHome::Tracker {
+                backend: shelbi_core::IssueTrackerBackend::Github,
+                identifier: None,
+                url: None,
+                rank: None,
+            },
         }
+    }
+
+    /// An unassigned `IssueFile` that lives on an external tracker.
+    fn tf_tracked(task: Issue, body: &str) -> IssueFile {
+        tf_assigned(task, body, &[])
     }
 
     #[test]
@@ -16081,7 +16100,7 @@ mod scan_tests {
         let tasks = vec![
             tf_assigned(task("mine", Column::backlog(), 0, &[]), "", &["octocat"]),
             tf_assigned(task("theirs", Column::backlog(), 1, &[]), "", &["someone-else"]),
-            tf(task("nobody", Column::backlog(), 2, &[]), ""),
+            tf_tracked(task("nobody", Column::backlog(), 2, &[]), ""),
         ];
         let gate = OwnershipGate::RequireAssignee("octocat".into());
         let got = mechanically_eligible_from(&tasks, &HashSet::new(), &gate);
@@ -16108,7 +16127,7 @@ mod scan_tests {
         // even an assigned backlog issue is withheld rather than promoted blindly.
         let tasks = vec![
             tf_assigned(task("mine", Column::backlog(), 0, &[]), "", &["octocat"]),
-            tf(task("nobody", Column::backlog(), 1, &[]), ""),
+            tf_tracked(task("nobody", Column::backlog(), 1, &[]), ""),
         ];
         let got = mechanically_eligible_from(&tasks, &HashSet::new(), &OwnershipGate::FailClosed);
         assert!(got.is_empty(), "fail-closed must promote nothing: {got:?}");
@@ -16122,7 +16141,7 @@ mod scan_tests {
         let tasks = vec![
             tf_assigned(task("mine", Column::backlog(), 0, &[]), "", &["octocat"]),
             tf_assigned(task("theirs", Column::backlog(), 1, &[]), "", &["someone-else"]),
-            tf(task("nobody", Column::backlog(), 2, &[]), ""),
+            tf_tracked(task("nobody", Column::backlog(), 2, &[]), ""),
         ];
         let got =
             mechanically_eligible_from(&tasks, &HashSet::new(), &OwnershipGate::Unrestricted);
@@ -16139,7 +16158,7 @@ mod scan_tests {
         vec![
             tf_assigned(task("mine", Column::backlog(), 0, &[]), "", &["octocat"]),
             tf_assigned(task("theirs", Column::backlog(), 1, &[]), "", &["someone-else"]),
-            tf(task("nobody", Column::backlog(), 2, &[]), ""),
+            tf_tracked(task("nobody", Column::backlog(), 2, &[]), ""),
         ]
     }
 
@@ -16193,7 +16212,7 @@ mod scan_tests {
         let mut idx = shelbi_state::BoardIndex::fresh(vec![
             tf_assigned(task("eng-1", Column::backlog(), 0, &[]), "", &["ada"]),
             tf_assigned(task("eng-2", Column::backlog(), 1, &[]), "", &["grace"]),
-            tf(task("eng-3", Column::backlog(), 2, &[]), ""),
+            tf_tracked(task("eng-3", Column::backlog(), 2, &[]), ""),
         ]);
         idx.repo = Some(shelbi_state::board_index::linear_board_repo(&conn));
         idx.viewer_login = Some("ada".into());
@@ -16214,6 +16233,25 @@ mod scan_tests {
         assert_eq!(eligible(rules(false, false)), vec!["eng-1", "eng-3"]);
         assert!(eligible(rules(true, true)).is_empty());
         assert!(eligible(rules(true, false)).is_empty());
+    }
+
+    /// A tracker project with some issues kept local (plan
+    /// `Plans/tracker-per-workflow.md` D13): the local issue is always the
+    /// user's, whatever the gate and the agent rules, while the tracker issues
+    /// keep the login gate.
+    #[test]
+    fn a_local_issue_on_a_tracker_board_is_always_eligible() {
+        let mut board = mixed_backlog();
+        board.push(tf(task("local", Column::backlog(), 3, &[]), ""));
+        let gate = OwnershipGate::RequireAssignee("octocat".into());
+        let got = mechanically_eligible_from(&board, &HashSet::new(), &gate);
+        assert_eq!(got, vec!["mine", "local"], "the local issue and my tracker issue");
+        // `require_review` holds back every tracker issue, never a local one.
+        let got = mechanically_eligible_with(&board, &HashSet::new(), &gate, &rules(true, true));
+        assert_eq!(got, vec!["local"]);
+        // An unresolved login fails the tracker issues closed, not local work.
+        let got = mechanically_eligible_from(&board, &HashSet::new(), &OwnershipGate::FailClosed);
+        assert_eq!(got, vec!["local"]);
     }
 
     #[test]

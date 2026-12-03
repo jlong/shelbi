@@ -4988,15 +4988,23 @@ impl ShellState {
             Effect::Mutate(m @ Mutation::PrioritizeIssue { .. }) => {
                 self.spawn_mutation(m, "reordered", "reorder failed")
             }
-            Effect::Mutate(m @ Mutation::DeleteIssue { .. }) => self.spawn_mutation(m, "deleted", "delete failed"),
+            Effect::Mutate(Mutation::DeleteIssue { project, id }) => {
+                // What it does follows the card's home: a local issue is
+                // deleted even on a tracker project, a tracker issue closed or
+                // canceled there.
+                let effect = shelbi_app::issue_delete::effect(&self.kanban.input, &id);
+                let done = effect.done_line(&id);
+                self.spawn_mutation(Mutation::DeleteIssue { project, id }, done, effect.failed_line())
+            }
         }
     }
 
     /// Send `m` to the daemon off the UI thread; the status line reports `done`
     /// or `failed: <why>`.
-    fn spawn_mutation(&mut self, m: Mutation, done: &'static str, failed: &'static str) {
+    fn spawn_mutation(&mut self, m: Mutation, done: impl Into<String>, failed: &'static str) {
+        let done = done.into();
         self.spawn_job(move || match run_review_mutation(&m) {
-            Ok(()) => done.to_string(),
+            Ok(()) => done,
             Err(e) => format!("{failed}: {e}"),
         });
     }

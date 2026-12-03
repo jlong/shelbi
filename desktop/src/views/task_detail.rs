@@ -267,7 +267,7 @@ fn menu_rows(view: &IssuesView, id: &str) -> Vec<MenuRow> {
         .into_iter()
         .map(|a| MenuRow {
             action: a,
-            label: view.state.pane_action_label(a),
+            label: view.state.pane_action_label(id, a),
             hint: action_hint(view, a),
             refusal: view.state.action_refusal(id, a),
         })

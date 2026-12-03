@@ -1194,7 +1194,7 @@ fn card_for(
         workflow: task.workflow.clone(),
         workflow_name,
         assignee: task.assigned_to.clone(),
-        tracker_owner: input.ownership.owner(&tf.tracker_assignees),
+        tracker_owner: input.tracker_owner(tf),
         home: tf.home.clone(),
         priority: task.priority,
         depends_on: task
@@ -2192,7 +2192,20 @@ mod tests {
 
     #[test]
     fn remote_board_cards_carry_ownership_and_only_the_users_start() {
-        let mut board = vec![issue("mine", "todo"), issue("theirs", "todo"), issue("nobody", "todo")];
+        let mut board = vec![
+            issue("mine", "todo"),
+            issue("theirs", "todo"),
+            issue("nobody", "todo"),
+            issue("local", "todo"),
+        ];
+        for tf in &mut board[..3] {
+            tf.home = shelbi_state::IssueHome::Tracker {
+                backend: shelbi_core::IssueTrackerBackend::Github,
+                identifier: None,
+                url: None,
+                rank: None,
+            };
+        }
         board[0].tracker_assignees = vec!["octocat".into()];
         board[1].tracker_assignees = vec!["alice".into()];
         let mut input = board_input(board);
@@ -2211,6 +2224,9 @@ mod tests {
         assert!(why.contains("shelbi issue start theirs --take"), "{why}");
         assert_eq!(card("nobody").tracker_owner, Some(TrackerOwner::Unassigned));
         assert!(!card("nobody").startable());
+        // An issue kept local has no tracker owner: it is the user's to start.
+        assert_eq!(card("local").tracker_owner, None);
+        assert!(card("local").startable());
         // The detail agrees with the card.
         let detail = TaskDetailModel::build(&input, "theirs").unwrap();
         assert_eq!(detail.tracker_owner, card("theirs").tracker_owner);

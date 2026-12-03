@@ -75,7 +75,7 @@ impl SplitStore {
     /// Whether `id` lives on the local board. A malformed id lives nowhere
     /// local, so it is the tracker's to answer for.
     fn is_local(&self, id: &str) -> bool {
-        crate::task_path(&self.project, id).is_ok_and(|p| p.exists())
+        issue_is_local(&self.project, id)
     }
 
     /// The half `id` lives in.
@@ -413,6 +413,14 @@ fn spread(lo: Option<f64>, hi: Option<f64>, n: usize) -> Vec<f64> {
             }
         })
         .collect()
+}
+
+/// Whether issue `id` lives on `project`'s local board (its `tasks/<id>.md`
+/// exists): the routing fact a [`SplitStore`] reads an issue's home from, for a
+/// caller that has the id but not the issue. A malformed id lives nowhere
+/// local.
+pub fn issue_is_local(project: &str, id: &str) -> bool {
+    crate::task_path(project, id).is_ok_and(|p| p.exists())
 }
 
 /// Whether `project`'s new issue on `workflow` (its default workflow when

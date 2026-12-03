@@ -400,26 +400,36 @@ fn is_stale_change_ignores_a_self_write_rev_bump_on_a_remote_board() {
     // Remote (GitHub) board: a same-status revision bump is a self-write, not
     // a conflict — `issue start` right after `issue move` succeeds.
     assert!(
-        !is_stale_change("g", &at("todo", rev_a), &at("todo", rev_b)),
+        !is_stale_change("g", "t", &at("todo", rev_a), &at("todo", rev_b)),
         "a same-status rev bump on a remote board must not read as stale"
     );
     // Identical state is never stale.
-    assert!(!is_stale_change("g", &at("todo", rev_a), &at("todo", rev_a)));
+    assert!(!is_stale_change("g", "t", &at("todo", rev_a), &at("todo", rev_a)));
     // A real concurrent status change still raises the conflict on a remote
     // board (someone else moved the card).
     assert!(
-        is_stale_change("g", &at("todo", rev_a), &at("in_progress", rev_b)),
+        is_stale_change("g", "t", &at("todo", rev_a), &at("in_progress", rev_b)),
         "a concurrent status change on a remote board must read as stale"
     );
 
     // Local (filesystem) board: the revision is authoritative, so a
     // same-status bump IS a real change and reads as stale (no regression).
     assert!(
-        is_stale_change("p", &at("todo", rev_a), &at("todo", rev_b)),
+        is_stale_change("p", "t", &at("todo", rev_a), &at("todo", rev_b)),
         "a rev bump on a local board must still read as stale"
     );
-    assert!(!is_stale_change("p", &at("todo", rev_a), &at("todo", rev_a)));
-    assert!(is_stale_change("p", &at("todo", rev_a), &at("in_progress", rev_a)));
+    assert!(!is_stale_change("p", "t", &at("todo", rev_a), &at("todo", rev_a)));
+    assert!(is_stale_change("p", "t", &at("todo", rev_a), &at("in_progress", rev_a)));
+
+    // A tracker project's local issue (its `tasks/<id>.md` exists) is a file
+    // like any filesystem board's: its revision is authoritative too.
+    std::fs::create_dir_all(shelbi_state::project_dir("g").unwrap()).unwrap();
+    shelbi_state::save_task("g", &task(Column::todo(), "local-one"), "").unwrap();
+    assert!(
+        is_stale_change("g", "local-one", &at("todo", rev_a), &at("todo", rev_b)),
+        "a rev bump on a local issue in a tracker project reads as stale"
+    );
+    assert!(!is_stale_change("g", "t", &at("todo", rev_a), &at("todo", rev_b)));
 
     std::env::remove_var("SHELBI_HOME");
     let _ = std::fs::remove_dir_all(&home);
@@ -1493,7 +1503,7 @@ fn daemon_recheck(
 ) -> impl FnMut() -> Result<(), MutateError> {
     move || {
         let actual = current_state(project, id)?;
-        if is_stale_change(project, &expected, &actual) {
+        if is_stale_change(project, id, &expected, &actual) {
             return Err(MutateError::Stale { expected: expected.clone(), actual });
         }
         Ok(())

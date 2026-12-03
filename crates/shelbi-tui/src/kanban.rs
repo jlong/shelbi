@@ -2584,7 +2584,7 @@ fn render_column(
         // height stays 2 (single-line title) or 3 (wrapped title) rows.
         lines.push(card_meta_line(
             &tf.task,
-            app.input.ownership.owner(&tf.tracker_assignees).as_ref(),
+            app.input.tracker_owner(tf).as_ref(),
             &tf.home,
             &app.input.workflows,
             app.task_workflow_name(&tf.task),
@@ -3315,7 +3315,7 @@ fn render_popover(f: &mut Frame, app: &mut KanbanApp, area: Rect) {
         .cloned();
     let columns = app.task_columns();
     let style = app.display_style();
-    let owner = tf.as_ref().and_then(|tf| app.input.ownership.owner(&tf.tracker_assignees));
+    let owner = tf.as_ref().and_then(|tf| app.input.tracker_owner(tf));
     let estimate = tf.as_ref().and_then(|tf| app.input.estimate(&tf.task.id));
     let Some(pop) = app.popover.as_mut() else {
         return;

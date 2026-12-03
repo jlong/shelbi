@@ -593,10 +593,11 @@ pub struct ReviewSlotLayout {
 /// a freshly started sidebar builds exactly the panels an already-running one
 /// would have, and closes any review window whose slot is absent here.
 ///
-/// Ownership resolves the same way the dispatch/reap passes do: through the
-/// local assignment overlay for a remote backend (assignment lives in the hub's
-/// overlay, never on the remote), and the card's `assigned_to` for a
-/// `file_system` backend.
+/// Ownership resolves the same way the dispatch/reap passes do, by the issue's
+/// home: through the local assignment overlay for a tracker issue (assignment
+/// lives in the hub's overlay, never on the remote), and the card's
+/// `assigned_to` for a local one (a `file_system` board, or an issue kept off
+/// the tracker).
 ///
 /// The board comes from the daemon-published board index
 /// ([`shelbi_state::read_board_with_cfg`]), never a backend sweep: the TUI runs
@@ -618,21 +619,16 @@ pub fn review_layout_state(project_name: &str) -> Result<Vec<ReviewSlotLayout>> 
             )));
         }
     };
-    let overlay = if project.issue_tracker.backend.is_remote() {
-        shelbi_state::task_assignments(project_name).unwrap_or_default()
-    } else {
-        std::collections::BTreeMap::new()
-    };
+    // A tracker issue's owner is the overlay's; a local issue's (a
+    // `file_system` board, or one kept off the tracker) is its frontmatter.
+    let mut board = board;
+    shelbi_state::fold_assignment_overlay(project_name, &project.issue_tracker, &mut board);
     let mut out = Vec::new();
     for tf in board {
         if tf.task.column != Column::review() {
             continue;
         }
-        let owner = if project.issue_tracker.backend.is_remote() {
-            overlay.get(&tf.task.id).map(String::as_str)
-        } else {
-            tf.task.assigned_to.as_deref()
-        };
+        let owner = tf.task.assigned_to.as_deref();
         let Some(ws_name) = owner else { continue };
         let Some(ws) = project.workspace(ws_name) else {
             continue;

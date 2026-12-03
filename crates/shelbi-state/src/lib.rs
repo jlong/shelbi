@@ -140,11 +140,11 @@ pub use error_log::{
     read_errors_with_unread, unread_error_count, ErrorLogEntry, ERROR_LOG_CAP,
 };
 pub use issue_store::{
-    is_terminal_column, issue_store_for, issue_store_for_project, raw_issue_store_for,
+    cached_tracker_store, is_terminal_column, issue_store_for, issue_store_for_project, raw_issue_store_for,
     raw_issue_store, resolve_issue_store, BoardRead, BoardState, ClosedPage, Cursor, FileSystemStore, IssueChange,
     IssueComment, IssueFields, IssueStore, NewIssue, PrioMove, StatusMove,
 };
-pub use split_store::{issue_matches_search, new_issue_tracked, SplitStore};
+pub use split_store::{issue_is_local, issue_matches_search, new_issue_tracked, SplitStore};
 pub use orchestrator_setup::{mark_orchestrator_onboarded, orchestrator_onboarded};
 pub use ownership::{OwnershipGate, TrackerOwner};
 pub use project_paths::ProjectPaths;

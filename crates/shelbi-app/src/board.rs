@@ -1094,7 +1094,9 @@ pub struct BoardInput {
     pub banner: Option<String>,
     /// The last read error, if the latest read failed.
     pub error: Option<String>,
-    /// Whose each card is on a remote tracker (see [`BoardProject::ownership`]).
+    /// The project's tracker-ownership gate (see
+    /// [`BoardProject::ownership`]). A card's own owner is
+    /// [`BoardInput::tracker_owner`]: an issue kept local has none.
     pub ownership: OwnershipGate,
     /// See [`BoardProject::remote_search`].
     pub remote_search: bool,
@@ -1136,6 +1138,14 @@ impl Default for BoardInput {
 }
 
 impl BoardInput {
+    /// Whose issue `tf` is on the tracker: the project's gate narrowed to the
+    /// issue ([`OwnershipGate::for_issue`]), so a filesystem board's cards and
+    /// a tracker project's local ones have no owner (they are always the
+    /// user's, and always startable).
+    pub fn tracker_owner(&self, tf: &IssueFile) -> Option<shelbi_state::TrackerOwner> {
+        self.ownership.for_issue(tf).owner(&tf.tracker_assignees)
+    }
+
     /// Fold an open-board read. A failed workflow or `statuses.yaml` load
     /// degrades to the canonical defaults (and reports in `error`), so the
     /// board still paints. A failed board read keeps the last-known cards.
