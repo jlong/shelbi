@@ -3284,6 +3284,15 @@ pub(crate) fn maybe_apply_ready_handoff(
                 return;
             }
 
+            // The push just published a new version of the branch, past any
+            // commit an earlier Zen probe pinned (a bounced task's last round),
+            // so that flow is over and the next probe starts a fresh one. Kept,
+            // its stale pin refused the next landing of a green head. Done only
+            // now because the push above may need the record to trust its own
+            // earlier integration push, and before the edge's actions below,
+            // which may run a `merge` that consults it.
+            crate::zen_flow::forget_superseded(&project.name, &task_id);
+
             // Handoff-less workflow advancing straight to a terminal status
             // along a `merge` edge: the integration is load-bearing and must
             // succeed BEFORE the task is marked done. A failed or no-op merge

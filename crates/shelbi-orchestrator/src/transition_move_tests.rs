@@ -361,7 +361,7 @@ fn accept_edge_merges_before_the_status_write_then_deletes_the_branch() {
 }
 
 #[test]
-fn leaving_handoff_ends_the_tasks_zen_flow_but_moving_within_it_does_not() {
+fn leaving_or_reentering_handoff_ends_the_tasks_zen_flow() {
     use shelbi_state::zen_flow::{self, ZenFlowPhase, ZenFlowRecord};
 
     let fx = Fixture::new("zen-flow");
@@ -378,14 +378,16 @@ fn leaving_handoff_ends_the_tasks_zen_flow_but_moving_within_it_does_not() {
     };
     zen_flow::save(PROJECT, &record).unwrap();
 
-    // Arriving in review is still handoff: the flow carries on.
-    let store = fx.store(Column::in_progress());
-    move_issue_with(&store, &fx.runner(), &board_request("review"), &mut no_warnings).unwrap();
-    assert!(zen_flow::load(PROJECT, "t").unwrap().is_some());
-
     // Bounced back to work: what the probe pinned no longer describes the task.
     let store = fx.store(Column::review());
     move_issue_with(&store, &fx.runner(), &board_request("todo"), &mut no_warnings).unwrap();
+    assert_eq!(zen_flow::load(PROJECT, "t").unwrap(), None);
+
+    // A record that outlived a bounce some other way (`app-icon`: a review
+    // reject) pinned an earlier version, so arriving in review drops it too.
+    zen_flow::save(PROJECT, &record).unwrap();
+    let store = fx.store(Column::in_progress());
+    move_issue_with(&store, &fx.runner(), &board_request("review"), &mut no_warnings).unwrap();
     assert_eq!(zen_flow::load(PROJECT, "t").unwrap(), None);
 }
 
