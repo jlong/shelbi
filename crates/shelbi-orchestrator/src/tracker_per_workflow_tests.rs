@@ -421,3 +421,69 @@ fn with_no_tracker_every_issue_stays_a_filesystem_card() {
     assert!(out.contains("deleted"), "{out}");
     assert!(!on_disk(&flagged));
 }
+
+/// A board migrated to Linear before tracker-per-workflow left its source
+/// files in `tasks/`; once `tasks/` became the local half, the old copies
+/// came back as live local issues. The hub's heal pass archives them, and
+/// keeps an issue a workflow deliberately keeps local.
+#[test]
+fn a_migrations_leftover_files_leave_the_board_and_zen() {
+    let _home = crate::test_lock::isolated_home();
+    shelbi_state::linear_store::clear_linear_caches_for_test();
+    let sim = Sim::new();
+    let _guard = sim.install();
+    write_project("issue_tracker:\n  backend: linear\n  linear:\n    team: ENG\n");
+    set_agent_rules(false, false);
+
+    // The old file board, from September.
+    for (id, status) in [("stale-todo", "todo"), ("stale-backlog", "backlog"), ("old-done", "done")] {
+        let task: shelbi_core::Issue = yaml_serde::from_str(&format!(
+            "id: {id}\ntitle: Old {id}\ncolumn: {status}\npriority: 0\n\
+             created_at: 2026-09-01T00:00:00Z\nupdated_at: 2026-09-01T00:00:00Z\n"
+        ))
+        .unwrap();
+        shelbi_state::create_task(P, &task, "Old body.").unwrap();
+    }
+    // Copied into Linear, where the open two have since been finished.
+    let tracker = shelbi_state::raw_issue_store_for(P).unwrap();
+    let from = shelbi_state::FileSystemStore::new(P);
+    let plan = shelbi_state::plan_issue_migration(&from, tracker.as_ref()).unwrap();
+    let mut on_created = |_: usize, _: usize, _: &shelbi_core::Issue| {};
+    shelbi_state::apply_issue_migration(
+        tracker.as_ref(),
+        &plan,
+        &mut shelbi_state::MigrationControls::silent(&mut on_created),
+    )
+    .unwrap();
+    for id in ["stale-todo", "stale-backlog"] {
+        tracker.move_status(id, &Column::done(), "user:cli").unwrap();
+    }
+    // A design-lab issue, deliberately local.
+    let lab = add("Header glow", Column::backlog(), Some("design-lab"), None);
+
+    // The bug: the old copies shadow their closed Linear issues.
+    publish_index("ada");
+    let board = ids(&read_board());
+    assert!(board.contains(&"stale-todo".to_string()), "{board:?}");
+    let eligible = crate::zen::mechanically_eligible(&project()).unwrap();
+    assert!(eligible.contains(&"stale-backlog".to_string()), "{eligible:?}");
+
+    // One heal pass, as the daemon runs it after a tick.
+    let published = shelbi_state::read_board_index(P).unwrap().board;
+    let mut verified = std::collections::HashSet::new();
+    let archived =
+        shelbi_state::heal_migrated_leftovers(P, tracker.as_ref(), &published, &mut verified, chrono::Utc::now())
+            .unwrap()
+            .expect("the leftovers are archived");
+    assert_eq!(archived.ids, ["old-done", "stale-backlog", "stale-todo"]);
+    assert!(archived.dir.join("stale-todo.md").exists());
+
+    let board = ids(&read_board());
+    assert!(!board.contains(&"stale-todo".to_string()) && !board.contains(&"stale-backlog".to_string()), "{board:?}");
+    assert!(board.contains(&lab), "a deliberately local issue stays: {board:?}");
+    let eligible = crate::zen::mechanically_eligible(&project()).unwrap();
+    assert!(!eligible.contains(&"stale-backlog".to_string()), "{eligible:?}");
+    assert!(eligible.contains(&lab), "{eligible:?}");
+    assert_eq!(get("stale-todo").task.column, Column::done(), "the Linear copy answers for the id");
+    assert!(verified.contains(&lab));
+}
