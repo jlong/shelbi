@@ -4966,7 +4966,8 @@ fn a_local_tilde_expands_here_and_a_remote_one_is_refused(cx: &mut TestAppContex
     s.type_in_form(MachineField::WorkDir, "~/my project");
     s.click("machine-form-confirm");
     s.saved();
-    let home_dir = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    // Windows sets no `$HOME`: the expansion uses the profile folder there.
+    let home_dir = shelbi_core::home_dir().unwrap();
     let p = shelbi_state::load_project("alpha").unwrap();
     assert_eq!(p.machine("This Mac").unwrap().work_dir, home_dir.join("my project"));
 }
