@@ -120,6 +120,11 @@ Print every issue grouped by column, in priority order within each column. Use
 should I assign next." `--workflow <NAME>` narrows either view to a single
 workflow.
 
+On a project connected to Linear or GitHub, each row also says where the issue
+lives (`linear`, `github`, or `local` for one kept on Shelbi's own board) and
+who owns it (`me`, another person, or unassigned). A local issue's owner cell
+is blank: it is always yours.
+
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--status <STATUS>` | string | — | Restrict to a single status. |

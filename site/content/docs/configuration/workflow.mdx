@@ -44,6 +44,9 @@ its statuses (owner, agent, tags), `initial_status`, transitions (actions,
 **Run script** action, always last in its Actions since it runs after the git
 actions: pick it from Add action to enter its commands one per row, in order,
 with an optional ready check and timeout. Removing it removes all three keys.
+On a project connected to Linear or GitHub, the Details card also has the
+**Track in Linear** (or **Track in GitHub**) switch, which is
+[`tracked`](#tracked).
 Saves go through a patch that keeps comments and unknown keys, and Edit YAML
 opens the file itself. If a file changed on disk since the page read it,
 nothing is written.
@@ -93,6 +96,7 @@ git:
 | `zen` | [Zen](#zen) | no | inherit project | Per-workflow override of the project's Zen Mode config. |
 | `review` | [Review](#review) | no | — (diff-only review) | Recipe the Review agent runs to serve this workflow's branch. |
 | `default_estimate` | duration (`90m`, `1h30m`, `1d`) | no | none | How long a task on this workflow should stay active when it is started without `--estimate`. Past it, the hub writes an `overdue` event. See [`shelbi issue estimate`](/docs/cli/issue#estimate). |
+| `tracked` | bool | no | `true` | On a project connected to Linear or GitHub, whether new issues on this workflow are created in the tracker (`true`) or stay on Shelbi's own board (`false`). Written only when `false`. Ignored with no tracker. See [tracked](#tracked). |
 
 ## statuses
 
@@ -374,6 +378,49 @@ zen:
   checks:
     local: []            # skip the project's cargo/npm checks entirely
 ```
+
+## tracked
+
+On a project connected to an issue tracker (Linear or GitHub), `tracked`
+decides where **new** issues on this workflow are created:
+
+- `true`, the default: in the tracker, as an issue your team can see.
+- `false`: on Shelbi's own board only, as a local issue (the same markdown
+  files a project with no tracker uses). Nobody else on the team sees it.
+
+```yaml
+# workflows/subtask.yaml: track tasks in Linear, keep their subtasks local
+name: subtask
+tracked: false
+statuses: [...]
+```
+
+The key is left out of the file while it is `true`, so only a local workflow
+carries it. In Settings it is the **Track in Linear** (or **Track in GitHub**)
+switch at the end of the workflow's Details card, and the workflow list shows a
+`Tracked` / `Local` column. [`shelbi workflow list`](/docs/cli/workflow#list)
+and `show` print `tracked` / `local` too. All of these show only while a
+tracker is connected.
+
+What it does and doesn't do:
+
+- It sets the default for new issues only. `shelbi issue add --local` or
+  `--tracked` overrides it for one issue.
+- Changing it moves no existing issue. Move one with
+  [`shelbi issue track` / `untrack`](/docs/cli/issue#track--untrack), or every
+  mismatched open issue on the workflow with
+  [`shelbi workflow move-issues`](/docs/cli/workflow#move-issues) (the
+  editor's **Move these N issues** button).
+- Moving an issue onto a different workflow never changes where it lives.
+- With no tracker connected it is ignored and every issue is local. It stays
+  in the file, so connecting a tracker later honours it, and connecting moves
+  only the issues on tracked workflows into the tracker.
+- Local workflows use the same status catalog as tracked ones; with Linear,
+  that is the team's synced statuses.
+
+See [Keeping work local](/docs/concepts/linear#keeping-work-local) (Linear) and
+[the GitHub equivalent](/docs/concepts/github-issues#keeping-work-local) for
+how local and tracked issues share one board.
 
 ## See also
 
