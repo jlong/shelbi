@@ -219,7 +219,7 @@ fn now_secs() -> u64 {
 }
 
 fn fetch_with_curl(url: &str) -> Result<String, String> {
-    let out = Command::new("/usr/bin/curl")
+    let out = Command::new(super::os::curl())
         .args(["--fail", "--silent", "--show-error", "--location"])
         .args(["--max-time", FETCH_TIMEOUT_SECS])
         .args(["--header", "Accept: application/vnd.github+json"])

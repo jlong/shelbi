@@ -474,10 +474,10 @@ pub fn terminal(c: &OmarchyColors, palette: &Palette) -> TerminalPalette {
 
 /// Omarchy's state directory (`$XDG_STATE_HOME/omarchy/current`, else
 /// `~/.local/state/omarchy/current`). Never in a test build: tests paint
-/// the built-in palette whatever the machine runs. Never on macOS, which
-/// Omarchy doesn't run on.
+/// the built-in palette whatever the machine runs. Never on macOS or
+/// Windows, which Omarchy doesn't run on.
 pub fn state_dir() -> Option<PathBuf> {
-    if cfg!(test) || cfg!(target_os = "macos") {
+    if cfg!(test) || cfg!(target_os = "macos") || cfg!(windows) {
         return None;
     }
     let state = std::env::var_os("XDG_STATE_HOME")

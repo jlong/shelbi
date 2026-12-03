@@ -16,10 +16,12 @@ pub fn lock() -> MutexGuard<'static, ()> {
 /// started them. A test about specific state still mounts its own under [`lock`].
 /// The constructor section is the object format's: Mach-O's `__mod_init_func`
 /// on macOS, ELF's `.init_array` on Linux (where the Mach-O name is just an
-/// unread section, and the home would never mount).
+/// unread section, and the home would never mount), and on Windows the C
+/// runtime's initializer table, `.CRT$XCU`.
 #[used]
 #[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func")]
-#[cfg_attr(not(target_os = "macos"), link_section = ".init_array")]
+#[cfg_attr(windows, link_section = ".CRT$XCU")]
+#[cfg_attr(not(any(target_os = "macos", windows)), link_section = ".init_array")]
 static MOUNT_SHARED_HOME: extern "C" fn() = {
     extern "C" fn mount() {
         shelbi_state::mount_shared_test_home();

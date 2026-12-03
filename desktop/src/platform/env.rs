@@ -44,11 +44,15 @@ pub fn child_env(mut login: Env, own: impl Fn(&str) -> Option<String>) -> Env {
     login
 }
 
+/// `PATH`'s separator: `:`, and `;` on Windows (whose entries hold
+/// `C:`).
+const PATH_SEP: char = if cfg!(windows) { ';' } else { ':' };
+
 /// The `PATH` entries of `env`, in order, skipping empty ones.
 pub fn path_dirs(env: &Env) -> Vec<PathBuf> {
     env.get("PATH")
         .map(|path| {
-            path.split(':')
+            path.split(PATH_SEP)
                 .filter(|dir| !dir.is_empty())
                 .map(PathBuf::from)
                 .collect()
@@ -65,7 +69,7 @@ pub fn with_dir_on_path(mut env: Env, dir: &std::path::Path) -> Env {
     }
     let dir = dir.display().to_string();
     let path = match env.get("PATH").filter(|p| !p.is_empty()) {
-        Some(path) => format!("{path}:{dir}"),
+        Some(path) => format!("{path}{PATH_SEP}{dir}"),
         None => dir,
     };
     env.insert("PATH".to_string(), path);
@@ -99,9 +103,9 @@ mod tests {
 
     #[test]
     fn the_clis_dir_joins_the_end_of_path_once() {
-        let env: Env = [("PATH".to_string(), "/usr/bin:/bin".to_string())].into();
+        let env: Env = [("PATH".to_string(), ["/usr/bin", "/bin"].join(&PATH_SEP.to_string()))].into();
         let env = with_dir_on_path(env, std::path::Path::new("/Users/me/bin"));
-        assert_eq!(env["PATH"], "/usr/bin:/bin:/Users/me/bin");
+        assert_eq!(env["PATH"], ["/usr/bin", "/bin", "/Users/me/bin"].join(&PATH_SEP.to_string()));
         let again = with_dir_on_path(env.clone(), std::path::Path::new("/Users/me/bin"));
         assert_eq!(again, env);
         assert_eq!(with_dir_on_path(Env::new(), std::path::Path::new("/b"))["PATH"], "/b");
@@ -109,7 +113,7 @@ mod tests {
 
     #[test]
     fn path_dirs_split_in_order_and_skip_empties() {
-        let env: Env = [("PATH".to_string(), "/a::/b:".to_string())].into();
+        let env: Env = [("PATH".to_string(), "/a::/b:".replace(':', &PATH_SEP.to_string()))].into();
         assert_eq!(
             path_dirs(&env),
             vec![PathBuf::from("/a"), PathBuf::from("/b")]

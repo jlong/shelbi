@@ -1556,9 +1556,11 @@ impl WorkspaceView {
 /// `path` with the home directory written `~`, as the idle toolbar shows a
 /// worktree.
 fn home_relative(path: &str) -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
+    // Not `$HOME` alone: Windows doesn't set it, and its paths separate with `\`.
+    let home = shelbi_core::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
+    let separator = |rest: &str| rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\'));
     match path.strip_prefix(home.as_str()) {
-        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => format!("~{rest}"),
+        Some(rest) if !home.is_empty() && (rest.is_empty() || separator(rest)) => format!("~{rest}"),
         _ => path.to_string(),
     }
 }
@@ -2261,8 +2263,10 @@ pub(crate) mod tests {
 
     #[test]
     fn the_idle_toolbar_writes_home_as_a_tilde() {
-        let home = std::env::var("HOME").unwrap();
+        let home = shelbi_core::home_dir().unwrap().to_string_lossy().into_owned();
         assert_eq!(home_relative(&format!("{home}/Workspaces/wt/charlie")), "~/Workspaces/wt/charlie");
+        #[cfg(windows)]
+        assert_eq!(home_relative(&format!(r"{home}\Workspaces\wt")), r"~\Workspaces\wt");
         assert_eq!(home_relative("/srv/wt/charlie"), "/srv/wt/charlie");
         assert_eq!(home_relative(&format!("{home}x/wt")), format!("{home}x/wt"), "only the whole directory");
     }

@@ -31,6 +31,11 @@ pub const UPGRADE_COMMAND: &str = "brew upgrade shelbi";
 /// depends on).
 pub const APP_UPGRADE_COMMAND: &str = "brew upgrade --cask shelbi-desktop";
 
+/// The `curl` the update check runs: the system's, present on every Mac.
+pub fn curl() -> PathBuf {
+    PathBuf::from("/usr/bin/curl")
+}
+
 /// Where Settings' Browse… starts: the apps.
 pub const BROWSE_START: &str = "/Applications";
 

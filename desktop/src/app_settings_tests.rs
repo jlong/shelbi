@@ -3675,6 +3675,25 @@ fn the_canvas_pans_zooms_and_fits(cx: &mut TestAppContext) {
 
 /// This thread's CPU time. Unlike the wall clock it stops while the thread
 /// waits for a core, so a busy machine doesn't bill a frame for the wait.
+///
+/// On Windows `GetThreadTimes` advances only by the scheduler's 15.6ms
+/// quantum, far coarser than a frame, so this counts the thread's CPU cycles
+/// (`QueryThreadCycleTime`) and reports one cycle as a nanosecond: the cost
+/// test compares two of them, so only the ratio has to be right.
+#[cfg(windows)]
+fn thread_cpu_time() -> Duration {
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
+    let mut cycles: u64 = 0;
+    // SAFETY: the pseudo-handle names this thread; the pointer is to a u64
+    // on the stack.
+    let ok = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut cycles) };
+    assert_ne!(ok, 0, "QueryThreadCycleTime");
+    Duration::from_nanos(cycles)
+}
+
+/// This thread's CPU time (see the Windows twin above).
+#[cfg(unix)]
 fn thread_cpu_time() -> Duration {
     let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
@@ -4947,7 +4966,8 @@ fn a_local_tilde_expands_here_and_a_remote_one_is_refused(cx: &mut TestAppContex
     s.type_in_form(MachineField::WorkDir, "~/my project");
     s.click("machine-form-confirm");
     s.saved();
-    let home_dir = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+    // Windows sets no `$HOME`: the expansion uses the profile folder there.
+    let home_dir = shelbi_core::home_dir().unwrap();
     let p = shelbi_state::load_project("alpha").unwrap();
     assert_eq!(p.machine("This Mac").unwrap().work_dir, home_dir.join("my project"));
 }
@@ -5292,6 +5312,12 @@ use shelbi_core::{Machine, Project, WorkspaceSpec};
 use shelbi_orchestrator::pool_admin::{HookWiring, PoolOps, SessionState, WorktreeState};
 
 use crate::views::workspace_dialog::{DialogService, WorkspaceDialog};
+
+/// The fixture repo's worktree for `name`, as the form shows a local path
+/// (joined with this OS's separator).
+fn wt(name: &str) -> String {
+    std::path::Path::new("/tmp/my-project").join(".shelbi").join("wt").join(name).display().to_string()
+}
 use shelbi_app::settings::workspace_form::Focus as Ctl;
 
 /// The machines as the dialogs' service sees them: which worktrees exist
@@ -5431,7 +5457,7 @@ fn new_workspace_creates_one_through_the_shared_service(cx: &mut TestAppContext)
     s.click("workspaces-new");
     assert!(s.drawn("workspace-dialog") && s.drawn("workspace-dialog-scrim"));
     assert_eq!(s.field(Ctl::Name), "bravo", "the first unused name");
-    assert_eq!(s.field(Ctl::Location), "/tmp/my-project/.shelbi/wt/bravo");
+    assert_eq!(s.field(Ctl::Location), wt("bravo"));
     assert_eq!(s.field(Ctl::Slot), "", "Automatic");
     assert!(!s.drawn("workspace-dialog-remove"), "no Remove in New");
     // The Settings form dialog: its fields stacked, Name over Machine; the
@@ -5445,7 +5471,7 @@ fn new_workspace_creates_one_through_the_shared_service(cx: &mut TestAppContext)
     assert!((panel.right() - submit.right() - px(32.0)).abs() < px(1.5), "bottom right");
 
     s.type_in(Ctl::Name, "echo");
-    assert_eq!(s.field(Ctl::Location), "/tmp/my-project/.shelbi/wt/echo", "follows the name");
+    assert_eq!(s.field(Ctl::Location), wt("echo"), "follows the name");
     // A remote destination: the picker lists the configured machines.
     s.click("workspace-dialog-machine-button");
     assert!(s.drawn("workspace-dialog-machines"));
@@ -5498,7 +5524,7 @@ fn a_rename_moves_the_worktree_and_focus_follows_the_new_name(cx: &mut TestAppCo
     let mut s = Settings::open_pool_dialogs(cx, &ops);
     s.click("workspace-edit-alpha");
     s.type_in(Ctl::Name, "alpha-web");
-    assert_eq!(s.field(Ctl::Location), "/tmp/my-project/.shelbi/wt/alpha-web");
+    assert_eq!(s.field(Ctl::Location), wt("alpha-web"));
     assert!(s.with_dialog(|d, _| d.form().unwrap().location_help().starts_with("Saving moves")));
     s.click("workspace-dialog-confirm");
     s.saved();
@@ -5633,7 +5659,7 @@ fn removal_confirms_refuses_work_at_risk_then_removes(cx: &mut TestAppContext) {
     s.click("workspace-menu-remove-alpha");
     assert!(s.drawn("workspace-remove-prompt"));
     let body = s.with_dialog(|d, _| d.confirm().unwrap().body());
-    assert!(body.contains("/tmp/my-project/.shelbi/wt/alpha on This Mac"), "{body}");
+    assert!(body.contains(&format!("{} on This Mac", wt("alpha"))), "{body}");
     // Return on the default (Cancel) does nothing destructive.
     s.key("enter");
     assert!(s.dialog().is_none());

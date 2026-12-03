@@ -471,7 +471,8 @@ fn ctrl_g_opens_the_file_at_the_line(cx: &mut TestAppContext) {
     h.keys("] h");
     h.keys("ctrl-g");
     let opened = h.opened.lock().unwrap().clone();
-    assert_eq!(opened, [("/wt/crates/shelbi-app/src/review.rs".to_string(), Some(122))]);
+    let want = std::path::Path::new("/wt").join("crates/shelbi-app/src/review.rs");
+    assert_eq!(opened, [(want.display().to_string(), Some(122))]);
     assert!(h.read(|v| v.state().flash().is_some_and(|f| f.starts_with("Opened"))));
 }
 

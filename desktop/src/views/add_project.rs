@@ -1828,7 +1828,10 @@ mod tests {
         };
         assert_eq!(
             path(&mut r, "add-project-card-in-repo-path"),
-            (Some("repo/.shelbi".into()), Some("/home/.shelbi/projects/repo".into()))
+            (
+                Some("repo/.shelbi".into()),
+                Some(Path::new("/home/.shelbi/projects").join("repo").display().to_string())
+            )
         );
 
         // Pick a card, go Back and forward: the folder and the card hold.
@@ -2007,7 +2010,9 @@ mod tests {
             let project = shelbi_state::load_project(&slug).unwrap();
             assert_eq!(project.default_workflow.as_deref(), Some(shelbi_core::TASK_WORKFLOW_NAME));
             assert!(project.workspaces.is_empty(), "the orchestrator provisions the pool");
-            assert_eq!(project.repo, repo.display().to_string());
+            // As a path: on Windows the field's `~/AppData/...` comes back
+            // with `/` after the home, which names the same folder.
+            assert_eq!(Path::new(&project.repo), repo);
             for card in &shown {
                 let on_disk = shelbi_state::load_workflow(&slug, &card.name).unwrap();
                 let ids: Vec<&str> = on_disk

@@ -19,8 +19,12 @@ use std::time::{Duration, Instant};
 
 use super::env::Env;
 
-/// The executable's name.
+/// The executable's file name (`shelbi.exe` on Windows, where the extension
+/// is what makes a file runnable).
+#[cfg(not(windows))]
 pub const CLI_NAME: &str = "shelbi";
+#[cfg(windows)]
+pub const CLI_NAME: &str = "shelbi.exe";
 
 /// How long `shelbi --version` may take before the app stops waiting.
 const VERSION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -132,12 +136,9 @@ pub fn expand_tilde(path: &Path, home: Option<&Path>) -> PathBuf {
 }
 
 /// A regular file with an execute bit (following symlinks, as Homebrew's
-/// `bin/shelbi` is one).
+/// `bin/shelbi` is one); on Windows, one with a `PATHEXT` extension.
 pub fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
+    shelbi_state::tools::is_executable_file(path)
 }
 
 /// The `desktop.cli_path` override from `config.yaml`.
@@ -225,13 +226,30 @@ mod tests {
             .collect()
     }
 
+    /// An absolute path under this OS's root (`/` or `C:\`).
+    fn abs(rel: &str) -> PathBuf {
+        let root = if cfg!(windows) { r"C:\" } else { "/" };
+        rel.split('/').fold(PathBuf::from(root), |p, part| p.join(part))
+    }
+
+    /// The candidates' paths.
+    fn cand_paths(cands: &[Candidate]) -> Vec<PathBuf> {
+        cands.iter().map(|c| c.path.clone()).collect()
+    }
+
+    /// `known_locations(home)` as candidate paths.
+    fn known_paths(home: Option<&Path>) -> Vec<PathBuf> {
+        known_locations(home).iter().map(|d| d.join(CLI_NAME)).collect()
+    }
+
     #[test]
     fn order_is_login_path_then_the_known_locations() {
-        let home = Path::new("/Users/me");
-        let cands = candidates(None, &[PathBuf::from("/opt/tools/bin")], Some(home));
-        let mut want = vec!["/opt/tools/bin/shelbi".to_string()];
-        want.extend(known(Some(home)));
-        assert_eq!(paths(&cands), want);
+        let home = abs("Users/me");
+        let tools = abs("opt/tools/bin");
+        let cands = candidates(None, std::slice::from_ref(&tools), Some(&home));
+        let mut want = vec![tools.join(CLI_NAME)];
+        want.extend(known_paths(Some(&home)));
+        assert_eq!(cand_paths(&cands), want);
         assert_eq!(cands[0].source, CliSource::LoginPath);
         assert!(cands[1..]
             .iter()
@@ -254,14 +272,14 @@ mod tests {
 
     #[test]
     fn a_known_location_already_on_path_keeps_its_path_position() {
-        let cands = candidates(
-            None,
-            &[PathBuf::from("/usr/local/bin"), PathBuf::from("/opt/x")],
-            None,
-        );
-        let mut want = vec!["/usr/local/bin/shelbi".to_string(), "/opt/x/shelbi".to_string()];
-        want.extend(known(None).into_iter().filter(|p| p != "/usr/local/bin/shelbi"));
-        assert_eq!(paths(&cands), want);
+        let home = abs("Users/me");
+        let known_dir = known_locations(Some(&home)).swap_remove(1);
+        let other = abs("opt/x");
+        let cands = candidates(None, &[known_dir.clone(), other.clone()], Some(&home));
+        let on_path = known_dir.join(CLI_NAME);
+        let mut want = vec![on_path.clone(), other.join(CLI_NAME)];
+        want.extend(known_paths(Some(&home)).into_iter().filter(|p| *p != on_path));
+        assert_eq!(cand_paths(&cands), want);
         assert_eq!(cands[0].source, CliSource::LoginPath);
     }
 
@@ -301,15 +319,13 @@ mod tests {
 
     #[test]
     fn discover_takes_the_first_executable_and_lists_every_path_when_none() {
-        let home = Path::new("/Users/me");
-        let found = discover(None, &[], Some(home), |p| {
-            p == Path::new("/usr/local/bin/shelbi") || p == Path::new("/Users/me/.cargo/bin/shelbi")
-        })
-        .unwrap();
-        assert_eq!(found.path, PathBuf::from("/usr/local/bin/shelbi"));
+        let home = abs("Users/me");
+        let known = known_paths(Some(&home));
+        let found = discover(None, &[], Some(&home), |p| p == known[0] || p == known[1]).unwrap();
+        assert_eq!(found.path, known[0]);
 
-        let none = discover(None, &[PathBuf::from("/x")], Some(home), |_| false).unwrap_err();
-        assert_eq!(none.searched.len(), 1 + known_locations(Some(home)).len());
+        let none = discover(None, &[abs("x")], Some(&home), |_| false).unwrap_err();
+        assert_eq!(none.searched.len(), 1 + known_locations(Some(&home)).len());
         assert_eq!(none.setting, None);
     }
 
@@ -326,6 +342,22 @@ mod tests {
         assert_eq!(parse_cli_version("garbage"), None);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn executable_check_needs_a_file_with_a_runnable_extension() {
+        let dir = std::env::temp_dir().join(format!("shb-dt-exec-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(CLI_NAME);
+        std::fs::write(&exe, "MZ").unwrap();
+        assert!(is_executable_file(&exe));
+        let bare = dir.join("shelbi");
+        std::fs::write(&bare, "#!/bin/sh\n").unwrap();
+        assert!(!is_executable_file(&bare), "no extension: Windows won't run it");
+        assert!(!is_executable_file(&dir), "a directory is not a CLI");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn executable_check_needs_a_file_with_an_exec_bit() {
         use std::os::unix::fs::PermissionsExt;
