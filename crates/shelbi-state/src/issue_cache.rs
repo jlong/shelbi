@@ -204,6 +204,33 @@ fn read_snapshot_from_disk(path: &Path) -> Option<Vec<IssueFile>> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// [`read_snapshot_from_disk`] for the tracker store this cache wraps: every
+/// issue in it lives in the tracker, so one that reads [`IssueHome::Local`]
+/// (a snapshot written before issues carried their home, which this file has
+/// no version to force cold) is stamped as a tracker issue. Ownership treats a
+/// local issue as always the user's (plan `Plans/tracker-per-workflow.md`
+/// D13), so a teammate's tracker issue must never read local: this keeps an
+/// old snapshot failing closed rather than open.
+///
+/// [`IssueHome::Local`]: crate::IssueHome::Local
+fn read_tracker_snapshot(
+    path: &Path,
+    backend: shelbi_core::IssueTrackerBackend,
+) -> Option<Vec<IssueFile>> {
+    let mut board = read_snapshot_from_disk(path)?;
+    for tf in &mut board {
+        if tf.home.is_local() {
+            tf.home = crate::IssueHome::Tracker {
+                backend,
+                identifier: None,
+                url: None,
+                rank: None,
+            };
+        }
+    }
+    Some(board)
+}
+
 /// Persist the board to `path` atomically (temp file + rename via
 /// [`crate::atomic_write`]), so a process killed mid-write leaves either the
 /// old snapshot or the new one, never a truncated file. Best-effort: a
@@ -268,7 +295,7 @@ impl CachedIssueStore {
             return Ok((*board).clone());
         }
         if let Some(path) = &self.snapshot {
-            if let Some(board) = read_snapshot_from_disk(path) {
+            if let Some(board) = read_tracker_snapshot(path, self.cfg.backend) {
                 seed_stale_from_disk(&self.project, board.clone(), TTL);
                 self.kick_refresh();
                 return Ok(board);
@@ -441,7 +468,7 @@ impl IssueStore for CachedIssueStore {
         // without the multi-second sweep. Seed memory (as stale) and always
         // kick a refresh — a cold process can't trust the snapshot's TTL.
         if let Some(path) = &self.snapshot {
-            if let Some(board) = read_snapshot_from_disk(path) {
+            if let Some(board) = read_tracker_snapshot(path, self.cfg.backend) {
                 seed_stale_from_disk(&self.project, board.clone(), TTL);
                 self.kick_refresh();
                 return Ok(BoardState::Stale(board));
@@ -511,6 +538,10 @@ impl IssueStore for CachedIssueStore {
 
     fn viewer_login(&self) -> Option<String> {
         self.inner.viewer_login()
+    }
+
+    fn is_native_id(&self, id: &str) -> bool {
+        self.inner.is_native_id(id)
     }
 
     fn claim(&self, id: &str) -> Result<Vec<String>> {
@@ -630,6 +661,7 @@ mod tests {
             task,
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: crate::IssueHome::Local,
         }
     }
 

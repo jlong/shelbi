@@ -137,6 +137,7 @@ impl IssueStore for StubStore {
             task: issue.clone(),
             body: "body".into(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }))
     }
     fn move_status(&self, id: &str, to: &Column, reason: &str) -> Result<Option<StatusMove>> {

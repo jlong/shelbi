@@ -19,7 +19,8 @@ use shelbi_core::{Column, IssuePr, Machine, MachineKind, Reachability, StatusCat
 use shelbi_palette::{Decoration, DecorationColor};
 use shelbi_state::machine_state::MachineRecord;
 use shelbi_state::{
-    ErrorLogEntry, IssueFile, TrackerOwner, WorkspaceState, WorkspaceStatus, ZenModeState,
+    ErrorLogEntry, IssueFile, IssueHome, TrackerOwner, WorkspaceState, WorkspaceStatus,
+    ZenModeState,
 };
 
 use crate::board::{self, BoardInput, BoardRules, WorkspaceFilter};
@@ -876,6 +877,9 @@ pub struct IssueCard {
     /// (no ownership). A card that isn't the user's is marked, and isn't offered
     /// to start ([`IssueCard::startable`]).
     pub tracker_owner: Option<TrackerOwner>,
+    /// Where the issue lives: Shelbi's board ([`IssueHome::Local`]) or the
+    /// tracker, with its identifier (`ENG-123`, `#123`) and url.
+    pub home: IssueHome,
     pub priority: u32,
     /// Dependency badges, in `depends_on` order.
     pub depends_on: Vec<DepBadge>,
@@ -914,7 +918,28 @@ pub struct BoardFilters {
     pub search: String,
 }
 
+/// A card's tracker mark (`Plans/tracker-per-workflow.md` [D16], U5): for an
+/// issue that lives in the tracker, its backend (the client draws its mark)
+/// and its identifier (`ENG-482`, `#123`; the tracker's name when the store
+/// gave none). `None` for a local issue, which is drawn as a card always was.
+pub fn tracker_tag(home: &IssueHome) -> Option<(shelbi_core::IssueTrackerBackend, String)> {
+    let backend = home.backend()?;
+    let text = match home.identifier() {
+        Some(id) => id.to_string(),
+        None => crate::settings::workflows::tracker_title(backend)
+            .unwrap_or(backend.as_str())
+            .to_string(),
+    };
+    Some((backend, text))
+}
+
 impl IssueCard {
+    /// The card's tracker mark and identifier, or `None` for a local card
+    /// ([`tracker_tag`]).
+    pub fn tracker_tag(&self) -> Option<(shelbi_core::IssueTrackerBackend, String)> {
+        tracker_tag(&self.home)
+    }
+
     /// Whether the board offers to start this card: always on a filesystem
     /// board, and on a remote tracker only when it's assigned to the user
     /// (starting someone else's takes the explicit `issue start --take`).
@@ -1169,7 +1194,8 @@ fn card_for(
         workflow: task.workflow.clone(),
         workflow_name,
         assignee: task.assigned_to.clone(),
-        tracker_owner: input.ownership.owner(&tf.tracker_assignees),
+        tracker_owner: input.tracker_owner(tf),
+        home: tf.home.clone(),
         priority: task.priority,
         depends_on: task
             .depends_on
@@ -1821,6 +1847,21 @@ impl NewTaskMenu {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_tracked_issue_is_tagged_with_its_identifier_and_a_local_one_is_not() {
+        use shelbi_core::IssueTrackerBackend::{Github, Linear};
+        let tracker = |backend, identifier: Option<&str>| IssueHome::Tracker {
+            backend,
+            identifier: identifier.map(str::to_string),
+            url: None,
+            rank: None,
+        };
+        assert_eq!(super::tracker_tag(&IssueHome::Local), None);
+        assert_eq!(super::tracker_tag(&tracker(Linear, Some("ENG-482"))), Some((Linear, "ENG-482".into())));
+        assert_eq!(super::tracker_tag(&tracker(Github, Some("#123"))), Some((Github, "#123".into())));
+        assert_eq!(super::tracker_tag(&tracker(Linear, None)), Some((Linear, "Linear".into())));
+    }
+
     use super::*;
     use shelbi_core::Issue;
     use std::collections::BTreeMap;
@@ -1852,6 +1893,7 @@ mod tests {
             task,
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 
@@ -2150,7 +2192,20 @@ mod tests {
 
     #[test]
     fn remote_board_cards_carry_ownership_and_only_the_users_start() {
-        let mut board = vec![issue("mine", "todo"), issue("theirs", "todo"), issue("nobody", "todo")];
+        let mut board = vec![
+            issue("mine", "todo"),
+            issue("theirs", "todo"),
+            issue("nobody", "todo"),
+            issue("local", "todo"),
+        ];
+        for tf in &mut board[..3] {
+            tf.home = shelbi_state::IssueHome::Tracker {
+                backend: shelbi_core::IssueTrackerBackend::Github,
+                identifier: None,
+                url: None,
+                rank: None,
+            };
+        }
         board[0].tracker_assignees = vec!["octocat".into()];
         board[1].tracker_assignees = vec!["alice".into()];
         let mut input = board_input(board);
@@ -2169,6 +2224,9 @@ mod tests {
         assert!(why.contains("shelbi issue start theirs --take"), "{why}");
         assert_eq!(card("nobody").tracker_owner, Some(TrackerOwner::Unassigned));
         assert!(!card("nobody").startable());
+        // An issue kept local has no tracker owner: it is the user's to start.
+        assert_eq!(card("local").tracker_owner, None);
+        assert!(card("local").startable());
         // The detail agrees with the card.
         let detail = TaskDetailModel::build(&input, "theirs").unwrap();
         assert_eq!(detail.tracker_owner, card("theirs").tracker_owner);

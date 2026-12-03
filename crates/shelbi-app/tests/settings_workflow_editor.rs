@@ -607,3 +607,153 @@ fn a_field_refused_for_want_of_another_goes_in_once_that_one_does() {
     assert_eq!(state.error_at(&Field::Git), None);
     assert_eq!(state.workflow().git.as_ref().unwrap().base_branch.as_deref(), Some("feature/{{feature}}"));
 }
+
+// ---------------------------------------------------------------------------
+// Track in the tracker (`Plans/tracker-per-workflow.md` [D3], U2)
+
+fn linear_editor(home: &Home, name: &str) -> EditorState {
+    let _ = home;
+    fixture::write_linear_project(&shelbi_state::projects_dir().unwrap(), PROJECT);
+    editor(name)
+}
+
+fn issue(id: &str, workflow: &str, status: &str, tracked: bool) -> OpenIssue {
+    OpenIssue {
+        id: id.into(),
+        workflow: workflow.into(),
+        status: status.into(),
+        home: if tracked {
+            shelbi_state::IssueHome::Tracker {
+                backend: shelbi_core::IssueTrackerBackend::Linear,
+                identifier: Some(id.to_uppercase()),
+                url: None,
+                rank: None,
+            }
+        } else {
+            shelbi_state::IssueHome::Local
+        },
+    }
+}
+
+#[test]
+fn the_track_switch_shows_only_with_a_tracker() {
+    let _home = Home::new("ed-track-none");
+    let mut state = editor("task");
+    assert_eq!(state.tracker(), None, "no tracker: no switch");
+    state.set_open_issues(Some(vec![issue("a", "task", "todo", false)]));
+    assert_eq!(state.track_note(), None);
+    assert_eq!(state.move_label(), None);
+    assert!(state.begin_move().is_none());
+}
+
+#[test]
+fn the_track_switch_is_named_for_the_tracker_and_saves_tracked_false_or_no_key() {
+    let home = Home::new("ed-track-save");
+    let mut state = linear_editor(&home, "subtask");
+    assert_eq!(state.tracker(), Some("Linear"));
+    assert_eq!(track_label(state.tracker().unwrap()), "Track in Linear");
+    assert!(state.tracked());
+    assert_eq!(track_help("Linear", true), "New issues on this workflow are created in Linear.");
+    assert_eq!(
+        track_help("Linear", false),
+        "New issues on this workflow stay on Shelbi’s board. Nobody else on the Linear team sees them."
+    );
+    assert!(!home.read("subtask.yaml").contains("tracked"));
+
+    assert!(state.change(Change::Tracked(false)));
+    assert!(state.is_dirty());
+    save(&mut state, vec![]);
+    assert!(home.read("subtask.yaml").contains("\ntracked: false\n"), "{}", home.read("subtask.yaml"));
+    assert!(!on_disk("subtask").tracked);
+
+    assert!(state.change(Change::Tracked(true)));
+    save(&mut state, vec![]);
+    assert!(!home.read("subtask.yaml").contains("tracked"), "{}", home.read("subtask.yaml"));
+    assert!(on_disk("subtask").tracked);
+}
+
+#[test]
+fn the_note_counts_open_issues_living_in_the_other_place() {
+    let home = Home::new("ed-track-note");
+    let mut state = linear_editor(&home, "task");
+    state.set_open_issues(Some(vec![
+        issue("eng-1", "task", "todo", true),
+        issue("eng-2", "task", "in-progress", true),
+        issue("eng-3", "task", "done", true),
+        issue("eng-4", "subtask", "todo", true),
+        issue("design", "task", "backlog", false),
+    ]));
+    // On: the local one is out of place.
+    assert_eq!(state.track_note().as_deref(), Some("1 open issue on this workflow is local."));
+    assert_eq!(state.move_label().as_deref(), Some("Move this issue"));
+
+    // Off (not yet saved): the open tracked ones on this workflow are; done
+    // and another workflow's issues aren't counted.
+    state.change(Change::Tracked(false));
+    assert_eq!(state.track_note().as_deref(), Some("2 open issues on this workflow are in Linear."));
+    assert_eq!(state.move_label().as_deref(), Some("Move these 2 issues"));
+
+    let job = state.begin_move().expect("a move to run");
+    assert_eq!(job.to, MoveTo::Local);
+    assert_eq!(job.workflow, "task");
+    assert_eq!(job.project, PROJECT);
+    assert_eq!(job.ids, vec!["eng-1".to_string(), "eng-2".to_string()]);
+    assert!(state.moving());
+    assert_eq!(state.move_label().as_deref(), Some(MOVING));
+    assert!(state.begin_move().is_none(), "one at a time");
+
+    // The move runs each issue through the daemon's move-home in turn: one
+    // a workspace is working on is refused there and reported as skipped,
+    // and the rest still move.
+    let sent = std::cell::RefCell::new(Vec::new());
+    let send = |m: &shelbi_app::Mutation| {
+        sent.borrow_mut().push(m.clone());
+        match m {
+            shelbi_app::Mutation::MoveIssueHome { id, .. } if id == "eng-2" => {
+                Err("`eng-2` can't move while a workspace is working on it. Stop alpha first.".to_string())
+            }
+            _ => Ok(()),
+        }
+    };
+    let outcome = run_move(&job, &send);
+    let to = shelbi_app::issue_home::IssueHomeTarget::Local;
+    assert_eq!(
+        *sent.borrow(),
+        ["eng-1", "eng-2"]
+            .map(|id| shelbi_app::Mutation::MoveIssueHome { project: PROJECT.into(), id: id.into(), to })
+            .to_vec(),
+        "every mismatched issue, made local"
+    );
+    assert_eq!(
+        outcome,
+        Ok(MovedIssues { moved: vec!["eng-1".into()], skipped: vec![("eng-2".into(), "Stop alpha first.".into())] })
+    );
+    state.moved(job.to, outcome);
+    assert!(!state.moving());
+    assert_eq!(state.error_at(&Field::Tracked), None);
+    assert_eq!(state.move_note(), Some("Moved 1 issue to Shelbi’s board. Skipped eng-2: Stop alpha first."));
+
+    // A move that can't run at all says so at the switch.
+    let job = state.begin_move().unwrap();
+    state.moved(job.to, Err("couldn't reach the project's machine".into()));
+    assert_eq!(state.error_at(&Field::Tracked), Some("Couldn't reach the project's machine"));
+    let job = state.begin_move().unwrap();
+    assert_eq!(state.error_at(&Field::Tracked), None);
+    assert_eq!(job.to, MoveTo::Local);
+
+    // Nothing is moved by the switch alone, and an unread board shows no note.
+    state.set_open_issues(None);
+    assert_eq!(state.track_note(), None);
+    assert!(state.begin_move().is_none());
+}
+
+#[test]
+fn the_note_survives_a_save() {
+    let home = Home::new("ed-track-keep");
+    let mut state = linear_editor(&home, "task");
+    state.set_open_issues(Some(vec![issue("eng-1", "task", "todo", true)]));
+    state.change(Change::Tracked(false));
+    save(&mut state, vec![]);
+    assert!(!state.tracked());
+    assert_eq!(state.track_note().as_deref(), Some("1 open issue on this workflow is in Linear."));
+}

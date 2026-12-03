@@ -8317,6 +8317,7 @@ mod tests {
             task,
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }]);
         idx.repo = Some(shelbi_state::github_board_repo("owner/repo"));
         shelbi_state::write_board_index(&project.name, &idx).unwrap();

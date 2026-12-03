@@ -194,8 +194,14 @@ pub fn current_state(project: &str, id: &str) -> Result<ExpectedState, MutateErr
 /// self-write, not a conflict. So on a remote board a pure revision bump with an
 /// unchanged status is NOT stale — only a status change is. (This is the
 /// "`issue start` right after `issue move` fails with a stale-revision
-/// conflict" bug.)
-pub fn is_stale_change(project: &str, expected: &ExpectedState, actual: &ExpectedState) -> bool {
+/// conflict" bug.) Which kind of revision issue `id` has follows its home: a
+/// local issue on a tracker project is a file like any filesystem board's.
+pub fn is_stale_change(
+    project: &str,
+    id: &str,
+    expected: &ExpectedState,
+    actual: &ExpectedState,
+) -> bool {
     if actual.status != expected.status {
         return true;
     }
@@ -203,19 +209,20 @@ pub fn is_stale_change(project: &str, expected: &ExpectedState, actual: &Expecte
         return false;
     }
     // Same status, revision moved. Count it stale only where the revision is a
-    // reliable token (a local board); on a remote board it is a self-write.
-    revision_is_authoritative(project)
+    // reliable token (a local issue); on a tracker issue it is a self-write.
+    revision_is_authoritative(project, id)
 }
 
-/// Is the issue `updated_at` a reliable concurrency token for `project`? True
-/// for a local filesystem board (bumped exactly on a field change), false for a
-/// remote board whose `updatedAt` Shelbi's own writes bump out of band. On a
-/// config-read error, fall back to the strict (historical) behavior and treat
-/// the revision as authoritative — but the caller reaches here only after
-/// [`current_state`] already loaded the store, so a load failure is unlikely.
-fn revision_is_authoritative(project: &str) -> bool {
+/// Is issue `id`'s `updated_at` a reliable concurrency token? True for a local
+/// issue (a filesystem board's, or one a tracker project keeps local: bumped
+/// exactly on a field change), false for a tracker issue whose `updatedAt`
+/// Shelbi's own writes bump out of band. On a config-read error, fall back to
+/// the strict (historical) behavior and treat the revision as authoritative —
+/// but the caller reaches here only after [`current_state`] already loaded the
+/// store, so a load failure is unlikely.
+fn revision_is_authoritative(project: &str, id: &str) -> bool {
     match shelbi_state::load_project(project) {
-        Ok(p) => !p.issue_tracker.backend.is_remote(),
+        Ok(p) => !p.issue_tracker.backend.is_remote() || shelbi_state::issue_is_local(project, id),
         Err(_) => true,
     }
 }
@@ -334,6 +341,11 @@ pub fn apply(
             let store = issue_store(project)?;
             Ok(change_note(store.as_ref(), project, id, kind.verb()))
         }
+        MutationKind::MoveHome { to } => {
+            apply_move_home(project, id, *to, sink, recheck)?;
+            let store = issue_store(project)?;
+            Ok(change_note(store.as_ref(), project, id, kind.verb()))
+        }
     }
 }
 
@@ -428,7 +440,68 @@ fn apply_delete(
     if let Err(e) = shelbi_state::clear_zen_demotion(project, id) {
         sink.warn(&format!("warning: clearing Zen's record of `{id}` failed: {e}"));
     }
-    sink.out(&format!("✓ {id} deleted"));
+    // Say what it did to this issue: a local one (a filesystem board's, or
+    // one a tracker project keeps local) is gone; a tracker can't delete, so
+    // its issue got its nearest durable effect.
+    let done = match tf.home.backend() {
+        Some(shelbi_core::IssueTrackerBackend::Linear) => "moved to Canceled",
+        Some(shelbi_core::IssueTrackerBackend::Github) => "closed as not planned",
+        _ => "deleted",
+    };
+    sink.out(&format!("✓ {id} {done}"));
+    Ok(())
+}
+
+// --- move home -------------------------------------------------------------
+
+/// Move `id` between the project's tracker and Shelbi's own board (`shelbi
+/// issue track` / `untrack`, the board's Move to Linear / Make local, a
+/// workflow's Move these N issues): [`shelbi_state::move_issue_home`], which
+/// keeps the id and refuses an issue a workspace is working on.
+fn apply_move_home(
+    project: &str,
+    id: &str,
+    to: shelbi_proto::control::IssueHomeTarget,
+    sink: &mut dyn OutputSink,
+    recheck: Recheck<'_>,
+) -> Result<(), MutateError> {
+    use shelbi_proto::control::IssueHomeTarget;
+    let store = issue_store(project)?;
+    let tf = load_issue(store.as_ref(), id)?;
+    let target = match to {
+        IssueHomeTarget::Local => shelbi_state::HomeTarget::Local,
+        IssueHomeTarget::Tracker => shelbi_state::HomeTarget::Tracker,
+    };
+    if let Some(why) = shelbi_state::move_refusal(project, &tf) {
+        return Err(MutateError::Backend(format!(
+            "`{id}` can't move while a workspace is working on it. {why}."
+        )));
+    }
+    // Irreversible on a tracker (an issue created there, or canceled).
+    recheck()?;
+    let done = shelbi_state::move_issue_home(project, id, target).map_err(MutateError::backend)?;
+    for w in &done.warnings {
+        sink.warn(&format!("warning: {w}"));
+    }
+    let tracker = shelbi_state::load_project_tracker(project)
+        .map(|t| shelbi_state::issue_move::tracker_title(t.backend))
+        .unwrap_or("the tracker");
+    let comments = match done.comments {
+        0 => String::new(),
+        1 => " with its comment".to_string(),
+        n => format!(" with its {n} comments"),
+    };
+    match done.to {
+        shelbi_state::HomeTarget::Tracker => {
+            let named = done.identifier.as_deref().map(|i| format!(" as {i}")).unwrap_or_default();
+            let how = if done.reopened { "reopened in" } else { "moved to" };
+            sink.out(&format!("✓ {id} {how} {tracker}{named}{comments}"));
+        }
+        shelbi_state::HomeTarget::Local => {
+            let from = done.identifier.as_deref().map(|i| format!("; {i} canceled there")).unwrap_or_default();
+            sink.out(&format!("✓ {id} moved to Shelbi's board{comments}{from}"));
+        }
+    }
     Ok(())
 }
 
@@ -594,6 +667,18 @@ pub(crate) fn workspace_busy_with_other(
             .map_err(MutateError::backend)?
             .of_other_than(workspace_name, exclude_id)
             .into_issue());
+    }
+
+    // A tracker project's local issues carry their assignment in frontmatter,
+    // read straight from disk like a `file_system` board's.
+    let local = shelbi_state::FileSystemStore::local_half(project)
+        .list_open()
+        .map_err(MutateError::backend)?;
+    if let Some(task) = shelbi_state::BoardOccupancy::from_board(&project_yaml, local)
+        .of_other_than(workspace_name, exclude_id)
+        .into_issue()
+    {
+        return Ok(Some(task));
     }
 
     // Remote backend: the local assignment overlay is the authoritative routing

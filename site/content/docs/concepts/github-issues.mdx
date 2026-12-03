@@ -257,6 +257,127 @@ gate on the next refresh. This gate is only mechanical eligibility; the Zen
 [judgment categories](/docs/concepts/zen-mode#the-judgment-layer) still decide
 whether an eligible issue is actually promoted.
 
+None of this applies to an issue kept on Shelbi's own board (next section): it
+has no GitHub assignees and is always yours.
+
+## Keeping work local
+
+Not every piece of work belongs in the repo's issues. Subtasks of a tracked
+task, a quick experiment, or the orchestrator's own scratch work would only add
+noise for everyone watching the repo. A GitHub project can keep that work on
+**Shelbi's own board**: the same private markdown files the file system backend
+uses, on your machine, shown on the same board as the GitHub issues.
+
+### Choose per workflow
+
+Each [workflow](/docs/configuration/workflow#tracked) has a **Track in
+GitHub** switch. It decides where **new** issues on that workflow are created:
+
+- **On** (the default for every workflow): `New issues on this workflow are
+  created in GitHub.`
+- **Off**: `New issues on this workflow stay on Shelbi's board. Nobody else on
+  the GitHub repository sees them.`
+
+Find it in **Settings > Workflows**: open a workflow, and the switch is the
+last row of its **Details** card. In the TUI it is a `[x] Track in GitHub`
+checkbox in the workflow editor. The workflow list gets a **GitHub** column
+that reads `Tracked` or `Local` for each workflow. The switch and the column
+only show while the project is connected to a tracker.
+
+In the workflow's YAML, the switch is the `tracked` key, left out while it is
+on:
+
+```yaml
+# workflows/subtask.yaml
+name: subtask
+tracked: false
+statuses: [...]
+```
+
+`shelbi workflow list` adds a `tracked` / `local` column on a project with a
+tracker, and `shelbi workflow show <name>` starts with `new issues: local`
+(or `tracked`).
+
+### Choose per issue
+
+`shelbi issue add` follows the workflow's setting unless `--local` or
+`--tracked` overrides it for that one issue:
+
+```bash
+shelbi issue add "Try a darker header" --local
+shelbi issue add "Header contrast fails WCAG" --workflow design-lab --tracked
+```
+
+The two flags can't be combined, and both are ignored on a project with no
+tracker. The orchestrator files work you haven't asked to track as local, and
+anything you named a GitHub issue for as tracked.
+
+### One board
+
+- **Cards.** A GitHub card shows GitHub's mark and its number (`#123`). A
+  local card looks exactly as it does on the file system backend.
+- **Statuses and order.** Local issues use the same statuses as GitHub ones,
+  and a local card can be ranked anywhere in a column, above or below GitHub
+  cards. The orchestrator dispatches from the top of the merged queue.
+- **Ids.** Both kinds share one set of ids, and an id never changes when an
+  issue moves. A new local issue can't take a bare number as its id (GitHub's
+  own shape): a generated one gets `-local` appended (`123-local`), and an
+  explicit `--id` in that shape is refused.
+- **`shelbi issue list`** names where each issue lives (`github` or
+  `local`) before its owner, and `--format json` gives each issue a `home`.
+- **Ownership.** A local issue is always yours: it needs no assignee to start,
+  Zen can always promote it, and its task lines carry no `owner=` token.
+- **Deleting.** **Delete issue…** on a local card removes it. On a GitHub card
+  the same menu row is **Close issue…**, which closes it as not planned.
+
+### Move one issue
+
+An existing issue stays where it is until you move it: **Move to GitHub** or
+**Make local** from a card's menu or the issue pane, or on the CLI:
+
+```bash
+shelbi issue track design-lab-header    # local, into GitHub
+shelbi issue untrack 123                # GitHub, onto Shelbi's board
+```
+
+The issue keeps its id, branch, status and comments. Moving into GitHub
+creates the issue first and removes the local copy only once that worked.
+Moving onto Shelbi's board writes the local copy first, then comments
+`Moved to a local Shelbi board by <login>.` on the GitHub issue and closes it as
+not planned. Shelbi hides that closed copy from the board, and moving the issue
+back later reopens the same GitHub issue instead of opening a new one. An issue
+a workspace is working on doesn't move until you stop the workspace.
+
+Changing an issue's workflow never moves it; the status line says so when the
+two disagree (`lab stays on Shelbi's board. Move it to GitHub from its menu.`).
+
+### Flip a workflow's setting
+
+Turning the switch on or off only changes where new issues go. When the
+workflow still has open issues in the other place, the editor shows how many
+under the switch, with a **Move these N issues** button that moves each one and
+reports any it skipped because a workspace is working on it. From the CLI:
+
+```bash
+shelbi workflow move-issues subtask --to local
+shelbi workflow move-issues subtask --to tracker
+```
+
+### Subtasks under a GitHub task
+
+A local subtask under a tracked task names its parent with `task: <parent-id>`,
+is cut from the parent's branch and squash-merges into it, as any subtask does.
+GitHub sees only the parent issue and its pull request. The local subtasks
+leave no trace there: no comment, no progress count.
+
+### Connecting and disconnecting
+
+Connecting a project that already has local issues moves only the ones on
+tracked workflows to GitHub; the connect screen says how many stay on Shelbi's
+board. Disconnecting leaves the local issues where they are. With no tracker
+connected the `tracked` setting is ignored, but it stays in the workflow file
+for the next time you connect.
+
 ## Freshness and rate limits
 
 A remote board is a paginated API sweep, not a free directory read, so Shelbi

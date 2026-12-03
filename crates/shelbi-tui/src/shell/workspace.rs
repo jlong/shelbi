@@ -687,6 +687,7 @@ mod tests {
             },
             body: "## Summary\n\nWarm the application cache during startup.".into(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 

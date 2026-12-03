@@ -141,7 +141,7 @@ pub enum Reply {
     Github(crate::github_setup::GithubAnswer),
     StatusesSynced(crate::tracker_connect::StatusSync),
     ImportPreview(Result<crate::tracker_connect::ImportPreview, String>),
-    LocalIssues(Result<usize, String>),
+    LocalIssues(Result<crate::tracker_connect::LocalIssueCount, String>),
     MovedIssues(Result<crate::tracker_connect::Moved, crate::tracker_connect::MoveFailed>),
     /// Read as `wiki` too, from an older far hub.
     #[serde(alias = "wiki")]
@@ -307,7 +307,7 @@ pub fn import_preview(
 }
 
 /// Count `link`'s project's local issues through its daemon (blocking).
-pub fn local_issues(link: &ProjectLink) -> Result<usize, String> {
+pub fn local_issues(link: &ProjectLink) -> Result<crate::tracker_connect::LocalIssueCount, String> {
     match link.far_request(&Request::LocalIssues) {
         Ok(Reply::LocalIssues(result)) => result,
         Ok(other) => Err(unexpected(&other)),

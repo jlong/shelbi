@@ -91,6 +91,7 @@ pub mod exec;
 pub mod exec_daemon;
 pub mod far;
 pub mod issue_delete;
+pub mod issue_home;
 pub mod issue_edit;
 pub mod jobs;
 pub mod reminders;

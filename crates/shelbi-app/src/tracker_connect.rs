@@ -282,6 +282,48 @@ pub struct Moved {
     /// Comments copied with them.
     #[serde(default)]
     pub comments: usize,
+    /// Local issues left on Shelbi's board because their workflow keeps its
+    /// issues local (`Plans/tracker-per-workflow.md` D10).
+    #[serde(default)]
+    pub staying: usize,
+}
+
+/// The local board's issues as Connect to an Issue tracker's move card
+/// counts them: the ones a move takes (on workflows tracked in the
+/// tracker) and the ones that stay on Shelbi's board (on local workflows).
+/// Read from a bare count too, as an older far hub answers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "LocalIssueCountWire")]
+pub struct LocalIssueCount {
+    pub moving: usize,
+    pub staying: usize,
+}
+
+impl LocalIssueCount {
+    /// `n` issues to move, none staying.
+    pub fn moving(n: usize) -> Self {
+        LocalIssueCount { moving: n, staying: 0 }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum LocalIssueCountWire {
+    Bare(usize),
+    Split {
+        moving: usize,
+        #[serde(default)]
+        staying: usize,
+    },
+}
+
+impl From<LocalIssueCountWire> for LocalIssueCount {
+    fn from(wire: LocalIssueCountWire) -> Self {
+        match wire {
+            LocalIssueCountWire::Bare(n) => LocalIssueCount::moving(n),
+            LocalIssueCountWire::Split { moving, staying } => LocalIssueCount { moving, staying },
+        }
+    }
 }
 
 impl Moved {
@@ -341,6 +383,17 @@ pub mod move_copy {
         let they = if count == Some(1) { "It's" } else { "They're" };
         let its = if count == Some(1) { "its" } else { "their" };
         format!("{they} created in {target} first, keeping {its} status, so nothing is left behind.")
+    }
+
+    /// The sentence the card adds when some local issues are on workflows
+    /// that keep their issues on Shelbi's board: "3 issues on local
+    /// workflows stay on Shelbi's board."
+    pub fn staying(n: usize) -> Option<String> {
+        match n {
+            0 => None,
+            1 => Some("1 issue on a local workflow stays on Shelbi's board.".into()),
+            n => Some(format!("{n} issues on local workflows stay on Shelbi's board.")),
+        }
     }
 
     /// The card's help with the move off.

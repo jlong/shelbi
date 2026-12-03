@@ -68,7 +68,9 @@ pub struct LiveEnv;
 impl ConnectEnv for LiveEnv {
     fn issue_count(&mut self, project: &str, tracker: &IssueTrackerConfig) -> Result<usize, String> {
         if tracker.backend == IssueTrackerBackend::FileSystem {
-            return Ok(issues::file_system_board_issue_count(project));
+            // Issues on local workflows stay on Shelbi's board after the
+            // switch, where the project still shows them: none is left behind.
+            return Ok(local_issues(project).moving);
         }
         let store = shelbi_state::issue_store::resolve_issue_store(project, tracker).map_err(|e| e.to_string())?;
         store.list().map(|l| l.len()).map_err(|e| e.to_string())
@@ -147,9 +149,14 @@ pub fn local_service(project: &str) -> shelbi_app::settings::tracker::TrackerSer
 }
 
 /// How many issues `project`'s local board holds (Connect to an Issue
-/// tracker's move card).
-pub fn local_issues(project: &str) -> usize {
-    issues::file_system_board_issue_count(project)
+/// tracker's move card): the ones a move takes, and the ones on workflows
+/// that keep their issues on Shelbi's board, which stay
+/// (`Plans/tracker-per-workflow.md` D10). An issue file that can't be read
+/// counts as moving, so the switch's guard fails closed.
+pub fn local_issues(project: &str) -> shelbi_app::tracker_connect::LocalIssueCount {
+    let all = issues::file_system_board_issue_count(project);
+    let staying = shelbi_state::local_issues_staying(project).min(all);
+    shelbi_app::tracker_connect::LocalIssueCount { moving: all - staying, staying }
 }
 
 /// A move this small runs unpaced: its handful of writes is far under any
@@ -199,8 +206,13 @@ fn move_between(
     target: IssueTrackerBackend,
     sleep: &dyn Fn(std::time::Duration),
 ) -> Result<Moved, MoveFailed> {
-    let plan = shelbi_state::plan_project_migration(project, from, to, targets)
+    let mut plan = shelbi_state::plan_project_migration(project, from, to, targets)
         .map_err(|e| MoveFailed::before_start(format!("couldn't read the issues to move: {e}")))?;
+    // Issues on workflows that keep their issues on Shelbi's board stay
+    // there (D10): a move takes only the tracked workflows' issues.
+    let before = plan.to_migrate.len();
+    plan.to_migrate.retain(|tf| shelbi_state::issue_workflow_tracked(project, &tf.task));
+    let staying = before - plan.to_migrate.len();
     let pace = if plan.to_migrate.len() <= UNPACED_MOVE {
         std::time::Duration::ZERO
     } else {
@@ -222,6 +234,7 @@ fn move_between(
             moved: created.iter().map(|i| named(&i.id, &i.title)).collect(),
             already: plan.already_present.len(),
             comments,
+            staying,
         }),
         Err(shelbi_state::PartialMigration { created, error }) => {
             let made: std::collections::HashSet<&str> = created.iter().map(|i| i.id.as_str()).collect();
@@ -654,7 +667,7 @@ machines:\n  - name: local\n    kind: local\n    work_dir: /tmp/app\nworkspaces:
         from.add(NewIssue::new("fix-login", "Fix login", shelbi_core::Column::review(), "body")).unwrap();
         from.add(NewIssue::new("add-tests", "Add tests", shelbi_core::Column::review(), "")).unwrap();
         from.add_comment("fix-login", "Repro attached").unwrap();
-        assert_eq!(local_issues("app"), 2);
+        assert_eq!(local_issues("app"), shelbi_app::tracker_connect::LocalIssueCount::moving(2));
 
         let slept = std::cell::Cell::new(0);
         let sleep = |_: std::time::Duration| slept.set(slept.get() + 1);
@@ -672,6 +685,35 @@ machines:\n  - name: local\n    kind: local\n    work_dir: /tmp/app\nworkspaces:
         assert_eq!((again.moved.len(), again.already, again.total()), (0, 2, 2));
         assert_eq!(to.list().unwrap().len(), 2);
         assert_eq!(to.list_comments("fix-login").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_move_leaves_issues_on_local_workflows_on_shelbis_board() {
+        use shelbi_state::{FileSystemStore, IssueStore, NewIssue};
+        let _home = crate::test_lock::isolated_home();
+        let home = std::path::PathBuf::from(std::env::var_os("SHELBI_HOME").unwrap());
+        for p in ["app", "dest"] {
+            std::fs::create_dir_all(home.join("projects").join(p)).unwrap();
+        }
+        shelbi_state::save_project_statuses("app", &shelbi_core::default_project_statuses()).unwrap();
+        let yaml = shelbi_core::scaffold::default_workflow_yaml().unwrap();
+        let path = shelbi_state::workflow_path("app", "scratch").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, yaml.replacen("name: default", "name: scratch", 1).replace("statuses:\n", "tracked: false\nstatuses:\n")).unwrap();
+        let (from, to) = (FileSystemStore::new("app"), FileSystemStore::new("dest"));
+        from.add(NewIssue::new("ship-it", "Ship it", shelbi_core::Column::todo(), "")).unwrap();
+        let mut scratch = NewIssue::new("try-idea", "Try an idea", shelbi_core::Column::todo(), "");
+        scratch.workflow = Some("scratch".into());
+        from.add(scratch).unwrap();
+
+        let count = local_issues("app");
+        assert_eq!((count.moving, count.staying), (1, 1));
+        assert_eq!(LiveEnv.issue_count("app", &shelbi_core::IssueTrackerConfig::default()).unwrap(), 1, "the switch's guard counts only what moves");
+
+        let moved = move_between("app", &from, &to, None, IssueTrackerBackend::Github, &|_| {}).unwrap();
+        let ids: Vec<_> = moved.moved.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!((ids, moved.staying), (vec!["ship-it"], 1));
+        assert!(to.get("try-idea").unwrap().is_none(), "the local workflow's issue stays");
     }
 
     #[test]

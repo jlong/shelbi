@@ -2695,11 +2695,35 @@ fn card_meta(card: &IssueCard, theme: &Theme) -> impl IntoElement {
                 .items_center()
                 .overflow_hidden()
                 .when_some(owner, |d, o| d.child(div().flex_none().text_color(theme.text_loud).child(o)))
+                .when_some(card.tracker_tag(), |d, (backend, id)| d.child(tracker_tag(backend, id, theme)))
                 .child(workflow_badge(card.workflow_name.clone(), theme))
                 .when_some(card.branch.clone(), |d, b| d.child(div().min_w_0().truncate().child(b))),
         )
         .when_some(deps, |d, deps| d.child(div().truncate().child(deps)))
 }
+
+/// A tracked card's mark (`Plans/tracker-per-workflow.md` [D16], U5): the
+/// tracker's logo at 12pt and the issue's identifier (`ENG-482`, `#123`). A
+/// local card has none.
+fn tracker_tag(backend: shelbi_core::IssueTrackerBackend, id: String, theme: &Theme) -> gpui::Div {
+    let logo = match backend {
+        shelbi_core::IssueTrackerBackend::Github => Some(icons::GITHUB),
+        shelbi_core::IssueTrackerBackend::Linear => Some(icons::LINEAR),
+        shelbi_core::IssueTrackerBackend::Jira | shelbi_core::IssueTrackerBackend::FileSystem => None,
+    };
+    div()
+        .debug_selector(move || format!("card-tracker-{}", backend.as_str()))
+        .flex()
+        .flex_none()
+        .flex_row()
+        .items_center()
+        .gap(px(3.0))
+        .when_some(logo, |d, logo| d.child(heroicon(logo).size(px(TRACKER_MARK)).text_color(theme.icon)))
+        .child(div().text_color(theme.form_text).child(id))
+}
+
+/// The tracker logo on a card's meta line.
+const TRACKER_MARK: f32 = 11.0;
 
 /// Figma's Workflow badge: the workflow's name, X-Small, on
 /// `theme.workflow_badge_bg` with 2px corners. It sits on a card, so on the

@@ -1,0 +1,423 @@
+//! The tracker-per-workflow integration pass (`docs:Plans/tracker-per-workflow.md`),
+//! end to end on one mixed board: a project connected to Linear (the stateful
+//! simulator, `shelbi_state::tracker_sim::linear::Sim`) or to GitHub (the
+//! stateful `gh` stub, `tracker_sim::github`), with a tracked `default`
+//! workflow and local `design-lab` and `subtask` workflows. Everything goes
+//! through the paths the daemon and the CLI use: the store resolved from the
+//! project's config, [`crate::mutate::apply`] for each mutation, the published
+//! board index for the board read, the dispatch ownership gate, Zen's
+//! eligibility, the branch-cut base and the PR target, and the workflow
+//! editor's bulk move.
+
+use std::sync::{Arc, Mutex};
+
+use serde_json::json;
+use shelbi_core::{Column, IssueTrackerBackend, Project};
+use shelbi_proto::control::{AddSpec, EditSpec, IssueHomeTarget, MutationKind};
+use shelbi_state::tracker_sim::github::{install_gh_world, GhShared};
+use shelbi_state::tracker_sim::linear::Sim;
+use shelbi_state::{IssueFile, IssueStore};
+
+use crate::mutate::{apply, no_recheck, MutateError, RecordingSink};
+
+const P: &str = "mixed";
+
+// --- the project ----------------------------------------------------------------
+
+fn write_project(tracker: &str) {
+    let projects = shelbi_state::projects_dir().unwrap();
+    std::fs::create_dir_all(&projects).unwrap();
+    std::fs::create_dir_all(shelbi_state::project_dir(P).unwrap().join("tasks")).unwrap();
+    std::fs::write(
+        projects.join(format!("{P}.yaml")),
+        format!(
+            "name: {P}\nrepo: /tmp/{P}\ndefault_branch: main\n{tracker}\
+             orchestrator:\n  runner: claude\n\
+             agent_runners:\n  claude:\n    command: claude\n    flags: []\n\
+             machines:\n  - name: local\n    kind: local\n    work_dir: /tmp/{P}\n\
+             workspaces:\n  - {{ name: dev, machine: local, runner: claude }}\n"
+        ),
+    )
+    .unwrap();
+    shelbi_state::save_project_statuses(P, &shelbi_core::default_project_statuses()).unwrap();
+    let dir = shelbi_state::workflows_dir(P).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let statuses = "statuses:\n\
+                    - { id: backlog, owner: user, agent: orchestrator }\n\
+                    - { id: todo, owner: agent, agent: orchestrator }\n\
+                    - { id: in-progress, owner: agent, agent: developer }\n\
+                    - { id: done, owner: user }\n\
+                    - { id: canceled, owner: user }\n";
+    std::fs::write(dir.join("default.yaml"), format!("name: default\n{statuses}")).unwrap();
+    std::fs::write(
+        dir.join("design-lab.yaml"),
+        format!("name: design-lab\ntracked: false\n{statuses}"),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("subtask.yaml"),
+        format!(
+            "name: subtask\ntracked: false\n{statuses}\
+             required_params: [task]\n\
+             git:\n  base_branch: jlong/{{{{task}}}}\n  branch: subtask/{{{{id}}}}\n  merge_strategy: squash\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn project() -> Project {
+    shelbi_state::load_project(P).unwrap()
+}
+
+fn set_agent_rules(require_review: bool, assigned_only: bool) {
+    let mut p = project();
+    p.issue_tracker.agent_rules = shelbi_core::AgentRules { require_review, assigned_only };
+    shelbi_state::save_project(&p).unwrap();
+}
+
+// --- driving it ------------------------------------------------------------------
+
+fn run(id: &str, kind: MutationKind) -> Result<RecordingSink, MutateError> {
+    let mut sink = RecordingSink::default();
+    let mut recheck = no_recheck();
+    apply(P, id, &kind, &mut sink, &mut recheck).map(|_| sink)
+}
+
+fn ok(id: &str, kind: MutationKind) -> String {
+    match run(id, kind) {
+        Ok(sink) => sink.lines.iter().map(|(_, l)| l.as_str()).collect::<Vec<_>>().join("\n"),
+        Err(e) => panic!("{id}: {e}"),
+    }
+}
+
+fn add(title: &str, status: Column, workflow: Option<&str>, tracked: Option<bool>) -> String {
+    let before: Vec<String> = ids(&store().list().unwrap());
+    ok(
+        "",
+        MutationKind::Add(Box::new(AddSpec {
+            title: title.into(),
+            id: None,
+            status: status.as_str().into(),
+            body: None,
+            depends_on: Vec::new(),
+            prefers_machine: None,
+            workflow: workflow.map(str::to_string),
+            branch: None,
+            top: false,
+            tracked,
+        })),
+    );
+    let after = ids(&store().list().unwrap());
+    let mut new: Vec<String> = after.into_iter().filter(|id| !before.contains(id)).collect();
+    assert_eq!(new.len(), 1, "one new issue for `{title}`: {new:?}");
+    new.pop().unwrap()
+}
+
+fn store() -> Box<dyn IssueStore> {
+    shelbi_state::issue_store_for(P).unwrap()
+}
+
+fn get(id: &str) -> IssueFile {
+    store().get(id).unwrap().unwrap_or_else(|| panic!("`{id}` is on the board"))
+}
+
+fn ids(board: &[IssueFile]) -> Vec<String> {
+    board.iter().map(|tf| tf.task.id.clone()).collect()
+}
+
+fn column(status: &Column) -> Vec<String> {
+    ids(&store().list_in_status(status).unwrap())
+}
+
+fn on_disk(id: &str) -> bool {
+    shelbi_state::task_path(P, id).unwrap().exists()
+}
+
+/// Publish the tracker half as the daemon's refresh does, so the board read
+/// (`read_board`, Zen) sees what the tracker holds now.
+fn publish_index(viewer: &str) {
+    let tracker = shelbi_state::raw_issue_store_for(P).unwrap();
+    let read = tracker.refresh_board(None, &[]).unwrap();
+    let mut idx = shelbi_state::BoardIndex::fresh(read.board);
+    idx.viewer_login = read.viewer_login.or_else(|| Some(viewer.into()));
+    idx.repo = shelbi_state::board_index::expected_board_repo(&project().issue_tracker);
+    shelbi_state::write_board_index(P, &idx).unwrap();
+}
+
+fn read_board() -> Vec<IssueFile> {
+    let board = shelbi_state::read_board(P).unwrap();
+    assert!(matches!(board, shelbi_state::BoardState::Warm(_)), "a fresh index reads warm");
+    board.into_issues()
+}
+
+/// The dispatch ownership gate `issue start` runs, on the issue as the store
+/// reads it.
+fn dispatch_gate(id: &str) -> Result<shelbi_state::ownership::Claim, String> {
+    let s = store();
+    let tf = s.get(id).unwrap().unwrap();
+    shelbi_state::ownership::ensure_owned_for_dispatch(&project().issue_tracker, s.as_ref(), &tf, false)
+}
+
+/// The workflow editor's Move these N issues, each through the daemon's
+/// move-home, as `shelbi workflow move-issues` runs it.
+fn bulk_move(workflow: &str, to: IssueHomeTarget) -> shelbi_app::settings::workflow_editor::MovedIssues {
+    use shelbi_app::settings::workflow_editor::{run_move, MoveJob, MoveTo};
+    let (target, move_to) = match to {
+        IssueHomeTarget::Local => (shelbi_state::HomeTarget::Local, MoveTo::Local),
+        IssueHomeTarget::Tracker => (shelbi_state::HomeTarget::Tracker, MoveTo::Tracker),
+    };
+    let ids: Vec<String> = shelbi_state::workflow_move_candidates(P, workflow, target)
+        .unwrap()
+        .into_iter()
+        .map(|tf| tf.task.id)
+        .collect();
+    let job = MoveJob { project: P.into(), workflow: workflow.into(), to: move_to, ids };
+    let send = |m: &shelbi_app::Mutation| {
+        let shelbi_app::Mutation::MoveIssueHome { id, to, .. } = m else {
+            return Err("not a move".to_string());
+        };
+        run(id, MutationKind::MoveHome { to: *to }).map(|_| ()).map_err(|e| e.to_string())
+    };
+    run_move(&job, &send).unwrap()
+}
+
+// --- the pass --------------------------------------------------------------------
+
+/// What both backends must do the same way. `parent` is a tracked issue in
+/// progress on `jlong/<parent>`; `theirs` a tracked issue assigned to a
+/// teammate.
+fn the_mixed_board(backend: IssueTrackerBackend, theirs: &str) {
+    let tracker_name = shelbi_state::issue_move::tracker_title(backend);
+
+    // 1. One tracked issue and one local one, on different workflows, by the
+    //    workflow's own setting (no flag), and one overridden each way.
+    let tracked = add("Tracked work", Column::todo(), None, None);
+    let local = add("Header glow", Column::todo(), Some("design-lab"), None);
+    assert!(!get(&tracked).home.is_local(), "the default workflow is tracked");
+    assert!(!on_disk(&tracked));
+    assert!(get(&local).home.is_local(), "design-lab keeps its issues local");
+    assert!(on_disk(&local));
+    let forced_local = add("Scratch note", Column::backlog(), None, Some(false));
+    assert!(get(&forced_local).home.is_local(), "--local wins over the workflow");
+    let forced_tracked = add("Lab for Linear", Column::backlog(), Some("design-lab"), Some(true));
+    assert!(!get(&forced_tracked).home.is_local(), "--tracked wins over the workflow");
+
+    // 2. Listed together.
+    let all = ids(&store().list().unwrap());
+    for id in [tracked.as_str(), &local, &forced_local, &forced_tracked, theirs] {
+        assert!(all.iter().any(|a| a == id), "{id} listed: {all:?}");
+    }
+    publish_index("ada");
+    let board = ids(&read_board());
+    for id in [&tracked, &local, &forced_local, &forced_tracked] {
+        assert!(board.contains(id), "{id} on the published board: {board:?}");
+    }
+
+    // 3. Prioritize across them: the local card above the tracked ones and back.
+    let todo = column(&Column::todo());
+    assert_eq!(todo.last(), Some(&local), "a new local card lands at the end: {todo:?}");
+    ok(&local, MutationKind::Prioritize { position: 0 });
+    assert_eq!(column(&Column::todo()).first(), Some(&local));
+    let n = column(&Column::todo()).len() as u32;
+    ok(&local, MutationKind::Prioritize { position: n - 1 });
+    assert_eq!(column(&Column::todo()).last(), Some(&local));
+    ok(&local, MutationKind::Prioritize { position: 0 });
+    publish_index("ada");
+    let todo_on_board: Vec<String> = read_board()
+        .into_iter()
+        .filter(|tf| tf.task.column == Column::todo())
+        .map(|tf| tf.task.id)
+        .collect();
+    assert_eq!(todo_on_board.first(), Some(&local), "the board read keeps the merged order: {todo_on_board:?}");
+
+    // 4. Dispatch both, with "only issues assigned to me" on: the local issue is
+    //    always the user's, the tracked one is theirs by assignment, and a
+    //    teammate's stays off limits.
+    set_agent_rules(false, true);
+    assert_eq!(dispatch_gate(&local), Ok(shelbi_state::ownership::Claim::NotNeeded));
+    assert!(dispatch_gate(&tracked).is_ok(), "{:?}", dispatch_gate(&tracked));
+    let refused = dispatch_gate(theirs).unwrap_err();
+    assert!(refused.contains("assigned to"), "{refused}");
+    publish_index("ada");
+    let eligible = crate::zen::mechanically_eligible(&project()).unwrap();
+    assert!(eligible.contains(&forced_local), "a local backlog issue is eligible: {eligible:?}");
+    assert!(eligible.contains(&forced_tracked), "my tracked backlog issue is eligible: {eligible:?}");
+    assert!(!eligible.contains(&theirs.to_string()), "{eligible:?}");
+    // "Require review" holds back tracker issues, never a local one.
+    set_agent_rules(true, true);
+    let eligible = crate::zen::mechanically_eligible(&project()).unwrap();
+    assert!(eligible.contains(&forced_local), "{eligible:?}");
+    assert!(!eligible.contains(&forced_tracked), "{eligible:?}");
+    set_agent_rules(false, true);
+
+    // 5. A local subtask under the tracked parent: its base branch comes from
+    //    the parent's id, its PR target from the parent's branch.
+    let parent = tracked.clone();
+    // In progress as a worker would have it (the move's branch cut needs a
+    // real hub repo, which this pass doesn't have).
+    store().move_status(&parent, &Column::in_progress(), "user:cli").unwrap();
+    ok(
+        &parent,
+        MutationKind::Edit(Box::new(EditSpec {
+            branch: Some(format!("jlong/{parent}")),
+            ..Default::default()
+        })),
+    );
+    let sub = add("Sub piece", Column::todo(), Some("subtask"), None);
+    assert!(get(&sub).home.is_local(), "the subtask workflow keeps it local");
+    let mut frontmatter = std::collections::BTreeMap::new();
+    frontmatter.insert("task".to_string(), Some(json!(parent)));
+    frontmatter.insert("depends_on".to_string(), Some(json!([parent])));
+    ok(&sub, MutationKind::Edit(Box::new(EditSpec { frontmatter, ..Default::default() })));
+    let sub_tf = get(&sub);
+    assert!(sub_tf.home.is_local());
+    assert_eq!(sub_tf.task.depends_on, std::slice::from_ref(&parent));
+    let workflow = shelbi_state::load_workflow(P, "subtask").unwrap();
+    let all = store().list().unwrap();
+    let base = crate::lifecycle::resolve_base_branch(&project(), &workflow, &sub_tf.task, &all).unwrap();
+    assert_eq!(base, format!("jlong/{parent}"), "cut from the tracked parent's branch");
+    assert_eq!(
+        crate::actions::resolve_pr_target(&project(), &sub_tf.task, None).unwrap(),
+        format!("jlong/{parent}"),
+        "targets the tracked parent's branch"
+    );
+    // Linear (or GitHub) sees only the parent.
+    assert!(on_disk(&sub));
+
+    // 6. One issue each way, keeping id, branch and status.
+    let out = ok(&local, MutationKind::MoveHome { to: IssueHomeTarget::Tracker });
+    assert!(out.contains(&format!("moved to {tracker_name}")), "{out}");
+    let moved = get(&local);
+    assert!(!moved.home.is_local());
+    assert!(!on_disk(&local));
+    assert_eq!(moved.task.column, Column::todo());
+    let out = ok(&forced_tracked, MutationKind::MoveHome { to: IssueHomeTarget::Local });
+    assert!(out.contains("moved to Shelbi's board"), "{out}");
+    assert!(on_disk(&forced_tracked));
+    assert!(get(&forced_tracked).home.is_local());
+    let copies = store().list().unwrap().into_iter().filter(|tf| tf.task.id == forced_tracked).count();
+    assert_eq!(copies, 1, "the canceled tracker copy is hidden");
+    // Moving a local issue that is already local is refused, not a no-op write.
+    assert!(run(&forced_tracked, MutationKind::MoveHome { to: IssueHomeTarget::Local }).is_err());
+
+    // 7. Bulk-move a workflow's issues: design-lab is local, so its issues in
+    //    the tracker (the one just moved there) come back; then track them all.
+    let report = bulk_move("design-lab", IssueHomeTarget::Local);
+    assert_eq!(report.skipped, Vec::<(String, String)>::new());
+    assert_eq!(report.moved, vec![local.clone()], "the one design-lab issue in {tracker_name}");
+    assert!(get(&local).home.is_local());
+    let report = bulk_move("design-lab", IssueHomeTarget::Tracker);
+    let mut moved = report.moved.clone();
+    moved.sort();
+    let mut want = vec![local.clone(), forced_tracked.clone()];
+    want.sort();
+    assert_eq!(moved, want, "both design-lab issues tracked");
+    assert!(!get(&local).home.is_local());
+    assert!(!get(&forced_tracked).home.is_local());
+    assert!(shelbi_state::workflow_move_candidates(P, "design-lab", shelbi_state::HomeTarget::Tracker)
+        .unwrap()
+        .is_empty());
+
+    // 8. Delete a local card (its file goes) vs cancel a tracked one.
+    let out = ok(&forced_local, MutationKind::Delete);
+    assert!(out.contains("deleted"), "{out}");
+    assert!(!on_disk(&forced_local));
+    assert!(store().get(&forced_local).unwrap().is_none());
+    let out = ok(&local, MutationKind::Delete);
+    let canceled = match backend {
+        IssueTrackerBackend::Linear => "moved to Canceled",
+        _ => "closed as not planned",
+    };
+    assert!(out.contains(canceled), "{out}");
+    let after = store().get(&local).unwrap();
+    assert!(after.as_ref().is_none_or(|tf| tf.task.column == Column::canceled()), "{after:?}");
+}
+
+#[test]
+fn a_mixed_board_on_linear_end_to_end() {
+    let _home = crate::test_lock::isolated_home();
+    shelbi_state::linear_store::clear_linear_caches_for_test();
+    let sim = Sim::new();
+    let _guard = sim.install();
+    write_project("issue_tracker:\n  backend: linear\n  linear:\n    team: ENG\n");
+    // A teammate's issue already in Linear.
+    sim.seed(
+        "Grace's",
+        "state-backlog",
+        9.0,
+        json!({ "assignee": shelbi_state::tracker_sim::linear::user("user-grace") }),
+    );
+
+    the_mixed_board(IssueTrackerBackend::Linear, "eng-1");
+
+    let w = sim.w();
+    // Moving back into Linear reopened the copy each move to local canceled,
+    // so each issue has one Linear issue, and only the deleted one is canceled.
+    for title in ["Header glow", "Lab for Linear", "Tracked work"] {
+        assert_eq!(w.issues.iter().filter(|i| i["title"] == title).count(), 1, "one Linear issue for {title}");
+    }
+    let canceled: Vec<&serde_json::Value> =
+        w.issues.iter().filter(|i| i["state"]["type"] == "canceled").map(|i| &i["title"]).collect();
+    assert_eq!(canceled, [&json!("Header glow")], "only the deleted issue is canceled");
+    assert!(
+        !w.issues.iter().any(|i| i["title"] == "Sub piece" || i["title"] == "Scratch note"),
+        "local issues never reach Linear"
+    );
+}
+
+#[test]
+fn a_mixed_board_on_github_end_to_end() {
+    let _home = crate::test_lock::isolated_home();
+    let world: GhShared = Arc::new(Mutex::new(Default::default()));
+    // A teammate's issue already on GitHub.
+    world.lock().unwrap().issues.push(json!({
+        "number": 1, "title": "Theirs", "body": "", "state": "open",
+        "labels": [{ "name": "shelbi:id/theirs" }, { "name": "shelbi:status/backlog" }],
+        "assignees": [{ "login": "grace" }],
+        "html_url": "https://github.com/owner/repo/issues/1",
+        "created_at": "2026-08-01T00:00:00Z", "updated_at": "2026-08-01T00:00:00Z",
+    }));
+    install_gh_world(world.clone());
+    write_project("issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n");
+
+    the_mixed_board(IssueTrackerBackend::Github, "theirs");
+
+    let w = world.lock().unwrap();
+    assert!(
+        !w.issues.iter().any(|i| i["title"] == "Sub piece" || i["title"] == "Scratch note"),
+        "local issues never reach GitHub"
+    );
+    for title in ["Header glow", "Lab for Linear", "Tracked work"] {
+        assert_eq!(w.issues.iter().filter(|i| i["title"] == title).count(), 1, "one GitHub issue for {title}");
+    }
+    let closed: Vec<&serde_json::Value> =
+        w.issues.iter().filter(|i| i["state"] == "closed").map(|i| &i["title"]).collect();
+    assert_eq!(closed, [&json!("Header glow")], "only the deleted issue is closed");
+    assert!(w.unknown.is_empty(), "unhandled gh calls: {:#?}", w.unknown);
+    drop(w);
+    shelbi_state::clear_test_gh_runner();
+}
+
+/// With no tracker the setting and the flags are inert: every issue is a
+/// plain filesystem card, deleted outright, and nobody's gate applies.
+#[test]
+fn with_no_tracker_every_issue_stays_a_filesystem_card() {
+    let _home = crate::test_lock::isolated_home();
+    write_project("");
+    let plain = add("Plain", Column::todo(), None, None);
+    let flagged = add("Flagged", Column::todo(), None, Some(true));
+    let lab = add("Lab", Column::todo(), Some("design-lab"), Some(false));
+    for id in [&plain, &flagged, &lab] {
+        assert!(on_disk(id), "{id} is a file");
+        assert_eq!(get(id).home, shelbi_state::IssueHome::Local);
+        assert_eq!(dispatch_gate(id), Ok(shelbi_state::ownership::Claim::NotNeeded));
+    }
+    assert!(!shelbi_state::new_issue_tracked(P, None));
+    assert!(shelbi_state::workflow_move_candidates(P, "default", shelbi_state::HomeTarget::Tracker).is_err());
+    ok(&lab, MutationKind::Prioritize { position: 0 });
+    assert_eq!(column(&Column::todo()), [lab.clone(), plain.clone(), flagged.clone()]);
+    assert_eq!(shelbi_state::load_task(P, &lab).unwrap().task.rank(), None, "no rank without a tracker");
+    let out = ok(&flagged, MutationKind::Delete);
+    assert!(out.contains("deleted"), "{out}");
+    assert!(!on_disk(&flagged));
+}

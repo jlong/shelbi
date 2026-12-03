@@ -502,7 +502,7 @@ pub fn open_pr(
 
 /// Run the [`open_pr`] target resolution chain. Disk lookup for parent
 /// tasks is the only side-effect; nothing here pushes or talks to gh.
-fn resolve_pr_target(
+pub(crate) fn resolve_pr_target(
     project: &Project,
     task: &Issue,
     target_override: Option<&str>,
@@ -2869,6 +2869,65 @@ mod tests {
 
     fn lookup(parents: Vec<Issue>) -> impl Fn(&str) -> Option<Issue> {
         move |id: &str| parents.iter().find(|t| t.id == id).cloned()
+    }
+
+    /// A tracker project's local subtask under a GitHub-tracked parent
+    /// (`Plans/tracker-per-workflow.md` D6): both the branch cut and the PR
+    /// target find the parent through the split store and stack on its branch.
+    #[test]
+    fn a_local_subtask_stacks_on_its_tracked_parents_branch() {
+        let _home = crate::test_lock::isolated_home();
+        let home = PathBuf::from(std::env::var("SHELBI_HOME").unwrap());
+        std::fs::create_dir_all(home.join("projects/split/tasks")).unwrap();
+        let mut project: Project = yaml_serde::from_str(
+            "name: split\nrepo: /tmp/split\ndefault_branch: main\n\
+             orchestrator:\n  runner: claude\nagent_runners:\n  claude:\n    command: claude\n    flags: []\n\
+             machines:\n  - name: local\n    kind: local\n    work_dir: /tmp/split\nworkspaces: []\n\
+             issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n",
+        )
+        .unwrap();
+        project.name = "split".into();
+        // The parent lives in GitHub, in progress on its own branch.
+        let parent = r#"{"number":7,"title":"Parent","body":"<!-- shelbi:begin -->\n```yaml\nbranch: shelbi/par\n```\n<!-- shelbi:end -->","state":"open","labels":[{"name":"shelbi:id/par"},{"name":"shelbi:status/in-progress"}],"created_at":"2026-08-01T00:00:00Z","updated_at":"2026-08-02T00:00:00Z"}"#;
+        let node = r#"{"number":7,"title":"Parent","state":"OPEN","stateReason":null,"createdAt":"2026-08-01T00:00:00Z","updatedAt":"2026-08-02T00:00:00Z","body":"<!-- shelbi:begin -->\n```yaml\nbranch: shelbi/par\n```\n<!-- shelbi:end -->","assignees":{"nodes":[]},"labels":{"nodes":[{"name":"shelbi:id/par"},{"name":"shelbi:status/in-progress"}]}}"#;
+        shelbi_state::set_test_gh_runner(move |args: &[&str]| {
+            let joined = args.join(" ");
+            if joined.contains("IdSearch") {
+                let nodes = if joined.contains("shelbi:id/par") { r#"[{"number":7}]"# } else { "[]" };
+                return Ok(format!(r#"{{"data":{{"rateLimit":{{"remaining":4999}},"search":{{"nodes":{nodes}}}}}}}"#));
+            }
+            if joined.contains("IssuesByNumber") {
+                return Ok(format!(r#"{{"data":{{"rateLimit":{{"remaining":4999}},"repository":{{"i0":{node}}}}}}}"#));
+            }
+            if joined.contains("graphql") {
+                return Ok(format!(r#"{{"data":{{"rateLimit":{{"remaining":4999}},"repository":{{"issue":{node}}}}}}}"#));
+            }
+            if joined.contains("/labels") || joined.contains("/comments") {
+                return Ok(String::new());
+            }
+            Ok(parent.to_string())
+        });
+
+        // The subtask lives on Shelbi's board only.
+        let mut sub = bare_task("sub");
+        sub.column = Column::todo();
+        sub.depends_on = vec!["par".into()];
+        shelbi_state::save_task("split", &sub, "").unwrap();
+
+        let store = shelbi_state::issue_store_for_project(&project).unwrap();
+        let all = store.list().unwrap();
+        assert!(all.iter().any(|tf| tf.task.id == "sub" && tf.home.is_local()));
+        assert!(all.iter().any(|tf| tf.task.id == "par" && !tf.home.is_local()));
+        let base = crate::lifecycle::resolve_base_branch(
+            &project,
+            &shelbi_core::default_workflow(),
+            &sub,
+            &all,
+        )
+        .unwrap();
+        assert_eq!(base, "shelbi/par", "the branch is cut from the tracked parent's");
+        assert_eq!(resolve_pr_target(&project, &sub, None).unwrap(), "shelbi/par");
+        shelbi_state::clear_test_gh_runner();
     }
 
     #[test]

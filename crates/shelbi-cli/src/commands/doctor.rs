@@ -67,6 +67,8 @@ pub fn run(project: Option<String>) -> Result<()> {
         return Ok(());
     }
 
+    report_id_collisions(&project, &cfg);
+
     let now = Utc::now();
     if let Some(health) = LinearHealth::read(&project, now) {
         report_linear(&project, &health, now);
@@ -102,6 +104,44 @@ pub fn run(project: Option<String>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Name every id that both Shelbi's board and the tracker hold
+/// (`Plans/tracker-per-workflow.md` D8). Only edits made outside Shelbi can
+/// cause one; the board shows the local issue and leaves the tracker copy off.
+fn report_id_collisions(project: &str, cfg: &shelbi_core::IssueTrackerConfig) {
+    let Some(index) =
+        shelbi_state::read_valid_board_index(project, shelbi_state::expected_board_repo(cfg).as_deref())
+    else {
+        return;
+    };
+    let Ok(collisions) = shelbi_state::split_store::id_collisions(project, &index.board) else {
+        return;
+    };
+    for line in id_collision_lines(&collisions) {
+        println!("{line}");
+    }
+}
+
+/// The report lines for [`report_id_collisions`].
+fn id_collision_lines(collisions: &[(String, shelbi_state::IssueHome)]) -> Vec<String> {
+    if collisions.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![format!(
+        "Issue ids held twice ({}): the board shows the local issue and leaves the tracker's off",
+        collisions.len()
+    )];
+    for (id, home) in collisions {
+        let tracker = match (home.backend(), home.identifier()) {
+            (Some(b), Some(ident)) => format!("{b} {ident}"),
+            (Some(b), None) => b.to_string(),
+            _ => "the tracker".to_string(),
+        };
+        let url = home.url().map(|u| format!(" {u}")).unwrap_or_default();
+        out.push(format!("  {id}: tasks/{id}.md and {tracker}{url}"));
+    }
+    out
 }
 
 /// The Linear project's budget health: the key and account, each bucket's
@@ -562,6 +602,21 @@ mod tests {
             err_class: Some(class.to_string()),
             cost: None,
         }
+    }
+
+    #[test]
+    fn an_id_held_by_both_halves_names_both() {
+        let home = shelbi_state::IssueHome::Tracker {
+            backend: shelbi_core::IssueTrackerBackend::Linear,
+            identifier: Some("ENG-7".into()),
+            url: Some("https://linear.app/acme/issue/ENG-7".into()),
+            rank: None,
+        };
+        assert!(id_collision_lines(&[]).is_empty());
+        let lines = id_collision_lines(&[("eng-7".into(), home)]);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("held twice (1)"), "{lines:?}");
+        assert_eq!(lines[1], "  eng-7: tasks/eng-7.md and linear ENG-7 https://linear.app/acme/issue/ENG-7");
     }
 
     #[test]

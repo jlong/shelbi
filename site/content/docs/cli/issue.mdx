@@ -98,6 +98,15 @@ Pass `--status todo` to skip triage when you're already sure.
 | `--workflow <NAME>` | string | project default | Workflow this issue runs under. Names a file in `workflows/<NAME>.yaml`. Omit to inherit the project's default workflow. |
 | `--branch <BRANCH>` | string | generated at dispatch | Pre-fill the issue's `branch:` frontmatter field. Omit to let the orchestrator generate `<prefix>/<task-id>` from workflow config, project config, or your GitHub username; supply a value to point the issue at an existing branch (the *release issue* pattern). |
 | `--top` | flag | off | Land the new issue at the top of its status's queue instead of the end. |
+| `--local` | flag | off | With an issue tracker connected, keep this issue on Shelbi's board only, even when its workflow is tracked. Ignored when the project has no tracker. Can't be combined with `--tracked`. |
+| `--tracked` | flag | off | With an issue tracker connected, create this issue in the tracker (Linear or GitHub), even when its workflow keeps issues local. Ignored when the project has no tracker. Can't be combined with `--local`. |
+
+With neither flag, the issue's workflow decides where it lives: a workflow
+with `tracked: false` keeps its issues on Shelbi's board, and any other
+workflow creates them in the tracker. Both kinds share one board and one set of
+ids. A local issue can't take an id in the tracker's own shape (`42` on GitHub,
+`ENG-42` on Linear): a generated id gets `-local` appended, and an explicit
+`--id` in that shape is refused.
 
 ## list
 
@@ -111,11 +120,17 @@ Print every issue grouped by column, in priority order within each column. Use
 should I assign next." `--workflow <NAME>` narrows either view to a single
 workflow.
 
+On a project connected to Linear or GitHub, each row also says where the issue
+lives (`linear`, `github`, or `local` for one kept on Shelbi's own board) and
+who owns it (`me`, another person, or unassigned). A local issue's owner cell
+is blank: it is always yours.
+
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--status <STATUS>` | string | — | Restrict to a single status. |
 | `--ready` | flag | off | Show only unblocked `todo` items, in priority order. Mutually exclusive with `--status`. |
 | `--workflow <NAME>` | string | — | Restrict to issues resolved to the named workflow. Issues with no explicit `workflow:` field inherit the project's `default_workflow`, or `default` when unset. Composes with `--status` and `--ready`. |
+| `--format <FORMAT>` | `text` \| `json` | `text` | `json` prints one array of issues in board order for agents and scripts. Each carries its `home`: `{"kind":"local"}` for an issue on Shelbi's board, or `{"kind":"tracker","backend":"linear","identifier":"ENG-482","url":"..."}` for one in the connected tracker. |
 
 ## show
 
@@ -125,8 +140,10 @@ shelbi issue show <ID>
 
 Print an issue's frontmatter and body, plus the resolved status of each
 `depends_on` entry and, for an active issue with an [estimate](#estimate), the
-estimate and time elapsed. The same view the orchestrator reads before deciding
-whether an issue is ready to dispatch.
+estimate and time elapsed. An issue that lives in the connected tracker also
+gets a line naming it there, such as `→ id: tpw  linear: ENG-482 <url>`. The
+same view the orchestrator reads before deciding whether an issue is ready to
+dispatch.
 
 ## depends
 
@@ -391,6 +408,28 @@ outright. There's no trash and no undo. To take a card off the board without
 destroying its history, move it to `canceled` instead.
 
 </Callout>
+
+## track / untrack
+
+```text
+shelbi issue track <ID>
+shelbi issue untrack <ID>
+```
+
+On a project connected to GitHub or Linear, move one issue between the tracker
+and Shelbi's own board. Its id, branch, status and comments come with it.
+`track` creates the issue in the tracker, with the project's filters applied,
+then removes the local copy; if the create fails, the local issue stays where
+it was. `untrack` writes the issue to Shelbi's board first, then cancels the
+tracker copy (Linear's Canceled status, or closed as not planned on GitHub)
+with a comment saying it moved. The board hides that canceled copy, and a
+later `track` reopens it rather than making a second one.
+
+An issue a workspace is working on doesn't move: stop the workspace first.
+The board's card menu and issue pane run the same move as **Move to Linear**
+(or GitHub) and **Make local**. Changing an issue's workflow never moves it;
+to move every issue on a workflow, use
+[`shelbi workflow move-issues`](/docs/cli/workflow#move-issues).
 
 ## comment
 

@@ -221,10 +221,23 @@ impl FakeLinear {
     /// [`FAKE_API_KEY`] in a fake keychain, until the guard drops.
     pub fn install(&self) -> FakeLinearGuard {
         let fake = self.clone();
-        set_test_linear_runner(move |req, _key| fake.answer(req));
-        set_fake_keychain(Some(Some(FAKE_API_KEY.to_string())));
-        FakeLinearGuard { _private: () }
+        install_runner(move |req, _key| fake.answer(req))
     }
+}
+
+/// Route every [`LinearClient`] to `runner` and put [`FAKE_API_KEY`] in the
+/// fake keychain until the guard drops: [`FakeLinear::install`] and the
+/// stateful simulator's (`tracker_sim::linear::Sim::install`) shared step.
+pub(crate) fn install_runner<F>(runner: F) -> FakeLinearGuard
+where
+    F: Fn(&LinearRequest, &SecretToken) -> Result<LinearResponse, TransportFailure>
+        + Send
+        + Sync
+        + 'static,
+{
+    set_test_linear_runner(runner);
+    set_fake_keychain(Some(Some(FAKE_API_KEY.to_string())));
+    FakeLinearGuard { _private: () }
 }
 
 /// Undoes [`FakeLinear::install`] on drop.

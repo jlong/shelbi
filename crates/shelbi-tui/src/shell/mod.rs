@@ -1872,7 +1872,7 @@ impl ShellState {
             github: Arc::new(shelbi_app::github_setup::fixture::answer),
             sync_statuses: Arc::new(|| shelbi_app::tracker_connect::StatusSync::NotNeeded),
             preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
-            local_issues: Arc::new(|| Ok(0)),
+            local_issues: Arc::new(|| Ok(Default::default())),
             move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
         });
         #[cfg(not(test))]
@@ -3966,6 +3966,7 @@ impl ShellState {
             let done = settings::EditorDone::Loaded(
                 Err(format!("couldn't start the work: {e}")),
                 shelbi_app::settings::workflow_editor::ProjectGit::default(),
+                None,
             );
             self.editor_landed(&ticket, done);
         }
@@ -4987,15 +4988,29 @@ impl ShellState {
             Effect::Mutate(m @ Mutation::PrioritizeIssue { .. }) => {
                 self.spawn_mutation(m, "reordered", "reorder failed")
             }
-            Effect::Mutate(m @ Mutation::DeleteIssue { .. }) => self.spawn_mutation(m, "deleted", "delete failed"),
+            Effect::Mutate(Mutation::DeleteIssue { project, id }) => {
+                // What it does follows the card's home: a local issue is
+                // deleted even on a tracker project, a tracker issue closed or
+                // canceled there.
+                let effect = shelbi_app::issue_delete::effect(&self.kanban.input, &id);
+                let done = effect.done_line(&id);
+                self.spawn_mutation(Mutation::DeleteIssue { project, id }, done, effect.failed_line())
+            }
+            // The issue popover's `t`: Move to Linear / Make local.
+            Effect::Mutate(Mutation::MoveIssueHome { project, id, to }) => {
+                let done = shelbi_app::issue_home::done_line(&id, to, self.kanban.input.tracker);
+                let failed = shelbi_app::issue_home::failed_line(to);
+                self.spawn_mutation(Mutation::MoveIssueHome { project, id, to }, done, failed)
+            }
         }
     }
 
     /// Send `m` to the daemon off the UI thread; the status line reports `done`
     /// or `failed: <why>`.
-    fn spawn_mutation(&mut self, m: Mutation, done: &'static str, failed: &'static str) {
+    fn spawn_mutation(&mut self, m: Mutation, done: impl Into<String>, failed: &'static str) {
+        let done = done.into();
         self.spawn_job(move || match run_review_mutation(&m) {
-            Ok(()) => done.to_string(),
+            Ok(()) => done,
             Err(e) => format!("{failed}: {e}"),
         });
     }
@@ -6306,6 +6321,10 @@ impl ShellState {
             Outcome::Quit | Outcome::OpenPalette | Outcome::Continue => {}
             // `n`: New task, as the palette's New Issue.
             Outcome::NewIssue => self.run_command(CommandKind::NewIssue),
+        }
+        // The popover's Move to Linear / Make local.
+        if let Some(kind) = self.kanban.take_command() {
+            self.run_command(kind);
         }
         self.open_board_url();
     }
@@ -8232,6 +8251,7 @@ mod tests {
             },
             body: "## Summary\n\nWarm the application cache during startup.".into(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         };
         st.review = Some(ReviewInterface::new(
             "proj",
@@ -13491,7 +13511,7 @@ mod tests {
                 github: Arc::new(shelbi_app::github_setup::fixture::answer),
                 sync_statuses: Arc::new(|| StatusSync::Synced("6 statuses from the Linear team".into())),
                 preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
-                local_issues: Arc::new(|| Ok(0)),
+                local_issues: Arc::new(|| Ok(Default::default())),
                 move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
             }
         })
@@ -13794,7 +13814,7 @@ mod tests {
             github: Arc::new(shelbi_app::github_setup::fixture::answer),
             sync_statuses: Arc::new(|| shelbi_app::tracker_connect::StatusSync::NotNeeded),
             preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
-            local_issues: Arc::new(|| Ok(0)),
+            local_issues: Arc::new(|| Ok(Default::default())),
             move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
         });
         st.dispatch_effect(Effect::OpenSettings);
@@ -13820,7 +13840,7 @@ mod tests {
             github: Arc::new(shelbi_app::github_setup::fixture::answer),
             sync_statuses: Arc::new(|| shelbi_app::tracker_connect::StatusSync::NotNeeded),
             preview: Arc::new(shelbi_app::tracker_connect::fixture::answer),
-            local_issues: Arc::new(|| Ok(0)),
+            local_issues: Arc::new(|| Ok(Default::default())),
             move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
         });
         press(&mut st, KeyCode::Enter);
@@ -14778,6 +14798,7 @@ workspaces:
             },
             body: "Match the desktop's settings.".into(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 

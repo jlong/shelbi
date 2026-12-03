@@ -32,6 +32,9 @@ integration behaves. The command reference is
 - **Ownership gates autonomy.** Shelbi only starts issues assigned to you, so
   several people can share one team without their orchestrators picking up
   each other's work.
+- **Some work can stay local.** A workflow can keep its issues on Shelbi's
+  own board instead of filing them in Linear, so subtasks or a quick
+  experiment never clutter the team. See [Keeping work local](#keeping-work-local).
 
 ## Set it up
 
@@ -402,6 +405,161 @@ Since new issues are assigned to you unless an assignee filter says
 otherwise, the work Shelbi files for you stays yours. An `assignee: me` filter
 narrows the board itself to your issues.
 
+All of this is about issues in Linear. An issue kept on Shelbi's own board
+(next section) has no Linear assignee: it is always yours.
+
+## Keeping work local
+
+Not every piece of work belongs in Linear. Subtasks of a tracked task, a quick
+design experiment, or the orchestrator's own scratch work would only clutter
+the team. A Linear project can keep that work on **Shelbi's own board**: the
+same private markdown files a project without a tracker uses, on your machine,
+shown on the same board as the Linear issues.
+
+### Choose per workflow
+
+Each [workflow](/docs/configuration/workflow#tracked) has a **Track in
+Linear** switch. It decides where **new** issues on that workflow are created:
+
+- **On** (the default for every workflow): `New issues on this workflow are
+  created in Linear.`
+- **Off**: `New issues on this workflow stay on Shelbi's board. Nobody else on
+  the Linear team sees them.`
+
+Find it in **Settings > Workflows**: open a workflow, and the switch is the
+last row of its **Details** card. In the TUI it is a `[x] Track in Linear`
+checkbox in the workflow editor. The workflow list gets a **Linear** column
+that reads `Tracked` or `Local` for each workflow. The switch and the column
+only show while the project is connected to a tracker.
+
+In the workflow's YAML, the switch is the `tracked` key. It is left out while
+it is on, so only a local workflow carries it:
+
+```yaml
+# workflows/subtask.yaml
+name: subtask
+tracked: false
+statuses: [...]
+```
+
+`shelbi workflow list` adds a `tracked` / `local` column on a project with a
+tracker, and `shelbi workflow show <name>` starts with `new issues: local`
+(or `tracked`).
+
+A common setup is to track top-level tasks in Linear and keep subtasks local:
+turn the switch off on the `subtask` workflow.
+
+### Choose per issue
+
+`shelbi issue add` follows the workflow's setting unless you override it for
+that one issue:
+
+```bash
+# On a tracked workflow, but keep this one off Linear.
+shelbi issue add "Try a darker header" --local
+
+# On a local workflow, but file this one in Linear.
+shelbi issue add "Header contrast fails WCAG" --workflow design-lab --tracked
+```
+
+The two flags can't be combined. Both are accepted and ignored on a project
+with no tracker, so scripts and agent instructions work anywhere. The
+orchestrator uses them too: it files work you haven't asked to track (a quick
+experiment, its own notes) as local, and anything you named a Linear issue for
+as tracked.
+
+### One board
+
+Local and Linear issues share one board, one set of columns and one queue:
+
+- **Cards.** A Linear card shows Linear's mark and its identifier
+  (`ENG-482`). A local card looks exactly as it does on a project with no
+  tracker.
+- **Statuses.** Local issues use the same statuses, synced from the team, so
+  a card keeps its column when it moves between the two.
+- **Order.** You can rank a local card above or below a Linear one, and the
+  orchestrator dispatches from the top of the merged queue. A teammate
+  reordering in Linear can move Linear cards past local ones; the local cards
+  keep their place relative to the cards around them.
+- **Ids.** Both kinds share one set of ids, and an id never changes when an
+  issue moves. A new local issue can't take an id in Linear's own shape
+  (`eng-123`): a generated one gets `-local` appended (`eng-123-local`), and an
+  explicit `--id` in that shape is refused.
+- **`shelbi issue list`** names where each issue lives (`linear` or
+  `local`) before its owner, and `--format json` gives each issue a `home`. `shelbi issue show` prints a
+  Linear issue's identifier and link.
+- **Ownership.** A local issue is always yours. It needs no assignee to
+  start, [Zen Mode](/docs/concepts/zen-mode) can always promote it, and its
+  task lines in the [events log](/docs/concepts/events-log) carry no `owner=`
+  token.
+- **Deleting.** **Delete issue…** on a local card removes it. On a Linear
+  card the same menu row is **Move to Canceled…**, since Shelbi doesn't delete
+  Linear issues.
+
+### Move one issue
+
+An existing issue keeps its place until you move it. From a card's menu or the
+issue pane, **Move to Linear** files a local issue in Linear and **Make local**
+brings a Linear issue onto Shelbi's board. On the CLI:
+
+```bash
+shelbi issue track design-lab-header    # local, into Linear
+shelbi issue untrack eng-482            # Linear, onto Shelbi's board
+```
+
+Either way the issue keeps its id, branch, status and comments.
+
+- **Into Linear**, the issue is created in the team with the project's
+  filters applied (project, label, assignee), and only then is the local copy
+  removed. If the create fails, nothing changes.
+- **Onto Shelbi's board**, the local copy is written first. Then the Linear
+  issue gets a comment, `Moved to a local Shelbi board by <name>.`, and is
+  moved to the team's canceled state. Shelbi hides that canceled copy, so it
+  never shows beside the local one. Your teammates see it as canceled with that
+  comment. Moving the issue back to Linear later reopens the same Linear issue,
+  identifier and all, rather than creating a second one.
+- An issue a workspace is working on doesn't move: stop the workspace first.
+
+Changing an issue's workflow never moves it. When you put a Linear issue on a
+local workflow, the status line says so (`ENG-482 stays in Linear. Make it
+local from its menu.`).
+
+### Flip a workflow's setting
+
+Turning a workflow's switch on or off changes where its **new** issues go and
+moves nothing by itself. When the workflow still has open issues in the other
+place, the editor says how many under the switch (`2 open issues on this
+workflow are in Linear.`) with a **Move these 2 issues** button. It moves each
+issue as **Make local** or **Move to Linear** would, skips any issue a
+workspace is working on, and tells you which ones it skipped. The same move
+from the CLI:
+
+```bash
+shelbi workflow move-issues subtask --to local
+shelbi workflow move-issues subtask --to tracker
+```
+
+### Subtasks under a Linear task
+
+A local subtask under a tracked task works like any other subtask: it names
+its parent with `task: <parent-id>`, its branch is cut from the parent's, and
+it squash-merges into the parent's branch. Linear sees only the parent and its
+pull request, and Linear's GitHub integration moves the parent through its
+statuses as before. The local subtasks leave no trace on the Linear issue: no
+comment, no progress count.
+
+### Connecting and disconnecting
+
+Connecting a project that already has local issues moves only the ones on
+tracked workflows into Linear. The connect screen says how many stay behind
+(`3 issues on local workflows stay on Shelbi's board.`), and those don't count
+as issues left behind, so they never block the connection.
+
+Disconnecting leaves the local issues exactly where they are: they were
+already on Shelbi's board. With no tracker connected, the `tracked` setting is
+ignored and every issue is local, but it stays in the workflow file, so
+connecting again honours it.
+
 ## Rate limits
 
 Linear limits each API key by requests and by query complexity, per hour.
@@ -450,8 +608,9 @@ section), or force the switch with `--force` on the CLI or **Switch anyway**
 in Settings.
 
 `shelbi tracker disconnect` (or **Use local board** in Settings) puts the
-project back on the local file-system board, under the same rule. Your issues
-stay in Linear.
+project back on the local file-system board, under the same rule. Your Linear
+issues stay in Linear, and any [local issues](#keeping-work-local) stay on the
+board.
 
 ## Migrating an existing board
 

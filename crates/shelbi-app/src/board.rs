@@ -279,10 +279,8 @@ pub fn show_card_workflow_label(workflow_count: usize, workflow_filtered: bool) 
 /// word of `query` appears, ignoring case, in the card's title, id or branch
 /// (words may match different fields). A blank query matches every card.
 pub fn card_matches_search(title: &str, id: &str, branch: Option<&str>, query: &str) -> bool {
-    let haystack = format!("{title}\n{id}\n{}", branch.unwrap_or_default()).to_lowercase();
-    query
-        .split_whitespace()
-        .all(|word| haystack.contains(&word.to_lowercase()))
+    // The same matcher a tracker project's search runs over its local issues.
+    shelbi_state::issue_matches_search(title, id, branch, query)
 }
 
 /// The branch a card's meta line shows: the task's own `branch` once the
@@ -1096,7 +1094,9 @@ pub struct BoardInput {
     pub banner: Option<String>,
     /// The last read error, if the latest read failed.
     pub error: Option<String>,
-    /// Whose each card is on a remote tracker (see [`BoardProject::ownership`]).
+    /// The project's tracker-ownership gate (see
+    /// [`BoardProject::ownership`]). A card's own owner is
+    /// [`BoardInput::tracker_owner`]: an issue kept local has none.
     pub ownership: OwnershipGate,
     /// See [`BoardProject::remote_search`].
     pub remote_search: bool,
@@ -1138,6 +1138,14 @@ impl Default for BoardInput {
 }
 
 impl BoardInput {
+    /// Whose issue `tf` is on the tracker: the project's gate narrowed to the
+    /// issue ([`OwnershipGate::for_issue`]), so a filesystem board's cards and
+    /// a tracker project's local ones have no owner (they are always the
+    /// user's, and always startable).
+    pub fn tracker_owner(&self, tf: &IssueFile) -> Option<shelbi_state::TrackerOwner> {
+        self.ownership.for_issue(tf).owner(&tf.tracker_assignees)
+    }
+
     /// Fold an open-board read. A failed workflow or `statuses.yaml` load
     /// degrades to the canonical defaults (and reports in `error`), so the
     /// board still paints. A failed board read keeps the last-known cards.
@@ -1348,6 +1356,7 @@ mod tests {
             },
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
         }
     }
 

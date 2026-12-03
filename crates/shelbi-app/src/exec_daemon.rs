@@ -299,6 +299,7 @@ fn map_to_kind(m: &Mutation) -> Result<(String, String, MutationKind), ExecError
                 workflow: workflow.clone(),
                 branch: None,
                 top: *top,
+                tracked: None,
             })),
         ),
         Mutation::PrioritizeIssue {
@@ -313,6 +314,7 @@ fn map_to_kind(m: &Mutation) -> Result<(String, String, MutationKind), ExecError
             },
         ),
         Mutation::DeleteIssue { project, id } => (project.clone(), id.clone(), MutationKind::Delete),
+        Mutation::MoveIssueHome { project, id, to } => (project.clone(), id.clone(), MutationKind::MoveHome { to: *to }),
         Mutation::ToggleZen { .. } | Mutation::AddProject { .. } => {
             return Err(ExecError::Backend(
                 "lifecycle mutation not handled by the daemon mutation executor".to_string(),

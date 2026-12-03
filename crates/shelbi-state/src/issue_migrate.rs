@@ -327,7 +327,7 @@ pub fn apply_issue_migration(
 /// A copied comment's body: a quoted header naming the original author and
 /// time (the target records whoever ran the migration as the author), then the
 /// original text.
-fn migrated_comment_body(c: &crate::IssueComment) -> String {
+pub(crate) fn migrated_comment_body(c: &crate::IssueComment) -> String {
     let at = c.created_at.format("%Y-%m-%d %H:%M UTC");
     match c.author.as_deref().filter(|a| !a.trim().is_empty()) {
         Some(author) => format!("> Migrated comment by @{author}, {at}\n\n{}", c.body),
@@ -339,7 +339,7 @@ fn migrated_comment_body(c: &crate::IssueComment) -> String {
 /// target backend can persist. `priority` is pinned to the source position so
 /// the target column keeps the same order rather than re-appending; ephemeral
 /// `assigned_to` is dropped (never a cross-backend field).
-fn new_issue_from(tf: &IssueFile) -> NewIssue {
+pub(crate) fn new_issue_from(tf: &IssueFile) -> NewIssue {
     NewIssue {
         id: tf.task.id.clone(),
         title: tf.task.title.clone(),
@@ -352,8 +352,17 @@ fn new_issue_from(tf: &IssueFile) -> NewIssue {
         zen: tf.task.zen.clone(),
         launch: tf.task.launch.clone(),
         pr: tf.task.pr.clone(),
-        params: tf.task.params.clone(),
+        // A local issue's merged-column rank orders it among tracker issues on
+        // Shelbi's board; it means nothing in another store.
+        params: tf
+            .task
+            .params
+            .iter()
+            .filter(|(k, _)| k.as_str() != shelbi_core::ISSUE_RANK_KEY)
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
         priority: Some(tf.task.priority),
+        tracked: None,
     }
 }
 

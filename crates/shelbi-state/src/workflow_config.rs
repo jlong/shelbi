@@ -219,6 +219,8 @@ pub struct WorkflowSummary {
     pub statuses: usize,
     pub transitions: usize,
     pub is_default: bool,
+    /// Whether new issues on it go to the project's tracker (`tracked:`).
+    pub tracked: bool,
 }
 
 /// One row of the index's status table.
@@ -644,6 +646,7 @@ impl WorkflowConfig {
                 statuses: w.statuses.len(),
                 transitions: w.transitions.as_ref().map_or(0, Vec::len),
                 is_default: w.name == self.default_workflow,
+                tracked: w.tracked,
             })
             .collect()
     }
@@ -807,6 +810,7 @@ impl WorkflowConfig {
             zen: None,
             review: None,
             default_estimate: None,
+            tracked: true,
         };
         let mut next = self.clone();
         next.workflows.push(Entry {
@@ -1157,6 +1161,15 @@ impl WorkflowConfig {
     pub fn set_review(&self, workflow: &str, review: Option<ReviewServe>) -> Result<Self> {
         self.edit(workflow, |w| {
             w.review = review;
+            Ok(())
+        })
+    }
+
+    /// Whether new issues on the workflow go to the project's issue tracker
+    /// (`true`, the default and never written) or stay on Shelbi's board.
+    pub fn set_tracked(&self, workflow: &str, tracked: bool) -> Result<Self> {
+        self.edit(workflow, |w| {
+            w.tracked = tracked;
             Ok(())
         })
     }

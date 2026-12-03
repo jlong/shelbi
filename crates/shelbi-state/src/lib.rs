@@ -64,7 +64,9 @@ pub use issue_cache::seed_board_snapshot_for_test;
 pub mod agents_config;
 pub mod issue_auth;
 pub mod issue_migrate;
+pub mod issue_move;
 pub mod issue_store;
+pub mod split_store;
 pub mod keymap;
 pub mod linear_client;
 pub mod linear_statuses;
@@ -88,6 +90,8 @@ pub mod test_support;
 pub mod tools;
 pub mod tool_paths;
 pub mod tracker_config;
+#[cfg(any(test, feature = "test-support"))]
+pub mod tracker_sim;
 mod user_config;
 mod workflows;
 mod workspace_state_migration;
@@ -139,10 +143,15 @@ pub use error_log::{
     read_errors_with_unread, unread_error_count, ErrorLogEntry, ERROR_LOG_CAP,
 };
 pub use issue_store::{
-    is_terminal_column, issue_store_for, issue_store_for_project, raw_issue_store_for,
+    cached_tracker_store, is_terminal_column, issue_store_for, issue_store_for_project, raw_issue_store_for,
     raw_issue_store, resolve_issue_store, BoardRead, BoardState, ClosedPage, Cursor, FileSystemStore, IssueChange,
     IssueComment, IssueFields, IssueStore, NewIssue, PrioMove, StatusMove,
 };
+pub use issue_move::{
+    issue_workflow_tracked, local_issues_staying, move_issue_home, move_refusal, workflow_move_candidates, HomeTarget,
+    MovedHome,
+};
+pub use split_store::{issue_is_local, issue_matches_search, moved_away, new_issue_tracked, SplitStore};
 pub use orchestrator_setup::{mark_orchestrator_onboarded, orchestrator_onboarded};
 pub use ownership::{OwnershipGate, TrackerOwner};
 pub use project_paths::ProjectPaths;
@@ -3147,6 +3156,99 @@ pub struct IssueFile {
     /// board-index schema-version bump forces cold so it is refetched.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tracker_assignees: Vec<String>,
+    /// Where the issue lives: on Shelbi's own board ([`IssueHome::Local`], a
+    /// `tasks/<id>.md` file) or in the connected tracker. Set by every store on
+    /// read, from where it read the issue. Read-side truth like
+    /// `tracker_assignees`: never written into a task's frontmatter or the
+    /// tracker's metadata. It rides `board-index.json` and the done-history
+    /// cache; a cache written before the field existed reads `Local`, which the
+    /// board-index schema bump forces cold.
+    #[serde(default, skip_serializing_if = "IssueHome::is_local")]
+    pub home: IssueHome,
+}
+
+/// Where an issue lives (plan `Plans/tracker-per-workflow.md` D5).
+///
+/// Equality is where the issue lives: a tracker issue's [`rank`](Self::rank)
+/// is ordering data (the board compares order through `priority`), so it is
+/// left out.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IssueHome {
+    /// On Shelbi's board only: the filesystem store's `tasks/<id>.md`.
+    #[default]
+    Local,
+    /// In the project's tracker.
+    Tracker {
+        backend: shelbi_core::IssueTrackerBackend,
+        /// The tracker's own name for the issue: `ENG-123` on Linear, `#123` on
+        /// GitHub.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        identifier: Option<String>,
+        /// The issue's page on the tracker.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        /// The tracker's own order value, when it has one apart from
+        /// `priority`: Linear's `sortOrder`. A column shared with local issues
+        /// is ordered in this space (plan D7), which stays put when another
+        /// card leaves the column, where `priority` (a 0-based rank) shifts.
+        /// `None` on GitHub, whose stored `priority` is its order value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rank: Option<f64>,
+    },
+}
+
+impl PartialEq for IssueHome {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (IssueHome::Local, IssueHome::Local) => true,
+            (
+                IssueHome::Tracker { backend: b1, identifier: i1, url: u1, .. },
+                IssueHome::Tracker { backend: b2, identifier: i2, url: u2, .. },
+            ) => b1 == b2 && i1 == i2 && u1 == u2,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for IssueHome {}
+
+impl IssueHome {
+    pub fn is_local(&self) -> bool {
+        matches!(self, IssueHome::Local)
+    }
+
+    /// The tracker it lives in, or `None` for a local issue.
+    pub fn backend(&self) -> Option<shelbi_core::IssueTrackerBackend> {
+        match self {
+            IssueHome::Local => None,
+            IssueHome::Tracker { backend, .. } => Some(*backend),
+        }
+    }
+
+    /// The tracker's identifier (`ENG-123`, `#123`), when it has one.
+    pub fn identifier(&self) -> Option<&str> {
+        match self {
+            IssueHome::Local => None,
+            IssueHome::Tracker { identifier, .. } => identifier.as_deref(),
+        }
+    }
+
+    /// The tracker link, when it has one.
+    pub fn url(&self) -> Option<&str> {
+        match self {
+            IssueHome::Local => None,
+            IssueHome::Tracker { url, .. } => url.as_deref(),
+        }
+    }
+
+    /// The tracker's own order value ([`IssueHome::Tracker::rank`]).
+    pub fn rank(&self) -> Option<f64> {
+        match self {
+            IssueHome::Local => None,
+            IssueHome::Tracker { rank, .. } => *rank,
+        }
+    }
 }
 
 /// Path of the per-project task lock: `<project_dir>/tasks.lock`, a
@@ -3261,6 +3363,7 @@ pub fn parse_task_file(text: &str) -> Result<IssueFile> {
         // Filesystem issues have no external-tracker assignees; this field is
         // populated only by the remote-tracker read path.
         tracker_assignees: Vec::new(),
+        home: crate::IssueHome::Local,
     })
 }
 
@@ -3635,7 +3738,7 @@ pub fn move_task(
     // task lock: two concurrent moves into one column would otherwise
     // both read the same `len()` and land on duplicate priorities.
     let _lock = lock_tasks(project)?;
-    let IssueFile { mut task, body, tracker_assignees: _ } = load_task(project, id)?;
+    let IssueFile { mut task, body, .. } = load_task(project, id)?;
     if task.column == new_column {
         return Ok(None);
     }
@@ -3678,7 +3781,7 @@ pub fn move_task_and_unassign(
 ) -> Result<Option<(Column, Column, String)>> {
     hub_version::ensure_daemon_matches_for_mutation()?;
     let _lock = lock_tasks(project)?;
-    let IssueFile { mut task, body, tracker_assignees: _ } = load_task(project, id)?;
+    let IssueFile { mut task, body, .. } = load_task(project, id)?;
     let old_column = task.column.clone();
     let workflow = resolved_task_workflow_name_for_project(project, &task)?;
     let already_there = old_column == new_column;
@@ -3719,7 +3822,7 @@ pub fn move_task_and_unassign(
 pub fn release_task_to_todo(project: &str, id: &str) -> Result<Option<(Column, Column, String)>> {
     hub_version::ensure_daemon_matches_for_mutation()?;
     let _lock = lock_tasks(project)?;
-    let IssueFile { mut task, body, tracker_assignees: _ } = load_task(project, id)?;
+    let IssueFile { mut task, body, .. } = load_task(project, id)?;
     let old_column = task.column.clone();
     let workflow = resolved_task_workflow_name_for_project(project, &task)?;
     let already_todo = old_column == Column::todo();
@@ -3835,7 +3938,7 @@ pub fn parked_review_tasks(project: &str) -> Result<BTreeSet<String>> {
 pub fn park_review_task(project: &str, id: &str) -> Result<Option<String>> {
     hub_version::ensure_daemon_matches_for_mutation()?;
     let _lock = lock_tasks(project)?;
-    let IssueFile { mut task, body, tracker_assignees: _ } = load_task(project, id)?;
+    let IssueFile { mut task, body, .. } = load_task(project, id)?;
     let was = task.assigned_to.take();
     task.updated_at = Utc::now();
     save_task_unlocked(project, &task, &body)?;
@@ -4128,7 +4231,7 @@ pub fn reject_review_task_to(
 ) -> Result<Option<(Column, Column, String)>> {
     hub_version::ensure_daemon_matches_for_mutation()?;
     let _lock = lock_tasks(project)?;
-    let IssueFile { mut task, body, tracker_assignees: _ } = load_task(project, id)?;
+    let IssueFile { mut task, body, .. } = load_task(project, id)?;
     let old_column = task.column.clone();
     let workflow = resolved_task_workflow_name_for_project(project, &task)?;
 
@@ -4169,6 +4272,20 @@ pub fn set_task_priority(project: &str, id: &str, new_priority: u32) -> Result<(
     let item = col.remove(from);
     col.insert(to, item);
     write_column_order(project, &col)
+}
+
+/// Set (or clear) a local issue's merged-column rank ([`Issue::rank`]) under
+/// the task lock, bumping `updated_at` like any reorder. A no-op when it is
+/// already `rank`. Only a [`SplitStore`] ranks local issues.
+pub(crate) fn set_task_rank(project: &str, id: &str, rank: Option<f64>) -> Result<()> {
+    hub_version::ensure_daemon_matches_for_mutation()?;
+    let _lock = lock_tasks(project)?;
+    let mut tf = load_task(project, id)?;
+    if !tf.task.set_rank(rank) {
+        return Ok(());
+    }
+    tf.task.updated_at = chrono::Utc::now();
+    save_task_unlocked(project, &tf.task, &tf.body)
 }
 
 /// Persist only the `branch:` field on task `id`, under the per-project
@@ -4887,6 +5004,7 @@ mod tests {
                 task: task.clone(),
                 body: body.to_string(),
                 tracker_assignees: Vec::new(),
+                home: crate::IssueHome::Local,
             };
             let back = parse_task_file(&render_task_file(&tf).unwrap()).unwrap();
             assert_eq!(back.body, body);
@@ -7989,6 +8107,7 @@ workspaces:
             },
             body: String::new(),
             tracker_assignees: Vec::new(),
+            home: crate::IssueHome::Local,
         }
     }
 

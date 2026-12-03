@@ -175,7 +175,9 @@ pub fn dispatch_command(kind: &CommandKind, host: &mut impl CommandHost) {
         // The task pane's Workflow property (dt-task-inline-properties).
         | CommandKind::SetIssueWorkflow { .. }
         // The task pane's More ▸ Delete issue…, once its confirm is answered.
-        | CommandKind::DeleteIssue { .. } => host.issue_command(kind),
+        | CommandKind::DeleteIssue { .. }
+        // The card menu's and pane's Move to Linear / Make local (tpw-move).
+        | CommandKind::MoveIssueHome { .. } => host.issue_command(kind),
         // Approve has no confirmation, in either client.
         CommandKind::ApproveReview { id } => host.approve_review(id),
         // The palette's reject carries no reason: ask for one first.
@@ -252,6 +254,7 @@ pub fn sends_to_daemon(kind: &CommandKind) -> bool {
         CommandKind::PrioritizeIssue { .. } => true,
         CommandKind::SetIssueWorkflow { .. } => true,
         CommandKind::DeleteIssue { .. } => true,
+        CommandKind::MoveIssueHome { .. } => true,
     }
 }
 
@@ -548,6 +551,13 @@ mod tests {
                 "issue:workflow:t1",
             ),
             (CommandKind::DeleteIssue { id: s("t1") }, "issue:delete:t1"),
+            (
+                CommandKind::MoveIssueHome {
+                    id: s("t1"),
+                    to: shelbi_app::issue_home::IssueHomeTarget::Tracker,
+                },
+                "issue:move-home:t1",
+            ),
         ]
     }
 
@@ -619,6 +629,7 @@ mod tests {
                 | CommandKind::PrioritizeIssue { .. }
                 | CommandKind::SetIssueWorkflow { .. }
                 | CommandKind::DeleteIssue { .. }
+                | CommandKind::MoveIssueHome { .. }
         )
     }
 

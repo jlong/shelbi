@@ -170,6 +170,7 @@ mod tests {
             workflow_name: "task".into(),
             assignee: None,
             tracker_owner: None,
+            home: shelbi_state::IssueHome::Local,
             priority: 1,
             depends_on: Vec::new(),
             status_id: "done".into(),
