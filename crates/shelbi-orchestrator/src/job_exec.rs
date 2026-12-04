@@ -116,12 +116,17 @@ pub fn run_job_exec(project: &str, id: &str, argv: &[String]) -> Result<()> {
             };
         }
     }
+    #[cfg(unix)]
     let shell = env
         .as_ref()
         .and_then(|e| e.get("SHELL").cloned())
         .or_else(|| std::env::var("SHELL").ok())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "/bin/sh".to_string());
+    // `$SHELL` on Windows, when set at all, is an MSYS path (`/usr/bin/bash`)
+    // that CreateProcess can't start; the job line is POSIX sh either way.
+    #[cfg(windows)]
+    let shell = shelbi_core::platform::posix_shell().to_string_lossy().into_owned();
     run_command(project, id, &login_shell_argv(&shell, argv), env.as_ref(), true)
 }
 
@@ -182,6 +187,13 @@ struct Exit {
 }
 
 /// The runner's own terminal size, when its stdout is a terminal.
+#[cfg(windows)]
+fn own_terminal_size() -> Option<(u16, u16)> {
+    crossterm::terminal::size().ok().filter(|(cols, rows)| *cols > 0 && *rows > 0)
+}
+
+/// The runner's own terminal size, when its stdout is a terminal.
+#[cfg(unix)]
 fn own_terminal_size() -> Option<(u16, u16)> {
     // SAFETY: TIOCGWINSZ fills a plain struct; a non-terminal fd just fails.
     unsafe {
@@ -229,14 +241,15 @@ fn run_in_pty(
             cmd.env(k, v);
         }
     }
-    let child = pair
+    #[cfg_attr(unix, allow(unused_mut))]
+    let mut child = pair
         .slave
         .spawn_command(cmd)
         .map_err(|e| format!("could not start `{program}`: {e}"))?;
     // Only the command holds the terminal now, so it closes when the command
     // (and anything it left running on it) is gone.
     drop(pair.slave);
-    let pid = child.process_id().and_then(|p| libc::pid_t::try_from(p).ok()).filter(|p| *p > 1);
+    let pid = child.process_id().filter(|p| *p > 1 && i32::try_from(*p).is_ok());
     let Some(pid) = pid else {
         return Err(format!("could not start `{program}`: no process id"));
     };
@@ -247,33 +260,126 @@ fn run_in_pty(
         .unwrap()
         .try_clone_reader()
         .map_err(|e| format!("cannot read the command's terminal: {e}"))?;
-    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-    std::thread::spawn(move || {
-        copy_output(reader, log, live);
-        let _ = done_tx.send(());
-    });
     // Input from the session's terminal (an attached client's, or the
     // session answering a terminal query) goes on to the command's. Only when
     // there is a terminal: a dropped PTY writer types an end-of-file.
-    // SAFETY: isatty on a standard fd.
-    if live && unsafe { libc::isatty(libc::STDIN_FILENO) } == 1 {
-        if let Ok(writer) = master.lock().unwrap().take_writer() {
+    let forward_input = live && std::io::IsTerminal::is_terminal(&std::io::stdin());
+    // The PTY has one writer; on Windows both the input copy and the cursor
+    // answer below need it, so it is shared.
+    let writer: Option<SharedWriter> = if cfg!(windows) || forward_input {
+        master
+            .lock()
+            .unwrap()
+            .take_writer()
+            .ok()
+            .map(|w| Arc::new(Mutex::new(w)))
+    } else {
+        None
+    };
+    // Windows' ConPTY opens by asking the terminal where its cursor is
+    // (`ESC[6n`) and holds the command's output until it hears back. The
+    // runner always answers that startup query itself and keeps it out of what
+    // it echoes: the answer from the session's terminal would otherwise have
+    // to come back through the runner's console input, which a cooked console
+    // holds as an unfinished line (the job hung there until someone pressed
+    // Enter). With no terminal forwarding input, nothing else can answer the
+    // command's later queries either, so the runner answers those too.
+    let cursor_answer = if cfg!(windows) {
+        writer.clone().map(|writer| CursorAnswer {
+            writer,
+            answer_later: !forward_input,
+            startup_seen: false,
+        })
+    } else {
+        None
+    };
+    // While input is forwarded, the runner's console passes keys through as
+    // typed (no line editing, echo, or Ctrl+C handling of its own), the way
+    // the command's terminal expects them. Restored when this returns.
+    #[cfg(windows)]
+    let _raw_console = forward_input.then(RawConsole::enter);
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        copy_output(reader, log, live, cursor_answer);
+        let _ = done_tx.send(());
+    });
+    if forward_input {
+        if let Some(writer) = writer {
             std::thread::spawn(move || copy_input(writer));
         }
     }
     if live {
-        forward_signals(pid, master.clone());
+        forward_signals(pid, &master);
     }
 
-    let exit = wait_for(pid)?;
+    #[cfg(unix)]
+    let exit = wait_for(pid as libc::pid_t)?;
+    #[cfg(windows)]
+    let exit = {
+        let status = child.wait().map_err(|e| format!("waiting for the command: {e}"))?;
+        // ConPTY keeps the output open until the pseudoconsole closes, which
+        // flushes what is left; only then does the copy reach its end.
+        drop(master);
+        Exit {
+            code: i32::try_from(status.exit_code()).ok(),
+            signal: None,
+        }
+    };
     let _ = done_rx.recv_timeout(DRAIN_AFTER_EXIT);
     drop(child);
     Ok(exit)
 }
 
+/// The command's PTY writer, shared by the input copy and the cursor answer.
+type SharedWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+
+/// A cursor-position request, as ConPTY sends it at startup.
+const CURSOR_QUERY: &[u8] = b"\x1b[6n";
+
+/// The runner answering cursor-position requests in the command's output
+/// itself (Windows; see `run_in_pty`).
+struct CursorAnswer {
+    writer: SharedWriter,
+    /// Answer every request, not just ConPTY's startup one: nothing forwards
+    /// the session terminal's answers.
+    answer_later: bool,
+    /// ConPTY's startup request was answered (and kept from stdout).
+    startup_seen: bool,
+}
+
+impl CursorAnswer {
+    /// Answer what `chunk` asks, returning the bytes to echo: `chunk` without
+    /// ConPTY's startup request, so the session's terminal doesn't answer it a
+    /// second time into the command's input.
+    fn handle<'a>(&mut self, chunk: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        let Some(at) = chunk.windows(CURSOR_QUERY.len()).position(|w| w == CURSOR_QUERY) else {
+            return chunk.into();
+        };
+        if self.startup_seen && !self.answer_later {
+            return chunk.into();
+        }
+        let mut w = self.writer.lock().unwrap();
+        let _ = w.write_all(b"\x1b[1;1R").and_then(|_| w.flush());
+        drop(w);
+        if self.startup_seen {
+            return chunk.into();
+        }
+        self.startup_seen = true;
+        let mut rest = chunk[..at].to_vec();
+        rest.extend_from_slice(&chunk[at + CURSOR_QUERY.len()..]);
+        rest.into()
+    }
+}
+
 /// Copy the command's output to the log (plain text), and to stdout (raw)
-/// when `echo`, until its terminal closes.
-fn copy_output(mut reader: Box<dyn Read + Send>, log: std::fs::File, echo: bool) {
+/// when `echo`, until its terminal closes. `cursor_answer`, when given,
+/// answers cursor-position requests in the output (see `run_in_pty`).
+fn copy_output(
+    mut reader: Box<dyn Read + Send>,
+    log: std::fs::File,
+    echo: bool,
+    mut cursor_answer: Option<CursorAnswer>,
+) {
     let mut log = std::io::BufWriter::new(log);
     let mut plain = PlainText::default();
     let mut text = Vec::new();
@@ -284,13 +390,17 @@ fn copy_output(mut reader: Box<dyn Read + Send>, log: std::fs::File, echo: bool)
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        if echo {
+        let bytes = match cursor_answer.as_mut() {
+            Some(answer) => answer.handle(&chunk[..n]),
+            None => (&chunk[..n]).into(),
+        };
+        if echo && !bytes.is_empty() {
             let mut out = stdout.lock();
-            let _ = out.write_all(&chunk[..n]);
+            let _ = out.write_all(&bytes);
             let _ = out.flush();
         }
         text.clear();
-        plain.push(&chunk[..n], &mut text);
+        plain.push(&bytes, &mut text);
         if !text.is_empty() {
             let _ = log.write_all(&text);
             let _ = log.flush();
@@ -302,14 +412,15 @@ fn copy_output(mut reader: Box<dyn Read + Send>, log: std::fs::File, echo: bool)
     let _ = log.flush();
 }
 
-fn copy_input(mut writer: Box<dyn Write + Send>) {
+fn copy_input(writer: SharedWriter) {
     let mut stdin = std::io::stdin();
     let mut chunk = [0u8; 1024];
     loop {
         match stdin.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                if writer.write_all(&chunk[..n]).and_then(|_| writer.flush()).is_err() {
+                let mut w = writer.lock().unwrap();
+                if w.write_all(&chunk[..n]).and_then(|_| w.flush()).is_err() {
                     break;
                 }
             }
@@ -319,10 +430,66 @@ fn copy_input(mut writer: Box<dyn Write + Send>) {
     std::mem::forget(writer);
 }
 
+/// The runner's console switched to raw VT mode for as long as this lives:
+/// input unbuffered, unechoed, Ctrl+C passed through as a byte, and keys and
+/// terminal answers delivered as VT sequences; output interpreting VT. The
+/// modes it found are put back on drop.
+#[cfg(windows)]
+struct RawConsole {
+    restore: Vec<(windows_sys::Win32::Foundation::HANDLE, u32)>,
+}
+
+#[cfg(windows)]
+impl RawConsole {
+    fn enter() -> Self {
+        use windows_sys::Win32::System::Console::{
+            GetConsoleMode, GetStdHandle, SetConsoleMode, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
+            ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT,
+            ENABLE_VIRTUAL_TERMINAL_PROCESSING, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        let mut restore = Vec::new();
+        let changes = [
+            (
+                STD_INPUT_HANDLE,
+                ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT,
+                ENABLE_VIRTUAL_TERMINAL_INPUT,
+            ),
+            (STD_OUTPUT_HANDLE, 0, ENABLE_VIRTUAL_TERMINAL_PROCESSING),
+        ];
+        for (which, clear, set) in changes {
+            // SAFETY: GetStdHandle returns this process's handle (or null /
+            // invalid, which GetConsoleMode then rejects); `mode` is ours.
+            unsafe {
+                let handle = GetStdHandle(which);
+                let mut mode = 0u32;
+                if GetConsoleMode(handle, &mut mode) != 0
+                    && SetConsoleMode(handle, (mode & !clear) | set) != 0
+                {
+                    restore.push((handle, mode));
+                }
+            }
+        }
+        RawConsole { restore }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RawConsole {
+    fn drop(&mut self) {
+        for &(handle, mode) in &self.restore {
+            // SAFETY: a std handle of this process and the mode it had.
+            unsafe { windows_sys::Win32::System::Console::SetConsoleMode(handle, mode) };
+        }
+    }
+}
+
 /// Pass the signals that end a job on to the command's process group, and
 /// follow the session's terminal size. The runner itself stays up to record
 /// how the command ended.
-fn forward_signals(pid: libc::pid_t, master: Arc<Mutex<Box<dyn MasterPty + Send>>>) {
+#[cfg(unix)]
+fn forward_signals(pid: u32, master: &Arc<Mutex<Box<dyn MasterPty + Send>>>) {
+    use shelbi_core::platform::{self, signal as sig};
+    let master = Arc::clone(master);
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
     let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP, SIGINT, SIGWINCH]) else {
         return;
@@ -337,17 +504,42 @@ fn forward_signals(pid: libc::pid_t, master: Arc<Mutex<Box<dyn MasterPty + Send>
             }
             // A hangup stays a hangup; an interrupt or terminate is a
             // terminate, what `job cancel` has always sent the command.
-            let forward = if signal == SIGHUP { libc::SIGHUP } else { libc::SIGTERM };
-            // SAFETY: kill(2) on the negated pgid of the command this runner
-            // started (a PTY child leads its own group; pid > 1 checked).
-            unsafe {
-                libc::kill(-pid, forward);
+            let forward = if signal == SIGHUP { sig::SIGHUP } else { sig::SIGTERM };
+            // The command this runner started leads its own group (a PTY
+            // child is a session leader; pid > 1 checked).
+            let _ = platform::signal_group(pid, forward);
+        }
+    });
+}
+
+/// Windows has no signals to pass on: `job cancel` and the session's kill
+/// end the runner's whole process tree, the command included. What's left is
+/// following the session's terminal size, which has no change notification
+/// here, so it is polled.
+#[cfg(windows)]
+fn forward_signals(_pid: u32, master: &Arc<Mutex<Box<dyn MasterPty + Send>>>) {
+    // Weak, so the pseudoconsole still closes when the command exits.
+    let master = Arc::downgrade(master);
+    std::thread::spawn(move || {
+        let mut last = own_terminal_size();
+        loop {
+            std::thread::sleep(Duration::from_millis(250));
+            let Some(master) = master.upgrade() else { return };
+            let size = own_terminal_size();
+            if size != last {
+                if let Some(size) = size {
+                    if master.lock().unwrap().resize(pty_size(size)).is_err() {
+                        return;
+                    }
+                }
+                last = size;
             }
         }
     });
 }
 
 /// Wait for `pid` (this runner's child) and decode its status.
+#[cfg(unix)]
 fn wait_for(pid: libc::pid_t) -> std::result::Result<Exit, String> {
     let mut status: libc::c_int = 0;
     loop {
@@ -532,6 +724,50 @@ mod tests {
     fn plain_text_survives_sequences_split_across_reads() {
         assert_eq!(plain(&[b"a\x1b[3", b"8;5;2", b"0mb\r", b"\nc"]), "ab\nc\n");
         assert_eq!(plain(&[b"x\x1b]0;t", b"\x1b", b"\\y\n"]), "xy\n");
+    }
+
+    /// A writer whose bytes the test can read back.
+    #[derive(Clone, Default)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn cursor_answer(answer_later: bool) -> (CursorAnswer, Sink) {
+        let sink = Sink::default();
+        let writer: SharedWriter = Arc::new(Mutex::new(Box::new(sink.clone())));
+        let answer = CursorAnswer {
+            writer,
+            answer_later,
+            startup_seen: false,
+        };
+        (answer, sink)
+    }
+
+    #[test]
+    fn the_startup_cursor_query_is_answered_and_not_echoed() {
+        let (mut answer, sink) = cursor_answer(false);
+        assert_eq!(&*answer.handle(b"\x1b[?25l\x1b[6nhi"), b"\x1b[?25lhi");
+        assert_eq!(sink.0.lock().unwrap().as_slice(), b"\x1b[1;1R");
+        // A later query is the command's own: echoed for the session's
+        // terminal to answer through the forwarded input.
+        assert_eq!(&*answer.handle(b"\x1b[6n"), b"\x1b[6n");
+        assert_eq!(sink.0.lock().unwrap().as_slice(), b"\x1b[1;1R");
+    }
+
+    #[test]
+    fn without_forwarded_input_every_cursor_query_is_answered() {
+        let (mut answer, sink) = cursor_answer(true);
+        assert_eq!(&*answer.handle(b"\x1b[6n"), b"");
+        assert_eq!(&*answer.handle(b"a\x1b[6n"), b"a\x1b[6n");
+        assert_eq!(sink.0.lock().unwrap().as_slice(), b"\x1b[1;1R\x1b[1;1R");
     }
 
     #[test]

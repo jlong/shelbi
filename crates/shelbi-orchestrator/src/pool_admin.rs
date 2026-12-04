@@ -723,7 +723,12 @@ pub fn plan_machine(p: &Project, fields: &MachineFields, current: Option<&Machin
         MachineKind::Local if tilde => shelbi_state::expand_tilde_str(work_dir),
         _ => PathBuf::from(work_dir),
     };
-    if !work_dir.is_absolute() {
+    // A remote machine's directory is a POSIX path whatever the hub runs on.
+    let absolute = match fields.kind {
+        MachineKind::Local => work_dir.is_absolute(),
+        _ => work_dir.is_absolute() || work_dir.to_string_lossy().starts_with('/'),
+    };
+    if !absolute {
         let hint = if tilde {
             " — write the remote home directory out in full"
         } else {

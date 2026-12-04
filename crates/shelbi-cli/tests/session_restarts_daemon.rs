@@ -12,7 +12,7 @@
 //! Unix-socket paths at ~104 bytes), fully isolated from any real daemon.
 
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
+use shelbi_core::platform::ipc::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -33,7 +33,7 @@ struct Home {
 
 impl Home {
     fn new(tag: &str) -> Self {
-        let path = PathBuf::from(format!("/tmp/shb-srd-{tag}-{}", std::process::id()));
+        let path = tmp_dir().join(format!("shb-srd-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(path.join(PROJECTS)).unwrap();
         Self {
@@ -84,7 +84,7 @@ impl Home {
                 "--rows",
                 "24",
                 "--",
-                "/bin/sh",
+                &shelbi_core::platform::posix_shell().to_string_lossy(),
                 "-c",
                 "exec sleep 300",
             ])
@@ -116,7 +116,7 @@ impl Home {
     /// way the real acquirer does: a non-blocking `LOCK_EX` whose refusal
     /// (`EWOULDBLOCK`) means a live holder.
     fn poller_lock_held(&self, project: &str) -> bool {
-        use std::os::unix::io::AsRawFd;
+        use shelbi_core::platform::{try_lock_file, unlock_file, LockKind};
         let path = self
             .path
             .join(PROJECTS)
@@ -131,12 +131,10 @@ impl Home {
         else {
             return false;
         };
-        // SAFETY: `flock` on a valid fd we own; no memory is dereferenced.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
+        if try_lock_file(&file, LockKind::Exclusive).unwrap_or(false) {
             // We took it → nobody was holding it. Release at once so our probe
             // never becomes the thing that keeps the daemon's poller out.
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+            let _ = unlock_file(&file);
             false
         } else {
             true
@@ -161,7 +159,7 @@ impl Drop for Home {
             // SIGTERM lets the session kill its own child group and exit cleanly;
             // SIGKILL is the fallback. Never a group kill — the session shares the
             // test runner's group when launched directly here.
-            unsafe { libc::kill(pid, libc::SIGTERM) };
+            let _ = shelbi_core::platform::send_signal(pid as u32, shelbi_core::platform::signal::SIGTERM);
             if wait_until(Duration::from_secs(3), || {
                 matches!(child.try_wait(), Ok(Some(_)))
             }) {
@@ -172,7 +170,7 @@ impl Drop for Home {
             }
         }
         if let Some(pid) = self.daemon_pid() {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            let _ = shelbi_core::platform::send_signal(pid as u32, shelbi_core::platform::signal::SIGKILL);
         }
         let _ = wait_until(Duration::from_secs(5), || !socket_answers(&self.sock()));
         let _ = std::fs::remove_dir_all(&self.path);
@@ -226,7 +224,7 @@ fn a_session_restarts_the_daemon_when_its_project_is_open() {
 
     // Kill it hard, as a crash would. The lock dies with the holder.
     let pid = home.daemon_pid().expect("a running daemon has a pid file");
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let _ = shelbi_core::platform::send_signal(pid as u32, shelbi_core::platform::signal::SIGKILL);
     assert!(
         wait_until(Duration::from_secs(5), || !socket_answers(&home.sock())),
         "the daemon must be gone after a SIGKILL"
@@ -264,7 +262,7 @@ fn supervision_resumes_on_its_own_after_the_daemon_is_restarted() {
 
     // Crash it hard with no client attached. The lock dies with the holder.
     let pid = home.daemon_pid().expect("a running daemon has a pid file");
-    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let _ = shelbi_core::platform::send_signal(pid as u32, shelbi_core::platform::signal::SIGKILL);
     assert!(
         wait_until(Duration::from_secs(5), || !socket_answers(&home.sock())),
         "the daemon must be gone after a SIGKILL"
@@ -340,3 +338,6 @@ fn a_closed_projects_session_never_starts_the_daemon() {
         "a session whose project is closed must never start the daemon"
     );
 }
+
+mod common;
+use common::tmp_dir;

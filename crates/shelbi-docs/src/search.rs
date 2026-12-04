@@ -129,7 +129,10 @@ pub fn search(space_root: &Path, query: &Query) -> Result<Vec<Match>> {
             // Skip unreadable / non-UTF-8 files rather than abort.
             Err(_) => continue,
         };
-        let relative = path.strip_prefix(space_root).unwrap_or(&path).to_path_buf();
+        // `/`-separated so the identifier reads the same on every platform.
+        let relative = PathBuf::from(crate::fs::paths::rel_to_slash(
+            path.strip_prefix(space_root).unwrap_or(&path),
+        ));
         let per_doc_cap = if query.max_per_doc == 0 {
             usize::MAX
         } else {

@@ -8,7 +8,7 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::os::unix::net::UnixStream;
+use shelbi_core::platform::ipc::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -408,9 +408,9 @@ fn parse_incoming(text: &str) -> CodexRpcResult<Incoming> {
     Ok(Incoming::Response { id, result, error })
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
-    use std::os::unix::net::UnixListener;
+    use shelbi_core::platform::ipc::UnixListener;
     use std::sync::mpsc;
     use std::thread;
 

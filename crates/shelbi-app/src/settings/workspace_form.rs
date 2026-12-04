@@ -279,11 +279,11 @@ pub fn split_tags(text: &str) -> Vec<String> {
 }
 
 /// `path` as the dialogs show it: `~`-shortened on this Mac, as is on a
-/// remote.
+/// remote (a POSIX path, so `/`-separated from a Windows hub too).
 fn shown_path(kind: MachineKind, path: &Path, home: Option<&Path>) -> String {
     match kind {
         MachineKind::Local => tilde(path, home),
-        MachineKind::Ssh => path.display().to_string(),
+        MachineKind::Ssh => crate::add_project_wizard::slashed(path),
     }
 }
 

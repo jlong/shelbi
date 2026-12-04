@@ -96,7 +96,7 @@ struct Home {
 impl Home {
     fn new(tag: &str) -> Self {
         let pid = std::process::id();
-        let path = PathBuf::from(format!("/tmp/shb-drain-{tag}-{pid}"));
+        let path = tmp_dir().join(format!("shb-drain-{tag}-{pid}"));
         let _ = std::fs::remove_dir_all(&path);
         for dir in ["projects/p/tasks", "bin", "gh", "tmp"] {
             std::fs::create_dir_all(path.join(dir)).unwrap();
@@ -119,8 +119,8 @@ impl Home {
         write_script(&path.join("bin/login-shell"), "#!/bin/sh\nexec env\n");
         std::fs::write(path.join("gh/body"), "Prose.\n").unwrap();
 
-        let hub = PathBuf::from(format!("/tmp/shb-drain-{tag}-{pid}-h.sock"));
-        let control = PathBuf::from(format!("/tmp/shb-drain-{tag}-{pid}-c.sock"));
+        let hub = tmp_dir().join(format!("shb-drain-{tag}-{pid}-h.sock"));
+        let control = tmp_dir().join(format!("shb-drain-{tag}-{pid}-c.sock"));
         let _ = std::fs::remove_file(&hub);
         let _ = std::fs::remove_file(&control);
         Self {
@@ -419,3 +419,6 @@ fn probes_taking_the_bind_lock_do_not_make_a_starting_daemon_exit() {
     assert!(!home.daemon_exited(), "a momentary lock holder must not make the daemon exit");
     let _ = std::fs::remove_file(PathBuf::from(lock_path));
 }
+
+mod common;
+use common::tmp_dir;

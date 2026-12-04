@@ -415,9 +415,28 @@ pub fn rehome_review_serve_pgid_path(path: &std::path::Path, project: Option<&st
 /// for a `kill(-pgid, …)` to ever target init / every process). The file is
 /// left in place for [`clear_review_serve_pgid`] to remove.
 pub fn read_review_serve_pgid(project: &str, workspace: &str) -> Result<Option<i32>> {
+    Ok(read_review_serve_record(project, workspace)?.map(|(pgid, _)| pgid))
+}
+
+/// [`read_review_serve_pgid`] plus the server's start time when the wrapper
+/// recorded one: the file is the pgid on its first line and, on Windows, the
+/// process's [`shelbi_core::platform::process_start_time`] on a second line.
+///
+/// Windows needs it because the recorded pid alone is all `taskkill /T` gets:
+/// there is no process group to outlive the leader, so a pid recycled after the
+/// server exited would name some unrelated process tree. Teardown compares the
+/// start time first and leaves an unverifiable record alone. Unix records stay
+/// one line (the group probe already covers recycling there), and a one-line
+/// record written by an older wrapper reads as `(pgid, None)`.
+pub fn read_review_serve_record(project: &str, workspace: &str) -> Result<Option<(i32, Option<u64>)>> {
     let path = review_serve_pgid_path(project, workspace)?;
     match fs::read_to_string(&path) {
-        Ok(s) => Ok(s.trim().parse::<i32>().ok().filter(|&p| p > 1)),
+        Ok(s) => {
+            let mut lines = s.lines().map(str::trim);
+            let pgid = lines.next().and_then(|l| l.parse::<i32>().ok()).filter(|&p| p > 1);
+            let start = lines.next().and_then(|l| l.parse::<u64>().ok());
+            Ok(pgid.map(|p| (p, start)))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(shelbi_core::Error::Io(e)),
     }
@@ -1010,6 +1029,14 @@ mod tests {
         std::fs::write(&pgid_path, "4242\n").unwrap();
         assert_eq!(read_review_serve_pgid("site", "review").unwrap(), None);
         assert_eq!(read_review_serve_pgid("app", "review").unwrap(), Some(4242));
+        assert_eq!(read_review_serve_record("app", "review").unwrap(), Some((4242, None)));
+        // A Windows record carries the start time on a second line.
+        std::fs::write(&pgid_path, "4242\n133700000000000000\n").unwrap();
+        assert_eq!(read_review_serve_pgid("app", "review").unwrap(), Some(4242));
+        assert_eq!(
+            read_review_serve_record("app", "review").unwrap(),
+            Some((4242, Some(133_700_000_000_000_000)))
+        );
 
         // And it all lands under the project's own state root, the same place
         // `ProjectPaths::workspaces_dir` names.

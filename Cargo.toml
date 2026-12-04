@@ -65,6 +65,21 @@ nucleo-matcher = "0.3"
 inquire = { version = "0.9", default-features = false, features = ["crossterm"] }
 unicode-width = "0.2"
 libc = "0.2"
+# Windows counterparts of the libc calls above, used only behind
+# `shelbi_core::platform` (process liveness/termination, file locks, disk
+# space). `uds_windows` is AF_UNIX sockets on Windows 10 1803+ with std's
+# `UnixStream`/`UnixListener` API, so every local protocol keeps its socket
+# paths and wire format.
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
+uds_windows = "1"
+# `canonicalize` without Windows' `\\?\` verbatim prefix (a no-op on Unix).
+dunce = "1"
 regex = "1"
 tungstenite = "0.29"
 # PTY ownership for the `shelbi __session` process. Chosen in the remove-tmux

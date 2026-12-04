@@ -15,7 +15,7 @@
 
 use std::io::Write;
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
+use shelbi_core::platform::ipc::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -39,7 +39,7 @@ struct Home {
 
 impl Home {
     fn new(tag: &str) -> Self {
-        let path = PathBuf::from(format!("/tmp/shb-ctl-{tag}-{}", std::process::id()));
+        let path = tmp_dir().join(format!("shb-ctl-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(path.join("projects/p/tasks")).unwrap();
         // Minimal filesystem project.
@@ -54,8 +54,8 @@ impl Home {
         .unwrap();
         // Keep the daemon alive (the idle monitor exits when no project is open).
         std::fs::write(path.join("projects/p/state.json"), br#"{"open":true}"#).unwrap();
-        let hub = PathBuf::from(format!("/tmp/shb-ctl-{tag}-{}-h.sock", std::process::id()));
-        let control = PathBuf::from(format!("/tmp/shb-ctl-{tag}-{}-c.sock", std::process::id()));
+        let hub = tmp_dir().join(format!("shb-ctl-{tag}-{}-h.sock", std::process::id()));
+        let control = tmp_dir().join(format!("shb-ctl-{tag}-{}-c.sock", std::process::id()));
         let _ = std::fs::remove_file(&hub);
         let _ = std::fs::remove_file(&control);
         Self {
@@ -597,7 +597,12 @@ fn the_daemon_starts_and_ends_a_workspaces_user_shell() {
     let (conn, events) = opened.unwrap();
     conn.attach(None).unwrap();
     conn.input(b"pwd\r").unwrap();
+    #[cfg(unix)]
     let want = worktree.canonicalize().unwrap().display().to_string();
+    // Git Bash prints its own POSIX spelling of the path (`/tmp/...` or
+    // `/c/...`), so match the part under the temp dir.
+    #[cfg(not(unix))]
+    let want = format!("{}/w/.shelbi/wt/dev", home.path.file_name().unwrap().to_string_lossy());
     let rx = events.into_inner();
     let mut seen = Vec::new();
     let found = wait_until(Duration::from_secs(10), || {
@@ -736,3 +741,6 @@ fn an_open_draft_survives_a_cli_edit_and_never_overwrites_it() {
     let conflict = edits.conflict("t1").unwrap();
     assert!(conflict.mine.contains("step 2 (mine)") && conflict.theirs.contains("step 2 (agent)"));
 }
+
+mod common;
+use common::tmp_dir;

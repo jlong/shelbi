@@ -93,9 +93,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -104,8 +103,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
-use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-use signal_hook::iterator::Signals;
+use shelbi_core::platform::ipc::{UnixListener, UnixStream};
 
 /// Environment variable that overrides the default unacked-message ack
 /// timeout. Value is parsed as whole seconds; any non-positive or
@@ -339,13 +337,13 @@ fn serve_foreground(lock_wait: Duration) -> Result<()> {
     // owner-x (e.g. `0o177`) strips the search bit from any directory created
     // concurrently in this window, leaving it unusable (EACCES). `0o077` still
     // yields a 0600 socket. See the matching note in `control::bind`.
-    let prev_umask = unsafe { libc::umask(0o077) };
-    let bind_result = UnixListener::bind(&sock);
-    unsafe { libc::umask(prev_umask) };
+    let bind_result = shelbi_core::platform::with_umask(0o077, || UnixListener::bind(&sock));
     let listener =
         bind_result.with_context(|| format!("binding hub socket at {}", sock.display()))?;
     // Belt-and-suspenders in case a non-default umask still widened the
-    // inode (umask can only clear bits, not set them).
+    // inode (umask can only clear bits, not set them). Windows: the socket
+    // inherits its directory's per-user ACL.
+    #[cfg(unix)]
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))
         .with_context(|| format!("chmod 600 {}", sock.display()))?;
 
@@ -353,7 +351,7 @@ fn serve_foreground(lock_wait: Duration) -> Result<()> {
     // AFTER prepare_socket succeeds and BEFORE the accept loop so a
     // crash mid-startup doesn't leave behind a PID file that points to
     // a process that never actually held the socket.
-    let self_pid = std::process::id() as libc::pid_t;
+    let self_pid = std::process::id() as i32;
     if let Err(e) = shelbi_state::write_daemon_pid(self_pid) {
         eprintln!("shelbi daemon: failed to write PID file: {e}");
     }
@@ -765,7 +763,7 @@ fn reap_expired(daemon: &Daemon) {
 /// the cleanup is best-effort hygiene, and a fresh `ssh` call will
 /// still rebind a master even if a stale socket lingers.
 fn prune_stale_control_masters() {
-    let self_pid = std::process::id() as libc::pid_t;
+    let self_pid = std::process::id() as i32;
     match shelbi_state::cleanup_stale_control_masters(self_pid) {
         Ok(shelbi_state::CmCleanupOutcome::SkippedAnotherDaemon { pid }) => {
             eprintln!(
@@ -823,10 +821,13 @@ fn ensure_socket_dir(sock: &Path) -> Result<()> {
             // `/tmp` would break every other user on the box. The socket
             // file itself gets chmod 600 after bind, which is what
             // actually restricts access to it.
+            #[cfg(unix)]
             if !existed {
                 fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
                     .with_context(|| format!("chmod 700 {}", parent.display()))?;
             }
+            #[cfg(not(unix))]
+            let _ = existed;
         }
     }
     Ok(())
@@ -861,25 +862,21 @@ fn acquire_bind_lock(sock: &Path, wait: Duration) -> Result<fs::File> {
         .with_context(|| format!("opening daemon lock file {}", lock_path.display()))?;
     let deadline = Instant::now() + wait;
     loop {
-        // SAFETY: `flock` on a valid fd we own; no memory is dereferenced.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc == 0 {
-            return Ok(file);
-        }
-        let err = std::io::Error::last_os_error();
-        match err.kind() {
-            std::io::ErrorKind::Interrupted => continue,
-            std::io::ErrorKind::WouldBlock if Instant::now() < deadline => {
+        let err = match shelbi_core::platform::try_lock_file(&file, shelbi_core::platform::LockKind::Exclusive) {
+            Ok(true) => return Ok(file),
+            Ok(false) if Instant::now() < deadline => {
                 thread::sleep(BIND_LOCK_POLL);
+                continue;
             }
-            _ => {
-                return Err(anyhow!(
-                    "another shelbi daemon holds {} ({err}) — refusing to start \
-                     (stop the other daemon, or check `shelbi daemon status`)",
-                    lock_path.display()
-                ));
-            }
-        }
+            Ok(false) => std::io::Error::from(std::io::ErrorKind::WouldBlock),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => e,
+        };
+        return Err(anyhow!(
+            "another shelbi daemon holds {} ({err}) — refusing to start \
+             (stop the other daemon, or check `shelbi daemon status`)",
+            lock_path.display()
+        ));
     }
 }
 
@@ -919,7 +916,10 @@ fn prepare_socket(sock: &Path) -> Result<()> {
 /// unblock the accept loop for whatever reason, the operator's second
 /// Ctrl-C / SIGTERM must still work without resorting to SIGKILL (which
 /// would skip socket/PID cleanup entirely).
+#[cfg(unix)]
 fn install_shutdown_listener(stop: Arc<AtomicBool>, sock: PathBuf) -> Result<()> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    use signal_hook::iterator::Signals;
     let mut signals =
         Signals::new([SIGTERM, SIGINT, SIGHUP]).context("installing daemon signal handlers")?;
     thread::spawn(move || {
@@ -937,6 +937,36 @@ fn install_shutdown_listener(stop: Arc<AtomicBool>, sock: PathBuf) -> Result<()>
                 eprintln!("shelbi daemon: received signal {sig} during shutdown, forcing exit");
                 std::process::exit(1);
             }
+        }
+    });
+    Ok(())
+}
+
+/// Windows has no SIGTERM to send a detached daemon, so `shelbi daemon stop`
+/// sets this daemon's named stop event instead ([`super::stop_event`]); Ctrl+C
+/// / Ctrl+Break on a foreground `shelbi daemon run` arrive as SIGINT. Either
+/// one starts the same drain as the first Unix signal, and a second Ctrl+C
+/// force-exits.
+#[cfg(windows)]
+fn install_shutdown_listener(stop: Arc<AtomicBool>, sock: PathBuf) -> Result<()> {
+    use signal_hook::consts::{SIGINT, SIGTERM};
+    let event = super::stop_event::StopEvent::create_for_self().context("creating the daemon stop event")?;
+    let interrupted = Arc::new(AtomicBool::new(false));
+    for sig in [SIGINT, SIGTERM] {
+        // Registered before the flag setter, so the second signal sees the flag
+        // already set by the first and exits.
+        signal_hook::flag::register_conditional_shutdown(sig, 1, Arc::clone(&interrupted))
+            .context("installing daemon signal handlers")?;
+        signal_hook::flag::register(sig, Arc::clone(&interrupted)).context("installing daemon signal handlers")?;
+    }
+    thread::spawn(move || loop {
+        let requested = event.wait(Duration::from_millis(200));
+        if requested || interrupted.load(Ordering::SeqCst) {
+            let why = if requested { "stop request" } else { "Ctrl+C" };
+            eprintln!("shelbi daemon: received {why}, shutting down");
+            stop.store(true, Ordering::SeqCst);
+            let _ = UnixStream::connect(&sock);
+            return;
         }
     });
     Ok(())
@@ -2027,13 +2057,11 @@ mod tests {
     /// that moment waits it out rather than exiting ("another daemon holds it").
     #[test]
     fn a_probe_holding_the_bind_lock_for_a_moment_does_not_stop_a_start() {
-        use std::os::fd::AsRawFd;
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("hub.sock");
         let lock_path = dir.path().join("hub.sock.lock");
         let probe = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path).unwrap();
-        // SAFETY: flock on a valid fd we own.
-        assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        assert!(shelbi_core::platform::try_lock_file(&probe, shelbi_core::platform::LockKind::Exclusive).unwrap());
         let release = thread::spawn(move || {
             thread::sleep(Duration::from_millis(40));
             drop(probe);
@@ -2198,7 +2226,7 @@ mod tests {
         use std::net::Shutdown;
         let _iso = IsolatedShelbiHome::new("drain");
         // macOS caps Unix-socket paths at ~104 bytes; keep it short.
-        let sock = PathBuf::from(format!("/tmp/shb-drain-{}.sock", std::process::id()));
+        let sock = crate::commands::test_support::sock_dir().join(format!("shb-drain-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
         let daemon = test_daemon();
@@ -2240,7 +2268,7 @@ mod tests {
     #[test]
     fn the_hub_keeps_serving_clients_until_the_control_jobs_finish() {
         let _iso = IsolatedShelbiHome::new("jobdrain");
-        let sock = PathBuf::from(format!("/tmp/shb-jobdrain-{}.sock", std::process::id()));
+        let sock = crate::commands::test_support::sock_dir().join(format!("shb-jobdrain-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -2278,7 +2306,7 @@ mod tests {
     #[test]
     fn a_job_past_the_drain_deadline_is_abandoned_and_named() {
         let _iso = IsolatedShelbiHome::new("jobabandon");
-        let sock = PathBuf::from(format!("/tmp/shb-jobabn-{}.sock", std::process::id()));
+        let sock = crate::commands::test_support::sock_dir().join(format!("shb-jobabn-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock);
         let listener = UnixListener::bind(&sock).unwrap();
         let stop = Arc::new(AtomicBool::new(false));

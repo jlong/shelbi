@@ -344,7 +344,7 @@ fn estimates_are_left_alone_while_the_board_is_unreadable() {
 #[test]
 fn the_job_runner_records_exit_code_and_output_tail() {
     let _home = home();
-    let argv: Vec<String> = ["sh", "-c", "echo one; printf '\\033[31mtwo\\033[0m\\n' >&2; [ -t 1 ] && echo tty; exit 3"]
+    let argv: Vec<String> = [crate::local_posix_sh(), "-c", "echo one; printf '\\033[31mtwo\\033[0m\\n' >&2; [ -t 1 ] && echo tty; exit 3"]
         .iter()
         .map(|s| s.to_string())
         .collect();
@@ -366,7 +366,7 @@ fn the_job_runner_records_exit_code_and_output_tail() {
 #[test]
 fn the_job_runner_runs_with_the_environment_it_is_given() {
     let _home = home();
-    let argv: Vec<String> = ["sh", "-c", "echo \"$JOB_SHELL_TEST\""].iter().map(|s| s.to_string()).collect();
+    let argv: Vec<String> = [crate::local_posix_sh(), "-c", "echo \"$JOB_SHELL_TEST\""].iter().map(|s| s.to_string()).collect();
     let env: std::collections::BTreeMap<String, String> = [
         ("JOB_SHELL_TEST".to_string(), "from-the-caller".to_string()),
         ("PATH".to_string(), std::env::var("PATH").unwrap_or_default()),

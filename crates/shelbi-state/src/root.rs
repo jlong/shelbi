@@ -227,7 +227,7 @@ fn is_live_home(path: &Path) -> bool {
 
 /// `a` and `b` are the same existing directory, seen through any symlink.
 fn same_existing_path(a: &Path, b: &Path) -> bool {
-    match (a.canonicalize(), b.canonicalize()) {
+    match (shelbi_core::platform::canonicalize(a), shelbi_core::platform::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
@@ -494,7 +494,6 @@ mod tests {
 
     #[test]
     fn ensure_root_subdirs_materializes_standard_layout() {
-        use std::os::unix::fs::PermissionsExt;
         let _g = LOCK.lock().unwrap();
         clear_env();
         let tmp = std::env::temp_dir().join(format!(
@@ -520,8 +519,12 @@ mod tests {
         // otherwise a fresh install can't dispatch to any remote host.
         let ssh_dir = tmp.join("ssh");
         assert!(ssh_dir.is_dir(), "expected ssh/ to exist");
-        let mode = std::fs::metadata(&ssh_dir).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o700, "expected ssh/ to be 0700, got {mode:o}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&ssh_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "expected ssh/ to be 0700, got {mode:o}");
+        }
         // Second call is a no-op.
         ensure_root_subdirs().unwrap();
         clear_env();
@@ -604,6 +607,7 @@ mod tests {
         assert_eq!(isolate_test_home(named.clone(), Some(&shared)), named);
     }
 
+    #[cfg(unix)] // creating a symlink needs privilege on Windows
     #[test]
     fn the_live_home_is_recognised_through_a_symlink() {
         let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
@@ -670,13 +674,25 @@ mod tests {
     fn ensure_root_subdirs_hard_fails_on_unwritable_root() {
         let _g = LOCK.lock().unwrap();
         clear_env();
-        // /dev/null is a non-directory; create_dir_all on it should fail
-        // and surface the resolution source in the error message.
-        std::env::set_var("SHELBI_ROOT", "/dev/null/cannot-be-a-shelbi-root");
+        // A regular file is a non-directory; create_dir_all under it should
+        // fail and surface the resolution source in the error message.
+        // (Windows has no /dev/null path, so the file is a temp one there.)
+        #[cfg(unix)]
+        let (file, cleanup) = (PathBuf::from("/dev/null"), false);
+        #[cfg(not(unix))]
+        let (file, cleanup) = {
+            let f = std::env::temp_dir().join(format!("shelbi-not-a-dir-{}", std::process::id()));
+            std::fs::write(&f, b"").unwrap();
+            (f, true)
+        };
+        std::env::set_var("SHELBI_ROOT", file.join("cannot-be-a-shelbi-root"));
         let err = ensure_root_subdirs().unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("/dev/null"), "{msg}");
+        assert!(msg.contains(&*file.to_string_lossy()), "{msg}");
         assert!(msg.contains("$SHELBI_ROOT"), "{msg}");
         clear_env();
+        if cleanup {
+            let _ = std::fs::remove_file(&file);
+        }
     }
 }

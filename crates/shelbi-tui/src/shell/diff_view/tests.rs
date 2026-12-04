@@ -823,6 +823,9 @@ fn a_workspace_diff_follows_the_agents_edits_and_rests_off_screen() {
     git(&path, &["init", "-q", "-b", "main"]);
     git(&path, &["config", "user.name", "Fixture"]);
     git(&path, &["config", "user.email", "fixture@example.com"]);
+    // The product's own git calls read the repo's config; keep a Windows
+    // `core.autocrlf=true` system default from turning checkouts into CRLF.
+    git(&path, &["config", "core.autocrlf", "false"]);
     fs::write(path.join("a.txt"), "one\ntwo\n").unwrap();
     git(&path, &["add", "-A"]);
     git(&path, &["commit", "-q", "-m", "base"]);
@@ -910,6 +913,7 @@ fn view_of(kind: TargetKind, patch_files: bool) -> (DiffView, Arc<Mutex<Vec<Stri
     git(&["init", "-q", "-b", "main"]);
     git(&["config", "user.name", "F"]);
     git(&["config", "user.email", "f@example.com"]);
+    git(&["config", "core.autocrlf", "false"]);
     fs::write(path.join("a.txt"), "one\ntwo\n").unwrap();
     git(&["add", "-A"]);
     git(&["commit", "-q", "-m", "base"]);

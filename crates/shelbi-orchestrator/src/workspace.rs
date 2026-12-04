@@ -2181,7 +2181,7 @@ pub fn open_user_shell(project: &Project, workspace: &WorkspaceSpec) -> Result<(
         return Ok(());
     }
     let worktree = workspace_worktree(machine, workspace);
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    let shell = crate::local_login_shell();
     if host.is_ssh() {
         // Remote: the shell *is* the workspace session; land it in the worktree,
         // falling back to the machine work_dir (evaluated on the remote host).
@@ -2372,6 +2372,7 @@ pub fn probe_workspace_slot(
 /// process group to exit on its own before escalating to SIGKILL. A dev server
 /// (next / vite / contentlayer) shuts down well within this; the KILL is the
 /// backstop for one that ignores TERM.
+#[cfg(unix)]
 const REVIEW_SERVER_TERM_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
 /// Stop the review dev server tracked for `workspace`, if the
@@ -2397,15 +2398,15 @@ const REVIEW_SERVER_TERM_GRACE: std::time::Duration = std::time::Duration::from_
 /// remote review slots simply have no record). Best-effort throughout: a read
 /// error degrades to the pre-fix behavior rather than blocking teardown.
 pub(crate) fn stop_review_server(project: &str, workspace: &str) {
-    let pgid = match shelbi_state::read_review_serve_pgid(project, workspace) {
-        Ok(Some(p)) => p,
+    let (pgid, start_time) = match shelbi_state::read_review_serve_record(project, workspace) {
+        Ok(Some(rec)) => rec,
         Ok(None) => return,
         Err(e) => {
             tracing::warn!(workspace, error = %e, "reading review-serve pgid record");
             return;
         }
     };
-    if terminate_process_group(pgid) {
+    if terminate_process_group(pgid, start_time) {
         tracing::info!(workspace, pgid, "reaped review dev server process group");
     }
     let _ = shelbi_state::clear_review_serve_pgid(project, workspace);
@@ -2439,8 +2440,11 @@ fn pgid_is_safe_to_signal(pgid: i32, own_pgid: i32) -> bool {
 /// or our own process group) and an already-dead group are no-ops, so this can
 /// never signal the caller's own group — see that function for why the probe
 /// depends on it.
+///
+/// `_start_time` is the Windows identity check; Unix records never carry one
+/// and the group probe above does that job.
 #[cfg(unix)]
-fn terminate_process_group(pgid: i32) -> bool {
+fn terminate_process_group(pgid: i32, _start_time: Option<u64>) -> bool {
     // Safety: `getpgrp()` only reads the caller's process-group id.
     let own_pgid = unsafe { libc::getpgrp() } as i32;
     if !pgid_is_safe_to_signal(pgid, own_pgid) {
@@ -2453,7 +2457,7 @@ fn terminate_process_group(pgid: i32) -> bool {
         return false;
     }
     unsafe {
-        libc::kill(-pgid, libc::SIGTERM);
+        libc::kill(-pgid, shelbi_core::platform::signal::SIGTERM);
     }
     let deadline = std::time::Instant::now() + REVIEW_SERVER_TERM_GRACE;
     while std::time::Instant::now() < deadline {
@@ -2463,14 +2467,39 @@ fn terminate_process_group(pgid: i32) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     unsafe {
-        libc::kill(-pgid, libc::SIGKILL);
+        libc::kill(-pgid, shelbi_core::platform::signal::SIGKILL);
     }
     true
 }
 
+/// Windows: the recorded pgid is the server's leader pid, which stands for
+/// its whole process tree. There is no graceful group signal (any signal
+/// terminates the tree at once), so this is one `signal_group`. Our own pid
+/// is refused, the analogue of the Unix own-group guard.
+///
+/// Unlike a Unix group, nothing here outlives the leader: once the server
+/// exits, its pid can be handed to an unrelated process, and `taskkill /T`
+/// would take that process's whole tree. So the live process must have the
+/// start time the wrapper recorded. A record without one (an older wrapper,
+/// or a server that exited before its start time was read) can't be verified
+/// and is left alone; at worst that leaves an orphaned server running, which
+/// beats killing a stranger.
 #[cfg(not(unix))]
-fn terminate_process_group(_pgid: i32) -> bool {
-    false
+fn terminate_process_group(pgid: i32, start_time: Option<u64>) -> bool {
+    use shelbi_core::platform::{self, signal};
+    let Ok(pid) = u32::try_from(pgid) else { return false };
+    if pid <= 1 || pid == std::process::id() || !platform::pid_alive(pid) {
+        return false;
+    }
+    let Some(recorded) = start_time else {
+        tracing::warn!(pid, "review-serve record has no start time; not killing an unverified pid");
+        return false;
+    };
+    if platform::process_start_time(pid) != Some(recorded) {
+        return false;
+    }
+    let _ = platform::signal_group(pid, signal::SIGTERM);
+    true
 }
 
 /// Kill the workspace's agent session (idempotent — silently OK if already
@@ -5475,7 +5504,7 @@ fn splice_orchestrator_handoff(composed: &str, handoff: &str) -> String {
 }
 
 /// Write `instructions` to `<root>/.claude/agent-instructions.md` so the
-/// orchestrator's claude launch can `--append-system-prompt "$(cat …)"` from it
+/// orchestrator's claude launch can read it with `--append-system-prompt-file`
 /// (the worker path no longer stages this file — see [`deploy_agent_context`]).
 /// Mirrors [`write_worktree_text`]'s local-vs-remote split.
 pub fn deploy_agent_instructions(host: &Host, worktree: &Path, instructions: &str) -> Result<()> {
@@ -6004,9 +6033,12 @@ impl LocalDispatchArgs<'_> {
         }
         // `$SHELL -lc` (login shell) so the agent picks up the user's PATH; the
         // env-prefix-before-`exec` scopes the per-dispatch vars to the runner.
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+        let shell = crate::local_login_shell();
+        // Windows' shell is a path like `C:\Program Files\Git\bin\sh.exe`,
+        // which needs quoting inside the line.
+        let inner_shell = if cfg!(windows) { shelbi_agent::shell_escape(&shell) } else { shell.clone() };
         let line = format!(
-            "{env_prefix} exec {shell} -lc {launch}",
+            "{env_prefix} exec {inner_shell} -lc {launch}",
             launch = shelbi_agent::shell_escape(self.launch),
         );
         let (cols, rows) = crate::session_process_backend::SessionProcessBackend::default_size();
@@ -9017,8 +9049,9 @@ mod tests {
         );
         // Both verdicts go through the transition marker (the ready marker's
         // `.shelbi/` sibling), targeting the derived pass/reject status ids.
+        // Windows joins the marker's file name on with `\`.
         assert!(
-            prompt.contains("/work/myapp/.shelbi/wt/adv-1/.shelbi/shelbi-transition"),
+            prompt.replace('\\', "/").contains("/work/myapp/.shelbi/wt/adv-1/.shelbi/shelbi-transition"),
             "gate must write the transition marker: {prompt}"
         );
         assert!(
@@ -10715,7 +10748,7 @@ statuses:
     /// `deploy_runner_hooks_writes_shelbi_owned_neutral_scripts_only` checks
     /// every hook is executable, so the runner's exec path keeps its coverage.
     fn hook_command(script: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-        let mut cmd = std::process::Command::new("sh");
+        let mut cmd = std::process::Command::new(shelbi_core::platform::posix_shell());
         cmd.arg(script);
         cmd
     }
@@ -10936,15 +10969,20 @@ statuses:
     fn dispatch_refuses_an_old_opencode_binary() {
         let dir = tempfile::tempdir().unwrap();
         let fake = |name: &str, version: &str| {
-            let bin = dir.path().join(name).join("opencode");
+            // Windows can't exec a `#!/bin/sh` stub; a `.cmd` one runs by path.
+            #[cfg(unix)]
+            let (bin, body) = (dir.path().join(name).join("opencode"), format!("#!/bin/sh\necho '{version}'\n"));
+            #[cfg(windows)]
+            let (bin, body) = (dir.path().join(name).join("opencode.cmd"), format!("@echo {version}\r\n"));
             std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
-            shelbi_state::test_support::write_executable(&bin, format!("#!/bin/sh\necho '{version}'\n"));
+            shelbi_state::test_support::write_executable(&bin, body);
             AgentRunnerSpec {
                 command: bin.to_string_lossy().into_owned(),
                 flags: vec![],
                 prompt_injection: None,
                 dialog_signatures: vec![],
-                integration: None,
+                // `opencode.cmd` isn't detected by name.
+                integration: cfg!(windows).then_some(shelbi_core::RunnerKind::OpenCode),
             }
         };
         let err = require_opencode_supported(&Host::Local, &fake("v1", "1.19.6")).unwrap_err();
@@ -11136,7 +11174,8 @@ statuses:
 
     /// Reads what the Stop hook acked from a real Unix hub socket, so a test can
     /// check injection and ack per drain. Bounded on every blocking point.
-    fn collect_acks(listener: std::os::unix::net::UnixListener, want: usize) -> Vec<String> {
+    #[cfg(unix)]
+    fn collect_acks(listener: shelbi_core::platform::ipc::UnixListener, want: usize) -> Vec<String> {
         use std::io::Read;
         listener.set_nonblocking(true).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -11162,9 +11201,12 @@ statuses:
     /// The bug this channel was rebuilt for: the tail relay delivered a
     /// session's first drain and then wrote every later message into a deleted
     /// file. Send A, drain, send B, drain: each lands, once, and each is acked.
+    // The hook acks with `nc -U` or python3's AF_UNIX, neither of which a
+    // Windows sh has.
+    #[cfg(unix)]
     #[test]
     fn stop_hook_delivers_and_acks_messages_sent_after_an_earlier_drain() {
-        use std::os::unix::net::UnixListener;
+        use shelbi_core::platform::ipc::UnixListener;
 
         let wt = HookedWorktree::new("cursor-second-message");
         wt.session_start();
@@ -11316,6 +11358,8 @@ statuses:
     /// The beacon names the session, the first non-shell ancestor, not the `sh`
     /// wrapper or the hook. So it reads as live for as long as the session runs
     /// after the hook has exited, and the hook leaves no background process.
+    // The beacon walks the process tree with `ps`, whose MSYS pids are not Windows pids.
+    #[cfg(unix)]
     #[test]
     fn session_start_hook_beacon_names_the_session_and_starts_nothing() {
         let wt = HookedWorktree::new("beacon-session");
@@ -11385,10 +11429,13 @@ statuses:
     /// `message-ack` lands on the socket for *each* msg_id. The ack path must
     /// not depend on `jq` — the regression that silently dropped every ack on
     /// hosts without it — so this test also guards that extraction path.
+    // The hook acks with `nc -U` or python3's AF_UNIX, neither of which a
+    // Windows sh has.
+    #[cfg(unix)]
     #[test]
     fn deployed_stop_hook_drains_and_acks_over_hub_socket() {
         use std::io::Read;
-        use std::os::unix::net::UnixListener;
+        use shelbi_core::platform::ipc::UnixListener;
 
         let tmp = std::env::temp_dir().join(format!(
             "shelbi-stop-ack-test-{}-{}",
@@ -11707,12 +11754,14 @@ statuses:
             "echo hi\n",
             "unrelated user .claude content must survive",
         );
-        // Shelbi's skill is mounted, readable, and a symlink into the source.
+        // Shelbi's skill is mounted, readable, and a symlink into the source
+        // (a copy on Windows, see `mount_skill_entry`).
         let mounted = repo.join(".claude/skills/update-shelbi-configuration");
         assert_eq!(
             std::fs::read_to_string(mounted.join("SKILL.md")).unwrap(),
             "shelbi skill\n",
         );
+        #[cfg(unix)]
         assert!(
             mounted.symlink_metadata().unwrap().file_type().is_symlink(),
             "Shelbi's mount must be a symlink",
@@ -11793,6 +11842,8 @@ statuses:
         refresh_agent_skills(&Host::Local, &worktree, &src).unwrap();
 
         let mounted = worktree.join(".claude/skills/shared");
+        // A copy on Windows (see `mount_skill_entry`); its content is checked below.
+        #[cfg(unix)]
         assert!(
             mounted.symlink_metadata().unwrap().file_type().is_symlink(),
             "Shelbi wins over an untracked collision via its symlink mount",
@@ -12704,7 +12755,6 @@ mod review_server_tests {
         unsafe { libc::kill(-pgid, 0) == 0 }
     }
 
-    #[cfg(unix)]
     fn wait_until(mut cond: impl FnMut() -> bool) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
@@ -12761,7 +12811,7 @@ mod review_server_tests {
             "sh -c 'sleep 300 & echo $! > {gc} ; wait' & wait",
             gc = gc_file.display()
         );
-        let mut cmd = std::process::Command::new("sh");
+        let mut cmd = std::process::Command::new(shelbi_core::platform::posix_shell());
         cmd.arg("-c").arg(&script);
         cmd.stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -12906,6 +12956,75 @@ mod review_server_tests {
         stop_review_server("demo", "rev");
 
         assert!(shelbi_state::read_review_serve_pgid("demo", "rev").unwrap().is_none());
+        std::env::remove_var("SHELBI_HOME");
+    }
+
+    /// Windows' form of the guard above: a record naming this process (whose
+    /// tree is the test run) is refused. A regression kills the test binary.
+    #[cfg(windows)]
+    #[test]
+    fn stop_review_server_refuses_a_record_that_names_our_own_pid() {
+        let _g = crate::test_lock::acquire();
+        let tmp = review_server_test_tmpdir("stop-review-server-self-pid");
+        let home = tmp.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("SHELBI_HOME", &home);
+
+        // A full record, start time included, so it's the own-pid guard and
+        // not the identity check that refuses it.
+        let me = std::process::id();
+        let start = shelbi_core::platform::process_start_time(me).expect("own start time");
+        let path = shelbi_state::review_serve_pgid_path("demo", "rev").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("{me}\n{start}\n")).unwrap();
+
+        stop_review_server("demo", "rev");
+
+        assert!(shelbi_state::read_review_serve_pgid("demo", "rev").unwrap().is_none());
+        std::env::remove_var("SHELBI_HOME");
+    }
+
+    /// Windows: a recorded pid only gets tree-killed when the live process has
+    /// the recorded start time. A recycled pid (different start time) and a
+    /// record with no start time are both left running; a matching record is
+    /// reaped.
+    #[cfg(windows)]
+    #[test]
+    fn stop_review_server_verifies_the_start_time_before_killing() {
+        let _g = crate::test_lock::acquire();
+        let tmp = review_server_test_tmpdir("stop-review-server-start-time");
+        let home = tmp.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("SHELBI_HOME", &home);
+        let path = shelbi_state::review_serve_pgid_path("demo", "rev").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+
+        // Stands in for the server: a long-lived child in its own group.
+        let mut cmd = std::process::Command::new("ping");
+        cmd.args(["-n", "300", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        shelbi_core::platform::new_process_group(&mut cmd);
+        let mut child = cmd.spawn().expect("spawn stub server");
+        let pid = child.id();
+        let start = shelbi_core::platform::process_start_time(pid).expect("child start time");
+        let alive = |c: &mut std::process::Child| c.try_wait().unwrap().is_none();
+
+        for body in [format!("{pid}\n"), format!("{pid}\n{}\n", start + 1)] {
+            std::fs::write(&path, &body).unwrap();
+            stop_review_server("demo", "rev");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            assert!(alive(&mut child), "record {body:?} must not kill an unverified pid");
+            assert!(shelbi_state::read_review_serve_pgid("demo", "rev").unwrap().is_none());
+        }
+
+        std::fs::write(&path, format!("{pid}\n{start}\n")).unwrap();
+        stop_review_server("demo", "rev");
+        assert!(wait_until(|| !alive(&mut child)), "a verified record reaps the server");
+
+        let _ = child.kill();
+        let _ = child.wait();
         std::env::remove_var("SHELBI_HOME");
     }
 }
@@ -13487,7 +13606,7 @@ mod rebase_git_tests {
         assert_eq!(host, "devbox");
         // `printf '[%s]\n' <path_half>` prints one bracketed line per argument
         // the remote shell tokenized the path into.
-        let out = std::process::Command::new("sh")
+        let out = std::process::Command::new(shelbi_core::platform::posix_shell())
             .arg("-c")
             .arg(format!("printf '[%s]\\n' {path_half}"))
             .output()
@@ -13507,6 +13626,8 @@ mod rebase_git_tests {
     /// Replay the exact wire `shelbi_ssh` now emits through a local `sh -c`
     /// (the stand-in remote shell) against real temp dirs and prove the sibling
     /// that used to be destroyed survives.
+    // The SSH argv builder refuses on a Windows hub (no SSH remotes there).
+    #[cfg(unix)]
     #[test]
     fn refresh_skills_rm_cannot_escape_spaced_worktree() {
         let _home = crate::test_lock::isolated_home();
@@ -13537,7 +13658,7 @@ mod rebase_git_tests {
         let dd = parts.iter().position(|a| a == "--").expect("no `--`");
         let wire = parts[dd + 1..].join(" ");
 
-        let out = std::process::Command::new("sh")
+        let out = std::process::Command::new(shelbi_core::platform::posix_shell())
             .arg("-c")
             .arg(&wire)
             .output()

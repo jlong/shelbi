@@ -37,6 +37,8 @@ mod docs;
 mod workspace;
 pub(crate) mod terminal_view;
 
+// Unix only: they assert a raw `cat` echoes key bytes verbatim, and ConPTY
+// re-renders a child's output instead of passing it through.
 #[cfg(all(test, unix))]
 mod pty_input_tests;
 
@@ -7768,9 +7770,11 @@ fn restore_terminal() {
     let mut out = io::stdout();
     // No picture stays over whatever has the terminal next.
     crate::kitty::wipe(&mut out);
+    // On its own: crossterm's Windows backend fails this command, and a failed
+    // command ends an `execute!` before the restores after it.
+    let _ = execute!(out, PopKeyboardEnhancementFlags);
     let _ = execute!(
         out,
-        PopKeyboardEnhancementFlags,
         DisableBracketedPaste,
         DisableFocusChange,
         DisableMouseCapture,
@@ -11711,7 +11715,7 @@ mod tests {
     fn a_session_connected_from_the_palette_opens() {
         let mut st = smoke_state();
         st.effect_tap = None;
-        let home = tempfile::Builder::new().prefix("sl").tempdir_in("/tmp").unwrap();
+        let home = tempfile::Builder::new().prefix("sl").tempdir_in(crate::test_support::short_tmp()).unwrap();
         st.dispatch_effect(Effect::ConnectRemote);
         if let Some(ActiveOverlay::ConnectRemote(_)) = &st.overlay {
             // Remember into the temp dir, not the real home.
@@ -11744,7 +11748,7 @@ mod tests {
     #[test]
     fn the_launch_screen_opens_over_the_shell_and_switches_to_a_project() {
         let _lock = crate::test_support::ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let home = tempfile::Builder::new().prefix("sl").tempdir_in("/tmp").unwrap();
+        let home = tempfile::Builder::new().prefix("sl").tempdir_in(crate::test_support::short_tmp()).unwrap();
         let saved = std::env::var_os("SHELBI_HOME");
         std::env::set_var("SHELBI_HOME", home.path());
         let repo = home.path().join("beta");
@@ -14689,7 +14693,8 @@ workspaces:
         settle_machine(&mut st);
         assert!(st.settings.workspaces().machine_form().is_none());
         let after = home.text();
-        assert!(after.contains("/proj-elsewhere") && !after.contains("~/proj-elsewhere"), "{after}");
+        let expanded = format!("{}proj-elsewhere", std::path::MAIN_SEPARATOR);
+        assert!(after.contains(&expanded) && !after.contains("~/proj-elsewhere"), "{after}");
         assert!(after.contains("kind: local"), "{after}");
     }
 

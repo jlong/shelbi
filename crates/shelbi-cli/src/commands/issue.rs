@@ -2617,7 +2617,7 @@ workspaces:
             let path = home.join(name);
             std::fs::write(&path, format!("printf '%s' \"$1\" > '{}'\n{script}", opened.display()))
                 .unwrap();
-            std::env::set_var("EDITOR", format!("sh {}", path.display()));
+            std::env::set_var("EDITOR", crate::commands::test_support::sh_editor(&path));
         };
         let opened_draft = || PathBuf::from(std::fs::read_to_string(&opened).unwrap());
         std::env::remove_var("VISUAL");

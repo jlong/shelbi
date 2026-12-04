@@ -82,6 +82,12 @@ fn found(p: &Prereqs, tool: Tool) -> Found {
     }
 }
 
+/// A detail with `/` separators: a Windows build joins the fake Unix PATH
+/// directories with `\`.
+fn slashed(detail: String) -> String {
+    detail.replace('\\', "/")
+}
+
 #[test]
 fn everything_installed_is_ready_with_versions() {
     let p = checked(Platform::Mac, &full_mac(), &ToolPaths::default());
@@ -91,10 +97,10 @@ fn everything_installed_is_ready_with_versions() {
     assert_eq!(p.title(), READY_TITLE);
     assert_eq!(p.body(), READY_BODY_MAC);
     let home = Path::new("/Users/me");
-    assert_eq!(found(&p, Tool::Git).detail(Some(home)), "2.39.5 · /usr/bin/git");
-    assert_eq!(found(&p, Tool::GithubCli).detail(Some(home)), "2.62.0 · /opt/homebrew/bin/gh");
-    assert_eq!(found(&p, Tool::Agent).detail(Some(home)), "2.1.4 · ~/.local/bin/claude");
-    assert_eq!(found(&p, Tool::Homebrew).detail(Some(home)), "4.4.6 · /opt/homebrew/bin/brew");
+    assert_eq!(slashed(found(&p, Tool::Git).detail(Some(home))), "2.39.5 · /usr/bin/git");
+    assert_eq!(slashed(found(&p, Tool::GithubCli).detail(Some(home))), "2.62.0 · /opt/homebrew/bin/gh");
+    assert_eq!(slashed(found(&p, Tool::Agent).detail(Some(home))), "2.1.4 · ~/.local/bin/claude");
+    assert_eq!(slashed(found(&p, Tool::Homebrew).detail(Some(home))), "4.4.6 · /opt/homebrew/bin/brew");
     assert_eq!(p.tools(), [Tool::Git, Tool::GithubCli, Tool::Agent, Tool::Homebrew]);
 }
 
@@ -104,7 +110,7 @@ fn a_failed_version_shows_the_path_alone() {
     let p = checked(Platform::Mac, &probe, &ToolPaths::default());
     let gh = found(&p, Tool::GithubCli);
     assert_eq!(gh.version, None);
-    assert_eq!(gh.detail(None), "/opt/homebrew/bin/gh");
+    assert_eq!(slashed(gh.detail(None)), "/opt/homebrew/bin/gh");
 }
 
 #[test]
@@ -444,19 +450,19 @@ fn locate_copy() {
 
 #[test]
 fn the_bounded_runner_reads_output_and_failures() {
-    let mut ok = Command::new("/bin/sh");
+    let mut ok = Command::new(shelbi_core::platform::posix_shell());
     ok.args(["-c", "echo 'tool 1.2.3'"]);
     assert_eq!(run_bounded_for_test(ok, Duration::from_secs(5)).unwrap(), "tool 1.2.3");
-    let mut stderr_only = Command::new("/bin/sh");
+    let mut stderr_only = Command::new(shelbi_core::platform::posix_shell());
     stderr_only.args(["-c", "echo 'v 9.9' >&2"]);
     assert_eq!(run_bounded_for_test(stderr_only, Duration::from_secs(5)).unwrap(), "v 9.9");
-    let mut fails = Command::new("/bin/sh");
+    let mut fails = Command::new(shelbi_core::platform::posix_shell());
     fails.args(["-c", "echo 'bad thing' >&2; exit 3"]);
     assert_eq!(run_bounded_for_test(fails, Duration::from_secs(5)).unwrap_err(), "bad thing");
-    let mut quiet = Command::new("/bin/sh");
+    let mut quiet = Command::new(shelbi_core::platform::posix_shell());
     quiet.args(["-c", "exit 4"]);
     assert_eq!(run_bounded_for_test(quiet, Duration::from_secs(5)).unwrap_err(), "exited with status 4");
-    let mut slow = Command::new("/bin/sh");
+    let mut slow = Command::new(shelbi_core::platform::posix_shell());
     slow.args(["-c", "sleep 5"]);
     assert!(run_bounded_for_test(slow, Duration::from_millis(100)).unwrap_err().starts_with("no answer"));
 }
@@ -515,4 +521,37 @@ fn locating_an_old_opencode_is_refused_with_the_upgrade() {
     assert_eq!(err, "OpenCode 1.19.6 isn't supported. Shelbi needs OpenCode 2.3 or later: run `opencode upgrade`.");
     let ok = Fake::new(&[]).exe("/x/opencode", "opencode v2.3.2");
     assert!(validate_located(Tool::Agent, "/x/opencode", None, Platform::Mac, &ok).is_ok());
+}
+
+#[test]
+fn windows_checks_the_posix_shell_and_has_no_homebrew_row() {
+    let probe = Fake::new(&["/g/cmd", "/g/bin", "/b"])
+        .exe("/g/cmd/git", "git version 2.47.1.windows.1")
+        .exe("/g/bin/sh", "")
+        .exe("/b/gh", "gh version 2.62.0")
+        .exe("/b/claude", "2.1.4 (Claude Code)");
+    let p = checked(Platform::Windows, &probe, &ToolPaths::default());
+    assert_eq!(p.tools(), [Tool::Git, Tool::PosixShell, Tool::GithubCli, Tool::Agent]);
+    assert_eq!(p.phase(), Phase::Ready);
+    let sh = found(&p, Tool::PosixShell);
+    assert_eq!((sh.binary, sh.version), (Binary::Sh, None), "a POSIX sh has no --version");
+
+    let no_sh = Fake::new(&["/g/cmd"]).exe("/g/cmd/git", "git version 2.47.1");
+    let p = checked(Platform::Windows, &no_sh, &ToolPaths::default());
+    assert!(p.missing().contains(&Tool::PosixShell));
+    assert_eq!(p.install_commands(Tool::PosixShell)[0].text, WINGET_GIT);
+    // Elsewhere `/bin/sh` is a given.
+    assert!(!Tool::PosixShell.applies(Platform::Mac) && !Tool::PosixShell.applies(Platform::Linux));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_finds_a_tool_by_its_runnable_extension() {
+    let probe = Fake::new(&["C:/Git/cmd", "C:/npm"])
+        .exe("C:/Git/cmd/git.exe", "git version 2.47.1")
+        .exe("C:/npm/claude.cmd", "2.1.4 (Claude Code)");
+    let git = check_tool(Tool::Git, &ToolPaths::default(), Platform::Windows, &probe, false);
+    assert!(matches!(git, RowState::Found(Found { binary: Binary::Git, .. })), "{git:?}");
+    let agent = check_tool(Tool::Agent, &ToolPaths::default(), Platform::Windows, &probe, false);
+    assert!(matches!(agent, RowState::Found(Found { binary: Binary::Claude, .. })), "{agent:?}");
 }

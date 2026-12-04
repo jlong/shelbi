@@ -9,13 +9,13 @@
 //! See `docs/removing-tmux/phase3-daemon.md` (Lifecycle).
 
 use std::collections::BTreeMap;
-use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 use crate::{hub_socket_path, probe_daemon_hello, DaemonProbe};
+use shelbi_core::platform::{self, LockKind};
 use shelbi_core::{Error, Result};
 
 /// How long [`ensure_daemon_running`] waits for a freshly spawned daemon to
@@ -82,17 +82,15 @@ pub fn daemon_lock_held() -> bool {
         Ok(f) => f,
         Err(_) => return false,
     };
-    // SAFETY: flock on a valid fd we own; no memory is dereferenced.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc == 0 {
-        // We acquired it, so no daemon holds it. Release before returning so we
-        // don't block the daemon we may be about to spawn.
-        // SAFETY: same fd, still open and owned.
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
-        false
-    } else {
+    match platform::try_lock_file(&file, LockKind::Exclusive) {
+        Ok(true) => {
+            // We acquired it, so no daemon holds it. Release before returning so
+            // we don't block the daemon we may be about to spawn.
+            let _ = platform::unlock_file(&file);
+            false
+        }
         // Any failure to acquire (EWOULDBLOCK and friends) means a live holder.
-        true
+        Ok(false) | Err(_) => true,
     }
 }
 
@@ -308,21 +306,9 @@ fn spawn_daemon_detached(launcher: &DaemonLauncher) -> std::io::Result<Child> {
         cmd.env_clear().envs(env);
     }
     // Detach into a new session so a quitting client's process-group kill (and
-    // the controlling terminal going away) never reaches the daemon.
-    // SAFETY: `setsid` is async-signal-safe and touches no shared state; the
-    // closure runs in the forked child before exec.
-    unsafe {
-        use std::os::unix::process::CommandExt;
-        cmd.pre_exec(|| {
-            if libc::setsid() == -1 {
-                // ESRCH/EPERM only when we're already a group leader, which a
-                // freshly forked child is not; ignore so the spawn still
-                // succeeds rather than failing the whole start.
-            }
-            Ok(())
-        });
-    }
-    cmd.spawn()
+    // the controlling terminal going away) never reaches the daemon (and, on
+    // Windows, out of the launcher's job object where the job allows it).
+    platform::spawn_detached(&mut cmd)
 }
 
 /// Block until the hub socket answers or `deadline` elapses. `child` is the
@@ -370,7 +356,7 @@ pub enum StopOutcome {
     /// is silent). Nothing was signalled.
     NotRunning,
     /// This root's recorded daemon `pid` was signalled and has exited.
-    Stopped { pid: libc::pid_t },
+    Stopped { pid: i32 },
     /// A daemon appears to be up, but this root's `shelbi.pid` doesn't identify
     /// a process that is safe to signal. Nothing was signalled; `reason` says
     /// why and what to fix.
@@ -381,7 +367,7 @@ pub enum StopOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StopDecision {
     Nothing,
-    Signal(libc::pid_t),
+    Signal(i32),
     Refuse(String),
 }
 
@@ -399,7 +385,7 @@ enum StopDecision {
 /// refused rather than guessed at.
 fn decide_stop(
     up: bool,
-    record: Option<(libc::pid_t, bool)>,
+    record: Option<(i32, bool)>,
     answering: Option<u32>,
     pid_file: &std::path::Path,
 ) -> StopDecision {
@@ -421,7 +407,7 @@ fn decide_stop(
         ));
     }
     if let Some(answering) = answering {
-        if answering as libc::pid_t != pid {
+        if i32::try_from(answering).ok() != Some(pid) {
             return StopDecision::Refuse(format!(
                 "the hub socket is answered by pid {answering}, but {} records pid {pid}; \
                  the socket env (SHELBI_HUB_SOCK) and the root disagree, refusing to signal either",
@@ -493,9 +479,10 @@ pub fn stop_daemon_with(on_draining: &mut dyn FnMut()) -> Result<StopOutcome> {
     let record = record.expect("decide_stop signals only a recorded pid");
     let still_there = || crate::recorded_daemon_is_same_process(&record);
 
-    // SAFETY: kill with a real signal to the pid this root recorded, verified
-    // above to still be that process; only affects that process.
-    unsafe { libc::kill(pid, libc::SIGTERM) };
+    // The pid this root recorded, verified above to still be that process.
+    // (On Windows a "signal" terminates it outright; there is no drain.)
+    let target = u32::try_from(pid).unwrap_or(0);
+    let _ = platform::send_signal(target, platform::signal::SIGTERM);
 
     let start = Instant::now();
     let mut last_answered = start;
@@ -512,7 +499,7 @@ pub fn stop_daemon_with(on_draining: &mut dyn FnMut()) -> Result<StopOutcome> {
             // The drain wedged. Escalate once so a restart isn't blocked
             // forever by a stuck daemon — re-checking identity first.
             if still_there() {
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+                let _ = platform::send_signal(target, platform::signal::SIGKILL);
             }
             break;
         }
@@ -530,12 +517,13 @@ pub fn stop_daemon_with(on_draining: &mut dyn FnMut()) -> Result<StopOutcome> {
 mod tests {
     use super::*;
     use crate::test_lock::LOCK;
-    use std::os::unix::net::UnixListener;
+    use shelbi_core::platform::ipc::UnixListener;
 
     /// Point `SHELBI_HUB_SOCK` at a short, unique path for a test, restoring it
     /// on drop. macOS caps Unix-socket paths at ~104 bytes, so the path stays
-    /// under `/tmp`. Callers hold [`LOCK`] for the guard's lifetime so the
-    /// process-wide env var isn't mutated under a parallel test.
+    /// under `/tmp` (the temp dir on Windows, which has no `/tmp`). Callers
+    /// hold [`LOCK`] for the guard's lifetime so the process-wide env var isn't
+    /// mutated under a parallel test.
     struct SockGuard {
         prev: Option<std::ffi::OsString>,
         path: PathBuf,
@@ -543,7 +531,11 @@ mod tests {
     impl SockGuard {
         fn new(tag: &str) -> Self {
             let prev = std::env::var_os("SHELBI_HUB_SOCK");
-            let path = PathBuf::from(format!("/tmp/shb-dl-{tag}-{}.sock", std::process::id()));
+            #[cfg(unix)]
+            let tmp = PathBuf::from("/tmp");
+            #[cfg(not(unix))]
+            let tmp = std::env::temp_dir();
+            let path = tmp.join(format!("shb-dl-{tag}-{}.sock", std::process::id()));
             let _ = std::fs::remove_file(&path);
             let mut lock = path.clone().into_os_string();
             lock.push(".lock");
@@ -590,12 +582,14 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap();
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        assert_eq!(rc, 0, "test must acquire the lock");
+        assert!(
+            platform::try_lock_file(&file, LockKind::Exclusive).unwrap(),
+            "test must acquire the lock"
+        );
         assert!(daemon_lock_held(), "a held lock must read as held");
 
         // Releasing it flips the answer back.
-        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        platform::unlock_file(&file).unwrap();
         assert!(!daemon_lock_held(), "released lock must read as free");
     }
 
@@ -698,6 +692,7 @@ mod tests {
         )
     }
 
+    #[cfg(unix)] // spawns a `#!/bin/sh` stub as the daemon exe
     #[test]
     fn a_daemon_that_dies_at_startup_fails_fast_with_its_stderr_kept() {
         let _l = LOCK.lock().unwrap();
@@ -718,6 +713,7 @@ mod tests {
             .contains("boom: bad config"));
     }
 
+    #[cfg(unix)] // spawns a `#!/bin/sh` stub as the daemon exe
     #[test]
     fn the_installed_launcher_runs_its_exe_with_the_daemon_arg() {
         let _l = LOCK.lock().unwrap();
@@ -779,6 +775,7 @@ mod tests {
         assert!(!ran.exists(), "the replaced launcher ran");
     }
 
+    #[cfg(unix)] // spawns a `#!/bin/sh` stub as the daemon exe
     #[test]
     fn a_process_that_is_not_the_cli_never_runs_itself_as_the_daemon() {
         let _l = LOCK.lock().unwrap();

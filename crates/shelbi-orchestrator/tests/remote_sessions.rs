@@ -14,11 +14,9 @@
 //! when either hop drops. No SSH, no real daemon, nothing of the real
 //! `~/.shelbi`.
 
-#![cfg(unix)]
-
 use std::io::{Read, Write};
 use std::net::Shutdown;
-use std::os::unix::net::{UnixListener, UnixStream};
+use shelbi_core::platform::ipc::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
@@ -114,7 +112,7 @@ impl Far {
             rows: 24,
             task: None,
             raw_output_log: false,
-            child_argv: vec!["/bin/sh".into(), "-c".into(), script.into()],
+            child_argv: vec![shelbi_core::platform::posix_shell().to_string_lossy().into_owned(), "-c".into(), script.into()],
             manage_daemon: false,
         };
         std::thread::spawn(move || {
@@ -579,7 +577,8 @@ fn the_orchestrator_title_comes_over_the_link() {
     link.connect(&|| Ok(())).unwrap();
     assert_eq!(project.orchestrator_title(), None, "no orchestrator yet");
     far.start("demo/orch", "printf '\\033]0;shelbi:waiting\\007'; exec cat");
-    let title = until("the far title", || project.orchestrator_title());
+    // Windows' ConPTY titles the console with the program's path first.
+    let title = until("the far title", || project.orchestrator_title().filter(|t| t == "shelbi:waiting"));
     assert_eq!(title, "shelbi:waiting");
 
     far.drop_channels();
@@ -652,7 +651,7 @@ fn edit_starts_a_far_editor_session_the_window_attaches_to_by_name() {
                     task: None,
                     raw_output_log: false,
                     child_argv: vec![
-                        "/bin/sh".into(),
+                        shelbi_core::platform::posix_shell().to_string_lossy().into_owned(),
                         "-c".into(),
                         "printf 'editing %s\\n' \"$1\"; exec cat".into(),
                         "edit".into(),
@@ -854,6 +853,7 @@ fn two_hop_far() -> (Far, Seam) {
 /// Start a real session named `name` on the third machine: started as
 /// [`Far::start`] does, then moved into the third machine's own sessions
 /// directory, so the far host's session list never shows it.
+#[cfg(unix)]
 fn start_on_third(far: &mut Far, seam: &Seam, name: &str, script: &str) {
     far.start(name, script);
     let sock = far.sockets.pop().unwrap();
@@ -865,6 +865,7 @@ fn start_on_third(far: &mut Far, seam: &Seam, name: &str, script: &str) {
 
 /// Reconnect `target` as a pane does after its stream ended, collecting the
 /// shared notice for each attempt, until it attaches.
+#[cfg(unix)]
 fn reconnect(connector: &dyn Connector, target: &SessionRef) -> (Connected, Vec<String>) {
     let policy = ReconnectPolicy {
         first_backoff: Duration::from_millis(20),
@@ -889,6 +890,8 @@ fn reconnect(connector: &dyn Connector, target: &SessionRef) -> (Connected, Vec<
     }
 }
 
+// Moves a live session's directory, which Windows refuses while its files are open.
+#[cfg(unix)]
 #[test]
 fn a_workspace_on_another_far_machine_streams_through_the_far_side() {
     let (mut far, seam) = two_hop_far();
@@ -917,6 +920,8 @@ fn a_workspace_on_another_far_machine_streams_through_the_far_side() {
     assert_eq!(seam.0.opens.load(Ordering::SeqCst), 1);
 }
 
+// Moves a live session's directory, which Windows refuses while its files are open.
+#[cfg(unix)]
 #[test]
 fn a_two_hop_pane_reconnects_when_the_far_side_s_hop_drops() {
     let (mut far, seam) = two_hop_far();
@@ -955,6 +960,8 @@ fn a_two_hop_pane_reconnects_when_the_far_side_s_hop_drops() {
     assert_eq!(link.opens(), 1, "this machine's channel never dropped");
 }
 
+// Moves a live session's directory, which Windows refuses while its files are open.
+#[cfg(unix)]
 #[test]
 fn a_two_hop_pane_reconnects_when_this_machine_s_hop_drops() {
     let (mut far, seam) = two_hop_far();

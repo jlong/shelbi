@@ -1,24 +1,13 @@
 //! Signalling a child started as its own process group leader
-//! (`Command::process_group(0)`), so a probe that spawns helpers stops them
-//! all.
+//! (`Command::process_group(0)`, or [`crate::platform::new_process_group`]),
+//! so a probe that spawns helpers stops them all.
+
+use crate::platform::{self, signal};
 
 /// Ask the group `pgid` leads to stop (`SIGTERM`), or make it (`SIGKILL`)
-/// when `force`. Errors (the group is already gone) are ignored. A no-op
-/// off Unix.
+/// when `force`. Errors (the group is already gone) are ignored. On Windows
+/// both terminate the whole process tree.
 pub fn signal_process_group(pgid: u32, force: bool) {
-    #[cfg(unix)]
-    {
-        let Ok(pgid) = i32::try_from(pgid) else { return };
-        if pgid <= 1 {
-            return;
-        }
-        let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
-        // SAFETY: kill(2) with a negative pid signals that process group;
-        // it reads no memory of ours.
-        unsafe {
-            libc::kill(-pgid, signal);
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = (pgid, force);
+    let sig = if force { signal::SIGKILL } else { signal::SIGTERM };
+    let _ = platform::signal_group(pgid, sig);
 }

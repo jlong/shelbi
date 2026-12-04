@@ -6,6 +6,7 @@
 //! stub keeps the issue's title and raw body in files, so a test can read what
 //! a save really wrote, metadata block included, and a later read sees it.
 
+// Unix only: the editor and `gh` are `#!/bin/sh` stub executables run by path.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -79,7 +80,7 @@ struct Home {
 impl Home {
     fn new(tag: &str, github: bool) -> Self {
         let pid = std::process::id();
-        let path = PathBuf::from(format!("/tmp/shb-edit-{tag}-{pid}"));
+        let path = tmp_dir().join(format!("shb-edit-{tag}-{pid}"));
         let _ = std::fs::remove_dir_all(&path);
         for dir in ["projects/p/tasks", "bin", "gh", "tmp"] {
             std::fs::create_dir_all(path.join(dir)).unwrap();
@@ -109,8 +110,8 @@ impl Home {
         std::fs::write(path.join("gh/title"), "Title\n").unwrap();
         std::fs::write(path.join("gh/body"), META_BODY).unwrap();
 
-        let hub = PathBuf::from(format!("/tmp/shb-edit-{tag}-{pid}-h.sock"));
-        let control = PathBuf::from(format!("/tmp/shb-edit-{tag}-{pid}-c.sock"));
+        let hub = tmp_dir().join(format!("shb-edit-{tag}-{pid}-h.sock"));
+        let control = tmp_dir().join(format!("shb-edit-{tag}-{pid}-c.sock"));
         let _ = std::fs::remove_file(&hub);
         let _ = std::fs::remove_file(&control);
         let mut home = Self {
@@ -505,3 +506,6 @@ fn stdin_is_the_body_when_asked_for() {
     assert!(task.contains("file dash"), "{task}");
     assert!(task.trim_end().ends_with("more"), "{task}");
 }
+
+mod common;
+use common::tmp_dir;

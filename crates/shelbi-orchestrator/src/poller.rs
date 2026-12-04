@@ -7711,8 +7711,9 @@ Intro prose.
         assert!(line.contains(" state=serving "), "line: {line}");
         // The slot's agent session name + worktree path shelbi already knows internally.
         assert!(line.contains(" session=demo/ws/alpha "), "line: {line}");
+        let wt_tail = std::path::Path::new(".shelbi").join("wt").join("alpha");
         assert!(
-            line.contains(" worktree=") && line.contains("/.shelbi/wt/alpha "),
+            line.contains(" worktree=") && line.contains(&format!("{}{} ", std::path::MAIN_SEPARATOR, wt_tail.display())),
             "line: {line}"
         );
         assert!(line.contains(" port=4310 "), "line: {line}");
@@ -8750,6 +8751,8 @@ Auto mode works better when it knows your environment. Takes about a minute.
         ));
     }
 
+    // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
+    #[cfg(unix)]
     #[test]
     fn limit_resume_schedules_once_then_attempts_at_due_with_backoff() {
         // The observed incident: alpha stalled at 02:28 UTC on a banner whose
@@ -8890,6 +8893,8 @@ Auto mode works better when it knows your environment. Takes about a minute.
         );
     }
 
+    // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
+    #[cfg(unix)]
     #[test]
     fn limit_resume_restart_rebuilds_due_from_persisted_stall_time() {
         let stalled_at = Utc.with_ymd_and_hms(2026, 7, 11, 2, 28, 0).unwrap();
@@ -8915,6 +8920,8 @@ Auto mode works better when it knows your environment. Takes about a minute.
         );
     }
 
+    // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
+    #[cfg(unix)]
     #[test]
     fn limit_resume_fresh_banner_restarts_the_cycle() {
         // Worker resumed, worked, and hit the NEXT window: the new banner
@@ -9733,7 +9740,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
         };
         std::fs::write(dir.join("meta.json"), meta.to_json().unwrap()).unwrap();
         let lock = shelbi_session::lock::SessionLock::acquire(&dir.join("lock")).unwrap();
-        let listener = std::os::unix::net::UnixListener::bind(dir.join("sock")).unwrap();
+        let listener = shelbi_core::platform::ipc::UnixListener::bind(dir.join("sock")).unwrap();
         let (killed, kills) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let hello = shelbi_proto::Frame::Hello(shelbi_proto::Hello {
@@ -10627,7 +10634,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
     #[test]
     fn poll_tick_preserves_markers_and_task_on_daemon_version_mismatch() {
         use std::io::{Read, Write};
-        use std::os::unix::net::UnixListener;
+        use shelbi_core::platform::ipc::UnixListener;
 
         let _g = crate::test_lock::acquire();
         let nonce = std::time::SystemTime::now()
@@ -11047,7 +11054,7 @@ transitions:
   - {{ from: adversarial-review, to: in-progress }}
   - {{ from: review,             to: done, actions: [merge, delete_branch] }}
 "#,
-                sentinel = sentinel.display(),
+                sentinel = crate::test_lock::sh_path(&sentinel),
             ),
         )
         .unwrap();
@@ -11332,6 +11339,8 @@ transitions:
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    // Makes the write fail with Unix directory modes.
+    #[cfg(unix)]
     #[test]
     fn transition_marker_defers_a_failed_move_and_logs_it_once() {
         // The read succeeds but the write doesn't. The marker has always been
@@ -12737,7 +12746,7 @@ transitions:
         );
         std::fs::write(
             home.join(".profile"),
-            format!("export PATH=\"{}:$PATH\"\n", bin.display()),
+            format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
         )
         .unwrap();
         let prev_home = std::env::var_os("HOME");
@@ -12829,7 +12838,7 @@ transitions:
         );
         std::fs::write(
             home.join(".profile"),
-            format!("export PATH=\"{}:$PATH\"\n", bin.display()),
+            format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
         )
         .unwrap();
         let prev_home = std::env::var_os("HOME");
@@ -14661,12 +14670,12 @@ transitions:
                 rows: spec.rows,
                 task: None,
                 raw_output_log: false,
-                child_argv: vec!["/bin/sh".into(), "-c".into(), line],
+                child_argv: vec![crate::local_posix_sh().into(), "-c".into(), line],
                 manage_daemon: false,
             };
             std::thread::spawn(move || shelbi_session::run(args));
             let deadline = Instant::now() + Duration::from_secs(10);
-            while std::os::unix::net::UnixStream::connect(&sock).is_err() {
+            while shelbi_core::platform::ipc::UnixStream::connect(&sock).is_err() {
                 if Instant::now() >= deadline {
                     return Err(shelbi_core::Error::Other("stub session never accepted".into()));
                 }
@@ -14677,7 +14686,7 @@ transitions:
 
         fn open_relay(&self, _host: &Host, _bin: &str) -> shelbi_core::Result<crate::remote_session::RelayHandle> {
             let root = shelbi_state::sessions_dir()?;
-            let (hub, relay) = std::os::unix::net::UnixStream::pair()?;
+            let (hub, relay) = shelbi_core::platform::ipc::UnixStream::pair()?;
             let relay_read = relay.try_clone()?;
             let server = std::thread::spawn(move || {
                 let _ = shelbi_client::serve_relay(Box::new(relay_read), Box::new(relay), &root);
@@ -14777,7 +14786,7 @@ transitions:
     impl Drop for RemoteReapFixture {
         fn drop(&mut self) {
             let name = crate::session_process_backend::session_name(&self.addr);
-            let _ = crate::remote_session::signal(&self.host, &name, Some(libc::SIGKILL));
+            let _ = crate::remote_session::signal(&self.host, &name, Some(shelbi_core::platform::signal::SIGKILL));
             crate::remote_session::set_test_seam(None);
             match &self.prior_home {
                 Some(v) => std::env::set_var("SHELBI_HOME", v),
@@ -14934,6 +14943,8 @@ transitions:
     /// A remote kill that does not take (the agent ignores SIGTERM) must log a
     /// distinct failure — never a `pane_alive=false` death — and back off rather
     /// than retrying (and re-logging) every pass.
+    // Needs an agent that survives SIGTERM; on Windows every signal terminates.
+    #[cfg(unix)]
     #[test]
     fn orphan_reaper_logs_a_failed_remote_reap_once_and_backs_off() {
         let _g = crate::test_lock::acquire();

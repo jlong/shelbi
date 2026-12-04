@@ -452,20 +452,11 @@ mod imp {
         mut cmd: Command,
         settle: Duration,
     ) -> std::result::Result<(), String> {
-        use std::os::unix::process::CommandExt;
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // SAFETY: `setsid` is async-signal-safe and touches no shared state; the
-        // closure runs in the forked child before exec. A failure only means it
-        // is already a group leader, which is fine.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-        let mut child = cmd.spawn().map_err(|e| format!("spawn failed: {e}"))?;
+        // Its own session (setsid; a detached process group on Windows).
+        let mut child = shelbi_core::platform::spawn_detached(&mut cmd).map_err(|e| format!("spawn failed: {e}"))?;
         let deadline = Instant::now() + settle;
         while Instant::now() < deadline {
             if let Ok(Some(status)) = child.try_wait() {
@@ -549,9 +540,13 @@ mod imp {
         let interval = duration_from_env_ms(CHECK_INTERVAL_ENV, CHECK_INTERVAL);
         let fixture = test_probe_file();
         // SAFETY: getuid() is a thread-safe POSIX call with no inputs.
-        let uid = unsafe { libc::getuid() };
+        #[cfg(unix)]
+        let uid = Some(unsafe { libc::getuid() });
+        // Only macOS has a GUI bootstrap domain to relaunch into.
+        #[cfg(not(unix))]
+        let uid: Option<u32> = None;
         let recovery = RealSessionRecovery {
-            uid: fixture.is_none().then_some(uid),
+            uid: uid.filter(|_| fixture.is_none()),
         };
         let probe = match fixture {
             Some(path) => LiveProbe::Fixture(path),
@@ -561,7 +556,7 @@ mod imp {
             let stop = stop.clone();
             Box::new(move || {
                 stop.store(true, Ordering::SeqCst);
-                let _ = std::os::unix::net::UnixStream::connect(&sock);
+                let _ = shelbi_core::platform::ipc::UnixStream::connect(&sock);
             })
         };
         // Synchronous, so a predecessor's marker has closed the spawn gate before
@@ -991,13 +986,11 @@ mod tests {
 
     #[test]
     fn a_successor_that_dies_at_launch_fails_the_launch() {
-        let mut dies = Command::new("sh");
-        dies.args(["-c", "exit 3"]);
+        let dies = shelbi_core::platform::sh_command("exit 3");
         let err = launch_detached(dies, Duration::from_secs(10)).unwrap_err();
         assert!(err.contains("exited at launch"), "{err}");
 
-        let mut waits = Command::new("sleep");
-        waits.arg("1");
+        let waits = shelbi_core::platform::sh_command("sleep 1");
         launch_detached(waits, Duration::from_millis(100)).expect("still running is a launch");
 
         let err = launch_detached(Command::new("/nonexistent/shelbi"), Duration::ZERO).unwrap_err();

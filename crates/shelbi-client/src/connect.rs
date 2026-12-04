@@ -23,11 +23,12 @@
 //! the connection.
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use shelbi_core::platform::ipc::UnixStream;
 
 use shelbi_proto::{
     capability, ClientColors, ExtFrame, Frame, Hello, Info, Input, Kill, Resize, SetMeta, Snapshot,
@@ -142,7 +143,7 @@ impl Connection {
         capabilities: &[&str],
         handshake_timeout: Duration,
     ) -> Result<(Self, SessionEvents), ClientError> {
-        let stream = UnixStream::connect(sock)?;
+        let stream = crate::transport::connect_local(sock)?;
         Self::connect_with_timeout(
             Box::new(LocalTransport(stream)),
             colors,
@@ -450,8 +451,8 @@ fn read_session_hello<R: Read + ?Sized>(stream: &mut R) -> Result<(Vec<String>, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shelbi_core::platform::ipc::UnixListener;
     use shelbi_proto::capability;
-    use std::os::unix::net::UnixListener;
     use std::time::Instant;
 
     /// A session socket that *accepts* the connection but never sends its hello
@@ -481,9 +482,12 @@ mod tests {
             Err(other) => panic!("expected HandshakeTimeout, got {other:?}"),
             Ok(_) => panic!("a silent session must not complete the connect"),
         }
-        // It gave up near the deadline, not instantly and not forever.
+        // It gave up near the deadline, not instantly and not forever. Windows'
+        // socket receive timeout runs on the ~15 ms system tick and can fire a
+        // tick early.
+        let slack = if cfg!(windows) { Duration::from_millis(20) } else { Duration::ZERO };
         assert!(
-            elapsed >= timeout && elapsed < Duration::from_secs(1),
+            elapsed + slack >= timeout && elapsed < Duration::from_secs(1),
             "the connect should end right after the bound (took {elapsed:?})",
         );
         let _ = accepted.join();

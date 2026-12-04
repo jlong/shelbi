@@ -15,8 +15,6 @@
 //! The scanning root is passed in rather than resolved here, so the crate needs
 //! no dependency on `shelbi-state`; a caller passes `shelbi_state::sessions_dir()`.
 
-use std::os::unix::fs::FileTypeExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -78,6 +76,8 @@ pub enum SocketReachability {
 /// momentarily busy machine is never falsely reaped.
 pub const HELLO_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+use shelbi_core::platform::is_socket_file;
+
 /// Probe whether the session socket at `sock` is accepting connections, without
 /// performing the (blocking) hello handshake — a bare connect is enough to tell
 /// a live listener (connect succeeds) from a zombie (connect refused) from a
@@ -95,10 +95,10 @@ pub fn probe_socket(sock: &Path) -> SocketReachability {
         // A path that exists but is not a socket is not ours to judge: connecting
         // to a regular file has platform-dependent errors, so never read it as a
         // refusing listener.
-        Ok(m) if !m.file_type().is_socket() => return SocketReachability::Unknown,
+        Ok(m) if !is_socket_file(&m) => return SocketReachability::Unknown,
         Ok(_) => {}
     }
-    match UnixStream::connect(sock) {
+    match crate::transport::connect_local(sock) {
         Ok(_) => SocketReachability::Reachable,
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => SocketReachability::Refusing,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => SocketReachability::NotBound,
@@ -131,10 +131,10 @@ pub fn probe_reachable(sock: &Path) -> SocketReachability {
     match std::fs::symlink_metadata(sock) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return SocketReachability::NotBound,
         Err(_) => return SocketReachability::Unknown,
-        Ok(m) if !m.file_type().is_socket() => return SocketReachability::Unknown,
+        Ok(m) if !is_socket_file(&m) => return SocketReachability::Unknown,
         Ok(_) => {}
     }
-    let stream = match UnixStream::connect(sock) {
+    let stream = match crate::transport::connect_local(sock) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
             return SocketReachability::Refusing
@@ -490,9 +490,9 @@ pub fn zombies_to_reap<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shelbi_core::platform::ipc::{UnixListener, UnixStream};
     use shelbi_proto::{Frame, Hello};
     use std::io::{Read, Write};
-    use std::os::unix::net::{UnixListener, UnixStream};
 
     /// A stand-in session socket that *answers the hello* — binds `sock` and,
     /// from a detached accept loop, serves every connection the way a real

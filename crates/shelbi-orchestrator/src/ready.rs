@@ -1878,6 +1878,8 @@ Auto mode works better when it knows your environment. Takes about a minute.
         assert_eq!(parse_wall_time(""), None);
     }
 
+    // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
+    #[cfg(unix)]
     #[test]
     fn next_reset_instant_schedules_the_occurrence_after_the_stall_reference() {
         use chrono::{TimeZone, Utc};
@@ -1897,6 +1899,8 @@ Auto mode works better when it knows your environment. Takes about a minute.
         );
     }
 
+    // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
+    #[cfg(unix)]
     #[test]
     fn next_reset_instant_restart_recovery_uses_the_original_stall_reference() {
         use chrono::{TimeZone, Utc};
@@ -1936,6 +1940,8 @@ Auto mode works better when it knows your environment. Takes about a minute.
         assert_eq!(next_reset_instant("7:20am", reference, false), None);
     }
 
+    // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
+    #[cfg(unix)]
     #[test]
     fn next_reset_instant_reads_named_zones_from_the_system() {
         use chrono::{TimeZone, Utc};
@@ -1982,6 +1988,8 @@ Auto mode works better when it knows your environment. Takes about a minute.
         }
     }
 
+    // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
+    #[cfg(unix)]
     #[test]
     fn next_reset_instant_chooses_the_later_fall_back_occurrence() {
         use chrono::{TimeZone, Utc};
