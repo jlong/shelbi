@@ -141,6 +141,7 @@ EXAMPLES
   shelbi docs ls Plans --stats         Its documents with line, word and size counts
   shelbi docs ls Plans/docs.md         A document's headings
   shelbi docs ls Plans/docs.md --stats Headings with counts")]
+    #[command(alias = "list")]
     Ls {
         /// A folder, or a document (`.md`) for its headings.
         path: Option<String>,
@@ -274,12 +275,14 @@ EXAMPLES
   shelbi docs mv Plans/old.md Plans/new.md       Rename a document
   shelbi docs mv Plans/doc.md Archive/           Move it into another folder
   shelbi docs mv Design \"Design System\"          Rename a folder")]
+    #[command(alias = "move")]
     Mv { source: String, destination: String },
     /// Copy a document or folder.
     #[command(after_help = "\
 EXAMPLES
   shelbi docs cp Plans/template.md Plans/new.md
   shelbi docs cp Plans Archive/plans-2026")]
+    #[command(alias = "copy")]
     Cp { source: String, destination: String },
     /// Remove a document or folder, or one section of a document.
     #[command(after_help = "\
@@ -290,6 +293,7 @@ EXAMPLES
   shelbi docs rm Plans/old.md                          A document
   shelbi docs rm Archive                               A folder
   shelbi docs rm Plans/docs.md --section \"## Q2\"       One section")]
+    #[command(alias = "remove")]
     Rm {
         path: String,
         #[command(flatten)]
@@ -1977,6 +1981,30 @@ mod tests {
         // The old name is still a `shelbi docs` command line.
         assert!(is_docs_invocation(os(&["wiki", "read"])));
         assert!(is_docs_invocation(os(&["-p", "demo", "wiki", "--bogus"])));
+    }
+
+    /// Agents guess the verbs every other Shelbi noun uses (`issue list`,
+    /// `job list`): each parses to the same command as its short name, and
+    /// stays out of the help.
+    #[test]
+    fn long_verbs_are_hidden_aliases_of_the_short_ones() {
+        let pairs: [(&[&str], &[&str]); 5] = [
+            (&["list"], &["ls"]),
+            (&["list", "Plans", "--stats"], &["ls", "Plans", "--stats"]),
+            (&["remove", "Plans/a.md", "--section", "## Q2"], &["rm", "Plans/a.md", "--section", "## Q2"]),
+            (&["move", "Plans/a.md", "Archive/"], &["mv", "Plans/a.md", "Archive/"]),
+            (&["copy", "Plans", "Archive/plans"], &["cp", "Plans", "Archive/plans"]),
+        ];
+        for (long, short) in pairs {
+            assert_eq!(format!("{:?}", parse(long)), format!("{:?}", parse(short)), "{long:?}");
+        }
+        let cmd = Harness::command();
+        for (short, long) in [("ls", "list"), ("rm", "remove"), ("mv", "move"), ("cp", "copy")] {
+            let sub = cmd.find_subcommand(short).unwrap();
+            assert_eq!(sub.get_all_aliases().collect::<Vec<_>>(), [long]);
+            assert_eq!(sub.get_visible_aliases().count(), 0, "`{long}` shows in the help");
+            assert!(!HELP_TEMPLATE.contains(&format!("  {long} ")), "`{long}` is in the grouped help");
+        }
     }
 
     /// Every subcommand is in the grouped overview and has examples.
