@@ -4045,6 +4045,11 @@ impl ShelbiWindow {
     /// Open what a sidebar row opens, selecting it: what it opens takes the
     /// selection from there (a review still loading keeps it on its row).
     fn activate_target(&mut self, target: SidebarTarget, window: &mut Window, cx: &mut Context<Self>) {
+        if let SidebarTarget::Workspace(workspace) = &target {
+            if self.refuse_unreachable_open(workspace, cx) {
+                return;
+            }
+        }
         self.select_row(target.clone(), cx);
         match target {
             SidebarTarget::View(view) => self.run(CommandKind::ShowView(view), window, cx),
@@ -4058,6 +4063,18 @@ impl ShelbiWindow {
             }
             SidebarTarget::Machine(name) => self.toggle_machine(name, cx),
         }
+    }
+
+    /// While the daemon is unreachable a workspace can't be opened (its
+    /// session is the daemon's): say so in a toast, rather than open nothing.
+    /// Whether it refused.
+    fn refuse_unreachable_open(&mut self, workspace: &str, cx: &mut Context<Self>) -> bool {
+        if self.link != Some(DaemonLink::Polling) {
+            return false;
+        }
+        let note = shelbi_app::daemon_link::unreachable_open_note(workspace);
+        self.show_toast(Some(shelbi_app::toast::Toast::error(note)), cx);
+        true
     }
 
     /// A click opened a workspace or review row: what it opened hands the
@@ -4122,6 +4139,12 @@ impl ShelbiWindow {
             self.banner = Some(reason.into());
             cx.notify();
             return;
+        }
+        // The palette's workspace entries, like the sidebar's rows.
+        if let CommandKind::FocusWorkspace { workspace } = &kind {
+            if self.refuse_unreachable_open(workspace, cx) {
+                return;
+            }
         }
         #[cfg(any(test, feature = "visual-check"))]
         if let Some(tap) = &self.tap {
