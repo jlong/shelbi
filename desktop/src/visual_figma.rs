@@ -6128,7 +6128,8 @@ impl Run {
     /// "Timeline" frame draws the strip of ticks down the page's edge):
     /// `changelog-empty` before any entry, then `changelog` once the
     /// fixture's entries land (live, on the view's own refresh),
-    /// `state-changelog-search` with a query typed, and
+    /// `state-changelog-search` with a query typed (a release newer than
+    /// both matches heads the strip, its name whole at the strip's top), and
     /// `state-changelog-next` after J twice (K brings it back). The project
     /// has a `releases:` block over a repository tagged between the
     /// fixture's entries, so the strip draws a release tick between them.
@@ -6260,6 +6261,14 @@ impl Run {
         self.settle(handle);
         let matched = page.read_with(&self.cx, |v, _| v.model().match_count());
         self.expect("changelog: the search narrows to two entries", matched == 2);
+        // Three releases are newer than both matches, so one heads the
+        // strip: its name, centered on the first tick, reaches above the
+        // ticks' clip and still draws whole.
+        let first = page.read_with(&self.cx, |v, _| v.first_release_name());
+        self.expect(
+            "changelog: a release at the strip's top draws its name whole",
+            first == Some((true, true)),
+        );
         self.save(handle, "state-changelog-search");
 
         let handle = self.open();
