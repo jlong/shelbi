@@ -21,7 +21,9 @@
 //! [`ChangelogModel::strip`] over every match). The desktop draws it as a
 //! strip of ticks pinned to the page's edge, a minimap of the whole list
 //! that slides in step with the reader ([`strip_offset`], [`strip_progress`],
-//! [`strip_end`]).
+//! [`strip_end`]). Its ticks grow toward the pointer ([`strip_pull`]), a
+//! click on one goes to its entry ([`strip_target`]), and the wheel over it
+//! scrolls the strip itself ([`strip_scrolled`]).
 //!
 //! Storage, the link syntax and search live in [`shelbi_state::changelog`];
 //! this module is the view over them.
@@ -445,6 +447,40 @@ pub fn strip_current(slots: &[StripSlot<'_>], current: usize) -> Option<usize> {
 /// progress does 1.
 pub fn strip_offset(length: f32, room: f32, progress: f32) -> f32 {
     (length - room).max(0.0) * progress.clamp(0.0, 1.0)
+}
+
+/// How far the pointer's pull on the strip's ticks reaches: a tick this far
+/// from it, or farther, is at rest.
+pub const STRIP_REACH: f32 = 100.0;
+
+/// How much a tick `distance` from the pointer grows toward it, from 1 (the
+/// pointer on the tick's end) down to 0 at [`STRIP_REACH`] and past it:
+/// `cos²(π/2 · d / reach)`, which leaves the nearest ticks nearly full and
+/// eases out to nothing, with no kink at either end.
+pub fn strip_pull(distance: f32) -> f32 {
+    // A NaN distance pulls nothing, as a far one.
+    if distance.is_nan() || distance >= STRIP_REACH {
+        return 0.0;
+    }
+    let c = (std::f32::consts::FRAC_PI_2 * distance.max(0.0) / STRIP_REACH).cos();
+    c * c
+}
+
+/// The entry a click on slot `k` goes to, by its position among the
+/// matches: an entry's own, or for a release the first entry under it (the
+/// newest made before it).
+pub fn strip_target(slots: &[StripSlot<'_>], k: usize) -> Option<usize> {
+    slots.get(k..)?.iter().find_map(|s| match s {
+        StripSlot::Entry { ix, .. } => Some(*ix),
+        StripSlot::Release(_) => None,
+    })
+}
+
+/// The strip's offset after the wheel moves it by `delta` (positive toward
+/// its end) from `offset`: kept between its start (0) and where its last
+/// slot reaches the bottom of the `room` (none when its `length` fits).
+pub fn strip_scrolled(offset: f32, delta: f32, length: f32, room: f32) -> f32 {
+    (offset + delta).clamp(0.0, (length - room).max(0.0))
 }
 
 /// The reader's progress through the list: 0 at its top, 1 from the moment
@@ -1189,6 +1225,80 @@ mod tests {
         let end = strip_end(40, 600.0, |_| 120.0);
         assert_eq!(strip_offset(1000.0, 600.0, strip_progress(end, end)), 400.0);
         assert_eq!(strip_offset(1000.0, 600.0, strip_progress(end / 2.0, end)), 200.0);
+    }
+
+    #[test]
+    fn a_ticks_pull_falls_off_smoothly_to_nothing_at_its_reach() {
+        // On the tick: full; at and past the reach: none.
+        assert_eq!(strip_pull(0.0), 1.0);
+        assert_eq!(strip_pull(STRIP_REACH), 0.0);
+        assert_eq!(strip_pull(STRIP_REACH + 40.0), 0.0);
+        assert_eq!(strip_pull(f32::INFINITY), 0.0);
+        assert_eq!(strip_pull(f32::NAN), 0.0);
+        // Halfway: cos²(π/4), a half.
+        assert!((strip_pull(STRIP_REACH / 2.0) - 0.5).abs() < 1e-6);
+        // A quarter of the way: most of it still (not a straight ramp's
+        // three quarters, nor a cliff).
+        let quarter = strip_pull(STRIP_REACH / 4.0);
+        assert!((quarter - 0.853_553_4).abs() < 1e-5, "{quarter}");
+        // It only ever falls, and flattens out at both ends.
+        let mut last = 1.0;
+        for d in 1..=100 {
+            let p = strip_pull(d as f32);
+            assert!(p <= last, "{d}: {p} > {last}");
+            last = p;
+        }
+        assert!(1.0 - strip_pull(1.0) < 1e-3, "flat at the tick");
+        assert!(strip_pull(STRIP_REACH - 1.0) < 1e-3, "flat at the reach");
+    }
+
+    #[test]
+    fn a_click_on_a_slot_goes_to_its_entry_or_the_one_under_its_release() {
+        let mut m = ChangelogModel::new();
+        let entries = vec![dated("new", "2026-11-20T10:00:00Z"), dated("mid", "2026-11-18T10:00:00Z"), dated("old", "2026-11-10T10:00:00Z")];
+        let mut d = data(entries);
+        // Two releases between "new" and "mid", one between "mid" and "old".
+        d.releases = vec![
+            release("v3", "2026-11-19T12:00:00Z"),
+            release("v2", "2026-11-19T10:00:00Z"),
+            release("v1", "2026-11-12T10:00:00Z"),
+        ];
+        m.set_data(d);
+        let strip = m.strip();
+        // new, v3, v2, mid, v1, old
+        assert_eq!(strip.len(), 6);
+        assert_eq!(strip_target(&strip, 0), Some(0));
+        assert_eq!(strip_target(&strip, 1), Some(1), "a release: the entry under it");
+        assert_eq!(strip_target(&strip, 2), Some(1));
+        assert_eq!(strip_target(&strip, 3), Some(1));
+        assert_eq!(strip_target(&strip, 4), Some(2));
+        assert_eq!(strip_target(&strip, 5), Some(2), "the last tick");
+        assert_eq!(strip_target(&strip, 6), None);
+        assert_eq!(strip_target(&[], 0), None);
+        // Past the first page: the position among the matches, whether or
+        // not its page is shown.
+        let many: Vec<ChangelogEntryView> =
+            (0..PAGE_SIZE + 3).map(|i| view(&format!("e{i}"), "t", "", vec![])).collect();
+        let mut m = ChangelogModel::new();
+        m.set_data(data(many));
+        let strip = m.strip();
+        assert_eq!(strip_target(&strip, PAGE_SIZE + 2), Some(PAGE_SIZE + 2));
+        assert!(m.visible().count() < PAGE_SIZE + 3);
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_strip_within_its_overflow() {
+        // 600 tall in a 400 room: 200 to scroll.
+        assert_eq!(strip_scrolled(0.0, 50.0, 600.0, 400.0), 50.0);
+        assert_eq!(strip_scrolled(50.0, -20.0, 600.0, 400.0), 30.0);
+        assert_eq!(strip_scrolled(10.0, -50.0, 600.0, 400.0), 0.0, "not above its start");
+        assert_eq!(strip_scrolled(180.0, 50.0, 600.0, 400.0), 200.0, "not past its end");
+        assert_eq!(strip_scrolled(200.0, 1.0, 600.0, 400.0), 200.0);
+        // A strip that fits doesn't move.
+        assert_eq!(strip_scrolled(0.0, 50.0, 300.0, 400.0), 0.0);
+        assert_eq!(strip_scrolled(0.0, -50.0, 300.0, 400.0), 0.0);
+        // A room that shrank under a held offset pulls it back in.
+        assert_eq!(strip_scrolled(250.0, 0.0, 600.0, 400.0), 200.0);
     }
 
     #[test]

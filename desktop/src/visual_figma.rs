@@ -6134,7 +6134,9 @@ impl Run {
     /// fixture's entries, so the strip draws a release tick between them.
     /// `state-changelog-strip` adds a long run of older entries, more
     /// ticks than the strip has room for, and reads partway down them, so
-    /// the strip has slid up in step. `SHELBI_VISUAL_ONLY=changelog`
+    /// the strip has slid up in step, and `state-changelog-strip-hover`
+    /// the same with the pointer by the strip, its ticks grown toward it.
+    /// `SHELBI_VISUAL_ONLY=changelog`
     /// renders just these.
     fn changelog(&mut self) {
         let dir = shelbi_state::changelog::changelog_dir(PROJECT).expect("the changelog directory");
@@ -6329,6 +6331,15 @@ impl Run {
             .unwrap();
         self.settle(handle);
         self.capture(handle, "state-changelog-strip");
+        // The pointer by the strip: the ticks near it grow toward it, a
+        // release's name riding out with its tick.
+        let at = page.read_with(&self.cx, |v, _| v.strip_hover_point());
+        self.expect("changelog: the strip is drawn to point at", at.is_some());
+        if let Some(at) = at {
+            self.cx.simulate_mouse_move(handle.into(), at, None, gpui::Modifiers::none());
+            self.settle(handle);
+            self.capture(handle, "state-changelog-strip-hover");
+        }
         for path in extra {
             let _ = std::fs::remove_file(path);
         }

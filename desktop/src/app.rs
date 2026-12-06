@@ -5446,7 +5446,13 @@ impl ShelbiWindow {
             return changelog.clone();
         }
         let project = self.project_handle.clone();
-        let changelog = cx.new(|cx| ChangelogView::new(&project, cx));
+        let (clock, reduce_motion) = (self.clock.clone(), self.reduce_motion.clone());
+        let changelog = cx.new(|cx| {
+            let mut changelog = ChangelogView::new(&project, cx);
+            // Its strip eases on the window's clock, as the sidebar's.
+            changelog.set_motion(clock, reduce_motion);
+            changelog
+        });
         let sub = cx.subscribe_in(&changelog, window, |this, _, ev: &ChangelogEvent, window, cx| match ev {
             ChangelogEvent::OpenIssue(id) => this.open_task(id, window, cx),
             ChangelogEvent::OpenImage(image) => this.open_lightbox(image.clone(), window, cx),
