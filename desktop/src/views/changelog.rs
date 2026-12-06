@@ -23,14 +23,15 @@
 //! releases (its `releases:` tag glob), between the entries merged before
 //! and after it ([`ChangelogModel::strip`]). The entry at the top of the
 //! view (the one the band's month follows) draws its tick longer and loud.
-//! While the pointer is over the strip's column a label right of the ticks
-//! names the slot nearest it (an entry's title over its day, or the release
-//! and its day), gliding up and down with the pointer. When the
-//! ticks are taller than the room they have, the strip slides up in step
-//! with the reader, its last tick reaching the bottom as the last entry's
-//! top comes into view ([`changelog::strip_offset`]). Only the ticks in the
-//! room are built, so a long changelog stays cheap. A malformed `releases:`
-//! block is said over the entries, which still show.
+//! While the magnifier is on (below) or the pointer is over the strip's
+//! column, a label right of the ticks names the slot nearest the pointer's
+//! height (an entry's title over its day, or the release and its day),
+//! gliding up and down with the pointer. When the ticks are taller than
+//! the room they have, the strip slides up in step with the reader, its
+//! last tick reaching the bottom as the last entry's top comes into view
+//! ([`changelog::strip_offset`]). Only the ticks in the room are built, so
+//! a long changelog stays cheap. A malformed `releases:` block is said over
+//! the entries, which still show.
 //!
 //! The strip answers the pointer like a magnifier: each tick within
 //! [`changelog::STRIP_REACH`] of it grows toward it by up to [`TICK_GROW`],
@@ -282,7 +283,7 @@ pub struct ChangelogView {
     /// The ticks' pull toward the pointer and the strip's own scroll under
     /// it.
     motion: StripMotion,
-    /// The label over the strip's column, what it says (kept while it
+    /// The label beside the strip, what it says (kept while it
     /// fades out), and how tall it last laid out.
     label: StripLabel,
     label_caption: Option<StripCaption>,
@@ -1069,7 +1070,7 @@ impl ChangelogView {
             window.request_animation_frame();
         }
         // The slot nearest the pointer (among those in the room), named
-        // while it's over the column; the last one named while it fades.
+        // while the label shows; the last one named while it fades.
         if let Some(y) = self.label.target() {
             let y = y.clamp(STRIP_INSET, STRIP_INSET + last_y.clamp(0.0, room));
             let at = y - (STRIP_INSET + 0.5) + offset;
@@ -1312,13 +1313,9 @@ impl ChangelogView {
     /// The pointer moved to `at` on the page's body (`None`: off it).
     fn point_at(&mut self, at: Option<(f32, f32)>, cx: &mut Context<Self>) {
         let near = match (at, self.strip_span) {
-            (Some((x, y)), Some((top, bottom))) => {
-                let dy = if y < top { top - y } else { (y - bottom).max(0.0) };
-                (x - STRIP_INSET).hypot(dy) < changelog::STRIP_REACH
-            }
+            (Some(at), Some(span)) => strip::within_reach(at, STRIP_INSET, span),
             _ => false,
         };
-        let over = self.strip_span.is_some() && at.is_some_and(|(x, _)| x < STRIP_CLEAR);
         // How far the pointer is from the strip's column (the body's full
         // height at its left edge, so only across): it keeps the strip held
         // within [`strip::STRIP_HOLD_REACH`] of it.
@@ -1327,8 +1324,12 @@ impl ChangelogView {
             _ => f32::INFINITY,
         };
         let (now, reduce) = ((self.clock)(), (self.reduce_motion)());
-        let label = self.label.point(at.filter(|_| over).map(|(_, y)| y), now, reduce);
-        if self.motion.point(at, near, away, now, reduce) | label {
+        let moved = self.motion.point(at, near, away, now, reduce);
+        // The label shows while the ticks pull (the pointer within reach of
+        // one, over the column or off it among the entries) or the pointer
+        // is over the column, naming the slot they center on.
+        let label = self.label.point(self.motion.named().map(|(_, y)| y), now, reduce);
+        if moved | label {
             cx.notify();
         }
     }
@@ -2970,6 +2971,48 @@ mod tests {
         // Below the last tick: the last.
         moved(&mut vcx, point(column_x, tick_y(count - 1) + px(60.0)));
         assert_eq!(caption(&mut vcx).unwrap().title, format!("Entry {}", count - 1));
+        // Still over the column but past the magnifier's reach below the
+        // strip: still the last, the ticks at rest.
+        moved(&mut vcx, point(column_x, tick_y(count - 1) + px(changelog::STRIP_REACH + 20.0)));
+        assert!(!view.read_with(&vcx, |v, _| v.motion.near()), "out of the ticks' reach");
+        advance(&mut vcx, Duration::from_millis(200));
+        assert!(label(&mut vcx).is_some());
+        assert_eq!(caption(&mut vcx).unwrap().title, format!("Entry {}", count - 1));
+
+        // Off the column among the entries, 60pt right of the strip and in
+        // the magnifier's reach: the ticks pull and the label shows, naming
+        // the slot they center on, at its usual x.
+        let width = |vcx: &mut VisualTestContext, k: usize| tick_at(vcx, k).size.width.as_f32();
+        let off_x = list.left() + px(STRIP_INSET + 60.0);
+        assert!(off_x > list.left() + px(STRIP_CLEAR), "off the column");
+        moved(&mut vcx, point(off_x, tick_y(12)));
+        advance(&mut vcx, Duration::from_millis(200));
+        assert!(view.read_with(&vcx, |v, _| v.motion.near()), "the magnifier is on");
+        assert!(width(&mut vcx, 12) > TICK_W, "tick 12 pulled: {}", width(&mut vcx, 12));
+        assert!(width(&mut vcx, 12) > width(&mut vcx, 14), "the pull centers on tick 12");
+        assert_eq!(caption(&mut vcx).unwrap().title, "Entry 12");
+        let shown = label(&mut vcx).expect("shown off the column");
+        assert_eq!(shown.left(), list.left() + px(LABEL_X), "its x stays");
+        assert!(near(shown.center().y, tick_y(12)), "at the pointer's height: {shown:?}");
+        assert_eq!(opacity(&mut vcx), 1.0);
+        // Down among the entries: it follows, naming the next slots.
+        moved(&mut vcx, point(off_x, tick_y(16)));
+        assert_eq!(caption(&mut vcx).unwrap().title, "Entry 16");
+        advance(&mut vcx, Duration::from_millis(200));
+        assert!(near(label(&mut vcx).unwrap().center().y, tick_y(16)));
+        // Out of reach across (150pt right of the strip): it fades as the
+        // ticks start easing back.
+        moved(&mut vcx, point(list.left() + px(STRIP_INSET + 150.0), tick_y(16)));
+        assert!(!view.read_with(&vcx, |v, _| v.motion.near()));
+        assert_eq!(view.read_with(&vcx, |v, _| v.label.target()), None, "fading with the ticks");
+        advance(&mut vcx, strip::LABEL_FADE / 2);
+        assert!(opacity(&mut vcx) < 1.0);
+        advance(&mut vcx, strip::LABEL_FADE);
+        assert!(label(&mut vcx).is_none(), "gone, never without the magnifier off the column");
+        // Back in reach off the column: shown again.
+        moved(&mut vcx, point(off_x, tick_y(16)));
+        advance(&mut vcx, strip::LABEL_FADE);
+        assert_eq!(opacity(&mut vcx), 1.0);
 
         // A long title wraps at the label's widest.
         moved(&mut vcx, point(column_x, tick_y(3)));
