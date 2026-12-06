@@ -15,15 +15,20 @@
 //! The band's subtitle is the month of the entry at the top of the view, so
 //! the date stays in sight however far down a long entry the reader is.
 //!
-//! A timeline runs down the column's left gutter ([`GUTTER_W`]): a muted
-//! rule the length of the list, a tick on it beside each entry's title, and
-//! an accent diamond for each of the project's releases (its `releases:` tag
-//! glob), with the release and its date beside it on a rule across the
-//! column, between the entries merged before and after it
-//! ([`ChangelogModel::timeline`]). An entry over a release drops its divider:
-//! the release's rule takes its place. A malformed `releases:` block is said
-//! over the entries, which still show. No Figma frame has the timeline, so it
-//! keeps to the page's tokens and type.
+//! A timeline strip is pinned to the page's left edge (the Figma frame's
+//! "Timeline", [`STRIP_INSET`] in from the edge and under the band), a
+//! minimap of the whole changelog: a short muted tick per entry on a
+//! [`STRIP_PITCH`] pitch, every match and not only the shown pages, and a
+//! longer link-blue tick with its name beside it for each of the project's
+//! releases (its `releases:` tag glob), between the entries merged before
+//! and after it ([`ChangelogModel::strip`]). The entry at the top of the
+//! view (the one the band's month follows) draws its tick longer and loud.
+//! Hovering a tick names its entry, or the release and its day. When the
+//! ticks are taller than the room they have, the strip slides up in step
+//! with the reader, its last tick reaching the bottom as the last entry's
+//! top comes into view ([`changelog::strip_offset`]). Only the ticks in the
+//! room are built, so a long changelog stays cheap. A malformed `releases:`
+//! block is said over the entries, which still show.
 //!
 //! Reads never run on the UI thread: a background worker re-reads, through
 //! the window's project source, when the changelog directory's stamp changes
@@ -52,15 +57,15 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use gpui::{
-    canvas, div, point, prelude::*, px, AnyElement, App, Bounds, ClickEvent, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, HighlightStyle, Hsla, KeyDownEvent, Keystroke, ListOffset, PathBuilder, Pixels,
-    SharedString, StyledText, Subscription, Task, Window,
+    canvas, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, HighlightStyle, KeyDownEvent, Keystroke, ListOffset, Pixels, SharedString, StyledText,
+    Subscription, Task, Window,
 };
 use gpui_kit::base::text::{RangeHighlight, RenderedText, TextViewState};
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
 use shelbi_app::changelog::{
     self, ChangelogAttachment, ChangelogData, ChangelogEntryView, ChangelogLink, ChangelogModel, ImageSource,
-    LinkKind, LinkTarget, Release,
+    LinkKind, LinkTarget,
 };
 
 use super::activity_list::FeedList;
@@ -89,19 +94,26 @@ const LINE_STEP: f32 = 40.0;
 const PAGE_OVERLAP: f32 = 48.0;
 /// The key-hint footer's height, its rule included (Activity's).
 const FOOTER_H: f32 = 27.0;
-/// The timeline's gutter, left of the column of entries, and where its
-/// rule runs in it.
-const GUTTER_W: f32 = 32.0;
-const RULE_X: f32 = 11.0;
-/// An entry's tick: a dot on the rule, centered on the title's first line
-/// (`Desktop/Heading` is 28pt tall).
-const TICK: f32 = 7.0;
-const TITLE_LINE_H: f32 = 28.0;
-/// A release's marker: its row's height, the diamond's size, and the room
-/// between two releases that fell between the same entries.
-const RELEASE_H: f32 = 20.0;
-const DIAMOND: f32 = 11.0;
-const RELEASE_GAP: f32 = 12.0;
+/// The timeline strip (the Figma frame's "Timeline"): its inset from the
+/// page's left edge and from the top and bottom of the room under the band,
+/// and the pitch of its slots (a 1pt tick and 8pt of space).
+const STRIP_INSET: f32 = 20.0;
+const STRIP_PITCH: f32 = 9.0;
+/// The ticks' lengths: an entry's, the current entry's, a release's.
+const TICK_W: f32 = 8.0;
+const TICK_CURRENT_W: f32 = 12.0;
+const TICK_RELEASE_W: f32 = 20.0;
+/// A release's name, this far right of its tick (`Desktop/X-Small`, 16pt
+/// tall, centered on the tick).
+const RELEASE_LABEL_GAP: f32 = 4.0;
+const RELEASE_LABEL_H: f32 = 16.0;
+/// How wide the strip draws (room for a release's name) and how far the
+/// column of entries keeps clear of the page's edge, past the ticks.
+const STRIP_W: f32 = 160.0;
+const STRIP_CLEAR: f32 = 56.0;
+/// An entry's height for the strip's walk to the last entry before the list
+/// has measured any.
+const ENTRY_H_GUESS: f32 = 240.0;
 
 /// What the page asks of the window.
 #[derive(Debug, Clone)]
@@ -203,9 +215,14 @@ pub struct ChangelogView {
     list: FeedList,
     /// The keys the list last synced to.
     synced: Vec<ItemKey>,
-    /// The releases drawn over each shown entry, by its position (the
-    /// model's timeline, as of the last sync).
-    releases_above: Vec<Vec<Release>>,
+    /// The heights of the list's entries as last laid out, by position, at
+    /// the list's width `heights_width`: the strip's walk to the last entry
+    /// ([`changelog::strip_end`]) estimates the rest.
+    heights: HashMap<usize, f32>,
+    heights_width: f32,
+    /// The room under the band and the reader's progress the strip was last
+    /// drawn for: a layout that moves either draws it again.
+    strip_drawn: (f32, f32),
     bodies: HashMap<String, Body>,
     /// The band's search field, made on first draw (an input needs the
     /// window).
@@ -252,7 +269,9 @@ impl ChangelogView {
             refresher,
             list: FeedList::new(),
             synced: Vec::new(),
-            releases_above: Vec::new(),
+            heights: HashMap::new(),
+            heights_width: 0.0,
+            strip_drawn: (0.0, 0.0),
             bodies: HashMap::new(),
             search_input: None,
             loading_more: false,
@@ -574,23 +593,71 @@ impl ChangelogView {
     /// Tell the list what changed since it last drew: one item per shown
     /// entry (by id and content), then the row under them.
     fn sync_list(&mut self) {
-        self.releases_above = self.model.timeline().iter().map(|t| t.releases.to_vec()).collect();
         let error = self.model.releases_error();
         let mut keys: Vec<ItemKey> = self
             .model
             .visible()
-            .zip(&self.releases_above)
             .enumerate()
-            .map(|(ix, (entry, releases))| {
-                let next = self.releases_above.get(ix + 1).is_some_and(|r| !r.is_empty());
-                entry_key(entry, releases, next, error.filter(|_| ix == 0))
-            })
+            .map(|(ix, entry)| entry_key(entry, error.filter(|_| ix == 0)))
             .collect();
         keys.push(ItemKey::of("changelog-end", (self.model.has_more(), self.model.match_count())));
         if keys != self.synced {
             self.list.sync(&keys);
             self.synced = keys;
+            // The positions moved or the entries read differently.
+            self.heights.clear();
         }
+    }
+
+    /// Note the heights of the entries the list laid out, from the view's
+    /// top down (those above it have no bounds), for the strip.
+    fn measure_heights(&mut self) {
+        let list = &self.list.state;
+        let viewport = list.viewport_bounds();
+        let width = viewport.size.width.as_f32();
+        if width != self.heights_width {
+            self.heights.clear();
+            self.heights_width = width;
+        }
+        let loaded = self.model.visible().count();
+        for ix in list.logical_scroll_top().item_ix..loaded {
+            let Some(bounds) = list.bounds_for_item(ix) else {
+                break;
+            };
+            self.heights.insert(ix, bounds.size.height.as_f32());
+            if bounds.top() > viewport.bottom() {
+                break;
+            }
+        }
+    }
+
+    /// The room the strip has under the band: the list's height less the
+    /// strip's inset above and below.
+    fn strip_room(&self) -> f32 {
+        (self.list.state.viewport_bounds().size.height.as_f32() - 2.0 * STRIP_INSET).max(0.0)
+    }
+
+    /// The reader's progress through every match
+    /// ([`changelog::strip_progress`]): the view's top in entries, against
+    /// where it is when the last entry's top reaches the bottom, walked
+    /// through the entries' measured heights and, where the list hasn't
+    /// laid one out (or loaded its page), their average.
+    fn strip_progress(&self) -> f32 {
+        let list = &self.list.state;
+        let loaded = self.model.visible().count();
+        let guess = match self.heights.len() {
+            0 => ENTRY_H_GUESS,
+            n => self.heights.values().sum::<f32>() / n as f32,
+        };
+        let height = |ix: usize| self.heights.get(&ix).copied().unwrap_or(guess);
+        let top = list.logical_scroll_top();
+        let top = if top.item_ix >= loaded {
+            loaded as f32
+        } else {
+            top.item_ix as f32 + top.offset_in_item.as_f32() / height(top.item_ix).max(1.0)
+        };
+        let viewport = list.viewport_bounds().size.height.as_f32();
+        changelog::strip_progress(top, changelog::strip_end(self.model.match_count(), viewport, height))
     }
 
     fn open_link(&mut self, target: &LinkTarget, cx: &mut Context<Self>) {
@@ -752,43 +819,141 @@ impl ChangelogView {
             self.list.state.clone(),
             cx.processor(|this, ix: usize, window, cx| this.render_item(ix, window, cx)),
         );
-        board_scroll::wheel_list(list, &self.list.state)
-            .debug_selector(|| "changelog-entries".into())
+        let strip = self.render_strip(theme);
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(board_scroll::wheel_list(list, &self.list.state).debug_selector(|| "changelog-entries".into()))
+            .child(strip)
+            .child(self.strip_probe(cx))
             .into_any_element()
     }
 
-    /// Item `ix`: an entry, or the row under them.
+    /// The timeline strip, pinned over the list's left edge: only the slots
+    /// in its room are built, each a [`STRIP_PITCH`] tall hover target
+    /// around its tick.
+    fn render_strip(&mut self, theme: &Theme) -> AnyElement {
+        self.measure_heights();
+        let room = self.strip_room();
+        let progress = self.strip_progress();
+        self.strip_drawn = (room, progress);
+        let slots = self.model.strip();
+        let length = strip_length(slots.len());
+        let offset = changelog::strip_offset(length, room, progress);
+        let loaded = self.model.visible().count();
+        let top = self.list.state.logical_scroll_top().item_ix.min(loaded.saturating_sub(1));
+        let current = changelog::strip_current(&slots, top);
+        // A slot's tick sits `ix * pitch - offset` down the room; the
+        // strip's box starts half a slot above it, so a slot's box starts
+        // there too.
+        let hit_above = ((STRIP_PITCH - 1.0) / 2.0).floor();
+        let first = ((offset / STRIP_PITCH).floor() as usize).saturating_sub(1);
+        let last = (((offset + room) / STRIP_PITCH).ceil() as usize + 2).min(slots.len());
+        let ticks: Vec<AnyElement> = (first.min(last)..last)
+            .map(|k| {
+                let y = k as f32 * STRIP_PITCH - offset;
+                let (width, color, label) = match slots[k] {
+                    changelog::StripSlot::Release(r) => (TICK_RELEASE_W, theme.link, Some(r.label.clone())),
+                    _ if Some(k) == current => (TICK_CURRENT_W, theme.text_loud, None),
+                    _ => (TICK_W, theme.input_border, None),
+                };
+                let selector = match slots[k] {
+                    changelog::StripSlot::Release(r) => format!("changelog-release-{}", r.tag),
+                    _ if Some(k) == current => "changelog-tick-current".to_string(),
+                    _ => format!("changelog-tick-{k}"),
+                };
+                let slot_selector = format!("changelog-slot-{k}");
+                div()
+                    .id(SharedString::from(format!("changelog-slot-{k}")))
+                    .debug_selector(move || slot_selector)
+                    .absolute()
+                    .left_0()
+                    .top(px(y))
+                    .w(px(TICK_RELEASE_W))
+                    .h(px(STRIP_PITCH))
+                    .tooltip(style::tooltip(slots[k].tooltip()))
+                    .child(
+                        div()
+                            .debug_selector(move || selector)
+                            .absolute()
+                            .left_0()
+                            .top(px(hit_above))
+                            .w(px(width))
+                            .h(px(1.0))
+                            .bg(color),
+                    )
+                    .when_some(label, |d, label| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left(px(TICK_RELEASE_W + RELEASE_LABEL_GAP))
+                                .top(px(hit_above - RELEASE_LABEL_H / 2.0))
+                                .h(px(RELEASE_LABEL_H))
+                                .whitespace_nowrap()
+                                .type_style(Type::XSmall)
+                                .text_color(theme.link)
+                                .child(label),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .debug_selector(|| "changelog-strip".into())
+            .absolute()
+            .left(px(STRIP_INSET))
+            .top(px(STRIP_INSET - hit_above))
+            .w(px(STRIP_W))
+            .h(px(room + STRIP_PITCH))
+            .overflow_hidden()
+            .children(ticks)
+            .into_any_element()
+    }
+
+    /// After the list lays out: note the room the strip has and the
+    /// entries' heights, and draw again if the strip drew for another room
+    /// or progress (the first frame, before the list knew its height; a
+    /// scroll that measured entries the strip had only estimated).
+    fn strip_probe(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
+        canvas(
+            move |_, _, cx| {
+                let _ = this.update(cx, |this, cx| {
+                    this.measure_heights();
+                    let now = (this.strip_room(), this.strip_progress());
+                    if (now.0 - this.strip_drawn.0).abs() > 0.5 || (now.1 - this.strip_drawn.1).abs() > 1e-4 {
+                        cx.notify();
+                    }
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// Item `ix`: an entry, or the row under them, in the centered column
+    /// (kept clear of the timeline strip when the page is narrow).
     fn render_item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.global::<Theme>();
         let entry = self.model.visible().nth(ix).cloned();
         let has_more = self.model.has_more();
-        // The rule runs the length of the list: through every entry, and on
-        // through the row under them while more are loading.
-        let (inner, rule) = match entry {
+        let inner = match entry {
             Some(entry) => {
                 let last = ix + 1 == self.model.visible().count() && !has_more;
-                let releases = self.releases_above.get(ix).cloned().unwrap_or_default();
-                // The release under this entry draws its own rule across, in
-                // place of the divider.
-                let divided = !last && self.releases_above.get(ix + 1).is_none_or(|r| r.is_empty());
                 let error = (ix == 0).then(|| self.model.releases_error().map(str::to_string)).flatten();
-                let body = self.render_entry(ix, &entry, divided, &theme, cx).into_any_element();
-                let mut column = div().flex().flex_col();
-                if let Some(error) = error {
-                    column = column.child(release_error(&error, &theme));
-                }
-                if !releases.is_empty() {
-                    let first = ix == 0;
-                    column = column.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(RELEASE_GAP))
-                            .when(first, |d| d.pt(px(ENTRY_PAD_Y)))
-                            .children(releases.iter().map(|r| render_release(r, &theme))),
-                    );
-                }
-                (column.child(body).into_any_element(), true)
+                let body = self.render_entry(ix, &entry, !last, &theme, cx).into_any_element();
+                div()
+                    .flex()
+                    .flex_col()
+                    .when_some(error, |d, error| d.child(release_error(&error, &theme)))
+                    .child(body)
+                    .into_any_element()
             }
             None => {
                 if has_more && !self.loading_more {
@@ -796,42 +961,24 @@ impl ChangelogView {
                     self.loading_more = true;
                     cx.defer_in(window, |this, _, cx| this.load_more(cx));
                 }
-                (
-                    div().pl(px(GUTTER_W)).child(self.render_end(&theme)).into_any_element(),
-                    has_more,
-                )
+                self.render_end(&theme).into_any_element()
             }
         };
+        // The column centered between the page's padding, its left side
+        // never nearer the edge than the strip's clearance.
         div()
             .w_full()
             .flex()
             .flex_row()
-            .justify_center()
             .px(px(PAGE_PAD_X))
-            .child(
-                div()
-                    .relative()
-                    .w_full()
-                    .max_w(px(MEASURE + GUTTER_W))
-                    .when(rule, |d| {
-                        d.child(
-                            div()
-                                .debug_selector(move || format!("changelog-rule-{ix}"))
-                                .absolute()
-                                .top_0()
-                                .bottom_0()
-                                .left(px(RULE_X))
-                                .w(px(1.0))
-                                .bg(theme.divider_strong),
-                        )
-                    })
-                    .child(inner),
-            )
+            .child(div().flex_1().min_w(px(STRIP_CLEAR - PAGE_PAD_X)))
+            .child(div().flex_shrink_1().min_w_0().w(px(MEASURE)).child(inner))
+            .child(div().flex_1())
             .into_any_element()
     }
 
-    /// Entry `ix`: its title (with the timeline's tick beside it), date,
-    /// description, files and links, over a divider when `divided`.
+    /// Entry `ix`: its title, date, description, files and links, over a
+    /// divider when `divided`.
     fn render_entry(
         &mut self,
         ix: usize,
@@ -882,24 +1029,12 @@ impl ChangelogView {
             .debug_selector(move || format!("changelog-entry-{id}"))
             .flex()
             .flex_col()
-            .ml(px(GUTTER_W))
             .py(px(ENTRY_PAD_Y))
             .when(divided, |d| d.border_b_1().border_color(theme.divider))
             .child(
                 div()
-                    .relative()
                     .type_style(Type::Heading)
                     .text_color(theme.text_loud)
-                    .child(
-                        div()
-                            .debug_selector(move || format!("changelog-tick-{ix}"))
-                            .absolute()
-                            .left(px(RULE_X + 0.5 - TICK / 2.0 - GUTTER_W))
-                            .top(px((TITLE_LINE_H - TICK) / 2.0))
-                            .size(px(TICK))
-                            .rounded_full()
-                            .bg(theme.muted),
-                    )
                     .child(StyledText::new(entry.title.clone()).with_highlights(title_marks)),
             )
             .child(
@@ -1070,94 +1205,23 @@ fn open_file(path: &std::path::Path, cx: &mut App) {
 }
 
 /// An entry's list key: its id, and what it reads (an edited entry is
-/// re-measured in place), with the releases over it, whether one sits under
-/// it, and the releases' error over the first.
-fn entry_key(entry: &ChangelogEntryView, releases: &[Release], release_under: bool, error: Option<&str>) -> ItemKey {
+/// re-measured in place), with the releases' error over the first.
+fn entry_key(entry: &ChangelogEntryView, error: Option<&str>) -> ItemKey {
     let ident = ItemKey::of("changelog-entry", &entry.id).ident;
-    let releases: Vec<(&str, &str)> = releases.iter().map(|r| (r.tag.as_str(), r.label.as_str())).collect();
     let content = ItemKey::of(
         "changelog-entry",
-        (
-            &entry.title,
-            &entry.description,
-            entry.links.len(),
-            entry.attachments.len(),
-            releases,
-            release_under,
-            error,
-        ),
+        (&entry.title, &entry.description, entry.links.len(), entry.attachments.len(), error),
     )
     .content;
     ItemKey { ident, content }
 }
 
-/// A release on the timeline: an accent diamond on the rule, a short rule
-/// either side of it, and the release and its date over a rule across the
-/// column (`──◆── v0.14.0 · Nov 19 ─────`).
-fn render_release(release: &Release, theme: &Theme) -> AnyElement {
-    let rule = theme.divider_strong;
-    let accent = theme.accent;
-    let tag = release.tag.clone();
-    let mid = RELEASE_H / 2.0;
-    let line = |left: f32, width: f32| {
-        div()
-            .absolute()
-            .left(px(left))
-            .top(px(mid))
-            .w(px(width))
-            .h(px(1.0))
-            .bg(rule)
-    };
-    let center = RULE_X + 0.5;
-    div()
-        .debug_selector(move || format!("changelog-release-{tag}"))
-        .relative()
-        .h(px(RELEASE_H))
-        .flex()
-        .flex_row()
-        .items_center()
-        .child(line(0.0, center - DIAMOND / 2.0 - 2.0))
-        .child(line(center + DIAMOND / 2.0 + 2.0, GUTTER_W - (center + DIAMOND / 2.0 + 2.0) - 6.0))
-        .child(
-            canvas(|_, _, _| (), move |bounds, _, window, _| paint_diamond(bounds, accent, window))
-                .absolute()
-                .left(px(center - DIAMOND / 2.0))
-                .top(px(mid + 0.5 - DIAMOND / 2.0))
-                .size(px(DIAMOND)),
-        )
-        .child(
-            div()
-                .ml(px(GUTTER_W))
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex_none()
-                        .type_style(Type::SmallMedium)
-                        .text_color(accent)
-                        .child(changelog::release_caption(release)),
-                )
-                .child(div().flex_1().h(px(1.0)).bg(rule)),
-        )
-        .into_any_element()
-}
-
-/// A diamond filling `bounds`.
-fn paint_diamond(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
-    let c = bounds.center();
-    let (rx, ry) = (bounds.size.width / 2.0, bounds.size.height / 2.0);
-    let mut path = PathBuilder::fill();
-    path.move_to(point(c.x, c.y - ry));
-    path.line_to(point(c.x + rx, c.y));
-    path.line_to(point(c.x, c.y + ry));
-    path.line_to(point(c.x - rx, c.y));
-    path.close();
-    if let Ok(path) = path.build() {
-        window.paint_path(path, color);
+/// How tall the strip's `slots` stand, from the first tick's top to the
+/// last one's foot.
+fn strip_length(slots: usize) -> f32 {
+    match slots {
+        0 => 0.0,
+        n => (n - 1) as f32 * STRIP_PITCH + 1.0,
     }
 }
 
@@ -1166,7 +1230,6 @@ fn paint_diamond(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
 fn release_error(error: &str, theme: &Theme) -> AnyElement {
     div()
         .debug_selector(|| "changelog-releases-error".into())
-        .ml(px(GUTTER_W))
         .pt(px(ENTRY_PAD_Y))
         .type_style(Type::Small)
         .text_color(theme.warning)
@@ -1206,7 +1269,7 @@ impl Render for ChangelogView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{point, size, Bounds, TestAppContext, VisualTestContext};
     use shelbi_state::changelog::{add_entry, NewEntry, PrRef};
 
     thread_local! {
@@ -1695,26 +1758,46 @@ mod tests {
         let ids: Vec<String> = view.read_with(&vcx, |v, _| v.model.visible().map(|e| e.id.clone()).collect());
         assert_eq!(ids.len(), 2);
 
-        // The release sits between the entry after it (above) and the one
-        // before it (below), labeled with its version and day.
-        let after = vcx.debug_bounds(Box::leak(format!("changelog-entry-{}", ids[0]).into_boxed_str())).expect("newest");
-        let before = vcx.debug_bounds(Box::leak(format!("changelog-entry-{}", ids[1]).into_boxed_str())).expect("older");
-        let release = vcx.debug_bounds("changelog-release-v1.0.0").expect("the release marker");
-        assert!(after.bottom() <= release.top() && release.bottom() <= before.top(), "{after:?} {release:?} {before:?}");
+        // The strip: pinned STRIP_INSET in from the list's left edge and
+        // under the band, the newest entry's tick first (current: the
+        // longer, loud one), then the release between the entry after it
+        // and the one before it, then the older entry, a pitch apart.
+        let list = vcx.debug_bounds("changelog-entries").expect("the list");
+        let current = vcx.debug_bounds("changelog-tick-current").expect("the current entry's tick");
+        let release = vcx.debug_bounds("changelog-release-v1.0.0").expect("the release's tick");
+        let older = vcx.debug_bounds("changelog-tick-2").expect("the older entry's tick");
+        assert_eq!(current.origin.x, list.origin.x + px(STRIP_INSET));
+        assert_eq!(current.origin.y, list.origin.y + px(STRIP_INSET));
+        assert_eq!((current.size.width, current.size.height), (px(TICK_CURRENT_W), px(1.0)));
+        assert_eq!((release.size.width, release.origin.x), (px(TICK_RELEASE_W), current.origin.x));
+        assert_eq!((older.size.width, older.origin.x), (px(TICK_W), current.origin.x));
+        assert_eq!(release.origin.y - current.origin.y, px(STRIP_PITCH));
+        assert_eq!(older.origin.y - release.origin.y, px(STRIP_PITCH));
         let caption = view.read_with(&vcx, |v, _| v.model.data().unwrap().releases[0].label.clone());
         assert_eq!(caption, "Shelbi 1.0.0");
+        // A slot's hover target is its whole pitch, not the 1pt tick.
+        let slot = vcx.debug_bounds("changelog-slot-1").expect("the release's slot");
+        assert_eq!(slot.size.height, px(STRIP_PITCH));
+        assert!(slot.top() < release.top() && release.bottom() < slot.bottom());
+        // Two ticks fit with room to spare: the strip stays put.
+        assert_eq!(view.read_with(&vcx, |v, _| v.strip_drawn.1), 0.0);
+        // The entries no longer carry a gutter: the column starts clear of
+        // the strip and the release's name.
+        let after = vcx.debug_bounds(Box::leak(format!("changelog-entry-{}", ids[0]).into_boxed_str())).expect("newest");
+        assert!(after.left() >= list.left() + px(STRIP_CLEAR), "{after:?}");
+        assert!(vcx.debug_bounds("changelog-rule-0").is_none() && vcx.debug_bounds("changelog-tick-0").is_none());
 
-        // A tick beside each title, on the rule, centered on the title's
-        // first line.
-        let rule = vcx.debug_bounds("changelog-rule-0").expect("the rule");
-        for (ix, entry) in [after, before].into_iter().enumerate() {
-            let tick = vcx.debug_bounds(Box::leak(format!("changelog-tick-{ix}").into_boxed_str())).expect("a tick");
-            assert!((tick.center().x - rule.center().x).abs() <= px(1.0), "tick {ix} on the rule");
-            let title_mid = entry.top() + px(ENTRY_PAD_Y + TITLE_LINE_H / 2.0);
-            assert!((tick.center().y - title_mid).abs() <= px(1.0), "tick {ix} beside its title");
-        }
-        // The rule runs the list's length: through both rows.
-        assert!(vcx.debug_bounds("changelog-rule-1").is_some());
+        // Hovering a tick names it: the release and its day.
+        assert!(vcx.debug_bounds("tooltip").is_none());
+        vcx.simulate_mouse_move(point(slot.left() + px(2.0), slot.top() + px(1.0)), None, gpui::Modifiers::none());
+        vcx.executor().advance_clock(Duration::from_millis(600));
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("tooltip").is_some(), "hovering the slot's edge shows its tooltip");
+        let tip = view.read_with(&vcx, |v, _| v.model.strip()[1].tooltip());
+        assert!(tip.starts_with("Shelbi 1.0.0 \u{b7} "), "{tip}");
+        vcx.simulate_mouse_move(point(list.right() - px(4.0), list.bottom() - px(4.0)), None, gpui::Modifiers::none());
+        vcx.run_until_parked();
+
         assert!(vcx.debug_bounds("changelog-releases-error").is_none());
 
         // A malformed glob: said over the entries, which still show.
@@ -1733,7 +1816,129 @@ mod tests {
         settle(&view, &mut vcx);
         assert!(vcx.debug_bounds("changelog-releases-error").is_none());
         assert!(vcx.debug_bounds("changelog-release-v1.0.0").is_none());
-        assert!(vcx.debug_bounds("changelog-tick-0").is_some());
+        assert!(vcx.debug_bounds("changelog-tick-current").is_some());
+        assert!(vcx.debug_bounds("changelog-tick-1").is_some());
+
+        view.update(&mut vcx, |v, _| v.stop_workers());
+        unsafe { std::env::remove_var("SHELBI_HOME") };
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Draw `view` again and let the strip's probe settle it.
+    fn redraw(cx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn the_strip_covers_every_entry_and_slides_with_the_reader(cx: &mut TestAppContext) {
+        let _env = crate::test_env::lock();
+        let home = std::env::temp_dir().join(format!("shbcl-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        // SAFETY: the env lock is held.
+        unsafe { std::env::set_var("SHELBI_HOME", &home) };
+        let project = "strip";
+        let now = shelbi_state::changelog::now();
+        let count = changelog::PAGE_SIZE + 20;
+        for i in 0..count {
+            let mut e = entry(&format!("Entry {i}"), &[], "Short.");
+            e.date = now - chrono::Duration::minutes(i as i64);
+            add_entry(project, e).unwrap();
+        }
+        cx.update(|cx| {
+            cx.set_global(Theme::resolve(shelbi_state::ThemePreference::Dark, gpui::WindowAppearance::Dark));
+            gpui_kit::init(cx);
+        });
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(900.0), px(600.0)));
+        let handle = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|cx| ChangelogView::new(&shelbi_orchestrator::source::local_handle(project), cx)),
+            )
+            .unwrap()
+        });
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        let view = handle.root(&mut vcx).unwrap();
+        settle(&view, &mut vcx);
+        redraw(&mut vcx);
+
+        // One page shown, every entry on the strip.
+        assert_eq!(model(&view, &vcx, |m| m.visible().count()), changelog::PAGE_SIZE);
+        assert_eq!(model(&view, &vcx, |m| m.strip().len()), count);
+        let list = vcx.debug_bounds("changelog-entries").expect("the list");
+        let room_top = list.top() + px(STRIP_INSET);
+        let room_bottom = list.bottom() - px(STRIP_INSET);
+        assert!(strip_length(count) > (room_bottom - room_top).as_f32(), "the ticks overflow the room");
+        // At the top: unmoved, the first tick at the room's top.
+        let first = vcx.debug_bounds("changelog-tick-current").expect("the current tick");
+        assert_eq!(first.top(), room_top);
+        // Only the ticks in the room are built.
+        assert!(vcx.debug_bounds(Box::leak(format!("changelog-slot-{}", count - 1).into_boxed_str())).is_none());
+
+        // To the end, loading each page on the way.
+        for _ in 0..4 {
+            view.update(&mut vcx, |v, cx| {
+                v.list.state.scroll_to_end();
+                cx.notify();
+            });
+            redraw(&mut vcx);
+        }
+        assert_eq!(model(&view, &vcx, |m| m.visible().count()), count, "every page loaded");
+        let last_tick = Box::leak(format!("changelog-tick-{}", count - 1).into_boxed_str());
+        let last = vcx.debug_bounds(last_tick).expect("the last tick");
+        assert_eq!(last.bottom(), room_bottom, "past the last entry's point, the last tick sits at the bottom");
+        assert_eq!(view.read_with(&vcx, |v, _| v.strip_drawn.1), 1.0);
+
+        // The last entry's top just at the view's bottom: the last tick
+        // reaches the room's bottom there, and not a step before.
+        let viewport = view.read_with(&vcx, |v, _| v.list.state.viewport_bounds());
+        let at = |vcx: &mut VisualTestContext| {
+            view.read_with(vcx, |v, _| v.list.state.bounds_for_item(count - 1)).map(|b| b.top() - viewport.bottom())
+        };
+        // Up until the last entry is out of view, then onto its point.
+        view.update(&mut vcx, |v, cx| {
+            v.list.state.scroll_by(-(viewport.size.height));
+            cx.notify();
+        });
+        redraw(&mut vcx);
+        let below = at(&mut vcx).expect("the last entry is laid out under the view");
+        assert!(below > Pixels::ZERO, "{below:?}");
+        let progress = view.read_with(&vcx, |v, _| v.strip_drawn.1);
+        assert!(progress < 1.0, "{progress}");
+        let last = vcx.debug_bounds(last_tick).map(|b| b.bottom());
+        // Still under the room's bottom (clipped), on its way up.
+        assert!(last.is_none_or(|b| b > room_bottom), "short of the bottom: {last:?}");
+        view.update(&mut vcx, |v, cx| {
+            v.list.state.scroll_by(below);
+            cx.notify();
+        });
+        redraw(&mut vcx);
+        assert!(at(&mut vcx).is_some_and(|d| d.abs() < px(0.5)), "{:?}", at(&mut vcx));
+        let progress = view.read_with(&vcx, |v, _| v.strip_drawn.1);
+        assert!((progress - 1.0).abs() < 1e-3, "{progress}");
+        let last = vcx.debug_bounds(last_tick).expect("the last tick");
+        assert!((last.bottom() - room_bottom).abs() < px(0.5), "{last:?} {room_bottom:?}");
+        // The current tick follows the entry at the view's top.
+        let top = view.read_with(&vcx, |v, _| v.list.state.logical_scroll_top().item_ix);
+        assert!(top > 0);
+        let slot = vcx.debug_bounds(Box::leak(format!("changelog-slot-{top}").into_boxed_str())).expect("its slot");
+        let current = vcx.debug_bounds("changelog-tick-current").expect("the current tick");
+        assert!(slot.top() < current.top() && current.bottom() < slot.bottom(), "{slot:?} {current:?}");
+        assert_eq!(current.size.width, px(TICK_CURRENT_W));
+
+        // A search narrows the strip to the matches.
+        view.update_in(&mut vcx, |v, window, cx| v.search_for("Entry 7", window, cx));
+        redraw(&mut vcx);
+        let matches = model(&view, &vcx, |m| m.match_count());
+        assert!(0 < matches && matches < count, "{matches}");
+        assert_eq!(model(&view, &vcx, |m| m.strip().len()), matches);
+        assert!(vcx.debug_bounds("changelog-tick-current").is_some());
 
         view.update(&mut vcx, |v, _| v.stop_workers());
         unsafe { std::env::remove_var("SHELBI_HOME") };

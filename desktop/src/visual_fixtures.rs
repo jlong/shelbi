@@ -250,6 +250,32 @@ pub(crate) fn write_release_repo(repo: &Path, now: DateTime<Utc>) -> PathBuf {
     repo.to_path_buf()
 }
 
+/// `count` short entries older than every [`CHANGELOG_FIXTURES`] entry, a
+/// day apart from 20 days back, for a strip longer than its room. Returns
+/// their files, to remove after.
+pub(crate) fn write_long_changelog(now: DateTime<Utc>, count: usize) -> Vec<PathBuf> {
+    use shelbi_state::changelog::{add_entry, NewEntry};
+    (0..count)
+        .map(|i| {
+            let at = now - chrono::Duration::days(20 + i as i64);
+            add_entry(
+                PROJECT,
+                NewEntry {
+                    title: format!("Maintenance release {}", count - i),
+                    date: at.with_timezone(&Local).fixed_offset(),
+                    author: "orchestrator".into(),
+                    issues: vec![],
+                    prs: vec![],
+                    urls: vec![],
+                    description: "Small fixes across the board and the sidebar.".into(),
+                },
+            )
+            .expect("write a long changelog entry")
+            .path
+        })
+        .collect()
+}
+
 pub(crate) fn write_changelog_fixtures(now: DateTime<Utc>) {
     use shelbi_state::changelog::{add_entry, NewEntry, PrRef};
     for (i, (title, days, body, issues, prs, urls)) in CHANGELOG_FIXTURES.iter().enumerate() {
