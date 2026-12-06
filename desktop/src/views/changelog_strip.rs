@@ -9,16 +9,22 @@
 //!   once, frame for frame ([`StripMotion::pull`] gives where from, at full
 //!   strength). When it moves out of reach, or off the page, the ticks ease
 //!   back to rest from where it last pulled, over [`PULL_FADE`].
-//! - **Hold.** While the pointer is over the strip's column, the strip
+//! - **Hold.** Once the pointer is over the strip's column, the strip
 //!   keeps the offset it had when the pointer came in, so a click that
 //!   scrolls the entries leaves the clicked tick under the pointer, and the
-//!   wheel moves it within its overflow ([`StripMotion::wheel`]). When the
-//!   pointer leaves the column, the strip springs from there back to the
-//!   offset that follows the reader ([`Spring1D`]: the farther, the longer
-//!   it takes); the target is read every frame, so it lands where the
-//!   reader is even if they move. Back over the column mid-return, it
-//!   coasts to a stop from the speed it had ([`Spring1D::coast`]) and
-//!   holds there.
+//!   wheel over the column moves it within its overflow
+//!   ([`StripMotion::wheel`]). The hold lasts while the pointer stays within
+//!   [`STRIP_HOLD_REACH`] of the column, so drifting a little off it,
+//!   toward the entries or past the label, leaves the strip where it is
+//!   (the wheel there scrolls the entries, and the strip stays held). When
+//!   the pointer goes that far or farther, or off the page, the strip
+//!   springs from there back to the offset that follows the reader
+//!   ([`Spring1D`]: the farther, the longer it takes); the target is read
+//!   every frame, so it lands where the reader is even if they move. Back
+//!   within reach of the column mid-return, it coasts to a stop from the
+//!   speed it had ([`Spring1D::coast`]) and holds there. Coming near the
+//!   column while the strip follows the reader doesn't hold it: only the
+//!   column itself does.
 //!
 //! - **Glide.** A click on a tick springs the entries to its entry
 //!   ([`Glide`], on a [`Spring1D`]): a nearby entry in about 150ms, a far
@@ -55,6 +61,11 @@ use crate::theme::spring::Spring1D;
 /// their reach.
 pub const PULL_FADE: Duration = Duration::from_millis(150);
 
+/// How far from the strip's column the pointer can go and keep the strip
+/// held (see the module docs): at this distance or farther, it springs back
+/// to following the reader.
+pub const STRIP_HOLD_REACH: f32 = 200.0;
+
 /// A point on the page's body, in points from its top-left corner.
 pub type Spot = (f32, f32);
 
@@ -68,7 +79,8 @@ pub struct StripMotion {
     /// Where the pointer last pulled from when it went out of reach, and
     /// when: the ticks ease back to rest from there.
     fading: Option<(Spot, Instant)>,
-    /// The strip's own offset while the pointer is over its column.
+    /// The strip's own offset while the pointer is over its column, or
+    /// within [`STRIP_HOLD_REACH`] of it since.
     held: Option<f32>,
     /// The strip moving on its own, while it does: back to following the
     /// reader, or coasting to a stop at its held offset.
@@ -84,11 +96,13 @@ fn progress(start: Instant, span: Duration, now: Instant) -> f32 {
 
 impl StripMotion {
     /// The pointer moved to `at` on the page's body (`None`: off it, or the
-    /// page is covered), `near` a tick or not and `over` the strip's
-    /// column or not. Whether the strip draws differently for it.
-    pub fn point(&mut self, at: Option<Spot>, near: bool, over: bool, now: Instant, reduce_motion: bool) -> bool {
+    /// page is covered), `near` a tick or not and `away` from the strip's
+    /// column by that much (0 over it). Whether the strip draws differently
+    /// for it.
+    pub fn point(&mut self, at: Option<Spot>, near: bool, away: f32, now: Instant, reduce_motion: bool) -> bool {
         let near = near && at.is_some();
-        let over = over && at.is_some();
+        let over = at.is_some() && away <= 0.0;
+        let within = at.is_some() && away < STRIP_HOLD_REACH;
         let was_near = self.near;
         if near {
             self.fading = None;
@@ -96,12 +110,17 @@ impl StripMotion {
             // Out of reach: ease back from where it last pulled.
             self.fading = self.at.filter(|_| !reduce_motion).map(|spot| (spot, now));
         }
-        let was_over = self.held.is_some();
-        if over && !was_over {
+        let was_held = self.held.is_some();
+        // A hold starts over the column, or anywhere within reach of it
+        // while the strip is on its way back from one; it lasts while the
+        // pointer stays within reach.
+        let returning = !was_held && self.spring.is_some();
+        let hold = if was_held { within } else { over || (within && returning) };
+        if hold && !was_held {
             // Hold the strip where it is; mid-return, where it coasts to
             // from the speed it has.
             self.held = Some(self.spring.map_or(self.drawn, |s| s.coast()));
-        } else if !over && was_over {
+        } else if !hold && was_held {
             self.held = None;
             self.spring = if reduce_motion {
                 None
@@ -111,7 +130,7 @@ impl StripMotion {
         }
         self.at = at;
         self.near = near;
-        near || was_near || over != was_over
+        near || was_near || hold != was_held
     }
 
     /// Where the ticks are pulled toward and how strongly (1 while the
@@ -174,7 +193,8 @@ impl StripMotion {
         self.drawn
     }
 
-    /// Whether the strip keeps its own offset (the pointer is over it).
+    /// Whether the strip keeps its own offset (the pointer is over its
+    /// column, or within reach of it since).
     #[cfg(test)]
     pub fn held(&self) -> bool {
         self.held.is_some()
@@ -714,23 +734,26 @@ mod tests {
         Duration::from_millis(n)
     }
 
+    /// Out of the strip column's hold reach.
+    const OFF: f32 = STRIP_HOLD_REACH + 100.0;
+
     #[test]
     fn the_pull_follows_the_pointer_and_eases_off_when_it_leaves() {
         let t0 = Instant::now();
         let mut m = StripMotion::default();
         assert_eq!(m.pull(t0), None);
         // Far from the ticks: nothing to draw.
-        assert!(!m.point(Some((300.0, 40.0)), false, false, t0, false));
+        assert!(!m.point(Some((300.0, 40.0)), false, OFF, t0, false));
         assert_eq!(m.pull(t0), None);
         // In reach: full strength from where it is, at once.
-        assert!(m.point(Some((40.0, 80.0)), true, false, t0, false));
+        assert!(m.point(Some((40.0, 80.0)), true, OFF, t0, false));
         assert_eq!(m.pull(t0), Some(((40.0, 80.0), 1.0)));
-        assert!(m.point(Some((44.0, 90.0)), true, false, t0, false));
+        assert!(m.point(Some((44.0, 90.0)), true, OFF, t0, false));
         assert_eq!(m.pull(t0 + ms(500)), Some(((44.0, 90.0), 1.0)), "no lag, no decay while in reach");
         assert!(!m.moving(t0));
         // Out of reach in one jump: eases back from where it last pulled.
         let left = t0 + ms(1000);
-        assert!(m.point(Some((400.0, 90.0)), false, false, left, false));
+        assert!(m.point(Some((400.0, 90.0)), false, OFF, left, false));
         let (spot, strength) = m.pull(left).unwrap();
         assert_eq!((spot, strength), ((44.0, 90.0), 1.0));
         let (_, mid) = m.pull(left + PULL_FADE / 2).unwrap();
@@ -740,12 +763,12 @@ mod tests {
         assert!(!m.moving(left + PULL_FADE));
         // Back in reach mid-fade: the pointer pulls again, at full.
         let mut m2 = m.clone();
-        assert!(m2.point(Some((30.0, 20.0)), true, false, left + ms(50), false));
+        assert!(m2.point(Some((30.0, 20.0)), true, OFF, left + ms(50), false));
         assert_eq!(m2.pull(left + ms(50)), Some(((30.0, 20.0), 1.0)));
         // Off the page: the same ease.
         let mut m3 = StripMotion::default();
-        m3.point(Some((10.0, 10.0)), true, false, t0, false);
-        m3.point(None, true, false, t0, false);
+        m3.point(Some((10.0, 10.0)), true, OFF, t0, false);
+        m3.point(None, true, OFF, t0, false);
         assert!(!m3.near());
         assert_eq!(m3.pull(t0), Some(((10.0, 10.0), 1.0)));
     }
@@ -754,10 +777,10 @@ mod tests {
     fn reduce_motion_drops_the_eases_but_not_the_pull() {
         let t0 = Instant::now();
         let mut m = StripMotion::default();
-        m.point(Some((40.0, 80.0)), true, true, t0, true);
+        m.point(Some((40.0, 80.0)), true, 0.0, t0, true);
         assert_eq!(m.pull(t0), Some(((40.0, 80.0), 1.0)), "the growth stays");
         m.drew(30.0);
-        m.point(Some((400.0, 80.0)), false, false, t0, true);
+        m.point(Some((400.0, 80.0)), false, OFF, t0, true);
         assert_eq!(m.pull(t0), None, "at rest at once");
         assert_eq!(m.offset(120.0, 500.0, t0), 120.0, "following the reader at once");
         assert!(!m.moving(t0));
@@ -771,7 +794,7 @@ mod tests {
         // Following the reader while the pointer is elsewhere.
         assert_eq!(m.offset(40.0, 200.0, t0), 40.0);
         // In over the column: held where it drew, whatever the reader does.
-        assert!(m.point(Some((30.0, 100.0)), true, true, t0, false));
+        assert!(m.point(Some((30.0, 100.0)), true, 0.0, t0, false));
         assert!(m.held());
         assert_eq!(m.offset(90.0, 200.0, t0), 40.0);
         // The wheel scrolls it within its overflow (600 in a 400 room).
@@ -787,15 +810,20 @@ mod tests {
         m.drew(200.0);
         // A strip that fits holds at 0 and the wheel moves nothing.
         let mut fits = StripMotion::default();
-        fits.point(Some((30.0, 10.0)), true, true, t0, false);
+        fits.point(Some((30.0, 10.0)), true, 0.0, t0, false);
         assert!(!fits.wheel(30.0, 300.0, 400.0));
         assert_eq!(fits.offset(0.0, 0.0, t0), 0.0);
         // Moving within the column keeps the hold.
-        m.point(Some((32.0, 140.0)), true, true, t0, false);
+        m.point(Some((32.0, 140.0)), true, 0.0, t0, false);
         assert_eq!(m.offset(90.0, 200.0, t0), 200.0);
-        // Out of the column (still near): springs back to the reader's.
+        // Off the column but within reach of it: still held, whatever the
+        // reader does.
+        m.point(Some((80.0, 140.0)), true, 24.0, t0, false);
+        assert!(m.held());
+        assert_eq!(m.offset(150.0, 200.0, t0), 200.0);
+        // Out of reach (still near a tick): springs back to the reader's.
         let out = t0 + ms(1000);
-        assert!(m.point(Some((80.0, 140.0)), true, false, out, false));
+        assert!(m.point(Some((300.0, 140.0)), true, OFF, out, false));
         assert!(!m.held());
         assert_eq!(m.offset(90.0, 200.0, out), 200.0);
         let mut back = m.clone();
@@ -816,7 +844,7 @@ mod tests {
         // and holds there.
         let x = back.offset(90.0, 200.0, out + ms(20));
         back.drew(x);
-        assert!(back.point(Some((30.0, 140.0)), true, true, out + ms(20), false));
+        assert!(back.point(Some((30.0, 140.0)), true, 0.0, out + ms(20), false));
         let mut last = x;
         let mut t = ms(20);
         while back.moving(out + t) {
@@ -833,13 +861,84 @@ mod tests {
     }
 
     #[test]
+    fn the_hold_lasts_until_the_pointer_is_its_reach_from_the_column() {
+        let t0 = Instant::now();
+        // Held from over the column, then off it by `away`.
+        let held_then = |away: f32| {
+            let mut m = StripMotion::default();
+            m.drew(80.0);
+            m.point(Some((30.0, 100.0)), false, 0.0, t0, false);
+            m.point(Some((30.0 + away, 100.0)), false, away, t0 + ms(10), false);
+            m
+        };
+        // Just inside the reach: still held, wherever the reader is.
+        let mut inside = held_then(STRIP_HOLD_REACH - 1.0);
+        assert!(inside.held());
+        assert_eq!(inside.offset(300.0, 500.0, t0 + ms(20)), 80.0);
+        assert!(!inside.moving(t0 + ms(20)));
+        // At or just past it: springs back to following the reader.
+        for away in [STRIP_HOLD_REACH, STRIP_HOLD_REACH + 1.0] {
+            let mut past = held_then(away);
+            assert!(!past.held(), "{away}");
+            assert!(past.moving(t0 + ms(10)));
+            // The frame it let go on starts the spring from where it drew.
+            assert_eq!(past.offset(300.0, 500.0, t0 + ms(10)), 80.0);
+            let at = past.offset(300.0, 500.0, t0 + ms(40));
+            assert!(80.0 < at && at < 300.0, "{away}: {at}");
+        }
+        // Off the page (out of the window) from within reach: let go too.
+        let mut gone = held_then(50.0);
+        assert!(gone.point(None, false, 50.0, t0 + ms(20), false));
+        assert!(!gone.held());
+        assert!(gone.moving(t0 + ms(20)));
+        // Near the column, with no hold to keep: the strip follows the
+        // reader (only the column itself starts a hold).
+        let mut m = StripMotion::default();
+        m.drew(40.0);
+        assert!(!m.point(Some((150.0, 100.0)), false, 100.0, t0, false));
+        assert!(!m.held());
+        assert_eq!(m.offset(90.0, 500.0, t0), 90.0);
+    }
+
+    #[test]
+    fn back_within_reach_mid_return_the_strip_coasts_to_a_stop_and_holds() {
+        let t0 = Instant::now();
+        let mut m = StripMotion::default();
+        m.drew(400.0);
+        m.point(Some((30.0, 100.0)), false, 0.0, t0, false);
+        m.point(Some((300.0, 100.0)), false, OFF, t0, false);
+        assert_eq!(m.offset(0.0, 1000.0, t0), 400.0);
+        let x = m.offset(0.0, 1000.0, t0 + ms(30));
+        m.drew(x);
+        assert!(0.0 < x && x < 400.0, "{x}");
+        // Back within reach, though not over the column.
+        let away = STRIP_HOLD_REACH - 1.0;
+        assert!(m.point(Some((30.0 + away, 100.0)), false, away, t0 + ms(30), false));
+        assert!(m.held());
+        let mut last = x;
+        let mut t = ms(30);
+        while m.moving(t0 + t) {
+            t += ms(8);
+            let at = m.offset(0.0, 1000.0, t0 + t);
+            assert!(at <= last && at > 0.0, "slowing to a stop on its way: {at} after {last}");
+            assert!(last - at < 400.0 * 8.0 / 30.0, "no snap: {at} after {last}");
+            m.drew(at);
+            last = at;
+        }
+        assert_eq!(m.offset(0.0, 1000.0, t0 + t + ms(500)), last, "and holds");
+        // Moving about within reach keeps it there.
+        m.point(Some((100.0, 300.0)), false, 44.0, t0 + t + ms(600), false);
+        assert_eq!(m.offset(0.0, 1000.0, t0 + t + ms(600)), last);
+    }
+
+    #[test]
     fn the_strip_takes_longer_to_return_the_farther_it_has_to_go() {
         let t0 = Instant::now();
         let back = |from: f32| {
             let mut m = StripMotion::default();
             m.drew(from);
-            m.point(Some((30.0, 100.0)), true, true, t0, false);
-            m.point(Some((300.0, 100.0)), false, false, t0, false);
+            m.point(Some((30.0, 100.0)), true, 0.0, t0, false);
+            m.point(Some((300.0, 100.0)), false, OFF, t0, false);
             let mut t = Duration::ZERO;
             while m.moving(t0 + t) {
                 t += ms(1);
@@ -858,11 +957,11 @@ mod tests {
         let t0 = Instant::now();
         let mut m = StripMotion::default();
         m.drew(200.0);
-        m.point(Some((30.0, 100.0)), true, true, t0, false);
-        m.point(Some((300.0, 100.0)), false, false, t0, false);
+        m.point(Some((30.0, 100.0)), true, 0.0, t0, false);
+        m.point(Some((300.0, 100.0)), false, OFF, t0, false);
         let at = m.offset(0.0, 400.0, t0 + ms(40));
         m.drew(at);
-        m.point(Some((30.0, 100.0)), true, true, t0 + ms(40), false);
+        m.point(Some((30.0, 100.0)), true, 0.0, t0 + ms(40), false);
         assert!(m.wheel(10.0, 800.0, 400.0));
         assert_eq!(m.offset(0.0, 400.0, t0 + ms(41)), at + 10.0);
         assert!(!m.moving(t0 + ms(41)));
