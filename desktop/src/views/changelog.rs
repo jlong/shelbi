@@ -30,6 +30,18 @@
 //! room are built, so a long changelog stays cheap. A malformed `releases:`
 //! block is said over the entries, which still show.
 //!
+//! The strip answers the pointer like a magnifier: each tick within
+//! [`changelog::STRIP_REACH`] of it grows toward it by up to [`TICK_GROW`],
+//! the nearest the most ([`changelog::strip_pull`]), every kind of tick in
+//! its own color, a release's name riding out at its end. A click on a tick
+//! glides its entry to the top of the view over a quarter second however far
+//! it is (a release's: the entry under it), loading the pages it needs, and
+//! makes it the current tick (J/K still jump). The wheel over the strip's
+//! column (the [`STRIP_CLEAR`] the entries keep from the edge) scrolls the
+//! strip, not the entries; while the pointer is there the strip keeps its
+//! own offset, and when it leaves the strip eases back to following the
+//! reader. The motion is `changelog_strip.rs`'s.
+//!
 //! Reads never run on the UI thread: a background worker re-reads, through
 //! the window's project source, when the changelog directory's stamp changes
 //! since the last read (the source's `changelog`), polled on the
@@ -53,13 +65,15 @@
 use shelbi_app::source::ProjectHandle;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    canvas, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, HighlightStyle, KeyDownEvent, Keystroke, ListOffset, Pixels, SharedString, StyledText,
-    Subscription, Task, Window,
+    canvas, div, prelude::*, px, AnyElement, App, ClickEvent, Context, DispatchPhase, Entity, EventEmitter,
+    FocusHandle, Focusable, HighlightStyle, HitboxBehavior, KeyDownEvent, Keystroke, ListOffset,
+    MouseExitEvent, MouseMoveEvent, Pixels, ScrollWheelEvent, SharedString, StyledText, Subscription, Task,
+    Window,
 };
 use gpui_kit::base::text::{RangeHighlight, RenderedText, TextViewState};
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
@@ -70,6 +84,7 @@ use shelbi_app::changelog::{
 
 use super::activity_list::FeedList;
 use super::activity_state::ItemKey;
+use super::changelog_strip::{self as strip, Glide, StripMotion};
 use super::overlay::lightbox::{Lightbox, LightboxImage};
 use super::{board_scroll, markdown};
 use crate::assets::{icons, Icon};
@@ -103,14 +118,23 @@ const STRIP_PITCH: f32 = 9.0;
 const TICK_W: f32 = 8.0;
 const TICK_CURRENT_W: f32 = 12.0;
 const TICK_RELEASE_W: f32 = 20.0;
+/// How much a tick grows at the most, with the pointer on its end: an
+/// entry's to about 24pt, a release's to 36pt.
+const TICK_GROW: f32 = 16.0;
+/// A slot's click and hover target: as wide as a release's tick grown all
+/// the way, so every tick near the pointer is inside its own.
+const STRIP_HIT_W: f32 = TICK_RELEASE_W + TICK_GROW;
 /// A release's name, this far right of its tick (`Desktop/X-Small`, 16pt
 /// tall, centered on the tick).
 const RELEASE_LABEL_GAP: f32 = 4.0;
 const RELEASE_LABEL_H: f32 = 16.0;
 /// How wide the strip draws (room for a release's name) and how far the
 /// column of entries keeps clear of the page's edge, past the ticks.
-const STRIP_W: f32 = 160.0;
+const STRIP_W: f32 = 160.0 + TICK_GROW;
 const STRIP_CLEAR: f32 = 56.0;
+// The strip's column (where the wheel scrolls the strip) holds a slot's
+// whole target.
+const _: () = assert!(STRIP_INSET + STRIP_HIT_W <= STRIP_CLEAR);
 /// An entry's height for the strip's walk to the last entry before the list
 /// has measured any.
 const ENTRY_H_GUESS: f32 = 240.0;
@@ -223,6 +247,29 @@ pub struct ChangelogView {
     /// The room under the band and the reader's progress the strip was last
     /// drawn for: a layout that moves either draws it again.
     strip_drawn: (f32, f32),
+    /// How tall the strip last drew and its room, for the wheel over it.
+    strip_extent: (f32, f32),
+    /// The page body's top-left in the window as last laid out (the
+    /// offscreen checks point at the strip from it).
+    #[cfg(feature = "visual-check")]
+    body_origin: gpui::Point<Pixels>,
+    /// The span of the strip's ticks in the room as last drawn, from the
+    /// page body's top (for whether the pointer is in their reach), or
+    /// `None` when the page drew no strip.
+    strip_span: Option<(f32, f32)>,
+    /// The ticks' pull toward the pointer and the strip's own scroll under
+    /// it.
+    motion: StripMotion,
+    /// The entry a tick click went to: the current tick until the reader
+    /// moves (at the list's end the list stops short of putting it at the
+    /// top, and it is still the one picked).
+    picked: Option<usize>,
+    /// The scroll to a clicked tick's entry, while it runs.
+    glide: Option<Glide>,
+    /// The strip's clock and the Reduce Motion setting (the window's; see
+    /// [`ChangelogView::set_motion`]).
+    clock: Rc<dyn Fn() -> Instant>,
+    reduce_motion: Rc<dyn Fn() -> bool>,
     bodies: HashMap<String, Body>,
     /// The band's search field, made on first draw (an input needs the
     /// window).
@@ -272,6 +319,15 @@ impl ChangelogView {
             heights: HashMap::new(),
             heights_width: 0.0,
             strip_drawn: (0.0, 0.0),
+            strip_extent: (0.0, 0.0),
+            #[cfg(feature = "visual-check")]
+            body_origin: gpui::Point::default(),
+            strip_span: None,
+            motion: StripMotion::default(),
+            picked: None,
+            glide: None,
+            clock: Rc::new(Instant::now),
+            reduce_motion: Rc::new(crate::platform::motion::reduce_motion),
             bodies: HashMap::new(),
             search_input: None,
             loading_more: false,
@@ -279,6 +335,13 @@ impl ChangelogView {
             _subscriptions: Vec::new(),
             _poll: poll,
         }
+    }
+
+    /// Run the strip's eases on `clock`, and drop them while
+    /// `reduce_motion` says so (the window's, injectable for tests).
+    pub fn set_motion(&mut self, clock: Rc<dyn Fn() -> Instant>, reduce_motion: Rc<dyn Fn() -> bool>) {
+        self.clock = clock;
+        self.reduce_motion = reduce_motion;
     }
 
     /// The window is dropping this view (a project switch): stop its
@@ -331,6 +394,7 @@ impl ChangelogView {
             return;
         }
         self.reveal = None;
+        self.drop_pick();
         let position = |m: &ChangelogModel| m.visible().position(|e| e.id == id);
         while position(&self.model).is_none() && self.model.has_more() {
             self.model.load_more();
@@ -375,6 +439,25 @@ impl ChangelogView {
         self.navigate(nav, window, cx);
     }
 
+    /// Where in the window to put the pointer to pull on the strip (the
+    /// offscreen checks): just right of a tick's end, the release nearest
+    /// the middle of the room if one is in it, else the middle tick.
+    #[cfg(feature = "visual-check")]
+    pub fn strip_hover_point(&self) -> Option<gpui::Point<Pixels>> {
+        let (top, bottom) = self.strip_span?;
+        let offset = self.motion.drawn();
+        let slots = self.model.strip();
+        let middle = (top + bottom) / 2.0;
+        let y = |k: usize| STRIP_INSET + k as f32 * STRIP_PITCH - offset;
+        let in_room = (0..slots.len()).filter(|&k| (top..=bottom).contains(&y(k)));
+        let release = in_room
+            .clone()
+            .filter(|&k| matches!(slots[k], changelog::StripSlot::Release(_)))
+            .min_by(|&a, &b| (y(a) - middle).abs().total_cmp(&(y(b) - middle).abs()));
+        let k = release.or_else(|| in_room.min_by(|&a, &b| (y(a) - middle).abs().total_cmp(&(y(b) - middle).abs())))?;
+        Some(self.body_origin + gpui::point(px(STRIP_INSET + 6.0), px(y(k) + 0.5)))
+    }
+
     /// The list's top, for the offscreen checks.
     #[cfg(any(test, feature = "visual-check"))]
     pub fn scroll_top(&self) -> ListOffset {
@@ -405,6 +488,7 @@ impl ChangelogView {
             return;
         }
         self.model.set_query(query);
+        self.drop_pick();
         // A new search reads from the top.
         self.list.state.scroll_to(ListOffset::default());
         let ids: Vec<String> = self.bodies.keys().cloned().collect();
@@ -553,6 +637,10 @@ impl ChangelogView {
     }
 
     fn navigate(&mut self, nav: Nav, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(nav, Nav::Search | Nav::ClearSearch) {
+            // The reader moves on from a picked tick.
+            self.drop_pick();
+        }
         let list = &self.list.state;
         let page = (list.viewport_bounds().size.height - px(PAGE_OVERLAP)).max(px(LINE_STEP));
         match nav {
@@ -606,6 +694,7 @@ impl ChangelogView {
             self.synced = keys;
             // The positions moved or the entries read differently.
             self.heights.clear();
+            self.drop_pick();
         }
     }
 
@@ -645,11 +734,7 @@ impl ChangelogView {
     fn strip_progress(&self) -> f32 {
         let list = &self.list.state;
         let loaded = self.model.visible().count();
-        let guess = match self.heights.len() {
-            0 => ENTRY_H_GUESS,
-            n => self.heights.values().sum::<f32>() / n as f32,
-        };
-        let height = |ix: usize| self.heights.get(&ix).copied().unwrap_or(guess);
+        let height = self.height_fn();
         let top = list.logical_scroll_top();
         let top = if top.item_ix >= loaded {
             loaded as f32
@@ -658,6 +743,16 @@ impl ChangelogView {
         };
         let viewport = list.viewport_bounds().size.height.as_f32();
         changelog::strip_progress(top, changelog::strip_end(self.model.match_count(), viewport, height))
+    }
+
+    /// Each entry's height as the list last laid it out, else the average
+    /// of those it has (a guess before it has any).
+    fn height_fn(&self) -> impl Fn(usize) -> f32 + '_ {
+        let guess = match self.heights.len() {
+            0 => ENTRY_H_GUESS,
+            n => self.heights.values().sum::<f32>() / n as f32,
+        };
+        move |ix: usize| self.heights.get(&ix).copied().unwrap_or(guess)
     }
 
     fn open_link(&mut self, target: &LinkTarget, cx: &mut Context<Self>) {
@@ -709,8 +804,7 @@ impl ChangelogView {
             let (n, total) = (self.model.match_count(), self.model.total());
             return Some(format!("{n} of {total} {}", if total == 1 { "entry" } else { "entries" }));
         }
-        let top = self.list.state.logical_scroll_top().item_ix;
-        let entry = self.model.visible().nth(top).or_else(|| self.model.visible().last())?;
+        let entry = self.model.visible().nth(self.top_entry()).or_else(|| self.model.visible().last())?;
         Some(entry.date.format("%B %Y").to_string())
     }
 
@@ -777,7 +871,9 @@ impl ChangelogView {
             }))
     }
 
-    fn render_body(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+    fn render_body(&mut self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        // No strip until one draws (the placeholders have none).
+        self.strip_span = None;
         let placeholder = |text: String| {
             div()
                 .flex()
@@ -815,11 +911,16 @@ impl ChangelogView {
             .into_any_element();
         }
         self.sync_list();
+        // A glide to a clicked tick's entry: this frame's place, before the
+        // list lays out.
+        if self.step_glide() {
+            window.request_animation_frame();
+        }
         let list = gpui::list(
             self.list.state.clone(),
             cx.processor(|this, ix: usize, window, cx| this.render_item(ix, window, cx)),
         );
-        let strip = self.render_strip(theme);
+        let strip = self.render_strip(theme, window, cx);
         div()
             .relative()
             .flex()
@@ -827,25 +928,37 @@ impl ChangelogView {
             .flex_1()
             .min_h_0()
             .child(board_scroll::wheel_list(list, &self.list.state).debug_selector(|| "changelog-entries".into()))
+            .child(self.strip_wheel(cx))
             .child(strip)
             .child(self.strip_probe(cx))
             .into_any_element()
     }
 
     /// The timeline strip, pinned over the list's left edge: only the slots
-    /// in its room are built, each a [`STRIP_PITCH`] tall hover target
-    /// around its tick.
-    fn render_strip(&mut self, theme: &Theme) -> AnyElement {
+    /// in its room are built, each a [`STRIP_PITCH`] tall target around its
+    /// tick (hover names it, a click goes to its entry), each tick grown
+    /// toward the pointer.
+    fn render_strip(&mut self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         self.measure_heights();
         let room = self.strip_room();
         let progress = self.strip_progress();
         self.strip_drawn = (room, progress);
+        let now = (self.clock)();
+        let current = self.top_entry();
         let slots = self.model.strip();
         let length = strip_length(slots.len());
-        let offset = changelog::strip_offset(length, room, progress);
-        let loaded = self.model.visible().count();
-        let top = self.list.state.logical_scroll_top().item_ix.min(loaded.saturating_sub(1));
-        let current = changelog::strip_current(&slots, top);
+        let follow = changelog::strip_offset(length, room, progress);
+        let offset = self.motion.offset(follow, (length - room).max(0.0), now);
+        self.motion.drew(offset);
+        self.strip_extent = (length, room);
+        // The ticks' span down the room, from the body's top.
+        let last_y = slots.len().saturating_sub(1) as f32 * STRIP_PITCH - offset;
+        self.strip_span = Some((STRIP_INSET, STRIP_INSET + last_y.clamp(0.0, room)));
+        if self.motion.moving(now) {
+            window.request_animation_frame();
+        }
+        let pull = self.motion.pull(now);
+        let current = changelog::strip_current(&slots, current);
         // A slot's tick sits `ix * pitch - offset` down the room; the
         // strip's box starts half a slot above it, so a slot's box starts
         // there too.
@@ -855,11 +968,18 @@ impl ChangelogView {
         let ticks: Vec<AnyElement> = (first.min(last)..last)
             .map(|k| {
                 let y = k as f32 * STRIP_PITCH - offset;
-                let (width, color, label) = match slots[k] {
-                    changelog::StripSlot::Release(r) => (TICK_RELEASE_W, theme.link, Some(r.label.clone())),
+                let (rest, color, label) = match slots[k] {
+                    changelog::StripSlot::Release(r) => (TICK_RELEASE_W, theme.link, Some((r.label.clone(), r.tag.clone()))),
                     _ if Some(k) == current => (TICK_CURRENT_W, theme.text_loud, None),
                     _ => (TICK_W, theme.input_border, None),
                 };
+                // Pulled from the tick's left end (its line's middle), in
+                // the body's space.
+                let grow = pull.map_or(0.0, |((x, py), strength)| {
+                    let dy = py - (STRIP_INSET + y + 0.5);
+                    strength * changelog::strip_pull((x - STRIP_INSET).hypot(dy))
+                });
+                let width = rest + grow * TICK_GROW;
                 let selector = match slots[k] {
                     changelog::StripSlot::Release(r) => format!("changelog-release-{}", r.tag),
                     _ if Some(k) == current => "changelog-tick-current".to_string(),
@@ -872,9 +992,11 @@ impl ChangelogView {
                     .absolute()
                     .left_0()
                     .top(px(y))
-                    .w(px(TICK_RELEASE_W))
+                    .w(px(STRIP_HIT_W))
                     .h(px(STRIP_PITCH))
+                    .cursor_pointer()
                     .tooltip(style::tooltip(slots[k].tooltip()))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick(k, cx)))
                     .child(
                         div()
                             .debug_selector(move || selector)
@@ -885,11 +1007,12 @@ impl ChangelogView {
                             .h(px(1.0))
                             .bg(color),
                     )
-                    .when_some(label, |d, label| {
+                    .when_some(label, |d, (label, tag)| {
                         d.child(
                             div()
+                                .debug_selector(move || format!("changelog-release-label-{tag}"))
                                 .absolute()
-                                .left(px(TICK_RELEASE_W + RELEASE_LABEL_GAP))
+                                .left(px(width + RELEASE_LABEL_GAP))
                                 .top(px(hit_above - RELEASE_LABEL_H / 2.0))
                                 .h(px(RELEASE_LABEL_H))
                                 .whitespace_nowrap()
@@ -913,28 +1036,190 @@ impl ChangelogView {
             .into_any_element()
     }
 
+    /// The strip's column, under its ticks: the wheel over it scrolls the
+    /// strip ([`StripMotion::wheel`]), and the list under it never sees it
+    /// (its hitbox blocks the list's), whether or not the strip has
+    /// anywhere to go.
+    fn strip_wheel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
+        let wheel = canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::BlockMouse),
+            move |_, hitbox, window, _| {
+                window.on_mouse_event(move |e: &ScrollWheelEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble || !hitbox.should_handle_scroll(window) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    // Down the wheel (a negative delta) goes toward the end.
+                    let delta = -e.delta.pixel_delta(window.line_height()).y.as_f32();
+                    let _ = this.update(cx, |this, cx| this.wheel_strip(delta, cx));
+                });
+            },
+        )
+        .size_full();
+        div()
+            .debug_selector(|| "changelog-strip-column".into())
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(px(STRIP_CLEAR))
+            .h_full()
+            .child(wheel)
+    }
+
     /// After the list lays out: note the room the strip has and the
     /// entries' heights, and draw again if the strip drew for another room
     /// or progress (the first frame, before the list knew its height; a
-    /// scroll that measured entries the strip had only estimated).
+    /// scroll that measured entries the strip had only estimated). Over the
+    /// whole body, it follows the pointer for the strip (on top, so it sees
+    /// the pointer over the ticks and the entries both, but under anything
+    /// that covers the page).
     fn strip_probe(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity().downgrade();
+        let pointer = this.clone();
         canvas(
-            move |_, _, cx| {
+            move |bounds, window, cx| {
                 let _ = this.update(cx, |this, cx| {
+                    #[cfg(feature = "visual-check")]
+                    {
+                        this.body_origin = bounds.origin;
+                    }
                     this.measure_heights();
                     let now = (this.strip_room(), this.strip_progress());
                     if (now.0 - this.strip_drawn.0).abs() > 0.5 || (now.1 - this.strip_drawn.1).abs() > 1e-4 {
                         cx.notify();
                     }
                 });
+                window.insert_hitbox(bounds, HitboxBehavior::Normal)
             },
-            |_, _, _, _| {},
+            move |bounds, hitbox, window, _| {
+                let exit = pointer.clone();
+                let wheel = pointer.clone();
+                let over = hitbox.clone();
+                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let at = hitbox.is_hovered(window).then(|| {
+                        let p = e.position - bounds.origin;
+                        (p.x.as_f32(), p.y.as_f32())
+                    });
+                    let _ = pointer.update(cx, |this, cx| this.point_at(at, cx));
+                });
+                window.on_mouse_event(move |_: &MouseExitEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Bubble {
+                        let _ = exit.update(cx, |this, cx| this.point_at(None, cx));
+                    }
+                });
+                // The wheel over the entries (the strip's column takes its
+                // own first): the reader moves on from a picked tick.
+                window.on_mouse_event(move |e: &ScrollWheelEvent, phase, window, cx| {
+                    let on_entries = (e.position.x - bounds.origin.x).as_f32() >= STRIP_CLEAR;
+                    if phase == DispatchPhase::Capture && on_entries && over.should_handle_scroll(window) {
+                        let _ = wheel.update(cx, |this, _| this.drop_pick());
+                    }
+                });
+            },
         )
         .absolute()
         .top_0()
         .left_0()
         .size_full()
+    }
+
+    /// The pointer moved to `at` on the page's body (`None`: off it).
+    fn point_at(&mut self, at: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        let near = match (at, self.strip_span) {
+            (Some((x, y)), Some((top, bottom))) => {
+                let dy = if y < top { top - y } else { (y - bottom).max(0.0) };
+                (x - STRIP_INSET).hypot(dy) < changelog::STRIP_REACH
+            }
+            _ => false,
+        };
+        let over = self.strip_span.is_some() && at.is_some_and(|(x, _)| x < STRIP_CLEAR);
+        let (now, reduce) = ((self.clock)(), (self.reduce_motion)());
+        if self.motion.point(at, near, over, now, reduce) {
+            cx.notify();
+        }
+    }
+
+    /// The wheel over the strip's column moved it `delta` toward its end.
+    fn wheel_strip(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let (length, room) = self.strip_extent;
+        if self.motion.wheel(delta, length, room) {
+            cx.notify();
+        }
+    }
+
+    /// Slot `k` was clicked: its entry (a release's, the one under it) to
+    /// the top of the view, past the shown pages if it is, and its tick the
+    /// current one. The list glides there over [`strip::GLIDE`] (from a view
+    /// short of it when it is farther), or lands at once under Reduce
+    /// Motion.
+    fn pick(&mut self, k: usize, cx: &mut Context<Self>) {
+        let Some(ix) = changelog::strip_target(&self.model.strip(), k) else {
+            return;
+        };
+        while self.model.visible().count() <= ix && self.model.has_more() {
+            self.model.load_more();
+        }
+        self.sync_list();
+        self.glide = None;
+        let top = self.list.state.logical_scroll_top();
+        let cap = self.list.state.viewport_bounds().size.height.as_f32();
+        let gap = {
+            let height = self.height_fn();
+            strip::glide_gap((top.item_ix, top.offset_in_item.as_f32()), ix, cap, height)
+        };
+        if (self.reduce_motion)() || gap.abs() < 0.5 {
+            self.list.state.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: Pixels::ZERO,
+            });
+        } else {
+            self.glide = Some(Glide::new(ix, gap, (self.clock)()));
+            self.step_glide();
+        }
+        self.picked = Some(ix);
+        cx.notify();
+    }
+
+    /// Put the list where the running glide is now; true while it runs.
+    fn step_glide(&mut self) -> bool {
+        let Some(glide) = self.glide else {
+            return false;
+        };
+        let (ix, into) = match glide.remaining((self.clock)()) {
+            Some(before) => strip::glide_top(glide.target, before, self.model.visible().count(), self.height_fn()),
+            None => {
+                self.glide = None;
+                (glide.target, 0.0)
+            }
+        };
+        self.list.state.scroll_to(ListOffset {
+            item_ix: ix,
+            offset_in_item: px(into),
+        });
+        self.glide.is_some()
+    }
+
+    /// The reader moved on: the picked tick is no longer the current one,
+    /// and a glide to it stops where it is.
+    fn drop_pick(&mut self) {
+        self.picked = None;
+        self.glide = None;
+    }
+
+    /// The entry the page is at, by position among the shown ones: the one
+    /// a tick click picked until the reader moves on, else the one at the
+    /// view's top (the band's month and the strip's current tick follow
+    /// it).
+    fn top_entry(&self) -> usize {
+        let loaded = self.model.visible().count();
+        match self.picked {
+            Some(ix) if ix < loaded => ix,
+            _ => self.list.state.logical_scroll_top().item_ix.min(loaded.saturating_sub(1)),
+        }
     }
 
     /// Item `ix`: an entry, or the row under them, in the centered column
@@ -1245,7 +1530,7 @@ impl Render for ChangelogView {
         }
         let theme = *cx.global::<Theme>();
         let header = self.render_header(&theme, window, cx);
-        let body = self.render_body(&theme, cx);
+        let body = self.render_body(&theme, window, cx);
         div()
             .id("changelog")
             .track_focus(&self.focus)
@@ -1795,6 +2080,22 @@ mod tests {
         assert!(vcx.debug_bounds("tooltip").is_some(), "hovering the slot's edge shows its tooltip");
         let tip = view.read_with(&vcx, |v, _| v.model.strip()[1].tooltip());
         assert!(tip.starts_with("Shelbi 1.0.0 \u{b7} "), "{tip}");
+        // The pointer there pulls the release's tick out, its name riding
+        // out at its end.
+        redraw(&mut vcx);
+        let grown = vcx.debug_bounds("changelog-release-v1.0.0").expect("the release's tick");
+        let label = vcx.debug_bounds("changelog-release-label-v1.0.0").expect("the release's name");
+        assert!(grown.size.width > px(TICK_RELEASE_W + TICK_GROW * 0.9), "{grown:?}");
+        assert_eq!(label.left(), grown.right() + px(RELEASE_LABEL_GAP));
+        // A click on the release goes to the entry under it, whose tick is
+        // then the current one (the list is too short to put it at the
+        // top, and it is still the one picked).
+        vcx.simulate_click(point(slot.left() + px(2.0), slot.top() + px(1.0)), gpui::Modifiers::none());
+        redraw(&mut vcx);
+        assert_eq!(view.read_with(&vcx, |v, _| v.top_entry()), 1);
+        let older_slot = vcx.debug_bounds("changelog-slot-2").expect("the older entry's slot");
+        let current = vcx.debug_bounds("changelog-tick-current").expect("the current tick");
+        assert!(older_slot.top() < current.top() && current.bottom() < older_slot.bottom(), "{older_slot:?} {current:?}");
         vcx.simulate_mouse_move(point(list.right() - px(4.0), list.bottom() - px(4.0)), None, gpui::Modifiers::none());
         vcx.run_until_parked();
 
@@ -1939,6 +2240,209 @@ mod tests {
         assert!(0 < matches && matches < count, "{matches}");
         assert_eq!(model(&view, &vcx, |m| m.strip().len()), matches);
         assert!(vcx.debug_bounds("changelog-tick-current").is_some());
+
+        view.update(&mut vcx, |v, _| v.stop_workers());
+        unsafe { std::env::remove_var("SHELBI_HOME") };
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A tick's drawn bounds by its slot, current or not.
+    fn tick_at(cx: &mut VisualTestContext, k: usize) -> Bounds<Pixels> {
+        let slot = cx.debug_bounds(Box::leak(format!("changelog-slot-{k}").into_boxed_str())).expect("the slot");
+        cx.debug_bounds(Box::leak(format!("changelog-tick-{k}").into_boxed_str()))
+            .or_else(|| cx.debug_bounds("changelog-tick-current").filter(|t| slot.top() < t.top() && t.bottom() < slot.bottom()))
+            .expect("the slot's tick")
+    }
+
+    fn wheel(cx: &mut VisualTestContext, at: gpui::Point<Pixels>, dy: f32) {
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(dy))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        redraw(cx);
+    }
+
+    #[gpui::test]
+    fn the_strip_grows_toward_the_pointer_goes_to_a_clicked_tick_and_takes_the_wheel(cx: &mut TestAppContext) {
+        let _env = crate::test_env::lock();
+        let home = std::env::temp_dir().join(format!("shbcl-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        // SAFETY: the env lock is held.
+        unsafe { std::env::set_var("SHELBI_HOME", &home) };
+        let project = "strip-pointer";
+        let now = shelbi_state::changelog::now();
+        let count = changelog::PAGE_SIZE + 20;
+        for i in 0..count {
+            let mut e = entry(&format!("Entry {i}"), &[], "Short.");
+            e.date = now - chrono::Duration::minutes(i as i64);
+            add_entry(project, e).unwrap();
+        }
+        cx.update(|cx| {
+            cx.set_global(Theme::resolve(shelbi_state::ThemePreference::Dark, gpui::WindowAppearance::Dark));
+            gpui_kit::init(cx);
+        });
+        let clock = Rc::new(std::cell::Cell::new(Instant::now()));
+        let reduce = Rc::new(std::cell::Cell::new(false));
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(900.0), px(600.0)));
+        let handle = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        let mut v = ChangelogView::new(&shelbi_orchestrator::source::local_handle(project), cx);
+                        let (c, r) = (clock.clone(), reduce.clone());
+                        v.set_motion(Rc::new(move || c.get()), Rc::new(move || r.get()));
+                        v
+                    })
+                },
+            )
+            .unwrap()
+        });
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        let view = handle.root(&mut vcx).unwrap();
+        settle(&view, &mut vcx);
+        redraw(&mut vcx);
+        let advance = |vcx: &mut VisualTestContext, by: Duration| {
+            clock.set(clock.get() + by);
+            redraw(vcx);
+        };
+        let list = vcx.debug_bounds("changelog-entries").expect("the list");
+        let tick_x = list.left() + px(STRIP_INSET);
+        // Tick `k`'s line, down the window, at strip offset `offset`.
+        let tick_y = |k: usize, offset: f32| list.top() + px(STRIP_INSET + k as f32 * STRIP_PITCH - offset);
+        let width = |vcx: &mut VisualTestContext, k: usize| tick_at(vcx, k).size.width.as_f32();
+        let overflow = strip_length(count) - view.read_with(&vcx, |v, _| v.strip_room());
+        assert!(overflow > 120.0, "{overflow}");
+        // At rest with the pointer away.
+        assert_eq!(width(&mut vcx, 10), TICK_W);
+
+        // Near tick 10: it grows the most, its neighbours less, and a tick
+        // 100pt or more away not at all.
+        let near = point(tick_x + px(4.0), tick_y(10, 0.0) + px(0.5));
+        vcx.simulate_mouse_move(near, None, gpui::Modifiers::none());
+        redraw(&mut vcx);
+        // (Layout snaps to whole pixels: within half of one.)
+        let full = TICK_W + TICK_GROW * changelog::strip_pull(4.0);
+        assert!((width(&mut vcx, 10) - full).abs() <= 0.5, "{} {full}", width(&mut vcx, 10));
+        let (w12, w14) = (width(&mut vcx, 12), width(&mut vcx, 14));
+        assert!(full > w12 && w12 > w14 && w14 > TICK_W, "{full} {w12} {w14}");
+        let w14_expected = TICK_W + TICK_GROW * changelog::strip_pull(4.0f32.hypot(4.0 * STRIP_PITCH));
+        assert!((w14 - w14_expected).abs() <= 0.5, "{w14} {w14_expected}");
+        assert_eq!(width(&mut vcx, 22), TICK_W, "12 slots (108pt) away");
+        // The current tick grows from its own length, in its own color.
+        let current = vcx.debug_bounds("changelog-tick-current").expect("the current tick");
+        let w0 = TICK_CURRENT_W + TICK_GROW * changelog::strip_pull(4.0f32.hypot(10.0 * STRIP_PITCH));
+        assert!((current.size.width.as_f32() - w0).abs() <= 0.5, "{current:?} {w0}");
+        // The pointer moving along drives it frame by frame.
+        vcx.simulate_mouse_move(point(tick_x + px(4.0), tick_y(14, 0.0) + px(0.5)), None, gpui::Modifiers::none());
+        redraw(&mut vcx);
+        assert!((width(&mut vcx, 14) - full).abs() <= 0.5);
+        assert!(width(&mut vcx, 10) < full);
+
+        // Out of reach at a jump: the ticks ease back to rest.
+        let away = point(list.right() - px(40.0), tick_y(14, 0.0));
+        vcx.simulate_mouse_move(away, None, gpui::Modifiers::none());
+        redraw(&mut vcx);
+        assert!((width(&mut vcx, 14) - full).abs() <= 0.5, "not snapped back");
+        advance(&mut vcx, Duration::from_millis(40));
+        let mid = width(&mut vcx, 14);
+        assert!(TICK_W < mid && mid < full, "{mid}");
+        advance(&mut vcx, Duration::from_millis(115));
+        assert_eq!(width(&mut vcx, 14), TICK_W);
+
+        // The wheel over the strip's column scrolls the strip, not the
+        // entries.
+        let column = vcx.debug_bounds("changelog-strip-column").expect("the strip's column");
+        assert_eq!((column.left(), column.size.width), (list.left(), px(STRIP_CLEAR)));
+        let over = point(list.left() + px(10.0), list.top() + px(200.0));
+        vcx.simulate_mouse_move(over, None, gpui::Modifiers::none());
+        redraw(&mut vcx);
+        let top = view.read_with(&vcx, |v, _| v.scroll_top());
+        wheel(&mut vcx, over, -60.0);
+        let after = view.read_with(&vcx, |v, _| v.scroll_top());
+        assert_eq!((after.item_ix, after.offset_in_item), (top.item_ix, top.offset_in_item), "the entries stay");
+        assert_eq!(tick_at(&mut vcx, 30).top(), tick_y(30, 60.0));
+        wheel(&mut vcx, over, 100.0);
+        assert_eq!(tick_at(&mut vcx, 30).top(), tick_y(30, 0.0), "not above its start");
+
+        // A click on a tick: its entry glides to the top, its tick current
+        // at once, and the strip held so the tick stays under the pointer.
+        // Entry 30 is more than a view away: the glide starts a view short
+        // of it.
+        wheel(&mut vcx, over, -60.0);
+        let slot = vcx.debug_bounds("changelog-slot-30").expect("tick 30's slot");
+        vcx.simulate_click(slot.center(), gpui::Modifiers::none());
+        redraw(&mut vcx);
+        assert_eq!(view.read_with(&vcx, |v, _| v.top_entry()), 30);
+        let viewport = view.read_with(&vcx, |v, _| v.list.state.viewport_bounds().size.height);
+        let short = view.read_with(&vcx, |v, _| v.list.state.bounds_for_item(30)).expect("entry 30 laid out");
+        assert!((short.top() - list.top() - viewport).abs() < px(1.0), "a view short: {short:?}");
+        advance(&mut vcx, strip::GLIDE / 2);
+        let midway = view.read_with(&vcx, |v, _| v.list.state.bounds_for_item(30)).expect("entry 30 laid out");
+        assert!(list.top() < midway.top() && midway.top() < list.top() + viewport / 2.0, "most of the way: {midway:?}");
+        advance(&mut vcx, strip::GLIDE / 2);
+        let top = view.read_with(&vcx, |v, _| v.scroll_top());
+        assert_eq!((top.item_ix, top.offset_in_item), (30, Pixels::ZERO));
+        assert_eq!(vcx.debug_bounds("changelog-slot-30"), Some(slot), "held under the pointer");
+        assert!(vcx.debug_bounds("changelog-tick-30").is_none(), "tick 30 is the current one");
+        let current = vcx.debug_bounds("changelog-tick-current").expect("the current tick");
+        assert!(slot.top() < current.top() && current.bottom() < slot.bottom(), "{slot:?} {current:?}");
+
+        // The last tick, past the loaded pages: the strip wheeled to its
+        // end, the pages load and the list goes to the end, the tick
+        // current.
+        assert!(model(&view, &vcx, |m| m.visible().count()) < count);
+        wheel(&mut vcx, over, -1000.0);
+        let last = vcx.debug_bounds(Box::leak(format!("changelog-slot-{}", count - 1).into_boxed_str())).expect("the last slot");
+        vcx.simulate_click(last.center(), gpui::Modifiers::none());
+        redraw(&mut vcx);
+        advance(&mut vcx, strip::GLIDE);
+        assert_eq!(model(&view, &vcx, |m| m.visible().count()), count, "its page loaded");
+        assert_eq!(view.read_with(&vcx, |v, _| v.top_entry()), count - 1);
+        let current = vcx.debug_bounds("changelog-tick-current").expect("the current tick");
+        assert!(last.top() < current.top() && current.bottom() < last.bottom(), "{last:?} {current:?}");
+        let top = view.read_with(&vcx, |v, _| v.scroll_top());
+        assert!(top.item_ix > 30, "the list went to its end: {top:?}");
+
+        // Home while the pointer is still over the strip: it stays where
+        // it was; out of its column, it eases back to following the reader
+        // (at the top again: offset 0).
+        view.update_in(&mut vcx, |v, window, cx| v.navigate(Nav::Top, window, cx));
+        redraw(&mut vcx);
+        let held = tick_at(&mut vcx, count - 1).top();
+        assert_eq!(held, last.top() + px(((STRIP_PITCH - 1.0) / 2.0).floor()));
+        let out = point(list.left() + px(300.0), list.top() + px(200.0));
+        vcx.simulate_mouse_move(out, None, gpui::Modifiers::none());
+        redraw(&mut vcx);
+        assert_eq!(tick_at(&mut vcx, 30).top(), tick_y(30, overflow));
+        advance(&mut vcx, Duration::from_millis(100));
+        let y = tick_at(&mut vcx, 30).top();
+        assert!(tick_y(30, overflow) < y && y < tick_y(30, 0.0), "{y:?}");
+        advance(&mut vcx, Duration::from_millis(110));
+        assert_eq!(tick_at(&mut vcx, 30).top(), tick_y(30, 0.0));
+
+        // Elsewhere, the wheel scrolls the entries as before.
+        wheel(&mut vcx, out, -120.0);
+        let top = view.read_with(&vcx, |v, _| v.scroll_top());
+        assert!(top.item_ix > 0 || top.offset_in_item > Pixels::ZERO, "{top:?}");
+
+        // Under Reduce Motion a click lands at once, and the ticks still
+        // grow.
+        reduce.set(true);
+        let slot = vcx.debug_bounds("changelog-slot-5").expect("tick 5's slot");
+        vcx.simulate_mouse_move(slot.center(), None, gpui::Modifiers::none());
+        redraw(&mut vcx);
+        assert!(width(&mut vcx, 6) > TICK_W + TICK_GROW / 2.0, "{}", width(&mut vcx, 6));
+        vcx.simulate_click(slot.center(), gpui::Modifiers::none());
+        redraw(&mut vcx);
+        let top = view.read_with(&vcx, |v, _| v.scroll_top());
+        assert_eq!((top.item_ix, top.offset_in_item), (5, Pixels::ZERO));
 
         view.update(&mut vcx, |v, _| v.stop_workers());
         unsafe { std::env::remove_var("SHELBI_HOME") };
