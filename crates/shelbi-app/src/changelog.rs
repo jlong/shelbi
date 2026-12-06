@@ -23,7 +23,10 @@
 //! that slides in step with the reader ([`strip_offset`], [`strip_progress`],
 //! [`strip_end`]). Its ticks grow toward the pointer ([`strip_pull`]), a
 //! click on one goes to its entry ([`strip_target`]), and the wheel over it
-//! scrolls the strip itself ([`strip_scrolled`]).
+//! scrolls the strip itself ([`strip_scrolled`]). The desktop's list shows
+//! the same slots as its rows ([`ChangelogModel::rows`]): each release a
+//! version header between the entries around it, so a list item and a
+//! strip slot share their index.
 //!
 //! Storage, the link syntax and search live in [`shelbi_state::changelog`];
 //! this module is the view over them.
@@ -456,6 +459,33 @@ pub fn strip_current(slots: &[StripSlot<'_>], current: usize) -> Option<usize> {
         .position(|s| matches!(s, StripSlot::Entry { ix, .. } if *ix == current))
 }
 
+/// The slot of the first entry at or after slot `k`: the entry a release's
+/// slot heads (a header row is never the current entry), or `k`'s own.
+pub fn entry_slot(slots: &[StripSlot<'_>], k: usize) -> Option<usize> {
+    let from = slots.get(k..)?;
+    from.iter()
+        .position(|s| matches!(s, StripSlot::Entry { .. }))
+        .map(|p| k + p)
+}
+
+/// Where each entry's run of slots starts, by entry: the first of the
+/// releases right above it, else its own slot. The list's next and
+/// previous entry keys step between these, so an entry under a version
+/// header comes into view with its header over it.
+pub fn entry_starts(slots: &[StripSlot<'_>]) -> Vec<usize> {
+    let mut starts = Vec::new();
+    let mut run = None;
+    for (k, slot) in slots.iter().enumerate() {
+        match slot {
+            StripSlot::Release(_) => {
+                run.get_or_insert(k);
+            }
+            StripSlot::Entry { .. } => starts.push(run.take().unwrap_or(k)),
+        }
+    }
+    starts
+}
+
 /// How far the strip slides up: none while its `length` fits in its
 /// `room`, else the overflow times the reader's `progress` (0 to 1,
 /// [`strip_progress`]), so its last slot reaches the room's bottom when the
@@ -671,6 +701,23 @@ impl ChangelogModel {
             slots.extend(data.releases[range].iter().map(StripSlot::Release));
             slots.push(StripSlot::Entry { ix, entry });
         }
+        slots
+    }
+
+    /// The list's rows, newest first: the strip's slots ([`Self::strip`])
+    /// down to the last shown entry, so row `k` is slot `k`. Each release
+    /// is a version header between the shown entries around it (several in
+    /// one gap stack, one newer than every entry heads the list); those
+    /// older than the last shown entry wait for the page that reaches them,
+    /// and one older than every entry has no row, as it has no slot.
+    pub fn rows(&self) -> Vec<StripSlot<'_>> {
+        let shown = self.shown.min(self.matches.len());
+        let mut slots = self.strip();
+        let end = slots
+            .iter()
+            .position(|s| matches!(s, StripSlot::Entry { ix, .. } if *ix + 1 == shown))
+            .map_or(0, |k| k + 1);
+        slots.truncate(end);
         slots
     }
 
@@ -1304,6 +1351,84 @@ mod tests {
         let strip = m.strip();
         assert_eq!(strip_target(&strip, PAGE_SIZE + 2), Some(PAGE_SIZE + 2));
         assert!(m.visible().count() < PAGE_SIZE + 3);
+    }
+
+    #[test]
+    fn the_lists_rows_put_a_version_header_between_the_entries_around_each_release() {
+        let tags = |rows: &[StripSlot<'_>]| -> Vec<String> {
+            rows.iter()
+                .map(|s| match s {
+                    StripSlot::Entry { ix, entry } => format!("{ix}:{}", entry.id),
+                    StripSlot::Release(r) => r.tag.clone(),
+                })
+                .collect()
+        };
+        let mut m = ChangelogModel::new();
+        assert!(m.rows().is_empty());
+        let entries = vec![
+            dated("new", "2026-11-20T10:00:00Z"),
+            dated("mid", "2026-11-18T10:00:00Z"),
+            dated("old", "2026-11-10T10:00:00Z"),
+        ];
+        let mut d = data(entries);
+        d.releases = vec![
+            // Newer than every entry: heads the list.
+            release("v4", "2026-11-21T00:00:00Z"),
+            // Two in one gap: they stack, newest first.
+            release("v3", "2026-11-19T12:00:00Z"),
+            release("v2", "2026-11-19T10:00:00Z"),
+            // Made at an entry's very moment: over it.
+            release("v1", "2026-11-10T10:00:00Z"),
+            // Older than every entry: no header.
+            release("v0", "2026-11-01T00:00:00Z"),
+        ];
+        m.set_data(d);
+        let rows = m.rows();
+        assert_eq!(tags(&rows), ["v4", "0:new", "v3", "v2", "1:mid", "v1", "2:old"]);
+        // Every page shown: the rows are the strip, index for index.
+        assert_eq!(rows, m.strip());
+        // A header row is never the current entry: the entry it heads is.
+        assert_eq!(entry_slot(&rows, 0), Some(1));
+        assert_eq!(entry_slot(&rows, 1), Some(1));
+        assert_eq!(entry_slot(&rows, 2), Some(4));
+        assert_eq!(entry_slot(&rows, 3), Some(4));
+        assert_eq!(entry_slot(&rows, 6), Some(6));
+        assert_eq!(entry_slot(&rows, 7), None);
+        assert_eq!(entry_slot(&[], 0), None);
+        // Each entry's run starts at the first header over it.
+        assert_eq!(entry_starts(&rows), [0, 2, 5]);
+        assert_eq!(entry_starts(&[]), Vec::<usize>::new());
+        // A search: headers only between the matches.
+        m.set_query("mid");
+        assert_eq!(tags(&m.rows()), ["v4", "v3", "v2", "0:mid"]);
+        m.set_query("old");
+        assert_eq!(tags(&m.rows()), ["v4", "v3", "v2", "v1", "0:old"]);
+        m.set_query("nothing matches this");
+        assert!(m.rows().is_empty());
+
+        // Paged: the rows stop at the last shown entry, a release past it
+        // waiting for the page that reaches it, while the strip has it.
+        let mut many: Vec<ChangelogEntryView> = (0..PAGE_SIZE + 2)
+            .map(|i| dated(&format!("e{i}"), "2026-11-20T00:00:00Z"))
+            .collect();
+        for (i, e) in many.iter_mut().enumerate() {
+            e.date -= chrono::Duration::hours(i as i64);
+        }
+        let last_shown = many[PAGE_SIZE - 1].date;
+        let mut d = data(many);
+        d.releases = vec![release("past-the-page", &(last_shown - chrono::Duration::minutes(30)).to_rfc3339())];
+        let mut m = ChangelogModel::new();
+        m.set_data(d);
+        let rows = m.rows();
+        assert_eq!(rows.len(), PAGE_SIZE);
+        assert!(rows.iter().all(|s| matches!(s, StripSlot::Entry { .. })));
+        assert_eq!(rows[..], m.strip()[..PAGE_SIZE]);
+        assert!(matches!(m.strip()[PAGE_SIZE], StripSlot::Release(_)));
+        m.load_more();
+        let rows = m.rows();
+        assert_eq!(rows.len(), PAGE_SIZE + 3);
+        assert_eq!(rows, m.strip());
+        assert!(matches!(rows[PAGE_SIZE], StripSlot::Release(r) if r.tag == "past-the-page"));
     }
 
     #[test]
