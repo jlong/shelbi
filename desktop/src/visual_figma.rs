@@ -6124,14 +6124,18 @@ impl Run {
 
     /// The board, a card selected, as the Issues frame shows it; the
     /// toolbar's undrawn states; then a card's detail over the board.
-    /// The Changelog (no Figma frame draws the page; checked by eye):
+    /// The Changelog (checked by eye against "Changelog · Dark", whose
+    /// "Timeline" frame draws the strip of ticks down the page's edge):
     /// `changelog-empty` before any entry, then `changelog` once the
     /// fixture's entries land (live, on the view's own refresh),
     /// `state-changelog-search` with a query typed, and
     /// `state-changelog-next` after J twice (K brings it back). The project
     /// has a `releases:` block over a repository tagged between the
-    /// fixture's entries, so the timeline draws its markers.
-    /// `SHELBI_VISUAL_ONLY=changelog` renders just these.
+    /// fixture's entries, so the strip draws a release tick between them.
+    /// `state-changelog-strip` adds a long run of older entries, more
+    /// ticks than the strip has room for, and reads partway down them, so
+    /// the strip has slid up in step. `SHELBI_VISUAL_ONLY=changelog`
+    /// renders just these.
     fn changelog(&mut self) {
         let dir = shelbi_state::changelog::changelog_dir(PROJECT).expect("the changelog directory");
         let _ = std::fs::remove_dir_all(&dir);
@@ -6219,6 +6223,22 @@ impl Run {
             first.as_deref() == Some(CHANGELOG_FIXTURES[0].0),
         );
         self.settle(handle);
+        // Every entry ticked, newest first, each release between the
+        // entries merged before and after it.
+        let strip: Vec<String> = page.read_with(&self.cx, |v, _| {
+            v.model()
+                .strip()
+                .iter()
+                .map(|s| match s {
+                    shelbi_app::changelog::StripSlot::Entry { ix, .. } => ix.to_string(),
+                    shelbi_app::changelog::StripSlot::Release(r) => r.tag.clone(),
+                })
+                .collect()
+        });
+        self.expect(
+            "changelog: the strip ticks each entry and each release between them",
+            strip == ["0", "1", "v0.14.0", "2", "v0.13.3", "3", "v0.13.0", "4"],
+        );
         self.capture(handle, "changelog");
 
         handle
@@ -6276,6 +6296,42 @@ impl Run {
             "changelog: K comes back to the first entry",
             top.is_some_and(|t| t.item_ix == 0 && t.offset_in_item == px(0.0)),
         );
+
+        // A long changelog: more ticks than the strip has room for, read
+        // partway down. The extra entries go again after, so the pages
+        // after this one see the fixture alone.
+        let extra = write_long_changelog(pinned_now(), 120);
+        let total = CHANGELOG_FIXTURES.len() + extra.len();
+        // This window's page (the J/K steps opened a second window).
+        let Some(page) = handle.update(&mut self.cx, |w, _, _| w.offscreen_changelog()).unwrap() else {
+            return self.expect("changelog: the page opens", false);
+        };
+        let live = self.wait(handle, Duration::from_secs(10), |cx| {
+            page.read_with(cx, |v, _| v.model().total() == total)
+        });
+        self.expect("changelog: the long run lands", live);
+        self.expect(
+            "changelog: the strip covers entries past the first page",
+            page.read_with(&self.cx, |v, _| {
+                v.model().visible().count() < total && v.model().strip().len() == total + 3
+            }),
+        );
+        handle
+            .update(&mut self.cx, |w, window, cx| {
+                if let Some(page) = w.offscreen_changelog() {
+                    page.update(cx, |v, cx| {
+                        for _ in 0..12 {
+                            v.press(crate::views::changelog::Nav::PageDown, window, cx);
+                        }
+                    });
+                }
+            })
+            .unwrap();
+        self.settle(handle);
+        self.capture(handle, "state-changelog-strip");
+        for path in extra {
+            let _ = std::fs::remove_file(path);
+        }
         self.cx
             .update_window(handle.into(), |_, window, _| window.remove_window())
             .unwrap();

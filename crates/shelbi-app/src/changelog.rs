@@ -17,7 +17,11 @@
 //! The page draws a timeline down its left edge: a tick per entry, and a
 //! marker per release (the project's `releases:` tag glob, read with the
 //! entries by [`read_changelog`]) placed between the entries that came
-//! before and after it ([`ChangelogModel::timeline`]).
+//! before and after it ([`ChangelogModel::timeline`] over the shown pages,
+//! [`ChangelogModel::strip`] over every match). The desktop draws it as a
+//! strip of ticks pinned to the page's edge, a minimap of the whole list
+//! that slides in step with the reader ([`strip_offset`], [`strip_progress`],
+//! [`strip_end`]).
 //!
 //! Storage, the link syntax and search live in [`shelbi_state::changelog`];
 //! this module is the view over them.
@@ -406,6 +410,74 @@ pub fn place_releases(
         .collect()
 }
 
+/// One slot on the timeline strip, newest first: a tick per matching entry,
+/// and one per release between the entries before and after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StripSlot<'a> {
+    /// The entry at position `ix` among the matches: its item in the list
+    /// once its page is shown.
+    Entry { ix: usize, entry: &'a ChangelogEntryView },
+    Release(&'a Release),
+}
+
+impl StripSlot<'_> {
+    /// What hovering the slot says: the entry's title, or the release and
+    /// its day.
+    pub fn tooltip(&self) -> String {
+        match self {
+            StripSlot::Entry { entry, .. } => entry.title.clone(),
+            StripSlot::Release(release) => release_caption(release),
+        }
+    }
+}
+
+/// The slot of the entry at position `current` among the matches (the one
+/// at the top of the view), if it has one.
+pub fn strip_current(slots: &[StripSlot<'_>], current: usize) -> Option<usize> {
+    slots
+        .iter()
+        .position(|s| matches!(s, StripSlot::Entry { ix, .. } if *ix == current))
+}
+
+/// How far the strip slides up: none while its `length` fits in its
+/// `room`, else the overflow times the reader's `progress` (0 to 1,
+/// [`strip_progress`]), so its last slot reaches the room's bottom when the
+/// progress does 1.
+pub fn strip_offset(length: f32, room: f32, progress: f32) -> f32 {
+    (length - room).max(0.0) * progress.clamp(0.0, 1.0)
+}
+
+/// The reader's progress through the list: 0 at its top, 1 from the moment
+/// the last entry's top comes into view at the bottom. Both are positions
+/// of the view's top in items (an item's index plus the fraction of it
+/// scrolled past): `top` where it is, `end` where it is at that moment
+/// ([`strip_end`]). A last entry already in view at the top (`end` 0) is
+/// reached as soon as the view moves.
+pub fn strip_progress(top: f32, end: f32) -> f32 {
+    if end <= 0.0 {
+        return if top > 0.0 { 1.0 } else { 0.0 };
+    }
+    (top / end).clamp(0.0, 1.0)
+}
+
+/// Where the view's top is, in items, when the top of the last of `count`
+/// entries reaches the bottom of a `viewport` tall view: `viewport` above
+/// that entry's top, walking up through the entries' heights (`height(ix)`,
+/// measured where known, else an estimate). 0 when the entries above the
+/// last one are shorter than the view altogether.
+pub fn strip_end(count: usize, viewport: f32, height: impl Fn(usize) -> f32) -> f32 {
+    let mut room = viewport.max(0.0);
+    for ix in (0..count.saturating_sub(1)).rev() {
+        let h = height(ix).max(0.0);
+        if h >= room {
+            // `room` stays above 0 until here, so `h` is too.
+            return ix as f32 + (h - room) / h.max(f32::EPSILON);
+        }
+        room -= h;
+    }
+    0.0
+}
+
 /// The Changelog page's state: the entries last read, the search query, and
 /// how many matches are shown.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -531,6 +603,24 @@ impl ChangelogModel {
                 releases: &releases[range],
             })
             .collect()
+    }
+
+    /// The timeline strip: every match, not only the shown pages, newest
+    /// first, with each release in its place between them
+    /// ([`place_releases`]).
+    pub fn strip(&self) -> Vec<StripSlot<'_>> {
+        let Some(data) = &self.data else {
+            return Vec::new();
+        };
+        let entries: Vec<&ChangelogEntryView> = self.matches.iter().filter_map(|&i| data.entries.get(i)).collect();
+        let dates: Vec<DateTime<FixedOffset>> = entries.iter().map(|e| e.date).collect();
+        let release_dates: Vec<DateTime<FixedOffset>> = data.releases.iter().map(|r| r.date).collect();
+        let mut slots = Vec::with_capacity(entries.len() + data.releases.len());
+        for (ix, (range, entry)) in place_releases(&dates, &release_dates).into_iter().zip(entries).enumerate() {
+            slots.extend(data.releases[range].iter().map(StripSlot::Release));
+            slots.push(StripSlot::Entry { ix, entry });
+        }
+        slots
     }
 
     /// Why the releases couldn't be read, if they couldn't (the page says
@@ -1003,6 +1093,102 @@ mod tests {
         assert_eq!(rows(&m), [("labels".to_string(), vec!["v0.14.0".to_string()])]);
         assert_eq!(m.releases_error(), None);
         assert_eq!(release_caption(&release("v0.14.0", "2026-11-19T15:30:00-08:00")), "v0.14.0 \u{b7} Nov 19");
+    }
+
+    #[test]
+    fn the_strip_covers_every_match_with_releases_between() {
+        let mut m = ChangelogModel::new();
+        let mut entries = vec![
+            dated("tracker", "2026-11-20T10:00:00-08:00"),
+            dated("labels", "2026-11-19T09:00:00-08:00"),
+        ];
+        // Past the first page: the strip doesn't wait for it to load.
+        entries.extend((0..PAGE_SIZE).map(|i| dated(&format!("old{i}"), "2026-11-10T00:00:00Z")));
+        entries.push(dated("first", "2026-10-01T00:00:00Z"));
+        let mut d = data(entries);
+        d.releases = vec![
+            release("v0.15.0", "2026-11-21T00:00:00Z"),
+            release("v0.14.0", "2026-11-19T15:30:00-08:00"),
+            release("v0.13.3", "2026-11-16T12:00:00-08:00"),
+            release("v0.1.0", "2026-10-02T00:00:00Z"),
+            // Older than every entry: no slot.
+            release("v0.0.1", "2026-09-01T00:00:00Z"),
+        ];
+        m.set_data(d);
+        let names = |m: &ChangelogModel| -> Vec<String> {
+            m.strip()
+                .iter()
+                .map(|s| match s {
+                    StripSlot::Entry { ix, entry } => format!("{ix}:{}", entry.id),
+                    StripSlot::Release(r) => r.tag.clone(),
+                })
+                .collect()
+        };
+        let all = names(&m);
+        assert_eq!(m.visible().count(), PAGE_SIZE);
+        // Every entry and every placed release.
+        assert_eq!(all.len(), PAGE_SIZE + 3 + 4);
+        assert_eq!(&all[..5], ["v0.15.0", "0:tracker", "v0.14.0", "1:labels", "v0.13.3"]);
+        assert_eq!(&all[all.len() - 3..], [format!("{}:old{}", PAGE_SIZE + 1, PAGE_SIZE - 1), "v0.1.0".into(), format!("{}:first", PAGE_SIZE + 2)]);
+        // The current tick is the entry's own slot, past the releases.
+        let strip = m.strip();
+        assert_eq!(strip_current(&strip, 0), Some(1));
+        assert_eq!(strip_current(&strip, 1), Some(3));
+        assert_eq!(strip_current(&strip, 2), Some(5));
+        assert_eq!(strip_current(&strip, PAGE_SIZE + 2), Some(all.len() - 1));
+        assert_eq!(strip_current(&strip, PAGE_SIZE + 3), None);
+        // Hovering says the title, or the release and its day.
+        assert_eq!(strip[1].tooltip(), "tracker");
+        assert_eq!(strip[2].tooltip(), "v0.14.0 \u{b7} Nov 19");
+        // A search: only the matches, each release between those around it.
+        m.set_query("labels");
+        assert_eq!(names(&m), ["v0.15.0", "v0.14.0", "0:labels"]);
+        m.set_query("nothing matches this");
+        assert!(m.strip().is_empty());
+        assert!(ChangelogModel::new().strip().is_empty());
+    }
+
+    #[test]
+    fn the_strip_slides_in_proportion_to_the_reader() {
+        // Fits: it never moves.
+        assert_eq!(strip_offset(100.0, 400.0, 0.0), 0.0);
+        assert_eq!(strip_offset(100.0, 400.0, 0.7), 0.0);
+        assert_eq!(strip_offset(400.0, 400.0, 1.0), 0.0);
+        // Overflows by 200: none at the top, half way at half, all of it at
+        // the last entry's point, and no further past it.
+        assert_eq!(strip_offset(600.0, 400.0, 0.0), 0.0);
+        assert_eq!(strip_offset(600.0, 400.0, 0.5), 100.0);
+        assert_eq!(strip_offset(600.0, 400.0, 1.0), 200.0);
+        assert_eq!(strip_offset(600.0, 400.0, 1.5), 200.0);
+        assert_eq!(strip_offset(600.0, 400.0, -1.0), 0.0);
+
+        // Progress: 0 at the top, 1 at the last entry's point and past it.
+        assert_eq!(strip_progress(0.0, 8.0), 0.0);
+        assert_eq!(strip_progress(2.0, 8.0), 0.25);
+        assert_eq!(strip_progress(8.0, 8.0), 1.0);
+        assert_eq!(strip_progress(9.5, 8.0), 1.0);
+        // The last entry in view from the start.
+        assert_eq!(strip_progress(0.0, 0.0), 0.0);
+        assert_eq!(strip_progress(0.1, 0.0), 1.0);
+
+        // The last entry's point: 10 entries 100 tall in a 250 view put the
+        // top half way into the 7th (index 6) when the 10th's top is at the
+        // bottom (entries 7 and 8 fill 200 of the 250).
+        assert_eq!(strip_end(10, 250.0, |_| 100.0), 6.5);
+        // An exact fit lands on an entry's top.
+        assert_eq!(strip_end(10, 300.0, |_| 100.0), 6.0);
+        // Measured heights where known.
+        assert_eq!(strip_end(4, 150.0, |ix| if ix == 2 { 50.0 } else { 200.0 }), 1.5);
+        // Entries shorter than the view altogether: in view from the top.
+        assert_eq!(strip_end(3, 1000.0, |_| 100.0), 0.0);
+        assert_eq!(strip_end(1, 100.0, |_| 100.0), 0.0);
+        assert_eq!(strip_end(0, 100.0, |_| 100.0), 0.0);
+
+        // Together, the strip's last slot reaches the room's bottom exactly
+        // when the last entry's top reaches the view's.
+        let end = strip_end(40, 600.0, |_| 120.0);
+        assert_eq!(strip_offset(1000.0, 600.0, strip_progress(end, end)), 400.0);
+        assert_eq!(strip_offset(1000.0, 600.0, strip_progress(end / 2.0, end)), 200.0);
     }
 
     #[test]
