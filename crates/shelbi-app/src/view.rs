@@ -187,6 +187,11 @@ pub enum WorkspaceBadge {
     /// status read lands), and the real badge replaces it within ~one refresh.
     #[default]
     Loading,
+    /// ○ — state unknown: the hub daemon is unreachable, so what the row last
+    /// read may no longer be true. Never read from disk or the wire: a client
+    /// draws it over its model while its link is down
+    /// ([`SidebarModel::with_statuses_unknown`], [`crate::daemon_link`]).
+    Unknown,
 }
 
 impl WorkspaceBadge {
@@ -200,6 +205,7 @@ impl WorkspaceBadge {
             WorkspaceBadge::Paused => "⏸",
             WorkspaceBadge::Idle => "·",
             WorkspaceBadge::Loading => "…",
+            WorkspaceBadge::Unknown => "○",
         }
     }
 
@@ -211,7 +217,9 @@ impl WorkspaceBadge {
             WorkspaceBadge::Waiting => DecorationColor::Blue,
             WorkspaceBadge::AwaitingPermission => DecorationColor::Red,
             WorkspaceBadge::Paused => DecorationColor::Yellow,
-            WorkspaceBadge::Idle | WorkspaceBadge::Loading => DecorationColor::DarkGray,
+            WorkspaceBadge::Idle | WorkspaceBadge::Loading | WorkspaceBadge::Unknown => {
+                DecorationColor::DarkGray
+            }
         }
     }
 
@@ -270,9 +278,13 @@ impl ReviewState {
 
 impl WorkspaceRow {
     /// The right-aligned label on the workspace's row: the agent's name in
-    /// title case, `idle` with no task, or nothing for a skeleton row whose
-    /// state hasn't been read yet (its `…` badge carries that).
+    /// title case, `idle` with no task, nothing for a skeleton row whose
+    /// state hasn't been read yet (its `…` badge carries that), or `—` while
+    /// its state is unknown.
     pub fn right_label(&self) -> String {
+        if self.badge == WorkspaceBadge::Unknown {
+            return crate::daemon_link::UNKNOWN_MARK.to_string();
+        }
         if self.badge == WorkspaceBadge::Paused {
             if let Some(reason) = &self.pause_reason {
                 return reason.clone();
@@ -293,6 +305,7 @@ impl WorkspaceRow {
     pub fn state_detail(&self) -> Option<String> {
         match (&self.badge, &self.waiting_on) {
             (WorkspaceBadge::Waiting, Some(on)) => Some(format!("Waiting on {on}")),
+            (WorkspaceBadge::Unknown, _) => Some(crate::daemon_link::UNKNOWN_STATUS_TIP.to_string()),
             _ => None,
         }
     }
@@ -328,6 +341,7 @@ impl WorkspaceBadge {
             WorkspaceBadge::Paused => "Paused",
             WorkspaceBadge::Idle => "Idle",
             WorkspaceBadge::Loading => "Loading",
+            WorkspaceBadge::Unknown => "Unknown",
         }
     }
 }
@@ -584,6 +598,20 @@ impl SidebarModel {
             session_lost: None,
             orchestrator_status: None,
         }
+    }
+
+    /// This model as a client draws it while the hub daemon is unreachable:
+    /// every workspace's live state [`WorkspaceBadge::Unknown`], with what
+    /// only the live state knew (a pause reason, what it waits on) dropped.
+    /// The rows, their tasks and the reviews stay as last read.
+    pub fn with_statuses_unknown(&self) -> SidebarModel {
+        let mut model = self.clone();
+        for w in &mut model.workspaces {
+            w.badge = WorkspaceBadge::Unknown;
+            w.pause_reason = None;
+            w.waiting_on = None;
+        }
+        model
     }
 
     /// The footer's status row text: the orchestrator supervisor's failure
@@ -2112,6 +2140,43 @@ mod tests {
         )));
         row.badge = WorkspaceBadge::Working;
         assert_eq!(row.right_label(), "Developer");
+    }
+
+    /// While the daemon is unreachable every workspace row draws an unknown
+    /// state: no Idle, no Working, no pause reason or wait, a `—` on the
+    /// right and the reason as its detail. The tasks stay as last read.
+    #[test]
+    fn statuses_unknown_claims_no_live_state() {
+        let mut paused = ws_row("charlie", "hub", Some("T-3"), WorkspaceBadge::Paused);
+        paused.pause_reason = Some("Free limit".into());
+        let mut waiting = ws_row("delta", "hub", Some("T-4"), WorkspaceBadge::Waiting);
+        waiting.waiting_on = Some("job j1".into());
+        let model = SidebarModel {
+            workspaces: vec![
+                ws_row("alpha", "hub", Some("T-1"), WorkspaceBadge::Working),
+                ws_row("bravo", "hub", None, WorkspaceBadge::Idle),
+                paused,
+                waiting,
+            ],
+            ..SidebarModel::default()
+        };
+        let unknown = model.with_statuses_unknown();
+        for w in &unknown.workspaces {
+            assert_eq!(w.badge, WorkspaceBadge::Unknown, "{}", w.name);
+            assert_eq!(w.right_label(), "—", "{}", w.name);
+            assert_eq!(w.state_detail().as_deref(), Some(crate::daemon_link::UNKNOWN_STATUS_TIP));
+        }
+        assert_eq!(unknown.workspaces[0].current_task.as_deref(), Some("T-1"));
+        for row in unknown.rows() {
+            if let SidebarRow::Workspace { badge, right_label, .. } = row {
+                assert_eq!(badge, WorkspaceBadge::Unknown);
+                assert_eq!(right_label, "—");
+            }
+        }
+        assert_ne!(WorkspaceBadge::Unknown.label(), WorkspaceBadge::Idle.label());
+        assert_eq!(WorkspaceBadge::Unknown.glyph().chars().count(), 1);
+        // The model it came from is untouched.
+        assert_eq!(model.workspaces[1].badge, WorkspaceBadge::Idle);
     }
 
     /// A workspace waiting on its own job says which one, as a sentence;

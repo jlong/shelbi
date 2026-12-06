@@ -545,7 +545,9 @@ pub fn row_text(row: &SidebarRow, model: &SidebarModel) -> RowText {
             ..
         } => RowText {
             label: name.clone(),
-            right: if workspace_busy(model, name) {
+            right: if *badge == WorkspaceBadge::Unknown {
+                Some(shelbi_app::daemon_link::UNKNOWN_MARK.into())
+            } else if workspace_busy(model, name) {
                 (!right_label.is_empty()).then(|| right_label.clone())
             } else if *badge == WorkspaceBadge::Loading {
                 None
@@ -589,7 +591,8 @@ pub enum StateGlyph {
 
 /// A workspace's state glyph: green play while working, the yellow `?`
 /// while it waits for input, the cyan `⋯` while a job or background work it
-/// started will wake it, a quiet dot while idle.
+/// started will wake it, a quiet dot while idle, a fainter one while its
+/// state is unknown.
 pub fn workspace_glyph(badge: WorkspaceBadge, theme: &Theme) -> StateGlyph {
     match badge {
         WorkspaceBadge::Working => StateGlyph::Drawn(glyphs::PLAY, theme.icon_green),
@@ -597,6 +600,8 @@ pub fn workspace_glyph(badge: WorkspaceBadge, theme: &Theme) -> StateGlyph {
         WorkspaceBadge::Waiting => StateGlyph::Waiting(theme.icon_cyan),
         WorkspaceBadge::Idle => StateGlyph::Drawn(glyphs::DOT, quiet_glyph(theme)),
         WorkspaceBadge::Loading => StateGlyph::Text(badge.glyph().to_string(), theme.muted),
+        // The idle dot, dimmed: no state claimed.
+        WorkspaceBadge::Unknown => StateGlyph::Drawn(glyphs::DOT, unknown_glyph(theme)),
         WorkspaceBadge::AwaitingPermission | WorkspaceBadge::Paused => StateGlyph::Text(
             badge.glyph().to_string(),
             theme.decoration(badge.decoration_color()),
@@ -612,6 +617,13 @@ pub fn review_glyph(state: ReviewState, theme: &Theme) -> StateGlyph {
         ReviewState::Loading => StateGlyph::Drawn(glyphs::PLAY, theme.icon_cyan),
         ReviewState::Pending => StateGlyph::Drawn(glyphs::DOT, quiet_glyph(theme)),
     }
+}
+
+/// An unknown workspace's dot: the quiet glyph's slate at half its strength.
+fn unknown_glyph(theme: &Theme) -> Hsla {
+    let mut c = theme.gray;
+    c.a = 0.3;
+    c
 }
 
 /// The component's quiet glyphs (the idle dot, the section chevron):
@@ -830,6 +842,15 @@ pub fn render<H: SidebarHost>(
     theme: &Theme,
     cx: &mut Context<H>,
 ) -> AnyElement {
+    // With the daemon unreachable, the rows claim no live state: each draws
+    // it unknown, saying why on hover (`shelbi_app::daemon_link`).
+    let unknown;
+    let props = if props.link == Some(DaemonLink::Polling) {
+        unknown = props.model.with_statuses_unknown();
+        SidebarProps { model: &unknown, ..props }
+    } else {
+        props
+    };
     let entries = drawn(props.model, props.collapsed, props.folds, props.now);
     let nav_n = entries
         .iter()
@@ -1302,7 +1323,8 @@ fn render_row<H: SidebarHost>(
                 .into_any_element()
         }
         SidebarRow::Workspace { name, badge, .. } => {
-            let busy = workspace_busy(props.model, name);
+            // An unknown row reads plain: it may not be working at all.
+            let busy = workspace_busy(props.model, name) && *badge != WorkspaceBadge::Unknown;
             let tip = workspace_tooltip(props.model, name);
             // A machine's workspaces sit flush with its name and the section
             // title, as the component's Multiple frame draws them.
@@ -1438,7 +1460,7 @@ fn render_footer<H: SidebarHost>(
             .gap_1()
             .text_color(theme.warning)
             .child(heroicon(icons::SIGNAL_SLASH).text_color(theme.warning))
-            .child("Daemon unreachable · polling")
+            .child(shelbi_app::daemon_link::UNREACHABLE_NOTE)
     });
     let status = footer_status(model, theme).map(|(line, color)| {
         div()
@@ -2289,6 +2311,48 @@ mod render_tests {
         assert!(cx.debug_bounds("sidebar-zen").is_some(), "the pill always shows");
         assert!(cx.debug_bounds("sidebar-zen-band").is_none(), "zen is off");
         assert!(cx.debug_bounds("sidebar-errors").is_none(), "no unread errors");
+    }
+
+    /// While the daemon is unreachable the rows claim no state: a `—` where
+    /// the state or agent was, a fainter dot, the reason on hover.
+    #[test]
+    fn unknown_rows_claim_no_live_state() {
+        let model = fixture_model().with_statuses_unknown();
+        for name in ["alpha", "bravo", "delta"] {
+            let row = model.rows().into_iter().find(|r| row_selector(r) == format!("sidebar-ws-{name}")).unwrap();
+            assert_eq!(row_text(&row, &model).right.as_deref(), Some("—"), "{name}");
+            assert_eq!(
+                workspace_tooltip(&model, name).as_deref(),
+                Some(shelbi_app::daemon_link::UNKNOWN_STATUS_TIP)
+            );
+        }
+        let theme = Theme::resolve(shelbi_state::ThemePreference::Dark, gpui::WindowAppearance::Dark);
+        let (StateGlyph::Drawn(dot, unknown), StateGlyph::Drawn(idle_dot, idle)) = (
+            workspace_glyph(WorkspaceBadge::Unknown, &theme),
+            workspace_glyph(WorkspaceBadge::Idle, &theme),
+        ) else {
+            panic!("both draw the dot");
+        };
+        assert_eq!((dot.size(), idle_dot.size()), (idle_dot.size(), dot.size()));
+        assert!(unknown.a < idle.a, "dimmer than idle");
+    }
+
+    #[gpui::test]
+    fn polling_rows_say_why_on_hover(cx: &mut TestAppContext) {
+        // The tooltip draws in the app's theme.
+        cx.update(|cx| {
+            cx.set_global(Theme::resolve(shelbi_state::ThemePreference::Dark, gpui::WindowAppearance::Dark))
+        });
+        for (link, tip) in [(Some(DaemonLink::Live), false), (Some(DaemonLink::Polling), true)] {
+            let (_, mut vcx) = open(cx, fixture_model(), 0, link);
+            // Idle bravo draws no tooltip while its state is live.
+            let row = vcx.debug_bounds("sidebar-ws-bravo").unwrap();
+            vcx.simulate_mouse_move(row.center(), None, gpui::Modifiers::none());
+            vcx.executor().advance_clock(std::time::Duration::from_millis(600));
+            vcx.run_until_parked();
+            assert_eq!(vcx.debug_bounds("tooltip").is_some(), tip, "{link:?}");
+            assert_eq!(vcx.debug_bounds("sidebar-polling").is_some(), tip);
+        }
     }
 
     #[gpui::test]

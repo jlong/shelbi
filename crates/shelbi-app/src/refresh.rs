@@ -48,6 +48,44 @@ pub struct RefreshHandle {
     snapshot_rx: Receiver<Snapshot>,
     stop: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+    reads: ReadCount,
+}
+
+/// How far a worker's reads have gone: how many it has begun (the worker
+/// counts one just before it calls the reader) and how many results the
+/// consumer has taken. Reads run one at a time and publish in order, so the
+/// result taken as number `n + 1` is the read begun as number `n + 1`: a host
+/// that notes [`ReadCount::started`] at some moment knows a later result was
+/// read after it once [`ReadCount::taken`] passes that note. The desktop's
+/// feed and the TUI use it to wait for a read made after the daemon came back
+/// (`crate::daemon_link`).
+#[derive(Debug, Clone, Default)]
+pub struct ReadCount {
+    started: Arc<AtomicU64>,
+    taken: Arc<AtomicU64>,
+}
+
+impl ReadCount {
+    /// Reads the worker has begun.
+    pub fn started(&self) -> u64 {
+        self.started.load(Ordering::Acquire)
+    }
+
+    /// Results the consumer has taken.
+    pub fn taken(&self) -> u64 {
+        self.taken.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn begin(&self) {
+        self.started.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn take<T>(&self, result: Option<T>) -> Option<T> {
+        if result.is_some() {
+            self.taken.fetch_add(1, Ordering::AcqRel);
+        }
+        result
+    }
 }
 
 /// Spawn a refresh worker driven by `reader`. The worker blocks until
@@ -66,6 +104,8 @@ where
     let (snapshot_tx, snapshot_rx) = mpsc::channel::<Snapshot>();
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop);
+    let reads = ReadCount::default();
+    let worker_reads = reads.clone();
 
     let join = std::thread::Builder::new()
         .name("shelbi-app-refresh".to_string())
@@ -81,6 +121,7 @@ where
                 // flight, drain them and do a single refresh.
                 while request_rx.try_recv().is_ok() {}
 
+                worker_reads.begin();
                 let snapshot = reader(generation);
                 generation = generation.wrapping_add(1);
                 // A closed receiver (consumer went away) just ends the loop.
@@ -96,6 +137,7 @@ where
         snapshot_rx,
         stop,
         join: Some(join),
+        reads,
     }
 }
 
@@ -115,16 +157,21 @@ impl RefreshHandle {
     /// `None` when no new snapshot has arrived since the last call.
     pub fn latest(&self) -> Option<Snapshot> {
         let mut newest = None;
-        while let Ok(s) = self.snapshot_rx.try_recv() {
+        while let Some(s) = self.reads.take(self.snapshot_rx.try_recv().ok()) {
             newest = Some(s);
         }
         newest
     }
 
+    /// How far its reads have gone ([`ReadCount`]).
+    pub fn reads(&self) -> &ReadCount {
+        &self.reads
+    }
+
     /// Block up to `timeout` for the next snapshot. Used by tests and by a
     /// consumer that wants to wait rather than poll.
     pub fn recv_timeout(&self, timeout: std::time::Duration) -> Option<Snapshot> {
-        self.snapshot_rx.recv_timeout(timeout).ok()
+        self.reads.take(self.snapshot_rx.recv_timeout(timeout).ok())
     }
 
     /// Stop the worker without waiting for it: a read in flight finishes on
@@ -174,6 +221,7 @@ pub struct Refresher<T> {
     join: Option<JoinHandle<()>>,
     /// Set for an [`inline_worker`]: the reader runs on the caller's thread.
     inline: Option<Inline<T>>,
+    reads: ReadCount,
 }
 
 /// An [`inline_worker`]'s reader, the sender its results go back through,
@@ -197,6 +245,8 @@ where
     let (snapshot_tx, snapshot_rx) = mpsc::channel::<T>();
     let stop = Arc::new(AtomicBool::new(false));
     let worker_stop = Arc::clone(&stop);
+    let reads = ReadCount::default();
+    let worker_reads = reads.clone();
 
     let join = std::thread::Builder::new()
         .name("shelbi-app-refresh".to_string())
@@ -207,6 +257,7 @@ where
                     break;
                 }
                 while request_rx.try_recv().is_ok() {}
+                worker_reads.begin();
                 let snapshot = reader(generation);
                 generation = generation.wrapping_add(1);
                 if snapshot_tx.send(snapshot).is_err() {
@@ -222,6 +273,7 @@ where
         stop,
         join: Some(join),
         inline: None,
+        reads,
     }
 }
 
@@ -247,6 +299,7 @@ where
             result_tx,
             generation: AtomicU64::new(0),
         }),
+        reads: ReadCount::default(),
     }
 }
 
@@ -260,6 +313,7 @@ impl<T> Refresher<T> {
                 return false;
             }
             let generation = inline.generation.fetch_add(1, Ordering::Relaxed);
+            self.reads.begin();
             return inline.result_tx.send((inline.reader)(generation)).is_ok();
         }
         match &self.request_tx {
@@ -272,7 +326,7 @@ impl<T> Refresher<T> {
     /// queued ones. `None` when nothing new has arrived since the last call.
     pub fn latest(&self) -> Option<T> {
         let mut newest = None;
-        while let Ok(s) = self.snapshot_rx.try_recv() {
+        while let Some(s) = self.reads.take(self.snapshot_rx.try_recv().ok()) {
             newest = Some(s);
         }
         newest
@@ -280,7 +334,12 @@ impl<T> Refresher<T> {
 
     /// Block up to `timeout` for the next result.
     pub fn recv_timeout(&self, timeout: std::time::Duration) -> Option<T> {
-        self.snapshot_rx.recv_timeout(timeout).ok()
+        self.reads.take(self.snapshot_rx.recv_timeout(timeout).ok())
+    }
+
+    /// How far its reads have gone ([`ReadCount`]).
+    pub fn reads(&self) -> &ReadCount {
+        &self.reads
     }
 
     /// Stop the worker without waiting for it: a read in flight finishes on

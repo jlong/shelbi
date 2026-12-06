@@ -203,3 +203,37 @@ fn the_go_menu_names_changelog_with_the_sidebar_chords(cx: &mut TestAppContext) 
     assert_eq!(item("Issues").shortcut.map(|s| s.display).as_deref(), label("⌘I", "Ctrl+Shift+I"));
     assert_eq!(item("Changelog").shortcut.map(|s| s.display).as_deref(), label("⌘L", "Ctrl+Shift+L"));
 }
+
+/// With the daemon unreachable a workspace can't open: a click, its chord
+/// or the palette says so in a toast and opens nothing
+/// (`sidebar-unreachable-not-idle`). Reachable again, it opens.
+#[gpui::test]
+fn an_unreachable_daemon_refuses_to_open_a_workspace(cx: &mut TestAppContext) {
+    let mut h = open(cx);
+    h.window.update(&mut h.cx, |w, _| w.link = Some(DaemonLink::Polling));
+    h.draw();
+    let note = shelbi_app::daemon_link::unreachable_open_note("alpha-1");
+    let toast = |h: &Harness| h.window.read_with(&h.cx, |w, _| w.toast_showing()).map(|t| t.text);
+
+    h.click_selector("sidebar-ws-alpha-1");
+    assert!(h.take_calls().is_empty(), "nothing opened");
+    assert_eq!(toast(&h).as_deref(), Some(note.as_str()));
+    let selected = h.window.read_with(&h.cx, |w, cx| w.selected(cx));
+    assert_ne!(selected, Some(SidebarTarget::Workspace("alpha-1".into())), "the selection stays");
+
+    h.key(&crate::keys::test_keys::row_spec("ctrl-1"));
+    assert!(h.take_calls().is_empty(), "nor from its chord");
+    h.window.update_in(&mut h.cx, |w, window, cx| {
+        w.run(CommandKind::FocusWorkspace { workspace: "alpha-1".into() }, window, cx)
+    });
+    assert!(h.take_calls().is_empty(), "nor from the palette");
+
+    h.window.update(&mut h.cx, |w, _| w.link = Some(DaemonLink::Live));
+    h.click_selector("sidebar-ws-alpha-1");
+    assert_eq!(
+        h.take_calls(),
+        calls_of(CommandKind::FocusWorkspace {
+            workspace: "alpha-1".into()
+        })
+    );
+}

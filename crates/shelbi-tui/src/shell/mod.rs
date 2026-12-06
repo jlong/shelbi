@@ -666,7 +666,8 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
         // These read the current project's worker bundle, which a project switch
         // replaces, so after a switch they follow the new project.
         let (changed, woke_workspaces) = state.drain_change_wakes();
-        if changed || last_refresh.elapsed() >= REFRESH_INTERVAL {
+        let reconnected = state.observe_link(Instant::now());
+        if changed || reconnected || last_refresh.elapsed() >= REFRESH_INTERVAL {
             // Drives both the core snapshot refresher and the activity refresher
             // (on the same cadence, so the activity feed's incremental title
             // hydration keeps making progress without ever gating the core
@@ -677,11 +678,7 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
         }
         // Whether a board or Changelog read landed (the open palette then
         // searches it).
-        let mut corpus_landed = false;
-        if let Some(snap) = state.latest_snapshot() {
-            state.apply_snapshot(snap);
-            corpus_landed = true;
-        }
+        let mut corpus_landed = state.apply_latest_snapshot();
         if let Some(activity) = state.latest_activity() {
             state.activity.apply_activity_data(activity);
             state.dirty = true;
@@ -1313,6 +1310,10 @@ struct ProjectWorkers {
     changelog_refresher: refresh::Refresher<Option<shelbi_app::changelog::ChangelogData>>,
     /// Wakes from the daemon change subscriber, drained each tick.
     change_rx: Receiver<shelbi_app::changes::ChangeWake>,
+    /// Whether that subscriber's stream to the daemon is open: what the
+    /// shell's [`shelbi_app::daemon_link::LinkWatch`] follows. Tests that skip
+    /// the real subscriber hold it `true`.
+    connected: Arc<AtomicBool>,
     /// Pushed layout events from the daemon poller, drained by
     /// [`ShellState::poll_layout_events`].
     layout_rx: Receiver<shelbi_state::LayoutEvent>,
@@ -1380,7 +1381,8 @@ fn production_workers(project: &str, activity_cache: Arc<Mutex<ActivityMetaCache
             .changed()
             .then(|| shelbi_app::changelog::read_changelog(watch.project()))
     });
-    let (changes, change_rx) = shelbi_app::changes::spawn(project);
+    let connected = Arc::new(AtomicBool::new(false));
+    let (changes, change_rx) = shelbi_app::changes::spawn_observed(project, connected.clone());
     let (layout_sub, layout_rx) = shelbi_app::layout_sub::spawn(project);
     ProjectWorkers {
         refresher,
@@ -1388,6 +1390,7 @@ fn production_workers(project: &str, activity_cache: Arc<Mutex<ActivityMetaCache
         closed_refresher,
         changelog_refresher,
         change_rx,
+        connected,
         layout_rx,
         _changes: Some(changes),
         _layout_sub: Some(layout_sub),
@@ -1510,6 +1513,10 @@ struct ShellState {
     /// project by [`ShellState::switch_project`] so every native view follows the
     /// current project.
     workers: Option<ProjectWorkers>,
+    /// Follows the current project's change subscription: while the daemon
+    /// is unreachable the sidebar's workspace rows draw their live state as
+    /// unknown and opening one says why it can't (`shelbi_app::daemon_link`).
+    link: shelbi_app::daemon_link::LinkWatch,
     /// Factory that builds [`ProjectWorkers`] for a project, injected so a test
     /// can record the project each build is asked for.
     make_workers: WorkersFactory,
@@ -1970,6 +1977,7 @@ impl ShellState {
             workspace_rx: None,
             workspace_opening: None,
             workers: None,
+            link: Default::default(),
             make_workers: production_workers_factory(),
             skeletons: Arc::new(Mutex::new(HashMap::new())),
             layout_bus: None,
@@ -2265,9 +2273,22 @@ impl ShellState {
     }
 
     fn sidebar_view(&self) -> Option<SidebarView> {
-        self.sidebar_model
-            .as_ref()
-            .map(|m| SidebarView::build(m).with_emoji(self.caps.emoji).with_decisions(&self.decisions))
+        self.sidebar_model.as_ref().map(|m| {
+            // With the daemon unreachable the rows claim no live state, and
+            // the footer says why (the desktop's polling line).
+            let unknown;
+            let m = if self.link.statuses_unknown() {
+                let mut model = m.with_statuses_unknown();
+                if model.footer_status().is_empty() {
+                    model.status_line = shelbi_app::daemon_link::UNREACHABLE_NOTE.to_string();
+                }
+                unknown = model;
+                &unknown
+            } else {
+                m
+            };
+            SidebarView::build(m).with_emoji(self.caps.emoji).with_decisions(&self.decisions)
+        })
     }
 
     /// The per-frame sidebar inputs (the palette chord, the hovered footer
@@ -2374,6 +2395,16 @@ impl ShellState {
         // failure and already-open paths never reach them). A machine group
         // header only toggles its collapse state — it is not an open — so it
         // leaves focus where it is.
+        // A workspace's session is the daemon's: while it is unreachable,
+        // say so rather than open nothing.
+        if let RowTarget::Session(SessionRef::Workspace(name)) = &target {
+            if self.link.statuses_unknown() {
+                let note = shelbi_app::daemon_link::unreachable_open_note(name);
+                self.toast.show(shelbi_app::toast::Toast::error(note), Instant::now());
+                self.dirty = true;
+                return;
+            }
+        }
         if !matches!(target, RowTarget::Machine(_)) {
             self.client.focus_main();
         }
@@ -2486,6 +2517,8 @@ impl ShellState {
         if let Some(old) = self.workers.replace(make(&project)) {
             retire(old);
         }
+        // A new subscription: nothing known about its link yet.
+        self.link = Default::default();
         self.request_refresh();
     }
 
@@ -2658,6 +2691,42 @@ impl ShellState {
             None => self.status = Some(format!("The docs closed; your copy of {} is at {}", edit.path, edit.file.display())),
         }
         self.dirty = true;
+    }
+
+    /// Follow the current project's change subscription at `now`
+    /// ([`shelbi_app::daemon_link::LinkWatch`]): the sidebar repaints when the
+    /// link it shows changes. Whether a read must be requested now (the daemon
+    /// came back: the link stays down until a read made since lands).
+    fn observe_link(&mut self, now: Instant) -> bool {
+        use shelbi_app::daemon_link::LinkStep;
+        let Some(w) = self.workers.as_ref() else {
+            return false;
+        };
+        let connected = w.connected.load(Ordering::Acquire);
+        match self.link.observe(connected, now, w.refresher.reads()) {
+            LinkStep::Same => false,
+            LinkStep::Reconnected => true,
+            LinkStep::Show(_) => {
+                self.dirty = true;
+                false
+            }
+        }
+    }
+
+    /// Take the freshest snapshot and apply it, then let the link follow: a
+    /// read made since the daemon came back restores the rows' live state in
+    /// the same frame that draws it. Whether one landed.
+    fn apply_latest_snapshot(&mut self) -> bool {
+        let Some(snap) = self.latest_snapshot() else {
+            return false;
+        };
+        self.apply_snapshot(snap);
+        if let Some(w) = self.workers.as_ref() {
+            if let shelbi_app::daemon_link::LinkStep::Show(_) = self.link.read_landed(w.refresher.reads()) {
+                self.dirty = true;
+            }
+        }
+        true
     }
 
     /// The freshest snapshot from the current project's refresher, or `None`. A
@@ -7997,6 +8066,7 @@ mod tests {
                 closed_refresher,
                 changelog_refresher: refresh::spawn(|_g| None),
                 change_rx,
+                connected: Arc::new(AtomicBool::new(true)),
                 layout_rx,
                 _changes: None,
                 _layout_sub: None,
@@ -10876,6 +10946,7 @@ mod tests {
                 closed_refresher,
                 changelog_refresher: refresh::spawn(|_g| None),
                 change_rx,
+                connected: Arc::new(AtomicBool::new(true)),
                 layout_rx,
                 _changes: None,
                 _layout_sub: None,
@@ -11137,6 +11208,7 @@ mod tests {
                 }),
                 changelog_refresher: refresh::spawn(|_g| None),
                 change_rx,
+                connected: Arc::new(AtomicBool::new(true)),
                 layout_rx,
                 _changes: None,
                 _layout_sub: None,
@@ -11525,6 +11597,146 @@ mod tests {
         let main = st.main_rect;
         let start = line.chars().position(|c| c == '\u{2502}').unwrap() as u16;
         assert!(start >= main.left(), "stays inside the main area");
+    }
+
+    /// Workers whose snapshot reads `model` (inline: a request reads before it
+    /// returns) and whose change subscription is up while `connected` is set,
+    /// with no hub socket: the daemon link the shell follows, by hand
+    /// (`sidebar-unreachable-not-idle`).
+    fn link_workers(connected: Arc<AtomicBool>, model: Arc<Mutex<SidebarModel>>) -> ProjectWorkers {
+        let (_ctx, change_rx) = std::sync::mpsc::channel();
+        let (_ltx, layout_rx) = std::sync::mpsc::channel();
+        ProjectWorkers {
+            refresher: shelbi_app::refresh::inline_worker(move |_g| ShellSnapshot {
+                sidebar: Some(model.lock().unwrap().clone()),
+                board: None,
+                activity: None,
+                machines: None,
+                jobs: None,
+                reminders: None,
+            }),
+            activity_refresher: refresh::spawn(|_g| ActivityData::tagged_for_test("proj")),
+            closed_refresher: refresh::spawn(|_g| None),
+            changelog_refresher: refresh::spawn(|_g| None),
+            change_rx,
+            connected,
+            layout_rx,
+            _changes: None,
+            _layout_sub: None,
+        }
+    }
+
+    fn link_model(alpha: shelbi_app::view::WorkspaceBadge) -> SidebarModel {
+        use shelbi_app::view::{WorkspaceBadge, WorkspaceRow};
+        let row = |name: &str, badge| WorkspaceRow {
+            name: name.into(),
+            machine: "hub".into(),
+            badge,
+            ..Default::default()
+        };
+        SidebarModel {
+            workspaces: vec![row("alpha", alpha), row("bravo", WorkspaceBadge::Idle)],
+            board_loading: false,
+            ..SidebarModel::skeleton("proj")
+        }
+    }
+
+    /// The sidebar's line for workspace `name`.
+    fn ws_line(term: &Terminal<ratatui::backend::TestBackend>, name: &str) -> String {
+        screen_text(term)
+            .lines()
+            .find(|l| l.contains(&format!(" {name} ")))
+            .unwrap_or_else(|| panic!("{name}'s row is drawn"))
+            .to_string()
+    }
+
+    /// With the daemon unreachable (past the grace), no workspace row claims a
+    /// live state: each draws `○ … —`, the footer says why, and opening one
+    /// says it can't. A blip under the grace changes nothing.
+    #[test]
+    fn an_unreachable_daemon_draws_unknown_rows_and_refuses_opens() {
+        use shelbi_app::daemon_link::{unreachable_open_note, UNREACHABLE_GRACE, UNREACHABLE_NOTE};
+        use shelbi_app::view::WorkspaceBadge;
+        let mut st = test_state();
+        let connected = Arc::new(AtomicBool::new(true));
+        let model = Arc::new(Mutex::new(link_model(WorkspaceBadge::Idle)));
+        st.workers = Some(link_workers(connected.clone(), model.clone()));
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
+        let t0 = Instant::now();
+        assert!(!st.observe_link(t0));
+        st.request_refresh();
+        assert!(st.apply_latest_snapshot());
+        draw_frame(&mut term, &mut st).unwrap();
+        assert!(ws_line(&term, "alpha").contains("idle"), "{}", ws_line(&term, "alpha"));
+
+        // A blip: the rows keep their state.
+        connected.store(false, Ordering::Release);
+        assert!(!st.observe_link(t0 + Duration::from_millis(10)));
+        assert!(!st.observe_link(t0 + Duration::from_millis(900)));
+        draw_frame(&mut term, &mut st).unwrap();
+        assert!(ws_line(&term, "alpha").contains("idle"));
+        assert!(!screen_text(&term).contains(UNREACHABLE_NOTE));
+
+        // Down past the grace: unknown.
+        assert!(!st.observe_link(t0 + Duration::from_millis(10) + UNREACHABLE_GRACE));
+        assert!(st.dirty);
+        st.request_refresh();
+        st.apply_latest_snapshot();
+        draw_frame(&mut term, &mut st).unwrap();
+        for name in ["alpha", "bravo"] {
+            let line = ws_line(&term, name);
+            assert!(line.contains("○ ") && line.contains('—') && !line.contains("idle"), "{line:?}");
+        }
+        // On two lines in the sidebar's width.
+        let screen = screen_text(&term);
+        let (first, rest) = UNREACHABLE_NOTE.split_once(" · ").unwrap();
+        assert!(
+            screen.contains(&format!("{first} ·")) && screen.contains(rest),
+            "the footer says why: {screen}"
+        );
+
+        // Opening one says it can't, and opens nothing.
+        st.show(RowTarget::Native(View::Issues));
+        st.show(RowTarget::Session(SessionRef::Workspace("alpha".into())));
+        assert_eq!(
+            st.toast.current(Instant::now()).map(|t| t.text.as_str()),
+            Some(unreachable_open_note("alpha").as_str())
+        );
+        assert!(matches!(st.main_view, MainView::Native(View::Issues)), "nothing opened");
+    }
+
+    /// Back from an outage the rows stay unknown until a read made since
+    /// lands, then show its live state: never the outage's stale one.
+    #[test]
+    fn a_reconnect_restores_live_rows_from_a_fresh_read() {
+        use shelbi_app::daemon_link::UNREACHABLE_GRACE;
+        use shelbi_app::view::WorkspaceBadge;
+        let mut st = test_state();
+        let connected = Arc::new(AtomicBool::new(true));
+        let model = Arc::new(Mutex::new(link_model(WorkspaceBadge::Idle)));
+        st.workers = Some(link_workers(connected.clone(), model.clone()));
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(90, 24)).unwrap();
+        let t0 = Instant::now();
+        st.observe_link(t0);
+        connected.store(false, Ordering::Release);
+        st.observe_link(t0);
+        st.observe_link(t0 + UNREACHABLE_GRACE);
+        st.request_refresh();
+        st.apply_latest_snapshot();
+        assert!(st.link.statuses_unknown());
+
+        // The daemon is back, and alpha is working now.
+        *model.lock().unwrap() = link_model(WorkspaceBadge::Working);
+        connected.store(true, Ordering::Release);
+        assert!(st.observe_link(t0 + 2 * UNREACHABLE_GRACE), "asks for a read");
+        draw_frame(&mut term, &mut st).unwrap();
+        assert!(ws_line(&term, "alpha").contains('—'), "unknown until the read lands");
+        st.request_refresh();
+        assert!(st.apply_latest_snapshot());
+        assert!(!st.link.statuses_unknown());
+        draw_frame(&mut term, &mut st).unwrap();
+        let alpha = ws_line(&term, "alpha");
+        assert!(alpha.contains(WorkspaceBadge::Working.glyph()) && !alpha.contains('—'), "{alpha:?}");
     }
 
     fn screen_text(term: &Terminal<ratatui::backend::TestBackend>) -> String {
@@ -15088,6 +15300,7 @@ workspaces:
                 closed_refresher: refresh::spawn(|_g| None),
                 changelog_refresher: refresh::spawn(move |_g| reads.lock().unwrap().pop()),
                 change_rx,
+                connected: Arc::new(AtomicBool::new(true)),
                 layout_rx,
                 _changes: None,
                 _layout_sub: None,

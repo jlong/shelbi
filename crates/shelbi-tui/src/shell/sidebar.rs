@@ -335,7 +335,10 @@ impl SidebarView {
             // The supervisor's reason is a sentence (it names the failed
             // session and why), so give it room to wrap.
             ORCH_STATUS_ROWS
-        } else if self.status_line == FIRST_RUN_HINT {
+        } else if self.status_line == FIRST_RUN_HINT
+            || self.status_line == shelbi_app::daemon_link::UNREACHABLE_NOTE
+        {
+            // Both wrap in the sidebar's width.
             2
         } else {
             1

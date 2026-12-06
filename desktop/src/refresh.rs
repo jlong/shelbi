@@ -15,9 +15,13 @@
 //!   events (a review slot opening or closing) cross to the window as
 //!   [`FeedEvent::Layout`];
 //! - a polling fallback: while that subscription is down (no daemon), the feed
-//!   refreshes on the TUI's cadence and reports [`DaemonLink::Polling`] so the
-//!   sidebar can show it; when the daemon comes back the subscription
-//!   reconnects on its own and the link flips back to [`DaemonLink::Live`].
+//!   refreshes on the TUI's cadence and reports [`DaemonLink::Polling`] (once
+//!   it has been down for a second, so a daemon restart doesn't flicker) so
+//!   the sidebar can show it and stop claiming its workspaces' live state;
+//!   when the daemon comes back the subscription reconnects on its own and
+//!   the link flips back to [`DaemonLink::Live`] once a read made after the
+//!   reconnect is in (the snapshot first, then the link: the rows never show
+//!   the outage's stale state as live).
 //!   A project on another machine polls (and safety-refreshes) more slowly
 //!   ([`FeedTiming::remote`]): each of its reads is a round trip over the
 //!   host's relay plus the far read.
@@ -46,6 +50,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
+use shelbi_app::daemon_link::{LinkStep, LinkWatch};
 use shelbi_app::source::{ProjectHandle, ProjectSource};
 use shelbi_app::{spawn_refresher, Snapshot};
 use shelbi_client::{ControlClient, Notice, SessionEvent};
@@ -77,14 +82,10 @@ pub type TitleProbe = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// for its titles, from the chat view and the probe alike.
 pub const ORCHESTRATOR_SESSION: &str = "orch";
 
-/// Whether the daemon is pushing changes or the feed is polling for them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DaemonLink {
-    /// The change subscription is open: updates arrive as they happen.
-    Live,
-    /// The daemon is unreachable: the feed polls, and reconnects on its own.
-    Polling,
-}
+/// Whether the daemon is pushing changes or the feed is polling for them
+/// (shared with the TUI; the feed decides it through a
+/// [`shelbi_app::daemon_link::LinkWatch`]).
+pub use shelbi_app::daemon_link::DaemonLink;
 
 /// What a session reported.
 // Produced through `SessionSink`, which the terminal views (dt-chat-view,
@@ -130,6 +131,9 @@ pub struct FeedTiming {
     /// How long the feed thread waits for a snapshot before it re-checks its
     /// wakes, so a requested refresh starts within this much.
     pub slice: Duration,
+    /// How long the subscription must stay down before the link shows
+    /// [`DaemonLink::Polling`] ([`shelbi_app::daemon_link::UNREACHABLE_GRACE`]).
+    pub grace: Duration,
 }
 
 impl Default for FeedTiming {
@@ -138,6 +142,7 @@ impl Default for FeedTiming {
             live_interval: Duration::from_secs(5),
             poll_interval: Duration::from_millis(750),
             slice: Duration::from_millis(25),
+            grace: shelbi_app::daemon_link::UNREACHABLE_GRACE,
         }
     }
 }
@@ -302,7 +307,8 @@ fn feed_loop(
     let refresher = spawn_refresher(move |generation| reader(&reader_project, generation));
     refresher.request();
     let mut last_request = Instant::now();
-    let mut link: Option<DaemonLink> = None;
+    let mut watch = LinkWatch::new(timing.grace);
+    let mut was_connected: Option<bool> = None;
 
     while !stop.load(Ordering::Acquire) {
         let mut wake = false;
@@ -330,23 +336,27 @@ fn feed_loop(
             }
         }
 
-        let now_link = if connected.load(Ordering::Acquire) {
-            DaemonLink::Live
-        } else {
-            DaemonLink::Polling
-        };
-        if link != Some(now_link) {
-            // Reconnecting after an outage may have missed changes: refresh.
-            wake |= link.is_some();
-            link = Some(now_link);
-            if events.unbounded_send(FeedEvent::Link(now_link)).is_err() {
-                break;
+        let is_connected = connected.load(Ordering::Acquire);
+        // Reconnecting, even after a blip too short to show, may have missed
+        // changes: refresh.
+        wake |= is_connected && was_connected == Some(false);
+        was_connected = Some(is_connected);
+        match watch.observe(is_connected, Instant::now(), refresher.reads()) {
+            LinkStep::Same => {}
+            // The read this asks for brings the link back (below).
+            LinkStep::Reconnected => wake = true,
+            LinkStep::Show(link) => {
+                if events.unbounded_send(FeedEvent::Link(link)).is_err() {
+                    break;
+                }
             }
         }
 
-        let interval = match now_link {
-            DaemonLink::Live => timing.live_interval,
-            DaemonLink::Polling => timing.poll_interval,
+        // Poll while the subscription is down, shown yet or not.
+        let interval = if is_connected {
+            timing.live_interval
+        } else {
+            timing.poll_interval
         };
         if wake || last_request.elapsed() >= interval {
             refresher.request();
@@ -360,6 +370,13 @@ fn feed_loop(
                 .is_err()
             {
                 break;
+            }
+            // After the snapshot it vouches for, so the window never draws the
+            // outage's stale state as live.
+            if let LinkStep::Show(link) = watch.read_landed(refresher.reads()) {
+                if events.unbounded_send(FeedEvent::Link(link)).is_err() {
+                    break;
+                }
             }
             if let Some(title) = orchestrator.as_ref().and_then(|probe| probe(project)) {
                 if orchestrator_title.as_ref() != Some(&title) {
@@ -557,6 +574,7 @@ mod tests {
             live_interval: Duration::from_secs(60),
             poll_interval: Duration::from_millis(40),
             slice: Duration::from_millis(5),
+            grace: Duration::from_millis(60),
         }
     }
 
@@ -658,6 +676,68 @@ mod tests {
             next_matching(&mut rx, |e| matches!(e, FeedEvent::Link(_))),
             FeedEvent::Link(DaemonLink::Live)
         ));
+    }
+
+    /// A daemon restart drops the subscription for about half a second:
+    /// shorter than the grace, it never shows as polling.
+    #[test]
+    fn a_blip_under_the_grace_never_shows_polling() {
+        let connected = Arc::new(AtomicBool::new(true));
+        let timing = FeedTiming {
+            grace: Duration::from_millis(400),
+            ..fast()
+        };
+        let (_feed, mut rx) = ProjectFeed::spawn_with("demo", canned("a"), sources(&connected), timing);
+        assert!(matches!(
+            next_matching(&mut rx, |e| matches!(e, FeedEvent::Link(_))),
+            FeedEvent::Link(DaemonLink::Live)
+        ));
+        connected.store(false, Ordering::Release);
+        // It polls meanwhile, without saying so.
+        next_matching(&mut rx, is_snapshot);
+        next_matching(&mut rx, is_snapshot);
+        connected.store(true, Ordering::Release);
+        thread::sleep(Duration::from_millis(500));
+        while let Ok(ev) = rx.try_recv() {
+            assert!(!matches!(ev, FeedEvent::Link(_)), "the link never changed: {ev:?}");
+        }
+    }
+
+    /// Back from an outage, the link turns Live only after a snapshot read
+    /// with the daemon back, and after it: the window never draws the
+    /// outage's state as live.
+    #[test]
+    fn a_reconnect_shows_live_after_a_read_made_once_back() {
+        let connected = Arc::new(AtomicBool::new(true));
+        let seen = connected.clone();
+        // Each read says whether the daemon was up when it began, and takes a
+        // while, so one is in flight when the daemon comes back.
+        let reader: Reader = Arc::new(move |_project, generation| {
+            let up = seen.load(Ordering::Acquire);
+            thread::sleep(Duration::from_millis(30));
+            Snapshot {
+                generation,
+                sidebar: Some(SidebarModel::skeleton(if up { "up" } else { "down" })),
+                ..Default::default()
+            }
+        });
+        let (_feed, mut rx) = ProjectFeed::spawn_with("demo", reader, sources(&connected), fast());
+        next_matching(&mut rx, |e| matches!(e, FeedEvent::Link(DaemonLink::Live)));
+        connected.store(false, Ordering::Release);
+        next_matching(&mut rx, |e| matches!(e, FeedEvent::Link(DaemonLink::Polling)));
+        // Mid-read of the outage.
+        next_matching(&mut rx, is_snapshot);
+        connected.store(true, Ordering::Release);
+        let mut last_label = None;
+        loop {
+            match next_matching(&mut rx, |_| true) {
+                FeedEvent::Snapshot(snap) => last_label = Some(snap.sidebar.unwrap().project_label),
+                FeedEvent::Link(DaemonLink::Live) => break,
+                FeedEvent::Link(DaemonLink::Polling) => panic!("polling again"),
+                _ => {}
+            }
+        }
+        assert_eq!(last_label.as_deref(), Some("up"), "the snapshot before Live was read with the daemon back");
     }
 
     #[test]
