@@ -6133,7 +6133,10 @@ impl Run {
     /// has a `releases:` block over a repository tagged between the
     /// fixture's entries, so the strip draws a release tick between them.
     /// Each release between entries also heads them in the column, a
-    /// version header (a rule, then its name in the strip's release color).
+    /// version header: a tag in the strip's release color (the release's
+    /// name in a shipping tag's outline, its point and hole on the left)
+    /// on the divider's rule, its day muted beside it; two releases share
+    /// one gap, so `changelog` shows a stacked pair.
     /// `state-changelog-strip` adds a long run of older entries, more
     /// ticks than the strip has room for, with a release every 5 of them,
     /// and reads partway down them, so the strip has slid up in step and a
@@ -6242,7 +6245,7 @@ impl Run {
         });
         self.expect(
             "changelog: the strip ticks each entry and each release between them",
-            strip == ["0", "1", "v0.14.0", "2", "v0.13.3", "3", "v0.13.0", "4"],
+            strip == ["0", "1", "v0.14.0", "2", "v0.13.3", "v0.13.2", "3", "v0.13.0", "4"],
         );
         self.capture(handle, "changelog");
 
@@ -6319,7 +6322,7 @@ impl Run {
             "changelog: the strip covers entries past the first page",
             page.read_with(&self.cx, |v, _| {
                 v.model().visible().count() < total
-                    && v.model().strip().len() == total + 3 + LONG_RELEASES
+                    && v.model().strip().len() == total + FIXTURE_RELEASES + LONG_RELEASES
             }),
         );
         handle

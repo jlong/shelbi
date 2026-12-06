@@ -216,8 +216,10 @@ pub(crate) const CHANGELOG_FIXTURES: &[(&str, i64, &str, &[&str], &[u64], &[&str
 ];
 
 /// Write [`CHANGELOG_FIXTURES`] into the fixture project's changelog.
-/// A repository tagged `v0.13.0`, `v0.13.3` and `v0.14.0` between the
-/// changelog fixture's entries (10 days, 3 days and 12 hours before `now`),
+/// A repository tagged `v0.13.0`, `v0.13.2`, `v0.13.3` and `v0.14.0`
+/// between the changelog fixture's entries (10 days, 4 days, 3 days and 12
+/// hours before `now`; `v0.13.2` and `v0.13.3` in the same gap, so their
+/// version headers stack),
 /// and [`LONG_RELEASES`] older ones between the entries of
 /// [`write_long_changelog`]'s run (older than every fixture entry, so the
 /// fixture alone shows none of them).
@@ -250,6 +252,7 @@ pub(crate) fn write_release_repo(repo: &Path, now: DateTime<Utc>) -> PathBuf {
     });
     let recent = [
         ("v0.13.0", chrono::Duration::days(10)),
+        ("v0.13.2", chrono::Duration::days(4)),
         ("v0.13.3", chrono::Duration::days(3)),
         ("v0.14.0", chrono::Duration::hours(12)),
     ];
@@ -263,6 +266,9 @@ pub(crate) fn write_release_repo(repo: &Path, now: DateTime<Utc>) -> PathBuf {
 /// How many releases [`write_release_repo`] tags among the long run's
 /// entries (it needs at least `5 * LONG_RELEASES` of them).
 pub(crate) const LONG_RELEASES: usize = 24;
+/// How many releases [`write_release_repo`] tags among the changelog
+/// fixture's entries.
+pub(crate) const FIXTURE_RELEASES: usize = 4;
 
 /// `count` short entries older than every [`CHANGELOG_FIXTURES`] entry, a
 /// day apart from 20 days back, for a strip longer than its room. Returns

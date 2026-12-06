@@ -158,6 +158,7 @@ pub mod tracker_section;
 pub mod sidebar;
 pub mod sidebar_reveal;
 pub mod update;
+mod version_tag;
 pub mod workflows;
 pub mod workflows_state;
 pub mod workspace_dialog;
