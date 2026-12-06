@@ -24,9 +24,10 @@
 //! and after it ([`ChangelogModel::strip`]). The entry at the top of the
 //! view (the one the band's month follows) draws its tick longer and loud.
 //! While the magnifier is on (below) or the pointer is over the strip's
-//! column, a label right of the ticks names the slot nearest the pointer's
-//! height (an entry's title over its day, or the release and its day),
-//! gliding up and down with the pointer. When the ticks are taller than
+//! column, a label right of the ticks names the entry nearest the
+//! pointer's height (its title over its day), gliding up and down with the
+//! pointer. Nearest a release it fades out, the release's name being
+//! beside its tick already, and back in at the next entry. When the ticks are taller than
 //! the room they have, the strip slides up in step with the reader, its
 //! last tick reaching the bottom as the last entry's top comes into view
 //! ([`changelog::strip_offset`]). Only the ticks in the room are built, so
@@ -1094,17 +1095,21 @@ impl ChangelogView {
         self.strip_extent = (length, room);
         // The ticks' span down the room, from the body's top.
         let last_y = slots.len().saturating_sub(1) as f32 * STRIP_PITCH - offset;
-        self.strip_span = Some((STRIP_INSET, STRIP_INSET + last_y.clamp(0.0, room)));
-        self.label.step(now);
+        let span = (STRIP_INSET, STRIP_INSET + last_y.clamp(0.0, room));
+        self.strip_span = Some(span);
+        // The strip may have moved under a still pointer, onto a release
+        // or off one: the label goes or comes back as it would for a move.
+        let target = self.label_target(&slots);
+        self.label.point(target, now, (self.reduce_motion)());
         if self.motion.moving(now) || self.label.moving(now) {
             window.request_animation_frame();
         }
-        // The slot nearest the pointer (among those in the room), named
+        // The entry nearest the pointer (among those in the room), named
         // while the label shows; the last one named while it fades.
         if let Some(y) = self.label.target() {
-            let y = y.clamp(STRIP_INSET, STRIP_INSET + last_y.clamp(0.0, room));
-            let at = y - (STRIP_INSET + 0.5) + offset;
-            self.label_caption = strip::nearest_slot(at, STRIP_PITCH, slots.len()).map(|k| slots[k].caption());
+            if let Some(caption) = strip::slot_at(y, span, offset, STRIP_PITCH, slots.len()).and_then(|k| slots[k].caption()) {
+                self.label_caption = Some(caption);
+            }
         }
         let label = self.render_label(now, theme, cx);
         let pull = self.motion.pull(now);
@@ -1263,14 +1268,12 @@ impl ChangelogView {
                 .max_w(px(max_w))
                 .opacity(opacity)
                 .child(div().debug_selector(|| "changelog-strip-label-title".into()).child(caption.title))
-                .when_some(caption.date, |d, date| {
-                    d.child(
-                        div()
-                            .debug_selector(|| "changelog-strip-label-date".into())
-                            .text_color(theme.muted)
-                            .child(date),
-                    )
-                })
+                .child(
+                    div()
+                        .debug_selector(|| "changelog-strip-label-date".into())
+                        .text_color(theme.muted)
+                        .child(caption.date),
+                )
                 .child(measure)
                 .into_any_element(),
         )
@@ -1387,11 +1390,24 @@ impl ChangelogView {
         let moved = self.motion.point(at, near, away, now, reduce);
         // The label shows while the ticks pull (the pointer within reach of
         // one, over the column or off it among the entries) or the pointer
-        // is over the column, naming the slot they center on.
-        let label = self.label.point(self.motion.named().map(|(_, y)| y), now, reduce);
+        // is over the column, naming the slot they center on: while that's
+        // an entry (a release's name is beside its tick).
+        let slots = self.model.strip();
+        let label = self.label.point(self.label_target(&slots), now, reduce);
         if moved | label {
             cx.notify();
         }
+    }
+
+    /// The height the strip's label closes on: the pointer's, where it
+    /// names a slot and that slot is an entry ([`strip::label_target`],
+    /// from where the strip last drew).
+    fn label_target(&self, slots: &[StripSlot<'_>]) -> Option<f32> {
+        let span = self.strip_span?;
+        let at = self.motion.named().map(|(_, y)| y);
+        strip::label_target(at, span, self.motion.drawn(), STRIP_PITCH, slots.len(), |k| {
+            matches!(slots[k], StripSlot::Entry { .. })
+        })
     }
 
     /// The wheel over the strip's column moved it `delta` toward its end.
@@ -2561,14 +2577,14 @@ mod tests {
         assert!(after.left() >= list.left() + px(STRIP_CLEAR), "{after:?}");
         assert!(vcx.debug_bounds("changelog-rule-0").is_none() && vcx.debug_bounds("changelog-tick-0").is_none());
 
-        // The pointer over the release's slot: the label names it, the
-        // release and its day on one line, and no tooltip shows.
+        // The pointer over the release's slot: no label (its name is
+        // beside its tick), and no tooltip either.
         vcx.simulate_mouse_move(point(slot.left() + px(2.0), slot.top() + px(1.0)), None, gpui::Modifiers::none());
         vcx.executor().advance_clock(Duration::from_millis(600));
         redraw(&mut vcx);
         assert!(vcx.debug_bounds("tooltip").is_none(), "no per-tick tooltip");
-        let caption = view.read_with(&vcx, |v, _| v.label_caption.clone()).expect("the label names a slot");
-        assert!(caption.title.starts_with("Shelbi 1.0.0 \u{b7} ") && caption.date.is_none(), "{caption:?}");
+        assert_eq!(view.read_with(&vcx, |v, _| v.label.target()), None, "no label for a release");
+        assert!(vcx.debug_bounds("changelog-strip-label").is_none());
         // The pointer there pulls the release's tick out, its name riding
         // out at its end.
         redraw(&mut vcx);
@@ -3146,9 +3162,9 @@ mod tests {
         advance(&mut vcx, strip::LABEL_FADE);
         assert_eq!(opacity(&mut vcx), 1.0);
         let named = caption(&mut vcx).expect("it names a slot");
-        assert_eq!(named, slot_caption(&mut vcx, 10));
+        assert_eq!(slot_caption(&mut vcx, 10).as_ref(), Some(&named));
         assert_eq!(named.title, "Entry 10");
-        assert!(named.date.is_some());
+        assert!(!named.date.is_empty());
         assert!(vcx.debug_bounds("changelog-strip-label-date").is_some(), "the day on its own line");
         // Right of the ticks grown all the way, clear of the one under the
         // pointer.
@@ -3268,6 +3284,134 @@ mod tests {
         assert!(near(label(&mut vcx).unwrap().center().y, tick_y(25)), "with the pointer exactly");
         moved(&mut vcx, point(list.left() + px(400.0), tick_y(25)));
         assert!(label(&mut vcx).is_none(), "gone at once");
+
+        view.update(&mut vcx, |v, _| v.stop_workers());
+        unsafe { std::env::remove_var("SHELBI_HOME") };
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[gpui::test]
+    fn the_label_fades_out_nearest_a_release_and_back_in_at_an_entry(cx: &mut TestAppContext) {
+        let _env = crate::test_env::lock();
+        let home = std::env::temp_dir().join(format!("shbcl-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        // SAFETY: the env lock is held.
+        unsafe { std::env::set_var("SHELBI_HOME", &home) };
+        let project = "strip-label-release";
+        let now = shelbi_state::changelog::now();
+        // Entries an hour apart, a release tagged between the second and
+        // the third: slots entry 0, entry 1, the release, entry 2, entry 3.
+        let repo = home.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let tagged = now - chrono::Duration::minutes(90);
+        git(&repo, &["init", "-q", "-b", "main"], tagged);
+        git(&repo, &["commit", "-q", "--allow-empty", "-m", "x"], tagged);
+        git(&repo, &["tag", "-a", "-m", "x", "v1.0.0"], tagged);
+        let config = home.join("projects").join(format!("{project}.yaml"));
+        std::fs::write(
+            &config,
+            format!(
+                "repo: {}\nmachines: []\norchestrator: {{ runner: claude }}\nagent_runners:\n  claude: {{ command: claude, flags: [] }}\nreleases:\n  tags: \"v*.*.*\"\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        for i in 0..4 {
+            let mut e = entry(&format!("Entry {i}"), &[], "Short.");
+            e.date = now - chrono::Duration::hours(i);
+            add_entry(project, e).unwrap();
+        }
+        cx.update(|cx| {
+            cx.set_global(Theme::resolve(shelbi_state::ThemePreference::Dark, gpui::WindowAppearance::Dark));
+            gpui_kit::init(cx);
+        });
+        let clock = Rc::new(std::cell::Cell::new(Instant::now()));
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(900.0), px(600.0)));
+        let handle = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        let mut v = ChangelogView::new(&shelbi_orchestrator::source::local_handle(project), cx);
+                        let c = clock.clone();
+                        v.set_motion(Rc::new(move || c.get()), Rc::new(|| false));
+                        v
+                    })
+                },
+            )
+            .unwrap()
+        });
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        let view = handle.root(&mut vcx).unwrap();
+        settle(&view, &mut vcx);
+        redraw(&mut vcx);
+        let is_release = view.read_with(&vcx, |v, _| v.model.strip().iter().map(|s| matches!(s, StripSlot::Release(_))).collect::<Vec<_>>());
+        assert_eq!(is_release, [false, false, true, false, false]);
+        let advance = |vcx: &mut VisualTestContext, by: Duration| {
+            clock.set(clock.get() + by);
+            redraw(vcx);
+        };
+        let moved = |vcx: &mut VisualTestContext, at: gpui::Point<Pixels>| {
+            vcx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+            redraw(vcx);
+        };
+        let list = vcx.debug_bounds("changelog-entries").expect("the list");
+        let column_x = list.left() + px(10.0);
+        let tick_y = |k: usize| list.top() + px(STRIP_INSET + k as f32 * STRIP_PITCH + 0.5);
+        let label = |vcx: &mut VisualTestContext| vcx.debug_bounds("changelog-strip-label");
+        let title = |vcx: &mut VisualTestContext| view.read_with(vcx, |v, _| v.label_caption.clone().map(|c| c.title));
+        let opacity = |vcx: &mut VisualTestContext| view.read_with(vcx, |v, _| v.label.opacity(clock.get()));
+        let target = |vcx: &mut VisualTestContext| view.read_with(vcx, |v, _| v.label.target());
+
+        // Nearest an entry: the label shows, naming it.
+        moved(&mut vcx, point(column_x, tick_y(1)));
+        advance(&mut vcx, strip::LABEL_FADE * 2);
+        assert_eq!(opacity(&mut vcx), 1.0);
+        assert_eq!(title(&mut vcx).as_deref(), Some("Entry 1"));
+        let at = label(&mut vcx).expect("shown for an entry");
+
+        // Nearest the release: it fades out where it is, still naming the
+        // entry (never the release), as it does off the column.
+        moved(&mut vcx, point(column_x, tick_y(2)));
+        assert_eq!(target(&mut vcx), None);
+        assert_eq!(label(&mut vcx), Some(at), "no jump: still there");
+        advance(&mut vcx, strip::LABEL_FADE / 2);
+        let half = opacity(&mut vcx);
+        assert!(0.3 < half && half < 0.7, "fading: {half}");
+        assert_eq!(title(&mut vcx).as_deref(), Some("Entry 1"));
+        advance(&mut vcx, strip::LABEL_FADE);
+        assert!(label(&mut vcx).is_none(), "gone nearest the release");
+        // Anywhere in the release's slot: still none. Its name is still
+        // printed beside its tick.
+        moved(&mut vcx, point(column_x, tick_y(2) + px(STRIP_PITCH * 0.4)));
+        advance(&mut vcx, strip::LABEL_FADE);
+        assert!(label(&mut vcx).is_none());
+        assert!(vcx.debug_bounds("changelog-release-label-v1.0.0").is_some(), "the release's name");
+
+        // Nearest the next entry: it fades back in, naming it.
+        moved(&mut vcx, point(column_x, tick_y(3)));
+        assert_eq!(title(&mut vcx).as_deref(), Some("Entry 2"));
+        advance(&mut vcx, strip::LABEL_FADE / 2);
+        let half = opacity(&mut vcx);
+        assert!(0.3 < half && half < 0.7, "fading in: {half}");
+        advance(&mut vcx, strip::LABEL_FADE);
+        assert_eq!(opacity(&mut vcx), 1.0);
+
+        // Across the release and back mid-fade: the fade turns from where
+        // it was, never dropping out or snapping in (no flicker).
+        moved(&mut vcx, point(column_x, tick_y(2)));
+        advance(&mut vcx, strip::LABEL_FADE / 2);
+        let before = opacity(&mut vcx);
+        assert!(0.0 < before && before < 1.0, "{before}");
+        moved(&mut vcx, point(column_x, tick_y(1)));
+        assert!((opacity(&mut vcx) - before).abs() < 0.05, "from where it was: {before} {}", opacity(&mut vcx));
+        assert_eq!(title(&mut vcx).as_deref(), Some("Entry 1"));
+        advance(&mut vcx, strip::LABEL_FADE);
+        assert_eq!(opacity(&mut vcx), 1.0);
 
         view.update(&mut vcx, |v, _| v.stop_workers());
         unsafe { std::env::remove_var("SHELBI_HOME") };
