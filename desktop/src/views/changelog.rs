@@ -84,7 +84,7 @@ use shelbi_app::changelog::{
     LinkKind, LinkTarget, Release, StripCaption, StripSlot,
 };
 
-use super::activity_list::FeedList;
+use super::activity_list::{FeedList, OVERDRAW};
 use super::activity_state::ItemKey;
 use super::changelog_strip::{self as strip, Glide, StripLabel, StripMotion};
 use super::overlay::lightbox::{Lightbox, LightboxImage};
@@ -285,6 +285,10 @@ pub struct ChangelogView {
     picked: Option<usize>,
     /// The scroll to a clicked tick's row, while it runs.
     glide: Option<Glide>,
+    /// The row a click put at the view's top, until a layout shows it
+    /// there: the list may have drawn it lower because the rows under it
+    /// didn't fill the view, until the next page loaded.
+    landing: Option<usize>,
     /// The strip's clock and the Reduce Motion setting (the window's; see
     /// [`ChangelogView::set_motion`]).
     clock: Rc<dyn Fn() -> Instant>,
@@ -348,6 +352,7 @@ impl ChangelogView {
             label_h: 0.0,
             picked: None,
             glide: None,
+            landing: None,
             clock: Rc::new(Instant::now),
             reduce_motion: Rc::new(crate::platform::motion::reduce_motion),
             bodies: HashMap::new(),
@@ -751,10 +756,23 @@ impl ChangelogView {
         keys.push(ItemKey::of("changelog-end", (self.model.has_more(), self.model.match_count())));
         if keys != self.synced {
             self.list.sync(&keys);
-            self.synced = keys;
-            // The positions moved or the entries read differently.
-            self.heights.clear();
-            self.drop_pick();
+            let old = std::mem::replace(&mut self.synced, keys);
+            // The rows before the one under them (the row whose place a
+            // page load takes).
+            let (kept, new) = (&old[..old.len().saturating_sub(1)], &self.synced[..self.synced.len() - 1]);
+            let appended = kept.len() <= new.len() && kept.iter().zip(new).all(|(a, b)| a.ident == b.ident);
+            if appended {
+                // A page loaded under the rows: they stay where they were,
+                // and so does a click going to one of them. Those that read
+                // differently (the last one's divider) are measured again.
+                for (k, _) in kept.iter().zip(new).enumerate().filter(|(_, (a, b))| a.content != b.content) {
+                    self.heights.remove(&k);
+                }
+            } else {
+                // The positions moved or the entries read differently.
+                self.heights.clear();
+                self.drop_pick();
+            }
         }
     }
 
@@ -1230,6 +1248,9 @@ impl ChangelogView {
                         this.body_origin = bounds.origin;
                     }
                     this.measure_heights();
+                    if this.settle_glide() {
+                        cx.notify();
+                    }
                     let now = (this.strip_room(), this.strip_progress());
                     if (now.0 - this.strip_drawn.0).abs() > 0.5 || (now.1 - this.strip_drawn.1).abs() > 1e-4 {
                         cx.notify();
@@ -1310,20 +1331,25 @@ impl ChangelogView {
         while self.model.visible().count() <= ix && self.model.has_more() {
             self.model.load_more();
         }
+        // And the pages under it, as far as the list measures past the
+        // view: the row under the entries isn't drawn while the list closes
+        // on the row, so the list doesn't stop to load them, nor draw the
+        // row lower because the rows under it don't fill the view.
+        let cap = self.list.state.viewport_bounds().size.height.as_f32();
+        while self.model.has_more() && self.height_below(k) < cap + OVERDRAW {
+            self.model.load_more();
+        }
         self.sync_list();
         self.glide = None;
+        self.landing = None;
         let top = self.list.state.logical_scroll_top();
-        let cap = self.list.state.viewport_bounds().size.height.as_f32();
         let gap = {
             let slots = self.model.strip();
             let height = self.height_fn(&slots);
             strip::glide_gap((top.item_ix, top.offset_in_item.as_f32()), k, cap, height)
         };
         if (self.reduce_motion)() || gap.abs() < 0.5 {
-            self.list.state.scroll_to(ListOffset {
-                item_ix: k,
-                offset_in_item: Pixels::ZERO,
-            });
+            self.land(k);
         } else {
             self.glide = Some(Glide::new(k, gap, (self.clock)()));
             self.step_glide();
@@ -1332,25 +1358,74 @@ impl ChangelogView {
         cx.notify();
     }
 
-    /// Put the list where the running glide is now; true while it runs.
+    /// Put the list where the running glide is now (or, once it has
+    /// landed, its row at the top until a layout shows it there); true
+    /// while it runs.
     fn step_glide(&mut self) -> bool {
-        let Some(glide) = self.glide else {
-            return false;
-        };
-        let slots = self.model.strip();
-        let rows = self.model.rows().len();
-        let (ix, into) = match glide.remaining((self.clock)()) {
-            Some(before) => strip::glide_top(glide.target, before, rows, self.height_fn(&slots)),
-            None => {
+        if let Some(mut glide) = self.glide {
+            let slots = self.model.strip();
+            let rows = self.model.rows().len();
+            let Some(before) = glide.step((self.clock)()) else {
                 self.glide = None;
-                (glide.target, 0.0)
-            }
-        };
+                self.land(glide.target);
+                return false;
+            };
+            let (ix, into) = strip::glide_top(glide.target, before, rows, self.height_fn(&slots));
+            self.glide = Some(glide);
+            self.list.state.scroll_to(ListOffset {
+                item_ix: ix,
+                offset_in_item: px(into),
+            });
+            return true;
+        }
+        if let Some(k) = self.landing {
+            self.land(k);
+        }
+        false
+    }
+
+    /// Row `k` to the view's top, until a layout shows it there.
+    fn land(&mut self, k: usize) {
+        self.landing = Some(k);
         self.list.state.scroll_to(ListOffset {
-            item_ix: ix,
-            offset_in_item: px(into),
+            item_ix: k,
+            offset_in_item: Pixels::ZERO,
         });
-        self.glide.is_some()
+    }
+
+    /// After the list lays out: tell a running glide where its row really
+    /// is (true when that moves it), and let go of a landed row once it is
+    /// at the top, or there are no more pages to fill the view under it.
+    fn settle_glide(&mut self) -> bool {
+        let list = &self.list.state;
+        let viewport = list.viewport_bounds();
+        let top = viewport.top();
+        if let Some(glide) = self.glide.as_mut() {
+            // Only a row in the view: the list laid out every row over it
+            // this frame (past it, it may add up heights it last had).
+            let at = list.logical_scroll_top();
+            let actual = (glide.target >= at.item_ix)
+                .then(|| list.bounds_for_item(glide.target))
+                .flatten()
+                .filter(|b| b.top() < viewport.bottom())
+                .map(|b| (b.top() - top).as_f32());
+            return actual.is_some_and(|actual| glide.correct(actual));
+        }
+        if let Some(k) = self.landing {
+            let landed = list.bounds_for_item(k).is_some_and(|b| (b.top() - top).abs() < px(0.5));
+            if landed || !self.model.has_more() {
+                self.landing = None;
+            }
+        }
+        false
+    }
+
+    /// How tall the loaded rows from `k` down are, where laid out, else
+    /// estimated.
+    fn height_below(&self, k: usize) -> f32 {
+        let rows = self.model.rows();
+        let height = self.height_fn(&rows);
+        (k..rows.len()).map(height).sum()
     }
 
     /// The reader moved on: the picked tick is no longer the current one,
@@ -1358,6 +1433,7 @@ impl ChangelogView {
     fn drop_pick(&mut self) {
         self.picked = None;
         self.glide = None;
+        self.landing = None;
     }
 
     /// The row the page is at: the one a tick click picked until the
@@ -3054,6 +3130,211 @@ mod tests {
         assert_eq!(rows(&vcx), ["v9", "0", "v8", "v7", "1", "v6", "2"]);
         assert!(version(&mut vcx, "v8").is_some());
         assert!(version(&mut vcx, "v0").is_none());
+
+        view.update(&mut vcx, |v, _| v.stop_workers());
+        unsafe { std::env::remove_var("SHELBI_HOME") };
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// A click on a far tick lands its row's top exactly at the view's
+    /// top, through rows of every height (tall images, long bodies, short
+    /// ones) measured only on the way, past the pages loaded, and near the
+    /// end of one (where the row under the entries loads the next page
+    /// mid-glide); release ticks and entry ticks both, down and up.
+    #[gpui::test]
+    fn a_click_on_a_far_tick_lands_its_row_exactly_at_the_top(cx: &mut TestAppContext) {
+        let _env = crate::test_env::lock();
+        let home = std::env::temp_dir().join(format!("shbcl-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        // SAFETY: the env lock is held.
+        unsafe { std::env::set_var("SHELBI_HOME", &home) };
+        let project = "landing";
+        let now = shelbi_state::changelog::now();
+        let hours = |h: f64| now - chrono::Duration::minutes((h * 60.0) as i64);
+        let src = home.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        image::RgbaImage::from_pixel(500, 640, image::Rgba([40, 80, 120, 255]))
+            .save(src.join("tall.png"))
+            .unwrap();
+        // Entry i an hour older than entry i - 1: every fourth from 12 on
+        // with a tall image, every fourth after it a long body, the rest
+        // short; the last few of the first page short, so the rows under
+        // the release over entry 46 don't fill the view.
+        let count = changelog::PAGE_SIZE + 20;
+        let long = "A paragraph that runs on for a while about what shipped.\n\n".repeat(8);
+        for i in 0..count {
+            let body = if i >= 13 && i % 4 == 1 && i < 46 { long.as_str() } else { "Short." };
+            let mut e = entry(&format!("Entry {i}"), &[], body);
+            e.date = hours(i as f64 + 1.0);
+            let added = add_entry(project, e).unwrap();
+            if i >= 12 && i % 4 == 0 && i < 46 || (52..60).contains(&i) {
+                let files = shelbi_state::changelog::prepare_attachments(&[shelbi_state::changelog::NewAttachment {
+                    source: src.join("tall.png"),
+                    kind: shelbi_state::changelog::AttachmentKind::Image,
+                    alt: Some("A tall one".into()),
+                }])
+                .unwrap();
+                shelbi_state::changelog::attach_files(&added, &files).unwrap();
+            }
+        }
+        // v3 between entries 10 and 11, v2 between 45 and 46 (near the end
+        // of the first page), v1 between 60 and 61 (past it).
+        let repo = home.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"], now);
+        for (tag, ago) in [("v1", 61.5), ("v2", 46.5), ("v3", 11.5)] {
+            git(&repo, &["commit", "-q", "--allow-empty", "-m", tag], hours(ago));
+            git(&repo, &["tag", "-a", "-m", tag, tag], hours(ago));
+        }
+        std::fs::write(
+            home.join("projects").join(format!("{project}.yaml")),
+            format!(
+                "repo: {}\nmachines: []\norchestrator: {{ runner: claude }}\nagent_runners:\n  claude: {{ command: claude, flags: [] }}\nreleases:\n  tags: \"v*\"\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        cx.update(|cx| {
+            cx.set_global(Theme::resolve(shelbi_state::ThemePreference::Dark, gpui::WindowAppearance::Dark));
+            gpui_kit::init(cx);
+        });
+        let clock = Rc::new(std::cell::Cell::new(Instant::now()));
+        let reduce = Rc::new(std::cell::Cell::new(false));
+        // Tall enough for every tick to fit the strip's room.
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(900.0), px(900.0)));
+        let handle = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        let mut v = ChangelogView::new(&shelbi_orchestrator::source::local_handle(project), cx);
+                        let (c, r) = (clock.clone(), reduce.clone());
+                        v.set_motion(Rc::new(move || c.get()), Rc::new(move || r.get()));
+                        v
+                    })
+                },
+            )
+            .unwrap()
+        });
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        let view = handle.root(&mut vcx).unwrap();
+        settle(&view, &mut vcx);
+        redraw(&mut vcx);
+        let rows = model(&view, &vcx, |m| m.strip().len());
+        assert_eq!(rows, count + 3);
+        assert!(view.read_with(&vcx, |v, _| v.strip_extent.0 <= v.strip_extent.1), "every tick in the room");
+        let ids: Vec<String> = model(&view, &vcx, |m| m.data().unwrap().entries.iter().map(|e| e.id.clone()).collect());
+        // The rows: entries 0 to 10, v3, 11 to 45, v2, 46 to 60, v1, the rest.
+        let row_of_entry = |i: usize| i + [11, 46, 61].iter().filter(|&&r| i >= r).count();
+        let (v3, v2, v1) = (11, 47, 63);
+        let row_selector = |k: usize| -> &'static str {
+            let name = match k {
+                11 => "changelog-version-v3".to_string(),
+                47 => "changelog-version-v2".to_string(),
+                63 => "changelog-version-v1".to_string(),
+                _ => {
+                    let i = (0..count).find(|&i| row_of_entry(i) == k).expect("an entry's row");
+                    format!("changelog-entry-{}", ids[i])
+                }
+            };
+            Box::leak(name.into_boxed_str())
+        };
+        // Back to the first page, at the top.
+        let reset = |vcx: &mut VisualTestContext| {
+            view.update_in(vcx, |v, window, cx| {
+                v.search_for("zzz", window, cx);
+                v.search_for("", window, cx);
+            });
+            redraw(vcx);
+            assert_eq!(model(&view, vcx, |m| m.visible().count()), changelog::PAGE_SIZE);
+            let top = view.read_with(vcx, |v, _| v.scroll_top());
+            assert_eq!((top.item_ix, top.offset_in_item), (0, Pixels::ZERO));
+        };
+        let frame = Duration::from_millis(16);
+        // Click slot `k` and run frames until well past the glide: the
+        // row's top below the view's at each frame it is laid out.
+        let glide_to = |vcx: &mut VisualTestContext, k: usize| -> Vec<Option<f32>> {
+            let slot = vcx.debug_bounds(Box::leak(format!("changelog-slot-{k}").into_boxed_str())).expect("the slot");
+            vcx.simulate_click(slot.center(), gpui::Modifiers::none());
+            let at = |vcx: &mut VisualTestContext| {
+                view.read_with(vcx, |v, _| {
+                    let top = v.list.state.viewport_bounds().top();
+                    v.list.state.bounds_for_item(k).map(|b| (b.top() - top).as_f32())
+                })
+            };
+            let mut seen = Vec::new();
+            redraw(vcx);
+            seen.push(at(vcx));
+            let mut run = Duration::ZERO;
+            while run < strip::GLIDE + 4 * frame {
+                clock.set(clock.get() + frame);
+                run += frame;
+                redraw(vcx);
+                seen.push(at(vcx));
+            }
+            seen
+        };
+        let landed = |vcx: &mut VisualTestContext, k: usize, what: &str| {
+            let top = view.read_with(vcx, |v, _| v.scroll_top());
+            assert_eq!((top.item_ix, top.offset_in_item), (k, Pixels::ZERO), "{what}: the row at the top");
+            let list = view.read_with(vcx, |v, _| v.list.state.viewport_bounds());
+            let row = vcx.debug_bounds(row_selector(k)).expect("the row is drawn");
+            assert!((row.top() - list.top()).abs() <= px(1.0), "{what}: {row:?} at the top of {list:?}");
+        };
+        // The glide ran its time on an ease and ended where it was going:
+        // no jump at the end to make up for heights it guessed.
+        let smooth = |seen: &[Option<f32>], what: &str| {
+            let frames = (strip::GLIDE.as_millis() / frame.as_millis()) as usize;
+            let mid = seen[frames / 2].expect("laid out halfway");
+            assert!(mid.abs() > 1.0, "{what}: still on its way halfway: {seen:?}");
+            let (before, last) = (seen[frames].expect("laid out"), seen[frames + 1].expect("laid out"));
+            assert!(last.abs() < 0.5, "{what}: landed at the glide's end: {seen:?}");
+            assert!((before - last).abs() < 6.0, "{what}: no jump at the end: {seen:?}");
+            assert!(seen[frames + 1..].iter().all(|y| y.is_some_and(|y| y.abs() < 0.5)), "{what}: stays: {seen:?}");
+        };
+
+        // From the top, the release near the end of the first page, the
+        // tall rows over it measured only on the way.
+        let seen = glide_to(&mut vcx, v2);
+        landed(&mut vcx, v2, "v2 from the top");
+        smooth(&seen, "v2 from the top");
+        assert_eq!(view.read_with(&vcx, |v, _| v.top_entry()), 46);
+
+        // From the top, the release past the first page: its page loads.
+        reset(&mut vcx);
+        let seen = glide_to(&mut vcx, v1);
+        assert_eq!(model(&view, &vcx, |m| m.visible().count()), count, "its page loaded");
+        landed(&mut vcx, v1, "v1 past the first page");
+        smooth(&seen, "v1 past the first page");
+
+        // From there, up to an entry over the tall rows.
+        let up = row_of_entry(14);
+        let seen = glide_to(&mut vcx, up);
+        landed(&mut vcx, up, "entry 14 from v1");
+        assert!(seen.last().unwrap().is_some_and(|y| y.abs() < 0.5), "{seen:?}");
+
+        // From the top, an entry tick near the end of the first page.
+        reset(&mut vcx);
+        let down = row_of_entry(48);
+        let seen = glide_to(&mut vcx, down);
+        landed(&mut vcx, down, "entry 48 from the top");
+        smooth(&seen, "entry 48 from the top");
+        // And from there, the release far up.
+        let seen = glide_to(&mut vcx, v3);
+        landed(&mut vcx, v3, "v3 from entry 48");
+        assert!(seen.last().unwrap().is_some_and(|y| y.abs() < 0.5), "{seen:?}");
+
+        // Under Reduce Motion: at once, and exactly.
+        reduce.set(true);
+        reset(&mut vcx);
+        let slot = vcx.debug_bounds("changelog-slot-47").expect("v2's slot");
+        vcx.simulate_click(slot.center(), gpui::Modifiers::none());
+        redraw(&mut vcx);
+        landed(&mut vcx, v2, "v2 under Reduce Motion");
 
         view.update(&mut vcx, |v, _| v.stop_workers());
         unsafe { std::env::remove_var("SHELBI_HOME") };
