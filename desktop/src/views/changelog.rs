@@ -23,7 +23,9 @@
 //! releases (its `releases:` tag glob), between the entries merged before
 //! and after it ([`ChangelogModel::strip`]). The entry at the top of the
 //! view (the one the band's month follows) draws its tick longer and loud.
-//! Hovering a tick names its entry, or the release and its day. When the
+//! While the pointer is over the strip's column a label right of the ticks
+//! names the slot nearest it (an entry's title over its day, or the release
+//! and its day), gliding up and down with the pointer. When the
 //! ticks are taller than the room they have, the strip slides up in step
 //! with the reader, its last tick reaching the bottom as the last entry's
 //! top comes into view ([`changelog::strip_offset`]). Only the ticks in the
@@ -79,12 +81,12 @@ use gpui_kit::base::text::{RangeHighlight, RenderedText, TextViewState};
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
 use shelbi_app::changelog::{
     self, ChangelogAttachment, ChangelogData, ChangelogEntryView, ChangelogLink, ChangelogModel, ImageSource,
-    LinkKind, LinkTarget,
+    LinkKind, LinkTarget, StripCaption,
 };
 
 use super::activity_list::FeedList;
 use super::activity_state::ItemKey;
-use super::changelog_strip::{self as strip, Glide, StripMotion};
+use super::changelog_strip::{self as strip, Glide, StripLabel, StripMotion};
 use super::overlay::lightbox::{Lightbox, LightboxImage};
 use super::{board_scroll, markdown};
 use crate::assets::{icons, Icon};
@@ -135,6 +137,14 @@ const STRIP_CLEAR: f32 = 56.0;
 // The strip's column (where the wheel scrolls the strip) holds a slot's
 // whole target.
 const _: () = assert!(STRIP_INSET + STRIP_HIT_W <= STRIP_CLEAR);
+/// The label naming the slot nearest the pointer: its left edge this far
+/// past the end of a tick grown all the way (fixed, so it neither covers a
+/// grown tick nor shifts as they grow), its widest (long titles wrap), and
+/// its closest to the body's top and foot.
+const LABEL_GAP: f32 = 12.0;
+const LABEL_X: f32 = STRIP_INSET + STRIP_HIT_W + LABEL_GAP;
+const LABEL_MAX_W: f32 = 280.0;
+const LABEL_EDGE: f32 = 8.0;
 /// An entry's height for the strip's walk to the last entry before the list
 /// has measured any.
 const ENTRY_H_GUESS: f32 = 240.0;
@@ -260,6 +270,11 @@ pub struct ChangelogView {
     /// The ticks' pull toward the pointer and the strip's own scroll under
     /// it.
     motion: StripMotion,
+    /// The label over the strip's column, what it says (kept while it
+    /// fades out), and how tall it last laid out.
+    label: StripLabel,
+    label_caption: Option<StripCaption>,
+    label_h: f32,
     /// The entry a tick click went to: the current tick until the reader
     /// moves (at the list's end the list stops short of putting it at the
     /// top, and it is still the one picked).
@@ -324,6 +339,9 @@ impl ChangelogView {
             body_origin: gpui::Point::default(),
             strip_span: None,
             motion: StripMotion::default(),
+            label: StripLabel::default(),
+            label_caption: None,
+            label_h: 0.0,
             picked: None,
             glide: None,
             clock: Rc::new(Instant::now),
@@ -456,6 +474,12 @@ impl ChangelogView {
             .min_by(|&a, &b| (y(a) - middle).abs().total_cmp(&(y(b) - middle).abs()));
         let k = release.or_else(|| in_room.min_by(|&a, &b| (y(a) - middle).abs().total_cmp(&(y(b) - middle).abs())))?;
         Some(self.body_origin + gpui::point(px(STRIP_INSET + 6.0), px(y(k) + 0.5)))
+    }
+
+    /// What the strip's label says, while it shows (the offscreen checks).
+    #[cfg(feature = "visual-check")]
+    pub fn strip_label(&self) -> Option<StripCaption> {
+        self.label.target().and(self.label_caption.clone())
     }
 
     /// The list's top, for the offscreen checks.
@@ -920,7 +944,7 @@ impl ChangelogView {
             self.list.state.clone(),
             cx.processor(|this, ix: usize, window, cx| this.render_item(ix, window, cx)),
         );
-        let strip = self.render_strip(theme, window, cx);
+        let (strip, label) = self.render_strip(theme, window, cx);
         div()
             .relative()
             .flex()
@@ -931,14 +955,16 @@ impl ChangelogView {
             .child(self.strip_wheel(cx))
             .child(strip)
             .child(self.strip_probe(cx))
+            .children(label)
             .into_any_element()
     }
 
     /// The timeline strip, pinned over the list's left edge: only the slots
     /// in its room are built, each a [`STRIP_PITCH`] tall target around its
-    /// tick (hover names it, a click goes to its entry), each tick grown
-    /// toward the pointer.
-    fn render_strip(&mut self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// tick (a click goes to its entry), each tick grown toward the
+    /// pointer. And the label naming the slot nearest the pointer, while
+    /// it shows.
+    fn render_strip(&mut self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> (AnyElement, Option<AnyElement>) {
         self.measure_heights();
         let room = self.strip_room();
         let progress = self.strip_progress();
@@ -954,9 +980,18 @@ impl ChangelogView {
         // The ticks' span down the room, from the body's top.
         let last_y = slots.len().saturating_sub(1) as f32 * STRIP_PITCH - offset;
         self.strip_span = Some((STRIP_INSET, STRIP_INSET + last_y.clamp(0.0, room)));
-        if self.motion.moving(now) {
+        self.label.step(now);
+        if self.motion.moving(now) || self.label.moving(now) {
             window.request_animation_frame();
         }
+        // The slot nearest the pointer (among those in the room), named
+        // while it's over the column; the last one named while it fades.
+        if let Some(y) = self.label.target() {
+            let y = y.clamp(STRIP_INSET, STRIP_INSET + last_y.clamp(0.0, room));
+            let at = y - (STRIP_INSET + 0.5) + offset;
+            self.label_caption = strip::nearest_slot(at, STRIP_PITCH, slots.len()).map(|k| slots[k].caption());
+        }
+        let label = self.render_label(now, theme, cx);
         let pull = self.motion.pull(now);
         let current = changelog::strip_current(&slots, current);
         // A slot's tick sits `ix * pitch - offset` down the room; the
@@ -995,7 +1030,6 @@ impl ChangelogView {
                     .w(px(STRIP_HIT_W))
                     .h(px(STRIP_PITCH))
                     .cursor_pointer()
-                    .tooltip(style::tooltip(slots[k].tooltip()))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick(k, cx)))
                     .child(
                         div()
@@ -1024,7 +1058,7 @@ impl ChangelogView {
                     .into_any_element()
             })
             .collect();
-        div()
+        let strip = div()
             .debug_selector(|| "changelog-strip".into())
             .absolute()
             .left(px(STRIP_INSET))
@@ -1033,7 +1067,63 @@ impl ChangelogView {
             .h(px(room + STRIP_PITCH))
             .overflow_hidden()
             .children(ticks)
-            .into_any_element()
+            .into_any_element();
+        (strip, label)
+    }
+
+    /// The label naming the slot nearest the pointer, while it shows: a
+    /// tooltip's surface right of the strip's grown ticks, its middle at
+    /// the label's height and all of it inside the body. It takes no
+    /// pointer events (no hitbox), so it never stands between a click and
+    /// what's under it.
+    fn render_label(&self, now: Instant, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let opacity = self.label.opacity(now);
+        if opacity <= 0.0 {
+            return None;
+        }
+        let caption = self.label_caption.clone()?;
+        let body = self.list.state.viewport_bounds().size;
+        let max_w = LABEL_MAX_W.min(body.width.as_f32() - LABEL_X - LABEL_EDGE).max(0.0);
+        let top = strip::label_top(self.label.y(), self.label_h, LABEL_EDGE, body.height.as_f32() - LABEL_EDGE);
+        // How tall it laid out (a long title wraps): placed by it the next
+        // frame.
+        let this = cx.entity().downgrade();
+        let measure = canvas(
+            move |bounds, _, cx| {
+                let h = bounds.size.height.as_f32();
+                let _ = this.update(cx, |this, cx| {
+                    if (h - this.label_h).abs() > 0.5 {
+                        this.label_h = h;
+                        cx.notify();
+                    }
+                });
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full();
+        Some(
+            style::tooltip_box(theme)
+                .debug_selector(|| "changelog-strip-label".into())
+                .absolute()
+                .left(px(LABEL_X))
+                .top(px(top))
+                .max_w(px(max_w))
+                .opacity(opacity)
+                .child(div().debug_selector(|| "changelog-strip-label-title".into()).child(caption.title))
+                .when_some(caption.date, |d, date| {
+                    d.child(
+                        div()
+                            .debug_selector(|| "changelog-strip-label-date".into())
+                            .text_color(theme.muted)
+                            .child(date),
+                    )
+                })
+                .child(measure)
+                .into_any_element(),
+        )
     }
 
     /// The strip's column, under its ticks: the wheel over it scrolls the
@@ -1138,7 +1228,8 @@ impl ChangelogView {
         };
         let over = self.strip_span.is_some() && at.is_some_and(|(x, _)| x < STRIP_CLEAR);
         let (now, reduce) = ((self.clock)(), (self.reduce_motion)());
-        if self.motion.point(at, near, over, now, reduce) {
+        let label = self.label.point(at.filter(|_| over).map(|(_, y)| y), now, reduce);
+        if self.motion.point(at, near, over, now, reduce) | label {
             cx.notify();
         }
     }
@@ -2072,14 +2163,14 @@ mod tests {
         assert!(after.left() >= list.left() + px(STRIP_CLEAR), "{after:?}");
         assert!(vcx.debug_bounds("changelog-rule-0").is_none() && vcx.debug_bounds("changelog-tick-0").is_none());
 
-        // Hovering a tick names it: the release and its day.
-        assert!(vcx.debug_bounds("tooltip").is_none());
+        // The pointer over the release's slot: the label names it, the
+        // release and its day on one line, and no tooltip shows.
         vcx.simulate_mouse_move(point(slot.left() + px(2.0), slot.top() + px(1.0)), None, gpui::Modifiers::none());
         vcx.executor().advance_clock(Duration::from_millis(600));
-        vcx.run_until_parked();
-        assert!(vcx.debug_bounds("tooltip").is_some(), "hovering the slot's edge shows its tooltip");
-        let tip = view.read_with(&vcx, |v, _| v.model.strip()[1].tooltip());
-        assert!(tip.starts_with("Shelbi 1.0.0 \u{b7} "), "{tip}");
+        redraw(&mut vcx);
+        assert!(vcx.debug_bounds("tooltip").is_none(), "no per-tick tooltip");
+        let caption = view.read_with(&vcx, |v, _| v.label_caption.clone()).expect("the label names a slot");
+        assert!(caption.title.starts_with("Shelbi 1.0.0 \u{b7} ") && caption.date.is_none(), "{caption:?}");
         // The pointer there pulls the release's tick out, its name riding
         // out at its end.
         redraw(&mut vcx);
@@ -2443,6 +2534,169 @@ mod tests {
         redraw(&mut vcx);
         let top = view.read_with(&vcx, |v, _| v.scroll_top());
         assert_eq!((top.item_ix, top.offset_in_item), (5, Pixels::ZERO));
+
+        view.update(&mut vcx, |v, _| v.stop_workers());
+        unsafe { std::env::remove_var("SHELBI_HOME") };
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[gpui::test]
+    fn a_label_names_the_slot_nearest_the_pointer_and_follows_it(cx: &mut TestAppContext) {
+        let _env = crate::test_env::lock();
+        let home = std::env::temp_dir().join(format!("shbcl-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        // SAFETY: the env lock is held.
+        unsafe { std::env::set_var("SHELBI_HOME", &home) };
+        let project = "strip-label";
+        let now = shelbi_state::changelog::now();
+        let long = "The Changelog minimap reaches toward your pointer, takes you to an entry when you click it, and names the one you are nearest";
+        let count = 40;
+        for i in 0..count {
+            let title = if i == 3 { long.to_string() } else { format!("Entry {i}") };
+            let mut e = entry(&title, &[], "Short.");
+            e.date = now - chrono::Duration::minutes(i as i64);
+            add_entry(project, e).unwrap();
+        }
+        cx.update(|cx| {
+            cx.set_global(Theme::resolve(shelbi_state::ThemePreference::Dark, gpui::WindowAppearance::Dark));
+            gpui_kit::init(cx);
+        });
+        let clock = Rc::new(std::cell::Cell::new(Instant::now()));
+        let reduce = Rc::new(std::cell::Cell::new(false));
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(900.0), px(600.0)));
+        let handle = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        let mut v = ChangelogView::new(&shelbi_orchestrator::source::local_handle(project), cx);
+                        let (c, r) = (clock.clone(), reduce.clone());
+                        v.set_motion(Rc::new(move || c.get()), Rc::new(move || r.get()));
+                        v
+                    })
+                },
+            )
+            .unwrap()
+        });
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        let view = handle.root(&mut vcx).unwrap();
+        settle(&view, &mut vcx);
+        redraw(&mut vcx);
+        let advance = |vcx: &mut VisualTestContext, by: Duration| {
+            clock.set(clock.get() + by);
+            redraw(vcx);
+        };
+        let moved = |vcx: &mut VisualTestContext, at: gpui::Point<Pixels>| {
+            vcx.simulate_mouse_move(at, None, gpui::Modifiers::none());
+            redraw(vcx);
+        };
+        let list = vcx.debug_bounds("changelog-entries").expect("the list");
+        let column_x = list.left() + px(10.0);
+        // Tick `k`'s line, down the window (the strip fits: offset 0).
+        let tick_y = |k: usize| list.top() + px(STRIP_INSET + k as f32 * STRIP_PITCH + 0.5);
+        let label = |vcx: &mut VisualTestContext| vcx.debug_bounds("changelog-strip-label");
+        let caption = |vcx: &mut VisualTestContext| view.read_with(vcx, |v, _| v.label_caption.clone());
+        let slot_caption = |vcx: &mut VisualTestContext, k: usize| view.read_with(vcx, |v, _| v.model.strip()[k].caption());
+        let opacity = |vcx: &mut VisualTestContext| view.read_with(vcx, |v, _| v.label.opacity(clock.get()));
+        // (Layout snaps to whole pixels.)
+        let near = |a: Pixels, b: Pixels| (a - b).abs() <= px(1.0);
+        assert!(label(&mut vcx).is_none(), "no label with the pointer away");
+
+        // Over the column at tick 10: the label fades in at the pointer,
+        // naming entry 10, its title over its day.
+        moved(&mut vcx, point(column_x, tick_y(10)));
+        advance(&mut vcx, strip::LABEL_FADE / 2);
+        let shown = label(&mut vcx).expect("the label fades in");
+        let half = opacity(&mut vcx);
+        assert!(0.3 < half && half < 0.7, "{half}");
+        assert!(near(shown.center().y, tick_y(10)), "at the pointer, no slide in: {shown:?}");
+        advance(&mut vcx, strip::LABEL_FADE);
+        assert_eq!(opacity(&mut vcx), 1.0);
+        let named = caption(&mut vcx).expect("it names a slot");
+        assert_eq!(named, slot_caption(&mut vcx, 10));
+        assert_eq!(named.title, "Entry 10");
+        assert!(named.date.is_some());
+        assert!(vcx.debug_bounds("changelog-strip-label-date").is_some(), "the day on its own line");
+        // Right of the ticks grown all the way, clear of the one under the
+        // pointer.
+        let shown = label(&mut vcx).unwrap();
+        assert_eq!(shown.left(), list.left() + px(LABEL_X));
+        let tick = tick_at(&mut vcx, 10);
+        assert!(shown.left() >= tick.right() + px(LABEL_GAP) - px(0.5), "{shown:?} {tick:?}");
+        // No tooltip besides it, however long the pointer rests.
+        vcx.executor().advance_clock(Duration::from_millis(800));
+        redraw(&mut vcx);
+        assert!(vcx.debug_bounds("tooltip").is_none(), "no per-tick tooltip");
+
+        // Down to tick 14: the text swaps at once and the label glides
+        // after the pointer, settled in about a tenth of a second.
+        let from = label(&mut vcx).unwrap().center().y;
+        moved(&mut vcx, point(column_x, tick_y(14) + px(2.0)));
+        assert_eq!(caption(&mut vcx).unwrap().title, "Entry 14");
+        assert!(near(label(&mut vcx).unwrap().center().y, from), "not there yet");
+        advance(&mut vcx, Duration::from_millis(16));
+        let y = label(&mut vcx).unwrap().center().y;
+        assert!(from + px(4.0) < y && y < tick_y(14) - px(4.0), "on its way: {y:?}");
+        advance(&mut vcx, Duration::from_millis(150));
+        assert!(near(label(&mut vcx).unwrap().center().y, tick_y(14) + px(2.0)), "on the pointer");
+        assert_eq!(opacity(&mut vcx), 1.0, "no re-fade on a new slot");
+        // Between two ticks: the nearer one; past halfway, the next.
+        moved(&mut vcx, point(column_x, tick_y(14) + px(5.0)));
+        assert_eq!(caption(&mut vcx).unwrap().title, "Entry 15");
+        // Below the last tick: the last.
+        moved(&mut vcx, point(column_x, tick_y(count - 1) + px(60.0)));
+        assert_eq!(caption(&mut vcx).unwrap().title, format!("Entry {}", count - 1));
+
+        // A long title wraps at the label's widest.
+        moved(&mut vcx, point(column_x, tick_y(3)));
+        advance(&mut vcx, Duration::from_millis(200));
+        assert_eq!(caption(&mut vcx).unwrap().title, long);
+        let wrapped = label(&mut vcx).unwrap();
+        let title = vcx.debug_bounds("changelog-strip-label-title").unwrap();
+        assert!(wrapped.size.width <= px(LABEL_MAX_W + 0.5), "{wrapped:?}");
+        assert!(title.size.height >= px(2.0 * 16.0), "several lines: {title:?}");
+
+        // Near the body's top and foot: kept inside it.
+        moved(&mut vcx, point(column_x, list.top() + px(1.0)));
+        advance(&mut vcx, Duration::from_millis(200));
+        let top = label(&mut vcx).unwrap();
+        assert!(near(top.top(), list.top() + px(LABEL_EDGE)), "{top:?}");
+        moved(&mut vcx, point(column_x, list.bottom() - px(1.0)));
+        advance(&mut vcx, Duration::from_millis(200));
+        let foot = label(&mut vcx).unwrap();
+        assert!(near(foot.bottom(), list.bottom() - px(LABEL_EDGE)), "{foot:?} {list:?}");
+
+        // A click on a tick still goes to its entry.
+        let slot = vcx.debug_bounds("changelog-slot-20").expect("tick 20's slot");
+        moved(&mut vcx, slot.center());
+        vcx.simulate_click(slot.center(), gpui::Modifiers::none());
+        advance(&mut vcx, strip::GLIDE);
+        assert_eq!(view.read_with(&vcx, |v, _| v.top_entry()), 20);
+        assert_eq!(caption(&mut vcx).unwrap().title, "Entry 20");
+
+        // Out of the column: it fades out where it is.
+        let at = label(&mut vcx).unwrap();
+        moved(&mut vcx, point(list.left() + px(400.0), slot.center().y));
+        assert_eq!(label(&mut vcx), Some(at), "still there");
+        advance(&mut vcx, strip::LABEL_FADE / 2);
+        assert!(label(&mut vcx).is_some() && opacity(&mut vcx) < 1.0);
+        advance(&mut vcx, strip::LABEL_FADE);
+        assert!(label(&mut vcx).is_none(), "gone");
+
+        // Under Reduce Motion: there at once, exactly at the pointer, and
+        // gone at once.
+        reduce.set(true);
+        moved(&mut vcx, point(column_x, tick_y(8)));
+        assert!(near(label(&mut vcx).expect("shown at once").center().y, tick_y(8)));
+        assert_eq!(opacity(&mut vcx), 1.0);
+        moved(&mut vcx, point(column_x, tick_y(25)));
+        assert!(near(label(&mut vcx).unwrap().center().y, tick_y(25)), "with the pointer exactly");
+        moved(&mut vcx, point(list.left() + px(400.0), tick_y(25)));
+        assert!(label(&mut vcx).is_none(), "gone at once");
 
         view.update(&mut vcx, |v, _| v.stop_workers());
         unsafe { std::env::remove_var("SHELBI_HOME") };

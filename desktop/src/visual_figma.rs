@@ -6332,12 +6332,15 @@ impl Run {
         self.settle(handle);
         self.capture(handle, "state-changelog-strip");
         // The pointer by the strip: the ticks near it grow toward it, a
-        // release's name riding out with its tick.
+        // release's name riding out with its tick, and the label right of
+        // the strip names the slot nearest it.
         let at = page.read_with(&self.cx, |v, _| v.strip_hover_point());
         self.expect("changelog: the strip is drawn to point at", at.is_some());
         if let Some(at) = at {
             self.cx.simulate_mouse_move(handle.into(), at, None, gpui::Modifiers::none());
             self.settle(handle);
+            let named = page.read_with(&self.cx, |v, _| v.strip_label());
+            self.expect("changelog: the label names the slot nearest the pointer", named.is_some());
             self.capture(handle, "state-changelog-strip-hover");
         }
         for path in extra {

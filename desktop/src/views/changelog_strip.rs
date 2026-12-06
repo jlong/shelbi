@@ -22,9 +22,17 @@
 //!   jumped to just short of, a view's height ([`glide_gap`]), and the last
 //!   stretch glides ([`Glide`], [`glide_top`]).
 //!
+//! - **Label.** While the pointer is over the strip's column a label right
+//!   of the strip names the slot nearest it ([`nearest_slot`]). It fades in
+//!   over [`LABEL_FADE`] at the pointer's height and follows the pointer up
+//!   and down the column, closing on it on an exponential ease
+//!   ([`LABEL_FOLLOW`], [`follow`]), and fades out where it is when the
+//!   pointer leaves. [`label_top`] keeps it in the page's body.
+//!
 //! Under Reduce Motion none of them eases: the ticks are at rest and the
-//! strip follows the reader the moment the pointer goes, and a click lands
-//! on its entry at once. The growth itself stays.
+//! strip follows the reader the moment the pointer goes, a click lands on
+//! its entry at once, and the label shows, moves with the pointer and goes
+//! at once. The growth itself stays.
 //!
 //! Positions are in points from the page body's top-left corner (the room
 //! the list and the strip share); times come from the caller's clock.
@@ -167,6 +175,137 @@ impl StripMotion {
     #[cfg(test)]
     pub fn near(&self) -> bool {
         self.near
+    }
+}
+
+/// The label's follow: the time constant of its exponential close on the
+/// pointer's height (a twentieth of the way left after 75ms, settled within
+/// a hundredth by about 120ms), so it trails the pointer a touch without
+/// lagging behind it.
+pub const LABEL_FOLLOW: Duration = Duration::from_millis(25);
+/// How long the label takes to fade in or out.
+pub const LABEL_FADE: Duration = Duration::from_millis(100);
+/// The label lands on the pointer's height once it is this close.
+const LABEL_SETTLE: f32 = 0.5;
+
+/// The slot whose tick is nearest a point `at` points down the strip from
+/// its first tick (negative: above it), on a `pitch`, among `count` slots:
+/// the first above them, the last below. `None` with no slots.
+pub fn nearest_slot(at: f32, pitch: f32, count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let k = if at.is_nan() || pitch <= 0.0 { 0.0 } else { (at / pitch).round() };
+    Some(k.clamp(0.0, (count - 1) as f32) as usize)
+}
+
+/// Where a `height` tall label's top goes for its middle to be at `middle`,
+/// with all of it between `low` and `high` (its top at `low` when it's
+/// taller than that).
+pub fn label_top(middle: f32, height: f32, low: f32, high: f32) -> f32 {
+    (middle - height / 2.0).min(high - height).max(low)
+}
+
+/// `from` closing on `to` over `elapsed`, on an exponential ease with time
+/// constant [`LABEL_FOLLOW`]: frame-rate independent (two steps land where
+/// one as long does), and on `to` once within [`LABEL_SETTLE`].
+pub fn follow(from: f32, to: f32, elapsed: Duration) -> f32 {
+    let left = (-elapsed.as_secs_f32() / LABEL_FOLLOW.as_secs_f32()).exp();
+    let at = to + (from - to) * left;
+    if (to - at).abs() < LABEL_SETTLE {
+        to
+    } else {
+        at
+    }
+}
+
+/// The label over the strip's column (see the module docs): its height and
+/// its fade. Heights are in points from the page body's top.
+#[derive(Debug, Clone, Default)]
+pub struct StripLabel {
+    /// The pointer's height while it is over the column (the label shows
+    /// and closes on it).
+    target: Option<f32>,
+    /// The height the label is at: its middle.
+    y: f32,
+    /// When `y` was last brought up to date.
+    stepped: Option<Instant>,
+    /// The fade under way: its opacity when it turned, and when.
+    fade: Option<(f32, Instant)>,
+}
+
+impl StripLabel {
+    /// The pointer moved to height `at` over the strip's column (`None`:
+    /// out of it, or the strip has no slots). Whether the label draws
+    /// differently for it.
+    pub fn point(&mut self, at: Option<f32>, now: Instant, reduce_motion: bool) -> bool {
+        self.step(now);
+        let opacity = self.opacity(now);
+        let was = self.target;
+        match at {
+            Some(y) => {
+                // A first show (or under Reduce Motion): at the pointer,
+                // with no slide in from wherever it was last.
+                if reduce_motion || (was.is_none() && opacity <= 0.0) {
+                    self.y = y;
+                }
+                if was.is_none() {
+                    self.fade = (!reduce_motion).then_some((opacity, now));
+                }
+                self.target = Some(y);
+            }
+            None if was.is_some() => {
+                self.fade = (!reduce_motion).then_some((opacity, now));
+                self.target = None;
+            }
+            None => {}
+        }
+        self.target != was
+    }
+
+    /// Bring the label's height up to `now`, closer to the pointer's.
+    pub fn step(&mut self, now: Instant) {
+        if let (Some(to), Some(then)) = (self.target, self.stepped) {
+            self.y = follow(self.y, to, now.saturating_duration_since(then));
+        }
+        self.stepped = Some(now);
+    }
+
+    /// The label's middle, from the body's top (as last stepped).
+    pub fn y(&self) -> f32 {
+        self.y
+    }
+
+    /// The pointer's height while it is over the column: the slot nearest
+    /// it is the one named.
+    pub fn target(&self) -> Option<f32> {
+        self.target
+    }
+
+    /// How opaque the label is at `now`: 1 while shown, 0 once gone, and
+    /// on the way between while it fades.
+    pub fn opacity(&self, now: Instant) -> f32 {
+        let shown = self.target.is_some();
+        match self.fade {
+            Some((from, start)) => {
+                let t = progress(start, LABEL_FADE, now);
+                if shown {
+                    from + (1.0 - from) * t
+                } else {
+                    from * (1.0 - t)
+                }
+            }
+            None if shown => 1.0,
+            None => 0.0,
+        }
+    }
+
+    /// Whether the label is still on its way (draw again next frame): to
+    /// the pointer's height, or in or out.
+    pub fn moving(&self, now: Instant) -> bool {
+        let following = self.target.is_some_and(|to| to != self.y);
+        let fading = self.fade.is_some_and(|(_, start)| progress(start, LABEL_FADE, now) < 1.0);
+        following || fading
     }
 }
 
@@ -314,6 +453,114 @@ mod tests {
         assert_eq!(glide_top(3, glide_gap(top, 3, 1000.0, h), 10, h), top);
         let top = (5, 12.0);
         assert_eq!(glide_top(2, glide_gap(top, 2, 1000.0, h), 10, h), top);
+    }
+
+    #[test]
+    fn the_label_names_the_slot_nearest_the_pointer() {
+        // Ticks 9 apart: halfway between two goes to the lower one, short
+        // of it to the upper.
+        assert_eq!(nearest_slot(0.0, 9.0, 5), Some(0));
+        assert_eq!(nearest_slot(4.0, 9.0, 5), Some(0));
+        assert_eq!(nearest_slot(4.5, 9.0, 5), Some(1));
+        assert_eq!(nearest_slot(20.0, 9.0, 5), Some(2));
+        assert_eq!(nearest_slot(22.6, 9.0, 5), Some(3));
+        // Above the first tick: the first; below the last: the last.
+        assert_eq!(nearest_slot(-40.0, 9.0, 5), Some(0));
+        assert_eq!(nearest_slot(500.0, 9.0, 5), Some(4));
+        // No slots, none; a NaN, the first.
+        assert_eq!(nearest_slot(10.0, 9.0, 0), None);
+        assert_eq!(nearest_slot(f32::NAN, 9.0, 5), Some(0));
+    }
+
+    #[test]
+    fn the_label_stays_inside_the_body() {
+        // Centered on the pointer where there's room.
+        assert_eq!(label_top(200.0, 40.0, 8.0, 592.0), 180.0);
+        // Near the top or the foot: held inside.
+        assert_eq!(label_top(10.0, 40.0, 8.0, 592.0), 8.0);
+        assert_eq!(label_top(590.0, 40.0, 8.0, 592.0), 552.0);
+        // Taller than the room: its top at the top.
+        assert_eq!(label_top(50.0, 700.0, 8.0, 592.0), 8.0);
+    }
+
+    #[test]
+    fn the_label_follows_the_pointer_on_a_short_ease() {
+        // Most of the way in a frame or two, all of it by ~120ms.
+        let one = follow(0.0, 100.0, ms(16));
+        assert!(40.0 < one && one < 60.0, "{one}");
+        let three_tau = follow(0.0, 100.0, ms(75));
+        assert!(94.0 < three_tau && three_tau < 96.0, "{three_tau}");
+        assert!(follow(0.0, 100.0, ms(80)) > 95.0);
+        assert!(100.0 - follow(0.0, 100.0, ms(120)) < 1.0);
+        assert_eq!(follow(0.0, 100.0, ms(140)), 100.0, "settles on it");
+        // Upward the same.
+        assert!((follow(100.0, 0.0, ms(16)) - (100.0 - one)).abs() < 1e-3);
+        // Frame-rate independent: two frames land where one as long does.
+        let twice = follow(follow(0.0, 100.0, ms(8)), 100.0, ms(8));
+        assert!((twice - one).abs() < 1e-3, "{twice} {one}");
+        assert_eq!(follow(30.0, 30.0, ms(0)), 30.0);
+    }
+
+    #[test]
+    fn the_label_fades_in_at_the_pointer_follows_it_and_fades_out_where_it_is() {
+        let t0 = Instant::now();
+        let mut l = StripLabel::default();
+        assert_eq!(l.opacity(t0), 0.0);
+        assert!(!l.point(None, t0, false), "nothing to hide");
+        // In: at the pointer at once, fading in.
+        assert!(l.point(Some(200.0), t0, false));
+        assert_eq!((l.y(), l.opacity(t0)), (200.0, 0.0));
+        let half = l.opacity(t0 + LABEL_FADE / 2);
+        assert!(0.4 < half && half < 0.6, "{half}");
+        assert_eq!(l.opacity(t0 + LABEL_FADE), 1.0);
+        assert!(l.moving(t0));
+        l.step(t0 + LABEL_FADE);
+        assert!(!l.moving(t0 + LABEL_FADE));
+        // The pointer moves: the label closes on it over the frames after.
+        let t1 = t0 + ms(200);
+        l.step(t1);
+        assert!(l.point(Some(300.0), t1, false), "a new height to close on");
+        assert_eq!(l.y(), 200.0);
+        assert!(l.moving(t1));
+        l.step(t1 + ms(16));
+        assert!(200.0 < l.y() && l.y() < 300.0, "{}", l.y());
+        l.step(t1 + ms(150));
+        assert_eq!(l.y(), 300.0);
+        assert!(!l.moving(t1 + ms(150)));
+        assert_eq!(l.target(), Some(300.0));
+        // Out: it fades where it is.
+        let t2 = t1 + ms(400);
+        assert!(l.point(None, t2, false));
+        assert_eq!(l.target(), None);
+        assert_eq!((l.y(), l.opacity(t2)), (300.0, 1.0));
+        let half = l.opacity(t2 + LABEL_FADE / 2);
+        assert!(0.4 < half && half < 0.6, "{half}");
+        assert_eq!(l.opacity(t2 + LABEL_FADE), 0.0);
+        // Back mid-fade: it fades back in from where it got to, gliding
+        // from where it is.
+        let mut back = l.clone();
+        let t3 = t2 + LABEL_FADE / 2;
+        back.point(Some(100.0), t3, false);
+        assert!((back.opacity(t3) - half).abs() < 1e-4);
+        assert_eq!(back.y(), 300.0);
+        // Back once it's gone: at the pointer, no slide.
+        let t4 = t2 + LABEL_FADE * 2;
+        l.point(Some(100.0), t4, false);
+        assert_eq!((l.y(), l.opacity(t4)), (100.0, 0.0));
+    }
+
+    #[test]
+    fn under_reduce_motion_the_label_moves_with_the_pointer_and_does_not_fade() {
+        let t0 = Instant::now();
+        let mut l = StripLabel::default();
+        l.point(Some(200.0), t0, true);
+        assert_eq!((l.y(), l.opacity(t0)), (200.0, 1.0));
+        l.point(Some(260.0), t0 + ms(5), true);
+        assert_eq!(l.y(), 260.0, "exactly with the pointer");
+        assert!(!l.moving(t0 + ms(5)));
+        l.point(None, t0 + ms(10), true);
+        assert_eq!(l.opacity(t0 + ms(10)), 0.0);
+        assert!(!l.moving(t0 + ms(10)));
     }
 
     fn ms(n: u64) -> Duration {

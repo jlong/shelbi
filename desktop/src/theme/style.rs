@@ -1626,16 +1626,20 @@ pub fn tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) 
     move |_, cx| cx.new(|_| Tooltip(text.clone())).into()
 }
 
+/// A tooltip's surface: a popover's fill, corners and ring-and-shadow,
+/// padded, its text `Desktop/X-Small` ([`tooltip`]'s, and any label drawn
+/// to look like one).
+pub fn tooltip_box(theme: &Theme) -> Div {
+    popover(div(), theme).px_2().py_1().type_style(Type::XSmall)
+}
+
 struct Tooltip(SharedString);
 
 impl gpui::Render for Tooltip {
     fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        popover(div(), &theme)
+        tooltip_box(&theme)
             .debug_selector(|| "tooltip".into())
-            .px_2()
-            .py_1()
-            .type_style(Type::XSmall)
             .max_w(px(360.0))
             .child(self.0.clone())
     }
