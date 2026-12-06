@@ -81,7 +81,7 @@ use gpui_kit::base::text::{RangeHighlight, RenderedText, TextViewState};
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
 use shelbi_app::changelog::{
     self, ChangelogAttachment, ChangelogData, ChangelogEntryView, ChangelogLink, ChangelogModel, ImageSource,
-    LinkKind, LinkTarget, StripCaption,
+    LinkKind, LinkTarget, Release, StripCaption, StripSlot,
 };
 
 use super::activity_list::FeedList;
@@ -146,8 +146,13 @@ const LABEL_X: f32 = STRIP_INSET + STRIP_HIT_W + LABEL_GAP;
 const LABEL_MAX_W: f32 = 280.0;
 const LABEL_EDGE: f32 = 8.0;
 /// An entry's height for the strip's walk to the last entry before the list
-/// has measured any.
+/// has measured any, and a version header's.
 const ENTRY_H_GUESS: f32 = 240.0;
+const VERSION_H_GUESS: f32 = 30.0;
+/// A version header's room between its rule and its label, and under the
+/// label when another header follows (an entry has its own room above).
+const VERSION_GAP: f32 = 12.0;
+const VERSION_STACK_GAP: f32 = 20.0;
 
 /// What the page asks of the window.
 #[derive(Debug, Clone)]
@@ -211,22 +216,19 @@ pub fn nav_for(ks: &Keystroke) -> Option<Nav> {
     })
 }
 
-/// The entry to move to from the view's top, `top`, among `entries`:
-/// the next one's start, or the start of the one the top is in (the one
-/// before it when the top is already at its start).
-pub fn entry_target(top: ListOffset, entries: usize, next: bool) -> Option<usize> {
-    if entries == 0 {
-        return None;
-    }
+/// The row to move to from the view's top, `top`, among the rows where
+/// each entry's run starts (`starts`, ascending: [`changelog::entry_starts`],
+/// an entry's own row or the first version header over it): the next
+/// start below the top's row, or the start of the run the top is in (the
+/// one before it when the top is already at its start).
+pub fn entry_target(top: ListOffset, starts: &[usize], next: bool) -> Option<usize> {
     let at_start = top.offset_in_item <= px(4.0);
-    let ix = if next {
-        top.item_ix + 1
-    } else if at_start {
-        top.item_ix.checked_sub(1)?
+    let row = top.item_ix;
+    if next {
+        starts.iter().copied().find(|&s| s > row)
     } else {
-        top.item_ix
-    };
-    (ix < entries).then_some(ix)
+        starts.iter().copied().rev().find(|&s| s < row || (s == row && !at_start))
+    }
 }
 
 /// One entry's description, rendered by a text view the page keeps so it
@@ -249,9 +251,10 @@ pub struct ChangelogView {
     list: FeedList,
     /// The keys the list last synced to.
     synced: Vec<ItemKey>,
-    /// The heights of the list's entries as last laid out, by position, at
-    /// the list's width `heights_width`: the strip's walk to the last entry
-    /// ([`changelog::strip_end`]) estimates the rest.
+    /// The heights of the list's rows (entries and version headers) as
+    /// last laid out, by row, at the list's width `heights_width`: the
+    /// strip's walk to the last entry ([`changelog::strip_end`]) estimates
+    /// the rest. A row is the strip's slot of the same index.
     heights: HashMap<usize, f32>,
     heights_width: f32,
     /// The room under the band and the reader's progress the strip was last
@@ -275,11 +278,12 @@ pub struct ChangelogView {
     label: StripLabel,
     label_caption: Option<StripCaption>,
     label_h: f32,
-    /// The entry a tick click went to: the current tick until the reader
-    /// moves (at the list's end the list stops short of putting it at the
-    /// top, and it is still the one picked).
+    /// The row a tick click went to (an entry's, or a release's header):
+    /// what the current tick follows until the reader moves (at the list's
+    /// end the list stops short of putting it at the top, and it is still
+    /// the one picked).
     picked: Option<usize>,
-    /// The scroll to a clicked tick's entry, while it runs.
+    /// The scroll to a clicked tick's row, while it runs.
     glide: Option<Glide>,
     /// The strip's clock and the Reduce Motion setting (the window's; see
     /// [`ChangelogView::set_motion`]).
@@ -419,8 +423,10 @@ impl ChangelogView {
         }
         if let Some(ix) = position(&self.model) {
             self.sync_list();
+            // The entry's own row, under any version header over it.
+            let row = changelog::strip_current(&self.model.rows(), ix).unwrap_or(ix);
             self.list.state.scroll_to(ListOffset {
-                item_ix: ix,
+                item_ix: row,
                 offset_in_item: Pixels::ZERO,
             });
         }
@@ -480,6 +486,26 @@ impl ChangelogView {
     #[cfg(feature = "visual-check")]
     pub fn strip_label(&self) -> Option<StripCaption> {
         self.label.target().and(self.label_caption.clone())
+    }
+
+    /// How many version headers the list has in view (the offscreen
+    /// checks).
+    #[cfg(feature = "visual-check")]
+    pub fn versions_in_view(&self) -> usize {
+        let viewport = self.list.state.viewport_bounds();
+        self.model
+            .rows()
+            .iter()
+            .enumerate()
+            .filter(|(k, row)| {
+                matches!(row, StripSlot::Release(_))
+                    && self
+                        .list
+                        .state
+                        .bounds_for_item(*k)
+                        .is_some_and(|b| b.bottom() > viewport.top() && b.top() < viewport.bottom())
+            })
+            .count()
     }
 
     /// The list's top, for the offscreen checks.
@@ -675,9 +701,9 @@ impl ChangelogView {
             Nav::Top => list.scroll_to(ListOffset::default()),
             Nav::Bottom => list.scroll_to_end(),
             Nav::NextEntry | Nav::PreviousEntry => {
-                let entries = self.model.visible().count();
+                let starts = changelog::entry_starts(&self.model.rows());
                 let top = list.logical_scroll_top();
-                match entry_target(top, entries, nav == Nav::NextEntry) {
+                match entry_target(top, &starts, nav == Nav::NextEntry) {
                     Some(ix) => list.scroll_to(ListOffset {
                         item_ix: ix,
                         offset_in_item: Pixels::ZERO,
@@ -702,15 +728,25 @@ impl ChangelogView {
         }
     }
 
-    /// Tell the list what changed since it last drew: one item per shown
-    /// entry (by id and content), then the row under them.
+    /// Tell the list what changed since it last drew: one item per row
+    /// ([`ChangelogModel::rows`]: each shown entry by id and content, each
+    /// version header by its release), then the row under them.
     fn sync_list(&mut self) {
         let error = self.model.releases_error();
-        let mut keys: Vec<ItemKey> = self
-            .model
-            .visible()
-            .enumerate()
-            .map(|(ix, entry)| entry_key(entry, error.filter(|_| ix == 0)))
+        let has_more = self.model.has_more();
+        let rows = self.model.rows();
+        let mut keys: Vec<ItemKey> = (0..rows.len())
+            .map(|k| {
+                let error = error.filter(|_| k == 0);
+                let after = after(&rows, k);
+                match rows[k] {
+                    StripSlot::Entry { entry, .. } => entry_key(entry, error, divided(after, has_more)),
+                    StripSlot::Release(release) => ItemKey::of(
+                        "changelog-version",
+                        (&release.tag, &release.label, release.date, error, k == 0, after),
+                    ),
+                }
+            })
             .collect();
         keys.push(ItemKey::of("changelog-end", (self.model.has_more(), self.model.match_count())));
         if keys != self.synced {
@@ -722,7 +758,7 @@ impl ChangelogView {
         }
     }
 
-    /// Note the heights of the entries the list laid out, from the view's
+    /// Note the heights of the rows the list laid out, from the view's
     /// top down (those above it have no bounds), for the strip.
     fn measure_heights(&mut self) {
         let list = &self.list.state;
@@ -732,7 +768,7 @@ impl ChangelogView {
             self.heights.clear();
             self.heights_width = width;
         }
-        let loaded = self.model.visible().count();
+        let loaded = self.model.rows().len();
         for ix in list.logical_scroll_top().item_ix..loaded {
             let Some(bounds) = list.bounds_for_item(ix) else {
                 break;
@@ -751,14 +787,16 @@ impl ChangelogView {
     }
 
     /// The reader's progress through every match
-    /// ([`changelog::strip_progress`]): the view's top in entries, against
-    /// where it is when the last entry's top reaches the bottom, walked
-    /// through the entries' measured heights and, where the list hasn't
-    /// laid one out (or loaded its page), their average.
+    /// ([`changelog::strip_progress`]): the view's top in rows (a row per
+    /// strip slot), against where it is when the last entry's top reaches
+    /// the bottom, walked through the rows' measured heights and, where the
+    /// list hasn't laid one out (or loaded its page), the average of its
+    /// kind.
     fn strip_progress(&self) -> f32 {
         let list = &self.list.state;
-        let loaded = self.model.visible().count();
-        let height = self.height_fn();
+        let slots = self.model.strip();
+        let loaded = self.model.rows().len();
+        let height = self.height_fn(&slots);
         let top = list.logical_scroll_top();
         let top = if top.item_ix >= loaded {
             loaded as f32
@@ -766,17 +804,33 @@ impl ChangelogView {
             top.item_ix as f32 + top.offset_in_item.as_f32() / height(top.item_ix).max(1.0)
         };
         let viewport = list.viewport_bounds().size.height.as_f32();
-        changelog::strip_progress(top, changelog::strip_end(self.model.match_count(), viewport, height))
+        changelog::strip_progress(top, changelog::strip_end(slots.len(), viewport, height))
     }
 
-    /// Each entry's height as the list last laid it out, else the average
-    /// of those it has (a guess before it has any).
-    fn height_fn(&self) -> impl Fn(usize) -> f32 + '_ {
-        let guess = match self.heights.len() {
-            0 => ENTRY_H_GUESS,
-            n => self.heights.values().sum::<f32>() / n as f32,
+    /// Each row's height as the list last laid it out, else the average of
+    /// those of its kind it has (entries and version headers apart; a guess
+    /// before it has any). `slots` says each row's kind.
+    fn height_fn<'a>(&'a self, slots: &'a [StripSlot<'a>]) -> impl Fn(usize) -> f32 + 'a {
+        let is_version = move |k: usize| matches!(slots.get(k), Some(StripSlot::Release(_)));
+        let average = |version: bool, guess: f32| {
+            let (sum, n) = self
+                .heights
+                .iter()
+                .filter(|(k, _)| is_version(**k) == version)
+                .fold((0.0, 0usize), |(sum, n), (_, h)| (sum + h, n + 1));
+            if n == 0 {
+                guess
+            } else {
+                sum / n as f32
+            }
         };
-        move |ix: usize| self.heights.get(&ix).copied().unwrap_or(guess)
+        let (entry, version) = (average(false, ENTRY_H_GUESS), average(true, VERSION_H_GUESS));
+        move |k: usize| {
+            self.heights
+                .get(&k)
+                .copied()
+                .unwrap_or(if is_version(k) { version } else { entry })
+        }
     }
 
     fn open_link(&mut self, target: &LinkTarget, cx: &mut Context<Self>) {
@@ -970,8 +1024,10 @@ impl ChangelogView {
         let progress = self.strip_progress();
         self.strip_drawn = (room, progress);
         let now = (self.clock)();
-        let current = self.top_entry();
         let slots = self.model.strip();
+        // The current tick: the entry at the view's top, or the one the
+        // version header there heads (a row is the slot of its index).
+        let current = changelog::entry_slot(&slots, self.top_row());
         let length = strip_length(slots.len());
         let follow = changelog::strip_offset(length, room, progress);
         let offset = self.motion.offset(follow, (length - room).max(0.0), now);
@@ -993,7 +1049,6 @@ impl ChangelogView {
         }
         let label = self.render_label(now, theme, cx);
         let pull = self.motion.pull(now);
-        let current = changelog::strip_current(&slots, current);
         // A slot's tick sits `ix * pitch - offset` down the room; the
         // strip's box starts half a slot above it, so a slot's box starts
         // there too.
@@ -1242,12 +1297,13 @@ impl ChangelogView {
         }
     }
 
-    /// Slot `k` was clicked: its entry (a release's, the one under it) to
-    /// the top of the view, past the shown pages if it is, and its tick the
-    /// current one. The list glides there over [`strip::GLIDE`] (from a view
-    /// short of it when it is farther), or lands at once under Reduce
-    /// Motion.
+    /// Slot `k` was clicked: its row to the top of the view (an entry's,
+    /// or a release's version header, the entry it heads under it), past
+    /// the shown pages if it is, and the entry's tick the current one. The
+    /// list glides there over [`strip::GLIDE`] (from a view short of it
+    /// when it is farther), or lands at once under Reduce Motion.
     fn pick(&mut self, k: usize, cx: &mut Context<Self>) {
+        // The entry whose page holds the row.
         let Some(ix) = changelog::strip_target(&self.model.strip(), k) else {
             return;
         };
@@ -1259,19 +1315,20 @@ impl ChangelogView {
         let top = self.list.state.logical_scroll_top();
         let cap = self.list.state.viewport_bounds().size.height.as_f32();
         let gap = {
-            let height = self.height_fn();
-            strip::glide_gap((top.item_ix, top.offset_in_item.as_f32()), ix, cap, height)
+            let slots = self.model.strip();
+            let height = self.height_fn(&slots);
+            strip::glide_gap((top.item_ix, top.offset_in_item.as_f32()), k, cap, height)
         };
         if (self.reduce_motion)() || gap.abs() < 0.5 {
             self.list.state.scroll_to(ListOffset {
-                item_ix: ix,
+                item_ix: k,
                 offset_in_item: Pixels::ZERO,
             });
         } else {
-            self.glide = Some(Glide::new(ix, gap, (self.clock)()));
+            self.glide = Some(Glide::new(k, gap, (self.clock)()));
             self.step_glide();
         }
-        self.picked = Some(ix);
+        self.picked = Some(k);
         cx.notify();
     }
 
@@ -1280,8 +1337,10 @@ impl ChangelogView {
         let Some(glide) = self.glide else {
             return false;
         };
+        let slots = self.model.strip();
+        let rows = self.model.rows().len();
         let (ix, into) = match glide.remaining((self.clock)()) {
-            Some(before) => strip::glide_top(glide.target, before, self.model.visible().count(), self.height_fn()),
+            Some(before) => strip::glide_top(glide.target, before, rows, self.height_fn(&slots)),
             None => {
                 self.glide = None;
                 (glide.target, 0.0)
@@ -1301,29 +1360,49 @@ impl ChangelogView {
         self.glide = None;
     }
 
-    /// The entry the page is at, by position among the shown ones: the one
-    /// a tick click picked until the reader moves on, else the one at the
-    /// view's top (the band's month and the strip's current tick follow
-    /// it).
-    fn top_entry(&self) -> usize {
-        let loaded = self.model.visible().count();
+    /// The row the page is at: the one a tick click picked until the
+    /// reader moves on, else the one at the view's top (never past the last
+    /// row: the one under the entries isn't).
+    fn top_row(&self) -> usize {
+        let loaded = self.model.rows().len();
         match self.picked {
-            Some(ix) if ix < loaded => ix,
+            Some(k) if k < loaded => k,
             _ => self.list.state.logical_scroll_top().item_ix.min(loaded.saturating_sub(1)),
         }
     }
 
-    /// Item `ix`: an entry, or the row under them, in the centered column
-    /// (kept clear of the timeline strip when the page is narrow).
-    fn render_item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The entry the page is at, by position among the shown ones: the
+    /// one at [`Self::top_row`], or the one under the version header there
+    /// (the band's month and the strip's current tick follow it).
+    fn top_entry(&self) -> usize {
+        let rows = self.model.rows();
+        match changelog::entry_slot(&rows, self.top_row()).map(|k| rows[k]) {
+            Some(StripSlot::Entry { ix, .. }) => ix,
+            _ => 0,
+        }
+    }
+
+    /// Item `k`: a row ([`ChangelogModel::rows`]: an entry or a version
+    /// header), or the row under them, in the centered column (kept clear
+    /// of the timeline strip when the page is narrow).
+    fn render_item(&mut self, k: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.global::<Theme>();
-        let entry = self.model.visible().nth(ix).cloned();
         let has_more = self.model.has_more();
-        let inner = match entry {
-            Some(entry) => {
-                let last = ix + 1 == self.model.visible().count() && !has_more;
-                let error = (ix == 0).then(|| self.model.releases_error().map(str::to_string)).flatten();
-                let body = self.render_entry(ix, &entry, !last, &theme, cx).into_any_element();
+        let (row, after) = {
+            let rows = self.model.rows();
+            let row = rows.get(k).map(|row| match *row {
+                StripSlot::Entry { ix, entry } => Ok((ix, entry.clone())),
+                StripSlot::Release(release) => Err(release.clone()),
+            });
+            (row, after(&rows, k))
+        };
+        let error = (k == 0).then(|| self.model.releases_error().map(str::to_string)).flatten();
+        let inner = match row {
+            Some(row) => {
+                let body = match row {
+                    Ok((ix, entry)) => self.render_entry(ix, &entry, divided(after, has_more), &theme, cx).into_any_element(),
+                    Err(release) => render_version(&release, k == 0, after, &theme),
+                };
                 div()
                     .flex()
                     .flex_col()
@@ -1581,15 +1660,73 @@ fn open_file(path: &std::path::Path, cx: &mut App) {
 }
 
 /// An entry's list key: its id, and what it reads (an edited entry is
-/// re-measured in place), with the releases' error over the first.
-fn entry_key(entry: &ChangelogEntryView, error: Option<&str>) -> ItemKey {
+/// re-measured in place), with the releases' error over the first and
+/// whether it draws its divider.
+fn entry_key(entry: &ChangelogEntryView, error: Option<&str>, divided: bool) -> ItemKey {
     let ident = ItemKey::of("changelog-entry", &entry.id).ident;
     let content = ItemKey::of(
         "changelog-entry",
-        (&entry.title, &entry.description, entry.links.len(), entry.attachments.len(), error),
+        (&entry.title, &entry.description, entry.links.len(), entry.attachments.len(), error, divided),
     )
     .content;
     ItemKey { ident, content }
+}
+
+/// What comes after a row in the list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum After {
+    Entry,
+    Version,
+    /// No row (yet): the row under the entries.
+    End,
+}
+
+/// What follows row `k` of `rows`.
+fn after(rows: &[StripSlot<'_>], k: usize) -> After {
+    match rows.get(k + 1) {
+        Some(StripSlot::Entry { .. }) => After::Entry,
+        Some(StripSlot::Release(_)) => After::Version,
+        None => After::End,
+    }
+}
+
+/// Whether an entry draws the divider under it: between it and the next
+/// entry, and over the row under them while more pages are to come. A
+/// version header under it draws its own rule in the divider's place, so
+/// there is never a double line.
+fn divided(after: After, has_more: bool) -> bool {
+    match after {
+        After::Entry => true,
+        After::Version => false,
+        After::End => has_more,
+    }
+}
+
+/// A release's version header between the entries around it: the entry
+/// divider's rule across the column, then the release and its day
+/// ([`changelog::release_caption`]) in the strip's release color and size.
+/// The first row keeps an entry's room above its rule, clear of the band;
+/// one followed by another header leaves room under its label.
+fn render_version(release: &Release, first: bool, after: After, theme: &Theme) -> AnyElement {
+    let (tag, label_tag) = (release.tag.clone(), release.tag.clone());
+    div()
+        .debug_selector(move || format!("changelog-version-{tag}"))
+        .when(first, |d| d.pt(px(ENTRY_PAD_Y)))
+        .child(
+            div()
+                .border_t_1()
+                .border_color(theme.divider)
+                .pt(px(VERSION_GAP))
+                .when(after == After::Version, |d| d.pb(px(VERSION_STACK_GAP)))
+                .child(
+                    div()
+                        .debug_selector(move || format!("changelog-version-label-{label_tag}"))
+                        .type_style(Type::XSmall)
+                        .text_color(theme.link)
+                        .child(changelog::release_caption(release)),
+                ),
+        )
+        .into_any_element()
 }
 
 /// How tall the strip's `slots` stand, from the first tick's top to the
@@ -1701,14 +1838,31 @@ mod tests {
             item_ix,
             offset_in_item: px(offset),
         };
-        assert_eq!(entry_target(at(0, 0.0), 3, true), Some(1));
-        assert_eq!(entry_target(at(1, 120.0), 3, true), Some(2));
-        assert_eq!(entry_target(at(2, 0.0), 3, true), None, "past the last");
+        // Entries only: a row each.
+        let plain = [0, 1, 2];
+        assert_eq!(entry_target(at(0, 0.0), &plain, true), Some(1));
+        assert_eq!(entry_target(at(1, 120.0), &plain, true), Some(2));
+        assert_eq!(entry_target(at(2, 0.0), &plain, true), None, "past the last");
         // Back: to the start of the entry the top is in, then the one before.
-        assert_eq!(entry_target(at(2, 120.0), 3, false), Some(2));
-        assert_eq!(entry_target(at(2, 0.0), 3, false), Some(1));
-        assert_eq!(entry_target(at(0, 0.0), 3, false), None);
-        assert_eq!(entry_target(at(0, 0.0), 0, true), None);
+        assert_eq!(entry_target(at(2, 120.0), &plain, false), Some(2));
+        assert_eq!(entry_target(at(2, 0.0), &plain, false), Some(1));
+        assert_eq!(entry_target(at(0, 0.0), &plain, false), None);
+        assert_eq!(entry_target(at(0, 0.0), &[], true), None);
+        // From the row under the entries (the end row): back to the last.
+        assert_eq!(entry_target(at(3, 10.0), &plain, false), Some(2));
+
+        // Version headers: rows v4, new, v3, v2, mid, old. An entry under
+        // headers starts at the first of them.
+        let headed = [0, 2, 5];
+        assert_eq!(entry_target(at(0, 0.0), &headed, true), Some(2), "the next entry's headers to the top");
+        assert_eq!(entry_target(at(1, 40.0), &headed, true), Some(2));
+        assert_eq!(entry_target(at(3, 0.0), &headed, true), Some(5), "from inside a run of headers: the next entry");
+        assert_eq!(entry_target(at(4, 80.0), &headed, true), Some(5));
+        assert_eq!(entry_target(at(5, 0.0), &headed, true), None);
+        assert_eq!(entry_target(at(4, 80.0), &headed, false), Some(2), "back to the headers over the entry");
+        assert_eq!(entry_target(at(3, 0.0), &headed, false), Some(2), "inside the run: its first header");
+        assert_eq!(entry_target(at(2, 0.0), &headed, false), Some(0));
+        assert_eq!(entry_target(at(0, 0.0), &headed, false), None);
     }
 
     fn entry(title: &str, issues: &[&str], body: &str) -> NewEntry {
@@ -2697,6 +2851,209 @@ mod tests {
         assert!(near(label(&mut vcx).unwrap().center().y, tick_y(25)), "with the pointer exactly");
         moved(&mut vcx, point(list.left() + px(400.0), tick_y(25)));
         assert!(label(&mut vcx).is_none(), "gone at once");
+
+        view.update(&mut vcx, |v, _| v.stop_workers());
+        unsafe { std::env::remove_var("SHELBI_HOME") };
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[gpui::test]
+    fn a_version_header_heads_the_entries_each_release_comes_before(cx: &mut TestAppContext) {
+        let _env = crate::test_env::lock();
+        let home = std::env::temp_dir().join(format!("shbcl-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        // SAFETY: the env lock is held.
+        unsafe { std::env::set_var("SHELBI_HOME", &home) };
+        let project = "versions";
+        let now = shelbi_state::changelog::now();
+        let hours = |h: f64| now - chrono::Duration::minutes((h * 60.0) as i64);
+        // Entry i an hour older than entry i - 1, from an hour back.
+        let count = 12;
+        for i in 0..count {
+            // Entries 0, 3 and 8 match a search for "alpha".
+            let word = if [0, 3, 8].contains(&i) { " alpha" } else { "" };
+            let mut e = entry(&format!("Entry {i}{word}"), &[], "Short.");
+            e.date = hours(i as f64 + 1.0);
+            add_entry(project, e).unwrap();
+        }
+        // v9 newer than every entry, v8 and v7 between entries 2 and 3, v6
+        // between 6 and 7, v0 older than every entry.
+        let repo = home.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"], now);
+        for (tag, ago) in [("v0", 20.0), ("v6", 7.5), ("v7", 3.6), ("v8", 3.3), ("v9", 0.5)] {
+            git(&repo, &["commit", "-q", "--allow-empty", "-m", tag], hours(ago));
+            git(&repo, &["tag", "-a", "-m", tag, tag], hours(ago));
+        }
+        std::fs::write(
+            home.join("projects").join(format!("{project}.yaml")),
+            format!(
+                "repo: {}\nmachines: []\norchestrator: {{ runner: claude }}\nagent_runners:\n  claude: {{ command: claude, flags: [] }}\nreleases:\n  tags: \"v*\"\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        cx.update(|cx| {
+            cx.set_global(Theme::resolve(shelbi_state::ThemePreference::Dark, gpui::WindowAppearance::Dark));
+            gpui_kit::init(cx);
+        });
+        let clock = Rc::new(std::cell::Cell::new(Instant::now()));
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(900.0), px(600.0)));
+        let handle = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        let mut v = ChangelogView::new(&shelbi_orchestrator::source::local_handle(project), cx);
+                        let c = clock.clone();
+                        v.set_motion(Rc::new(move || c.get()), Rc::new(|| false));
+                        v
+                    })
+                },
+            )
+            .unwrap()
+        });
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        let view = handle.root(&mut vcx).unwrap();
+        settle(&view, &mut vcx);
+        redraw(&mut vcx);
+        let rows = |vcx: &VisualTestContext| -> Vec<String> {
+            model(&view, vcx, |m| {
+                m.rows()
+                    .iter()
+                    .map(|s| match s {
+                        StripSlot::Entry { ix, .. } => ix.to_string(),
+                        StripSlot::Release(r) => r.tag.clone(),
+                    })
+                    .collect()
+            })
+        };
+        let ids: Vec<String> = view.read_with(&vcx, |v, _| v.model.visible().map(|e| e.id.clone()).collect());
+        let entry_at = |vcx: &mut VisualTestContext, i: usize| {
+            vcx.debug_bounds(Box::leak(format!("changelog-entry-{}", ids[i]).into_boxed_str()))
+        };
+        let version = |vcx: &mut VisualTestContext, tag: &str| {
+            vcx.debug_bounds(Box::leak(format!("changelog-version-{tag}").into_boxed_str()))
+        };
+
+        // A row per entry and per release between them, as the strip's
+        // slots: the newest heading the list, two stacked in one gap, none
+        // for the release older than every entry.
+        let all = ["v9", "0", "1", "2", "v8", "v7", "3", "4", "5", "6", "v6", "7", "8", "9", "10", "11"];
+        assert_eq!(rows(&vcx), all);
+        assert_eq!(model(&view, &vcx, |m| m.strip().len()), all.len());
+        let list = vcx.debug_bounds("changelog-entries").expect("the list");
+        // The newest release over the first entry, clear of the band: an
+        // entry's room, its rule, then its name.
+        let v9 = version(&mut vcx, "v9").expect("the newest release's header");
+        let label = vcx.debug_bounds("changelog-version-label-v9").expect("its label");
+        let first = entry_at(&mut vcx, 0).expect("the first entry");
+        assert_eq!(v9.top(), list.top());
+        assert_eq!(label.top(), v9.top() + px(ENTRY_PAD_Y + 1.0 + VERSION_GAP));
+        assert_eq!(v9.bottom(), first.top(), "right over the entry it heads");
+        assert_eq!(label.left(), first.left(), "in the column");
+        assert!(version(&mut vcx, "v0").is_none(), "older than every entry: no header");
+        // The header's spot never doubles the line: entry 2, over v8,
+        // draws no divider, so it stands a rule shorter than entry 1 (the
+        // same text, over entry 2).
+        let (one, two) = (entry_at(&mut vcx, 1).expect("entry 1"), entry_at(&mut vcx, 2).expect("entry 2"));
+        assert_eq!(one.size.height - two.size.height, px(1.0));
+        assert_eq!(view.read_with(&vcx, |v, _| v.top_entry()), 0, "a header at the top: its entry is current");
+        assert!(vcx.debug_bounds("changelog-slot-1").zip(vcx.debug_bounds("changelog-tick-current")).is_some_and(|(s, t)| s.top() < t.top() && t.bottom() < s.bottom()));
+
+        // J steps entry to entry, an entry under headers coming into view
+        // with them over it; K steps back the same way.
+        let press = |vcx: &mut VisualTestContext, nav: Nav| {
+            view.update_in(vcx, |v, window, cx| v.navigate(nav, window, cx));
+            redraw(vcx);
+            view.read_with(vcx, |v, _| v.scroll_top())
+        };
+        let top = press(&mut vcx, Nav::NextEntry);
+        assert_eq!((top.item_ix, top.offset_in_item), (2, Pixels::ZERO));
+        press(&mut vcx, Nav::NextEntry);
+        let top = press(&mut vcx, Nav::NextEntry);
+        assert_eq!((top.item_ix, top.offset_in_item), (4, Pixels::ZERO), "v8 and v7 over entry 3");
+        assert_eq!(version(&mut vcx, "v8").map(|b| b.top()), Some(list.top()));
+        let (v8, v7, three) = (
+            version(&mut vcx, "v8").unwrap(),
+            version(&mut vcx, "v7").unwrap(),
+            entry_at(&mut vcx, 3).unwrap(),
+        );
+        // Stacked: each its own rule and name, the room under the first's.
+        assert_eq!(v8.bottom(), v7.top());
+        assert_eq!(v7.bottom(), three.top());
+        assert!(v8.size.height > v7.size.height, "{v8:?} {v7:?}");
+        assert_eq!(view.read_with(&vcx, |v, _| v.top_entry()), 3);
+        let top = press(&mut vcx, Nav::NextEntry);
+        assert_eq!(top.item_ix, 7);
+        let top = press(&mut vcx, Nav::PreviousEntry);
+        assert_eq!((top.item_ix, top.offset_in_item), (4, Pixels::ZERO));
+        // The month under the page's name follows the entry, not the header.
+        assert_eq!(view.read_with(&vcx, |v, _| v.subtitle()), Some(view.read_with(&vcx, |v, _| v.model.visible().nth(3).unwrap().date.format("%B %Y").to_string())));
+
+        // A click on a release's tick glides its header to the top; the
+        // entry it heads is the current one.
+        let slot = vcx.debug_bounds("changelog-slot-10").expect("v6's slot");
+        vcx.simulate_click(slot.center(), gpui::Modifiers::none());
+        redraw(&mut vcx);
+        clock.set(clock.get() + strip::GLIDE);
+        redraw(&mut vcx);
+        let top = view.read_with(&vcx, |v, _| v.scroll_top());
+        assert_eq!((top.item_ix, top.offset_in_item), (10, Pixels::ZERO));
+        assert_eq!(version(&mut vcx, "v6").map(|b| b.top()), Some(list.top()));
+        assert_eq!(view.read_with(&vcx, |v, _| v.top_entry()), 7);
+        let current = vcx.debug_bounds("changelog-tick-current").expect("the current tick");
+        let seven = vcx.debug_bounds("changelog-slot-11").expect("entry 7's slot");
+        assert!(seven.top() < current.top() && current.bottom() < seven.bottom(), "{seven:?} {current:?}");
+        // An entry's tick still puts the entry itself at the top.
+        let slot = vcx.debug_bounds("changelog-slot-6").expect("entry 3's slot");
+        vcx.simulate_click(slot.center(), gpui::Modifiers::none());
+        redraw(&mut vcx);
+        clock.set(clock.get() + strip::GLIDE);
+        redraw(&mut vcx);
+        let top = view.read_with(&vcx, |v, _| v.scroll_top());
+        assert_eq!((top.item_ix, top.offset_in_item), (6, Pixels::ZERO));
+        assert_eq!(view.read_with(&vcx, |v, _| v.top_entry()), 3);
+
+        // The reader's progress counts the header rows: 1 just as the last
+        // entry's top reaches the view's bottom.
+        let viewport = view.read_with(&vcx, |v, _| v.list.state.viewport_bounds());
+        view.update(&mut vcx, |v, cx| {
+            v.drop_pick();
+            v.list.state.scroll_to_end();
+            cx.notify();
+        });
+        redraw(&mut vcx);
+        assert_eq!(view.read_with(&vcx, |v, _| v.strip_drawn.1), 1.0);
+        view.update(&mut vcx, |v, cx| {
+            v.list.state.scroll_by(-viewport.size.height);
+            cx.notify();
+        });
+        redraw(&mut vcx);
+        let last = all.len() - 1;
+        let below = view
+            .read_with(&vcx, |v, _| v.list.state.bounds_for_item(last))
+            .map(|b| b.top() - viewport.bottom())
+            .expect("the last entry laid out under the view");
+        assert!(view.read_with(&vcx, |v, _| v.strip_drawn.1) < 1.0);
+        view.update(&mut vcx, |v, cx| {
+            v.list.state.scroll_by(below);
+            cx.notify();
+        });
+        redraw(&mut vcx);
+        let progress = view.read_with(&vcx, |v, _| v.strip_drawn.1);
+        assert!((progress - 1.0).abs() < 1e-3, "{progress}");
+
+        // A search: headers only between the matching entries.
+        view.update_in(&mut vcx, |v, window, cx| v.search_for("alpha", window, cx));
+        redraw(&mut vcx);
+        assert_eq!(rows(&vcx), ["v9", "0", "v8", "v7", "1", "v6", "2"]);
+        assert!(version(&mut vcx, "v8").is_some());
+        assert!(version(&mut vcx, "v0").is_none());
 
         view.update(&mut vcx, |v, _| v.stop_workers());
         unsafe { std::env::remove_var("SHELBI_HOME") };

@@ -6132,9 +6132,12 @@ impl Run {
     /// `state-changelog-next` after J twice (K brings it back). The project
     /// has a `releases:` block over a repository tagged between the
     /// fixture's entries, so the strip draws a release tick between them.
+    /// Each release between entries also heads them in the column, a
+    /// version header (a rule, then its name in the strip's release color).
     /// `state-changelog-strip` adds a long run of older entries, more
-    /// ticks than the strip has room for, and reads partway down them, so
-    /// the strip has slid up in step, and `state-changelog-strip-hover`
+    /// ticks than the strip has room for, with a release every 5 of them,
+    /// and reads partway down them, so the strip has slid up in step and a
+    /// version header is in view, and `state-changelog-strip-hover`
     /// the same with the pointer by the strip, its ticks grown toward it.
     /// `SHELBI_VISUAL_ONLY=changelog`
     /// renders just these.
@@ -6315,7 +6318,8 @@ impl Run {
         self.expect(
             "changelog: the strip covers entries past the first page",
             page.read_with(&self.cx, |v, _| {
-                v.model().visible().count() < total && v.model().strip().len() == total + 3
+                v.model().visible().count() < total
+                    && v.model().strip().len() == total + 3 + LONG_RELEASES
             }),
         );
         handle
@@ -6330,6 +6334,10 @@ impl Run {
             })
             .unwrap();
         self.settle(handle);
+        self.expect(
+            "changelog: a version header is in view among the long run",
+            page.read_with(&self.cx, |v, _| v.versions_in_view() > 0),
+        );
         self.capture(handle, "state-changelog-strip");
         // The pointer by the strip: the ticks near it grow toward it, a
         // release's name riding out with its tick, and the label right of

@@ -217,7 +217,10 @@ pub(crate) const CHANGELOG_FIXTURES: &[(&str, i64, &str, &[&str], &[u64], &[&str
 
 /// Write [`CHANGELOG_FIXTURES`] into the fixture project's changelog.
 /// A repository tagged `v0.13.0`, `v0.13.3` and `v0.14.0` between the
-/// changelog fixture's entries (10 days, 3 days and 12 hours before `now`).
+/// changelog fixture's entries (10 days, 3 days and 12 hours before `now`),
+/// and [`LONG_RELEASES`] older ones between the entries of
+/// [`write_long_changelog`]'s run (older than every fixture entry, so the
+/// fixture alone shows none of them).
 pub(crate) fn write_release_repo(repo: &Path, now: DateTime<Utc>) -> PathBuf {
     let _ = std::fs::remove_dir_all(repo);
     std::fs::create_dir_all(repo).expect("create the release repository");
@@ -239,16 +242,27 @@ pub(crate) fn write_release_repo(repo: &Path, now: DateTime<Utc>) -> PathBuf {
         assert!(ok, "git {args:?}");
     };
     git(&["init", "-q", "-b", "main"], now);
-    for (tag, ago) in [
+    // The long run's: every 5 entries, half way between two (its entries
+    // are a day apart from 20 days back), oldest first; v0.9.0 to v0.12.5.
+    let long = (0..LONG_RELEASES).rev().map(|j| {
+        let tag = format!("v0.{}.{}", 12 - j / 6, 5 - j % 6);
+        (tag, chrono::Duration::hours((20 + 5 * j as i64 + 2) * 24 + 12))
+    });
+    let recent = [
         ("v0.13.0", chrono::Duration::days(10)),
         ("v0.13.3", chrono::Duration::days(3)),
         ("v0.14.0", chrono::Duration::hours(12)),
-    ] {
-        git(&["commit", "-q", "--allow-empty", "-m", tag], now - ago);
-        git(&["tag", "-a", "-m", tag, tag], now - ago);
+    ];
+    for (tag, ago) in long.chain(recent.map(|(t, ago)| (t.to_string(), ago))) {
+        git(&["commit", "-q", "--allow-empty", "-m", &tag], now - ago);
+        git(&["tag", "-a", "-m", &tag, &tag], now - ago);
     }
     repo.to_path_buf()
 }
+
+/// How many releases [`write_release_repo`] tags among the long run's
+/// entries (it needs at least `5 * LONG_RELEASES` of them).
+pub(crate) const LONG_RELEASES: usize = 24;
 
 /// `count` short entries older than every [`CHANGELOG_FIXTURES`] entry, a
 /// day apart from 20 days back, for a strip longer than its room. Returns
