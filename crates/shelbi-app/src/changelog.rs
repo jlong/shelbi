@@ -382,17 +382,24 @@ pub fn release_caption(release: &Release) -> String {
     format!("{} \u{b7} {}", release.label, release_day(release))
 }
 
-/// The day a release was tagged, as its version header writes it beside
-/// the tag: `Nov 19`.
+/// The day a release was tagged, short, as its marker's caption writes it:
+/// `Nov 19`.
 pub fn release_day(release: &Release) -> String {
     release.date.format("%b %-d").to_string()
+}
+
+/// The day a release was tagged, spelled out as an entry's date line is
+/// ([`ChangelogEntryView::date_label`]), as its version header writes it
+/// beside the tag: `November 19, 2026`.
+pub fn release_date(release: &Release) -> String {
+    release.date.format("%B %-d, %Y").to_string()
 }
 
 /// What a version header's tag says on hover: the day spelled out with its
 /// year, after the git tag when the label reads otherwise
 /// (`v1.0.0 · November 19, 2026` under `Shelbi 1.0.0`).
 pub fn release_tooltip(release: &Release) -> String {
-    let day = release.date.format("%B %-d, %Y").to_string();
+    let day = release_date(release);
     if release.tag == release.label {
         day
     } else {
@@ -1211,6 +1218,8 @@ mod tests {
         assert_eq!(release_caption(&release("v0.14.0", "2026-11-19T15:30:00-08:00")), "v0.14.0 \u{b7} Nov 19");
         let tagged = release("v0.14.0", "2026-11-19T15:30:00-08:00");
         assert_eq!(release_day(&tagged), "Nov 19");
+        assert_eq!(release_date(&tagged), "November 19, 2026");
+        assert_eq!(release_date(&release("v0.15.0", "2027-01-02T09:00:00-08:00")), "January 2, 2027");
         assert_eq!(release_tooltip(&tagged), "November 19, 2026");
         let labeled = Release { label: "Shelbi 0.14.0".into(), ..tagged };
         assert_eq!(release_tooltip(&labeled), "v0.14.0 \u{b7} November 19, 2026");
