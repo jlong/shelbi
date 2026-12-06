@@ -452,28 +452,26 @@ pub enum StripSlot<'a> {
 
 impl StripSlot<'_> {
     /// What the strip's label says for the slot while the pointer is
-    /// nearest it: the entry's title over its day (`Dec 6`), or the release
-    /// and its day on one line.
-    pub fn caption(&self) -> StripCaption {
+    /// nearest it: the entry's title over its day (`Dec 6`). A release has
+    /// none: its name is printed beside its tick already, so no label
+    /// shows while it is the nearest.
+    pub fn caption(&self) -> Option<StripCaption> {
         match self {
-            StripSlot::Entry { entry, .. } => StripCaption {
+            StripSlot::Entry { entry, .. } => Some(StripCaption {
                 title: entry.title.clone(),
-                date: Some(entry.date.format("%b %-d").to_string()),
-            },
-            StripSlot::Release(release) => StripCaption {
-                title: release_caption(release),
-                date: None,
-            },
+                date: entry.date.format("%b %-d").to_string(),
+            }),
+            StripSlot::Release(_) => None,
         }
     }
 }
 
-/// A strip slot's label ([`StripSlot::caption`]): its title, and the day
-/// on a muted line under it (an entry's).
+/// An entry slot's label ([`StripSlot::caption`]): its title, and its day
+/// on a muted line under it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StripCaption {
     pub title: String,
-    pub date: Option<String>,
+    pub date: String,
 }
 
 /// The slot of the entry at position `current` among the matches (the one
@@ -1267,14 +1265,14 @@ mod tests {
         assert_eq!(strip_current(&strip, 2), Some(5));
         assert_eq!(strip_current(&strip, PAGE_SIZE + 2), Some(all.len() - 1));
         assert_eq!(strip_current(&strip, PAGE_SIZE + 3), None);
-        // The label says the title over its day, or the release and its
-        // day.
-        let caption = |title: &str, date: Option<&str>| StripCaption {
-            title: title.into(),
-            date: date.map(str::to_string),
+        // The label says an entry's title over its day; a release has no
+        // label (its name is beside its tick).
+        let caption = StripCaption {
+            title: "tracker".into(),
+            date: "Nov 20".into(),
         };
-        assert_eq!(strip[1].caption(), caption("tracker", Some("Nov 20")));
-        assert_eq!(strip[2].caption(), caption("v0.14.0 \u{b7} Nov 19", None));
+        assert_eq!(strip[1].caption(), Some(caption));
+        assert_eq!(strip[2].caption(), None);
         // A search: only the matches, each release between those around it.
         m.set_query("labels");
         assert_eq!(names(&m), ["v0.15.0", "v0.14.0", "0:labels"]);
