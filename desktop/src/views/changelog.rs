@@ -499,22 +499,35 @@ impl ChangelogView {
     }
 
     /// Where in the window to put the pointer to pull on the strip (the
-    /// offscreen checks): just right of a tick's end, the release nearest
-    /// the middle of the room if one is in it, else the middle tick.
+    /// offscreen checks), just right of a tick's end, and the label the
+    /// slot under it should show. [`HoverSlot::Release`] picks the release
+    /// nearest the middle of the room (no label: its name is beside its
+    /// tick); [`HoverSlot::Entry`] picks an entry next to that release, so
+    /// the release's tick still pulls out with its name, else the entry
+    /// nearest the middle.
     #[cfg(feature = "visual-check")]
-    pub fn strip_hover_point(&self) -> Option<gpui::Point<Pixels>> {
+    pub fn strip_hover_point(&self, slot: HoverSlot) -> Option<(gpui::Point<Pixels>, Option<StripCaption>)> {
         let (top, bottom) = self.strip_span?;
         let offset = self.motion.drawn();
         let slots = self.model.strip();
         let middle = (top + bottom) / 2.0;
         let y = |k: usize| STRIP_INSET + k as f32 * STRIP_PITCH - offset;
-        let in_room = (0..slots.len()).filter(|&k| (top..=bottom).contains(&y(k)));
-        let release = in_room
-            .clone()
-            .filter(|&k| matches!(slots[k], changelog::StripSlot::Release(_)))
-            .min_by(|&a, &b| (y(a) - middle).abs().total_cmp(&(y(b) - middle).abs()));
-        let k = release.or_else(|| in_room.min_by(|&a, &b| (y(a) - middle).abs().total_cmp(&(y(b) - middle).abs())))?;
-        Some(self.body_origin + gpui::point(px(STRIP_INSET + 6.0), px(y(k) + 0.5)))
+        let in_room = |k: usize| k < slots.len() && (top..=bottom).contains(&y(k));
+        let is_release = |k: usize| matches!(slots[k], StripSlot::Release(_));
+        let nearest = |release: bool| {
+            (0..slots.len())
+                .filter(|&k| in_room(k) && is_release(k) == release)
+                .min_by(|&a, &b| (y(a) - middle).abs().total_cmp(&(y(b) - middle).abs()))
+        };
+        let release = nearest(true);
+        let k = match slot {
+            HoverSlot::Release => release?,
+            HoverSlot::Entry => release
+                .and_then(|r| [r + 1, r.wrapping_sub(1)].into_iter().find(|&k| in_room(k) && !is_release(k)))
+                .or_else(|| nearest(false))?,
+        };
+        let at = self.body_origin + gpui::point(px(STRIP_INSET + 6.0), px(y(k) + 0.5));
+        Some((at, slots[k].caption()))
     }
 
     /// The first slot's release name, if the strip drew one: whether it
@@ -2037,6 +2050,17 @@ impl Render for ChangelogView {
             .child(body)
             .child(self.render_footer(&theme))
     }
+}
+
+/// Which kind of slot [`ChangelogView::strip_hover_point`] points at (the
+/// offscreen checks).
+#[cfg(feature = "visual-check")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoverSlot {
+    /// An entry, beside a release when one is in the room.
+    Entry,
+    /// The release nearest the middle of the room.
+    Release,
 }
 
 #[cfg(test)]

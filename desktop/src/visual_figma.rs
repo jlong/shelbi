@@ -6143,7 +6143,8 @@ impl Run {
     /// ticks than the strip has room for, with a release every 5 of them,
     /// and reads partway down them, so the strip has slid up in step and a
     /// version header is in view, and `state-changelog-strip-hover`
-    /// the same with the pointer by the strip, its ticks grown toward it.
+    /// the same with the pointer on the entry beside a release, its ticks
+    /// grown toward it and the release's name riding out with its tick.
     /// `SHELBI_VISUAL_ONLY=changelog`
     /// renders just these.
     fn changelog(&mut self) {
@@ -6352,16 +6353,33 @@ impl Run {
             page.read_with(&self.cx, |v, _| v.versions_in_view() > 0),
         );
         self.capture(handle, "state-changelog-strip");
-        // The pointer by the strip: the ticks near it grow toward it, a
-        // release's name riding out with its tick, and the label right of
-        // the strip names the slot nearest it.
-        let at = page.read_with(&self.cx, |v, _| v.strip_hover_point());
-        self.expect("changelog: the strip is drawn to point at", at.is_some());
-        if let Some(at) = at {
+        // The pointer on a release's tick: it pulls out, its name riding
+        // out with it, and no label shows (the name is beside the tick).
+        use crate::views::changelog::HoverSlot;
+        let release = page.read_with(&self.cx, |v, _| v.strip_hover_point(HoverSlot::Release));
+        self.expect("changelog: a release is in the strip's room to point at", release.is_some());
+        if let Some((at, _)) = release {
             self.cx.simulate_mouse_move(handle.into(), at, None, gpui::Modifiers::none());
             self.settle(handle);
             let named = page.read_with(&self.cx, |v, _| v.strip_label());
-            self.expect("changelog: the label names the slot nearest the pointer", named.is_some());
+            self.expect("changelog: the label hides over a release", named.is_none());
+        }
+        // The pointer on the entry beside it: the ticks near it grow toward
+        // it, the release's name still riding out with its tick, and the
+        // label right of the strip names that entry.
+        let entry = page.read_with(&self.cx, |v, _| v.strip_hover_point(HoverSlot::Entry));
+        self.expect("changelog: the strip is drawn to point at", entry.is_some());
+        if let Some((at, caption)) = entry {
+            self.cx.simulate_mouse_move(handle.into(), at, None, gpui::Modifiers::none());
+            self.settle(handle);
+            let named = page.read_with(&self.cx, |v, _| v.strip_label());
+            if named != caption {
+                println!("      label: {named:?}, expected {caption:?}");
+            }
+            self.expect(
+                "changelog: the label names the entry nearest the pointer",
+                named.is_some() && named == caption,
+            );
             self.capture(handle, "state-changelog-strip-hover");
         }
         for path in extra {
