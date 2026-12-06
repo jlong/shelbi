@@ -379,7 +379,25 @@ pub fn read_changelog(project: &str) -> ChangelogData {
 /// How a release reads on its marker: its label and the day it was tagged,
 /// `v0.14.0 · Nov 19`.
 pub fn release_caption(release: &Release) -> String {
-    format!("{} \u{b7} {}", release.label, release.date.format("%b %-d"))
+    format!("{} \u{b7} {}", release.label, release_day(release))
+}
+
+/// The day a release was tagged, as its version header writes it beside
+/// the tag: `Nov 19`.
+pub fn release_day(release: &Release) -> String {
+    release.date.format("%b %-d").to_string()
+}
+
+/// What a version header's tag says on hover: the day spelled out with its
+/// year, after the git tag when the label reads otherwise
+/// (`v1.0.0 · November 19, 2026` under `Shelbi 1.0.0`).
+pub fn release_tooltip(release: &Release) -> String {
+    let day = release.date.format("%B %-d, %Y").to_string();
+    if release.tag == release.label {
+        day
+    } else {
+        format!("{} \u{b7} {day}", release.tag)
+    }
 }
 
 /// One shown entry on the timeline, with the releases drawn just above it,
@@ -1191,6 +1209,11 @@ mod tests {
         assert_eq!(rows(&m), [("labels".to_string(), vec!["v0.14.0".to_string()])]);
         assert_eq!(m.releases_error(), None);
         assert_eq!(release_caption(&release("v0.14.0", "2026-11-19T15:30:00-08:00")), "v0.14.0 \u{b7} Nov 19");
+        let tagged = release("v0.14.0", "2026-11-19T15:30:00-08:00");
+        assert_eq!(release_day(&tagged), "Nov 19");
+        assert_eq!(release_tooltip(&tagged), "November 19, 2026");
+        let labeled = Release { label: "Shelbi 0.14.0".into(), ..tagged };
+        assert_eq!(release_tooltip(&labeled), "v0.14.0 \u{b7} November 19, 2026");
     }
 
     #[test]

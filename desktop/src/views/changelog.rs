@@ -89,7 +89,7 @@ use super::activity_list::{FeedList, OVERDRAW};
 use super::activity_state::ItemKey;
 use super::changelog_strip::{self as strip, Glide, StripLabel, StripMotion};
 use super::overlay::lightbox::{Lightbox, LightboxImage};
-use super::{board_scroll, markdown};
+use super::{board_scroll, markdown, version_tag};
 use crate::assets::{icons, Icon};
 use crate::theme::spring;
 use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
@@ -150,11 +150,18 @@ const LABEL_EDGE: f32 = 8.0;
 /// An entry's height for the strip's walk to the last entry before the list
 /// has measured any, and a version header's.
 const ENTRY_H_GUESS: f32 = 240.0;
-const VERSION_H_GUESS: f32 = 30.0;
-/// A version header's room between its rule and its label, and under the
-/// label when another header follows (an entry has its own room above).
-const VERSION_GAP: f32 = 12.0;
-const VERSION_STACK_GAP: f32 = 20.0;
+const VERSION_H_GUESS: f32 = ButtonSize::Small.height();
+/// A version header's tag: its fill and edge, `theme.link` at these
+/// alphas, and the room right of its name (the left is the point's).
+const VERSION_TAG_FILL: f32 = 0.12;
+const VERSION_TAG_EDGE: f32 = 0.4;
+const VERSION_TAG_PAD_R: f32 = 10.0;
+/// The room between the tag and its day, and between the day and the rule.
+const VERSION_DAY_GAP: f32 = 8.0;
+const VERSION_RULE_GAP: f32 = 12.0;
+/// The room under a version header when another one follows (an entry has
+/// its own room above).
+const VERSION_STACK_GAP: f32 = 8.0;
 
 /// What the page asks of the window.
 #[derive(Debug, Clone)]
@@ -1035,8 +1042,9 @@ impl ChangelogView {
 
     /// The timeline strip, pinned over the list's left edge: only the slots
     /// in its room are built, each a [`STRIP_PITCH`] tall target around its
-    /// tick (a click goes to its entry), each tick grown toward the
-    /// pointer. And the label naming the slot nearest the pointer, while
+    /// tick (a click goes to its entry, or a release's header), each tick
+    /// grown toward the pointer; a release's name beside its tick takes the
+    /// same click. And the label naming the slot nearest the pointer, while
     /// it shows.
     fn render_strip(&mut self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> (AnyElement, Option<AnyElement>) {
         self.measure_heights();
@@ -1079,7 +1087,10 @@ impl ChangelogView {
             .map(|k| {
                 let y = k as f32 * STRIP_PITCH - offset;
                 let (rest, color, label) = match slots[k] {
-                    changelog::StripSlot::Release(r) => (TICK_RELEASE_W, theme.link, Some((r.label.clone(), r.tag.clone()))),
+                    changelog::StripSlot::Release(r) => {
+                        let named = release_named(k, |j| matches!(slots[j], changelog::StripSlot::Release(_))).then(|| (r.label.clone(), r.tag.clone()));
+                        (TICK_RELEASE_W, theme.link, named)
+                    }
                     _ if Some(k) == current => (TICK_CURRENT_W, theme.text_loud, None),
                     _ => (TICK_W, theme.input_border, None),
                 };
@@ -1119,6 +1130,7 @@ impl ChangelogView {
                     .when_some(label, |d, (label, tag)| {
                         d.child(
                             div()
+                                .id(SharedString::from(format!("changelog-release-name-{k}")))
                                 .debug_selector(move || format!("changelog-release-label-{tag}"))
                                 .absolute()
                                 .left(px(width + RELEASE_LABEL_GAP))
@@ -1127,6 +1139,8 @@ impl ChangelogView {
                                 .whitespace_nowrap()
                                 .type_style(Type::XSmall)
                                 .text_color(theme.link)
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick(k, cx)))
                                 .child(label),
                         )
                     })
@@ -1781,31 +1795,85 @@ fn divided(after: After, has_more: bool) -> bool {
     }
 }
 
-/// A release's version header between the entries around it: the entry
-/// divider's rule across the column, then the release and its day
-/// ([`changelog::release_caption`]) in the strip's release color and size.
-/// The first row keeps an entry's room above its rule, clear of the band;
-/// one followed by another header leaves room under its label.
+/// A release's version header between the entries around it: a tag on
+/// the entry divider's rule. The tag is a shipping tag's outline
+/// ([`version_tag`]: a blunt point on the left with a hole punched near
+/// it) in the strip's release color, a faint fill and a stronger edge,
+/// holding the release's name in a link chip's type, at a link chip's
+/// height; the day it was tagged sits beside it, muted. The rule runs at
+/// the tag's middle from just past the day to the column's right edge, in
+/// the divider's place (the entry above draws none). The tag's tooltip
+/// spells the day out, with the git tag when the name reads otherwise
+/// ([`changelog::release_tooltip`]).
+///
+/// Each release is its own row (a row per strip slot), so releases with no
+/// entry between them stack one tag under another, [`VERSION_STACK_GAP`]
+/// apart. The first row keeps an entry's room above it, clear of the band.
 fn render_version(release: &Release, first: bool, after: After, theme: &Theme) -> AnyElement {
-    let (tag, label_tag) = (release.tag.clone(), release.tag.clone());
+    let size = ButtonSize::Small;
+    let tag = &release.tag;
+    let selector = |part: &str| {
+        let s = format!("changelog-version-{part}{tag}");
+        move || s.clone()
+    };
+    let label = div()
+        .id(SharedString::from(format!("changelog-version-tag-{tag}")))
+        .debug_selector(selector("label-"))
+        .relative()
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(size.height()))
+        .pl(px(version_tag::TEXT_X))
+        .pr(px(VERSION_TAG_PAD_R))
+        .type_style(size.text())
+        .text_color(theme.link)
+        .child(version_tag::tag_shape(
+            theme.link.opacity(VERSION_TAG_FILL),
+            theme.link.opacity(VERSION_TAG_EDGE),
+        ))
+        .child(div().whitespace_nowrap().child(release.label.clone()))
+        .tooltip(style::tooltip(changelog::release_tooltip(release)));
     div()
-        .debug_selector(move || format!("changelog-version-{tag}"))
+        .debug_selector(selector(""))
         .when(first, |d| d.pt(px(ENTRY_PAD_Y)))
+        .when(after == After::Version, |d| d.pb(px(VERSION_STACK_GAP)))
         .child(
             div()
-                .border_t_1()
-                .border_color(theme.divider)
-                .pt(px(VERSION_GAP))
-                .when(after == After::Version, |d| d.pb(px(VERSION_STACK_GAP)))
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(label)
                 .child(
                     div()
-                        .debug_selector(move || format!("changelog-version-label-{label_tag}"))
+                        .debug_selector(selector("day-"))
+                        .flex_none()
+                        .ml(px(VERSION_DAY_GAP))
+                        .whitespace_nowrap()
                         .type_style(Type::XSmall)
-                        .text_color(theme.link)
-                        .child(changelog::release_caption(release)),
+                        .text_color(theme.muted)
+                        .child(changelog::release_day(release)),
+                )
+                .child(
+                    div()
+                        .debug_selector(selector("rule-"))
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .ml(px(VERSION_RULE_GAP))
+                        .h(px(1.0))
+                        .bg(theme.divider),
                 ),
         )
         .into_any_element()
+}
+
+/// Whether the release at slot `k` draws its name beside its tick: every
+/// other one of releases in adjacent slots (the first, the third, ...), as
+/// a name is taller than the pitch and two in a row would print over each
+/// other. The label by the pointer still names each.
+fn release_named(k: usize, is_release: impl Fn(usize) -> bool) -> bool {
+    let run = (0..=k).rev().take_while(|&j| is_release(j)).count();
+    run % 2 == 1
 }
 
 /// How tall the strip's `slots` stand, from the first tick's top to the
@@ -2411,10 +2479,13 @@ mod tests {
         let label = vcx.debug_bounds("changelog-release-label-v1.0.0").expect("the release's name");
         assert!(grown.size.width > px(TICK_RELEASE_W + TICK_GROW * 0.9), "{grown:?}");
         assert_eq!(label.left(), grown.right() + px(RELEASE_LABEL_GAP));
-        // A click on the release goes to the entry under it, whose tick is
-        // then the current one (the list is too short to put it at the
-        // top, and it is still the one picked).
-        vcx.simulate_click(point(slot.left() + px(2.0), slot.top() + px(1.0)), gpui::Modifiers::none());
+        // A click on the release's name (past its slot's target) goes to
+        // the entry under it, as one on its tick does, whose tick is then
+        // the current one (the list is too short to put it at the top, and
+        // it is still the one picked).
+        let on_name = label.center();
+        assert!(on_name.x > slot.right(), "{label:?} {slot:?}");
+        vcx.simulate_click(on_name, gpui::Modifiers::none());
         redraw(&mut vcx);
         assert_eq!(view.read_with(&vcx, |v, _| v.top_entry()), 1);
         let older_slot = vcx.debug_bounds("changelog-slot-2").expect("the older entry's slot");
@@ -3023,14 +3094,32 @@ mod tests {
         assert_eq!(model(&view, &vcx, |m| m.strip().len()), all.len());
         let list = vcx.debug_bounds("changelog-entries").expect("the list");
         // The newest release over the first entry, clear of the band: an
-        // entry's room, its rule, then its name.
+        // entry's room, then its tag (a link chip's height) at the
+        // column's edge, its day beside it, and the rule through their
+        // middle on to the column's right edge.
         let v9 = version(&mut vcx, "v9").expect("the newest release's header");
-        let label = vcx.debug_bounds("changelog-version-label-v9").expect("its label");
+        let label = vcx.debug_bounds("changelog-version-label-v9").expect("its tag");
+        let day = vcx.debug_bounds("changelog-version-day-v9").expect("its day");
+        let rule = vcx.debug_bounds("changelog-version-rule-v9").expect("its rule");
         let first = entry_at(&mut vcx, 0).expect("the first entry");
         assert_eq!(v9.top(), list.top());
-        assert_eq!(label.top(), v9.top() + px(ENTRY_PAD_Y + 1.0 + VERSION_GAP));
+        assert_eq!(label.top(), v9.top() + px(ENTRY_PAD_Y));
+        assert_eq!(label.size.height, px(ButtonSize::Small.height()), "a link chip's height");
+        assert_eq!(v9.bottom(), label.bottom(), "nothing under the tag but the entry's own room");
         assert_eq!(v9.bottom(), first.top(), "right over the entry it heads");
         assert_eq!(label.left(), first.left(), "in the column");
+        assert_eq!(day.left(), label.right() + px(VERSION_DAY_GAP));
+        assert_eq!(day.center().y, label.center().y);
+        assert_eq!(rule.left(), day.right() + px(VERSION_RULE_GAP), "the rule stops short of the day");
+        assert_eq!(rule.right(), first.right(), "on to the column's right edge");
+        assert_eq!(rule.size.height, px(1.0));
+        assert!((rule.center().y - label.center().y).abs() <= px(0.5), "through the tag's middle: {rule:?} {label:?}");
+        // The tag's tooltip spells the day out.
+        vcx.simulate_mouse_move(label.center(), None, gpui::Modifiers::none());
+        vcx.executor().advance_clock(Duration::from_millis(600));
+        redraw(&mut vcx);
+        assert!(vcx.debug_bounds("tooltip").is_some(), "the tag's tooltip");
+        vcx.simulate_mouse_move(point(px(1.0), px(1.0)), None, gpui::Modifiers::none());
         assert!(version(&mut vcx, "v0").is_none(), "older than every entry: no header");
         // The header's spot never doubles the line: entry 2, over v8,
         // draws no divider, so it stands a rule shorter than entry 1 (the
@@ -3058,10 +3147,17 @@ mod tests {
             version(&mut vcx, "v7").unwrap(),
             entry_at(&mut vcx, 3).unwrap(),
         );
-        // Stacked: each its own rule and name, the room under the first's.
+        // Stacked: one tag under the other, each on its own rule, a small
+        // gap under the first.
         assert_eq!(v8.bottom(), v7.top());
         assert_eq!(v7.bottom(), three.top());
-        assert!(v8.size.height > v7.size.height, "{v8:?} {v7:?}");
+        assert_eq!(v8.size.height - v7.size.height, px(VERSION_STACK_GAP));
+        let (t8, t7) = (
+            vcx.debug_bounds("changelog-version-label-v8").unwrap(),
+            vcx.debug_bounds("changelog-version-label-v7").unwrap(),
+        );
+        assert_eq!(t7.top() - t8.bottom(), px(VERSION_STACK_GAP));
+        assert_eq!(t7.left(), t8.left());
         assert_eq!(view.read_with(&vcx, |v, _| v.top_entry()), 3);
         let top = press(&mut vcx, Nav::NextEntry);
         assert_eq!(top.item_ix, 7);
@@ -3347,6 +3443,14 @@ mod tests {
         view.update(&mut vcx, |v, _| v.stop_workers());
         unsafe { std::env::remove_var("SHELBI_HOME") };
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn adjacent_releases_name_every_other_tick() {
+        // A release, an entry, then three releases in a row.
+        let slots = [true, false, true, true, true];
+        let named: Vec<bool> = [0, 2, 3, 4].iter().map(|&k| release_named(k, |j| slots[j])).collect();
+        assert_eq!(named, [true, true, false, true]);
     }
 
     #[gpui::test]
