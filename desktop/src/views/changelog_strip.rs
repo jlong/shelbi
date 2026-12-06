@@ -35,12 +35,16 @@
 //!   tells the glide where the entry really is ([`Glide::correct`]), so
 //!   heights it only estimated never leave it short.
 //!
-//! - **Label.** While the pointer is over the strip's column a label right
-//!   of the strip names the slot nearest it ([`nearest_slot`]). It fades in
-//!   over [`LABEL_FADE`] at the pointer's height and follows the pointer up
-//!   and down the column, closing on it on an exponential ease
-//!   ([`LABEL_FOLLOW`], [`follow`]), and fades out where it is when the
-//!   pointer leaves. [`label_top`] keeps it in the page's body.
+//! - **Label.** While the ticks pull (the pointer within reach, over the
+//!   column or off it among the entries) or the pointer is over the
+//!   strip's column, a label right of the strip names the slot nearest the
+//!   pointer's height ([`nearest_slot`]), the one the pull centers on
+//!   ([`StripMotion::named`]). It fades in over [`LABEL_FADE`] at the
+//!   pointer's height and follows the pointer up and down, closing on it
+//!   on an exponential ease ([`LABEL_FOLLOW`], [`follow`]), and fades out
+//!   where it is the moment the ticks start easing back (off the column)
+//!   or the pointer leaves the column (out of reach). Its x never changes.
+//!   [`label_top`] keeps it in the page's body.
 //!
 //! Under Reduce Motion none of them eases: the ticks are at rest and the
 //! strip follows the reader the moment the pointer goes, a click lands on
@@ -52,7 +56,7 @@
 
 use std::time::{Duration, Instant};
 
-use shelbi_app::changelog::strip_scrolled;
+use shelbi_app::changelog::{strip_scrolled, STRIP_REACH};
 
 use crate::theme::motion::ease_out_smooth;
 use crate::theme::spring::Spring1D;
@@ -76,6 +80,8 @@ pub struct StripMotion {
     at: Option<Spot>,
     /// Whether the pointer was within reach of a tick when it last moved.
     near: bool,
+    /// Whether it was over the strip's column.
+    over: bool,
     /// Where the pointer last pulled from when it went out of reach, and
     /// when: the ticks ease back to rest from there.
     fading: Option<(Spot, Instant)>,
@@ -130,6 +136,7 @@ impl StripMotion {
         }
         self.at = at;
         self.near = near;
+        self.over = over;
         near || was_near || hold != was_held
     }
 
@@ -193,6 +200,15 @@ impl StripMotion {
         self.drawn
     }
 
+    /// Where the label names the slot nearest: the pointer, while the
+    /// ticks pull toward it at full strength (within reach of one, over
+    /// the column or off it among the entries; the slot named is the one
+    /// the pull centers on) or while it is over the column (out of reach
+    /// below a short strip, the last slot).
+    pub fn named(&self) -> Option<Spot> {
+        self.at.filter(|_| self.near || self.over)
+    }
+
     /// Whether the strip keeps its own offset (the pointer is over its
     /// column, or within reach of it since).
     #[cfg(test)]
@@ -216,6 +232,16 @@ pub const LABEL_FOLLOW: Duration = Duration::from_millis(25);
 pub const LABEL_FADE: Duration = Duration::from_millis(100);
 /// The label lands on the pointer's height once it is this close.
 const LABEL_SETTLE: f32 = 0.5;
+
+/// Whether a pointer at `at` is within [`STRIP_REACH`] of the strip's
+/// ticks: their line at `x`, from `span.0` down to `span.1` (heights from
+/// the body's top). Over the column or off it among the entries alike.
+pub fn within_reach(at: Spot, x: f32, span: (f32, f32)) -> bool {
+    let (px, y) = at;
+    let (top, bottom) = span;
+    let dy = if y < top { top - y } else { (y - bottom).max(0.0) };
+    (px - x).hypot(dy) < STRIP_REACH
+}
 
 /// The slot whose tick is nearest a point `at` points down the strip from
 /// its first tick (negative: above it), on a `pitch`, among `count` slots:
@@ -248,12 +274,12 @@ pub fn follow(from: f32, to: f32, elapsed: Duration) -> f32 {
     }
 }
 
-/// The label over the strip's column (see the module docs): its height and
+/// The label beside the strip (see the module docs): its height and
 /// its fade. Heights are in points from the page body's top.
 #[derive(Debug, Clone, Default)]
 pub struct StripLabel {
-    /// The pointer's height while it is over the column (the label shows
-    /// and closes on it).
+    /// The pointer's height while the label names a slot (the label
+    /// shows and closes on it).
     target: Option<f32>,
     /// The height the label is at: its middle.
     y: f32,
@@ -264,8 +290,9 @@ pub struct StripLabel {
 }
 
 impl StripLabel {
-    /// The pointer moved to height `at` over the strip's column (`None`:
-    /// out of it, or the strip has no slots). Whether the label draws
+    /// The pointer moved to height `at` where the label names a slot
+    /// ([`StripMotion::named`]; `None`: nowhere it does, off the page, or
+    /// the strip has no slots). Whether the label draws
     /// differently for it.
     pub fn point(&mut self, at: Option<f32>, now: Instant, reduce_motion: bool) -> bool {
         self.step(now);
@@ -305,8 +332,8 @@ impl StripLabel {
         self.y
     }
 
-    /// The pointer's height while it is over the column: the slot nearest
-    /// it is the one named.
+    /// The pointer's height while the label names a slot: the slot
+    /// nearest it is the one named.
     pub fn target(&self) -> Option<f32> {
         self.target
     }
@@ -728,6 +755,76 @@ mod tests {
         l.point(None, t0 + ms(10), true);
         assert_eq!(l.opacity(t0 + ms(10)), 0.0);
         assert!(!l.moving(t0 + ms(10)));
+    }
+
+    #[test]
+    fn the_reach_takes_in_the_column_and_the_entries_beside_it() {
+        // Ticks on x = 20 from 20 down to 380.
+        let span = (20.0, 380.0);
+        // Over the column, along the ticks.
+        assert!(within_reach((10.0, 200.0), 20.0, span));
+        // Off the column among the entries, 60pt right of the strip.
+        assert!(within_reach((80.0, 200.0), 20.0, span));
+        assert!(within_reach((119.0, 200.0), 20.0, span));
+        // Past the reach across, or beyond the ends.
+        assert!(!within_reach((120.0, 200.0), 20.0, span));
+        assert!(within_reach((20.0, 470.0), 20.0, span));
+        assert!(!within_reach((20.0, 480.0), 20.0, span));
+        assert!(!within_reach((80.0, 460.0), 20.0, span), "60 across and 80 down is 100 away");
+        assert!(within_reach((20.0, 0.0), 20.0, span));
+    }
+
+    #[test]
+    fn the_label_shows_and_goes_with_the_pull() {
+        let t0 = Instant::now();
+        let (mut m, mut l) = (StripMotion::default(), StripLabel::default());
+        // What the page does with each move: the motion first, then the
+        // label from where the ticks reach.
+        let point = |m: &mut StripMotion, l: &mut StripLabel, at: Option<Spot>, near: bool, now: Instant| {
+            m.point(at, near, OFF, now, false);
+            l.point(m.named().map(|(_, y)| y), now, false);
+        };
+        // Out of reach: neither.
+        point(&mut m, &mut l, Some((300.0, 40.0)), false, t0);
+        assert_eq!((m.pull(t0), l.target()), (None, None));
+        // Off the column but in reach, 60pt right of the strip: the ticks
+        // pull and the label shows at the pointer's height.
+        point(&mut m, &mut l, Some((80.0, 120.0)), true, t0);
+        assert_eq!(m.pull(t0), Some(((80.0, 120.0), 1.0)));
+        assert_eq!((l.target(), l.y()), (Some(120.0), 120.0));
+        assert_eq!(l.opacity(t0 + LABEL_FADE), 1.0);
+        // Out of reach: the ticks start easing back and the label fading,
+        // the same moment.
+        let t1 = t0 + ms(400);
+        point(&mut m, &mut l, Some((300.0, 120.0)), false, t1);
+        assert!(m.pull(t1).is_some_and(|(_, s)| s == 1.0) && m.pull(t1 + ms(1)).is_some_and(|(_, s)| s < 1.0));
+        assert_eq!(l.target(), None);
+        assert!(l.opacity(t1 + ms(1)) < 1.0);
+        assert_eq!(l.opacity(t1 + LABEL_FADE), 0.0);
+        // Back in reach, then off the page: the same.
+        let t2 = t1 + ms(400);
+        point(&mut m, &mut l, Some((40.0, 200.0)), true, t2);
+        assert_eq!(l.target(), Some(200.0));
+        point(&mut m, &mut l, None, true, t2 + ms(50));
+        assert_eq!(m.named(), None);
+        assert_eq!(l.target(), None, "off the page counts as out of reach");
+    }
+
+    #[test]
+    fn over_the_column_the_label_shows_in_reach_or_not() {
+        let t0 = Instant::now();
+        let mut m = StripMotion::default();
+        // Over the column (0 away) among the ticks.
+        m.point(Some((10.0, 120.0)), true, 0.0, t0, false);
+        assert_eq!(m.named(), Some((10.0, 120.0)));
+        // Over the column but below a short strip, out of the ticks' reach:
+        // still named (the last slot), the ticks at rest.
+        m.point(Some((10.0, 560.0)), false, 0.0, t0 + ms(10), false);
+        assert_eq!(m.named(), Some((10.0, 560.0)));
+        assert!(m.pull(t0 + PULL_FADE * 2).is_none());
+        // Just off the column there, out of reach: gone.
+        m.point(Some((60.0, 560.0)), false, 4.0, t0 + ms(20), false);
+        assert_eq!(m.named(), None);
     }
 
     fn ms(n: u64) -> Duration {
