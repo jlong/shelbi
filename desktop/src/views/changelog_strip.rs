@@ -20,7 +20,9 @@
 //! - **Glide.** A click on a tick scrolls the entries to its entry over
 //!   [`GLIDE`], whatever the distance: an entry farther than a view away is
 //!   jumped to just short of, a view's height ([`glide_gap`]), and the last
-//!   stretch glides ([`Glide`], [`glide_top`]).
+//!   stretch glides ([`Glide`], [`glide_top`]). Each frame the list lays
+//!   out tells the glide where the entry really is ([`Glide::correct`]),
+//!   so heights it only estimated never leave it short.
 //!
 //! - **Label.** While the pointer is over the strip's column a label right
 //!   of the strip names the slot nearest it ([`nearest_slot`]). It fades in
@@ -312,16 +314,31 @@ impl StripLabel {
 /// A tick click's scroll to entry `target`: the view's top `gap` points
 /// above the entry's top when it started (below it when negative), closing
 /// on an ease-out over [`GLIDE`].
+///
+/// The place a frame asks for is walked through the rows' heights, some of
+/// them estimates until the list lays them out (a row far off, an image not
+/// yet decoded). So once the list has laid out a frame, the glide is told
+/// where the entry really is ([`Glide::correct`]) and carries on from
+/// there: it never jumps to make up an estimate, and its last frame puts
+/// the entry's top at the view's top whatever the heights turned out to be.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Glide {
     pub target: usize,
     gap: f32,
     start: Instant,
+    /// The progress and the place ([`Glide::remaining`]) of the frame last
+    /// asked for ([`Glide::step`]), until the list has laid it out.
+    asked: Option<(f32, f32)>,
 }
 
 impl Glide {
     pub fn new(target: usize, gap: f32, start: Instant) -> Self {
-        Glide { target, gap, start }
+        Glide {
+            target,
+            gap,
+            start,
+            asked: None,
+        }
     }
 
     /// How far above the entry's top the view's top is at `now` (below it
@@ -329,6 +346,31 @@ impl Glide {
     pub fn remaining(&self, now: Instant) -> Option<f32> {
         let t = progress(self.start, GLIDE, now);
         (t < 1.0).then(|| self.gap * (1.0 - ease_out_smooth(t)))
+    }
+
+    /// [`Glide::remaining`] for the frame drawn at `now`, noted for
+    /// [`Glide::correct`].
+    pub fn step(&mut self, now: Instant) -> Option<f32> {
+        let before = self.remaining(now);
+        self.asked = before.map(|before| (progress(self.start, GLIDE, now), before));
+        before
+    }
+
+    /// The list laid out the frame [`Glide::step`] last asked for with the
+    /// view's top `actual` points above the entry's top (below it when
+    /// negative): where the heights it walked were estimates, that is not
+    /// where the frame asked for. The rest of the glide closes from there,
+    /// over the time it has left, on the same ease. True when it moved.
+    pub fn correct(&mut self, actual: f32) -> bool {
+        let Some((t, before)) = self.asked.take() else {
+            return false;
+        };
+        let left = 1.0 - ease_out_smooth(t);
+        if (actual - before).abs() < 0.5 || left < 1e-4 {
+            return false;
+        }
+        self.gap = actual / left;
+        true
     }
 }
 
@@ -407,6 +449,40 @@ mod tests {
         let up = Glide::new(0, -90.0, t0);
         let r = up.remaining(t0 + GLIDE / 4).unwrap();
         assert!(-90.0 < r && r < 0.0, "{r}");
+    }
+
+    #[test]
+    fn a_glide_carries_on_from_where_the_list_really_put_its_entry() {
+        let t0 = Instant::now();
+        let mut glide = Glide::new(40, 600.0, t0);
+        // The first frame, walked through estimates, laid the entry out
+        // 850pt down instead of 600: the glide closes from there.
+        assert_eq!(glide.step(t0), Some(600.0));
+        assert!(glide.correct(850.0));
+        assert_eq!(glide.remaining(t0), Some(850.0));
+        // Told twice for one frame, or where it asked: nothing to do.
+        assert!(!glide.correct(700.0));
+        let at = t0 + GLIDE / 5;
+        let before = glide.step(at).unwrap();
+        assert!(!glide.correct(before + 0.2));
+        assert_eq!(glide.step(at), Some(before));
+        // A frame partway: the rest of the way from the real place, on
+        // the same ease, in the time left.
+        assert!(glide.correct(before - 40.0));
+        let from = glide.remaining(at).unwrap();
+        assert!((from - (before - 40.0)).abs() < 1e-3, "{from} {before}");
+        let mut last = from;
+        for k in 1..10 {
+            let r = glide.remaining(at + (GLIDE - GLIDE / 5) * k / 10).unwrap();
+            assert!(0.0 < r && r < last, "steadily closing: {r} after {last}");
+            last = r;
+        }
+        assert_eq!(glide.remaining(t0 + GLIDE), None, "still lands at GLIDE");
+        // Upward, the same.
+        let mut up = Glide::new(0, -300.0, t0);
+        up.step(t0 + GLIDE / 2);
+        assert!(up.correct(-20.0));
+        assert!((up.remaining(t0 + GLIDE / 2).unwrap() + 20.0).abs() < 1e-3);
     }
 
     #[test]

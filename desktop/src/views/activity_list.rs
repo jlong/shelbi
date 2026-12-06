@@ -19,7 +19,7 @@ use super::board_list::changed;
 
 /// How far past the view the feed measures items (they are built only when
 /// in view).
-const OVERDRAW: f32 = 400.0;
+pub(super) const OVERDRAW: f32 = 400.0;
 
 pub(super) struct FeedList {
     pub state: ListState,
