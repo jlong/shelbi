@@ -133,6 +133,10 @@ const STRIP_HIT_W: f32 = TICK_RELEASE_W + TICK_GROW;
 /// tall, centered on the tick).
 const RELEASE_LABEL_GAP: f32 = 4.0;
 const RELEASE_LABEL_H: f32 = 16.0;
+/// How far the release names' layer reaches past the ticks' clip, above
+/// and below: half a name, so a name centered on a tick at either edge of
+/// the ticks' clip still paints whole.
+const RELEASE_LABEL_OVERHANG: f32 = RELEASE_LABEL_H / 2.0;
 /// How wide the strip draws (room for a release's name) and how far the
 /// column of entries keeps clear of the page's edge, past the ticks.
 const STRIP_W: f32 = 160.0 + TICK_GROW;
@@ -140,6 +144,10 @@ const STRIP_CLEAR: f32 = 56.0;
 // The strip's column (where the wheel scrolls the strip) holds a slot's
 // whole target.
 const _: () = assert!(STRIP_INSET + STRIP_HIT_W <= STRIP_CLEAR);
+// The release names' layer stays inside the body at its top: the ticks'
+// clip starts half a slot above the first tick, and the layer half a name
+// above that.
+const _: () = assert!(STRIP_INSET - STRIP_PITCH / 2.0 - RELEASE_LABEL_OVERHANG >= 0.0);
 /// The label naming the slot nearest the pointer: its left edge this far
 /// past the end of a tick grown all the way (fixed, so it neither covers a
 /// grown tick nor shifts as they grow), its widest (long titles wrap), and
@@ -280,6 +288,11 @@ pub struct ChangelogView {
     /// offscreen checks point at the strip from it).
     #[cfg(feature = "visual-check")]
     body_origin: gpui::Point<Pixels>,
+    /// Each release name the strip last drew: its slot and its top and
+    /// foot down the names' layer, and the layer's and the ticks' clip's
+    /// heights (the offscreen checks).
+    #[cfg(feature = "visual-check")]
+    names_drawn: (Vec<(usize, f32, f32)>, f32, f32),
     /// The span of the strip's ticks in the room as last drawn, from the
     /// page body's top (for whether the pointer is in their reach), or
     /// `None` when the page drew no strip.
@@ -359,6 +372,8 @@ impl ChangelogView {
             strip_extent: (0.0, 0.0),
             #[cfg(feature = "visual-check")]
             body_origin: gpui::Point::default(),
+            #[cfg(feature = "visual-check")]
+            names_drawn: (Vec::new(), 0.0, 0.0),
             strip_span: None,
             motion: StripMotion::default(),
             label: StripLabel::default(),
@@ -499,6 +514,17 @@ impl ChangelogView {
             .min_by(|&a, &b| (y(a) - middle).abs().total_cmp(&(y(b) - middle).abs()));
         let k = release.or_else(|| in_room.min_by(|&a, &b| (y(a) - middle).abs().total_cmp(&(y(b) - middle).abs())))?;
         Some(self.body_origin + gpui::point(px(STRIP_INSET + 6.0), px(y(k) + 0.5)))
+    }
+
+    /// The first slot's release name, if the strip drew one: whether it
+    /// reaches past the ticks' clip (and so needs the names' own layer)
+    /// and whether it draws whole in that layer (the offscreen checks).
+    #[cfg(feature = "visual-check")]
+    pub fn first_release_name(&self) -> Option<(bool, bool)> {
+        let (drawn, layer_h, clip_h) = &self.names_drawn;
+        let &(_, top, foot) = drawn.iter().find(|(k, ..)| *k == 0)?;
+        let past = top < RELEASE_LABEL_OVERHANG || foot > RELEASE_LABEL_OVERHANG + clip_h;
+        Some((past, top >= 0.0 && foot <= *layer_h))
     }
 
     /// What the strip's label says, while it shows (the offscreen checks).
@@ -1088,6 +1114,14 @@ impl ChangelogView {
         let hit_above = ((STRIP_PITCH - 1.0) / 2.0).floor();
         let first = ((offset / STRIP_PITCH).floor() as usize).saturating_sub(1);
         let last = (((offset + room) / STRIP_PITCH).ceil() as usize + 2).min(slots.len());
+        // A release's name is centered on its tick, so near the top or foot
+        // of the room it reaches past the ticks' clip: the names draw in a
+        // layer of their own that reaches [`RELEASE_LABEL_OVERHANG`] further
+        // each way, each while its tick shows.
+        let clip_h = room + STRIP_PITCH;
+        let mut names: Vec<AnyElement> = Vec::new();
+        #[cfg(feature = "visual-check")]
+        let mut drawn = Vec::new();
         let ticks: Vec<AnyElement> = (first.min(last)..last)
             .map(|k| {
                 let y = k as f32 * STRIP_PITCH - offset;
@@ -1112,6 +1146,31 @@ impl ChangelogView {
                     _ => format!("changelog-tick-{k}"),
                 };
                 let slot_selector = format!("changelog-slot-{k}");
+                // The tick's line, down the ticks' clip.
+                let line = y + hit_above;
+                if let Some((label, tag)) = label.filter(|_| line + 1.0 > 0.0 && line < clip_h) {
+                    #[cfg(feature = "visual-check")]
+                    {
+                        let top = RELEASE_LABEL_OVERHANG + line - RELEASE_LABEL_H / 2.0;
+                        drawn.push((k, top, top + RELEASE_LABEL_H));
+                    }
+                    names.push(
+                        div()
+                            .id(SharedString::from(format!("changelog-release-name-{k}")))
+                            .debug_selector(move || format!("changelog-release-label-{tag}"))
+                            .absolute()
+                            .left(px(width + RELEASE_LABEL_GAP))
+                            .top(px(RELEASE_LABEL_OVERHANG + line - RELEASE_LABEL_H / 2.0))
+                            .h(px(RELEASE_LABEL_H))
+                            .whitespace_nowrap()
+                            .type_style(Type::XSmall)
+                            .text_color(theme.link)
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick(k, cx)))
+                            .child(label)
+                            .into_any_element(),
+                    );
+                }
                 div()
                     .id(SharedString::from(format!("changelog-slot-{k}")))
                     .debug_selector(move || slot_selector)
@@ -1132,23 +1191,6 @@ impl ChangelogView {
                             .h(px(1.0))
                             .bg(color),
                     )
-                    .when_some(label, |d, (label, tag)| {
-                        d.child(
-                            div()
-                                .id(SharedString::from(format!("changelog-release-name-{k}")))
-                                .debug_selector(move || format!("changelog-release-label-{tag}"))
-                                .absolute()
-                                .left(px(width + RELEASE_LABEL_GAP))
-                                .top(px(hit_above - RELEASE_LABEL_H / 2.0))
-                                .h(px(RELEASE_LABEL_H))
-                                .whitespace_nowrap()
-                                .type_style(Type::XSmall)
-                                .text_color(theme.link)
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick(k, cx)))
-                                .child(label),
-                        )
-                    })
                     .into_any_element()
             })
             .collect();
@@ -1158,10 +1200,24 @@ impl ChangelogView {
             .left(px(STRIP_INSET))
             .top(px(STRIP_INSET - hit_above))
             .w(px(STRIP_W))
-            .h(px(room + STRIP_PITCH))
+            .h(px(clip_h))
             .overflow_hidden()
-            .children(ticks)
-            .into_any_element();
+            .children(ticks);
+        let names = div()
+            .debug_selector(|| "changelog-strip-names".into())
+            .absolute()
+            .left(px(STRIP_INSET))
+            .top(px(STRIP_INSET - hit_above - RELEASE_LABEL_OVERHANG))
+            .w(px(STRIP_W))
+            .h(px(clip_h + 2.0 * RELEASE_LABEL_OVERHANG))
+            .overflow_hidden()
+            .children(names);
+        #[cfg(feature = "visual-check")]
+        {
+            self.names_drawn = (drawn, clip_h + 2.0 * RELEASE_LABEL_OVERHANG, clip_h);
+        }
+        // Both over the list's left edge, the names above the ticks.
+        let strip = div().absolute().top_0().left_0().size_full().child(strip).child(names).into_any_element();
         (strip, label)
     }
 
@@ -2698,6 +2754,125 @@ mod tests {
             touch_phase: gpui::TouchPhase::Moved,
         });
         redraw(cx);
+    }
+
+    /// A release's name is centered on its tick, so it reaches half a name
+    /// past the ticks' clip at either end of the room: it draws whole, in
+    /// the names' own layer, at the top (a release newer than every entry,
+    /// the first slot, at rest) and at the foot (a release's tick on the
+    /// last line the strip draws).
+    #[gpui::test]
+    fn a_release_name_at_either_end_of_the_strip_draws_whole(cx: &mut TestAppContext) {
+        let _env = crate::test_env::lock();
+        let home = std::env::temp_dir().join(format!("shbcl-{}-{}", std::process::id(), line!()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("projects")).unwrap();
+        // SAFETY: the env lock is held.
+        unsafe { std::env::set_var("SHELBI_HOME", &home) };
+        let project = "strip-names";
+        let now = shelbi_state::changelog::now();
+        let count = 120;
+        for i in 0..count {
+            let mut e = entry(&format!("Entry {i}"), &[], "Short.");
+            e.date = now - chrono::Duration::minutes(i as i64 + 1);
+            add_entry(project, e).unwrap();
+        }
+        // Two releases: one older than entry 59 and newer than entry 60
+        // (slot 61), one newer than every entry (slot 0).
+        let repo = home.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"], now);
+        for (tag, at) in [("v1.3.0", now - chrono::Duration::seconds(60 * 60 + 30)), ("v1.4.0", now)] {
+            git(&repo, &["commit", "-q", "--allow-empty", "-m", tag], at);
+            git(&repo, &["tag", "-a", "-m", tag, tag], at);
+        }
+        std::fs::write(
+            home.join("projects").join(format!("{project}.yaml")),
+            format!(
+                "repo: {}\nmachines: []\norchestrator: {{ runner: claude }}\nagent_runners:\n  claude: {{ command: claude, flags: [] }}\nreleases:\n  tags: \"v*.*.*\"\n  label: \"TestFlight {{version}}-1\"\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+        cx.update(|cx| {
+            cx.set_global(Theme::resolve(shelbi_state::ThemePreference::Dark, gpui::WindowAppearance::Dark));
+            gpui_kit::init(cx);
+        });
+        let clock = Rc::new(std::cell::Cell::new(Instant::now()));
+        let reduce = Rc::new(std::cell::Cell::new(false));
+        let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(900.0), px(600.0)));
+        let handle = cx.update(|cx| {
+            cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        let mut v = ChangelogView::new(&shelbi_orchestrator::source::local_handle(project), cx);
+                        let (c, r) = (clock.clone(), reduce.clone());
+                        v.set_motion(Rc::new(move || c.get()), Rc::new(move || r.get()));
+                        v
+                    })
+                },
+            )
+            .unwrap()
+        });
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        let view = handle.root(&mut vcx).unwrap();
+        settle(&view, &mut vcx);
+        redraw(&mut vcx);
+        let slots: Vec<String> = model(&view, &vcx, |m| {
+            m.strip()
+                .iter()
+                .map(|s| match s {
+                    StripSlot::Release(r) => r.tag.clone(),
+                    StripSlot::Entry { ix, .. } => ix.to_string(),
+                })
+                .collect()
+        });
+        assert_eq!((slots[0].as_str(), slots[61].as_str(), slots.len()), ("v1.4.0", "v1.3.0", count + 2));
+
+        let list = vcx.debug_bounds("changelog-entries").expect("the list");
+        let ticks = vcx.debug_bounds("changelog-strip").expect("the ticks' clip");
+        let names = vcx.debug_bounds("changelog-strip-names").expect("the names' layer");
+        // The names' layer reaches half a name past the ticks' clip each
+        // way, and stays inside the list.
+        assert_eq!(names.top(), ticks.top() - px(RELEASE_LABEL_OVERHANG));
+        assert_eq!(names.bottom(), ticks.bottom() + px(RELEASE_LABEL_OVERHANG));
+        assert!(list.top() <= names.top() && names.bottom() <= list.bottom(), "{list:?} {names:?}");
+        let whole = |name: Bounds<Pixels>| names.top() <= name.top() && name.bottom() <= names.bottom();
+
+        // At the top, at rest: the first slot's tick where it always is,
+        // and its name, centered on it, past the ticks' clip but whole.
+        let tick = vcx.debug_bounds("changelog-release-v1.4.0").expect("the first release's tick");
+        assert_eq!(tick.top(), list.top() + px(STRIP_INSET));
+        let name = vcx.debug_bounds("changelog-release-label-v1.4.0").expect("the first release's name");
+        assert_eq!(name.size.height, px(RELEASE_LABEL_H));
+        assert_eq!(name.top(), tick.top() - px(RELEASE_LABEL_H / 2.0));
+        assert!(name.top() < ticks.top(), "it would be cut off in the ticks' clip: {name:?} {ticks:?}");
+        assert!(whole(name), "{name:?} {names:?}");
+
+        // At the foot: the strip wheeled until the other release's tick is
+        // on the last line the ticks' clip draws.
+        let over = point(list.left() + px(10.0), list.top() + px(200.0));
+        vcx.simulate_mouse_move(over, None, gpui::Modifiers::none());
+        redraw(&mut vcx);
+        let at = vcx.debug_bounds("changelog-release-v1.3.0").map_or(list.top() + px(STRIP_INSET + 61.0 * STRIP_PITCH), |t| t.top());
+        wheel(&mut vcx, over, -(at - (ticks.bottom() - px(1.0))).as_f32());
+        let tick = vcx.debug_bounds("changelog-release-v1.3.0").expect("the other release's tick");
+        assert_eq!(tick.bottom(), ticks.bottom());
+        let name = vcx.debug_bounds("changelog-release-label-v1.3.0").expect("its name");
+        assert!(name.bottom() > ticks.bottom(), "it would be cut off in the ticks' clip: {name:?} {ticks:?}");
+        assert!(whole(name), "{name:?} {names:?}");
+        // A pitch further down, its tick is past the clip, and its name
+        // goes with it.
+        wheel(&mut vcx, over, STRIP_PITCH);
+        assert!(vcx.debug_bounds("changelog-release-label-v1.3.0").is_none());
+
+        view.update(&mut vcx, |v, _| v.stop_workers());
+        unsafe { std::env::remove_var("SHELBI_HOME") };
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[gpui::test]
