@@ -13,16 +13,21 @@
 //!   keeps the offset it had when the pointer came in, so a click that
 //!   scrolls the entries leaves the clicked tick under the pointer, and the
 //!   wheel moves it within its overflow ([`StripMotion::wheel`]). When the
-//!   pointer leaves the column, the strip eases from there back to the
-//!   offset that follows the reader, over [`STRIP_RETURN`]; the target is
-//!   read every frame, so it lands where the reader is even if they move.
+//!   pointer leaves the column, the strip springs from there back to the
+//!   offset that follows the reader ([`Spring1D`]: the farther, the longer
+//!   it takes); the target is read every frame, so it lands where the
+//!   reader is even if they move. Back over the column mid-return, it
+//!   coasts to a stop from the speed it had ([`Spring1D::coast`]) and
+//!   holds there.
 //!
-//! - **Glide.** A click on a tick scrolls the entries to its entry over
-//!   [`GLIDE`], whatever the distance: an entry farther than a view away is
-//!   jumped to just short of, a view's height ([`glide_gap`]), and the last
-//!   stretch glides ([`Glide`], [`glide_top`]). Each frame the list lays
-//!   out tells the glide where the entry really is ([`Glide::correct`]),
-//!   so heights it only estimated never leave it short.
+//! - **Glide.** A click on a tick springs the entries to its entry
+//!   ([`Glide`], on a [`Spring1D`]): a nearby entry in about 150ms, a far
+//!   one cruising and easing in, never past the spring's time cap (an
+//!   entry farther than the spring goes in that time is jumped toward, to
+//!   that distance short of it: [`glide_gap`], [`glide_top`]). A click
+//!   mid-glide carries its speed on to the new entry. Each frame the list lays out
+//!   tells the glide where the entry really is ([`Glide::correct`]), so
+//!   heights it only estimated never leave it short.
 //!
 //! - **Label.** While the pointer is over the strip's column a label right
 //!   of the strip names the slot nearest it ([`nearest_slot`]). It fades in
@@ -44,16 +49,11 @@ use std::time::{Duration, Instant};
 use shelbi_app::changelog::strip_scrolled;
 
 use crate::theme::motion::ease_out_smooth;
+use crate::theme::spring::Spring1D;
 
 /// How long the ticks take to ease back to rest once the pointer is out of
 /// their reach.
 pub const PULL_FADE: Duration = Duration::from_millis(150);
-/// How long the strip takes to ease back to following the reader once the
-/// pointer leaves its column.
-pub const STRIP_RETURN: Duration = Duration::from_millis(200);
-
-/// How long a tick click's scroll to its entry takes, near or far.
-pub const GLIDE: Duration = Duration::from_millis(250);
 
 /// A point on the page's body, in points from its top-left corner.
 pub type Spot = (f32, f32);
@@ -70,9 +70,9 @@ pub struct StripMotion {
     fading: Option<(Spot, Instant)>,
     /// The strip's own offset while the pointer is over its column.
     held: Option<f32>,
-    /// From a held offset back to following the reader: from where, since
-    /// when.
-    returning: Option<(f32, Instant)>,
+    /// The strip moving on its own, while it does: back to following the
+    /// reader, or coasting to a stop at its held offset.
+    spring: Option<Spring1D>,
     /// The offset the strip last drew at (where a hold starts from).
     drawn: f32,
 }
@@ -98,12 +98,16 @@ impl StripMotion {
         }
         let was_over = self.held.is_some();
         if over && !was_over {
-            // Hold the strip where it is (mid-return included).
-            self.held = Some(self.drawn);
-            self.returning = None;
+            // Hold the strip where it is; mid-return, where it coasts to
+            // from the speed it has.
+            self.held = Some(self.spring.map_or(self.drawn, |s| s.coast()));
         } else if !over && was_over {
-            let from = self.held.take().unwrap_or(self.drawn);
-            self.returning = (!reduce_motion).then_some((from, now));
+            self.held = None;
+            self.spring = if reduce_motion {
+                None
+            } else {
+                Some(self.spring.unwrap_or_else(|| Spring1D::new(self.drawn, now)))
+            };
         }
         self.at = at;
         self.near = near;
@@ -123,19 +127,22 @@ impl StripMotion {
     }
 
     /// The strip's offset at `now`: its own while held (kept within its
-    /// `overflow`), on its way back, or `follow`, the one that follows the
-    /// reader.
-    pub fn offset(&self, follow: f32, overflow: f32, now: Instant) -> f32 {
-        if let Some(held) = self.held {
-            return held.clamp(0.0, overflow.max(0.0));
-        }
-        match self.returning {
-            Some((from, start)) => {
-                let t = progress(start, STRIP_RETURN, now);
-                from + (follow - from) * ease_out_smooth(t)
-            }
+    /// `overflow`), else `follow`, the one that follows the reader; on the
+    /// way to it while the strip springs there.
+    pub fn offset(&mut self, follow: f32, overflow: f32, now: Instant) -> f32 {
+        let target = match self.held {
+            Some(held) => held.clamp(0.0, overflow.max(0.0)),
             None => follow,
+        };
+        let Some(spring) = self.spring.as_mut() else {
+            return target;
+        };
+        spring.to(target, now);
+        let at = spring.position();
+        if spring.settled() {
+            self.spring = None;
         }
+        at
     }
 
     /// The strip drew at `offset` (where a hold starts from).
@@ -147,18 +154,18 @@ impl StripMotion {
     /// within its overflow, from where it is (the pointer is over it, so it
     /// holds). Whether it moved.
     pub fn wheel(&mut self, delta: f32, length: f32, room: f32) -> bool {
-        let from = self.held.unwrap_or(self.drawn).clamp(0.0, (length - room).max(0.0));
+        // Still coasting: the wheel takes it from where it drew.
+        let from = if self.spring.take().is_some() { self.drawn } else { self.held.unwrap_or(self.drawn) };
+        let from = from.clamp(0.0, (length - room).max(0.0));
         let to = strip_scrolled(from, delta, length, room);
         self.held = Some(to);
-        self.returning = None;
         to != self.drawn
     }
 
     /// Whether an ease is still running at `now` (draw again next frame).
     pub fn moving(&self, now: Instant) -> bool {
         let fading = !self.near && self.fading.is_some_and(|(_, s)| progress(s, PULL_FADE, now) < 1.0);
-        let returning = self.held.is_none() && self.returning.is_some_and(|(_, s)| progress(s, STRIP_RETURN, now) < 1.0);
-        fading || returning
+        fading || self.spring.is_some()
     }
 
     /// The offset the strip last drew at.
@@ -313,71 +320,93 @@ impl StripLabel {
 
 /// A tick click's scroll to entry `target`: the view's top `gap` points
 /// above the entry's top when it started (below it when negative), closing
-/// on an ease-out over [`GLIDE`].
+/// on a [`Spring1D`] (a nearby entry fast, a far one longer, never past
+/// [`TIME_CAP`](crate::theme::spring::TIME_CAP)).
 ///
 /// The place a frame asks for is walked through the rows' heights, some of
 /// them estimates until the list lays them out (a row far off, an image not
 /// yet decoded). So once the list has laid out a frame, the glide is told
 /// where the entry really is ([`Glide::correct`]) and carries on from
-/// there: it never jumps to make up an estimate, and its last frame puts
-/// the entry's top at the view's top whatever the heights turned out to be.
+/// there, at the speed it had: it never jumps to make up an estimate, and
+/// it lands with the entry's top at the view's top whatever the heights
+/// turned out to be.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Glide {
     pub target: usize,
-    gap: f32,
-    start: Instant,
-    /// The progress and the place ([`Glide::remaining`]) of the frame last
-    /// asked for ([`Glide::step`]), until the list has laid it out.
-    asked: Option<(f32, f32)>,
+    /// How far the view's top is above the entry's top, closing on 0.
+    spring: Spring1D,
+    /// The place ([`Glide::remaining`]) of the frame last asked for
+    /// ([`Glide::step`]), until the list has laid it out.
+    asked: Option<f32>,
 }
 
 impl Glide {
-    pub fn new(target: usize, gap: f32, start: Instant) -> Self {
+    /// A glide to entry `target`, `gap` points away at `now`. Mid-glide
+    /// (`from`, the glide under way), it carries on at the speed that one
+    /// had, so a second click never stops and restarts the scroll.
+    pub fn new(target: usize, gap: f32, now: Instant, from: Option<&Glide>) -> Self {
+        let spring = match from {
+            Some(glide) => {
+                let mut spring = glide.spring;
+                spring.place(gap);
+                spring
+            }
+            None => {
+                let mut spring = Spring1D::new(gap, now);
+                spring.to(0.0, now);
+                spring
+            }
+        };
         Glide {
             target,
-            gap,
-            start,
+            spring,
             asked: None,
         }
     }
 
-    /// How far above the entry's top the view's top is at `now` (below it
-    /// when negative), or `None` once it has landed.
-    pub fn remaining(&self, now: Instant) -> Option<f32> {
-        let t = progress(self.start, GLIDE, now);
-        (t < 1.0).then(|| self.gap * (1.0 - ease_out_smooth(t)))
+    /// How far above the entry's top the view's top is (below it when
+    /// negative), as last stepped, or `None` once it has landed.
+    pub fn remaining(&self) -> Option<f32> {
+        (!self.spring.settled()).then(|| self.spring.position())
+    }
+
+    /// How fast the view's top is closing on the entry's, in points a
+    /// second.
+    #[cfg(test)]
+    pub fn velocity(&self) -> f32 {
+        self.spring.velocity()
     }
 
     /// [`Glide::remaining`] for the frame drawn at `now`, noted for
     /// [`Glide::correct`].
     pub fn step(&mut self, now: Instant) -> Option<f32> {
-        let before = self.remaining(now);
-        self.asked = before.map(|before| (progress(self.start, GLIDE, now), before));
-        before
+        self.spring.advance(now);
+        self.asked = self.remaining();
+        self.asked
     }
 
     /// The list laid out the frame [`Glide::step`] last asked for with the
     /// view's top `actual` points above the entry's top (below it when
     /// negative): where the heights it walked were estimates, that is not
-    /// where the frame asked for. The rest of the glide closes from there,
-    /// over the time it has left, on the same ease. True when it moved.
+    /// where the frame asked for. The glide carries on from there, at the
+    /// speed it had. True when it moved.
     pub fn correct(&mut self, actual: f32) -> bool {
-        let Some((t, before)) = self.asked.take() else {
+        let Some(before) = self.asked.take() else {
             return false;
         };
-        let left = 1.0 - ease_out_smooth(t);
-        if (actual - before).abs() < 0.5 || left < 1e-4 {
+        if (actual - before).abs() < 0.5 {
             return false;
         }
-        self.gap = actual / left;
+        self.spring.place(actual);
         true
     }
 }
 
 /// How far the view's top, `top` (an entry and the points into it), is
 /// above entry `target`'s top (negative: below it), walked through the
-/// entries' heights (`height(ix)`), and no farther than `cap` either way: a
-/// glide from farther starts `cap` short of the entry.
+/// entries' heights (`height(ix)`), and no farther than `cap` either way
+/// (the walk stops there: a glide's spring jumps to within
+/// [`reach`](crate::theme::spring::reach) of its entry anyway).
 pub fn glide_gap(top: (usize, f32), target: usize, cap: f32, height: impl Fn(usize) -> f32) -> f32 {
     let (ix, into) = top;
     let cap = cap.max(0.0);
@@ -431,58 +460,100 @@ pub fn glide_top(target: usize, before: f32, count: usize, height: impl Fn(usize
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::spring;
+
+    /// Run `glide` a frame every 16ms from `t0` until it lands: how long
+    /// it took.
+    fn land(glide: &mut Glide, t0: Instant) -> Duration {
+        let mut t = Duration::ZERO;
+        while glide.step(t0 + t).is_some() {
+            t += ms(16);
+            assert!(t < Duration::from_secs(2), "it lands");
+        }
+        t
+    }
 
     #[test]
-    fn a_glide_closes_on_its_entry_in_a_fixed_time() {
+    fn a_glide_takes_longer_the_farther_it_goes_and_never_past_its_cap() {
         let t0 = Instant::now();
-        let near = Glide::new(4, 120.0, t0);
-        let far = Glide::new(400, 600.0, t0);
-        assert_eq!(near.remaining(t0), Some(120.0));
-        // Ease-out: most of the way in the first half.
-        let half = near.remaining(t0 + GLIDE / 2).unwrap();
-        assert!(0.0 < half && half < 60.0, "{half}");
-        // Near or far, it lands at GLIDE.
-        assert_eq!(near.remaining(t0 + GLIDE), None);
-        assert_eq!(far.remaining(t0 + GLIDE), None);
-        assert!(far.remaining(t0 + GLIDE - ms(1)).is_some());
-        // Upward (the entry above the view) closes from below.
-        let up = Glide::new(0, -90.0, t0);
-        let r = up.remaining(t0 + GLIDE / 4).unwrap();
+        let mut near = Glide::new(4, 60.0, t0, None);
+        assert_eq!(near.remaining(), Some(60.0));
+        let near = land(&mut near, t0);
+        assert!(ms(110) <= near && near <= ms(200), "{near:?}");
+        let mut mid = Glide::new(40, 1200.0, t0, None);
+        let mid = land(&mut mid, t0);
+        assert!(mid > near + ms(150), "{mid:?} {near:?}");
+        // Far past what the spring covers in spring::TIME_CAP: it starts that
+        // distance short of the entry, on the side it comes from.
+        let mut far = Glide::new(400, 40_000.0, t0, None);
+        assert_eq!(far.remaining(), Some(spring::reach()));
+        let far_t = land(&mut far, t0);
+        assert!(mid < far_t && far_t <= spring::TIME_CAP + ms(16), "{far_t:?}");
+        // Upward (the entry above the view) closes from below, never past.
+        let mut up = Glide::new(0, -90.0, t0, None);
+        let r = up.step(t0 + ms(30)).unwrap();
         assert!(-90.0 < r && r < 0.0, "{r}");
+        let mut t = ms(30);
+        while let Some(r) = up.step(t0 + t) {
+            assert!(r < 0.0, "no overshoot: {r}");
+            t += ms(8);
+        }
     }
 
     #[test]
     fn a_glide_carries_on_from_where_the_list_really_put_its_entry() {
         let t0 = Instant::now();
-        let mut glide = Glide::new(40, 600.0, t0);
+        let mut glide = Glide::new(40, 600.0, t0, None);
         // The first frame, walked through estimates, laid the entry out
         // 850pt down instead of 600: the glide closes from there.
         assert_eq!(glide.step(t0), Some(600.0));
         assert!(glide.correct(850.0));
-        assert_eq!(glide.remaining(t0), Some(850.0));
+        assert_eq!(glide.remaining(), Some(850.0));
         // Told twice for one frame, or where it asked: nothing to do.
         assert!(!glide.correct(700.0));
-        let at = t0 + GLIDE / 5;
+        let at = t0 + ms(50);
         let before = glide.step(at).unwrap();
+        let speed = glide.velocity();
         assert!(!glide.correct(before + 0.2));
         assert_eq!(glide.step(at), Some(before));
-        // A frame partway: the rest of the way from the real place, on
-        // the same ease, in the time left.
+        // A frame partway: on from the real place, at the speed it had,
+        // steadily closing.
         assert!(glide.correct(before - 40.0));
-        let from = glide.remaining(at).unwrap();
-        assert!((from - (before - 40.0)).abs() < 1e-3, "{from} {before}");
-        let mut last = from;
-        for k in 1..10 {
-            let r = glide.remaining(at + (GLIDE - GLIDE / 5) * k / 10).unwrap();
+        assert_eq!((glide.remaining(), glide.velocity()), (Some(before - 40.0), speed));
+        let mut last = before - 40.0;
+        let mut t = ms(50);
+        while let Some(r) = glide.step(at + t) {
             assert!(0.0 < r && r < last, "steadily closing: {r} after {last}");
             last = r;
+            t += ms(16);
         }
-        assert_eq!(glide.remaining(t0 + GLIDE), None, "still lands at GLIDE");
+        assert!(t < spring::TIME_CAP, "{t:?}");
         // Upward, the same.
-        let mut up = Glide::new(0, -300.0, t0);
-        up.step(t0 + GLIDE / 2);
+        let mut up = Glide::new(0, -300.0, t0, None);
+        up.step(t0 + ms(40));
         assert!(up.correct(-20.0));
-        assert!((up.remaining(t0 + GLIDE / 2).unwrap() + 20.0).abs() < 1e-3);
+        assert_eq!(up.remaining(), Some(-20.0));
+    }
+
+    #[test]
+    fn a_click_mid_glide_carries_its_speed_to_the_new_entry() {
+        let t0 = Instant::now();
+        let mut first = Glide::new(40, 2000.0, t0, None);
+        let at = t0 + ms(100);
+        let r = first.step(at).unwrap();
+        let speed = first.velocity();
+        assert!(speed < -1000.0, "on its way: {speed}");
+        // A tick 500pt farther on: no stop, no restart.
+        let mut second = Glide::new(48, r + 500.0, at, Some(&first));
+        assert_eq!((second.remaining(), second.velocity()), (Some(r + 500.0), speed));
+        let next = second.step(at + ms(16)).unwrap();
+        let moved = r + 500.0 - next;
+        assert!((moved - -speed * 0.016).abs() < 5.0, "the same pace: {moved} at {speed}");
+        // Fresh, it would have started from rest.
+        let mut fresh = Glide::new(48, r + 500.0, at, None);
+        assert_eq!(fresh.velocity(), 0.0);
+        let from_rest = r + 500.0 - fresh.step(at + ms(16)).unwrap();
+        assert!(from_rest < moved, "{from_rest} {moved}");
     }
 
     #[test]
@@ -722,23 +793,78 @@ mod tests {
         // Moving within the column keeps the hold.
         m.point(Some((32.0, 140.0)), true, true, t0, false);
         assert_eq!(m.offset(90.0, 200.0, t0), 200.0);
-        // Out of the column (still near): eases back to the reader's.
+        // Out of the column (still near): springs back to the reader's.
         let out = t0 + ms(1000);
         assert!(m.point(Some((80.0, 140.0)), true, false, out, false));
         assert!(!m.held());
         assert_eq!(m.offset(90.0, 200.0, out), 200.0);
-        let mid = m.offset(90.0, 200.0, out + STRIP_RETURN / 2);
-        assert!(90.0 < mid && mid < 200.0, "{mid}");
-        assert!(m.moving(out + STRIP_RETURN / 2));
-        // The target is read each frame: it lands on where the reader is.
-        assert_eq!(m.offset(120.0, 200.0, out + STRIP_RETURN), 120.0);
-        assert!(!m.moving(out + STRIP_RETURN));
-        // Back in mid-return: held where it drew.
         let mut back = m.clone();
-        back.drew(150.0);
-        back.point(Some((30.0, 140.0)), true, true, out + ms(50), false);
-        assert_eq!(back.offset(90.0, 200.0, out + ms(60)), 150.0);
+        let mid = m.offset(90.0, 200.0, out + ms(60));
+        assert!(90.0 < mid && mid < 200.0, "{mid}");
+        m.drew(mid);
+        assert!(m.moving(out + ms(60)));
+        // The target is read each frame: it lands on where the reader is.
+        let mut t = ms(60);
+        while m.moving(out + t) {
+            t += ms(16);
+            let at = m.offset(120.0, 200.0, out + t);
+            m.drew(at);
+        }
+        assert_eq!(m.offset(120.0, 200.0, out + t), 120.0);
+        assert!(t < ms(250), "{t:?}");
+        // Back in mid-return: it coasts to a stop from the speed it had,
+        // and holds there.
+        let x = back.offset(90.0, 200.0, out + ms(20));
+        back.drew(x);
+        assert!(back.point(Some((30.0, 140.0)), true, true, out + ms(20), false));
+        let mut last = x;
+        let mut t = ms(20);
+        while back.moving(out + t) {
+            t += ms(8);
+            let at = back.offset(400.0, 200.0, out + t);
+            assert!(at <= last && at > 90.0, "slowing to a stop on its way: {at} after {last}");
+            back.drew(at);
+            last = at;
+        }
+        assert!(last < x - 1.0, "it carried on a way: {last} from {x}");
+        assert_eq!(back.offset(400.0, 200.0, out + t + ms(500)), last, "and holds");
         // A held offset past a room that grew is kept within the overflow.
         assert_eq!(back.offset(90.0, 100.0, out), 100.0);
+    }
+
+    #[test]
+    fn the_strip_takes_longer_to_return_the_farther_it_has_to_go() {
+        let t0 = Instant::now();
+        let back = |from: f32| {
+            let mut m = StripMotion::default();
+            m.drew(from);
+            m.point(Some((30.0, 100.0)), true, true, t0, false);
+            m.point(Some((300.0, 100.0)), false, false, t0, false);
+            let mut t = Duration::ZERO;
+            while m.moving(t0 + t) {
+                t += ms(1);
+                let at = m.offset(0.0, 5000.0, t0 + t);
+                m.drew(at);
+            }
+            t
+        };
+        let (near, far, farther) = (back(30.0), back(600.0), back(2000.0));
+        assert!(near < ms(180) && near < far && far < farther, "{near:?} {far:?} {farther:?}");
+        assert!(farther <= spring::TIME_CAP, "{farther:?}");
+    }
+
+    #[test]
+    fn the_wheel_mid_return_takes_the_strip_from_where_it_drew() {
+        let t0 = Instant::now();
+        let mut m = StripMotion::default();
+        m.drew(200.0);
+        m.point(Some((30.0, 100.0)), true, true, t0, false);
+        m.point(Some((300.0, 100.0)), false, false, t0, false);
+        let at = m.offset(0.0, 400.0, t0 + ms(40));
+        m.drew(at);
+        m.point(Some((30.0, 100.0)), true, true, t0 + ms(40), false);
+        assert!(m.wheel(10.0, 800.0, 400.0));
+        assert_eq!(m.offset(0.0, 400.0, t0 + ms(41)), at + 10.0);
+        assert!(!m.moving(t0 + ms(41)));
     }
 }

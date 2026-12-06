@@ -36,12 +36,13 @@
 //! [`changelog::STRIP_REACH`] of it grows toward it by up to [`TICK_GROW`],
 //! the nearest the most ([`changelog::strip_pull`]), every kind of tick in
 //! its own color, a release's name riding out at its end. A click on a tick
-//! glides its entry to the top of the view over a quarter second however far
-//! it is (a release's: the entry under it), loading the pages it needs, and
-//! makes it the current tick (J/K still jump). The wheel over the strip's
+//! springs its entry to the top of the view (a release's: the entry under
+//! it), quickly when it is near and longer the farther it is, never past
+//! [`spring::TIME_CAP`], loading the pages it needs, and makes it the
+//! current tick (J/K still jump). The wheel over the strip's
 //! column (the [`STRIP_CLEAR`] the entries keep from the edge) scrolls the
 //! strip, not the entries; while the pointer is there the strip keeps its
-//! own offset, and when it leaves the strip eases back to following the
+//! own offset, and when it leaves the strip springs back to following the
 //! reader. The motion is `changelog_strip.rs`'s.
 //!
 //! Reads never run on the UI thread: a background worker re-reads, through
@@ -90,6 +91,7 @@ use super::changelog_strip::{self as strip, Glide, StripLabel, StripMotion};
 use super::overlay::lightbox::{Lightbox, LightboxImage};
 use super::{board_scroll, markdown};
 use crate::assets::{icons, Icon};
+use crate::theme::spring;
 use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
 
@@ -1321,8 +1323,8 @@ impl ChangelogView {
     /// Slot `k` was clicked: its row to the top of the view (an entry's,
     /// or a release's version header, the entry it heads under it), past
     /// the shown pages if it is, and the entry's tick the current one. The
-    /// list glides there over [`strip::GLIDE`] (from a view short of it
-    /// when it is farther), or lands at once under Reduce Motion.
+    /// list springs there ([`Glide`]: longer the farther it is; mid-glide,
+    /// on at the speed it had), or lands at once under Reduce Motion.
     fn pick(&mut self, k: usize, cx: &mut Context<Self>) {
         // The entry whose page holds the row.
         let Some(ix) = changelog::strip_target(&self.model.strip(), k) else {
@@ -1335,23 +1337,24 @@ impl ChangelogView {
         // view: the row under the entries isn't drawn while the list closes
         // on the row, so the list doesn't stop to load them, nor draw the
         // row lower because the rows under it don't fill the view.
-        let cap = self.list.state.viewport_bounds().size.height.as_f32();
-        while self.model.has_more() && self.height_below(k) < cap + OVERDRAW {
+        let viewport = self.list.state.viewport_bounds().size.height.as_f32();
+        while self.model.has_more() && self.height_below(k) < viewport + OVERDRAW {
             self.model.load_more();
         }
         self.sync_list();
-        self.glide = None;
+        // A glide under way hands its speed on to this one.
+        let under_way = self.glide.take();
         self.landing = None;
         let top = self.list.state.logical_scroll_top();
         let gap = {
             let slots = self.model.strip();
             let height = self.height_fn(&slots);
-            strip::glide_gap((top.item_ix, top.offset_in_item.as_f32()), k, cap, height)
+            strip::glide_gap((top.item_ix, top.offset_in_item.as_f32()), k, spring::reach(), height)
         };
         if (self.reduce_motion)() || gap.abs() < 0.5 {
             self.land(k);
         } else {
-            self.glide = Some(Glide::new(k, gap, (self.clock)()));
+            self.glide = Some(Glide::new(k, gap, (self.clock)(), under_way.as_ref()));
             self.step_glide();
         }
         self.picked = Some(k);
@@ -2692,22 +2695,18 @@ mod tests {
         wheel(&mut vcx, over, 100.0);
         assert_eq!(tick_at(&mut vcx, 30).top(), tick_y(30, 0.0), "not above its start");
 
-        // A click on a tick: its entry glides to the top, its tick current
+        // A click on a tick: its entry springs to the top, its tick current
         // at once, and the strip held so the tick stays under the pointer.
-        // Entry 30 is more than a view away: the glide starts a view short
-        // of it.
         wheel(&mut vcx, over, -60.0);
         let slot = vcx.debug_bounds("changelog-slot-30").expect("tick 30's slot");
         vcx.simulate_click(slot.center(), gpui::Modifiers::none());
         redraw(&mut vcx);
         assert_eq!(view.read_with(&vcx, |v, _| v.top_entry()), 30);
-        let viewport = view.read_with(&vcx, |v, _| v.list.state.viewport_bounds().size.height);
-        let short = view.read_with(&vcx, |v, _| v.list.state.bounds_for_item(30)).expect("entry 30 laid out");
-        assert!((short.top() - list.top() - viewport).abs() < px(1.0), "a view short: {short:?}");
-        advance(&mut vcx, strip::GLIDE / 2);
-        let midway = view.read_with(&vcx, |v, _| v.list.state.bounds_for_item(30)).expect("entry 30 laid out");
-        assert!(list.top() < midway.top() && midway.top() < list.top() + viewport / 2.0, "most of the way: {midway:?}");
-        advance(&mut vcx, strip::GLIDE / 2);
+        assert!(view.read_with(&vcx, |v, _| v.glide.is_some()), "on its way");
+        advance(&mut vcx, Duration::from_millis(100));
+        let midway = view.read_with(&vcx, |v, _| v.scroll_top());
+        assert!(0 < midway.item_ix && midway.item_ix < 30, "partway: {midway:?}");
+        advance(&mut vcx, spring::TIME_CAP);
         let top = view.read_with(&vcx, |v, _| v.scroll_top());
         assert_eq!((top.item_ix, top.offset_in_item), (30, Pixels::ZERO));
         assert_eq!(vcx.debug_bounds("changelog-slot-30"), Some(slot), "held under the pointer");
@@ -2723,7 +2722,7 @@ mod tests {
         let last = vcx.debug_bounds(Box::leak(format!("changelog-slot-{}", count - 1).into_boxed_str())).expect("the last slot");
         vcx.simulate_click(last.center(), gpui::Modifiers::none());
         redraw(&mut vcx);
-        advance(&mut vcx, strip::GLIDE);
+        advance(&mut vcx, spring::TIME_CAP);
         assert_eq!(model(&view, &vcx, |m| m.visible().count()), count, "its page loaded");
         assert_eq!(view.read_with(&vcx, |v, _| v.top_entry()), count - 1);
         let current = vcx.debug_bounds("changelog-tick-current").expect("the current tick");
@@ -2732,8 +2731,8 @@ mod tests {
         assert!(top.item_ix > 30, "the list went to its end: {top:?}");
 
         // Home while the pointer is still over the strip: it stays where
-        // it was; out of its column, it eases back to following the reader
-        // (at the top again: offset 0).
+        // it was; out of its column, it springs back to following the
+        // reader (at the top again: offset 0).
         view.update_in(&mut vcx, |v, window, cx| v.navigate(Nav::Top, window, cx));
         redraw(&mut vcx);
         let held = tick_at(&mut vcx, count - 1).top();
@@ -2742,10 +2741,10 @@ mod tests {
         vcx.simulate_mouse_move(out, None, gpui::Modifiers::none());
         redraw(&mut vcx);
         assert_eq!(tick_at(&mut vcx, 30).top(), tick_y(30, overflow));
-        advance(&mut vcx, Duration::from_millis(100));
+        advance(&mut vcx, Duration::from_millis(50));
         let y = tick_at(&mut vcx, 30).top();
         assert!(tick_y(30, overflow) < y && y < tick_y(30, 0.0), "{y:?}");
-        advance(&mut vcx, Duration::from_millis(110));
+        advance(&mut vcx, spring::TIME_CAP);
         assert_eq!(tick_at(&mut vcx, 30).top(), tick_y(30, 0.0));
 
         // Elsewhere, the wheel scrolls the entries as before.
@@ -2904,7 +2903,7 @@ mod tests {
         let slot = vcx.debug_bounds("changelog-slot-20").expect("tick 20's slot");
         moved(&mut vcx, slot.center());
         vcx.simulate_click(slot.center(), gpui::Modifiers::none());
-        advance(&mut vcx, strip::GLIDE);
+        advance(&mut vcx, spring::TIME_CAP);
         assert_eq!(view.read_with(&vcx, |v, _| v.top_entry()), 20);
         assert_eq!(caption(&mut vcx).unwrap().title, "Entry 20");
 
@@ -3076,7 +3075,7 @@ mod tests {
         let slot = vcx.debug_bounds("changelog-slot-10").expect("v6's slot");
         vcx.simulate_click(slot.center(), gpui::Modifiers::none());
         redraw(&mut vcx);
-        clock.set(clock.get() + strip::GLIDE);
+        clock.set(clock.get() + spring::TIME_CAP);
         redraw(&mut vcx);
         let top = view.read_with(&vcx, |v, _| v.scroll_top());
         assert_eq!((top.item_ix, top.offset_in_item), (10, Pixels::ZERO));
@@ -3089,7 +3088,7 @@ mod tests {
         let slot = vcx.debug_bounds("changelog-slot-6").expect("entry 3's slot");
         vcx.simulate_click(slot.center(), gpui::Modifiers::none());
         redraw(&mut vcx);
-        clock.set(clock.get() + strip::GLIDE);
+        clock.set(clock.get() + spring::TIME_CAP);
         redraw(&mut vcx);
         let top = view.read_with(&vcx, |v, _| v.scroll_top());
         assert_eq!((top.item_ix, top.offset_in_item), (6, Pixels::ZERO));
@@ -3270,7 +3269,7 @@ mod tests {
             redraw(vcx);
             seen.push(at(vcx));
             let mut run = Duration::ZERO;
-            while run < strip::GLIDE + 4 * frame {
+            while run < spring::TIME_CAP + 4 * frame {
                 clock.set(clock.get() + frame);
                 run += frame;
                 redraw(vcx);
@@ -3285,16 +3284,17 @@ mod tests {
             let row = vcx.debug_bounds(row_selector(k)).expect("the row is drawn");
             assert!((row.top() - list.top()).abs() <= px(1.0), "{what}: {row:?} at the top of {list:?}");
         };
-        // The glide ran its time on an ease and ended where it was going:
-        // no jump at the end to make up for heights it guessed.
+        // The glide eased in and ended where it was going, within its time
+        // cap: no jump at the end to make up for heights it guessed.
         let smooth = |seen: &[Option<f32>], what: &str| {
-            let frames = (strip::GLIDE.as_millis() / frame.as_millis()) as usize;
-            let mid = seen[frames / 2].expect("laid out halfway");
+            let frames = (spring::TIME_CAP.as_millis() / frame.as_millis()) as usize;
+            let landed = seen.iter().position(|y| y.is_some_and(|y| y.abs() < 0.5)).expect("it lands");
+            assert!(landed > 2 && landed <= frames + 1, "{what}: landed within its cap: {seen:?}");
+            let mid = seen[landed / 2].expect("laid out halfway");
             assert!(mid.abs() > 1.0, "{what}: still on its way halfway: {seen:?}");
-            let (before, last) = (seen[frames].expect("laid out"), seen[frames + 1].expect("laid out"));
-            assert!(last.abs() < 0.5, "{what}: landed at the glide's end: {seen:?}");
-            assert!((before - last).abs() < 6.0, "{what}: no jump at the end: {seen:?}");
-            assert!(seen[frames + 1..].iter().all(|y| y.is_some_and(|y| y.abs() < 0.5)), "{what}: stays: {seen:?}");
+            let before = seen[landed - 1].expect("laid out");
+            assert!(before.abs() < 6.0, "{what}: no jump at the end: {seen:?}");
+            assert!(seen[landed..].iter().all(|y| y.is_some_and(|y| y.abs() < 0.5)), "{what}: stays: {seen:?}");
         };
 
         // From the top, the release near the end of the first page, the
@@ -3302,6 +3302,8 @@ mod tests {
         let seen = glide_to(&mut vcx, v2);
         landed(&mut vcx, v2, "v2 from the top");
         smooth(&seen, "v2 from the top");
+        let frames_to = |seen: &[Option<f32>]| seen.iter().position(|y| y.is_some_and(|y| y.abs() < 0.5)).unwrap();
+        let far = frames_to(&seen);
         assert_eq!(view.read_with(&vcx, |v, _| v.top_entry()), 46);
 
         // From the top, the release past the first page: its page loads.
@@ -3327,6 +3329,12 @@ mod tests {
         let seen = glide_to(&mut vcx, v3);
         landed(&mut vcx, v3, "v3 from entry 48");
         assert!(seen.last().unwrap().is_some_and(|y| y.abs() < 0.5), "{seen:?}");
+        // The next row, just under: there in a few frames, sooner than a
+        // far one.
+        let seen = glide_to(&mut vcx, v3 + 1);
+        landed(&mut vcx, v3 + 1, "entry 11 from v3");
+        let near = frames_to(&seen);
+        assert!(near <= 12 && near * 2 < far, "{near} vs {far} frames: {seen:?}");
 
         // Under Reduce Motion: at once, and exactly.
         reduce.set(true);

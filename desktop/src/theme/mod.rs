@@ -31,6 +31,7 @@ pub mod glass;
 pub mod motion;
 pub mod omarchy;
 pub mod palette;
+pub mod spring;
 pub mod style;
 pub mod window;
 
