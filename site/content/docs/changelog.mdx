@@ -9,6 +9,100 @@ on `main`, newest first. This page is hand-curated: it tracks capabilities, not
 every commit, so small copy edits and cosmetic tweaks are folded away. Entries
 are prose with `code` and links where they earn their place.
 
+### December 6, 2026
+
+**v0.16.0. Documentation for every project, the Changelog as a timeline, local issues on a tracked project, and a redesigned Settings.**
+
+**Documentation.** Each project now has its
+[Documentation](/docs/concepts/docs): a folder of Markdown documents for its
+plans, designs and decisions, in the same format as a ContextStore space. The
+hub commits and syncs every change, yours or an agent's, and both the TUI and
+the desktop app browse and edit it. ⌘D opens it. The first time you open it, a
+short setup asks whether the docs live on a branch or in a folder of the repo.
+GFM tables render as tables, a sync that can't merge opens a conflict inspector,
+and the tree's selection slides between rows while its folders fold. Agents
+read and write it with [`shelbi docs`](/docs/cli/docs), which also answers to
+`list`, `remove`, `move` and `copy`
+([#2467](https://github.com/jlong/shelbi/pull/2467),
+[#2487](https://github.com/jlong/shelbi/pull/2487),
+[#2488](https://github.com/jlong/shelbi/pull/2488),
+[#2497](https://github.com/jlong/shelbi/pull/2497),
+[#2546](https://github.com/jlong/shelbi/pull/2546),
+[#2548](https://github.com/jlong/shelbi/pull/2548),
+[#2575](https://github.com/jlong/shelbi/pull/2575)).
+
+**The Changelog as a timeline.** In the desktop app, a strip of ticks beside
+the [Changelog](/docs/concepts/changelog) page maps every entry and release. It swells toward the pointer
+like a magnifier, a click on a tick or a release name goes there, the wheel
+scrolls the strip on its own, and a label names the entry nearest the pointer.
+The strip holds its place until the pointer moves 200pt away. Each release
+heads its entries as a tag with its full date, and every jump glides on a
+spring, taking longer the farther it goes
+([#2579](https://github.com/jlong/shelbi/pull/2579),
+[#2581](https://github.com/jlong/shelbi/pull/2581),
+[#2584](https://github.com/jlong/shelbi/pull/2584),
+[#2590](https://github.com/jlong/shelbi/pull/2590),
+[#2591](https://github.com/jlong/shelbi/pull/2591),
+[#2593](https://github.com/jlong/shelbi/pull/2593),
+[#2598](https://github.com/jlong/shelbi/pull/2598)).
+
+**Local issues on a GitHub or Linear project.** Every workflow has a **Track
+in GitHub** (or **Track in Linear**) switch. Turn it off and new issues on that
+workflow stay on Shelbi's own board, next to the tracked ones, where nobody
+else on the team sees them. `shelbi issue add --local` or `--tracked` decides
+for one issue, and **Make local** or **Move to GitHub** moves one either way.
+See [Keeping work local](/docs/concepts/github-issues#keeping-work-local).
+Files an earlier migration left behind no longer come back as local copies of
+tracked issues
+([#2566](https://github.com/jlong/shelbi/pull/2566),
+[#2570](https://github.com/jlong/shelbi/pull/2570)).
+
+**A redesigned Settings.** Every Settings page in the desktop app is built
+from the same sections, rows, tables and dialogs. General and Terminal are
+pages of their own, with the terminal preview beside its settings, and
+Properties is now Project
+([#2532](https://github.com/jlong/shelbi/pull/2532),
+[#2539](https://github.com/jlong/shelbi/pull/2539),
+[#2541](https://github.com/jlong/shelbi/pull/2541),
+[#2544](https://github.com/jlong/shelbi/pull/2544)).
+
+**A review workspace from the start.** The orchestrator's first-boot interview
+now asks how many review workspaces you want and what to call them, and
+creates them next to the dev workspaces. `shelbi workspace add` gains `--tag`
+and `--slot`
+([#2554](https://github.com/jlong/shelbi/pull/2554)).
+
+**Around the desktop app.** ⌘T opens a New tab, and ⌘N a new window with one.
+**Open Shell** on a New tab, or in the palette, opens a login shell in your
+home folder, the current project or a workspace. A terminal pane coming back
+into view takes back its size from another client attached to the same
+session
+([#2550](https://github.com/jlong/shelbi/pull/2550),
+[#2500](https://github.com/jlong/shelbi/pull/2500),
+[#2505](https://github.com/jlong/shelbi/pull/2505),
+[#2503](https://github.com/jlong/shelbi/pull/2503)).
+
+**Steadier underneath.** While the daemon is unreachable, sidebar rows show an
+unknown state instead of a stale Idle, and opening one says why. Accepting a
+reworked review issue no longer trips over the CI result of an earlier
+version, and Zen's `pr-create` no longer stalls after a sibling's merge
+rebased the branch. A subtask whose merge hits a rebase conflict goes back to
+its worker with the steps to fix it. An in-repo project's tab no longer
+vanishes when you switch away, Settings tables with multi-line text no longer
+crash the app, an issue save the tracker didn't keep no longer leaves the
+editor stuck on "changed elsewhere", and the desktop app never starts a copy of
+itself as the daemon
+([#2585](https://github.com/jlong/shelbi/pull/2585),
+[#2568](https://github.com/jlong/shelbi/pull/2568),
+[#2494](https://github.com/jlong/shelbi/pull/2494),
+[#2496](https://github.com/jlong/shelbi/pull/2496),
+[#2498](https://github.com/jlong/shelbi/pull/2498),
+[#2531](https://github.com/jlong/shelbi/pull/2531),
+[#2540](https://github.com/jlong/shelbi/pull/2540),
+[#2534](https://github.com/jlong/shelbi/pull/2534),
+[#2465](https://github.com/jlong/shelbi/pull/2465),
+[#2529](https://github.com/jlong/shelbi/pull/2529)).
+
 ### November 27, 2026
 
 **v0.15.0. OpenCode as a runner, projects in tabs, jobs and reminders, Linear, and the desktop app on Linux.**
