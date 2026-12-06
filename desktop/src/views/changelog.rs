@@ -1319,9 +1319,16 @@ impl ChangelogView {
             _ => false,
         };
         let over = self.strip_span.is_some() && at.is_some_and(|(x, _)| x < STRIP_CLEAR);
+        // How far the pointer is from the strip's column (the body's full
+        // height at its left edge, so only across): it keeps the strip held
+        // within [`strip::STRIP_HOLD_REACH`] of it.
+        let away = match at {
+            Some((x, _)) if self.strip_span.is_some() => (x - STRIP_CLEAR).max(0.0),
+            _ => f32::INFINITY,
+        };
         let (now, reduce) = ((self.clock)(), (self.reduce_motion)());
         let label = self.label.point(at.filter(|_| over).map(|(_, y)| y), now, reduce);
-        if self.motion.point(at, near, over, now, reduce) | label {
+        if self.motion.point(at, near, away, now, reduce) | label {
             cx.notify();
         }
     }
@@ -2802,13 +2809,26 @@ mod tests {
         assert!(top.item_ix > 30, "the list went to its end: {top:?}");
 
         // Home while the pointer is still over the strip: it stays where
-        // it was; out of its column, it springs back to following the
-        // reader (at the top again: offset 0).
+        // it was; off its column but within reach, it still does, and the
+        // wheel there scrolls the entries; out of reach, it springs back to
+        // following the reader (at the top again: offset 0).
         view.update_in(&mut vcx, |v, window, cx| v.navigate(Nav::Top, window, cx));
         redraw(&mut vcx);
         let held = tick_at(&mut vcx, count - 1).top();
         assert_eq!(held, last.top() + px(((STRIP_PITCH - 1.0) / 2.0).floor()));
-        let out = point(list.left() + px(300.0), list.top() + px(200.0));
+        let within = point(list.left() + px(STRIP_CLEAR + strip::STRIP_HOLD_REACH - 1.0), list.top() + px(200.0));
+        vcx.simulate_mouse_move(within, None, gpui::Modifiers::none());
+        redraw(&mut vcx);
+        advance(&mut vcx, spring::TIME_CAP);
+        assert_eq!(tick_at(&mut vcx, count - 1).top(), held, "held within reach");
+        wheel(&mut vcx, within, -120.0);
+        let top = view.read_with(&vcx, |v, _| v.scroll_top());
+        assert!(top.item_ix > 0 || top.offset_in_item > Pixels::ZERO, "the entries scrolled: {top:?}");
+        advance(&mut vcx, spring::TIME_CAP);
+        assert_eq!(tick_at(&mut vcx, count - 1).top(), held, "the strip stayed");
+        view.update_in(&mut vcx, |v, window, cx| v.navigate(Nav::Top, window, cx));
+        advance(&mut vcx, spring::TIME_CAP);
+        let out = point(list.left() + px(STRIP_CLEAR + strip::STRIP_HOLD_REACH + 1.0), list.top() + px(200.0));
         vcx.simulate_mouse_move(out, None, gpui::Modifiers::none());
         redraw(&mut vcx);
         assert_eq!(tick_at(&mut vcx, 30).top(), tick_y(30, overflow));
