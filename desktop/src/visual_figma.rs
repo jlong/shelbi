@@ -6133,10 +6133,11 @@ impl Run {
     /// has a `releases:` block over a repository tagged between the
     /// fixture's entries, so the strip draws a release tick between them.
     /// Each release between entries also heads them in the column, a
-    /// version header: a tag in the strip's release color (the release's
-    /// name in a shipping tag's outline, its point and hole on the left)
-    /// on the divider's rule, its day muted beside it; two releases share
-    /// one gap, so `changelog` shows a stacked pair.
+    /// version header: the divider's rule across the column, then a tag in
+    /// the strip's release color (the release's name in a shipping tag's
+    /// outline, its 45° point and hole on the left) with the day spelled
+    /// out and muted beside it; two releases share one gap, so `changelog`
+    /// shows a stacked pair under one rule.
     /// `state-changelog-strip` adds a long run of older entries, more
     /// ticks than the strip has room for, with a release every 5 of them,
     /// and reads partway down them, so the strip has slid up in step and a
