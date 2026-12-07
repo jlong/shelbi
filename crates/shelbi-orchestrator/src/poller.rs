@@ -902,12 +902,13 @@ enum IssueReconcileEvent {
         from: Column,
         to: Column,
     },
-    /// A github-authored issue was first seen (past the reconcile baseline)
-    /// already sitting in a non-`backlog` status — a card adopted onto the
-    /// board directly into an actionable lane. No prior column exists, so this
-    /// is a creation, not a move: it is emitted as a `column -> column` event
-    /// (`from == to`), mirroring `issue add` into an agent-owned status, so
-    /// downstream consumers (auto-dispatch keys off `to_category=ready`) see it.
+    /// A tracker issue Shelbi didn't create was first seen past the reconcile
+    /// baseline: a card adopted onto the board, in whatever status it was
+    /// filed. No prior column exists, so this is a creation, not a move: it is
+    /// emitted as a `column -> column` event (`from == to`), mirroring
+    /// `issue add`, so downstream consumers see it (auto-dispatch keys off
+    /// `to_category=ready`; a backlog card's digest carries the `zen_eligible`
+    /// a Zen orchestrator scans on).
     Adopted {
         id: String,
         workflow: String,
@@ -932,23 +933,20 @@ enum IssueReconcileEvent {
 ///   new column (a ready-marker handoff, an orchestrator `shelbi issue move`, a
 ///   dispatch — every hub-driven move appends its own transition), re-emitting
 ///   would double-count the one move, so the baseline advances silently instead.
-/// - **Upsert we have no prior column for, in a non-`backlog` status** → an
-///   `Adopted` creation event. A github-authored issue that materialized
-///   directly in an actionable lane (a `ready`-category `todo`, an `in_progress`
-///   / `review` / terminal status) never fired a move event, so the
-///   orchestrator's `to_category=`-keyed auto-dispatch never saw it and the card
-///   could sit idle indefinitely. Emit the same creation event `issue add` does
-///   for a card created directly into an agent-owned status (`from == to == the
-///   adopted status`, no fabricated source column) so the two paths behave
-///   identically — *unless* `recorded_target` proves the hub itself placed the
-///   card (its own `issue add` already emitted a creation event), in which case
-///   re-emitting would double-count it.
-/// - **Upsert we have no prior column for, in a `backlog` status** → record the
-///   baseline, emit nothing. Backlog is the triage inbox with no reaction rule;
-///   firing on every adopted backlog card would spam the log (and every poll
-///   re-sees the whole quiescent board on the github backend), so it stays quiet
-///   exactly as `issue add "title"` (the default) does. The card's *next* genuine
-///   move reconciles normally.
+/// - **Upsert we have no prior column for** → an `Adopted` creation event, in
+///   any status, `backlog` included. An issue filed on the tracker by someone
+///   else (a teammate, another agent) never fired a move event, so without it
+///   the orchestrator never hears of the card: one in an actionable lane (a
+///   `ready`-category `todo`, `in_progress` / `review` / terminal) would sit
+///   idle past `to_category=`-keyed auto-dispatch, and one in `backlog` would
+///   never prompt a Zen scan. Emit the same creation event `issue add` does
+///   (`from == to == the adopted status`, no fabricated source column) so the
+///   two paths behave identically — *unless* `recorded_target` proves the hub
+///   itself placed the card (its own `issue add` already emitted a creation
+///   event, in every status), in which case re-emitting would double-count it.
+///   This fires once per card: the seed records every card already on the
+///   board, and a sighting records its column, so a later poll of the same
+///   card is an unchanged upsert.
 /// - **Upsert whose column is unchanged** (a body / priority edit) → record the
 ///   baseline, emit nothing.
 /// - **New comment** → a `Comment` event, always (plan D4).
@@ -990,14 +988,12 @@ fn plan_issue_reconcile(
                             to: to.clone(),
                         });
                     }
-                } else if to.category() != StatusCategory::Backlog
-                    && recorded_target(&task.id).as_ref() != Some(&to)
-                {
-                    // First sighting of a card that materialized directly in an
-                    // actionable (non-backlog) status: an adoption. Emit a
-                    // creation event so auto-dispatch (keyed on `to_category=`)
-                    // sees it, unless the hub's own `issue add` already emitted
-                    // one (recorded_target already lands it at `to`).
+                } else if recorded_target(&task.id).as_ref() != Some(&to) {
+                    // First sighting of a card filed outside Shelbi: an
+                    // adoption. Emit a creation event so the orchestrator hears
+                    // of it (auto-dispatch keys on `to_category=`, a Zen scan on
+                    // the digest after it), unless the hub's own `issue add`
+                    // already emitted one (recorded_target lands it at `to`).
                     out.push(IssueReconcileEvent::Adopted {
                         id: task.id.clone(),
                         workflow: task
@@ -1019,6 +1015,27 @@ fn plan_issue_reconcile(
         }
     }
     out
+}
+
+/// Publish a card the reconcile pass is about to report as adopted into the
+/// board index, the write-through a mutation does. The daemon's board refresh
+/// runs on its own cadence and may not have read the new card yet, and both the
+/// adoption line's `owner=` and the digest after it (`zen_eligible`, what makes
+/// a Zen orchestrator scan a new backlog card) read the index. A card in a
+/// terminal status stays out: the index holds the open board only. Best-effort:
+/// a failed patch leaves the next board refresh to add the card.
+fn publish_adopted_issue(project: &str, issue: &shelbi_state::IssueFile) {
+    let column = &issue.task.column;
+    let category = shelbi_state::load_project_statuses(project)
+        .ok()
+        .and_then(|statuses| statuses.get(column.as_str()).map(|s| s.category))
+        .unwrap_or_else(|| column.category());
+    if matches!(category, StatusCategory::Done | StatusCategory::Archived) {
+        return;
+    }
+    if let Err(e) = shelbi_state::patch_board_index_issue(project, issue) {
+        tracing::debug!(project = %project, task = %issue.task.id, error = %e, "issue-reconcile: publishing an adopted card failed");
+    }
 }
 
 /// Snapshot the board's current columns + high-water `updated_at` as the
@@ -1095,10 +1112,9 @@ fn emit_issue_reconcile_event(project: &str, ev: IssueReconcileEvent) {
         } => {
             // A creation, not a move: emit `column -> column` so the line reports
             // the card came into existence in that status (no fabricated source),
-            // mirroring `issue add` into an agent-owned status. `append_task_event`
-            // resolves `to_category=` through the project's statuses catalog, so a
-            // custom status's real category rides the line even though the
-            // emit-vs-skip decision above uses the stock-id fallback.
+            // mirroring `issue add`. `append_task_event` resolves `to_category=`
+            // through the project's statuses catalog, so a custom status's real
+            // category rides the line.
             if let Err(e) = append_task_event(
                 project,
                 &id,
@@ -1255,9 +1271,25 @@ fn maybe_reconcile_issues(
             } else {
                 HashMap::new()
             };
+            // The cards this delta shows for the first time: the ones the plan
+            // can adopt, kept to publish before their adoption line is written.
+            let first_seen: HashMap<String, shelbi_state::IssueFile> = changes
+                .iter()
+                .filter_map(|c| match c {
+                    IssueChange::Upserted(tf) if !schedule.seen_status.contains_key(&tf.task.id) => {
+                        Some((tf.task.id.clone(), (**tf).clone()))
+                    }
+                    _ => None,
+                })
+                .collect();
             for ev in
                 plan_issue_reconcile(changes, &mut schedule.seen_status, |id| recorded.get(id).cloned())
             {
+                if let IssueReconcileEvent::Adopted { id, .. } = &ev {
+                    if let Some(tf) = first_seen.get(id) {
+                        publish_adopted_issue(&project.name, tf);
+                    }
+                }
                 emit_issue_reconcile_event(&project.name, ev);
             }
             schedule.cursor = next_cursor;
@@ -14210,6 +14242,91 @@ transitions:
     }
 
     #[test]
+    fn a_backlog_issue_filed_in_linear_reaches_the_orchestrator_and_its_digest() {
+        // The SpriteMachine report: another agent filed issues on the tracker
+        // straight into backlog, and the orchestrator never heard of them. A
+        // reconcile sweep that first sees such a card writes an adoption line,
+        // the awareness delivery answers it with a digest, and that digest
+        // counts the card in `zen_eligible` so a Zen orchestrator scans it.
+        use shelbi_state::linear_client::{fixture, FakeLinear};
+        let _home = crate::test_lock::isolated_home();
+        shelbi_state::linear_store::clear_linear_caches_for_test();
+        let home = shelbi_state::shelbi_home().unwrap();
+        let work_dir = home.join("repo");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let mut project = local_project(&work_dir);
+        project.name = "lin".into();
+        project.orchestrator.awareness = AwarenessMode::Awareness;
+        let conn = shelbi_core::LinearConnection::for_team("ENG");
+        project.issue_tracker = shelbi_core::IssueTrackerConfig {
+            backend: IssueTrackerBackend::Linear,
+            linear: Some(conn.clone()),
+            ..Default::default()
+        };
+        shelbi_state::save_project(&project).unwrap();
+        std::fs::create_dir_all(shelbi_state::project_dir("lin").unwrap()).unwrap();
+
+        // The board the daemon last published: ENG-1 (todo) and ENG-2.
+        let fake = FakeLinear::new();
+        let _guard = fake.install();
+        let store = shelbi_state::raw_issue_store_for("lin").unwrap();
+        let read = store.refresh_board(None, &[]).unwrap();
+        let mut idx = shelbi_state::BoardIndex::fresh(read.board);
+        idx.repo = Some(shelbi_state::board_index::linear_board_repo(&conn));
+        idx.viewer_login = read.viewer_login;
+        shelbi_state::write_board_index("lin", &idx).unwrap();
+
+        // First sweep seeds the baseline; the first delivery tick seeds its cursor.
+        let mut schedule = IssueReconcileSchedule::default();
+        maybe_reconcile_issues(&project, &mut schedule, || true);
+        assert!(schedule.seeded);
+        let mut hb = HeartbeatSchedule::default();
+        let mut digest = AwarenessDigest::default();
+        delivery_tick(&project, &mut hb, &mut digest);
+        assert_eq!(crate::zen::mechanically_eligible(&project).unwrap().len(), 0);
+
+        // Someone files ENG-3 straight into Backlog, assigned to the key's owner.
+        // The board index hasn't been refreshed since.
+        let mut filed: serde_json::Value = serde_json::from_str(fixture("Issues").unwrap()).unwrap();
+        let mut eng3 = filed["data"]["issues"]["nodes"][0].clone();
+        eng3["id"] = serde_json::json!("issue-3");
+        eng3["identifier"] = serde_json::json!("ENG-3");
+        eng3["number"] = serde_json::json!(3);
+        eng3["title"] = serde_json::json!("Fix the hero image");
+        eng3["url"] = serde_json::json!("https://linear.app/acme/issue/ENG-3");
+        eng3["createdAt"] = serde_json::json!("2026-11-05T10:00:00.000Z");
+        eng3["updatedAt"] = serde_json::json!("2026-11-05T10:00:00.000Z");
+        eng3["state"] = serde_json::json!({ "id": "state-backlog", "name": "Backlog", "type": "backlog" });
+        filed["data"]["issues"]["nodes"].as_array_mut().unwrap().push(eng3);
+        fake.on("Issues", filed.to_string());
+        fake.on("IssueComments", r#"{"data":{"issue":{"comments":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}"#);
+        schedule.next_attempt = None;
+        maybe_reconcile_issues(&project, &mut schedule, || true);
+
+        let log = std::fs::read_to_string(shelbi_state::events_log_path().unwrap()).unwrap();
+        let task_lines: Vec<&str> = log.lines().filter(|l| l.contains(" task=")).collect();
+        assert_eq!(task_lines.len(), 1, "only the new card is reported:\n{log}");
+        let line = task_lines[0];
+        assert!(line.contains(" project=lin task=eng-3 "), "{line}");
+        assert!(line.contains(" backlog -> backlog reason=poller:issue-adopt "), "{line}");
+        assert!(line.contains(" from_category=backlog to_category=backlog"), "{line}");
+        assert!(line.ends_with(" owner=me"), "the key owner's issue: {line}");
+        assert!(shelbi_state::is_awareness_digest_trigger(line, "lin"), "{line}");
+
+        // The delivery answers with one digest that already counts the card.
+        delivery_tick(&project, &mut hb, &mut digest);
+        let lines = heartbeat_lines();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(" project=lin heartbeat zen_eligible=1 "), "{}", lines[0]);
+
+        // A later sweep that sees the same card again reports nothing more.
+        schedule.next_attempt = None;
+        maybe_reconcile_issues(&project, &mut schedule, || true);
+        let log = std::fs::read_to_string(shelbi_state::events_log_path().unwrap()).unwrap();
+        assert_eq!(log.lines().filter(|l| l.contains(" task=")).count(), 1, "{log}");
+    }
+
+    #[test]
     fn plan_issue_reconcile_maps_external_moves_reopens_and_relabels() {
         // Baseline: `a` in-progress, `b` in todo. Both then move on the tracker
         // itself — `a` is closed (→ done), `b` is relabeled to review.
@@ -14269,22 +14386,44 @@ transitions:
     }
 
     #[test]
-    fn plan_issue_reconcile_records_a_backlog_baseline_without_a_spurious_transition() {
-        // A backlog issue we have no prior column for (post-restart / newly
-        // appeared) is only recorded — backlog is the triage inbox with no
-        // reaction rule, so firing on it would spam the log — and its next
-        // genuine move reconciles normally.
-        let mut seen = HashMap::new();
+    fn plan_issue_reconcile_emits_an_adoption_for_a_new_card_in_backlog() {
+        // The bug: an issue filed on the tracker by someone else (another agent
+        // on GitHub, a teammate in Linear) straight into backlog was recorded as
+        // a baseline and emitted nothing, so the orchestrator never heard of it
+        // and a Zen orchestrator never scanned it. A first sighting past the
+        // baseline is genuinely new, so it surfaces as an `Adopted` creation
+        // event (`backlog -> backlog`), the same as an adoption into any lane.
+        let mut seen = HashMap::from([("seeded".to_string(), Column::backlog())]);
         let first = plan_issue_reconcile(vec![upsert(backlog_task("c"))], &mut seen, no_hub_moves);
-        assert!(first.is_empty());
+        assert_eq!(
+            first,
+            vec![IssueReconcileEvent::Adopted {
+                id: "c".into(),
+                workflow: DEFAULT_WORKFLOW_NAME.into(),
+                column: Column::backlog(),
+            }]
+        );
         assert_eq!(seen.get("c"), Some(&Column::backlog()));
 
-        // A same-column edit (body / priority bump, column unchanged) is likewise
-        // a no-op transition.
+        // Once only: re-seeing it unchanged (a body / priority edit, or a poll
+        // that returns the whole quiescent board) emits nothing.
         let noop = plan_issue_reconcile(vec![upsert(backlog_task("c"))], &mut seen, no_hub_moves);
         assert!(noop.is_empty());
 
-        // Now `c` actually moves → the transition surfaces.
+        // A card already on the board when the baseline was seeded is not new.
+        let seeded = plan_issue_reconcile(vec![upsert(backlog_task("seeded"))], &mut seen, no_hub_moves);
+        assert!(seeded.is_empty());
+
+        // The hub's own `issue add` into backlog wrote its creation line, so the
+        // event log records the card at backlog: not an adoption.
+        let recorded = HashMap::from([("mine".to_string(), Column::backlog())]);
+        let hub_added = plan_issue_reconcile(vec![upsert(backlog_task("mine"))], &mut seen, |id| {
+            recorded.get(id).cloned()
+        });
+        assert!(hub_added.is_empty(), "the hub's own backlog add must not double-emit");
+        assert_eq!(seen.get("mine"), Some(&Column::backlog()));
+
+        // The adopted card's next genuine move reconciles normally.
         let moved = plan_issue_reconcile(vec![upsert(done_task("c"))], &mut seen, no_hub_moves);
         assert_eq!(
             moved,
@@ -14324,7 +14463,7 @@ transitions:
 
     #[test]
     fn plan_issue_reconcile_emits_an_adoption_for_in_progress_review_and_terminal() {
-        // Adoption into any non-backlog lane emits one correctly-shaped event.
+        // Adoption into any other lane emits one correctly-shaped event.
         for task in [
             in_progress_task("p", "alpha"),
             review_task("v"),

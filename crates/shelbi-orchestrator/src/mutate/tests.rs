@@ -231,6 +231,7 @@ fn apply_add_lands_at_the_end_by_default_and_at_the_top_when_asked() {
             branch: None,
             top,
             tracked: None,
+            reason: None,
         }))
     };
 
@@ -436,7 +437,7 @@ fn is_stale_change_ignores_a_self_write_rev_bump_on_a_remote_board() {
 }
 
 #[test]
-fn apply_add_into_a_ready_status_wakes_the_orchestrator_but_backlog_stays_quiet() {
+fn apply_add_writes_a_creation_line_in_every_status_with_the_clients_reason() {
     let _g = crate::test_lock::acquire();
     let home = fresh_home();
     std::env::set_var("SHELBI_HOME", &home);
@@ -458,20 +459,29 @@ fn apply_add_into_a_ready_status_wakes_the_orchestrator_but_backlog_stays_quiet(
             branch: None,
             top: false,
             tracked: None,
+            reason: None,
         })),
         &mut sink,
         &mut recheck,
     )
     .unwrap();
-    assert!(events_log().contains("task=w"), "todo add must wake: {}", events_log());
+    let line = |id: &str| {
+        events_log()
+            .lines()
+            .find(|l| l.contains(&format!(" task={id} ")))
+            .map(str::to_string)
+            .unwrap_or_else(|| panic!("no creation line for {id}: {}", events_log()))
+    };
+    assert!(line("w").contains(" todo -> todo reason=user:cli:add "), "{}", line("w"));
 
-    // Into `backlog` (triage): no wake event.
-    let before = events_log();
+    // Into `backlog` from the app: a creation line too, which is what wakes a
+    // Zen scan and keeps the poller's reconcile from reporting the card again
+    // as an adoption. It carries the reason the client sent.
     apply(
         "p",
         "",
         &MutationKind::Add(Box::new(AddSpec {
-            title: "Quiet".into(),
+            title: "Triage me".into(),
             id: Some("q".into()),
             status: "backlog".into(),
             body: None,
@@ -481,15 +491,19 @@ fn apply_add_into_a_ready_status_wakes_the_orchestrator_but_backlog_stays_quiet(
             branch: None,
             top: false,
             tracked: None,
+            reason: Some("user:app:add".into()),
         })),
         &mut sink,
         &mut no_recheck(),
     )
     .unwrap();
-    assert!(
-        !events_log().replace(&before, "").contains("task=q"),
-        "backlog add must stay quiet: {}",
-        events_log()
+    let q = line("q");
+    assert!(q.contains(" backlog -> backlog reason=user:app:add "), "{q}");
+    assert!(q.contains(" from_category=backlog to_category=backlog"), "{q}");
+    assert_eq!(
+        shelbi_state::latest_task_transition_targets("p").unwrap().get("q"),
+        Some(&Column::backlog()),
+        "the poller's hub-vs-external check sees the add"
     );
     assert_eq!(shelbi_state::load_task("p", "q").unwrap().task.column, Column::backlog());
 
@@ -527,6 +541,7 @@ fn apply_add_top_into_a_non_default_status_lands_at_slot_zero() {
             branch: None,
             top: true,
             tracked: None,
+            reason: None,
         })),
         &mut sink,
         &mut no_recheck(),
@@ -1714,6 +1729,7 @@ fn add_spec(title: &str, id: Option<&str>, tracked: Option<bool>) -> MutationKin
         branch: None,
         top: false,
         tracked,
+        reason: None,
     }))
 }
 

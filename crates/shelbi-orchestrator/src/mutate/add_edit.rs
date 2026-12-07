@@ -18,6 +18,10 @@ use shelbi_proto::control::{AddSpec, EditSpec, SubOp};
 
 use super::{issue_store, load_issue, MutateError, OutputSink, Recheck};
 
+/// The `reason=` on an add's creation event when the request names none: the
+/// CLI's `shelbi issue add` (the desktop app and the TUI send `user:app:add`).
+const CLI_ADD_REASON: &str = "user:cli:add";
+
 /// Create a new issue. Returns the created id (for the change notification).
 pub(crate) fn add(
     project: &str,
@@ -100,25 +104,26 @@ pub(crate) fn add(
         }
     }
 
-    // Wake the orchestrator when a card is created directly into an agent-owned
-    // status (not the quiet backlog inbox). Best-effort — the card is already
-    // persisted, so a failed append only loses the wake signal.
-    if column.category() != StatusCategory::Backlog {
-        let project_yaml = shelbi_state::load_project(project).ok();
-        let workflow_name = project_yaml
-            .as_ref()
-            .map(|p| shelbi_state::resolve_task_workflow_name(p, &created).to_string())
-            .unwrap_or_else(|| created.workflow_or_default().to_string());
-        if let Err(e) = shelbi_state::append_task_event(
-            project,
-            &created.id,
-            &workflow_name,
-            column.clone(),
-            column.clone(),
-            "user:cli:add",
-        ) {
-            sink.warn(&format!("warning: append_task_event failed: {e}"));
-        }
+    // Record the creation as a `column -> column` line, whatever the status:
+    // into an agent-owned status it wakes the orchestrator to act on the card,
+    // and into `backlog` it is what makes a Zen orchestrator scan it (the
+    // awareness digest that follows carries the new `zen_eligible`). It is also
+    // the record that keeps the poller's issue reconcile from reporting the
+    // same card again as a `poller:issue-adopt` first sighting. Best-effort:
+    // the card is already persisted, so a failed append only loses the wake.
+    let workflow_name = shelbi_state::load_project(project)
+        .ok()
+        .map(|p| shelbi_state::resolve_task_workflow_name(&p, &created).to_string())
+        .unwrap_or_else(|| created.workflow_or_default().to_string());
+    if let Err(e) = shelbi_state::append_task_event(
+        project,
+        &created.id,
+        &workflow_name,
+        column.clone(),
+        column.clone(),
+        spec.reason.as_deref().unwrap_or(CLI_ADD_REASON),
+    ) {
+        sink.warn(&format!("warning: append_task_event failed: {e}"));
     }
 
     // An add lands at the end of its status's queue; `top` moves it to the
