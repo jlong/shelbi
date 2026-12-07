@@ -233,11 +233,7 @@ fn command(binary: &Path, env: Option<&BTreeMap<String, String>>, dir: &Path) ->
             cmd.env(k, v);
         }
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    shelbi_core::platform::new_process_group(&mut cmd);
     cmd
 }
 

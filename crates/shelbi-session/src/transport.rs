@@ -18,7 +18,7 @@
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
+use shelbi_core::platform::ipc::UnixStream;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -608,8 +608,17 @@ pub fn info_data(shared: &Shared) -> InfoData {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::io::AsRawFd;
     use std::time::{Duration, Instant};
+
+    #[cfg(unix)]
+    const SEND_BUFFER: libc::c_int = libc::SO_SNDBUF;
+    #[cfg(unix)]
+    const RECV_BUFFER: libc::c_int = libc::SO_RCVBUF;
+    // Unused on Windows (see the no-op `shrink_buffer` below).
+    #[cfg(windows)]
+    const SEND_BUFFER: i32 = 0;
+    #[cfg(windows)]
+    const RECV_BUFFER: i32 = 0;
 
     /// Join `handle` within `timeout`, returning whether it finished. The join
     /// runs on a helper thread so a writer that never winds down leaks that
@@ -626,7 +635,15 @@ mod tests {
     /// Shrink a socket's send/receive buffers so a modest queue is guaranteed to
     /// fill them — making "the write blocks" deterministic regardless of the
     /// platform's (auto-tuned, sometimes multi-MB) default buffer size.
+    #[cfg(windows)]
+    fn shrink_buffer(_stream: &UnixStream, _opt: i32) {
+        // Windows' AF_UNIX buffers are small and fixed (no auto-tuning), so the
+        // 1 MiB queued below fills them without shrinking.
+    }
+
+    #[cfg(unix)]
     fn shrink_buffer(stream: &UnixStream, opt: libc::c_int) {
+        use std::os::unix::io::AsRawFd;
         let size: libc::c_int = 1024;
         unsafe {
             libc::setsockopt(
@@ -650,8 +667,8 @@ mod tests {
         let (session_side, client_side) = UnixStream::pair().unwrap();
         // Tiny buffers on both ends so the queued frames below cannot be absorbed
         // without a reader: the write is forced to block on the silent peer.
-        shrink_buffer(&session_side, libc::SO_SNDBUF);
-        shrink_buffer(&client_side, libc::SO_RCVBUF);
+        shrink_buffer(&session_side, SEND_BUFFER);
+        shrink_buffer(&client_side, RECV_BUFFER);
         let ch = Arc::new(ClientChannel::new(1));
         ch.mark_attached(true);
 

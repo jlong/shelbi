@@ -1985,7 +1985,15 @@ impl RunnerKind {
     /// a grep-guard test keeps the comparison from spreading back out across
     /// the workspace.
     pub fn from_command(command: &str) -> Self {
-        match Path::new(command).file_name().and_then(|s| s.to_str()) {
+        let path = Path::new(command);
+        // On Windows the agent CLIs install as `claude.exe` or npm's
+        // `claude.cmd` shim, so a launcher extension is looked through.
+        let is_launcher_ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| ["exe", "cmd", "bat"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+        let name = if cfg!(windows) && is_launcher_ext { path.file_stem() } else { path.file_name() };
+        match name.and_then(|s| s.to_str()) {
             Some("claude") => RunnerKind::Claude,
             Some("codex") => RunnerKind::Codex,
             Some("opencode") => RunnerKind::OpenCode,

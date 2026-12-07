@@ -1550,10 +1550,13 @@ mod tests {
     #[test]
     fn unknown_runners_poll_for_messages() {
         assert!(polls_for_messages(&runner("aider")));
-        // No `.exe` special-casing: a Windows-style basename isn't "claude",
-        // so it classifies as a polling runner — consistent with how
-        // `with_permission_mode` keys off the exact basename.
-        assert!(polls_for_messages(&runner("claude.exe")));
+        assert!(polls_for_messages(&runner("aider.exe")));
+        // A name that merely contains a known runner's isn't that runner.
+        assert!(polls_for_messages(&runner("claude-wrapper")));
+        // `claude.exe` is Claude only where an extension names an executable:
+        // `RunnerKind::from_command` sees through `.exe` on Windows alone, so
+        // elsewhere the basename isn't "claude" and it polls.
+        assert_eq!(polls_for_messages(&runner("claude.exe")), !cfg!(windows));
     }
 
     #[test]
@@ -2284,7 +2287,7 @@ mod tests {
         spec.command = "true".into();
         spec.integration = Some(RunnerKind::OpenCode);
         let line = format!("exec {}", launch_command(&spec));
-        let status = std::process::Command::new("sh")
+        let status = std::process::Command::new(shelbi_core::platform::posix_shell())
             .args(["-c", &line])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -2304,7 +2307,7 @@ mod tests {
         let line = opencode_launch_command_with(&spec, OpenCodeConfigSource::File("layer.json"))
             .replace(" --standalone", "");
         let run = |env: &[(&str, &str)]| {
-            let mut cmd = std::process::Command::new("sh");
+            let mut cmd = std::process::Command::new(shelbi_core::platform::posix_shell());
             cmd.args(["-c", &format!("exec {line}")]).current_dir(&dir);
             cmd.env_remove("OPENCODE_CONFIG_CONTENT").env_remove("SHELBI_OPENCODE_USER_CONFIG");
             cmd.envs(env.iter().copied());

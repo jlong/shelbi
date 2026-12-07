@@ -15,7 +15,7 @@
 //! spawned (or read from their own sandbox's pid file).
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
+use shelbi_core::platform::ipc::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -32,7 +32,7 @@ struct Root {
 
 impl Root {
     fn new(tag: &str) -> Self {
-        let path = PathBuf::from(format!("/tmp/shb-iso-{tag}-{}", std::process::id()));
+        let path = tmp_dir().join(format!("shb-iso-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(path.join("projects/p/tasks")).unwrap();
         std::fs::write(
@@ -52,11 +52,23 @@ impl Root {
     /// no hub-socket / control-socket / project env from the caller leaks in.
     fn cmd(&self) -> Command {
         let mut cmd = Command::new(BIN);
-        cmd.env_clear()
-            .env("HOME", std::env::var_os("HOME").unwrap_or_default())
+        cmd.env_clear();
+        #[cfg(unix)]
+        cmd.env("HOME", std::env::var_os("HOME").unwrap_or_default())
             .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("USER", std::env::var_os("USER").unwrap_or_default())
-            .env("SHELBI_ROOT", &self.path)
+            .env("USER", std::env::var_os("USER").unwrap_or_default());
+        // Windows can't run much without its own variables (Winsock needs
+        // `SystemRoot`), so keep those and the caller's PATH, and nothing of Shelbi's.
+        #[cfg(windows)]
+        for key in [
+            "SystemRoot", "SystemDrive", "windir", "ComSpec", "PATH", "PATHEXT", "USERPROFILE", "HOMEDRIVE",
+            "HOMEPATH", "USERNAME", "COMPUTERNAME", "TEMP", "TMP", "LOCALAPPDATA", "APPDATA",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        cmd.env("SHELBI_ROOT", &self.path)
             .env("SHELBI_NO_RETIRE_UNITS", "1")
             .env("SHELBI_YES", "0")
             .stdin(Stdio::null());
@@ -128,7 +140,7 @@ impl Drop for Root {
         // from this root's own pid file — never anything else.
         if let Some(pid) = self.recorded_pid() {
             if pid > 1 {
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+                let _ = shelbi_core::platform::send_signal(pid as u32, shelbi_core::platform::signal::SIGKILL);
             }
         }
         let _ = std::fs::remove_dir_all(&self.path);
@@ -149,7 +161,7 @@ fn wait_until(deadline: Duration, mut cond: impl FnMut() -> bool) -> bool {
 }
 
 fn alive(pid: i32) -> bool {
-    pid > 1 && unsafe { libc::kill(pid, 0) == 0 }
+    pid > 1 && shelbi_core::platform::pid_alive(pid as u32)
 }
 
 fn stdout(out: &Output) -> String {
@@ -162,7 +174,9 @@ fn stderr(out: &Output) -> String {
 
 /// Spawn a session named `name` under `root` running `sleep`, returning its dir.
 fn new_session(root: &Root, name: &str) -> PathBuf {
-    let out = root.run(&["session", "new", "--name", name, "--", "/bin/sleep", "300"]);
+    let sh = shelbi_core::platform::posix_shell();
+    let sh = sh.to_string_lossy();
+    let out = root.run(&["session", "new", "--name", name, "--", &sh, "-c", "exec sleep 300"]);
     assert!(out.status.success(), "session new failed: {}", stderr(&out));
     let sessions = root.path.join("sessions");
     let mut found = None;
@@ -225,7 +239,7 @@ fn session_answers_hello(dir: &Path) -> bool {
 fn reap_session(dir: &Path) {
     let pid = session_pid(dir);
     if pid > 1 {
-        unsafe { libc::kill(pid, libc::SIGKILL) };
+        let _ = shelbi_core::platform::send_signal(pid as u32, shelbi_core::platform::signal::SIGKILL);
     }
 }
 
@@ -257,7 +271,7 @@ fn sandboxed_daemon_stop_never_signals_another_roots_daemon() {
     // at the real hub) with the sandbox recording some other process: the
     // socket answers as the real daemon, the record disagrees, so stop refuses
     // and signals neither.
-    let mut decoy = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+    let mut decoy = shelbi_core::platform::sh_command("exec sleep 60").spawn().unwrap();
     std::fs::write(sandbox.path.join("shelbi.pid"), format!("{}\n", decoy.id())).unwrap();
     let out = sandbox
         .cmd()
@@ -292,7 +306,7 @@ fn daemon_sigterm_leaves_sessions_alive_and_a_fresh_daemon_finds_them() {
 
     // SIGTERM the daemon — the pid this root recorded, which is our child.
     assert_eq!(root.recorded_pid(), Some(daemon_pid));
-    unsafe { libc::kill(daemon_pid, libc::SIGTERM) };
+    let _ = shelbi_core::platform::send_signal(daemon_pid as u32, shelbi_core::platform::signal::SIGTERM);
     assert!(root.wait_daemon_exit(Duration::from_secs(15)), "daemon ignored SIGTERM");
 
     // The session outlived it: still running, still attachable, no exit record.
@@ -320,6 +334,8 @@ fn daemon_sigterm_leaves_sessions_alive_and_a_fresh_daemon_finds_them() {
     assert!(out.status.success(), "stop failed: {}", stderr(&out));
 }
 
+// Unix only: the sender is read from the signal's siginfo; Windows has no signals.
+#[cfg(unix)]
 #[test]
 fn a_signalled_session_records_the_signal_and_its_sender() {
     let root = Root::new("sender");
@@ -357,3 +373,6 @@ fn a_signalled_session_records_the_signal_and_its_sender() {
         "sender command not resolved: {rec}"
     );
 }
+
+mod common;
+use common::tmp_dir;

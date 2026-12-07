@@ -8,8 +8,6 @@
 //! a user takes. `SHELBI_HOME` is passed per-subprocess (never set on the test
 //! process), so these need no serial lock and never touch the real `~/.shelbi`.
 
-#![cfg(unix)]
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
@@ -62,6 +60,7 @@ fn session_subcommands_drive_a_real_session_end_to_end() {
 
     // new: spawn a detached session running a shell that prints a marker then
     // execs `cat` (a PTY echoes typed input, so `send` is observable).
+    let sh = shelbi_core::platform::posix_shell();
     let new = shelbi(
         home.path(),
         &[
@@ -78,7 +77,7 @@ fn session_subcommands_drive_a_real_session_end_to_end() {
             "--task",
             "t-7",
             "--",
-            "/bin/sh",
+            sh.to_str().unwrap(),
             "-c",
             "printf 'READYMARK\\n'; exec cat",
         ],

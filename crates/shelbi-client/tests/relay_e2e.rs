@@ -15,7 +15,6 @@
 
 use std::io::{Read, Write};
 use std::net::Shutdown;
-use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -24,6 +23,7 @@ use std::time::{Duration, Instant};
 
 use shelbi_client::relay::Keepalive;
 use shelbi_client::{Connection, RelayChannel, SessionEvent, SessionEvents, Transport};
+use shelbi_core::platform::{self, ipc::{UnixListener, UnixStream}};
 use shelbi_proto::{
     capability, decode_any, AnyFrame, Exited, Frame, Hello, Output, PROTOCOL_VERSION,
 };
@@ -59,6 +59,21 @@ fn wait_for<T>(timeout: Duration, mut f: impl FnMut() -> Option<T>) -> Option<T>
     }
 }
 
+/// A child argv running `script` under the POSIX shell (`/bin/sh`; Git for
+/// Windows' `sh.exe` on Windows).
+fn sh_c(script: &str) -> Vec<String> {
+    let sh = platform::posix_shell().to_string_lossy().into_owned();
+    vec![sh, "-c".to_string(), script.to_string()]
+}
+
+/// An idle child whose terminal echoes what is typed. On Unix the tty line
+/// discipline echoes for any child. A ConPTY console echoes only while a
+/// program is reading it, so on Windows the child has to read (`cat`).
+#[cfg(unix)]
+const ECHO_IDLE: &str = "exec sleep 30";
+#[cfg(windows)]
+const ECHO_IDLE: &str = "exec cat";
+
 /// A test home with one or more real sessions and the relay bridging them.
 struct Harness {
     _home: tempfile::TempDir,
@@ -81,7 +96,7 @@ impl Harness {
     }
 
     /// Start a real session and wait for its socket to appear.
-    fn start_session(&mut self, name: &str, cols: u16, rows: u16, argv: &[&str]) -> SessionPaths {
+    fn start_session(&mut self, name: &str, cols: u16, rows: u16, argv: Vec<String>) -> SessionPaths {
         let id = shelbi_session::layout::derive_id_now(name);
         let paths = SessionPaths::new(&self.sessions_root, &id);
         let args = RunArgs {
@@ -92,7 +107,7 @@ impl Harness {
             rows,
             task: None,
             raw_output_log: false,
-            child_argv: argv.iter().map(|s| s.to_string()).collect(),
+            child_argv: argv,
             // No daemon watchdog in-process: it loops reading the global
             // `$SHELBI_HOME` this harness mutates per test, which would be a
             // data race (see `RunArgs::manage_daemon`).
@@ -135,7 +150,7 @@ impl Drop for Harness {
             if let Ok(mut s) = UnixStream::connect(paths.sock()) {
                 let _ = s.write_all(
                     &Frame::Kill(shelbi_proto::Kill {
-                        signal: Some(libc::SIGKILL),
+                        signal: Some(platform::signal::SIGKILL),
                     })
                     .encode()
                     .unwrap(),
@@ -213,9 +228,9 @@ fn connect(channel: &RelayChannel, short_id: &str) -> (Connection, SessionEvents
 fn relay_lists_and_bridges_three_sessions_at_once() {
     let _g = serial();
     let mut h = Harness::new();
-    h.start_session("demo/ws/a", 80, 24, &["/bin/sh", "-c", "printf AAA; exec sleep 30"]);
-    h.start_session("demo/ws/b", 80, 24, &["/bin/sh", "-c", "printf BBB; exec sleep 30"]);
-    h.start_session("demo/ws/c", 80, 24, &["/bin/sh", "-c", "printf CCC; exec sleep 30"]);
+    h.start_session("demo/ws/a", 80, 24, sh_c("printf AAA; exec sleep 30"));
+    h.start_session("demo/ws/b", 80, 24, sh_c("printf BBB; exec sleep 30"));
+    h.start_session("demo/ws/c", 80, 24, sh_c("printf CCC; exec sleep 30"));
     let channel = h.start_relay();
 
     // Discovery enumerates all three sessions on the machine.
@@ -262,7 +277,7 @@ fn relay_connection_matches_the_local_api() {
         "demo/ws/api",
         90,
         30,
-        &["/bin/sh", "-c", "printf HELLOINFO; exec sleep 30"],
+        sh_c(&format!("printf HELLOINFO; {ECHO_IDLE}")),
     );
     let channel = h.start_relay();
     let short = channel.list_sessions().unwrap()[0].short_id.clone();
@@ -312,7 +327,7 @@ fn relay_connection_matches_the_local_api() {
     assert!(snap.text.contains("HELLOINFO"), "snapshot text: {:?}", snap.text);
 
     // kill → the frozen-core exited event is pushed.
-    conn.kill(Some(libc::SIGKILL)).unwrap();
+    conn.kill(Some(platform::signal::SIGKILL)).unwrap();
     let exited = recv_until(&events, DEADLINE, |ev| {
         matches!(ev, SessionEvent::Exited(_)).then_some(())
     });
@@ -323,7 +338,7 @@ fn relay_connection_matches_the_local_api() {
 fn relay_kill_mid_stream_resumes_by_sequence_number() {
     let _g = serial();
     let mut h = Harness::new();
-    h.start_session("demo/ws/resume", 80, 24, &["/bin/sh", "-c", "exec sleep 30"]);
+    h.start_session("demo/ws/resume", 80, 24, sh_c(ECHO_IDLE));
     let root = h.sessions_root.clone();
 
     // Relay #1, built with a handle we can sever to simulate the relay process
@@ -420,9 +435,9 @@ fn silent_channel_is_detected_as_unreachable_within_the_deadline() {
 fn slow_stream_does_not_stall_another_on_the_same_channel() {
     let _g = serial();
     let mut h = Harness::new();
-    let flood = ["/bin/sh", "-c", "while :; do printf 'flood-line-of-output\\n'; done"];
-    h.start_session("demo/ws/fast", 80, 24, &flood);
-    h.start_session("demo/ws/slow", 80, 24, &flood);
+    let flood = sh_c("while :; do printf 'flood-line-of-output\\n'; done");
+    h.start_session("demo/ws/fast", 80, 24, flood.clone());
+    h.start_session("demo/ws/slow", 80, 24, flood);
     let channel = h.start_relay();
 
     let listed = channel.list_sessions().unwrap();

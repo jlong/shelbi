@@ -115,15 +115,18 @@ fn project_of(session: &str) -> &str {
 /// pid ≤ 1 (self / init), so a malformed record can never signal the wrong
 /// process. Best-effort: a process already gone is fine.
 fn terminate_pid(pid: u32) {
-    let pid = pid as libc::pid_t;
-    if pid <= 1 {
+    use shelbi_core::platform::{self, signal};
+    if pid <= 1 || i32::try_from(pid).is_err() {
         return;
     }
-    // SAFETY: a bare `kill(2)` on a pid we recorded ourselves. SIGTERM lets the
-    // session shut down gracefully (reaping its child); we never SIGKILL it,
-    // which would orphan the child.
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
+    // SIGTERM lets the session shut down gracefully (reaping its child); we
+    // never SIGKILL it, which would orphan the child. Windows has no graceful
+    // signal: any signal terminates, so end the session's whole tree (its
+    // child included) rather than orphan the child.
+    if cfg!(windows) {
+        let _ = platform::signal_group(pid, signal::SIGTERM);
+    } else {
+        let _ = platform::send_signal(pid, signal::SIGTERM);
     }
 }
 
@@ -865,9 +868,9 @@ mod tests {
         refusing: bool,
     ) -> (
         shelbi_session::lock::SessionLock,
-        Option<std::os::unix::net::UnixListener>,
+        Option<shelbi_core::platform::ipc::UnixListener>,
     ) {
-        use std::os::unix::net::UnixListener;
+        use shelbi_core::platform::ipc::UnixListener;
         let dir = sessions.join(id);
         std::fs::create_dir_all(&dir).unwrap();
         let meta = shelbi_session::Meta {
@@ -1126,13 +1129,13 @@ claude --resume a7b448d4-e35d-4246-9870-953e5ab7a895
         let probers: Vec<std::fs::File> = ["53041a7ef1f428b0", "d70e097b571567c7"]
             .iter()
             .map(|id| {
-                use std::os::unix::io::AsRawFd;
+                use shelbi_core::platform::{try_lock_file, LockKind};
                 let f = std::fs::OpenOptions::new()
                     .read(true)
                     .write(true)
                     .open(sessions.join(id).join("lock"))
                     .unwrap();
-                assert_eq!(unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) }, 0);
+                assert!(try_lock_file(&f, LockKind::Shared).unwrap());
                 f
             })
             .collect();
@@ -1183,7 +1186,10 @@ claude --resume a7b448d4-e35d-4246-9870-953e5ab7a895
         let (_lock, _none) =
             write_session_dir(&sessions, id, "demo/review/r1/diff", "2026-01-01T00:00:00Z", true);
         let _ = std::fs::remove_file(sessions.join(id).join("sock"));
+        #[cfg(unix)]
         let mut starting = std::process::Command::new("sleep").arg("300").spawn().unwrap();
+        #[cfg(windows)]
+        let mut starting = shelbi_core::platform::sh_command("exec sleep 300").spawn().unwrap();
         let meta_path = sessions.join(id).join("meta.json");
         let mut meta: shelbi_session::Meta =
             serde_json::from_str(&std::fs::read_to_string(&meta_path).unwrap()).unwrap();
@@ -1195,10 +1201,14 @@ claude --resume a7b448d4-e35d-4246-9870-953e5ab7a895
             .unwrap();
 
         let status = starting.wait().unwrap();
+        #[cfg(unix)]
         assert_eq!(
             std::os::unix::process::ExitStatusExt::signal(&status),
-            Some(libc::SIGTERM),
+            Some(shelbi_core::platform::signal::SIGTERM),
         );
+        // Windows: terminated, so no clean exit.
+        #[cfg(windows)]
+        assert!(!status.success(), "{status:?}");
 
         match prev {
             Some(h) => std::env::set_var("SHELBI_HOME", h),
@@ -1242,7 +1252,7 @@ claude --resume a7b448d4-e35d-4246-9870-953e5ab7a895
             let sock = sock.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(200));
-                std::os::unix::net::UnixListener::bind(&sock).unwrap()
+                shelbi_core::platform::ipc::UnixListener::bind(&sock).unwrap()
             })
         };
         assert!(b.wait_bound(&Host::Local, &target, Duration::from_secs(10)).is_alive());
@@ -1412,7 +1422,7 @@ claude --resume a7b448d4-e35d-4246-9870-953e5ab7a895
             shelbi_session::lock::SessionLock::acquire(&wedged_dir.join("lock")).unwrap();
         // A bare listener: accepts connections, never sends a hello → Wedged.
         let _wlistener =
-            std::os::unix::net::UnixListener::bind(wedged_dir.join("sock")).unwrap();
+            shelbi_core::platform::ipc::UnixListener::bind(wedged_dir.join("sock")).unwrap();
 
         let mut streak = std::collections::HashMap::new();
         // First observation: streak = 1 < 2 → no reap yet.
@@ -1480,7 +1490,7 @@ claude --resume a7b448d4-e35d-4246-9870-953e5ab7a895
             // No daemon watchdog: it loops reading the global `$SHELBI_HOME` this
             // test mutates, which would be a data race (see `RunArgs::manage_daemon`).
             manage_daemon: false,
-            child_argv: vec!["/bin/sh".into(), "-c".into(), "exec sleep 60".into()],
+            child_argv: vec![crate::local_posix_sh().into(), "-c".into(), "exec sleep 60".into()],
         };
         let handle = std::thread::spawn(move || shelbi_session::run(args));
 
@@ -1488,7 +1498,7 @@ claude --resume a7b448d4-e35d-4246-9870-953e5ab7a895
         // earlier connect is refused).
         let sock = paths.sock();
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
-        while std::os::unix::net::UnixStream::connect(&sock).is_err() {
+        while shelbi_core::platform::ipc::UnixStream::connect(&sock).is_err() {
             assert!(std::time::Instant::now() < deadline, "session socket never accepted");
             std::thread::sleep(Duration::from_millis(10));
         }
@@ -1553,11 +1563,11 @@ claude --resume a7b448d4-e35d-4246-9870-953e5ab7a895
         );
 
         // Teardown: kill the session and join its thread.
-        if let Ok(mut s) = std::os::unix::net::UnixStream::connect(&sock) {
+        if let Ok(mut s) = shelbi_core::platform::ipc::UnixStream::connect(&sock) {
             use std::io::Write;
             let _ = s.write_all(
                 &shelbi_proto::Frame::Kill(shelbi_proto::Kill {
-                    signal: Some(libc::SIGKILL),
+                    signal: Some(shelbi_core::platform::signal::SIGKILL),
                 })
                 .encode()
                 .unwrap(),

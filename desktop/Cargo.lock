@@ -1289,6 +1289,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
+name = "crossterm"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8b9f2e4c67f833b660cdb0a3523065869fb35570177239812ed4c905aeff87b"
+dependencies = [
+ "bitflags 2.13.2",
+ "crossterm_winapi",
+ "derive_more",
+ "document-features",
+ "mio",
+ "parking_lot",
+ "rustix",
+ "signal-hook",
+ "signal-hook-mio",
+ "winapi",
+]
+
+[[package]]
+name = "crossterm_winapi"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "acdd7c62a3665c7f6830a51635d9ac9b23ed385797f70a83bb8bafe9c572ab2b"
+dependencies = [
+ "winapi",
+]
+
+[[package]]
 name = "crunchy"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6250,9 +6277,9 @@ dependencies = [
 name = "shelbi-client"
 version = "0.16.0"
 dependencies = [
- "libc",
  "serde",
  "serde_json",
+ "shelbi-core",
  "shelbi-proto",
  "shelbi-session",
  "thiserror 1.0.69",
@@ -6263,10 +6290,13 @@ name = "shelbi-core"
 version = "0.16.0"
 dependencies = [
  "chrono",
+ "dunce",
  "libc",
  "serde",
  "thiserror 1.0.69",
  "tracing",
+ "uds_windows",
+ "windows-sys 0.59.0",
  "yaml_serde",
 ]
 
@@ -6335,6 +6365,7 @@ version = "0.16.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "crossterm",
  "libc",
  "portable-pty",
  "regex",
@@ -6353,6 +6384,7 @@ dependencies = [
  "thiserror 1.0.69",
  "tracing",
  "tungstenite",
+ "windows-sys 0.59.0",
  "yaml_serde",
 ]
 
@@ -6387,6 +6419,7 @@ dependencies = [
  "shelbi-core",
  "shelbi-proto",
  "shelbi-state",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -6451,6 +6484,17 @@ checksum = "d881a16cf4426aa584979d30bd82cb33429027e42122b169753d6ef1085ed6e2"
 dependencies = [
  "libc",
  "signal-hook-registry",
+]
+
+[[package]]
+name = "signal-hook-mio"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b75a19a7a740b25bc7944bdee6172368f988763b744e3d4dfe753f6b4ece40cc"
+dependencies = [
+ "libc",
+ "mio",
+ "signal-hook",
 ]
 
 [[package]]
@@ -8459,6 +8503,15 @@ name = "windows-sys"
 version = "0.52.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "282be5f36a8ce781fad8c8ae18fa3f9beff57ec1b52cb3de0789201425d9a33d"
+dependencies = [
+ "windows-targets 0.52.6",
+]
+
+[[package]]
+name = "windows-sys"
+version = "0.59.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e38bc4d79ed67fd075bcc251a1c39b32a1776bbe92e5bef1f0bf1f8c531853b"
 dependencies = [
  "windows-targets 0.52.6",
 ]

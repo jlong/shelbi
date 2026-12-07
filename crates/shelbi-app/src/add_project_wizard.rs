@@ -1261,8 +1261,20 @@ impl Wizard {
 pub fn tilde(path: &Path, home: Option<&Path>) -> String {
     match home.and_then(|h| path.strip_prefix(h).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
-        Some(rest) => format!("~/{}", rest.display()),
+        Some(rest) => format!("~/{}", slashed(rest)),
         None => path.display().to_string(),
+    }
+}
+
+/// `path` shown with `/` separators: a path under `~/` (so it doesn't read
+/// `~/Projects\acme` on Windows) or one on a far, POSIX machine. Unix shows
+/// it as is.
+pub(crate) fn slashed(path: &Path) -> String {
+    let shown = path.display().to_string();
+    if cfg!(windows) {
+        shown.replace('\\', "/")
+    } else {
+        shown
     }
 }
 

@@ -33,7 +33,7 @@ struct Sandbox {
 impl Sandbox {
     fn new() -> Sandbox {
         let lock = crate::test_support::ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let home = tempfile::Builder::new().prefix("sl").tempdir_in("/tmp").unwrap().keep();
+        let home = tempfile::Builder::new().prefix("sl").tempdir_in(crate::test_support::short_tmp()).unwrap().keep();
         let vars = ["SHELBI_HOME", "SHELBI_HUB_SOCK", "SHELBI_CONTROL_SOCK"];
         let saved = vars.iter().map(|v| (*v, std::env::var_os(v))).collect();
         std::env::set_var("SHELBI_HOME", &home);

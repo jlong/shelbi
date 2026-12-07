@@ -102,9 +102,7 @@ fn moved_from_legacy(dir: &Path, legacy: &str, current: &str) -> PathBuf {
         return new;
     }
     let moved = if old.join(".git").is_file() {
-        std::process::Command::new("git")
-            .arg("-C")
-            .arg(&old)
+        worktree_move_command(&old)
             .args(["worktree", "move"])
             .arg(&old)
             .arg(&new)
@@ -131,6 +129,33 @@ fn moved_from_legacy(dir: &Path, legacy: &str, current: &str) -> PathBuf {
             old
         }
     }
+}
+
+/// A `git` that can `worktree move` the linked worktree `old`: run from
+/// inside it on Unix. Windows can't rename a directory that is a process's
+/// cwd, so there git runs from `old`'s parent against the repository's common
+/// git dir instead.
+fn worktree_move_command(old: &Path) -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    #[cfg(windows)]
+    {
+        let common = std::process::Command::new("git")
+            .arg("-C")
+            .arg(old)
+            .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .envs(git_env())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+        if let (Some(common), Some(parent)) = (common, old.parent()) {
+            cmd.current_dir(parent).arg("--git-dir").arg(common);
+            return cmd;
+        }
+    }
+    cmd.arg("-C").arg(old);
+    cmd
 }
 
 /// The docs `project` has: its `docs:` block, else the default when its
@@ -880,7 +905,7 @@ mod tests {
     #[test]
     fn a_worktree_from_before_the_rename_moves_to_docs_with_its_work() {
         let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap();
+        let root = shelbi_core::platform::canonicalize(fixture.path()).unwrap();
         let gitconfig = root.join("gitconfig");
         std::fs::write(&gitconfig, "[user]\n\tname = T\n\temail = t@example.invalid\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n").unwrap();
         let env = vec![
@@ -903,7 +928,11 @@ mod tests {
         assert_eq!(dir, state.join("docs"));
         assert!(!legacy.exists());
         assert_eq!(std::fs::read_to_string(dir.join("Plan.md")).unwrap(), "# Plan\n\nNot committed yet.\n");
-        assert!(git(&env, &hub, &["worktree", "list"]).contains(dir.to_str().unwrap()), "git knows where it went");
+        // git prints Windows paths with `/`.
+        assert!(
+            git(&env, &hub, &["worktree", "list"]).contains(&dir.to_str().unwrap().replace('\\', "/")),
+            "git knows where it went"
+        );
         assert_eq!(git(&env, &dir, &["branch", "--show-current"]).trim(), "docs/planning");
         let file = moved_from_legacy(&state, LEGACY_CONFLICTS_FILE, "docs-conflicts.json");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
@@ -923,7 +952,7 @@ mod tests {
         let _home = crate::test_lock::isolated_home();
         let home = PathBuf::from(std::env::var_os("SHELBI_HOME").unwrap());
         let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap();
+        let root = shelbi_core::platform::canonicalize(fixture.path()).unwrap();
         let gitconfig = root.join("gitconfig");
         std::fs::write(
             &gitconfig,
@@ -1077,7 +1106,7 @@ mod tests {
 
         let _home = crate::test_lock::isolated_home();
         let fixture = tempfile::tempdir().unwrap();
-        let root = fixture.path().canonicalize().unwrap();
+        let root = shelbi_core::platform::canonicalize(fixture.path()).unwrap();
         let gitconfig = root.join("gitconfig");
         std::fs::write(
             &gitconfig,

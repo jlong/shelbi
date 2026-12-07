@@ -3750,7 +3750,7 @@ mod tests {
     fn serve_mismatched_daemon_once(socket: &std::path::Path) -> std::thread::JoinHandle<()> {
         use std::io::{Read, Write};
         use std::net::Shutdown;
-        use std::os::unix::net::UnixListener;
+        use shelbi_core::platform::ipc::UnixListener;
 
         let listener = UnixListener::bind(socket).unwrap();
         let hello = shelbi_state::DaemonHello::new("0.1.0").to_line();

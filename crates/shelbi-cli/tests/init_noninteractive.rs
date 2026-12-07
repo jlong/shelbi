@@ -1,3 +1,8 @@
+// Unix only: runs `shelbi init` under a PATH of `#!/bin/sh` tool stubs and a
+// symlinked `git`, and on a real PTY (openpty); Windows needs `.exe`/`.cmd`
+// stubs and a ConPTY for the same coverage.
+#![cfg(unix)]
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;

@@ -10,6 +10,7 @@
 //! `ensure_content_session_with` and the real binary. Each test has its own
 //! `SHELBI_HOME`, so nothing here can reach a hub's sessions.
 
+// Unix only: the diff and content sessions run `#!/bin/sh` stub tools.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};

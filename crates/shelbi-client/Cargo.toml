@@ -17,10 +17,15 @@ shelbi-session = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-# `gethostname` for a client's self-reported host (ClientInfo / detach reason).
-libc = { workspace = true }
+# `platform`: local sockets (`ipc`), the host name a client reports
+# (ClientInfo / detach reason), and the POSIX shell tests run children with.
+shelbi-core = { workspace = true }
 
 [dev-dependencies]
 shelbi-session = { workspace = true }
 tempfile = "3"
 anyhow = { workspace = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+# `protocol_e2e`'s leak check counts process handles (GetProcessHandleCount).
+windows-sys = { workspace = true }

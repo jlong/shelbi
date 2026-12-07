@@ -49,9 +49,7 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
 /// would hand the child *no* `PATH` and the agent (`claude`, `codex`, …) would
 /// fail to launch with `command not found`.
 pub fn login_shell_env() -> BTreeMap<String, String> {
-    let mut env = resolve_login_env(&CACHE, || {
-        capture_env_bounded(&login_shell(), CAPTURE_TIMEOUT)
-    });
+    let mut env = resolve_login_env(&CACHE, capture_platform_env);
     if let Some(extension) = PATH_EXTENSION.get() {
         extend_path(&mut env, &extension());
     }
@@ -125,7 +123,38 @@ where
     }
 }
 
+/// Capture this platform's notion of the user's environment.
+///
+/// Unix: the interactive login shell's `env` (see [`capture_env_bounded`]).
+///
+/// Windows has no login shell whose rc files build `PATH`: the environment is
+/// the launcher's, which Windows derives from the registry at logon. That is
+/// exactly [`fallback_env`], so it is returned as a successful capture.
+#[cfg(unix)]
+fn capture_platform_env() -> Option<BTreeMap<String, String>> {
+    capture_env_bounded(&login_shell(), CAPTURE_TIMEOUT)
+}
+
+#[cfg(windows)]
+fn capture_platform_env() -> Option<BTreeMap<String, String>> {
+    Some(fallback_env())
+}
+
+/// Windows names are case-insensitive and the block usually spells it `Path`.
+/// Every `PATH` edit here (and in its callers) looks it up as `PATH`, so file it
+/// under that one spelling; left as `Path`, an edit would add a second variable
+/// that a case-insensitive spawn then lets either one win.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalize_path_key(env: &mut BTreeMap<String, String>) {
+    let other = env.keys().find(|k| k.as_str() != "PATH" && k.eq_ignore_ascii_case("PATH")).cloned();
+    if let Some(key) = other {
+        let value = env.remove(&key).unwrap_or_default();
+        env.entry("PATH".to_string()).or_insert(value);
+    }
+}
+
 /// `$SHELL`, or `/bin/sh` when it is unset.
+#[cfg_attr(windows, allow(dead_code))]
 fn login_shell() -> String {
     std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string())
 }
@@ -137,8 +166,13 @@ fn login_shell() -> String {
 /// its environment carries at least `PATH`/`HOME`/`USER`/`SHELL`/`LANG` — enough
 /// for the spawned agent to find its binary. This is strictly better than the
 /// empty map a failed capture used to yield, which left a child with no `PATH`.
+/// On Windows its search path is filed as `PATH` ([`normalize_path_key`]).
 fn fallback_env() -> BTreeMap<String, String> {
-    std::env::vars().collect()
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut env: BTreeMap<String, String> = std::env::vars().collect();
+    #[cfg(windows)]
+    normalize_path_key(&mut env);
+    env
 }
 
 /// Run `shell -l -i -c env` with a hard deadline and parse its output.
@@ -186,8 +220,6 @@ pub fn capture_env_bounded(shell: &str, timeout: Duration) -> Option<BTreeMap<St
 /// `stdin`/`stderr` are forced to `/dev/null` (an interactive shell can't block
 /// on input, and rc/prompt noise never reaches us); stdout is captured.
 fn bounded_capture_stdout(mut cmd: Command, timeout: Duration) -> Option<String> {
-    use std::os::unix::process::CommandExt;
-
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -207,12 +239,18 @@ fn bounded_capture_stdout(mut cmd: Command, timeout: Duration) -> Option<String>
     // runs in the forked child before exec. A freshly forked child is never
     // already a process-group leader, so the call does not fail in practice (and
     // its result is ignored regardless).
+    #[cfg(unix)]
     unsafe {
+        use std::os::unix::process::CommandExt;
         cmd.pre_exec(|| {
             libc::setsid();
             Ok(())
         });
     }
+    // Windows has no controlling-terminal signals to dodge; the equivalent
+    // isolation is a new process group with no console window of its own.
+    #[cfg(windows)]
+    crate::platform::detach_command(&mut cmd);
     let mut child = cmd.spawn().ok()?;
 
     let mut stdout = child.stdout.take()?;
@@ -280,7 +318,30 @@ pub fn session_child_env() -> BTreeMap<String, String> {
     if let Some(exe) = current_shelbi_exe() {
         pin_shelbi_binary(&mut env, &exe);
     }
+    apply_path_prefix(&mut env);
     env
+}
+
+/// Directories a session child's `PATH` starts with, ahead of even the pinned
+/// `shelbi`, once installed ([`set_path_prefix`]).
+static PATH_PREFIX: OnceLock<fn() -> Vec<PathBuf>> = OnceLock::new();
+
+/// Have every [`session_child_env`] from now on put the directories `dirs`
+/// returns first on `PATH` (called each time). The `shelbi` binary installs one
+/// on Windows for its shims of POSIX tools Git Bash lacks (`nc -U`, which agent
+/// instructions and hooks use to reach the hub); this crate can't resolve
+/// Shelbi's home to write them itself. The first call wins.
+pub fn set_path_prefix(dirs: fn() -> Vec<PathBuf>) {
+    let _ = PATH_PREFIX.set(dirs);
+}
+
+fn apply_path_prefix(env: &mut BTreeMap<String, String>) {
+    if let Some(prefix) = PATH_PREFIX.get() {
+        for dir in prefix().iter().rev() {
+            let path = env.get("PATH").map(String::as_str).unwrap_or("");
+            env.insert("PATH".to_string(), prepend_path_entry(dir, path));
+        }
+    }
 }
 
 /// [`session_child_env`] for a session run by `exe`, a `shelbi` named
@@ -292,8 +353,9 @@ pub fn session_child_env() -> BTreeMap<String, String> {
 /// pinned as given.
 pub fn session_child_env_for(exe: &Path) -> BTreeMap<String, String> {
     let mut env = build_session_env(login_shell_env());
-    let exe = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    let exe = crate::platform::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
     pin_shelbi_binary(&mut env, &exe);
+    apply_path_prefix(&mut env);
     env
 }
 
@@ -312,8 +374,9 @@ pub fn current_shelbi_exe() -> Option<PathBuf> {
     // Canonicalize so the pinned dir and `SHELBI_BIN` name the real file (a
     // `~/bin/shelbi-next` wrapper execs the real binary, and `current_exe`
     // already reports the exec'd target), falling back to the raw path if the
-    // file can't be resolved (e.g. it was replaced out from under us).
-    Some(std::fs::canonicalize(&exe).unwrap_or(exe))
+    // file can't be resolved (e.g. it was replaced out from under us). Not std's
+    // canonicalize: its `\\?\` form on Windows is a path `sh` can't run.
+    Some(crate::platform::canonicalize(&exe).unwrap_or(exe))
 }
 
 /// Pin `exe` as *the* `shelbi` binary in `env`: put its parent directory first
@@ -328,6 +391,11 @@ pub fn current_shelbi_exe() -> Option<PathBuf> {
 /// already has the exe dir somewhere on `PATH`; this just moves it to the front
 /// without duplicating it.
 pub fn pin_shelbi_binary(env: &mut BTreeMap<String, String>, exe: &Path) {
+    // A raw `std::env::vars()` map on Windows usually spells it `Path`. Read
+    // as `PATH` only, it would look empty, and the pin would replace the
+    // whole search path with the exe's folder (losing `git`, `sh`, `claude`).
+    #[cfg(windows)]
+    normalize_path_key(env);
     env.insert(
         SHELBI_BIN_VAR.to_string(),
         exe.to_string_lossy().into_owned(),
@@ -343,17 +411,21 @@ pub fn pin_shelbi_binary(env: &mut BTreeMap<String, String>, exe: &Path) {
 /// directory appears exactly once). An empty/absent input `PATH` yields just
 /// `dir`.
 fn prepend_path_entry(dir: &Path, path: &str) -> String {
+    #[cfg(windows)]
+    const SEP: char = ';';
+    #[cfg(not(windows))]
+    const SEP: char = ':';
     let mut out = dir.to_string_lossy().into_owned();
     if path.is_empty() {
         return out;
     }
-    for entry in path.split(':') {
+    for entry in path.split(SEP) {
         // Skip a duplicate of the pinned dir; keep every other entry verbatim
         // (including an empty entry, which POSIX reads as the current dir).
         if Path::new(entry) == dir {
             continue;
         }
-        out.push(':');
+        out.push(SEP);
         out.push_str(entry);
     }
     out
@@ -433,9 +505,10 @@ mod tests {
 
     #[test]
     fn extend_path_appends_missing_dirs_once() {
-        let mut env = BTreeMap::from([("PATH".to_string(), "/usr/bin:/opt/x/bin".to_string())]);
+        let join = |dirs: &[&str]| std::env::join_paths(dirs).unwrap().into_string().unwrap();
+        let mut env = BTreeMap::from([("PATH".to_string(), join(&["/usr/bin", "/opt/x/bin"]))]);
         extend_path(&mut env, &[PathBuf::from("/opt/x/bin"), PathBuf::from("/opt/y/bin")]);
-        assert_eq!(env["PATH"], "/usr/bin:/opt/x/bin:/opt/y/bin");
+        assert_eq!(env["PATH"], join(&["/usr/bin", "/opt/x/bin", "/opt/y/bin"]));
         let mut empty = BTreeMap::new();
         extend_path(&mut empty, &[PathBuf::from("/opt/y/bin")]);
         assert_eq!(empty["PATH"], "/opt/y/bin");
@@ -513,7 +586,7 @@ mod tests {
 
     #[test]
     fn bounded_capture_returns_stdout_for_a_quick_command() {
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = Command::new(crate::platform::posix_shell());
         cmd.args(["-c", "echo PATH=/usr/bin:/bin"]);
         let out = bounded_capture_stdout(cmd, Duration::from_secs(5));
         assert_eq!(out.as_deref().map(str::trim), Some("PATH=/usr/bin:/bin"));
@@ -526,7 +599,7 @@ mod tests {
         // `Command::output()` would block on EOF for the full `sleep` here; the
         // bounded capture must return promptly instead (this is the exact
         // 35-minute CI-hang shape the timeout guards against).
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = Command::new(crate::platform::posix_shell());
         cmd.args(["-c", "echo X=1; sleep 120 &"]);
         let start = Instant::now();
         let out = bounded_capture_stdout(cmd, Duration::from_secs(2));
@@ -544,7 +617,7 @@ mod tests {
 
     #[test]
     fn bounded_capture_reports_failure_for_a_nonzero_exit() {
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = Command::new(crate::platform::posix_shell());
         cmd.args(["-c", "exit 3"]);
         assert_eq!(bounded_capture_stdout(cmd, Duration::from_secs(5)), None);
     }
@@ -619,18 +692,16 @@ mod tests {
     fn pin_puts_the_exe_dir_first_even_when_another_shelbi_is_ahead() {
         // The captured login PATH puts a *different* install's dir (holding its
         // own `shelbi`) first. After pinning, the running exe's dir must lead.
+        let join = |dirs: &[&str]| std::env::join_paths(dirs).unwrap().into_string().unwrap();
         let mut env = BTreeMap::new();
-        env.insert(
-            "PATH".to_string(),
-            "/Users/dev/bin:/usr/bin:/bin".to_string(),
-        );
+        env.insert("PATH".to_string(), join(&["/Users/dev/bin", "/usr/bin", "/bin"]));
         pin_shelbi_binary(&mut env, Path::new("/Users/dev/.shelbi-next/bin/shelbi"));
 
         let path = env.get("PATH").expect("PATH is set");
-        let first = path.split(':').next();
+        let first = std::env::split_paths(path).next();
         assert_eq!(
-            first,
-            Some("/Users/dev/.shelbi-next/bin"),
+            first.as_deref(),
+            Some(Path::new("/Users/dev/.shelbi-next/bin")),
             "the running exe's dir must be the first PATH entry, got {path:?}"
         );
     }
@@ -639,17 +710,39 @@ mod tests {
     fn pin_does_not_duplicate_the_exe_dir_already_on_path() {
         // The exe dir is already on PATH (single-install host): it must move to
         // the front and appear exactly once, not be duplicated.
+        let join = |dirs: &[&str]| std::env::join_paths(dirs).unwrap().into_string().unwrap();
         let mut env = BTreeMap::new();
-        env.insert(
-            "PATH".to_string(),
-            "/usr/bin:/Users/dev/bin:/bin".to_string(),
-        );
+        env.insert("PATH".to_string(), join(&["/usr/bin", "/Users/dev/bin", "/bin"]));
         pin_shelbi_binary(&mut env, Path::new("/Users/dev/bin/shelbi"));
 
         let path = env.get("PATH").expect("PATH is set");
-        assert_eq!(path, "/Users/dev/bin:/usr/bin:/bin");
-        let occurrences = path.split(':').filter(|e| *e == "/Users/dev/bin").count();
+        assert_eq!(*path, join(&["/Users/dev/bin", "/usr/bin", "/bin"]));
+        let occurrences = std::env::split_paths(path).filter(|e| e == Path::new("/Users/dev/bin")).count();
         assert_eq!(occurrences, 1, "exe dir must not be duplicated in {path:?}");
+    }
+
+    #[test]
+    fn a_path_spelled_otherwise_is_filed_as_path() {
+        let mut env = BTreeMap::new();
+        env.insert("Path".to_string(), "/usr/bin".to_string());
+        normalize_path_key(&mut env);
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert!(!env.contains_key("Path"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pin_keeps_a_path_the_windows_env_spells_path() {
+        // `std::env::vars()` on Windows usually yields `Path`. The pin must
+        // extend that search path, not replace it with the exe's folder alone.
+        let mut env = BTreeMap::new();
+        env.insert("Path".to_string(), r"C:\Program Files\Git\cmd;C:\Windows".to_string());
+        pin_shelbi_binary(&mut env, Path::new(r"C:\shelbi\target\debug\shelbi.exe"));
+        assert_eq!(
+            env.get("PATH").map(String::as_str),
+            Some(r"C:\shelbi\target\debug;C:\Program Files\Git\cmd;C:\Windows")
+        );
+        assert!(!env.contains_key("Path"));
     }
 
     #[test]

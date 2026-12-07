@@ -15,13 +15,13 @@
 //! its board/workspace twin.
 
 use std::io::{Read, Write};
-use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use shelbi_core::platform::ipc::UnixStream;
 use shelbi_state::{ChangeNotification, LayoutEvent};
 
 /// How long a connect attempt / idle read waits before the thread re-checks the

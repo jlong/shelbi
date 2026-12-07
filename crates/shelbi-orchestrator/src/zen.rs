@@ -3987,7 +3987,7 @@ esac
         shelbi_state::test_support::write_executable(&gh, script);
         std::fs::write(
             stub_home.join(".profile"),
-            format!("export PATH=\"{}:$PATH\"\n", bin.display()),
+            format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
         )
         .unwrap();
         log_file
@@ -4072,7 +4072,7 @@ esac
         shelbi_state::test_support::write_executable(&gh, script);
         std::fs::write(
             stub_home.join(".profile"),
-            format!("export PATH=\"{}:$PATH\"\n", bin.display()),
+            format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
         )
         .unwrap();
         log_file
@@ -4298,7 +4298,7 @@ esac
         shelbi_state::test_support::write_executable(&gh, script);
         std::fs::write(
             stub_home.join(".profile"),
-            format!("export PATH=\"{}:$PATH\"\n", bin.display()),
+            format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
         )
         .unwrap();
         (log_file, pr_base)
@@ -4496,7 +4496,7 @@ esac
         shelbi_state::test_support::write_executable(&gh, script);
         std::fs::write(
             stub_home.join(".profile"),
-            format!("export PATH=\"{}:$PATH\"\n", bin.display()),
+            format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
         )
         .unwrap();
         log_file
@@ -4587,7 +4587,7 @@ esac
         shelbi_state::test_support::write_executable(&gh, script);
         std::fs::write(
             stub_home.join(".profile"),
-            format!("export PATH=\"{}:$PATH\"\n", bin.display()),
+            format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
         )
         .unwrap();
         log_file
@@ -7029,7 +7029,7 @@ esac
         shelbi_state::test_support::write_executable(&gh, script);
         std::fs::write(
             stub_home.join(".profile"),
-            format!("export PATH=\"{}:$PATH\"\n", bin.display()),
+            format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
         )
         .unwrap();
         log_file
@@ -7205,7 +7205,7 @@ esac
         shelbi_state::test_support::write_executable(&gh, script);
         std::fs::write(
             stub_home.join(".profile"),
-            format!("export PATH=\"{}:$PATH\"\n", bin.display()),
+            format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
         )
         .unwrap();
         log_file
@@ -7691,7 +7691,7 @@ esac
             shelbi_state::test_support::write_executable(&gh, script);
             std::fs::write(
                 stub_home.join(".profile"),
-                format!("export PATH=\"{}:$PATH\"\n", bin.display()),
+                format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bin)),
             )
             .unwrap();
             log
@@ -9219,7 +9219,7 @@ fn deregister_probe_worktree(path: &std::path::Path) {
 /// Whether `path` is currently in the signal-cleanup registry. Membership of a
 /// single owned path is unaffected by other tests registering their own
 /// distinct paths, so this stays deterministic in the shared test binary.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn probe_worktree_registered(path: &std::path::Path) -> bool {
     ACTIVE_PROBE_WORKTREES
         .lock()
@@ -9270,23 +9270,11 @@ fn probe_worktree_owner_pid(dir_name: &str) -> Option<i32> {
 /// worktree name is always this host's `shelbi zen probe` process — it runs on
 /// the hub even when the worktree's anchor is a remote machine — so liveness is
 /// a local check regardless of where the worktree lives.
-#[cfg(unix)]
 fn probe_owner_is_alive(pid: i32) -> bool {
     if pid <= 0 {
         return false;
     }
-    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-    if rc == 0 {
-        return true;
-    }
-    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-}
-
-#[cfg(not(unix))]
-fn probe_owner_is_alive(_pid: i32) -> bool {
-    // Without a liveness primitive, treat every owner as alive so the sweep
-    // never removes a worktree it can't prove is stale.
-    true
+    shelbi_core::platform::pid_alive(pid as u32)
 }
 
 /// Remove `.shelbi-probe-*` worktrees under `repository_anchor` whose owning
@@ -12464,7 +12452,7 @@ mod probe_tests {
         let profile = tmp.path().join(".profile");
         std::fs::write(
             &profile,
-            format!("export PATH=\"{}:$PATH\"\n", bindir.display()),
+            format!("export PATH=\"{}:$PATH\"\n", crate::test_lock::sh_path(&bindir)),
         )
         .unwrap();
 
@@ -12708,7 +12696,7 @@ mod probe_tests {
                 home.path().join(".profile"),
                 format!(
                     "export PATH={}:$PATH\n",
-                    shelbi_agent::shell_escape(&bin.to_string_lossy())
+                    shelbi_agent::shell_escape(&crate::test_lock::sh_path(&bin))
                 ),
             )
             .unwrap();
@@ -15278,10 +15266,10 @@ cp "$BUN_INSTALL_CACHE_DIR/reviewed-package/module.js" node_modules/reviewed-pac
             .iter()
             .any(|argument| argument == "YARN_ENABLE_GLOBAL_CACHE=false"));
         assert!(yarn.iter().any(|argument| {
-            argument == "YARN_CACHE_FOLDER=/tmp/shelbi-probe/package/.yarn/cache"
+            *argument == format!("YARN_CACHE_FOLDER={}", package_root.join(".yarn/cache").to_string_lossy())
         }));
         assert!(yarn.iter().any(|argument| {
-            argument == "YARN_GLOBAL_FOLDER=/tmp/shelbi-node-cache/yarn-modern"
+            *argument == format!("YARN_GLOBAL_FOLDER={}", cache.join("yarn-modern").to_string_lossy())
         }));
 
         let yarn_classic = node_install_args(
@@ -15301,7 +15289,7 @@ cp "$BUN_INSTALL_CACHE_DIR/reviewed-package/module.js" node_modules/reviewed-pac
             .iter()
             .any(|argument| argument == "YARN_PLUGNPLAY_OVERRIDE=false"));
         assert!(yarn_classic.iter().any(|argument| {
-            argument == "YARN_CACHE_FOLDER=/tmp/shelbi-node-cache/yarn-classic"
+            *argument == format!("YARN_CACHE_FOLDER={}", cache.join("yarn-classic").to_string_lossy())
         }));
     }
 

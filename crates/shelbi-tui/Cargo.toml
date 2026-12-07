@@ -38,6 +38,10 @@ libc = { workspace = true }
 # the kitty graphics protocol (`kitty`).
 image = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+# `shell::stray_output` swaps the process's stderr handle (`SetStdHandle`).
+windows-sys = { workspace = true }
+
 [build-dependencies]
 # `build.rs` (`crates/shelbi-app/build_support/licenses.rs`) reads `cargo
 # metadata`'s JSON for Acknowledgements' crate list (already in the tree).

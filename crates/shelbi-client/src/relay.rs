@@ -951,7 +951,7 @@ fn open_session_stream(
     sessions_root: &Path,
 ) {
     let sock = sessions_root.join(short_id).join("sock");
-    let conn = match std::os::unix::net::UnixStream::connect(&sock) {
+    let conn = match crate::transport::connect_local(&sock) {
         Ok(c) => c,
         Err(e) => {
             let _ = send_out(
