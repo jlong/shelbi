@@ -473,6 +473,9 @@ impl AddProjectView {
         if chord.code != Key::Enter && chord.code != Key::Esc {
             self.keyboard = true;
         }
+        if chord.code == Key::Enter && self.wizard.screen() == Screen::Defaults {
+            self.commit_custom_model(cx);
+        }
         let action = self.wizard.handle_key(chord, in_text);
         self.act(action, window, cx);
         true
@@ -480,6 +483,9 @@ impl AddProjectView {
 
     /// A click (or Space) on `focus`.
     pub(crate) fn click(&mut self, focus: Focus, window: &mut Window, cx: &mut Context<Self>) {
+        if focus == Focus::Primary && self.wizard.screen() == Screen::Defaults {
+            self.commit_custom_model(cx);
+        }
         let action = self.wizard.activate(focus);
         self.act(action, window, cx);
     }
@@ -800,8 +806,16 @@ impl AddProjectView {
     /// A Default Harness row.
     fn select_runner(&mut self, kind: shelbi_core::RunnerKind, cx: &mut Context<Self>) {
         self.menu = None;
+        self.custom_model = None;
         self.wizard.select_runner(kind);
         cx.notify();
+    }
+
+    /// Commit any typed custom model into the wizard before advancing.
+    fn commit_custom_model(&mut self, cx: &mut Context<Self>) {
+        if let Some(custom) = self.custom_model.take() {
+            self.wizard.select_model(custom.value(cx).as_deref());
+        }
     }
 
     /// A Default model row.
@@ -815,6 +829,11 @@ impl AddProjectView {
     /// Default model ▸ Custom model…: type a name under the picker.
     pub fn open_custom_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        if let Some(custom) = &self.custom_model {
+            custom.input().update(cx, |s, cx| s.focus(window, cx));
+            cx.notify();
+            return;
+        }
         let current = self.wizard.picker().model().map(str::to_string);
         self.custom_model = Some(CustomModel::open(
             current.as_deref(),
@@ -2256,6 +2275,15 @@ mod tests {
             r.wizard(|w| w.picker().model().map(str::to_string)).as_deref(),
             Some("anthropic/claude-sonnet-5-5")
         );
+
+        // Clicking Continue while Custom model… holds a typed name commits it.
+        r.click("add-project-model");
+        r.click("add-project-model-custom");
+        let input = r.view.read_with(&r.cx, |v, _| v.custom_model_field()).expect("open");
+        r.cx.update(|window, cx| input.update(cx, |s, cx| s.set_value("claude-agent/opus".to_string(), window, cx)));
+        r.click("add-project-primary");
+        assert_eq!(r.wizard(|w| w.screen()), Screen::Issues);
+        assert_eq!(r.wizard(|w| w.picker().model().map(str::to_string)).as_deref(), Some("claude-agent/opus"));
         shelbi_app::opencode_models::set_for_this_thread(None);
     }
 

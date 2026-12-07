@@ -81,7 +81,7 @@ const HOOKS = ".shelbi/hooks";
 const STATE = ".shelbi/opencode";
 const LOCK = "plugin.lock";
 const BEACON = "plugin.alive";
-const PLUGIN_VERSION = 4;
+const PLUGIN_VERSION = 5;
 const HOOK_TIMEOUT_MS = 15000;
 const IDLE_DRAIN_MS = 5000;
 const INBOX = "inbox";
@@ -262,9 +262,42 @@ const beacon = (root) => {
   }
 };
 
+// Parse a Shelbi model string (`provider/model` or `provider/model#variant`,
+// allowing `/` inside the model id such as `lmstudio/qwen/qwen4-35b-a3b`) into
+// OpenCode's `Model.Ref` (`{ providerID, id, variant? }`).
+const parseModelRef = (raw) => {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  const hash = trimmed.indexOf("#");
+  const base = hash >= 0 ? trimmed.slice(0, hash) : trimmed;
+  const variant = hash >= 0 ? trimmed.slice(hash + 1).trim() : "";
+  const slash = base.indexOf("/");
+  if (slash <= 0 || slash >= base.length - 1) return null;
+  const ref = { providerID: base.slice(0, slash), id: base.slice(slash + 1) };
+  if (variant) ref.variant = variant;
+  return ref;
+};
+
+// The model Shelbi placed in OPENCODE_CONFIG_CONTENT (`agents.build.model`),
+// or null when Shelbi deferred to OpenCode's own default.
+const configuredModel = (env) => {
+  try {
+    const cfg = JSON.parse(env.OPENCODE_CONFIG_CONTENT || "");
+    return parseModelRef(cfg?.agents?.build?.model);
+  } catch {
+    return null;
+  }
+};
+
+const sameModelRef = (actual, target) =>
+  Boolean(actual && target) &&
+  actual.providerID === target.providerID &&
+  actual.id === target.id &&
+  (!target.variant || actual.variant === target.variant);
+
 // The orchestrator's half: board events in through the awareness contract.
 // See the header.
-const orchestrate = ({ api, own, root, title, applyTitle, isTitled, release }) => {
+const orchestrate = ({ api, own, root, title, applyTitle, isTitled, applyModel, existed, release }) => {
   const shelbi = process.env.SHELBI_BIN || "shelbi";
   const env = process.env;
 
@@ -431,14 +464,8 @@ const orchestrate = ({ api, own, root, title, applyTitle, isTitled, release }) =
   // A session that already exists is a resume (a reload, a restart), and the
   // hook then restates how events arrive.
   const startup = (async () => {
-    let resumed = false;
-    try {
-      resumed = Boolean(await api.session.get({ sessionID: own }));
-    } catch {
-      // Not created yet: a first start.
-    }
-    if (resumed) ensureStream();
-    return contextOf(await hook("session-start", { source: resumed ? "resume" : "startup" }));
+    if (existed) ensureStream();
+    return contextOf(await hook("session-start", { source: existed ? "resume" : "startup" }));
   })().catch(() => null);
   let startTaken = false;
 
@@ -473,6 +500,7 @@ const orchestrate = ({ api, own, root, title, applyTitle, isTitled, release }) =
     if (type === "session.created") {
       if (data.sessionID === own) {
         ensureStream();
+        await applyModel();
         await applyTitle();
       }
       return;
@@ -585,8 +613,70 @@ export default {
       }
     };
 
+    // Pin Shelbi's configured model on the session before the TUI submits
+    // `--prompt` or falls back to `model.json`'s last-used model. On a new
+    // session this pre-creates the session with `model` so the TUI opens in it
+    // instead of racing provider plugin loading; on a resumed session (such as
+    // an orchestrator restart after a model change) this switches it to the
+    // newly configured model. Once applied, subsequent manual model changes by
+    // the user in the TUI are left alone.
+    const targetModel = configuredModel(process.env);
+    let existed = false;
+    let existingSession = null;
+    try {
+      existingSession = await api.session.get({ sessionID: own });
+      existed = Boolean(existingSession);
+    } catch {
+      // Not created yet: a first start.
+    }
+    let modelApplied = !targetModel;
+    const applyModel = async () => {
+      if (modelApplied || !targetModel) return;
+      let currentSession = existingSession;
+      if (!existed && typeof api.session.create === "function") {
+        try {
+          currentSession = await api.session.create({
+            id: own,
+            ...(title ? { title } : {}),
+            agent: "build",
+            model: targetModel,
+          });
+          if (title && currentSession) titled = true;
+          if (sameModelRef(currentSession?.model, targetModel)) {
+            modelApplied = true;
+            return;
+          }
+        } catch {
+          // Fall through to switchModel in case the TUI created it first.
+        }
+      }
+      if (typeof api.session.switchModel === "function") {
+        if (sameModelRef(currentSession?.model, targetModel)) {
+          modelApplied = true;
+          return;
+        }
+        try {
+          await api.session.switchModel({ sessionID: own, model: targetModel });
+          modelApplied = true;
+        } catch {
+          // Session may not exist yet: `session.created` retries.
+        }
+      }
+    };
+    await applyModel();
+
     if (orchestrator) {
-      return orchestrate({ api, own, root, title, applyTitle, isTitled: () => titled, release });
+      return orchestrate({
+        api,
+        own,
+        root,
+        title,
+        applyTitle,
+        isTitled: () => titled,
+        applyModel,
+        existed,
+        release,
+      });
     }
 
     // Report the pane's state to the hub. Reports go out one at a time, in
@@ -837,7 +927,10 @@ export default {
       const data = event?.data ?? {};
       if (type === "session.created") {
         parents.set(data.sessionID, data.parentID ?? null);
-        if (data.sessionID === own) await applyTitle();
+        if (data.sessionID === own) {
+          await applyModel();
+          await applyTitle();
+        }
         return;
       }
       if (type === "session.renamed") {

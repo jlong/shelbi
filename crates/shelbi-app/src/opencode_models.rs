@@ -20,6 +20,7 @@
 //! If the server doesn't answer, `opencode models --standalone` gives the
 //! ids alone (no effort is offered then).
 
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -161,20 +162,28 @@ pub fn listed(models: &[(&str, &[&str])]) -> Catalog {
 // ---------------------------------------------------------------------------
 // The probe
 
+/// How often [`poll_models`] checks the private server.
+const POLL_STEP: Duration = Duration::from_millis(50);
+
+/// When `/api/plugin` isn't available, how long `/api/model` must stay
+/// unchanged before we assume async provider plugins have finished loading.
+const MODEL_STABLE_FOR: Duration = Duration::from_millis(300);
+
 /// Ask the installed OpenCode, within [`DEADLINE`].
 fn probe() -> Catalog {
-    let started = Instant::now();
-    let Some((binary, path_env)) = locate() else {
+    let Some((binary, env)) = locate() else {
         return Catalog::Unavailable;
     };
     let dir = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-    probe_with(&binary, path_env.as_deref(), &dir, started + DEADLINE)
+    let started = Instant::now();
+    probe_with(&binary, Some(&env), &dir, started + DEADLINE)
 }
 
 /// Ask `binary`, run in `dir`, by `deadline`: the server's models with
 /// their variants, else `opencode models`' ids.
-fn probe_with(binary: &Path, path_env: Option<&std::ffi::OsStr>, dir: &Path, deadline: Instant) -> Catalog {
-    let listed = serve_models(binary, path_env, dir, deadline).or_else(|| models_command(binary, path_env, dir, deadline));
+fn probe_with(binary: &Path, env: Option<&BTreeMap<String, String>>, dir: &Path, deadline: Instant) -> Catalog {
+    let listed = serve_models(binary, env, dir, deadline)
+        .or_else(|| models_command(binary, env, dir, Instant::now() + DEADLINE));
     match listed {
         Some(models) if !models.is_empty() => Catalog::Listed(sorted(models).into()),
         _ => Catalog::Unavailable,
@@ -188,8 +197,10 @@ fn sorted(mut models: Vec<OpenCodeModel>) -> Vec<OpenCodeModel> {
 }
 
 /// The `opencode` the requirements check finds (a located one, else the
-/// login `PATH`'s), when it's one Shelbi drives, and that `PATH` for it.
-fn locate() -> Option<(PathBuf, Option<std::ffi::OsString>)> {
+/// login `PATH`'s), when it's one Shelbi drives, and the login-shell
+/// environment for it (so providers configured via shell-exported API keys
+/// are visible even when launched from a GUI launcher).
+fn locate() -> Option<(PathBuf, BTreeMap<String, String>)> {
     use crate::prereqs::{resolve, Binary, Platform, Probe, SystemProbe};
     let probe = SystemProbe::login();
     let located = shelbi_state::tool_paths::located();
@@ -198,16 +209,29 @@ fn locate() -> Option<(PathBuf, Option<std::ffi::OsString>)> {
     if shelbi_core::opencode_version_supported(&version) == Some(false) {
         return None;
     }
-    Some((path, std::env::join_paths(probe.path_dirs()).ok()))
+    let mut env = BTreeMap::new();
+    for (k, v) in shelbi_core::login_shell_env() {
+        if std::env::var_os(&k).is_none() {
+            env.insert(k, v);
+        }
+    }
+    if let Ok(path_env) = std::env::join_paths(probe.path_dirs()) {
+        if let Some(s) = path_env.to_str() {
+            env.insert("PATH".to_string(), s.to_string());
+        }
+    }
+    Some((path, env))
 }
 
-/// A command for `binary` with the login `PATH`, autoupdate off, no input,
-/// in its own process group (so stopping it stops its children).
-fn command(binary: &Path, path_env: Option<&std::ffi::OsStr>, dir: &Path) -> Command {
+/// A command for `binary` with the login environment, autoupdate off, no
+/// input, in its own process group (so stopping it stops its children).
+fn command(binary: &Path, env: Option<&BTreeMap<String, String>>, dir: &Path) -> Command {
     let mut cmd = Command::new(binary);
     cmd.current_dir(dir).env("OPENCODE_DISABLE_AUTOUPDATE", "1").stdin(Stdio::null());
-    if let Some(path) = path_env {
-        cmd.env("PATH", path);
+    if let Some(env) = env {
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
     }
     #[cfg(unix)]
     {
@@ -238,9 +262,14 @@ fn stop(mut child: Child) {
 
 /// Start a private `opencode serve`, read its models with their variants,
 /// stop it. `None` when it doesn't answer by `deadline`.
-fn serve_models(binary: &Path, path_env: Option<&std::ffi::OsStr>, dir: &Path, deadline: Instant) -> Option<Vec<OpenCodeModel>> {
+fn serve_models(
+    binary: &Path,
+    env: Option<&BTreeMap<String, String>>,
+    dir: &Path,
+    deadline: Instant,
+) -> Option<Vec<OpenCodeModel>> {
     let password = one_off_password();
-    let mut cmd = command(binary, path_env, dir);
+    let mut cmd = command(binary, env, dir);
     cmd.args(["serve", "--hostname", "127.0.0.1", "--port", "0"])
         .env("OPENCODE_PASSWORD", &password)
         .stdout(Stdio::piped())
@@ -273,34 +302,111 @@ fn listening_addr(line: &str) -> Option<String> {
     addr.contains(':').then_some(addr)
 }
 
-/// `GET /api/model` until it lists something: the catalog loads after the
-/// server starts, so the first answer can be empty.
+/// Wait for OpenCode's provider plugins to settle, then read `GET /api/model`.
+///
+/// OpenCode's `/api/model` snapshot can precede initial plugin settlement:
+/// polling it immediately after startup can return only a partial built-in
+/// subset while plugins (such as `claude-agent`, `lmstudio`, `opencode`, and
+/// OAuth provider plugins) are still initializing. `/api/plugin` stays empty
+/// until initial plugin settlement finishes. When `/api/plugin` is unavailable,
+/// we fall back to waiting for `/api/model` to stabilize for [`MODEL_STABLE_FOR`].
 fn poll_models(addr: &str, password: &str, dir: &Path, deadline: Instant) -> Option<Vec<OpenCodeModel>> {
-    let path = format!("/api/model?location%5Bdirectory%5D={}", percent_encode(&dir.to_string_lossy()));
+    let query = format!("location%5Bdirectory%5D={}", percent_encode(&dir.to_string_lossy()));
+    let plugin_path = format!("/api/plugin?{query}");
+    let model_path = format!("/api/model?{query}");
     let auth = format!("Basic {}", base64(format!("opencode:{password}").as_bytes()));
+    let mut plugin_check = true;
+    let mut plugins_ready = false;
+    let mut stable: Option<(Vec<OpenCodeModel>, Instant)> = None;
+    let mut last_non_empty: Option<Vec<OpenCodeModel>> = None;
+
     loop {
-        if let Some(body) = http_get(addr, &path, &auth, deadline) {
-            match parse_model_list(&body) {
-                Some(models) if !models.is_empty() => return Some(models),
-                Some(_) => {}
-                // Not the shape Shelbi reads: ask `opencode models` instead.
-                None => return None,
+        if plugin_check && !plugins_ready {
+            match http_get_response(addr, &plugin_path, &auth, deadline) {
+                Some((200, body)) => match parse_plugins_settled(&body) {
+                    Some(true) => plugins_ready = true,
+                    Some(false) => {}
+                    None => plugin_check = false,
+                },
+                Some(_) => plugin_check = false,
+                None => {}
             }
         }
-        if Instant::now() + Duration::from_millis(100) >= deadline {
-            return None;
+
+        if plugins_ready || !plugin_check {
+            if let Some((status, body)) = http_get_response(addr, &model_path, &auth, deadline) {
+                if status == 200 {
+                    match parse_model_list(&body) {
+                        Some(models) if !models.is_empty() => {
+                            if plugins_ready {
+                                return Some(models);
+                            }
+                            let normalized = sorted(models.clone());
+                            match &stable {
+                                Some((prev, since)) if *prev == normalized && since.elapsed() >= MODEL_STABLE_FOR => {
+                                    return Some(models);
+                                }
+                                Some((prev, _)) if *prev == normalized => {}
+                                _ => stable = Some((normalized, Instant::now())),
+                            }
+                            last_non_empty = Some(models);
+                        }
+                        Some(_) => stable = None,
+                        // Not the shape Shelbi reads: ask `opencode models` instead.
+                        None => return None,
+                    }
+                } else if status == 404 {
+                    return None;
+                }
+            }
         }
-        std::thread::sleep(Duration::from_millis(100));
+
+        if Instant::now() + POLL_STEP >= deadline {
+            if plugin_check && !plugins_ready {
+                if let Some((200, body)) = http_get_response(addr, &model_path, &auth, deadline) {
+                    if let Some(models) = parse_model_list(&body) {
+                        if !models.is_empty() {
+                            return Some(models);
+                        }
+                    }
+                }
+            }
+            return last_non_empty;
+        }
+        std::thread::sleep(POLL_STEP);
     }
 }
 
+/// Whether `GET /api/plugin` reports that initial plugin settlement has
+/// completed (`{"data":[...]}` non-empty with every plugin settled). `None`
+/// when the body isn't that shape.
+fn parse_plugins_settled(body: &str) -> Option<bool> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let data = value.get("data")?.as_array()?;
+    if data.is_empty() {
+        return Some(false);
+    }
+    let settled = data.iter().all(|p| {
+        matches!(
+            p.pointer("/state/status").and_then(|s| s.as_str()),
+            None | Some("active" | "failed")
+        )
+    });
+    Some(settled)
+}
+
 /// `opencode models --standalone`'s ids, without variants.
-fn models_command(binary: &Path, path_env: Option<&std::ffi::OsStr>, dir: &Path, deadline: Instant) -> Option<Vec<OpenCodeModel>> {
+fn models_command(
+    binary: &Path,
+    env: Option<&BTreeMap<String, String>>,
+    dir: &Path,
+    deadline: Instant,
+) -> Option<Vec<OpenCodeModel>> {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
         return None;
     }
-    let mut cmd = command(binary, path_env, dir);
+    let mut cmd = command(binary, env, dir);
     cmd.args(["models", "--standalone"]).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = cmd.spawn().ok()?;
     let mut stdout = child.stdout.take()?;
@@ -339,8 +445,8 @@ pub fn parse_model_list(body: &str) -> Option<Vec<OpenCodeModel>> {
     )
 }
 
-/// One `GET` over HTTP/1.1 on loopback: the body of a 200, else `None`.
-fn http_get(addr: &str, path: &str, auth: &str, deadline: Instant) -> Option<String> {
+/// One `GET` over HTTP/1.1 on loopback: `(status, body)`.
+fn http_get_response(addr: &str, path: &str, auth: &str, deadline: Instant) -> Option<(u16, String)> {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
         return None;
@@ -355,20 +461,25 @@ fn http_get(addr: &str, path: &str, auth: &str, deadline: Instant) -> Option<Str
     stream.write_all(request.as_bytes()).ok()?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).ok()?;
-    http_body(&raw)
+    http_response(&raw)
 }
 
-/// The body of a raw HTTP/1.1 200 response (chunked or not).
-fn http_body(raw: &[u8]) -> Option<String> {
+/// The status code and body of a raw HTTP/1.1 response (chunked or not).
+fn http_response(raw: &[u8]) -> Option<(u16, String)> {
     let split = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
     let head = String::from_utf8_lossy(&raw[..split]).to_ascii_lowercase();
     let body = &raw[split + 4..];
-    if !head.lines().next()?.contains(" 200") {
-        return None;
-    }
+    let status: u16 = head.lines().next()?.split_whitespace().nth(1)?.parse().ok()?;
     let chunked = head.lines().any(|l| l.starts_with("transfer-encoding:") && l.contains("chunked"));
     let bytes = if chunked { dechunk(body)? } else { body.to_vec() };
-    String::from_utf8(bytes).ok()
+    Some((status, String::from_utf8(bytes).ok()?))
+}
+
+/// The body of a raw HTTP/1.1 200 response (chunked or not).
+#[cfg(test)]
+fn http_body(raw: &[u8]) -> Option<String> {
+    let (status, body) = http_response(raw)?;
+    (status == 200).then_some(body)
 }
 
 /// A chunked body's bytes.
@@ -484,6 +595,116 @@ mod tests {
         let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n";
         assert_eq!(http_body(chunked).as_deref(), Some("{\"a\":1}"));
         assert_eq!(http_body(b"HTTP/1.1 401 Unauthorized\r\n\r\nno"), None);
+        assert_eq!(http_response(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"), Some((404, String::new())));
+    }
+
+    #[test]
+    fn plugins_settled_distinguishes_empty_active_and_loading() {
+        assert_eq!(parse_plugins_settled(r#"{"data":[]}"#), Some(false));
+        assert_eq!(parse_plugins_settled(r#"{"data":[{"id":"a","state":{"status":"active"}}]}"#), Some(true));
+        assert_eq!(
+            parse_plugins_settled(r#"{"data":[{"id":"a","state":{"status":"active"}},{"id":"b","state":{"status":"failed"}}]}"#),
+            Some(true)
+        );
+        assert_eq!(parse_plugins_settled(r#"{"data":[{"id":"a","state":{"status":"loading"}}]}"#), Some(false));
+        assert_eq!(parse_plugins_settled("<html>"), None);
+    }
+
+    #[test]
+    fn poll_models_waits_for_plugin_settlement_before_taking_snapshot() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let plugin_polls = Arc::new(AtomicUsize::new(0));
+        let polls = plugin_polls.clone();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(6) {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("");
+                let (status, body) = if path.starts_with("/api/plugin") {
+                    let count = polls.fetch_add(1, Ordering::SeqCst);
+                    if count < 2 {
+                        ("200 OK", r#"{"data":[]}"#)
+                    } else {
+                        ("200 OK", r#"{"data":[{"id":"opencode.provider.claude-agent","state":{"status":"active"}}]}"#)
+                    }
+                } else if path.starts_with("/api/model") {
+                    if polls.load(Ordering::SeqCst) < 3 {
+                        ("200 OK", r#"{"data":[{"providerID":"openai","id":"partial","enabled":true,"variants":[]}]}"#)
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"data":[
+                                {"providerID":"claude-agent","id":"opus","enabled":true,"variants":[{"id":"high"}]},
+                                {"providerID":"lmstudio","id":"local","enabled":true,"variants":[]}
+                            ]}"#,
+                        )
+                    }
+                } else {
+                    ("404 Not Found", "")
+                };
+                let resp = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes());
+                if path.starts_with("/api/model") && polls.load(Ordering::SeqCst) >= 3 {
+                    break;
+                }
+            }
+        });
+
+        let models = poll_models(&addr, "pw", Path::new("/tmp"), Instant::now() + Duration::from_secs(3)).unwrap();
+        let _ = server.join();
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["claude-agent/opus", "lmstudio/local"]);
+    }
+
+    #[test]
+    fn poll_models_falls_back_to_stability_when_plugin_endpoint_is_absent() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let model_polls = Arc::new(AtomicUsize::new(0));
+        let polls = model_polls.clone();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(30) {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("");
+                let (status, body) = if path.starts_with("/api/plugin") {
+                    ("404 Not Found", "")
+                } else if path.starts_with("/api/model") {
+                    let count = polls.fetch_add(1, Ordering::SeqCst);
+                    if count == 0 {
+                        ("200 OK", r#"{"data":[{"providerID":"openai","id":"partial","enabled":true,"variants":[]}]}"#)
+                    } else {
+                        (
+                            "200 OK",
+                            r#"{"data":[
+                                {"providerID":"claude-agent","id":"opus","enabled":true,"variants":[]},
+                                {"providerID":"openai","id":"full","enabled":true,"variants":[]}
+                            ]}"#,
+                        )
+                    }
+                } else {
+                    ("404 Not Found", "")
+                };
+                let resp = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let models = poll_models(&addr, "pw", Path::new("/tmp"), Instant::now() + Duration::from_secs(3)).unwrap();
+        drop(server);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["claude-agent/opus", "openai/full"]);
     }
 
     #[test]

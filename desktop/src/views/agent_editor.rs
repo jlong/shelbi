@@ -172,8 +172,9 @@ struct Picker {
 }
 
 /// What `menu`'s Select should show for `state`, and what each of its
-/// options does.
-fn picker_spec(state: &AgentEditorState, menu: Menu) -> (PickerSpec, Vec<Option<Change>>) {
+/// options does. `custom_open` keeps "Custom model…" selected while the
+/// custom model input is open.
+fn picker_spec(state: &AgentEditorState, menu: Menu, custom_open: bool) -> (PickerSpec, Vec<Option<Change>>) {
     let agent = state.agent();
     let blocked = state.options_blocked();
     let (choices, fallback, custom, blocked, tooltip): (Vec<Choice>, String, bool, Option<String>, Option<&str>) =
@@ -189,7 +190,11 @@ fn picker_spec(state: &AgentEditorState, menu: Menu) -> (PickerSpec, Vec<Option<
             Menu::Effort => (state.effort_choices(), RUNNER_DEFAULT.to_string(), false, blocked, Some("Reasoning effort")),
             Menu::Permissions | Menu::More => (state.permission_choices(), PROJECT_SETTINGS.to_string(), false, None, None),
         };
-    let selected = choices.iter().position(|c| c.current);
+    let selected = if custom && custom_open {
+        Some(choices.len())
+    } else {
+        choices.iter().position(|c| c.current)
+    };
     let mut actions: Vec<Option<Change>> = choices.iter().map(|c| Some(c.change.clone())).collect();
     if custom {
         actions.push(None);
@@ -380,6 +385,7 @@ impl AgentEditor {
         self.state = Some(state);
         self.menu = None;
         self.skill_form = None;
+        self.custom_model = None;
         self.sync(true, window, cx);
     }
 
@@ -410,10 +416,22 @@ impl AgentEditor {
     /// What the text fields hold, as changes (Save applies those that
     /// differ from the draft).
     fn texts(&self, cx: &App) -> Vec<Change> {
-        vec![
+        let mut out = vec![
             Change::Description(self.description.read(cx).value().to_string()),
             Change::Instructions(self.instructions.read(cx).value().to_string()),
-        ]
+        ];
+        if let Some(custom) = &self.custom_model {
+            out.push(Change::Model(custom.value(cx)));
+        }
+        out
+    }
+
+    /// Whether the open Custom model field holds a model different from the draft.
+    fn custom_model_dirty(&self, cx: &App) -> bool {
+        let (Some(custom), Some(state)) = (&self.custom_model, self.state.as_ref()) else {
+            return false;
+        };
+        state.differs(&Change::Model(custom.value(cx)))
     }
 
     /// A text field changed: make each text change that differs from the
@@ -435,6 +453,9 @@ impl AgentEditor {
     fn change(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) -> bool {
         self.menu = None;
         let reset = change == Change::Reset;
+        if matches!(change, Change::Reset | Change::PreferredRunner(_) | Change::Model(_)) {
+            self.custom_model = None;
+        }
         let made = self.state.as_mut().is_some_and(|s| s.change(change));
         if reset && made {
             self.sync(true, window, cx);
@@ -469,8 +490,9 @@ impl AgentEditor {
         let Some(state) = self.state.as_ref() else {
             return;
         };
+        let custom_open = self.custom_model.is_some();
         for (menu, picker) in PICKERS.into_iter().zip(self.pickers.iter_mut()) {
-            let (spec, actions) = picker_spec(state, menu);
+            let (spec, actions) = picker_spec(state, menu, menu == Menu::Model && custom_open);
             picker.actions = actions;
             if picker.shown.as_ref() == Some(&spec) {
                 continue;
@@ -536,6 +558,11 @@ impl AgentEditor {
     /// the model set now.
     pub fn open_custom_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        if let Some(custom) = &self.custom_model {
+            custom.input().update(cx, |s, cx| s.focus(window, cx));
+            cx.notify();
+            return;
+        }
         let current = self.state.as_ref().and_then(|s| s.model()).map(str::to_string);
         self.custom_model = Some(CustomModel::open(
             current.as_deref(),
@@ -637,6 +664,7 @@ impl AgentEditor {
             cx.notify();
             return;
         };
+        self.custom_model = None;
         let store = self.handle.clone();
         let save = cx.background_executor().spawn(async move { run_save(job, &store) });
         cx.spawn_in(window, async move |this, cx| {
@@ -664,6 +692,7 @@ impl AgentEditor {
     pub fn discard(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         self.skill_form = None;
+        self.custom_model = None;
         let reload = self.state.as_mut().is_some_and(AgentEditorState::discard);
         self.sync(true, window, cx);
         if reload && !cfg!(test) {
@@ -773,6 +802,14 @@ impl AgentEditor {
     /// Leave for `then`, or put the prompt up first.
     fn leave(&mut self, then: Leave, window: Option<&mut Window>, cx: &mut Context<Self>) {
         self.menu = None;
+        if let Some(custom) = &self.custom_model {
+            let change = Change::Model(custom.value(cx));
+            if let Some(state) = self.state.as_mut() {
+                if state.differs(&change) {
+                    state.change(change);
+                }
+            }
+        }
         let go = match self.state.as_mut() {
             Some(state) => state.leave(then),
             None => Some(then),
@@ -948,6 +985,17 @@ impl AgentEditor {
             choices.iter().position(|c| c.key == key).unwrap_or_else(|| panic!("{key} is one of {menu:?}'s choices"))
         };
         format!("{}-option-{ix}", menu.id())
+    }
+
+    /// The label currently selected in `menu`'s Select trigger.
+    pub fn picker_selected_label(&self, menu: Menu) -> Option<String> {
+        let slot = menu.slot()?;
+        let spec = self.pickers[slot].shown.as_ref()?;
+        match spec.selected {
+            Some(ix) if spec.custom && ix == spec.labels.len() => Some(CUSTOM_MODEL.to_string()),
+            Some(ix) => spec.labels.get(ix).cloned(),
+            None => spec.value.clone(),
+        }
     }
 }
 
@@ -1214,7 +1262,7 @@ impl AgentEditor {
     fn render_titlebar(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
         let state = self.state.as_ref();
         let name = state.map(|s| s.name().to_string()).unwrap_or_default();
-        let dirty = state.is_some_and(AgentEditorState::is_dirty);
+        let dirty = state.is_some_and(AgentEditorState::is_dirty) || self.custom_model_dirty(cx);
         let busy = state.is_some_and(AgentEditorState::busy);
         let badge = state.and_then(AgentEditorState::badge).map(|label| {
             div()
@@ -1757,6 +1805,7 @@ impl AgentEditor {
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 let then = this.state.as_mut().and_then(AgentEditorState::discard_and_leave);
                 this.skill_form = None;
+                this.custom_model = None;
                 this.sync(true, window, cx);
                 if let Some(then) = then {
                     this.go(then, window, cx);

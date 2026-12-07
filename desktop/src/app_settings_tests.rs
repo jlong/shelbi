@@ -4276,18 +4276,86 @@ fn opencode_models_efforts_and_disclosure(cx: &mut TestAppContext) {
     s.pick_agent(AgentMenu::Model, "opencode/big-pickle");
     assert!(!s.drawn("agent-effort"), "a model without variants hides it");
 
-    // Custom model…: typed under the picker, set by Return.
+    // Custom model…: stays selected in the Model picker while open, and
+    // typing into it sets it on Return or Save changes.
     s.pick_agent(AgentMenu::Model, "custom");
+    assert_eq!(
+        s.with_agent_editor(|e, _| e.picker_selected_label(AgentMenu::Model)).as_deref(),
+        Some(shelbi_app::harness_picker::CUSTOM_MODEL),
+        "Custom model… stays selected while the custom input is open"
+    );
     let field = s.with_agent_editor(|e, _| e.custom_model_field()).expect("the field opened");
     assert!(s.drawn("agent-custom-model"));
     s.type_into(field, "anthropic/claude-sonnet-5-5");
     s.key("enter");
     assert!(!s.drawn("agent-custom-model"));
+    assert_eq!(
+        s.with_agent_editor(|e, _| e.picker_selected_label(AgentMenu::Model)).as_deref(),
+        Some("anthropic/claude-sonnet-5-5")
+    );
     s.click("agent-editor-save");
     s.saved();
     let a = agent_on_disk("developer");
     assert_eq!(a.model(shelbi_core::RunnerKind::OpenCode), Some("anthropic/claude-sonnet-5-5"));
     assert_eq!(a.reasoning_effort(shelbi_core::RunnerKind::OpenCode), None, "big-pickle dropped max");
+
+    // Clicking Save changes directly with a typed custom model (without
+    // pressing Return first) enables Save and writes the typed model.
+    s.pick_agent(AgentMenu::Model, "custom");
+    assert_eq!(
+        s.with_agent_editor(|e, _| e.picker_selected_label(AgentMenu::Model)).as_deref(),
+        Some(shelbi_app::harness_picker::CUSTOM_MODEL)
+    );
+    let field = s.with_agent_editor(|e, _| e.custom_model_field()).expect("the field opened");
+    s.type_into(field, "lmstudio/qwen/qwen4-35b-a3b");
+    s.click("agent-editor-save");
+    s.saved();
+    assert!(!s.drawn("agent-custom-model"));
+    assert_eq!(agent_on_disk("developer").model(shelbi_core::RunnerKind::OpenCode), Some("lmstudio/qwen/qwen4-35b-a3b"));
+    shelbi_app::opencode_models::set_for_this_thread(None);
+}
+
+#[gpui::test]
+fn opencode_searchable_model_picker_keeps_custom_model_selected(cx: &mut TestAppContext) {
+    let _home = crate::views::agents_state::tests::home_for("ad-opencode-many", "alpha");
+    let models: Vec<(&str, &[&str])> = vec![
+        ("claude-agent/opus", &["low", "high", "max"]),
+        ("claude-agent/sonnet", &["low", "high"]),
+        ("lmstudio/gemma-4", &[]),
+        ("openai/gpt-6-1", &["low", "high"]),
+        ("openai/gpt-6-2", &["low", "high"]),
+        ("openai/gpt-6-3", &["low", "high"]),
+        ("openai/gpt-6-4", &["low", "high"]),
+        ("openai/gpt-6-5", &["low", "high"]),
+        ("openai/gpt-6-6", &["low", "high"]),
+        ("openai/gpt-6-7", &["low", "high"]),
+        ("openai/gpt-6-8", &["low", "high"]),
+        ("openai/gpt-6-9", &["low", "high"]),
+        ("opencode/big-pickle", &[]),
+        ("xai/grok-4.3", &["low", "high"]),
+    ];
+    shelbi_app::opencode_models::set_for_this_thread(Some(shelbi_app::opencode_models::listed(&models)));
+    let mut s = Settings::open_agent(cx, "developer");
+    s.pick_agent(AgentMenu::Runner, "opencode");
+
+    // Past 12 options the Model Select shows its search row; searching for an
+    // unlisted model leaves Custom model… pinned and selecting it keeps it
+    // selected with the input open.
+    s.click("agent-model");
+    assert!(s.drawn("agent-model-search"), "more than 12 models enables search");
+    s.h.cx.simulate_input("unlisted/my-model");
+    s.h.cx.run_until_parked();
+    s.key("enter");
+    assert!(s.drawn("agent-custom-model"), "Enter on pinned Custom model… opens the field");
+    assert_eq!(
+        s.with_agent_editor(|e, _| e.picker_selected_label(AgentMenu::Model)).as_deref(),
+        Some(shelbi_app::harness_picker::CUSTOM_MODEL)
+    );
+    let field = s.with_agent_editor(|e, _| e.custom_model_field()).expect("the field opened");
+    s.type_into(field, "unlisted/my-model");
+    s.click("agent-editor-save");
+    s.saved();
+    assert_eq!(agent_on_disk("developer").model(shelbi_core::RunnerKind::OpenCode), Some("unlisted/my-model"));
     shelbi_app::opencode_models::set_for_this_thread(None);
 }
 
