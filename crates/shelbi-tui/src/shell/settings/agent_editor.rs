@@ -1804,7 +1804,11 @@ impl AgentEditorPage {
         picker(&mut rows, "Preferred runner", &current(state.runner_choices(), "Project default"), Item::Runner, false);
         help(&mut rows, &state.runner_note());
         errors(&mut rows, Field::Runner);
-        let model = current(state.model_choices(), state.model().unwrap_or("Use runner default"));
+        let model = if self.custom_model.is_some() {
+            shelbi_app::harness_picker::CUSTOM_MODEL.to_string()
+        } else {
+            current(state.model_choices(), state.model().unwrap_or("Use runner default"))
+        };
         picker(&mut rows, "Model", &model, Item::Model, blocked.is_some());
         if self.custom_model.is_some() {
             let item = Item::Text(Text::CustomModel);

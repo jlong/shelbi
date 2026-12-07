@@ -44,9 +44,13 @@ impl CustomModel {
             s.focus(window, cx);
         });
         let sub = cx.subscribe_in(&input, window, move |this: &mut V, input, event: &InputEvent, window, cx| {
-            if let InputEvent::PressEnter { .. } = event {
-                let text = input.read(cx).value().trim().to_string();
-                commit(this, (!text.is_empty()).then_some(text), window, cx);
+            match event {
+                InputEvent::PressEnter { .. } => {
+                    let text = input.read(cx).value().trim().to_string();
+                    commit(this, (!text.is_empty()).then_some(text), window, cx);
+                }
+                InputEvent::Change => cx.notify(),
+                _ => {}
             }
         });
         CustomModel { input, _sub: sub }
@@ -54,6 +58,12 @@ impl CustomModel {
 
     pub fn input(&self) -> &Entity<InputState> {
         &self.input
+    }
+
+    /// The trimmed model name currently typed (`None` when blank).
+    pub fn value(&self, cx: &gpui::App) -> Option<String> {
+        let text = self.input.read(cx).value().trim().to_string();
+        (!text.is_empty()).then_some(text)
     }
 
     /// The field, `selector` its test selector.
@@ -266,7 +276,14 @@ pub fn fields<V: 'static>(
         .w_full()
     };
 
-    let shown = if f.loading { LOADING.to_string() } else { f.model_choice.clone() };
+    let custom_open = f.custom.is_some();
+    let shown = if f.loading {
+        LOADING.to_string()
+    } else if custom_open {
+        CUSTOM_MODEL.to_string()
+    } else {
+        f.model_choice.clone()
+    };
     let model_button = picker_button(f.host.model(), shown, None, f.ring.1, theme);
     let model_picker = if !f.model_enabled || !f.enabled {
         div().w_full().child(model_button.opacity(0.4).cursor_default())
@@ -285,7 +302,7 @@ pub fn fields<V: 'static>(
                     .enumerate()
                     .map(|(i, o)| {
                         let model = o.model.clone();
-                        menu_item(format!("{}-{i}", host.model()), o.label, o.selected, &theme)
+                        menu_item(format!("{}-{i}", host.model()), o.label, !custom_open && o.selected, &theme)
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 cx.stop_propagation();
                                 select_model(this, model.clone(), cx);
@@ -294,7 +311,7 @@ pub fn fields<V: 'static>(
                     })
                     .collect();
                 rows.push(
-                    menu_item(format!("{}-custom", host.model()), CUSTOM_MODEL, false, &theme)
+                    menu_item(format!("{}-custom", host.model()), CUSTOM_MODEL, custom_open, &theme)
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                             cx.stop_propagation();
                             custom_model(this, window, cx);

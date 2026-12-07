@@ -910,6 +910,7 @@ impl AgentEditorState {
         match change {
             Change::Description(text) => a.description().unwrap_or("") != text.trim(),
             Change::Instructions(text) => a.instructions() != text,
+            Change::Model(model) => self.model() != model.as_deref().map(str::trim).filter(|m| !m.is_empty()),
             _ => true,
         }
     }

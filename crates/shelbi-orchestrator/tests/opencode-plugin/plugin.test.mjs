@@ -46,6 +46,7 @@ const ENV_KEYS = [
   "SHELBI_OPENCODE_SESSION",
   "SHELBI_OPENCODE_TITLE",
   "SHELBI_OPENCODE_ROLE",
+  "OPENCODE_CONFIG_CONTENT",
   "SHELBI_HUB_ADDR",
   "SHELBI_HUB_SOCK",
   "SHELBI_BIN",
@@ -124,6 +125,17 @@ const fakeCtx = (root, { sessions = {}, prompt } = {}) => {
       get: async ({ sessionID }) => {
         if (sessionID in sessions) return sessions[sessionID];
         throw new Error(`no session ${sessionID}`);
+      },
+      create: async (input) => {
+        calls.push({ call: "create", ...input });
+        if (!(input.id in sessions)) {
+          sessions[input.id] = { id: input.id, title: input.title, agent: input.agent, model: input.model };
+        }
+        return sessions[input.id];
+      },
+      switchModel: async (input) => {
+        calls.push({ call: "switchModel", ...input });
+        if (input.sessionID in sessions) sessions[input.sessionID].model = input.model;
       },
       update: async (input) => {
         calls.push({ call: "update", ...input });
@@ -500,4 +512,72 @@ test("reports over a Unix socket, retrying once when the hub doesn't answer ok",
   await ctx.settled();
   assert.deepEqual(hub.reports.map(summary), ["working", "working", "idle"]);
   rmSync(sock, { force: true });
+});
+
+test("enforces Shelbi's configured model on new and reopened sessions", async (t) => {
+  // New session with a slash-containing model id: pre-created with that model
+  // before the TUI can fall back to model.json's last-used model.
+  const rootNew = worktree("model-new");
+  paneEnv({
+    SHELBI_OPENCODE_SESSION: OWN,
+    SHELBI_OPENCODE_TITLE: TITLE,
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({
+      agents: {
+        build: { model: "lmstudio/qwen/qwen4-35b-a3b" },
+        plan: { model: "lmstudio/qwen/qwen4-35b-a3b" },
+      },
+    }),
+  });
+  const ctxNew = fakeCtx(rootNew);
+  await start(t, ctxNew.api);
+  assert.deepEqual(
+    ctxNew.calls.filter((c) => c.call === "create" || c.call === "switchModel"),
+    [
+      {
+        call: "create",
+        id: OWN,
+        title: TITLE,
+        agent: "build",
+        model: { providerID: "lmstudio", id: "qwen/qwen4-35b-a3b" },
+      },
+    ],
+  );
+
+  // Reopened session whose stored model differs from Shelbi's config (with
+  // variant): switched to the newly configured model without calling create.
+  const rootReopen = worktree("model-reopen");
+  paneEnv({
+    SHELBI_OPENCODE_SESSION: OWN,
+    SHELBI_OPENCODE_TITLE: TITLE,
+    OPENCODE_CONFIG_CONTENT: JSON.stringify({
+      agents: {
+        build: { model: "opencode/deepseek-v4.1-flash-free#high" },
+        plan: { model: "opencode/deepseek-v4.1-flash-free#high" },
+      },
+    }),
+  });
+  const ctxReopen = fakeCtx(rootReopen, {
+    sessions: { [OWN]: { id: OWN, model: { providerID: "xai", id: "grok-4.7", variant: "high" } } },
+  });
+  await start(t, ctxReopen.api);
+  assert.deepEqual(
+    ctxReopen.calls.filter((c) => c.call === "create" || c.call === "switchModel"),
+    [
+      {
+        call: "switchModel",
+        sessionID: OWN,
+        model: { providerID: "opencode", id: "deepseek-v4.1-flash-free", variant: "high" },
+      },
+    ],
+  );
+
+  // No model configured: OpenCode's own default stands untouched.
+  const rootDefault = worktree("model-default");
+  paneEnv({ SHELBI_OPENCODE_SESSION: OWN, SHELBI_OPENCODE_TITLE: TITLE });
+  const ctxDefault = fakeCtx(rootDefault);
+  await start(t, ctxDefault.api);
+  assert.deepEqual(
+    ctxDefault.calls.filter((c) => c.call === "create" || c.call === "switchModel"),
+    [],
+  );
 });

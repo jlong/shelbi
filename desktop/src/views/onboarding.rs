@@ -164,6 +164,7 @@ impl OnboardingView {
 
     pub fn select_runner(&mut self, kind: shelbi_core::RunnerKind, cx: &mut Context<Self>) {
         self.menu = None;
+        self.custom_model = None;
         self.state.select_runner(kind);
         cx.notify();
     }
@@ -178,6 +179,11 @@ impl OnboardingView {
     /// Default model ▸ Custom model…: type a name under the picker.
     pub fn open_custom_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        if let Some(custom) = &self.custom_model {
+            custom.input().update(cx, |s, cx| s.focus(window, cx));
+            cx.notify();
+            return;
+        }
         let current = self.state.model().models.into_iter().find(|m| m.selected).and_then(|m| m.model);
         self.custom_model = Some(CustomModel::open(
             current.as_deref(),
@@ -191,6 +197,9 @@ impl OnboardingView {
 
     pub fn continue_(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
+        if let Some(custom) = self.custom_model.take() {
+            self.state.select_model(custom.value(cx).as_deref());
+        }
         let Some(job) = self.state.begin_continue() else {
             cx.notify();
             return;
