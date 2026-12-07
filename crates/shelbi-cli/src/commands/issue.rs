@@ -621,6 +621,7 @@ fn add(project: &str, args: AddArgs) -> Result<()> {
             (_, true) => Some(true),
             _ => None,
         },
+        reason: None,
     };
     mutate_client::run_mutation(project, "", MutationKind::Add(Box::new(spec)))
 }

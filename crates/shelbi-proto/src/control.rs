@@ -146,6 +146,11 @@ pub struct AddSpec {
     /// with no tracker. Defaulted so an older client's request still parses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracked: Option<bool>,
+    /// The `reason=` the creation event carries: `user:app:add` from the
+    /// desktop app and the TUI; `None` is the CLI's `user:cli:add`. Defaulted
+    /// so an older client's request still parses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// A non-interactive edit. The `$EDITOR` path and reading piped stdin / a

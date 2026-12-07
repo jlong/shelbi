@@ -79,6 +79,10 @@ carries:
   `backlog`, `todo`, `in_progress`, `review`, `done`, and `canceled`; a
   custom id like `review-app` keeps its hyphen. See
   [workflows](/docs/guides/getting-started/workflows).
+- A new issue writes one line whose two columns are the same, the
+  status it was created in (`backlog -> backlog`), in every status:
+  `issue add`, the app, and an issue someone filed on the tracker
+  itself (`reason=poller:issue-adopt`) all record its creation that way.
 - `from_category=<cat>` and `to_category=<cat>` are the
   [status categories](/docs/concepts/orchestrator) of those columns,
   derived from the workflow so reaction rules can match semantically
@@ -279,13 +283,15 @@ consistent set:
 | `user:app`                                         | the desktop app's board                  | You moved the card in the desktop app.                                             |
 | `user:review` / `user:review-reject`               | the review panel                         | You accepted or rejected a change from the review panel.                           |
 | `user:cli:add`                                     | `shelbi issue add`                        | You created the card from the CLI.                                                 |
+| `user:app:add`                                     | the desktop app or the TUI               | You created the card in the app.                                                   |
 | `user:cli:resume`                                  | `shelbi issue resume`                     | You resumed an issue onto a workspace from the CLI.                                |
 | `user:promote`                                     | a `--reason` you passed                  | Free-form: anything starting with `user:` reads as "the human chose this."         |
 | `orchestrator:auto-dispatch_workspace=<name>_agent=<agent>` | the orchestrator's `shelbi issue start` | The orchestrator picked a free workspace and dispatched per its routing rules. |
 | `orchestrator:zen-promote_category=<n>`            | the orchestrator, in Zen Mode            | Zen auto-promoted a backlog issue (`<n>` is the judgment category).                |
 | `orchestrator:zen-merge_pr=<n>`                    | the orchestrator, in Zen Mode            | Zen merged the issue's PR.                                                         |
 | `workspace:ready-marker`                           | the hub poller                           | The workspace wrote its ready marker; the poller promoted the issue to review. |
-| `poller:issue-reconcile` / `poller:issue-adopt`    | the hub poller                           | Someone moved, closed, or relabeled the issue on the tracker itself (e.g. github.com), or a new tracker issue first appeared in a non-`backlog` status. |
+| `poller:issue-reconcile`                           | the hub poller                           | Someone moved, closed, or relabeled the issue on the tracker itself (e.g. github.com). |
+| `poller:issue-adopt`                               | the hub poller                           | Someone filed a new issue on the tracker itself, in any status (`backlog` included). |
 | `poller:github-merge-reconcile`                    | the hub poller                           | The issue's PR was merged on GitHub out of band; the poller advanced the card.     |
 
 These aren't enforced by code. They're a convention the orchestrator
