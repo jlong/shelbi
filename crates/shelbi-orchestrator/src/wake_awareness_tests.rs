@@ -168,7 +168,7 @@ fn inject_calls_append_a_developer_message_without_a_turn() {
     assert_eq!(item["type"], "message");
     assert_eq!(item["role"], "developer");
     let text = item["content"][0]["text"].as_str().unwrap();
-    assert!(text.starts_with("[SHELBI_BOARD_DIGEST]{"), "{text}");
+    assert!(text.starts_with("[SHELBI_BOARD_DIGEST] project=demo "), "{text}");
     assert!(text.contains("idle_workspaces=9"));
     assert!(text.contains(&batch.message_id));
     assert!(!text.contains("Run `shelbi orchestrator events drain` now"));

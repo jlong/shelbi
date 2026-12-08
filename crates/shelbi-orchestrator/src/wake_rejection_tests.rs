@@ -368,7 +368,10 @@ fn stale_steer_rejection_without_notification_rehydrates_idle_and_flushes_oldest
     let listener = UnixListener::bind(&socket_path).unwrap();
     let oldest = queued_batch(4, 42);
     let oldest_id = oldest.message_id.clone();
-    let newer = queued_batch(42, 84);
+    // Already handed to Codex once (say to a thread that went away), so a
+    // catch-up never folds it into the oldest batch: the two stay FIFO.
+    let mut newer = queued_batch(42, 84);
+    newer.attempted = true;
     let (release_tx, release_rx) = mpsc::channel();
 
     let expected_oldest_id = oldest_id.clone();
@@ -457,7 +460,10 @@ fn nonsteerable_rejection_ignores_stale_completion_then_flushes_fifo_after_curso
     let listener = UnixListener::bind(&socket_path).unwrap();
     let oldest = queued_batch(4, 42);
     let oldest_id = oldest.message_id.clone();
-    let newer = queued_batch(42, 84);
+    // Already handed to Codex once (say to a thread that went away), so a
+    // catch-up never folds it into the oldest batch: the two stay FIFO.
+    let mut newer = queued_batch(42, 84);
+    newer.attempted = true;
     let newer_id = newer.message_id.clone();
     let (no_retry_tx, no_retry_rx) = mpsc::channel();
     let (first_completion_tx, first_completion_rx) = mpsc::channel();
