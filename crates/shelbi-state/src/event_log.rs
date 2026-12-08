@@ -2570,19 +2570,63 @@ pub fn append_handoff_event(project: &str, outcome: &str, detail: &str) -> Resul
 }
 
 /// Append `<rfc3339> project=<project> orchestrator-switch result=<result>
-/// from=<runner>[/<model>] to=<runner>[/<model>] detail=<detail>` to
-/// `~/.shelbi/events.log`: a switch of the orchestrator's provider or model
-/// from the app (`begin`, then `ok`, `handoff-refused` or `rolled-back`), so a
-/// switch is diagnosable post hoc beside the handoff lines it causes.
-pub fn append_orchestrator_switch_event(project: &str, result: &str, from: &str, to: &str, detail: &str) -> Result<()> {
+/// from=<runner>[/<model>] to=<runner>[/<model>] detail=<detail>
+/// scope=<scope>` to `~/.shelbi/events.log`: a switch of the orchestrator's
+/// provider or model from the app (`begin`, then `ok`, `handoff-refused` or
+/// `rolled-back`), so a switch is diagnosable post hoc beside the handoff
+/// lines it causes. `scope` is `session` (this session only) or `default`
+/// (saved as the orchestrator's default).
+pub fn append_orchestrator_switch_event(
+    project: &str,
+    result: &str,
+    from: &str,
+    to: &str,
+    detail: &str,
+    scope: &str,
+) -> Result<()> {
     let ts = Utc::now().to_rfc3339();
     append_event_line(&format!(
-        "{ts} project={} orchestrator-switch result={} from={} to={} detail={}",
+        "{ts} project={} orchestrator-switch result={} from={} to={} detail={} scope={}",
         sanitize_field(project),
         sanitize_field(result),
         sanitize_reason(from),
         sanitize_reason(to),
         sanitize_reason(detail),
+        sanitize_field(scope),
+    ))
+}
+
+/// Append `<rfc3339> project=<project> workspace=<ws> agent-switch
+/// agent=<agent> result=<result> from=<runner>[/<model>]
+/// to=<runner>[/<model>] detail=<detail> scope=<scope>` to
+/// `~/.shelbi/events.log`: a worker session (a workspace's Developer, a
+/// review slot's Review agent, a gate agent) switched onto another provider
+/// or model from its view (`agent-provider-switcher`). `result` is `begin`,
+/// `waiting` (for its turn to end), then `ok`, `handoff-refused`,
+/// `still-busy` or `rolled-back`; `scope` as in
+/// [`append_orchestrator_switch_event`].
+#[allow(clippy::too_many_arguments)]
+pub fn append_agent_switch_event(
+    project: &str,
+    workspace: &str,
+    agent: &str,
+    result: &str,
+    from: &str,
+    to: &str,
+    detail: &str,
+    scope: &str,
+) -> Result<()> {
+    let ts = Utc::now().to_rfc3339();
+    append_event_line(&format!(
+        "{ts} project={} workspace={} agent-switch agent={} result={} from={} to={} detail={} scope={}",
+        sanitize_field(project),
+        sanitize_field(workspace),
+        sanitize_field(agent),
+        sanitize_field(result),
+        sanitize_reason(from),
+        sanitize_reason(to),
+        sanitize_reason(detail),
+        sanitize_field(scope),
     ))
 }
 

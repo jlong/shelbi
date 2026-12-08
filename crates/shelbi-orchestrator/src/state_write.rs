@@ -27,12 +27,22 @@ pub fn apply(project: &str, write: &StateWrite) -> Result<(), String> {
 ///
 /// [`SwitchPhase`]: shelbi_proto::control::SwitchPhase
 pub fn apply_with_progress(project: &str, write: &StateWrite, progress: &mut dyn FnMut(&str)) -> Result<(), String> {
-    if let StateWrite::SwitchOrchestrator { runner, model } = write {
-        let kind = runner_kind(runner)?;
-        return crate::switch::switch_orchestrator(project, kind, model.as_deref(), &mut |phase| {
-            progress(&phase.token())
-        })
-        .map(|_| ());
+    match write {
+        StateWrite::SwitchOrchestrator { runner, model } => {
+            let kind = runner_kind(runner)?;
+            return crate::switch::switch_orchestrator(project, kind, model.as_deref(), &mut |phase| {
+                progress(&phase.token())
+            })
+            .map(|_| ());
+        }
+        StateWrite::SwitchSession { session, runner, model, scope } => {
+            let kind = runner_kind(runner)?;
+            return crate::switch::switch_session(project, session, kind, model.as_deref(), *scope, &mut |phase| {
+                progress(&phase.token())
+            })
+            .map(|_| ());
+        }
+        _ => {}
     }
     let result = match write {
         StateWrite::SetWorkspaceFilter { filter } => {
@@ -53,15 +63,24 @@ pub fn apply_with_progress(project: &str, write: &StateWrite, progress: &mut dyn
         StateWrite::MarkErrorsRead => shelbi_state::mark_errors_read(project),
         StateWrite::RequestRelaunch { pane } => request_relaunch(project, pane),
         StateWrite::RestartOrchestrator => crate::restart_orchestrator(project).map(|_| ()),
-        StateWrite::SwitchOrchestrator { .. } => unreachable!("handled above"),
+        StateWrite::SwitchOrchestrator { .. } | StateWrite::SwitchSession { .. } => unreachable!("handled above"),
     };
     result.map_err(|e| e.to_string())
 }
 
-/// The runner kind a [`StateWrite::SwitchOrchestrator`] names.
+/// The runner kind a [`StateWrite::SwitchOrchestrator`] or
+/// [`StateWrite::SwitchSession`] names.
 fn runner_kind(token: &str) -> Result<shelbi_core::RunnerKind, String> {
     use shelbi_core::RunnerKind;
-    [RunnerKind::Claude, RunnerKind::Codex, RunnerKind::OpenCode, RunnerKind::Generic]
+    [
+        RunnerKind::Claude,
+        RunnerKind::Codex,
+        RunnerKind::OpenCode,
+        RunnerKind::Grok,
+        RunnerKind::Antigravity,
+        RunnerKind::Pi,
+        RunnerKind::Generic,
+    ]
         .into_iter()
         .find(|k| k.as_str() == token)
         .ok_or_else(|| format!("`{token}` isn't a runner Shelbi knows"))

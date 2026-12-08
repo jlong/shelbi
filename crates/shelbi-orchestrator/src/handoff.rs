@@ -166,7 +166,9 @@ fn request_orchestrator_handoff_inner(project_name: &str) -> Result<HandoffOutco
         return Ok(HandoffOutcome::NativeThread);
     }
 
-    let project = shelbi_state::load_project(project_name)?;
+    // What the live session runs on: its own override (a provider switch for
+    // this session only) on top of the configured runner.
+    let project = shelbi_state::session_runner::load_orchestrator_project(project_name)?;
     let runner = project
         .runner(&project.orchestrator.runner)
         .ok_or_else(|| Error::UnknownRunner(project.orchestrator.runner.clone()))?;
@@ -223,6 +225,17 @@ fn request_orchestrator_handoff_inner(project_name: &str) -> Result<HandoffOutco
     Ok(HandoffOutcome::Timeout)
 }
 
+/// The handoff outcome a verified submit that never went through reads as,
+/// or `None` when it was submitted (or delivered to a runner Shelbi can't
+/// verify) and the caller should wait for the file. Shared with a worker's
+/// handoff (`crate::switch`).
+pub(crate) fn submit_failure(status: SubmitStatus) -> Option<HandoffOutcome> {
+    match classify_submit(status) {
+        SubmitOutcome::PollForFile => None,
+        SubmitOutcome::FailFast(outcome) => Some(outcome),
+    }
+}
+
 /// What to do after the verified-submit verdict comes back.
 enum SubmitOutcome {
     /// The message submitted (or was delivered to a runner we can't verify) —
@@ -269,7 +282,8 @@ fn classify_submit(status: SubmitStatus) -> SubmitOutcome {
 /// migrated in place: the durable queue is handed over and the thread marker
 /// archived, so the switch always proceeds.
 pub(crate) fn validate_configured_orchestrator_transition(project_name: &str) -> Result<bool> {
-    let project = shelbi_state::load_project(project_name)?;
+    // The runner the next launch starts: the session override, if one is set.
+    let project = shelbi_state::session_runner::load_orchestrator_project(project_name)?;
     let runner = project
         .runner(&project.orchestrator.runner)
         .ok_or_else(|| Error::UnknownRunner(project.orchestrator.runner.clone()))?;

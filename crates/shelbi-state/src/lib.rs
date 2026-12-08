@@ -83,6 +83,7 @@ mod project_paths;
 mod resolve;
 mod root;
 pub mod session_lost;
+pub mod session_runner;
 mod ssh_control;
 pub mod supervision_relaunch;
 pub mod supervision_status;
@@ -251,7 +252,7 @@ pub use event_log::{
     append_job_overdue_event, append_task_overdue_event, quote_event_text, split_event_words, unquote_event_value, JobEvent, append_dispatch_event, append_external_event,
     append_handoff_action_failed_event, append_handoff_refused_event,
     append_orphan_reap_failed_event,
-    append_handoff_event, append_handoff_launch_event, append_orchestrator_switch_event, append_heartbeat_event, append_integration_event, append_issue_comment_event,
+    append_handoff_event, append_handoff_launch_event, append_orchestrator_switch_event, append_agent_switch_event, append_heartbeat_event, append_integration_event, append_issue_comment_event,
     append_limit_resume_event, append_marker_deferred_event, append_marker_skipped_event,
     append_transition_marker_event,
     append_github_merge_reconcile_event, append_merge_conflict_event, append_merge_event,

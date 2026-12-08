@@ -478,6 +478,9 @@ fn handoff_step(project: &str, report: Report, scope: StepScope) {
     };
     let step = Timed::start(report, id, asking);
     let label = label.as_str();
+    // Quitting ends the orchestrator's session, and a "This session" provider
+    // override with it: the next open starts on the configured runner.
+    crate::end_orchestrator_session_override(project);
     // Best-effort: a missing/timed-out handoff is degraded (next open is cold),
     // never fatal to the quit.
     match crate::handoff::request_orchestrator_handoff(project) {

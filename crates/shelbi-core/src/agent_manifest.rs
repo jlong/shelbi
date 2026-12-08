@@ -443,9 +443,15 @@ pub fn resolve_agent_launch(
 /// `runners.<kind>.model`, where `<kind>` is the kind of the runner
 /// `orchestrator.runner` names (the orchestrator always launches on that
 /// runner: unlike a dispatched agent, it has no runner-kind chain). `None`
-/// when neither sets one, and then the launch passes no model at all.
+/// when neither sets one, and then the launch passes no model at all. A
+/// model the running session was switched onto
+/// ([`OrchestratorSpec::session_model`](crate::OrchestratorSpec::session_model))
+/// wins over both.
 pub fn orchestrator_model(project: &Project, manifest: Option<&AgentManifest>) -> Option<String> {
     let kind = RunnerKind::detect(project.runner(&project.orchestrator.runner)?);
+    if let Some(model) = &project.orchestrator.session_model {
+        return Some(model.clone());
+    }
     project
         .runners
         .get(&kind)

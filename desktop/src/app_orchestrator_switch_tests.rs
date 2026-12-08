@@ -14,7 +14,7 @@ use gpui::TestAppContext;
 use shelbi_app::orchestrator_switch::SwitchJob;
 use shelbi_app::settings::agents::fixture::Home;
 use shelbi_core::RunnerKind;
-use shelbi_proto::control::SwitchPhase;
+use shelbi_proto::control::{SwitchPhase, SwitchScope, SwitchSession};
 
 use super::smoke::Harness;
 use super::*;
@@ -248,4 +248,116 @@ fn the_switch_follows_the_selected_tab(cx: &mut TestAppContext) {
     assert_eq!(sent.len(), 1, "one switch");
     assert_eq!(sent[0].0, ProjectKey::local("beta"), "to the selected tab's project, never alpha");
     assert_eq!(sent[0].1.runner, RunnerKind::Claude);
+}
+
+/// The harness's window showing workspace `alpha-1` working `t-1` (fake
+/// sessions), or with `review` the review of `t-1` loaded on `alpha-1`; its
+/// switches recorded and answered with `Ok`.
+fn open_worker(cx: &mut TestAppContext, review: bool) -> (Harness, Sent) {
+    let mut h = Harness::open(cx);
+    let sent: Sent = Arc::default();
+    let seen = sent.clone();
+    let runner = Arc::new(move |link: &shelbi_app::source::ProjectLink, job: &SwitchJob, progress: &mut dyn FnMut(&str)| {
+        seen.lock().unwrap().push((link.key().clone(), job.clone()));
+        progress(&SwitchPhase::Waiting.token());
+        Ok(())
+    });
+    h.cx.update(|_, cx| cx.set_global(SwitchRunnerGlobal(runner)));
+    let (ws_deps, _ws_sessions, _ws_ops) = crate::views::workspace::tests::fake_deps();
+    let (review_deps, _sessions, ops) = crate::views::review::tests::fake_deps();
+    let window = h.window.clone();
+    h.cx.update(|win, cx| {
+        window.update(cx, |w, cx| {
+            w.workspace_deps = Some(ws_deps);
+            w.review_ops = Some(ops);
+            w.review_deps = Some(review_deps);
+            w.model.workspaces[0].current_task = Some("t-1".into());
+            w.model.workspaces[0].agent = Some("developer".into());
+            if review {
+                w.model.reviews.push(crate::views::review::tests::row(shelbi_app::view::ReviewState::Serving));
+                w.select_row(SidebarTarget::Review("t-1".into()), cx);
+                w.open_review(crate::views::review::tests::info(), win, cx);
+            } else {
+                w.client.focus_main();
+                w.perform(HostCall::ShowView(View::Session("alpha-1".into())), win, cx);
+            }
+        })
+    });
+    h.cx.run_until_parked();
+    h.draw();
+    h.draw();
+    (h, sent)
+}
+
+fn worker_panel(h: &Harness) -> Entity<SwitchPanel> {
+    h.window.read_with(&h.cx, |w, _| w.worker_switch()).expect("the shown worker session's switch")
+}
+
+/// A working workspace's view carries its own chip (`agent-provider-switcher`):
+/// the panel names the workspace and its agent, offers This session or the
+/// Developer default, and its switch names that workspace's session.
+#[gpui::test]
+fn a_working_workspace_switches_its_own_session(cx: &mut TestAppContext) {
+    let _home = Home::new("dt-osw-worker", "alpha", crate::test_env::lock());
+    let (mut h, sent) = open_worker(cx, false);
+    let p = worker_panel(&h);
+    let target = p.read_with(&h.cx, |p, _| p.target().clone());
+    assert_eq!(
+        target,
+        shelbi_app::orchestrator_switch::Target::Workspace {
+            workspace: "alpha-1".into(),
+            agent: "developer".into(),
+            task: "t-1".into(),
+        }
+    );
+    assert!(h.cx.debug_bounds("orch-switch-chip").is_some(), "the chip over the workspace's panes");
+    h.click_selector("orch-switch-chip");
+    h.draw();
+    let m = p.read_with(&h.cx, |p, _| p.state().model());
+    assert!(m.open);
+    assert_eq!(m.title, "Switch provider for alpha-1 (Developer)");
+    for selector in ["orch-switch-title", "orch-switch-scope-session", "orch-switch-scope-default", "orch-switch-body"] {
+        assert!(h.cx.debug_bounds(selector).is_some(), "{selector} drawn");
+    }
+    assert!(h.cx.debug_bounds("orch-switch-scope-session-dot").is_some(), "This session is chosen first");
+
+    h.click_selector("orch-switch-harness");
+    h.click_selector("orch-switch-harness-codex");
+    h.draw();
+    h.click_selector("orch-switch-scope-default");
+    h.draw();
+    assert!(h.cx.debug_bounds("orch-switch-scope-default-dot").is_some());
+    h.click_selector("orch-switch-go");
+    h.draw();
+    h.draw();
+    let sent = sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "one switch");
+    assert_eq!(sent[0].0, ProjectKey::local("alpha"));
+    assert_eq!(sent[0].1.session, SwitchSession::Workspace { workspace: "alpha-1".into() });
+    assert_eq!(sent[0].1.scope, SwitchScope::AgentDefault);
+    assert_eq!(sent[0].1.runner, RunnerKind::Codex);
+    let status = h.window.read_with(&h.cx, |w, _| w.status.clone().map(|s| s.to_string()));
+    assert!(status.as_deref().is_some_and(|s| s.starts_with("alpha-1 restarted on Codex")), "{status:?}");
+    assert!(h.window.read_with(&h.cx, |w, _| w.orchestrator_switch()).is_none(), "the orchestrator's isn't built");
+}
+
+/// A review's view carries the chip of the Review agent on its slot
+/// (`review-1`, the row's).
+#[gpui::test]
+fn a_review_switches_its_review_agent(cx: &mut TestAppContext) {
+    let _home = Home::new("dt-osw-review", "alpha", crate::test_env::lock());
+    let (mut h, _sent) = open_worker(cx, true);
+    let p = worker_panel(&h);
+    let target = p.read_with(&h.cx, |p, _| p.target().clone());
+    assert_eq!(
+        target,
+        shelbi_app::orchestrator_switch::Target::Workspace {
+            workspace: "review-1".into(),
+            agent: "review".into(),
+            task: "t-1".into(),
+        }
+    );
+    assert!(h.cx.debug_bounds("orch-switch-chip").is_some(), "the chip over the review");
+    let title = p.read_with(&h.cx, |p, _| p.state().model().title);
+    assert_eq!(title, "Switch provider for review-1 (Review)");
 }

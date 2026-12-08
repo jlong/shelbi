@@ -2269,6 +2269,13 @@ pub struct OrchestratorSpec {
     /// round-trips unchanged. See [`AwarenessMode`].
     #[serde(default, skip_serializing_if = "AwarenessMode::is_default")]
     pub awareness: AwarenessMode,
+    /// The model the running orchestrator session was switched onto for that
+    /// session only (`agent-provider-switcher`), over the configured chain
+    /// ([`crate::orchestrator_model`]). Never read from or written to YAML:
+    /// `shelbi_state` sets it, with [`runner`](Self::runner), on the copy of
+    /// the project the orchestrator's launch reads.
+    #[serde(skip)]
+    pub session_model: Option<String>,
 }
 
 impl OrchestratorSpec {
@@ -2277,6 +2284,7 @@ impl OrchestratorSpec {
         OrchestratorSpec {
             runner: runner.into(),
             awareness: AwarenessMode::default(),
+            session_model: None,
         }
     }
 }

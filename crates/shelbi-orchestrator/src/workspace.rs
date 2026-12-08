@@ -2699,6 +2699,74 @@ pub fn resolve_workspace_launch(
     })
 }
 
+/// The launch override a running session's "This session" switch left for
+/// `agent` working `task_id` on `workspace` (`agent-provider-switcher`),
+/// folded over the task's own `launch:` block so it sits at the top of the
+/// resolution chain: its runner wins, its model wins when it names one
+/// (`None` falls through to the chain for its runner). The task's model and
+/// effort carry over only when the task named the same runner. `None` when
+/// no override speaks for this session, so the task's block (if any) applies
+/// exactly as before.
+pub fn session_launch_override(
+    project: &shelbi_core::Project,
+    workspace: &WorkspaceSpec,
+    agent: Option<&str>,
+    task_id: &str,
+    task_override: Option<&shelbi_core::IssueLaunchConfig>,
+) -> Option<shelbi_core::IssueLaunchConfig> {
+    let over = shelbi_state::session_runner::workspace_session_runner_for(
+        &project.name,
+        &workspace.name,
+        task_id,
+        agent?,
+    )?;
+    let base = task_override.cloned().unwrap_or_default();
+    let same_runner = base.runner == Some(over.runner);
+    Some(shelbi_core::IssueLaunchConfig {
+        runner: Some(over.runner),
+        model: over.model.or(if same_runner { base.model } else { None }),
+        effort: if same_runner { base.effort } else { None },
+        permission_mode: base.permission_mode,
+    })
+}
+
+/// [`resolve_workspace_launch`] for `agent`'s session on `task_id`, with the
+/// session's own override ([`session_launch_override`]) on top: what both
+/// dispatch paths launch, and what a view's provider chip names.
+pub fn resolve_session_launch(
+    project: &shelbi_core::Project,
+    workspace: &WorkspaceSpec,
+    agent: Option<&str>,
+    task_id: &str,
+    task_override: Option<&shelbi_core::IssueLaunchConfig>,
+) -> Result<ResolvedWorkspaceLaunch> {
+    let session = session_launch_override(project, workspace, agent, task_id, task_override);
+    resolve_workspace_launch(project, workspace, agent, session.as_ref().or(task_override))
+}
+
+/// The prompt section carrying the handoff a switched-away session wrote
+/// for this one (`agent-provider-switcher`).
+fn session_handoff_section(text: &str) -> String {
+    format!(
+        "\n\n## Handoff from your previous session\n\n\
+         This session replaces one that was switched to another provider or \
+         model mid-task. Before it stopped it wrote this handoff for you; read \
+         it first, then carry on from where it left off:\n\n{}\n",
+        text.trim()
+    )
+}
+
+/// Put back a handoff [`shelbi_state::session_runner::take_workspace_handoff`]
+/// claimed when the launch it was claimed for failed, so the next launch
+/// (a switch's rollback) still gets it. Best-effort.
+fn restore_session_handoff(project: &str, workspace: &str, task_id: &str, text: Option<&str>) {
+    if let Some(text) = text {
+        if let Err(error) = shelbi_state::session_runner::write_workspace_handoff(project, workspace, task_id, text) {
+            tracing::warn!(project, workspace, %error, "couldn't keep the session handoff for the next launch");
+        }
+    }
+}
+
 /// Tear down the workspace's pane, switch its worktree to `branch` (creating
 /// the worktree off `default_branch` and the branch off `default_branch` if
 /// needed), and start the runner with an initial prompt. Bails on a dirty
@@ -2721,10 +2789,20 @@ pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
     // when no agent/manifest/override selects one. The local `--as-pane`
     // wrapper re-derives the same result from `$SHELBI_AGENT` so the two paths
     // launch identically.
+    //
+    // A "This session" runner override made for another issue ended with
+    // that issue's session: drop it, so this issue starts on the agent's
+    // default (`agent-provider-switcher`). One made for this same issue is
+    // its own session relaunching and stays on top of the chain.
+    shelbi_state::session_runner::clear_stale_workspace_session_runner(
+        &spec.project.name,
+        &spec.workspace.name,
+        spec.task_id,
+    );
     let ResolvedWorkspaceLaunch {
         runner,
         permission_mode,
-    } = resolve_workspace_launch(spec.project, spec.workspace, spec.agent, spec.launch_override)?;
+    } = resolve_session_launch(spec.project, spec.workspace, spec.agent, spec.task_id, spec.launch_override)?;
 
     let host = machine.host();
     let worktree = workspace_worktree(&machine, spec.workspace);
@@ -2935,6 +3013,13 @@ pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
     if cancel.is_cancelled() {
         return Err(cancelled_launch(spec.task_id, &spec.workspace.name));
     }
+    // A provider switch's handoff from the session this one replaces (a
+    // review slot switched mid-review), spliced in last.
+    let session_handoff =
+        shelbi_state::session_runner::take_workspace_handoff(&spec.project.name, &spec.workspace.name, spec.task_id);
+    if let Some(text) = &session_handoff {
+        prompt.push_str(&session_handoff_section(text));
+    }
     deploy_and_spawn(SpawnArgs {
         project: spec.project,
         workspace: spec.workspace,
@@ -2949,6 +3034,9 @@ pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
         review_pgid_file: review_pgid_file.as_deref(),
         resume: false,
         prompt: &prompt,
+    })
+    .inspect_err(|_| {
+        restore_session_handoff(&spec.project.name, &spec.workspace.name, spec.task_id, session_handoff.as_deref())
     })?;
 
     Ok(addr)
@@ -2998,6 +3086,16 @@ fn cancelled_launch(task_id: &str, workspace: &str) -> Error {
 /// stale pane before the fresh one comes up), and the dispatch is still
 /// serialized against concurrent starts for the same workspace.
 pub fn resume_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
+    resume_workspace_on_task_with(spec, true)
+}
+
+/// [`resume_workspace_on_task`], choosing whether a runner that can reload
+/// its prior conversation does (`continue_conversation`). A provider switch
+/// (`agent-provider-switcher`) passes `false` when the runner kind changes:
+/// Claude's `--continue` would otherwise pick up whatever Claude
+/// conversation last ran in this worktree, not this session's. The switch's
+/// handoff carries the context instead.
+pub fn resume_workspace_on_task_with(spec: StartSpec<'_>, continue_conversation: bool) -> Result<SessionTarget> {
     // Cutover gate (`rt-cutover-migration`), same as `start_workspace_on_task`:
     // a resume is still a fresh agent in the worktree, so a pending workspace is
     // refused until its tmux session is confirmed gone.
@@ -3007,11 +3105,12 @@ pub fn resume_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
         .machine(&spec.workspace.machine)
         .ok_or_else(|| Error::UnknownMachine(spec.workspace.machine.clone()))?
         .clone();
-    // Same manifest-chain resolution as the dev-start path.
+    // Same manifest-chain resolution as the dev-start path, the session's own
+    // runner override (a provider switch) on top.
     let ResolvedWorkspaceLaunch {
         runner,
         permission_mode,
-    } = resolve_workspace_launch(spec.project, spec.workspace, spec.agent, spec.launch_override)?;
+    } = resolve_session_launch(spec.project, spec.workspace, spec.agent, spec.task_id, spec.launch_override)?;
 
     let host = machine.host();
     let worktree = workspace_worktree(&machine, spec.workspace);
@@ -3085,13 +3184,14 @@ pub fn resume_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
     // Prefer true conversation-resume: claude's `--continue`, OpenCode's
     // named session. Every other runner falls back to plain prompt
     // re-injection (the agent reads its own prior work).
-    let resume = matches!(
-        shelbi_agent::RunnerAdapter::for_spec(&runner).resume_strategy(),
-        shelbi_agent::ResumeStrategy::Transcript | shelbi_agent::ResumeStrategy::NamedSession
-    );
+    let resume = continue_conversation
+        && matches!(
+            shelbi_agent::RunnerAdapter::for_spec(&runner).resume_strategy(),
+            shelbi_agent::ResumeStrategy::Transcript | shelbi_agent::ResumeStrategy::NamedSession
+        );
     let handoff = classify_handoff(spec.project, spec.workspace, spec.task_id);
     let handoff_base = resolve_handoff_base_branch(spec.project, spec.task_id);
-    let prompt = compose_resume_prompt(
+    let mut prompt = compose_resume_prompt(
         spec.task_id,
         spec.branch,
         spec.task_body,
@@ -3106,6 +3206,12 @@ pub fn resume_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
     // project quit while the resume synced its worktree.
     if cancel.is_cancelled() {
         return Err(cancelled_launch(spec.task_id, &spec.workspace.name));
+    }
+    // A provider switch's handoff from the session this one replaces.
+    let session_handoff =
+        shelbi_state::session_runner::take_workspace_handoff(&spec.project.name, &spec.workspace.name, spec.task_id);
+    if let Some(text) = &session_handoff {
+        prompt.push_str(&session_handoff_section(text));
     }
     deploy_and_spawn(SpawnArgs {
         project: spec.project,
@@ -3125,6 +3231,9 @@ pub fn resume_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
         review_pgid_file: None,
         resume,
         prompt: &prompt,
+    })
+    .inspect_err(|_| {
+        restore_session_handoff(&spec.project.name, &spec.workspace.name, spec.task_id, session_handoff.as_deref())
     })?;
 
     Ok(addr)

@@ -1,23 +1,27 @@
-//! Switch orchestrator provider in the TUI (`orchestrator-provider-switch`):
-//! the palette's command opens this dialog over the Orchestrator view. It
-//! draws [`shelbi_app::orchestrator_switch::SwitchState`], the state the
+//! Switch provider in the TUI (`orchestrator-provider-switch`, every agent
+//! session since `agent-provider-switcher`): the palette's command opens
+//! this dialog over the Orchestrator view, and a session's provider chip
+//! (`crate::shell::provider_chip`) over that session. It draws
+//! [`shelbi_app::orchestrator_switch::SwitchState`], the state the
 //! desktop's panel draws too, with the onboarding's Harness and Model
 //! pickers (`crate::picker`).
 //!
 //! ```text
-//! ┌ Switch orchestrator ───────────────────────────────────────────┐
+//! ┌ Switch provider for alpha (Developer) ─────────────────────────┐
 //! │ Now on Claude Code · Opus                                      │
 //! │ Harness   [ Codex  OpenAI                                   ▾ ]│
 //! │ Model     [ GPT-5                                           ▾ ]│
-//! │ The current orchestrator writes a handoff, then restarts on    │
-//! │ the new provider. Workers keep running.                        │
+//! │ Apply to  (•) This session   ( ) Developer default             │
+//! │ alpha writes a handoff, then restarts on the new provider and  │
+//! │ continues its issue. Other sessions keep running.              │
 //! │ Starting Codex…                                                │
 //! │                              [ Cancel ]  [ Switch & reload ]   │
 //! └────────────────────────────────────────────────────────────────┘
 //! ```
 //!
 //! Keys: Tab / Shift+Tab and ↑ ↓ move between the controls, ← → step a
-//! picker in place, Enter or Space presses a button or opens a picker, Esc
+//! picker in place (or the Apply to choice), Enter or Space presses a
+//! button, opens a picker or flips Apply to, Esc
 //! closes an open picker or the dialog (not while a switch runs: it can't be
 //! called back). Model's "Custom model…" types a name (Enter keeps it, Esc
 //! cancels). Clicks press the buttons, open the pickers and choose their
@@ -38,8 +42,9 @@ use ratatui::{
     Frame,
 };
 use shelbi_app::orchestrator_switch::{
-    self as model, SwitchJob, SwitchState, BODY, HARNESS_LABEL, LOADING, MODEL_LABEL, TITLE,
+    self as model, SwitchJob, SwitchState, Target, HARNESS_LABEL, LOADING, MODEL_LABEL, SCOPE_LABEL,
 };
+use shelbi_proto::control::SwitchScope;
 use shelbi_app::view::OrchestratorSwitchModel;
 use shelbi_state::agents_config::AgentsConfig;
 
@@ -57,6 +62,7 @@ pub const WIDTH: u16 = 72;
 pub(crate) enum Item {
     Harness,
     Model,
+    Scope,
     Cancel,
     Switch,
 }
@@ -65,6 +71,7 @@ pub(crate) enum Item {
 enum Hit {
     Item(Item),
     Choice(usize),
+    Scope(SwitchScope),
 }
 
 /// A finished job.
@@ -81,6 +88,11 @@ pub(crate) trait Worker: Send + Sync {
 }
 
 struct Threads;
+
+/// The app's [`Worker`]: a thread per job.
+pub(crate) fn threads() -> Box<dyn Worker> {
+    Box::new(Threads)
+}
 
 impl Worker for Threads {
     fn run(&self, job: Box<dyn FnOnce() + Send>) {
@@ -119,20 +131,36 @@ impl SwitchDialog {
     /// The dialog for `project`'s orchestrator, its agents read off the
     /// input loop, the switch sent to this machine's daemon.
     pub fn new(project: &str) -> SwitchDialog {
+        Self::for_target(project, Target::Orchestrator)
+    }
+
+    /// The dialog for `target`'s session in `project`.
+    pub fn for_target(project: &str, target: Target) -> SwitchDialog {
         let switcher: Switcher = std::sync::Arc::new(|job, progress| model::run(job, None, progress));
-        Self::with(project, Box::new(Threads), switcher, |p| {
+        Self::with_target(project, target, Box::new(Threads), switcher, |p| {
             AgentsConfig::load(p).map_err(|e| e.to_string())
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn with(
         project: &str,
         worker: Box<dyn Worker>,
         switcher: Switcher,
         load: impl FnOnce(&str) -> Result<AgentsConfig, String> + Send + 'static,
     ) -> SwitchDialog {
+        Self::with_target(project, Target::Orchestrator, worker, switcher, load)
+    }
+
+    pub(crate) fn with_target(
+        project: &str,
+        target: Target,
+        worker: Box<dyn Worker>,
+        switcher: Switcher,
+        load: impl FnOnce(&str) -> Result<AgentsConfig, String> + Send + 'static,
+    ) -> SwitchDialog {
         let (tx, rx) = channel();
-        let mut state = SwitchState::new(project);
+        let mut state = SwitchState::for_target(project, target);
         state.open();
         let dialog = SwitchDialog {
             state,
@@ -187,13 +215,10 @@ impl SwitchDialog {
                 Done::Progress(line) => self.state.progress(&line),
                 Done::Switched(result) => {
                     let ok = result.is_ok();
+                    let line = self.state.switched_line();
                     self.state.finished(result);
                     if ok {
-                        let to = shelbi_app::orchestrator_switch::chip_label(
-                            self.state.runner(),
-                            self.state.model_choice(),
-                        );
-                        return (true, Step::Switched(format!("Orchestrator restarted on {to}.")));
+                        return (true, Step::Switched(line));
                     }
                     self.reload();
                     self.focus = Item::Cancel;
@@ -214,8 +239,12 @@ impl SwitchDialog {
 
     fn items(&self) -> Vec<Item> {
         let mut items = vec![Item::Harness];
-        if self.state.model().model_enabled {
+        let m = self.state.model();
+        if m.model_enabled {
             items.push(Item::Model);
+        }
+        if m.scope_enabled {
+            items.push(Item::Scope);
         }
         items.extend([Item::Cancel, Item::Switch]);
         items
@@ -233,6 +262,10 @@ impl SwitchDialog {
         match item {
             Item::Harness | Item::Model => {
                 self.open_menu(item);
+                Step::Stay
+            }
+            Item::Scope => {
+                self.flip_scope();
                 Step::Stay
             }
             Item::Cancel => {
@@ -257,6 +290,15 @@ impl SwitchDialog {
                 Step::Stay
             }
         }
+    }
+
+    /// Apply to: the other choice.
+    fn flip_scope(&mut self) {
+        let next = match self.state.scope() {
+            SwitchScope::Session => SwitchScope::AgentDefault,
+            SwitchScope::AgentDefault => SwitchScope::Session,
+        };
+        self.state.select_scope(next);
     }
 
     fn choices(&self, item: Item) -> (Vec<String>, Option<usize>) {
@@ -363,7 +405,14 @@ impl SwitchDialog {
             KeyCode::Left | KeyCode::Right if matches!(self.focus, Item::Harness | Item::Model) => {
                 self.cycle(self.focus, k.code == KeyCode::Right)
             }
-            KeyCode::Left => self.step_focus(false),
+            KeyCode::Left => {
+                if self.focus == Item::Scope {
+                    self.state.select_scope(SwitchScope::Session);
+                } else {
+                    self.step_focus(false)
+                }
+            }
+            KeyCode::Right if self.focus == Item::Scope => self.state.select_scope(SwitchScope::AgentDefault),
             KeyCode::Right => self.step_focus(true),
             KeyCode::Esc => return self.press(Item::Cancel),
             KeyCode::Enter | KeyCode::Char(' ') => return self.press(self.focus),
@@ -382,6 +431,13 @@ impl SwitchDialog {
                 if let Some(menu) = self.menu {
                     self.choose(menu.item, i);
                 }
+                Step::Stay
+            }
+            Some(Hit::Scope(scope)) => {
+                self.menu = None;
+                self.custom = None;
+                self.focus = Item::Scope;
+                self.state.select_scope(scope);
                 Step::Stay
             }
             Some(Hit::Item(item)) => {
@@ -450,7 +506,14 @@ impl SwitchDialog {
             }
         }
         rows.push((Line::default(), None));
-        for line in wrap(BODY, w) {
+        rows.push((self.scope_line(m), None));
+        if let Some(note) = &m.scope_note {
+            for line in wrap(note, w) {
+                rows.push((Line::from(Span::styled(line, Style::default().fg(palette().muted))), None));
+            }
+        }
+        rows.push((Line::default(), None));
+        for line in wrap(&m.body, w) {
             rows.push((Line::from(Span::styled(line, Style::default().fg(palette().foreground))), None));
         }
         if let Some(progress) = &m.progress {
@@ -475,6 +538,55 @@ impl SwitchDialog {
         (rows, harness_at, model_at, buttons_at)
     }
 
+    /// `Apply to  (•) This session   ( ) Developer default`, the choices
+    /// laid out by [`Self::scope_spans`].
+    fn scope_line(&self, m: &OrchestratorSwitchModel) -> Line<'static> {
+        let focused = self.focus == Item::Scope;
+        let label_style = if focused {
+            Style::default().fg(palette().foreground).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(palette().muted)
+        };
+        let mut spans = vec![Span::styled(format!("{SCOPE_LABEL}  "), label_style)];
+        for (i, (text, selected, _)) in Self::scope_spans(m).into_iter().enumerate() {
+            if i > 0 {
+                spans.push(Span::raw("   "));
+            }
+            let mut style = Style::default().fg(if m.scope_enabled { palette().foreground } else { palette().muted });
+            if selected && focused {
+                style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+            } else if selected {
+                style = style.add_modifier(Modifier::BOLD);
+            }
+            spans.push(Span::styled(text, style));
+        }
+        Line::from(spans)
+    }
+
+    /// Each Apply to choice's text (`(•) This session`), whether chosen,
+    /// and its scope.
+    fn scope_spans(m: &OrchestratorSwitchModel) -> Vec<(String, bool, SwitchScope)> {
+        m.scopes
+            .iter()
+            .map(|o| (format!("({}) {}", if o.selected { "•" } else { " " }, o.label), o.selected, o.scope))
+            .collect()
+    }
+
+    /// Where each Apply to choice sits on its row, for clicks.
+    fn scope_hits(m: &OrchestratorSwitchModel, row: Rect) -> Vec<(Rect, Hit)> {
+        let mut x = row.x + panel::display_width(&format!("{SCOPE_LABEL}  ")) as u16;
+        let mut out = Vec::new();
+        for (i, (text, _, scope)) in Self::scope_spans(m).into_iter().enumerate() {
+            if i > 0 {
+                x += 3;
+            }
+            let width = panel::display_width(&text) as u16;
+            out.push((Rect { x, y: row.y, width, height: 1 }.intersection(row), Hit::Scope(scope)));
+            x += width;
+        }
+        out
+    }
+
     fn buttons<'a>(&self, m: &'a OrchestratorSwitchModel) -> [Button<'a>; 2] {
         [
             Button::secondary(&m.cancel_label).focused(self.focus == Item::Cancel).enabled(!m.busy),
@@ -484,7 +596,8 @@ impl SwitchDialog {
 
     pub fn render(&mut self, f: &mut Frame, rect: Rect) {
         self.hits.clear();
-        let inner = super::dialog_frame(f.buffer_mut(), rect, None, Some(TITLE));
+        let title = self.state.title();
+        let inner = super::dialog_frame(f.buffer_mut(), rect, None, Some(&title));
         if inner.width < 8 || inner.height < 3 {
             return;
         }
@@ -497,9 +610,13 @@ impl SwitchDialog {
                 break;
             }
             let row = Rect { y, height: 1, ..inner };
+            let is_scope = line.spans.first().is_some_and(|s| s.content.starts_with(SCOPE_LABEL));
             f.render_widget(Paragraph::new(line), row);
             if let Some(hit) = hit {
                 self.hits.push((row, hit));
+            }
+            if is_scope && m.scope_enabled {
+                self.hits.extend(Self::scope_hits(&m, row));
             }
         }
         let (_, at) = button::row(&self.buttons(&m), w, Align::Right);
