@@ -262,13 +262,50 @@ fn bounded_capture_stdout(mut cmd: Command, timeout: Duration) -> Option<String>
 /// own terminal variables.
 pub const SCRUBBED_TERMINAL_VARS: &[&str] = &["TMUX", "TMUX_PANE", "TERM_PROGRAM", "STY"];
 
+/// Variables that name *one* project, session or agent, which a launch sets
+/// for itself and nothing may inherit.
+///
+/// Every managed launch (orchestrator, worker, review and gate agents, local
+/// and remote) sets the ones it needs explicitly. Anything else holding one got
+/// it by accident: a daemon started (`shelbi daemon run`, `--takeover`) or a
+/// client opened from a shell inside another project's pane inherits that
+/// pane's values, and every session it spawns would hand them on, so a
+/// worker's `shelbi job run` resolved the *other* project and its result never
+/// came back (`worker-env-stale-shelbi-project`). The daemon drops these from
+/// its own environment at start, and [`build_session_env`] drops them from every
+/// session child's. Hub-wide variables (`SHELBI_HOME`, `SHELBI_ROOT`,
+/// `SHELBI_BIN`, the hub socket) are not on the list.
+pub const PROJECT_SCOPED_VARS: &[&str] = &[
+    "SHELBI_PROJECT",
+    "SHELBI_SESSION",
+    "SHELBI_WORKSPACE",
+    "SHELBI_AGENT",
+    "SHELBI_TASK",
+    "SHELBI_MANAGED_CONTEXT",
+    "SHELBI_REVIEW_PGID_FILE",
+    "TASK_ID",
+    "PROJECT",
+];
+
+/// Remove every [`PROJECT_SCOPED_VARS`] entry from `env`, returning the names
+/// that were present (for a caller that discloses what it dropped).
+pub fn scrub_project_scoped(env: &mut BTreeMap<String, String>) -> Vec<&'static str> {
+    PROJECT_SCOPED_VARS
+        .iter()
+        .copied()
+        .filter(|key| env.remove(*key).is_some())
+        .collect()
+}
+
 /// Build the **explicit** environment for a `shelbi __session` child.
 ///
 /// The session process never inherits the environment of whatever launched it;
 /// it is handed this map instead. The map is the user's interactive
 /// login-shell environment ([`login_shell_env`]) with:
 ///
-/// * the terminal-identity variables in [`SCRUBBED_TERMINAL_VARS`] removed, and
+/// * the terminal-identity variables in [`SCRUBBED_TERMINAL_VARS`] removed,
+/// * the per-launch project variables in [`PROJECT_SCOPED_VARS`] removed (each
+///   managed launch sets its own explicitly), and
 /// * Shelbi's own terminal identity set: `TERM=xterm-256color`,
 ///   `COLORTERM=truecolor`, `TERM_PROGRAM=shelbi`.
 ///
@@ -366,6 +403,7 @@ pub fn build_session_env(mut env: BTreeMap<String, String>) -> BTreeMap<String, 
     for key in SCRUBBED_TERMINAL_VARS {
         env.remove(*key);
     }
+    scrub_project_scoped(&mut env);
     env.insert("TERM".to_string(), "xterm-256color".to_string());
     env.insert("COLORTERM".to_string(), "truecolor".to_string());
     env.insert("TERM_PROGRAM".to_string(), "shelbi".to_string());
@@ -509,6 +547,41 @@ mod tests {
         assert_eq!(env.get("TERM_PROGRAM").map(String::as_str), Some("shelbi"));
         // Unrelated variables survive untouched.
         assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+    }
+
+    #[test]
+    fn session_env_drops_another_projects_variables() {
+        // A launcher started inside project `other`'s pane (the daemon's own
+        // environment, or the login-shell capture it seeded) carries that
+        // pane's identity; no session child may inherit it.
+        let mut base = BTreeMap::new();
+        base.insert("PATH".to_string(), "/usr/bin:/bin".to_string());
+        base.insert("SHELBI_HOME".to_string(), "/h/.shelbi".to_string());
+        base.insert("SHELBI_BIN".to_string(), "/x/shelbi".to_string());
+        for key in PROJECT_SCOPED_VARS {
+            base.insert((*key).to_string(), "other".to_string());
+        }
+
+        let env = build_session_env(base);
+
+        for key in PROJECT_SCOPED_VARS {
+            assert!(!env.contains_key(*key), "{key} leaked into the session env");
+        }
+        // Hub-wide variables survive.
+        assert_eq!(env.get("SHELBI_HOME").map(String::as_str), Some("/h/.shelbi"));
+        assert_eq!(env.get("SHELBI_BIN").map(String::as_str), Some("/x/shelbi"));
+        assert_eq!(env.get("PATH").map(String::as_str), Some("/usr/bin:/bin"));
+    }
+
+    #[test]
+    fn scrub_reports_what_it_dropped() {
+        let mut env = BTreeMap::new();
+        env.insert("SHELBI_PROJECT".to_string(), "other".to_string());
+        env.insert("SHELBI_SESSION".to_string(), "shelbi-other".to_string());
+        env.insert("SHELBI_ROOT".to_string(), "/r".to_string());
+        assert_eq!(scrub_project_scoped(&mut env), ["SHELBI_PROJECT", "SHELBI_SESSION"]);
+        assert_eq!(env.keys().collect::<Vec<_>>(), ["SHELBI_ROOT"]);
+        assert!(scrub_project_scoped(&mut env).is_empty());
     }
 
     #[test]

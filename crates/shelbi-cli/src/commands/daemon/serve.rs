@@ -264,6 +264,13 @@ pub(super) fn run_takeover() -> Result<()> {
 
 /// [`run_foreground`], waiting up to `lock_wait` for the bind lock.
 fn serve_foreground(lock_wait: Duration) -> Result<()> {
+    // First, before any thread starts: drop the project identity a daemon
+    // started from inside a project's pane inherits. The daemon serves every
+    // project, and everything it starts (sessions, the login-shell capture
+    // below, workflow `run:` commands) would otherwise hand that one project's
+    // `SHELBI_PROJECT` / `SHELBI_SESSION` on to the others' workers.
+    drop_inherited_project_env();
+
     // Give the hub the descriptor headroom launchd's 256 soft limit denies it:
     // the daemon holds a descriptor per open client connection plus every
     // throwaway session probe its pollers make, and hitting the cap wedges the
@@ -442,7 +449,11 @@ fn serve_foreground(lock_wait: Duration) -> Result<()> {
 /// `shelbi-core` returns the launcher's own environment as a fallback, so the
 /// overlay is a no-op in that case rather than clobbering the inherited values.
 fn apply_login_shell_env() {
-    for (key, value) in shelbi_core::login_shell_env() {
+    let mut login = shelbi_core::login_shell_env();
+    // A login rc can't name a project for the whole hub either; see
+    // [`drop_inherited_project_env`].
+    shelbi_core::scrub_project_scoped(&mut login);
+    for (key, value) in login {
         std::env::set_var(key, value);
     }
     // Pin the running `shelbi` binary ahead of the captured login `PATH`, and
@@ -461,6 +472,35 @@ fn apply_login_shell_env() {
                 std::env::set_var(key, value);
             }
         }
+    }
+}
+
+/// Remove [`shelbi_core::PROJECT_SCOPED_VARS`] from the daemon's own
+/// environment, noting each one dropped in the daemon log.
+///
+/// A `shelbi daemon run` (or `--takeover`) typed in a project's pane, or a
+/// client in one that starts the daemon on demand, hands the daemon that
+/// pane's `SHELBI_PROJECT=<p>` and `SHELBI_SESSION=shelbi-<p>`. Every session
+/// and subprocess the daemon starts inherits its environment, so the hub would
+/// stamp one project on every project's workers. Hub-wide variables
+/// (`SHELBI_HOME`, `SHELBI_ROOT`, `SHELBI_BIN`, the hub socket) stay.
+///
+/// Runs first thing in [`serve_foreground`], while the process is still
+/// single-threaded, so changing the environment races no reader.
+fn drop_inherited_project_env() {
+    let dropped: Vec<&str> = shelbi_core::PROJECT_SCOPED_VARS
+        .iter()
+        .copied()
+        .filter(|key| std::env::var_os(key).is_some())
+        .collect();
+    for key in &dropped {
+        std::env::remove_var(key);
+    }
+    if !dropped.is_empty() {
+        eprintln!(
+            "shelbi daemon: dropped inherited project variables: {}",
+            dropped.join(" ")
+        );
     }
 }
 

@@ -307,6 +307,11 @@ fn spawn_daemon_detached(launcher: &DaemonLauncher) -> std::io::Result<Child> {
     if let Some(env) = &launcher.env {
         cmd.env_clear().envs(env);
     }
+    // The daemon serves every project: never hand it the launching pane's
+    // project identity (it drops any it still finds at start, too).
+    for key in shelbi_core::PROJECT_SCOPED_VARS {
+        cmd.env_remove(key);
+    }
     // Detach into a new session so a quitting client's process-group kill (and
     // the controlling terminal going away) never reaches the daemon.
     // SAFETY: `setsid` is async-signal-safe and touches no shared state; the
