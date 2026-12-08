@@ -581,3 +581,76 @@ test("enforces Shelbi's configured model on new and reopened sessions", async (t
     [],
   );
 });
+
+// Variants compare as OpenCode's own `switchModel` does: a ref without one is
+// the `default` variant, so returning a reopened session from an explicit
+// variant to the default is a switch, and an already-matching ref is not.
+test("compares model variants with no variant meaning the default", async (t) => {
+  const cases = [
+    {
+      name: "high-to-default",
+      configured: "opencode/deepseek-v4.1-flash-free",
+      stored: { providerID: "opencode", id: "deepseek-v4.1-flash-free", variant: "high" },
+      switched: { providerID: "opencode", id: "deepseek-v4.1-flash-free" },
+    },
+    {
+      name: "slash-high-to-default",
+      configured: "lmstudio/qwen/qwen4-35b-a3b",
+      stored: { providerID: "lmstudio", id: "qwen/qwen4-35b-a3b", variant: "high" },
+      switched: { providerID: "lmstudio", id: "qwen/qwen4-35b-a3b" },
+    },
+    {
+      name: "stored-default-variant",
+      configured: "opencode/deepseek-v4.1-flash-free",
+      stored: { providerID: "opencode", id: "deepseek-v4.1-flash-free", variant: "default" },
+      switched: null,
+    },
+    {
+      name: "configured-default-variant",
+      configured: "opencode/deepseek-v4.1-flash-free#default",
+      stored: { providerID: "opencode", id: "deepseek-v4.1-flash-free" },
+      switched: null,
+    },
+    {
+      name: "same-default",
+      configured: "lmstudio/qwen/qwen4-35b-a3b",
+      stored: { providerID: "lmstudio", id: "qwen/qwen4-35b-a3b" },
+      switched: null,
+    },
+    {
+      name: "same-explicit",
+      configured: "lmstudio/qwen/qwen4-35b-a3b#high",
+      stored: { providerID: "lmstudio", id: "qwen/qwen4-35b-a3b", variant: "high" },
+      switched: null,
+    },
+    {
+      name: "explicit-to-other-explicit",
+      configured: "opencode/deepseek-v4.1-flash-free#low",
+      stored: { providerID: "opencode", id: "deepseek-v4.1-flash-free", variant: "high" },
+      switched: { providerID: "opencode", id: "deepseek-v4.1-flash-free", variant: "low" },
+    },
+    {
+      name: "default-to-explicit",
+      configured: "opencode/deepseek-v4.1-flash-free#high",
+      stored: { providerID: "opencode", id: "deepseek-v4.1-flash-free" },
+      switched: { providerID: "opencode", id: "deepseek-v4.1-flash-free", variant: "high" },
+    },
+  ];
+  for (const c of cases) {
+    const root = worktree(`model-variant-${c.name}`);
+    paneEnv({
+      SHELBI_OPENCODE_SESSION: OWN,
+      SHELBI_OPENCODE_TITLE: TITLE,
+      OPENCODE_CONFIG_CONTENT: JSON.stringify({
+        agents: { build: { model: c.configured }, plan: { model: c.configured } },
+      }),
+    });
+    const ctx = fakeCtx(root, { sessions: { [OWN]: { id: OWN, model: c.stored } } });
+    await start(t, ctx.api);
+    assert.deepEqual(
+      ctx.calls.filter((call) => call.call === "create" || call.call === "switchModel"),
+      c.switched ? [{ call: "switchModel", sessionID: OWN, model: c.switched }] : [],
+      c.name,
+    );
+  }
+});

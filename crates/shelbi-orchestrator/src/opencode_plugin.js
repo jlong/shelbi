@@ -81,7 +81,7 @@ const HOOKS = ".shelbi/hooks";
 const STATE = ".shelbi/opencode";
 const LOCK = "plugin.lock";
 const BEACON = "plugin.alive";
-const PLUGIN_VERSION = 5;
+const PLUGIN_VERSION = 6;
 const HOOK_TIMEOUT_MS = 15000;
 const IDLE_DRAIN_MS = 5000;
 const INBOX = "inbox";
@@ -289,11 +289,18 @@ const configuredModel = (env) => {
   }
 };
 
+// A ref's variant, with no variant meaning OpenCode's `default` (the same
+// normalization OpenCode's own `switchModel` compares by).
+const variantOf = (ref) => ref?.variant || "default";
+
+// Whether `actual` already is `target`, variant included: a configured model
+// without a variant means the default one, so a reopened session left on an
+// explicit variant (`#high`) is switched back rather than kept.
 const sameModelRef = (actual, target) =>
   Boolean(actual && target) &&
   actual.providerID === target.providerID &&
   actual.id === target.id &&
-  (!target.variant || actual.variant === target.variant);
+  variantOf(actual) === variantOf(target);
 
 // The orchestrator's half: board events in through the awareness contract.
 // See the header.
