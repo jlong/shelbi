@@ -508,6 +508,10 @@ pub struct AgentsFiles {
     pub workflows: Vec<WorkflowFile>,
     /// The project YAML, for its runner pins and overrides.
     pub project_text: Option<String>,
+    /// The running sessions' own runner overrides ("This session" on a
+    /// session's provider chip): state, not config, read here so a remote
+    /// window gets the far machine's with the rest. Never saved.
+    pub sessions: crate::session_runner::SessionRunners,
 }
 
 /// One agent directory's files, by `/`-separated relative path.
@@ -580,6 +584,8 @@ struct Disk {
     /// `deployed_agent_defaults` from the project state: the hash of the
     /// shipped `instructions.md` each agent was deployed with.
     deployed: BTreeMap<String, String>,
+    /// The running sessions' runner overrides.
+    sessions: crate::session_runner::SessionRunners,
 }
 
 #[derive(Debug)]
@@ -642,6 +648,7 @@ impl AgentsConfig {
             statuses_text,
             workflows,
             project_text,
+            sessions: crate::session_runner::SessionRunners::read(project),
         })
     }
 
@@ -658,6 +665,7 @@ impl AgentsConfig {
             statuses_text,
             workflows,
             project_text,
+            sessions,
         } = files;
         let mut loaded = BTreeMap::new();
         let mut agents = Vec::new();
@@ -704,6 +712,7 @@ impl AgentsConfig {
                 preamble_path,
                 preamble,
                 deployed,
+                sessions,
             }),
         })
     }
@@ -830,6 +839,12 @@ impl AgentsConfig {
     /// agent's own.
     pub fn project_reasoning_effort(&self, runner: RunnerKind) -> Option<ReasoningEffort> {
         self.disk.overrides.runners.get(&runner)?.1
+    }
+
+    /// The running sessions' own runner overrides, as read with the agents
+    /// (`agent-provider-switcher`).
+    pub fn session_runners(&self) -> &crate::session_runner::SessionRunners {
+        &self.disk.sessions
     }
 
     /// The project's permission ceiling (`workspace_permissions_mode`): an

@@ -90,7 +90,13 @@ use crate::error::ProtoError;
 /// While it runs the daemon sends [`ServerMsg::Line`]s carrying its
 /// [`SwitchPhase`] tokens; a client that doesn't read them still gets the
 /// `Done` / `Failed` it waits for.
-pub const CONTROL_PROTOCOL_VERSION: u32 = 12;
+///
+/// v13 adds [`StateWrite::SwitchSession`] (`agent-provider-switcher`): any
+/// running agent session (the orchestrator, a workspace's worker, a review
+/// slot's Review agent) switches its runner and model from its own view,
+/// for that session only or saved as its agent's default, and
+/// [`SwitchPhase::Waiting`] (a worker mid-turn is waited for).
+pub const CONTROL_PROTOCOL_VERSION: u32 = 13;
 
 /// Upper bound on a single control frame. Generous enough for a large issue body
 /// in an `edit`/`add`, far below the session [`crate::MAX_FRAME_LEN`].
@@ -419,6 +425,40 @@ pub enum RelaunchPane {
     Workspace { workspace: String },
 }
 
+/// The running session a [`StateWrite::SwitchSession`] switches.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SwitchSession {
+    /// The project's orchestrator.
+    Orchestrator,
+    /// A workspace's agent session: a dev workspace's worker (Developer or a
+    /// gate agent) or a review slot's Review agent.
+    Workspace { workspace: String },
+}
+
+/// What a [`StateWrite::SwitchSession`] changes besides the session itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchScope {
+    /// This session only: an override kept with the session's state, which
+    /// ends with it (a worker's with its issue, the orchestrator's at its
+    /// next restart). The agent's settings are untouched.
+    Session,
+    /// Saved as the session's agent's default (`agent.yaml`, and for the
+    /// orchestrator `orchestrator.runner`), where Settings ▸ Agents shows
+    /// it; the session restarts on it too.
+    AgentDefault,
+}
+
+impl SwitchScope {
+    /// The `scope=` token on the switch's `events.log` lines.
+    pub fn token(self) -> &'static str {
+        match self {
+            SwitchScope::Session => "session",
+            SwitchScope::AgentDefault => "default",
+        }
+    }
+}
+
 /// One write to a project's state files that the daemon makes on a client's
 /// behalf (protocol v7). Each was a direct disk write in the client; behind
 /// the daemon there is one writer, the change is announced to every other
@@ -463,6 +503,20 @@ pub enum StateWrite {
     /// project always keeps an orchestrator. Progress arrives as
     /// [`ServerMsg::Line`]s of [`SwitchPhase`] tokens before the reply.
     SwitchOrchestrator { runner: String, model: Option<String> },
+    /// Switch one running agent session to another runner or model
+    /// (protocol v13): `runner` and `model` as in
+    /// [`StateWrite::SwitchOrchestrator`], `scope` choosing whether the
+    /// choice lasts for this session only or is saved as its agent's
+    /// default. A worker is waited for while mid-turn, asked for a handoff,
+    /// and relaunched on the same issue, branch and worktree; a replacement
+    /// that won't start puts the previous runner back. Progress arrives as
+    /// [`ServerMsg::Line`]s of [`SwitchPhase`] tokens before the reply.
+    SwitchSession {
+        session: SwitchSession,
+        runner: String,
+        model: Option<String>,
+        scope: SwitchScope,
+    },
 }
 
 /// Where a [`StateWrite::SwitchOrchestrator`] stands, sent as the text of a
@@ -471,6 +525,8 @@ pub enum StateWrite {
 pub enum SwitchPhase {
     /// Saving the runner and model to the project's settings.
     Saving,
+    /// A worker is mid-turn: waiting for its turn to end (protocol v13).
+    Waiting,
     /// Asking the outgoing orchestrator for its handoff.
     Handoff,
     /// Replacing the orchestrator's session with one on the new runner.
@@ -486,6 +542,7 @@ impl SwitchPhase {
     pub fn token(self) -> String {
         let name = match self {
             SwitchPhase::Saving => "saving",
+            SwitchPhase::Waiting => "waiting",
             SwitchPhase::Handoff => "handoff",
             SwitchPhase::Starting => "starting",
             SwitchPhase::RollingBack => "rolling-back",
@@ -497,6 +554,7 @@ impl SwitchPhase {
     pub fn from_token(text: &str) -> Option<SwitchPhase> {
         match text.trim().strip_prefix(Self::PREFIX)? {
             "saving" => Some(SwitchPhase::Saving),
+            "waiting" => Some(SwitchPhase::Waiting),
             "handoff" => Some(SwitchPhase::Handoff),
             "starting" => Some(SwitchPhase::Starting),
             "rolling-back" => Some(SwitchPhase::RollingBack),
@@ -518,6 +576,7 @@ impl StateWrite {
             StateWrite::RequestRelaunch { .. } => "request-relaunch",
             StateWrite::RestartOrchestrator => "restart-orchestrator",
             StateWrite::SwitchOrchestrator { .. } => "switch-orchestrator",
+            StateWrite::SwitchSession { .. } => "switch-session",
         }
     }
 }
@@ -1278,7 +1337,13 @@ mod tests {
 
     #[test]
     fn switch_phases_round_trip_as_line_tokens() {
-        for phase in [SwitchPhase::Saving, SwitchPhase::Handoff, SwitchPhase::Starting, SwitchPhase::RollingBack] {
+        for phase in [
+            SwitchPhase::Saving,
+            SwitchPhase::Waiting,
+            SwitchPhase::Handoff,
+            SwitchPhase::Starting,
+            SwitchPhase::RollingBack,
+        ] {
             assert_eq!(SwitchPhase::from_token(&phase.token()), Some(phase));
         }
         assert_eq!(SwitchPhase::from_token("→ launching"), None);
@@ -1287,6 +1352,15 @@ mod tests {
         let back: StateWrite = serde_json::from_value(serde_json::to_value(&write).unwrap()).unwrap();
         assert_eq!(back, write);
         assert_eq!(write.verb(), "switch-orchestrator");
+        let write = StateWrite::SwitchSession {
+            session: SwitchSession::Workspace { workspace: "alpha".into() },
+            runner: "codex".into(),
+            model: Some("gpt-6.2".into()),
+            scope: SwitchScope::Session,
+        };
+        let back: StateWrite = serde_json::from_value(serde_json::to_value(&write).unwrap()).unwrap();
+        assert_eq!(back, write);
+        assert_eq!(write.verb(), "switch-session");
     }
 
     #[test]

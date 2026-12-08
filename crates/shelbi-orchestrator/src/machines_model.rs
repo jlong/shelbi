@@ -60,7 +60,7 @@ pub fn read_machines_input(project_name: &str) -> anyhow::Result<MachinesInput> 
     // uses (task `launch:` -> project `agents.<name>.runner` -> the agent's
     // `preferred_runner` -> the fleet's launcher for that kind).
     let runner_of = |tf: &IssueFile, ws: &shelbi_core::WorkspaceSpec, agent: &str| {
-        crate::workspace::resolve_workspace_launch(&project, ws, Some(agent), tf.task.launch.as_ref())
+        crate::workspace::resolve_session_launch(&project, ws, Some(agent), &tf.task.id, tf.task.launch.as_ref())
             .ok()
             .map(|launch| runner_label(&launch.runner))
     };

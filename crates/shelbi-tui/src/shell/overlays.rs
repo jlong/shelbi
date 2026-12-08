@@ -262,6 +262,12 @@ impl ActiveOverlay {
         ActiveOverlay::OrchestratorSwitch(Box::new(overlay::orchestrator_switch::SwitchDialog::new(project)))
     }
 
+    /// Open Switch provider for `target`'s session in `project` (its
+    /// provider chip).
+    pub fn session_switch(project: &str, target: shelbi_app::orchestrator_switch::Target) -> Self {
+        ActiveOverlay::OrchestratorSwitch(Box::new(overlay::orchestrator_switch::SwitchDialog::for_target(project, target)))
+    }
+
     /// Open Connect to Remote Session, connecting through `remote` and
     /// remembering what connects in `recents`.
     pub fn connect_remote(

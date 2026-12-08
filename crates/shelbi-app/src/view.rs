@@ -1894,8 +1894,9 @@ pub struct OnboardingModel {
 /// [`crate::orchestrator_switch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrchestratorSwitchModel {
-    /// The header chip: the runner and model the orchestrator runs on
-    /// ("Claude Code · Opus"). `None` until the agents are read.
+    /// The header chip: the runner and model the session runs on ("Claude
+    /// Code · Opus"), its own override included. `None` until the agents
+    /// are read.
     pub chip: Option<String>,
     /// The switch panel shows.
     pub open: bool,
@@ -1913,6 +1914,17 @@ pub struct OrchestratorSwitchModel {
     /// A note under Model: why it's disabled, or that the project's settings
     /// set the model over it.
     pub model_note: Option<String>,
+    /// The panel's title: "Switch provider for alpha (Developer)".
+    pub title: String,
+    /// Apply to: This session, <Agent> default, the chosen one selected.
+    pub scopes: Vec<ScopeOption>,
+    /// The scope choice can be changed.
+    pub scope_enabled: bool,
+    /// Why the agent's default can't take this choice (the project pins the
+    /// agent to another runner); Switch waits while it shows.
+    pub scope_note: Option<String>,
+    /// What the switch does, for the scope chosen.
+    pub body: String,
     /// A running switch's phase ("Writing handoff…", "Starting Codex…").
     pub progress: Option<String>,
     /// Why the last switch failed (and which runner is on now), or why the
@@ -1947,6 +1959,16 @@ pub struct HarnessOption {
     pub kind: shelbi_core::RunnerKind,
     pub label: String,
     pub provider: Option<String>,
+    pub selected: bool,
+}
+
+/// One choice of what a provider switch applies to
+/// ([`OrchestratorSwitchModel::scopes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeOption {
+    pub scope: shelbi_proto::control::SwitchScope,
+    /// "This session", "Developer default".
+    pub label: String,
     pub selected: bool,
 }
 

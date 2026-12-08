@@ -1,15 +1,18 @@
-//! Switch orchestrator provider (`orchestrator-provider-switch`): the chip
-//! at the Orchestrator view's top right names what the orchestrator runs
-//! on (`Claude Code · Opus ▾`); a click on it, or the palette's Switch
-//! Orchestrator Provider, opens the panel over the view:
+//! Switch provider (`orchestrator-provider-switch`, every agent session
+//! since `agent-provider-switcher`): the chip at the top right of a
+//! session's view (the Orchestrator view, a working workspace, a review)
+//! names what that session runs on (`Claude Code · Opus ▾`); a click on it,
+//! or for the orchestrator the palette's Switch Orchestrator Provider, opens
+//! the panel over the view:
 //!
 //! ```text
 //!                                          [ Claude Code · Opus ▾ ]
-//!   ┌ Switch orchestrator ─────────────────────────────────────┐
+//!   ┌ Switch provider for alpha (Developer) ───────────────────┐
 //!   │ Harness   [ Codex  OpenAI                            ▾ ] │
 //!   │ Model     [ GPT-5                                    ▾ ] │
-//!   │ The current orchestrator writes a handoff, then restarts │
-//!   │ on the new provider. Workers keep running.               │
+//!   │ Apply to  (•) This session   ( ) Developer default       │
+//!   │ alpha writes a handoff, then restarts on the new         │
+//!   │ provider and continues its issue. Other sessions keep…   │
 //!   │ ◌ Starting Codex…                                         │
 //!   │                           [ Cancel ]  [ Switch & reload ] │
 //!   └──────────────────────────────────────────────────────────┘
@@ -25,6 +28,10 @@
 //! the new session by itself. A failure stays up with the daemon's message
 //! (it put the previous runner back), Keep <previous> and Try again.
 //!
+//! One panel per session: the window builds one for the orchestrator and
+//! one for the worker session it shows, never reusing another project's or
+//! another workspace's ([`SwitchPanel::target`]).
+//!
 //! Keys while it's open: Esc closes an open menu, else the panel (not while
 //! a switch runs); Return presses Switch & reload.
 
@@ -32,17 +39,18 @@ use std::sync::Arc;
 
 use gpui::{
     div, prelude::*, px, App, ClickEvent, Context, Div, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Role,
-    SharedString, Window,
+    SharedString, Toggled, Window,
 };
-use shelbi_app::orchestrator_switch::{self as model, SwitchJob, SwitchState, BODY, HARNESS_LABEL, MODEL_LABEL, TITLE};
+use shelbi_app::orchestrator_switch::{self as model, SwitchJob, SwitchState, Target, HARNESS_LABEL, MODEL_LABEL, SCOPE_LABEL};
 use shelbi_app::source::{ProjectHandle, ProjectKey, ProjectLink};
 use shelbi_app::view::OrchestratorSwitchModel;
 use shelbi_core::RunnerKind;
+use shelbi_proto::control::SwitchScope;
 
 pub use super::harness_picker::Menu;
 use super::harness_picker::{self as pickers, watch_runner_models, CustomModel, Fields, Handlers, Host};
 use super::workflow_editor::error_line;
-use crate::elements::spinner;
+use crate::elements::{option_list, spinner};
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
 
@@ -97,9 +105,14 @@ impl SwitchPanel {
     /// The chip for the project `handle` reaches; what it names is read off
     /// the UI thread.
     pub fn new(handle: ProjectHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::for_target(handle, Target::Orchestrator, window, cx)
+    }
+
+    /// The chip for `target`'s session in the project `handle` reaches.
+    pub fn for_target(handle: ProjectHandle, target: Target, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let runner = cx.try_global::<SwitchRunnerGlobal>().map(|g| g.0.clone()).unwrap_or_else(live_runner);
         let panel = SwitchPanel {
-            state: SwitchState::new(&handle.link.key().name),
+            state: SwitchState::for_target(&handle.link.key().name, target),
             handle,
             focus: cx.focus_handle(),
             menu: None,
@@ -130,6 +143,22 @@ impl SwitchPanel {
     /// The project this panel reads and switches.
     pub fn project(&self) -> &ProjectKey {
         self.handle.key()
+    }
+
+    /// The session this panel switches.
+    pub fn target(&self) -> &Target {
+        self.state.target()
+    }
+
+    /// The shown session moved on (its workspace took another issue or
+    /// agent): a closed panel follows it, reading what it runs on again.
+    pub fn set_target(&mut self, target: Target, window: &mut Window, cx: &mut Context<Self>) {
+        if &target == self.state.target() {
+            return;
+        }
+        self.state.set_target(target);
+        self.read(window, cx);
+        cx.notify();
     }
 
     #[cfg(any(test, feature = "visual-check"))]
@@ -202,6 +231,12 @@ impl SwitchPanel {
         cx.notify();
     }
 
+    pub fn select_scope(&mut self, scope: SwitchScope, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.state.select_scope(scope);
+        cx.notify();
+    }
+
     fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
         self.menu = if self.menu == Some(menu) { None } else { Some(menu) };
         cx.notify();
@@ -250,14 +285,14 @@ impl SwitchPanel {
     fn finished(&mut self, result: Result<(), String>, window: &mut Window, cx: &mut Context<Self>) {
         let ok = result.is_ok();
         if let Err(e) = &result {
-            tracing::warn!("orchestrator switch failed: {e}");
+            tracing::warn!("provider switch failed: {e}");
         }
-        let to = model::chip_label(self.state.runner(), self.state.model_choice());
+        let line = self.state.switched_line();
         self.state.finished(result);
         // Read what runs now: the new choice, or the previous one put back.
         self.read(window, cx);
         if ok {
-            cx.emit(SwitchEvent::Switched(format!("Orchestrator restarted on {to}.")));
+            cx.emit(SwitchEvent::Switched(line));
         }
         cx.notify();
     }
@@ -359,7 +394,7 @@ impl SwitchPanel {
             .id("orch-switch-panel")
             .debug_selector(|| "orch-switch-panel".into())
             .role(Role::Dialog)
-            .aria_label(TITLE)
+            .aria_label(SharedString::from(m.title.clone()))
             .flex()
             .flex_col()
             .gap(px(20.0))
@@ -371,9 +406,16 @@ impl SwitchPanel {
             .bg(theme.canvas)
             .text_color(theme.form_text)
             .occlude()
-            .child(div().type_style(Type::Title).text_color(theme.text_loud).child(TITLE))
+            .child(
+                div()
+                    .debug_selector(|| "orch-switch-title".into())
+                    .type_style(Type::Title)
+                    .text_color(theme.text_loud)
+                    .child(m.title.clone()),
+            )
             .child(fields)
-            .child(div().debug_selector(|| "orch-switch-body".into()).text_color(theme.foreground).child(BODY))
+            .child(self.render_scopes(m, theme, cx))
+            .child(div().debug_selector(|| "orch-switch-body".into()).text_color(theme.foreground).child(m.body.clone()))
             .children(m.progress.clone().map(|p| {
                 div()
                     .debug_selector(|| "orch-switch-progress".into())
@@ -392,6 +434,60 @@ impl SwitchPanel {
             .children(m.error.as_deref().map(|e| error_line("orch-switch-error".into(), e, theme).type_style(Type::Small)))
             .child(div().flex_none().h(px(1.0)).w_full().bg(theme.divider))
             .child(div().flex().flex_row().justify_end().gap(px(12.0)).w_full().child(cancel).child(switch))
+    }
+}
+
+impl SwitchPanel {
+    /// Apply to: (•) This session  ( ) <Agent> default, and why the default
+    /// can't take the choice when the project pins the agent.
+    fn render_scopes(&self, m: &OrchestratorSwitchModel, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let enabled = m.scope_enabled;
+        let options = m.scopes.iter().map(|option| {
+            let scope = option.scope;
+            let id = SharedString::from(format!("orch-switch-scope-{}", scope.token()));
+            let dot = SharedString::from(format!("{id}-dot"));
+            div()
+                .id(id.clone())
+                .debug_selector(move || id.to_string())
+                .role(Role::RadioButton)
+                .aria_label(SharedString::from(option.label.clone()))
+                .aria_selected(option.selected)
+                .aria_toggled(if option.selected { Toggled::True } else { Toggled::False })
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .when(enabled, |d| d.cursor_pointer())
+                .when(!enabled, |d| d.opacity(0.5))
+                .child(option_list::radio(option.selected, dot, theme))
+                .child(div().text_color(theme.form_text).child(option.label.clone()))
+                .when(enabled, |d| {
+                    d.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.select_scope(scope, cx)))
+                })
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .id("orch-switch-scopes")
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(20.0))
+                    .role(Role::RadioGroup)
+                    .aria_label(SCOPE_LABEL)
+                    .child(div().type_style(Type::BaseMedium).text_color(theme.text_loud).child(SCOPE_LABEL))
+                    .children(options),
+            )
+            .children(m.scope_note.clone().map(|note| {
+                div()
+                    .debug_selector(|| "orch-switch-scope-note".into())
+                    .type_style(Type::Small)
+                    .text_color(theme.muted)
+                    .child(note)
+            }))
     }
 }
 

@@ -116,6 +116,7 @@ use crate::views::bootstrap::{self as boot_view, ScreenAction};
 use crate::views::tab_bar::{self, TabBarProps};
 use crate::views::chat::{ChatDeps, ChatEvent, ChatView};
 use crate::views::orchestrator_switch::{SwitchEvent, SwitchPanel};
+use shelbi_app::orchestrator_switch::Target as SwitchTarget;
 use crate::views::onboarding::{OnboardingEvent, OnboardingView};
 #[cfg(test)]
 use shelbi_app::view::OnboardingStep;
@@ -1619,6 +1620,10 @@ pub struct ShelbiWindow {
     /// The Orchestrator view's provider chip and Switch orchestrator panel,
     /// built with the chat.
     orch_switch: Option<Entity<SwitchPanel>>,
+    /// The provider chip and Switch panel of the worker session the main
+    /// area shows (a working workspace's agent, a review's Review agent):
+    /// one per project and workspace, never another session's.
+    worker_switch: Option<Entity<SwitchPanel>>,
     /// The Orchestrator view's onboarding (`orch-onboarding`), in place of
     /// the chat while the project's orchestrator isn't set up: wanted once
     /// opening the project finds it isn't ([`Self::open_project`]), built
@@ -2486,6 +2491,7 @@ impl ShelbiWindow {
             pending_workflow_filter: None,
             chat: None,
             orch_switch: None,
+            worker_switch: None,
             onboarding: None,
             onboarding_wanted: false,
             needs_onboarding: if cfg!(any(test, feature = "visual-check")) {
@@ -3563,6 +3569,7 @@ impl ShelbiWindow {
         // were built for: the next project's chat builds its own. (A switch
         // still running finishes against the old project's link.)
         self.orch_switch = None;
+        self.worker_switch = None;
         self.onboarding = None;
         self.onboarding_wanted = false;
         if let Some(ws) = self.workspace.take() {
@@ -4820,6 +4827,64 @@ impl ShelbiWindow {
         let panel = self.ensure_orchestrator_switch(window, cx);
         panel.update(cx, |p, cx| p.open(window, cx));
         cx.notify();
+    }
+
+    /// The worker session the main area shows, as a switch names it: a
+    /// working workspace's agent on its issue, or the Review agent of the
+    /// review shown. `None` when the main area shows no worker session.
+    fn shown_worker_session(&self, cx: &App) -> Option<SwitchTarget> {
+        match &self.route {
+            Route::View if matches!(self.client.view(), View::Session(_)) && !is_chat(self.client.view()) => {
+                let name = self.workspace.as_ref()?.read(cx).workspace()?.to_string();
+                let row = self.workspace_row(&name)?;
+                Some(SwitchTarget::Workspace {
+                    workspace: name,
+                    agent: row.agent.unwrap_or_else(|| "developer".into()),
+                    task: row.current_task?,
+                })
+            }
+            Route::Review => {
+                let task = self.shown_review(cx)?;
+                let workspace = self.review_row(&task)?.workspace?;
+                Some(SwitchTarget::Workspace { workspace, agent: shelbi_state::REVIEW_AGENT.into(), task })
+            }
+            _ => None,
+        }
+    }
+
+    /// Keep the shown worker session's switch panel: built for its project
+    /// and workspace (a panel built for another is dropped, never reused),
+    /// following the issue and agent the workspace's row names.
+    fn sync_worker_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target) = self.shown_worker_session(cx) else {
+            return;
+        };
+        if let Some(panel) = self.worker_switch.clone() {
+            let same = {
+                let p = panel.read(cx);
+                p.project() == self.project_handle.key() && p.target().workspace() == target.workspace()
+            };
+            if same {
+                panel.update(cx, |p, cx| p.set_target(target, window, cx));
+                return;
+            }
+        }
+        let handle = self.project_handle.clone();
+        let panel = cx.new(|cx| SwitchPanel::for_target(handle, target, window, cx));
+        let sub = cx.subscribe_in(&panel, window, |this, _, event: &SwitchEvent, _window, cx| {
+            if let SwitchEvent::Switched(line) = event {
+                this.flash(line.clone(), cx);
+            }
+            cx.notify();
+        });
+        self._view_subscriptions.push(sub);
+        self.worker_switch = Some(panel);
+    }
+
+    /// The shown worker session's switch panel (tests).
+    #[cfg(test)]
+    pub(crate) fn worker_switch(&self) -> Option<Entity<SwitchPanel>> {
+        self.worker_switch.clone()
     }
 
     /// The Orchestrator view's switch panel (tests, `--visual-figma`).
@@ -7796,6 +7861,14 @@ impl ShelbiWindow {
     // --- rendering ---------------------------------------------------------
 
     /// The main area, under the tab bar beside the column.
+    /// The worker switch panel, when it is the shown session's.
+    fn worker_switch_shown(&self, cx: &App) -> Option<Entity<SwitchPanel>> {
+        let target = self.shown_worker_session(cx)?;
+        self.worker_switch
+            .clone()
+            .filter(|p| p.read(cx).target().workspace() == target.workspace() && p.read(cx).project() == self.project_handle.key())
+    }
+
     fn render_main(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         // The board's detail over the main area, or the one just closed
         // there sliding back out (unless the board itself shows now).
@@ -7807,11 +7880,13 @@ impl ShelbiWindow {
         let body = match &self.route {
             Route::Settings(view) => div().size_full().child(view.clone()).into_any_element(),
             Route::Review => div()
+                .relative()
                 .flex()
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
                 .children(self.review.clone().map(|r| r.update(cx, |r, cx| r.render_main(cx))))
+                .children(self.worker_switch_shown(cx))
                 .into_any_element(),
             // Every view draws natively; a view whose entity isn't built yet
             // (the first frame after routing) draws an empty main area.
@@ -7840,7 +7915,19 @@ impl ShelbiWindow {
                                 .into_any_element()
                         }),
                     },
-                    View::Session(_) => self.workspace.clone().map(|w| w.update(cx, |w, cx| w.render_main(cx))),
+                    // A working workspace: its agent's provider chip at the
+                    // top right, its panel over the panes while open.
+                    View::Session(_) => self.workspace.clone().map(|w| {
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .child(w.update(cx, |w, cx| w.render_main(cx)))
+                            .children(self.worker_switch_shown(cx))
+                            .into_any_element()
+                    }),
                 };
                 div()
                     .flex()
@@ -8595,6 +8682,7 @@ impl ShelbiWindow {
             });
             shell.child(div().debug_selector(|| "remote-tab".into()).flex().flex_1().min_w_0().h_full().child(screen))
         } else {
+            self.sync_worker_switch(window, cx);
             let main = self.render_main(&theme, cx);
             shell.children(column).children(handle).child(main)
         };

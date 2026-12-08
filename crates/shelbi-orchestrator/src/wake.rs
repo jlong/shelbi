@@ -486,7 +486,9 @@ fn run_codex_bridge_until_shutdown(
     first_launch: bool,
     shutdown: &AtomicBool,
 ) -> Result<()> {
-    let project = shelbi_state::load_project(project_name)?;
+    // The session's own runner override (a provider switch for this session
+    // only) when one is set.
+    let project = shelbi_state::session_runner::load_orchestrator_project(project_name)?;
     let runner = project
         .runner(&project.orchestrator.runner)
         .ok_or_else(|| Error::UnknownRunner(project.orchestrator.runner.clone()))?
@@ -2956,7 +2958,7 @@ pub fn sync_event_stall_status(
     // Only a Codex orchestrator drains this queue. After a switch away, a
     // queue file the dying bridge re-saved is no one's backlog: the new
     // runner reads the shared cursor itself.
-    let codex_runner = shelbi_state::load_project(project).ok().is_none_or(|config| {
+    let codex_runner = shelbi_state::session_runner::load_orchestrator_project(project).ok().is_none_or(|config| {
         config
             .runner(&config.orchestrator.runner)
             .is_some_and(|runner| shelbi_agent::RunnerAdapter::for_spec(runner).is_codex())

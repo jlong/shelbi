@@ -21,6 +21,7 @@ mod acknowledgements;
 mod changelog;
 mod diff_view;
 mod overlays;
+mod provider_chip;
 mod refresh;
 pub mod remote_session;
 // The relaunchers moved to `shelbi_app::session::relaunch` (shared with the
@@ -829,6 +830,9 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
         if state.poll_orchestrator_switch() {
             state.dirty = true;
         }
+        if state.sync_provider_chip() {
+            state.dirty = true;
+        }
         if state.poll_settings() {
             state.dirty = true;
         }
@@ -1538,6 +1542,9 @@ struct ShellState {
     reconcile_rx: Option<Receiver<(String, bool)>>,
     caps: Caps,
     sidebar_model: Option<SidebarModel>,
+    /// The provider chip of the session the main area shows
+    /// (`agent-provider-switcher`).
+    provider_chip: Option<provider_chip::ProviderChip>,
     /// The last sidebar model each visited project had, keyed by project name,
     /// stashed when switching *away*. A switch *back* re-applies the cached model
     /// at once so the sidebar is populated on the next frame (a warm switch is
@@ -1988,6 +1995,7 @@ impl ShellState {
             reconcile_rx: None,
             caps,
             sidebar_model: None,
+            provider_chip: None,
             sidebar_cache: HashMap::new(),
             kanban,
             activity,
@@ -4436,6 +4444,10 @@ impl ShellState {
                 self.overlay = None;
                 self.client.focus_main();
                 self.status = Some(line);
+                // The chip names what runs now.
+                if let Some(chip) = &self.provider_chip {
+                    chip.reload();
+                }
             }
             OverlayEvent::FocusSidebar => {
                 self.overlay = None;
@@ -4874,6 +4886,74 @@ impl ShellState {
         self.onboarding.is_some()
             && matches!(self.main_view, MainView::Session)
             && self.sessions.current_target() == Some(&SessionRef::Orchestrator)
+    }
+
+    /// The session the main area shows, as a provider switch names it: the
+    /// orchestrator on the Orchestrator view, a working workspace's agent on
+    /// its issue, a review's Review agent on its slot. `None` elsewhere.
+    fn shown_switch_target(&self) -> Option<shelbi_app::orchestrator_switch::Target> {
+        use shelbi_app::orchestrator_switch::Target;
+        if self.settings_open() {
+            return None;
+        }
+        let model = self.sidebar_model.as_ref();
+        match &self.main_view {
+            MainView::Session
+                if self.sessions.current_target() == Some(&SessionRef::Orchestrator) && !self.onboarding_shown() =>
+            {
+                Some(Target::Orchestrator)
+            }
+            MainView::Workspace(name) => {
+                let row = model?.workspaces.iter().find(|w| &w.name == name)?;
+                Some(Target::Workspace {
+                    workspace: name.clone(),
+                    agent: row.agent.clone().unwrap_or_else(|| "developer".into()),
+                    task: row.current_task.clone()?,
+                })
+            }
+            MainView::Review(task) => {
+                let row = model?.reviews.iter().find(|r| &r.task_id == task)?;
+                Some(Target::Workspace {
+                    workspace: row.workspace.clone()?,
+                    agent: shelbi_state::REVIEW_AGENT.into(),
+                    task: task.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Keep the provider chip on the shown session: built for its project
+    /// and session (another's is dropped, never reused), following the
+    /// workspace's issue and agent, its reads folded in. Whether to redraw.
+    fn sync_provider_chip(&mut self) -> bool {
+        let Some(project) = self.client.project().map(str::to_string) else {
+            return self.provider_chip.take().is_some();
+        };
+        let Some(target) = self.shown_switch_target() else {
+            return self.provider_chip.take().is_some_and(|c| c.rect.is_some());
+        };
+        match self.provider_chip.as_mut() {
+            Some(chip) if chip.is_for(&project, &target) => chip.set_target(target),
+            _ => {
+                let worker = self.provider_chip_worker();
+                self.provider_chip = Some(provider_chip::ProviderChip::new(&project, target, worker));
+            }
+        }
+        self.provider_chip.as_mut().is_some_and(|c| c.poll())
+    }
+
+    fn provider_chip_worker(&self) -> Box<dyn crate::overlay::orchestrator_switch::Worker> {
+        crate::overlay::orchestrator_switch::threads()
+    }
+
+    /// A click on the provider chip: Switch provider for its session.
+    fn open_provider_switch(&mut self) {
+        let Some(chip) = self.provider_chip.as_ref() else {
+            return;
+        };
+        let (project, target) = (chip.project().to_string(), chip.target().clone());
+        self.overlay = Some(ActiveOverlay::session_switch(&project, target));
     }
 
     /// Fold in Switch orchestrator provider's read, progress and result:
@@ -6604,6 +6684,15 @@ impl ShellState {
             self.update_sidebar_drag(m.column);
             return;
         }
+        // The provider chip over the shown session's top right.
+        if matches!(m.kind, MouseEventKind::Down(MouseButton::Left))
+            && self.overlay.is_none()
+            && self.provider_chip.as_ref().is_some_and(|c| c.hit(m.column, m.row))
+        {
+            self.open_provider_switch();
+            self.dirty = true;
+            return;
+        }
         // Settings owns both columns while it shows.
         if self.settings_open() {
             let sidebar = self.sidebar_content_rect();
@@ -7147,6 +7236,8 @@ where
     // Acknowledgements, full screen over everything when it shows.
     let mut acknowledgements = state.acknowledgements.take();
     let is_ack = acknowledgements.is_some();
+    // The shown session's provider chip, painted over its top right.
+    let mut provider_chip = state.provider_chip.take();
 
     // Borrow what the closure needs. `sidebar_view` is owned and `main_view` is
     // cloned (cheap) so the closure can disjointly borrow the embedded views
@@ -7392,6 +7483,15 @@ where
             }
         }
 
+        // The provider chip at the session's top right (under the toast).
+        if let Some(chip) = provider_chip.as_mut() {
+            if is_settings || is_ack {
+                chip.rect = None;
+            } else {
+                chip.render(frame.buffer_mut(), main_rect);
+            }
+        }
+
         // The toast floats over the main area's top-right corner, under any
         // overlay. It's only painted: it never takes focus or input.
         if let Some(t) = toast.as_ref().filter(|_| !is_ack) {
@@ -7430,6 +7530,7 @@ where
     state.overlay_lit = overlay_lit;
     state.review = review;
     state.workspace = workspace;
+    state.provider_chip = provider_chip;
     state.acknowledgements = acknowledgements;
     res.context("drawing the shell")?;
     let out = state.images.frame(&placements);

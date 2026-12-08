@@ -87,9 +87,18 @@ pub(crate) struct LiveReload {
 
 impl ReloadOps for LiveReload {
     fn request_handoff(&self) -> Result<String> {
+        // A reload ends the orchestrator's session, and a "This session"
+        // provider override with it; put back if the handoff refuses and the
+        // session runs on.
+        let session_override = shelbi_orchestrator::end_orchestrator_session_override(&self.project);
         shelbi_orchestrator::handoff::request_orchestrator_handoff(&self.project)
             .map(|outcome| format!("{outcome:?}"))
-            .map_err(|e| anyhow::anyhow!("reload stopped, the orchestrator was left running: {e}"))
+            .map_err(|e| {
+                if let Some(snapshot) = &session_override {
+                    let _ = snapshot.restore();
+                }
+                anyhow::anyhow!("reload stopped, the orchestrator was left running: {e}")
+            })
     }
 
     fn signal_clients_reexec(&self) {

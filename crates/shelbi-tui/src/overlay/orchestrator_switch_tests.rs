@@ -8,7 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent,
 use ratatui::{backend::TestBackend, Terminal};
 use shelbi_app::settings::agents::fixture::Home;
 use shelbi_core::RunnerKind;
-use shelbi_proto::control::SwitchPhase;
+use shelbi_proto::control::{SwitchPhase, SwitchScope, SwitchSession};
 
 use super::*;
 
@@ -75,12 +75,12 @@ fn the_keys_switch_to_codex_and_close_on_success() {
     let _home = home("keys");
     let (mut d, sent) = dialog(Ok(()));
     let screen = draw(&mut d);
-    assert!(screen.contains("Switch orchestrator"), "{screen}");
+    assert!(screen.contains("Switch provider for the orchestrator"), "{screen}");
     assert!(screen.contains("Now on Claude Code"), "{screen}");
     assert!(screen.contains("Workers keep running."), "{screen}");
 
     // Nothing to switch to yet: Switch & reload does nothing.
-    for _ in 0..3 {
+    while d.focus != Item::Switch {
         key(&mut d, KeyCode::Tab);
     }
     assert_eq!(key(&mut d, KeyCode::Enter), Step::Stay);
@@ -145,4 +145,60 @@ fn a_click_opens_the_harness_menu_and_chooses_a_row() {
     assert!(d.state().model().can_switch);
     // Esc cancels the dialog.
     assert_eq!(key(&mut d, KeyCode::Esc), Step::Close);
+}
+
+/// A worker's dialog (its provider chip's): titled for the workspace and its
+/// agent, Apply to picked with the keys or a click, and the switch names
+/// that workspace's session and the scope.
+#[test]
+fn a_workers_dialog_switches_its_session_for_the_scope_chosen() {
+    let _home = home("worker");
+    let sent: Sent = Arc::default();
+    let seen = sent.clone();
+    let switcher: Switcher = Arc::new(move |job, _| {
+        seen.lock().unwrap().push(job.clone());
+        Ok(())
+    });
+    let target = Target::Workspace { workspace: "alpha".into(), agent: "developer".into(), task: "t-1".into() };
+    let mut d = SwitchDialog::with_target(PROJECT, target, Box::new(Inline), switcher, |p| {
+        AgentsConfig::load(p).map_err(|e| e.to_string())
+    });
+    d.poll();
+    let screen = draw(&mut d);
+    assert!(screen.contains("Switch provider for alpha (Developer)"), "{screen}");
+    assert!(screen.contains("Apply to  (•) This session   ( ) Developer default"), "{screen}");
+    assert!(screen.contains("continues its issue."), "{screen}");
+
+    // Codex, from the Harness picker.
+    key(&mut d, KeyCode::Right);
+    assert_eq!(d.state().runner(), RunnerKind::Codex);
+    // Tab to Apply to; → picks the Developer default.
+    while d.focus != Item::Scope {
+        key(&mut d, KeyCode::Tab);
+    }
+    key(&mut d, KeyCode::Right);
+    assert_eq!(d.state().scope(), SwitchScope::AgentDefault);
+    let screen = draw(&mut d);
+    assert!(screen.contains("( ) This session   (•) Developer default"), "{screen}");
+    assert!(screen.contains("Saves Codex as the Developer default."), "{screen}");
+
+    // A click on This session picks it back.
+    let hit = d.hits.iter().find(|(_, h)| *h == Hit::Scope(SwitchScope::Session)).map(|(r, _)| *r).expect("drawn");
+    d.handle_mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: hit.x + 1,
+        row: hit.y,
+        modifiers: KeyModifiers::NONE,
+    });
+    assert_eq!(d.state().scope(), SwitchScope::Session);
+
+    while d.focus != Item::Switch {
+        key(&mut d, KeyCode::Tab);
+    }
+    let step = key(&mut d, KeyCode::Enter);
+    assert_eq!(step, Step::Switched("alpha restarted on Codex.".into()));
+    let sent = sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].session, SwitchSession::Workspace { workspace: "alpha".into() });
+    assert_eq!(sent[0].scope, SwitchScope::Session);
 }

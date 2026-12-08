@@ -9,7 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use shelbi_core::RunnerKind;
-use shelbi_proto::control::SwitchPhase;
+use shelbi_proto::control::{SwitchPhase, SwitchScope};
 
 use super::*;
 
@@ -98,8 +98,17 @@ impl SwitchOps for Ops {
 }
 
 fn run(ops: &Ops, runner: RunnerKind, model: Option<&str>) -> (std::result::Result<SwitchOutcome, String>, Vec<SwitchPhase>) {
+    run_scoped(ops, runner, model, SwitchScope::AgentDefault)
+}
+
+fn run_scoped(
+    ops: &Ops,
+    runner: RunnerKind,
+    model: Option<&str>,
+    scope: SwitchScope,
+) -> (std::result::Result<SwitchOutcome, String>, Vec<SwitchPhase>) {
     let mut phases = Vec::new();
-    let result = switch_with(ops, PROJECT, runner, model, &mut |p| phases.push(p));
+    let result = switch_orchestrator_with(ops, PROJECT, runner, model, scope, &mut |p| phases.push(p));
     (result, phases)
 }
 
@@ -277,4 +286,347 @@ fn codex_to_pi_with_a_model_hands_the_queue_over_and_launches_on_heartbeat() {
         crate::instructions_awareness(project.orchestrator.awareness, &spec, false),
         shelbi_core::AwarenessMode::Heartbeat,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Scope: this session only
+
+#[test]
+fn an_orchestrator_session_switch_leaves_its_settings_alone_and_ends_with_a_restart() {
+    let _home = crate::test_lock::isolated_home();
+    let (yaml_path, manifest_path) =
+        project("claude", "name: orchestrator\npreferred_runner: claude\nrunners:\n  claude:\n    model: opus\n");
+    let before = (fs::read(&yaml_path).unwrap(), fs::read(&manifest_path).unwrap());
+
+    let ops = Ops::new(&[true]);
+    let (result, phases) = run_scoped(&ops, RunnerKind::Codex, Some("gpt-6.2"), SwitchScope::Session);
+    let outcome = result.unwrap();
+    assert_eq!(phases, [SwitchPhase::Saving, SwitchPhase::Handoff, SwitchPhase::Starting]);
+    assert_eq!(outcome.from, choice(RunnerKind::Claude, Some("opus")));
+    assert_eq!(outcome.to, choice(RunnerKind::Codex, Some("gpt-6.2")));
+    assert_eq!(*ops.replaced.borrow(), [choice(RunnerKind::Codex, Some("gpt-6.2"))], "the launch reads the override");
+    assert_eq!((fs::read(&yaml_path).unwrap(), fs::read(&manifest_path).unwrap()), before, "the default is untouched");
+    assert!(events_log().contains("orchestrator-switch result=ok from=claude/opus to=codex/gpt-6.2"));
+    assert!(events_log().contains("scope=session"));
+
+    // A normal restart ends the session, and the override with it.
+    crate::end_orchestrator_session_override(PROJECT);
+    assert_eq!(current_choice(PROJECT).unwrap(), choice(RunnerKind::Claude, Some("opus")));
+}
+
+#[test]
+fn a_failed_orchestrator_session_switch_drops_its_override() {
+    let _home = crate::test_lock::isolated_home();
+    project("claude", "name: orchestrator\n");
+    let ops = Ops::new(&[false, true]);
+    let (result, _) = run_scoped(&ops, RunnerKind::Codex, None, SwitchScope::Session);
+    assert!(result.unwrap_err().ends_with("The orchestrator is back on Claude Code."));
+    assert!(shelbi_state::session_runner::read_orchestrator_session_runner(PROJECT).is_none());
+    assert_eq!(*ops.replaced.borrow(), [choice(RunnerKind::Codex, None), choice(RunnerKind::Claude, None)]);
+}
+
+#[test]
+fn saving_the_orchestrator_default_replaces_a_session_override() {
+    let _home = crate::test_lock::isolated_home();
+    project("claude", "name: orchestrator\n");
+    let ops = Ops::new(&[true, true]);
+    run_scoped(&ops, RunnerKind::Codex, None, SwitchScope::Session).0.unwrap();
+    run_scoped(&ops, RunnerKind::OpenCode, None, SwitchScope::AgentDefault).0.unwrap();
+    assert!(shelbi_state::session_runner::read_orchestrator_session_runner(PROJECT).is_none());
+    assert_eq!(shelbi_state::load_project(PROJECT).unwrap().orchestrator.runner, "opencode");
+}
+
+// ---------------------------------------------------------------------------
+// A worker
+
+const WORKER_YAML: &str = "\
+repo: /tmp/demo
+default_branch: main
+orchestrator:
+  runner: claude
+agent_runners:
+  claude:
+    command: claude
+machines:
+  - name: local
+    kind: local
+    work_dir: /tmp/demo
+workspaces:
+  - name: alpha
+    machine: local
+  - name: review-1
+    machine: local
+    tags: [review]
+";
+
+/// A project with workspace `alpha` working issue `fix-login` (in progress,
+/// the Developer) and its agents materialized; `developer`'s `agent.yaml`
+/// replaced by `developer` when given.
+fn worker_project(developer: Option<&str>) {
+    let projects = shelbi_state::projects_dir().unwrap();
+    fs::create_dir_all(projects.join(PROJECT)).unwrap();
+    fs::write(projects.join(format!("{PROJECT}.yaml")), WORKER_YAML).unwrap();
+    shelbi_state::save_project_statuses(PROJECT, &shelbi_core::default_project_statuses()).unwrap();
+    shelbi_state::materialize_default_agents(PROJECT).unwrap();
+    if let Some(manifest) = developer {
+        let dir = shelbi_state::agents_dir(PROJECT).unwrap().join("developer");
+        fs::write(dir.join("agent.yaml"), manifest).unwrap();
+    }
+    put_issue("fix-login", "alpha");
+}
+
+/// Seeds the local board directly. `#[cfg(test)]` is redundant here (this
+/// whole file is the `switch::tests` module) but tells the board-seam gate,
+/// which scans files without seeing that, it's a fixture.
+#[cfg(test)]
+fn put_issue(id: &str, workspace: &str) {
+    let now = chrono::Utc::now();
+    let issue = shelbi_core::Issue {
+        id: id.into(),
+        title: id.into(),
+        column: shelbi_core::Column::in_progress(),
+        priority: 0,
+        assigned_to: Some(workspace.into()),
+        workflow: None,
+        branch: Some(format!("shelbi/{id}")),
+        pr: None,
+        depends_on: Vec::new(),
+        prefers_machine: None,
+        zen: None,
+        launch: None,
+        params: std::collections::BTreeMap::new(),
+        created_at: now,
+        updated_at: now,
+    };
+    shelbi_state::save_task(PROJECT, &issue, "Fix the login form.").unwrap();
+}
+
+fn developer_manifest() -> PathBuf {
+    shelbi_state::agents_dir(PROJECT).unwrap().join("developer").join("agent.yaml")
+}
+
+/// A worker's live steps, faked: `busy` answers `mid_turn` from a script,
+/// each relaunch records what the worker would launch on then, and
+/// `came_up` answers from a script.
+struct Worker {
+    busy: RefCell<Vec<bool>>,
+    up: RefCell<Vec<bool>>,
+    handoff_text: Option<&'static str>,
+    relaunched: RefCell<Vec<(SessionChoice, bool, Option<String>)>>,
+    paused: RefCell<Duration>,
+}
+
+impl Worker {
+    fn new(busy: &[bool], up: &[bool]) -> Worker {
+        Worker {
+            busy: RefCell::new(busy.iter().rev().copied().collect()),
+            up: RefCell::new(up.iter().rev().copied().collect()),
+            handoff_text: Some("Parser half done; next: the error path."),
+            relaunched: RefCell::new(Vec::new()),
+            paused: RefCell::new(Duration::ZERO),
+        }
+    }
+}
+
+impl WorkerOps for Worker {
+    fn mid_turn(&self, _: &str, _: &WorkerSession) -> bool {
+        self.busy.borrow_mut().pop().unwrap_or(false)
+    }
+
+    fn pause(&self, wait: Duration) {
+        *self.paused.borrow_mut() += wait;
+    }
+
+    fn handoff(&self, _: &shelbi_core::Project, _: &WorkerSession) -> (HandoffOutcome, Option<String>) {
+        match self.handoff_text {
+            Some(text) => (HandoffOutcome::Written { path: "/tmp/h.md".into() }, Some(text.to_string())),
+            None => (HandoffOutcome::Timeout, None),
+        }
+    }
+
+    fn relaunch(&self, project: &str, w: &WorkerSession, continue_conversation: bool) -> Result<()> {
+        // What a real launch would start on, and the handoff it would claim.
+        let loaded = shelbi_state::load_project(project).unwrap();
+        let launch = crate::workspace::resolve_session_launch(
+            &loaded,
+            &w.workspace,
+            Some(&w.agent),
+            &w.task,
+            w.task_launch.as_ref(),
+        )
+        .unwrap();
+        let kind = RunnerKind::detect(&launch.runner);
+        let handoff = shelbi_state::session_runner::take_workspace_handoff(project, &w.workspace.name, &w.task);
+        let model = worker_choice(&loaded, w).model;
+        assert_eq!(worker_choice(&loaded, w).runner, kind, "the chip and the launch agree");
+        self.relaunched.borrow_mut().push((SessionChoice { runner: kind, model }, continue_conversation, handoff));
+        Ok(())
+    }
+
+    fn came_up(&self, _: &shelbi_core::Project, _: &WorkerSession) -> bool {
+        self.up.borrow_mut().pop().unwrap_or(true)
+    }
+}
+
+fn run_worker(
+    ops: &Worker,
+    runner: RunnerKind,
+    model: Option<&str>,
+    scope: SwitchScope,
+) -> (std::result::Result<SwitchOutcome, String>, Vec<SwitchPhase>) {
+    let mut phases = Vec::new();
+    let result = switch_worker_with(ops, PROJECT, "alpha", runner, model, scope, &mut |p| phases.push(p));
+    (result, phases)
+}
+
+#[test]
+fn a_worker_switched_mid_issue_waits_hands_off_and_continues_for_this_session_only() {
+    let _home = crate::test_lock::isolated_home();
+    worker_project(None);
+    let manifest_before = fs::read(developer_manifest()).unwrap();
+    let project = shelbi_state::load_project(PROJECT).unwrap();
+    let w = worker_session(&project, "alpha").unwrap();
+    assert_eq!((w.task.as_str(), w.agent.as_str(), w.review), ("fix-login", "developer", false));
+    let from = worker_choice(&project, &w);
+
+    // Mid-turn for two checks, then idle.
+    let ops = Worker::new(&[true, true, false], &[true]);
+    let (result, phases) = run_worker(&ops, RunnerKind::Codex, Some("gpt-6.2"), SwitchScope::Session);
+    let outcome = result.unwrap();
+    assert_eq!(
+        phases,
+        [SwitchPhase::Saving, SwitchPhase::Waiting, SwitchPhase::Handoff, SwitchPhase::Starting]
+    );
+    assert_eq!(*ops.paused.borrow(), TURN_POLL * 2, "waited for the turn to end");
+    assert_eq!(outcome.from, from);
+    assert_eq!(outcome.to, choice(RunnerKind::Codex, Some("gpt-6.2")));
+
+    // One relaunch, on the new runner, with a fresh conversation (the runner
+    // changed) and the handoff in its prompt.
+    let relaunched = ops.relaunched.borrow();
+    assert_eq!(relaunched.len(), 1);
+    assert_eq!(relaunched[0].0, choice(RunnerKind::Codex, Some("gpt-6.2")));
+    assert!(!relaunched[0].1, "no --continue across runners");
+    assert_eq!(relaunched[0].2.as_deref(), Some("Parser half done; next: the error path."));
+
+    // The same issue, still in progress on alpha; the agent's default unchanged.
+    let issue = shelbi_state::issue_store_for_project(&project).unwrap().get("fix-login").unwrap().unwrap();
+    assert_eq!(issue.task.column, shelbi_core::Column::in_progress());
+    assert_eq!(issue.task.assigned_to.as_deref(), Some("alpha"));
+    assert_eq!(fs::read(developer_manifest()).unwrap(), manifest_before, "the Developer default is untouched");
+
+    let log = events_log();
+    assert!(log.contains("project=demo workspace=alpha agent-switch agent=developer result=waiting"), "{log}");
+    assert!(log.contains("workspace=alpha agent-switch agent=developer result=ok"), "{log}");
+    assert!(log.contains("to=codex/gpt-6.2 detail=written scope=session"), "{log}");
+}
+
+#[test]
+fn the_override_ends_with_the_issue() {
+    let _home = crate::test_lock::isolated_home();
+    worker_project(None);
+    let ops = Worker::new(&[], &[true]);
+    run_worker(&ops, RunnerKind::Codex, None, SwitchScope::Session).0.unwrap();
+    let project = shelbi_state::load_project(PROJECT).unwrap();
+    let alpha = project.workspace("alpha").unwrap();
+    let on = |task: &str| {
+        let launch = crate::workspace::resolve_session_launch(&project, alpha, Some("developer"), task, None).unwrap();
+        RunnerKind::detect(&launch.runner)
+    };
+    assert_eq!(on("fix-login"), RunnerKind::Codex, "the switched session");
+    assert_eq!(on("next-issue"), RunnerKind::Claude, "the next issue starts on the Developer default");
+
+    // The next dispatch removes it.
+    shelbi_state::session_runner::clear_stale_workspace_session_runner(PROJECT, "alpha", "next-issue");
+    assert!(shelbi_state::session_runner::read_workspace_session_runner(PROJECT, "alpha").is_none());
+}
+
+#[test]
+fn a_worker_agent_default_is_saved_where_settings_shows_it() {
+    let _home = crate::test_lock::isolated_home();
+    worker_project(Some("name: developer\npreferred_runner: claude\nrunners:\n  claude:\n    model: opus\n"));
+    let ops = Worker::new(&[], &[true]);
+    let (result, _) = run_worker(&ops, RunnerKind::Claude, Some("sonnet"), SwitchScope::AgentDefault);
+    assert_eq!(result.unwrap().to, choice(RunnerKind::Claude, Some("sonnet")));
+    let config = shelbi_state::agents_config::AgentsConfig::load(PROJECT).unwrap();
+    assert_eq!(config.agent("developer").unwrap().model(RunnerKind::Claude), Some("sonnet"));
+    assert!(shelbi_state::session_runner::read_workspace_session_runner(PROJECT, "alpha").is_none());
+    let relaunched = ops.relaunched.borrow();
+    assert_eq!(relaunched[0].0, choice(RunnerKind::Claude, Some("sonnet")));
+    assert!(relaunched[0].1, "same runner: the conversation carries over");
+    assert!(events_log().contains("scope=default"));
+}
+
+#[test]
+fn a_worker_that_wont_start_goes_back_to_its_previous_runner() {
+    let _home = crate::test_lock::isolated_home();
+    worker_project(None);
+    let manifest_before = fs::read(developer_manifest()).unwrap();
+    let ops = Worker::new(&[], &[false, true]);
+    let (result, phases) = run_worker(&ops, RunnerKind::Codex, None, SwitchScope::AgentDefault);
+    let error = result.unwrap_err();
+    assert_eq!(
+        phases,
+        [SwitchPhase::Saving, SwitchPhase::Handoff, SwitchPhase::Starting, SwitchPhase::RollingBack]
+    );
+    assert!(error.starts_with("Couldn't start alpha on Codex: it exited as it started"), "{error}");
+    assert!(error.ends_with("alpha is back on Claude Code."), "{error}");
+    assert_eq!(fs::read(developer_manifest()).unwrap(), manifest_before, "byte for byte");
+    let relaunched = ops.relaunched.borrow();
+    assert_eq!(relaunched.len(), 2);
+    assert_eq!(relaunched[1].0.runner, RunnerKind::Claude);
+    assert_eq!(relaunched[1].2.as_deref(), Some("Parser half done; next: the error path."), "the handoff goes along");
+    assert!(events_log().contains("workspace=alpha agent-switch agent=developer result=rolled-back"));
+}
+
+#[test]
+fn a_worker_still_busy_after_the_wait_changes_nothing() {
+    let _home = crate::test_lock::isolated_home();
+    worker_project(None);
+    let polls = (TURN_WAIT.as_secs() / TURN_POLL.as_secs()) as usize + 2;
+    let ops = Worker::new(&vec![true; polls], &[]);
+    let (result, phases) = run_worker(&ops, RunnerKind::Codex, None, SwitchScope::Session);
+    assert!(result.unwrap_err().starts_with("alpha was still mid-turn after 10 minutes"));
+    assert_eq!(phases, [SwitchPhase::Saving, SwitchPhase::Waiting]);
+    assert!(ops.relaunched.borrow().is_empty());
+    assert!(shelbi_state::session_runner::read_workspace_session_runner(PROJECT, "alpha").is_none());
+}
+
+#[test]
+fn a_harness_the_agent_doesnt_allow_is_refused() {
+    let _home = crate::test_lock::isolated_home();
+    worker_project(Some("name: developer\npreferred_runner: claude\nrequires:\n  runner_kinds: [claude, codex]\n"));
+    let ops = Worker::new(&[], &[]);
+    let (result, phases) = run_worker(&ops, RunnerKind::OpenCode, None, SwitchScope::Session);
+    let error = result.unwrap_err();
+    assert!(error.starts_with("The Developer agent doesn't run on OpenCode"), "{error}");
+    assert_eq!(phases, [SwitchPhase::Saving]);
+    assert!(ops.relaunched.borrow().is_empty());
+}
+
+#[test]
+fn an_agent_default_under_a_project_pin_is_refused() {
+    let _home = crate::test_lock::isolated_home();
+    worker_project(None);
+    let yaml = shelbi_state::projects_dir().unwrap().join(format!("{PROJECT}.yaml"));
+    fs::write(&yaml, format!("{WORKER_YAML}agents:\n  developer:\n    runner: claude\n")).unwrap();
+    let ops = Worker::new(&[], &[]);
+    let (result, _) = run_worker(&ops, RunnerKind::Codex, None, SwitchScope::AgentDefault);
+    assert!(result.unwrap_err().starts_with("The project's settings pin the Developer agent to Claude Code"));
+    // This session only isn't under the pin.
+    let ops = Worker::new(&[], &[true]);
+    assert_eq!(run_worker(&ops, RunnerKind::Codex, None, SwitchScope::Session).0.unwrap().to.runner, RunnerKind::Codex);
+}
+
+#[test]
+fn an_idle_workspace_has_no_session_to_switch() {
+    let _home = crate::test_lock::isolated_home();
+    worker_project(None);
+    let ops = Worker::new(&[], &[]);
+    let mut phases = Vec::new();
+    let result = switch_worker_with(&ops, PROJECT, "review-1", RunnerKind::Codex, None, SwitchScope::Session, &mut |p| {
+        phases.push(p)
+    });
+    assert_eq!(result.unwrap_err(), "review-1 isn't working an issue, so there's no session to switch.");
+    assert!(phases.is_empty());
 }

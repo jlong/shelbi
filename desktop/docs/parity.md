@@ -859,11 +859,11 @@ The Orchestrator view's onboarding (`orch-onboarding`), built by `shelbi_app::on
 | `busy` | "Saving…" / "Launching…" on a disabled button; keys and clicks wait (`shell/onboarding.rs` `render_harness`, `render_instructions`) | the same labels on disabled buttons (`views/onboarding.rs` `render_harness`, `render_instructions`) | ✓ |
 
 ### `OrchestratorSwitchModel`
-Switch orchestrator provider (`orchestrator-provider-switch`), built by `shelbi_app::orchestrator_switch::SwitchState::model`: the desktop's chip and panel over the Orchestrator view, the TUI's dialog the palette opens.
+Switch provider (`orchestrator-provider-switch`; every agent session since `agent-provider-switcher`), built by `shelbi_app::orchestrator_switch::SwitchState::model`: the desktop's chip and panel over the Orchestrator view, a working workspace and a review (`app.rs` `sync_worker_switch`); the TUI's chip at the same session's top right (`shell/provider_chip.rs`) and the dialog it, or the palette, opens.
 
 | Field | TUI | Desktop | Omarchy |
 |---|---|---|---|
-| `chip` | "Now on …" at the dialog's top (`overlay/orchestrator_switch.rs` `rows`) | the chip's label at the view's top right, hidden until read (`views/orchestrator_switch.rs` `render_chip`) | not walked: added after it |
+| `chip` | "Now on …" at the dialog's top (`overlay/orchestrator_switch.rs` `rows`), and the chip at the session's top right, `Claude Code · Opus ▾` (`shell/provider_chip.rs` `render`) | the chip's label at the view's top right, hidden until read (`views/orchestrator_switch.rs` `render_chip`) | not walked: added after it |
 | `open` | not shown: the shell holds the dialog as an overlay while it's up (`shell/overlays.rs` `ActiveOverlay::OrchestratorSwitch`) | the panel and its scrim draw while it's true (`views/orchestrator_switch.rs` `render`) | not walked: added after it |
 | `loading` | "Loading…" in both boxes and in place of "Now on" (`overlay/orchestrator_switch.rs` `rows`) | "Loading…" on both pickers, disabled (`views/harness_picker.rs` `fields` from `render_panel`) | not walked: added after it |
 | `harnesses` | the Harness box and its picker's rows (every runner kind: Claude Code, Codex, OpenCode, Grok, Antigravity, Pi, Generic); ← → step through them (`overlay/orchestrator_switch.rs` `rows`, `choices`, `picker.rs` `harness_labels`) | the Harness picker's button and menu, the same runners (`views/harness_picker.rs` `fields` from `render_panel`) | not walked: added after it |
@@ -871,12 +871,26 @@ Switch orchestrator provider (`orchestrator-provider-switch`), built by `shelbi_
 | `model_label` | the Model box's text (`overlay/orchestrator_switch.rs` `rows`) | the Model button's label (`views/orchestrator_switch.rs` `render_panel`) | not walked: added after it |
 | `model_enabled` | a disabled box, out of the Tab order (`overlay/orchestrator_switch.rs` `items`, `rows`) | the button dimmed with no menu (`views/harness_picker.rs` `fields`) | not walked: added after it |
 | `model_note` | muted under the Model box (`overlay/orchestrator_switch.rs` `rows`) | in place of the helper under Model (`views/harness_picker.rs` `fields`) | not walked: added after it |
+| `title` | the dialog frame's title ("Switch provider for alpha (Developer)") (`overlay/orchestrator_switch.rs` `render`) | the panel's title line and its accessible name (`views/orchestrator_switch.rs` `render_panel`) | not walked: added after it |
+| `scopes` | the Apply to row, `(•) This session   ( ) Developer default`; Tab stops on it, ← → or Space pick, a click picks (`overlay/orchestrator_switch.rs` `scope_line`, `scope_hits`) | Apply to radios under the pickers (`views/orchestrator_switch.rs` `render_scopes`) | not walked: added after it |
+| `scope_enabled` | the row dimmed and out of the Tab order while loading or busy (`overlay/orchestrator_switch.rs` `items`, `scope_line`) | the radios dimmed with no click (`views/orchestrator_switch.rs` `render_scopes`) | not walked: added after it |
+| `scope_note` | muted under the Apply to row (`overlay/orchestrator_switch.rs` `rows`) | muted under the radios (`views/orchestrator_switch.rs` `render_scopes`) | not walked: added after it |
+| `body` | wrapped over the progress line (`overlay/orchestrator_switch.rs` `rows`) | the panel's body line (`views/orchestrator_switch.rs` `render_panel`) | not walked: added after it |
 | `progress` | the daemon's phase in bold cyan over the buttons ("Writing handoff…", "Starting Codex…") (`overlay/orchestrator_switch.rs` `rows`) | the phase beside a spinner over the buttons (`views/orchestrator_switch.rs` `render_panel`) | not walked: added after it |
 | `error` | red, wrapped, over the buttons (`overlay/orchestrator_switch.rs` `rows`) | red under the body (`views/orchestrator_switch.rs` `render_panel`, `error_line`) | not walked: added after it |
 | `cancel_label` | the left button: Cancel, or Keep <previous> after a failure (`overlay/orchestrator_switch.rs` `buttons`) | the Cancel button's label (`views/orchestrator_switch.rs` `render_panel`) | not walked: added after it |
 | `switch_label` | the primary button: Switch & reload, or Try again (`overlay/orchestrator_switch.rs` `buttons`) | the primary button's label (`views/orchestrator_switch.rs` `render_panel`) | not walked: added after it |
 | `can_switch` | the primary button enabled (`overlay/orchestrator_switch.rs` `buttons`) | the primary button enabled, else disabled (`views/orchestrator_switch.rs` `render_panel`) | not walked: added after it |
 | `busy` | both buttons and pickers disabled, Esc waits (`overlay/orchestrator_switch.rs` `buttons`, `press`) | both buttons and pickers disabled (no spinner on Switch & reload: the progress line has it), Esc waits (`views/orchestrator_switch.rs` `render_panel`, `close`) | not walked: added after it |
+
+### `ScopeOption`
+One Apply to choice of a provider switch (`agent-provider-switcher`), built by `shelbi_app::orchestrator_switch::SwitchState::scopes`.
+
+| Field | TUI | Desktop | Omarchy |
+|---|---|---|---|
+| `scope` | what a pick or click selects (`overlay/orchestrator_switch.rs` `scope_hits`) | what a radio's click selects (`views/orchestrator_switch.rs` `render_scopes`) | not walked: added after it |
+| `label` | the choice's text after its `( )` (`overlay/orchestrator_switch.rs` `scope_spans`) | the radio's label and accessible name (`views/orchestrator_switch.rs` `render_scopes`) | not walked: added after it |
+| `selected` | `(•)` and bold (`overlay/orchestrator_switch.rs` `scope_spans`, `scope_line`) | the filled radio (`views/orchestrator_switch.rs` `render_scopes`) | not walked: added after it |
 
 ### `HarnessOption`
 Built by `shelbi_app::harness_picker::HarnessPicker::harnesses` for the onboarding's Harness and the new-project flow's Default Harness.

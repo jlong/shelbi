@@ -504,7 +504,9 @@ pub fn focus_workspace(project_name: &str, workspace_name: &str) -> Result<()> {
 /// window split into sidebar (left) + orchestrator (right). Safe to call
 /// repeatedly.
 pub fn ensure_dashboard(project_name: &str) -> Result<BootstrapStatus> {
-    let project = shelbi_state::load_project(project_name)?;
+    // The orchestrator launches on its session override (a provider switch
+    // for this session only) when one is set, else on the configured runner.
+    let project = shelbi_state::session_runner::load_orchestrator_project(project_name)?;
 
     let hub = project
         .machines
@@ -638,7 +640,9 @@ pub fn ensure_dashboard(project_name: &str) -> Result<BootstrapStatus> {
 /// a concurrent TUI `ensure_dashboard` never both spawn. Idempotent: a live
 /// session is left alone.
 pub fn relaunch_orchestrator_session(project_name: &str) -> Result<BootstrapStatus> {
-    let project = shelbi_state::load_project(project_name)?;
+    // A crash relaunch is the same session coming back: it keeps the
+    // session's override.
+    let project = shelbi_state::session_runner::load_orchestrator_project(project_name)?;
     let hub = project
         .machines
         .iter()
@@ -708,12 +712,34 @@ pub fn replace_orchestrator_session(project_name: &str) -> Result<()> {
 /// launch (Settings ▸ Orchestrator's event delivery) takes effect. A refused
 /// handoff preflight stops before anything is killed, leaving the
 /// orchestrator running. Blocking: the handoff waits up to its timeout.
+///
+/// A restart ends the session, so a "This session" provider override ends
+/// with it: it is dropped before the handoff (whose runner-transition
+/// preflight then reads the runner the restart comes back on), and put back
+/// if the handoff refuses and the session runs on.
 pub fn restart_orchestrator(project_name: &str) -> Result<handoff::HandoffOutcome> {
+    let session_override = end_orchestrator_session_override(project_name);
     let outcome = handoff::request_orchestrator_handoff(project_name).map_err(|e| {
+        if let Some(snapshot) = &session_override {
+            let _ = snapshot.restore();
+        }
         Error::Other(format!("the orchestrator was left running: {e}"))
     })?;
     replace_orchestrator_session(project_name)?;
     Ok(outcome)
+}
+
+/// Drop the orchestrator's "This session" runner override as its session
+/// ends normally (a restart, a reload, a quit; `agent-provider-switcher`).
+/// Returns the file as it was, for a caller that may need to put it back.
+/// Best-effort.
+pub fn end_orchestrator_session_override(project_name: &str) -> Option<shelbi_state::session_runner::FileSnapshot> {
+    let path = shelbi_state::session_runner::orchestrator_session_runner_path(project_name).ok()?;
+    let snapshot = shelbi_state::session_runner::FileSnapshot::take([path]).ok();
+    if let Err(error) = shelbi_state::session_runner::clear_orchestrator_session_runner(project_name) {
+        tracing::warn!(project = project_name, %error, "couldn't end the orchestrator's session override");
+    }
+    snapshot
 }
 
 /// `spec` (the runner `orchestrator.runner` names) with the orchestrator's
