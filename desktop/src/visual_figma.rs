@@ -3305,6 +3305,41 @@ impl Run {
         }
     }
 
+    /// Switch orchestrator mid-run (no Figma frame; checked by eye): Codex
+    /// chosen, the daemon writing the handoff. The progress line spins;
+    /// Switch & reload is disabled with no spinner of its own. Saved as
+    /// `state-orchestrator-switch-running`.
+    /// `SHELBI_VISUAL_ONLY=orchestrator-switch` renders just this.
+    fn orchestrator_switch_running(&mut self, orch: &View) {
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.settle(handle);
+        handle
+            .update(&mut self.cx, |w, window, cx| w.open_orchestrator_switch(window, cx))
+            .unwrap();
+        let panel = handle
+            .update(&mut self.cx, |w, _, _| w.orchestrator_switch())
+            .unwrap()
+            .expect("the switch panel");
+        let loaded = self.wait(handle, Duration::from_secs(10), |cx| panel.read_with(cx, |p, _| p.state().is_loaded()));
+        self.expect("orchestrator-switch: the agents read", loaded);
+        let running = panel.update(&mut self.cx, |p, cx| {
+            let state = p.state_mut();
+            let to = if state.current().is_some_and(|(r, _)| r == shelbi_core::RunnerKind::Codex) {
+                shelbi_core::RunnerKind::Claude
+            } else {
+                shelbi_core::RunnerKind::Codex
+            };
+            state.select_runner(to);
+            let begun = state.begin().is_some();
+            state.progress(&shelbi_proto::control::SwitchPhase::Handoff.token());
+            cx.notify();
+            begun
+        });
+        self.expect("orchestrator-switch: a switch runs", running);
+        self.save(handle, "state-orchestrator-switch-running");
+    }
+
     /// The Orchestrator view's onboarding (`orch-onboarding`): the
     /// Welcome (2709:10719), Choose provider and model (2709:11068) and
     /// Review instructions (2709:11492) frames, over the fixture project's
@@ -5721,6 +5756,11 @@ impl Run {
 
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "onboarding") {
             self.orchestrator_onboarding(&orch);
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "orchestrator-switch") {
+            self.orchestrator_switch_running(&orch);
             return;
         }
 

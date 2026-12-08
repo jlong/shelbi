@@ -155,3 +155,43 @@ fn a_failed_switch_stays_up_with_keep_and_try_again(cx: &mut TestAppContext) {
     h.draw();
     assert!(!p.read_with(&h.cx, |p, _| p.state().is_open()), "Keep closes on what runs");
 }
+
+#[gpui::test]
+fn a_running_switch_shows_one_spinner_on_the_progress_line(cx: &mut TestAppContext) {
+    let _home = Home::new("dt-osw-busy", "alpha", crate::test_env::lock());
+    let (mut h, sent) = open(cx, Ok(()));
+    open_from_menu(&mut h);
+    h.click_selector("orch-switch-harness");
+    h.click_selector("orch-switch-harness-codex");
+    h.draw();
+    let idle = h.cx.debug_bounds("orch-switch-go").expect("Switch & reload").size;
+    let p = panel(&h);
+    // Held mid-run: the harness's runner would finish at once.
+    p.update(&mut h.cx, |p, cx| {
+        assert!(p.state_mut().begin().is_some(), "Codex differs from what runs");
+        p.state_mut().progress(&SwitchPhase::Handoff.token());
+        cx.notify();
+    });
+    h.draw();
+    let m = p.read_with(&h.cx, |p, _| p.state().model());
+    assert!(m.busy && !m.can_switch);
+    assert_eq!(m.progress.as_deref(), Some("Writing handoff…"));
+    assert!(h.cx.debug_bounds("orch-switch-progress-spinner").is_some(), "the progress line spins");
+    // A pending button would grow a spinner slot before its label.
+    let busy = h.cx.debug_bounds("orch-switch-go").expect("Switch & reload still shows").size;
+    assert_eq!(busy, idle, "the button doesn't spin too");
+    // Disabled: pressing it runs nothing.
+    h.click_selector("orch-switch-go");
+    h.draw();
+    assert!(sent.lock().unwrap().is_empty());
+    assert!(p.read_with(&h.cx, |p, _| p.state().busy()));
+    p.update(&mut h.cx, |p, cx| {
+        p.state_mut().progress(&SwitchPhase::Starting.token());
+        cx.notify();
+    });
+    h.draw();
+    let m = p.read_with(&h.cx, |p, _| p.state().model());
+    assert_eq!(m.progress.as_deref(), Some("Starting Codex…"));
+    assert!(h.cx.debug_bounds("orch-switch-progress-spinner").is_some());
+    assert_eq!(h.cx.debug_bounds("orch-switch-go").map(|b| b.size), Some(idle));
+}
