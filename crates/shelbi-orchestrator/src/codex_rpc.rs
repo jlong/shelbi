@@ -65,6 +65,7 @@ pub struct CodexRpcClient {
     io_timeout: Duration,
     closed: bool,
     desynchronized: bool,
+    user_agent: Option<String>,
 }
 
 impl CodexRpcClient {
@@ -96,9 +97,10 @@ impl CodexRpcClient {
             io_timeout: timeout,
             closed: false,
             desynchronized: false,
+            user_agent: None,
         };
 
-        rpc.request(
+        let initialized = rpc.request(
             "initialize",
             json!({
                 "clientInfo": {
@@ -112,8 +114,19 @@ impl CodexRpcClient {
             }),
             timeout,
         )?;
+        rpc.user_agent = initialized
+            .get("userAgent")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         rpc.notify("initialized", None)?;
         Ok(rpc)
+    }
+
+    /// The `userAgent` the server reported from `initialize`, such as
+    /// `shelbi/0.174.0 (Mac OS 26.6.2; arm64) ...`: its first token carries
+    /// the Codex version. `None` when the server sent none.
+    pub fn user_agent(&self) -> Option<&str> {
+        self.user_agent.as_deref()
     }
 
     /// Send a request and wait up to `timeout` for its matching response.
@@ -489,6 +502,7 @@ mod tests {
             Duration::from_secs(1),
         )
         .unwrap();
+        assert_eq!(client.user_agent(), Some("codex-test/0.144.1"));
         let response = client
             .request(
                 "turn/start",
