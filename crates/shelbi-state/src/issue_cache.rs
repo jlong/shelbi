@@ -1017,6 +1017,22 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// An emptied board is persisted like any other read, never skipped as
+    /// "nothing to persist": a snapshot that still listed an in-progress issue
+    /// reads back empty after a read that found the board empty. (The stale
+    /// snapshot behind `zen status` miscounting came from no long-lived process
+    /// re-listing the board, not from an empty result being dropped here.)
+    #[test]
+    fn publishing_an_empty_board_overwrites_the_disk_snapshot() {
+        let path = temp_snapshot_path("cache-empty-publish");
+        let _ = std::fs::remove_file(&path);
+        write_snapshot_to_disk(&path, &[issue("merged", "in_progress")]);
+        publish("cache-empty-publish", Vec::new(), Some(&path));
+        let read = read_snapshot_from_disk(&path).expect("an empty board is still written");
+        assert!(read.is_empty(), "the stale in-progress entry is gone: {read:?}");
+        let _ = std::fs::remove_file(&path);
+    }
+
     // ----- gh `state=` argument, end-to-end through the cache ---------------
 
     /// A `CachedIssueStore` wrapping a **real** [`crate::GitHubStore`] whose
