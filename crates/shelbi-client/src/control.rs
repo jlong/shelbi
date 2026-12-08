@@ -306,6 +306,19 @@ impl ControlClient {
     /// subscribers. Blocks until the daemon replies [`ServerMsg::Done`] (`Ok`)
     /// or [`ServerMsg::Failed`] ([`ClientError::Mutation`]).
     pub fn write_state(&mut self, req: &StateWriteRequest) -> Result<(), ClientError> {
+        self.write_state_with_progress(req, &mut |_| {})
+    }
+
+    /// [`write_state`](Self::write_state), handing each [`ServerMsg::Line`]
+    /// the daemon sends for the request to `progress` before the reply (a
+    /// [`StateWrite::SwitchOrchestrator`]'s phases).
+    ///
+    /// [`StateWrite::SwitchOrchestrator`]: shelbi_proto::control::StateWrite::SwitchOrchestrator
+    pub fn write_state_with_progress(
+        &mut self,
+        req: &StateWriteRequest,
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<(), ClientError> {
         self.write
             .write_all(&control::encode(&ClientMsg::WriteState(req.clone()))?)?;
         self.write.flush()?;
@@ -313,6 +326,7 @@ impl ControlClient {
         loop {
             let msg: ServerMsg = self.read.read_frame()?.ok_or(ClientError::UnexpectedEof)?;
             match msg {
+                ServerMsg::Line { request_id, text, .. } if request_id == req.request_id => progress(&text),
                 ServerMsg::Done { request_id, .. } if request_id == req.request_id => return Ok(()),
                 ServerMsg::Failed { request_id, error } if request_id == req.request_id => {
                     return Err(ClientError::Mutation(error))

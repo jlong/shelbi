@@ -1102,6 +1102,17 @@ fn the_project_overrides_read_from_the_project_yaml() {
     assert_eq!(cfg.project_reasoning_effort(RunnerKind::Codex), Some(ReasoningEffort::High));
     assert_eq!(cfg.project_model(RunnerKind::Claude), None);
     assert_eq!(cfg.project_permissions_ceiling(), Some("acceptEdits"));
+    assert_eq!(cfg.orchestrator_runner(), None, "no orchestrator block");
+
+    fs::write(
+        projects.join(format!("{PROJECT}.yaml")),
+        format!(
+            "{PROJECT_YAML}orchestrator:\n  runner: house\n\
+             agent_runners:\n  house:\n    command: /opt/bin/wrapper\n    integration: codex\n"
+        ),
+    )
+    .unwrap();
+    assert_eq!(load().orchestrator_runner(), Some(RunnerKind::Codex), "the named entry's kind");
 }
 
 // ---------------------------------------------------------------------------

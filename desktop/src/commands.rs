@@ -56,6 +56,8 @@ pub trait CommandHost {
     fn new_issue(&mut self);
     /// Open Connect to an Issue tracker for the window's project.
     fn connect_tracker(&mut self);
+    /// Show the Orchestrator view with Switch orchestrator open over it.
+    fn switch_orchestrator(&mut self);
     /// Show the About Shelbi window (or the open one to the front).
     fn open_about(&mut self);
     /// Show the Acknowledgements window (or the open one to the front).
@@ -121,6 +123,9 @@ pub fn dispatch_command(kind: &CommandKind, host: &mut impl CommandHost) {
         // to Issue Tracker… and the palette's entry: the guided flow's
         // window, on this window's project.
         CommandKind::ConnectTracker => host.connect_tracker(),
+        // The Orchestrator view's provider chip and the palette's entry:
+        // the panel over the view.
+        CommandKind::SwitchOrchestrator => host.switch_orchestrator(),
         // Shelbi ▸ About Shelbi: its own small window.
         CommandKind::OpenAbout => host.open_about(),
         // About's Acknowledgements link, Help ▸ Acknowledgements: its own
@@ -209,6 +214,8 @@ pub fn sends_to_daemon(kind: &CommandKind) -> bool {
         // Opens the flow; its connection is its own request (and it reads
         // the project's config over the window's source).
         CommandKind::ConnectTracker => false,
+        // Opens the panel; its Switch & reload is its own daemon write.
+        CommandKind::SwitchOrchestrator => false,
         // Only shows this build's version and the project's links.
         CommandKind::OpenAbout => false,
         // Only shows the bundled software's licenses, built in.
@@ -348,6 +355,9 @@ mod tests {
         fn connect_tracker(&mut self) {
             self.0.push("connect-tracker".into());
         }
+        fn switch_orchestrator(&mut self) {
+            self.0.push("switch-orchestrator".into());
+        }
         fn open_about(&mut self) {
             self.0.push("about".into());
         }
@@ -435,6 +445,7 @@ mod tests {
             (CommandKind::SendFeedback, "send-feedback"),
             (CommandKind::NewIssue, "new-issue"),
             (CommandKind::ConnectTracker, "connect-tracker"),
+            (CommandKind::SwitchOrchestrator, "switch-orchestrator"),
             (CommandKind::OpenAbout, "about"),
             (CommandKind::OpenAcknowledgements, "acknowledgements"),
             (
@@ -584,6 +595,7 @@ mod tests {
                 "send-feedback",
                 "new-issue",
                 "connect-tracker",
+                "switch-orchestrator",
                 "about",
                 "acknowledgements",
                 "connect-remote",

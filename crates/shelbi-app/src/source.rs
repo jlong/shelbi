@@ -635,10 +635,21 @@ impl ProjectLink {
     /// reopen marker): this machine's, or the host's over its relay. The
     /// daemon is their single writer and tells its other clients. Blocking.
     pub fn write_state(&self, write: crate::state_write::StateWrite) -> Result<(), String> {
+        self.write_state_with_progress(write, &mut |_| {})
+    }
+
+    /// [`write_state`](Self::write_state), handing `progress` each line the
+    /// daemon reports for the write before it replies.
+    pub fn write_state_with_progress(
+        &self,
+        write: crate::state_write::StateWrite,
+        progress: &mut dyn FnMut(&str),
+    ) -> Result<(), String> {
         match &self.relay {
-            None => crate::exec_daemon::write_state(&self.key.name, write).map_err(|e| e.to_string()),
+            None => crate::exec_daemon::write_state_with_progress(&self.key.name, write, progress)
+                .map_err(|e| e.to_string()),
             Some(relay) => Self::on_far_daemon(&**relay, &self.key.name, |client| {
-                crate::exec_daemon::write_state_over(client, &self.key.name, write.clone())
+                crate::exec_daemon::write_state_over_with_progress(client, &self.key.name, write.clone(), &mut *progress)
                     .map_err(|e| e.with_host(relay.host()))
             })
             .map_err(|e| e.to_string()),

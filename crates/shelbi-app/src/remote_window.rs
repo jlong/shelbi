@@ -250,6 +250,9 @@ pub fn command_unavailable(kind: &CommandKind, host: &str) -> Option<String> {
         | CommandKind::AddIssue { .. }
         | CommandKind::NewIssue
         | CommandKind::ConnectTracker
+        // The agents read through the window's source and the switch is a
+        // far state write.
+        | CommandKind::SwitchOrchestrator
         | CommandKind::PrioritizeIssue { .. }
         | CommandKind::SetIssueWorkflow { .. }
         | CommandKind::DeleteIssue { .. }

@@ -260,6 +260,9 @@ impl Executor for Scenario {
             // The tracker flow is each client's own (the desktop's dialog;
             // the TUI's Settings page).
             | Effect::ConnectTracker { .. }
+            // The switch panel is each client's own, over its Orchestrator
+            // view.
+            | Effect::SwitchOrchestrator { .. }
             | Effect::OpenEditor { .. }
             | Effect::Detach
             | Effect::DetachOtherClients
@@ -300,6 +303,7 @@ fn scenario_for(kind: &CommandKind) -> &'static str {
         CommandKind::SendFeedback => "send_feedback_reaches_the_host_and_leaves_the_view",
         CommandKind::NewIssue => "new_issue_opens_the_new_task_dialog_over_the_view",
         CommandKind::ConnectTracker => "connect_tracker_reaches_the_host_with_a_project",
+        CommandKind::SwitchOrchestrator => "switch_orchestrator_reaches_the_host_with_a_project",
         CommandKind::OpenAbout => "about_reaches_the_host_with_or_without_a_project",
         CommandKind::OpenAcknowledgements => "acknowledgements_reach_the_host_with_or_without_a_project",
         CommandKind::SwitchProject { .. } => "switch_project_moves_the_client_or_opens_the_switcher",
@@ -361,6 +365,7 @@ fn every_command_kind_has_a_scenario() {
             "action:reject-review:T-9",
             "action:new-issue",
             "action:connect-tracker",
+            "action:switch-orchestrator",
             "action:error-log",
             "action:settings",
             "action:send-feedback",
@@ -627,6 +632,26 @@ fn connect_tracker_reaches_the_host_with_a_project() {
     let mut m = fixture();
     m.project = None;
     assert!(CommandRegistry::new().resolve("action:connect-tracker", &m).is_none());
+}
+
+#[test]
+fn switch_orchestrator_reaches_the_host_with_a_project() {
+    let mut s = Scenario::new();
+    s.client.set_view(View::Activity);
+    let want = Effect::SwitchOrchestrator { project: PROJECT.to_string() };
+    assert_eq!(s.invoke("action:switch-orchestrator"), want);
+    assert_eq!(s.last(), &Performed::Host(want), "the host opens its panel; nothing reaches the daemon yet");
+    assert_eq!(s.client.overlay(), None);
+    // A remote window switches its far project's orchestrator.
+    assert_eq!(
+        shelbi_app::remote_window::command_unavailable(&CommandKind::SwitchOrchestrator, "devbox"),
+        None
+    );
+
+    // There's no orchestrator to switch without a project.
+    let mut m = fixture();
+    m.project = None;
+    assert!(CommandRegistry::new().resolve("action:switch-orchestrator", &m).is_none());
 }
 
 #[test]

@@ -58,6 +58,10 @@ pub enum Effect {
     /// TUI's Settings page; the connection is the dialog's own
     /// [`crate::far::Request::ConnectTracker`]).
     ConnectTracker { project: String },
+    /// Open the Orchestrator view's Switch provider panel for `project` (a
+    /// client-local panel; the switch is its own
+    /// [`crate::state_write::StateWrite::SwitchOrchestrator`]).
+    SwitchOrchestrator { project: String },
     /// Switch the client to another project.
     SwitchProject { project: String },
     /// Begin the add-project flow (the host collects the form, then calls

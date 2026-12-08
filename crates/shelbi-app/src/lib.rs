@@ -108,6 +108,7 @@ pub mod markdown_edit;
 pub mod nav;
 pub mod new_project;
 pub mod onboarding;
+pub mod orchestrator_switch;
 pub mod opencode_models;
 pub mod overlay;
 pub mod prereqs;

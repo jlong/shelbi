@@ -18,6 +18,22 @@ use shelbi_state::supervision_relaunch as sr;
 /// Make `write` to `project`'s state on this machine. `Err` carries the
 /// message a client shows (or logs) verbatim.
 pub fn apply(project: &str, write: &StateWrite) -> Result<(), String> {
+    apply_with_progress(project, write, &mut |_| {})
+}
+
+/// [`apply`], reporting a long write's progress to `progress` as it goes: a
+/// [`StateWrite::SwitchOrchestrator`]'s [`SwitchPhase`] tokens, which the
+/// daemon forwards to the client as `Line`s. The other writes report nothing.
+///
+/// [`SwitchPhase`]: shelbi_proto::control::SwitchPhase
+pub fn apply_with_progress(project: &str, write: &StateWrite, progress: &mut dyn FnMut(&str)) -> Result<(), String> {
+    if let StateWrite::SwitchOrchestrator { runner, model } = write {
+        let kind = runner_kind(runner)?;
+        return crate::switch::switch_orchestrator(project, kind, model.as_deref(), &mut |phase| {
+            progress(&phase.token())
+        })
+        .map(|_| ());
+    }
     let result = match write {
         StateWrite::SetWorkspaceFilter { filter } => {
             shelbi_state::set_workspace_filter(project, filter.as_deref())
@@ -37,8 +53,18 @@ pub fn apply(project: &str, write: &StateWrite) -> Result<(), String> {
         StateWrite::MarkErrorsRead => shelbi_state::mark_errors_read(project),
         StateWrite::RequestRelaunch { pane } => request_relaunch(project, pane),
         StateWrite::RestartOrchestrator => crate::restart_orchestrator(project).map(|_| ()),
+        StateWrite::SwitchOrchestrator { .. } => unreachable!("handled above"),
     };
     result.map_err(|e| e.to_string())
+}
+
+/// The runner kind a [`StateWrite::SwitchOrchestrator`] names.
+fn runner_kind(token: &str) -> Result<shelbi_core::RunnerKind, String> {
+    use shelbi_core::RunnerKind;
+    [RunnerKind::Claude, RunnerKind::Codex, RunnerKind::OpenCode, RunnerKind::Generic]
+        .into_iter()
+        .find(|k| k.as_str() == token)
+        .ok_or_else(|| format!("`{token}` isn't a runner Shelbi knows"))
 }
 
 fn column_override(value: ColumnOverride) -> shelbi_state::KanbanColumnOverride {

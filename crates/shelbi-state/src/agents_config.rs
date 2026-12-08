@@ -801,6 +801,13 @@ impl AgentsConfig {
         self.disk.overrides.pins.get(agent).copied()
     }
 
+    /// The kind of runner the orchestrator launches on: the
+    /// `agent_runners` entry the project YAML's `orchestrator.runner` names.
+    /// `None` when it names none, or the project YAML doesn't read.
+    pub fn orchestrator_runner(&self) -> Option<RunnerKind> {
+        self.disk.overrides.orchestrator_runner
+    }
+
     /// The model the project YAML sets for every agent on `runner`
     /// (`runners.<kind>.model`): it wins over the agent's own.
     pub fn project_model(&self, runner: RunnerKind) -> Option<&str> {
@@ -1633,6 +1640,8 @@ struct ProjectOverrides {
     runners: BTreeMap<RunnerKind, (Option<String>, Option<ReasoningEffort>)>,
     /// `workspace_permissions_mode`.
     permissions_ceiling: Option<String>,
+    /// The kind of the `agent_runners` entry `orchestrator.runner` names.
+    orchestrator_runner: Option<RunnerKind>,
 }
 
 /// The project YAML's overrides, read leniently: a value that doesn't
@@ -1668,6 +1677,13 @@ fn overrides_from(value: Option<&Value>) -> ProjectOverrides {
         .get("workspace_permissions_mode")
         .and_then(Value::as_str)
         .map(str::to_string);
+    out.orchestrator_runner = value
+        .get("orchestrator")
+        .and_then(|o| o.get("runner"))
+        .and_then(Value::as_str)
+        .and_then(|name| value.get("agent_runners")?.get(name))
+        .and_then(|spec| parse::<shelbi_core::AgentRunnerSpec>(Some(spec)))
+        .map(|spec| RunnerKind::detect(&spec));
     out
 }
 

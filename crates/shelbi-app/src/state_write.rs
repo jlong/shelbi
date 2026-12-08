@@ -21,14 +21,26 @@ use crate::source::ProjectLink;
 /// machine's daemon, started on demand. A remote link writes only its own
 /// project. Blocking: run it off the UI thread.
 pub fn write(project: &str, link: Option<&ProjectLink>, write: StateWrite) -> Result<(), String> {
+    write_with_progress(project, link, write, &mut |_| {})
+}
+
+/// [`write`], handing `progress` each line the daemon reports while the
+/// write runs (a [`StateWrite::SwitchOrchestrator`]'s phase tokens, read
+/// with [`shelbi_proto::control::SwitchPhase::from_token`]).
+pub fn write_with_progress(
+    project: &str,
+    link: Option<&ProjectLink>,
+    write: StateWrite,
+    progress: &mut dyn FnMut(&str),
+) -> Result<(), String> {
     match link {
         Some(link) if link.is_remote() => {
             if link.key().name != project {
                 return Err(format!("`{project}` isn't this window's project"));
             }
-            link.write_state(write)
+            link.write_state_with_progress(write, progress)
         }
-        _ => crate::exec_daemon::write_state(project, write).map_err(|e| e.to_string()),
+        _ => crate::exec_daemon::write_state_with_progress(project, write, progress).map_err(|e| e.to_string()),
     }
 }
 

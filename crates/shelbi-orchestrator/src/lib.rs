@@ -61,6 +61,7 @@ pub mod source;
 pub mod state_write;
 pub mod submit;
 pub mod supervision;
+pub mod switch;
 pub mod system_plugin;
 pub mod awareness_plugin;
 pub mod docs_plugin;
@@ -1774,6 +1775,11 @@ mod instructions_awareness_tests {
         // OpenCode, like Claude, only through the plugin this launch staged.
         assert_eq!(instructions_awareness(Awareness, &spec("opencode"), true), Awareness);
         assert_eq!(instructions_awareness(Awareness, &spec("opencode"), false), Heartbeat);
+        // Grok, Antigravity and Pi have no v2 delivery: the v1 feed.
+        for runner in ["grok", "agy", "pi"] {
+            assert!(!orchestrator_plugin_runner(&spec(runner)), "{runner}");
+            assert_eq!(instructions_awareness(Awareness, &spec(runner), false), Heartbeat, "{runner}");
+        }
     }
 
     /// One awareness-plugin path: Claude and OpenCode both qualify, and

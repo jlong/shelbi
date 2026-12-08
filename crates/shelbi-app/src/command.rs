@@ -136,6 +136,10 @@ pub enum CommandKind {
     /// (the Issues header's ⋮ menu, [`crate::tracker_connect::flow`]); the
     /// TUI opens Settings ▸ Issues.
     ConnectTracker,
+    /// Switch the orchestrator's provider (harness) and model: the
+    /// Orchestrator view's Switch provider panel, opened over it
+    /// ([`crate::orchestrator_switch`]). Surfaced by typing.
+    SwitchOrchestrator,
     /// Reorder an issue within its column: land it at absolute slot
     /// `position` (0 is the top) of the column's priority order. The board
     /// computes the slot from the unfiltered column
@@ -329,6 +333,7 @@ impl CommandKind {
             }),
             CommandKind::NewIssue => Effect::NewIssue { project: p() },
             CommandKind::ConnectTracker => Effect::ConnectTracker { project: p() },
+            CommandKind::SwitchOrchestrator => Effect::SwitchOrchestrator { project: p() },
             CommandKind::PrioritizeIssue { id, position } => {
                 Effect::Mutate(Mutation::PrioritizeIssue {
                     project: p(),
@@ -675,6 +680,18 @@ impl CommandRegistry {
                 entry_kind: EntryKind::Action,
                 decoration: None,
                 subtitle: Some("Bring issues in from GitHub or Linear".to_string()),
+                shortcut: None,
+                hidden_until_query: true,
+            });
+            // Switch the orchestrator's provider and model, restarting it
+            // with its handoff (workers keep running). Surfaced by typing.
+            out.push(Command {
+                id: "action:switch-orchestrator".to_string(),
+                title: "Switch Orchestrator Provider".to_string(),
+                kind: CommandKind::SwitchOrchestrator,
+                entry_kind: EntryKind::Action,
+                decoration: None,
+                subtitle: Some("Restart the orchestrator on another harness or model".to_string()),
                 shortcut: None,
                 hidden_until_query: true,
             });
@@ -1091,6 +1108,7 @@ impl CommandKind {
             "action:send-feedback" => Some(CommandKind::SendFeedback),
             "action:new-issue" => Some(CommandKind::NewIssue),
             "action:connect-tracker" => Some(CommandKind::ConnectTracker),
+            "action:switch-orchestrator" => Some(CommandKind::SwitchOrchestrator),
             "action:about" => Some(CommandKind::OpenAbout),
             "action:acknowledgements" => Some(CommandKind::OpenAcknowledgements),
             "action:switch-project" => Some(CommandKind::SwitchProject {

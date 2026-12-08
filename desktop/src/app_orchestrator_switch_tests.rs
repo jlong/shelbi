@@ -1,0 +1,157 @@
+//! Switch orchestrator provider in the window (`orchestrator-provider-switch`):
+//! the Orchestrator view's chip names what runs, the palette's Switch
+//! Orchestrator Provider (View ▸ Switch Orchestrator Provider…) and the chip
+//! open the panel over the view, and Switch & reload runs one switch through
+//! the runner (a recorder here: nothing reaches the daemon or a session),
+//! showing the daemon's phases as they come. A landed switch closes the
+//! panel and the window flashes it; a failure stays up with its message,
+//! Keep <previous> and Try again. Reads a throwaway `SHELBI_HOME` (the
+//! shared Agents fixture, project `alpha`, on Claude Code).
+
+use std::sync::{Arc, Mutex};
+
+use gpui::TestAppContext;
+use shelbi_app::orchestrator_switch::SwitchJob;
+use shelbi_app::settings::agents::fixture::Home;
+use shelbi_core::RunnerKind;
+use shelbi_proto::control::SwitchPhase;
+
+use super::smoke::Harness;
+use super::*;
+use crate::menus::tree::MenuAction;
+use crate::views::orchestrator_switch::SwitchRunnerGlobal;
+
+type Sent = Arc<Mutex<Vec<(ProjectKey, SwitchJob)>>>;
+
+/// The harness's window on `alpha`'s Orchestrator view (fake sessions), its
+/// switches answered by `answer` after reporting each phase.
+fn open(cx: &mut TestAppContext, answer: Result<(), String>) -> (Harness, Sent) {
+    let mut h = Harness::open(cx);
+    let sent: Sent = Arc::default();
+    let seen = sent.clone();
+    let runner = Arc::new(move |link: &shelbi_app::source::ProjectLink, job: &SwitchJob, progress: &mut dyn FnMut(&str)| {
+        seen.lock().unwrap().push((link.key().clone(), job.clone()));
+        for phase in [SwitchPhase::Saving, SwitchPhase::Handoff, SwitchPhase::Starting] {
+            progress(&phase.token());
+        }
+        answer.clone()
+    });
+    h.cx.update(|_, cx| cx.set_global(SwitchRunnerGlobal(runner)));
+    shelbi_state::mark_orchestrator_onboarded("alpha").unwrap();
+    let window = h.window.clone();
+    let (deps, _sessions, _ops) = crate::views::workspace::tests::fake_deps();
+    h.cx.update(|win, cx| {
+        window.update(cx, |w, cx| {
+            w.chat_deps = Some(deps.sessions.clone());
+            w.workspace_deps = Some(deps);
+            w.client.set_view(View::Session("orch".into()));
+            w.client.focus_main();
+            w.sync_chat(win, cx);
+        })
+    });
+    h.cx.run_until_parked();
+    h.draw();
+    h.draw();
+    (h, sent)
+}
+
+fn panel(h: &Harness) -> Entity<SwitchPanel> {
+    h.window.read_with(&h.cx, |w, _| w.orchestrator_switch()).expect("the switch is built with the chat")
+}
+
+fn open_from_menu(h: &mut Harness) {
+    h.cx.dispatch_action(menus::MenuInvoke {
+        target: MenuAction::Command("action:switch-orchestrator".into()),
+        generation: 0,
+    });
+    h.cx.run_until_parked();
+    let calls = h.take_calls();
+    assert_eq!(calls, [HostCall::SwitchOrchestrator], "the registry's Switch Orchestrator Provider");
+    h.perform(calls);
+    h.draw();
+    h.draw();
+}
+
+#[gpui::test]
+fn the_chip_names_the_runner_and_the_palette_opens_the_panel(cx: &mut TestAppContext) {
+    let _home = Home::new("dt-osw-open", "alpha", crate::test_env::lock());
+    let (mut h, sent) = open(cx, Ok(()));
+    let chip = h.cx.debug_bounds("orch-switch-chip").expect("the chip over the Orchestrator view");
+    let main = h.cx.debug_bounds("orch-switch-scrim");
+    assert!(main.is_none(), "closed until asked");
+    assert!(f32::from(chip.size.height) > 0.0);
+    let p = panel(&h);
+    let chip_text = p.read_with(&h.cx, |p, _| p.state().model().chip);
+    assert_eq!(chip_text.as_deref().map(|c| c.starts_with("Claude Code")), Some(true), "{chip_text:?}");
+
+    open_from_menu(&mut h);
+    assert!(p.read_with(&h.cx, |p, _| p.state().is_open()));
+    for selector in ["orch-switch-panel", "orch-switch-harness", "orch-switch-model", "orch-switch-body", "orch-switch-go"] {
+        assert!(h.cx.debug_bounds(selector).is_some(), "{selector} drawn");
+    }
+    let panel_bounds = h.cx.debug_bounds("orch-switch-panel").unwrap();
+    assert_eq!(f32::from(panel_bounds.size.width), 520.0);
+
+    // Nothing to switch to yet: Switch & reload runs nothing.
+    h.click_selector("orch-switch-go");
+    h.draw();
+    assert!(sent.lock().unwrap().is_empty());
+    // Cancel closes it.
+    h.click_selector("orch-switch-cancel");
+    h.draw();
+    assert!(!p.read_with(&h.cx, |p, _| p.state().is_open()));
+    assert!(h.cx.debug_bounds("orch-switch-panel").is_none());
+    // The chip opens it again.
+    h.click_selector("orch-switch-chip");
+    h.draw();
+    assert!(p.read_with(&h.cx, |p, _| p.state().is_open()));
+}
+
+#[gpui::test]
+fn switch_and_reload_runs_one_switch_and_the_window_flashes_it(cx: &mut TestAppContext) {
+    let _home = Home::new("dt-osw-run", "alpha", crate::test_env::lock());
+    let (mut h, sent) = open(cx, Ok(()));
+    open_from_menu(&mut h);
+    h.click_selector("orch-switch-harness");
+    h.click_selector("orch-switch-harness-codex");
+    h.draw();
+    h.click_selector("orch-switch-go");
+    h.draw();
+    h.draw();
+    let sent = sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "one switch");
+    assert_eq!(sent[0].0, ProjectKey::local("alpha"), "to the window's project");
+    assert_eq!(sent[0].1.runner, RunnerKind::Codex);
+    let p = panel(&h);
+    assert!(!p.read_with(&h.cx, |p, _| p.state().is_open()), "a landed switch closes the panel");
+    let status = h.window.read_with(&h.cx, |w, _| w.status.clone().map(|s| s.to_string()));
+    assert!(status.as_deref().is_some_and(|s| s.starts_with("Orchestrator restarted on Codex")), "{status:?}");
+}
+
+#[gpui::test]
+fn a_failed_switch_stays_up_with_keep_and_try_again(cx: &mut TestAppContext) {
+    let _home = Home::new("dt-osw-fail", "alpha", crate::test_env::lock());
+    let message = "Couldn't start Codex: it exited as it started. The orchestrator is back on Claude Code.";
+    let (mut h, sent) = open(cx, Err(message.into()));
+    open_from_menu(&mut h);
+    h.click_selector("orch-switch-harness");
+    h.click_selector("orch-switch-harness-codex");
+    h.draw();
+    h.click_selector("orch-switch-go");
+    h.draw();
+    h.draw();
+    let p = panel(&h);
+    let m = p.read_with(&h.cx, |p, _| p.state().model());
+    assert!(m.open && !m.busy);
+    assert_eq!(m.error.as_deref(), Some(message));
+    assert!(h.cx.debug_bounds("orch-switch-error").is_some(), "the message shows");
+    assert_eq!(m.cancel_label, "Keep Claude Code");
+    assert_eq!(m.switch_label, shelbi_app::orchestrator_switch::TRY_AGAIN);
+    h.click_selector("orch-switch-go");
+    h.draw();
+    h.draw();
+    assert_eq!(sent.lock().unwrap().len(), 2, "Try again runs it again");
+    h.click_selector("orch-switch-cancel");
+    h.draw();
+    assert!(!p.read_with(&h.cx, |p, _| p.state().is_open()), "Keep closes on what runs");
+}

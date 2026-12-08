@@ -83,7 +83,14 @@ use crate::error::ProtoError;
 /// board's Move to Linear / Make local and a workflow's Move these N issues
 /// move an issue between a tracker project's tracker and its local board on
 /// the hub, through the same per-issue queue.
-pub const CONTROL_PROTOCOL_VERSION: u32 = 11;
+///
+/// v12 adds [`StateWrite::SwitchOrchestrator`]: the Orchestrator view's
+/// Switch provider saves the orchestrator's runner and model and restarts it
+/// on them, going back to the previous runner when the new one won't start.
+/// While it runs the daemon sends [`ServerMsg::Line`]s carrying its
+/// [`SwitchPhase`] tokens; a client that doesn't read them still gets the
+/// `Done` / `Failed` it waits for.
+pub const CONTROL_PROTOCOL_VERSION: u32 = 12;
 
 /// Upper bound on a single control frame. Generous enough for a large issue body
 /// in an `edit`/`add`, far below the session [`crate::MAX_FRAME_LEN`].
@@ -447,6 +454,55 @@ pub enum StateWrite {
     /// `shelbi reload` replaces it, without restarting the daemon or touching
     /// a worker. The reply waits for the replacement to launch.
     RestartOrchestrator,
+    /// Switch the project's orchestrator to another runner or model
+    /// (protocol v12): save `runner` (a runner kind's token: `claude`,
+    /// `codex`, `opencode`, `generic`) and `model` (`None`: the runner's
+    /// default) as the orchestrator's, then restart it the way
+    /// [`StateWrite::RestartOrchestrator`] does. A replacement that won't
+    /// start puts the previous settings back and relaunches on them, so the
+    /// project always keeps an orchestrator. Progress arrives as
+    /// [`ServerMsg::Line`]s of [`SwitchPhase`] tokens before the reply.
+    SwitchOrchestrator { runner: String, model: Option<String> },
+}
+
+/// Where a [`StateWrite::SwitchOrchestrator`] stands, sent as the text of a
+/// [`ServerMsg::Line`] (on [`Stream::Stderr`]) while the switch runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchPhase {
+    /// Saving the runner and model to the project's settings.
+    Saving,
+    /// Asking the outgoing orchestrator for its handoff.
+    Handoff,
+    /// Replacing the orchestrator's session with one on the new runner.
+    Starting,
+    /// The new runner didn't come up: putting the previous one back.
+    RollingBack,
+}
+
+impl SwitchPhase {
+    const PREFIX: &'static str = "switch-phase=";
+
+    /// The line the daemon sends for this phase.
+    pub fn token(self) -> String {
+        let name = match self {
+            SwitchPhase::Saving => "saving",
+            SwitchPhase::Handoff => "handoff",
+            SwitchPhase::Starting => "starting",
+            SwitchPhase::RollingBack => "rolling-back",
+        };
+        format!("{}{name}", Self::PREFIX)
+    }
+
+    /// The phase a [`ServerMsg::Line`]'s text names, if it names one.
+    pub fn from_token(text: &str) -> Option<SwitchPhase> {
+        match text.trim().strip_prefix(Self::PREFIX)? {
+            "saving" => Some(SwitchPhase::Saving),
+            "handoff" => Some(SwitchPhase::Handoff),
+            "starting" => Some(SwitchPhase::Starting),
+            "rolling-back" => Some(SwitchPhase::RollingBack),
+            _ => None,
+        }
+    }
 }
 
 impl StateWrite {
@@ -461,6 +517,7 @@ impl StateWrite {
             StateWrite::MarkErrorsRead => "mark-errors-read",
             StateWrite::RequestRelaunch { .. } => "request-relaunch",
             StateWrite::RestartOrchestrator => "restart-orchestrator",
+            StateWrite::SwitchOrchestrator { .. } => "switch-orchestrator",
         }
     }
 }
@@ -1217,6 +1274,19 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(round_trip(&set), set);
+    }
+
+    #[test]
+    fn switch_phases_round_trip_as_line_tokens() {
+        for phase in [SwitchPhase::Saving, SwitchPhase::Handoff, SwitchPhase::Starting, SwitchPhase::RollingBack] {
+            assert_eq!(SwitchPhase::from_token(&phase.token()), Some(phase));
+        }
+        assert_eq!(SwitchPhase::from_token("→ launching"), None);
+        assert_eq!(SwitchPhase::from_token("switch-phase=later"), None);
+        let write = StateWrite::SwitchOrchestrator { runner: "codex".into(), model: Some("gpt-5".into()) };
+        let back: StateWrite = serde_json::from_value(serde_json::to_value(&write).unwrap()).unwrap();
+        assert_eq!(back, write);
+        assert_eq!(write.verb(), "switch-orchestrator");
     }
 
     #[test]

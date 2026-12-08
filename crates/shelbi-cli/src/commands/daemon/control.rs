@@ -855,7 +855,14 @@ fn run_job(origin: u64, req: MutationRequest, state: ControlState, tx: Outbox) {
 /// state files carry their own locks), and the note names no issue.
 fn run_state_write(origin: u64, req: StateWriteRequest, state: ControlState, tx: Outbox) {
     let request_id = req.request_id;
-    match shelbi_orchestrator::state_write::apply(&req.project, &req.write) {
+    let mut progress = |text: &str| {
+        let _ = tx.send(ServerMsg::Line {
+            request_id,
+            stream: Stream::Stderr,
+            text: text.to_string(),
+        });
+    };
+    match shelbi_orchestrator::state_write::apply_with_progress(&req.project, &req.write, &mut progress) {
         Ok(()) => {
             let _ = tx.send(ServerMsg::Done { request_id, state: None, id: None });
             state.broadcast(origin, &state_write_note(&req));

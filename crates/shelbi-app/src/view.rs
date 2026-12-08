@@ -1888,6 +1888,48 @@ pub struct OnboardingModel {
     pub busy: bool,
 }
 
+/// The Orchestrator view's Switch provider, as a client draws it: the header
+/// chip, and the panel's pickers, progress, error and buttons. Built by
+/// [`crate::orchestrator_switch::SwitchState::model`]; the copy is in
+/// [`crate::orchestrator_switch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrchestratorSwitchModel {
+    /// The header chip: the runner and model the orchestrator runs on
+    /// ("Claude Code · Opus"). `None` until the agents are read.
+    pub chip: Option<String>,
+    /// The switch panel shows.
+    pub open: bool,
+    /// The agents are still being read: the pickers wait.
+    pub loading: bool,
+    /// The harnesses Shelbi supports, the chosen one selected.
+    pub harnesses: Vec<HarnessOption>,
+    /// The chosen harness's models, after "Use runner default". Empty for a
+    /// runner that takes none.
+    pub models: Vec<ModelOption>,
+    /// What the Model picker shows.
+    pub model_label: String,
+    /// The Model picker can be used.
+    pub model_enabled: bool,
+    /// A note under Model: why it's disabled, or that the project's settings
+    /// set the model over it.
+    pub model_note: Option<String>,
+    /// A running switch's phase ("Writing handoff…", "Starting Codex…").
+    pub progress: Option<String>,
+    /// Why the last switch failed (and which runner is on now), or why the
+    /// settings don't read.
+    pub error: Option<String>,
+    /// The secondary button: Cancel, or Keep <previous runner> after a
+    /// failure.
+    pub cancel_label: String,
+    /// The primary button: Switch & reload, or Try again after a failure.
+    pub switch_label: String,
+    /// The primary button can be pressed: the choice differs from the
+    /// current one and nothing runs.
+    pub can_switch: bool,
+    /// A switch is running: the pickers and buttons wait.
+    pub busy: bool,
+}
+
 /// Which onboarding step shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnboardingStep {

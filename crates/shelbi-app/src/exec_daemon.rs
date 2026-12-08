@@ -173,11 +173,17 @@ pub(crate) fn workspace_session_over(
 /// writes go to its host's daemon instead
 /// ([`ProjectLink::write_state`](crate::source::ProjectLink::write_state)).
 pub fn write_state(project: &str, write: StateWrite) -> ExecOutcome {
+    write_state_with_progress(project, write, &mut |_| {})
+}
+
+/// [`write_state`], handing `progress` each line the daemon reports for the
+/// write before it replies. Blocking.
+pub fn write_state_with_progress(project: &str, write: StateWrite, progress: &mut dyn FnMut(&str)) -> ExecOutcome {
     #[cfg(any(test, feature = "test-support"))]
     if let Some(writer) = crate::state_write::test_support::local_writer() {
         return writer(project, &write).map_err(ExecError::Backend);
     }
-    on_local_daemon(|client| write_state_over(client, project, write.clone()))
+    on_local_daemon(|client| write_state_over_with_progress(client, project, write.clone(), progress))
 }
 
 /// Run one of the app's requests ([`crate::far::Request`]) on this
@@ -195,14 +201,20 @@ pub fn app_request(project: &str, request: &crate::far::Request) -> Result<crate
 }
 
 /// [`write_state`] over an already connected control client (a remote
-/// window's, on its host's `control` service).
-pub(crate) fn write_state_over(client: &mut ControlClient, project: &str, write: StateWrite) -> ExecOutcome {
+/// window's, on its host's `control` service), handing `progress` the
+/// daemon's lines for the write.
+pub(crate) fn write_state_over_with_progress(
+    client: &mut ControlClient,
+    project: &str,
+    write: StateWrite,
+    progress: &mut dyn FnMut(&str),
+) -> ExecOutcome {
     let req = StateWriteRequest {
         request_id: 1,
         project: project.to_string(),
         write,
     };
-    client.write_state(&req).map_err(map_client_err)
+    client.write_state_with_progress(&req, progress).map_err(map_client_err)
 }
 
 /// Map an app [`Mutation`] to `(project, issue id, wire kind)`. The two

@@ -27,6 +27,7 @@ pub mod close_others;
 pub mod error_log;
 pub mod feedback;
 pub mod new_task;
+pub mod orchestrator_switch;
 pub mod palette;
 pub mod review_confirm;
 pub mod review_reject;
