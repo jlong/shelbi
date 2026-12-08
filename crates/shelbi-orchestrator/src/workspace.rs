@@ -3345,11 +3345,12 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
     //
     // Local: the agent is a detached `shelbi __session` process whose child runs
     //   the launch line directly in the worktree, carrying the per-dispatch env
-    //   (`TASK_ID` / `PROJECT` / `SHELBI_HUB_SOCK` / `SHELBI_AGENT` / `PORT`).
+    //   (the `LaunchIdentity` set, `SHELBI_HUB_SOCK`, `PORT`).
     // Remote: the agent *is* a detached `shelbi __session` started over SSH, so
     //   it outlives the connection. Resolve + gate the remote binary first (a
     //   missing/incompatible one fails the dispatch naming `shelbi machine
-    //   setup`), then launch the session running the `cd_launch` line.
+    //   setup`), then launch the session running the `cd_launch` line, which
+    //   carries the same `LaunchIdentity` env.
     let runner = with_named_opencode_session(&a.project.name, &a.workspace.name, a.task_id, a.resume, &runner)?;
     // OpenCode's config layer: generated from the fully resolved spec (model,
     // ceiling, edit deny) plus the staged context, and read by the launch.
@@ -3403,7 +3404,13 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
         }
         Host::Ssh { .. } => {
             let pin = a.project.machine(&a.workspace.machine).and_then(|m| m.forward);
-            let cd_launch = remote_cd_launch(a.host, pin, a.worktree, &launch, a.port);
+            let identity = LaunchIdentity {
+                project: &a.project.name,
+                workspace: &a.workspace.name,
+                task_id: a.task_id,
+                agent: a.agent,
+            };
+            let cd_launch = remote_cd_launch(a.host, pin, &identity, a.worktree, &launch, a.port);
             let bin = crate::remote_session::resolve_remote_bin(&a.workspace.machine).map_err(
                 |e| Error::Other(format!("remote dispatch for workspace `{}`: {e}", a.workspace.name)),
             )?;
@@ -5982,9 +5989,8 @@ pub struct LocalDispatchArgs<'a> {
 
 impl LocalDispatchArgs<'_> {
     /// Map this local-dispatch spec to a session-process [`SpawnSpec`]. The
-    /// per-dispatch variables (`TASK_ID` / `PROJECT` / `SHELBI_HUB_SOCK` /
-    /// `SHELBI_WORKSPACE`, and
-    /// `SHELBI_AGENT` / `PORT` / the review pgid file when set) plus
+    /// per-dispatch variables (the [`LaunchIdentity`] set, `SHELBI_HUB_SOCK`,
+    /// and `PORT` / the review pgid file when set) plus
     /// `SHELBI_MANAGED_CONTEXT=1` (so the commit guard governs the agent) are
     /// placed as an env prefix before an `exec` of the runner launch line under
     /// a login shell (for the user's PATH), the POSIX idiom the remote path
@@ -5993,20 +5999,17 @@ impl LocalDispatchArgs<'_> {
     /// readable convention `<project>/ws/<workspace>`, matching what every later
     /// `SessionTarget`-derived lookup resolves to.
     pub(crate) fn to_session_spawn_spec(&self) -> shelbi_session::SpawnSpec {
+        let identity = LaunchIdentity {
+            project: self.project,
+            workspace: self.workspace,
+            task_id: self.task_id,
+            agent: self.agent,
+        };
         let mut env_prefix = format!(
-            "TASK_ID={} PROJECT={} SHELBI_HUB_SOCK={} SHELBI_MANAGED_CONTEXT=1 LANG=C.UTF-8",
-            shelbi_agent::shell_escape(self.task_id),
-            shelbi_agent::shell_escape(self.project),
+            "{identity}SHELBI_HUB_SOCK={} SHELBI_MANAGED_CONTEXT=1 LANG=C.UTF-8",
             shelbi_agent::shell_escape(self.hub_sock),
+            identity = identity.env_prefix(),
         );
-        env_prefix.push_str(&format!(
-            " {}={}",
-            shelbi_state::WORKSPACE_ENV,
-            shelbi_agent::shell_escape(self.workspace),
-        ));
-        if let Some(agent) = self.agent {
-            env_prefix.push_str(&format!(" SHELBI_AGENT={}", shelbi_agent::shell_escape(agent)));
-        }
         if let Some(port) = self.port {
             env_prefix.push_str(&format!(" PORT={port}"));
         }
@@ -6037,6 +6040,48 @@ impl LocalDispatchArgs<'_> {
     }
 }
 
+/// Who a worker session is: the project, workspace, task and agent its launch
+/// names in its environment. Both dispatch paths (local and remote) build their
+/// env prefix from this one place, so the two can't drift.
+///
+/// Every variable is set explicitly, never inherited: the session's
+/// environment comes from whatever started it (the hub daemon, a TUI), and one
+/// started inside another project's pane carried that project's
+/// `SHELBI_PROJECT`, so a worker's bare `shelbi job run` filed its job under
+/// the other project and the result never reached the worker
+/// (`worker-env-stale-shelbi-project`).
+pub(crate) struct LaunchIdentity<'a> {
+    pub project: &'a str,
+    pub workspace: &'a str,
+    pub task_id: &'a str,
+    /// The dispatched agent (role), `None` on a bare (agentless) launch.
+    pub agent: Option<&'a str>,
+}
+
+impl LaunchIdentity<'_> {
+    /// `TASK_ID=… PROJECT=… SHELBI_PROJECT=… SHELBI_SESSION=shelbi-<p>
+    /// SHELBI_WORKSPACE=… [SHELBI_AGENT=…] `, shell-escaped, with a trailing
+    /// space. `SHELBI_PROJECT` is what every `shelbi` command resolves its
+    /// project from; `PROJECT` is the older spelling hooks and the job router
+    /// read. `SHELBI_SESSION` names the project's session, as the
+    /// orchestrator's launch does.
+    pub(crate) fn env_prefix(&self) -> String {
+        let esc = shelbi_agent::shell_escape;
+        let mut out = format!(
+            "TASK_ID={task} PROJECT={proj} SHELBI_PROJECT={proj} SHELBI_SESSION={sess} {ws_var}={ws} ",
+            task = esc(self.task_id),
+            proj = esc(self.project),
+            sess = esc(&format!("shelbi-{}", self.project)),
+            ws_var = shelbi_state::WORKSPACE_ENV,
+            ws = esc(self.workspace),
+        );
+        if let Some(agent) = self.agent {
+            out.push_str(&format!("SHELBI_AGENT={} ", esc(agent)));
+        }
+        out
+    }
+}
+
 /// We park the assignment immediately before `exec` so it scopes to the
 /// agent process (the surrounding `$SHELL -lc` strips its own
 /// environment otherwise — env-prefix-before-exec is the POSIX idiom
@@ -6051,15 +6096,19 @@ impl LocalDispatchArgs<'_> {
 /// path keeps working unchanged. A TCP-fallback host (Tailscale SSH) gets only
 /// `SHELBI_HUB_ADDR`, since there is no usable Unix landing socket there.
 /// `forward_pin` is the machine's `forward:` setting, which beats any persisted
-/// decision.
+/// decision. `identity` names the worker ([`LaunchIdentity`]).
 fn remote_cd_launch(
     host: &Host,
     forward_pin: Option<shelbi_core::ForwardMode>,
+    identity: &LaunchIdentity<'_>,
     worktree: &Path,
     launch: &str,
     port: Option<u16>,
 ) -> String {
     let hub_env = remote_hub_env_prefix(host, forward_pin);
+    // The same project / workspace / task identity a local worker gets, so a
+    // remote worker's `shelbi job run` files under its own project too.
+    let identity_env = identity.env_prefix();
     // Review workspaces (Some port) pin a deterministic dev-server PORT so the
     // review agent binds a slot that won't collide with a concurrent review
     // workspace. Dev workspaces pass `None` and get none.
@@ -6070,7 +6119,7 @@ fn remote_cd_launch(
     // `SHELBI_MANAGED_CONTEXT=1` marks this as a Shelbi-managed pane so the
     // commit guard governs the agent (a no-op in a plain shell). See `githook`.
     format!(
-        "cd {wd} && LANG=C.UTF-8 SHELBI_MANAGED_CONTEXT=1 {port_env}{hub_env}exec \"${{SHELL:-/bin/bash}}\" -lc {launch}",
+        "cd {wd} && LANG=C.UTF-8 SHELBI_MANAGED_CONTEXT=1 {identity_env}{port_env}{hub_env}exec \"${{SHELL:-/bin/bash}}\" -lc {launch}",
         wd = shelbi_agent::shell_escape(&worktree.to_string_lossy()),
         launch = shelbi_agent::shell_escape(launch),
     )
@@ -10685,6 +10734,7 @@ statuses:
                 host: "testhost".into(),
             },
             None,
+            &TEST_IDENTITY,
             Path::new("/work/myapp/.shelbi/wt/bob"),
             &remote_launch,
             None,
@@ -11809,6 +11859,130 @@ statuses:
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// The worker identity the remote-launch tests name.
+    const TEST_IDENTITY: LaunchIdentity<'static> = LaunchIdentity {
+        project: "demo",
+        workspace: "alpha",
+        task_id: "t-7",
+        agent: Some("developer"),
+    };
+
+    /// A session's environment as a launcher started inside project
+    /// `spritemachine`'s pane would hand it on (`worker-env-stale-shelbi-project`).
+    fn leaked_env(shell: &str) -> std::collections::BTreeMap<String, String> {
+        let mut env = std::collections::BTreeMap::new();
+        for key in ["PATH", "HOME", "USER"] {
+            if let Ok(v) = std::env::var(key) {
+                env.insert(key.to_string(), v);
+            }
+        }
+        env.insert("SHELL".into(), shell.into());
+        env.insert("SHELBI_PROJECT".into(), "spritemachine".into());
+        env.insert("SHELBI_SESSION".into(), "shelbi-spritemachine".into());
+        env.insert("SHELBI_WORKSPACE".into(), "charlie".into());
+        env.insert("PROJECT".into(), "spritemachine".into());
+        env.insert("TASK_ID".into(), "sm-task".into());
+        env
+    }
+
+    /// Run `line` under `sh -c` with exactly `env`, returning the `KEY=VALUE`
+    /// lines the launched `env` printed.
+    fn run_launch_line(line: &str, env: &std::collections::BTreeMap<String, String>) -> String {
+        let out = std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(line)
+            .env_clear()
+            .envs(env)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run launch line");
+        assert!(out.status.success(), "launch failed: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn env_var<'a>(env: &'a str, key: &str) -> Option<&'a str> {
+        env.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+    }
+
+    #[test]
+    fn identity_prefix_names_the_workers_own_project_and_session() {
+        assert_eq!(
+            TEST_IDENTITY.env_prefix(),
+            "TASK_ID=t-7 PROJECT=demo SHELBI_PROJECT=demo SHELBI_SESSION=shelbi-demo \
+             SHELBI_WORKSPACE=alpha SHELBI_AGENT=developer "
+        );
+        let bare = LaunchIdentity { agent: None, ..TEST_IDENTITY };
+        assert!(!bare.env_prefix().contains("SHELBI_AGENT"));
+        // Values are shell-escaped.
+        let odd = LaunchIdentity { project: "a b", ..TEST_IDENTITY };
+        assert!(odd.env_prefix().contains("SHELBI_PROJECT='a b'"), "{}", odd.env_prefix());
+    }
+
+    /// A local worker started by a daemon (or client) whose environment came
+    /// from another project's pane still names its own project, session,
+    /// workspace and task, whether or not the session env was scrubbed first.
+    #[test]
+    fn a_local_worker_launch_overrides_a_leaked_project() {
+        let _g = crate::test_lock::isolated_home();
+        let wt = std::env::temp_dir();
+        let target = SessionTarget::slot("shelbi-demo", "alpha");
+        let args = LocalDispatchArgs {
+            target: &target,
+            workspace: "alpha",
+            worktree: &wt,
+            launch: "env",
+            task_id: "t-7",
+            agent: Some("developer"),
+            project: "demo",
+            hub_sock: "/tmp/hub.sock",
+            port: None,
+            review_pgid_file: None,
+        };
+        let spec = args.to_session_spawn_spec();
+        let line = spec.child_argv.last().unwrap();
+        for scrubbed in [false, true] {
+            let mut env = leaked_env("/bin/sh");
+            if scrubbed {
+                env = shelbi_core::build_session_env(env);
+            }
+            let got = run_launch_line(line, &env);
+            assert_eq!(env_var(&got, "SHELBI_PROJECT"), Some("demo"), "{got}");
+            assert_eq!(env_var(&got, "PROJECT"), Some("demo"), "{got}");
+            assert_eq!(env_var(&got, "SHELBI_SESSION"), Some("shelbi-demo"), "{got}");
+            assert_eq!(env_var(&got, "SHELBI_WORKSPACE"), Some("alpha"), "{got}");
+            assert_eq!(env_var(&got, "TASK_ID"), Some("t-7"), "{got}");
+            assert_eq!(env_var(&got, "SHELBI_AGENT"), Some("developer"), "{got}");
+        }
+    }
+
+    /// A remote (devbox) worker gets the same explicit identity as a local one.
+    #[test]
+    fn a_remote_worker_launch_names_its_own_project() {
+        let _g = crate::test_lock::isolated_home();
+        std::env::remove_var("SHELBI_REMOTE_HUB_SOCK");
+        let wt = std::env::temp_dir();
+        let line = remote_cd_launch(
+            &Host::Ssh {
+                host: "testhost".into(),
+            },
+            None,
+            &TEST_IDENTITY,
+            &wt,
+            "env",
+            None,
+        );
+        let exec_at = line.find("exec ").unwrap();
+        for var in ["SHELBI_PROJECT=demo", "SHELBI_SESSION=shelbi-demo", "SHELBI_WORKSPACE=alpha", "TASK_ID=t-7"] {
+            let at = line.find(var).unwrap_or_else(|| panic!("{var} missing: {line}"));
+            assert!(at < exec_at, "{var} must come BEFORE exec: {line}");
+        }
+        let got = run_launch_line(&line, &leaked_env("/bin/sh"));
+        assert_eq!(env_var(&got, "SHELBI_PROJECT"), Some("demo"), "{got}");
+        assert_eq!(env_var(&got, "PROJECT"), Some("demo"), "{got}");
+        assert_eq!(env_var(&got, "SHELBI_SESSION"), Some("shelbi-demo"), "{got}");
+        assert_eq!(env_var(&got, "SHELBI_WORKSPACE"), Some("alpha"), "{got}");
+    }
+
     /// Phase 5 acceptance criterion: the line we send into a remote
     /// pane sets `SHELBI_HUB_SOCK` so the agent can write
     /// worker→hub events through the SSH-reverse-forwarded socket.
@@ -11823,6 +11997,7 @@ statuses:
                 host: "testhost".into(),
             },
             None,
+            &TEST_IDENTITY,
             &wt,
             "claude --permission-mode auto",
             None,
@@ -11876,6 +12051,7 @@ statuses:
                 host: "testhost".into(),
             },
             None,
+            &TEST_IDENTITY,
             &wt,
             "claude",
             None,
@@ -11970,6 +12146,7 @@ statuses:
                 host: "testhost".into(),
             },
             None,
+            &TEST_IDENTITY,
             &wt,
             "claude",
             Some(3010),

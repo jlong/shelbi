@@ -221,6 +221,7 @@ Every command has these variables exported into its environment:
 
 | Variable | Value |
 | --- | --- |
+| `$SHELBI_PROJECT` | The project the task belongs to, so a `shelbi` command in the list acts on it. |
 | `$SLOT` | The workspace's numeric [`slot`](/docs/configuration/project#workspaces) — e.g. derive a per-slot port with `$((3000 + $SLOT))`. |
 | `$SHELBI_TASK` | The task id. |
 | `$SHELBI_BRANCH` | The task's git branch. |

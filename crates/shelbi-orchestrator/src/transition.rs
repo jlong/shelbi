@@ -458,6 +458,7 @@ fn run_shell_commands(
         .unwrap_or_else(|| format!("shelbi/{}", task.id));
 
     let env = TransitionEnv {
+        project: &project.name,
         slot,
         task: &task.id,
         branch: &branch,
@@ -492,6 +493,10 @@ fn run_shell_commands(
 /// that wraps a user command into a `sh -c` script that `cd`s into the
 /// worktree and exports the variables first.
 struct TransitionEnv<'a> {
+    /// The project the transition belongs to, exported as `SHELBI_PROJECT` so a
+    /// `shelbi` command in `run:` acts on it, never on whatever project the
+    /// daemon's own environment happened to name.
+    project: &'a str,
     slot: u32,
     task: &'a str,
     branch: &'a str,
@@ -508,13 +513,17 @@ impl TransitionEnv<'_> {
     fn script(&self, command: &str) -> String {
         let esc = shelbi_core::shell_escape;
         format!(
-            "export SLOT={slot}\n\
+            "export SHELBI_PROJECT={project}\n\
+             export SHELBI_SESSION={session}\n\
+             export SLOT={slot}\n\
              export SHELBI_TASK={task}\n\
              export SHELBI_BRANCH={branch}\n\
              export SHELBI_WORKTREE={worktree}\n\
              export SHELBI_MACHINE={machine}\n\
              cd {worktree} || exit 1\n\
              {command}",
+            project = esc(self.project),
+            session = esc(&format!("shelbi-{}", self.project)),
             slot = self.slot,
             task = esc(self.task),
             branch = esc(self.branch),
@@ -983,7 +992,11 @@ transitions:
 
         // The command writes $SLOT and the worktree $PWD out to a file so
         // the test can assert both the env injection and the `cd`.
-        let wf = workflow_with_run(&["printf '%s %s' \"$SLOT\" \"$PWD\" > env.out"], None, None);
+        let wf = workflow_with_run(
+            &["printf '%s %s' \"$SLOT\" \"$PWD\" > env.out; printf '%s' \"$SHELBI_PROJECT\" > project.out"],
+            None,
+            None,
+        );
         let task = task_assigned("t-1", "alpha");
         let out = execute_transition(
             &project,
@@ -1010,6 +1023,8 @@ transitions:
             written.trim_end().ends_with("/.shelbi/wt/alpha"),
             "command should run in the worktree, got: {written:?}"
         );
+        // The command names the task's project, whatever the hub's env says.
+        assert_eq!(std::fs::read_to_string(wt.join("project.out")).unwrap(), project.name);
     }
 
     #[test]

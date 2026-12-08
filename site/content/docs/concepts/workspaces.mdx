@@ -147,8 +147,8 @@ workspaces:
   - { name: bravo, machine: hub, slot: 1 }
 ```
 
-Alongside `$SLOT`, every transition command also gets `$SHELBI_TASK`,
-`$SHELBI_BRANCH`, `$SHELBI_WORKTREE`, and `$SHELBI_MACHINE`.
+Alongside `$SLOT`, every transition command also gets `$SHELBI_PROJECT`,
+`$SHELBI_TASK`, `$SHELBI_BRANCH`, `$SHELBI_WORKTREE`, and `$SHELBI_MACHINE`.
 
 For a workflow's `review:` recipe the slot value *is* the port, and there is
 no index fallback: review slots need an explicit port-valued `slot:` (e.g.
