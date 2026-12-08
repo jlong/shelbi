@@ -249,8 +249,9 @@ These lines reach you on their own. Shelbi owns this project's delivery queue
 and hands you each event once: a Claude orchestrator sees each one as a
 `shelbi <kind>: ...` notification the moment it lands, already acknowledged
 (anything not yet shown is attached to the user's next message), and a Codex
-orchestrator receives them in its thread as a `[SHELBI_EVENT_BATCH]` that names
-the one command to run for it. **Don't start an event watch or poll for
+orchestrator receives them in its thread as a `[SHELBI_EVENT_BATCH]` that Shelbi
+has already recorded as delivered: react through your rules, with no command to
+run for it. **Don't start an event watch or poll for
 events.** Run no Monitor on `shelbi events tail`, and never run `shelbi
 orchestrator events next`, `drain` or `ack` on your own initiative: a reader of
 your own takes events out from under the delivery, and you would never see

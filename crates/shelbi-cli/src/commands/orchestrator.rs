@@ -126,9 +126,25 @@ pub enum OrchestratorEventsCmd {
     /// The counterpart to `events next --follow`: apply a batch's facts, then
     /// ack its `shelbi-event/<project>/<from>-<through>` id so the feed stops
     /// re-delivering it. Idempotent — a duplicate ack never rewinds the stream.
+    ///
+    /// For recovery, `--through <delivery-id>` acks every batch up to and
+    /// including that one in one call, and `--all` acks everything pending.
+    /// Both preview the events they skip and ask before acking; `--yes` acks
+    /// without asking.
     Ack {
         /// The delivery id printed by `events next --follow`.
-        delivery_id: String,
+        #[arg(required_unless_present_any = ["through", "all"], conflicts_with_all = ["through", "all"])]
+        delivery_id: Option<String>,
+        /// Ack every pending batch up to and including this delivery id, even
+        /// when earlier ones were never acknowledged.
+        #[arg(long, value_name = "DELIVERY_ID", conflicts_with = "all")]
+        through: Option<String>,
+        /// Ack every pending event, up to the end of the event log.
+        #[arg(long)]
+        all: bool,
+        /// With `--through` or `--all`: ack without the preview's question.
+        #[arg(long, short = 'y')]
+        yes: bool,
     },
 }
 
@@ -174,7 +190,20 @@ pub fn run(project_opt: Option<String>, cmd: OrchestratorCmd) -> Result<()> {
                     .transpose()?;
                 awareness::run_stream(&project, max_lifetime, json)
             }
-            OrchestratorEventsCmd::Ack { delivery_id } => ack_delivery(&project, &delivery_id),
+            OrchestratorEventsCmd::Ack {
+                delivery_id,
+                through,
+                all,
+                yes,
+            } => match (delivery_id, through) {
+                (Some(delivery_id), _) => ack_delivery(&project, &delivery_id),
+                (None, Some(through)) => {
+                    let (_, _, target) = scoped_delivery_id(&project, &through)?;
+                    ack_through(&project, AckTarget::Through(target), yes)
+                }
+                (None, None) if all => ack_through(&project, AckTarget::All, yes),
+                (None, None) => Err(anyhow!("name a delivery id, or pass --through <id> or --all")),
+            },
         },
     }
 }
@@ -796,12 +825,7 @@ fn emit_feed_batch(batch: &FeedBatch) -> Result<()> {
 /// gap (`from` beyond the current cursor), which would silently drop the
 /// unacknowledged events in between.
 fn ack_delivery(project: &str, delivery_id: &str) -> Result<()> {
-    let (id_project, from, through) = parse_delivery_id(delivery_id)?;
-    if id_project != project {
-        return Err(anyhow!(
-            "delivery id `{delivery_id}` is scoped to project `{id_project}`, not `{project}`"
-        ));
-    }
+    let (_, from, through) = scoped_delivery_id(project, delivery_id)?;
     let current = read_persisted_cursor(project)?;
     let (outcome, cursor_after) = if through <= current {
         // Already drained past this batch — a duplicate or stale ack.
@@ -812,7 +836,9 @@ fn ack_delivery(project: &str, delivery_id: &str) -> Result<()> {
     } else {
         return Err(anyhow!(
             "delivery id `{delivery_id}` starts at {from} but the durable cursor is at {current}; \
-             acking it would skip unacknowledged events — ack the pending batch first"
+             acking it alone would skip unacknowledged events. Ack the pending batch first, or \
+             ack everything up to it at once with `shelbi orchestrator events ack --through \
+             {delivery_id}` (it previews what it skips before acking)"
         ));
     };
     let response = AckResponse {
@@ -820,6 +846,122 @@ fn ack_delivery(project: &str, delivery_id: &str) -> Result<()> {
         delivery_id: delivery_id.to_string(),
         outcome: outcome.to_string(),
         cursor: cursor_after.to_string(),
+    };
+    println!("{}", serde_json::to_string_pretty(&response)?);
+    Ok(())
+}
+
+/// [`parse_delivery_id`], refusing an id scoped to another project.
+fn scoped_delivery_id(project: &str, delivery_id: &str) -> Result<(String, u64, u64)> {
+    let (id_project, from, through) = parse_delivery_id(delivery_id)?;
+    if id_project != project {
+        return Err(anyhow!(
+            "delivery id `{delivery_id}` is scoped to project `{id_project}`, not `{project}`"
+        ));
+    }
+    Ok((id_project, from, through))
+}
+
+/// How far `events ack --through` / `--all` moves the cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AckTarget {
+    /// Through the end of a named batch.
+    Through(u64),
+    /// Through the end of the event log.
+    All,
+}
+
+/// Most event lines the `--through` / `--all` preview prints.
+const ACK_PREVIEW_LINES: usize = 10;
+
+/// The supported escape hatch for a stuck event queue: ack every pending event
+/// up to `target` in one call, rather than one batch at a time in order. It
+/// previews what it skips (a count by kind and the first lines, on stderr) and
+/// asks before moving the cursor; `yes` skips the question. Without a terminal
+/// to ask on and without `yes`, it only previews.
+fn ack_through(project: &str, target: AckTarget, yes: bool) -> Result<()> {
+    let current = read_persisted_cursor(project)?;
+    let head = shelbi_state::event_log_head().map_err(|e| anyhow!(e))?;
+    let through = match target {
+        AckTarget::Through(through) => through.min(head),
+        AckTarget::All => head,
+    };
+    if through <= current {
+        return print_ack(project, "already-acked", current);
+    }
+    let skipped: Vec<NormalizedEvent> = drain_once(project, current)?
+        .events
+        .into_iter()
+        .filter(|event| event.cursor.parse::<u64>().is_ok_and(|cursor| cursor <= through))
+        .collect();
+    eprintln!("{}", ack_preview(project, current, through, &skipped));
+    if !yes {
+        if !super::can_prompt() {
+            eprintln!("Nothing acked. Re-run with --yes to ack these events.");
+            return Ok(());
+        }
+        let go = inquire::Confirm::new("Ack these events? The orchestrator won't receive them.")
+            .with_default(false)
+            .prompt()
+            .map_err(|e| anyhow!("confirm prompt `Ack these events?`: {e}"))?;
+        if !go {
+            eprintln!("Nothing acked.");
+            return Ok(());
+        }
+    }
+    let cursor = match shelbi_state::advance_event_cursor(project, current, through)
+        .map_err(|e| anyhow!(e))?
+    {
+        shelbi_state::CursorAdvance::Advanced { to, .. } => to,
+        shelbi_state::CursorAdvance::AlreadyPast { cursor } => cursor,
+        shelbi_state::CursorAdvance::Gap { cursor } => cursor,
+    };
+    let _ = shelbi_state::append_event_queue_event(
+        project,
+        "acked-through",
+        &[
+            ("cursor", format!("{current}-{cursor}")),
+            ("events", skipped.len().to_string()),
+        ],
+    );
+    print_ack(project, "acked-through", cursor)
+}
+
+/// The `--through` / `--all` preview: how many events the ack skips, by kind,
+/// and the first [`ACK_PREVIEW_LINES`] of them.
+fn ack_preview(project: &str, from: u64, through: u64, events: &[NormalizedEvent]) -> String {
+    let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+    for event in events {
+        *kinds.entry(event.kind.as_str()).or_default() += 1;
+    }
+    let mut text = format!(
+        "Acking moves `{project}`'s event cursor from {from} to {through}, skipping {} event(s)",
+        events.len()
+    );
+    if !kinds.is_empty() {
+        let kinds = kinds
+            .iter()
+            .map(|(kind, count)| format!("{count} {kind}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!(" ({kinds})"));
+    }
+    text.push(':');
+    for event in events.iter().take(ACK_PREVIEW_LINES) {
+        text.push_str(&format!("\n  {}", event.raw));
+    }
+    if events.len() > ACK_PREVIEW_LINES {
+        text.push_str(&format!("\n  ...and {} more", events.len() - ACK_PREVIEW_LINES));
+    }
+    text
+}
+
+fn print_ack(project: &str, outcome: &str, cursor: u64) -> Result<()> {
+    let response = AckResponse {
+        project: project.to_string(),
+        delivery_id: String::new(),
+        outcome: outcome.to_string(),
+        cursor: cursor.to_string(),
     };
     println!("{}", serde_json::to_string_pretty(&response)?);
     Ok(())
@@ -876,8 +1018,10 @@ struct FeedCursor {
 #[derive(Debug, Serialize)]
 struct AckResponse {
     project: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     delivery_id: String,
-    /// `acked` (cursor advanced) or `already-acked` (idempotent no-op).
+    /// `acked` (cursor advanced), `acked-through` (a `--through` / `--all`
+    /// recovery ack) or `already-acked` (idempotent no-op).
     outcome: String,
     cursor: String,
 }
@@ -2651,6 +2795,74 @@ workspaces: []\n";
         // Foreign-project delivery id is refused.
         let foreign = shelbi_state::delivery_id("other", 0, 10);
         assert!(ack_delivery("demo", &foreign).unwrap_err().to_string().contains("scoped to project"));
+    }
+
+    #[test]
+    fn ack_through_previews_then_acks_every_batch_up_to_the_id_in_one_call() {
+        let (_guard, _tmp) = setup_home();
+        let start = read_cursor("demo");
+        let mut ids = Vec::new();
+        let mut cursor = start;
+        for task in ["first", "second", "third"] {
+            save_demo_task("demo", task);
+            append_task_event("demo", task, "default", Column::todo(), Column::done(), "x").unwrap();
+            let batch = scan_feed_batch("demo", cursor).unwrap().unwrap();
+            cursor = batch.cursor.through.parse().unwrap();
+            ids.push((batch.delivery_id, cursor));
+        }
+
+        // Acking the second batch alone is refused, and the error names the
+        // escape hatch.
+        let error = ack_delivery("demo", &ids[1].0).unwrap_err().to_string();
+        assert!(error.contains("--through"), "{error}");
+
+        // Without --yes (and no terminal under test) it only previews.
+        ack_through("demo", AckTarget::Through(ids[1].1), false).unwrap();
+        assert_eq!(read_cursor("demo"), start, "a preview acks nothing");
+
+        // With --yes it acks the first two batches in one call.
+        ack_through("demo", AckTarget::Through(ids[1].1), true).unwrap();
+        assert_eq!(read_cursor("demo"), ids[1].1);
+        // `--all` takes the rest (its own `event-queue` line lands after).
+        let head = shelbi_state::event_log_head().unwrap();
+        ack_through("demo", AckTarget::All, true).unwrap();
+        assert_eq!(read_cursor("demo"), head);
+        ack_through("demo", AckTarget::Through(ids[2].1), true).unwrap();
+        assert_eq!(read_cursor("demo"), head, "an id already behind the cursor is a no-op");
+        let log = std::fs::read_to_string(shelbi_state::events_log_path().unwrap()).unwrap();
+        assert_eq!(log.matches("project=demo event-queue action=acked-through").count(), 2, "{log}");
+    }
+
+    #[test]
+    fn ack_preview_counts_by_kind_and_bounds_the_lines() {
+        let event = |kind: &str, n: usize| NormalizedEvent {
+            cursor: n.to_string(),
+            offset: 0,
+            timestamp: None,
+            kind: kind.into(),
+            raw: format!("line {n}"),
+            task: None,
+            workspace: None,
+            workflow: None,
+            from: None,
+            to: None,
+            reason: None,
+            metadata: BTreeMap::new(),
+            question: None,
+        };
+        let events: Vec<NormalizedEvent> = (0..12)
+            .map(|n| event(if n < 9 { "event" } else { "job_done" }, n))
+            .collect();
+        let preview = ack_preview("demo", 10, 90, &events);
+        assert!(
+            preview.starts_with(
+                "Acking moves `demo`'s event cursor from 10 to 90, skipping 12 event(s) (9 event, 3 job_done):"
+            ),
+            "{preview}"
+        );
+        assert!(preview.contains("  line 9"), "{preview}");
+        assert!(!preview.contains("  line 10"), "{preview}");
+        assert!(preview.ends_with("...and 2 more"), "{preview}");
     }
 
     #[test]

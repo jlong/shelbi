@@ -1032,7 +1032,7 @@ fn orch_bootstrap_prompt_awareness() -> String {
 
 /// The awareness (v2) bootstrap for a Codex orchestrator behind the native
 /// app-server bridge. The bridge wakes the thread with each event batch and
-/// names the one command that settles it, so like the plugin bootstrap it arms
+/// acknowledges it itself once the turn completes, so like the plugin bootstrap it arms
 /// no tail and runs no self-drain: a self-driven `events next` would consume
 /// batches the bridge is delivering.
 fn orch_bootstrap_prompt_awareness_codex() -> String {
@@ -1043,10 +1043,10 @@ fn orch_bootstrap_prompt_awareness_codex() -> String {
      `shelbi events tail --follow`, and do NOT self-drain with `shelbi orchestrator events \
      next` or `ack`. Shelbi's bridge delivers each task and workspace transition, reminder, \
      finished job, overdue task, pane death, supervision give-up, review-ready signal, \
-     worker question and board digest into this thread as it lands; run only the command a \
-     delivered `[SHELBI_EVENT_BATCH]` names, then react to each event through your normal \
-     reaction rules. A quiet board sends nothing, and that is expected: there is no \
-     heartbeat to wait for."
+     worker question and board digest into this thread as it lands. Shelbi has already \
+     recorded each delivered `[SHELBI_EVENT_BATCH]` as delivered; react through your rules, \
+     and run no `shelbi orchestrator events` command for it. A quiet board sends nothing, \
+     and that is expected: there is no heartbeat to wait for."
         .to_string()
 }
 
@@ -1824,6 +1824,10 @@ mod instructions_awareness_tests {
         assert!(codex.contains("[SHELBI_EVENT_BATCH]"));
         assert!(!codex.contains("Monitor tool"), "{codex}");
         assert!(!codex.contains("--max-lifetime"), "{codex}");
+        // The bridge acknowledges each batch, so the bootstrap names no
+        // command to run for one.
+        assert!(codex.contains("already recorded"), "{codex}");
+        assert!(!codex.contains("command a delivered"), "{codex}");
         // The one-shot welcome still rides along.
         let welcome = orchestrator_bootstrap_prompt("demo", repo, true, EventDelivery::CodexBridge);
         assert!(welcome.starts_with(&codex) && welcome.contains("[SHELBI_FIRST_PROJECT_GREETING]"));

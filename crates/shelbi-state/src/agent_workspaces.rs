@@ -98,6 +98,14 @@ pub const HANDOFF_FILE: &str = "handoff.md";
 /// running orchestrator sees in its filesystem.
 pub const ORCHESTRATOR_HANDOFF_REL: &str = HANDOFF_FILE;
 
+/// `~/.shelbi/projects/<project>/handoff-carryover.md`: handoff text Shelbi
+/// itself writes for the next orchestrator, kept apart from `handoff.md`
+/// because the outgoing orchestrator's own handoff request discards and
+/// rewrites that file. A runner switch away from Codex puts the events the
+/// previous orchestrator never confirmed here; the next launch's claim
+/// ([`claim_orchestrator_handoff`]) appends it to the handoff and deletes it.
+pub const ORCHESTRATOR_HANDOFF_CARRYOVER_REL: &str = "handoff-carryover.md";
+
 /// Where the handoff lived before it moved to the state root: the request
 /// poller and the launch claim used `agents/orchestrator/handoff.md` (claimed
 /// as its `.claimed` sibling), and `shelbi status --handoff` read
@@ -595,6 +603,11 @@ pub fn claim_orchestrator_handoff(project: &str) -> Result<Option<OrchestratorHa
     migrate_legacy_handoff_best_effort(project);
     let path = orchestrator_handoff_path(project)?;
     let claimed = claimed_handoff_path(&path);
+    // Fold Shelbi's own carryover in first, so it rides (and is restored with)
+    // the same claim as the orchestrator's handoff.
+    if let Err(e) = merge_handoff_carryover(project, &path, &claimed) {
+        tracing::warn!(project, error = %e, "merging the handoff carryover failed; it stays for the next launch");
+    }
     match fs::rename(&path, &claimed) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -619,6 +632,60 @@ pub fn claim_orchestrator_handoff(project: &str) -> Result<Option<OrchestratorHa
         // Dropping the claim puts the unreadable file back.
         Err(e) => Err(Error::Io(e)),
     }
+}
+
+/// `~/.shelbi/projects/<project>/handoff-carryover.md`
+/// ([`ORCHESTRATOR_HANDOFF_CARRYOVER_REL`]).
+pub fn orchestrator_handoff_carryover_path(project: &str) -> Result<PathBuf> {
+    Ok(project_dir(project)?.join(ORCHESTRATOR_HANDOFF_CARRYOVER_REL))
+}
+
+/// Append `section` to the handoff carryover the next orchestrator launch
+/// splices into its prompt. Unlike `handoff.md`, nothing discards it before
+/// that launch: a handoff request only ever clears the orchestrator's own file.
+pub fn append_orchestrator_handoff_carryover(project: &str, section: &str) -> Result<()> {
+    let path = orchestrator_handoff_carryover_path(project)?;
+    let mut text = match fs::read_to_string(&path) {
+        Ok(existing) => existing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    if !text.is_empty() && !text.ends_with("\n\n") {
+        text.push_str(if text.ends_with('\n') { "\n" } else { "\n\n" });
+    }
+    text.push_str(section.trim_end());
+    text.push('\n');
+    crate::atomic_write(&path, text.as_bytes())
+}
+
+/// Append the carryover to the handoff the launch is about to claim (the live
+/// `handoff.md`, else a claim a crashed launcher left behind, else a new
+/// `handoff.md`), then delete the carryover. The append lands before the
+/// delete, so a crash in between repeats the section rather than losing it.
+fn merge_handoff_carryover(project: &str, path: &Path, claimed: &Path) -> Result<()> {
+    let carryover = orchestrator_handoff_carryover_path(project)?;
+    let section = match fs::read_to_string(&carryover) {
+        Ok(text) if !text.trim().is_empty() => text,
+        Ok(_) => {
+            let _ = fs::remove_file(&carryover);
+            return Ok(());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    let target = if !path.exists() && claimed.exists() { claimed } else { path };
+    let mut text = match fs::read_to_string(target) {
+        Ok(existing) => existing,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(Error::Io(e)),
+    };
+    if !text.trim().is_empty() {
+        text = format!("{}\n\n", text.trim_end());
+    }
+    text.push_str(section.trim_end());
+    text.push('\n');
+    crate::atomic_write(target, text.as_bytes())?;
+    fs::remove_file(&carryover).map_err(Error::Io)
 }
 
 /// Remove any handoff on disk, live or claimed, so a poll for a fresh write can't

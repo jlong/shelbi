@@ -284,6 +284,8 @@ fn run_poller_loop(project_name: String, shutdown: Arc<AtomicBool>) {
     // task's OpenCode sessions next runs. `None` means due now. The pass reads
     // only small per-workspace ledgers unless one has a session to archive.
     let mut next_opencode_archive: Option<Instant> = None;
+    // When to next check the Codex event queue for a stall.
+    let mut next_event_stall_check: Option<Instant> = None;
 
     // External-issue reconcile state. Project-wide (one tracker per project), so
     // it lives on the supervisor tick. Holds the poll watermark + last-seen
@@ -447,6 +449,14 @@ fn run_poller_loop(project_name: String, shutdown: Arc<AtomicBool>) {
                 // (a move, an accept, a GitHub merge) is covered.
                 crate::opencode_sessions::maybe_archive_done_sessions(&project, &mut next_opencode_archive);
 
+                // Event-delivery stall: the applied cursor stopped moving while
+                // actionable Codex batches wait (a bridge that is down, a turn
+                // that never ends, a redelivery loop). Reported on the
+                // orchestrator's status row in both clients and in events.log,
+                // not only at the next runner switch. Stateless (the status file
+                // records what was reported); a cheap no-op without a queue.
+                maybe_check_event_stall(&project, &mut next_event_stall_check);
+
                 // Scoped CI poll: for every in-review PR, sample its checks and
                 // emit a `ci` state-change on a pass/fail transition so CI flows
                 // through the same follower/reaction path as any other event.
@@ -520,6 +530,21 @@ fn run_poller_loop(project_name: String, shutdown: Arc<AtomicBool>) {
         if h.is_finished() {
             let _ = h.join();
         }
+    }
+}
+
+/// How often the poller looks for a stalled orchestrator event queue.
+const EVENT_STALL_CHECK_CADENCE: Duration = Duration::from_secs(30);
+
+/// Run [`crate::wake::sync_event_stall_status`] on its own cadence.
+fn maybe_check_event_stall(project: &Project, next_check: &mut Option<Instant>) {
+    let now = Instant::now();
+    if next_check.is_some_and(|due| now < due) {
+        return;
+    }
+    *next_check = Some(now + EVENT_STALL_CHECK_CADENCE);
+    if let Err(e) = crate::wake::sync_event_stall_status(&project.name, chrono::Utc::now()) {
+        tracing::debug!(project = %project.name, error = %e, "event-stall check failed");
     }
 }
 
