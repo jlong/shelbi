@@ -121,7 +121,9 @@ fn offline_quiet_chunks_wait_then_flush_fifo_when_action_arrives() {
 
 #[test]
 fn scanner_enforces_count_and_serialized_byte_bounds_at_line_boundaries() {
-    let count_line = "t project=demo heartbeat zen=on zen_eligible=0 idle_workspaces=9\n";
+    // Quiet lines that are not digests: a later digest supersedes an earlier
+    // one, so repeated digests would never fill a batch.
+    let count_line = "t project=demo workspace=alpha pane_alive=false reason=exit:1\n";
     let count_text = count_line.repeat(EVENT_BATCH_MAX_EVENTS * 2 + 3);
     let count_chunks = scan_chunks(&count_text, 0);
     assert_eq!(count_chunks[0].events.len(), EVENT_BATCH_MAX_EVENTS);
@@ -131,7 +133,7 @@ fn scanner_enforces_count_and_serialized_byte_bounds_at_line_boundaries() {
     }
 
     let byte_line = format!(
-        "t project=demo heartbeat zen=on zen_eligible=0 idle_workspaces=9 note={}\n",
+        "t project=demo workspace=alpha pane_alive=false reason=exit:1 note={}\n",
         "b".repeat(2_000)
     );
     let byte_text = byte_line.repeat(40);

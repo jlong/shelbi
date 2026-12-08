@@ -13,7 +13,7 @@ const THREAD: &str = "thread-1";
 const READY_A: &str = "2026-12-07T14:21:00Z project=demo task=a backlog -> ready to_category=ready\n";
 const READY_B: &str = "2026-12-07T14:30:00Z project=demo task=b backlog -> ready to_category=ready\n";
 
-struct Home {
+pub(super) struct Home {
     _lock: std::sync::MutexGuard<'static, ()>,
     _temp: tempfile::TempDir,
     previous: Option<OsString>,
@@ -28,20 +28,28 @@ impl Drop for Home {
     }
 }
 
-/// An isolated home whose `events.log` holds two ready transitions, the
-/// applied cursor at 0, and a queue of one batch per line.
-fn home_with_two_batches() -> (Home, DurableQueue, u64, u64) {
+/// An isolated home (a throwaway `SHELBI_HOME`; the test build ignores any
+/// inherited hub socket) whose `events.log` holds `log`, with the applied
+/// cursor at 0.
+pub(super) fn home_with_log(log: &str) -> Home {
     let lock = crate::test_lock::acquire();
     let temp = tempfile::tempdir().unwrap();
     let previous = std::env::var_os("SHELBI_HOME");
     std::env::set_var("SHELBI_HOME", temp.path());
     fs::create_dir_all(shelbi_state::project_dir(PROJECT).unwrap()).unwrap();
-    fs::write(
-        shelbi_state::events_log_path().unwrap(),
-        format!("{READY_A}{READY_B}"),
-    )
-    .unwrap();
+    fs::write(shelbi_state::events_log_path().unwrap(), log).unwrap();
     shelbi_state::write_event_cursor(PROJECT, 0).unwrap();
+    Home {
+        _lock: lock,
+        _temp: temp,
+        previous,
+    }
+}
+
+/// An isolated home whose `events.log` holds two ready transitions, the
+/// applied cursor at 0, and a queue of one batch per line.
+fn home_with_two_batches() -> (Home, DurableQueue, u64, u64) {
+    let home = home_with_log(&format!("{READY_A}{READY_B}"));
     let a = READY_A.len() as u64;
     let b = a + READY_B.len() as u64;
     let queue = DurableQueue {
@@ -50,11 +58,6 @@ fn home_with_two_batches() -> (Home, DurableQueue, u64, u64) {
             batch_of(0, a, READY_A),
             batch_of(a, b, READY_B),
         ]),
-    };
-    let home = Home {
-        _lock: lock,
-        _temp: temp,
-        previous,
     };
     (home, queue, a, b)
 }
@@ -77,7 +80,7 @@ fn batch_of(from: u64, through: u64, line: &str) -> QueuedBatch {
     )
 }
 
-fn project() -> Project {
+pub(super) fn project() -> Project {
     Project {
         session: Default::default(),
         name: PROJECT.into(),
@@ -111,7 +114,7 @@ fn project() -> Project {
     }
 }
 
-fn deliver(queue: &mut DurableQueue, index: usize, thread: &str, turn: Option<&str>) {
+pub(super) fn deliver(queue: &mut DurableQueue, index: usize, thread: &str, turn: Option<&str>) {
     let batch = &mut queue.batches[index];
     batch.attempted = true;
     batch.status = DeliveryStatus::Delivered {
@@ -120,15 +123,15 @@ fn deliver(queue: &mut DurableQueue, index: usize, thread: &str, turn: Option<&s
     batch.turn_id = turn.map(str::to_string);
 }
 
-fn ended(turns: &mut TurnLedger, turn: &str, status: &str) {
+pub(super) fn ended(turns: &mut TurnLedger, turn: &str, status: &str) {
     turns.record_ended(&json!({"id": turn, "status": status}));
 }
 
-fn cursor() -> u64 {
+pub(super) fn cursor() -> u64 {
     shelbi_state::read_or_initialize_event_cursor(PROJECT).unwrap()
 }
 
-fn events_log() -> String {
+pub(super) fn events_log() -> String {
     fs::read_to_string(shelbi_state::events_log_path().unwrap()).unwrap()
 }
 
