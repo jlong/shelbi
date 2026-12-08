@@ -225,14 +225,19 @@ fn locate() -> Option<(PathBuf, BTreeMap<String, String>)> {
 
 /// A command for `binary` with the login environment, autoupdate off, no
 /// input, in its own process group (so stopping it stops its children).
+///
+/// Autoupdate is forced after the login environment is laid on, so a login
+/// shell exporting `OPENCODE_DISABLE_AUTOUPDATE=0` can't turn a model probe
+/// into an update of the user's installed OpenCode.
 fn command(binary: &Path, env: Option<&BTreeMap<String, String>>, dir: &Path) -> Command {
     let mut cmd = Command::new(binary);
-    cmd.current_dir(dir).env("OPENCODE_DISABLE_AUTOUPDATE", "1").stdin(Stdio::null());
+    cmd.current_dir(dir).stdin(Stdio::null());
     if let Some(env) = env {
         for (k, v) in env {
             cmd.env(k, v);
         }
     }
+    cmd.env("OPENCODE_DISABLE_AUTOUPDATE", "1");
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -705,6 +710,37 @@ mod tests {
         drop(server);
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["claude-agent/opus", "openai/full"]);
+    }
+
+    /// The value `cmd` sets for `key`, if it sets one.
+    fn env_of(cmd: &Command, key: &str) -> Option<String> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+            .and_then(|(_, v)| v)
+            .map(|v| v.to_string_lossy().into_owned())
+    }
+
+    #[test]
+    fn every_probe_command_forces_autoupdate_off_over_the_login_environment() {
+        let dir = std::env::temp_dir();
+        let login: BTreeMap<String, String> = [
+            ("OPENCODE_DISABLE_AUTOUPDATE", "0"),
+            ("PATH", "/login/bin:/usr/bin"),
+            ("OPENAI_API_KEY", "key-from-login-shell"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let binary = Path::new("/nonexistent/opencode");
+        for env in [Some(&login), None] {
+            let cmd = command(binary, env, &dir);
+            assert_eq!(env_of(&cmd, "OPENCODE_DISABLE_AUTOUPDATE").as_deref(), Some("1"));
+        }
+        // The rest of the login environment still reaches OpenCode.
+        let cmd = command(binary, Some(&login), &dir);
+        assert_eq!(env_of(&cmd, "PATH").as_deref(), Some("/login/bin:/usr/bin"));
+        assert_eq!(env_of(&cmd, "OPENAI_API_KEY").as_deref(), Some("key-from-login-shell"));
+        assert_eq!(cmd.get_current_dir(), Some(dir.as_path()));
     }
 
     #[test]
