@@ -640,14 +640,31 @@ fn load_workflow_for_task(project: &str, task: &Issue) -> Option<Workflow> {
     shelbi_state::load_task_workflow(project, &project_yaml, task).ok()
 }
 
+/// Count the in-progress issues Zen governs under `mode`.
+///
+/// Reads the open board from the same source `shelbi issue list --status
+/// in_progress` does: the daemon-owned `board-index.json`
+/// ([`super::read_open_board_for_cli`]), never the store's `list_in_status`.
+/// On a remote (GitHub) board that call serves the per-process
+/// `board-snapshot.json`, which a CLI one-shot only *reads*: it kicks a
+/// background refresh and exits long before the ~7s sweep finishes, so the file
+/// is rewritten only when a long-lived process lists the board through the
+/// cache (a dispatch). After the last in-progress issue merged out of band, the
+/// snapshot kept listing it and `zen status` reported it as in flight on an
+/// empty board, across orchestrator sessions (the same divergence `issue prio`
+/// and the dispatch guard were moved off).
 fn count_in_flight_zen(project: &str, mode: ZenModeState) -> Result<usize> {
-    let tasks = shelbi_state::issue_store_for(project)
-        .and_then(|s| s.list_in_status(&Column::in_progress()))
-        .map_err(|e| anyhow!(e))?;
-    Ok(tasks
+    let board = super::read_open_board_for_cli(project)?;
+    Ok(count_zen_in_progress(&board, mode))
+}
+
+/// The in-progress issues in `board` that Zen applies to under `mode`.
+fn count_zen_in_progress(board: &[shelbi_state::IssueFile], mode: ZenModeState) -> usize {
+    let in_progress = Column::in_progress();
+    board
         .iter()
-        .filter(|tf| zen_applies(&tf.task, mode))
-        .count())
+        .filter(|tf| tf.task.column == in_progress && zen_applies(&tf.task, mode))
+        .count()
 }
 
 fn zen_applies(task: &Issue, mode: ZenModeState) -> bool {
@@ -963,5 +980,117 @@ mod tests {
         assert_eq!(json["kind"], "probe_failed");
         assert_eq!(json["detail"], "");
         assert!(json["error"].as_str().unwrap().contains("rebase"));
+    }
+
+    // --- in-flight count: the live board index, never the stale snapshot -----
+
+    fn gh_board_home() -> PathBuf {
+        let home = std::env::temp_dir().join(format!(
+            "shelbi-cli-zen-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let projects = home.join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::write(
+            projects.join("gh.yaml"),
+            "name: gh\nrepo: /tmp/gh\ndefault_branch: main\n\
+orchestrator:\n  runner: claude\nagent_runners:\n  claude:\n    command: claude\n    flags: []\n\
+machines:\n  - name: local\n    kind: local\n    work_dir: /tmp/gh\nworkspaces: []\n\
+issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n",
+        )
+        .unwrap();
+        home
+    }
+
+    fn board_file(task: Issue) -> shelbi_state::IssueFile {
+        shelbi_state::IssueFile {
+            task,
+            body: String::new(),
+            tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Local,
+        }
+    }
+
+    /// Publish a fresh daemon index for `gh`, stamped with its repo identity so
+    /// every reader accepts it.
+    fn write_gh_index(board: Vec<shelbi_state::IssueFile>) {
+        let mut idx = shelbi_state::BoardIndex::fresh(board);
+        idx.repo = Some(shelbi_state::github_board_repo("owner/repo"));
+        shelbi_state::write_board_index("gh", &idx).unwrap();
+    }
+
+    /// The reported bug: `zen status` printed `in-flight zen issues: 1` on an
+    /// empty board. The count read `list_in_status`, which on a GitHub board
+    /// serves the per-process `board-snapshot.json`; that file still listed an
+    /// issue whose PR had merged hours earlier, while the daemon index (what
+    /// `issue list` renders) was empty. The count must follow the index: 0 on
+    /// the empty board, then exactly the in-progress set `issue list --status
+    /// in_progress` shows once there is one, whatever the snapshot says.
+    #[test]
+    fn in_flight_count_follows_the_board_index_not_a_stale_snapshot() {
+        let _g = crate::commands::test_support::ENV_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let home = gh_board_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        // Any backend read would mean the count bypassed the index; fail it.
+        shelbi_state::set_test_gh_runner(|args: &[&str]| -> shelbi_core::Result<String> {
+            Err(shelbi_core::Error::Other(format!(
+                "unexpected backend read: gh {}",
+                args.join(" ")
+            )))
+        });
+
+        // The snapshot a dispatch wrote hours ago, before the PR merged.
+        shelbi_state::seed_board_snapshot_for_test(
+            "gh",
+            &[board_file(make_task("merged-hours-ago", Column::in_progress(), None))],
+        );
+
+        // The board is empty now.
+        write_gh_index(Vec::new());
+        for mode in [ZenModeState::On, ZenModeState::Paused, ZenModeState::Off] {
+            assert_eq!(
+                count_in_flight_zen("gh", mode).unwrap(),
+                0,
+                "an empty board has nothing in flight ({mode:?}), stale snapshot or not"
+            );
+        }
+
+        // Work is in progress again: the count is the `issue list --status
+        // in_progress` set, and the stale snapshot entry still doesn't count.
+        write_gh_index(vec![
+            board_file(make_task("live-one", Column::in_progress(), None)),
+            board_file(make_task("live-two", Column::in_progress(), None)),
+            board_file(make_task("queued", Column::from_status_id("backlog"), None)),
+        ]);
+        let listed = crate::commands::read_open_board_for_cli("gh")
+            .unwrap()
+            .into_iter()
+            .filter(|tf| tf.task.column == Column::from_status_id("in_progress"))
+            .count();
+        assert_eq!(listed, 2);
+        assert_eq!(count_in_flight_zen("gh", ZenModeState::On).unwrap(), listed);
+
+        shelbi_state::clear_test_gh_runner();
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn count_skips_other_columns_and_zen_opt_outs() {
+        let board = vec![
+            board_file(make_task("a", Column::in_progress(), None)),
+            board_file(make_task("b", Column::in_progress(), Some(false))),
+            board_file(make_task("c", Column::in_progress(), Some(true))),
+            board_file(make_task("d", Column::from_status_id("review"), Some(true))),
+        ];
+        assert_eq!(count_zen_in_progress(&board, ZenModeState::On), 2);
+        assert_eq!(count_zen_in_progress(&board, ZenModeState::Off), 1);
+        assert_eq!(count_zen_in_progress(&[], ZenModeState::On), 0);
     }
 }
