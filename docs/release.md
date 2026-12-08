@@ -52,7 +52,13 @@ A tag push runs these jobs in `release.yml`:
    until the signed `InRelease` and the index files it references agree before
    running `apt-get update`. A mismatch that clears within the window no longer
    fails the release; one that persists past the deadline still fails the job
-   and logs the observed vs. expected sizes.
+   and logs the observed vs. expected sizes. Within the same deadline it also
+   waits for the release itself (`--expect-version`): the edge can keep serving
+   the previous release's `InRelease` and `Packages`, which agree with each
+   other, so the script polls until `Packages` lists `Version: <tag without v>`.
+   A release that never appears fails the job with the expected version and
+   the newest one `Packages` lists. After installing, the job asserts that
+   `shelbi --version` reports the release's version.
 6. **`desktop-release`**: after `release`, on `macos-15` in the **`release`**
    environment: runs `desktop/scripts/bundle.sh` to build `Shelbi.app`, sign it
    with the Developer ID certificate (imported into a temporary keychain),
@@ -328,7 +334,8 @@ in progress?"), the Vercel deploy serving `apt.shelbi.dev` is still propagating.
 Wait for it to settle before retrying, the same way CI does:
 
 ```bash
-scripts/release/wait-for-apt-consistency.sh --base-url https://apt.shelbi.dev
+scripts/release/wait-for-apt-consistency.sh --base-url https://apt.shelbi.dev \
+  --expect-version "$VERSION"
 ```
 
 The installed version must match `VERSION`.
