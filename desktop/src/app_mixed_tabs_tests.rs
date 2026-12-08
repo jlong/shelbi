@@ -279,3 +279,66 @@ fn a_remote_tab_torn_off_opens_its_window_over_its_host(cx: &mut TestAppContext)
     assert!(read(cx, b, |w, _| w.shows_key(&far_key()) && w.is_remote()));
     assert_eq!(tabs_of(cx, a), ["alpha"]);
 }
+
+/// What a landed reject marked sent: the link's project, the project and
+/// task it named, and the reason.
+type Marked = Arc<std::sync::Mutex<Vec<(ProjectKey, String, String, String)>>>;
+
+/// A reject made on one tab that lands after the window changed to another
+/// marks its comments sent where it was made: over the far project's link,
+/// in the far project, never over the tab shown by then (`tab-change-stale-
+/// project-state`). Made and landing on one tab, it marks there too.
+#[gpui::test]
+fn a_reject_landing_after_a_tab_change_marks_its_comments_sent_over_its_own_link(cx: &mut TestAppContext) {
+    let (_f, _far, a) = mixed(cx, "mix-reject");
+    let marked: Marked = Arc::default();
+    let seen = marked.clone();
+    let (_, _, ops) = crate::views::review::tests::fake_deps();
+    update(cx, a, |w, _, _| {
+        w.review_ops = Some(ops);
+        w.review_mutation = Some(Arc::new(|_| Ok(())));
+        w.mark_sent = Some(Arc::new(move |link, project, task, reason| {
+            seen.lock().unwrap().push((link.key().clone(), project.into(), task.into(), reason.into()))
+        }));
+    });
+    assert!(read(cx, a, |w, _| w.shows_key(&far_key())));
+    let reason = "flaky\n\n[thread 1] src/lib.rs:3: this leaks";
+
+    // Rejected on the far tab; the window is on alpha before it lands.
+    update(cx, a, |w, window, cx| {
+        w.perform(HostCall::RejectReview("t-1".into(), reason.into()), window, cx);
+        w.switch_to("alpha", window, cx);
+    });
+    assert!(read(cx, a, |w, _| w.shows_key(&ProjectKey::local("alpha"))));
+    assert_eq!(
+        *marked.lock().unwrap(),
+        [(far_key(), PROJECT.to_string(), "t-1".to_string(), reason.to_string())],
+        "the far project's comments, over its own link"
+    );
+
+    // On alpha's own tab, alpha's link.
+    marked.lock().unwrap().clear();
+    update(cx, a, |w, window, cx| w.perform(HostCall::RejectReview("t-2".into(), reason.into()), window, cx));
+    assert_eq!(
+        *marked.lock().unwrap(),
+        [(ProjectKey::local("alpha"), "alpha".to_string(), "t-2".to_string(), reason.to_string())]
+    );
+}
+
+/// A Changelog image's menu belongs to the tab it opened on: changing tabs
+/// closes it, so Download Image… can't act on the old project's image.
+#[gpui::test]
+fn a_tab_change_closes_the_image_menu(cx: &mut TestAppContext) {
+    let (_f, _far, a) = mixed(cx, "mix-image-menu");
+    let source = shelbi_app::changelog::ImageSource::File("/nonexistent/far-shot.png".into());
+    update(cx, a, |w, _, cx| w.show_image_menu(source.clone(), point(px(300.0), px(240.0)), cx));
+    draw(cx, a);
+    assert!(vcx(cx, a).debug_bounds(crate::views::image_menu::MENU).is_some(), "open on the far tab");
+
+    update(cx, a, |w, window, cx| w.select_tab(1, window, cx));
+    assert_eq!(perform_taken(cx, a), [HostCall::SwitchProject("alpha".into())]);
+    draw(cx, a);
+    draw(cx, a);
+    assert!(read(cx, a, |w, _| w.image_menu.is_none()), "closed with the far tab");
+    assert!(vcx(cx, a).debug_bounds(crate::views::image_menu::MENU).is_none());
+}

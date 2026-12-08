@@ -1697,12 +1697,13 @@ pub struct ShelbiWindow {
     /// The review decisions on their way through the daemon, and the failures
     /// waiting to be seen: the window leaves a review the moment it's decided.
     decisions: ReviewDecisions,
-    /// The reasons of rejects still running: when one lands, the comments its
-    /// reason carried have been sent.
-    reject_reasons: HashMap<String, String>,
     /// What a review decision does in place of asking the daemon.
     #[cfg(test)]
     review_mutation: Option<ReviewMutation>,
+    /// What marking a landed reject's comments sent does in place of
+    /// writing them.
+    #[cfg(test)]
+    mark_sent: Option<MarkSent>,
     /// The "Not implemented yet" (or failure) banner.
     banner: Option<SharedString>,
     /// A transient status note (the orchestrator coming up, a failure).
@@ -2520,9 +2521,10 @@ impl ShelbiWindow {
             pending_rows: None,
             review_ops: None,
             decisions: ReviewDecisions::default(),
-            reject_reasons: HashMap::new(),
             #[cfg(test)]
             review_mutation: None,
+            #[cfg(test)]
+            mark_sent: None,
             banner: None,
             toast: Default::default(),
             status: None,
@@ -3548,6 +3550,11 @@ impl ShelbiWindow {
         self.overlay = None;
         self.overlay_opened = None;
         self.client.close_overlay();
+        // A Changelog image's menu names the old project's image: it closes.
+        // (A download already asked for still saves where it was told.)
+        self.image_menu = None;
+        // Settings opened over the old project's review returns to nothing.
+        self.settings_over_review = false;
         // Detach the sessions now (the daemon's stay), then drop the views.
         if let Some(chat) = self.chat.take() {
             chat.update(cx, |chat, cx| chat.hide(cx));
@@ -7354,13 +7361,25 @@ impl ShelbiWindow {
         .detach();
     }
 
-    /// A reject landed: the comments its reason carried have been sent.
-    fn mark_reject_sent(&mut self, id: &str, project: &str, cx: &mut Context<Self>) {
-        let Some(reason) = self.reject_reasons.remove(id) else { return };
+    /// A reject landed: the comments its reason carried have been sent. They
+    /// are marked in `project` over `link`, the project the reject was made
+    /// in and its link: never the tab shown when it lands, which may be
+    /// another project's, on another machine.
+    fn mark_reject_sent(
+        &self,
+        link: shelbi_app::source::ProjectLink,
+        project: String,
+        task: String,
+        reason: String,
+        cx: &mut Context<Self>,
+    ) {
         if !shelbi_app::diff::comments::reason_carries_threads(&reason) {
             return;
         }
-        let (project, task, link) = (project.to_string(), id.to_string(), self.project_handle.link.clone());
+        #[cfg(test)]
+        if let Some(seam) = &self.mark_sent {
+            return seam(&link, &project, &task, &reason);
+        }
         cx.background_executor()
             .spawn(async move {
                 let access = shelbi_app::diff::comment_access(&project, &task, Some(&link));
@@ -7372,7 +7391,6 @@ impl ShelbiWindow {
     }
 
     fn reject(&mut self, id: String, reason: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.reject_reasons.insert(id.clone(), reason.clone());
         let m = Mutation::RejectReview {
             project: self.project.clone(),
             id: id.clone(),
@@ -7409,6 +7427,13 @@ impl ShelbiWindow {
         let ProjectHandle { source, link } = self.project_handle.clone();
         let (ops, project) = (self.review_ops(), self.project.clone());
         let deciding = self.project_handle.key().clone();
+        // A reject's reason, and the link it goes over: once it lands, the
+        // comments the reason carried are marked sent there, whichever tab
+        // the window shows by then.
+        let rejected = match &m {
+            Mutation::RejectReview { reason, .. } => Some((link.clone(), reason.clone())),
+            _ => None,
+        };
         let id_for_state = id.clone();
         #[cfg(test)]
         let seam = self.review_mutation.clone();
@@ -7429,22 +7454,19 @@ impl ShelbiWindow {
                 match result {
                     // The window switched projects meanwhile: only the sessions
                     // are left to see to.
-                    Ok(()) if *this.project_handle.key() != deciding => {
-                        // Its reason is another project's: the link has moved on,
-                        // so the threads just stay unsent.
-                        this.reject_reasons.remove(&id);
-                        close_review_sessions(ops, project, id, cx);
-                    }
                     Ok(()) => {
-                        this.mark_reject_sent(&id, &project, cx);
-                        if let Some(decision) = this.decisions.landed(&id) {
+                        if let Some((link, reason)) = rejected {
+                            this.mark_reject_sent(link, project.clone(), id.clone(), reason, cx);
+                        }
+                        if *this.project_handle.key() != deciding {
+                            // The window switched projects meanwhile: only the
+                            // sessions are left to see to.
+                            close_review_sessions(ops, project, id, cx);
+                        } else if let Some(decision) = this.decisions.landed(&id) {
                             this.land_decision(&id, decision, window, cx);
                         }
                     }
-                    Err(e) => {
-                        this.reject_reasons.remove(&id);
-                        this.decision_refused(&id, decision, &e, cx);
-                    }
+                    Err(e) => this.decision_refused(&id, decision, &e, cx),
                 }
                 this.request_refresh();
                 cx.notify();
@@ -8018,6 +8040,11 @@ impl OverlayHost for ShelbiWindow {
 /// A window test's stand-in for the daemon's answer to a review decision.
 #[cfg(test)]
 type ReviewMutation = Arc<dyn Fn(&Mutation) -> Result<(), String> + Send + Sync>;
+
+/// A window test's stand-in for marking a landed reject's comments sent: the
+/// link, project, task and reason it would mark them with.
+#[cfg(test)]
+type MarkSent = Arc<dyn Fn(&shelbi_app::source::ProjectLink, &str, &str, &str)>;
 
 /// Ask the daemon to end review `task`'s content sessions, off the UI thread.
 fn close_review_sessions(ops: Arc<dyn ReviewOps>, project: String, task: String, cx: &mut App) {
