@@ -430,6 +430,21 @@ pub fn backend() -> Backend {
     Backend(crate::session_process_backend::SessionProcessBackend)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Stands in for every live screen this thread samples: a recorded or
+    /// synthetic runner screen for a poller test, which has no session.
+    static TEST_SNAPSHOT: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Make this thread's [`Backend::snapshot`] read `screen` (`None` restores
+/// the real session). Test-only.
+#[cfg(test)]
+pub(crate) fn set_test_snapshot(screen: Option<&str>) {
+    TEST_SNAPSHOT.with(|c| *c.borrow_mut() = screen.map(str::to_string));
+}
+
 /// How many consecutive polls a session must read as a not-listening zombie
 /// before [`Backend::reap_zombie_duplicates`] SIGTERMs it. Two consecutive
 /// wedged observations (a 10s window at the 5s poll cadence) rules out a
@@ -574,6 +589,10 @@ impl SessionBackend for Backend {
         self.0.send_line(host, target, text)
     }
     fn snapshot(&self, host: &Host, target: &SessionTarget) -> Result<String> {
+        #[cfg(test)]
+        if let Some(screen) = TEST_SNAPSHOT.with(|c| c.borrow().clone()) {
+            return Ok(screen);
+        }
         self.0.snapshot(host, target)
     }
     fn history(&self, host: &Host, target: &SessionTarget, lines: usize) -> Result<String> {

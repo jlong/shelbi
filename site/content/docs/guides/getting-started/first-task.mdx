@@ -276,7 +276,8 @@ into its session to watch the run live.
 | `?` | awaiting input: finished a turn, sitting at the prompt |
 | `⋯` (blue) | waiting: finished a turn, but a job or background work it started will wake it |
 | `⚠` | awaiting permission: showing a permission dialog |
-| `⏸` | paused: runner stalled on a usage/session limit |
+| `✋` | limit reached: runner stopped at a usage limit (weekly, session, or a provider's), with the limit and its reset in place of the agent, e.g. `Weekly limit · resumes 11pm` |
+| `⏸` | paused: runner retrying a transient rate limit by itself |
 
 </Tui>
 <Desktop>
@@ -288,7 +289,8 @@ into its session to watch the run live.
 | yellow `?` | awaiting input: finished a turn, sitting at the prompt |
 | blue `⋯` | waiting: finished a turn, but a job or background work it started will wake it |
 | `⚠` | needs permission: showing a permission dialog |
-| `⏸` | paused: runner stalled on a usage/session limit |
+| yellow raised hand | limit reached: runner stopped at a usage limit; the row names the limit and its reset, and its tooltip gives the reset's timezone |
+| `⏸` | paused: runner retrying a transient rate limit by itself |
 
 </Desktop>
 

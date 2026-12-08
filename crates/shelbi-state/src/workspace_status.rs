@@ -521,6 +521,34 @@ pub struct WorkspaceStatus {
     /// the caller set, so a poll that rebuilds the status keeps it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opencode_session: Option<String>,
+    /// What a [`WorkspaceState::Paused`] slot read on its pane when the poller
+    /// recorded the pause: which limit stopped the runner and when it resets.
+    /// Only the usage-limit pause the poller reads off a Claude pane sets it;
+    /// every other observation rebuilds the status without it, so it never
+    /// outlives the pause. A runner that reports its own pause (OpenCode)
+    /// carries its reason in its `runner-state` report instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause: Option<PauseDetail>,
+}
+
+/// Why a paused workspace is paused, as read off its runner's screen: the
+/// limit it hit and the reset its runner showed. Display data only: the
+/// pause itself is [`WorkspaceState::Paused`], and the auto-resume schedule
+/// keeps its own record.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PauseDetail {
+    /// The limit's own word, lowercase, as the runner named it (`weekly`,
+    /// `session`, `usage`). `None` when the screen didn't name it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<String>,
+    /// The reset the runner showed, as it wrote it (`11pm`,
+    /// `11pm (America/New_York)`). `None` when it showed none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets: Option<String>,
+    /// The runner will continue by itself at the reset (Claude's `Continuing
+    /// automatically at ...` footer), so the pause ends without anyone acting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub continues_automatically: bool,
 }
 
 pub fn save_workspace_status(project: &str, status: &WorkspaceStatus) -> Result<()> {
@@ -897,6 +925,7 @@ mod tests {
             last_transition: now,
             last_seen: now,
             opencode_session: None,
+            pause: None,
         };
         save_workspace_status("demo", &status).unwrap();
         let path = workspace_status_path("demo", "alpha").unwrap();
@@ -930,6 +959,7 @@ mod tests {
             last_transition: now,
             last_seen: now,
             opencode_session: None,
+            pause: None,
         })
         .unwrap();
         assert!(workspace_status_path("demo", "alpha").unwrap().exists());
@@ -986,6 +1016,7 @@ mod tests {
             last_transition: Utc::now(),
             last_seen: Utc::now(),
             opencode_session: None,
+            pause: None,
         };
         save_workspace_status("app", &status("app-task", WorkspaceState::Serving)).unwrap();
         save_workspace_status("site", &status("site-task", WorkspaceState::Blocked)).unwrap();

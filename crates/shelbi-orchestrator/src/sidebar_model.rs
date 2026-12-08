@@ -157,6 +157,7 @@ pub fn read_config_skeleton(project: &str) -> Option<SidebarModel> {
                 agent: None,
                 badge: WorkspaceBadge::Loading,
                 pause_reason: None,
+                pause_detail: None,
                 waiting_on: None,
             })
         })
@@ -231,9 +232,11 @@ fn load_workspaces(project: &str, in_progress: &[IssueFile]) -> anyhow::Result<V
                 .unwrap_or_else(|| DEFAULT_TASK_AGENT.to_string())
         });
         let badge = derive_workspace_badge(project, &workspace.name, current_task.as_deref());
-        let pause_reason = (badge == WorkspaceBadge::Paused)
-            .then(|| runner_pause_reason(project, &workspace.name, current_task.as_deref()))
-            .flatten();
+        let (badge, pause_reason, pause_detail) = if badge == WorkspaceBadge::Paused {
+            paused_display(project, &workspace.name, current_task.as_deref())
+        } else {
+            (badge, None, None)
+        };
         let waiting_on = (badge == WorkspaceBadge::Waiting)
             .then(|| waiting_on(project, &workspace.name, current_task.as_deref()))
             .flatten();
@@ -245,20 +248,49 @@ fn load_workspaces(project: &str, in_progress: &[IssueFile]) -> anyhow::Result<V
             agent,
             badge,
             pause_reason,
+            pause_detail,
             waiting_on,
         });
     }
     Ok(out)
 }
 
-/// Why a paused workspace's runner says it is paused, in words: its own
-/// `runner-state` report ([`shelbi_state::runner_state`]), when that report is
-/// a pause for the task the slot serves. A pause the runner didn't report
-/// (Claude's on-screen usage limit) has no reason here.
-fn runner_pause_reason(project: &str, workspace: &str, task: Option<&str>) -> Option<String> {
-    let report = shelbi_state::read_runner_state(project, workspace)
-        .filter(|r| r.state == shelbi_state::RunnerState::Paused && r.is_for_task(task))?;
-    shelbi_app::view::pause_reason_label(report.reason.as_deref(), report.until.is_some())
+/// How a paused workspace's row reads: its badge, short reason and tooltip.
+///
+/// A runner that reports its own pause (OpenCode) is read from that report:
+/// a retry it will make by itself stays [`WorkspaceBadge::Paused`] (`⏸
+/// Rate limited`), a stop at a limit is [`WorkspaceBadge::LimitReached`]
+/// (`✋ Free limit`). Otherwise the pause is the poller's usage-limit stall
+/// read off a Claude pane, always a stop at a limit, described by the detail
+/// it recorded with the pause (`✋ Weekly limit · resumes 11pm`). A status
+/// written before that detail existed still reads as a limit, unnamed.
+fn paused_display(
+    project: &str,
+    workspace: &str,
+    task: Option<&str>,
+) -> (WorkspaceBadge, Option<String>, Option<String>) {
+    if let Some(report) = shelbi_state::read_runner_state(project, workspace)
+        .filter(|r| r.state == shelbi_state::RunnerState::Paused && r.is_for_task(task))
+    {
+        let retrying = report.until.is_some();
+        let badge = if shelbi_app::view::reported_pause_is_limit(report.reason.as_deref(), retrying) {
+            WorkspaceBadge::LimitReached
+        } else {
+            WorkspaceBadge::Paused
+        };
+        let reason = shelbi_app::view::pause_reason_label(report.reason.as_deref(), retrying);
+        return (badge, reason, None);
+    }
+    let detail = load_workspace_status(project, workspace)
+        .ok()
+        .flatten()
+        .and_then(|status| status.pause)
+        .unwrap_or_default();
+    (
+        WorkspaceBadge::LimitReached,
+        Some(shelbi_app::view::limit_pause_label(&detail)),
+        Some(shelbi_app::view::limit_pause_sentence(&detail)),
+    )
 }
 
 /// What a waiting workspace waits on, in words: the running Shelbi jobs it
@@ -529,6 +561,7 @@ mod tests {
                     last_transition: now,
                     last_seen: now,
                     opencode_session: None,
+                    pause: None,
                 },
             )
             .unwrap();
@@ -619,19 +652,85 @@ mod tests {
                 },
             )
             .unwrap();
-            runner_pause_reason("demo", "alpha", Some("t1"))
+            paused_display("demo", "alpha", Some("t1"))
         };
         let free = reason_for(RunnerState::Paused, "provider.free-limit", "t1", false);
         let retry = reason_for(RunnerState::Paused, "provider.internal", "t1", true);
+        let rate = reason_for(RunnerState::Paused, "provider.rate-limit", "t1", true);
         let other_task = reason_for(RunnerState::Paused, "provider.free-limit", "t0", false);
         let blocked = reason_for(RunnerState::Blocked, "permission", "t1", false);
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&home);
 
-        assert_eq!(free.as_deref(), Some("Free limit"));
-        assert_eq!(retry.as_deref(), Some("Retrying"));
-        assert_eq!(other_task, None);
-        assert_eq!(blocked, None);
+        // A stop at the provider's limit raises the hand; a retry the runner
+        // makes by itself stays the pause glyph.
+        assert_eq!(free.0, WorkspaceBadge::LimitReached);
+        assert_eq!(free.1.as_deref(), Some("Free limit"));
+        assert_eq!(retry.0, WorkspaceBadge::Paused);
+        assert_eq!(retry.1.as_deref(), Some("Retrying"));
+        assert_eq!(rate.0, WorkspaceBadge::Paused);
+        assert_eq!(rate.1.as_deref(), Some("Rate limited"));
+        // A report that isn't this task's pause falls through to the
+        // poller's own record: a limit, unnamed (no detail on file here).
+        for other in [other_task, blocked] {
+            assert_eq!(other.0, WorkspaceBadge::LimitReached);
+            assert_eq!(other.1.as_deref(), Some("Usage limit"));
+        }
+    }
+
+    /// A Claude pane the poller recorded paused on its weekly limit reads as
+    /// a raised hand naming the limit and when it resumes, with the reset's
+    /// timezone in the tooltip; the task stays on the row.
+    #[test]
+    fn a_weekly_limit_pause_reads_as_a_raised_hand_with_its_reset() {
+        let _g = crate::test_lock::acquire();
+        let home = std::env::temp_dir().join(format!(
+            "shelbi-sidebar-limit-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(home.join("projects/demo")).unwrap();
+        std::env::set_var("SHELBI_HOME", &home);
+        let now = chrono::Utc::now();
+        let mut status = shelbi_state::WorkspaceStatus {
+            workspace: "alpha".into(),
+            current_task: Some("t1".into()),
+            state: WorkspaceState::Paused,
+            last_transition: now,
+            last_seen: now,
+            opencode_session: None,
+            pause: Some(shelbi_state::PauseDetail {
+                limit: Some("weekly".into()),
+                resets: Some("11pm (America/New_York)".into()),
+                continues_automatically: true,
+            }),
+        };
+        shelbi_state::save_workspace_status("demo", &status).unwrap();
+        let badge = derive_workspace_badge("demo", "alpha", Some("t1"));
+        let limited = paused_display("demo", "alpha", Some("t1"));
+        // The pause is reread from disk, so a refresh or a reconnecting
+        // client shows the same thing.
+        let reread = shelbi_state::load_workspace_status("demo", "alpha").unwrap().unwrap();
+        // Resumed: the poller saves the next state without the detail.
+        status.state = WorkspaceState::Working;
+        status.pause = None;
+        shelbi_state::save_workspace_status("demo", &status).unwrap();
+        let resumed = derive_workspace_badge("demo", "alpha", Some("t1"));
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+
+        assert_eq!(badge, WorkspaceBadge::Paused);
+        assert_eq!(limited.0, WorkspaceBadge::LimitReached);
+        assert_eq!(limited.1.as_deref(), Some("Weekly limit · resumes 11pm"));
+        assert_eq!(
+            limited.2.as_deref(),
+            Some("Stopped at its weekly limit. Continues automatically at 11pm (America/New_York).")
+        );
+        assert_eq!(reread.pause.unwrap().limit.as_deref(), Some("weekly"));
+        assert_eq!(resumed, WorkspaceBadge::Working);
     }
 
     #[test]

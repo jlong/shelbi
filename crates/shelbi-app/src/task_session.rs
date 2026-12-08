@@ -110,6 +110,7 @@ mod tests {
             agent: None,
             badge,
             pause_reason: None,
+            pause_detail: None,
             waiting_on: None,
         }
     }

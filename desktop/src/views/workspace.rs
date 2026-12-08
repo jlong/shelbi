@@ -611,6 +611,7 @@ impl WorkspaceView {
                 agent: None,
                 badge: WorkspaceBadge::Loading,
                 pause_reason: None,
+                pause_detail: None,
                 waiting_on: None,
             })
         })?;
@@ -1859,6 +1860,7 @@ pub(crate) mod tests {
             agent: task.map(|_| "developer".to_string()),
             badge,
             pause_reason: None,
+            pause_detail: None,
             waiting_on: None,
         }
     }

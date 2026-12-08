@@ -591,13 +591,18 @@ pub enum StateGlyph {
 
 /// A workspace's state glyph: green play while working, the yellow `?`
 /// while it waits for input, the cyan `⋯` while a job or background work it
-/// started will wake it, a quiet dot while idle, a fainter one while its
-/// state is unknown.
+/// started will wake it, a yellow raised hand while its runner is stopped at
+/// a usage limit, a quiet dot while idle, a fainter one while its state is
+/// unknown.
 pub fn workspace_glyph(badge: WorkspaceBadge, theme: &Theme) -> StateGlyph {
     match badge {
         WorkspaceBadge::Working => StateGlyph::Drawn(glyphs::PLAY, theme.icon_green),
         WorkspaceBadge::AwaitingInput => StateGlyph::Question(theme.icon_yellow),
         WorkspaceBadge::Waiting => StateGlyph::Waiting(theme.icon_cyan),
+        // A runner stopped at a usage limit: the raised hand, in the pause's
+        // yellow. The row's right label names the limit and its reset; its
+        // tooltip says the same as a sentence.
+        WorkspaceBadge::LimitReached => StateGlyph::Drawn(glyphs::HAND_RAISED, theme.icon_yellow),
         WorkspaceBadge::Idle => StateGlyph::Drawn(glyphs::DOT, quiet_glyph(theme)),
         WorkspaceBadge::Loading => StateGlyph::Text(badge.glyph().to_string(), theme.muted),
         // The idle dot, dimmed: no state claimed.
@@ -1647,6 +1652,7 @@ mod tests {
             agent: task.map(|_| "developer".into()),
             badge,
             pause_reason: None,
+            pause_detail: None,
             waiting_on: None,
         }
     }
@@ -1966,6 +1972,28 @@ mod tests {
         assert_eq!(workspace_tooltip(&model, "nobody"), None);
     }
 
+    /// A row stopped at its weekly limit shows the limit and its reset in
+    /// place of the agent, and says it in full, with the reset's timezone,
+    /// as its tooltip.
+    #[test]
+    fn a_limit_reached_rows_label_and_tooltip_name_the_limit() {
+        let mut limited = ws("alpha", "hub", Some("t-1"), WorkspaceBadge::LimitReached);
+        limited.pause_reason = Some("Weekly limit · resumes 11pm".into());
+        limited.pause_detail =
+            Some("Stopped at its weekly limit. Continues automatically at 11pm (America/New_York).".into());
+        let model = SidebarModel { workspaces: vec![limited], ..SidebarModel::default() };
+        let row = model
+            .rows()
+            .into_iter()
+            .find(|r| matches!(r, SidebarRow::Workspace { .. }))
+            .unwrap();
+        assert_eq!(row_text(&row, &model).right.as_deref(), Some("Weekly limit · resumes 11pm"));
+        assert_eq!(
+            workspace_tooltip(&model, "alpha").as_deref(),
+            Some("Stopped at its weekly limit. Continues automatically at 11pm (America/New_York).")
+        );
+    }
+
     #[test]
     fn the_state_glyphs_are_the_components() {
         let t = theme();
@@ -1993,6 +2021,11 @@ mod tests {
             review_glyph(ReviewState::Pending, &t),
             StateGlyph::Drawn(g, _) if g == glyphs::DOT
         ));
+        // A runner stopped at a usage limit: the Heroicons raised hand.
+        assert_eq!(
+            workspace_glyph(WorkspaceBadge::LimitReached, &t),
+            StateGlyph::Drawn(glyphs::HAND_RAISED, t.icon_yellow)
+        );
         // States the component doesn't draw keep the shared glyph.
         assert!(matches!(
             workspace_glyph(WorkspaceBadge::AwaitingPermission, &t),
@@ -2075,6 +2108,7 @@ mod render_tests {
             agent: task.map(|_| "developer".into()),
             badge,
             pause_reason: None,
+            pause_detail: None,
             waiting_on: None,
         }
     }

@@ -3881,7 +3881,13 @@ fn classify_limit_resume_screen(
 ) -> LimitResumeScreen {
     match crate::ready::detect_usage_limit(screen) {
         None => LimitResumeScreen::BannerGone,
-        Some(current) if current == *expected_stall => LimitResumeScreen::ExpectedIncident,
+        // The incident is its banner and reset; the display-only fields
+        // (the limit's name) don't make a different incident.
+        Some(current)
+            if current.banner == expected_stall.banner && current.reset == expected_stall.reset =>
+        {
+            LimitResumeScreen::ExpectedIncident
+        }
         Some(_) => LimitResumeScreen::IncidentChanged,
     }
 }
@@ -10882,6 +10888,7 @@ statuses:
                 last_transition: now,
                 last_seen: now,
                 opencode_session: None,
+                pause: None,
             },
         )
         .unwrap();
