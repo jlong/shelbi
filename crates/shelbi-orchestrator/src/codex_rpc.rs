@@ -14,7 +14,19 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Map, Value};
 use thiserror::Error;
-use tungstenite::{client, Message, WebSocket};
+use tungstenite::{client::client_with_config, protocol::WebSocketConfig, Message, WebSocket};
+
+pub(crate) fn connect_app_server(stream: UnixStream) -> Result<WebSocket<UnixStream>, String> {
+    // Codex can send the entire resumed thread in one frame. Let a single
+    // frame use the same bounded capacity as a fragmented message.
+    let config = WebSocketConfig::default();
+    let config = config.max_frame_size(config.max_message_size);
+    // The HTTP upgrade uses the already-connected Unix stream, so the host
+    // only needs to satisfy WebSocket handshake syntax.
+    client_with_config("ws://localhost/", stream, Some(config))
+        .map(|(socket, _)| socket)
+        .map_err(|error| error.to_string())
+}
 
 /// A server notification retained while a request is awaiting its response.
 #[derive(Debug, Clone, PartialEq)]
@@ -84,11 +96,7 @@ impl CodexRpcClient {
             .set_write_timeout(Some(timeout))
             .map_err(CodexRpcError::Socket)?;
 
-        // A synthetic host is sufficient because the HTTP upgrade is sent over
-        // the already-connected Unix stream. `client` does not add an Origin
-        // header, which is also what Codex's local transport expects.
-        let (socket, _) = client("ws://localhost/", stream)
-            .map_err(|error| CodexRpcError::Handshake(error.to_string()))?;
+        let socket = connect_app_server(stream).map_err(CodexRpcError::Handshake)?;
         let mut rpc = Self {
             socket,
             next_request_id: 1,
