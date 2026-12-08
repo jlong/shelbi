@@ -3552,6 +3552,10 @@ impl ShelbiWindow {
         if let Some(chat) = self.chat.take() {
             chat.update(cx, |chat, cx| chat.hide(cx));
         }
+        // The chip and Switch orchestrator panel act on the project they
+        // were built for: the next project's chat builds its own. (A switch
+        // still running finishes against the old project's link.)
+        self.orch_switch = None;
         self.onboarding = None;
         self.onboarding_wanted = false;
         if let Some(ws) = self.workspace.take() {
@@ -4766,8 +4770,12 @@ impl ShelbiWindow {
     /// The Orchestrator view's provider chip and its panel, built with the
     /// chat.
     fn ensure_orchestrator_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<SwitchPanel> {
+        // Only the shown project's: a panel built for another (a project the
+        // window showed before) is never reused.
         if let Some(panel) = &self.orch_switch {
-            return panel.clone();
+            if panel.read(cx).project() == self.project_handle.key() {
+                return panel.clone();
+            }
         }
         let handle = self.project_handle.clone();
         let panel = cx.new(|cx| SwitchPanel::new(handle, window, cx));
