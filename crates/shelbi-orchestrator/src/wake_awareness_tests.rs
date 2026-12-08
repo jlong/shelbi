@@ -132,14 +132,13 @@ fn an_injected_digest_neither_blocks_nor_retries_until_a_new_thread() {
     assert_eq!(queue.batches.len(), 2, "never folded into an injected batch");
     assert_eq!(queue.next_pending(), Some(1));
 
-    // Idle on the same thread with the cursor behind it: still injected (a
-    // delivered batch would go back to pending here).
-    queue.reconcile_thread("thread-1", &HashSet::new(), &ThreadPhase::Idle, 0);
+    // Reconciled on the same thread with the cursor behind it: still injected.
+    queue.reconcile_thread("thread-1", &HashSet::new(), &TurnLedger::default());
     assert!(matches!(queue.batches[0].status, DeliveryStatus::Injected { .. }));
 
     // A replaced thread never saw it: inject again.
     queue.batches.pop_back();
-    queue.reconcile_thread("thread-2", &HashSet::new(), &ThreadPhase::Idle, 0);
+    queue.reconcile_thread("thread-2", &HashSet::new(), &TurnLedger::default());
     assert_eq!(queue.batches[0].status, DeliveryStatus::Pending);
     assert_eq!(queue.next_injectable(), Some(0));
 }

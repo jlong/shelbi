@@ -453,6 +453,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         sniff_orchestrator_waiting_not_free(entry, &text, out);
         sniff_orchestrator_awareness_variants(entry, &text, out);
         sniff_orchestrator_job_log(entry, &text, out);
+        sniff_orchestrator_codex_batch_ack(entry, &text, out);
         sniff_orchestrator_job_estimate(entry, &text, out);
         sniff_orchestrator_worker_jobs(entry, &text, out);
         sniff_deprecated_task_command(entry, &text, out);
@@ -2715,6 +2716,45 @@ fn sniff_orchestrator_job_log(entry: &InventoryEntry, text: &str, out: &mut Vec<
     ));
 }
 
+/// Code for an orchestrator copy that still says a Codex `[SHELBI_EVENT_BATCH]`
+/// names a command to run.
+pub(crate) const ORCH_CODEX_BATCH_DRAIN_CODE: &str = "ORCH_CODEX_BATCH_NAMES_DRAIN";
+
+/// The pre-fix wording, whitespace-normalized: the Codex batch "names the one
+/// command to run for it" (`shelbi orchestrator events drain`).
+const ORCH_CODEX_BATCH_DRAIN_PHRASE: &str = "`[SHELBI_EVENT_BATCH]` that names the one command";
+
+/// Flag orchestrator instructions that still tell a Codex orchestrator its
+/// `[SHELBI_EVENT_BATCH]` names a command to run. Shelbi's bridge now records
+/// each batch as delivered once the turn carrying it completes, and the batch
+/// no longer names `shelbi orchestrator events drain`; the old line contradicts
+/// the "never drain on your own initiative" rule beside it, which is what made
+/// Codex's approval reviewer refuse the drain and wedge the queue.
+///
+/// The fix is one sentence of user-forkable prose in the awareness block, so
+/// it routes to [`Classification::NeedsJudgment`]. The phrase is matched with
+/// whitespace collapsed, since a reflowed copy breaks it across lines; a copy
+/// without it never fires, so the sniff is idempotent.
+fn sniff_orchestrator_codex_batch_ack(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !flat.contains(ORCH_CODEX_BATCH_DRAIN_PHRASE) {
+        return;
+    }
+    out.push(finding(
+        entry,
+        Classification::NeedsJudgment,
+        ORCH_CODEX_BATCH_DRAIN_CODE,
+        "orchestrator instructions say a Codex `[SHELBI_EVENT_BATCH]` names a command to run, \
+         but Shelbi now records each batch as delivered itself and the batch names none",
+        "In the awareness block, replace \"a `[SHELBI_EVENT_BATCH]` that names the one command \
+         to run for it\" with \"a `[SHELBI_EVENT_BATCH]` that Shelbi has already recorded as \
+         delivered: react through your rules, with no command to run for it\". Keep the rule \
+         that you never run `shelbi orchestrator events next`, `drain` or `ack` on your own \
+         initiative. Mirror the shipped default template.",
+        locate_line_containing(text, "[SHELBI_EVENT_BATCH]"),
+    ));
+}
+
 /// Code for an orchestrator copy that teaches `shelbi job` but not job
 /// estimates (`--estimate`, `shelbi job estimate`, the job `overdue` line).
 pub(crate) const ORCH_JOB_ESTIMATE_CODE: &str = "ORCH_JOB_ESTIMATE_MISSING";
@@ -4212,6 +4252,11 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
              exclusion can't be patched in mechanically without risking your edits — \
              refresh the `Free-workspace selection` section by hand to match the \
              shipped default."
+        }
+        ORCH_CODEX_BATCH_DRAIN_CODE => {
+            "These are prose instructions a project may have forked and customized, so the \
+             Codex batch wording can't be rewritten mechanically without risking local edits; \
+             the orchestrator refreshes its own copy instead."
         }
         ORCH_JOB_LOG_CODE => {
             "These are prose instructions a project may have forked and customized, so the \
@@ -6517,6 +6562,34 @@ My own rule: keep bodies short.
         sniff_orchestrator_job_log(&orch_entry(), shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS, &mut out);
         assert!(find(&out, ORCH_JOB_LOG_CODE).is_none(), "{:?}", codes(&out));
         assert!(shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS.contains("shelbi job run"));
+    }
+
+    // ---- Codex batch acknowledged by the bridge -------------------------------
+
+    #[test]
+    fn codex_batch_that_names_a_drain_is_needs_judgment() {
+        // The pre-fix shipped wording, reflowed across lines as it was.
+        let text = "# Orchestrator\n\nThese lines reach you. A Codex\norchestrator receives them \
+                    in its thread as a `[SHELBI_EVENT_BATCH]` that names\nthe one command to run \
+                    for it.\n";
+        let mut out = Vec::new();
+        sniff_orchestrator_codex_batch_ack(&orch_entry(), text, &mut out);
+        let f = find(&out, ORCH_CODEX_BATCH_DRAIN_CODE).expect("finding");
+        assert_eq!(f.classification, Classification::NeedsJudgment);
+        assert_eq!(f.location.line, 4);
+
+        let mut out = Vec::new();
+        sniff_orchestrator_codex_batch_ack(&orch_entry(), "# Orchestrator\n\nNo batches.\n", &mut out);
+        assert!(find(&out, ORCH_CODEX_BATCH_DRAIN_CODE).is_none(), "{:?}", codes(&out));
+    }
+
+    /// Drift guard: the shipped template says the bridge records the batch.
+    #[test]
+    fn shipped_orchestrator_does_not_trip_the_codex_batch_sniffer() {
+        let mut out = Vec::new();
+        sniff_orchestrator_codex_batch_ack(&orch_entry(), shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS, &mut out);
+        assert!(find(&out, ORCH_CODEX_BATCH_DRAIN_CODE).is_none(), "{:?}", codes(&out));
+        assert!(shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS.contains("[SHELBI_EVENT_BATCH]"));
     }
 
     // ---- changelog attachments ---------------------------------------------

@@ -140,6 +140,23 @@ put those arguments in `flags`. Shelbi does not translate Claude's
 `workspace_permissions_mode`, `--permission-mode`, `--continue`, or
 `--append-system-prompt` behavior to Codex.
 
+The bridge delivers each event batch into the Codex thread and records it as
+delivered once the turn that carried it completes, so the orchestrator never
+runs a command to acknowledge it. A turn that ends any other way (interrupted
+or failed) gets the batch once more; if that turn doesn't complete either,
+the bridge moves past the batch and logs an `event-queue action=released` line.
+If the event cursor stops moving for 15 minutes while batches wait, Shelbi logs
+`event-queue action=stalled` and shows the stall on the orchestrator's status
+row in the sidebar. Restarting the orchestrator, or
+`shelbi orchestrator events ack --through <delivery-id>`, clears it.
+
+Switching the orchestrator from Codex to another runner is a setting and a
+restart. Batches the Codex orchestrator never confirmed don't block the switch:
+Shelbi names their actionable events in the new orchestrator's handoff, moves
+the event cursor past them, and archives `codex-event-queue.json` and
+`codex-thread.json` beside the originals. Switching back to Codex later starts
+a fresh thread.
+
 ### Choosing OpenCode
 
 Declare OpenCode the same way (`command: opencode`) and point

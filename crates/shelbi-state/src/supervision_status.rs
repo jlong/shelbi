@@ -54,6 +54,48 @@ pub fn read_orchestrator_supervision_status(project: &str) -> Option<String> {
     (!line.is_empty()).then(|| line.to_string())
 }
 
+/// `<project_dir>/supervision-status/events`: the orchestrator's event-queue
+/// stall, kept apart from the supervisor's own status (which it clears every
+/// time it sees the orchestrator alive) because a stalled queue happens with a
+/// live orchestrator.
+fn event_stall_path(project: &str) -> Result<PathBuf> {
+    Ok(crate::project_dir(project)?
+        .join("supervision-status")
+        .join("events"))
+}
+
+/// Record that the orchestrator's event delivery stalled, as one line naming
+/// what is waiting and what the user can do about it. The daemon poller writes
+/// it when the applied cursor stops moving while actionable batches wait.
+pub fn write_orchestrator_event_stall(project: &str, status: &str) -> Result<()> {
+    let path = event_stall_path(project)?;
+    if let Some(parent) = path.parent() {
+        crate::ensure_dir(parent)?;
+    }
+    let line: String = status
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    crate::atomic_write(&path, line.trim().as_bytes())
+}
+
+/// Clear the event-delivery stall. An absent file is fine.
+pub fn clear_orchestrator_event_stall(project: &str) -> Result<()> {
+    let path = event_stall_path(project)?;
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(shelbi_core::Error::Io(e)),
+    }
+}
+
+/// The event-delivery stall line, or `None` while events flow.
+pub fn read_orchestrator_event_stall(project: &str) -> Option<String> {
+    let text = fs::read_to_string(event_stall_path(project).ok()?).ok()?;
+    let line = text.trim();
+    (!line.is_empty()).then(|| line.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

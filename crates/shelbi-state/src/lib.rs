@@ -158,8 +158,9 @@ pub use orchestrator_setup::{mark_orchestrator_onboarded, orchestrator_onboarded
 pub use ownership::{OwnershipGate, TrackerOwner};
 pub use project_paths::ProjectPaths;
 pub use supervision_status::{
-    clear_orchestrator_supervision_status, read_orchestrator_supervision_status,
-    write_orchestrator_supervision_status,
+    clear_orchestrator_event_stall, clear_orchestrator_supervision_status,
+    read_orchestrator_event_stall, read_orchestrator_supervision_status,
+    write_orchestrator_event_stall, write_orchestrator_supervision_status,
 };
 pub use session_lost::{
     clear_session_lost, read_session_lost, session_lost_active, session_lost_path,
@@ -181,6 +182,8 @@ pub use agent_workspaces::{
     load_shared_preamble,
     materialize_default_agents, maybe_emit_claude_md_migration_hint, recommend_runner_for_new_agents, orchestrator_handoff_path,
     reset_claude_md_migration_hint, self_heal_default_agents, self_heal_orchestrator_agent,
+    append_orchestrator_handoff_carryover, orchestrator_handoff_carryover_path,
+    ORCHESTRATOR_HANDOFF_CARRYOVER_REL,
     claim_orchestrator_handoff, discard_orchestrator_handoff, migrate_legacy_orchestrator_handoff, OrchestratorHandoffClaim, AgentDivergence, AgentMaterializeOutcome, BundledAgent, BundledSkill,
     ADVERSARIAL_AGENT,
     DEFAULT_ADVERSARIAL_INSTRUCTIONS, DEFAULT_AGENTS, DEFAULT_DEVELOPER_INSTRUCTIONS,
@@ -263,7 +266,8 @@ pub use event_log::{
     append_workspace_pause_event,
     append_worktree_detach_event, append_worktree_detach_skipped_event, append_zen_dryrun_event,
     append_zen_mode_event, delivery_id,
-    acquire_event_delivery_lock, claim_event_follower, emit_event_body, event_cursor_path,
+    acquire_event_delivery_lock, advance_event_cursor, append_event_queue_event, CursorAdvance,
+    claim_event_follower, emit_event_body, event_cursor_path,
     event_follower_owner, live_event_follower, EventDeliveryLock,
     event_follower_path, event_log_current_base, event_log_head, event_log_rotation_status,
     events_log_path,

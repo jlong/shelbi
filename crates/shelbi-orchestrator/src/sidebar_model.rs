@@ -54,8 +54,11 @@ pub fn read_sidebar_model(project: &str) -> Option<SidebarModel> {
             shelbi_state::SESSION_LOST_BANNER.to_string()
         }),
         // Daemon-written when the orchestrator supervisor's relaunch failed or
-        // gave up; cleared once the orchestrator is alive again.
-        orchestrator_status: shelbi_state::read_orchestrator_supervision_status(project),
+        // gave up (cleared once the orchestrator is alive again), else when its
+        // event delivery stalled (cleared once the cursor moves). A dead
+        // orchestrator is the more urgent of the two, so it wins the row.
+        orchestrator_status: shelbi_state::read_orchestrator_supervision_status(project)
+            .or_else(|| shelbi_state::read_orchestrator_event_stall(project)),
     };
 
     // A human-readable label when the project config carries one.
@@ -576,6 +579,36 @@ mod tests {
         assert_eq!(waiting.glyph(), "⋯");
         assert_eq!(question, WorkspaceBadge::AwaitingInput);
         assert_eq!(question.glyph(), "?");
+    }
+
+    /// The orchestrator row carries an event-delivery stall, but a supervisor
+    /// failure (a dead orchestrator) wins the row while both hold.
+    #[test]
+    fn the_orchestrator_row_shows_an_event_stall_under_a_supervisor_failure() {
+        let _g = crate::test_lock::acquire();
+        let home = std::env::temp_dir().join(format!(
+            "shelbi-sidebar-stall-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(home.join("projects/demo")).unwrap();
+        std::env::set_var("SHELBI_HOME", &home);
+        let status = || read_sidebar_model("demo").and_then(|m| m.orchestrator_status);
+        let healthy = status();
+        shelbi_state::write_orchestrator_event_stall("demo", "event delivery stalled: 2 batch(es)")
+            .unwrap();
+        let stalled = status();
+        shelbi_state::write_orchestrator_supervision_status("demo", "supervisor gave up: x").unwrap();
+        let both = status();
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+
+        assert_eq!(healthy, None);
+        assert_eq!(stalled.as_deref(), Some("event delivery stalled: 2 batch(es)"));
+        assert_eq!(both.as_deref(), Some("supervisor gave up: x"));
     }
 
     /// A waiting row names the running jobs its worker started for its task;

@@ -228,6 +228,8 @@ fn persisted_over_limit_legacy_batch_is_rebuilt_from_the_durable_cursor() {
         digest: false,
         attempted: false,
         status: DeliveryStatus::Pending,
+        turn_id: None,
+        redeliveries: 0,
     };
     save_json_atomic(
         &path,

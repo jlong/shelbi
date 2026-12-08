@@ -74,14 +74,28 @@ prints a final `{"feed":"expired"|"terminated", ...}` notice and exits `0`.
 
 ```text
 shelbi orchestrator events ack <DELIVERY_ID>
+shelbi orchestrator events ack --through <DELIVERY_ID> [--yes]
+shelbi orchestrator events ack --all [--yes]
 ```
 
 Advance the durable cursor past a batch printed by `next --follow`, so it isn't
-delivered again. Idempotent: a duplicate ack never rewinds the stream.
+delivered again. Idempotent: a duplicate ack never rewinds the stream. Acking
+one batch refuses to skip an earlier batch nobody acknowledged.
+
+`--through` and `--all` are the recovery path for a stuck event queue: they ack
+every pending batch up to a delivery id, or up to the end of the log, in one
+call. Each prints a preview of the events it skips (a count by kind and the
+first lines) and asks before acking; `--yes` acks without asking. With no
+terminal to ask on and no `--yes`, it only previews. The orchestrator never
+receives the events it skips, and an `event-queue action=acked-through` line in
+`events.log` records the ack.
 
 | Argument | Type | Default | Description |
 | --- | --- | --- | --- |
-| `<DELIVERY_ID>` | string | none | The `shelbi-event/<project>/<from>-<through>` id from `next --follow` (required). |
+| `<DELIVERY_ID>` | string | none | The `shelbi-event/<project>/<from>-<through>` id from `next --follow`. Required unless `--through` or `--all` is set. |
+| `--through <DELIVERY_ID>` | string | none | Ack every pending batch up to and including this one. |
+| `--all` | flag | off | Ack every pending event, up to the end of the log. |
+| `-y, --yes` | flag | off | With `--through` or `--all`, ack without the confirmation question. |
 
 Every subcommand accepts the global `-p, --project <PROJECT>` and
 `--root <PATH>` flags.

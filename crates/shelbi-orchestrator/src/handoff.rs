@@ -23,10 +23,11 @@
 //! remains Codex; switching to a non-Codex runner instead runs a guided
 //! migration before any pane mutation. Shelbi cannot serialize the native
 //! thread through the composer, so it archives the thread marker (leaving the
-//! id recoverable) and proceeds with the file-based handoff — but only after
-//! confirming the durable event queue has no undelivered actionable batches.
-//! If batches are still pending it refuses and names them, so no board events
-//! are silently dropped. A 30s timeout caps legacy handoff waits.
+//! id recoverable) and proceeds with the file-based handoff. Batches still
+//! pending in the durable event queue are handed over rather than blocking the
+//! switch: their actionable events go into the next orchestrator's handoff and
+//! the cursor moves past them, so no board event is silently dropped. A 30s
+//! timeout caps legacy handoff waits.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -158,10 +159,9 @@ pub fn request_orchestrator_handoff(project_name: &str) -> Result<HandoffOutcome
 fn request_orchestrator_handoff_inner(project_name: &str) -> Result<HandoffOutcome> {
     // The native thread is the handoff only for a same-runner Codex reload.
     // A Codex -> Claude/custom switch cannot use composer transport, so the
-    // shared preflight instead archives the thread marker (once the durable
-    // queue is drained) and returns `false`, letting the caller fall through
-    // to the file-based handoff. A still-pending queue surfaces here as a hard
-    // error so the caller aborts before tearing down the pane.
+    // shared preflight instead hands the durable queue over, archives the
+    // thread marker and returns `false`, letting the caller fall through to the
+    // file-based handoff.
     if validate_configured_orchestrator_transition(project_name)? {
         return Ok(HandoffOutcome::NativeThread);
     }
@@ -266,9 +266,8 @@ fn classify_submit(status: SubmitStatus) -> SubmitOutcome {
 /// Returns `true` when an active native Codex thread supplies same-runner
 /// continuity, and `false` for legacy/standalone panes that use the file-based
 /// handoff. Switching from a native Codex thread to a non-Codex runner is
-/// migrated in place: the thread marker is archived (once the durable queue is
-/// drained) so the switch proceeds, otherwise the switch is refused with the
-/// pending delivery ids and the marker left intact.
+/// migrated in place: the durable queue is handed over and the thread marker
+/// archived, so the switch always proceeds.
 pub(crate) fn validate_configured_orchestrator_transition(project_name: &str) -> Result<bool> {
     let project = shelbi_state::load_project(project_name)?;
     let runner = project
@@ -316,8 +315,8 @@ enum RunnerTransition {
     /// Legacy/cold path with no native thread marker to migrate.
     LegacyProceed,
     /// Native thread marker (active, or stale with `native_active: false`) with
-    /// a non-Codex target: archive the marker after the durable-queue drain
-    /// check, then proceed with the file-based handoff.
+    /// a non-Codex target: hand the durable queue over, archive the marker, then
+    /// proceed with the file-based handoff.
     MigrateToLegacy,
 }
 
@@ -346,26 +345,27 @@ fn classify_runner_transition(
     }
 }
 
-/// Guided native-to-legacy migration. Refuses only when the durable queue still
-/// holds undelivered actionable batches — naming them so the user can restore
-/// the Codex runner, drain them, and retry — otherwise archives the thread
-/// marker so the id stays recoverable and lets the switch proceed.
+/// Guided native-to-legacy migration. It never refuses: the Codex event queue
+/// is handed over ([`crate::wake::hand_over_codex_queue`]), so the actionable
+/// events the Codex orchestrator never confirmed reach the new runner through
+/// its handoff and the cursor moves past them, and then the thread marker is
+/// archived so its id stays recoverable and a later switch back to Codex opens
+/// a fresh thread instead of resuming this one. Changing runners is a setting
+/// and a restart; the user never has to know the queue exists.
 fn migrate_native_thread_to_legacy(
     project_name: &str,
     runner_name: &str,
     runner_command: &str,
 ) -> Result<()> {
-    let pending = crate::wake::pending_codex_delivery_ids(project_name)?;
-    if !pending.is_empty() {
-        return Err(Error::Other(format!(
-            "cannot switch project `{project_name}` to orchestrator runner \
-             `{runner_name}` (`{runner_command}`): the Codex event queue still holds \
-             {count} undelivered batch(es) [{ids}]. Restore the Codex runner and let \
-             the orchestrator drain them (each batch leaves the queue once its events \
-             are applied), then retry the switch. The native thread was left intact.",
-            count = pending.len(),
-            ids = pending.join(", "),
-        )));
+    if let Some(handover) = crate::wake::hand_over_codex_queue(project_name, runner_name)? {
+        tracing::info!(
+            project = project_name,
+            runner = runner_name,
+            command = runner_command,
+            batches = handover.batches,
+            actionable = handover.actionable_events,
+            "handed the Codex event queue over to the new orchestrator runner"
+        );
     }
     if let Some(archived) = crate::wake::archive_persisted_codex_thread(project_name)? {
         tracing::info!(
@@ -680,33 +680,153 @@ mod tests {
         });
     }
 
+    /// The wedged queue from 2026-12-07: a head batch delivered to the Codex
+    /// thread and never acknowledged (status chatter plus a failed job), an
+    /// actionable batch behind it, and a quiet one.
+    const STUCK_HEAD: &[&str] = &[
+        "2026-12-07T14:20:00Z project=demo docs_status=syncing",
+        "2026-12-07T14:20:05Z project=demo docs_status=synced",
+        "2026-12-07T14:21:00Z project=demo job id=j968 status=failed exit=1 label=\"cargo test\"",
+    ];
+    const PENDING_READY: &[&str] =
+        &["2026-12-07T14:30:00Z project=demo task=fix-login backlog -> ready to_category=ready"];
+    const QUIET_TAIL: &[&str] = &["2026-12-07T14:40:00Z project=demo docs_status=synced"];
+
+    fn seed_stuck_queue() -> Vec<String> {
+        crate::wake::seed_codex_queue(
+            "demo",
+            &[
+                crate::wake::SeedBatch {
+                    from: 0,
+                    through: 300,
+                    lines: STUCK_HEAD,
+                    delivered_to: Some("thread-owned"),
+                },
+                crate::wake::SeedBatch {
+                    from: 300,
+                    through: 400,
+                    lines: PENDING_READY,
+                    delivered_to: None,
+                },
+                crate::wake::SeedBatch {
+                    from: 400,
+                    through: 450,
+                    lines: QUIET_TAIL,
+                    delivered_to: None,
+                },
+            ],
+        )
+        .unwrap()
+    }
+
+    fn events_log() -> String {
+        fs::read_to_string(shelbi_state::events_log_path().unwrap()).unwrap_or_default()
+    }
+
     #[test]
-    fn pending_queue_blocks_switch_and_names_delivery_ids() {
+    fn stuck_queue_is_handed_over_and_the_switch_to_claude_proceeds() {
         with_temp_home(|_| {
             shelbi_state::save_project(&project_with_runner("codex", "codex")).unwrap();
             let state_path = write_thread_marker(true);
-            let before = fs::read(&state_path).unwrap();
-            let message_id = crate::wake::seed_pending_codex_batch("demo", 4, 42).unwrap();
+            let project_dir = state_path.parent().unwrap().to_path_buf();
+            let ids = seed_stuck_queue();
+            assert_eq!(shelbi_state::read_or_initialize_event_cursor("demo").unwrap(), 0);
+            assert_eq!(
+                crate::wake::pending_codex_delivery_ids("demo").unwrap(),
+                ids[..2].to_vec(),
+                "the stuck head and the ready batch are pending"
+            );
+
+            // Switch to Claude: the launch preflight proceeds instead of refusing.
+            shelbi_state::save_project(&project_with_runner("claude", "claude")).unwrap();
+            assert!(!validate_configured_orchestrator_transition("demo").unwrap());
+
+            // The cursor ends past every batch, so the new runner's feed won't
+            // deliver them again, and nothing is left pending.
+            assert_eq!(shelbi_state::read_or_initialize_event_cursor("demo").unwrap(), 450);
+            assert!(crate::wake::pending_codex_delivery_ids("demo").unwrap().is_empty());
+
+            // The thread and the queue are archived, both recoverable.
+            assert!(!state_path.exists());
+            assert!(archived_marker(&project_dir).is_some());
+            assert!(!project_dir.join("codex-event-queue.json").exists());
+            let archived_queue = fs::read_dir(&project_dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .find(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("codex-event-queue.json.archived-")
+                })
+                .expect("the queue is archived");
+            assert!(fs::read_to_string(archived_queue.path()).unwrap().contains(&ids[0]));
+
+            // The outgoing orchestrator's own handoff request clears and
+            // rewrites handoff.md; the carryover must survive that.
+            assert_eq!(
+                request_orchestrator_handoff("demo").unwrap(),
+                HandoffOutcome::PaneNotAlive
+            );
+            fs::write(project_dir.join("handoff.md"), "Watching fix-login.\n").unwrap();
+
+            // The launch claims both: the new orchestrator's prompt names the
+            // actionable events, and only those.
+            let claim = shelbi_state::claim_orchestrator_handoff("demo").unwrap().unwrap();
+            let text = claim.contents().to_string();
+            assert!(text.starts_with("Watching fix-login."), "{text}");
+            assert!(text.contains("## Events the previous orchestrator never confirmed"), "{text}");
+            assert!(text.contains("`claude`"), "{text}");
+            assert!(text.contains("job id=j968 status=failed"), "{text}");
+            assert!(text.contains("task=fix-login backlog -> ready"), "{text}");
+            assert!(!text.contains("docs_status"), "status chatter stays out: {text}");
+            assert!(text.contains("2 were actionable (1 job_done, 1 task_transition)"), "{text}");
+            claim.commit();
+            assert!(!shelbi_state::orchestrator_handoff_carryover_path("demo").unwrap().exists());
+
+            let log = events_log();
+            assert!(
+                log.contains("project=demo event-queue action=handed-over batches=3 actionable=2 cursor=0-450 runner=claude"),
+                "{log}"
+            );
+        });
+    }
+
+    #[test]
+    fn switching_back_to_codex_opens_no_stale_thread() {
+        with_temp_home(|_| {
+            shelbi_state::save_project(&project_with_runner("codex", "codex")).unwrap();
+            let state_path = write_thread_marker(true);
+            let project_dir = state_path.parent().unwrap().to_path_buf();
+            seed_stuck_queue();
+            // Earlier switch attempts left several archived markers behind.
+            for stamp in ["1796736058", "20261208-072732", "20261208-081120"] {
+                fs::write(
+                    project_dir.join(format!("codex-thread.json.archived-{stamp}")),
+                    r#"{"version":1,"project":"demo","thread_id":"old","bootstrap_generation":1,"native_active":true}"#,
+                )
+                .unwrap();
+            }
 
             shelbi_state::save_project(&project_with_runner("claude", "claude")).unwrap();
-            let error = validate_configured_orchestrator_transition("demo")
-                .expect_err("a pending queue must block the switch")
-                .to_string();
-            assert!(error.contains("orchestrator runner `claude`"), "{error}");
-            assert!(error.contains(&message_id), "must name the delivery id: {error}");
-            assert!(error.contains("undelivered"), "{error}");
-            assert!(error.contains("Restore the Codex runner"), "{error}");
+            assert!(!validate_configured_orchestrator_transition("demo").unwrap());
 
-            // The switch is refused, so the native thread is left intact.
-            assert_eq!(fs::read(&state_path).unwrap(), before);
-            assert!(crate::wake::has_persisted_codex_thread("demo").unwrap());
-
-            // The handoff request surfaces the refusal as a hard error rather
-            // than an "okay to proceed" outcome: reload aborts on it.
-            let error = request_orchestrator_handoff("demo")
-                .expect_err("a refused preflight must not read as a handoff outcome")
-                .to_string();
-            assert!(error.contains("undelivered"), "{error}");
+            // Back to Codex: a cold start, with no live marker to resume and no
+            // queue left to replay. None of the archives is picked up.
+            shelbi_state::save_project(&project_with_runner("codex", "codex")).unwrap();
+            assert!(!validate_configured_orchestrator_transition("demo").unwrap());
+            assert!(!state_path.exists());
+            assert!(!crate::wake::has_persisted_codex_thread("demo").unwrap());
+            assert!(crate::wake::codex_integration_health("demo").unwrap().is_none());
+            assert!(crate::wake::pending_codex_delivery_ids("demo").unwrap().is_empty());
+            let archives = fs::read_dir(&project_dir)
+                .unwrap()
+                .filter_map(|entry| entry.ok())
+                .filter(|entry| {
+                    entry.file_name().to_string_lossy().starts_with("codex-thread.json.archived-")
+                })
+                .count();
+            assert!(archives >= 4, "every archive stays recoverable ({archives})");
         });
     }
 
@@ -720,18 +840,17 @@ mod tests {
             crate::wake::seed_pending_codex_batch("demo", 4, 42).unwrap();
 
             // The immediate launch guard validates captured argv, not a freshly
-            // reloaded config value: a pending queue blocks the captured Claude
-            // launch even though config still reads Codex.
-            let error = validate_orchestrator_runner_transition(
+            // reloaded config value: the captured Claude launch runs the
+            // migration even though config still reads Codex.
+            assert!(!validate_orchestrator_runner_transition(
                 "demo",
                 "captured-claude",
                 "/opt/claude/bin/claude",
             )
-            .expect_err("captured non-Codex argv must go through the migration guard")
-            .to_string();
-            assert!(error.contains("captured-claude"), "{error}");
-            assert!(state_path.exists(), "a blocked switch leaves the marker intact");
-            assert!(archived_marker(&project_dir).is_none());
+            .unwrap());
+            assert!(!state_path.exists(), "the marker is archived for the captured runner");
+            assert!(archived_marker(&project_dir).is_some());
+            assert!(crate::wake::pending_codex_delivery_ids("demo").unwrap().is_empty());
         });
     }
 }

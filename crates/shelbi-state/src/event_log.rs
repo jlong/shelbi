@@ -1403,6 +1403,50 @@ pub fn write_event_cursor(project: &str, cursor: u64) -> Result<()> {
     bump_event_cursor_hwm(project, cursor)
 }
 
+/// What [`advance_event_cursor`] did with the applied cursor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorAdvance {
+    /// The cursor moved forward from `from` to `to`.
+    Advanced { from: u64, to: u64 },
+    /// The cursor was already at or past the target (a duplicate ack, or a
+    /// drain that read further): nothing changed.
+    AlreadyPast { cursor: u64 },
+    /// The range starts beyond the cursor, so moving would skip events nobody
+    /// has seen: nothing changed.
+    Gap { cursor: u64 },
+}
+
+/// Move `project`'s applied cursor forward to `through`, but only when the
+/// range `[from, through)` starts at or before it: a forward-only
+/// compare-and-set under the cursor lock, so a concurrent drain that already
+/// read further is never rewound and an ack never jumps over unseen events.
+///
+/// The Codex bridge uses it to acknowledge a batch once the turn that carried
+/// it completed, the runner-switch handover to move past the batches it folded
+/// into the handoff, and `events ack --through` for manual recovery.
+pub fn advance_event_cursor(project: &str, from: u64, through: u64) -> Result<CursorAdvance> {
+    // Initializes or repairs the cursor first (takes and drops the lock itself).
+    let initial = read_or_initialize_event_cursor(project)?;
+    let path = event_cursor_path(project)?;
+    let _cursor_lock = acquire_file_lock(&event_cursor_lock_path(project)?)?;
+    let current = fs::read_to_string(&path)
+        .ok()
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(initial);
+    if current >= through {
+        return Ok(CursorAdvance::AlreadyPast { cursor: current });
+    }
+    if from > current {
+        return Ok(CursorAdvance::Gap { cursor: current });
+    }
+    atomic_write(&path, through.to_string().as_bytes())?;
+    bump_event_cursor_hwm(project, through)?;
+    Ok(CursorAdvance::Advanced {
+        from: current,
+        to: through,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Single-consumer event follower registry
 //
@@ -2543,6 +2587,31 @@ pub fn append_handoff_launch_event(project: &str, outcome: &str, detail: &str) -
     append_event_line(&format!(
         "{ts} project={project} handoff outcome={outcome} stage=launch detail={detail}"
     ))
+}
+
+/// Append an orchestrator event-queue line to `~/.shelbi/events.log`:
+///
+/// ```text
+/// <rfc3339> project=<p> event-queue action=<action> [<key>=<value> ...]
+/// ```
+///
+/// Emitted when the delivery queue needs a person's eye: a batch the Codex
+/// bridge released after its redelivery ran out (`released`), the pending
+/// batches a runner switch folded into the handoff (`handed-over`), a cursor
+/// that stopped moving while actionable batches wait (`stalled`, then
+/// `recovered`), and a manual `events ack --through` (`acked-through`).
+///
+/// Observability only: the line carries no field a wake rule keys on, so it
+/// never wakes a turn of its own (a stalled queue couldn't deliver it anyway).
+pub fn append_event_queue_event(project: &str, action: &str, fields: &[(&str, String)]) -> Result<()> {
+    let ts = Utc::now().to_rfc3339();
+    let project = sanitize_field(project);
+    let action = sanitize_reason(action);
+    let mut line = format!("{ts} project={project} event-queue action={action}");
+    for (key, value) in fields {
+        line.push_str(&format!(" {}={}", sanitize_field(key), sanitize_reason(value)));
+    }
+    append_event_line(&line)
 }
 
 /// Append a per-agent integration-mode transition to `~/.shelbi/events.log`:
