@@ -3235,6 +3235,22 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
     // its config layer (written below, once the agent context is staged)
     // loads from `.shelbi/opencode/plugins/shelbi/`.
     let opencode = shelbi_agent::RunnerAdapter::for_spec(a.runner).is_opencode();
+    // An agent whose settings deny Claude's edit tools (the review agent's
+    // no-edit posture) gets the same deny on the runners that never read those
+    // settings (OpenCode, Pi, Grok, Antigravity). Decided before the old pane
+    // is reset, so a launch the deny can't be added to is refused with the
+    // slot as it was.
+    let deny_edits = shelbi_agent::RunnerAdapter::for_spec(a.runner).edit_deny()
+        == shelbi_agent::EditDeny::LaunchFlags
+        && shelbi_state::settings_deny_edits(&render_workspace_settings_preferring_agent(a.project, a.agent)?);
+    let runner = shelbi_agent::with_edits_denied(a.runner, deny_edits).map_err(|e| {
+        Error::Other(format!(
+            "refusing to launch `{}` on workspace `{}` for task `{}`: {e}",
+            a.agent.unwrap_or("the agent"),
+            a.workspace.name,
+            a.task_id,
+        ))
+    })?;
 
     // Decide + record the hub→workspace message channel for THIS launch. The
     // mode is derived from the runner's verified hook health (see
@@ -3334,12 +3350,6 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
     //   it outlives the connection. Resolve + gate the remote binary first (a
     //   missing/incompatible one fails the dispatch naming `shelbi machine
     //   setup`), then launch the session running the `cd_launch` line.
-    // An agent whose settings deny Claude's edit tools (the review agent's
-    // no-edit posture) gets the same deny on OpenCode and Pi, which never read
-    // those settings.
-    let deny_edits = (opencode || shelbi_agent::RunnerAdapter::for_spec(a.runner).is_pi())
-        && settings_deny_edits(&render_workspace_settings_preferring_agent(a.project, a.agent)?);
-    let runner = shelbi_agent::with_edits_denied(a.runner, deny_edits);
     let runner = with_named_opencode_session(&a.project.name, &a.workspace.name, a.task_id, a.resume, &runner)?;
     // OpenCode's config layer: generated from the fully resolved spec (model,
     // ceiling, edit deny) plus the staged context, and read by the launch.
@@ -4069,24 +4079,6 @@ fn require_runner_available(host: &Host, runner: &shelbi_core::AgentRunnerSpec) 
         )));
     }
     Ok(())
-}
-
-/// Whether a Claude `settings.json` body denies the edit tools: `Edit`,
-/// `Write` or `NotebookEdit` in `permissions.deny`, bare or with a pattern
-/// (`Edit(src/**)`). That is how an agent declares a no-edit posture (the
-/// review agent's `settings.json`). An unparseable body denies nothing.
-fn settings_deny_edits(settings_json: &str) -> bool {
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(settings_json) else {
-        return false;
-    };
-    v.pointer("/permissions/deny")
-        .and_then(|d| d.as_array())
-        .is_some_and(|deny| {
-            deny.iter().filter_map(|e| e.as_str()).any(|entry| {
-                let tool = entry.split('(').next().unwrap_or(entry).trim();
-                matches!(tool, "Edit" | "Write" | "NotebookEdit")
-            })
-        })
 }
 
 /// The runner `runner` launches as on `workspace` for `task_id`. OpenCode
@@ -10926,18 +10918,6 @@ statuses:
         let claude = AgentRunnerSpec { command: "claude".into(), flags: vec![], ..opencode.clone() };
         assert_eq!(with_named_opencode_session("demo", "bravo", "fix-it", false, &claude).unwrap().flags, Vec::<String>::new());
         assert_eq!(recorded(), None);
-    }
-
-    /// The review agent's shipped settings deny the edit tools, which is what
-    /// gives an OpenCode review worker its `edit` deny rule; the developer's
-    /// don't.
-    #[test]
-    fn settings_deny_edits_reads_the_review_agents_posture() {
-        assert!(settings_deny_edits(shelbi_state::DEFAULT_REVIEW_WORKSPACE_SETTINGS_TEMPLATE));
-        assert!(!settings_deny_edits(shelbi_state::DEFAULT_WORKSPACE_SETTINGS_TEMPLATE));
-        assert!(settings_deny_edits(r#"{"permissions":{"deny":["Bash(rm:*)","Write(src/**)"]}}"#));
-        assert!(!settings_deny_edits(r#"{"permissions":{"deny":["Bash(rm:*)"],"allow":["Edit"]}}"#));
-        assert!(!settings_deny_edits("not json"));
     }
 
     #[test]

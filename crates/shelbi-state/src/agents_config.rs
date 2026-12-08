@@ -396,6 +396,17 @@ impl Agent {
         self.manifest.permissions_mode.as_deref()
     }
 
+    /// Whether the agent's own `settings.json` denies the edit tools (the
+    /// review agent's no-edit posture; see [`crate::settings_deny_edits`]).
+    /// An agent with no `settings.json` runs on the project-wide template
+    /// (the shipped one denies nothing), which this doesn't read.
+    pub fn denies_edits(&self) -> bool {
+        self.files
+            .get("settings.json")
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .is_some_and(crate::settings_deny_edits)
+    }
+
     /// `instructions.md`, raw markdown.
     pub fn instructions(&self) -> &str {
         &self.instructions

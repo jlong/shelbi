@@ -745,6 +745,29 @@ fn instructions_wrap_long_lines_and_move_by_wrapped_row() {
     assert!(ed.instructions.text().ends_with(long.trim_end()), "no newline added");
 }
 
+/// The review agent denies edits: Preferred runner marks the runners that
+/// can't block them, and once one is picked the page says the agent can
+/// still edit files there.
+#[test]
+fn a_no_edit_agent_sees_where_its_posture_isnt_enforced() {
+    let _home = home("no-edit-posture");
+    let mut ed = editor("review");
+    go(&mut ed, Item::Runner);
+    press(&mut ed, key(KeyCode::Enter));
+    let labels: Vec<String> = entries(&ed).into_iter().map(|e| e.label).collect();
+    assert!(labels.contains(&"Codex (edits not blocked)".to_string()), "{labels:?}");
+    assert!(labels.contains(&"Grok".to_string()) && labels.contains(&"Antigravity".to_string()), "{labels:?}");
+    pick(&mut ed, "Codex (edits not blocked)");
+    let text = page_text(&mut ed);
+    assert!(text.contains("Codex (edits not blocked)"), "{text}");
+    assert!(text.contains("can’t block them"), "{text}");
+
+    go(&mut ed, Item::Runner);
+    press(&mut ed, key(KeyCode::Enter));
+    pick(&mut ed, "Grok");
+    assert!(!page_text(&mut ed).contains("can’t block them"));
+}
+
 /// OpenCode: the Model list is what OpenCode reports, Reasoning effort
 /// offers only the chosen model's variants (and is gone without any), and
 /// the page discloses what Shelbi adds and OpenCode's allow-all default.

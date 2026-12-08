@@ -53,7 +53,7 @@ install and sign in to Grok, Antigravity or Pi with the CLI's own instructions.
 | Effort | `--reasoning-effort <level>` | `--effort <level>` | `--thinking <level>` |
 | `max` effort becomes | `xhigh` | `xhigh` | `max` |
 | Permission modes | `--permission-mode <mode>` | `--mode`, or `--dangerously-skip-permissions` | `--tools`, or `--approve` for full access |
-| No-edit posture | not enforced yet | not enforced yet | `--exclude-tools edit,write` |
+| No-edit posture | `--deny Edit` | `--settings` with a `write_file(*)` deny rule | `--exclude-tools edit,write` |
 | First prompt | positional argument | `--prompt-interactive <prompt>` | positional argument |
 | Resume | `--continue` | `--continue` | `--continue` |
 | Messages from the orchestrator | polled | polled | polled |
@@ -138,18 +138,35 @@ question, `--tools` / `-t` or `--approve` / `--no-approve` (Pi).
 An agent whose `settings.json` denies Claude's edit tools (`Edit`, `Write` or
 `NotebookEdit` in `permissions.deny`, as the shipped review agent's does) has a
 no-edit posture. Claude Code enforces it from that file, and OpenCode gets an
-`edit` deny rule. Of the three runners here, only Pi enforces it:
+`edit` deny rule. All three runners here enforce it on the launch line, in
+every permission mode:
 
-- **Pi** launches with `--exclude-tools edit,write`, whatever the mode, unless
-  the runner's `flags` already exclude tools (`--exclude-tools` or `-xt`).
-- **Grok** and **Antigravity** get no flag for it yet, so an agent with the
-  posture can still edit files on them. This is tracked in
-  [#2630](https://github.com/jlong/shelbi/issues/2630).
+- **Grok** launches with `--deny Edit`. Grok reads `Edit` and `Write` as one
+  rule covering its file edit and write tools, and a deny rule holds even when
+  Grok approves everything else. Shelbi adds nothing when the runner's `flags`
+  already deny `Edit` or `Write` (`--deny` or `--disallowedTools`).
+- **Antigravity** launches with
+  `--settings '{"permissions":{"deny":["write_file(*)"]}}'`. `write_file` is
+  Antigravity's permission for changing any file, so the rule covers both of
+  its editing tools, `write_file` and `edit_file`, with
+  `--dangerously-skip-permissions` too. When the runner's `flags` already pass
+  `--settings` as an inline JSON object, Shelbi adds the rule to that object's
+  `permissions.deny`. When they pass a settings file path instead, Shelbi
+  refuses to launch the agent and says what to change: a second `--settings`
+  would replace your file, and Shelbi doesn't edit a file on the agent's
+  machine. Shelbi doesn't use `--mode plan` for this, because the agent can
+  leave plan mode on its own.
+- **Pi** launches with `--exclude-tools edit,write`, unless the runner's
+  `flags` already exclude tools (`--exclude-tools` or `-xt`).
 
-<Callout type="warning" title="Keep the review agent off Grok and Antigravity">
-Until #2630 lands, run agents with a no-edit posture, such as the review agent,
-on Claude Code, OpenCode or Pi. On Grok or Antigravity nothing stops them
-from changing the worktree.
+On every runner, Claude Code included, the posture blocks the file tools and
+leaves the shell open, so a reviewer can still run builds and tests.
+
+<Callout type="warning" title="Codex and custom runners don't enforce it">
+Codex and custom (`generic`) runners have no flag Shelbi can use to block
+edits. An agent with the posture, such as the review agent, still launches on
+them and can change the worktree. Settings ▸ Agents marks those runners "edits
+not blocked" for such an agent and says so under Runner preferences.
 </Callout>
 
 ## Launch and resume

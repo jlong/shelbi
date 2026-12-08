@@ -561,3 +561,42 @@ fn opencode_agents_disclose_what_shelbi_adds() {
     assert!(!state.runner_disclosure().iter().any(|l| l == shelbi_core::OPENCODE_NO_CEILING_NOTE));
     assert_eq!(state.runner_disclosure().len(), shelbi_core::OPENCODE_DISCLOSURE.len());
 }
+
+/// An agent whose settings deny edits (the shipped review agent) is told,
+/// before and after picking it, which runners can't block them: the runner
+/// picker marks them, and the Runner notes say so for the one in effect.
+#[test]
+fn a_no_edit_agent_is_told_where_its_posture_isnt_enforced() {
+    let _home = home("no-edit-posture");
+    let label = |state: &AgentEditorState, r: RunnerKind| {
+        let choices = state.runner_choices();
+        choices.into_iter().find(|c| c.key == r.as_str()).unwrap().label
+    };
+
+    let mut review = editor("review");
+    assert!(review.agent().denies_edits());
+    assert_eq!(review.edits_not_blocked_note(), None, "Claude Code reads the deny");
+    assert_eq!(label(&review, RunnerKind::Codex), format!("Codex ({EDITS_NOT_BLOCKED})"));
+    assert_eq!(label(&review, RunnerKind::Generic), format!("Generic ({EDITS_NOT_BLOCKED})"));
+    for r in [RunnerKind::Claude, RunnerKind::OpenCode, RunnerKind::Grok, RunnerKind::Antigravity, RunnerKind::Pi] {
+        assert_eq!(label(&review, r), runner_label(r), "{r:?} enforces it");
+    }
+
+    // On Grok and Antigravity the deny rides the launch: nothing to say.
+    for r in [RunnerKind::Grok, RunnerKind::Antigravity] {
+        review.change(Change::PreferredRunner(Some(r)));
+        assert!(review.runner_disclosure().is_empty(), "{r:?}");
+    }
+    review.change(Change::PreferredRunner(Some(RunnerKind::Codex)));
+    let note = review.edits_not_blocked_note().unwrap();
+    assert!(note.contains("Codex can’t block them"), "{note}");
+    assert!(note.contains("Claude Code, OpenCode, Grok, Antigravity and Pi enforce the deny"), "{note}");
+    assert_eq!(review.runner_disclosure(), vec![note]);
+
+    // An agent that edits has no posture to mark.
+    let mut developer = editor("developer");
+    assert!(!developer.agent().denies_edits());
+    assert_eq!(label(&developer, RunnerKind::Codex), "Codex");
+    developer.change(Change::PreferredRunner(Some(RunnerKind::Codex)));
+    assert_eq!(developer.edits_not_blocked_note(), None);
+}

@@ -1979,6 +1979,22 @@ pub struct AgentRunnerSpec {
 /// profile, readiness probe, resume strategy, hook wiring, and capability
 /// ladder all key off — every one of those decisions reasons about a
 /// `RunnerKind` (in practice through `shelbi_agent::RunnerAdapter`) rather than
+/// How a runner holds an agent to a no-edit posture. See
+/// [`RunnerKind::edit_deny`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditDeny {
+    /// The runner reads the agent's `settings.json` deny itself (Claude).
+    AgentSettings,
+    /// Shelbi adds what blocks the runner's edit tools to its launch
+    /// (OpenCode, Pi, Grok, Antigravity).
+    LaunchFlags,
+    /// The runner has no reliable way to block edits while leaving the shell
+    /// usable (Codex, whose only hard block is a read-only sandbox that also
+    /// stops the shell writes a worker needs; a generic CLI). A no-edit agent
+    /// still launches there, and Settings ▸ Agents says it isn't enforced.
+    Unenforced,
+}
+
 /// re-deriving the basename itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -2048,6 +2064,19 @@ impl RunnerKind {
             RunnerKind::Antigravity => Some("agy"),
             RunnerKind::Pi => Some("pi"),
             RunnerKind::Generic => None,
+        }
+    }
+
+    /// How this runner holds an agent to a no-edit posture (an agent whose
+    /// `settings.json` denies Claude's edit tools, such as the review agent).
+    /// `shelbi_agent::with_edits_denied` adds the launch flags.
+    pub fn edit_deny(self) -> EditDeny {
+        match self {
+            RunnerKind::Claude => EditDeny::AgentSettings,
+            RunnerKind::OpenCode | RunnerKind::Pi | RunnerKind::Grok | RunnerKind::Antigravity => {
+                EditDeny::LaunchFlags
+            }
+            RunnerKind::Codex | RunnerKind::Generic => EditDeny::Unenforced,
         }
     }
 

@@ -724,6 +724,26 @@ pub fn render_workspace_settings(project: &Project) -> Result<String> {
     ))
 }
 
+/// Whether a Claude `settings.json` body denies the edit tools: `Edit`,
+/// `Write` or `NotebookEdit` in `permissions.deny`, bare or with a pattern
+/// (`Edit(src/**)`). That is how an agent declares a no-edit posture (the
+/// review agent's `settings.json`): Claude enforces it itself, and dispatch
+/// carries it to runners that don't read the file
+/// (`shelbi_agent::with_edits_denied`). An unparseable body denies nothing.
+pub fn settings_deny_edits(settings_json: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(settings_json) else {
+        return false;
+    };
+    v.pointer("/permissions/deny")
+        .and_then(|d| d.as_array())
+        .is_some_and(|deny| {
+            deny.iter().filter_map(|e| e.as_str()).any(|entry| {
+                let tool = entry.split('(').next().unwrap_or(entry).trim();
+                matches!(tool, "Edit" | "Write" | "NotebookEdit")
+            })
+        })
+}
+
 /// Substitute the `{{workspace_permissions_mode}}` placeholder in a
 /// workspace-settings template. `Some(mode)` fills it verbatim; `None` (the
 /// user configured no ceiling) drops the `defaultMode` entry entirely so no
@@ -4478,6 +4498,18 @@ mod tests {
             releases: None,
             docs: None,
         }
+    }
+
+    /// The review agent's shipped settings deny the edit tools, which is what
+    /// carries its no-edit posture to runners that don't read the file; the
+    /// developer's don't.
+    #[test]
+    fn settings_deny_edits_reads_the_review_agents_posture() {
+        assert!(settings_deny_edits(DEFAULT_REVIEW_WORKSPACE_SETTINGS_TEMPLATE));
+        assert!(!settings_deny_edits(DEFAULT_WORKSPACE_SETTINGS_TEMPLATE));
+        assert!(settings_deny_edits(r#"{"permissions":{"deny":["Bash(rm:*)","Write(src/**)"]}}"#));
+        assert!(!settings_deny_edits(r#"{"permissions":{"deny":["Bash(rm:*)"],"allow":["Edit"]}}"#));
+        assert!(!settings_deny_edits("not json"));
     }
 
     #[test]

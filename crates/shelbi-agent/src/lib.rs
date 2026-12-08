@@ -560,39 +560,150 @@ pub fn with_opencode_session(spec: &AgentRunnerSpec, id: &str, title: &str) -> A
 /// plugin's hub reports, not the title) and no highlights.
 pub const OPENCODE_CLI_CONFIG_CONTENT: &str = r#"{"terminal":{"title":false},"highlights":false}"#;
 
+pub use shelbi_core::EditDeny;
+
+/// Grok's permission deny rule for the edit tools: `Edit` (and `Write`, the
+/// same filter) as a tool-wide rule. Deny rules hold in every permission
+/// mode, always-approve included.
+const GROK_DENY_FLAGS: &[&str] = &["--deny", "--disallowedTools"];
+const GROK_EDIT_DENY_RULE: &str = "Edit";
+
+/// Antigravity's per-session settings flag: a JSON object of `settings.json`
+/// keys, inline or as a file path, never saved.
+const ANTIGRAVITY_SETTINGS_FLAG: &str = "--settings";
+/// Antigravity's deny rule for every file write. Deny rules apply in every
+/// mode, `--dangerously-skip-permissions` included, and plan mode alone isn't
+/// a block: the agent leaves it with `exit_plan_mode` on its own.
+///
+/// What it covers, from the agy 1.5 binary (its Go symbol table) and
+/// antigravity.google/docs:
+///
+/// - The CLI's tool registry (`oneharness/internal/tools`) holds `read_file`,
+///   `write_file`, `edit_file`, `run_command`, `manage_task`, `schedule`,
+///   `search_web`, `generate_image`, `ask_question`, `finish`, the subagent
+///   tools (`invoke_subagent`, `define_subagent`, `manage_subagents`,
+///   `send_message`) and MCP tool wrappers. The hooks page lists the same file
+///   tools and says the old names (`write_to_file`, `replace_file_content`)
+///   are retired. There is no notebook tool in the CLI.
+/// - The two that edit files, `write_file` (create, overwrite, append) and
+///   `edit_file` (replace, several hunks at once), both take their
+///   `RequiredPermissions` from one helper (`fileRequiredPermissions`), and a
+///   permission is an `(action, target)` pair. The permissions page lists
+///   the actions: `read_file`, `write_file`, `read_url`, `execute_url`,
+///   `command`, `unsandboxed`, `mcp`. There is no per-tool action, so
+///   `write_file(*)` (every path) covers both tools.
+/// - `generate_image` has no target path (`Prompt`, `ImageName`,
+///   `AspectRatio`, `ImagePaths` for inputs) and saves into the agent's
+///   artifact directory, not the worktree.
+/// - `run_command` stays open, as `Bash` does for Claude under the same
+///   posture (and on Grok and Pi): a reviewer has to run builds and tests.
+const ANTIGRAVITY_EDIT_DENY_RULE: &str = "write_file(*)";
+
 /// Return a copy of `spec` that denies file edits, for an agent whose
 /// settings deny Claude's edit tools (the review agent's no-edit posture).
-/// Claude enforces that deny from the agent's `settings.json` itself; OpenCode
-/// appends an `edit` deny rule (see [`opencode_permission_rules`]), and Pi
-/// excludes its built-in `edit,write` tools. Idempotent.
-pub fn with_edits_denied(spec: &AgentRunnerSpec, deny: bool) -> AgentRunnerSpec {
+/// Claude enforces that deny from the agent's `settings.json` itself; the
+/// runners [`RunnerAdapter::edit_deny`] calls [`EditDeny::LaunchFlags`] get
+/// it on their launch line:
+///
+/// - OpenCode: an `edit` deny rule (see [`opencode_permission_rules`]).
+/// - Pi: `--exclude-tools edit,write`, removing its built-in edit tools.
+/// - Grok: `--deny Edit`, a permission rule covering its edit and write
+///   tools.
+/// - Antigravity (`agy`): `--settings` carrying a `write_file(*)` deny rule,
+///   which covers its `write_file` and `edit_file` tools (see
+///   `ANTIGRAVITY_EDIT_DENY_RULE`), merged into an inline `--settings`
+///   object the runner's flags already pass.
+///
+/// [`EditDeny::Unenforced`] runners come back unchanged. Errs, with what to
+/// change, only when the deny can't be added: an Antigravity spec whose
+/// flags pass `--settings` as a file path (a second `--settings` would
+/// replace it, and Shelbi can't merge into a file on the agent's host).
+/// Idempotent.
+pub fn with_edits_denied(spec: &AgentRunnerSpec, deny: bool) -> Result<AgentRunnerSpec, String> {
     if !deny {
-        return spec.clone();
+        return Ok(spec.clone());
     }
     let adapter = RunnerAdapter::for_spec(spec);
-    if adapter.is_opencode() {
-        if spec.flags.iter().any(|f| f == OPENCODE_DENY_EDITS_FLAG) {
-            return spec.clone();
+    match adapter.kind {
+        RunnerKind::OpenCode => {
+            if spec.flags.iter().any(|f| f == OPENCODE_DENY_EDITS_FLAG) {
+                return Ok(spec.clone());
+            }
+            let mut out = spec.clone();
+            out.flags.push(OPENCODE_DENY_EDITS_FLAG.into());
+            Ok(out)
         }
-        let mut out = spec.clone();
-        out.flags.push(OPENCODE_DENY_EDITS_FLAG.into());
-        return out;
-    }
-    if adapter.is_pi() {
-        if spec.flags.iter().any(|f| {
-            f == "--exclude-tools"
-                || f.starts_with("--exclude-tools=")
-                || f == "-xt"
-                || f.starts_with("-xt=")
-        }) {
-            return spec.clone();
+        RunnerKind::Pi => {
+            if spec.flags.iter().any(|f| {
+                f == "--exclude-tools"
+                    || f.starts_with("--exclude-tools=")
+                    || f == "-xt"
+                    || f.starts_with("-xt=")
+            }) {
+                return Ok(spec.clone());
+            }
+            let mut out = spec.clone();
+            out.flags.push("--exclude-tools".into());
+            out.flags.push("edit,write".into());
+            Ok(out)
         }
-        let mut out = spec.clone();
-        out.flags.push("--exclude-tools".into());
-        out.flags.push("edit,write".into());
-        return out;
+        RunnerKind::Grok => {
+            let denied = flag_values(&spec.flags, GROK_DENY_FLAGS)
+                .iter()
+                .flat_map(|v| v.split(','))
+                .any(|rule| matches!(rule.trim(), "Edit" | "Write" | "Edit(*)" | "Write(*)"));
+            if denied {
+                return Ok(spec.clone());
+            }
+            let mut out = spec.clone();
+            out.flags.push(GROK_DENY_FLAGS[0].into());
+            out.flags.push(GROK_EDIT_DENY_RULE.into());
+            Ok(out)
+        }
+        RunnerKind::Antigravity => {
+            let own = flag_value(&spec.flags, &[ANTIGRAVITY_SETTINGS_FLAG]);
+            let mut settings = match own.as_deref().map(str::trim) {
+                None => serde_json::Map::new(),
+                Some(text) => match serde_json::from_str::<serde_json::Value>(text) {
+                    Ok(serde_json::Value::Object(map)) => map,
+                    _ => return Err(antigravity_settings_refusal(text)),
+                },
+            };
+            let permissions = settings
+                .entry("permissions")
+                .or_insert_with(|| serde_json::Value::Object(Default::default()));
+            let Some(permissions) = permissions.as_object_mut() else {
+                return Err(antigravity_settings_refusal(own.as_deref().unwrap_or_default()));
+            };
+            let deny = permissions
+                .entry("deny")
+                .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+            let Some(deny) = deny.as_array_mut() else {
+                return Err(antigravity_settings_refusal(own.as_deref().unwrap_or_default()));
+            };
+            if deny.iter().any(|r| r.as_str() == Some(ANTIGRAVITY_EDIT_DENY_RULE)) {
+                return Ok(spec.clone());
+            }
+            deny.push(ANTIGRAVITY_EDIT_DENY_RULE.into());
+            let mut out = spec.clone();
+            out.flags = strip_flag_with_value(&spec.flags, &[ANTIGRAVITY_SETTINGS_FLAG]);
+            out.flags.push(ANTIGRAVITY_SETTINGS_FLAG.into());
+            out.flags.push(serde_json::Value::Object(settings).to_string());
+            Ok(out)
+        }
+        RunnerKind::Claude | RunnerKind::Codex | RunnerKind::Generic => Ok(spec.clone()),
     }
-    spec.clone()
+}
+
+/// Why an Antigravity no-edit launch is refused: its flags' own `--settings`
+/// isn't an inline JSON object Shelbi can add the deny rule to.
+fn antigravity_settings_refusal(value: &str) -> String {
+    format!(
+        "this agent denies edits, and Shelbi blocks them on Antigravity by adding a `{ANTIGRAVITY_EDIT_DENY_RULE}` \
+         deny rule to `agy --settings`, but the runner's flags already pass `--settings {value}`, which isn't an \
+         inline JSON object with `permissions.deny` as a list. Pass those settings inline (or move them into \
+         ~/.gemini/antigravity-cli/settings.json) so Shelbi can add the rule, or run this agent on another runner."
+    )
 }
 
 /// The value of the last `--flag value` / `--flag=value` among `names`.
@@ -604,6 +715,21 @@ fn flag_value(flags: &[String], names: &[&str]) -> Option<String> {
             found = iter.next().cloned();
         } else if let Some(v) = names.iter().find_map(|n| f.strip_prefix(&format!("{n}="))) {
             found = Some(v.to_string());
+        }
+    }
+    found
+}
+
+/// Every value of `--flag value` / `--flag=value` among `names`, in order
+/// (a repeatable flag).
+fn flag_values(flags: &[String], names: &[&str]) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut iter = flags.iter();
+    while let Some(f) = iter.next() {
+        if names.iter().any(|n| f == n) {
+            found.extend(iter.next().cloned());
+        } else if let Some(v) = names.iter().find_map(|n| f.strip_prefix(&format!("{n}="))) {
+            found.push(v.to_string());
         }
     }
     found
@@ -716,6 +842,12 @@ impl RunnerAdapter {
     /// Whether this runner is Pi (`pi`).
     pub fn is_pi(self) -> bool {
         self.kind == RunnerKind::Pi
+    }
+
+    /// How this runner holds a no-edit agent to its posture. See
+    /// [`with_edits_denied`].
+    pub fn edit_deny(self) -> EditDeny {
+        self.kind.edit_deny()
     }
 
     /// The per-contract transport tiers Shelbi has with this runner.
@@ -2215,7 +2347,8 @@ mod tests {
                 Some("bypassPermissions"),
             ),
             true,
-        );
+        )
+        .unwrap();
         assert_eq!(
             opencode_launch_command_with(&spec, OpenCodeConfigSource::File(".shelbi/opencode/config.json")),
             format!(
@@ -2304,7 +2437,7 @@ mod tests {
         ];
         for mode in modes {
             for deny_edits in [false, true] {
-                let spec = with_edits_denied(&with_permission_mode(&opencode(&[]), mode), deny_edits);
+                let spec = with_edits_denied(&with_permission_mode(&opencode(&[]), mode), deny_edits).unwrap();
                 let line = launch_command(&spec);
                 let argv = line.split(" opencode ").nth(1).unwrap();
                 assert_eq!(
@@ -2341,10 +2474,10 @@ mod tests {
         assert_eq!(spec.flags, vec!["--permission-mode", "plan"]);
         // Edits are denied once, and only on OpenCode (Claude reads its
         // settings.json deny itself).
-        let twice = with_edits_denied(&with_edits_denied(&opencode(&[]), true), true);
+        let twice = with_edits_denied(&with_edits_denied(&opencode(&[]), true).unwrap(), true).unwrap();
         assert_eq!(twice.flags, vec!["--shelbi-deny-edits"]);
         let claude = AgentRunnerSpec { command: "claude".into(), ..opencode(&[]) };
-        assert!(with_edits_denied(&claude, true).flags.is_empty());
+        assert!(with_edits_denied(&claude, true).unwrap().flags.is_empty());
     }
 
     /// The whole line a resumed review worker (edits denied) on an
@@ -2352,7 +2485,7 @@ mod tests {
     #[test]
     fn opencode_full_launch_line_golden() {
         let spec = with_permission_mode(&with_model(&opencode(&[]), Some("anthropic/claude-sonnet-5-5")), Some("acceptEdits"));
-        let spec = with_edits_denied(&with_continue(&spec, true), true);
+        let spec = with_edits_denied(&with_continue(&spec, true), true).unwrap();
         let spec = with_opencode_session(&spec, "ses_shelbi0123456789abcdef0123", "Shelbi · bravo · fix");
         let agent = concat!(
             r#"{"model":"anthropic/claude-sonnet-5-5","permissions":["#,
@@ -2463,7 +2596,7 @@ mod tests {
     #[test]
     fn opencode_launch_line_survives_exec() {
         let spec = with_model(&opencode(&[]), Some("p/m"));
-        let spec = with_edits_denied(&with_permission_mode(&spec, Some("bypassPermissions")), true);
+        let spec = with_edits_denied(&with_permission_mode(&spec, Some("bypassPermissions")), true).unwrap();
         let mut spec = with_opencode_session(&spec, "ses_shelbi00", "Shelbi · it's · t");
         spec.command = "true".into();
         spec.integration = Some(RunnerKind::OpenCode);
@@ -2580,7 +2713,115 @@ mod tests {
             vec!["--model", "anthropic/claude-opus-5-5", "--thinking", "high", "--tools", "read,grep,find,ls", "--continue"]
         );
         assert_eq!(with_permission_mode(&spec, Some("bypassPermissions")).flags, vec!["--approve"]);
-        assert_eq!(with_edits_denied(&spec, true).flags, vec!["--exclude-tools", "edit,write"]);
-        assert_eq!(with_edits_denied(&with_edits_denied(&spec, true), true).flags, vec!["--exclude-tools", "edit,write"]);
+        assert_eq!(with_edits_denied(&spec, true).unwrap().flags, vec!["--exclude-tools", "edit,write"]);
+        assert_eq!(
+            with_edits_denied(&with_edits_denied(&spec, true).unwrap(), true).unwrap().flags,
+            vec!["--exclude-tools", "edit,write"]
+        );
+    }
+
+
+    /// Which runners carry a no-edit posture on their launch line, which
+    /// read it themselves, and which can't enforce it.
+    #[test]
+    fn edit_deny_classifies_every_runner() {
+        let kind = |c: &str| RunnerAdapter::for_spec(&runner(c)).edit_deny();
+        assert_eq!(kind("claude"), EditDeny::AgentSettings);
+        for c in ["opencode", "pi", "grok", "/usr/local/bin/agy"] {
+            assert_eq!(kind(c), EditDeny::LaunchFlags, "{c}");
+        }
+        assert_eq!(kind("codex"), EditDeny::Unenforced);
+        assert_eq!(kind("my-agent-cli"), EditDeny::Unenforced);
+        // Runners that can't enforce come back unchanged (they still launch).
+        for c in ["claude", "codex", "my-agent-cli"] {
+            let spec = with_permission_mode(&runner(c), Some("acceptEdits"));
+            assert_eq!(with_edits_denied(&spec, true).unwrap(), spec, "{c}");
+        }
+    }
+
+    /// Grok: `--deny Edit` (Grok's rule parser maps `Edit` and `Write` to
+    /// one edit filter, and deny rules hold under always-approve). Without
+    /// the deny the line is unchanged.
+    #[test]
+    fn grok_launch_line_with_and_without_the_edit_deny() {
+        let spec = with_continue(&with_permission_mode(&with_model(&runner("grok"), Some("grok-4.7")), Some("auto")), true);
+        assert_eq!(launch_command(&with_edits_denied(&spec, false).unwrap()), "grok --model grok-4.7 --permission-mode auto --continue");
+        let denied = with_edits_denied(&spec, true).unwrap();
+        assert_eq!(launch_command(&denied), "grok --model grok-4.7 --permission-mode auto --continue --deny Edit");
+        // Bypass mode keeps the deny: always-approve doesn't skip deny rules.
+        let bypass = with_edits_denied(&with_permission_mode(&runner("grok"), Some("bypassPermissions")), true).unwrap();
+        assert_eq!(launch_command(&bypass), "grok --permission-mode bypassPermissions --deny Edit");
+        // Idempotent, and a hand-written tool-wide deny (either spelling,
+        // comma-joined) already covers it; a path-scoped one doesn't.
+        assert_eq!(with_edits_denied(&denied, true).unwrap(), denied);
+        for own in [&["--disallowedTools", "Bash(rm:*),Write"][..], &["--deny=Edit"][..]] {
+            let spec = AgentRunnerSpec { flags: own.iter().map(|f| f.to_string()).collect(), ..runner("grok") };
+            assert_eq!(with_edits_denied(&spec, true).unwrap(), spec, "{own:?}");
+        }
+        let scoped = AgentRunnerSpec { flags: vec!["--deny".into(), "Edit(src/**)".into()], ..runner("grok") };
+        assert_eq!(with_edits_denied(&scoped, true).unwrap().flags, vec!["--deny", "Edit(src/**)", "--deny", "Edit"]);
+    }
+
+    /// Antigravity: a `write_file(*)` deny rule through `--settings` (deny
+    /// rules apply in every mode; `--mode plan` alone isn't a block). Without
+    /// the deny the line is unchanged.
+    #[test]
+    fn antigravity_launch_line_with_and_without_the_edit_deny() {
+        let spec = with_permission_mode(&with_model(&runner("agy"), Some("gemini-4-neon")), Some("acceptEdits"));
+        assert_eq!(launch_command(&with_edits_denied(&spec, false).unwrap()), "agy --model gemini-4-neon --mode accept-edits");
+        let denied = with_edits_denied(&spec, true).unwrap();
+        assert_eq!(
+            launch_command(&denied),
+            r#"agy --model gemini-4-neon --mode accept-edits --settings '{"permissions":{"deny":["write_file(*)"]}}'"#
+        );
+        assert_eq!(with_edits_denied(&denied, true).unwrap(), denied);
+        let bypass = with_edits_denied(&with_permission_mode(&runner("agy"), Some("bypassPermissions")), true).unwrap();
+        assert_eq!(
+            bypass.flags,
+            vec!["--dangerously-skip-permissions", "--settings", r#"{"permissions":{"deny":["write_file(*)"]}}"#]
+        );
+
+        // The runner's own inline settings are kept, the rule added to them
+        // (either flag spelling), and only one `--settings` goes out.
+        for own in [
+            vec!["--settings".to_string(), r#"{"agentMode":"plan","permissions":{"deny":["command(sudo)"]}}"#.to_string()],
+            vec![r#"--settings={"agentMode":"plan","permissions":{"deny":["command(sudo)"]}}"#.to_string()],
+        ] {
+            let spec = AgentRunnerSpec { flags: own, ..runner("agy") };
+            let merged = with_edits_denied(&spec, true).unwrap();
+            assert_eq!(
+                merged.flags,
+                vec!["--settings", r#"{"agentMode":"plan","permissions":{"deny":["command(sudo)","write_file(*)"]}}"#]
+            );
+        }
+
+        // Settings Shelbi can't add the rule to refuse the launch, saying
+        // what to change.
+        for own in ["~/agy-review.json", r#"{"permissions":{"deny":"write_file(*)"}}"#, "[1]"] {
+            let spec = AgentRunnerSpec { flags: vec!["--settings".into(), own.into()], ..runner("agy") };
+            let err = with_edits_denied(&spec, true).unwrap_err();
+            assert!(err.contains("write_file(*)") && err.contains("inline"), "{err}");
+            assert!(err.contains(own), "{err}");
+            // Without the deny the runner's own settings pass untouched.
+            assert_eq!(with_edits_denied(&spec, false).unwrap(), spec);
+        }
+    }
+
+    /// The JSON in Antigravity's `--settings` reaches the CLI as one
+    /// argument: run the line through a real shell, `echo` standing in.
+    #[test]
+    fn antigravity_edit_deny_survives_the_shell() {
+        let mut spec = with_edits_denied(&runner("agy"), true).unwrap();
+        spec.command = "echo".into();
+        let out = std::process::Command::new("sh")
+            .args(["-c", &format!("exec {}", launch_command(&spec))])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "--settings {\"permissions\":{\"deny\":[\"write_file(*)\"]}}\n"
+        );
     }
 }

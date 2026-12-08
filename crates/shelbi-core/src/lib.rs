@@ -43,7 +43,7 @@ pub use model::{
     danger_paths_for_project, danger_paths_for_workflow, default_dialog_signatures,
     default_prompt_injection, detect_project_shapes, normalize_project_name, validate_agent_id,
     validate_branch, validate_branch_prefix, validate_project_name, validate_task_id,
-    validate_workflow_name, Agent, AgentDefaults,
+    validate_workflow_name, Agent, AgentDefaults, EditDeny,
     AgentRules, AgentRunnerSpec, AwarenessMode, BudgetConfig, Column, ConfigMode, DialogSignature, DiskConfig, ForwardMode,
     GitConfig,
     HeartbeatConfig, GithubConnection, Host, IssueTrackerBackend, IssueTrackerConfig, JiraConnection,

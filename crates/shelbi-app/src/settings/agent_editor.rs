@@ -45,7 +45,7 @@
 
 use std::path::{Path, PathBuf};
 
-use shelbi_core::{ReasoningEffort, RunnerKind};
+use shelbi_core::{EditDeny, ReasoningEffort, RunnerKind};
 use shelbi_state::agents_config::{
     runner_options, Agent, AgentError, AgentsConfig, Assignment, Provenance, Saved, Skill, SkillLayout,
 };
@@ -74,6 +74,9 @@ pub const APPLY_NOTE: &str = "Changes apply to new agent sessions.";
 pub const PROJECT_DEFAULT: &str = "Project default";
 pub const RUNNER_DEFAULT: &str = "Use runner default";
 pub const PROJECT_SETTINGS: &str = "Use project settings";
+/// What a runner choice adds when the agent denies edits and the runner
+/// can't block them ([`shelbi_core::EditDeny::Unenforced`]).
+pub const EDITS_NOT_BLOCKED: &str = "edits not blocked";
 pub const LEAVE_MESSAGE: &str = "Your edits haven’t been saved.";
 pub const DELETE_MESSAGE: &str = "Its instructions and skills are deleted with it. This can’t be undone.";
 pub const CONFLICT_MESSAGE: &str = "The agent’s files changed on disk since they were loaded, so the save was \
@@ -586,9 +589,14 @@ impl AgentEditorState {
             change: Change::PreferredRunner(None),
             current: preferred.is_none(),
         }];
+        let denies_edits = self.agent().denies_edits();
         out.extend(runners().into_iter().map(|r| Choice {
             key: r.as_str().into(),
-            label: runner_label(r).into(),
+            label: if denies_edits && r.edit_deny() == EditDeny::Unenforced {
+                format!("{} ({EDITS_NOT_BLOCKED})", runner_label(r))
+            } else {
+                runner_label(r).into()
+            },
             change: Change::PreferredRunner(Some(r)),
             current: preferred == Some(r),
         }));
@@ -737,19 +745,46 @@ impl AgentEditorState {
     }
 
     /// What Shelbi adds to the agent's runner, under Runner preferences:
-    /// for OpenCode, how it's launched and every file and environment
+    /// first, for an agent that denies edits on a runner that can't block
+    /// them ([`Self::edits_not_blocked_note`]), that it can still edit there;
+    /// then, for OpenCode, how it's launched and every file and environment
     /// variable Shelbi sets, then, when no permission ceiling applies, that
     /// OpenCode's own default allows edits and shell commands (decision Q2).
-    /// Empty for every other runner.
+    /// Empty otherwise.
     pub fn runner_disclosure(&self) -> Vec<String> {
-        if self.runner() != RunnerKind::OpenCode {
-            return Vec::new();
-        }
-        let mut lines: Vec<String> = shelbi_core::OPENCODE_DISCLOSURE.iter().map(|l| l.to_string()).collect();
-        if self.permissions_in_effect().is_none() {
-            lines.push(shelbi_core::OPENCODE_NO_CEILING_NOTE.to_string());
+        let mut lines: Vec<String> = self.edits_not_blocked_note().into_iter().collect();
+        if self.runner() == RunnerKind::OpenCode {
+            lines.extend(shelbi_core::OPENCODE_DISCLOSURE.iter().map(|l| l.to_string()));
+            if self.permissions_in_effect().is_none() {
+                lines.push(shelbi_core::OPENCODE_NO_CEILING_NOTE.to_string());
+            }
         }
         lines
+    }
+
+    /// For an agent whose `settings.json` denies edits (the review agent's
+    /// no-edit posture) running on a runner that can't block them (Codex, a
+    /// generic CLI): that it launches there anyway and can still edit files.
+    /// `None` when the posture is enforced or the agent has none.
+    pub fn edits_not_blocked_note(&self) -> Option<String> {
+        let runner = self.runner();
+        if !self.agent().denies_edits() || runner.edit_deny() != EditDeny::Unenforced {
+            return None;
+        }
+        let enforcing: Vec<&str> = runners()
+            .into_iter()
+            .filter(|r| r.edit_deny() != EditDeny::Unenforced)
+            .map(runner_label)
+            .collect();
+        let enforcing = match enforcing.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => enforcing.join(""),
+        };
+        Some(format!(
+            "This agent’s settings deny file edits, but {} can’t block them, so there the agent can still edit \
+             files. {enforcing} enforce the deny.",
+            runner_label(runner)
+        ))
     }
 
     /// Permissions' line on what applies.
