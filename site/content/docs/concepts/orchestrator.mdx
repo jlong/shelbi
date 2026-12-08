@@ -178,6 +178,23 @@ says to run `opencode upgrade`. OpenCode workers map
 `workspace_permissions_mode` onto OpenCode permission rules (see
 [Permissions are a ceiling](/docs/configuration/agents#on-opencode)).
 
+### Choosing Grok, Antigravity or Pi
+
+Declare the runner (`command: grok`, `command: agy` or `command: pi`, under the
+`grok`, `antigravity` or `pi` key) and point `orchestrator.runner` at it. Shelbi
+launches it with the rendered instructions and the bootstrap request as its
+first prompt: a positional argument for Grok and Pi, `--prompt-interactive` for
+Antigravity. Model and reasoning effort come from `runners.<kind>` or the
+orchestrator agent's manifest, as for every runner.
+
+These CLIs have no awareness plugin and no app-server bridge, so board events
+are never pushed into the session. The orchestrator polls the event feed
+itself, running `shelbi orchestrator events next` before every reply and on
+every heartbeat and acking each batch, which is the `heartbeat` event system.
+Leave `orchestrator.awareness` on `heartbeat` for them. See
+[Grok, Antigravity and Pi](/docs/concepts/grok-antigravity-pi) for model
+discovery, effort and permission flags, and what these runners can't do yet.
+
 ### Switching an existing project
 
 Settings ▸ Agents ▸ orchestrator ▸ Preferred runner switches the orchestrator

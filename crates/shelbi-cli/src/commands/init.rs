@@ -268,6 +268,30 @@ mod tests {
     }
 
     #[test]
+    fn runner_flag_takes_every_supported_runner() {
+        use shelbi_core::RunnerKind;
+        for (value, kind) in [
+            ("claude", RunnerKind::Claude),
+            ("codex", RunnerKind::Codex),
+            ("opencode", RunnerKind::OpenCode),
+            ("grok", RunnerKind::Grok),
+            ("antigravity", RunnerKind::Antigravity),
+            ("agy", RunnerKind::Antigravity),
+            ("pi", RunnerKind::Pi),
+        ] {
+            let runner = Runner::from_str(value, false).unwrap_or_else(|e| panic!("{value}: {e}"));
+            assert_eq!(runner.kind(), kind, "{value}");
+        }
+        // Every runner the wizard offers can also be named on the command line.
+        for kind in project_create::detect::SUPPORTED_RUNNERS {
+            assert!(
+                Runner::value_variants().iter().any(|r| r.kind() == kind),
+                "--runner can't name {kind:?}"
+            );
+        }
+    }
+
+    #[test]
     fn flags_map_onto_the_steps_they_answer() {
         let p = preset(Args {
             runner: Some(Runner::Codex),

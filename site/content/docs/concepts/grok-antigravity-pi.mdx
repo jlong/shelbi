@@ -1,0 +1,204 @@
+---
+title: Grok, Antigravity and Pi
+order: 11.6
+summary: How Shelbi runs Grok (grok), Antigravity (agy) and Pi (pi) as agent runners. Model discovery, reasoning effort, permission modes, the no-edit posture, resume, and what these runners can't do yet, as a worker or as the orchestrator.
+---
+
+Besides Claude Code, Codex and [OpenCode](/docs/concepts/opencode), Shelbi can
+run three more coding agents: **Grok** (`grok`), **Antigravity** (`agy`) and
+**Pi** (`pi`). Shelbi runs each CLI's own interactive UI in the workspace's
+session and drives it with launch flags. Unlike Claude Code and OpenCode, these
+runners get no hooks or plugin from Shelbi, so Shelbi learns less about what
+they are doing: `shelbi workspace list` shows their integration tier as
+`degraded`.
+
+## Choosing one
+
+Each one is a [runner kind](/docs/configuration/agents#runner-kinds): `grok`,
+`antigravity` and `pi`. Pick one for an agent in Settings ▸ Agents (its
+preferred runner), for a new project in the Agents step of `shelbi init` or the
+Add Project wizard, or with [`shelbi init --runner`](/docs/cli/init#flags)
+(`--runner agy` works too). In the project config, the kind is the key and the
+executable is the `command`:
+
+```yaml
+runners:
+  grok:
+    command: grok
+  antigravity:
+    command: agy
+  pi:
+    command: pi
+```
+
+A project created before these runners existed has no entry for them. When an
+agent resolves onto one of them anyway, Shelbi launches the default command
+(`grok`, `agy` or `pi`) with no extra flags. Shelbi detects the runner from the
+executable's name (`antigravity` is recognized as well as `agy`); a wrapper with
+another name needs `integration: grok`, `antigravity` or `pi` on its runner
+entry.
+
+The tool check at startup counts any of the three as the coding agent Shelbi
+needs. Its install commands cover Claude Code, Codex and OpenCode only, so
+install and sign in to Grok, Antigravity or Pi with the CLI's own instructions.
+
+## At a glance
+
+| | Grok | Antigravity | Pi |
+| --- | --- | --- | --- |
+| Runner kind | `grok` | `antigravity` | `pi` |
+| Command | `grok` | `agy` | `pi` |
+| Model | `--model <id>` | `--model <id>` | `--model <provider/model>` |
+| Model list | `grok models` | `agy models` | `pi --list-models` |
+| Effort | `--reasoning-effort <level>` | `--effort <level>` | `--thinking <level>` |
+| `max` effort becomes | `xhigh` | `xhigh` | `max` |
+| Permission modes | `--permission-mode <mode>` | `--mode`, or `--dangerously-skip-permissions` | `--tools`, or `--approve` for full access |
+| No-edit posture | not enforced yet | not enforced yet | `--exclude-tools edit,write` |
+| First prompt | positional argument | `--prompt-interactive <prompt>` | positional argument |
+| Resume | `--continue` | `--continue` | `--continue` |
+| Messages from the orchestrator | polled | polled | polled |
+| As orchestrator | polls the event feed | polls the event feed | polls the event feed |
+
+The sections below explain each row.
+
+## Models
+
+Shelbi asks each CLI which models it can use rather than shipping a list:
+
+| Runner | Command | What Shelbi reads |
+| --- | --- | --- |
+| Grok | `grok models` | The listed ids. The `default` alias is left out, since every picker already offers **Use runner default**. |
+| Antigravity | `agy models` | The listed ids. `agy` lists each effort variant of a model as its own id (`<model>-low`, `<model>-high`, and so on); Shelbi shows one model per base id and records which effort tiers it has. |
+| Pi | `pi --list-models` | The `provider/model` ids, and the `thinking` column: a model marked `no` takes no effort level. |
+
+The model pickers in Settings ▸ Agents, the Agents step of `shelbi init` and
+the Add Project wizard run the command on this machine the first time they
+need it, from your home directory, and give it 10 seconds. If the CLI isn't
+installed, isn't signed in, times out or lists nothing, the picker offers
+**Use runner default** and **Custom model…** instead. The list is read once per
+Shelbi process.
+
+The chosen model reaches every launch as `--model <id>`. A `--model` already in
+the runner's `flags` is replaced, so the launch carries one model.
+
+## Reasoning effort
+
+Shelbi's effort scale is `low`, `medium`, `high` and `max`. Each runner takes it
+with its own flag:
+
+| Shelbi | Grok `--reasoning-effort` | Antigravity `--effort` | Pi `--thinking` |
+| --- | --- | --- | --- |
+| `low` | `low` | `low` | `low` |
+| `medium` | `medium` | `medium` | `medium` |
+| `high` | `high` | `high` | `high` |
+| `max` | `xhigh` | `xhigh` | `max` |
+
+Grok and Antigravity spell their top tier `xhigh`, so `max` lands there, as it
+does on Codex.
+
+The effort pickers narrow to what the model supports when the CLI says so:
+
+- **Antigravity** offers only the tiers `agy models` listed for the chosen
+  model, and none for a model with no effort variants. When an effort is set,
+  Shelbi also strips a tier suffix from the model id (`gemini-4-neon-high`
+  launches as `--model gemini-4-neon --effort …`), because `agy` refuses a
+  model suffix and an `--effort` together.
+- **Pi** offers no effort for a model whose `thinking` column is `no`.
+- **Grok** offers the whole scale.
+
+A custom model, or one the list doesn't name, gets the whole scale. If the
+runner's `flags` already carry the effort flag (`--reasoning-effort` or
+`--effort` for Grok, `--effort` for Antigravity, `--thinking` for Pi), Shelbi
+adds none. The orchestrator gets its effort the same way, from
+`runners.<kind>.reasoning_effort` or the orchestrator agent's manifest.
+
+## Permission modes
+
+The [permission ceiling](/docs/configuration/agents#permissions-are-a-ceiling)
+resolves each agent to one of `plan`, `default`, `auto`, `acceptEdits` or
+`bypassPermissions` (`read-only` resolves to `default`, `full-access` to
+`bypassPermissions`). Shelbi turns that mode into each CLI's own flags:
+
+| Mode | Grok | Antigravity | Pi |
+| --- | --- | --- | --- |
+| none set, or `default` | no flag | no flag | no flag |
+| `plan` | `--permission-mode plan` | `--mode plan` | `--tools read,grep,find,ls` |
+| `auto` | `--permission-mode auto` | `--mode auto` | no flag |
+| `acceptEdits` | `--permission-mode acceptEdits` | `--mode accept-edits` | no flag |
+| `bypassPermissions` | `--permission-mode bypassPermissions` | `--dangerously-skip-permissions` | `--approve` |
+
+Where the table says no flag, the CLI runs on its own default settings, and
+Shelbi doesn't limit it further. A flag you put in the runner's `flags` wins:
+Shelbi adds nothing when they already hold `--permission-mode` (Grok), `--mode`
+or `--dangerously-skip-permissions` (Antigravity), or, for the mode in
+question, `--tools` / `-t` or `--approve` / `--no-approve` (Pi).
+
+### The no-edit posture
+
+An agent whose `settings.json` denies Claude's edit tools (`Edit`, `Write` or
+`NotebookEdit` in `permissions.deny`, as the shipped review agent's does) has a
+no-edit posture. Claude Code enforces it from that file, and OpenCode gets an
+`edit` deny rule. Of the three runners here, only Pi enforces it:
+
+- **Pi** launches with `--exclude-tools edit,write`, whatever the mode, unless
+  the runner's `flags` already exclude tools (`--exclude-tools` or `-xt`).
+- **Grok** and **Antigravity** get no flag for it yet, so an agent with the
+  posture can still edit files on them. This is tracked in
+  [#2630](https://github.com/jlong/shelbi/issues/2630).
+
+<Callout type="warning" title="Keep the review agent off Grok and Antigravity">
+Until #2630 lands, run agents with a no-edit posture, such as the review agent,
+on Claude Code, OpenCode or Pi. On Grok or Antigravity nothing stops them
+from changing the worktree.
+</Callout>
+
+## Launch and resume
+
+A worker's first prompt carries the agent's instructions followed by the task,
+as it does for every runner but OpenCode. Grok and Pi take it as a positional
+argument; Antigravity takes it as `--prompt-interactive <prompt>`, which starts
+its interactive UI with that prompt. Shelbi also stages the agent's skills in
+the worktree's `.claude/skills/` and `.agents/skills/`, but it doesn't point
+these CLIs at them.
+
+[`shelbi issue resume`](/docs/cli/issue) relaunches the worker with
+`--continue`, so the CLI picks up its previous conversation in the worktree.
+Shelbi skips it when the runner's `flags` already name a conversation
+(`--continue`, `-c`, `--resume`, `-r`, `--conversation`, `--session` or
+`--session-id`).
+
+## What these runners can't do yet
+
+Shelbi has no hooks or plugin in these CLIs, so:
+
+- **Messages are polled.** Nothing pushes an orchestrator message into the
+  session. Like a Codex worker, the worker's first prompt carries a polling
+  contract: it reads new messages from `.shelbi/messages/<task-id>.log` itself.
+- **`shelbi send` can't confirm a submit.** When one of these is the project's
+  baseline runner (`orchestrator.runner`), Shelbi types the text and presses
+  Enter, but it has no parser for these screens, so the result is recorded as
+  `status=unverified` (see [`shelbi send`](/docs/cli/send)).
+- **State is coarser.** These CLIs send Shelbi no state markers, so it knows
+  less about whether the agent is working, idle or waiting than it does for
+  Claude Code, Codex and OpenCode.
+- **Permission prompts aren't detected.** Shelbi ships no dialog signatures for
+  these CLIs, so a pane waiting on an approval isn't shown as blocked. Add
+  [`dialog_signatures`](/docs/configuration/project#agent_runners) to the runner
+  if you need it.
+
+## As the orchestrator
+
+Point `orchestrator.runner` at a declared `grok`, `antigravity` or `pi` runner,
+or pick it in Settings ▸ Agents ▸ orchestrator ▸ Preferred runner. The
+orchestrator launches with its rendered instructions and the bootstrap request
+as its first prompt (positional for Grok and Pi, `--prompt-interactive` for
+Antigravity), with the model and effort from `runners.<kind>` or the
+orchestrator agent's manifest.
+
+Board events are never pushed into the session. There is no awareness plugin
+for these CLIs and no app-server bridge, so the orchestrator polls the event
+feed itself: before every reply and on every heartbeat it runs
+`shelbi orchestrator events next`, reacts to the batch, and acks it. That is the
+`heartbeat` [event system](/docs/configuration/project#event-systems), and it is
+the one to use. On `awareness` these runners still get the heartbeat
+instructions, but the periodic heartbeat they rely on stops.
