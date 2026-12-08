@@ -247,7 +247,12 @@ pub const PERMISSION_MODES: &[&str] = &[
 /// model's. A generic runner has no effort knob.
 pub fn reasoning_efforts(kind: RunnerKind) -> &'static [ReasoningEffort] {
     match kind {
-        RunnerKind::Claude | RunnerKind::Codex | RunnerKind::OpenCode => &[
+        RunnerKind::Claude
+        | RunnerKind::Codex
+        | RunnerKind::OpenCode
+        | RunnerKind::Grok
+        | RunnerKind::Antigravity
+        | RunnerKind::Pi => &[
             ReasoningEffort::Low,
             ReasoningEffort::Medium,
             ReasoningEffort::High,
@@ -273,7 +278,11 @@ pub fn model_suggestions(kind: RunnerKind) -> &'static [&'static str] {
     match kind {
         RunnerKind::Claude => &["opus", "sonnet", "haiku"],
         RunnerKind::Codex => &["gpt-5", "gpt-5-codex"],
-        RunnerKind::OpenCode | RunnerKind::Generic => &[],
+        RunnerKind::OpenCode
+        | RunnerKind::Grok
+        | RunnerKind::Antigravity
+        | RunnerKind::Pi
+        | RunnerKind::Generic => &[],
     }
 }
 
@@ -442,6 +451,26 @@ pub fn orchestrator_model(project: &Project, manifest: Option<&AgentManifest>) -
         .get(&kind)
         .and_then(|r| r.model.clone())
         .or_else(|| manifest.and_then(|m| m.runners.get(&kind)).and_then(|r| r.model.clone()))
+}
+
+/// The reasoning effort the orchestrator launches with: the project's
+/// `runners.<kind>.reasoning_effort`, else `agents/orchestrator/agent.yaml`'s
+/// `runners.<kind>.reasoning_effort`, where `<kind>` is the kind of the runner
+/// `orchestrator.runner` names. `None` when neither sets one.
+pub fn orchestrator_reasoning_effort(
+    project: &Project,
+    manifest: Option<&AgentManifest>,
+) -> Option<ReasoningEffort> {
+    let kind = RunnerKind::detect(project.runner(&project.orchestrator.runner)?);
+    project
+        .runners
+        .get(&kind)
+        .and_then(|r| r.reasoning_effort)
+        .or_else(|| {
+            manifest
+                .and_then(|m| m.runners.get(&kind))
+                .and_then(|r| r.reasoning_effort)
+        })
 }
 
 #[cfg(test)]

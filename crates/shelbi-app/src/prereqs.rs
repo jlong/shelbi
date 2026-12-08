@@ -169,7 +169,14 @@ impl Tool {
             Tool::Git => &[Binary::Git],
             Tool::Homebrew => &[Binary::Brew],
             Tool::GithubCli => &[Binary::Gh],
-            Tool::Agent => &[Binary::Claude, Binary::Codex, Binary::OpenCode],
+            Tool::Agent => &[
+                Binary::Claude,
+                Binary::Codex,
+                Binary::OpenCode,
+                Binary::Grok,
+                Binary::Antigravity,
+                Binary::Pi,
+            ],
         }
     }
 
@@ -198,7 +205,8 @@ impl Tool {
     pub fn locate_body(self) -> String {
         match self {
             Tool::Agent => {
-                "Choose the claude, codex or opencode executable. Shelbi remembers this location.".to_string()
+                "Choose the claude, codex, opencode, grok, agy or pi executable. Shelbi remembers this location."
+                    .to_string()
             }
             tool => format!(
                 "Choose the {} executable. Shelbi remembers this location.",
@@ -283,6 +291,9 @@ pub enum Binary {
     Claude,
     Codex,
     OpenCode,
+    Grok,
+    Antigravity,
+    Pi,
 }
 
 impl Binary {
@@ -295,6 +306,9 @@ impl Binary {
             Binary::Claude => "claude",
             Binary::Codex => "codex",
             Binary::OpenCode => "opencode",
+            Binary::Grok => "grok",
+            Binary::Antigravity => "agy",
+            Binary::Pi => "pi",
         }
     }
 
@@ -307,6 +321,9 @@ impl Binary {
             Binary::Claude => "Claude Code",
             Binary::Codex => "Codex",
             Binary::OpenCode => "OpenCode",
+            Binary::Grok => "Grok",
+            Binary::Antigravity => "Antigravity",
+            Binary::Pi => "Pi",
         }
     }
 }
@@ -751,6 +768,12 @@ pub fn validate_located(
                 Binary::OpenCode
             } else if name.contains("codex") {
                 Binary::Codex
+            } else if name.contains("grok") {
+                Binary::Grok
+            } else if name == "agy" || name.starts_with("agy-") || name.contains("antigravity") {
+                Binary::Antigravity
+            } else if name == "pi" || name.starts_with("pi-") {
+                Binary::Pi
             } else {
                 Binary::Claude
             }

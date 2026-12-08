@@ -562,19 +562,37 @@ pub const OPENCODE_CLI_CONFIG_CONTENT: &str = r#"{"terminal":{"title":false},"hi
 
 /// Return a copy of `spec` that denies file edits, for an agent whose
 /// settings deny Claude's edit tools (the review agent's no-edit posture).
-/// Claude enforces that deny from the agent's `settings.json` itself, so this
-/// only changes an OpenCode runner, whose launch then appends an `edit` deny
-/// rule (see [`opencode_permission_rules`]). Idempotent.
+/// Claude enforces that deny from the agent's `settings.json` itself; OpenCode
+/// appends an `edit` deny rule (see [`opencode_permission_rules`]), and Pi
+/// excludes its built-in `edit,write` tools. Idempotent.
 pub fn with_edits_denied(spec: &AgentRunnerSpec, deny: bool) -> AgentRunnerSpec {
-    if !deny
-        || !RunnerAdapter::for_spec(spec).is_opencode()
-        || spec.flags.iter().any(|f| f == OPENCODE_DENY_EDITS_FLAG)
-    {
+    if !deny {
         return spec.clone();
     }
-    let mut out = spec.clone();
-    out.flags.push(OPENCODE_DENY_EDITS_FLAG.into());
-    out
+    let adapter = RunnerAdapter::for_spec(spec);
+    if adapter.is_opencode() {
+        if spec.flags.iter().any(|f| f == OPENCODE_DENY_EDITS_FLAG) {
+            return spec.clone();
+        }
+        let mut out = spec.clone();
+        out.flags.push(OPENCODE_DENY_EDITS_FLAG.into());
+        return out;
+    }
+    if adapter.is_pi() {
+        if spec.flags.iter().any(|f| {
+            f == "--exclude-tools"
+                || f.starts_with("--exclude-tools=")
+                || f == "-xt"
+                || f.starts_with("-xt=")
+        }) {
+            return spec.clone();
+        }
+        let mut out = spec.clone();
+        out.flags.push("--exclude-tools".into());
+        out.flags.push("edit,write".into());
+        return out;
+    }
+    spec.clone()
 }
 
 /// The value of the last `--flag value` / `--flag=value` among `names`.
@@ -685,6 +703,21 @@ impl RunnerAdapter {
         self.kind == RunnerKind::OpenCode
     }
 
+    /// Whether this runner is Grok.
+    pub fn is_grok(self) -> bool {
+        self.kind == RunnerKind::Grok
+    }
+
+    /// Whether this runner is Antigravity (`agy`).
+    pub fn is_antigravity(self) -> bool {
+        self.kind == RunnerKind::Antigravity
+    }
+
+    /// Whether this runner is Pi (`pi`).
+    pub fn is_pi(self) -> bool {
+        self.kind == RunnerKind::Pi
+    }
+
     /// The per-contract transport tiers Shelbi has with this runner.
     pub fn capabilities(self) -> CapabilityLadder {
         self.kind.capabilities()
@@ -693,7 +726,9 @@ impl RunnerAdapter {
     /// How a resumed workspace on this runner recovers its prior context.
     pub fn resume_strategy(self) -> ResumeStrategy {
         match self.kind {
-            RunnerKind::Claude => ResumeStrategy::Transcript,
+            RunnerKind::Claude | RunnerKind::Grok | RunnerKind::Antigravity | RunnerKind::Pi => {
+                ResumeStrategy::Transcript
+            }
             RunnerKind::OpenCode => ResumeStrategy::NamedSession,
             RunnerKind::Codex => ResumeStrategy::NativeThread,
             RunnerKind::Generic => ResumeStrategy::ColdBanner,
@@ -705,7 +740,11 @@ impl RunnerAdapter {
     pub fn message_channel(self) -> MessageChannel {
         match self.kind {
             RunnerKind::Claude | RunnerKind::OpenCode => MessageChannel::Hooks,
-            RunnerKind::Codex | RunnerKind::Generic => MessageChannel::Polling,
+            RunnerKind::Codex
+            | RunnerKind::Grok
+            | RunnerKind::Antigravity
+            | RunnerKind::Pi
+            | RunnerKind::Generic => MessageChannel::Polling,
         }
     }
 
@@ -735,7 +774,11 @@ impl RunnerAdapter {
                 OrchestratorPluginInjection::CodexNativeSkillRoot
             }
             RunnerKind::Codex => OrchestratorPluginInjection::CodexDeveloperInstructions,
-            RunnerKind::OpenCode | RunnerKind::Generic => OrchestratorPluginInjection::None,
+            RunnerKind::OpenCode
+            | RunnerKind::Grok
+            | RunnerKind::Antigravity
+            | RunnerKind::Pi
+            | RunnerKind::Generic => OrchestratorPluginInjection::None,
         }
     }
 
@@ -780,48 +823,116 @@ impl RunnerAdapter {
             out.flags.push(mode.into());
             return out;
         }
-        // `None` (nothing configured) and `Some("default")` (claude's own
+        // `None` (nothing configured) and `Some("default")` (the runner's own
         // baseline) both mean "pass no flag" — the agent runs under the user's
-        // `permissions.defaultMode`. A flag is appended only for claude and only
-        // for a concrete, non-default mode.
+        // default settings.
         let mode = match mode {
             Some(m) if m != "default" => m,
             _ => return spec.clone(),
         };
-        if !self.is_claude() {
-            return spec.clone();
+        match self.kind {
+            RunnerKind::Claude | RunnerKind::Grok => {
+                if spec
+                    .flags
+                    .iter()
+                    .any(|f| f == "--permission-mode" || f.starts_with("--permission-mode="))
+                {
+                    return spec.clone();
+                }
+                let mut out = spec.clone();
+                out.flags.push("--permission-mode".into());
+                out.flags.push(mode.into());
+                out
+            }
+            RunnerKind::Antigravity => {
+                if spec.flags.iter().any(|f| {
+                    f == "--mode"
+                        || f.starts_with("--mode=")
+                        || f == "--dangerously-skip-permissions"
+                }) {
+                    return spec.clone();
+                }
+                let mut out = spec.clone();
+                match mode.trim() {
+                    "plan" => {
+                        out.flags.push("--mode".into());
+                        out.flags.push("plan".into());
+                    }
+                    "auto" => {
+                        out.flags.push("--mode".into());
+                        out.flags.push("auto".into());
+                    }
+                    "acceptEdits" | "acceptedits" | "auto-edit" => {
+                        out.flags.push("--mode".into());
+                        out.flags.push("accept-edits".into());
+                    }
+                    "bypassPermissions" | "bypass" | "full-access" | "full" => {
+                        out.flags.push("--dangerously-skip-permissions".into());
+                    }
+                    _ => return spec.clone(),
+                }
+                out
+            }
+            RunnerKind::Pi => {
+                let mut out = spec.clone();
+                match mode.trim() {
+                    "plan" => {
+                        if spec.flags.iter().any(|f| {
+                            f == "--tools"
+                                || f.starts_with("--tools=")
+                                || f == "-t"
+                                || f.starts_with("-t=")
+                        }) {
+                            return spec.clone();
+                        }
+                        out.flags.push("--tools".into());
+                        out.flags.push("read,grep,find,ls".into());
+                        out
+                    }
+                    "bypassPermissions" | "bypass" | "full-access" | "full" => {
+                        if spec.flags.iter().any(|f| {
+                            f == "--approve"
+                                || f == "-a"
+                                || f == "--no-approve"
+                                || f == "-na"
+                        }) {
+                            return spec.clone();
+                        }
+                        out.flags.push("--approve".into());
+                        out
+                    }
+                    _ => spec.clone(),
+                }
+            }
+            RunnerKind::Codex | RunnerKind::OpenCode | RunnerKind::Generic => spec.clone(),
         }
-        if spec
-            .flags
-            .iter()
-            .any(|f| f == "--permission-mode" || f.starts_with("--permission-mode="))
-        {
-            return spec.clone();
-        }
-        let mut out = spec.clone();
-        out.flags.push("--permission-mode".into());
-        out.flags.push(mode.into());
-        out
     }
 
     /// Return a copy of `spec` with the resolved `model` injected as the
     /// runner's model-selection flag. This is the adapter's job — a `model`
     /// like `claude-opus-4-8` is a *logical* value; the flag that carries it is
-    /// runner-specific (`--model` for Claude and Codex; nothing for a generic
-    /// runner Shelbi can't drive). When the resolved model takes precedence over
-    /// a model already baked into `flags` (the legacy `--model` in `agent_runners`
-    /// form), the stale flag pair is stripped first so the launched line carries
-    /// exactly one model. `None` (nothing resolved) returns the spec unchanged so
-    /// a project still relying on model-in-flags keeps working.
+    /// runner-specific (`--model` for Claude, Codex, Grok, Antigravity, Pi;
+    /// nothing for a generic runner Shelbi can't drive). When the resolved
+    /// model takes precedence over a model already baked into `flags` (the
+    /// legacy `--model` in `agent_runners` form), the stale flag pair is
+    /// stripped first so the launched line carries exactly one model. `None`
+    /// (nothing resolved) returns the spec unchanged so a project still
+    /// relying on model-in-flags keeps working.
     pub fn with_model(self, spec: &AgentRunnerSpec, model: Option<&str>) -> AgentRunnerSpec {
         let Some(model) = model else {
             return spec.clone();
         };
         let flag = match self.kind {
-            // Claude and Codex both select the model with `--model <id>`.
-            // OpenCode's TUI has no model flag, so its `--model` is logical:
-            // [`launch_command`] moves it into `OPENCODE_CONFIG_CONTENT`.
-            RunnerKind::Claude | RunnerKind::Codex | RunnerKind::OpenCode => "--model",
+            // Claude, Codex, Grok, Antigravity (`agy`), and Pi all select the
+            // model with `--model <id>`. OpenCode's TUI has no model flag, so
+            // its `--model` is logical: [`launch_command`] moves it into
+            // `OPENCODE_CONFIG_CONTENT`.
+            RunnerKind::Claude
+            | RunnerKind::Codex
+            | RunnerKind::OpenCode
+            | RunnerKind::Grok
+            | RunnerKind::Antigravity
+            | RunnerKind::Pi => "--model",
             // A generic runner has no model contract Shelbi knows how to drive.
             RunnerKind::Generic => return spec.clone(),
         };
@@ -833,13 +944,14 @@ impl RunnerAdapter {
     }
 
     /// Return a copy of `spec` with the resolved `reasoning_effort` injected as
-    /// the runner's effort knob. Per-adapter mapping: Claude takes `--effort
-    /// <level>` (its `low`/`medium`/`high`/`max` scale lines up 1:1); Codex takes
-    /// a config override `-c model_reasoning_effort="<value>"`, and since Codex's
-    /// top tier is `xhigh` the `Max` level lands there. A generic runner has no
-    /// effort contract, so it's a no-op. `None` returns the spec unchanged.
-    /// Idempotent-ish: if the same effort flag is already present it isn't added
-    /// twice.
+    /// the runner's effort knob. Per-adapter mapping: Claude and Antigravity
+    /// take `--effort <level>` (`low`/`medium`/`high`/`max` line up 1:1); Grok
+    /// takes `--reasoning-effort <level>`; Pi takes `--thinking <level>`; Codex
+    /// takes a config override `-c model_reasoning_effort="<value>"`, and since
+    /// Codex's top tier is `xhigh` the `Max` level lands there. A generic
+    /// runner has no effort contract, so it's a no-op. `None` returns the spec
+    /// unchanged. Idempotent-ish: if the same effort flag is already present it
+    /// isn't added twice.
     pub fn with_reasoning_effort(
         self,
         spec: &AgentRunnerSpec,
@@ -862,8 +974,53 @@ impl RunnerAdapter {
                 out.flags.push(effort.as_str().into());
                 out
             }
+            RunnerKind::Antigravity => {
+                if spec
+                    .flags
+                    .iter()
+                    .any(|f| f == "--effort" || f.starts_with("--effort="))
+                {
+                    return spec.clone();
+                }
+                let mut out = spec.clone();
+                // `agy` errors with `--model <base>-<tier> conflicts with --effort=<tier>`
+                // when both carry an effort suffix. Strip any effort suffix off an
+                // existing `--model` value so the chosen `--effort` always applies cleanly.
+                strip_antigravity_model_effort_suffix(&mut out.flags);
+                out.flags.push("--effort".into());
+                out.flags.push(xhigh_effort_value(effort).into());
+                out
+            }
+            RunnerKind::Grok => {
+                if spec.flags.iter().any(|f| {
+                    f == "--reasoning-effort"
+                        || f.starts_with("--reasoning-effort=")
+                        || f == "--effort"
+                        || f.starts_with("--effort=")
+                }) {
+                    return spec.clone();
+                }
+                let mut out = spec.clone();
+                out.flags.push("--reasoning-effort".into());
+                // `grok` accepts `low|medium|high|xhigh` (rejects `max`).
+                out.flags.push(xhigh_effort_value(effort).into());
+                out
+            }
+            RunnerKind::Pi => {
+                if spec
+                    .flags
+                    .iter()
+                    .any(|f| f == "--thinking" || f.starts_with("--thinking="))
+                {
+                    return spec.clone();
+                }
+                let mut out = spec.clone();
+                out.flags.push("--thinking".into());
+                out.flags.push(effort.as_str().into());
+                out
+            }
             RunnerKind::Codex => {
-                let value = codex_effort_value(effort);
+                let value = xhigh_effort_value(effort);
                 let override_arg = format!("model_reasoning_effort=\"{value}\"");
                 if spec.flags.iter().any(|f| f == &override_arg) {
                     return spec.clone();
@@ -888,21 +1045,26 @@ impl RunnerAdapter {
         }
     }
 
-    /// Return a copy of `spec` with `--continue` appended when this runner is
-    /// `claude` and `resume` is set. See the free [`with_continue`] wrapper
-    /// for the full rationale.
+    /// Return a copy of `spec` with `--continue` appended when this runner
+    /// supports transcript continuation (`claude`, `grok`, `agy`, `pi`) and
+    /// `resume` is set. See the free [`with_continue`] wrapper for the full
+    /// rationale.
     pub fn with_continue(self, spec: &AgentRunnerSpec, resume: bool) -> AgentRunnerSpec {
         // OpenCode spells it `--continue` too, but there it means the newest
         // session in the directory, which can be the user's own. Its resume
         // names the session instead (`with_opencode_session`).
-        if !resume || !self.is_claude() {
+        if !resume || self.resume_strategy() != ResumeStrategy::Transcript {
             return spec.clone();
         }
-        if spec
-            .flags
-            .iter()
-            .any(|f| f == "--continue" || f == "-c" || f == "--resume")
-        {
+        if spec.flags.iter().any(|f| {
+            matches!(
+                f.as_str(),
+                "--continue" | "-c" | "--resume" | "-r" | "--conversation" | "--session" | "--session-id"
+            ) || f.starts_with("--resume=")
+                || f.starts_with("--conversation=")
+                || f.starts_with("--session=")
+                || f.starts_with("--session-id=")
+        }) {
             return spec.clone();
         }
         let mut out = spec.clone();
@@ -971,15 +1133,37 @@ pub fn with_reasoning_effort(
     RunnerAdapter::for_spec(spec).with_reasoning_effort(spec, effort)
 }
 
-/// Codex's `model_reasoning_effort` accepts `minimal|low|medium|high|xhigh`;
-/// Shelbi's scale tops out at `Max`, which maps onto Codex's highest tier
-/// (`xhigh`). The rest map 1:1.
-fn codex_effort_value(effort: ReasoningEffort) -> &'static str {
+/// Runners whose top effort tier is spelled `xhigh` rather than `max`
+/// (Codex, Grok, and Antigravity). `Low` / `Medium` / `High` map 1:1.
+fn xhigh_effort_value(effort: ReasoningEffort) -> &'static str {
     match effort {
         ReasoningEffort::Low => "low",
         ReasoningEffort::Medium => "medium",
         ReasoningEffort::High => "high",
         ReasoningEffort::Max => "xhigh",
+    }
+}
+
+/// Strip a trailing `-low` / `-medium` / `-high` / `-xhigh` / `-max` effort
+/// suffix from any `--model` / `-m` value in `flags` so `agy --model <base>
+/// --effort <tier>` never fails with a conflicting-effort error.
+fn strip_antigravity_model_effort_suffix(flags: &mut [String]) {
+    let mut i = 0;
+    while i < flags.len() {
+        if (flags[i] == "--model" || flags[i] == "-m") && i + 1 < flags.len() {
+            let stripped = shelbi_core::split_antigravity_effort_suffix(&flags[i + 1]).0.to_string();
+            flags[i + 1] = stripped;
+            i += 2;
+            continue;
+        }
+        if let Some(val) = flags[i].strip_prefix("--model=") {
+            let base = shelbi_core::split_antigravity_effort_suffix(val).0;
+            flags[i] = format!("--model={base}");
+        } else if let Some(val) = flags[i].strip_prefix("-m=") {
+            let base = shelbi_core::split_antigravity_effort_suffix(val).0;
+            flags[i] = format!("-m={base}");
+        }
+        i += 1;
     }
 }
 
@@ -2322,5 +2506,81 @@ mod tests {
         ]);
         assert!(out.lines().any(|l| l == r#"SHELBI_OPENCODE_USER_CONFIG={"theme":"x"}"#), "{out}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grok_adapter_maps_model_effort_permissions_and_continue() {
+        let spec = runner("grok");
+        let adapter = RunnerAdapter::for_spec(&spec);
+        assert!(adapter.is_grok());
+        assert_eq!(adapter.resume_strategy(), ResumeStrategy::Transcript);
+        assert_eq!(adapter.message_channel(), MessageChannel::Polling);
+
+        let full = with_continue(
+            &with_permission_mode(
+                &with_reasoning_effort(&with_model(&spec, Some("grok-4.7")), Some(ReasoningEffort::High)),
+                Some("auto"),
+            ),
+            true,
+        );
+        assert_eq!(
+            launch_command(&full),
+            "grok --model grok-4.7 --reasoning-effort high --permission-mode auto --continue"
+        );
+        // Grok's top effort tier is `xhigh` (`max` is rejected by the CLI).
+        assert_eq!(
+            with_reasoning_effort(&spec, Some(ReasoningEffort::Max)).flags,
+            vec!["--reasoning-effort", "xhigh"]
+        );
+        // Default permission mode passes no flag.
+        assert_eq!(with_permission_mode(&spec, Some("default")).flags, Vec::<String>::new());
+    }
+
+    #[test]
+    fn antigravity_adapter_maps_model_effort_permissions_and_continue() {
+        let spec = runner("/usr/bin/agy");
+        let adapter = RunnerAdapter::for_spec(&spec);
+        assert!(adapter.is_antigravity());
+        assert_eq!(adapter.resume_strategy(), ResumeStrategy::Transcript);
+        assert_eq!(adapter.message_channel(), MessageChannel::Polling);
+
+        // Passing an effort strips any baked-in effort suffix on `--model` so
+        // `agy` never rejects the pair as conflicting, and maps `Max` to `xhigh`.
+        let accept = with_permission_mode(
+            &with_reasoning_effort(&with_model(&spec, Some("gemini-4-neon-medium")), Some(ReasoningEffort::Max)),
+            Some("acceptEdits"),
+        );
+        assert_eq!(
+            accept.flags,
+            vec!["--model", "gemini-4-neon", "--effort", "xhigh", "--mode", "accept-edits"]
+        );
+        let bypass = with_continue(&with_permission_mode(&spec, Some("bypassPermissions")), true);
+        assert_eq!(bypass.flags, vec!["--dangerously-skip-permissions", "--continue"]);
+        assert_eq!(with_permission_mode(&spec, Some("plan")).flags, vec!["--mode", "plan"]);
+        assert_eq!(with_permission_mode(&spec, Some("default")).flags, Vec::<String>::new());
+    }
+
+    #[test]
+    fn pi_adapter_maps_model_effort_permissions_edits_denied_and_continue() {
+        let spec = runner("pi");
+        let adapter = RunnerAdapter::for_spec(&spec);
+        assert!(adapter.is_pi());
+        assert_eq!(adapter.resume_strategy(), ResumeStrategy::Transcript);
+        assert_eq!(adapter.message_channel(), MessageChannel::Polling);
+
+        let plan = with_continue(
+            &with_permission_mode(
+                &with_reasoning_effort(&with_model(&spec, Some("anthropic/claude-opus-5-5")), Some(ReasoningEffort::High)),
+                Some("plan"),
+            ),
+            true,
+        );
+        assert_eq!(
+            plan.flags,
+            vec!["--model", "anthropic/claude-opus-5-5", "--thinking", "high", "--tools", "read,grep,find,ls", "--continue"]
+        );
+        assert_eq!(with_permission_mode(&spec, Some("bypassPermissions")).flags, vec!["--approve"]);
+        assert_eq!(with_edits_denied(&spec, true).flags, vec!["--exclude-tools", "edit,write"]);
+        assert_eq!(with_edits_denied(&with_edits_denied(&spec, true), true).flags, vec!["--exclude-tools", "edit,write"]);
     }
 }

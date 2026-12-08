@@ -64,6 +64,9 @@ fn kind_name(kind: RunnerKind) -> &'static str {
         RunnerKind::Claude => "Claude Code",
         RunnerKind::Codex => "Codex",
         RunnerKind::OpenCode => "OpenCode",
+        RunnerKind::Grok => "Grok",
+        RunnerKind::Antigravity => "Antigravity",
+        RunnerKind::Pi => "Pi",
         RunnerKind::Generic => "generic",
     }
 }
@@ -178,7 +181,8 @@ pub fn set_orchestrator_runner(project: &str, kind: RunnerKind) -> Result<Runner
             .as_mapping_mut()
             .ok_or_else(|| file_err(&path, "`agent_runners` isn't a mapping"))?;
         let mut spec = Mapping::new();
-        spec.insert(Value::from("command"), Value::from(kind.as_str()));
+        let command = kind.default_command().unwrap_or_else(|| kind.as_str());
+        spec.insert(Value::from("command"), Value::from(command));
         runners.insert(Value::from(runner.clone()), Value::Mapping(spec));
     }
     let patched = yaml_edit::patch(&text, &target).map_err(|e| file_err(&path, e))?;
@@ -366,5 +370,16 @@ machines:
         assert_eq!(err, RunnerSetupError::NotDeclared(RunnerKind::Generic));
         assert_eq!(home.text(), before);
         assert!(!runner_declared(&Project::from_yaml_str(&before).unwrap(), RunnerKind::Generic));
+    }
+
+    #[test]
+    fn choosing_antigravity_adds_agy_command() {
+        let home = Home::new(YAML);
+        let done = set_orchestrator_runner(PROJECT, RunnerKind::Antigravity).unwrap();
+        assert!(done.written && done.added);
+        let project = Project::from_yaml_str(&home.text()).unwrap();
+        assert_eq!(project.orchestrator.runner, "antigravity");
+        assert_eq!(project.agent_runners["antigravity"].command, "agy");
+        assert_eq!(orchestrator_runner_kind(&project), RunnerKind::Antigravity);
     }
 }

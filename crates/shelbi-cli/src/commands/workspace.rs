@@ -337,7 +337,10 @@ fn workspace_integration_mode(runner_command: &str) -> IntegrationMode {
         shelbi_core::RunnerKind::Claude
         | shelbi_core::RunnerKind::Codex
         | shelbi_core::RunnerKind::OpenCode => IntegrationMode::Conventional,
-        shelbi_core::RunnerKind::Generic => IntegrationMode::Degraded,
+        shelbi_core::RunnerKind::Grok
+        | shelbi_core::RunnerKind::Antigravity
+        | shelbi_core::RunnerKind::Pi
+        | shelbi_core::RunnerKind::Generic => IntegrationMode::Degraded,
     }
 }
 

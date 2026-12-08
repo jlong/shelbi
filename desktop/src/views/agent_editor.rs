@@ -58,7 +58,7 @@ use super::agent_editor_state::{
     RUNNER_DEFAULT, SHARED_LINK, SHARED_NOTE, SKILLS_EMPTY, SKILLS_EMPTY_HELP, SKILL_DESCRIPTION_PLACEHOLDER,
 };
 use super::agents_state::runner_label;
-use super::harness_picker::{watch_opencode_models, CustomModel};
+use super::harness_picker::{watch_runner_models, CustomModel};
 use super::settings_ui::table::{self, action_label, Body, Cell, Column, Empty, Name, Pill, Row, RowAction, TableEvent, TableState};
 use super::settings_ui::{
     self as ui, callout, card, confirm_dialog, footnote, form_dialog, form_field, row_inline, row_stacked, scrim, section,
@@ -245,7 +245,7 @@ pub struct AgentEditor {
     custom_model: Option<CustomModel>,
     /// Waiting off the UI thread for OpenCode's model list, to redraw the
     /// pickers when it answers.
-    watching_models: bool,
+    watching_models: Option<RunnerKind>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -342,7 +342,7 @@ impl AgentEditor {
             scroll: ScrollHandle::new(),
             reload_on_return: false,
             custom_model: None,
-            watching_models: false,
+            watching_models: None,
             _subscriptions: subscriptions,
         };
         match config {
@@ -1146,8 +1146,8 @@ pub(super) fn markdown_area(
 impl Render for AgentEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        let on_opencode = self.state.as_ref().is_some_and(|s| s.runner() == RunnerKind::OpenCode);
-        watch_opencode_models(on_opencode, |this: &mut Self| &mut this.watching_models, self, cx);
+        let runner = self.state.as_ref().map(|s| s.runner());
+        watch_runner_models(runner, |this: &mut Self| &mut this.watching_models, self, cx);
         self.sync_pickers(cx);
         let body = match self.state.as_ref() {
             None => self.render_loading(&theme).into_any_element(),

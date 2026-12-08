@@ -92,7 +92,7 @@ use shelbi_core::ConfigMode;
 use shelbi_orchestrator::project_create::{self as engine, AddProjectError, ScaffoldReporter, ScaffoldStage};
 use shelbi_state::keymap::{Key, KeyChord, Mods};
 
-use super::harness_picker::{self as pickers, watch_opencode_models, CustomModel, Fields, Handlers, Host, Menu};
+use super::harness_picker::{self as pickers, watch_runner_models, CustomModel, Fields, Handlers, Host, Menu};
 use super::tracker_steps::{self as steps, key_step, FlowHost, FlowUi, CONTENT_TOP, CONTENT_W};
 use super::workflow_editor::error_line;
 use crate::app::{CloseWindow, ShelbiWindow};
@@ -314,7 +314,7 @@ pub struct AddProjectView {
     /// Default model ▸ Custom model…, while it's open.
     custom_model: Option<CustomModel>,
     /// Waiting for OpenCode's model list, to redraw Default model.
-    watching_models: bool,
+    watching_models: Option<shelbi_core::RunnerKind>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -407,7 +407,7 @@ impl AddProjectView {
             menu: None,
             menu_anchor: Default::default(),
             custom_model: None,
-            watching_models: false,
+            watching_models: None,
             flow_ui,
             shown: FlowStep::Chooser,
             _subscriptions: subscriptions,
@@ -847,8 +847,8 @@ impl AddProjectView {
     /// The Agent defaults screen: Default Harness and Default model over a
     /// 620pt column, and why Continue was refused.
     fn defaults(&mut self, window: &Window, theme: &Theme, cx: &mut Context<Self>) -> Div {
-        let on_opencode = self.wizard.picker().runner() == shelbi_core::RunnerKind::OpenCode;
-        watch_opencode_models(on_opencode, |this: &mut Self| &mut this.watching_models, self, cx);
+        let runner = self.wizard.picker().runner();
+        watch_runner_models(Some(runner), |this: &mut Self| &mut this.watching_models, self, cx);
         let p = self.wizard.picker();
         let harnesses = p.harnesses();
         let models = p.models();

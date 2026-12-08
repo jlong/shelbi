@@ -464,9 +464,11 @@ impl Ask for Prompts {
     }
 
     fn model(&mut self, picker: &HarnessPicker) -> Result<Option<String>> {
-        // OpenCode's models come from asking it: a prompt can wait for that.
-        if picker.runner() == shelbi_core::RunnerKind::OpenCode {
-            shelbi_app::opencode_models::wait(shelbi_app::opencode_models::DEADLINE);
+        // Dynamic runners discover their models from their installed CLI: a
+        // prompt can wait for that.
+        let kind = picker.runner();
+        if shelbi_app::runner_models::has_dynamic_catalog(kind) {
+            shelbi_app::runner_models::wait(kind, shelbi_app::runner_models::DEADLINE);
         }
         let options: Vec<Choice<Option<String>>> =
             picker.models().into_iter().map(|m| Choice(m.model, m.label)).collect();

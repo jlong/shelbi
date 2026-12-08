@@ -380,16 +380,29 @@ pub fn default_dialog_signatures(command: &str) -> Vec<DialogSignature> {
         ],
         // OpenCode reports its own permission prompts and questions through
         // the Shelbi plugin (`shelbi:blocked`), so no screen scrape is needed.
-        RunnerKind::Codex | RunnerKind::OpenCode | RunnerKind::Generic => Vec::new(),
+        // Grok, Antigravity, Pi, and unrecognized runners have no Claude modal
+        // scrape signatures.
+        RunnerKind::Codex
+        | RunnerKind::OpenCode
+        | RunnerKind::Grok
+        | RunnerKind::Antigravity
+        | RunnerKind::Pi
+        | RunnerKind::Generic => Vec::new(),
     }
 }
 
 pub fn default_prompt_injection(command: &str) -> PromptInjectionSpec {
     match RunnerKind::from_command(command) {
-        RunnerKind::Claude | RunnerKind::Codex => PromptInjectionSpec::positional_arg(),
+        RunnerKind::Claude | RunnerKind::Codex | RunnerKind::Grok | RunnerKind::Pi => {
+            PromptInjectionSpec::positional_arg()
+        }
         // OpenCode's positional argument is the project directory; its TUI
         // takes the first prompt as `--prompt <text>` and submits it itself.
         RunnerKind::OpenCode => PromptInjectionSpec::flag_value("--prompt"),
+        // Antigravity (`agy`) uses `--prompt` / `-p` for non-interactive print
+        // mode and `--prompt-interactive` / `-i` for an interactive initial
+        // prompt.
+        RunnerKind::Antigravity => PromptInjectionSpec::flag_value("--prompt-interactive"),
         // Among unrecognized runners, `aider` reads its prompt from a file;
         // every other runner gets the stdin default.
         RunnerKind::Generic => {
@@ -1973,6 +1986,9 @@ pub enum RunnerKind {
     Claude,
     Codex,
     OpenCode,
+    Grok,
+    Antigravity,
+    Pi,
     Generic,
 }
 
@@ -1989,6 +2005,9 @@ impl RunnerKind {
             Some("claude") => RunnerKind::Claude,
             Some("codex") => RunnerKind::Codex,
             Some("opencode") => RunnerKind::OpenCode,
+            Some("grok") => RunnerKind::Grok,
+            Some("agy" | "antigravity") => RunnerKind::Antigravity,
+            Some("pi") => RunnerKind::Pi,
             _ => RunnerKind::Generic,
         }
     }
@@ -2009,7 +2028,26 @@ impl RunnerKind {
             RunnerKind::Claude => "claude",
             RunnerKind::Codex => "codex",
             RunnerKind::OpenCode => "opencode",
+            RunnerKind::Grok => "grok",
+            RunnerKind::Antigravity => "antigravity",
+            RunnerKind::Pi => "pi",
             RunnerKind::Generic => "generic",
+        }
+    }
+
+    /// The default CLI executable name for this runner kind, or `None` for
+    /// [`RunnerKind::Generic`] (whose command is user-defined). Differs from
+    /// [`Self::as_str`] when the CLI binary name isn't the canonical runner id
+    /// (Antigravity's binary is `agy`).
+    pub fn default_command(self) -> Option<&'static str> {
+        match self {
+            RunnerKind::Claude => Some("claude"),
+            RunnerKind::Codex => Some("codex"),
+            RunnerKind::OpenCode => Some("opencode"),
+            RunnerKind::Grok => Some("grok"),
+            RunnerKind::Antigravity => Some("agy"),
+            RunnerKind::Pi => Some("pi"),
+            RunnerKind::Generic => None,
         }
     }
 
@@ -2018,8 +2056,10 @@ impl RunnerKind {
     /// scheduler): Claude runs the verified tmux-submission + OSC-hook
     /// `conventional` contract on every axis; Codex matches it except that it
     /// has no verified hook push, so its message delivery falls to `degraded`
-    /// polling; OpenCode's state reads are `degraded` (see its arm); an
-    /// unrecognized runner is `degraded` throughout.
+    /// polling; OpenCode's state reads are `degraded` (see its arm); Grok,
+    /// Antigravity, and Pi use launch-seeded context and `--continue` resume
+    /// with polling for events/messages/state; an unrecognized runner is
+    /// `degraded` throughout.
     pub fn capabilities(self) -> crate::CapabilityLadder {
         use crate::IntegrationMode::{Conventional, Degraded};
         match self {
@@ -2050,6 +2090,13 @@ impl RunnerKind {
                 event_wake: Conventional,
                 state_observation: Degraded,
                 message_delivery: Conventional,
+                resume: Conventional,
+            },
+            RunnerKind::Grok | RunnerKind::Antigravity | RunnerKind::Pi => crate::CapabilityLadder {
+                context_delivery: Conventional,
+                event_wake: Degraded,
+                state_observation: Degraded,
+                message_delivery: Degraded,
                 resume: Conventional,
             },
             RunnerKind::Generic => crate::CapabilityLadder {

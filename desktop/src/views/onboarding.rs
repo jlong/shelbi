@@ -38,7 +38,7 @@ use shelbi_app::view::{OnboardingModel, OnboardingStep};
 
 use super::agent_editor::markdown_area;
 pub use super::harness_picker::Menu;
-use super::harness_picker::{self as pickers, watch_opencode_models, CustomModel, Fields, Handlers, Host};
+use super::harness_picker::{self as pickers, watch_runner_models, CustomModel, Fields, Handlers, Host};
 use super::workflow_editor::error_line;
 use crate::assets::{glyph, glyphs};
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
@@ -78,7 +78,7 @@ pub struct OnboardingView {
     /// Default model ▸ Custom model…, while it's open.
     custom_model: Option<CustomModel>,
     /// Waiting for OpenCode's model list, to redraw Default model.
-    watching_models: bool,
+    watching_models: Option<shelbi_core::RunnerKind>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -109,7 +109,7 @@ impl OnboardingView {
             instructions,
             focus: cx.focus_handle(),
             custom_model: None,
-            watching_models: false,
+            watching_models: None,
             _subscriptions: subscriptions,
         };
         let project = project.to_string();
@@ -253,8 +253,8 @@ impl Render for OnboardingView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let m = self.state.model();
-        let on_opencode = m.step == OnboardingStep::Harness && self.state.runner() == shelbi_core::RunnerKind::OpenCode;
-        watch_opencode_models(on_opencode, |this: &mut Self| &mut this.watching_models, self, cx);
+        let runner = (m.step == OnboardingStep::Harness).then(|| self.state.runner());
+        watch_runner_models(runner, |this: &mut Self| &mut this.watching_models, self, cx);
         let intro = m.step == OnboardingStep::Intro;
         let step = match m.step {
             OnboardingStep::Intro => self.render_intro(&theme, cx).into_any_element(),

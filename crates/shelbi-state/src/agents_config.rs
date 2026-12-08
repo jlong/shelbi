@@ -305,14 +305,22 @@ pub struct RunnerOptions {
 
 /// Every runner kind Shelbi supports, in picker order.
 pub fn runner_options() -> Vec<RunnerOptions> {
-    [RunnerKind::Claude, RunnerKind::Codex, RunnerKind::OpenCode, RunnerKind::Generic]
-        .into_iter()
-        .map(|kind| RunnerOptions {
-            kind,
-            models: shelbi_core::model_suggestions(kind),
-            efforts: shelbi_core::reasoning_efforts(kind),
-        })
-        .collect()
+    [
+        RunnerKind::Claude,
+        RunnerKind::Codex,
+        RunnerKind::OpenCode,
+        RunnerKind::Grok,
+        RunnerKind::Antigravity,
+        RunnerKind::Pi,
+        RunnerKind::Generic,
+    ]
+    .into_iter()
+    .map(|kind| RunnerOptions {
+        kind,
+        models: shelbi_core::model_suggestions(kind),
+        efforts: shelbi_core::reasoning_efforts(kind),
+    })
+    .collect()
 }
 
 /// The placeholder `instructions.md` a new agent starts with (also

@@ -329,6 +329,9 @@ fn with_codex_model(
         runner.flags.push("-c".into());
         runner.flags.push(codex_model_override(&model));
     }
+    if let Some(effort) = shelbi_core::orchestrator_reasoning_effort(project, manifest.as_ref()) {
+        runner = shelbi_agent::with_reasoning_effort(&runner, Some(effort));
+    }
     runner
 }
 

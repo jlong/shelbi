@@ -69,6 +69,9 @@ pub fn runner_label(runner: RunnerKind) -> &'static str {
         RunnerKind::Claude => "Claude Code",
         RunnerKind::Codex => "Codex",
         RunnerKind::OpenCode => "OpenCode",
+        RunnerKind::Grok => "Grok",
+        RunnerKind::Antigravity => "Antigravity",
+        RunnerKind::Pi => "Pi",
         RunnerKind::Generic => "Generic",
     }
 }

@@ -22,7 +22,7 @@ use shelbi_core::{
 
 use crate::session_backend::{backend, KillReason, Liveness, SessionBackend, SessionTarget};
 
-mod opencode;
+pub(crate) mod opencode;
 pub use opencode::{
     LEGACY_OPENCODE_PLUGIN_REL, OPENCODE_CONFIG_REL, OPENCODE_DIR_REL, OPENCODE_INSTRUCTIONS_REL,
     OPENCODE_PLUGIN_ALIVE_REL, OPENCODE_PLUGIN_BEACON_WAIT, OPENCODE_PLUGIN_DIR_REL,
@@ -2652,18 +2652,32 @@ pub fn resolve_workspace_launch(
         shelbi_core::resolve_agent_launch(project, agent, manifest.as_ref(), task_override);
 
     // Concrete launcher for the resolved kind, drawn from the project fleet
-    // (top-level `runners:` → legacy `agent_runners` bridge). Graceful
-    // degradation when the resolved kind has no launcher: fall back to the
-    // project baseline so a dispatch onto an under-declared fleet still starts.
+    // (top-level `runners:` → legacy `agent_runners` bridge). For a built-in
+    // runner kind not yet listed in an older project YAML (e.g., an agent
+    // switched to Grok, Antigravity, or Pi on a pre-existing project), synthesize
+    // its default command spec so dispatch works without a manual YAML edit.
+    // Only an undeclared `Generic` runner falls back to the project baseline.
     let (base, base_is_resolved_kind) = match project.runner_for_kind(resolved.kind) {
         Some(spec) => (spec.clone(), true),
-        None => (
-            project
-                .default_runner_spec()
-                .cloned()
-                .ok_or_else(|| Error::UnknownRunner(resolved.kind.as_str().to_string()))?,
-            false,
-        ),
+        None => match resolved.kind.default_command() {
+            Some(command) => (
+                shelbi_core::AgentRunnerSpec {
+                    command: command.to_string(),
+                    flags: Vec::new(),
+                    prompt_injection: None,
+                    dialog_signatures: Vec::new(),
+                    integration: None,
+                },
+                true,
+            ),
+            None => (
+                project
+                    .default_runner_spec()
+                    .cloned()
+                    .ok_or_else(|| Error::UnknownRunner(resolved.kind.as_str().to_string()))?,
+                false,
+            ),
+        },
     };
 
     // Only inject the resolved model/effort when the concrete launcher actually
@@ -3321,9 +3335,9 @@ fn deploy_and_spawn(a: SpawnArgs<'_>) -> Result<()> {
     //   missing/incompatible one fails the dispatch naming `shelbi machine
     //   setup`), then launch the session running the `cd_launch` line.
     // An agent whose settings deny Claude's edit tools (the review agent's
-    // no-edit posture) gets the same deny on OpenCode, which never reads
-    // those settings: its launch appends an `edit` deny rule.
-    let deny_edits = opencode
+    // no-edit posture) gets the same deny on OpenCode and Pi, which never read
+    // those settings.
+    let deny_edits = (opencode || shelbi_agent::RunnerAdapter::for_spec(a.runner).is_pi())
         && settings_deny_edits(&render_workspace_settings_preferring_agent(a.project, a.agent)?);
     let runner = shelbi_agent::with_edits_denied(a.runner, deny_edits);
     let runner = with_named_opencode_session(&a.project.name, &a.workspace.name, a.task_id, a.resume, &runner)?;
@@ -4161,6 +4175,9 @@ fn runner_label(command: &str) -> &'static str {
         shelbi_core::RunnerKind::Claude => "Claude",
         shelbi_core::RunnerKind::Codex => "Codex",
         shelbi_core::RunnerKind::OpenCode => "OpenCode",
+        shelbi_core::RunnerKind::Grok => "Grok",
+        shelbi_core::RunnerKind::Antigravity => "Antigravity",
+        shelbi_core::RunnerKind::Pi => "Pi",
         shelbi_core::RunnerKind::Generic => "agent runner",
     }
 }

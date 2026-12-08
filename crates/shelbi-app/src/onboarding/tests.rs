@@ -95,7 +95,10 @@ fn step_two_starts_on_what_the_orchestrator_runs() {
             ("Claude Code", Some("Anthropic"), true),
             ("Codex", Some("OpenAI"), false),
             ("OpenCode", None, false),
-            ("Generic", None, false)
+            ("Grok", Some("xAI"), false),
+            ("Antigravity", Some("Google"), false),
+            ("Pi", None, false),
+            ("Generic", None, false),
         ]
     );
     assert_eq!(model.model_label, RUNNER_DEFAULT);

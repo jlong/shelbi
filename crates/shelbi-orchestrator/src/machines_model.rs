@@ -159,6 +159,9 @@ fn runner_label(spec: &shelbi_core::AgentRunnerSpec) -> String {
         shelbi_core::RunnerKind::Claude => "Claude".to_string(),
         shelbi_core::RunnerKind::Codex => "Codex".to_string(),
         shelbi_core::RunnerKind::OpenCode => "OpenCode".to_string(),
+        shelbi_core::RunnerKind::Grok => "Grok".to_string(),
+        shelbi_core::RunnerKind::Antigravity => "Antigravity".to_string(),
+        shelbi_core::RunnerKind::Pi => "Pi".to_string(),
         shelbi_core::RunnerKind::Generic => std::path::Path::new(&spec.command)
             .file_name()
             .and_then(|s| s.to_str())
