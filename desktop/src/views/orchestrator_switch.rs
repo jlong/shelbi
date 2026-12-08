@@ -35,7 +35,7 @@ use gpui::{
     SharedString, Window,
 };
 use shelbi_app::orchestrator_switch::{self as model, SwitchJob, SwitchState, BODY, HARNESS_LABEL, MODEL_LABEL, TITLE};
-use shelbi_app::source::{ProjectHandle, ProjectLink};
+use shelbi_app::source::{ProjectHandle, ProjectKey, ProjectLink};
 use shelbi_app::view::OrchestratorSwitchModel;
 use shelbi_core::RunnerKind;
 
@@ -125,6 +125,11 @@ impl SwitchPanel {
             .ok();
         })
         .detach();
+    }
+
+    /// The project this panel reads and switches.
+    pub fn project(&self) -> &ProjectKey {
+        self.handle.key()
     }
 
     #[cfg(any(test, feature = "visual-check"))]

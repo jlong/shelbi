@@ -195,3 +195,57 @@ fn a_running_switch_shows_one_spinner_on_the_progress_line(cx: &mut TestAppConte
     assert!(h.cx.debug_bounds("orch-switch-progress-spinner").is_some());
     assert_eq!(h.cx.debug_bounds("orch-switch-go").map(|b| b.size), Some(idle));
 }
+
+/// A window with two project tabs (`switch-orchestrator-wrong-project`): the
+/// chip and panel follow the selected tab. Built for `alpha` (Claude Code),
+/// then the window changes to `beta` (Codex): the panel is `beta`'s, names
+/// `beta`'s runner, and a switch from it reaches `beta` only.
+#[gpui::test]
+fn the_switch_follows_the_selected_tab(cx: &mut TestAppContext) {
+    let home = Home::new("dt-osw-tabs", "alpha", crate::test_env::lock());
+    home.add_project("beta");
+    let yaml = shelbi_state::projects_dir().unwrap().join("beta.yaml");
+    let text = std::fs::read_to_string(&yaml).unwrap().replace("runner: claude", "runner: codex").replace(
+        "agent_runners:\n",
+        "agent_runners:\n  codex:\n    command: codex\n    flags: []\n",
+    );
+    std::fs::write(&yaml, text).unwrap();
+    shelbi_state::mark_orchestrator_onboarded("beta").unwrap();
+    let (mut h, sent) = open(cx, Ok(()));
+    let alpha = panel(&h);
+    assert_eq!(alpha.read_with(&h.cx, |p, _| p.project().clone()), ProjectKey::local("alpha"));
+
+    // A switch needs the feeds, and attaches nothing real.
+    let (hub, _feeds) = crate::feeds::tests::canned_hub();
+    h.cx.update(|_, cx| cx.set_global(hub));
+    let window = h.window.clone();
+    h.cx.update(|win, cx| {
+        window.update(cx, |w, cx| {
+            w.switch_to("beta", win, cx);
+            w.client.set_view(View::Session("orch".into()));
+            w.client.focus_main();
+            w.sync_chat(win, cx);
+        })
+    });
+    h.cx.run_until_parked();
+    h.draw();
+    h.draw();
+    let beta = panel(&h);
+    assert_ne!(beta.entity_id(), alpha.entity_id(), "the second tab builds its own panel");
+    assert_eq!(beta.read_with(&h.cx, |p, _| p.project().clone()), ProjectKey::local("beta"));
+    let chip = beta.read_with(&h.cx, |p, _| p.state().model().chip);
+    assert_eq!(chip.as_deref().map(|c| c.starts_with("Codex")), Some(true), "beta's runner: {chip:?}");
+
+    open_from_menu(&mut h);
+    assert!(beta.read_with(&h.cx, |p, _| p.state().is_open()));
+    h.click_selector("orch-switch-harness");
+    h.click_selector("orch-switch-harness-claude");
+    h.draw();
+    h.click_selector("orch-switch-go");
+    h.draw();
+    h.draw();
+    let sent = sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "one switch");
+    assert_eq!(sent[0].0, ProjectKey::local("beta"), "to the selected tab's project, never alpha");
+    assert_eq!(sent[0].1.runner, RunnerKind::Claude);
+}
