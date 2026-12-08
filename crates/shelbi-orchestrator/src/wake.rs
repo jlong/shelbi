@@ -38,9 +38,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use shelbi_core::{AwarenessMode, Error, IntegrationMode, Project, Result, StatusCategory};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-use tungstenite::{accept, client, Message, WebSocket};
+use tungstenite::protocol::frame::{
+    coding::{Data, OpCode},
+    Frame,
+};
+use tungstenite::{accept, Message, WebSocket};
 
-use crate::codex_rpc::{CodexRpcClient, CodexRpcError, CodexRpcNotification};
+use crate::codex_rpc::{connect_app_server, CodexRpcClient, CodexRpcError, CodexRpcNotification};
 
 /// Agent name used for the orchestrator pane in integration-mode events and
 /// status output. Workspace agents carry their declared workspace name; the
@@ -1458,7 +1462,7 @@ fn run_tui_relay(
     let upstream_stream = UnixStream::connect(upstream_path)
         .map_err(|error| format!("failed to connect relay to app-server: {error}"))?;
     configure_relay_handshake_stream(&upstream_stream)?;
-    let (mut upstream, _) = client("ws://localhost/", upstream_stream)
+    let mut upstream = connect_app_server(upstream_stream)
         .map_err(|error| format!("app-server WebSocket handshake failed: {error}"))?;
     configure_relay_stream(downstream.get_mut())?;
     configure_relay_stream(upstream.get_mut())?;
@@ -1563,12 +1567,12 @@ fn relay_server_message(
                 text.as_str(),
                 pending_resume_ids,
             );
-            tui.send(Message::Text(text))
+            forward_app_server_message(tui, Message::Text(text), Data::Text)
                 .map_err(|error| format!("failed to forward app-server response: {error}"))?;
             Ok((true, ready, unsupported))
         }
         Message::Binary(bytes) => {
-            tui.send(Message::Binary(bytes))
+            forward_app_server_message(tui, Message::Binary(bytes), Data::Binary)
                 .map_err(|error| format!("failed to forward app-server binary frame: {error}"))?;
             Ok((true, false, None))
         }
@@ -1583,6 +1587,30 @@ fn relay_server_message(
             Ok((true, false, None))
         }
     }
+}
+
+fn forward_app_server_message(
+    tui: &mut WebSocket<UnixStream>,
+    message: Message,
+    opcode: Data,
+) -> tungstenite::Result<()> {
+    // Keep forwarded frames within the remote client's default frame limit.
+    const FRAME_SIZE: usize = 16 * 1024 * 1024;
+    if message.len() <= FRAME_SIZE {
+        return tui.send(message);
+    }
+
+    let payload = message.into_data();
+    for start in (0..payload.len()).step_by(FRAME_SIZE) {
+        let end = (start + FRAME_SIZE).min(payload.len());
+        let opcode = if start == 0 { opcode } else { Data::Continue };
+        tui.send(Message::Frame(Frame::message(
+            payload.slice(start..end),
+            OpCode::Data(opcode),
+            end == payload.len(),
+        )))?;
+    }
+    Ok(())
 }
 
 fn relay_read(socket: &mut WebSocket<UnixStream>) -> std::result::Result<Option<Message>, String> {
@@ -4262,7 +4290,10 @@ mod tests {
                 .send(Message::Text(
                     json!({
                         "id": request["id"],
-                        "result": {"thread": {"id": "thread-owned"}}
+                        "result": {"thread": {
+                            "id": "thread-owned",
+                            "turns": ["a".repeat(17 * 1024 * 1024)]
+                        }}
                     })
                     .to_string()
                     .into(),
@@ -4274,7 +4305,7 @@ mod tests {
         let relay =
             TuiRelay::start(relay_path.clone(), upstream_path, "thread-owned".into()).unwrap();
         let stream = UnixStream::connect(relay_path).unwrap();
-        let (mut tui, _) = client("ws://localhost/", stream).unwrap();
+        let (mut tui, _) = tungstenite::client("ws://localhost/", stream).unwrap();
         tui.send(Message::Text(
             json!({
                 "method": "thread/resume",
@@ -4306,10 +4337,10 @@ mod tests {
         let Message::Text(response) = response else {
             panic!("expected forwarded resume response");
         };
-        assert_eq!(
-            serde_json::from_str::<Value>(response.as_str()).unwrap()["result"]["thread"]["id"],
-            "thread-owned"
-        );
+        let response: Value = serde_json::from_str(response.as_str()).unwrap();
+        let thread = &response["result"]["thread"];
+        assert_eq!(thread["id"], "thread-owned");
+        assert_eq!(thread["turns"][0].as_str().unwrap().len(), 17 * 1024 * 1024);
         let deadline = Instant::now() + Duration::from_secs(1);
         let mut ready = false;
         while Instant::now() < deadline && !ready {
