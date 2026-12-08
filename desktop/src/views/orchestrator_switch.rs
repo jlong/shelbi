@@ -127,9 +127,16 @@ impl SwitchPanel {
         .detach();
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "visual-check"))]
     pub fn state(&self) -> &SwitchState {
         &self.state
+    }
+
+    /// Hold a switch mid-run (the test runner finishes at once;
+    /// `--visual-figma` draws it).
+    #[cfg(any(test, feature = "visual-check"))]
+    pub fn state_mut(&mut self) -> &mut SwitchState {
+        &mut self.state
     }
 
     /// Open the panel (the chip, the palette), the keyboard on it.
@@ -332,16 +339,9 @@ impl SwitchPanel {
         }
         .role(Role::Button)
         .aria_label(SharedString::from(m.cancel_label.clone()));
-        let switch = if m.busy {
-            style::pending_button(
-                "orch-switch-go",
-                m.switch_label.clone(),
-                spinner::spinner_sized("orch-switch-spinner", theme.primary_label, 16.0),
-                ButtonKind::Primary,
-                ButtonSize::Large,
-                theme,
-            )
-        } else if !m.can_switch {
+        // A running switch can't be pressed (`can_switch` is false), and
+        // shows no spinner of its own: the progress line carries it.
+        let switch = if !m.can_switch {
             style::disabled_button("orch-switch-go", m.switch_label.clone(), ButtonKind::Primary, ButtonSize::Large, theme)
         } else {
             style::button("orch-switch-go", m.switch_label.clone(), ButtonKind::Primary, ButtonSize::Large, false, theme)
@@ -377,7 +377,11 @@ impl SwitchPanel {
                     .items_center()
                     .gap(px(8.0))
                     .text_color(theme.text_loud)
-                    .child(spinner::spinner_sized("orch-switch-progress-spinner", theme.text_loud, 14.0))
+                    .child(
+                        div()
+                            .debug_selector(|| "orch-switch-progress-spinner".into())
+                            .child(spinner::spinner_sized("orch-switch-progress-spinner", theme.text_loud, 14.0)),
+                    )
                     .child(p)
             }))
             .children(m.error.as_deref().map(|e| error_line("orch-switch-error".into(), e, theme).type_style(Type::Small)))

@@ -4807,8 +4807,8 @@ impl ShelbiWindow {
         cx.notify();
     }
 
-    /// The Orchestrator view's switch panel (tests).
-    #[cfg(test)]
+    /// The Orchestrator view's switch panel (tests, `--visual-figma`).
+    #[cfg(any(test, feature = "visual-check"))]
     pub(crate) fn orchestrator_switch(&self) -> Option<Entity<SwitchPanel>> {
         self.orch_switch.clone()
     }

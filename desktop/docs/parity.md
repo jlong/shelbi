@@ -876,7 +876,7 @@ Switch orchestrator provider (`orchestrator-provider-switch`), built by `shelbi_
 | `cancel_label` | the left button: Cancel, or Keep <previous> after a failure (`overlay/orchestrator_switch.rs` `buttons`) | the Cancel button's label (`views/orchestrator_switch.rs` `render_panel`) | not walked: added after it |
 | `switch_label` | the primary button: Switch & reload, or Try again (`overlay/orchestrator_switch.rs` `buttons`) | the primary button's label (`views/orchestrator_switch.rs` `render_panel`) | not walked: added after it |
 | `can_switch` | the primary button enabled (`overlay/orchestrator_switch.rs` `buttons`) | the primary button enabled, else disabled (`views/orchestrator_switch.rs` `render_panel`) | not walked: added after it |
-| `busy` | both buttons and pickers disabled, Esc waits (`overlay/orchestrator_switch.rs` `buttons`, `press`) | Cancel disabled, the primary button pending with a spinner, Esc waits (`views/orchestrator_switch.rs` `render_panel`, `close`) | not walked: added after it |
+| `busy` | both buttons and pickers disabled, Esc waits (`overlay/orchestrator_switch.rs` `buttons`, `press`) | both buttons and pickers disabled (no spinner on Switch & reload: the progress line has it), Esc waits (`views/orchestrator_switch.rs` `render_panel`, `close`) | not walked: added after it |
 
 ### `HarnessOption`
 Built by `shelbi_app::harness_picker::HarnessPicker::harnesses` for the onboarding's Harness and the new-project flow's Default Harness.
