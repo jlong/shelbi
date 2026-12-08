@@ -202,7 +202,10 @@ Shelbi validates that `orchestrator.runner` names an entry in
 is launched as the configured `command` plus `flags`, then receives an
 initial startup prompt containing the rendered orchestrator instructions
 and bootstrap request. OpenCode gets the same startup prompt through its
-`--prompt` flag. Other runners launch exactly as configured. Put any
+`--prompt` flag. Grok and Pi get it as a positional prompt, and Antigravity
+(`agy`) through `--prompt-interactive` (see
+[Grok, Antigravity and Pi](/docs/concepts/grok-antigravity-pi#as-the-orchestrator)).
+Other runners launch exactly as configured. Put any
 required Codex mode flags in `agent_runners.codex.flags`.
 
 ### Event systems
@@ -226,7 +229,8 @@ The orchestrator's instructions teach whichever system is set. The passages
 that differ sit in marked blocks, and each launch keeps only the blocks for the
 current setting (see
 [customizing the prompt](/docs/concepts/orchestrator#customizing-the-prompt-per-project)).
-A runner other than Claude or Codex (OpenCode included) has no v2 delivery path, so on `awareness`
+A runner other than Claude, Codex or OpenCode (Grok, Antigravity, Pi or a
+custom runner) has no v2 delivery path, so on `awareness`
 it keeps the heartbeat instructions and bootstrap while the periodic heartbeat
 stays off. Leave such projects on `heartbeat`.
 
@@ -248,6 +252,7 @@ dialog off the screen instead. Codex has no
 hook channel Shelbi can wire without overwriting user-owned `.codex/`
 configuration, so a Codex worker instead pulls its messages: its startup
 prompt carries a polling contract that tails `.shelbi/messages/<task-id>.log`.
+Grok, Antigravity and Pi workers get the same polling contract.
 The chosen channel (hooks or polling) is recorded per launch in the events log.
 
 `orchestrator.runner` only controls the orchestrator session. It does not
@@ -271,8 +276,8 @@ from this map when no top-level [`runners`](#runners) fleet is declared).
 | `command` | string | yes | — | Executable to invoke (e.g. `claude`, `codex`). |
 | `flags` | list of string | no | `[]` | Extra flags appended to every invocation. |
 | `dialog_signatures` | list of object | no | built-in per-runner set | Blocking-dialog text signatures the poller uses to detect a session frozen on a dialog. When empty, defaults keyed on `command` apply. |
-| `prompt_injection` | `{ kind, flag? }` | no | by executable basename | How Shelbi delivers the per-task initial prompt. `kind` is `positional-arg`, `flag-file` (with `flag`, e.g. `--message-file`), `flag-value` (the prompt text as the flag's value, e.g. `--prompt`), `stdin`, or `paste` (for REPL-only harnesses). When omitted, `claude` and `codex` get a positional prompt, `opencode` gets `--prompt <text>`, `aider` gets `--message-file <prompt-file>`, and anything else reads the prompt on stdin. |
-| `integration` | `claude` \| `codex` \| `opencode` \| `generic` | no | detected from `command` | Pins the runner adapter, overriding the basename detection, so a wrapper executable Shelbi wouldn't recognize can still get the Claude, Codex or OpenCode contract. |
+| `prompt_injection` | `{ kind, flag? }` | no | by executable basename | How Shelbi delivers the per-task initial prompt. `kind` is `positional-arg`, `flag-file` (with `flag`, e.g. `--message-file`), `flag-value` (the prompt text as the flag's value, e.g. `--prompt`), `stdin`, or `paste` (for REPL-only harnesses). When omitted, `claude`, `codex`, `grok` and `pi` get a positional prompt, `opencode` gets `--prompt <text>`, `agy` gets `--prompt-interactive <text>`, `aider` gets `--message-file <prompt-file>`, and anything else reads the prompt on stdin. |
+| `integration` | `claude` \| `codex` \| `opencode` \| `grok` \| `antigravity` \| `pi` \| `generic` | no | detected from `command` | Pins the runner adapter, overriding the basename detection, so a wrapper executable Shelbi wouldn't recognize can still get the Claude, Codex, OpenCode, Grok, Antigravity or Pi contract. |
 
 ```yaml
 agent_runners:

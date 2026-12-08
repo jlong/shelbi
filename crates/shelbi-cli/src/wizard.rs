@@ -60,6 +60,11 @@ pub(crate) enum Runner {
     Codex,
     #[value(name = "opencode")]
     OpenCode,
+    Grok,
+    /// Antigravity, whose executable is `agy`: either name selects it.
+    #[value(name = "antigravity", alias = "agy")]
+    Antigravity,
+    Pi,
 }
 
 impl Runner {
@@ -68,6 +73,9 @@ impl Runner {
             Self::Claude => RunnerKind::Claude,
             Self::Codex => RunnerKind::Codex,
             Self::OpenCode => RunnerKind::OpenCode,
+            Self::Grok => RunnerKind::Grok,
+            Self::Antigravity => RunnerKind::Antigravity,
+            Self::Pi => RunnerKind::Pi,
         }
     }
 }

@@ -286,7 +286,9 @@ in-flight state:
    up, and a stale or wedged one (the duplicate-session case) is torn down
    before the fresh session comes up.
 3. For a **claude** runner the session relaunches with `--continue`, so the worker
-   reloads its prior conversation and picks up mid-thought with full context. An
+   reloads its prior conversation and picks up mid-thought with full context.
+   A **grok**, **agy** or **pi** runner relaunches with `--continue` too (see
+   [Grok, Antigravity and Pi](/docs/concepts/grok-antigravity-pi#launch-and-resume)). An
    **opencode** runner reopens the exact session Shelbi started it on
    (`--session <id>`), never another session in the worktree. Other runners fall
    back to re-injecting the issue prompt. The agent continues by reading its own

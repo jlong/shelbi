@@ -22,9 +22,10 @@ is recorded in `~/.shelbi/events.log` as `status=submitted`, `status=queued`,
 or `status=stuck`; a stuck result also makes the command fail instead of
 silently waiting for a human keypress. A transport failure is also recorded as
 `status=stuck`. Claude and Codex sessions are both verified this way, each with
-its own parser. A custom runner still receives the split text/Enter sequence,
-but Shelbi has no parser for its screen, so the result is `status=unverified`
-(printed as `sent (unverified)`): delivered, with no runner-specific proof.
+its own parser. Grok, Antigravity, Pi and custom runners still receive the
+split text/Enter sequence, but Shelbi has no parser for their screens, so the
+result is `status=unverified` (printed as `sent (unverified)`): delivered, with
+no runner-specific proof.
 Which parser applies follows the project's baseline runner
 (`orchestrator.runner`). A workspace Shelbi launched OpenCode in takes the
 message through Shelbi's plugin instead of the keyboard, so nothing is typed

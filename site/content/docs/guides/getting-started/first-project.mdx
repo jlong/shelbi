@@ -96,8 +96,9 @@ Two offers can follow, both on by default:
 
 ## 2. Agents
 
-Choose the runner and model your project's agents use by default. The installed
-runner is preselected (Claude Code when both Claude Code and Codex are), on the
+Choose the runner and model your project's agents use by default: Claude Code,
+Codex, OpenCode, Grok, Antigravity or Pi. The installed runner is preselected
+(the first of them in that order when more than one is installed), on the
 runner's own default model:
 
 ```text
@@ -112,8 +113,9 @@ Step 2 of 4 · Agents
 ```
 
 The runner becomes the orchestrator's runner, and the shipped agents recommend
-it. Both built-in runner declarations stay in the project config, so you can
-switch later.
+it. Every built-in runner's declaration stays in the project config, so you can
+switch later. For what Shelbi supports on the newer runners, see
+[Grok, Antigravity and Pi](/docs/concepts/grok-antigravity-pi).
 
 ## 3. Issues
 
@@ -239,7 +241,7 @@ path. Without a terminal, or with `shelbi init -y`, a missing runner stops
 setup with an install hint:
 
 ```text
-No supported agent runner was found on PATH. Install and authenticate Claude Code (https://docs.claude.com/en/docs/claude-code) or Codex (npm install -g @openai/codex), then start Shelbi again.
+No supported agent runner was found on PATH. Install and authenticate Claude Code (https://docs.claude.com/en/docs/claude-code), Codex (npm install -g @openai/codex) or OpenCode 2.3 or later (npm install -g @opencode/cli; upgrade an older one with `opencode upgrade`), then start Shelbi again.
 ```
 
 ## Add another project
