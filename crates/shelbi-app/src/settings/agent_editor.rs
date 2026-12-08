@@ -530,16 +530,14 @@ impl AgentEditorState {
         self.agent().model(self.runner())
     }
 
-    /// The efforts the agent's runner takes: Claude's and Codex's whole
-    /// scale; on OpenCode, the ones the model in effect reports a variant
-    /// for (none until the probe answers, or for no model).
+    /// The efforts the agent's runner takes: Claude's, Codex's, and Grok's
+    /// whole scale; on OpenCode, the ones the model in effect reports a variant
+    /// for; on Antigravity and Pi, narrowed to the listed model's supported
+    /// efforts when known.
     pub fn efforts(&self) -> Vec<ReasoningEffort> {
         let runner = self.runner();
-        if runner == RunnerKind::OpenCode {
-            let model = self.model_in_effect().map(|(m, _)| m);
-            return crate::opencode_models::catalog().efforts(model.as_deref());
-        }
-        shelbi_core::reasoning_efforts(runner).to_vec()
+        let model = self.model_in_effect().map(|(m, _)| m);
+        crate::runner_models::efforts(runner, model.as_deref())
     }
 
     /// Whether the Reasoning effort picker shows. It's hidden only on a
@@ -879,15 +877,23 @@ impl AgentEditorState {
             Change::PreferredRunner(r) => c.set_preferred_runner(a, *r),
             Change::Model(m) => {
                 let made = c.set_model(a, runner, m.as_deref());
-                // On OpenCode an effort is the model's variant: a model
-                // that doesn't report it drops it. The project's model, when
-                // it sets one, is the one that runs, so it decides instead.
+                // On runners whose models report per-model effort capabilities
+                // (OpenCode, Antigravity, Pi), switching to a model that
+                // doesn't support the currently selected effort drops it. The
+                // project's model, when set, is the one that runs and decides.
                 match made {
-                    Ok(next) if runner == RunnerKind::OpenCode && self.draft.project_model(runner).is_none() => {
-                        let catalog = crate::opencode_models::catalog();
-                        let keeps = |e| catalog.efforts(m.as_deref()).contains(&e);
+                    Ok(next)
+                        if matches!(
+                            runner,
+                            RunnerKind::OpenCode | RunnerKind::Antigravity | RunnerKind::Pi
+                        ) && self.draft.project_model(runner).is_none() =>
+                    {
+                        let settled = crate::runner_models::catalog_settled(runner);
+                        let allowed = crate::runner_models::efforts(runner, m.as_deref());
                         match next.agent(a).and_then(|agent| agent.reasoning_effort(runner)) {
-                            Some(e) if catalog.settled() && !keeps(e) => next.set_reasoning_effort(a, runner, None),
+                            Some(e) if settled && !allowed.contains(&e) => {
+                                next.set_reasoning_effort(a, runner, None)
+                            }
                             _ => Ok(next),
                         }
                     }

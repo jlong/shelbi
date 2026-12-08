@@ -476,7 +476,12 @@ pub fn check_agent_defaults(
         RunnerKind::Generic => {
             Err(shelbi_state::orchestrator_setup::RunnerSetupError::NotDeclared(RunnerKind::Generic))
         }
-        RunnerKind::Claude | RunnerKind::Codex | RunnerKind::OpenCode => Ok(()),
+        RunnerKind::Claude
+        | RunnerKind::Codex
+        | RunnerKind::OpenCode
+        | RunnerKind::Grok
+        | RunnerKind::Antigravity
+        | RunnerKind::Pi => Ok(()),
     }
 }
 
@@ -684,11 +689,13 @@ pub fn render_project_yaml(starter: &Starter, config_mode: Option<&str>) -> Resu
     validate_project_name(starter.name)?;
     check_agent_defaults(starter.defaults).map_err(|e| anyhow!(e))?;
     let runner = starter.defaults.runner.as_str();
+    let runner_cmd = starter.defaults.runner.default_command().unwrap_or(runner);
     let work_dir = starter.work_dir.to_string_lossy();
     let mut agent_runners = BTreeMap::new();
     for kind in detect::SUPPORTED_RUNNERS {
-        let command = kind.as_str();
-        agent_runners.insert(command, RunnerYaml { command, flags: vec![] });
+        let key = kind.as_str();
+        let command = kind.default_command().unwrap_or(key);
+        agent_runners.insert(key, RunnerYaml { command, flags: vec![] });
     }
     let doc = ProjectYaml {
         label: starter.display_name,
@@ -707,7 +714,7 @@ pub fn render_project_yaml(starter: &Starter, config_mode: Option<&str>) -> Resu
             .defaults
             .model
             .as_deref()
-            .map(|model| (runner, FleetRunnerYaml { command: runner, model }))
+            .map(|model| (runner, FleetRunnerYaml { command: runner_cmd, model }))
             .into_iter()
             .collect(),
         agent_runners,

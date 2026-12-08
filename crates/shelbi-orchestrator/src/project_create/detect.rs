@@ -246,8 +246,14 @@ impl InstalledRunner {
 }
 
 /// The runners a new project can default to, in preference order.
-pub const SUPPORTED_RUNNERS: [RunnerKind; 3] =
-    [RunnerKind::Claude, RunnerKind::Codex, RunnerKind::OpenCode];
+pub const SUPPORTED_RUNNERS: [RunnerKind; 6] = [
+    RunnerKind::Claude,
+    RunnerKind::Codex,
+    RunnerKind::OpenCode,
+    RunnerKind::Grok,
+    RunnerKind::Antigravity,
+    RunnerKind::Pi,
+];
 
 /// The supported runners installed on this machine (Claude Code first),
 /// probed once per process: each probe runs the runner's `--version` with a
@@ -272,7 +278,7 @@ pub fn installed_runners() -> &'static [InstalledRunner] {
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn runner_version(kind: RunnerKind) -> Option<String> {
-    let command = kind.as_str();
+    let command = kind.default_command().unwrap_or_else(|| kind.as_str());
     let argv = [command, "--version"];
     let output =
         shelbi_ssh::run_with_deadline(&shelbi_core::Host::Local, argv, VERSION_PROBE_TIMEOUT).ok()?;
@@ -297,6 +303,9 @@ pub fn normalize_version(command: &str, line: &str) -> String {
         "claude" => &["claude code ", "claude "],
         "codex" => &["codex-cli ", "codex "],
         "opencode" => &["opencode v", "opencode "],
+        "grok" => &["grok v", "grok "],
+        "agy" | "antigravity" => &["agy v", "agy ", "antigravity v", "antigravity "],
+        "pi" => &["pi v", "pi "],
         _ => &[],
     };
     let lower = trimmed.to_ascii_lowercase();

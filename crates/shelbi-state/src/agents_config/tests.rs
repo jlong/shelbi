@@ -857,16 +857,25 @@ fn picker_options_cover_every_runner() {
     let options = runner_options();
     assert_eq!(
         options.iter().map(|o| o.kind).collect::<Vec<_>>(),
-        vec![RunnerKind::Claude, RunnerKind::Codex, RunnerKind::OpenCode, RunnerKind::Generic]
+        vec![
+            RunnerKind::Claude,
+            RunnerKind::Codex,
+            RunnerKind::OpenCode,
+            RunnerKind::Grok,
+            RunnerKind::Antigravity,
+            RunnerKind::Pi,
+            RunnerKind::Generic,
+        ]
     );
     assert_eq!(options[0].models, &["opus", "sonnet", "haiku"]);
     assert_eq!(options[0].efforts.len(), 4);
-    // OpenCode's model ids depend on the user's providers (the pickers list
-    // what `opencode models` reports), and it takes the whole effort scale,
-    // narrowed in the pickers to the chosen model's variants.
-    assert!(options[2].models.is_empty());
-    assert_eq!(options[2].efforts.len(), 4);
-    assert!(options[3].models.is_empty() && options[3].efforts.is_empty());
+    // OpenCode, Grok, Antigravity, and Pi discover their models dynamically
+    // from their CLIs, and take the full effort scale.
+    for option in &options[2..=5] {
+        assert!(option.models.is_empty(), "{:?}", option.kind);
+        assert_eq!(option.efforts.len(), 4, "{:?}", option.kind);
+    }
+    assert!(options[6].models.is_empty() && options[6].efforts.is_empty());
     for mode in PERMISSION_MODES {
         assert!(shelbi_core::is_known_permission_mode(mode), "{mode}");
     }

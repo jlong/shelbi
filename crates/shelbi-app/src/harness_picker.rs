@@ -30,8 +30,10 @@ pub fn provider(kind: RunnerKind) -> Option<&'static str> {
     match kind {
         RunnerKind::Claude => Some("Anthropic"),
         RunnerKind::Codex => Some("OpenAI"),
-        // OpenCode runs models from any provider the user configured.
-        RunnerKind::OpenCode | RunnerKind::Generic => None,
+        RunnerKind::Grok => Some("xAI"),
+        RunnerKind::Antigravity => Some("Google"),
+        // OpenCode and Pi run models from any provider the user configured.
+        RunnerKind::OpenCode | RunnerKind::Pi | RunnerKind::Generic => None,
     }
 }
 
@@ -54,13 +56,14 @@ pub fn takes_model(kind: RunnerKind) -> bool {
 }
 
 /// The models a picker suggests for `kind`: Claude's and Codex's fixed
-/// aliases, OpenCode's listed models (none while the probe runs or when it
-/// can't answer: a typed name then), a generic runner's none.
+/// aliases, live CLI-discovered models for OpenCode, Grok, Antigravity, and Pi
+/// (none while the probe runs or when it can't answer: a typed name then), a
+/// generic runner's none.
 pub fn suggested_models(kind: RunnerKind) -> Vec<String> {
-    match kind {
-        RunnerKind::OpenCode => crate::opencode_models::catalog().ids(),
-        _ => shelbi_core::model_suggestions(kind).iter().map(|m| m.to_string()).collect(),
+    if crate::runner_models::has_dynamic_catalog(kind) {
+        return crate::runner_models::ids(kind);
     }
+    shelbi_core::model_suggestions(kind).iter().map(|m| m.to_string()).collect()
 }
 
 /// The note under Default model for a runner that takes none.
@@ -191,7 +194,15 @@ mod tests {
         let h = p.harnesses();
         assert_eq!(
             h.iter().map(|h| (h.label.as_str(), h.provider.as_deref())).collect::<Vec<_>>(),
-            [("Claude Code", Some("Anthropic")), ("Codex", Some("OpenAI")), ("OpenCode", None), ("Generic", None)]
+            [
+                ("Claude Code", Some("Anthropic")),
+                ("Codex", Some("OpenAI")),
+                ("OpenCode", None),
+                ("Grok", Some("xAI")),
+                ("Antigravity", Some("Google")),
+                ("Pi", None),
+                ("Generic", None),
+            ]
         );
         assert!(h[0].selected && !h[1].selected);
         let m = p.models();

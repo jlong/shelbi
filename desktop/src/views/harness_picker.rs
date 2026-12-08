@@ -72,22 +72,35 @@ impl CustomModel {
     }
 }
 
-/// While OpenCode's model list is still being read (`on_opencode`, and the
-/// probe hasn't answered), wait for it off the UI thread and redraw the
-/// view when it does. `watching` (the view's flag, through `flag`) keeps it
-/// to one wait.
-pub fn watch_opencode_models<V: 'static>(on_opencode: bool, flag: fn(&mut V) -> &mut bool, view: &mut V, cx: &mut Context<V>) {
-    if !on_opencode || *flag(view) || shelbi_app::opencode_models::catalog().settled() {
+/// While a dynamic runner's model list (OpenCode, Grok, Antigravity, Pi) is
+/// still being read, wait for it off the UI thread and redraw the view when it
+/// settles. `watching` (the view's slot, through `slot`) keeps it to one wait
+/// per runner kind.
+pub fn watch_runner_models<V: 'static>(
+    runner: Option<RunnerKind>,
+    slot: fn(&mut V) -> &mut Option<RunnerKind>,
+    view: &mut V,
+    cx: &mut Context<V>,
+) {
+    let Some(kind) = runner else {
+        return;
+    };
+    if !shelbi_app::runner_models::has_dynamic_catalog(kind)
+        || *slot(view) == Some(kind)
+        || shelbi_app::runner_models::catalog_settled(kind)
+    {
         return;
     }
-    *flag(view) = true;
+    *slot(view) = Some(kind);
     let wait = cx
         .background_executor()
-        .spawn(async { shelbi_app::opencode_models::wait(shelbi_app::opencode_models::DEADLINE * 2) });
+        .spawn(async move { shelbi_app::runner_models::wait(kind, shelbi_app::runner_models::DEADLINE * 2) });
     cx.spawn(async move |this, cx| {
         wait.await;
         this.update(cx, |view, cx| {
-            *flag(view) = false;
+            if *slot(view) == Some(kind) {
+                *slot(view) = None;
+            }
             cx.notify();
         })
         .ok();

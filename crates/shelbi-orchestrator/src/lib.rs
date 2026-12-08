@@ -716,11 +716,11 @@ pub fn restart_orchestrator(project_name: &str) -> Result<handoff::HandoffOutcom
 }
 
 /// `spec` (the runner `orchestrator.runner` names) with the orchestrator's
-/// model ([`shelbi_core::orchestrator_model`]: the project's
-/// `runners.<kind>.model`, else `agents/orchestrator/agent.yaml`'s) as its
-/// model flag. Nothing set anywhere returns `spec` unchanged, so such a
-/// project launches exactly as before; a custom runner keeps its command and
-/// flags either way.
+/// model ([`shelbi_core::orchestrator_model`]) and reasoning effort
+/// ([`shelbi_core::orchestrator_reasoning_effort`]) injected as the runner's
+/// flags. Nothing set anywhere returns `spec` unchanged, so such a project
+/// launches exactly as before; a custom runner keeps its command and flags
+/// either way.
 pub fn with_orchestrator_model(
     project: &shelbi_core::Project,
     spec: &shelbi_core::AgentRunnerSpec,
@@ -736,7 +736,14 @@ fn orchestrator_spec(
     manifest: Option<&shelbi_core::AgentManifest>,
     spec: &shelbi_core::AgentRunnerSpec,
 ) -> shelbi_core::AgentRunnerSpec {
-    shelbi_agent::with_model(spec, shelbi_core::orchestrator_model(project, manifest).as_deref())
+    let with_model = shelbi_agent::with_model(
+        spec,
+        shelbi_core::orchestrator_model(project, manifest).as_deref(),
+    );
+    shelbi_agent::with_reasoning_effort(
+        &with_model,
+        shelbi_core::orchestrator_reasoning_effort(project, manifest),
+    )
 }
 
 /// Bring the orchestrator's session up unless it is already alive: deploy its
@@ -1264,8 +1271,14 @@ fn launch_with_bootstrap(
             rel = shelbi_agent::shell_escape(ORCH_AGENT_INSTRUCTIONS_REL),
             prompt = shelbi_agent::shell_escape(bootstrap_prompt),
         )
-    } else if adapter.is_codex() {
+    } else if adapter.is_codex() || adapter.is_grok() || adapter.is_pi() {
         codex_standalone_launch(spec, project_name, workdir, bootstrap_prompt)
+    } else if adapter.is_antigravity() {
+        let launch = shelbi_agent::launch_command(spec);
+        format!(
+            "{launch} --prompt-interactive {prompt}",
+            prompt = codex_orchestrator_prompt_arg(project_name, workdir, bootstrap_prompt),
+        )
     } else if adapter.is_opencode() {
         opencode_orchestrator_launch(
             spec,
@@ -1308,6 +1321,7 @@ fn opencode_orchestrator_launch(
     user_config: Option<&str>,
 ) -> String {
     let abs = |rel: &str| workdir.join(rel).to_string_lossy().into_owned();
+    let effort_models = workspace::opencode::effort_models(&Host::Local, spec);
     let layer = shelbi_agent::OpenCodeLayer {
         instructions: vec![
             abs(workspace::OPENCODE_INSTRUCTIONS_REL),
@@ -1319,8 +1333,8 @@ fn opencode_orchestrator_launch(
         } else {
             Vec::new()
         },
+        models: effort_models.listed().to_vec(),
         user_config: user_config.map(str::to_string),
-        ..Default::default()
     };
     let spec = shelbi_agent::with_opencode_session(
         spec,
@@ -1675,6 +1689,52 @@ mod orchestrator_model_tests {
         assert_eq!(out.flags, ["--verbose", "--model", "opus"], "one model flag, the chosen one");
         let plain = p.runner("claude").unwrap().clone();
         assert_eq!(orchestrator_spec(&project("claude"), Some(&m), &plain).flags, ["--model", "opus"]);
+    }
+
+    #[test]
+    fn reasoning_effort_reaches_orchestrator_launch_for_new_harnesses() {
+        let yaml = "\
+repo: /tmp/p
+machines:
+  - { name: local, kind: local, work_dir: /tmp/p }
+orchestrator:
+  runner: grok
+agent_runners:
+  grok:
+    command: grok
+  antigravity:
+    command: agy
+  pi:
+    command: pi
+";
+        let mut p = shelbi_core::Project::from_yaml_str(yaml).unwrap();
+        let m = shelbi_core::AgentManifest::from_yaml_str(
+            "\
+name: orchestrator
+runners:
+  grok:
+    model: grok-4.7
+    reasoning_effort: high
+  antigravity:
+    model: gemini-4-neon-medium
+    reasoning_effort: max
+  pi:
+    model: anthropic/claude-opus-5-5
+    reasoning_effort: high
+",
+        )
+        .unwrap();
+
+        let grok = orchestrator_spec(&p, Some(&m), p.runner("grok").unwrap());
+        assert_eq!(grok.flags, ["--model", "grok-4.7", "--reasoning-effort", "high"]);
+
+        p.orchestrator.runner = "antigravity".into();
+        let agy = orchestrator_spec(&p, Some(&m), p.runner("antigravity").unwrap());
+        assert_eq!(agy.flags, ["--model", "gemini-4-neon", "--effort", "xhigh"]);
+
+        p.orchestrator.runner = "pi".into();
+        let pi = orchestrator_spec(&p, Some(&m), p.runner("pi").unwrap());
+        assert_eq!(pi.flags, ["--model", "anthropic/claude-opus-5-5", "--thinking", "high"]);
     }
 }
 

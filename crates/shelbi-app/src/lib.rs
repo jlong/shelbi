@@ -115,6 +115,7 @@ pub mod reachability;
 pub mod refresh;
 pub mod remote_window;
 pub mod review;
+pub mod runner_models;
 pub mod session;
 pub mod settings;
 pub mod source;

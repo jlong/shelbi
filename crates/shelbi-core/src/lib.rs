@@ -8,6 +8,7 @@ pub mod integration;
 pub mod login_env;
 pub mod model;
 pub mod opencode;
+pub mod runner_models;
 pub mod process_group;
 pub mod placeholders;
 pub mod pool;
@@ -23,7 +24,7 @@ pub mod workspace_names;
 
 pub use agent_manifest::{
     clamp_permission_mode, is_known_permission_mode, model_suggestions, orchestrator_model,
-    permission_mode_rank,
+    orchestrator_reasoning_effort, permission_mode_rank,
     reasoning_efforts, takes_model,
     resolve_agent_launch, AgentManifest, AgentRequires, ReasoningEffort, ResolvedAgentLaunch,
     RunnerManifestConfig, PERMISSION_MODES,
@@ -63,6 +64,10 @@ pub use opencode::{
     opencode_orchestrator_session_title, opencode_session_id, opencode_session_title, opencode_unsupported_message, opencode_version_supported,
     parse_opencode_models, parse_opencode_version, OpenCodeModel, OPENCODE_DISCLOSURE,
     OPENCODE_INSTALL, OPENCODE_MIN_VERSION, OPENCODE_NO_CEILING_NOTE, OPENCODE_UPGRADE,
+};
+pub use runner_models::{
+    parse_antigravity_model_entries, parse_antigravity_models, parse_grok_models, parse_pi_models,
+    split_antigravity_effort_suffix, AntigravityModel, PiModel,
 };
 pub use process_group::signal_process_group;
 pub use releases::{ReleasesConfig, TagGlob};

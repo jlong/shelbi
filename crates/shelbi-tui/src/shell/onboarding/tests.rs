@@ -201,6 +201,12 @@ fn a_generic_harness_disables_default_model() {
     press(&mut page, KeyCode::Right);
     assert_eq!(page.state().runner(), RunnerKind::OpenCode);
     press(&mut page, KeyCode::Right);
+    assert_eq!(page.state().runner(), RunnerKind::Grok);
+    press(&mut page, KeyCode::Right);
+    assert_eq!(page.state().runner(), RunnerKind::Antigravity);
+    press(&mut page, KeyCode::Right);
+    assert_eq!(page.state().runner(), RunnerKind::Pi);
+    press(&mut page, KeyCode::Right);
     assert_eq!(page.state().runner(), RunnerKind::Generic);
     // Model leaves the Tab order.
     press(&mut page, KeyCode::Tab);

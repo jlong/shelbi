@@ -69,7 +69,10 @@ impl SubmitProfile {
             shelbi_core::RunnerKind::Claude => Self::ClaudeUi,
             shelbi_core::RunnerKind::Codex => Self::CodexUi,
             shelbi_core::RunnerKind::OpenCode => Self::OpenCodeInbox,
-            shelbi_core::RunnerKind::Generic => Self::DeliveryOnly,
+            shelbi_core::RunnerKind::Grok
+            | shelbi_core::RunnerKind::Antigravity
+            | shelbi_core::RunnerKind::Pi
+            | shelbi_core::RunnerKind::Generic => Self::DeliveryOnly,
         }
     }
 
