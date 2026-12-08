@@ -1090,14 +1090,17 @@ fn render_row(row: &Row, selected: bool, focused: bool, width: usize) -> ListIte
             ];
             // A skeleton row (state not read yet) carries an empty label rather
             // than a misleading "idle"; the `…` badge carries it.
-            // A label too long for the row (`Weekly limit · resumes 11pm` in a
-            // narrow sidebar) keeps its first clause rather than vanishing.
+            // The name keeps its room: a label too long for what's left
+            // (`Weekly limit · resumes 11pm` in the default sidebar) takes its
+            // longest shorter form that fits (`Resumes 11pm`), then is cut.
             let left_w: usize = left.iter().map(|s| s.content.width()).sum();
-            let label = if left_w + right_label.width() < width {
-                right_label.clone()
-            } else {
-                right_label.split(" · ").next().unwrap_or_default().to_string()
-            };
+            let room = width.saturating_sub(left_w + 1);
+            let label = shelbi_app::view::fit_label(
+                &shelbi_app::view::right_label_steps(right_label),
+                room as f32,
+                |s| s.width() as f32,
+            )
+            .unwrap_or_default();
             let spans = right_align(left, label, Style::default().fg(palette().muted), width);
             ListItem::new(Line::from(spans))
         }
@@ -1719,7 +1722,8 @@ mod tests {
     /// A worker stopped at its weekly limit draws the raised hand, its name
     /// in the same column as every other row (the two-cell glyph takes its
     /// trailing space), and the limit with its reset where the agent would
-    /// be. A sidebar too narrow for the whole label keeps the limit's name.
+    /// be. A sidebar too narrow for the whole label shortens the label, never
+    /// the name.
     #[test]
     fn a_limit_reached_row_draws_the_raised_hand_and_its_reset() {
         let render = |width: u16| {
@@ -1753,10 +1757,33 @@ mod tests {
         let last = (0..buf.area.width).rev().find(|&x| buf[(x, a as u16)].symbol() != " ").unwrap();
         assert!(last < buf.area.width, "{:?}", rows[a]);
 
-        let narrow = dump(&render(26));
+        // At the default sidebar width the name stays whole and the label
+        // gives way: the reset, without the limit's name, still shows.
+        let narrow = dump(&render(shelbi_app::nav::DEFAULT_SIDEBAR_WIDTH));
         let a = row_y(&narrow, "alpha");
-        assert!(narrow[a].contains("Weekly limit"), "row: {:?}", narrow[a]);
-        assert!(!narrow[a].contains("resumes"), "row: {:?}", narrow[a]);
+        assert!(narrow[a].contains("✋") && narrow[a].contains(" alpha "), "row: {:?}", narrow[a]);
+        assert!(narrow[a].trim_end().ends_with("Resumes 11pm"), "row: {:?}", narrow[a]);
+        let roomier = dump(&render(32));
+        let a = row_y(&roomier, "alpha");
+        assert!(roomier[a].trim_end().ends_with("Limit · resumes 11pm"), "row: {:?}", roomier[a]);
+    }
+
+    /// A long workspace name keeps its room at the default sidebar width:
+    /// any long right label (a runner's pause reason too) is cut, never the
+    /// name.
+    #[test]
+    fn a_long_right_label_never_hides_the_name() {
+        let mut model = empty_model();
+        let mut paused = ws("integration-tests", "hub", Some("t-1"), Some("developer"), WorkspaceBadge::Paused);
+        paused.pause_reason = Some("Unexpected provider state".into());
+        let mut limited = ws("release-train", "hub", Some("t-2"), Some("developer"), WorkspaceBadge::LimitReached);
+        limited.pause_reason = Some("Weekly limit · resumes 11pm".into());
+        model.workspaces = vec![paused, limited];
+        let rows = render_rows(&model, 0, shelbi_app::nav::DEFAULT_SIDEBAR_WIDTH, 20);
+        let p = row_y(&rows, "integration-tests");
+        assert!(rows[p].trim_end().ends_with("Unexp…"), "row: {:?}", rows[p]);
+        let l = row_y(&rows, "release-train");
+        assert!(rows[l].trim_end().ends_with("Resumes…"), "a time is never cut, row: {:?}", rows[l]);
     }
 
     /// Single-machine layout: a flat list, no `▾ <machine>` divider, no indent.

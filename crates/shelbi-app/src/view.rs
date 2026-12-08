@@ -1734,6 +1734,68 @@ fn reset_wall_time(reset: &str) -> String {
     reset.split('(').next().unwrap_or(reset).trim().to_string()
 }
 
+/// A workspace row's right label from its longest form to its shortest, for
+/// a client to draw the longest that fits beside the name (which always
+/// keeps its room first; [`fit_label`]). A label of clauses
+/// (`Weekly limit · resumes 11pm`) drops the limit's qualifier
+/// (`Limit · resumes 11pm`), then everything before the reset
+/// (`Resumes 11pm`): the raised hand already says it's a limit, and the
+/// row's tooltip keeps the whole sentence. Any other label is its only
+/// form, and [`fit_label`] cuts it at its end.
+pub fn right_label_steps(label: &str) -> Vec<String> {
+    let mut steps = vec![label.to_string()];
+    let Some((first, rest)) = label.split_once(" · ") else {
+        return steps;
+    };
+    // `Weekly limit` → `Limit`: the qualifier goes before the reset does.
+    if let Some((_, last)) = first.rsplit_once(' ').filter(|(_, last)| last.eq_ignore_ascii_case("limit")) {
+        steps.push(format!("{} · {rest}", capitalize(last)));
+    }
+    steps.push(capitalize(rest));
+    steps.dedup();
+    steps
+}
+
+/// The fewest characters [`fit_label`] keeps of a label it cuts; any fewer
+/// and the label says nothing, so it draws none.
+const FIT_MIN_CHARS: usize = 2;
+
+/// The longest of `steps` (longest first, [`right_label_steps`]) that
+/// `measure` says fits in `width`. When none does, the last cut at its end
+/// to fit with `…`: after a whole word when one fits (a time is never cut
+/// into a different time, `Resumes 1…`), else inside its first word, or
+/// `None` when not even [`FIT_MIN_CHARS`] of it fit. `measure` is the
+/// client's: terminal cells for the TUI, shaped points for the desktop.
+pub fn fit_label(steps: &[String], width: f32, mut measure: impl FnMut(&str) -> f32) -> Option<String> {
+    if let Some(step) = steps.iter().find(|s| measure(s) <= width) {
+        return Some(step.clone());
+    }
+    let last = steps.last()?;
+    let cut = |head: &str| format!("{}…", head.trim_end_matches([' ', '·']));
+    let words: Vec<&str> = last.split(' ').collect();
+    let by_word = (1..words.len()).rev().find_map(|keep| {
+        let head = words[..keep].join(" ");
+        let cut = cut(&head);
+        (cut != "…" && measure(&cut) <= width).then_some(cut)
+    });
+    by_word.or_else(|| {
+        let chars: Vec<char> = words[0].chars().collect();
+        (FIT_MIN_CHARS..chars.len()).rev().find_map(|keep| {
+            let cut = cut(&chars[..keep].iter().collect::<String>());
+            (measure(&cut) <= width).then_some(cut)
+        })
+    })
+}
+
+/// `s` with its first letter in upper case.
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
+
 /// Truncate `s` to `max` chars, marking an elision with `…`.
 pub fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -2273,6 +2335,45 @@ mod tests {
         assert_eq!(limit_pause_label(&unnamed), "Usage limit");
         assert_eq!(limit_pause_sentence(&unnamed), "Stopped at its usage limit.");
         assert_eq!(limit_pause_label(&detail(Some("weekly"), Some("11pm"), true)), "Weekly limit · resumes 11pm");
+    }
+
+    /// A limit's label gives way a clause at a time: its qualifier, then
+    /// everything but the reset. A label of one clause is its only form.
+    #[test]
+    fn a_right_label_shortens_a_clause_at_a_time() {
+        assert_eq!(
+            right_label_steps("Weekly limit · resumes 11pm"),
+            ["Weekly limit · resumes 11pm", "Limit · resumes 11pm", "Resumes 11pm"]
+        );
+        assert_eq!(
+            right_label_steps("Session limit · resets 7:20am"),
+            ["Session limit · resets 7:20am", "Limit · resets 7:20am", "Resets 7:20am"]
+        );
+        // Nothing to drop before the reset but the clause itself.
+        assert_eq!(right_label_steps("Limit · resumes 11pm"), ["Limit · resumes 11pm", "Resumes 11pm"]);
+        assert_eq!(right_label_steps("Weekly limit"), ["Weekly limit"]);
+        assert_eq!(right_label_steps("Developer"), ["Developer"]);
+        assert_eq!(right_label_steps(""), [""]);
+    }
+
+    /// The longest form that fits wins; with none fitting, the shortest is
+    /// cut at its end, and too little room draws nothing.
+    #[test]
+    fn fit_label_takes_the_longest_form_that_fits() {
+        let chars = |s: &str| s.chars().count() as f32;
+        let steps = right_label_steps("Weekly limit · resumes 11pm");
+        assert_eq!(fit_label(&steps, 40.0, chars).as_deref(), Some("Weekly limit · resumes 11pm"));
+        assert_eq!(fit_label(&steps, 20.0, chars).as_deref(), Some("Limit · resumes 11pm"));
+        assert_eq!(fit_label(&steps, 19.0, chars).as_deref(), Some("Resumes 11pm"));
+        assert_eq!(fit_label(&steps, 10.0, chars).as_deref(), Some("Resumes…"), "never `Resumes 1…`");
+        assert_eq!(fit_label(&steps, 7.0, chars).as_deref(), Some("Resume…"));
+        // The cut never ends on its own separator.
+        assert_eq!(fit_label(&["Ab · cdefgh".to_string()], 5.0, chars).as_deref(), Some("Ab…"));
+        let long = right_label_steps("Unexpected provider state");
+        assert_eq!(fit_label(&long, 12.0, chars).as_deref(), Some("Unexpected…"));
+        assert_eq!(fit_label(&long, 3.0, chars).as_deref(), Some("Un…"));
+        assert_eq!(fit_label(&long, 2.0, chars), None, "too little room says nothing");
+        assert_eq!(fit_label(&[], 10.0, chars), None);
     }
 
     #[test]
