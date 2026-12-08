@@ -2,15 +2,15 @@ use super::*;
 
 use std::ffi::OsString;
 
-const PROJECT: &str = "demo";
-const THREAD_ID: &str = "thread-1";
+pub(super) const PROJECT: &str = "demo";
+pub(super) const THREAD_ID: &str = "thread-1";
 
-struct HomeGuard {
+pub(super) struct HomeGuard {
     previous: Option<OsString>,
 }
 
 impl HomeGuard {
-    fn install(root: &Path) -> Self {
+    pub(super) fn install(root: &Path) -> Self {
         let previous = std::env::var_os("SHELBI_HOME");
         std::env::set_var("SHELBI_HOME", root);
         fs::create_dir_all(shelbi_state::project_dir(PROJECT).unwrap()).unwrap();
@@ -89,7 +89,7 @@ fn sleeping_child() -> Child {
         .unwrap()
 }
 
-fn test_bridge(
+pub(super) fn test_bridge(
     root: &Path,
     socket_path: PathBuf,
     rpc: CodexRpcClient,
@@ -117,6 +117,7 @@ fn test_bridge(
             thread: None,
         },
         tui: sleeping_child(),
+        transport: EventTransport::for_user_agent(rpc.user_agent()),
         rpc: Some(rpc),
         thread_id: THREAD_ID.into(),
         developer_instructions: "owned developer instructions".into(),
@@ -139,27 +140,40 @@ fn test_bridge(
     }
 }
 
-fn read_json(socket: &mut WebSocket<UnixStream>) -> Value {
+pub(super) fn read_json(socket: &mut WebSocket<UnixStream>) -> Value {
     let Message::Text(text) = socket.read().unwrap() else {
         panic!("expected JSON text frame");
     };
     serde_json::from_str(text.as_str()).unwrap()
 }
 
-fn send_json(socket: &mut WebSocket<UnixStream>, value: Value) {
+pub(super) fn send_json(socket: &mut WebSocket<UnixStream>, value: Value) {
     socket
         .send(Message::Text(value.to_string().into()))
         .unwrap();
 }
 
+/// The `userAgent` the fake app-server reports: a Codex new enough for the
+/// quiet `additionalContext` transport.
+pub(super) const QUIET_USER_AGENT: &str = "wake-rejection-test/0.174.0 (Mac OS 26.6.2; arm64)";
+/// One too old for it, which selects the inject-and-wake fallback.
+pub(super) const OLD_USER_AGENT: &str = "wake-rejection-test/0.173.2 (Mac OS 26.6.2; arm64)";
+
 fn accept_initialized(listener: &UnixListener) -> WebSocket<UnixStream> {
+    accept_initialized_as(listener, QUIET_USER_AGENT)
+}
+
+pub(super) fn accept_initialized_as(
+    listener: &UnixListener,
+    user_agent: &str,
+) -> WebSocket<UnixStream> {
     let (stream, _) = listener.accept().unwrap();
     let mut socket = accept(stream).unwrap();
     let initialize = read_json(&mut socket);
     assert_eq!(initialize["method"], "initialize");
     send_json(
         &mut socket,
-        json!({"id": initialize["id"], "result": {"userAgent": "wake-rejection-test"}}),
+        json!({"id": initialize["id"], "result": {"userAgent": user_agent}}),
     );
     assert_eq!(read_json(&mut socket), json!({"method": "initialized"}));
     socket
@@ -212,6 +226,8 @@ fn native_first_launch_sends_contextual_prompt_with_stable_message_id() {
             start["params"]["clientUserMessageId"],
             "shelbi-first-launch/demo/thread-1"
         );
+        // A resumed thread may still hold the last batch's sticky context.
+        assert_eq!(start["params"]["additionalContext"], json!({}));
         let prompt = start["params"]["input"][0]["text"].as_str().unwrap();
         assert!(prompt.contains("[SHELBI_FIRST_PROJECT_GREETING]"));
         assert!(prompt.contains("Welcome to demo"));
@@ -672,11 +688,24 @@ fn nonsteerable_rejection_ignores_stale_completion_then_flushes_fifo_after_curso
 }
 
 /// A batch scanned from real `events.log` lines under `mode`.
-fn scanned_batch(mode: AwarenessMode, from: u64, text: &str) -> QueuedBatch {
+pub(super) fn scanned_batch(mode: AwarenessMode, from: u64, text: &str) -> QueuedBatch {
     scan_text_batch_in(mode, PROJECT, from, text, false).expect("whole lines scan")
 }
 
-fn connect_test_rpc(socket_path: &Path) -> CodexRpcClient {
+/// The `[SHELBI_EVENT_BATCH]` block in a turn's `additionalContext`: the value
+/// of its one `untrusted` entry.
+pub(super) fn untrusted_events(context: &Value) -> String {
+    let entries = context.as_object().expect("additionalContext is a map");
+    let untrusted: Vec<&Value> = entries
+        .values()
+        .filter(|entry| entry["kind"] == "untrusted")
+        .collect();
+    assert_eq!(untrusted.len(), 1, "{context}");
+    assert_eq!(untrusted[0]["name"], EVENTS_CONTEXT_NAME);
+    untrusted[0]["value"].as_str().unwrap().to_string()
+}
+
+pub(super) fn connect_test_rpc(socket_path: &Path) -> CodexRpcClient {
     CodexRpcClient::connect(
         socket_path,
         "wake-rejection-test",
@@ -719,10 +748,15 @@ fn v2_urgent_steer_that_races_the_turn_end_retries_once_as_turn_start() {
         assert_eq!(start["method"], "turn/start");
         assert!(start["params"].get("expectedTurnId").is_none());
         assert_eq!(start["params"]["clientUserMessageId"], expected_id);
-        assert!(start["params"]["input"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("check the tap PR"));
+        // The visible input is only the summary; the reminder's own text
+        // travels in the untrusted context entry, as on the steer.
+        assert_eq!(
+            start["params"]["input"],
+            json!([{"type": "text", "text": "Shelbi: 1 reminder"}])
+        );
+        assert_eq!(steer["params"]["additionalContext"], start["params"]["additionalContext"]);
+        let events = untrusted_events(&start["params"]["additionalContext"]);
+        assert!(events.contains("check the tap PR"), "{events}");
         send_json(
             &mut socket,
             json!({"id": start["id"], "result": {"turn": {"id": "reminder-turn"}}}),

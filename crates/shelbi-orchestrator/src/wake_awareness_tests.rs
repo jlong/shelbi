@@ -175,10 +175,15 @@ fn inject_calls_append_a_developer_message_without_a_turn() {
 
     // The urgent retry is a plain start with the same idempotency key.
     let urgent = scan(V2, 7, REMINDER, false);
-    let start = DeliveryCall::start("thread-1", &urgent);
-    assert_eq!(start.method, "turn/start");
-    assert_eq!(start.params["clientUserMessageId"], urgent.message_id);
-    assert!(start.params.get("expectedTurnId").is_none());
+    for transport in [EventTransport::AdditionalContext, EventTransport::InjectAndWake] {
+        let start = DeliveryCall::start(transport, "thread-1", PROJECT, &urgent);
+        assert_eq!(start.method, "turn/start");
+        assert_eq!(start.params["clientUserMessageId"], urgent.message_id);
+        assert!(start.params.get("expectedTurnId").is_none());
+        // It may land on a turn that is still running, where Codex rejects an
+        // empty input, so it carries the one-line wake.
+        assert_eq!(start.params["input"][0]["text"], "Shelbi: 1 reminder");
+    }
 }
 
 #[test]
