@@ -5,7 +5,8 @@
 //! place that asks for a runner and model: the orchestrator onboarding's
 //! "Choose your Orchestrator" (`views/onboarding.rs`, Figma 2709:11068) and
 //! the new-project wizard's "Agent defaults" (`views/add_project.rs`, Figma
-//! 2720:33054). The view that hosts them keeps which menu is open and hands
+//! 2720:33054), and the Orchestrator view's Switch orchestrator panel
+//! (`views/orchestrator_switch.rs`). The view that hosts them keeps which menu is open and hands
 //! in what a choice does.
 
 use gpui::{div, prelude::*, px, AnyElement, ClickEvent, Context, Div, Entity, SharedString, Stateful, Subscription, Window};
@@ -120,6 +121,8 @@ pub enum Menu {
 pub enum Host {
     Onboarding,
     AddProject,
+    /// The Orchestrator view's Switch orchestrator panel.
+    Switch,
 }
 
 impl Host {
@@ -127,6 +130,7 @@ impl Host {
         match self {
             Host::Onboarding => "onboarding-harness",
             Host::AddProject => "add-project-harness",
+            Host::Switch => "orch-switch-harness",
         }
     }
 
@@ -134,6 +138,7 @@ impl Host {
         match self {
             Host::Onboarding => "onboarding-harness-menu",
             Host::AddProject => "add-project-harness-menu",
+            Host::Switch => "orch-switch-harness-menu",
         }
     }
 
@@ -141,6 +146,7 @@ impl Host {
         match self {
             Host::Onboarding => "onboarding-model",
             Host::AddProject => "add-project-model",
+            Host::Switch => "orch-switch-model",
         }
     }
 
@@ -148,6 +154,7 @@ impl Host {
         match self {
             Host::Onboarding => "onboarding-custom-model",
             Host::AddProject => "add-project-custom-model",
+            Host::Switch => "orch-switch-custom-model",
         }
     }
 
@@ -155,6 +162,7 @@ impl Host {
         match self {
             Host::Onboarding => "onboarding-model-menu",
             Host::AddProject => "add-project-model-menu",
+            Host::Switch => "orch-switch-model-menu",
         }
     }
 }

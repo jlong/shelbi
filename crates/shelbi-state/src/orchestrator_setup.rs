@@ -200,6 +200,116 @@ pub fn set_orchestrator_runner(project: &str, kind: RunnerKind) -> Result<Runner
     })
 }
 
+/// The orchestrator's runner and model as they stand on disk, byte for byte,
+/// before [`set_orchestrator_choice`] changed them: what a switch whose new
+/// runner won't start puts back ([`ChoiceSnapshot::restore`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChoiceSnapshot {
+    /// Each file the choice touches and its bytes (`None`: it didn't exist).
+    files: Vec<(PathBuf, Option<Vec<u8>>)>,
+}
+
+impl ChoiceSnapshot {
+    /// Take one of `project`'s orchestrator settings files: the YAML holding
+    /// `orchestrator:` and the orchestrator agent's `agent.yaml`.
+    pub fn take(project: &str) -> Result<ChoiceSnapshot, RunnerSetupError> {
+        let (yaml, _) = orchestrator_yaml(project)?;
+        let manifest = crate::agents_dir(project)
+            .map_err(|e| file_err(Path::new(project), e))?
+            .join(crate::ORCHESTRATOR_AGENT)
+            .join("agent.yaml");
+        let mut files = Vec::new();
+        for path in [yaml, manifest] {
+            let bytes = match fs::read(&path) {
+                Ok(bytes) => Some(bytes),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => return Err(file_err(&path, e)),
+            };
+            files.push((path, bytes));
+        }
+        Ok(ChoiceSnapshot { files })
+    }
+
+    /// Put every file back as it was taken (removing one that didn't exist).
+    /// Each file is written atomically; the first failure stops and is
+    /// returned.
+    pub fn restore(&self) -> Result<(), RunnerSetupError> {
+        for (path, bytes) in &self.files {
+            match bytes {
+                Some(bytes) => crate::atomic_write(path, bytes).map_err(|e| file_err(path, e))?,
+                None => match fs::remove_file(path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
+                    Err(e) => return Err(file_err(path, e)),
+                },
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Make `kind` on `model` (`None`: the runner's default) the orchestrator's,
+/// in the files Settings ▸ Agents and the orchestrator onboarding write:
+/// `orchestrator.runner` points at a runner of `kind`
+/// ([`set_orchestrator_runner`]), and the orchestrator agent's `agent.yaml`
+/// gets `preferred_runner: <kind>` and `runners.<kind>.model`, through the
+/// agent editor's comment-preserving [`AgentsConfig`] save. A model the
+/// launch would already use (the project's `runners.<kind>.model`, else the
+/// agent's) writes nothing, and neither does a runner the orchestrator
+/// already prefers. Returns what the files held before, for
+/// [`ChoiceSnapshot::restore`]; a failure part way restores them itself.
+///
+/// [`AgentsConfig`]: crate::agents_config::AgentsConfig
+pub fn set_orchestrator_choice(
+    project: &str,
+    kind: RunnerKind,
+    model: Option<&str>,
+) -> Result<ChoiceSnapshot, RunnerSetupError> {
+    use crate::agents_config::AgentsConfig;
+
+    let snapshot = ChoiceSnapshot::take(project)?;
+    let agent_err = |e: crate::agents_config::AgentError| {
+        let dir = crate::agents_dir(project).unwrap_or_default().join(crate::ORCHESTRATOR_AGENT);
+        file_err(&dir, e)
+    };
+    let save = || -> Result<(), RunnerSetupError> {
+        set_orchestrator_runner(project, kind)?;
+        let mut config = AgentsConfig::load(project).map_err(agent_err)?;
+        let agent = config
+            .agent(crate::ORCHESTRATOR_AGENT)
+            .ok_or_else(|| file_err(Path::new(project), "this project has no orchestrator agent"))?;
+        let effective = config
+            .project_model(kind)
+            .or_else(|| agent.model(kind))
+            .map(str::to_string);
+        let prefers = agent.preferred_runner();
+        if prefers != Some(kind) {
+            config = config
+                .set_preferred_runner(crate::ORCHESTRATOR_AGENT, Some(kind))
+                .map_err(agent_err)?;
+        }
+        let model = model.map(str::trim).filter(|m| !m.is_empty());
+        if shelbi_core::takes_model(kind) && model.map(str::to_string) != effective {
+            config = config
+                .set_model(crate::ORCHESTRATOR_AGENT, kind, model)
+                .map_err(agent_err)?;
+        }
+        if config.is_dirty() {
+            config.save().map_err(agent_err)?;
+        }
+        Ok(())
+    };
+    match save() {
+        Ok(()) => Ok(snapshot),
+        Err(e) => {
+            if let Err(undo) = snapshot.restore() {
+                tracing::warn!(project, error = %undo, "couldn't put the orchestrator's settings back");
+            }
+            Err(e)
+        }
+    }
+}
+
 /// The file holding `orchestrator:` (the global project YAML, or the
 /// committed shared half of an in-repo project) and, in-repo, the local
 /// half's text (to validate the merged project).
@@ -381,5 +491,62 @@ machines:
         assert_eq!(project.orchestrator.runner, "antigravity");
         assert_eq!(project.agent_runners["antigravity"].command, "agy");
         assert_eq!(orchestrator_runner_kind(&project), RunnerKind::Antigravity);
+    }
+
+    /// The orchestrator agent's files under `home`'s project.
+    fn orchestrator_agent(manifest: &str) -> PathBuf {
+        let dir = crate::agents_dir(PROJECT).unwrap().join(crate::ORCHESTRATOR_AGENT);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("instructions.md"), "# Orchestrator\n").unwrap();
+        let path = dir.join("agent.yaml");
+        fs::write(&path, manifest).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_choice_saves_runner_and_model_and_its_snapshot_puts_them_back() {
+        let home = Home::new(YAML);
+        let manifest = orchestrator_agent("name: orchestrator\n# Which runner.\npreferred_runner: claude\n");
+        let (yaml_before, manifest_before) = (home.text(), fs::read_to_string(&manifest).unwrap());
+
+        let snapshot = set_orchestrator_choice(PROJECT, RunnerKind::Codex, Some(" gpt-5 ")).unwrap();
+        let project = crate::load_project(PROJECT).unwrap();
+        assert_eq!(orchestrator_runner_kind(&project), RunnerKind::Codex);
+        let saved = crate::load_agent_manifest(PROJECT, crate::ORCHESTRATOR_AGENT).unwrap().unwrap();
+        assert_eq!(saved.preferred_runner, Some(RunnerKind::Codex));
+        assert_eq!(shelbi_core::orchestrator_model(&project, Some(&saved)).as_deref(), Some("gpt-5"));
+        assert!(home.text().contains("# Which runner the orchestrator runs on."), "comments kept");
+
+        snapshot.restore().unwrap();
+        assert_eq!(home.text(), yaml_before, "the project YAML byte for byte");
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), manifest_before);
+    }
+
+    #[test]
+    fn a_model_change_on_the_same_runner_touches_only_the_agent() {
+        let home = Home::new(YAML);
+        let manifest = orchestrator_agent("name: orchestrator\npreferred_runner: claude\nrunners:\n  claude:\n    model: opus\n");
+        let yaml_before = home.text();
+        set_orchestrator_choice(PROJECT, RunnerKind::Claude, Some("sonnet")).unwrap();
+        assert_eq!(home.text(), yaml_before);
+        assert!(fs::read_to_string(&manifest).unwrap().contains("model: sonnet"));
+
+        // Back to the runner's default removes the key; the same choice again
+        // writes nothing.
+        set_orchestrator_choice(PROJECT, RunnerKind::Claude, None).unwrap();
+        let text = fs::read_to_string(&manifest).unwrap();
+        assert!(!text.contains("model:"), "{text}");
+        set_orchestrator_choice(PROJECT, RunnerKind::Claude, None).unwrap();
+        assert_eq!(fs::read_to_string(&manifest).unwrap(), text);
+    }
+
+    #[test]
+    fn a_refused_runner_leaves_both_files_alone() {
+        let home = Home::new(YAML);
+        let manifest = orchestrator_agent("name: orchestrator\n");
+        let before = (home.text(), fs::read_to_string(&manifest).unwrap());
+        let err = set_orchestrator_choice(PROJECT, RunnerKind::Generic, None).unwrap_err();
+        assert_eq!(err, RunnerSetupError::NotDeclared(RunnerKind::Generic));
+        assert_eq!((home.text(), fs::read_to_string(&manifest).unwrap()), before);
     }
 }

@@ -127,6 +127,7 @@ pub mod markdown;
 pub mod onboarding;
 pub mod prereqs;
 pub mod orchestrator;
+pub mod orchestrator_switch;
 pub mod overlay;
 pub mod pane_session;
 pub mod pane_split;

@@ -514,6 +514,8 @@ pub fn place(kind: &CommandKind) -> Placement {
         CommandKind::RejectReview { .. } => Placement::GoReview,
         CommandKind::ToggleZen => Placement::View,
         CommandKind::OpenErrorLog => Placement::View,
+        // View ▸ Switch Orchestrator Provider…, beside the error log.
+        CommandKind::SwitchOrchestrator => Placement::View,
         // View ▸ Open in Terminal View, live in a native remote window.
         CommandKind::OpenTerminalView => Placement::View,
         // File ▸ Open Shell and its project and workspace variants.
@@ -789,6 +791,7 @@ fn view_menu(
                 global_shortcut(keymaps, GlobalAction::ZenToggle),
             ),
             slot("action:error-log", "Error Log", None),
+            slot("action:switch-orchestrator", "Switch Orchestrator Provider…", None),
             MenuEntry::Separator,
             // A native remote window's project in the far TUI (`ssh -t`);
             // gray in a window on this machine.
@@ -1358,6 +1361,7 @@ mod tests {
                 "-",
                 "Turn Zen Mode On",
                 "Error Log",
+                "Switch Orchestrator Provider…",
                 "-",
                 "Open in Terminal View",
             ]

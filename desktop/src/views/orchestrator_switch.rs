@@ -1,0 +1,436 @@
+//! Switch orchestrator provider (`orchestrator-provider-switch`): the chip
+//! at the Orchestrator view's top right names what the orchestrator runs
+//! on (`Claude Code · Opus ▾`); a click on it, or the palette's Switch
+//! Orchestrator Provider, opens the panel over the view:
+//!
+//! ```text
+//!                                          [ Claude Code · Opus ▾ ]
+//!   ┌ Switch orchestrator ─────────────────────────────────────┐
+//!   │ Harness   [ Codex  OpenAI                            ▾ ] │
+//!   │ Model     [ GPT-5                                    ▾ ] │
+//!   │ The current orchestrator writes a handoff, then restarts │
+//!   │ on the new provider. Workers keep running.               │
+//!   │ ◌ Starting Codex…                                         │
+//!   │                           [ Cancel ]  [ Switch & reload ] │
+//!   └──────────────────────────────────────────────────────────┘
+//! ```
+//!
+//! [`SwitchState`] (shared with the TUI's dialog, in
+//! `shelbi_app::orchestrator_switch`) holds the choice, the phase and the
+//! words; this view paints its model with the onboarding's Harness and
+//! Model pickers (`harness_picker`) and runs the switch through
+//! [`SwitchRunner`] on the background executor, folding the daemon's phase
+//! lines in as they come. A switch that landed closes the panel and the
+//! window flashes it ([`SwitchEvent::Switched`]); the chat reattaches to
+//! the new session by itself. A failure stays up with the daemon's message
+//! (it put the previous runner back), Keep <previous> and Try again.
+//!
+//! Keys while it's open: Esc closes an open menu, else the panel (not while
+//! a switch runs); Return presses Switch & reload.
+
+use std::sync::Arc;
+
+use gpui::{
+    div, prelude::*, px, App, ClickEvent, Context, Div, EventEmitter, FocusHandle, Focusable, KeyDownEvent, Role,
+    SharedString, Window,
+};
+use shelbi_app::orchestrator_switch::{self as model, SwitchJob, SwitchState, BODY, HARNESS_LABEL, MODEL_LABEL, TITLE};
+use shelbi_app::source::{ProjectHandle, ProjectLink};
+use shelbi_app::view::OrchestratorSwitchModel;
+use shelbi_core::RunnerKind;
+
+pub use super::harness_picker::Menu;
+use super::harness_picker::{self as pickers, watch_runner_models, CustomModel, Fields, Handlers, Host};
+use super::workflow_editor::error_line;
+use crate::elements::spinner;
+use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
+use crate::theme::Theme;
+
+/// The panel's width, inset and corners (New task's dialog's).
+pub const PANEL_W: f32 = 520.0;
+const PADDING: f32 = 32.0;
+const RADIUS: f32 = 12.0;
+/// The chip's inset from the view's top right.
+const CHIP_INSET: f32 = 12.0;
+
+/// Runs a switch through the window's link, handing each phase line the
+/// daemon reports to its progress, blocking: [`model::run`], or a test's.
+pub type SwitchRunner = Arc<dyn Fn(&ProjectLink, &SwitchJob, &mut dyn FnMut(&str)) -> Result<(), String> + Send + Sync>;
+
+/// The [`SwitchRunner`] the panel switches through, as a gpui global when a
+/// test sets one; otherwise the live one.
+#[derive(Clone)]
+pub struct SwitchRunnerGlobal(pub SwitchRunner);
+
+impl gpui::Global for SwitchRunnerGlobal {}
+
+/// What the panel tells the window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SwitchEvent {
+    /// Closed without switching: the keyboard goes back to the chat.
+    Closed,
+    /// The switch landed: the line the window flashes.
+    Switched(String),
+}
+
+/// The chip and, while open, the panel.
+pub struct SwitchPanel {
+    handle: ProjectHandle,
+    state: SwitchState,
+    focus: FocusHandle,
+    menu: Option<Menu>,
+    menu_anchor: style::Anchor,
+    custom_model: Option<CustomModel>,
+    watching_models: Option<RunnerKind>,
+    runner: SwitchRunner,
+}
+
+impl EventEmitter<SwitchEvent> for SwitchPanel {}
+
+impl Focusable for SwitchPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl SwitchPanel {
+    /// The chip for the project `handle` reaches; what it names is read off
+    /// the UI thread.
+    pub fn new(handle: ProjectHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let runner = cx.try_global::<SwitchRunnerGlobal>().map(|g| g.0.clone()).unwrap_or_else(live_runner);
+        let panel = SwitchPanel {
+            state: SwitchState::new(&handle.link.key().name),
+            handle,
+            focus: cx.focus_handle(),
+            menu: None,
+            menu_anchor: Default::default(),
+            custom_model: None,
+            watching_models: None,
+            runner,
+        };
+        panel.read(window, cx);
+        panel
+    }
+
+    /// Read the project's agents again (opening, after a switch).
+    fn read(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self.handle.source.clone();
+        let read = cx.background_executor().spawn(async move { model::load(&*source) });
+        cx.spawn_in(window, async move |this, cx| {
+            let config = read.await;
+            this.update(cx, |this, cx| {
+                this.state.loaded(config);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    #[cfg(test)]
+    pub fn state(&self) -> &SwitchState {
+        &self.state
+    }
+
+    /// Open the panel (the chip, the palette), the keyboard on it.
+    pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.is_open() {
+            self.menu = None;
+            self.custom_model = None;
+            self.state.open();
+            self.read(window, cx);
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Cancel / Keep / Esc: close, unless a switch is running.
+    pub fn close(&mut self, cx: &mut Context<Self>) {
+        if self.state.busy() {
+            return;
+        }
+        self.menu = None;
+        self.custom_model = None;
+        self.state.close();
+        cx.emit(SwitchEvent::Closed);
+        cx.notify();
+    }
+
+    pub fn select_runner(&mut self, kind: RunnerKind, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.custom_model = None;
+        self.state.select_runner(kind);
+        cx.notify();
+    }
+
+    pub fn select_model(&mut self, model: Option<String>, cx: &mut Context<Self>) {
+        self.menu = None;
+        self.custom_model = None;
+        self.state.select_model(model.as_deref());
+        cx.notify();
+    }
+
+    fn open_custom_model(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        if let Some(custom) = &self.custom_model {
+            custom.input().update(cx, |s, cx| s.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        let current = self.state.model_choice().map(str::to_string);
+        self.custom_model = Some(CustomModel::open(
+            current.as_deref(),
+            |this: &mut Self, model, window, cx| {
+                this.select_model(model, cx);
+                window.focus(&this.focus, cx);
+            },
+            window,
+            cx,
+        ));
+        cx.notify();
+    }
+
+    fn toggle_menu(&mut self, menu: Menu, cx: &mut Context<Self>) {
+        self.menu = if self.menu == Some(menu) { None } else { Some(menu) };
+        cx.notify();
+    }
+
+    /// Switch & reload / Try again: run the switch off the UI thread, its
+    /// phases folded in as the daemon reports them.
+    pub fn switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.menu = None;
+        if let Some(custom) = self.custom_model.take() {
+            self.state.select_model(custom.value(cx).as_deref());
+        }
+        let Some(job) = self.state.begin() else {
+            cx.notify();
+            return;
+        };
+        let (tx, rx) = async_channel::unbounded::<String>();
+        let runner = self.runner.clone();
+        let link = self.handle.link.clone();
+        let work = cx.background_executor().spawn(async move {
+            runner(&link, &job, &mut |line| {
+                let _ = tx.send_blocking(line.to_string());
+            })
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            while let Ok(line) = rx.recv().await {
+                if this.update(cx, |this, cx| {
+                    this.state.progress(&line);
+                    cx.notify();
+                })
+                .is_err()
+                {
+                    return;
+                }
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = work.await;
+            this.update_in(cx, |this, window, cx| this.finished(result, window, cx)).ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finished(&mut self, result: Result<(), String>, window: &mut Window, cx: &mut Context<Self>) {
+        let ok = result.is_ok();
+        if let Err(e) = &result {
+            tracing::warn!("orchestrator switch failed: {e}");
+        }
+        let to = model::chip_label(self.state.runner(), self.state.model_choice());
+        self.state.finished(result);
+        // Read what runs now: the new choice, or the previous one put back.
+        self.read(window, cx);
+        if ok {
+            cx.emit(SwitchEvent::Switched(format!("Orchestrator restarted on {to}.")));
+        }
+        cx.notify();
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.is_open() {
+            return;
+        }
+        match ev.keystroke.key.as_str() {
+            "escape" if self.custom_model.take().is_some() => {}
+            "escape" if self.menu.take().is_some() => {}
+            "escape" => self.close(cx),
+            "enter" if self.custom_model.is_none() && self.menu.is_none() => self.switch(window, cx),
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    // -----------------------------------------------------------------------
+    // Drawing
+
+    /// The chip: what runs now, the dropdown chevron.
+    fn render_chip(&self, m: &OrchestratorSwitchModel, theme: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let chip = m.chip.clone()?;
+        let label = SharedString::from(format!("{}: {chip}", model::OPEN_LABEL));
+        Some(
+            div().absolute().top(px(CHIP_INSET)).right(px(CHIP_INSET)).child(
+                style::button_base("orch-switch-chip", ButtonKind::Secondary, ButtonSize::Small, false, theme)
+                    .debug_selector(|| "orch-switch-chip".into())
+                    .role(Role::Button)
+                    .aria_label(label.clone())
+                    .tooltip(style::tooltip(model::OPEN_LABEL))
+                    .gap(px(4.0))
+                    .child(div().debug_selector(|| "orch-switch-chip-label".into()).child(chip))
+                    .child(style::dropdown_slot(ButtonSize::Small, theme.button_icon))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open(window, cx))),
+            ),
+        )
+    }
+
+    fn render_panel(
+        &self,
+        m: &OrchestratorSwitchModel,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let fields = pickers::fields(
+            Fields {
+                host: Host::Switch,
+                harness_label: HARNESS_LABEL,
+                model_label: MODEL_LABEL,
+                help: "",
+                harnesses: &m.harnesses,
+                models: &m.models,
+                model_choice: m.model_label.clone(),
+                loading: m.loading,
+                enabled: !m.loading && !m.busy,
+                model_enabled: m.model_enabled,
+                model_note: m.model_note.clone(),
+                width: PANEL_W - 2.0 * PADDING,
+                ring: (false, false),
+                custom: self.custom_model.as_ref(),
+            },
+            self.menu,
+            &self.menu_anchor,
+            Handlers {
+                select_runner: |this: &mut Self, kind, cx| this.select_runner(kind, cx),
+                select_model: |this: &mut Self, model, cx| this.select_model(model, cx),
+                custom_model: |this: &mut Self, window, cx| this.open_custom_model(window, cx),
+                toggle: |this: &mut Self, menu, cx| this.toggle_menu(menu, cx),
+                close: |this: &mut Self, _| this.menu = None,
+            },
+            theme,
+            window,
+            cx,
+        );
+        let cancel = if m.busy {
+            style::disabled_button("orch-switch-cancel", m.cancel_label.clone(), ButtonKind::Secondary, ButtonSize::Large, theme)
+        } else {
+            style::button("orch-switch-cancel", m.cancel_label.clone(), ButtonKind::Secondary, ButtonSize::Large, false, theme)
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.close(cx)))
+        }
+        .role(Role::Button)
+        .aria_label(SharedString::from(m.cancel_label.clone()));
+        let switch = if m.busy {
+            style::pending_button(
+                "orch-switch-go",
+                m.switch_label.clone(),
+                spinner::spinner_sized("orch-switch-spinner", theme.primary_label, 16.0),
+                ButtonKind::Primary,
+                ButtonSize::Large,
+                theme,
+            )
+        } else if !m.can_switch {
+            style::disabled_button("orch-switch-go", m.switch_label.clone(), ButtonKind::Primary, ButtonSize::Large, theme)
+        } else {
+            style::button("orch-switch-go", m.switch_label.clone(), ButtonKind::Primary, ButtonSize::Large, false, theme)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.switch(window, cx)))
+        }
+        .role(Role::Button)
+        .aria_label(SharedString::from(m.switch_label.clone()))
+        .aria_keyshortcuts("Enter");
+        div()
+            .id("orch-switch-panel")
+            .debug_selector(|| "orch-switch-panel".into())
+            .role(Role::Dialog)
+            .aria_label(TITLE)
+            .flex()
+            .flex_col()
+            .gap(px(20.0))
+            .w(px(PANEL_W))
+            .p(px(PADDING))
+            .rounded(px(RADIUS))
+            .border_1()
+            .border_color(theme.divider)
+            .bg(theme.canvas)
+            .text_color(theme.form_text)
+            .occlude()
+            .child(div().type_style(Type::Title).text_color(theme.text_loud).child(TITLE))
+            .child(fields)
+            .child(div().debug_selector(|| "orch-switch-body".into()).text_color(theme.foreground).child(BODY))
+            .children(m.progress.clone().map(|p| {
+                div()
+                    .debug_selector(|| "orch-switch-progress".into())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .text_color(theme.text_loud)
+                    .child(spinner::spinner_sized("orch-switch-progress-spinner", theme.text_loud, 14.0))
+                    .child(p)
+            }))
+            .children(m.error.as_deref().map(|e| error_line("orch-switch-error".into(), e, theme).type_style(Type::Small)))
+            .child(div().flex_none().h(px(1.0)).w_full().bg(theme.divider))
+            .child(div().flex().flex_row().justify_end().gap(px(12.0)).w_full().child(cancel).child(switch))
+    }
+}
+
+impl Render for SwitchPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A dialog: opaque over a translucent window.
+        let theme = cx.global::<Theme>().opaque();
+        let m = self.state.model();
+        // An open panel waits for a live-catalog runner's model list
+        // (OpenCode, Grok, Antigravity, Pi) and redraws when it settles.
+        let runner = m.open.then(|| self.state.runner());
+        watch_runner_models(runner, |this: &mut Self| &mut this.watching_models, self, cx);
+        let chip = self.render_chip(&m, &theme, cx);
+        let panel = m.open.then(|| self.render_panel(&m, &theme, window, cx));
+        div()
+            .id("orch-switch")
+            .track_focus(&self.focus)
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .font_family("Geist")
+            .type_style(Type::Base)
+            .on_key_down(cx.listener(Self::on_key))
+            .children(chip)
+            .children(panel.map(|panel| {
+                div()
+                    .id("orch-switch-scrim")
+                    .debug_selector(|| "orch-switch-scrim".into())
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(theme.scrim)
+                    .occlude()
+                    .child(panel)
+            }))
+    }
+}
+
+/// The live runner, or in a test that set none, one that never reaches a
+/// daemon.
+fn live_runner() -> SwitchRunner {
+    if cfg!(test) {
+        return Arc::new(|_, _, _| Err("no switch runner in this test".into()));
+    }
+    Arc::new(|link, job, progress| model::run(job, Some(link), progress))
+}

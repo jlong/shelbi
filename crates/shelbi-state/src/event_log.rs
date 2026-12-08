@@ -2569,6 +2569,23 @@ pub fn append_handoff_event(project: &str, outcome: &str, detail: &str) -> Resul
     ))
 }
 
+/// Append `<rfc3339> project=<project> orchestrator-switch result=<result>
+/// from=<runner>[/<model>] to=<runner>[/<model>] detail=<detail>` to
+/// `~/.shelbi/events.log`: a switch of the orchestrator's provider or model
+/// from the app (`begin`, then `ok`, `handoff-refused` or `rolled-back`), so a
+/// switch is diagnosable post hoc beside the handoff lines it causes.
+pub fn append_orchestrator_switch_event(project: &str, result: &str, from: &str, to: &str, detail: &str) -> Result<()> {
+    let ts = Utc::now().to_rfc3339();
+    append_event_line(&format!(
+        "{ts} project={} orchestrator-switch result={} from={} to={} detail={}",
+        sanitize_field(project),
+        sanitize_field(result),
+        sanitize_reason(from),
+        sanitize_reason(to),
+        sanitize_reason(detail),
+    ))
+}
+
 /// Append `<rfc3339> project=<project> handoff outcome=<outcome> stage=launch detail=<detail>`
 /// to `~/.shelbi/events.log`: what an orchestrator *launch* did with the handoff,
 /// the reading half of [`append_handoff_event`]. Emitted once per launch (an

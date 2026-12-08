@@ -826,6 +826,9 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
         if state.poll_onboarding() {
             state.dirty = true;
         }
+        if state.poll_orchestrator_switch() {
+            state.dirty = true;
+        }
         if state.poll_settings() {
             state.dirty = true;
         }
@@ -4428,6 +4431,12 @@ impl ShellState {
                 self.overlay = None;
                 self.client.focus_main();
             }
+            // The chat under it reattaches to the new session by itself.
+            OverlayEvent::OrchestratorSwitched(line) => {
+                self.overlay = None;
+                self.client.focus_main();
+                self.status = Some(line);
+            }
             OverlayEvent::FocusSidebar => {
                 self.overlay = None;
                 self.client.focus_sidebar();
@@ -4867,6 +4876,20 @@ impl ShellState {
             && self.sessions.current_target() == Some(&SessionRef::Orchestrator)
     }
 
+    /// Fold in Switch orchestrator provider's read, progress and result:
+    /// a landed switch closes the dialog and says so.
+    fn poll_orchestrator_switch(&mut self) -> bool {
+        let Some(ActiveOverlay::OrchestratorSwitch(dialog)) = self.overlay.as_mut() else {
+            return false;
+        };
+        let (changed, step) = dialog.poll();
+        if let crate::overlay::orchestrator_switch::Step::Switched(line) = step {
+            self.apply_overlay_event(OverlayEvent::OrchestratorSwitched(line));
+            return true;
+        }
+        changed
+    }
+
     /// Fold in the onboarding's finished reads and saves. Launch
     /// Orchestrator's landing starts the orchestrator through the usual
     /// startup (the project counts as set up now, so it launches) and the
@@ -5054,6 +5077,12 @@ impl ShellState {
             // The desktop's guided flow is a dialog; here Settings ▸ Issues
             // connects GitHub or Linear.
             Effect::ConnectTracker { .. } => self.open_settings_at(Some(SettingsPage::Issues)),
+            // Over the Orchestrator view, whose terminal reattaches to the new
+            // session once the switch lands.
+            Effect::SwitchOrchestrator { project } => {
+                self.show(RowTarget::Session(SessionRef::Orchestrator));
+                self.overlay = Some(ActiveOverlay::orchestrator_switch(&project));
+            }
             Effect::Mutate(m @ Mutation::PrioritizeIssue { .. }) => {
                 self.spawn_mutation(m, "reordered", "reorder failed")
             }

@@ -115,6 +115,7 @@ use shelbi_app::launch::shell::{ShellPlace, ShellSpec};
 use crate::views::bootstrap::{self as boot_view, ScreenAction};
 use crate::views::tab_bar::{self, TabBarProps};
 use crate::views::chat::{ChatDeps, ChatEvent, ChatView};
+use crate::views::orchestrator_switch::{SwitchEvent, SwitchPanel};
 use crate::views::onboarding::{OnboardingEvent, OnboardingView};
 #[cfg(test)]
 use shelbi_app::view::OnboardingStep;
@@ -981,6 +982,7 @@ pub enum HostCall {
     SendFeedback,
     NewIssue,
     ConnectTracker,
+    SwitchOrchestrator,
     OpenAbout,
     OpenAcknowledgements,
     OpenAddProject,
@@ -1105,6 +1107,9 @@ impl CommandHost for Vec<HostCall> {
     }
     fn connect_tracker(&mut self) {
         self.push(HostCall::ConnectTracker);
+    }
+    fn switch_orchestrator(&mut self) {
+        self.push(HostCall::SwitchOrchestrator);
     }
     fn open_about(&mut self) {
         self.push(HostCall::OpenAbout);
@@ -1611,6 +1616,9 @@ pub struct ShelbiWindow {
     pending_workflow_filter: Option<String>,
     /// The orchestrator chat, created the first time it is shown.
     chat: Option<Entity<ChatView>>,
+    /// The Orchestrator view's provider chip and Switch orchestrator panel,
+    /// built with the chat.
+    orch_switch: Option<Entity<SwitchPanel>>,
     /// The Orchestrator view's onboarding (`orch-onboarding`), in place of
     /// the chat while the project's orchestrator isn't set up: wanted once
     /// opening the project finds it isn't ([`Self::open_project`]), built
@@ -2476,6 +2484,7 @@ impl ShelbiWindow {
             detail_over: None,
             pending_workflow_filter: None,
             chat: None,
+            orch_switch: None,
             onboarding: None,
             onboarding_wanted: false,
             needs_onboarding: if cfg!(any(test, feature = "visual-check")) {
@@ -4285,6 +4294,7 @@ impl ShelbiWindow {
             HostCall::SendFeedback => self.open_feedback(window, cx),
             HostCall::NewIssue => self.open_new_task(window, cx),
             HostCall::ConnectTracker => self.open_tracker_connect(window, cx),
+            HostCall::SwitchOrchestrator => self.open_orchestrator_switch(window, cx),
             // After this update, so the window's first frame isn't nested in
             // ours (as New Window).
             HostCall::OpenAbout => cx.defer(crate::views::about::show_about),
@@ -4749,7 +4759,58 @@ impl ShelbiWindow {
         self._view_subscriptions.push(sub);
         self.chat = Some(chat.clone());
         self.update_chat_supervisor_status(cx);
+        self.ensure_orchestrator_switch(window, cx);
         chat
+    }
+
+    /// The Orchestrator view's provider chip and its panel, built with the
+    /// chat.
+    fn ensure_orchestrator_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<SwitchPanel> {
+        if let Some(panel) = &self.orch_switch {
+            return panel.clone();
+        }
+        let handle = self.project_handle.clone();
+        let panel = cx.new(|cx| SwitchPanel::new(handle, window, cx));
+        let sub = cx.subscribe_in(&panel, window, |this, _, event: &SwitchEvent, window, cx| {
+            if let SwitchEvent::Switched(line) = event {
+                this.flash(line.clone(), cx);
+            }
+            // The keyboard goes back to the chat (the relaunched session's,
+            // once it reattaches).
+            if let Some(chat) = this.chat.clone() {
+                let handle = gpui::Focusable::focus_handle(chat.read(cx), cx);
+                window.focus(&handle, cx);
+            }
+            cx.notify();
+        });
+        self._view_subscriptions.push(sub);
+        self.orch_switch = Some(panel.clone());
+        panel
+    }
+
+    /// Switch Orchestrator Provider (the palette's; the chip opens it too):
+    /// the Orchestrator view, the panel open over it. It waits while a
+    /// dialog is up.
+    pub(crate) fn open_orchestrator_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
+        if self.overlay.is_some() {
+            self.close_overlay(window, cx);
+        }
+        if !is_chat(self.client.view()) || !matches!(self.route, Route::View) {
+            self.run(CommandKind::ShowView(View::Session("orch".into())), window, cx);
+        }
+        self.ensure_chat(window, cx);
+        let panel = self.ensure_orchestrator_switch(window, cx);
+        panel.update(cx, |p, cx| p.open(window, cx));
+        cx.notify();
+    }
+
+    /// The Orchestrator view's switch panel (tests).
+    #[cfg(test)]
+    pub(crate) fn orchestrator_switch(&self) -> Option<Entity<SwitchPanel>> {
+        self.orch_switch.clone()
     }
 
     /// Hand the chat the supervisor's orchestrator failure, which its
@@ -7735,7 +7796,19 @@ impl ShelbiWindow {
                     View::Jobs | View::Reminders => self.jobs_reminders.clone().map(|v| v.into_any_element()),
                     View::Session(_) if is_chat(view) => match &self.onboarding {
                         Some(onboarding) => Some(onboarding.clone().into_any_element()),
-                        None => self.chat.clone().map(|v| v.into_any_element()),
+                        // The provider chip at the top right, its panel over
+                        // the terminal while open.
+                        None => self.chat.clone().map(|v| {
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_1()
+                                .min_h_0()
+                                .min_w_0()
+                                .child(v)
+                                .children(self.orch_switch.clone())
+                                .into_any_element()
+                        }),
                     },
                     View::Session(_) => self.workspace.clone().map(|w| w.update(cx, |w, cx| w.render_main(cx))),
                 };
@@ -8945,6 +9018,10 @@ mod feedback_tests;
 #[cfg(test)]
 #[path = "app_new_task_tests.rs"]
 mod new_task_tests;
+
+#[cfg(test)]
+#[path = "app_orchestrator_switch_tests.rs"]
+mod orchestrator_switch_tests;
 
 #[cfg(test)]
 #[path = "app_connect_tests.rs"]

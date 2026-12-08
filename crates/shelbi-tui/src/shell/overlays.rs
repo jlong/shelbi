@@ -77,6 +77,8 @@ pub enum OverlayEvent {
     RemoteConnected(shelbi_app::launch::RemoteSession),
     /// Close All Other Projects was confirmed: close these projects.
     CloseOthersConfirmed(Vec<String>),
+    /// Switch orchestrator provider landed: close the dialog and say this.
+    OrchestratorSwitched(String),
 }
 
 /// The overlay currently drawn over the main area, with its runtime state.
@@ -114,6 +116,9 @@ pub enum ActiveOverlay {
     /// New task (the board's `n` and New issue chip, the palette's New
     /// Issue).
     NewTask(Box<overlay::new_task::NewTaskDialog>),
+    /// Switch orchestrator provider (the palette's command), over the
+    /// Orchestrator view.
+    OrchestratorSwitch(Box<overlay::orchestrator_switch::SwitchDialog>),
     /// The launch screen (the palette's "Show Launch Screen"), over the
     /// whole window.
     Launch(Box<crate::launch::LaunchScreen>),
@@ -252,6 +257,11 @@ impl ActiveOverlay {
         ActiveOverlay::NewTask(Box::new(overlay::new_task::NewTaskDialog::new(project, workflows, default_workflow)))
     }
 
+    /// Open Switch orchestrator provider for `project`'s orchestrator.
+    pub fn orchestrator_switch(project: &str) -> Self {
+        ActiveOverlay::OrchestratorSwitch(Box::new(overlay::orchestrator_switch::SwitchDialog::new(project)))
+    }
+
     /// Open Connect to Remote Session, connecting through `remote` and
     /// remembering what connects in `recents`.
     pub fn connect_remote(
@@ -268,6 +278,7 @@ impl ActiveOverlay {
         match self {
             ActiveOverlay::Feedback(dialog) => dialog.paste(text),
             ActiveOverlay::NewTask(dialog) => dialog.paste(text),
+            ActiveOverlay::OrchestratorSwitch(dialog) => dialog.paste(text),
             ActiveOverlay::ConnectRemote(dialog) => dialog.paste(text),
             _ => false,
         }
@@ -356,6 +367,7 @@ impl ActiveOverlay {
             ActiveOverlay::About(about) => about_event(about.handle_key(ev)),
             ActiveOverlay::Feedback(dialog) => feedback_event(dialog.handle_key(ev)),
             ActiveOverlay::NewTask(dialog) => new_task_event(dialog.handle_key(ev)),
+            ActiveOverlay::OrchestratorSwitch(dialog) => switch_event(dialog.handle_key(ev)),
             ActiveOverlay::Launch(screen) => OverlayEvent::Launch(screen.handle_key(ev)),
             ActiveOverlay::ConnectRemote(dialog) => connect_event(dialog.handle_key(ev)),
             ActiveOverlay::TaskDescription { scroll, task, .. } => {
@@ -480,6 +492,9 @@ impl ActiveOverlay {
                 OverlayEvent::Stay
             }
             // Clicks press its buttons, open its pickers and choose their
+            // rows.
+            ActiveOverlay::OrchestratorSwitch(dialog) => switch_event(dialog.handle_mouse(m)),
+            // Clicks press its buttons, open its pickers and choose their
             // rows, and pick a location.
             ActiveOverlay::AddProject { form } => {
                 let step = form.handle_mouse(m);
@@ -521,6 +536,7 @@ impl ActiveOverlay {
             // Centered and as tall as its content (the desktop's dialog).
             ActiveOverlay::Feedback(dialog) => dialog.rect(area),
             ActiveOverlay::NewTask(dialog) => dialog.rect(area),
+            ActiveOverlay::OrchestratorSwitch(dialog) => dialog.rect(area),
             ActiveOverlay::ConnectRemote(dialog) => dialog.rect(area),
             // The whole window, as the launch screen is the whole terminal.
             ActiveOverlay::Launch(_) => area,
@@ -570,6 +586,7 @@ impl ActiveOverlay {
             ActiveOverlay::About(about) => about.render(f.buffer_mut(), area),
             ActiveOverlay::Feedback(dialog) => dialog.render(f, rect),
             ActiveOverlay::NewTask(dialog) => dialog.render(f, rect),
+            ActiveOverlay::OrchestratorSwitch(dialog) => dialog.render(f, rect),
             ActiveOverlay::Launch(screen) => screen.render(f.buffer_mut(), rect),
             ActiveOverlay::ConnectRemote(dialog) => dialog.render(f, rect),
             ActiveOverlay::TaskDescription {
@@ -661,6 +678,14 @@ fn new_task_event(step: overlay::new_task::Step) -> OverlayEvent {
     }
 }
 
+fn switch_event(step: overlay::orchestrator_switch::Step) -> OverlayEvent {
+    match step {
+        overlay::orchestrator_switch::Step::Stay => OverlayEvent::Stay,
+        overlay::orchestrator_switch::Step::Close => OverlayEvent::Close,
+        overlay::orchestrator_switch::Step::Switched(line) => OverlayEvent::OrchestratorSwitched(line),
+    }
+}
+
 fn feedback_event(step: overlay::feedback::Step) -> OverlayEvent {
     match step {
         overlay::feedback::Step::Stay => OverlayEvent::Stay,
@@ -749,6 +774,7 @@ mod tests {
             ActiveOverlay::about(true),
             ActiveOverlay::feedback(shelbi_app::feedback::Remembered::default(), true),
             ActiveOverlay::new_task("alpha", &[shelbi_core::task_workflow()], "task"),
+            ActiveOverlay::OrchestratorSwitch(Box::new(overlay::orchestrator_switch::SwitchDialog::unread("alpha"))),
             ActiveOverlay::task_description(
                 sample_task(),
                 keymaps(),
@@ -920,6 +946,7 @@ mod tests {
             ActiveOverlay::About(_) => "about",
             ActiveOverlay::Feedback(_) => "feedback",
             ActiveOverlay::NewTask(_) => "new-task",
+            ActiveOverlay::OrchestratorSwitch(_) => "orchestrator-switch",
             ActiveOverlay::TaskDescription { .. } => "task-description",
             ActiveOverlay::ConnectRemote(_) => "connect-remote",
             ActiveOverlay::Launch(_) => "launch-screen",
@@ -932,7 +959,7 @@ mod tests {
     fn every_overlay_draws_the_shared_dialog_border() {
         let names: std::collections::BTreeSet<_> = every_overlay().iter().map(overlay_name).collect();
         // Every variant but the launch screen ([`launch_overlay`]).
-        assert_eq!(names.len(), 12, "every variant is in every_overlay(): {names:?}");
+        assert_eq!(names.len(), 13, "every variant is in every_overlay(): {names:?}");
         for (w, h) in [(100, 30), (60, 20), (120, 40)] {
             for mut ov in every_overlay() {
                 let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
