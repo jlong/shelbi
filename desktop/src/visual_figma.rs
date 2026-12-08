@@ -44,7 +44,8 @@
 //! palette states the
 //! frame doesn't draw ([`PALETTE_STATES`], no reference: checked by eye),
 //! the sidebar states no frame draws (`state-sidebar-*`: sections
-//! collapsed, the project switcher open, Zen off, the sidebar hidden), the task pane's
+//! collapsed, the project switcher open, Zen off, the sidebar hidden, a
+//! workspace stopped at its weekly limit), the task pane's
 //! (`state-task-pane-*`: its More menu, a long body scrolled, an empty body,
 //! a fenced yaml block read and with the caret in it,
 //! a task no longer on the board, another card picked beside it) and the task panels'
@@ -1682,6 +1683,28 @@ fn sidebar_model() -> SidebarModel {
     ];
     m.zen_mode = shelbi_state::ZenModeState::On;
     m.board_loading = false;
+    m
+}
+
+/// The sidebar with alpha stopped at its weekly limit, its label as the
+/// model draws it (`limit-row-hides-name`): at the default width the name
+/// stays whole and the label gives way. echo-integration's long name
+/// beside a runner's long pause reason checks the same for any label.
+fn limit_reached_model() -> SidebarModel {
+    let mut m = sidebar_model();
+    let detail = shelbi_state::PauseDetail {
+        limit: Some("weekly".into()),
+        resets: Some("11pm (America/New_York)".into()),
+        continues_automatically: true,
+    };
+    if let Some(row) = m.workspaces.iter_mut().find(|w| w.name == "alpha") {
+        row.badge = WorkspaceBadge::LimitReached;
+        row.pause_reason = Some(shelbi_app::view::limit_pause_label(&detail));
+        row.pause_detail = Some(shelbi_app::view::limit_pause_sentence(&detail));
+    }
+    let mut paused = workspace_row("echo-integration", Some("retry-agent"), WorkspaceBadge::Paused);
+    paused.pause_reason = Some("Unexpected provider state".into());
+    m.workspaces.push(paused);
     m
 }
 
@@ -5983,6 +6006,15 @@ impl Run {
     /// the sidebar hidden.
     fn sidebar_states(&mut self, orch: &View) {
         use crate::views::sidebar::Section;
+
+        // A workspace stopped at its weekly limit, at the default sidebar
+        // width: the raised hand, the whole name, the label shortened to
+        // what fits (`state-sidebar-limit-reached`).
+        self.sidebar = limit_reached_model();
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.save(handle, "state-sidebar-limit-reached");
+        self.sidebar = sidebar_model();
 
         for (name, sections) in [
             ("reviews-collapsed", &[Section::Ready, Section::Queued][..]),

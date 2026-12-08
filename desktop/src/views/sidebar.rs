@@ -39,6 +39,7 @@ use shelbi_state::ZenModeState;
 
 use super::settings_nav::SettingsPage;
 use crate::assets::{glyph, glyphs, heroicon, icons, Icon};
+use crate::elements::fitted_label::fitted_label;
 use crate::keys::{nav_view_hotkey, row_hotkey};
 use crate::refresh::DaemonLink;
 use crate::theme::fold::{self, Folds};
@@ -1359,12 +1360,20 @@ fn render_row<H: SidebarHost>(
                                 d.type_style(Type::Small).text_color(theme.foreground)
                             }
                         })
-                        .child(text.label),
+                        .child(text.label)
+                        .debug_selector({
+                            let name = name.clone();
+                            move || format!("sidebar-ws-name-{name}")
+                        }),
                 )
-                .child(div().flex_1())
-                .children(text.right.map(|right| {
+                // The label takes only the room the name leaves, in its
+                // longest form that fits there (`Limit · resumes 11pm`); the
+                // tooltip keeps the whole sentence.
+                .child(
                     div()
-                        .flex_none()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
                         .map(|d| {
                             if busy {
                                 d.type_style(Type::XSmallSemibold).text_color(theme.foreground)
@@ -1372,8 +1381,12 @@ fn render_row<H: SidebarHost>(
                                 d.type_style(Type::XSmall).text_color(theme.muted)
                             }
                         })
-                        .child(right)
-                }))
+                        .children(text.right.map(|right| fitted_label(&right)))
+                        .debug_selector({
+                            let name = name.clone();
+                            move || format!("sidebar-ws-right-{name}")
+                        }),
+                )
                 .children(shortcut)
                 .into_any_element()
         }
@@ -2320,6 +2333,36 @@ mod render_tests {
             assert_eq!(row.left(), machine.left(), "the hover fill starts at the row's edge");
             assert_eq!(row.size.width, machine.size.width, "and spans the full width");
         }
+    }
+
+    /// At the default sidebar width a long right label (the weekly limit's,
+    /// a runner's pause reason) takes only the room the name leaves: every
+    /// name keeps the width it has beside a short label, and its label
+    /// starts past it.
+    #[gpui::test]
+    fn a_long_right_label_never_squeezes_the_name(cx: &mut TestAppContext) {
+        let names = ["alpha", "integration-tests"];
+        let short = SidebarModel {
+            workspaces: names.iter().map(|n| ws(n, "hub", Some("t-1"), WorkspaceBadge::Working)).collect(),
+            ..SidebarModel::default()
+        };
+        let mut long = short.clone();
+        long.workspaces[0].badge = WorkspaceBadge::LimitReached;
+        long.workspaces[0].pause_reason = Some("Weekly limit · resumes 11pm".into());
+        long.workspaces[1].badge = WorkspaceBadge::Paused;
+        long.workspaces[1].pause_reason = Some("Unexpected provider state from the runner".into());
+        let width = |model: SidebarModel, cx: &mut TestAppContext| {
+            let (_, mut cx) = open(cx, model, 0, None);
+            names.map(|n| {
+                // `debug_bounds` takes a `'static` selector.
+                let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+                let name = cx.debug_bounds(leak(format!("sidebar-ws-name-{n}"))).unwrap();
+                let right = cx.debug_bounds(leak(format!("sidebar-ws-right-{n}"))).unwrap();
+                assert!(right.left() > name.right(), "{n}: label {right:?} past name {name:?}");
+                name.size.width
+            })
+        };
+        assert_eq!(width(long, cx), width(short, cx), "no name gives up room to its label");
     }
 
     #[gpui::test]

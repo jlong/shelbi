@@ -25,7 +25,9 @@
 //! Settings redesign's controls (the field treatment, the switch row, the
 //! number, path and color fields, keycaps). [`select`] is the Select every
 //! pick-from-a-list uses, [`option_list`] the radio cards, and
-//! [`middle_truncate`] a path cut in the middle to fit.
+//! [`middle_truncate`] a path cut in the middle to fit, and
+//! [`fitted_label`] a sidebar row's right label in its longest form that
+//! fits beside the name.
 //!
 //! [`clocked_animation`] is gpui's one-shot animation on the executor's clock,
 //! for a motion a test has to stop at an exact point.
@@ -44,6 +46,7 @@ pub mod clamped_text;
 pub mod clocked_animation;
 pub mod controls;
 pub mod exact_text;
+pub mod fitted_label;
 pub mod middle_truncate;
 pub mod option_list;
 pub mod placed;
