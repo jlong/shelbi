@@ -436,6 +436,7 @@ mod tests {
             agent: None,
             badge: WorkspaceBadge::Loading,
             pause_reason: None,
+            pause_detail: None,
             waiting_on: None,
         }];
         let catalog = Catalog::with(
@@ -657,6 +658,7 @@ mod tests {
             last_transition: now,
             last_seen: now,
             opencode_session: None,
+            pause: None,
         };
         shelbi_state::save_workspace_status("web", &status(shelbi_state::WorkspaceState::Working)).unwrap();
 

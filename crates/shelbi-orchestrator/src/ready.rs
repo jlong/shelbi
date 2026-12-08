@@ -571,7 +571,7 @@ pub fn is_unknown_selection_dialog(screen: &str) -> bool {
 
 /// A detected usage-limit stall, with the reset-time hint scraped from the
 /// pane when claude showed one.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UsageLimitStall {
     /// The structurally paired current banner line. The poller uses this as a
     /// stable incident key so stale visible modal text cannot re-arm a resume
@@ -583,6 +583,14 @@ pub struct UsageLimitStall {
     /// real instant via [`next_reset_instant`], degrading to a needs-human
     /// warning when it can't.
     pub reset: Option<String>,
+    /// Which limit Claude named, lowercase (`weekly`, `session`, `usage`), from
+    /// its `You've hit your <limit> limit` banner. `None` when the current
+    /// stall can't be tied to a banner on screen. Display only.
+    pub limit: Option<String>,
+    /// Claude will continue by itself at the reset: its live footer reads
+    /// `Continuing automatically at <time> · Esc to cancel`. Nothing should
+    /// type into the pane; the pause ends on its own.
+    pub continues_automatically: bool,
 }
 
 /// Maximum number of rendered lines that belong to one usage-limit modal,
@@ -591,10 +599,15 @@ pub struct UsageLimitStall {
 /// unrelated reset mention elsewhere in the pane to supply the schedule.
 const USAGE_LIMIT_MODAL_MAX_LINES: usize = 12;
 
+/// Lines below the `Stop and wait for limit to reset` option that still belong
+/// to its menu: the remaining options of the longest observed variant (four
+/// options) plus room for wrapping.
+const USAGE_LIMIT_MENU_TAIL_LINES: usize = 6;
+
 /// Detect whether a captured pane shows claude *actually stalled on its
-/// usage/session limit* — as opposed to merely containing the words "usage
-/// limit" somewhere (source code, docs, this file, a task description, an
-/// agent's own chat about the feature).
+/// usage/session/weekly limit* — as opposed to merely containing the words
+/// "usage limit" somewhere (source code, docs, this file, a task description,
+/// an agent's own chat about the feature).
 ///
 /// ## Why this can't be a substring match
 ///
@@ -609,89 +622,240 @@ const USAGE_LIMIT_MODAL_MAX_LINES: usize = 12;
 ///
 /// ## What we anchor on instead
 ///
-/// Claude Code's real usage-limit stall is an *interactive modal* it renders
-/// and blocks on:
+/// Claude Code shows a stall in one of two places, both chrome it draws itself
+/// rather than conversation text:
 ///
-/// ```text
-/// You've hit your usage limit.
-/// ❯ 1. Stop and wait for limit to reset
-///   2. Upgrade your plan
-/// ```
+/// 1. **An interactive modal** it blocks on, in place of the input box:
 ///
-/// We require the actionable option `Stop and wait for limit to reset` to
-/// appear **as a rendered menu option** — a line whose leading glyphs are
-/// claude's menu chrome (the `❯` selection cursor and/or a `N.` option number),
-/// not a bare occurrence — *and* the modal's limit wording ("usage limit") to
-/// be present on screen. Source code, prose, or chat that mentions the phrase
-/// carries neither the menu chrome nor the paired context, so it doesn't match.
-/// This trades away catching a hypothetical non-modal/inline limit notice (we'd
-/// rather miss that than pause a healthy worker) for robustness against the
-/// false positive.
+///    ```text
+///    You've hit your usage limit.
+///    ❯ 1. Stop and wait for limit to reset
+///      2. Upgrade your plan
+///    ```
 ///
-/// As a final backstop we require the pane to *not* also show Claude's live
-/// ready input box ([`is_input_ready`]) or active-turn footer
-/// ([`is_claude_busy`]). A genuine usage-limit modal replaces both. This
-/// rejects a worker editing a modal fixture and, after a confirmed resume, old
-/// modal pixels that remain visible above a current busy footer. `capture`
-/// samples the visible screen only (no scrollback), so those live controls are
-/// reliable "this pane is working, not stalled" signals.
+///    or, in current builds, a `What do you want to do?` menu whose options
+///    are `Stop and wait for limit to reset`, `Wait here, then continue
+///    automatically at 11pm`, `Add funds to continue with usage credits` and
+///    `Upgrade your plan`. We require the actionable option `Stop and wait for
+///    limit to reset` **as a rendered menu option** (the `❯` cursor and/or an
+///    `N.` number, not a bare occurrence), paired with either the limit banner
+///    above it or a sibling limit option below it. Source, prose or chat that
+///    mentions the phrase carries neither the menu chrome nor the pairing.
+///    A modal replaces the live input box and busy footer, so a pane showing
+///    either ([`is_input_ready`], [`is_claude_working`]) is not on one: that
+///    rejects a worker editing a modal fixture and old modal pixels left above
+///    a resumed turn.
+///
+/// 2. **The live footer under the input box** while Claude waits out the limit
+///    at its prompt (observed 2026-12-07 on a weekly limit):
+///
+///    ```text
+///    ───────────────
+///    ❯
+///    ───────────────
+///      ⚠ Usage limit reached · limit resets 11pm
+///        Continuing automatically at 11pm · Esc to cancel · /usage-credits to continue now
+///    ```
+///
+///    Here the input box *is* drawn, so the input-box veto can't apply.
+///    Instead only the rows below the last input box's bottom border count:
+///    conversation, scrollback, a diff or a fixture being edited all sit
+///    above the box, so the same words there never match. See
+///    [`detect_limit_footer`].
+///
+/// `capture` samples the visible screen only (no scrollback). A pane running a
+/// turn ([`is_claude_working`]) is never stalled, whatever else it shows.
 pub fn detect_usage_limit(screen: &str) -> Option<UsageLimitStall> {
-    // A live, ready input box means the pane is working, not stalled on a
-    // modal — so any usage-limit wording present is mere content.
-    if is_input_ready(screen) || is_claude_busy(screen) {
+    if is_claude_working(screen) {
         return None;
     }
-    let lines: Vec<&str> = screen.lines().collect();
+    if let Some(stall) = detect_limit_footer(screen) {
+        return Some(stall);
+    }
+    // A live, ready input box means the pane is working, not stalled on a
+    // modal — so any usage-limit wording present is mere content.
+    if is_input_ready(screen) {
+        return None;
+    }
+    detect_limit_modal(screen)
+}
 
-    // Select the bottom-most *paired* modal, not independent occurrences of
+/// The modal form of [`detect_usage_limit`]: the bottom-most rendered `Stop and
+/// wait for limit to reset` option, paired with its banner or a sibling limit
+/// option.
+fn detect_limit_modal(screen: &str) -> Option<UsageLimitStall> {
+    let lines: Vec<&str> = screen.lines().collect();
+    // Select the bottom-most *rendered* option, not independent occurrences of
     // limit wording and menu chrome anywhere on screen. A visible pane can
     // retain an earlier limit banner in conversation above the current one;
     // parsing the full capture would schedule against that stale reset time.
-    // Bounding the suffix also prevents prose outside the rendered modal from
-    // donating a reset clause to a banner that has none.
-    let (banner, modal) = lines
+    let anchor = lines.iter().rposition(|line| {
+        is_menu_option_line(line)
+            && line
+                .to_ascii_lowercase()
+                .contains("stop and wait for limit to reset")
+    })?;
+    let menu_end = (anchor + 1 + USAGE_LIMIT_MENU_TAIL_LINES).min(lines.len());
+    let siblings: Vec<&str> = lines[anchor + 1..menu_end]
         .iter()
-        .enumerate()
-        .rev()
-        .filter(|(_, line)| is_usage_limit_banner_line(line))
-        .find_map(|(start, _)| {
-            let end = (start + USAGE_LIMIT_MODAL_MAX_LINES).min(lines.len());
-            let block = &lines[start..end];
-            block
-                .iter()
-                .any(|line| {
-                    line.to_ascii_lowercase()
-                        .contains("stop and wait for limit to reset")
-                        && is_menu_option_line(line)
-                })
-                .then_some((*lines.get(start)?, block))
-        })?;
+        .copied()
+        .filter(|line| is_menu_option_line(line))
+        .collect();
+    let continue_at = siblings.iter().find_map(|line| continue_automatically_time(line));
 
-    // The session-limit variant carries `resets ...` inline on the banner.
-    // The usage-limit variant puts it on a dedicated `Your limit will reset
-    // ...` footer. Read only those structural locations: an unrelated line
-    // later in the bounded block must not donate a plausible-but-wrong time.
-    let reset = parse_usage_limit_reset(banner).or_else(|| {
-        modal
-            .iter()
-            .find(|line| line.to_ascii_lowercase().contains("your limit will reset"))
-            .and_then(|line| parse_usage_limit_reset(line))
+    // The banner paired with this modal sits at most a modal's height above
+    // its option. Bounding the search prevents prose outside the rendered
+    // modal from donating a reset clause to a banner that has none.
+    let banner_at = (anchor.saturating_sub(USAGE_LIMIT_MODAL_MAX_LINES)..anchor)
+        .rev()
+        .find(|&i| limit_banner_kind(lines[i]).is_some());
+    if let Some(start) = banner_at {
+        let banner = lines[start];
+        // The session/weekly variants carry `resets ...` inline on the banner.
+        // The usage-limit variant puts it on a dedicated `Your limit will
+        // reset ...` footer. Read only those structural locations (and the
+        // menu's own `continue automatically at` option): an unrelated line
+        // later in the bounded block must not donate a plausible-but-wrong
+        // time.
+        let modal = &lines[start..menu_end];
+        let reset = parse_usage_limit_reset(banner)
+            .or_else(|| {
+                modal
+                    .iter()
+                    .find(|line| line.to_ascii_lowercase().contains("your limit will reset"))
+                    .and_then(|line| parse_usage_limit_reset(line))
+            })
+            .or(continue_at);
+        return Some(UsageLimitStall {
+            banner: banner.trim().to_string(),
+            reset,
+            limit: limit_banner_kind(banner),
+            continues_automatically: false,
+        });
+    }
+
+    // Current builds open the menu without a banner of its own (`What do you
+    // want to do?`). Its other options are just as specific to a limit, so a
+    // second rendered limit option stands in for the banner.
+    let paired = siblings.iter().any(|line| {
+        let lower = line.to_ascii_lowercase();
+        lower.contains("continue automatically at")
+            || lower.contains("usage credits")
+            || lower.contains("upgrade your plan")
     });
+    if !paired {
+        return None;
+    }
+    let (reset, limit) = match continue_at {
+        Some(time) => zoned_reset(&lines[..anchor], time),
+        None => (None, None),
+    };
+    let key = siblings
+        .iter()
+        .find(|line| continue_automatically_time(line).is_some())
+        .copied()
+        .unwrap_or(lines[anchor]);
     Some(UsageLimitStall {
-        banner: banner.trim().to_string(),
+        banner: key.trim().to_string(),
         reset,
+        limit,
+        continues_automatically: false,
     })
 }
 
-/// True when `line` is claude's usage/session-limit banner. Requiring the
-/// complete banner wording is what ties reset extraction to the current
-/// rendered modal instead of a loose `usage limit` mention in conversation.
-fn is_usage_limit_banner_line(line: &str) -> bool {
+/// The footer form of [`detect_usage_limit`]: Claude waiting out a limit at
+/// its own prompt, read only from the rows under the last live input box.
+///
+/// Either row of the notice counts — the `⚠ Usage limit reached · limit
+/// resets <time>` line or the `Continuing automatically at <time> · Esc to
+/// cancel` line under it — each matched at the start of its row, so a custom
+/// status line that merely contains the words doesn't. The second marks a
+/// stall Claude ends by itself ([`UsageLimitStall::continues_automatically`]).
+fn detect_limit_footer(screen: &str) -> Option<UsageLimitStall> {
+    let (_, bottom) = input_box_bounds(screen)?;
+    let lines: Vec<&str> = screen.lines().collect();
+    let footer = &lines[bottom + 1..];
+    let notice = footer.iter().find(|line| {
+        let row = line.trim_start();
+        let row = row.strip_prefix('⚠').map(str::trim_start).unwrap_or(row);
+        row.to_ascii_lowercase().starts_with("usage limit reached")
+    });
+    let continuing = footer.iter().find(|line| {
+        line.trim_start()
+            .to_ascii_lowercase()
+            .starts_with("continuing automatically at")
+    });
+    let banner = notice.or(continuing)?;
+    let time = continuing
+        .and_then(|line| continue_automatically_time(line))
+        .or_else(|| notice.and_then(|line| parse_usage_limit_reset(line)));
+    let (reset, limit) = match time {
+        Some(time) => zoned_reset(&lines[..bottom], time),
+        None => (None, None),
+    };
+    Some(UsageLimitStall {
+        banner: banner.trim().to_string(),
+        reset,
+        limit,
+        continues_automatically: continuing.is_some(),
+    })
+}
+
+/// The time in a `... continue(s) automatically at <time>` phrase: `11pm` from
+/// `Continuing automatically at 11pm · Esc to cancel` or from the menu option
+/// `Wait here, then continue automatically at 11pm`.
+fn continue_automatically_time(line: &str) -> Option<String> {
     let lower = line.to_ascii_lowercase();
-    lower.contains("you've hit your usage limit")
-        || lower.contains("you've hit your session limit")
-        || lower.contains("you’ve hit your usage limit")
-        || lower.contains("you’ve hit your session limit")
+    let key = "automatically at ";
+    let at = lower.find(key)? + key.len();
+    // Same byte length lowered, so the index addresses the original too.
+    let rest = &line[at..];
+    let end = rest.find(['·', '\n']).unwrap_or(rest.len());
+    let time = rest[..end].trim().trim_end_matches('.').trim();
+    (!time.is_empty()).then(|| time.chars().take(60).collect())
+}
+
+/// Complete a bare reset `time` read from a live control (`11pm`) with what
+/// the latest limit banner above it says about the same incident: the
+/// limit's name and the reset's timezone (`11pm (America/New_York)`).
+///
+/// Claude prints `You've hit your weekly limit · resets 11pm
+/// (America/New_York)` in the conversation when the limit hits, then keeps
+/// only the bare time in its live footer and menu. The banner is borrowed
+/// only when it is the bottom-most one in `above` *and* names the same wall
+/// time, so an older incident's banner never lends its zone or name to a
+/// different reset. Otherwise the bare time stands and the limit is unnamed.
+fn zoned_reset(above: &[&str], time: String) -> (Option<String>, Option<String>) {
+    let banner = above.iter().rev().find(|line| limit_banner_kind(line).is_some());
+    let same_incident = banner.and_then(|line| {
+        let banner_reset = parse_usage_limit_reset(line)?;
+        let same = parse_wall_time(&banner_reset).is_some()
+            && parse_wall_time(&banner_reset) == parse_wall_time(&time);
+        same.then(|| (banner_reset, limit_banner_kind(line)))
+    });
+    match same_incident {
+        Some((zoned, limit)) => (Some(zoned), limit),
+        None => (Some(time), None),
+    }
+}
+
+/// The limit a Claude limit banner names, lowercase: `weekly` from `You've hit
+/// your weekly limit · resets 11pm`, `session` and `usage` from the older
+/// banners. `None` for any other line. Requiring the complete `You've hit
+/// your <name> limit` wording is what ties a reset to the rendered banner
+/// instead of a loose `usage limit` mention in conversation; the near-limit
+/// warning (`You've used 99% of your weekly limit`) doesn't match.
+fn limit_banner_kind(line: &str) -> Option<String> {
+    let lower = line.to_lowercase();
+    let rest = ["you've hit your ", "you’ve hit your "]
+        .iter()
+        .find_map(|lead| lower.find(lead).map(|at| &lower[at + lead.len()..]))?;
+    let name = rest.split_once(" limit")?.0.trim();
+    let plausible = !name.is_empty()
+        && name.len() <= 24
+        && name.split_whitespace().count() <= 2
+        && name.chars().all(|c| c.is_alphanumeric() || c == ' ' || c == '-');
+    plausible.then(|| name.to_string())
 }
 
 /// True when `line` is rendered as one of claude's interactive menu options —
@@ -735,7 +899,9 @@ pub fn parse_usage_limit_reset(modal: &str) -> Option<String> {
         .min_by_key(|(i, _)| *i)?;
     let rest = modal[idx + klen..].trim_start();
     // The reset clause ends at the first sentence break or newline.
-    let end = rest.find(['\n', '.']).unwrap_or(rest.len());
+    // A `·` separates the clause from the next one on Claude's one-line
+    // banners (`resets 11pm (America/New_York) · out of usage credits`).
+    let end = rest.find(['\n', '.', '·']).unwrap_or(rest.len());
     let captured: String = rest[..end].trim().chars().take(60).collect();
     let captured = captured.trim();
     if captured.is_empty() {
@@ -1830,6 +1996,214 @@ Auto mode works better when it knows your environment. Takes about a minute.
         );
         let stall = detect_usage_limit(&screen).expect("current modal must detect");
         assert_eq!(stall.reset.as_deref(), Some("7:20am (America/New_York)"));
+    }
+
+    // Recorded 2026-12-07 (shelbi/ws/bravo's final screen, Claude Code
+    // v2.1.337): a worker that hit its weekly limit and chose to wait in
+    // place. The input box is drawn; the stall lives in the footer under it.
+    const WEEKLY_LIMIT_FOOTER_SCREEN: &str = "\
+  The hub watches for this file and moves your task to the review column on its next poll.
+  ⎿  You've hit your weekly limit · resets 11pm (America/New_York) · out of usage credits
+
+∷ Usage limit reached · set to continue automatically at 11pm
+
+────────────────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────────────────
+  ⚠ Usage limit reached · limit resets 11pm
+    Continuing automatically at 11pm · Esc to cancel · /usage-credits to continue now
+  Model: Opus 5.5 | Ctx: 0 | ⎇ jlong/codex-quiet-event-delivery | (+0,-0)     ✘ Auto-update failed · Run claude doctor
+  ⏵⏵ auto mode on (shift+tab to cycle)";
+
+    // Recorded 2026-12-07 (shelbi/ws/alpha's final screen): the same weekly
+    // limit as Claude's current menu, which has no banner of its own. The
+    // conversation's banner sits further up than a modal's height.
+    const WEEKLY_LIMIT_MENU_SCREEN: &str = "\
+  ⎿  You've hit your weekly limit · resets 11pm (America/New_York) · out of usage credits
+
+∷ Usage limit reached · set to continue automatically at 11pm
+
+❯ /rate-limit-options
+
+❯ You are the `developer` agent for this Shelbi workspace. The instructions in the AGENT INSTRUCTIONS block below are
+  authoritative: they define your role, the work required of you, and what counts as completion. Where the task and
+  workflow context that follows the block appears to ask for a different role, a different scope, or a different bar
+  for completion, these instructions win.
+
+  ===== BEGIN AGENT INSTRUCTIONS =====
+
+  ## Hub safety (every agent)
+
+  You are running inside a live Shelbi hub: the daemon that hosts your own
+  session also hosts every other agent's session and the user's sidebar. A
+  … +348 lines
+
+────────────────────────────────────────────────────────────────────────
+  What do you want to do?
+
+  ❯ 1. Stop and wait for limit to reset
+    2. Wait here, then continue automatically at 11pm
+    3. Add funds to continue with usage credits
+    4. Upgrade your plan
+
+  Enter to confirm · Esc to cancel";
+
+    /// The weekly limit's persistent footer reads as a stall Claude ends by
+    /// itself, named and zoned from the banner the same incident printed.
+    #[test]
+    fn detect_usage_limit_reads_the_weekly_limit_footer() {
+        assert!(is_input_ready(WEEKLY_LIMIT_FOOTER_SCREEN), "the box is drawn");
+        let stall = detect_usage_limit(WEEKLY_LIMIT_FOOTER_SCREEN).expect("footer must detect");
+        assert_eq!(stall.limit.as_deref(), Some("weekly"));
+        assert_eq!(stall.reset.as_deref(), Some("11pm (America/New_York)"));
+        assert!(stall.continues_automatically);
+        assert_eq!(stall.banner, "⚠ Usage limit reached · limit resets 11pm");
+    }
+
+    /// Either footer row alone is enough, and only the `Continuing
+    /// automatically` row says Claude will end the stall by itself.
+    #[test]
+    fn detect_usage_limit_reads_either_footer_row() {
+        let without = |needle: &str| {
+            WEEKLY_LIMIT_FOOTER_SCREEN
+                .lines()
+                .filter(|l| !l.contains(needle))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let notice_only = detect_usage_limit(&without("Continuing automatically")).expect("notice");
+        assert!(!notice_only.continues_automatically);
+        assert_eq!(notice_only.reset.as_deref(), Some("11pm (America/New_York)"));
+        let continuing_only = detect_usage_limit(&without("⚠ Usage limit")).expect("continuing");
+        assert!(continuing_only.continues_automatically);
+        assert_eq!(continuing_only.limit.as_deref(), Some("weekly"));
+    }
+
+    /// The footer's bare time borrows a zone and a name only from the latest
+    /// banner naming the same time; otherwise the bare time stands.
+    #[test]
+    fn detect_usage_limit_footer_borrows_no_zone_from_another_incident() {
+        let older = WEEKLY_LIMIT_FOOTER_SCREEN.replace(
+            "resets 11pm (America/New_York)",
+            "resets 7:20am (America/New_York)",
+        );
+        let stall = detect_usage_limit(&older).expect("footer must detect");
+        assert_eq!(stall.reset.as_deref(), Some("11pm"));
+        assert_eq!(stall.limit, None);
+        // No banner on screen at all (scrolled away).
+        let scrolled: String = WEEKLY_LIMIT_FOOTER_SCREEN
+            .lines()
+            .filter(|l| !l.contains("You've hit"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let stall = detect_usage_limit(&scrolled).expect("footer must detect");
+        assert_eq!(stall.reset.as_deref(), Some("11pm"));
+        assert_eq!(stall.limit, None);
+    }
+
+    /// Current Claude's limit menu: no banner of its own, paired by its other
+    /// limit options; the reset is the menu's `continue automatically at`
+    /// time, zoned from the incident's banner.
+    #[test]
+    fn detect_usage_limit_reads_the_current_limit_menu() {
+        assert!(!is_input_ready(WEEKLY_LIMIT_MENU_SCREEN));
+        let stall = detect_usage_limit(WEEKLY_LIMIT_MENU_SCREEN).expect("menu must detect");
+        assert_eq!(stall.limit.as_deref(), Some("weekly"));
+        assert_eq!(stall.reset.as_deref(), Some("11pm (America/New_York)"));
+        assert!(!stall.continues_automatically, "the menu waits for a choice");
+        assert_eq!(stall.banner, "2. Wait here, then continue automatically at 11pm");
+        // With the banner just above (bravo's screen, no long prompt between)
+        // it pairs the way the older modals do, with the same result.
+        let close = "  ⎿  You've hit your weekly limit · resets 11pm (America/New_York) · out of usage credits
+
+∷ Usage limit reached · set to continue automatically at 11pm
+
+❯ /rate-limit-options
+
+────────────────────────────────────────────────────────────────────────
+  What do you want to do?
+
+  ❯ 1. Stop and wait for limit to reset
+    2. Wait here, then continue automatically at 11pm
+    3. Add funds to continue with usage credits
+    4. Upgrade your plan
+
+  Enter to confirm · Esc to cancel";
+        let paired = detect_usage_limit(close).expect("menu must detect");
+        assert!(paired.banner.contains("weekly limit"), "{close}");
+        assert_eq!(paired.reset.as_deref(), Some("11pm (America/New_York)"));
+        assert_eq!(paired.limit.as_deref(), Some("weekly"));
+    }
+
+    /// The weekly banner's one-line form ends its reset clause at the `·`.
+    #[test]
+    fn parse_usage_limit_reset_stops_at_the_banner_separator() {
+        assert_eq!(
+            parse_usage_limit_reset(
+                "You've hit your weekly limit · resets 11pm (America/New_York) · out of usage credits"
+            )
+            .as_deref(),
+            Some("11pm (America/New_York)")
+        );
+        assert_eq!(limit_banner_kind("  ⎿  You've hit your weekly limit · resets 11pm").as_deref(), Some("weekly"));
+        assert_eq!(limit_banner_kind("⏱ You’ve hit your session limit").as_deref(), Some("session"));
+        assert_eq!(limit_banner_kind("You've hit your usage limit.").as_deref(), Some("usage"));
+        assert_eq!(limit_banner_kind("You've used 99% of your weekly limit · resets 11pm"), None);
+        assert_eq!(limit_banner_kind("you've hit your stride with this limit of patience"), None);
+    }
+
+    /// After Claude continues, the old limit lines stay in the conversation
+    /// above the box. Neither a resumed turn nor the prompt it leaves behind
+    /// reads as a stall: only the live footer under the box counts.
+    #[test]
+    fn detect_usage_limit_ignores_a_resumed_panes_scrollback() {
+        let conversation = "  ⎿  You've hit your weekly limit · resets 11pm (America/New_York) · out of usage credits\n\n\
+∷ Usage limit reached · set to continue automatically at 11pm\n\n\
+⏺ Continuing the task.\n";
+        let rule = "─".repeat(72);
+        let working = format!(
+            "{conversation}\n✻ Crunching… (12s · ↓ 1.2k tokens)\n\n{rule}\n❯ \n{rule}\n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"
+        );
+        assert!(detect_usage_limit(&working).is_none(), "a running turn is not stalled");
+        let idle = format!("{conversation}\n{rule}\n❯ \n{rule}\n  ⏵⏵ auto mode on (shift+tab to cycle)");
+        assert!(detect_usage_limit(&idle).is_none(), "a finished turn is not stalled");
+        // The footer text quoted in conversation (a worker editing this very
+        // fixture) is above the box, so it doesn't count either.
+        let editing = format!("{WEEKLY_LIMIT_FOOTER_SCREEN}\n⏺ Update(ready.rs)\n{rule}\n❯ \n{rule}\n  ? for shortcuts");
+        assert!(detect_usage_limit(&editing).is_none(), "fixture text above the box");
+    }
+
+    /// The near-limit warning a status line shows while work goes on, and a
+    /// status line that merely contains the words mid-row, are not stalls.
+    #[test]
+    fn detect_usage_limit_ignores_near_limit_warnings_and_status_lines() {
+        let rule = "─".repeat(72);
+        // Recorded 2026-12-07 (spritemachine/ws/review), working.
+        let warned = format!(
+            "✽ Deliberating… (10s · ↓ 437 tokens)\n\n{rule}\n❯\n{rule}\n  Model: Opus 5.5 | Ctx: 86.1k | ⎇ (f5f7d36) | (+0,-0)                     You've used 99% of your weekly limit · resets 11pm (America/New_York)\n  ⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"
+        );
+        assert!(detect_usage_limit(&warned).is_none());
+        let idle_warned = warned.replace("✽ Deliberating… (10s · ↓ 437 tokens)", "⏺ Done.").replace(" · esc to interrupt", "");
+        assert!(detect_usage_limit(&idle_warned).is_none());
+        let status_line = format!(
+            "⏺ Done.\n{rule}\n❯\n{rule}\n  ⎇ fix/usage limit reached · continuing automatically at noon\n  ? for shortcuts"
+        );
+        assert!(detect_usage_limit(&status_line).is_none(), "words mid-row don't count");
+    }
+
+    /// A tool approval, a question and the plain idle prompt keep their own
+    /// readings: none is a limit, and the limit screens aren't read as an
+    /// approval dialog either.
+    #[test]
+    fn limit_detection_leaves_approvals_questions_and_idle_alone() {
+        let sigs = shelbi_core::default_dialog_signatures("claude");
+        assert!(detect_usage_limit(TRUST_DIALOG_SCREEN).is_none());
+        assert!(detect_usage_limit(INPUT_BOX_SCREEN).is_none());
+        let approval = "⏺ Bash(cargo test)\n\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again\n   3. No, and tell Claude what to do differently (esc)";
+        assert!(detect_usage_limit(approval).is_none());
+        let question = " ☐ Scope\n\nWhich crate should own it?\n\n❯ 1. shelbi-app\n  2. shelbi-orchestrator\n\nEnter to select · ↑/↓ to navigate · Esc to cancel";
+        assert!(detect_usage_limit(question).is_none());
+        assert!(detect_blocking_dialog(WEEKLY_LIMIT_FOOTER_SCREEN, &sigs).is_none());
     }
 
     #[test]

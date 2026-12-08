@@ -566,9 +566,13 @@ pub mod glyphs {
     /// The task panels' PR row's CI dot (`circle-solid`, 2787:32986): a
     /// solid disc, larger than [`DOT`], in the CI's color.
     pub const CIRCLE_SOLID: Glyph = Glyph { name: "circle-solid", size: 12 };
+    /// A workspace whose runner stopped at a usage limit (yellow): the
+    /// Heroicons micro (16) solid `hand-raised`, scaled onto the 12pt grid.
+    pub const HAND_RAISED: Glyph = Glyph { name: "hand-raised", size: 12 };
 
     #[cfg(test)]
-    pub const ALL: &[Glyph] = &[PLAY, CHECK, DOT, QUESTION, WAITING, CHEVRON_DOWN, DISCARD, CHAT_BUBBLE, CIRCLE_SOLID];
+    pub const ALL: &[Glyph] =
+        &[PLAY, CHECK, DOT, QUESTION, WAITING, CHEVRON_DOWN, DISCARD, CHAT_BUBBLE, CIRCLE_SOLID, HAND_RAISED];
 }
 
 /// Every glyph drawing, by asset path.
@@ -582,6 +586,7 @@ const GLYPHS: &[(&str, &[u8])] = &[
     ("icons/glyphs/discard.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/glyphs/discard.svg"))),
     ("icons/glyphs/chat-bubble.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/glyphs/chat-bubble.svg"))),
     ("icons/glyphs/circle-solid.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/glyphs/circle-solid.svg"))),
+    ("icons/glyphs/hand-raised.svg", include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons/glyphs/hand-raised.svg"))),
 ];
 
 /// The Heroicons license, for Acknowledgements (`crate::licenses`): the

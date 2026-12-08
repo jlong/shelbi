@@ -1178,6 +1178,7 @@ mod tests {
                 agent: Some("developer".into()),
                 badge: WorkspaceBadge::Working,
                 pause_reason: None,
+                pause_detail: None,
                 waiting_on: None,
             }],
             reviews: vec![ReviewRow {

@@ -98,6 +98,7 @@ fn sidebar_model_round_trips() {
             agent: Some("developer".into()),
             badge: WorkspaceBadge::AwaitingPermission,
             pause_reason: None,
+            pause_detail: None,
             waiting_on: None,
         }],
         reviews: vec![ReviewRow {

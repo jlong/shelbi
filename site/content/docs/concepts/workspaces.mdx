@@ -179,8 +179,8 @@ state badge, the name, and the loaded agent (or `idle`):
 
 The desktop draws the same rows with its own glyphs: a green ▶ for working, a
 yellow `?` for awaiting input, a blue `⋯` for waiting on a job or background
-work it started, a dot for idle (the row reads **Idle**), plus
-`⚠` and `⏸`. Busy rows are numbered `⌃1` to `⌃9` from the top, so a keystroke
+work it started, a yellow raised hand for a runner stopped at a usage limit,
+a dot for idle (the row reads **Idle**), plus `⚠` and `⏸`. Busy rows are numbered `⌃1` to `⌃9` from the top, so a keystroke
 opens that workspace.
 
 </Desktop>
@@ -228,7 +228,8 @@ The hub polls each workspace's session every few seconds (see
 | `⏵`   | `working`          | agent is mid-turn: actively typing, calling tools, running shells.       |
 | `?`   | `awaiting_input`   | agent finished a turn and is sitting at the prompt.                      |
 | `⚠`   | `blocked`          | agent paused on a permission dialog or other interactive gate.           |
-| `⏸`   | `paused`           | the workspace stalled on a usage limit and is waiting to resume.         |
+| `✋`   | `paused`           | the runner stopped at a usage limit (Claude's weekly or session limit, a provider's quota). The row names the limit and its reset, e.g. `Weekly limit · resumes 11pm`. The issue stays assigned and in progress. |
+| `⏸`   | `paused`           | the runner hit a transient rate limit and retries by itself.             |
 | `⏵`   | `serving`          | a review slot whose branch passed the `review:` ready probe.             |
 | `·`   | (no in-flight issue) | the slot is idle and ready to be assigned.                              |
 | `…`   | (not read yet)     | the workspace's status hasn't been read yet (e.g. right after a project switch). |
@@ -237,7 +238,8 @@ The hub polls each workspace's session every few seconds (see
 
 The badges above are the TUI's. The desktop app draws the same states with
 its own glyphs: a green ▶ for `working`, a yellow `?` for `awaiting_input`,
-`⚠` and `⏸` as above, a dot for idle, and `…` while loading; a serving review
+a yellow raised hand for a runner stopped at a usage limit (its tooltip gives
+the reset with its timezone), `⚠` and `⏸` as above, a dot for idle, and `…` while loading; a serving review
 shows as a cyan check in the review sections.
 
 </Desktop>

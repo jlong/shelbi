@@ -119,12 +119,21 @@ pub struct WorkspaceRow {
     pub agent: Option<String>,
     /// Per-workspace state glyph shown in the badge column.
     pub badge: WorkspaceBadge,
-    /// Why a [`WorkspaceBadge::Paused`] workspace is paused, in words
-    /// ([`pause_reason_label`]): its runner's own report, such as an OpenCode
-    /// pane on a provider limit. Shown as the row's right label in place of
-    /// the agent. `None` when the runner gave no reason.
+    /// Why a [`WorkspaceBadge::Paused`] or [`WorkspaceBadge::LimitReached`]
+    /// workspace is paused, in a few words: its runner's own report, such as
+    /// an OpenCode pane on a provider limit ([`pause_reason_label`]), or the
+    /// limit read off a Claude pane (`Weekly limit · resumes 11pm`,
+    /// [`limit_pause_label`]). Shown as the row's right label in place of the
+    /// agent. `None` when there is no reason to give.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
+    /// The same pause as a sentence, with the detail the short label drops
+    /// (the reset's timezone): `Stopped at its weekly limit. Continues
+    /// automatically at 11pm (America/New_York).` ([`limit_pause_sentence`]).
+    /// The row's tooltip, through [`WorkspaceRow::state_detail`]. `None` when
+    /// the pause has no reason on record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_detail: Option<String>,
     /// What a [`WorkspaceBadge::Waiting`] workspace waits on, in words
     /// ([`waiting_on_label`]): the Shelbi jobs it started that will wake it,
     /// such as `job j372 · bravo desktop checks`. `None` in any other state,
@@ -178,8 +187,15 @@ pub enum WorkspaceBadge {
     Waiting,
     /// ⚠ — a permission dialog is up.
     AwaitingPermission,
-    /// ⏸ — the runner stalled on a usage/session limit.
+    /// ⏸ — the runner paused and will carry on by itself: a transient
+    /// provider rate limit it retries on a schedule
+    /// ([`WorkspaceState::Paused`] with a retry time).
     Paused,
+    /// ✋ — the runner stopped at a usage limit (Claude's weekly or session
+    /// limit, an OpenCode provider's free or quota limit) and can't continue
+    /// until it resets ([`WorkspaceState::Paused`] on a limit). Still holds its
+    /// task: never idle capacity.
+    LimitReached,
     /// · — no in-flight task assigned.
     Idle,
     /// … — state not read yet: the row comes from the project's config (a
@@ -203,6 +219,7 @@ impl WorkspaceBadge {
             WorkspaceBadge::Waiting => "⋯",
             WorkspaceBadge::AwaitingPermission => "⚠",
             WorkspaceBadge::Paused => "⏸",
+            WorkspaceBadge::LimitReached => "✋",
             WorkspaceBadge::Idle => "·",
             WorkspaceBadge::Loading => "…",
             WorkspaceBadge::Unknown => "○",
@@ -216,7 +233,7 @@ impl WorkspaceBadge {
             WorkspaceBadge::AwaitingInput => DecorationColor::Yellow,
             WorkspaceBadge::Waiting => DecorationColor::Blue,
             WorkspaceBadge::AwaitingPermission => DecorationColor::Red,
-            WorkspaceBadge::Paused => DecorationColor::Yellow,
+            WorkspaceBadge::Paused | WorkspaceBadge::LimitReached => DecorationColor::Yellow,
             WorkspaceBadge::Idle | WorkspaceBadge::Loading | WorkspaceBadge::Unknown => {
                 DecorationColor::DarkGray
             }
@@ -285,7 +302,7 @@ impl WorkspaceRow {
         if self.badge == WorkspaceBadge::Unknown {
             return crate::daemon_link::UNKNOWN_MARK.to_string();
         }
-        if self.badge == WorkspaceBadge::Paused {
+        if matches!(self.badge, WorkspaceBadge::Paused | WorkspaceBadge::LimitReached) {
             if let Some(reason) = &self.pause_reason {
                 return reason.clone();
             }
@@ -305,6 +322,10 @@ impl WorkspaceRow {
     pub fn state_detail(&self) -> Option<String> {
         match (&self.badge, &self.waiting_on) {
             (WorkspaceBadge::Waiting, Some(on)) => Some(format!("Waiting on {on}")),
+            (WorkspaceBadge::Paused | WorkspaceBadge::LimitReached, _) => self
+                .pause_detail
+                .clone()
+                .or_else(|| self.pause_reason.as_ref().map(|r| format!("Paused: {r}"))),
             (WorkspaceBadge::Unknown, _) => Some(crate::daemon_link::UNKNOWN_STATUS_TIP.to_string()),
             _ => None,
         }
@@ -339,6 +360,7 @@ impl WorkspaceBadge {
             WorkspaceBadge::Waiting => "Waiting",
             WorkspaceBadge::AwaitingPermission => "Needs permission",
             WorkspaceBadge::Paused => "Paused",
+            WorkspaceBadge::LimitReached => "Usage limit reached",
             WorkspaceBadge::Idle => "Idle",
             WorkspaceBadge::Loading => "Loading",
             WorkspaceBadge::Unknown => "Unknown",
@@ -609,6 +631,7 @@ impl SidebarModel {
         for w in &mut model.workspaces {
             w.badge = WorkspaceBadge::Unknown;
             w.pause_reason = None;
+            w.pause_detail = None;
             w.waiting_on = None;
         }
         model
@@ -787,6 +810,7 @@ impl SidebarModel {
                     agent: task.and_then(|f| f.task.param_str("agent").map(str::to_string)),
                     badge,
                     pause_reason: None,
+                    pause_detail: None,
                     waiting_on: None,
                 }
             })
@@ -1649,6 +1673,67 @@ pub fn pause_reason_label(reason: Option<&str>, retrying: bool) -> Option<String
     Some(first.to_uppercase().chain(chars).collect())
 }
 
+/// True when a runner's own pause report means it stopped at a limit rather
+/// than paused to retry: no retry time, and not a rate limit (which a runner
+/// retries by itself). Picks [`WorkspaceBadge::LimitReached`] over
+/// [`WorkspaceBadge::Paused`] for a reporting runner (OpenCode).
+pub fn reported_pause_is_limit(reason: Option<&str>, retrying: bool) -> bool {
+    let token = reason.map(|r| r.strip_prefix("provider.").unwrap_or(r));
+    !retrying && token != Some("rate-limit")
+}
+
+/// A pause read off a runner's screen, as the sidebar row's short label:
+/// `Weekly limit · resumes 11pm` when the runner continues by itself at the
+/// reset, `Session limit · resets 7:20am` when it waits for someone, just
+/// `Weekly limit` with no reset shown. The reset's timezone is left to
+/// [`limit_pause_sentence`], so the label stays short.
+pub fn limit_pause_label(detail: &shelbi_state::PauseDetail) -> String {
+    let name = limit_name(detail.limit.as_deref());
+    let mut label = {
+        let mut chars = name.chars();
+        match chars.next() {
+            Some(first) => first.to_uppercase().chain(chars).collect::<String>(),
+            None => name,
+        }
+    };
+    if let Some(time) = detail.resets.as_deref().map(reset_wall_time).filter(|t| !t.is_empty()) {
+        let verb = if detail.continues_automatically { "resumes" } else { "resets" };
+        label.push_str(&format!(" · {verb} {time}"));
+    }
+    label
+}
+
+/// The same pause as [`limit_pause_label`], as a sentence for a tooltip,
+/// keeping the reset's timezone: `Stopped at its weekly limit. Continues
+/// automatically at 11pm (America/New_York).`
+pub fn limit_pause_sentence(detail: &shelbi_state::PauseDetail) -> String {
+    let name = limit_name(detail.limit.as_deref());
+    let mut sentence = format!("Stopped at its {name}.");
+    if let Some(reset) = detail.resets.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+        if detail.continues_automatically {
+            sentence.push_str(&format!(" Continues automatically at {reset}."));
+        } else {
+            sentence.push_str(&format!(" The limit resets at {reset}."));
+        }
+    }
+    sentence
+}
+
+/// `weekly limit`, `session limit`, `usage limit` (the name when the runner
+/// gave none), lowercase.
+fn limit_name(limit: Option<&str>) -> String {
+    match limit.map(str::trim).filter(|l| !l.is_empty()) {
+        Some(l) => format!("{} limit", l.to_lowercase()),
+        None => "usage limit".to_string(),
+    }
+}
+
+/// A reset hint without its parenthesized timezone: `11pm` from
+/// `11pm (America/New_York)`.
+fn reset_wall_time(reset: &str) -> String {
+    reset.split('(').next().unwrap_or(reset).trim().to_string()
+}
+
 /// Truncate `s` to `max` chars, marking an elision with `…`.
 pub fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -1975,6 +2060,7 @@ mod tests {
             agent: task.map(|_| "developer".to_string()),
             badge,
             pause_reason: None,
+            pause_detail: None,
             waiting_on: None,
         }
     }
@@ -2140,6 +2226,62 @@ mod tests {
         )));
         row.badge = WorkspaceBadge::Working;
         assert_eq!(row.right_label(), "Developer");
+    }
+
+    /// A workspace stopped at a usage limit draws the raised hand, names the
+    /// limit and its reset where the agent would be, and says it in full
+    /// (with the reset's timezone) as its detail.
+    #[test]
+    fn a_limit_reached_row_names_the_limit_and_its_reset() {
+        let detail = shelbi_state::PauseDetail {
+            limit: Some("weekly".into()),
+            resets: Some("11pm (America/New_York)".into()),
+            continues_automatically: true,
+        };
+        let mut row = ws_row("alpha", "hub", Some("T-1"), WorkspaceBadge::LimitReached);
+        row.pause_reason = Some(limit_pause_label(&detail));
+        row.pause_detail = Some(limit_pause_sentence(&detail));
+        assert_eq!(row.right_label(), "Weekly limit · resumes 11pm");
+        assert_eq!(
+            row.state_detail().as_deref(),
+            Some("Stopped at its weekly limit. Continues automatically at 11pm (America/New_York).")
+        );
+        assert_eq!(WorkspaceBadge::LimitReached.glyph(), "✋");
+        assert_eq!(WorkspaceBadge::LimitReached.label(), "Usage limit reached");
+        let model = SidebarModel { workspaces: vec![row], ..SidebarModel::default() };
+        assert!(model.rows().iter().any(|r| matches!(
+            r,
+            SidebarRow::Workspace { right_label, badge: WorkspaceBadge::LimitReached, .. }
+                if right_label == "Weekly limit · resumes 11pm"
+        )));
+    }
+
+    #[test]
+    fn limit_pause_labels_follow_what_the_runner_showed() {
+        let detail = |limit: Option<&str>, resets: Option<&str>, auto| shelbi_state::PauseDetail {
+            limit: limit.map(str::to_string),
+            resets: resets.map(str::to_string),
+            continues_automatically: auto,
+        };
+        let session = detail(Some("session"), Some("7:20am (America/New_York)"), false);
+        assert_eq!(limit_pause_label(&session), "Session limit · resets 7:20am");
+        assert_eq!(
+            limit_pause_sentence(&session),
+            "Stopped at its session limit. The limit resets at 7:20am (America/New_York)."
+        );
+        let unnamed = detail(None, None, false);
+        assert_eq!(limit_pause_label(&unnamed), "Usage limit");
+        assert_eq!(limit_pause_sentence(&unnamed), "Stopped at its usage limit.");
+        assert_eq!(limit_pause_label(&detail(Some("weekly"), Some("11pm"), true)), "Weekly limit · resumes 11pm");
+    }
+
+    #[test]
+    fn a_reported_pause_is_a_limit_unless_it_retries() {
+        assert!(reported_pause_is_limit(Some("provider.free-limit"), false));
+        assert!(reported_pause_is_limit(Some("provider.quota"), false));
+        assert!(reported_pause_is_limit(None, false));
+        assert!(!reported_pause_is_limit(Some("provider.free-limit"), true), "a scheduled retry");
+        assert!(!reported_pause_is_limit(Some("provider.rate-limit"), false), "rate limits retry");
     }
 
     /// While the daemon is unreachable every workspace row draws an unknown
@@ -2503,6 +2645,7 @@ mod tests {
             last_transition: chrono::Utc::now(),
             last_seen: chrono::Utc::now(),
             opencode_session: None,
+            pause: None,
         }
     }
 
@@ -2787,6 +2930,7 @@ mod tests {
             agent: task.map(|_| "developer".to_string()),
             badge,
             pause_reason: None,
+            pause_detail: None,
             waiting_on: None,
         }
     }

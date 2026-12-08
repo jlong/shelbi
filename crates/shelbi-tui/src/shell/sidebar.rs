@@ -1083,15 +1083,22 @@ fn render_row(row: &Row, selected: bool, focused: bool, width: usize) -> ListIte
             let left = vec![
                 Span::raw(leading),
                 Span::styled(
-                    format!("{} ", badge.glyph()),
+                    badge_cell(badge.glyph()),
                     Style::default().fg(badge_color(badge.decoration_color())),
                 ),
                 Span::styled(name.clone(), name_style(selected, focused)),
             ];
             // A skeleton row (state not read yet) carries an empty label rather
             // than a misleading "idle"; the `…` badge carries it.
-            let spans =
-                right_align(left, right_label.clone(), Style::default().fg(palette().muted), width);
+            // A label too long for the row (`Weekly limit · resumes 11pm` in a
+            // narrow sidebar) keeps its first clause rather than vanishing.
+            let left_w: usize = left.iter().map(|s| s.content.width()).sum();
+            let label = if left_w + right_label.width() < width {
+                right_label.clone()
+            } else {
+                right_label.split(" · ").next().unwrap_or_default().to_string()
+            };
+            let spans = right_align(left, label, Style::default().fg(palette().muted), width);
             ListItem::new(Line::from(spans))
         }
         Row::Review {
@@ -1159,6 +1166,17 @@ fn name_style(_selected: bool, _focused: bool) -> Style {
     Style::default().fg(palette().gray)
 }
 
+/// A workspace badge glyph padded to the badge column's two cells: a
+/// one-cell glyph (`⏵`) and a space, or a two-cell one (the limit's `✋`)
+/// alone, so every name starts in the same column.
+fn badge_cell(glyph: &str) -> String {
+    if glyph.width() >= 2 {
+        glyph.to_string()
+    } else {
+        format!("{glyph} ")
+    }
+}
+
 /// Colour for a row badge glyph (the workspace `⏵`/`·`, the review `✓`/`·`),
 /// mapping the shared [`DecorationColor`] to the sidebar's exact Figma tokens:
 /// the busy green, the muted bullet, the ready cyan, the normal gray. The
@@ -1182,8 +1200,8 @@ fn right_align(
     right_style: Style,
     width: usize,
 ) -> Vec<Span<'static>> {
-    let left_w: usize = left.iter().map(|s| s.content.chars().count()).sum();
-    let right_w = right.chars().count();
+    let left_w: usize = left.iter().map(|s| s.content.width()).sum();
+    let right_w = right.width();
     if right.is_empty() || left_w + right_w + 1 > width {
         return left;
     }
@@ -1419,6 +1437,7 @@ mod tests {
             agent: agent.map(str::to_string),
             badge,
             pause_reason: None,
+            pause_detail: None,
             waiting_on: None,
         }
     }
@@ -1695,6 +1714,49 @@ mod tests {
         };
         assert_eq!(fg(b, "⋯"), crate::theme::palette().ansi_blue);
         assert_eq!(fg(c, "?"), crate::theme::palette().ansi_yellow);
+    }
+
+    /// A worker stopped at its weekly limit draws the raised hand, its name
+    /// in the same column as every other row (the two-cell glyph takes its
+    /// trailing space), and the limit with its reset where the agent would
+    /// be. A sidebar too narrow for the whole label keeps the limit's name.
+    #[test]
+    fn a_limit_reached_row_draws_the_raised_hand_and_its_reset() {
+        let render = |width: u16| {
+            let mut model = empty_model();
+            let mut limited = ws("alpha", "hub", Some("t-1"), Some("developer"), WorkspaceBadge::LimitReached);
+            limited.pause_reason = Some("Weekly limit · resumes 11pm".into());
+            model.workspaces = vec![
+                limited,
+                ws("bravo", "hub", Some("t-2"), Some("developer"), WorkspaceBadge::Working),
+            ];
+            let view = SidebarView::build(&model);
+            let mut term = Terminal::new(TestBackend::new(width, 20)).unwrap();
+            term.draw(|f| {
+                let area = f.area();
+                view.render(f.buffer_mut(), area, 0, true, &default_chrome())
+            })
+            .unwrap();
+            term
+        };
+        let term = render(44);
+        let rows = dump(&term);
+        let (a, b) = (row_y(&rows, "alpha"), row_y(&rows, "bravo"));
+        assert!(rows[a].contains("Weekly limit · resumes 11pm"), "row: {:?}", rows[a]);
+        let buf = term.backend().buffer();
+        let x_of = |y: usize, symbol: &str| {
+            (0..buf.area.width).find(|&x| buf[(x, y as u16)].symbol() == symbol).unwrap()
+        };
+        assert_eq!(x_of(a, "✋"), x_of(b, WorkspaceBadge::Working.glyph()), "badges share a column");
+        assert_eq!(x_of(a, "a"), x_of(b, "b"), "names share a column");
+        // The label never runs past the row.
+        let last = (0..buf.area.width).rev().find(|&x| buf[(x, a as u16)].symbol() != " ").unwrap();
+        assert!(last < buf.area.width, "{:?}", rows[a]);
+
+        let narrow = dump(&render(26));
+        let a = row_y(&narrow, "alpha");
+        assert!(narrow[a].contains("Weekly limit"), "row: {:?}", narrow[a]);
+        assert!(!narrow[a].contains("resumes"), "row: {:?}", narrow[a]);
     }
 
     /// Single-machine layout: a flat list, no `▾ <machine>` divider, no indent.
@@ -2679,6 +2741,7 @@ mod tests {
             ws("charlie", "hub", Some("t-3"), Some("developer"), WorkspaceBadge::AwaitingPermission),
             ws("delta", "devbox", Some("t-4"), Some("developer"), WorkspaceBadge::Paused),
             ws("echo", "devbox", None, None, WorkspaceBadge::Idle),
+            ws("foxtrot", "devbox", Some("t-5"), Some("developer"), WorkspaceBadge::LimitReached),
         ];
         model.reviews = vec![
             review("palette", "Palette fuzzy-match fix", "shelbi/pf", Some("hub:3000"), ReviewState::Serving),

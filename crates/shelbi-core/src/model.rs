@@ -347,7 +347,7 @@ impl DialogSignature {
 /// `shelbi_orchestrator::ready::detect_usage_limit`, which anchors on claude's
 /// actual modal chrome (the numbered `Stop and wait for limit to reset` menu
 /// option) rather than a bare substring, and drives a first-class *paused*
-/// workspace state (⏸ badge) instead of a generic `blocked` advisory.
+/// workspace state (✋ badge) instead of a generic `blocked` advisory.
 pub fn default_dialog_signatures(command: &str) -> Vec<DialogSignature> {
     match RunnerKind::from_command(command) {
         RunnerKind::Claude => vec![

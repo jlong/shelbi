@@ -199,6 +199,7 @@ fn sidebar_model() -> SidebarModel {
         agent: Some("developer".into()),
         badge: WorkspaceBadge::Working,
         pause_reason: None,
+        pause_detail: None,
         waiting_on: None,
     }];
     m.reviews = vec![ReviewRow {

@@ -32,7 +32,7 @@
 //!   usage/session limit (`crate::ready::detect_usage_limit`,
 //!   anchored on claude's actual modal chrome — *not* a bare substring, so a
 //!   pane that merely mentions the phrase doesn't trip it) the workspace is
-//!   marked [`WorkspaceState::Paused`] (⏸ badge) and a `-> paused
+//!   marked [`WorkspaceState::Paused`] (✋ badge) and a `-> paused
 //!   reason=usage-limit` line is emitted (with the reset time when shown). The
 //!   state clears from a verified resume or fresh live busy/input evidence
 //!   after the limit lifts, so the orchestrator can hold new work off a limited
@@ -1916,10 +1916,11 @@ fn poll_one(
         .ok();
 
     // Usage-limit *pause* takes priority. Matched structurally against
-    // claude's modal chrome (see `ready::detect_usage_limit`) rather than a
+    // claude's modal chrome or the live footer under its input box (see
+    // `ready::detect_usage_limit`) rather than a
     // bare substring — so a pane that merely mentions "usage limit" (editing
     // this code, reading docs, an agent reasoning about the feature) never
-    // trips it. A real stall drives a first-class `Paused` state whose ⏸ badge
+    // trips it. A real stall drives a first-class `Paused` state whose ✋ badge
     // overrides the stale title, so we skip the title path this tick; the
     // state reverts after a confirmed send or fresh live busy/input evidence;
     // Claude's title alone is not enough because it stays stale across the
@@ -2066,8 +2067,26 @@ fn poll_one(
             return;
         }
 
-        let stalled_at =
-            record_usage_limit_pause(project, workspace, last_known, stall.reset.as_deref());
+        let stalled_at = record_usage_limit_pause(project, workspace, last_known, &stall);
+        // Claude itself continues at the reset (`Continuing automatically at
+        // ...`): nothing may type into the pane, or the queued continue is
+        // cancelled or doubled. A schedule armed off an earlier modal for this
+        // task (the user then chose to wait in place) is dropped.
+        if stall.continues_automatically {
+            if limit_resume.tracked_task().is_some() {
+                if let Err(e) = append_limit_resume_event(
+                    &project.name,
+                    &workspace.name,
+                    "skipped",
+                    &[("reason", "runner-continues-automatically")],
+                ) {
+                    tracing::warn!(workspace = %workspace.name, error = %e, "append_limit_resume_event failed");
+                }
+                *limit_resume = LimitResumeState::Idle;
+            }
+            *last_dialog = None;
+            return;
+        }
         // The action half of the detection: schedule a resume off this
         // structurally paired banner's reset time and, once it comes due,
         // nudge the pane back to work with a verified-submitted prompt.
@@ -2502,7 +2521,7 @@ fn load_prior(
 }
 
 /// Record a usage-limit stall as a first-class [`WorkspaceState::Paused`]:
-/// persist the paused status (so the sidebar renders the ⏸ badge) and, on the
+/// persist the paused status (so the sidebar renders the ✋ badge) and, on the
 /// edge *into* the stall, emit one `... -> paused reason=usage-limit` line
 /// (carrying the reset-time hint when claude showed one) so the activity feed
 /// and the orchestrator both see the slot go quiet on the clock.
@@ -2517,17 +2536,22 @@ fn record_usage_limit_pause(
     project: &Project,
     workspace: &shelbi_core::WorkspaceSpec,
     last_known: &mut Option<WorkspaceState>,
-    reset: Option<&str>,
+    stall: &crate::ready::UsageLimitStall,
 ) -> DateTime<Utc> {
+    let reset = stall.reset.as_deref();
     let prior = load_prior(&project.name, &workspace.name, last_known);
     let current_task = current_task_for(project, &workspace.name);
-    let outcome = decide(
+    let mut outcome = decide(
         &workspace.name,
         current_task,
         prior,
         WorkspaceState::Paused,
         Utc::now(),
     );
+    // What the sidebar says about the pause (`Weekly limit · resumes 11pm`).
+    // Rewritten each tick from the current screen, so a footer that moves
+    // from the modal to `Continuing automatically` updates in place.
+    outcome.status.pause = Some(usage_limit_pause_detail(stall));
 
     if let Err(e) = save_workspace_status(&project.name, &outcome.status) {
         tracing::warn!(workspace = %workspace.name, error = %e, "save_workspace_status failed");
@@ -2548,6 +2572,16 @@ fn record_usage_limit_pause(
     let stalled_at = outcome.status.last_transition;
     *last_known = Some(WorkspaceState::Paused);
     stalled_at
+}
+
+/// The persisted, display-only half of a usage-limit stall: the limit Claude
+/// named and the reset it showed. The banner text itself stays out of it.
+fn usage_limit_pause_detail(stall: &crate::ready::UsageLimitStall) -> shelbi_state::PauseDetail {
+    shelbi_state::PauseDetail {
+        limit: stall.limit.clone(),
+        resets: stall.reset.clone(),
+        continues_automatically: stall.continues_automatically,
+    }
 }
 
 /// Persist a strongly observed post-limit state immediately instead of
@@ -2669,6 +2703,7 @@ impl LimitResumeIncident {
         crate::ready::UsageLimitStall {
             banner: self.banner.clone(),
             reset: self.reset_hint.clone(),
+            ..Default::default()
         }
     }
 
@@ -5033,6 +5068,7 @@ fn decide(
             last_transition,
             last_seen: now,
             opencode_session: None,
+            pause: None,
         },
     }
 }
@@ -8055,6 +8091,122 @@ Intro prose.
         let _ = std::fs::remove_dir_all(&home);
     }
 
+    /// A Claude worker stopped at its weekly limit (screens recorded
+    /// 2026-12-07) reads Paused with the limit and its reset on file, keeps
+    /// its task, gets no Shelbi nudge while Claude continues by itself, and
+    /// clears the moment the pane works again, though the old limit lines
+    /// stay in its scrollback.
+    #[test]
+    fn poll_one_pauses_a_weekly_limit_and_clears_on_resume() {
+        use crate::session_backend::Liveness;
+
+        let _g = crate::test_lock::acquire();
+        let home = review_serving_home();
+        let prior_home = std::env::var_os("SHELBI_HOME");
+        std::env::set_var("SHELBI_HOME", &home);
+        let work_dir = home.join("repo");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let project = local_project(&work_dir);
+        shelbi_state::save_task("demo", &in_progress_task("weekly", "alpha"), "body").unwrap();
+
+        let rule = "─".repeat(72);
+        let banner = "  ⎿  You've hit your weekly limit · resets 11pm (America/New_York) · out of usage credits\n\n\
+∷ Usage limit reached · set to continue automatically at 11pm\n";
+        let waiting = format!(
+            "{banner}\n{rule}\n❯\n{rule}\n  ⚠ Usage limit reached · limit resets 11pm\n    \
+Continuing automatically at 11pm · Esc to cancel · /usage-credits to continue now\n  \
+⏵⏵ auto mode on (shift+tab to cycle)"
+        );
+        let menu = format!(
+            "{banner}\n❯ /rate-limit-options\n\n{rule}\n  What do you want to do?\n\n  \
+❯ 1. Stop and wait for limit to reset\n    2. Wait here, then continue automatically at 11pm\n    \
+3. Add funds to continue with usage credits\n    4. Upgrade your plan\n\n  Enter to confirm · Esc to cancel"
+        );
+        let working = format!(
+            "{banner}\n⏺ Continuing.\n\n✻ Crunching… (12s · ↓ 1.2k tokens)\n\n{rule}\n❯ \n{rule}\n  \
+⏵⏵ auto mode on (shift+tab to cycle) · esc to interrupt"
+        );
+        let idle = format!("{banner}\n⏺ Done.\n{rule}\n❯ \n{rule}\n  ⏵⏵ auto mode on (shift+tab to cycle)");
+
+        let mut last_known = None;
+        let mut last_dialog = None;
+        let mut limit_resume = LimitResumeState::default();
+        let (mut dialog_streak, mut idle_streak, mut exited) = (0, 0, false);
+        let mut tick = |screen: &str, last_known: &mut Option<WorkspaceState>, limit_resume: &mut LimitResumeState| {
+            crate::session_backend::set_test_snapshot(Some(screen));
+            poll_one(
+                &project,
+                &project.workspaces[0],
+                last_known,
+                &mut last_dialog,
+                &mut dialog_streak,
+                &mut idle_streak,
+                &mut exited,
+                &mut SupervisionState::default(),
+                limit_resume,
+                &mut OrphanReap::default(),
+                &mut HashMap::new(),
+            );
+        };
+        let status = || shelbi_state::load_workspace_status("demo", "alpha").unwrap().unwrap();
+        let log = || std::fs::read_to_string(shelbi_state::events_log_path().unwrap()).unwrap_or_default();
+        crate::workspace::set_test_pane_liveness(Some(Liveness::Alive));
+
+        // Waiting it out at the prompt: paused on the weekly limit, twice
+        // over without a second event, and nothing scheduled to type.
+        tick(&waiting, &mut last_known, &mut limit_resume);
+        tick(&waiting, &mut last_known, &mut limit_resume);
+        let paused = status();
+        assert_eq!(paused.state, WorkspaceState::Paused);
+        assert_eq!(paused.current_task.as_deref(), Some("weekly"));
+        assert_eq!(
+            paused.pause,
+            Some(shelbi_state::PauseDetail {
+                limit: Some("weekly".into()),
+                resets: Some("11pm (America/New_York)".into()),
+                continues_automatically: true,
+            })
+        );
+        assert_eq!(limit_resume, LimitResumeState::Idle, "Claude continues by itself");
+        assert_eq!(log().matches("-> paused reason=usage-limit").count(), 1, "{}", log());
+        // The task keeps its slot and its status: still active, still here.
+        let task = shelbi_state::load_task("demo", "weekly").unwrap();
+        assert_eq!(task.task.assigned_to.as_deref(), Some("alpha"));
+        assert_eq!(task.task.column, Column::in_progress());
+        let occupancy = shelbi_state::BoardOccupancy::read(&project).unwrap();
+        assert!(occupancy.of("alpha").is_busy(), "a limited slot is not free for dispatch");
+
+        // Back to work at the reset: the old limit lines above the box don't
+        // hold the pause, and the detail goes with it.
+        tick(&working, &mut last_known, &mut limit_resume);
+        assert_eq!(status().state, WorkspaceState::Working);
+        assert_eq!(status().pause, None);
+        // Its turn over, it idles at the prompt, still not limited.
+        tick(&idle, &mut last_known, &mut limit_resume);
+        tick(&idle, &mut last_known, &mut limit_resume);
+        assert_eq!(status().state, WorkspaceState::AwaitingInput);
+        assert_eq!(status().pause, None);
+
+        // The menu form waits for a choice, so Shelbi schedules its own
+        // resume at the reset; choosing to wait in place drops that schedule.
+        tick(&menu, &mut last_known, &mut limit_resume);
+        assert_eq!(status().state, WorkspaceState::Paused);
+        assert!(!status().pause.unwrap().continues_automatically);
+        assert!(matches!(limit_resume, LimitResumeState::Scheduled { .. }), "{limit_resume:?}");
+        tick(&waiting, &mut last_known, &mut limit_resume);
+        assert_eq!(limit_resume, LimitResumeState::Idle);
+        assert!(log().contains("reason=runner-continues-automatically"), "{}", log());
+        assert!(status().pause.unwrap().continues_automatically);
+
+        crate::session_backend::set_test_snapshot(None);
+        crate::workspace::set_test_pane_liveness(None);
+        match prior_home {
+            Some(h) => std::env::set_var("SHELBI_HOME", h),
+            None => std::env::remove_var("SHELBI_HOME"),
+        }
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
     #[test]
     fn maybe_emit_dialog_event_debounces_then_reports_an_unknown_selection_menu() {
         // An unrecognized selection menu (the Claude Code onboarding prompt) is
@@ -8748,7 +8900,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
 
         // Resume: the limit lifts, the live marker reads working again, and
         // Paused -> Working transitions — this is the clear-on-resume edge the
-        // title path emits (`paused -> working`) so the ⏸ badge reverts.
+        // title path emits (`paused -> working`) so the ✋ badge reverts.
         let resumed = decide(
             "alpha",
             Some("t".into()),
@@ -9601,6 +9753,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
             last_transition: Utc::now(),
             last_seen: Utc::now(),
             opencode_session: None,
+            pause: None,
         };
         save_workspace_status(&project.name, &status(WorkspaceState::Serving, "t")).unwrap();
         assert_eq!(serving_task(&project).as_deref(), Some("t"));

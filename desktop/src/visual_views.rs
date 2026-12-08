@@ -818,6 +818,7 @@ workspaces:
         last_transition: now,
         last_seen: now,
         opencode_session: None,
+        pause: None,
     })
     .unwrap();
     let at = |mins: i64| (now - chrono::Duration::minutes(mins)).to_rfc3339();

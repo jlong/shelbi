@@ -8140,6 +8140,7 @@ mod tests {
                     agent: None,
                     badge: shelbi_app::view::WorkspaceBadge::Idle,
                     pause_reason: None,
+                    pause_detail: None,
                     waiting_on: None,
                 }],
                 reviews: vec![],
@@ -11118,6 +11119,7 @@ mod tests {
                 agent: None,
                 badge: shelbi_app::view::WorkspaceBadge::Loading,
                 pause_reason: None,
+                pause_detail: None,
                 waiting_on: None,
             })
             .collect();
