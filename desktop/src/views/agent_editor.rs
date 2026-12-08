@@ -1673,8 +1673,9 @@ impl AgentEditor {
     }
 
     /// Runner: a card of inline rows, one Select each (Effort only where
-    /// the runner reports efforts), the footnote on what applies and, for
-    /// OpenCode, what Shelbi adds.
+    /// the runner reports efforts), the footnote on what applies, whether a
+    /// no-edit agent's posture holds on the runner and, for OpenCode, what
+    /// Shelbi adds.
     fn render_runner(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = self.state.as_ref().expect("loaded");
         let picker = |menu: Menu| {
@@ -1710,7 +1711,8 @@ impl AgentEditor {
             // row.
             .when(state.effort_shown(), |c| c.child(row(Menu::Effort, "Effort", Field::Effort)))
             .child(row(Menu::Permissions, "Permissions", Field::Permissions));
-        // What Shelbi adds to an OpenCode agent, and its allow-all default.
+        // That a no-edit agent can still edit on this runner; what Shelbi
+        // adds to an OpenCode agent, and its allow-all default.
         let disclosure = state.runner_disclosure();
         let notes = div()
             .flex()

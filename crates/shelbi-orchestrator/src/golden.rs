@@ -259,7 +259,8 @@ fn opencode_config_layer_review_edit_deny_is_frozen() {
     let spec = shelbi_agent::with_edits_denied(
         &shelbi_agent::with_permission_mode(&opencode_runner(), Some("auto")),
         true,
-    );
+    )
+    .unwrap();
     let config = opencode_config(&spec, &opencode_worker_layer());
     assert_golden("opencode/config-review.json", &config.json.unwrap());
 }

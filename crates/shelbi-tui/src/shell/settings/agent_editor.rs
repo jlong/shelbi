@@ -1826,7 +1826,8 @@ impl AgentEditorPage {
         picker(&mut rows, "Permissions", &current(state.permission_choices(), "Use project settings"), Item::Permissions, false);
         help(&mut rows, &state.permissions_note());
         errors(&mut rows, Field::Permissions);
-        // What Shelbi adds to an OpenCode agent, and OpenCode's own default.
+        // That a no-edit agent can still edit on this runner; what Shelbi adds
+        // to an OpenCode agent, and OpenCode's own default.
         for line in state.runner_disclosure() {
             rows.push(Row::blank());
             wrapped(&mut rows, &line, width, muted);

@@ -246,11 +246,24 @@ runs. The plugin never writes to the pane's terminal.
 
 Grok and Antigravity take the resolved mode as their own permission flags, and
 Pi as a tool list for `plan` and `--approve` for `bypassPermissions`. An agent
-whose `settings.json` denies Claude's edit tools (the no-edit posture) launches
-on Pi with `--exclude-tools edit,write`; Grok and Antigravity don't enforce it
-yet ([#2630](https://github.com/jlong/shelbi/issues/2630)).
+whose `settings.json` denies Claude's edit tools (the no-edit posture) gets a
+deny on its launch line, whatever the mode: `--deny Edit` on Grok, a
+`write_file(*)` deny rule through `--settings` on Antigravity, and
+`--exclude-tools edit,write` on Pi.
 [Grok, Antigravity and Pi](/docs/concepts/grok-antigravity-pi#permission-modes)
 has the full mapping.
+
+### The no-edit posture on Codex and custom runners
+
+Claude Code, OpenCode, Grok, Antigravity and Pi all block edits for an agent
+with the no-edit posture, such as the review agent. Codex and custom
+(`generic`) runners can't: Shelbi has no flag for them that blocks the edit
+tools alone, so an agent with the posture still launches there unrestricted
+and can change the worktree. Settings ▸ Agents warns before you pick one: the
+runner picker marks Codex and custom runners "edits not blocked" for such an
+agent, and when one is in effect a note under Runner preferences says so and
+names the runners that enforce the deny. Keep the review agent on a runner
+that enforces it.
 
 ## Editing from Settings
 

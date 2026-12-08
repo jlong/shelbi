@@ -4241,6 +4241,29 @@ fn runner_pickers_write_their_keys_and_the_defaults_remove_them(cx: &mut TestApp
     assert!(!s.drawn("agent-model-menu"), "no model for a generic runner");
 }
 
+/// The review agent denies edits: Runner marks the runners that can't block
+/// them, and on one the Runner notes say the agent can still edit there.
+#[gpui::test]
+fn no_edit_agent_is_told_where_its_posture_isnt_enforced(cx: &mut TestAppContext) {
+    let _home = crate::views::agents_state::tests::home_for("ad-no-edit", "alpha");
+    let mut s = Settings::open_agent(cx, "review");
+    assert!(!s.drawn("agent-runner-disclosure"), "Claude Code enforces it");
+    let label = |s: &mut Settings, key: &str| {
+        let key = key.to_string();
+        s.with_agent_editor(move |e, _| {
+            e.state().unwrap().runner_choices().into_iter().find(|c| c.key == key).unwrap().label
+        })
+    };
+    assert_eq!(label(&mut s, "codex"), "Codex (edits not blocked)");
+    assert_eq!(label(&mut s, "grok"), "Grok");
+    s.pick_agent(AgentMenu::Runner, "grok");
+    assert!(!s.drawn("agent-runner-disclosure"), "Grok enforces it");
+    s.pick_agent(AgentMenu::Runner, "codex");
+    assert!(s.drawn("agent-runner-disclosure-0"));
+    let note = s.with_agent_editor(|e, _| e.state().unwrap().edits_not_blocked_note());
+    assert!(note.is_some_and(|n| n.contains("Codex can’t block them")));
+}
+
 /// OpenCode (`opencode-ui-detection`): Model lists what OpenCode reports
 /// and ends with Custom model…, Reasoning effort offers the chosen model's
 /// variants and is gone without any, and the page discloses what Shelbi
