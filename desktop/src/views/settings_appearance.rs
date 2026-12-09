@@ -71,6 +71,22 @@ const THEME_CARD_RADIUS: f32 = 10.0;
 /// The preview's sidebar: its width, as a share of the preview's.
 const PREVIEW_SIDEBAR_W: f32 = 34.0;
 
+/// A preview's corners. The sidebar rounds its own left two to match: gpui
+/// clips children to a rectangle, not to the preview's rounded shape.
+const PREVIEW_RADIUS: f32 = 6.0;
+
+/// A preview's vertical rhythm: the padding above and below each column, and
+/// the gaps between its lines (sidebar rows, content lines).
+const PREVIEW_PAD_Y: f32 = 13.0;
+const PREVIEW_SIDEBAR_GAP: f32 = 6.0;
+const PREVIEW_CONTENT_GAP: f32 = 9.0;
+
+/// A preview's height, from the content column's padding, lines and gaps:
+/// the title (6), the body line (4), the selected row (14) and the accent
+/// row (2 above a 10 high pill), three gaps between them.
+#[cfg(test)]
+pub const THEME_PREVIEW_H: f32 = 2.0 * PREVIEW_PAD_Y + 6.0 + 4.0 + 14.0 + 12.0 + 3.0 * PREVIEW_CONTENT_GAP;
+
 /// App icon's description: where the picked icon shows. macOS draws it in
 /// the Dock; Linux saves it into the user's icon theme, ahead of the
 /// package's own (`platform::dock_icon`).
@@ -369,10 +385,11 @@ pub fn theme_preview(p: &Preview) -> Div {
         .flex_none()
         .flex()
         .flex_col()
-        .gap(px(4.0))
+        .gap(px(PREVIEW_SIDEBAR_GAP))
         .w(px(PREVIEW_SIDEBAR_W))
         .px(px(3.0))
-        .py(px(10.0))
+        .py(px(PREVIEW_PAD_Y))
+        .rounded_l(px(PREVIEW_RADIUS))
         .bg(rgb(p.sidebar))
         .child(item(0.8, false))
         .child(item(0.65, true))
@@ -383,8 +400,9 @@ pub fn theme_preview(p: &Preview) -> Div {
         .flex_col()
         .flex_1()
         .min_w_0()
-        .gap(px(6.0))
-        .p(px(10.0))
+        .gap(px(PREVIEW_CONTENT_GAP))
+        .px(px(10.0))
+        .py(px(PREVIEW_PAD_Y))
         .child(line(0.55, 6.0, p.title))
         .child(line(0.8, 4.0, p.body))
         .child(
@@ -415,7 +433,7 @@ pub fn theme_preview(p: &Preview) -> Div {
         .flex()
         .flex_row()
         .w_full()
-        .rounded(px(6.0))
+        .rounded(px(PREVIEW_RADIUS))
         .overflow_hidden()
         .bg(rgb(p.background))
         .child(sidebar)

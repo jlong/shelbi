@@ -145,7 +145,7 @@ mod general;
 #[path = "settings_appearance.rs"]
 mod appearance;
 #[cfg(test)]
-pub use appearance::{theme_card_selector, theme_section_selector, THEME_CARD_GAP, THEME_CARD_W};
+pub use appearance::{theme_card_selector, theme_section_selector, THEME_CARD_GAP, THEME_CARD_W, THEME_PREVIEW_H};
 #[path = "settings_terminal.rs"]
 mod terminal;
 
