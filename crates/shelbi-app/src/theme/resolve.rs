@@ -352,7 +352,14 @@ pub fn resolve(theme: ClientTheme, env: &Environment) -> Resolved {
 /// `client`'s theme in `cfg`, resolved for `env`: [`ClientTheme::from_config`]
 /// then [`resolve`], with the notice for an id Shelbi doesn't ship.
 pub fn resolve_config(cfg: &UserConfig, client: ThemeClient, env: &Environment) -> Resolved {
-    let (theme, unknown) = ClientTheme::from_config(cfg, client);
+    resolve_setting(&setting(cfg, client), env)
+}
+
+/// A client's theme keys (as [`setting`] reads them, or as its Settings
+/// holds them before a save) resolved for `env`: [`ClientTheme::read`] then
+/// [`resolve`], with the notice for an id Shelbi doesn't ship.
+pub fn resolve_setting(keys: &ThemeSetting, env: &Environment) -> Resolved {
+    let (theme, unknown) = ClientTheme::read(keys);
     let mut resolved = resolve(theme, env);
     if let Some(UnknownTheme { id }) = unknown {
         resolved.notice = Some(Notice::UnknownTheme {

@@ -25,6 +25,8 @@
 //! - [`general`]: the General page's appearance and editor preferences, and
 //!   where a save of them stands.
 //! - [`terminal_preview`]: the Terminal page's canned preview session.
+//! - [`theme_gallery`]: the Theme gallery's cards (each previewed from its
+//!   palette) and its live preview by pointer and keys.
 //! - [`table`]: the Settings table's sort model (asc, desc, then back to
 //!   the table's own order; stable) and its keyboard and fitting rules.
 //! - [`workflows`]: the Workflows page's state (the project's workflows and
@@ -66,6 +68,7 @@ pub mod store;
 pub mod summary;
 pub mod table;
 pub mod terminal_preview;
+pub mod theme_gallery;
 pub mod tracker;
 pub mod docs;
 pub mod workflow_builder;
