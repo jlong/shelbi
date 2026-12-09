@@ -516,6 +516,8 @@ pub fn place(kind: &CommandKind) -> Placement {
         CommandKind::OpenErrorLog => Placement::View,
         // View ▸ Switch Orchestrator Provider…, beside the error log.
         CommandKind::SwitchOrchestrator => Placement::View,
+        // View ▸ Switch Provider…, over the worker session shown.
+        CommandKind::SwitchSession { .. } => Placement::View,
         // View ▸ Open in Terminal View, live in a native remote window.
         CommandKind::OpenTerminalView => Placement::View,
         // File ▸ Open Shell and its project and workspace variants.
@@ -563,6 +565,9 @@ pub fn place(kind: &CommandKind) -> Placement {
 pub struct WindowFacts {
     /// The sidebar is hidden (the toggle reads "Show Sidebar").
     pub sidebar_collapsed: bool,
+    /// The main area shows the Orchestrator view: View ▸ Switch Provider…
+    /// is the orchestrator's switch there.
+    pub orchestrator_shown: bool,
 }
 
 /// The menu bar for `model` with `keymaps`' shortcuts.
@@ -791,12 +796,27 @@ fn view_menu(
                 global_shortcut(keymaps, GlobalAction::ZenToggle),
             ),
             slot("action:error-log", "Error Log", None),
+            // The shown session's switch, as its chip opens it: the worker's
+            // (the registry's Switch Provider · <workspace>), the
+            // orchestrator's over its view, gray where no session shows.
+            slot(&switch_provider_id(model, facts), "Switch Provider…", None),
             slot("action:switch-orchestrator", "Switch Orchestrator Provider…", None),
             MenuEntry::Separator,
             // A native remote window's project in the far TUI (`ssh -t`);
             // gray in a window on this machine.
             slot("action:open-terminal-view", "Open in Terminal View", None),
         ],
+    }
+}
+
+/// What View ▸ Switch Provider… runs: the shown worker session's switch, else
+/// the orchestrator's over its view, else nothing (a bare id the registry
+/// never offers, so the item is gray).
+fn switch_provider_id(model: &CommandModel, facts: WindowFacts) -> String {
+    match &model.switch_session {
+        Some(session) => format!("action:switch-session:{}", session.workspace),
+        None if facts.orchestrator_shown => "action:switch-orchestrator".to_string(),
+        None => "action:switch-session".to_string(),
     }
 }
 
@@ -1005,7 +1025,7 @@ impl MenuTree {
 mod tests {
     use super::*;
     use shelbi_app::command::{
-        EditItem, ProjectItem, ReviewItem, ViewItem, WorkspaceItem,
+        EditItem, ProjectItem, ReviewItem, SessionSwitchItem, ViewItem, WorkspaceItem,
     };
     use shelbi_app::{EditTarget, View};
 
@@ -1068,6 +1088,11 @@ mod tests {
             // The desktop draws shell tabs (the palette's Open shell).
             shell_tabs: true,
             shell_workspace: Some("alpha".into()),
+            // Workspace alpha's Developer shows: View ▸ Switch Provider… is its.
+            switch_session: Some(SessionSwitchItem {
+                workspace: "alpha".into(),
+                agent: "developer".into(),
+            }),
         }
     }
 
@@ -1223,6 +1248,30 @@ mod tests {
     }
 
     #[test]
+    fn view_switch_provider_follows_the_shown_session() {
+        let item = |model: &CommandModel, facts: WindowFacts| -> (String, bool) {
+            let tree = build(model, &defaults(), facts);
+            let i = find(&tree, "Switch Provider…");
+            match &i.action {
+                MenuAction::Command(id) => (id.clone(), i.enabled),
+                MenuAction::App(_) => panic!("a registry command"),
+            }
+        };
+        // A worker session shown: its own switch.
+        assert_eq!(item(&fixture(), WindowFacts::default()), ("action:switch-session:alpha".into(), true));
+        // The Orchestrator view: the orchestrator's.
+        let mut orch = fixture();
+        orch.switch_session = None;
+        let shown = WindowFacts { orchestrator_shown: true, ..Default::default() };
+        assert_eq!(item(&orch, shown), ("action:switch-orchestrator".into(), true));
+        // No session shows (the board): gray.
+        assert!(!item(&orch, WindowFacts::default()).1);
+        // Switch Orchestrator Provider… stays live beside it either way.
+        let tree = build(&fixture(), &defaults(), WindowFacts::default());
+        assert!(find(&tree, "Switch Orchestrator Provider…").enabled);
+    }
+
+    #[test]
     fn file_lists_the_shells_whose_folders_are_here() {
         let shells = |model: &CommandModel| -> Vec<(String, String)> {
             let tree = build(model, &defaults(), WindowFacts::default());
@@ -1251,6 +1300,7 @@ mod tests {
         // No workspace selected here, then no project: they go.
         let model = CommandModel {
             shell_workspace: None,
+            switch_session: None,
             ..fixture()
         };
         assert_eq!(shells(&model).len(), 2);
@@ -1361,6 +1411,7 @@ mod tests {
                 "-",
                 "Turn Zen Mode On",
                 "Error Log",
+                "Switch Provider…",
                 "Switch Orchestrator Provider…",
                 "-",
                 "Open in Terminal View",
@@ -1391,7 +1442,7 @@ mod tests {
             zen_on: true,
             ..fixture()
         };
-        let tree = build(&on, &defaults(), WindowFacts { sidebar_collapsed: true });
+        let tree = build(&on, &defaults(), WindowFacts { sidebar_collapsed: true, ..Default::default() });
         assert!(find(&tree, "Turn Zen Mode Off").enabled);
         assert!(find(&tree, "Show Sidebar").enabled);
     }

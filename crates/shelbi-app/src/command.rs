@@ -32,6 +32,10 @@ use crate::nav::View;
 /// follows it.
 const OPEN_SHELL_WORKSPACE: &str = "action:open-shell-workspace:";
 
+/// The id prefix of Switch Provider for the shown worker session: the
+/// session's workspace follows it.
+const SWITCH_SESSION: &str = "action:switch-session:";
+
 /// What a command does, with its typed arguments inline. The project a
 /// command acts on is contextual (the client's current project) and is
 /// supplied to [`Command::effect`] rather than stored per command, except
@@ -140,6 +144,12 @@ pub enum CommandKind {
     /// Orchestrator view's Switch provider panel, opened over it
     /// ([`crate::orchestrator_switch`]). Surfaced by typing.
     SwitchOrchestrator,
+    /// Switch the provider of the worker session the main area shows (a
+    /// workspace's agent, a review's Review agent): that session's Switch
+    /// provider panel, as its chip opens it. Offered only while one shows
+    /// ([`CommandModel::switch_session`]); the host builds the panel's
+    /// target from the session it shows in `workspace`.
+    SwitchSession { workspace: String },
     /// Reorder an issue within its column: land it at absolute slot
     /// `position` (0 is the top) of the column's priority order. The board
     /// computes the slot from the unfiltered column
@@ -334,6 +344,10 @@ impl CommandKind {
             CommandKind::NewIssue => Effect::NewIssue { project: p() },
             CommandKind::ConnectTracker => Effect::ConnectTracker { project: p() },
             CommandKind::SwitchOrchestrator => Effect::SwitchOrchestrator { project: p() },
+            CommandKind::SwitchSession { workspace } => Effect::SwitchSession {
+                project: p(),
+                workspace: workspace.clone(),
+            },
             CommandKind::PrioritizeIssue { id, position } => {
                 Effect::Mutate(Mutation::PrioritizeIssue {
                     project: p(),
@@ -479,6 +493,20 @@ pub struct CommandModel {
     /// it (no workspace selected, or one on another machine, since the shell
     /// runs here).
     pub shell_workspace: Option<String>,
+    /// The worker session the main area shows (a workspace's agent, a
+    /// review's Review agent), when it shows one: what Switch Provider ·
+    /// <workspace> (<Agent>) opens. `None` hides it (the Orchestrator view,
+    /// whose switch is Switch Orchestrator Provider, or no session).
+    pub switch_session: Option<SessionSwitchItem>,
+}
+
+/// The worker session a Switch Provider command is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionSwitchItem {
+    /// The session's workspace (a review's slot).
+    pub workspace: String,
+    /// The agent it runs (`developer`, `review`).
+    pub agent: String,
 }
 
 impl CommandModel {
@@ -695,6 +723,26 @@ impl CommandRegistry {
                 shortcut: None,
                 hidden_until_query: true,
             });
+            // The shown worker session's own switch, as its chip opens it.
+            // Not over the Orchestrator view: the entry above is its switch.
+            if let Some(session) = &model.switch_session {
+                out.push(Command {
+                    id: format!("{SWITCH_SESSION}{}", session.workspace),
+                    title: format!(
+                        "Switch Provider · {} ({})",
+                        session.workspace,
+                        crate::orchestrator_switch::agent_title(&session.agent)
+                    ),
+                    kind: CommandKind::SwitchSession {
+                        workspace: session.workspace.clone(),
+                    },
+                    entry_kind: EntryKind::Action,
+                    decoration: None,
+                    subtitle: Some("Restart this session on another harness or model".to_string()),
+                    shortcut: None,
+                    hidden_until_query: true,
+                });
+            }
         }
 
         // Error log.
@@ -1091,6 +1139,9 @@ impl CommandKind {
                 reason: String::new(),
             });
         }
+        if let Some(ws) = id.strip_prefix(SWITCH_SESSION).filter(|ws| !ws.is_empty()) {
+            return Some(CommandKind::SwitchSession { workspace: ws.to_string() });
+        }
         if let Some(ws) = id.strip_prefix(OPEN_SHELL_WORKSPACE).filter(|ws| !ws.is_empty()) {
             return Some(CommandKind::OpenShell {
                 place: ShellPlace::Workspace(ws.to_string()),
@@ -1227,6 +1278,7 @@ mod tests {
             }],
             shell_tabs: true,
             shell_workspace: Some("alpha-1".into()),
+            switch_session: None,
         }
     }
 

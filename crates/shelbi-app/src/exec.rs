@@ -62,6 +62,10 @@ pub enum Effect {
     /// client-local panel; the switch is its own
     /// [`crate::state_write::StateWrite::SwitchOrchestrator`]).
     SwitchOrchestrator { project: String },
+    /// Open the Switch provider panel of the worker session in `workspace`
+    /// that the main area shows (a client-local panel; the switch is its own
+    /// [`crate::state_write::StateWrite::SwitchSession`]).
+    SwitchSession { project: String, workspace: String },
     /// Switch the client to another project.
     SwitchProject { project: String },
     /// Begin the add-project flow (the host collects the form, then calls

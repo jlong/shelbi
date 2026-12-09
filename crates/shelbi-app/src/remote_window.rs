@@ -253,6 +253,7 @@ pub fn command_unavailable(kind: &CommandKind, host: &str) -> Option<String> {
         // The agents read through the window's source and the switch is a
         // far state write.
         | CommandKind::SwitchOrchestrator
+        | CommandKind::SwitchSession { .. }
         | CommandKind::PrioritizeIssue { .. }
         | CommandKind::SetIssueWorkflow { .. }
         | CommandKind::DeleteIssue { .. }

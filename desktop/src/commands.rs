@@ -58,6 +58,8 @@ pub trait CommandHost {
     fn connect_tracker(&mut self);
     /// Show the Orchestrator view with Switch orchestrator open over it.
     fn switch_orchestrator(&mut self);
+    /// Open the Switch panel of the worker session `workspace` shows.
+    fn switch_session(&mut self, workspace: &str);
     /// Show the About Shelbi window (or the open one to the front).
     fn open_about(&mut self);
     /// Show the Acknowledgements window (or the open one to the front).
@@ -126,6 +128,9 @@ pub fn dispatch_command(kind: &CommandKind, host: &mut impl CommandHost) {
         // The Orchestrator view's provider chip and the palette's entry:
         // the panel over the view.
         CommandKind::SwitchOrchestrator => host.switch_orchestrator(),
+        // The palette's Switch Provider · <workspace> (<Agent>) and View ▸
+        // Switch Provider… over a worker session: its chip's panel.
+        CommandKind::SwitchSession { workspace } => host.switch_session(workspace),
         // Shelbi ▸ About Shelbi: its own small window.
         CommandKind::OpenAbout => host.open_about(),
         // About's Acknowledgements link, Help ▸ Acknowledgements: its own
@@ -216,6 +221,7 @@ pub fn sends_to_daemon(kind: &CommandKind) -> bool {
         CommandKind::ConnectTracker => false,
         // Opens the panel; its Switch & reload is its own daemon write.
         CommandKind::SwitchOrchestrator => false,
+        CommandKind::SwitchSession { .. } => false,
         // Only shows this build's version and the project's links.
         CommandKind::OpenAbout => false,
         // Only shows the bundled software's licenses, built in.
@@ -358,6 +364,9 @@ mod tests {
         fn switch_orchestrator(&mut self) {
             self.0.push("switch-orchestrator".into());
         }
+        fn switch_session(&mut self, workspace: &str) {
+            self.0.push(format!("switch-session:{workspace}"));
+        }
         fn open_about(&mut self) {
             self.0.push("about".into());
         }
@@ -446,6 +455,7 @@ mod tests {
             (CommandKind::NewIssue, "new-issue"),
             (CommandKind::ConnectTracker, "connect-tracker"),
             (CommandKind::SwitchOrchestrator, "switch-orchestrator"),
+            (CommandKind::SwitchSession { workspace: s("alpha") }, "switch-session:alpha"),
             (CommandKind::OpenAbout, "about"),
             (CommandKind::OpenAcknowledgements, "acknowledgements"),
             (
@@ -596,6 +606,7 @@ mod tests {
                 "new-issue",
                 "connect-tracker",
                 "switch-orchestrator",
+                "switch-session:alpha",
                 "about",
                 "acknowledgements",
                 "connect-remote",

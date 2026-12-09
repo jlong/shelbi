@@ -2280,6 +2280,7 @@ impl ShellState {
             self.palette_inputs.edit_targets(project),
         );
         model.open_others = self.palette_inputs.open_others(project);
+        model.switch_session = self.shown_worker_session();
         CommandRegistry::new().entries(&with_launch(model, self.remote.is_some()))
     }
 
@@ -3326,6 +3327,13 @@ impl ShellState {
             self.dirty = true;
             return;
         }
+        // The shown session's provider chip, from the keyboard: global like
+        // the focus moves, so it fires from a focused session too. Where no
+        // session shows (the board, Settings) the key goes on as any other.
+        if self.is_switch_provider(&k) && self.open_shown_session_switch() {
+            self.dirty = true;
+            return;
+        }
         // Settings holds every other key while it shows: none reaches the
         // session (or the board) under it.
         if self.settings_open() {
@@ -3363,6 +3371,12 @@ impl ShellState {
             Some(a @ (GlobalAction::FocusSidebar | GlobalAction::FocusMain)) => Some(a),
             _ => None,
         }
+    }
+
+    /// Whether `k` is the global `switch_provider` chord.
+    fn is_switch_provider(&self, k: &KeyEvent) -> bool {
+        crate::keymap::chord_from_event(*k)
+            .is_some_and(|chord| self.keymaps.global.dispatch(chord) == Some(GlobalAction::SwitchProvider))
     }
 
     /// Carry out a focus-move action. With a review open the review interface
@@ -4947,6 +4961,43 @@ impl ShellState {
         crate::overlay::orchestrator_switch::threads()
     }
 
+    /// The worker session the main area shows, as the palette's Switch
+    /// Provider names it. `None` over the Orchestrator view (its switch is
+    /// Switch Orchestrator Provider) and wherever no session shows.
+    fn shown_worker_session(&self) -> Option<shelbi_app::command::SessionSwitchItem> {
+        match self.shown_switch_target()? {
+            shelbi_app::orchestrator_switch::Target::Orchestrator => None,
+            shelbi_app::orchestrator_switch::Target::Workspace { workspace, agent, .. } => {
+                Some(shelbi_app::command::SessionSwitchItem { workspace, agent })
+            }
+        }
+    }
+
+    /// Switch provider for the session the main area shows (the global
+    /// `switch_provider` key, Alt+S by default): the chip's dialog without
+    /// the mouse. Whether a session showed to switch.
+    fn open_shown_session_switch(&mut self) -> bool {
+        let (Some(project), Some(target)) = (self.client.project().map(str::to_string), self.shown_switch_target())
+        else {
+            return false;
+        };
+        self.overlay = Some(ActiveOverlay::session_switch(&project, target));
+        true
+    }
+
+    /// The palette's Switch Provider · <workspace> (<Agent>): the dialog for
+    /// the worker session `workspace` shows, as its chip opens it. The
+    /// palette lists it only while that session shows; if the main area
+    /// moved on since, it says so rather than switch another session.
+    fn open_worker_session_switch(&mut self, project: &str, workspace: &str) {
+        match self.shown_switch_target() {
+            Some(target) if target.workspace() == Some(workspace) => {
+                self.overlay = Some(ActiveOverlay::session_switch(project, target));
+            }
+            _ => self.status = Some(format!("{workspace}'s session isn't shown")),
+        }
+    }
+
     /// A click on the provider chip: Switch provider for its session.
     fn open_provider_switch(&mut self) {
         let Some(chip) = self.provider_chip.as_ref() else {
@@ -5163,6 +5214,8 @@ impl ShellState {
                 self.show(RowTarget::Session(SessionRef::Orchestrator));
                 self.overlay = Some(ActiveOverlay::orchestrator_switch(&project));
             }
+            // Over the worker session shown, as its chip opens it.
+            Effect::SwitchSession { project, workspace } => self.open_worker_session_switch(&project, &workspace),
             Effect::Mutate(m @ Mutation::PrioritizeIssue { .. }) => {
                 self.spawn_mutation(m, "reordered", "reorder failed")
             }
@@ -11891,6 +11944,12 @@ mod tests {
     #[test]
     fn every_registry_command_runs_from_the_palette() {
         let mut st = smoke_state();
+        // `alpha`'s Developer shown, so its Switch Provider is listed.
+        if let Some(row) = st.sidebar_model.as_mut().and_then(|m| m.workspaces.iter_mut().find(|w| w.name == "alpha")) {
+            row.agent = Some("developer".into());
+            row.current_task = Some("t-1".into());
+        }
+        st.main_view = MainView::Workspace("alpha".into());
         let mut model = shelbi_app::command_model::command_model_from(
             "proj",
             st.sidebar_model.as_ref().unwrap(),
@@ -11899,6 +11958,11 @@ mod tests {
             FixturePaletteInputs.edit_targets("proj"),
         );
         model.open_others = FixturePaletteInputs.open_others("proj");
+        // A worker session shown: its own Switch Provider is listed.
+        model.switch_session = Some(shelbi_app::command::SessionSwitchItem {
+            workspace: "alpha".into(),
+            agent: "developer".into(),
+        });
         let model = with_launch(model, true);
         let commands = CommandRegistry::new().commands(&model);
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(160, 48)).unwrap();
@@ -11961,6 +12025,8 @@ mod tests {
             "review:T-9",
             "action:approve-review:T-9",
             "action:reject-review:T-9",
+            "action:switch-orchestrator",
+            "action:switch-session:alpha",
             "action:error-log",
             "action:settings",
             "action:send-feedback",
@@ -11984,6 +12050,116 @@ mod tests {
         ] {
             assert!(ran.iter().any(|r| r == id), "{id} was walked");
         }
+    }
+
+    /// A smoke state whose `alpha` works on `t-1` as the Developer, shown in
+    /// the main area.
+    fn worker_shown() -> ShellState {
+        let mut st = smoke_state();
+        st.effect_tap = None;
+        if let Some(model) = st.sidebar_model.as_mut() {
+            model.workspaces = vec![shelbi_app::view::WorkspaceRow {
+                name: "alpha".into(),
+                machine: "hub".into(),
+                agent: Some("developer".into()),
+                current_task: Some("t-1".into()),
+                ..Default::default()
+            }];
+        }
+        st.main_view = MainView::Workspace("alpha".into());
+        st
+    }
+
+    fn switch_dialog_target(st: &ShellState) -> Option<shelbi_app::orchestrator_switch::Target> {
+        match &st.overlay {
+            Some(ActiveOverlay::OrchestratorSwitch(d)) => Some(d.state().target().clone()),
+            _ => None,
+        }
+    }
+
+    fn alpha_t1() -> shelbi_app::orchestrator_switch::Target {
+        shelbi_app::orchestrator_switch::Target::Workspace {
+            workspace: "alpha".into(),
+            agent: "developer".into(),
+            task: "t-1".into(),
+        }
+    }
+
+    fn switch_entries(st: &ShellState) -> Vec<(String, String)> {
+        st.palette_entries_from_model()
+            .into_iter()
+            .filter(|e| e.id.starts_with("action:switch-session") || e.id == "action:switch-orchestrator")
+            .map(|e| (e.id, e.label))
+            .collect()
+    }
+
+    #[test]
+    fn the_palette_names_the_shown_sessions_switch_and_opens_its_dialog() {
+        let mut st = worker_shown();
+        assert_eq!(
+            switch_entries(&st),
+            [
+                ("action:switch-orchestrator".to_string(), "Switch Orchestrator Provider".to_string()),
+                ("action:switch-session:alpha".to_string(), "Switch Provider · alpha (Developer)".to_string()),
+            ]
+        );
+        st.run_command(CommandKind::SwitchSession { workspace: "alpha".into() });
+        assert_eq!(switch_dialog_target(&st), Some(alpha_t1()), "the shown session's dialog, as its chip opens it");
+        assert!(matches!(st.main_view, MainView::Workspace(ref w) if w == "alpha"), "the session stays shown");
+
+        // A review's Review agent.
+        st.overlay = None;
+        if let Some(model) = st.sidebar_model.as_mut() {
+            model.reviews[0].workspace = Some("review-1".into());
+        }
+        st.main_view = MainView::Review("T-9".into());
+        assert_eq!(
+            switch_entries(&st)[1],
+            ("action:switch-session:review-1".to_string(), "Switch Provider · review-1 (Review)".to_string())
+        );
+
+        // The main area moved on: it says so rather than switch another.
+        st.main_view = MainView::Workspace("alpha".into());
+        st.run_command(CommandKind::SwitchSession { workspace: "review-1".into() });
+        assert!(st.overlay.is_none());
+        assert_eq!(st.status.as_deref(), Some("review-1's session isn't shown"));
+
+        // Over the Orchestrator view only the orchestrator's switch is listed.
+        st.show(RowTarget::Session(SessionRef::Orchestrator));
+        assert_eq!(
+            switch_entries(&st),
+            [("action:switch-orchestrator".to_string(), "Switch Orchestrator Provider".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_switch_provider_key_opens_the_shown_sessions_dialog() {
+        let alt_s = || Event::Key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::ALT));
+        let mut st = worker_shown();
+        st.client.focus_main();
+        st.handle_event(alt_s());
+        assert_eq!(switch_dialog_target(&st), Some(alpha_t1()), "a worker's, from its focused session");
+
+        // The orchestrator's, over its view.
+        st.overlay = None;
+        st.show(RowTarget::Session(SessionRef::Orchestrator));
+        st.client.focus_sidebar();
+        st.handle_event(alt_s());
+        assert_eq!(switch_dialog_target(&st), Some(shelbi_app::orchestrator_switch::Target::Orchestrator));
+
+        // No session shows on the board: nothing opens.
+        st.overlay = None;
+        st.show(RowTarget::Native(View::Issues));
+        st.handle_event(alt_s());
+        assert!(st.overlay.is_none());
+
+        // It is listed with the other global keys.
+        let global = shelbi_state::keymap::CONTEXTS.iter().find(|c| c.mode == "global").unwrap();
+        assert!(global.actions.contains(&shelbi_state::keymap::Action::Global(GlobalAction::SwitchProvider)));
+        assert_eq!(
+            st.keymaps.global.first_chord_for(GlobalAction::SwitchProvider).map(|c| c.to_string()),
+            Some("alt-s".to_string())
+        );
     }
 
     #[test]

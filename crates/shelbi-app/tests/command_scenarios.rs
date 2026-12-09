@@ -25,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use shelbi_app::command::{
-    CommandModel, EditItem, ProjectItem, ReviewItem, ViewItem, WorkspaceItem,
+    CommandModel, EditItem, ProjectItem, ReviewItem, SessionSwitchItem, ViewItem, WorkspaceItem,
 };
 use shelbi_app::command_model::edit_target_path;
 use shelbi_app::launch::shell::ShellPlace;
@@ -116,6 +116,10 @@ fn fixture() -> CommandModel {
         // A client with shell tabs, its selected workspace on this machine.
         shell_tabs: true,
         shell_workspace: Some("alpha-1".into()),
+        switch_session: Some(SessionSwitchItem {
+            workspace: "alpha-1".into(),
+            agent: "developer".into(),
+        }),
     }
 }
 
@@ -261,8 +265,9 @@ impl Executor for Scenario {
             // the TUI's Settings page).
             | Effect::ConnectTracker { .. }
             // The switch panel is each client's own, over its Orchestrator
-            // view.
+            // view or the worker session it shows.
             | Effect::SwitchOrchestrator { .. }
+            | Effect::SwitchSession { .. }
             | Effect::OpenEditor { .. }
             | Effect::Detach
             | Effect::DetachOtherClients
@@ -304,6 +309,7 @@ fn scenario_for(kind: &CommandKind) -> &'static str {
         CommandKind::NewIssue => "new_issue_opens_the_new_task_dialog_over_the_view",
         CommandKind::ConnectTracker => "connect_tracker_reaches_the_host_with_a_project",
         CommandKind::SwitchOrchestrator => "switch_orchestrator_reaches_the_host_with_a_project",
+        CommandKind::SwitchSession { .. } => "switch_session_names_the_shown_worker_session",
         CommandKind::OpenAbout => "about_reaches_the_host_with_or_without_a_project",
         CommandKind::OpenAcknowledgements => "acknowledgements_reach_the_host_with_or_without_a_project",
         CommandKind::SwitchProject { .. } => "switch_project_moves_the_client_or_opens_the_switcher",
@@ -366,6 +372,7 @@ fn every_command_kind_has_a_scenario() {
             "action:new-issue",
             "action:connect-tracker",
             "action:switch-orchestrator",
+            "action:switch-session:alpha-1",
             "action:error-log",
             "action:settings",
             "action:send-feedback",
@@ -652,6 +659,57 @@ fn switch_orchestrator_reaches_the_host_with_a_project() {
     let mut m = fixture();
     m.project = None;
     assert!(CommandRegistry::new().resolve("action:switch-orchestrator", &m).is_none());
+}
+
+#[test]
+fn switch_session_names_the_shown_worker_session() {
+    let mut s = Scenario::new();
+    s.client.set_view(View::Session("alpha-1".into()));
+    let reg = CommandRegistry::new();
+    let listed = reg.resolve("action:switch-session:alpha-1", &s.model).expect("listed");
+    assert_eq!(listed.title(), "Switch Provider · alpha-1 (Developer)");
+    assert!(listed.hidden_until_query(), "found by typing, like the orchestrator's");
+    let want = Effect::SwitchSession { project: PROJECT.to_string(), workspace: "alpha-1".into() };
+    assert_eq!(s.invoke("action:switch-session:alpha-1"), want);
+    assert_eq!(s.last(), &Performed::Host(want), "the host opens the session's panel; nothing reaches the daemon yet");
+    assert_eq!(s.client.view(), &View::Session("alpha-1".into()), "the session stays shown under it");
+    assert_eq!(s.client.overlay(), None);
+    // The id carries the workspace back.
+    assert_eq!(
+        CommandKind::from_id("action:switch-session:alpha-1"),
+        Some(CommandKind::SwitchSession { workspace: "alpha-1".into() })
+    );
+    assert_eq!(CommandKind::from_id("action:switch-session:"), None);
+    // A remote window switches its far sessions too.
+    assert_eq!(
+        shelbi_app::remote_window::command_unavailable(
+            &CommandKind::SwitchSession { workspace: "alpha-1".into() },
+            "devbox"
+        ),
+        None
+    );
+
+    // A review's Review agent.
+    let mut m = fixture();
+    m.switch_session = Some(SessionSwitchItem { workspace: "review-1".into(), agent: "review".into() });
+    let review = reg.resolve("action:switch-session:review-1", &m).expect("listed");
+    assert_eq!(review.title(), "Switch Provider · review-1 (Review)");
+
+    // The Orchestrator view (no worker session shown) lists only the
+    // orchestrator's switch.
+    m.switch_session = None;
+    let switches: Vec<String> = reg
+        .commands(&m)
+        .iter()
+        .filter(|c| c.title().starts_with("Switch") && c.title().contains("Provider"))
+        .map(|c| c.title().to_string())
+        .collect();
+    assert_eq!(switches, ["Switch Orchestrator Provider"]);
+
+    // No project, no session to switch.
+    let mut m = fixture();
+    m.project = None;
+    assert!(reg.resolve("action:switch-session:alpha-1", &m).is_none());
 }
 
 #[test]

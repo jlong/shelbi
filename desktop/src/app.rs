@@ -984,6 +984,7 @@ pub enum HostCall {
     NewIssue,
     ConnectTracker,
     SwitchOrchestrator,
+    SwitchSession(String),
     OpenAbout,
     OpenAcknowledgements,
     OpenAddProject,
@@ -1111,6 +1112,9 @@ impl CommandHost for Vec<HostCall> {
     }
     fn switch_orchestrator(&mut self) {
         self.push(HostCall::SwitchOrchestrator);
+    }
+    fn switch_session(&mut self, workspace: &str) {
+        self.push(HostCall::SwitchSession(workspace.to_string()));
     }
     fn open_about(&mut self) {
         self.push(HostCall::OpenAbout);
@@ -1624,6 +1628,11 @@ pub struct ShelbiWindow {
     /// area shows (a working workspace's agent, a review's Review agent):
     /// one per project and workspace, never another session's.
     worker_switch: Option<Entity<SwitchPanel>>,
+    /// What the main area showed at the last frame, as the palette's and
+    /// the View menu's Switch Provider read it (they are built without a
+    /// context to read the shown review from): the worker session, and
+    /// whether the Orchestrator view shows.
+    shown_switch: ShownSwitch,
     /// The Orchestrator view's onboarding (`orch-onboarding`), in place of
     /// the chat while the project's orchestrator isn't set up: wanted once
     /// opening the project finds it isn't ([`Self::open_project`]), built
@@ -2492,6 +2501,7 @@ impl ShelbiWindow {
             chat: None,
             orch_switch: None,
             worker_switch: None,
+            shown_switch: ShownSwitch::default(),
             onboarding: None,
             onboarding_wanted: false,
             needs_onboarding: if cfg!(any(test, feature = "visual-check")) {
@@ -2592,11 +2602,17 @@ impl ShelbiWindow {
         let tree = menus::tree::build(
             &self.command_model(),
             &self.keymaps,
-            menus::tree::WindowFacts {
-                sidebar_collapsed: self.collapsed,
-            },
+            self.window_facts(),
         );
         menus::install(tree, cx);
+    }
+
+    /// What the menus read off the window besides the command model.
+    pub(crate) fn window_facts(&self) -> menus::tree::WindowFacts {
+        menus::tree::WindowFacts {
+            sidebar_collapsed: self.collapsed,
+            orchestrator_shown: self.shown_switch.orchestrator && !self.chooser,
+        }
     }
 
     /// The registry's input for this window: the live sidebar model plus the
@@ -2622,6 +2638,8 @@ impl ShelbiWindow {
         // workspace's worktree when that is on this machine.
         model.shell_tabs = true;
         model.shell_workspace = self.shell_workspace().map(str::to_string);
+        // The worker session shown: its own Switch Provider.
+        model.switch_session = self.shown_switch.worker.clone();
         // The other tabs: what Close All Other Projects closes.
         let projects = self.tabs.projects();
         let shown = self.shown_id();
@@ -2647,6 +2665,7 @@ impl ShelbiWindow {
             model.edit_targets.clear();
             model.open_others.clear();
             model.shell_workspace = None;
+            model.switch_session = None;
         }
         model
     }
@@ -4313,6 +4332,7 @@ impl ShelbiWindow {
             HostCall::NewIssue => self.open_new_task(window, cx),
             HostCall::ConnectTracker => self.open_tracker_connect(window, cx),
             HostCall::SwitchOrchestrator => self.open_orchestrator_switch(window, cx),
+            HostCall::SwitchSession(workspace) => self.open_worker_session_switch(&workspace, window, cx),
             // After this update, so the window's first frame isn't nested in
             // ours (as New Window).
             HostCall::OpenAbout => cx.defer(crate::views::about::show_about),
@@ -4852,10 +4872,30 @@ impl ShelbiWindow {
         }
     }
 
+    /// What the main area shows now, as Switch Provider reads it.
+    fn shown_switch_now(&self, cx: &App) -> ShownSwitch {
+        ShownSwitch {
+            worker: self.shown_worker_session(cx).and_then(|target| match target {
+                SwitchTarget::Orchestrator => None,
+                SwitchTarget::Workspace { workspace, agent, .. } => {
+                    Some(shelbi_app::command::SessionSwitchItem { workspace, agent })
+                }
+            }),
+            orchestrator: matches!(self.route, Route::View) && is_chat(self.client.view()),
+        }
+    }
+
     /// Keep the shown worker session's switch panel: built for its project
     /// and workspace (a panel built for another is dropped, never reused),
-    /// following the issue and agent the workspace's row names.
+    /// following the issue and agent the workspace's row names. The
+    /// palette's and the View menu's Switch Provider follow the session
+    /// shown (the menus rebuilt when it changes).
     fn sync_worker_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.shown_switch_now(cx);
+        if shown != self.shown_switch {
+            self.shown_switch = shown;
+            cx.defer_in(window, |this, _, cx| this.sync_menus(cx));
+        }
         let Some(target) = self.shown_worker_session(cx) else {
             return;
         };
@@ -4879,6 +4919,45 @@ impl ShelbiWindow {
         });
         self._view_subscriptions.push(sub);
         self.worker_switch = Some(panel);
+    }
+
+    /// The palette's Switch Provider · <workspace> (<Agent>) and View ▸
+    /// Switch Provider…: the panel of the worker session `workspace` shows,
+    /// as its chip opens it. Listed only while that session shows; if the
+    /// main area moved on since, it says so rather than switch another. It
+    /// waits while a dialog is up.
+    pub(crate) fn open_worker_session_switch(&mut self, workspace: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal_open() {
+            return;
+        }
+        if self.overlay.is_some() {
+            self.close_overlay(window, cx);
+        }
+        self.sync_worker_switch(window, cx);
+        match self.worker_switch_shown(cx).filter(|p| p.read(cx).target().workspace() == Some(workspace)) {
+            Some(panel) => panel.update(cx, |p, cx| p.open(window, cx)),
+            None => self.flash(format!("{workspace}'s session isn't shown"), cx),
+        }
+        cx.notify();
+    }
+
+    /// The `switch_provider` key (Alt+S by default): the Switch panel of the
+    /// session the main area shows, a worker's or the orchestrator's, as its
+    /// chip opens it. Whether one showed.
+    fn open_shown_session_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.chooser || self.modal_open() {
+            return false;
+        }
+        let shown = self.shown_switch_now(cx);
+        if let Some(worker) = shown.worker {
+            self.open_worker_session_switch(&worker.workspace, window, cx);
+            return true;
+        }
+        if shown.orchestrator {
+            self.open_orchestrator_switch(window, cx);
+            return true;
+        }
+        false
     }
 
     /// The shown worker session's switch panel (tests).
@@ -6815,9 +6894,7 @@ impl ShelbiWindow {
         let tree = menus::tree::build(
             model,
             &self.keymaps,
-            menus::tree::WindowFacts {
-                sidebar_collapsed: self.collapsed,
-            },
+            self.window_facts(),
         );
         menus::tree::client_entries(&tree)
             .into_iter()
@@ -7823,6 +7900,14 @@ impl ShelbiWindow {
                 cx.stop_propagation();
                 return;
             }
+            // Where no session shows (the board, Settings) the key goes on
+            // as any other.
+            Some(GlobalAction::SwitchProvider) => {
+                if self.open_shown_session_switch(window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+            }
             // Ctrl+C quits the TUI; here it's the terminal's (⌘Q quits).
             Some(GlobalAction::Quit | GlobalAction::OpenPalette) | None => {}
         }
@@ -8039,6 +8124,16 @@ impl ShelbiWindow {
 }
 
 /// Whether `view` is the orchestrator chat.
+/// What the main area showed at the last frame, for Switch Provider
+/// ([`ShelbiWindow::shown_switch`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ShownSwitch {
+    /// The worker session shown (a workspace's agent, a review's).
+    worker: Option<shelbi_app::command::SessionSwitchItem>,
+    /// The Orchestrator view shows.
+    orchestrator: bool,
+}
+
 fn is_chat(view: &View) -> bool {
     matches!(view, View::Session(name) if name == "orch")
 }
@@ -8081,7 +8176,12 @@ fn takes_from_terminal(keymaps: &Keymaps, chord: shelbi_state::keymap::KeyChord)
     }
     crate::keys::focus_sidebar_chord() == Some(chord) || matches!(
         keymaps.global.dispatch(chord),
-        Some(GlobalAction::FocusSidebar | GlobalAction::FocusMain | GlobalAction::ZenToggle)
+        Some(
+            GlobalAction::FocusSidebar
+                | GlobalAction::FocusMain
+                | GlobalAction::ZenToggle
+                | GlobalAction::SwitchProvider
+        )
     ) || crate::keys::opens_palette(keymaps, &chord)
         || is_new_window(&chord)
         || is_new_tab(&chord)
