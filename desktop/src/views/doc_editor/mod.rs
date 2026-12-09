@@ -7,9 +7,11 @@
 //! the text you were reading and nothing moves. The editing itself is
 //! `shelbi_app::markdown_edit::Editor`'s, over the Markdown source: typing,
 //! Enter and Backspace keep the Markdown well formed, the formatting
-//! commands (⌘B, ⌘I, ⌘E, ⌘K, ⌥⌘1–3, ⇧⌘7/8/9, and a small toolbar over a
-//! selection) rewrite only the syntax they touch, and a click on a checkbox
-//! checks it. The view emits [`DocEvent`]s; the board hands each change to
+//! commands (⌘B, ⌘I, ⌘E, ⌘K, ⌥⌘0–6, ⇧⌘7/8/9, and a small toolbar over a
+//! selection, its Heading control a menu of the six levels and Text)
+//! rewrite only the syntax they touch, and a click on a checkbox checks it.
+//! Headings are set in the editor's heading scale ([`Headings`]): the task
+//! pane's compact one, or a document's (the Docs view's). The view emits [`DocEvent`]s; the board hands each change to
 //! the issue's draft, which saves itself.
 //!
 //! With the keys, the editor keeps them: every key it handles stops there
@@ -44,13 +46,28 @@ use gpui::{
 };
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use shelbi_app::diff::highlight::SyntaxSpan;
-use shelbi_app::markdown_edit::{word_left, word_right, BlockKind, CodeHighlights, Editor, MarkKind};
+use shelbi_app::markdown_edit::{word_left, word_right, BlockKind, CodeHighlights, Editor, MarkKind, RowKind};
 
 use self::element::DocElement;
 use self::layout::{DocLayout, Field};
 use crate::menus;
-use crate::theme::style::{self, Type, Typography};
+use crate::assets::{heroicon, icons};
+use crate::theme::style::{self, Headings, Type, Typography};
 use crate::theme::Theme;
+
+/// The toolbar's Heading menu's rows: each one's id, label, level (`None`
+/// for Text, a paragraph) and chord.
+const HEADING_CHOICES: [(&str, &str, Option<u8>, &str); 7] = [
+    ("fmt-heading-text", "Text", None, "alt-super-0"),
+    ("fmt-heading-1", "Heading 1", Some(1), "alt-super-1"),
+    ("fmt-heading-2", "Heading 2", Some(2), "alt-super-2"),
+    ("fmt-heading-3", "Heading 3", Some(3), "alt-super-3"),
+    ("fmt-heading-4", "Heading 4", Some(4), "alt-super-4"),
+    ("fmt-heading-5", "Heading 5", Some(5), "alt-super-5"),
+    ("fmt-heading-6", "Heading 6", Some(6), "alt-super-6"),
+];
+/// The Heading menu's width.
+const HEADING_MENU_W: f32 = 200.0;
 
 /// How long the caret shows, and hides, while it blinks.
 const BLINK: Duration = Duration::from_millis(530);
@@ -119,6 +136,11 @@ pub struct DocEditor {
     /// Each table's sideways scroll, by its block (a grid wider than the
     /// editor).
     table_scroll: HashMap<usize, Pixels>,
+    /// The scale headings are set in ([`Self::set_headings`]).
+    headings: Headings,
+    /// The toolbar's Heading menu, open on the selection it was opened for
+    /// (a different selection, a closed toolbar, closes it).
+    heading_menu: Option<std::ops::Range<usize>>,
     _subs: Vec<Subscription>,
     _blink: Task<()>,
 }
@@ -156,6 +178,7 @@ impl DocEditor {
             cx.on_focus_out(&focus, window, |this, _, _, cx| {
                 this.focused = false;
                 this.link = None;
+                this.heading_menu = None;
                 this.dragging = false;
                 cx.emit(DocEvent::Blurred);
                 cx.notify();
@@ -203,6 +226,8 @@ impl DocEditor {
             scale: 1.0,
             body_line_height: None,
             table_scroll: HashMap::new(),
+            headings: Headings::Compact,
+            heading_menu: None,
             _subs: subs,
             _blink: blink,
         }
@@ -213,8 +238,9 @@ impl DocEditor {
     }
 
     /// Set the body text at `size` points (the UI's is [`Type::Base`]'s):
-    /// headings, code, list gutters and the room between blocks scale with
-    /// it. The toolbar keeps its own sizes.
+    /// code, list gutters and the room between blocks scale with it. Headings
+    /// keep their level's size ([`Headings::style`]), and the toolbar its
+    /// own sizes.
     pub fn set_body_size(&mut self, size: f32, cx: &mut Context<Self>) {
         let scale = (size / Type::Base.size()).max(0.1);
         if scale != self.scale {
@@ -232,6 +258,43 @@ impl DocEditor {
             self.goal_x = None;
             cx.notify();
         }
+    }
+
+    /// Set headings in `headings`' scale: a document's (the Docs view) or
+    /// the task pane's compact one (the default).
+    pub fn set_headings(&mut self, headings: Headings, cx: &mut Context<Self>) {
+        if self.headings != headings {
+            self.headings = headings;
+            self.goal_x = None;
+            cx.notify();
+        }
+    }
+
+    /// What [`Self::set_headings`] set.
+    #[cfg(test)]
+    pub fn headings(&self) -> Headings {
+        self.headings
+    }
+
+    /// Whether the toolbar's Heading menu is open.
+    pub fn heading_menu_open(&self) -> bool {
+        self.heading_menu.as_ref() == Some(&self.model.selection())
+    }
+
+    /// Open the toolbar's Heading menu on the selection, or close it.
+    pub fn toggle_heading_menu(&mut self, cx: &mut Context<Self>) {
+        self.heading_menu = if self.heading_menu_open() {
+            None
+        } else {
+            Some(self.model.selection())
+        };
+        cx.notify();
+    }
+
+    /// Set the caret's block to `kind` from the Heading menu, closing it.
+    fn pick_block(&mut self, kind: BlockKind, cx: &mut Context<Self>) {
+        self.heading_menu = None;
+        self.edit(cx, |e| e.set_block(kind));
     }
 
     /// What [`Self::set_body_line_height`] set.
@@ -347,6 +410,11 @@ impl DocEditor {
         let (cmd, alt, ctrl, shift) = editing_mods(&k.key, m);
         let body = self.field == Field::Body;
         let handled = match k.key.as_str() {
+            "escape" if !cmd && !alt && !ctrl && self.heading_menu_open() => {
+                self.heading_menu = None;
+                cx.notify();
+                true
+            }
             "escape" if !cmd && !alt && !ctrl => {
                 cx.emit(DocEvent::Escape);
                 true
@@ -530,6 +598,9 @@ impl DocEditor {
             ("1", true, false) => self.edit(cx, |e| e.set_block(BlockKind::Heading(1))),
             ("2", true, false) => self.edit(cx, |e| e.set_block(BlockKind::Heading(2))),
             ("3", true, false) => self.edit(cx, |e| e.set_block(BlockKind::Heading(3))),
+            ("4", true, false) => self.edit(cx, |e| e.set_block(BlockKind::Heading(4))),
+            ("5", true, false) => self.edit(cx, |e| e.set_block(BlockKind::Heading(5))),
+            ("6", true, false) => self.edit(cx, |e| e.set_block(BlockKind::Heading(6))),
             ("0", true, false) => self.edit(cx, |e| e.set_block(BlockKind::Paragraph)),
             ("c", true, false) => self.edit(cx, |e| e.set_block(BlockKind::Code)),
             ("7", false, true) => self.edit(cx, |e| e.set_block(BlockKind::Ordered)),
@@ -774,7 +845,8 @@ impl DocEditor {
             .rows
             .get(self.model.caret_row())
             .map(|r| r.kind.clone());
-        let heading = matches!(row, Some(shelbi_app::markdown_edit::RowKind::Heading(_)));
+        let heading = matches!(row, Some(RowKind::Heading(_)));
+        let menu_open = self.heading_menu_open();
         let task = self
             .model
             .doc()
@@ -867,14 +939,38 @@ impl DocEditor {
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_link(window, cx))),
             )
             .child(div().w(px(1.0)).h(px(16.0)).mx(px(2.0)).bg(theme.divider))
-            .child(button(
-                "fmt-heading",
-                "H",
-                format!("Heading ({})", crate::keys::text_label("alt-super-2")),
-                heading,
-                Type::BaseSemibold,
-                |e| e.set_block(BlockKind::Heading(2)),
-            ))
+            .child(
+                div()
+                    .id("fmt-heading")
+                    .debug_selector(|| "fmt-heading".into())
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .h(px(26.0))
+                    .min_w(px(26.0))
+                    .pl(px(6.0))
+                    .pr(px(3.0))
+                    .rounded(px(5.0))
+                    .cursor_pointer()
+                    .type_style(Type::BaseSemibold)
+                    .text_color(if heading || menu_open { theme.text_loud } else { theme.foreground })
+                    .when(heading || menu_open, |d| d.bg(theme.background_active))
+                    .hover(|d| d.bg(theme.background_hover))
+                    .role(Role::Button)
+                    .aria_label("Heading")
+                    .tooltip(style::tooltip("Heading"))
+                    .child("H")
+                    .child(
+                        heroicon(icons::CHEVRON_DOWN_SMALL)
+                            .size(px(14.0))
+                            .text_color(if heading || menu_open { theme.text_loud } else { theme.icon }),
+                    )
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.toggle_heading_menu(cx))),
+            )
             .child(button(
                 "fmt-list",
                 "•",
@@ -898,6 +994,58 @@ impl DocEditor {
                     .position(point(at.origin.x - px(8.0), at.origin.y - px(40.0)))
                     .snap_to_window()
                     .child(bar),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    }
+
+    /// The toolbar's Heading menu, under the selection's line: Text, then
+    /// Heading 1-6 with their chords, the caret's block checked.
+    fn heading_menu(&self, focused: bool, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.field != Field::Body || !focused || !self.heading_menu_open() || self.dragging || self.link.is_some() {
+            return None;
+        }
+        let at = self.anchor_box()?;
+        let current = self.model.doc().rows.get(self.model.caret_row()).map(|r| match r.kind {
+            RowKind::Heading(l) => Some(l),
+            _ => None,
+        });
+        let theme = theme.opaque();
+        let items = HEADING_CHOICES.iter().map(|&(id, label, level, chord)| {
+            let checked = match (level, current) {
+                (Some(l), Some(Some(c))) => l == c,
+                (None, Some(None)) => true,
+                _ => false,
+            };
+            let kind = level.map_or(BlockKind::Paragraph, BlockKind::Heading);
+            style::menu_item(id, false, &theme)
+                .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.pick_block(kind, cx)))
+                .child(
+                    div().w(px(16.0)).flex_none().when(checked, |d| {
+                        d.child(heroicon(icons::CHECK).size(px(16.0)).text_color(theme.text_loud))
+                    }),
+                )
+                .child(div().flex_1().min_w_0().truncate().child(label))
+                .child(style::hotkey(&crate::keys::text_label(chord), &theme))
+                .into_any_element()
+        });
+        let panel = style::menu_panel("fmt-heading-menu", HEADING_MENU_W, &theme)
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .children(items);
+        Some(
+            deferred(
+                anchored()
+                    .position(point(at.origin.x - px(8.0), at.origin.y + at.size.height + px(6.0)))
+                    .snap_to_window()
+                    .child(panel),
             )
             .with_priority(2)
             .into_any_element(),
@@ -961,6 +1109,13 @@ fn editing_mods_in(key: &str, m: &gpui::Modifiers, mac: bool) -> (bool, bool, bo
 
 #[cfg(test)]
 impl DocEditor {
+    /// Row `row`'s text as last painted: its top (in the editor) and line
+    /// height, in points.
+    pub fn row_metrics(&self, row: usize) -> Option<(f32, f32)> {
+        let r = self.painted.as_ref()?.layout.rows.get(row)?;
+        Some((f32::from(r.top), f32::from(r.line_height)))
+    }
+
     /// Where row `row`'s checkbox is painted, in window coordinates.
     pub fn check_point(&self, row: usize) -> Option<Point<Pixels>> {
         let p = self.painted.as_ref()?;
@@ -1068,7 +1223,9 @@ impl DocEditor {
 impl Render for DocEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = self.theme(cx);
-        let toolbar = self.toolbar(self.focus.is_focused(window), &theme, cx);
+        let focused = self.focus.is_focused(window);
+        let toolbar = self.toolbar(focused, &theme, cx);
+        let menu = self.heading_menu(focused, &theme, cx);
         let prompt = self.link_prompt(&theme, cx);
         let selector: &'static str = if self.field == Field::Title {
             "pane-title-editor"
@@ -1096,6 +1253,7 @@ impl Render for DocEditor {
             .on_action(cx.listener(|this, _: &menus::SelectAll, _, cx| this.moved(cx, |e| e.select_all())))
             .child(DocElement::new(cx.entity()))
             .children(toolbar)
+            .children(menu)
             .children(prompt)
     }
 }

@@ -862,7 +862,10 @@ mod tests {
         assert_eq!(nav_chord(&chord("ctrl-0", "0")), None);
         if MAC {
             assert_eq!(nav_chord(&chord("ctrl-cmd-1", "1")), None);
-            assert_eq!(nav_chord(&chord("alt-cmd-1", "1")), None, "the doc editor's heading chord");
+            for n in ["1", "2", "3", "4", "5", "6"] {
+                let spec = format!("alt-cmd-{n}");
+                assert_eq!(nav_chord(&chord(&spec, n)), None, "the doc editor's heading chord {spec}");
+            }
             assert_eq!(nav_chord(&chord("cmd-shift-o", "O")), None);
         }
         assert_eq!(nav_chord(&chord("o", "o")), None);

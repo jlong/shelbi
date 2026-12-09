@@ -3,9 +3,10 @@
 //! An entry's description renders with gpui-kit's Markdown text view
 //! (gpui-base's `TextView`), which parses with the `markdown` crate under
 //! GitHub-flavored options, in the styles the Figma Task pane frames set for
-//! a body ([`body_with_state`]): headings in `Desktop/Heading` (h1) and
-//! `Desktop/Base/Semibold` (the rest) in the loud text role, 12pt over what
-//! they head; the body in `Desktop/Base/Regular`, 20pt between blocks; and a
+//! a body ([`body_with_state`]): headings in a document's scale (the Docs
+//! view's, [`Headings::Document`]: 32 / 24 / 20 / 17 / 15 / 14) in the loud
+//! text role (H6 muted), with that scale's room under them; the body in
+//! `Desktop/Base/Regular`, 20pt between blocks; and a
 //! task list drawn as Figma's checkbox rows (a custom block, [`CHECKLIST`]);
 //! and a paragraph of images (`![alt](assets/…)`, what `shelbi changelog add
 //! --image` writes) as figures (a custom block, [`FIGURE`]), its alt text as
@@ -40,7 +41,7 @@ use shelbi_app::theme::Appearance;
 
 use crate::elements::controls;
 use crate::views::overlay::lightbox::LightboxImage;
-use crate::theme::style::{Type, Typography};
+use crate::theme::style::{Headings, Type, Typography};
 use crate::theme::Theme;
 
 /// GitHub-flavored Markdown, as gpui-kit's text view parses it (it adds math,
@@ -52,8 +53,6 @@ fn options() -> markdown::ParseOptions {
 /// The room between two blocks of the body (the Task pane's 20pt section
 /// gap), in rems of gpui's 16px.
 const BLOCK_GAP: f32 = 20.0;
-/// The room under a heading, before what it heads.
-const HEADING_GAP: f32 = 12.0;
 /// The room between a task list's rows.
 const ROW_GAP: f32 = 12.0;
 
@@ -538,7 +537,7 @@ fn placeholder(alt: &str, why: &str, tallest: f32, theme: &Theme) -> Div {
 /// The body's text style: foreground body text, loud headings, the palette's
 /// link, selection and rules.
 fn text_style(theme: &Theme) -> TextViewStyle {
-    let loud = theme.text_loud;
+    let (loud, muted) = (theme.text_loud, theme.muted);
     TextViewStyle::default()
         .with_foreground(theme.foreground)
         .with_muted_foreground(theme.muted)
@@ -551,21 +550,25 @@ fn text_style(theme: &Theme) -> TextViewStyle {
             background_color: Some(theme.background),
             ..Default::default()
         })
-        .with_heading(move |level| heading(level, loud))
+        .with_heading(move |level| heading(level, loud, muted))
         .with_dark(theme.appearance == Appearance::Dark)
 }
 
-/// A heading of `level`: `Desktop/Heading` for the first level,
-/// `Desktop/Base/Semibold` below it (the pane's "Acceptance criteria"), in
-/// the loud role. A heading drops the text view's section gaps for the
-/// pane's 12pt under it (the block above already leaves its gap).
-fn heading(level: u8, color: Hsla) -> StyleRefinement {
-    let ty = if level == 1 { Type::Heading } else { Type::BaseSemibold };
+/// A heading of `level` in a document's scale ([`Headings::Document`], as
+/// the Docs view sets them): its size, line height and weight, in the loud
+/// role (`muted` for H6), its room below it. The room above stays the text
+/// view's own, which follows the heading's size and leaves none over a
+/// first heading, little after a rule, and a heading's under another one.
+fn heading(level: u8, loud: Hsla, muted: Hsla) -> StyleRefinement {
+    let h = Headings::Document.style(level);
+    let below = h.below.unwrap_or(BLOCK_GAP);
     StyleRefinement::default()
-        .type_style(ty)
-        .text_color(color)
-        .pt(px(0.0))
-        .pb(px(HEADING_GAP))
+        .font_family(crate::theme::style::UI_FAMILY)
+        .text_size(px(h.size))
+        .line_height(px(h.line_height))
+        .font_weight(h.weight)
+        .text_color(if h.secondary { muted } else { loud })
+        .pb(px(below))
 }
 
 /// One row of a task list.

@@ -64,8 +64,12 @@ document and never re-serializes one.
 
 - **`DocEditor`** (an entity, one per field) and **`DocElement`** (its
   element): lays the doc out with gpui's text shaper at the pane's width,
-  in the frames' styles (Desktop/Title for the title; Heading for h1,
-  Base/Semibold for the other headings; Base text; the design system's check
+  in the frames' styles (Desktop/Title for the title; headings in the
+  editor's heading scale, `theme::style::Headings`: the task pane's compact
+  one, h1 Heading and h2 Base/Semibold with a small step per level below,
+  or the Docs view's document one, ContextStore's 32 / 24 / 20 / 17 / 15 /
+  14 with h6 muted, which the body size doesn't scale (`docs-heading-levels`);
+  Base text; the design system's check
   for tasks; bullets and numbers in a 22pt gutter; code and raw source in
   the mono face on a rounded well; quote bar; rule), and paints selection,
   caret (blinking) and the IME's underline.
@@ -75,7 +79,7 @@ document and never re-serializes one.
   so compositions, dead keys and press-and-hold work). Arrows (⌥ by word, ⌘
   by line / document), Home/End, Page Up/Down, ⌃A/⌃E, ⌘⌫, ⌥⌫, ⌘Z / ⇧⌘Z,
   ⌘A/C/X/V (and the Edit menu), ⌘S (save now), ⌘↩ (check the item),
-  ⌘B / ⌘I / ⌘E / ⇧⌘X, ⌘K, ⌥⌘1–3 / ⌥⌘0, ⇧⌘7 / 8 / 9, ⌥⌘C. Esc hands the keys
+  ⌘B / ⌘I / ⌘E / ⇧⌘X, ⌘K, ⌥⌘1–6 / ⌥⌘0, ⇧⌘7 / 8 / 9, ⌥⌘C. Esc hands the keys
   back to the pane (saving; nothing is reverted); Esc goes to the link
   prompt or an input method first.
 - **Pointer**: click places the caret, drag selects, double-click a word,
@@ -83,7 +87,8 @@ document and never re-serializes one.
   a checkbox checks it (without taking the keys).
 - **Contextual controls**: a small toolbar over a selection in the body
   (Bold, Italic, Strikethrough, Code, Link, Heading, Bulleted list,
-  Checklist; pressed states from the caret's style) and the link prompt (⌘K
+  Checklist; pressed states from the caret's style; Heading is a menu of
+  Text and Heading 1–6 with their chords, the caret's block checked) and the link prompt (⌘K
   or Link; Enter applies, empty removes).
 - **Accessibility**: the title is a `TextInput` labeled "Task title", the
   body a `MultilineTextInput` labeled "Task description"; toolbar buttons

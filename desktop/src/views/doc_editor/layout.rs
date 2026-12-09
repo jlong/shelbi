@@ -32,7 +32,7 @@ use shelbi_app::markdown_edit::{column_widths, Align, Doc, Gap, Marker, Row, Row
 
 use crate::elements::terminal::metrics::PRIMARY_FAMILY;
 use crate::theme::diff::syntax_color;
-use crate::theme::style::{Type, UI_FAMILY};
+use crate::theme::style::{Headings, Type, HEADING_AFTER_RULE, UI_FAMILY};
 use crate::theme::Theme;
 
 /// A list's indent per level, and the gutter its marker (bullet, number,
@@ -171,11 +171,50 @@ struct Face {
     color: Hsla,
 }
 
-/// `row`'s face at `scale` (the body's size over [`Type::Base`]'s): every
-/// size and line height in proportion, the line heights on whole points.
-/// With `body_line_height`, a body row's line height is instead its size
-/// times that ratio ([`super::DocEditor::set_body_line_height`]).
-fn face(field: Field, row: &Row, theme: &Theme, scale: f32, body_line_height: Option<f32>) -> Face {
+/// How the editor sets its text: [`super::DocEditor`]'s scale, body line
+/// height and heading scale.
+#[derive(Debug, Clone, Copy)]
+pub struct Sizing {
+    /// The body's size over [`Type::Base`]'s: every text size (but a
+    /// heading's), line height, gap and inset in proportion.
+    pub scale: f32,
+    /// Body text's line height over its size, if set.
+    pub body_line_height: Option<f32>,
+    pub headings: Headings,
+}
+
+#[cfg(test)]
+impl Sizing {
+    /// The UI's own sizes, compact headings.
+    pub const UI: Sizing = Sizing {
+        scale: 1.0,
+        body_line_height: None,
+        headings: Headings::Compact,
+    };
+}
+
+/// `row`'s face at `sizing.scale` (the body's size over [`Type::Base`]'s):
+/// every size and line height in proportion, the line heights on whole
+/// points, except a heading's, which keeps its level's size at any body size
+/// ([`Headings::style`]). With `body_line_height`, a body row's line height
+/// is instead its size times that ratio
+/// ([`super::DocEditor::set_body_line_height`]).
+fn face(field: Field, row: &Row, theme: &Theme, sizing: Sizing) -> Face {
+    let Sizing {
+        scale,
+        body_line_height,
+        headings,
+    } = sizing;
+    if let (Field::Body, RowKind::Heading(level)) = (field, &row.kind) {
+        let h = headings.style(*level);
+        return Face {
+            family: UI_FAMILY,
+            size: h.size,
+            line_height: h.line_height,
+            weight: h.weight,
+            color: if h.secondary { theme.muted } else { theme.text_loud },
+        };
+    }
     let f = face_at_base(field, row, theme);
     let size = f.size * scale;
     let line_height = match body_line_height.filter(|_| is_body(field, row)) {
@@ -212,8 +251,6 @@ fn face_at_base(field: Field, row: &Row, theme: &Theme) -> Face {
         return ui(Type::Title, theme.text_loud);
     }
     match &row.kind {
-        RowKind::Heading(1) => ui(Type::Heading, theme.text_loud),
-        RowKind::Heading(_) => ui(Type::BaseSemibold, theme.text_loud),
         RowKind::Quote => ui(Type::Base, theme.muted),
         RowKind::Code => Face {
             family: PRIMARY_FAMILY,
@@ -356,7 +393,7 @@ fn runs(
 #[cfg(test)]
 pub fn run_colors(row: &Row, field: Field, syntax: &[SyntaxSpan], theme: &Theme) -> Vec<Hsla> {
     let mut out: Vec<Hsla> = Vec::new();
-    for run in runs(row, &face(field, row, theme, 1.0, None), None, syntax, theme) {
+    for run in runs(row, &face(field, row, theme, Sizing::UI), None, syntax, theme) {
         if !out.contains(&run.color) {
             out.push(run.color);
         }
@@ -364,11 +401,37 @@ pub fn run_colors(row: &Row, field: Field, syntax: &[SyntaxSpan], theme: &Theme)
     out
 }
 
+/// The room above `row`, the row shown before it `prev` (`None` for the
+/// first): `body`, the body's own gap for it, except around a document's
+/// headings, which take ContextStore's ([`Headings::style`]): a heading's
+/// room above it (its margin and the previous heading's bottom collapsing
+/// into the larger, as CSS's do), less after a rule, and the room it wants
+/// under it before the next block (at least `block`, the body's gap between
+/// blocks). An empty paragraph under a heading keeps the body's gap.
+fn room_above(headings: Headings, prev: Option<&RowKind>, row: &RowKind, body: f32, block: f32) -> f32 {
+    if headings != Headings::Document {
+        return body;
+    }
+    let h = |level: &u8| headings.style(*level);
+    match (prev, row) {
+        (None, _) => body,
+        (Some(RowKind::Rule), RowKind::Heading(_)) => HEADING_AFTER_RULE,
+        (Some(RowKind::Heading(p)), RowKind::Heading(l)) => match (h(p).below, h(l).above) {
+            (Some(b), Some(a)) => b.max(a),
+            _ => body,
+        },
+        (Some(_), RowKind::Heading(l)) => h(l).above.map_or(body, |a| a.max(body)),
+        (Some(RowKind::Heading(_)), RowKind::Empty) => body,
+        (Some(RowKind::Heading(p)), _) => h(p).below.map_or(body, |b| b.max(block)),
+        _ => body,
+    }
+}
+
 /// Lay `doc` out at `width`. `marked` is the composition, in source
 /// offsets; `code` the rows left out and the code lines' highlights;
-/// `scale` the editor's [`super::DocEditor::scale`], which sets every text
-/// size, line height, gap and inset in proportion (1 for the UI's sizes);
-/// `body_line_height` the editor's body line height over its size, if set.
+/// `sizing` the editor's scale (every text size but a heading's, line
+/// height, gap and inset in proportion; 1 for the UI's sizes), body line
+/// height and heading scale.
 #[allow(clippy::too_many_arguments)]
 pub fn layout(
     doc: &Doc,
@@ -376,12 +439,12 @@ pub fn layout(
     width: Pixels,
     marked: Option<std::ops::Range<usize>>,
     code: Code<'_>,
-    scale: f32,
-    body_line_height: Option<f32>,
+    sizing: Sizing,
     theme: &Theme,
     window: &mut Window,
     _cx: &mut App,
 ) -> DocLayout {
+    let Sizing { scale, headings, .. } = sizing;
     let mut rows = Vec::with_capacity(doc.rows.len());
     let mut y = px(0.0);
     let mut blocks: Vec<Bounds<Pixels>> = Vec::new();
@@ -396,7 +459,12 @@ pub fn layout(
     // shown (an opening fence's gap above its block).
     let mut carried = 0.0f32;
     let mut shown_any = false;
+    // The last row shown.
+    let mut prev_shown: Option<usize> = None;
     let room = |g: Gap| gap(g) * scale;
+    let above = |prev: Option<usize>, row: &Row| {
+        room_above(headings, prev.map(|i| &doc.rows[i].kind), &row.kind, room(row.gap), room(Gap::Block))
+    };
     // The block of the row shown before or after `ri`, past left-out rows.
     let prev_block = |ri: usize| (0..ri).rev().find(|&i| !code.hidden(i)).and_then(|i| doc.rows[i].block);
     let next_block = |ri: usize| (ri + 1..doc.rows.len()).find(|&i| !code.hidden(i)).and_then(|i| doc.rows[i].block);
@@ -410,10 +478,11 @@ pub fn layout(
                 .last()
                 .unwrap_or(ri);
             if shown_any {
-                y += px(room(row.gap).max(carried));
+                y += px(above(prev_shown, row).max(carried));
             }
             carried = 0.0;
             shown_any = true;
+            prev_shown = Some(last);
             numbers.clear();
             let block = row.block.unwrap_or(0);
             let scroll = code.scroll.and_then(|m| m.get(&block)).copied().unwrap_or(px(0.0));
@@ -422,16 +491,15 @@ pub fn layout(
                 width,
                 scroll,
                 index: tables.len(),
-                body_line_height,
             };
-            let (table, laid) = lay_table(doc, ri..=last, at, scale, theme, window);
+            let (table, laid) = lay_table(doc, ri..=last, at, sizing, theme, window);
             y = table.bounds.origin.y + table.bounds.size.height;
             tables.push(table);
             rows.extend(laid);
             skip = last + 1;
             continue;
         }
-        let f = face(field, row, theme, scale, body_line_height);
+        let f = face(field, row, theme, sizing);
         let lh = px(f.line_height);
         if code.hidden(ri) {
             if shown_any {
@@ -450,10 +518,11 @@ pub fn layout(
             continue;
         }
         if shown_any {
-            y += px(room(row.gap).max(carried));
+            y += px(above(prev_shown, row).max(carried));
         }
         carried = 0.0;
         shown_any = true;
+        prev_shown = Some(ri);
         let new_block = row.block.is_some() && prev_block(ri) != row.block;
         let ends_block = row.block.is_some() && next_block(ri) != row.block;
         if new_block {
@@ -575,15 +644,13 @@ pub fn layout(
     }
 }
 
-/// Where a table's grid goes: its top, the editor's width, its scroll, its
-/// index in [`DocLayout::tables`], and the editor's body line height (its
-/// cells are body text).
+/// Where a table's grid goes: its top, the editor's width, its scroll, and
+/// its index in [`DocLayout::tables`].
 struct Grid {
     top: Pixels,
     width: Pixels,
     scroll: Pixels,
     index: usize,
-    body_line_height: Option<f32>,
 }
 
 /// `text`'s lines shaped in `runs`, wrapped at `wrap`: each one's start and
@@ -639,19 +706,20 @@ fn lay_table(
     doc: &Doc,
     rows: RangeInclusive<usize>,
     at: Grid,
-    scale: f32,
+    sizing: Sizing,
     theme: &Theme,
     window: &mut Window,
 ) -> (TableLayout, Vec<RowLayout>) {
     let first = &doc.rows[*rows.start()];
     let aligns = first.table().map(|t| t.aligns.clone()).unwrap_or_default();
     let n = aligns.len().max(1);
+    let scale = sizing.scale;
     let (pad_x, pad_y) = (CELL_PAD_X * scale, CELL_PAD_Y * scale);
     let rule = px(1.0);
     // A cell's face: the body's (a paragraph's), the header's semibold and
     // loud.
     let cell_face = |header: bool, cell: &Row| {
-        let mut f = face(Field::Body, cell, theme, scale, at.body_line_height);
+        let mut f = face(Field::Body, cell, theme, sizing);
         if header {
             f.weight = Type::BaseSemibold.weight();
             f.color = theme.text_loud;
@@ -1091,16 +1159,25 @@ mod tests {
     use shelbi_app::diff::highlight::SyntaxClass;
     use shelbi_app::theme::ThemePreference;
 
-    use shelbi_app::markdown_edit::{Doc, RowKind};
+    use shelbi_app::markdown_edit::{Doc, Row, RowKind};
 
-    use super::{code_color, face, Field};
+    use super::{code_color, face, room_above, Field, Sizing};
+    use crate::theme::style::{Headings, HEADING_AFTER_RULE};
     use crate::theme::diff::contrast;
     use crate::theme::style::Type;
     use crate::theme::Theme;
 
+    fn sized(scale: f32, body_line_height: Option<f32>) -> Sizing {
+        Sizing {
+            scale,
+            body_line_height,
+            headings: Headings::Compact,
+        }
+    }
+
     /// Documentation's body rows (paragraphs, items, quotes) sit on lines 1.4
     /// times their size at any body size; headings and code keep their
-    /// scaled line heights, and the task body (no ratio) is unchanged.
+    /// own line heights, and the task body (no ratio) is unchanged.
     #[test]
     fn body_rows_take_the_body_line_height_and_the_rest_keep_theirs() {
         let theme = Theme::resolve_with(ThemePreference::Auto, 50, WindowAppearance::Dark);
@@ -1113,28 +1190,89 @@ mod tests {
         for size in [14.0, 16.0] {
             let scale = size / Type::Base.size();
             for row in body() {
-                let docs = face(Field::Body, row, &theme, scale, Some(1.4));
+                let docs = face(Field::Body, row, &theme, sized(scale, Some(1.4)));
                 assert_eq!(docs.size, size);
                 assert_eq!(docs.line_height, (size * 1.4).round(), "{:?} at {size}", row.kind);
-                let task = face(Field::Body, row, &theme, scale, None);
+                let task = face(Field::Body, row, &theme, sized(scale, None));
                 assert_eq!(task.line_height, (Type::Base.line_height() * scale).round(), "{:?}", row.kind);
             }
             for row in other() {
-                let docs = face(Field::Body, row, &theme, scale, Some(1.4));
-                let task = face(Field::Body, row, &theme, scale, None);
+                let docs = face(Field::Body, row, &theme, sized(scale, Some(1.4)));
+                let task = face(Field::Body, row, &theme, sized(scale, None));
                 assert_eq!(docs.line_height, task.line_height, "{:?} at {size}", row.kind);
             }
             // The title keeps its own.
             let title = Doc::plain("Title");
-            let t = |ratio| face(Field::Title, &title.rows[0], &theme, scale, ratio).line_height;
+            let t = |ratio| face(Field::Title, &title.rows[0], &theme, sized(scale, ratio)).line_height;
             assert_eq!(t(Some(1.4)), t(None));
         }
         // 14pt on 20 (19.6 to whole points), 16pt on 22 (22.4).
         let row = body().next().unwrap();
-        assert_eq!(face(Field::Body, row, &theme, 1.0, Some(1.4)).line_height, 20.0);
-        assert_eq!(face(Field::Body, row, &theme, 16.0 / 14.0, Some(1.4)).line_height, 22.0);
+        assert_eq!(face(Field::Body, row, &theme, sized(1.0, Some(1.4))).line_height, 20.0);
+        assert_eq!(face(Field::Body, row, &theme, sized(16.0 / 14.0, Some(1.4))).line_height, 22.0);
         // The task body is still 14 on 18.
-        assert_eq!(face(Field::Body, row, &theme, 1.0, None).line_height, 18.0);
+        assert_eq!(face(Field::Body, row, &theme, sized(1.0, None)).line_height, 18.0);
+    }
+
+    /// The six heading levels: a document's at ContextStore's sizes and
+    /// weights, H6 in the muted role and the rest loud, at any body size
+    /// (the body scales, the headings don't); the task pane's compact scale
+    /// at the UI's.
+    #[test]
+    fn each_heading_level_takes_its_style_at_any_body_size() {
+        let theme = Theme::resolve_with(ThemePreference::Auto, 50, WindowAppearance::Dark);
+        let doc = Doc::parse("# One\n\n## Two\n\n### Three\n\n#### Four\n\n##### Five\n\n###### Six\n\nBody.\n");
+        let headings: Vec<&Row> = doc.rows.iter().filter(|r| matches!(r.kind, RowKind::Heading(_))).collect();
+        assert_eq!(headings.len(), 6);
+        let para = doc.rows.iter().find(|r| r.kind == RowKind::Paragraph).unwrap();
+        for mode in [Headings::Document, Headings::Compact] {
+            for scale in [1.0, 13.0 / 14.0, 18.0 / 14.0] {
+                let sizing = Sizing {
+                    scale,
+                    body_line_height: Some(1.4),
+                    headings: mode,
+                };
+                for (i, row) in headings.iter().enumerate() {
+                    let level = i as u8 + 1;
+                    let want = mode.style(level);
+                    let f = face(Field::Body, row, &theme, sizing);
+                    assert_eq!((f.size, f.line_height, f.weight), (want.size, want.line_height, want.weight), "h{level}");
+                    let color = if level == 6 { theme.muted } else { theme.text_loud };
+                    assert_eq!(f.color, color, "h{level} {mode:?}");
+                }
+                assert_eq!(face(Field::Body, para, &theme, sizing).size, Type::Base.size() * scale);
+            }
+        }
+        let sizes: Vec<f32> = headings
+            .iter()
+            .map(|r| face(Field::Body, r, &theme, Sizing { headings: Headings::Document, ..Sizing::UI }).size)
+            .collect();
+        assert_eq!(sizes, [32.0, 24.0, 20.0, 17.0, 15.0, 14.0]);
+    }
+
+    /// Around a document's headings the room is ContextStore's: a heading
+    /// after text gets its margin above, after a rule a smaller one, after
+    /// another heading the larger of the two margins, and the text under a
+    /// heading its margin below. A first row has none, and the task pane's
+    /// compact headings keep the body's gaps.
+    #[test]
+    fn document_headings_take_their_room_above_and_below() {
+        let d = Headings::Document;
+        let (body, block) = (20.0, 20.0);
+        let h = |l: u8| RowKind::Heading(l);
+        let para = RowKind::Paragraph;
+        for l in 1..=6u8 {
+            let s = d.style(l);
+            assert_eq!(room_above(d, Some(&para), &h(l), body, block), s.above.unwrap().max(body), "h{l}");
+            assert_eq!(room_above(d, Some(&RowKind::Rule), &h(l), body, block), HEADING_AFTER_RULE);
+            assert_eq!(room_above(d, Some(&h(l)), &para, 12.0, block), s.below.unwrap().max(block), "under h{l}");
+            assert_eq!(room_above(d, Some(&h(l)), &RowKind::Empty, 20.0, block), 20.0);
+        }
+        // An h2 right under an h1: the h2's 30 over the h1's 24.
+        assert_eq!(room_above(d, Some(&h(1)), &h(2), 12.0, block), 30.0);
+        assert_eq!(room_above(d, None, &h(1), 0.0, block), 0.0);
+        assert_eq!(room_above(Headings::Compact, Some(&para), &h(2), body, block), body);
+        assert_eq!(room_above(Headings::Compact, Some(&h(2)), &para, 12.0, block), 12.0);
     }
 
     /// A code block's highlights read on its background in light and dark,
