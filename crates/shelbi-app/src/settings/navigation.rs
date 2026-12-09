@@ -10,7 +10,7 @@
 //!  Orchestrator              [■■ on ]
 //!  Issues                    [■■ on ]
 //!  Jobs & Reminders          [ off  ]
-//!  Documentation (Wiki)      [ off  ]
+//!  Documentation             [ off  ]
 //!  Changelog                 [■■ on ]
 //! ```
 //!
@@ -44,7 +44,7 @@ pub fn view_label(view: NavView) -> &'static str {
         NavView::Orchestrator => "Orchestrator",
         NavView::Issues => "Issues",
         NavView::JobsReminders => "Jobs & Reminders",
-        NavView::Docs => "Documentation (Wiki)",
+        NavView::Docs => "Documentation",
         NavView::Changelog => "Changelog",
     }
 }
@@ -216,7 +216,7 @@ mod tests {
     fn the_labels_match_the_wireframe() {
         assert_eq!(
             VIEWS.map(view_label),
-            ["Orchestrator", "Issues", "Jobs & Reminders", "Documentation (Wiki)", "Changelog"]
+            ["Orchestrator", "Issues", "Jobs & Reminders", "Documentation", "Changelog"]
         );
         assert_eq!(
             HELP,

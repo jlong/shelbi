@@ -4057,7 +4057,7 @@ impl ShelbiWindow {
                     return;
                 }
                 // The settings sidebar's rows are its pages, numbered ⌃1
-                // to ⌃8 in order (the frame's badges).
+                // to ⌃9 in order (the frame's badges).
                 Occupant::Settings => {
                     if let Some(page) = SettingsPage::for_shortcut(n) {
                         self.show_settings_page(page, cx);

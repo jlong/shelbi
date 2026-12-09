@@ -12981,7 +12981,7 @@ mod tests {
             // The nav sidebar's Orchestrator row is gone; only Settings' own
             // Orchestrator page row (its glyph and number) may show.
             assert!(
-                screen.lines().filter(|l| l.contains("Orchestrator")).all(|l| l.contains("📡") && l.contains('6')),
+                screen.lines().filter(|l| l.contains("Orchestrator")).all(|l| l.contains("📡") && l.contains('7')),
                 "{w}x{h}: the nav sidebar is replaced:\n{screen}"
             );
             // The settings sidebar sits in the sidebar's column, the page in main.
@@ -13462,14 +13462,15 @@ mod tests {
         }
     }
 
-    /// Settings open on Workflows (one past Docs, `9`) over the test state,
+    /// Settings open on Workflows (two past Issues, `9`) over the test state,
     /// reading the real files under `_home`, loaded.
     fn workflows_state(_home: &WorkflowsHome) -> ShellState {
         let mut st = settings_state();
         st.workflows_reader = Arc::new(shelbi_app::settings::workflows::load);
         st.dispatch_effect(Effect::OpenSettings);
-        // Workflows has no number: Docs' (9), then one down.
+        // Workflows has no number: Issues' (9), then two down.
         type_key(&mut st, '9');
+        press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Enter);
         settle_workflows(&mut st);
@@ -14024,7 +14025,7 @@ mod tests {
         let mut st = test_state_with(Arc::new(RecordingLifecycle::default()));
         st.dispatch_effect(Effect::OpenSettings);
         // Its number opens it, from the sidebar.
-        type_key(&mut st, '7');
+        type_key(&mut st, '8');
         assert_eq!(st.settings.page(), shelbi_app::settings::SettingsPage::Agents);
         settle_agents(&mut st, "the agents load", |st| st.settings.agents_page().state().config().is_some());
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(160, 48)).unwrap();
@@ -14084,7 +14085,7 @@ mod tests {
         });
         st.dispatch_effect(Effect::OpenSettings);
         // Its number opens it, from the sidebar.
-        type_key(&mut st, '6');
+        type_key(&mut st, '7');
         assert_eq!(st.settings.page(), shelbi_app::settings::SettingsPage::Orchestrator);
         settle_agents(&mut st, "the config loads", |st| st.settings.orchestrator().has_config());
 
@@ -14142,8 +14143,8 @@ mod tests {
         st.workflows_reader = Arc::new(shelbi_app::settings::workflows::load);
         st.sidebar_model = Some(SidebarModel::skeleton("proj"));
         st.dispatch_effect(Effect::OpenSettings);
-        // The project section's last row: no number, so walk to it.
-        for _ in 0..12 {
+        // Right under Project, at the top of the project section: walk to it.
+        for _ in 0..6 {
             press(&mut st, KeyCode::Down);
         }
         press(&mut st, KeyCode::Enter);
@@ -14153,9 +14154,10 @@ mod tests {
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(110, 32)).unwrap();
         draw_frame(&mut term, &mut st).unwrap();
         let text = screen_text(&term);
-        for want in ["Navigation", "Choose which views show in the sidebar.", "Jobs & Reminders", "Documentation (Wiki)"] {
+        for want in ["Navigation", "Choose which views show in the sidebar.", "Jobs & Reminders", "Documentation"] {
             assert!(text.contains(want), "{want:?} on the page:\n{text}");
         }
+        assert!(!text.contains("(Wiki)"), "Documentation's row drops \"(Wiki)\":\n{text}");
 
         // Into the page, down to Jobs & Reminders, Enter turns it on.
         press(&mut st, KeyCode::Tab);
@@ -14364,8 +14366,10 @@ mod tests {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         st.docs_ports = fake_docs_ports(status.clone(), asked.clone());
         st.dispatch_effect(Effect::OpenSettings);
-        // Its number (after Issues) opens it.
+        // No number: Issues' (9), then one down.
         type_key(&mut st, '9');
+        press(&mut st, KeyCode::Down);
+        press(&mut st, KeyCode::Enter);
         assert_eq!(st.settings.page(), shelbi_app::settings::SettingsPage::Docs);
         settle_agents(&mut st, "the config and the status load", |st| {
             let f = st.settings.docs().form();
@@ -14374,7 +14378,7 @@ mod tests {
         press(&mut st, KeyCode::Tab);
         let text = capture_screen(&mut st, "settings-docs-not-set-up");
         for want in [
-            "📖  Documentation      9",
+            "📖  Documentation  ",
             "Plans, designs and decisions",
             "(•) Orphan branch",
             "( ) Repo folder",
@@ -14493,7 +14497,7 @@ mod tests {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         st.tracker_service = recording_tracker(asked.clone());
         st.dispatch_effect(Effect::OpenSettings);
-        type_key(&mut st, '8');
+        type_key(&mut st, '9');
         settle_agents(&mut st, "the config loads", |st| st.settings.issues().tracker().loaded());
         press(&mut st, KeyCode::Tab);
 
@@ -14576,7 +14580,7 @@ mod tests {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         st.tracker_service = recording_tracker(asked);
         st.dispatch_effect(Effect::OpenSettings);
-        type_key(&mut st, '8');
+        type_key(&mut st, '9');
         settle_agents(&mut st, "the config loads", |st| st.settings.issues().tracker().loaded());
         press(&mut st, KeyCode::Tab);
         // The local board has no rules to show.
@@ -14609,7 +14613,7 @@ mod tests {
             move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
         });
         st.dispatch_effect(Effect::OpenSettings);
-        type_key(&mut st, '8');
+        type_key(&mut st, '9');
         settle_agents(&mut st, "the config loads", |st| st.settings.issues().tracker().loaded());
         press(&mut st, KeyCode::Tab);
         cursor_to(&mut st, Item::Choice(Tracker::Linear));
@@ -14650,8 +14654,9 @@ mod tests {
         st.workflows_reader = Arc::new(shelbi_app::settings::workflows::load);
         st.tracker_service = recording_tracker(Arc::new(std::sync::Mutex::new(Vec::new())));
         st.dispatch_effect(Effect::OpenSettings);
-        // Workflows has no number: Docs' (9), then one down.
+        // Workflows has no number: Issues' (9), then two down.
         type_key(&mut st, '9');
+        press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Enter);
         settle_agents(&mut st, "the workflows load", |st| {
@@ -14702,7 +14707,7 @@ mod tests {
     /// agent (the orchestrator), through the keys.
     fn open_agent_editor(st: &mut ShellState) {
         st.dispatch_effect(Effect::OpenSettings);
-        type_key(st, '7');
+        type_key(st, '8');
         settle_agents(st, "the agents load", |st| st.settings.agents_page().state().config().is_some());
         press(st, KeyCode::Tab);
         press(st, KeyCode::Down);

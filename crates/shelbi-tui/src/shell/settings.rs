@@ -4508,13 +4508,13 @@ mod tests {
                 Stop::Page(SettingsPage::Terminal),
                 Stop::Switcher,
                 Stop::Page(SettingsPage::Properties),
+                Stop::Page(SettingsPage::Navigation),
                 Stop::Page(SettingsPage::Orchestrator),
                 Stop::Page(SettingsPage::Agents),
                 Stop::Page(SettingsPage::Issues),
                 Stop::Page(SettingsPage::Docs),
                 Stop::Page(SettingsPage::Workflows),
-                Stop::Page(SettingsPage::Workspaces),
-                Stop::Page(SettingsPage::Navigation)
+                Stop::Page(SettingsPage::Workspaces)
             ]
         );
         assert_eq!(s.page(), SettingsPage::General);
@@ -4535,19 +4535,19 @@ mod tests {
         assert_eq!(s.stop, Stop::Switcher);
         for page in [
             SettingsPage::Properties,
+            SettingsPage::Navigation,
             SettingsPage::Orchestrator,
             SettingsPage::Agents,
             SettingsPage::Issues,
             SettingsPage::Docs,
             SettingsPage::Workflows,
             SettingsPage::Workspaces,
-            SettingsPage::Navigation,
         ] {
             s.handle_key(key(KeyCode::Down), &km);
             assert_eq!(s.stop, Stop::Page(page));
         }
         s.handle_key(key(KeyCode::Down), &km);
-        assert_eq!(s.stop, Stop::Page(SettingsPage::Navigation), "stops at the bottom");
+        assert_eq!(s.stop, Stop::Page(SettingsPage::Workspaces), "stops at the bottom");
         s.handle_key(key(KeyCode::Char('k')), &km);
         s.handle_key(key(KeyCode::Char('k')), &km);
         s.handle_key(key(KeyCode::Char('k')), &km);
