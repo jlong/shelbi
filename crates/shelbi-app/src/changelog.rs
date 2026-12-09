@@ -376,14 +376,7 @@ pub fn read_changelog(project: &str) -> ChangelogData {
     }
 }
 
-/// How a release reads on its marker: its label and the day it was tagged,
-/// `v0.14.0 · Nov 19`.
-pub fn release_caption(release: &Release) -> String {
-    format!("{} \u{b7} {}", release.label, release_day(release))
-}
-
-/// The day a release was tagged, short, as its marker's caption writes it:
-/// `Nov 19`.
+/// The day a release was tagged, short: `Nov 19`.
 pub fn release_day(release: &Release) -> String {
     release.date.format("%b %-d").to_string()
 }
@@ -405,15 +398,6 @@ pub fn release_tooltip(release: &Release) -> String {
     } else {
         format!("{} \u{b7} {day}", release.tag)
     }
-}
-
-/// One shown entry on the timeline, with the releases drawn just above it,
-/// newest first: those made no earlier than this entry and before the
-/// entry above it (for the newest entry, every release since it).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimelineEntry<'a> {
-    pub entry: &'a ChangelogEntryView,
-    pub releases: &'a [Release],
 }
 
 /// Where each release goes among entries dated `entries` (newest first):
@@ -549,6 +533,74 @@ pub fn strip_target(slots: &[StripSlot<'_>], k: usize) -> Option<usize> {
 /// slot reaches the bottom of the `room` (none when its `length` fits).
 pub fn strip_scrolled(offset: f32, delta: f32, length: f32, room: f32) -> f32 {
     (offset + delta).clamp(0.0, (length - room).max(0.0))
+}
+
+/// Whether a pointer at `at` is within [`STRIP_REACH`] of the strip's
+/// ticks: their line at `x`, from `span.0` down to `span.1` (heights from
+/// the body's top). Over the column or off it among the entries alike.
+pub fn within_reach(at: (f32, f32), x: f32, span: (f32, f32)) -> bool {
+    let (px, y) = at;
+    let (top, bottom) = span;
+    let dy = if y < top { top - y } else { (y - bottom).max(0.0) };
+    (px - x).hypot(dy) < STRIP_REACH
+}
+
+/// The slot whose tick is nearest a point `at` points down the strip from
+/// its first tick (negative: above it), on a `pitch`, among `count` slots:
+/// the first above them, the last below. `None` with no slots.
+pub fn nearest_slot(at: f32, pitch: f32, count: usize) -> Option<usize> {
+    if count == 0 {
+        return None;
+    }
+    let k = if at.is_nan() || pitch <= 0.0 { 0.0 } else { (at / pitch).round() };
+    Some(k.clamp(0.0, (count - 1) as f32) as usize)
+}
+
+/// The slot nearest the pointer at height `y` (from the body's top), with
+/// the ticks spanning `span` down the body (the first at its top) and the
+/// strip scrolled `offset`, `pitch` apart among `count` slots: past the
+/// ends, the end's. `None` with no slots.
+pub fn slot_at(y: f32, span: (f32, f32), offset: f32, pitch: f32, count: usize) -> Option<usize> {
+    let (top, bottom) = span;
+    let y = y.clamp(top, bottom.max(top));
+    nearest_slot(y - (top + 0.5) + offset, pitch, count)
+}
+
+/// The height the label closes on: the pointer's (`at`, where it names a
+/// slot: [`StripMotion::named`]) while the slot nearest it ([`slot_at`])
+/// is `labelled` (an entry). `None`, so no label, while it is a release:
+/// its name is printed beside its tick already.
+pub fn label_target(
+    at: Option<f32>,
+    span: (f32, f32),
+    offset: f32,
+    pitch: f32,
+    count: usize,
+    labelled: impl Fn(usize) -> bool,
+) -> Option<f32> {
+    at.filter(|&y| slot_at(y, span, offset, pitch, count).is_some_and(labelled))
+}
+
+/// Where a `height` tall label's top goes for its middle to be at `middle`,
+/// with all of it between `low` and `high` (its top at `low` when it's
+/// taller than that).
+pub fn label_top(middle: f32, height: f32, low: f32, high: f32) -> f32 {
+    (middle - height / 2.0).min(high - height).max(low)
+}
+
+/// Whether the strip keeps its own offset once the pointer moves, rather
+/// than following the reader: a hold starts only over the strip's column
+/// (`over`), or anywhere `within` reach of it while the strip is still
+/// `returning` from one, and once `held` it lasts while the pointer stays
+/// `within` reach of the column (each client says how far that is: the
+/// desktop 200pt, the TUI 20 columns). Being near the column while the strip
+/// follows the reader never starts one.
+pub fn strip_holds(held: bool, over: bool, within: bool, returning: bool) -> bool {
+    if held {
+        within
+    } else {
+        over || (within && returning)
+    }
 }
 
 /// The reader's progress through the list: 0 at its top, 1 from the moment
@@ -689,24 +741,6 @@ impl ChangelogModel {
     /// The entry with `id`, if it's in the last read.
     pub fn entry(&self, id: &str) -> Option<&ChangelogEntryView> {
         self.data.as_ref()?.entries.iter().find(|e| e.id == id)
-    }
-
-    /// The shown entries, newest first, each with the releases drawn above
-    /// it ([`place_releases`]). Releases older than the last shown entry
-    /// wait for the page that reaches them.
-    pub fn timeline(&self) -> Vec<TimelineEntry<'_>> {
-        let releases = self.data.as_ref().map_or(&[][..], |d| &d.releases[..]);
-        let entries: Vec<&ChangelogEntryView> = self.visible().collect();
-        let dates: Vec<DateTime<FixedOffset>> = entries.iter().map(|e| e.date).collect();
-        let release_dates: Vec<DateTime<FixedOffset>> = releases.iter().map(|r| r.date).collect();
-        place_releases(&dates, &release_dates)
-            .into_iter()
-            .zip(entries)
-            .map(|(range, entry)| TimelineEntry {
-                entry,
-                releases: &releases[range],
-            })
-            .collect()
     }
 
     /// The timeline strip: every match, not only the shown pages, newest
@@ -1168,7 +1202,7 @@ mod tests {
     }
 
     #[test]
-    fn the_timeline_follows_search_and_paging() {
+    fn the_rows_follow_search_and_paging() {
         let mut m = ChangelogModel::new();
         let mut entries = vec![
             dated("tracker", "2026-11-20T10:00:00-08:00"),
@@ -1185,19 +1219,23 @@ mod tests {
             release("v0.1.0", "2026-10-02T00:00:00Z"),
         ];
         m.set_data(d);
+        // Each shown entry with version headers over it, and theirs.
         let rows = |m: &ChangelogModel| -> Vec<(String, Vec<String>)> {
-            m.timeline()
-                .into_iter()
-                .filter(|t| !t.releases.is_empty())
-                .map(|t| {
-                    (
-                        t.entry.id.clone(),
-                        t.releases.iter().map(|r| r.tag.clone()).collect(),
-                    )
-                })
-                .collect()
+            let mut out = Vec::new();
+            let mut over = Vec::new();
+            for slot in m.rows() {
+                match slot {
+                    StripSlot::Release(r) => over.push(r.tag.clone()),
+                    StripSlot::Entry { entry, .. } if !over.is_empty() => {
+                        out.push((entry.id.clone(), std::mem::take(&mut over)));
+                    }
+                    StripSlot::Entry { .. } => {}
+                }
+            }
+            out
         };
-        assert_eq!(m.timeline().len(), PAGE_SIZE);
+        let entries = |m: &ChangelogModel| m.rows().iter().filter(|s| matches!(s, StripSlot::Entry { .. })).count();
+        assert_eq!(entries(&m), PAGE_SIZE);
         assert_eq!(
             rows(&m),
             [
@@ -1209,11 +1247,10 @@ mod tests {
         assert_eq!(rows(&m).last().unwrap(), &("first".to_string(), vec!["v0.1.0".to_string()]));
         // A search keeps each release between the matches around it.
         m.set_query("tracker labels");
-        assert!(m.timeline().is_empty());
+        assert!(m.rows().is_empty());
         m.set_query("labels");
         assert_eq!(rows(&m), [("labels".to_string(), vec!["v0.14.0".to_string()])]);
         assert_eq!(m.releases_error(), None);
-        assert_eq!(release_caption(&release("v0.14.0", "2026-11-19T15:30:00-08:00")), "v0.14.0 \u{b7} Nov 19");
         let tagged = release("v0.14.0", "2026-11-19T15:30:00-08:00");
         assert_eq!(release_day(&tagged), "Nov 19");
         assert_eq!(release_date(&tagged), "November 19, 2026");
@@ -1690,5 +1727,89 @@ mod tests {
         );
 
         std::env::remove_var("SHELBI_HOME");
+    }
+    #[test]
+    fn the_label_names_the_slot_nearest_the_pointer() {
+        // Ticks 9 apart: halfway between two goes to the lower one, short
+        // of it to the upper.
+        assert_eq!(nearest_slot(0.0, 9.0, 5), Some(0));
+        assert_eq!(nearest_slot(4.0, 9.0, 5), Some(0));
+        assert_eq!(nearest_slot(4.5, 9.0, 5), Some(1));
+        assert_eq!(nearest_slot(20.0, 9.0, 5), Some(2));
+        assert_eq!(nearest_slot(22.6, 9.0, 5), Some(3));
+        // Above the first tick: the first; below the last: the last.
+        assert_eq!(nearest_slot(-40.0, 9.0, 5), Some(0));
+        assert_eq!(nearest_slot(500.0, 9.0, 5), Some(4));
+        // No slots, none; a NaN, the first.
+        assert_eq!(nearest_slot(10.0, 9.0, 0), None);
+        assert_eq!(nearest_slot(f32::NAN, 9.0, 5), Some(0));
+    }
+
+    #[test]
+    fn the_label_names_entries_and_never_a_release() {
+        // Ticks 10 apart from 8 down, slot 2 a release, the strip scrolled
+        // 5: a slot's tick is at 8.5 + 10k - 5.
+        let span = (8.0, 48.0);
+        let release = |k: usize| k != 2;
+        let target = |y: f32| label_target(Some(y), span, 5.0, 10.0, 5, release);
+        assert_eq!(slot_at(13.5, span, 5.0, 10.0, 5), Some(1));
+        assert_eq!(slot_at(23.5, span, 5.0, 10.0, 5), Some(2));
+        // Nearest an entry: at the pointer.
+        assert_eq!(target(13.5), Some(13.5));
+        assert_eq!(target(17.0), Some(17.0));
+        // Nearest the release, from halfway on either side of it: none.
+        assert_eq!(target(18.5), None);
+        assert_eq!(target(23.5), None);
+        assert_eq!(target(28.4), None);
+        // Past it, the next entry again.
+        assert_eq!(target(28.5), Some(28.5));
+        // Above or below the ticks, the end's slot names it.
+        assert_eq!(slot_at(-30.0, span, 5.0, 10.0, 5), Some(0));
+        assert_eq!(slot_at(400.0, span, 5.0, 10.0, 5), Some(4));
+        // Nowhere it names a slot, or no slots: none.
+        assert_eq!(label_target(None, span, 5.0, 10.0, 5, release), None);
+        assert_eq!(label_target(Some(13.5), span, 5.0, 10.0, 0, release), None);
+    }
+
+    #[test]
+    fn the_label_stays_inside_the_body() {
+        // Centered on the pointer where there's room.
+        assert_eq!(label_top(200.0, 40.0, 8.0, 592.0), 180.0);
+        // Near the top or the foot: held inside.
+        assert_eq!(label_top(10.0, 40.0, 8.0, 592.0), 8.0);
+        assert_eq!(label_top(590.0, 40.0, 8.0, 592.0), 552.0);
+        // Taller than the room: its top at the top.
+        assert_eq!(label_top(50.0, 700.0, 8.0, 592.0), 8.0);
+    }
+
+    #[test]
+    fn the_reach_takes_in_the_column_and_the_entries_beside_it() {
+        // Ticks on x = 20 from 20 down to 380.
+        let span = (20.0, 380.0);
+        // Over the column, along the ticks.
+        assert!(within_reach((10.0, 200.0), 20.0, span));
+        // Off the column among the entries, 60pt right of the strip.
+        assert!(within_reach((80.0, 200.0), 20.0, span));
+        assert!(within_reach((119.0, 200.0), 20.0, span));
+        // Past the reach across, or beyond the ends.
+        assert!(!within_reach((120.0, 200.0), 20.0, span));
+        assert!(within_reach((20.0, 470.0), 20.0, span));
+        assert!(!within_reach((20.0, 480.0), 20.0, span));
+        assert!(!within_reach((80.0, 460.0), 20.0, span), "60 across and 80 down is 100 away");
+        assert!(within_reach((20.0, 0.0), 20.0, span));
+    }
+
+    #[test]
+    fn a_hold_starts_over_the_column_and_lasts_within_its_reach() {
+        // Following the reader: only the column itself starts a hold.
+        assert!(strip_holds(false, true, true, false));
+        assert!(!strip_holds(false, false, true, false), "near the column isn't over it");
+        // Mid-return, coming back within reach holds it where it coasts to.
+        assert!(strip_holds(false, false, true, true));
+        // Held: it lasts while within reach, over the column or not, and
+        // ends past it.
+        assert!(strip_holds(true, false, true, false));
+        assert!(!strip_holds(true, false, false, false));
+        assert!(!strip_holds(false, false, false, true));
     }
 }

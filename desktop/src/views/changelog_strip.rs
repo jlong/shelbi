@@ -9,7 +9,7 @@
 //!   once, frame for frame ([`StripMotion::pull`] gives where from, at full
 //!   strength). When it moves out of reach, or off the page, the ticks ease
 //!   back to rest from where it last pulled, over [`PULL_FADE`].
-//! - **Hold.** Once the pointer is over the strip's column, the strip
+//! - **Hold.** ([`shelbi_app::changelog::strip_holds`]) Once the pointer is over the strip's column, the strip
 //!   keeps the offset it had when the pointer came in, so a click that
 //!   scrolls the entries leaves the clicked tick under the pointer, and the
 //!   wheel over the column moves it within its overflow
@@ -38,16 +38,16 @@
 //! - **Label.** While the ticks pull (the pointer within reach, over the
 //!   column or off it among the entries) or the pointer is over the
 //!   strip's column, a label right of the strip names the slot nearest the
-//!   pointer's height ([`nearest_slot`]), the one the pull centers on
+//!   pointer's height ([`shelbi_app::changelog::nearest_slot`]), the one the pull centers on
 //!   ([`StripMotion::named`]), when that slot is an entry: a release's
 //!   name is printed beside its tick, so none shows for it
-//!   ([`label_target`]), and one showing fades out as it would off the
+//!   ([`shelbi_app::changelog::label_target`]), and one showing fades out as it would off the
 //!   column, then back in at the next entry. It fades in over [`LABEL_FADE`] at the
 //!   pointer's height and follows the pointer up and down, closing on it
 //!   on an exponential ease ([`LABEL_FOLLOW`], [`follow`]), and fades out
 //!   where it is the moment the ticks start easing back (off the column)
 //!   or the pointer leaves the column (out of reach). Its x never changes.
-//!   [`label_top`] keeps it in the page's body.
+//!   [`shelbi_app::changelog::label_top`] keeps it in the page's body.
 //!
 //! Under Reduce Motion none of them eases: the ticks are at rest and the
 //! strip follows the reader the moment the pointer goes, a click lands on
@@ -59,7 +59,7 @@
 
 use std::time::{Duration, Instant};
 
-use shelbi_app::changelog::{strip_scrolled, STRIP_REACH};
+use shelbi_app::changelog::{strip_holds, strip_scrolled};
 
 use crate::theme::motion::ease_out_smooth;
 use crate::theme::spring::Spring1D;
@@ -124,7 +124,7 @@ impl StripMotion {
         // while the strip is on its way back from one; it lasts while the
         // pointer stays within reach.
         let returning = !was_held && self.spring.is_some();
-        let hold = if was_held { within } else { over || (within && returning) };
+        let hold = strip_holds(was_held, over, within, returning);
         if hold && !was_held {
             // Hold the strip where it is; mid-return, where it coasts to
             // from the speed it has.
@@ -234,59 +234,6 @@ pub const LABEL_FOLLOW: Duration = Duration::from_millis(25);
 pub const LABEL_FADE: Duration = Duration::from_millis(100);
 /// The label lands on the pointer's height once it is this close.
 const LABEL_SETTLE: f32 = 0.5;
-
-/// Whether a pointer at `at` is within [`STRIP_REACH`] of the strip's
-/// ticks: their line at `x`, from `span.0` down to `span.1` (heights from
-/// the body's top). Over the column or off it among the entries alike.
-pub fn within_reach(at: Spot, x: f32, span: (f32, f32)) -> bool {
-    let (px, y) = at;
-    let (top, bottom) = span;
-    let dy = if y < top { top - y } else { (y - bottom).max(0.0) };
-    (px - x).hypot(dy) < STRIP_REACH
-}
-
-/// The slot whose tick is nearest a point `at` points down the strip from
-/// its first tick (negative: above it), on a `pitch`, among `count` slots:
-/// the first above them, the last below. `None` with no slots.
-pub fn nearest_slot(at: f32, pitch: f32, count: usize) -> Option<usize> {
-    if count == 0 {
-        return None;
-    }
-    let k = if at.is_nan() || pitch <= 0.0 { 0.0 } else { (at / pitch).round() };
-    Some(k.clamp(0.0, (count - 1) as f32) as usize)
-}
-
-/// The slot nearest the pointer at height `y` (from the body's top), with
-/// the ticks spanning `span` down the body (the first at its top) and the
-/// strip scrolled `offset`, `pitch` apart among `count` slots: past the
-/// ends, the end's. `None` with no slots.
-pub fn slot_at(y: f32, span: (f32, f32), offset: f32, pitch: f32, count: usize) -> Option<usize> {
-    let (top, bottom) = span;
-    let y = y.clamp(top, bottom.max(top));
-    nearest_slot(y - (top + 0.5) + offset, pitch, count)
-}
-
-/// The height the label closes on: the pointer's (`at`, where it names a
-/// slot: [`StripMotion::named`]) while the slot nearest it ([`slot_at`])
-/// is `labelled` (an entry). `None`, so no label, while it is a release:
-/// its name is printed beside its tick already.
-pub fn label_target(
-    at: Option<f32>,
-    span: (f32, f32),
-    offset: f32,
-    pitch: f32,
-    count: usize,
-    labelled: impl Fn(usize) -> bool,
-) -> Option<f32> {
-    at.filter(|&y| slot_at(y, span, offset, pitch, count).is_some_and(labelled))
-}
-
-/// Where a `height` tall label's top goes for its middle to be at `middle`,
-/// with all of it between `low` and `high` (its top at `low` when it's
-/// taller than that).
-pub fn label_top(middle: f32, height: f32, low: f32, high: f32) -> f32 {
-    (middle - height / 2.0).min(high - height).max(low)
-}
 
 /// `from` closing on `to` over `elapsed`, on an exponential ease with time
 /// constant [`LABEL_FOLLOW`]: frame-rate independent (two steps land where
@@ -677,60 +624,6 @@ mod tests {
     }
 
     #[test]
-    fn the_label_names_the_slot_nearest_the_pointer() {
-        // Ticks 9 apart: halfway between two goes to the lower one, short
-        // of it to the upper.
-        assert_eq!(nearest_slot(0.0, 9.0, 5), Some(0));
-        assert_eq!(nearest_slot(4.0, 9.0, 5), Some(0));
-        assert_eq!(nearest_slot(4.5, 9.0, 5), Some(1));
-        assert_eq!(nearest_slot(20.0, 9.0, 5), Some(2));
-        assert_eq!(nearest_slot(22.6, 9.0, 5), Some(3));
-        // Above the first tick: the first; below the last: the last.
-        assert_eq!(nearest_slot(-40.0, 9.0, 5), Some(0));
-        assert_eq!(nearest_slot(500.0, 9.0, 5), Some(4));
-        // No slots, none; a NaN, the first.
-        assert_eq!(nearest_slot(10.0, 9.0, 0), None);
-        assert_eq!(nearest_slot(f32::NAN, 9.0, 5), Some(0));
-    }
-
-    #[test]
-    fn the_label_names_entries_and_never_a_release() {
-        // Ticks 10 apart from 8 down, slot 2 a release, the strip scrolled
-        // 5: a slot's tick is at 8.5 + 10k - 5.
-        let span = (8.0, 48.0);
-        let release = |k: usize| k != 2;
-        let target = |y: f32| label_target(Some(y), span, 5.0, 10.0, 5, release);
-        assert_eq!(slot_at(13.5, span, 5.0, 10.0, 5), Some(1));
-        assert_eq!(slot_at(23.5, span, 5.0, 10.0, 5), Some(2));
-        // Nearest an entry: at the pointer.
-        assert_eq!(target(13.5), Some(13.5));
-        assert_eq!(target(17.0), Some(17.0));
-        // Nearest the release, from halfway on either side of it: none.
-        assert_eq!(target(18.5), None);
-        assert_eq!(target(23.5), None);
-        assert_eq!(target(28.4), None);
-        // Past it, the next entry again.
-        assert_eq!(target(28.5), Some(28.5));
-        // Above or below the ticks, the end's slot names it.
-        assert_eq!(slot_at(-30.0, span, 5.0, 10.0, 5), Some(0));
-        assert_eq!(slot_at(400.0, span, 5.0, 10.0, 5), Some(4));
-        // Nowhere it names a slot, or no slots: none.
-        assert_eq!(label_target(None, span, 5.0, 10.0, 5, release), None);
-        assert_eq!(label_target(Some(13.5), span, 5.0, 10.0, 0, release), None);
-    }
-
-    #[test]
-    fn the_label_stays_inside_the_body() {
-        // Centered on the pointer where there's room.
-        assert_eq!(label_top(200.0, 40.0, 8.0, 592.0), 180.0);
-        // Near the top or the foot: held inside.
-        assert_eq!(label_top(10.0, 40.0, 8.0, 592.0), 8.0);
-        assert_eq!(label_top(590.0, 40.0, 8.0, 592.0), 552.0);
-        // Taller than the room: its top at the top.
-        assert_eq!(label_top(50.0, 700.0, 8.0, 592.0), 8.0);
-    }
-
-    #[test]
     fn the_label_follows_the_pointer_on_a_short_ease() {
         // Most of the way in a frame or two, all of it by ~120ms.
         let one = follow(0.0, 100.0, ms(16));
@@ -808,23 +701,6 @@ mod tests {
         l.point(None, t0 + ms(10), true);
         assert_eq!(l.opacity(t0 + ms(10)), 0.0);
         assert!(!l.moving(t0 + ms(10)));
-    }
-
-    #[test]
-    fn the_reach_takes_in_the_column_and_the_entries_beside_it() {
-        // Ticks on x = 20 from 20 down to 380.
-        let span = (20.0, 380.0);
-        // Over the column, along the ticks.
-        assert!(within_reach((10.0, 200.0), 20.0, span));
-        // Off the column among the entries, 60pt right of the strip.
-        assert!(within_reach((80.0, 200.0), 20.0, span));
-        assert!(within_reach((119.0, 200.0), 20.0, span));
-        // Past the reach across, or beyond the ends.
-        assert!(!within_reach((120.0, 200.0), 20.0, span));
-        assert!(within_reach((20.0, 470.0), 20.0, span));
-        assert!(!within_reach((20.0, 480.0), 20.0, span));
-        assert!(!within_reach((80.0, 460.0), 20.0, span), "60 across and 80 down is 100 away");
-        assert!(within_reach((20.0, 0.0), 20.0, span));
     }
 
     #[test]

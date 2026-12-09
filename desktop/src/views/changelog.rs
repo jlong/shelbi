@@ -1120,7 +1120,7 @@ impl ChangelogView {
         // The entry nearest the pointer (among those in the room), named
         // while the label shows; the last one named while it fades.
         if let Some(y) = self.label.target() {
-            if let Some(caption) = strip::slot_at(y, span, offset, STRIP_PITCH, slots.len()).and_then(|k| slots[k].caption()) {
+            if let Some(caption) = changelog::slot_at(y, span, offset, STRIP_PITCH, slots.len()).and_then(|k| slots[k].caption()) {
                 self.label_caption = Some(caption);
             }
         }
@@ -1252,7 +1252,7 @@ impl ChangelogView {
         let caption = self.label_caption.clone()?;
         let body = self.list.state.viewport_bounds().size;
         let max_w = LABEL_MAX_W.min(body.width.as_f32() - LABEL_X - LABEL_EDGE).max(0.0);
-        let top = strip::label_top(self.label.y(), self.label_h, LABEL_EDGE, body.height.as_f32() - LABEL_EDGE);
+        let top = changelog::label_top(self.label.y(), self.label_h, LABEL_EDGE, body.height.as_f32() - LABEL_EDGE);
         // How tall it laid out (a long title wraps): placed by it the next
         // frame.
         let this = cx.entity().downgrade();
@@ -1389,7 +1389,7 @@ impl ChangelogView {
     /// The pointer moved to `at` on the page's body (`None`: off it).
     fn point_at(&mut self, at: Option<(f32, f32)>, cx: &mut Context<Self>) {
         let near = match (at, self.strip_span) {
-            (Some(at), Some(span)) => strip::within_reach(at, STRIP_INSET, span),
+            (Some(at), Some(span)) => changelog::within_reach(at, STRIP_INSET, span),
             _ => false,
         };
         // How far the pointer is from the strip's column (the body's full
@@ -1413,12 +1413,12 @@ impl ChangelogView {
     }
 
     /// The height the strip's label closes on: the pointer's, where it
-    /// names a slot and that slot is an entry ([`strip::label_target`],
+    /// names a slot and that slot is an entry ([`changelog::label_target`],
     /// from where the strip last drew).
     fn label_target(&self, slots: &[StripSlot<'_>]) -> Option<f32> {
         let span = self.strip_span?;
         let at = self.motion.named().map(|(_, y)| y);
-        strip::label_target(at, span, self.motion.drawn(), STRIP_PITCH, slots.len(), |k| {
+        changelog::label_target(at, span, self.motion.drawn(), STRIP_PITCH, slots.len(), |k| {
             matches!(slots[k], StripSlot::Entry { .. })
         })
     }
