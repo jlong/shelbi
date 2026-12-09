@@ -6130,6 +6130,12 @@ fn the_theme_galleries_list_each_modes_themes_with_roadster_kept(cx: &mut TestAp
         .expect("the sidebar is in a card");
     assert!(sidebar.size.height > sidebar.size.width, "a narrow column");
     assert!(sidebar.left() - card.left() < px(12.0), "at the card's left edge");
+    // The sidebar runs the preview's full height: a fifth taller than the
+    // 74 the thumbnails first drew at, the card as wide as ever.
+    use crate::views::settings::{THEME_CARD_W, THEME_PREVIEW_H};
+    assert!((THEME_PREVIEW_H - 74.0 * 1.2).abs() < 1.0, "{THEME_PREVIEW_H}");
+    assert!((sidebar.size.height - px(THEME_PREVIEW_H)).abs() < px(0.5), "{:?}", sidebar.size.height);
+    assert!((card.size.width - px(THEME_CARD_W)).abs() < px(0.5), "{:?}", card.size.width);
 }
 
 #[gpui::test]
