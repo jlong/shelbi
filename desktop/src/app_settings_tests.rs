@@ -2439,6 +2439,39 @@ fn the_issues_page_connects_linear_and_can_force_a_refused_switch(cx: &mut TestA
 }
 
 #[gpui::test]
+fn the_issues_page_stacks_its_trackers_and_the_arrows_move_between_them(cx: &mut TestAppContext) {
+    let _home = Home::with_project("issues-stacked", "alpha");
+    let mut s = Settings::open_issues(cx);
+    let page = s.issues();
+    let section = s.read(|_, cx| page.read(cx).tracker());
+    s.update(|_, _, cx| section.update(cx, |t, _| t.set_service(recording_service(Arc::new(Mutex::new(Vec::new()))))));
+
+    // One full-width card under another, a gap between, each description on
+    // one line (the cards are as tall as each other, and short).
+    let list = s.bounds("tracker-choices").unwrap();
+    let cards = ["tracker-choice-local", "tracker-choice-github", "tracker-choice-linear"].map(|c| s.bounds(c).unwrap());
+    for (card, next) in cards.iter().zip(&cards[1..]) {
+        assert!(card.bottom() < next.top(), "stacked, with a gap: {card:?} {next:?}");
+        assert_eq!(card.size.height, next.size.height, "the same height");
+    }
+    for card in &cards {
+        assert_eq!((card.left(), card.size.width), (list.left(), list.size.width), "full width: {card:?} in {list:?}");
+        assert!(card.size.height < px(70.0), "one line of description: {card:?}");
+    }
+
+    // A click gives the list the keyboard; ↓ and ↑ move the pick.
+    let tracker = |s: &mut Settings| s.read(|_, cx| section.read(cx).form().tracker());
+    s.click("tracker-choice-local");
+    assert!(s.drawn("tracker-choice-local-dot"));
+    s.key("down");
+    assert_eq!(tracker(&mut s), shelbi_app::new_project::Tracker::Github);
+    assert!(s.drawn("tracker-choice-github-dot"));
+    s.key("up");
+    assert_eq!(tracker(&mut s), shelbi_app::new_project::Tracker::FileSystem);
+    assert!(s.drawn("tracker-choice-local-dot"));
+}
+
+#[gpui::test]
 fn a_linear_managed_catalog_is_read_only_but_its_categories_and_sync_now(cx: &mut TestAppContext) {
     let home = Home::with_project("page-managed", "alpha");
     crate::views::workflows_state::fixture::write_linear_project(&home.root.join("projects"), "alpha");

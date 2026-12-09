@@ -113,7 +113,6 @@ pub fn option_list(id: impl Into<SharedString>, options: Vec<OptionItem>, select
         selected,
         focus: None,
         disabled: false,
-        across: false,
         on_select: None,
         theme: *theme,
     }
@@ -127,7 +126,6 @@ pub struct OptionList {
     selected: usize,
     focus: Option<FocusHandle>,
     disabled: bool,
-    across: bool,
     on_select: Option<OnSelect>,
     theme: Theme,
 }
@@ -143,14 +141,6 @@ impl OptionList {
     /// Dim the list to 40% and make it inert.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
-        self
-    }
-
-    /// Lay the cards side by side, sharing the list's width (a few short
-    /// options: the Issues trackers), rather than stacked. ← / → move the
-    /// pick too.
-    pub fn across(mut self, across: bool) -> Self {
-        self.across = across;
         self
     }
 
@@ -191,7 +181,6 @@ impl RenderOnce for OptionList {
         let selected = self.selected;
         let focused = !self.disabled && self.focus.as_ref().is_some_and(|f| f.is_focused(window));
         let interactive = !self.disabled;
-        let across = self.across;
         let cards: Vec<AnyElement> = self
             .options
             .into_iter()
@@ -207,9 +196,7 @@ impl RenderOnce for OptionList {
                     .flex_row()
                     .items_start()
                     .gap(px(PART_GAP))
-                    .when(!across, |d| d.w_full())
-                    // Side by side, the cards share the row evenly.
-                    .when(across, |d| d.flex_1().flex_basis(px(0.0)).min_w_0())
+                    .w_full()
                     .px(px(CARD_PAD_X))
                     .py(px(CARD_PAD_Y))
                     .rounded(px(CARD_RADIUS))
@@ -274,8 +261,7 @@ impl RenderOnce for OptionList {
             .id(id.clone())
             .debug_selector(move || selector.to_string())
             .flex()
-            .when(!across, |d| d.flex_col())
-            .when(across, |d| d.flex_row())
+            .flex_col()
             .gap(px(CARD_GAP))
             .w_full()
             .when(self.disabled, |d| d.opacity(0.4))
@@ -285,8 +271,6 @@ impl RenderOnce for OptionList {
                     let delta = match e.keystroke.key.as_str() {
                         "up" => -1,
                         "down" => 1,
-                        "left" if across => -1,
-                        "right" if across => 1,
                         _ => return,
                     };
                     cx.stop_propagation();
