@@ -11,7 +11,7 @@
 //!  │ Orchestrator                                                     [■■ on] │
 //!  │ Issues                                                           [■■ on] │
 //!  │ Jobs & Reminders                                                 [off  ] │
-//!  │ Documentation (Wiki)                                             [off  ] │
+//!  │ Documentation                                                    [off  ] │
 //!  │ Changelog                                                        [■■ on] │
 //!  └──────────────────────────────────────────────────────────────────────────┘
 //! ```

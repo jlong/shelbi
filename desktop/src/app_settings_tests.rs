@@ -229,15 +229,16 @@ fn the_numbered_chords_switch_pages_inside_settings_only(cx: &mut TestAppContext
     );
     s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
     assert_eq!(s.page(), Some(SettingsPage::Keybindings));
-    // ⌃4 to ⌃9 are the project's pages in sidebar order (the tenth and
-    // eleventh, Workspaces and Navigation, have none).
+    // ⌃5 to ⌃9 are the project's pages in sidebar order, Navigation right
+    // under Project (the last three, Documentation, Workflows and
+    // Workspaces, have none).
     for (key, page) in [
         ("ctrl-2", SettingsPage::Appearance),
         ("ctrl-5", SettingsPage::Properties),
-        ("ctrl-6", SettingsPage::Orchestrator),
-        ("ctrl-7", SettingsPage::Agents),
-        ("ctrl-8", SettingsPage::Issues),
-        ("ctrl-9", SettingsPage::Docs),
+        ("ctrl-6", SettingsPage::Navigation),
+        ("ctrl-7", SettingsPage::Orchestrator),
+        ("ctrl-8", SettingsPage::Agents),
+        ("ctrl-9", SettingsPage::Issues),
     ] {
         s.key(&crate::keys::test_keys::row_spec(key));
         assert_eq!(s.page(), Some(page), "{key}");
@@ -295,13 +296,13 @@ fn up_down_and_enter_walk_the_settings_rows(cx: &mut TestAppContext) {
         "it crosses into the project section, Project first"
     );
     for page in [
+        SettingsPage::Navigation,
         SettingsPage::Orchestrator,
         SettingsPage::Agents,
         SettingsPage::Issues,
         SettingsPage::Docs,
         SettingsPage::Workflows,
         SettingsPage::Workspaces,
-        SettingsPage::Navigation,
     ] {
         s.key("down");
         assert_eq!(s.selected_row(), Some(page));
@@ -309,11 +310,11 @@ fn up_down_and_enter_walk_the_settings_rows(cx: &mut TestAppContext) {
     s.key("down");
     assert_eq!(
         s.selected_row(),
-        Some(SettingsPage::Navigation),
+        Some(SettingsPage::Workspaces),
         "it stops at the last row"
     );
     s.key("enter");
-    assert_eq!(s.page(), Some(SettingsPage::Navigation));
+    assert_eq!(s.page(), Some(SettingsPage::Workspaces));
     for _ in 0..8 {
         s.key("up");
     }
@@ -1901,11 +1902,11 @@ use crate::views::orchestrator::{mode_selector, OrchestratorPage};
 use shelbi_core::AwarenessMode;
 
 impl Settings {
-    /// Settings on Orchestrator (⌃5), its page loaded from `home`'s files.
+    /// Settings on Orchestrator (⌃7), its page loaded from `home`'s files.
     fn open_orchestrator(cx: &mut TestAppContext) -> Settings {
         let mut s = Settings::open(cx);
         s.open_settings();
-        s.key(&crate::keys::test_keys::row_spec("ctrl-6"));
+        s.key(&crate::keys::test_keys::row_spec("ctrl-7"));
         let page = s.orchestrator();
         s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
         s.saved();
@@ -2042,7 +2043,8 @@ impl Settings {
         use shelbi_app::docs::{SyncState, DocsReply, DocsRequest};
         let mut s = Settings::open(cx);
         s.open_settings();
-        s.key(&crate::keys::test_keys::row_spec("ctrl-9"));
+        // Documentation has no chord (it's the tenth page): click its row.
+        s.click("settings-nav-docs");
         let page = s.docs();
         let ask: shelbi_app::settings::docs::Ask = std::sync::Arc::new(move |req: DocsRequest| {
             asked.lock().unwrap().push(req.clone());
@@ -2312,11 +2314,11 @@ use crate::views::issues_settings::IssuesSettingsPage;
 use shelbi_app::settings::tracker::TrackerService;
 
 impl Settings {
-    /// Settings on Issues (⌃7), its page loaded from `home`'s files.
+    /// Settings on Issues (⌃9), its page loaded from `home`'s files.
     fn open_issues(cx: &mut TestAppContext) -> Settings {
         let mut s = Settings::open(cx);
         s.open_settings();
-        s.key(&crate::keys::test_keys::row_spec("ctrl-8"));
+        s.key(&crate::keys::test_keys::row_spec("ctrl-9"));
         let page = s.issues();
         s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
         s.saved();
@@ -3839,11 +3841,11 @@ use crate::views::agents::AgentsPage;
 use shelbi_state::agents_config::AgentsConfig;
 
 impl Settings {
-    /// Settings on Agents (⌃6), its page loaded from the test's home.
+    /// Settings on Agents (⌃8), its page loaded from the test's home.
     fn open_agents(cx: &mut TestAppContext) -> Settings {
         let mut s = Settings::open(cx);
         s.open_settings();
-        s.key(&crate::keys::test_keys::row_spec("ctrl-7"));
+        s.key(&crate::keys::test_keys::row_spec("ctrl-8"));
         let page = s.agents();
         s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
         s.settle();
@@ -4545,14 +4547,14 @@ fn assignment_rows_open_their_workflow_and_the_link_shows_workflows(cx: &mut Tes
     assert_eq!((s.page(), s.selected_row()), (Some(SettingsPage::Workflows), Some(SettingsPage::Workflows)));
 
     // Manage assignments in Workflows.
-    s.key(&crate::keys::test_keys::row_spec("ctrl-7"));
+    s.key(&crate::keys::test_keys::row_spec("ctrl-8"));
     s.click("agent-edit-developer");
     s.click("agent-workflows-link");
     assert!(!s.drawn("agent-editor") && s.drawn("settings-workflows"));
     assert_eq!((s.page(), s.selected_row()), (Some(SettingsPage::Workflows), Some(SettingsPage::Workflows)));
 
     // With unsaved edits, a row asks first.
-    s.key(&crate::keys::test_keys::row_spec("ctrl-7"));
+    s.key(&crate::keys::test_keys::row_spec("ctrl-8"));
     s.click("agent-edit-developer");
     s.edit_agent(|e, window, cx| e.make(AgentChange::Permissions(Some("plan".into())), window, cx));
     s.click("agent-assignment-row-task-in-progress");
@@ -4720,7 +4722,7 @@ fn workspaces_sits_last_after_workflows_on_its_own_chord(cx: &mut TestAppContext
     assert_eq!((s.page(), s.selected_row()), (Some(SettingsPage::Workspaces), Some(SettingsPage::Workspaces)));
     assert!(s.drawn("settings-page-workspaces") && s.drawn("workspaces-heading"));
     s.key(&crate::keys::test_keys::row_spec("ctrl-9"));
-    assert_eq!(s.page(), Some(SettingsPage::Docs), "⌃9 is Documentation's; Workflows and Workspaces have no chord");
+    assert_eq!(s.page(), Some(SettingsPage::Issues), "⌃9 is Issues'; Documentation, Workflows and Workspaces have no chord");
     s.key(&crate::keys::test_keys::row_spec("ctrl-4"));
     assert_eq!(s.page(), Some(SettingsPage::Terminal), "⌃4 stays Terminal's");
     s.click("settings-nav-workspaces");

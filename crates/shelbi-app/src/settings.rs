@@ -228,13 +228,13 @@ pub const SECTIONS: &[Section] = &[
         header: Header::Project,
         pages: &[
             SettingsPage::Properties,
+            SettingsPage::Navigation,
             SettingsPage::Orchestrator,
             SettingsPage::Agents,
             SettingsPage::Issues,
             SettingsPage::Docs,
             SettingsPage::Workflows,
             SettingsPage::Workspaces,
-            SettingsPage::Navigation,
         ],
     },
 ];
@@ -619,8 +619,8 @@ mod tests {
     #[test]
     fn the_pages_are_numbered_in_order() {
         let all: Vec<_> = pages().collect();
-        // Project leads the project section, then Orchestrator, Agents,
-        // Issues, Documentation, Workflows, Workspaces, Navigation.
+        // Project leads the project section, then Navigation, Orchestrator,
+        // Agents, Issues, Documentation, Workflows, Workspaces.
         assert_eq!(
             all,
             [
@@ -629,13 +629,13 @@ mod tests {
                 SettingsPage::Keybindings,
                 SettingsPage::Terminal,
                 SettingsPage::Properties,
+                SettingsPage::Navigation,
                 SettingsPage::Orchestrator,
                 SettingsPage::Agents,
                 SettingsPage::Issues,
                 SettingsPage::Docs,
                 SettingsPage::Workflows,
                 SettingsPage::Workspaces,
-                SettingsPage::Navigation,
             ]
         );
         // Numbered ⌃1 to ⌃9 in that order; the last three have no key.
@@ -649,10 +649,12 @@ mod tests {
         // The project's own page is named Project (`settings-project-rename`;
         // it was Properties, the enum's name still).
         assert_eq!(SettingsPage::Properties.label(), "Project");
-        assert_eq!(SettingsPage::for_shortcut(6), Some(SettingsPage::Orchestrator));
-        assert_eq!(SettingsPage::for_shortcut(7), Some(SettingsPage::Agents));
-        assert_eq!(SettingsPage::for_shortcut(8), Some(SettingsPage::Issues));
-        assert_eq!(SettingsPage::for_shortcut(9), Some(SettingsPage::Docs));
+        // Navigation sits right under Project.
+        assert_eq!(SettingsPage::for_shortcut(6), Some(SettingsPage::Navigation));
+        assert_eq!(SettingsPage::for_shortcut(7), Some(SettingsPage::Orchestrator));
+        assert_eq!(SettingsPage::for_shortcut(8), Some(SettingsPage::Agents));
+        assert_eq!(SettingsPage::for_shortcut(9), Some(SettingsPage::Issues));
+        assert_eq!(SettingsPage::Docs.shortcut(), None);
         assert_eq!(SettingsPage::for_shortcut(10), None);
         assert_eq!(SettingsPage::for_shortcut(0), None);
         assert_eq!(
@@ -736,19 +738,22 @@ mod tests {
         }
         assert_eq!(
             nav.selected(),
-            SettingsPage::Navigation,
+            SettingsPage::Workspaces,
             "crosses into the project section and stops at the bottom"
         );
         assert_eq!(nav.page(), SettingsPage::General, "moving doesn't open");
         assert!(nav.activate());
         assert_eq!(
             (nav.page(), nav.selected()),
-            (SettingsPage::Navigation, SettingsPage::Navigation)
+            (SettingsPage::Workspaces, SettingsPage::Workspaces)
         );
         assert!(!nav.activate(), "already shown");
-        // Project leads the project section: one up from Orchestrator,
-        // one down from Terminal.
+        // Project leads the project section and Navigation follows it:
+        // Orchestrator is two down from Project, Project one down from
+        // Terminal.
         nav.select(SettingsPage::Orchestrator);
+        nav.step(false);
+        assert_eq!(nav.selected(), SettingsPage::Navigation);
         nav.step(false);
         assert_eq!(nav.selected(), SettingsPage::Properties);
         nav.step(false);

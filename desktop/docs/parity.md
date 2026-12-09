@@ -374,8 +374,8 @@ paths on every `cargo test`.
   three boards (Local board, GitHub Issues, Linear), the GitHub repo or the
   Linear key, team and filters, the agent rules for an external tracker,
   and Cancel / Connect (Switch anyway after a refusal). It sits between
-  Agents and Workflows, so the project pages number Project ⌃4 through
-  Workspaces ⌃9. Nothing is written until Connect; the page reads the
+  Agents and Documentation, so the project pages number Project ⌃5
+  (Navigation ⌃6, right under it) through Issues ⌃9. Nothing is written until Connect; the page reads the
   project again on every visit and after a connection lands. The board's
   ⋮ ▸ Settings opens it in the desktop app; the TUI opens it for Connect to
   an Issue tracker (the desktop runs its guided flow instead).
