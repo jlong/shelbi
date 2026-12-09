@@ -248,7 +248,7 @@ enum FigureState {
 
 /// The image cache's key for `source`, or the placeholder's reason when
 /// there's nothing to load.
-fn image_resource(source: &ImageSource) -> Result<Resource, &'static str> {
+pub(crate) fn image_resource(source: &ImageSource) -> Result<Resource, &'static str> {
     match source {
         ImageSource::File(path) => Ok(Resource::Path(Arc::from(path.as_path()))),
         ImageSource::Web(url) => Ok(Resource::Uri(SharedUri::from(url.clone()))),

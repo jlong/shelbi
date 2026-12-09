@@ -136,6 +136,17 @@ pub struct Chunk {
     pub snap_right: bool,
 }
 
+/// An image in a row (`![alt](src)`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Image {
+    /// Its whole source, `![` to `)`.
+    pub source: Range<usize>,
+    /// Its alt text, as written.
+    pub alt: String,
+    /// Its destination, as written: a view resolves it.
+    pub url: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
     pub kind: RowKind,
@@ -153,6 +164,8 @@ pub struct Row {
     pub styles: Vec<(Range<usize>, Style)>,
     /// The inline syntax in it, in source offsets.
     pub marks: Vec<Mark>,
+    /// Its images, in order ([`super::images`]).
+    pub images: Vec<Image>,
     pub gap: Gap,
     /// The code block (or raw block, or table) the row belongs to, for
     /// drawing their background as one.
@@ -276,6 +289,7 @@ impl Doc {
                 display,
                 styles: Vec::new(),
                 marks: Vec::new(),
+                images: Vec::new(),
                 gap: Gap::None,
                 block: None,
             }],
@@ -1009,6 +1023,7 @@ fn finish(src: &str, b: Building, gap: Gap) -> Row {
         chunks: Vec::new(),
         styles: Vec::new(),
         marks: Vec::new(),
+        images: Vec::new(),
         gap,
         block: b.block,
     };
@@ -1151,6 +1166,15 @@ fn finish(src: &str, b: Building, gap: Gap) -> Row {
             open: to_source(m.open.start)..to_source(m.open.end),
             close: to_source(m.close.start)..to_source(m.close.end),
             url: m.url.clone(),
+        })
+        .collect();
+    row.images = parsed
+        .images
+        .iter()
+        .map(|im| Image {
+            source: to_source(im.whole.start)..to_source(im.whole.end),
+            alt: content[im.alt.clone()].replace('\n', " "),
+            url: im.url.clone(),
         })
         .collect();
     row

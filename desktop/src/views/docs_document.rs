@@ -37,7 +37,7 @@ use gpui::{
     ScrollHandle, SharedString, Subscription, Window,
 };
 use shelbi_app::docs::{Author, DocsCommit, DocsReply, DocsRequest};
-use shelbi_app::docs_document::{DocSync, Read, Updated, Who};
+use shelbi_app::docs_document::{DocSync, ImageBase, Read, Updated, Who};
 use shelbi_app::docs_tree_edit as edit;
 
 use super::DocsView;
@@ -178,10 +178,12 @@ impl DocsView {
             DocEditor::new(&text, DocField::Body, "Write something…", "Document", Some(scroll.clone()), window, cx)
         });
         let size = body_size(cx);
+        let images = self.image_base(&path);
         editor.update(cx, |e, cx| {
             e.set_body_size(size, cx);
             e.set_body_line_height(BODY_LINE_HEIGHT, cx);
             e.set_headings(Headings::Document, cx);
+            e.set_image_base(Some(images), cx);
         });
         let sub = cx.subscribe_in(&editor, window, |this, _, ev: &DocEvent, window, cx| this.doc_event(ev, window, cx));
         self.pane = Some(DocPane {
@@ -193,6 +195,26 @@ impl DocsView {
         });
         self.read_updated(window, cx);
         cx.notify();
+    }
+
+    /// Where document `path`'s images are read from: its folder in the docs
+    /// space when the space is on this machine; from a remote window only
+    /// web images can be.
+    pub(super) fn image_base(&self, path: &str) -> ImageBase {
+        ImageBase {
+            root: self.local_path(""),
+            doc: path.to_string(),
+        }
+    }
+
+    /// Hand the open document's editor where its images are (again: the
+    /// docs' status landed).
+    pub(super) fn apply_image_base(&mut self, cx: &mut Context<Self>) {
+        let Some(pane) = &self.pane else {
+            return;
+        };
+        let base = self.image_base(&pane.path);
+        pane.editor.update(cx, |e, cx| e.set_image_base(Some(base), cx));
     }
 
     /// Set the open document's text at [`body_size`] again (the terminal

@@ -13,12 +13,15 @@
 //! ([`DocSync::take_theirs`]) or Keep mine ([`DocSync::keep_mine`]).
 //!
 //! Also the toolbar's "Updated by … · 2m ago" line ([`Updated`]), from the
-//! document's last commit or a change seen since.
+//! document's last commit or a change seen since, and where the document's
+//! images are read from ([`ImageBase`]).
 
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 
+use crate::changelog::ImageSource;
 use crate::docs::{Author, DocsCommit};
 
 /// How long the typing has to pause before the document saves.
@@ -251,6 +254,78 @@ impl Updated {
     }
 }
 
+/// Where an open document's images (`![alt](src)`) are read from: the docs
+/// space's folder on this machine (`None` when the space is on another
+/// one) and the document's path in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageBase {
+    pub root: Option<PathBuf>,
+    pub doc: String,
+}
+
+impl ImageBase {
+    /// Where image `url` is read from. A web image (`http(s)://`) is fetched
+    /// wherever the space is. An absolute path (or `file://` URL) is that
+    /// file. A relative one resolves in the docs space as ContextStore's
+    /// editor resolves it, against the document's folder (`../` climbing
+    /// out of it), or failing that against the space's root, so
+    /// `assets/a.png` from `Plans/foo.md` finds `Plans/assets/a.png` or
+    /// `assets/a.png`. Percent escapes (`%20`) are read. A file that isn't
+    /// there is [`ImageSource::Missing`] (at the document-relative path), and
+    /// anything local on a space this machine can't read is
+    /// [`ImageSource::Unavailable`].
+    pub fn source(&self, url: &str) -> ImageSource {
+        let url = url.trim();
+        if url.starts_with("https://") || url.starts_with("http://") {
+            return ImageSource::Web(url.to_string());
+        }
+        let Some(root) = &self.root else {
+            return ImageSource::Unavailable;
+        };
+        let raw = url.strip_prefix("file://").unwrap_or(url);
+        let raw = raw.split(['#', '?']).next().unwrap_or(raw);
+        let decoded = percent_decode(raw);
+        let path = Path::new(&decoded);
+        if decoded.is_empty() {
+            return ImageSource::Missing(root.clone());
+        }
+        if path.is_absolute() {
+            return if path.is_file() {
+                ImageSource::File(path.to_path_buf())
+            } else {
+                ImageSource::Missing(path.to_path_buf())
+            };
+        }
+        let folder = Path::new(&self.doc).parent().unwrap_or(Path::new(""));
+        let near = normalized(&root.join(folder).join(path));
+        if near.is_file() {
+            return ImageSource::File(near);
+        }
+        let top = normalized(&root.join(path));
+        if top.is_file() {
+            return ImageSource::File(top);
+        }
+        ImageSource::Missing(near)
+    }
+}
+
+/// `path` with its `.` and `..` parts worked out (no file system lookups).
+fn normalized(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// The URL scheme of a link to a document from anywhere Markdown is
 /// shown (a task body): `docs:Plans/foo.md`. New text writes this one.
 pub const LINK_SCHEME: &str = "docs:";
@@ -438,5 +513,43 @@ mod tests {
         assert_eq!(link_path("wiki:"), None);
         assert_eq!(link_path("https://example.com/wiki:x"), None);
         assert_eq!(link_path("https://example.com/docs:x"), None);
+    }
+
+    #[test]
+    fn images_resolve_in_the_docs_space() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        for f in ["Plans/assets/near.png", "assets/top.png", "shared/up.png", "Plans/a b.png", "both.png", "Plans/both.png"] {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"png").unwrap();
+        }
+        let base = ImageBase {
+            root: Some(root.clone()),
+            doc: "Plans/foo.md".into(),
+        };
+        let file = |f: &str| ImageSource::File(root.join(f));
+        // Against the document's folder first, then the space's root.
+        assert_eq!(base.source("assets/near.png"), file("Plans/assets/near.png"));
+        assert_eq!(base.source("./assets/near.png"), file("Plans/assets/near.png"));
+        assert_eq!(base.source("assets/top.png"), file("assets/top.png"));
+        assert_eq!(base.source("both.png"), file("Plans/both.png"));
+        assert_eq!(base.source("../shared/up.png"), file("shared/up.png"));
+        assert_eq!(base.source("a%20b.png"), file("Plans/a b.png"));
+        assert_eq!(base.source("a b.png"), file("Plans/a b.png"));
+        // A document at the root.
+        let at_root = ImageBase { doc: "README.md".into(), ..base.clone() };
+        assert_eq!(at_root.source("both.png"), file("both.png"));
+        // Absolute, file:// and web.
+        let abs = root.join("assets/top.png");
+        assert_eq!(base.source(abs.to_str().unwrap()), ImageSource::File(abs.clone()));
+        assert_eq!(base.source(&format!("file://{}", abs.display())), ImageSource::File(abs));
+        assert_eq!(base.source(" https://x.dev/a.png "), ImageSource::Web("https://x.dev/a.png".into()));
+        // Missing: the path it would have had beside the document.
+        assert_eq!(base.source("gone.png"), ImageSource::Missing(root.join("Plans/gone.png")));
+        // A space on another machine: only web images.
+        let far = ImageBase { root: None, doc: "Plans/foo.md".into() };
+        assert_eq!(far.source("assets/near.png"), ImageSource::Unavailable);
+        assert_eq!(far.source("https://x.dev/a.png"), ImageSource::Web("https://x.dev/a.png".into()));
     }
 }

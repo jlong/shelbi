@@ -4,9 +4,12 @@
 //! A pragmatic GitHub-flavored subset: backslash escapes, code spans,
 //! `**strong**` / `*emphasis*` (and `_` forms, CommonMark's flanking rules),
 //! `~~strikethrough~~`, `[links](url)`, `<autolinks>`, bare URLs and `<br>`
-//! line breaks. Images and other inline HTML are left visible as their
-//! source (muted), so nothing the subset doesn't know is hidden or lost. Whatever this gets wrong only
-//! changes how text looks: the source is never rewritten by parsing.
+//! line breaks. Images (`![alt](src)`) are found ([`Inline::images`]) but
+//! keep their source visible (muted), as does other inline HTML, so nothing
+//! is hidden or lost: a view that draws images ([`super::images`]) does so
+//! in place of the whole row while the caret is elsewhere. Whatever this gets
+//! wrong only changes how text looks: the source is never rewritten by
+//! parsing.
 
 use std::ops::Range;
 
@@ -105,6 +108,19 @@ pub struct Inline {
     /// The `\n`s that are hard line breaks (shown as a new line rather than
     /// a space).
     pub breaks: Vec<usize>,
+    /// Each image (`![alt](src)`), in order.
+    pub images: Vec<InlineImage>,
+}
+
+/// An image in a row's text: where its source is and what it says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineImage {
+    /// The whole `![alt](src "title")`.
+    pub whole: Range<usize>,
+    /// The alt text between the brackets, as written.
+    pub alt: Range<usize>,
+    /// The destination as written (no title, no angle brackets).
+    pub url: String,
 }
 
 impl Inline {
@@ -157,6 +173,7 @@ pub fn parse(text: &str) -> Inline {
     out.hidden = merged;
     out.breaks.sort_unstable();
     out.breaks.dedup();
+    out.images.sort_by_key(|im| im.whole.start);
     out
 }
 
@@ -262,6 +279,11 @@ fn parse_into(text: &str, range: Range<usize>, out: &mut Inline) {
                                 ..Style::default()
                             },
                         ));
+                        out.images.push(InlineImage {
+                            whole: i..l.end,
+                            alt: i + 2..l.text_end,
+                            url: l.url,
+                        });
                         i = l.end;
                     }
                     None => i += 1,
@@ -711,6 +733,28 @@ mod tests {
         assert_eq!(shown("![alt](a.png) <b>x</b>"), "![alt](a.png) <b>x</b>");
         let p = parse("![alt](a.png)");
         assert!(p.spans[0].1.raw);
+    }
+
+    #[test]
+    fn images_are_found_with_their_alt_text_and_destination() {
+        let text = "a ![The *plan*](img/a%20b.png \"Title\") b ![](<c d.png>)";
+        let p = parse(text);
+        assert_eq!(p.images.len(), 2);
+        let (one, two) = (&p.images[0], &p.images[1]);
+        assert_eq!(&text[one.whole.clone()], "![The *plan*](img/a%20b.png \"Title\")");
+        assert_eq!(&text[one.alt.clone()], "The *plan*");
+        assert_eq!(one.url, "img/a%20b.png");
+        assert_eq!(&text[two.alt.clone()], "");
+        assert_eq!(two.url, "c d.png");
+        // Nothing of an image is hidden, and its alt text isn't formatted.
+        assert_eq!(shown(text), text);
+        assert!(p.marks.is_empty());
+        // In a link's text, or escaped.
+        let linked = parse("[![badge](b.svg)](https://x.dev)");
+        assert_eq!(linked.images.len(), 1);
+        assert_eq!(linked.images[0].url, "b.svg");
+        assert!(parse(r"\![no](x.png)").images.is_empty());
+        assert!(parse("`![no](x.png)`").images.is_empty());
     }
 
     #[test]

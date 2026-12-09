@@ -1,20 +1,21 @@
 //! The editor's element: lays the doc out at its width, paints it (block
-//! chrome, selection, text, list gutters, the caret), and routes the
+//! chrome, selection, text, images, list gutters, the caret), and routes the
 //! pointer and the input method to the [`DocEditor`].
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::panic::Location;
 use std::rc::Rc;
 
 use gpui::{
-    fill, point, px, relative, size, transparent_black, App, AvailableSpace, Bounds, ContentMask, CursorStyle,
+    fill, point, px, relative, size, transparent_black, App, AvailableSpace, Bounds, ContentMask, Corners, CursorStyle,
     DispatchPhase, Element, ElementId, ElementInputHandler, Entity, GlobalElementId, Hitbox, HitboxBehavior,
-    InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder,
-    Pixels, ScrollWheelEvent, SharedString, Style, TextAlign, TextRun, Window,
+    ImgResourceLoader, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, Pixels, ScrollWheelEvent, SharedString, Style, TextAlign, TextRun, Window,
 };
-use shelbi_app::markdown_edit::RowKind;
+use shelbi_app::markdown_edit::{Doc, RowKind};
 
-use super::layout::{self, check_box, DocLayout, Field, Gutter};
+use super::layout::{self, check_box, DocLayout, Field, Figure, Gutter, Picture};
 use super::DocEditor;
 use crate::theme::style::{Type, UI_FAMILY};
 use crate::theme::Theme;
@@ -66,8 +67,18 @@ impl Element for DocElement {
         // The fences show by the same test the caret paints by.
         let focused = self.editor.read(cx).focus.is_focused(window);
         let (hidden, spans, grid) = self.editor.update(cx, |e, _| e.code_view(focused));
+        // Images show while the selection is elsewhere, by the test the
+        // selection paints by.
+        let (images, base) = {
+            let e = self.editor.read(cx);
+            (e.image_rows(focused || e.find.is_some()), e.images.clone())
+        };
+        let doc = self.editor.read(cx).model.doc().clone();
+        let pictures = match &base {
+            Some(base) => pictures(&doc, &images, base, window, cx),
+            None => HashMap::new(),
+        };
         let e = self.editor.read(cx);
-        let doc = e.model.doc().clone();
         let field = e.field;
         let sizing = layout::Sizing {
             scale: e.scale,
@@ -92,6 +103,8 @@ impl Element for DocElement {
                 spans: &spans,
                 grid: &grid,
                 scroll: Some(&scroll),
+                images: &images,
+                pictures: Some(&pictures),
             };
             let l = layout::layout(&doc, field, width, marked.clone(), code, sizing, &theme, window, cx);
             let h = l.height;
@@ -223,8 +236,11 @@ impl Element for DocElement {
                     }
                 });
             }
+            for figure in &r.figures {
+                paint_figure(figure, at, scale, &theme, window, cx);
+            }
             if let Some((g, gb)) = &r.gutter {
-                paint_gutter(g, at(*gb), r.line_height, scale, &theme, doc.rows[ri].kind.clone(), window, cx);
+                paint_gutter(g, at(*gb), gb.size.height, scale, &theme, doc.rows[ri].kind.clone(), window, cx);
             }
         }
         if empty {
@@ -312,6 +328,92 @@ impl Element for DocElement {
             window.handle_input(&focus, ElementInputHandler::new(bounds, self.editor.clone()), cx);
         }
         self.editor.update(cx, |e, cx| e.reveal_caret(window, cx));
+    }
+}
+
+/// What each image of the rows drawn with them (`images`) has to draw, by
+/// its destination: read from where `base` resolves it, through the shared
+/// image cache (the editor draws again when a load lands).
+fn pictures(
+    doc: &Doc,
+    images: &[bool],
+    base: &shelbi_app::docs_document::ImageBase,
+    window: &mut Window,
+    cx: &mut App,
+) -> HashMap<String, Picture> {
+    let mut out = HashMap::new();
+    for (row, _) in doc.rows.iter().zip(images).filter(|(_, shown)| **shown) {
+        for image in &row.images {
+            if out.contains_key(&image.url) {
+                continue;
+            }
+            let picture = match crate::views::markdown::image_resource(&base.source(&image.url)) {
+                Err(why) => Picture::Failed(why),
+                Ok(resource) => match window.use_asset::<ImgResourceLoader>(&resource, cx) {
+                    Some(Ok(data)) => Picture::Ready(data),
+                    Some(Err(_)) => Picture::Failed("Image couldn\u{2019}t be read"),
+                    None => Picture::Loading,
+                },
+            };
+            out.insert(image.url.clone(), picture);
+        }
+    }
+    out
+}
+
+/// One piece of a row drawn with its images: text, an image (its corners
+/// rounded), or a placeholder's box and line.
+fn paint_figure(
+    figure: &Figure,
+    at: impl Fn(Bounds<Pixels>) -> Bounds<Pixels>,
+    scale: f32,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    match figure {
+        Figure::Text {
+            bounds,
+            lines,
+            line_height,
+            ..
+        } => {
+            let mut y = bounds.origin.y;
+            for (_, line) in lines {
+                let origin = at(Bounds {
+                    origin: point(bounds.origin.x, y),
+                    size: bounds.size,
+                })
+                .origin;
+                let _ = line.paint(origin, *line_height, TextAlign::Left, None, window, cx);
+                y += *line_height * (line.wrap_boundaries().len() + 1) as f32;
+            }
+        }
+        Figure::Image { bounds, image, .. } => {
+            let b = at(*bounds);
+            let _ = window.paint_image(b, b, Corners::all(px(layout::IMAGE_RADIUS * scale)), image.clone(), 0, false);
+        }
+        Figure::Placeholder {
+            bounds,
+            text,
+            line_height,
+            ..
+        } => {
+            let b = at(*bounds);
+            window.paint_quad(
+                fill(b, transparent_black())
+                    .corner_radii(px(layout::IMAGE_RADIUS * scale))
+                    .border_widths(px(1.0))
+                    .border_color(theme.divider),
+            );
+            let origin = point(
+                b.origin.x + px(layout::PLACEHOLDER_PAD_X * scale),
+                b.origin.y + (b.size.height - *line_height) / 2.0,
+            );
+            window.with_content_mask(Some(ContentMask { bounds: b }), |window| {
+                let _ = text.paint(origin, *line_height, TextAlign::Left, None, window, cx);
+            });
+        }
     }
 }
 

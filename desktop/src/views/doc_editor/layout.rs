@@ -19,16 +19,27 @@
 //! one visual line as tall as the row, so a click or a vertical move lands in
 //! it and the source offset it picks is in the cell under the point
 //! ([`DocLayout::source_at`]).
+//!
+//! A row drawn with its images ([`Code::images`], `docs-inline-images`) lays
+//! its [`Piece`]s out down the text's width ([`Figure`]): each image at its
+//! own size, never wider than the text, images one after another side by
+//! side and wrapping, the text between them as text, and an image with
+//! nothing to draw (missing, unreadable, still loading, or on another
+//! machine) as a small box holding its alt text. Like a grid row it is one
+//! visual line as tall as all of it, and a click picks the source offset by
+//! the piece under the point: an image's start or end, by the half it falls
+//! in.
 
 use std::collections::HashMap;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
+use std::sync::Arc;
 
 use gpui::{
-    font, point, px, size, App, Bounds, Font, FontStyle, FontWeight, Hsla, Pixels, Point, SharedString,
-    StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine,
+    font, point, px, size, App, Bounds, Font, FontStyle, FontWeight, Hsla, Pixels, Point, RenderImage, ShapedLine,
+    SharedString, StrikethroughStyle, TextAlign, TextRun, UnderlineStyle, Window, WrappedLine,
 };
 use shelbi_app::diff::highlight::{SyntaxClass, SyntaxSpan};
-use shelbi_app::markdown_edit::{column_widths, Align, Doc, Gap, Marker, Row, RowKind, Style, TablePart};
+use shelbi_app::markdown_edit::{column_widths, Align, Doc, Gap, Marker, Piece, Row, RowKind, Style, TablePart};
 
 use crate::elements::terminal::metrics::PRIMARY_FAMILY;
 use crate::theme::diff::syntax_color;
@@ -56,6 +67,13 @@ const MAX_WORD: f32 = 220.0;
 const SCROLL_ROOM: f32 = 8.0;
 /// A grid's corners.
 pub const TABLE_RADIUS: f32 = 6.0;
+/// The room between an image row's pieces, and between images side by side.
+const FIGURE_GAP: f32 = 8.0;
+/// An image's corners.
+pub const IMAGE_RADIUS: f32 = 4.0;
+/// An image placeholder's padding.
+pub const PLACEHOLDER_PAD_X: f32 = 8.0;
+const PLACEHOLDER_PAD_Y: f32 = 4.0;
 
 /// Which field the editor is: the title's one line, or the body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +103,64 @@ pub struct Code<'a> {
     pub grid: &'a [bool],
     /// Each table's sideways scroll, by its block.
     pub scroll: Option<&'a HashMap<usize, Pixels>>,
+    /// Rows drawn with their images rather than as their source.
+    pub images: &'a [bool],
+    /// What each image (by its destination, as written) has to draw.
+    pub pictures: Option<&'a HashMap<String, Picture>>,
+}
+
+/// What an image has to draw, as the editor found it.
+#[derive(Clone)]
+pub enum Picture {
+    /// Decoded.
+    Ready(Arc<RenderImage>),
+    /// Still loading: its placeholder, until it lands.
+    Loading,
+    /// Nothing to draw, and why ("Image missing").
+    Failed(&'static str),
+}
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Picture::Ready(data) => write!(f, "Ready({:?})", data.size(0)),
+            Picture::Loading => write!(f, "Loading"),
+            Picture::Failed(why) => write!(f, "Failed({why:?})"),
+        }
+    }
+}
+
+/// One piece of a row drawn with its images.
+pub enum Figure {
+    /// Text between images: its display range's start in the row, and its
+    /// lines (offsets from that start) set from its bounds' origin.
+    Text {
+        bounds: Bounds<Pixels>,
+        start: usize,
+        lines: Vec<(usize, WrappedLine)>,
+        line_height: Pixels,
+    },
+    /// Image `index` of the row ([`Row::images`]) at its drawn size.
+    Image {
+        bounds: Bounds<Pixels>,
+        index: usize,
+        image: Arc<RenderImage>,
+    },
+    /// Image `index`'s alt text (and why there's no image) in a box.
+    Placeholder {
+        bounds: Bounds<Pixels>,
+        index: usize,
+        text: Box<ShapedLine>,
+        line_height: Pixels,
+    },
+}
+
+impl Figure {
+    pub fn bounds(&self) -> Bounds<Pixels> {
+        match self {
+            Figure::Text { bounds, .. } | Figure::Image { bounds, .. } | Figure::Placeholder { bounds, .. } => *bounds,
+        }
+    }
 }
 
 impl Code<'_> {
@@ -98,6 +174,17 @@ impl Code<'_> {
 
     fn spans(&self, row: usize) -> &[SyntaxSpan] {
         self.spans.get(row).map_or(&[], Vec::as_slice)
+    }
+
+    fn images(&self, row: usize) -> bool {
+        self.images.get(row).copied().unwrap_or(false)
+    }
+
+    fn picture(&self, url: &str) -> Picture {
+        self.pictures
+            .and_then(|p| p.get(url))
+            .cloned()
+            .unwrap_or(Picture::Loading)
     }
 }
 
@@ -118,6 +205,9 @@ pub struct RowLayout {
     pub cells: Vec<CellLayout>,
     /// The table ([`DocLayout::tables`]) a grid row is in.
     pub table: Option<usize>,
+    /// A row drawn with its images: its pieces (its `lines` are empty, its
+    /// `line_height` the row's height).
+    pub figures: Vec<Figure>,
 }
 
 /// A table cell drawn in its grid.
@@ -514,6 +604,7 @@ pub fn layout(
                 hidden: true,
                 cells: Vec::new(),
                 table: None,
+                figures: Vec::new(),
             });
             continue;
         }
@@ -572,6 +663,29 @@ pub fn layout(
             .as_ref()
             .filter(|m| row.lines.start <= m.start && m.start <= row.lines.end)
             .map(|m| row.display_of(m.start)..row.display_of(m.end.min(row.lines.end)));
+        if code.images(ri) {
+            let at = point(left, y);
+            let (figures, height) = lay_figures(row, &f, at, text_w, &code, scale, theme, window);
+            if row.kind == RowKind::Quote {
+                bars.push(Bounds {
+                    origin: point(px(0.0), y),
+                    size: size(px(2.0), height),
+                });
+            }
+            rows.push(RowLayout {
+                top: y,
+                left,
+                line_height: height,
+                lines: Vec::new(),
+                gutter,
+                hidden: false,
+                cells: Vec::new(),
+                table: None,
+                figures,
+            });
+            y += height;
+            continue;
+        }
         let text: SharedString = row.display.clone().into();
         let shaped = window
             .text_system()
@@ -628,6 +742,7 @@ pub fn layout(
             hidden: false,
             cells: Vec::new(),
             table: None,
+            figures: Vec::new(),
         });
         y += height;
         if ends_block {
@@ -642,6 +757,145 @@ pub fn layout(
         rules,
         tables,
     }
+}
+
+/// `runs` (setting a whole row) cut to `range` of it.
+fn slice_runs(runs: &[TextRun], range: Range<usize>) -> Vec<TextRun> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for run in runs {
+        let (a, b) = (at.max(range.start), (at + run.len).min(range.end));
+        if a < b {
+            out.push(TextRun { len: b - a, ..run.clone() });
+        }
+        at += run.len;
+    }
+    out
+}
+
+/// An image `natural` in size (pixels, drawn as points) no wider than
+/// `width`, at its aspect ratio, and never past its own size.
+fn image_size(natural: (f32, f32), width: Pixels) -> (Pixels, Pixels) {
+    let (w, h) = crate::views::markdown::fit(natural, (width.as_f32().max(1.0), f32::INFINITY));
+    (px(w.max(1.0)), px(h.max(1.0)))
+}
+
+/// What a row drawn with its images draws ([`Row::pieces`]), set from `at`
+/// down `width` in the row's face `f`: its figures, and how tall they are.
+#[allow(clippy::too_many_arguments)]
+fn lay_figures(
+    row: &Row,
+    f: &Face,
+    at: Point<Pixels>,
+    width: Pixels,
+    code: &Code<'_>,
+    scale: f32,
+    theme: &Theme,
+    window: &mut Window,
+) -> (Vec<Figure>, Pixels) {
+    let lh = px(f.line_height);
+    let gap = px(FIGURE_GAP * scale);
+    let row_runs = runs(row, f, None, &[], theme);
+    let mut out = Vec::new();
+    let mut y = at.y;
+    for (pi, piece) in row.pieces().into_iter().enumerate() {
+        if pi > 0 {
+            y += gap;
+        }
+        match piece {
+            Piece::Text(range) => {
+                let lines = shape_lines(&row.display[range.clone()], f, &slice_runs(&row_runs, range.clone()), Some(width), window);
+                let height = lines
+                    .iter()
+                    .map(|(_, l)| lh * (l.wrap_boundaries().len() + 1) as f32)
+                    .fold(px(0.0), |a, b| a + b)
+                    .max(lh);
+                out.push(Figure::Text {
+                    bounds: Bounds {
+                        origin: point(at.x, y),
+                        size: size(width, height),
+                    },
+                    start: range.start,
+                    lines,
+                    line_height: lh,
+                });
+                y += height;
+            }
+            Piece::Images(run) => {
+                // Side by side, a line at a time.
+                let (mut x, mut line_h) = (px(0.0), px(0.0));
+                for index in run {
+                    let image = &row.images[index];
+                    let (w, h, drawn) = match code.picture(&image.url) {
+                        Picture::Ready(data) => {
+                            let s = data.size(0);
+                            let (w, h) = image_size((s.width.0 as f32, s.height.0 as f32), width);
+                            (w, h, Ok(data))
+                        }
+                        picture => {
+                            let why = match picture {
+                                Picture::Failed(why) => Some(why),
+                                _ => None,
+                            };
+                            let text = placeholder_line(&image.alt, why, f, theme, window);
+                            let (pad_x, pad_y) = (px(PLACEHOLDER_PAD_X * scale), px(PLACEHOLDER_PAD_Y * scale));
+                            ((text.width + pad_x * 2.0).min(width), lh + pad_y * 2.0, Err(Box::new(text)))
+                        }
+                    };
+                    if x > px(0.0) && x + w > width {
+                        y += line_h + gap;
+                        x = px(0.0);
+                        line_h = px(0.0);
+                    }
+                    let bounds = Bounds {
+                        origin: point(at.x + x, y),
+                        size: size(w, h),
+                    };
+                    out.push(match drawn {
+                        Ok(image) => Figure::Image { bounds, index, image },
+                        Err(text) => Figure::Placeholder {
+                            bounds,
+                            index,
+                            text,
+                            line_height: lh,
+                        },
+                    });
+                    x += w + gap;
+                    line_h = line_h.max(h);
+                }
+                y += line_h;
+            }
+        }
+    }
+    (out, (y - at.y).max(lh))
+}
+
+/// A placeholder's line: the alt text ("Image" without one) in the row's
+/// color, and why there's no image after it, muted (nothing while it
+/// loads).
+fn placeholder_line(alt: &str, why: Option<&str>, f: &Face, theme: &Theme, window: &mut Window) -> ShapedLine {
+    let alt = alt.trim();
+    let alt = if alt.is_empty() { "Image" } else { alt };
+    let base = Font {
+        weight: f.weight,
+        ..font(f.family)
+    };
+    let run = |len: usize, color: Hsla| TextRun {
+        len,
+        font: base.clone(),
+        color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let (text, runs) = match why {
+        Some(why) => {
+            let tail = format!(" \u{00b7} {why}");
+            (format!("{alt}{tail}"), vec![run(alt.len(), f.color), run(tail.len(), theme.muted)])
+        }
+        None => (alt.to_string(), vec![run(alt.len(), theme.muted)]),
+    };
+    window.text_system().shape_line(text.into(), px(f.size), &runs, None)
 }
 
 /// Where a table's grid goes: its top, the editor's width, its scroll, and
@@ -781,6 +1035,7 @@ fn lay_table(
                 hidden: true,
                 cells: Vec::new(),
                 table: None,
+                figures: Vec::new(),
             });
             continue;
         };
@@ -827,6 +1082,7 @@ fn lay_table(
             hidden: false,
             cells,
             table: Some(at.index),
+            figures: Vec::new(),
         });
         y += row_h;
         if Some(i) != last_shown {
@@ -1032,8 +1288,64 @@ impl DocLayout {
         if let Some(src) = self.cell_source(doc, v.row, pos) {
             return src;
         }
+        if let Some(src) = self.figure_source(doc, v.row, pos) {
+            return src;
+        }
         let row = &doc.rows[v.row];
         row.source_of(self.offset_at_x(v, pos.x, &row.display))
+    }
+
+    /// In a row drawn with its images, the source offset of the piece
+    /// nearest `pos`: an image's start, or its end past its middle; in text,
+    /// the offset nearest the point.
+    fn figure_source(&self, doc: &Doc, row: usize, pos: Point<Pixels>) -> Option<usize> {
+        let r = self.rows.get(row)?;
+        let d = doc.rows.get(row)?;
+        let away = |b: Bounds<Pixels>| {
+            let dx = (b.left() - pos.x).max(pos.x - b.right()).max(px(0.0)).as_f32();
+            let dy = (b.top() - pos.y).max(pos.y - b.bottom()).max(px(0.0)).as_f32();
+            dy * 1000.0 + dx
+        };
+        let figure = r.figures.iter().min_by(|a, b| away(a.bounds()).total_cmp(&away(b.bounds())))?;
+        match figure {
+            Figure::Image { bounds, index, .. } | Figure::Placeholder { bounds, index, .. } => {
+                let src = d.images.get(*index)?.source.clone();
+                Some(if pos.x < bounds.center().x { src.start } else { src.end })
+            }
+            Figure::Text {
+                bounds,
+                start,
+                lines,
+                line_height,
+            } => {
+                let subs: Vec<(usize, &WrappedLine, usize, usize, bool)> = lines
+                    .iter()
+                    .flat_map(|(at, line)| {
+                        let subs = sub_lines(line);
+                        let last = subs.len().saturating_sub(1);
+                        subs.into_iter()
+                            .enumerate()
+                            .map(move |(k, (s, e))| (*at, line, s, e, k == last))
+                    })
+                    .collect();
+                if subs.is_empty() {
+                    return Some(d.source_of(*start));
+                }
+                let k = ((pos.y - bounds.top()).as_f32() / line_height.as_f32()).floor().max(0.0) as usize;
+                let (at, line, s, e, last) = subs[k.min(subs.len() - 1)];
+                let l = &line.unwrapped_layout;
+                let mut i = l.closest_index_for_x(pos.x - bounds.left() + l.x_for_index(s)).clamp(s, e);
+                let text = &d.display[*start..];
+                if i == e && !last && i > s {
+                    i = shelbi_app::markdown_edit::prev_boundary(&text[at..], i);
+                }
+                let mut off = (*start + at + i).min(d.display.len());
+                while off > 0 && !d.display.is_char_boundary(off) {
+                    off -= 1;
+                }
+                Some(d.source_of(off))
+            }
+        }
     }
 
     /// In grid row `row`, the source offset in the cell nearest `pos`.

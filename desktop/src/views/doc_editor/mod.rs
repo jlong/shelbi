@@ -36,6 +36,14 @@
 //! own box (`shelbi_app::markdown_edit::table`). Clicking a cell (or moving
 //! the caret in) shows the table's source lines to be edited, the caret in
 //! that cell's text; moving out draws the grid again.
+//!
+//! A document's images (`![alt](src)`, the Docs view's, once it hands the
+//! editor where to read them from: [`DocEditor::set_image_base`]) draw in
+//! place at their own size, never wider than the column, and an image that
+//! can't be drawn as its alt text in a small box
+//! (`shelbi_app::markdown_edit::images`, `layout::Figure`). A row holding
+//! images shows its source while the caret is in it or the selection runs
+//! over it, so a click on an image puts the caret at its source to edit.
 
 mod element;
 pub mod layout;
@@ -51,6 +59,7 @@ use gpui::{
 };
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use shelbi_app::diff::highlight::SyntaxSpan;
+use shelbi_app::docs_document::ImageBase;
 use shelbi_app::markdown_edit::{word_left, word_right, BlockKind, CodeHighlights, Editor, MarkKind, RowKind};
 
 use self::element::DocElement;
@@ -159,6 +168,9 @@ pub struct DocEditor {
     /// The toolbar's Heading menu, open on the selection it was opened for
     /// (a different selection, a closed toolbar, closes it).
     heading_menu: Option<std::ops::Range<usize>>,
+    /// Where the body's images are read from, when it draws them
+    /// ([`Self::set_image_base`]).
+    images: Option<ImageBase>,
     _subs: Vec<Subscription>,
     _blink: Task<()>,
 }
@@ -247,6 +259,7 @@ impl DocEditor {
             table_scroll: HashMap::new(),
             headings: Headings::Compact,
             heading_menu: None,
+            images: None,
             _subs: subs,
             _blink: blink,
         }
@@ -287,6 +300,28 @@ impl DocEditor {
             self.goal_x = None;
             cx.notify();
         }
+    }
+
+    /// Draw the body's images, read from where `base` resolves them (a
+    /// document's folder in the docs space), or leave them as their source
+    /// (`None`, the task pane's).
+    pub fn set_image_base(&mut self, base: Option<ImageBase>, cx: &mut Context<Self>) {
+        if self.images != base {
+            self.images = base;
+            cx.notify();
+        }
+    }
+
+    /// Which rows draw their images: none without an image base; with one,
+    /// each row holding images but the ones the selection touches while it
+    /// shows (`selection`: the editor has the keys, or find has the
+    /// match).
+    fn image_rows(&self, selection: bool) -> Rc<Vec<bool>> {
+        if self.images.is_none() || self.model.is_plain() {
+            return Rc::new(Vec::new());
+        }
+        let doc = self.model.doc();
+        Rc::new(doc.image_rows(selection.then(|| self.model.selection())))
     }
 
     /// What [`Self::set_headings`] set.
@@ -1330,6 +1365,35 @@ impl DocEditor {
     pub fn row_metrics(&self, row: usize) -> Option<(f32, f32)> {
         let r = self.painted.as_ref()?.layout.rows.get(row)?;
         Some((f32::from(r.top), f32::from(r.line_height)))
+    }
+
+    /// What row `row` drew in place of its text, as last painted: each
+    /// piece's kind (`text`, `image`, or `placeholder: <its line>`) and
+    /// bounds in window coordinates. Empty for a row drawn as its text.
+    pub fn figures(&self, row: usize) -> Vec<(String, gpui::Bounds<Pixels>)> {
+        let Some(p) = self.painted.as_ref() else {
+            return Vec::new();
+        };
+        let Some(r) = p.layout.rows.get(row) else {
+            return Vec::new();
+        };
+        r.figures
+            .iter()
+            .map(|f| {
+                let kind = match f {
+                    layout::Figure::Text { .. } => "text".to_string(),
+                    layout::Figure::Image { .. } => "image".to_string(),
+                    layout::Figure::Placeholder { text, .. } => format!("placeholder: {}", text.text),
+                };
+                let b = f.bounds();
+                (kind, gpui::Bounds { origin: p.bounds.origin + b.origin, size: b.size })
+            })
+            .collect()
+    }
+
+    /// The width the editor was last painted at.
+    pub fn painted_width(&self) -> Option<f32> {
+        Some(self.painted.as_ref()?.bounds.size.width.as_f32())
     }
 
     /// Where row `row`'s checkbox is painted, in window coordinates.

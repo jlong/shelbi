@@ -2408,7 +2408,9 @@ impl Run {
     /// documents; `docs-setup` for a project with no docs (its first run's
     /// intro) and `docs-setup-choose` its question; `docs-headings` with a
     /// document holding every heading level, and `docs-heading-menu` its
-    /// format toolbar's Heading menu open on a heading.
+    /// format toolbar's Heading menu open on a heading; `docs-images` with a
+    /// document's images drawn in place (and a missing one's placeholder),
+    /// and `docs-images-source` with the caret in a row of them.
     /// `SHELBI_VISUAL_ONLY=docs` renders just these.
     fn docs(&mut self) {
         use crate::views::docs::fake::{ask_of, FakeHub};
@@ -2658,6 +2660,55 @@ impl Run {
             .unwrap();
         self.settle(handle);
         self.save(handle, "docs-heading-menu");
+
+        // A document's images: a screenshot beside it wider than the column,
+        // two small ones side by side, and a missing one as its alt text.
+        let root = std::env::temp_dir().join(format!("shelbi-visual-docs-images-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Plans/assets")).expect("the images' folder");
+        let wide = image::RgbaImage::from_fn(1600, 700, |x, y| {
+            image::Rgba([(40 + x / 20) as u8, (90 + y / 10) as u8, 160, 255])
+        });
+        wide.save(root.join("Plans/assets/screenshot.png")).expect("the screenshot");
+        for (name, color) in [("ok.png", [60, 170, 90, 255]), ("warn.png", [220, 160, 40, 255])] {
+            image::RgbaImage::from_pixel(96, 32, image::Rgba(color)).save(root.join(name)).expect("a badge");
+        }
+        let h = hub(true);
+        {
+            let mut hub = h.lock().unwrap();
+            hub.status.as_mut().expect("set up").root = root.display().to_string();
+            hub.entries.insert("Plans/images.md".into(), (false, "Images".into(), IMAGES_DOC.into()));
+        }
+        let (handle, docs, _) = open_docs(self, &h);
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                docs.update(cx, |v, cx| v.reveal("Plans/images.md", window, cx))
+            })
+            .unwrap();
+        self.settle(handle);
+        self.settle(handle);
+        self.save(handle, "docs-images");
+        // The caret in the badges' row: its source, to edit.
+        let at = IMAGES_DOC.find("![Passing]").expect("the badges");
+        let (handle, docs, _) = open_docs(self, &h);
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                docs.update(cx, |v, cx| v.reveal("Plans/images.md", window, cx))
+            })
+            .unwrap();
+        self.settle(handle);
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                let editor = docs.read(cx).doc_editor().expect("the document is open");
+                editor.update(cx, |e, cx| {
+                    e.focus_at(false, window, cx);
+                    e.model.select(at, at);
+                })
+            })
+            .unwrap();
+        self.settle(handle);
+        self.save(handle, "docs-images-source");
+        let _ = std::fs::remove_dir_all(&root);
         self.cx.update(|cx| cx.remove_global::<DocsPorts>());
     }
 
@@ -6870,6 +6921,10 @@ impl Run {
 const CODE_BODY: &str = "Run the plugin's unit tests in CI:\n\n```yaml\nopencode-plugin:\n  runs-on: ubuntu-latest\n  \
 timeout-minutes: 10 # node is quick\n  steps:\n    - uses: actions/checkout@v4\n    - run: npm test\n      \
 working-directory: \"plugins/opencode\"\n```\n\nThen require the job on main.";
+
+/// `docs-images`' document: images beside it, at the space's root, and
+/// missing.
+const IMAGES_DOC: &str = "# Images\n\nThe review screen, as it shipped:\n\n![The review screen](assets/screenshot.png)\n\n![Passing](ok.png) ![Pending](warn.png)\n\n![Architecture diagram](diagram.png) is still to come.\n";
 
 /// `docs-headings`' document: every heading level, each over body text.
 const HEADING_LEVELS_DOC: &str = "# Heading levels\n\nEach level has its own size and weight, as ContextStore's editor sets them.\n\n## Section\n\nA section heading over a paragraph of body text.\n\n### Subsection\n\nBody text reads at the document's size, which the terminal font size sets.\n\n#### Detail\n\nA detail heading, a step above the body.\n\n##### Minor\n\nA minor heading, close to the body's size.\n\n###### Note\n\nThe smallest level, in the secondary text color.\n";
