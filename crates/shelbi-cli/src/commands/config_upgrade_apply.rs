@@ -49,6 +49,7 @@ use super::config_surfaces::{live_entries, InventoryEntry, SurfaceFormat};
 use super::config_upgrade::{
     append_changelog_section, append_preamble_jobs_section, apply_awareness_variant_markers, apply_body_title_heading_rewrite, apply_handoff_path_rewrite, apply_reporting_subject_rewrite,
     apply_claim_on_start_rewrite, apply_tmux_instruction_rewrites, apply_tracker_ownership_rewrites,
+    apply_zen_carveout_rewrites, ZEN_CARVEOUTS_AUTOHEAL_CODE,
     AWARENESS_VARIANTS_AUTOHEAL_CODE, CLAIM_ON_START_AUTOHEAL_CODE, TRACKER_OWNERSHIP_AUTOHEAL_CODE,
     cargo_test_without_no_fail_fast, get, insert_no_fail_fast, is_inert, legacy_status_id,
     scope_label, Classification, UpgradeFinding, UpgradeReport, CHANGELOG_TEMPLATE_MISSING,
@@ -319,6 +320,13 @@ fn heal_surface(entry: &InventoryEntry, findings: &[&UpgradeFinding], applied: &
     // copy the ownership heal just patched gets it in the same pass).
     if codes.contains(CLAIM_ON_START_AUTOHEAL_CODE) {
         heal_claim_on_start(entry, applied);
+    }
+
+    // Make the orchestrator's "don't move to `done`" / "don't auto-promote"
+    // rules hold only with Zen off (an edited copy gets a needs-judgment
+    // finding instead, never a write).
+    if codes.contains(ZEN_CARVEOUTS_AUTOHEAL_CODE) {
+        heal_zen_carveouts(entry, applied);
     }
 
     // Add the marked awareness (v2) counterparts to the orchestrator's
@@ -1421,6 +1429,26 @@ fn heal_claim_on_start(entry: &InventoryEntry, applied: &mut Vec<AppliedChange>)
     record(applied, entry, CLAIM_ON_START_AUTOHEAL_CODE, path, "dispatch-rules+claim-on-start".into());
 }
 
+/// Rewrite an unedited orchestrator `instructions.md`'s unconditional "don't
+/// move to `done`" / "don't auto-promote" rules to the Zen-off / Zen-on
+/// wording via the shared [`apply_zen_carveout_rewrites`]; a no-op write is
+/// skipped.
+fn heal_zen_carveouts(entry: &InventoryEntry, applied: &mut Vec<AppliedChange>) {
+    let path = &entry.canonical_path;
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let out = apply_zen_carveout_rewrites(&text);
+    if out == text {
+        return;
+    }
+    if let Err(e) = write_atomic(path, &out) {
+        eprintln!("shelbi config-upgrade: writing {} failed: {e}", path.display());
+        return;
+    }
+    record(applied, entry, ZEN_CARVEOUTS_AUTOHEAL_CODE, path, "zen-carveouts".into());
+}
+
 /// Add the shipped awareness variant markup to an orchestrator
 /// `instructions.md` via the shared [`apply_awareness_variant_markers`] (the
 /// same function the sniffer keys the auto-heal on). Only shipped heartbeat
@@ -2248,6 +2276,75 @@ zen:
     }
 
     #[test]
+    fn unedited_flat_rules_gain_the_zen_carveouts_on_start_and_edited_ones_stay() {
+        // An existing project whose orchestrator copy still states "don't move
+        // to `done`" / "don't auto-promote" flatly: the boot pass rewrites them
+        // to the Zen-off / Zen-on wording, discloses it, and a second pass is a
+        // no-op. A second project that reworded those lines is never written.
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = fresh_home();
+        let guard = EnvGuard::new(&["SHELBI_HOME", "SHELBI_HUB_SOCK"]);
+        guard.set("SHELBI_HOME", &home);
+        guard.remove("SHELBI_HUB_SOCK");
+
+        let legacy = crate::commands::config_upgrade::pre_zen_carveouts_template();
+        let edited = legacy.replacen(
+            "Triage belongs to the user.",
+            "Triage is always the user's call.",
+            1,
+        );
+        let mut paths = Vec::new();
+        for (project, text) in [("demo", &legacy), ("custom", &edited)] {
+            std::fs::write(home.join(format!("projects/{project}.yaml")), "repo: /tmp/demo\n").unwrap();
+            let orch_dir = home.join(format!("projects/{project}/agents/orchestrator"));
+            std::fs::create_dir_all(&orch_dir).unwrap();
+            let path = orch_dir.join("instructions.md");
+            std::fs::write(&path, text).unwrap();
+            paths.push(path);
+        }
+        let projects = ["demo".to_string(), "custom".to_string()];
+
+        let report = detect(&projects).unwrap();
+        let code_for = |scope: &str| {
+            report
+                .findings
+                .iter()
+                .filter(|f| f.scope == scope && f.code.starts_with("ORCH_ZEN_CARVEOUTS"))
+                .map(|f| (f.code.clone(), f.classification))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            code_for("project:demo"),
+            vec![(ZEN_CARVEOUTS_AUTOHEAL_CODE.to_string(), Classification::AutoHeal)]
+        );
+        assert_eq!(
+            code_for("project:custom"),
+            vec![("ORCH_ZEN_CARVEOUTS_EDITED".to_string(), Classification::NeedsJudgment)]
+        );
+        let applied = apply_auto_heal(&projects, &report);
+        assert!(
+            applied.iter().any(|c| c.code == ZEN_CARVEOUTS_AUTOHEAL_CODE),
+            "nothing applied: {applied:?}",
+        );
+        assert_eq!(
+            std::fs::read_to_string(&paths[0]).unwrap(),
+            shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS
+        );
+        assert_eq!(std::fs::read_to_string(&paths[1]).unwrap(), edited, "an edited copy is never written");
+
+        let log = std::fs::read_to_string(shelbi_state::events_log_path().unwrap())
+            .unwrap_or_default();
+        assert!(log.contains(ZEN_CARVEOUTS_AUTOHEAL_CODE), "{log}");
+
+        let report2 = detect(&["demo".to_string()]).unwrap();
+        assert!(
+            !report2.findings.iter().any(|f| f.code.starts_with("ORCH_ZEN_CARVEOUTS")),
+            "residual finding: {report2:?}",
+        );
+        assert!(apply_auto_heal(&["demo".to_string()], &report2).is_empty());
+    }
+
+    #[test]
     fn unedited_dispatch_rules_gain_the_tracker_ownership_rule_on_start() {
         // An existing project whose orchestrator copy is the pre-ownership shipped
         // template, unedited: the boot pass patches both dispatch rules, discloses
@@ -2284,7 +2381,8 @@ zen:
             "nothing applied: {applied:?}",
         );
         let healed = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(healed, pre_local);
+        // The same pass also gives that old copy the later Zen carve-outs.
+        assert_eq!(healed, apply_zen_carveout_rewrites(&pre_local));
 
         let log = std::fs::read_to_string(shelbi_state::events_log_path().unwrap())
             .unwrap_or_default();

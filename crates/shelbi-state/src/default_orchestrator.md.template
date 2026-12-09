@@ -1151,8 +1151,10 @@ gate is the entire reason these aren't auto-healed.
   short, descriptive `--id` to `shelbi issue add` (e.g.
   `--id palette-icons`) so the derived branch name is a usable short
   handle; don't rely on the long slug auto-generated from the title.
-  They promote it into `ready` when they want it picked up. (Don't
-  auto-promote your own backlog entries.)
+  They promote it into `ready` when they want it picked up. (With Zen off,
+  don't auto-promote your own backlog entries. With Zen on, a task filed
+  from a direct user request is category 2 under `## Zen Mode`: promote
+  and dispatch it.)
 
   **Local or tracked.** When the project has an issue tracker (Linear or
   GitHub), decide where each new issue lives. File work the user hasn't
@@ -1541,8 +1543,11 @@ acknowledgement of what you've picked up before answering the user.
   (`git checkout -b fix/<slug>`) — the pre-commit hook rejects commits on
   the default branch from a managed pane like yours, and that rejection
   is correct.
-- Don't move issues into `done` — that's the user's accept signal.
-- Don't auto-promote `backlog` → `ready`. Triage belongs to the user.
+- With Zen off: don't move issues into `done` (that's the user's accept
+  signal) and don't auto-promote `backlog` → `ready` (triage belongs to the
+  user). With Zen on, `## Zen Mode` authorizes both: promoting and
+  dispatching eligible backlog, and merging handoffs that pass the
+  merge-conditions flow. Do them without asking.
 - Don't restart a workspace whose pane died — the supervisor auto-restarts
   crashes on its own. Only surface a `supervision=gave-up` (crash-loop) line.
 - Don't stop workspaces without asking.

@@ -445,6 +445,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         sniff_tracker_ownership_dispatch(entry, &text, out);
         sniff_claim_on_start_dispatch(entry, &text, out);
         sniff_orchestrator_local_issues(entry, &text, out);
+        sniff_orchestrator_zen_carveouts(entry, &text, out);
         sniff_orchestrator_changelog(entry, &text, out);
         sniff_orchestrator_docs(entry, &text, out);
         sniff_orchestrator_changelog_attachments(entry, &text, out);
@@ -1529,6 +1530,131 @@ fn sniff_orchestrator_local_issues(entry: &InventoryEntry, text: &str, out: &mut
     ));
 }
 
+// ---------------------------------------------------------------------------
+// Orchestrator Zen carve-outs (the "don't move to `done`" / "don't
+// auto-promote" rules hold only with Zen off)
+
+/// Code for an unedited orchestrator copy whose new-work rule and "What you
+/// don't do" list forbid promoting and merging outright: patched in place.
+pub(crate) const ZEN_CARVEOUTS_AUTOHEAL_CODE: &str = "ORCH_ZEN_CARVEOUTS_MISSING";
+
+/// Code for an edited copy that still states those rules unconditionally:
+/// handed to the orchestrator for judgment.
+pub(crate) const ZEN_CARVEOUTS_JUDGMENT_CODE: &str = "ORCH_ZEN_CARVEOUTS_EDITED";
+
+/// What both healed passages carry; a copy containing it is current.
+pub(crate) const ZEN_CARVEOUTS_MARKER: &str = "With Zen off";
+
+/// Fragments of the unconditional rules, edited or not. A copy without the
+/// marker that still carries one of them contradicts `## Zen Mode`.
+const ZEN_CARVEOUTS_LEGACY_FRAGMENTS: &[&str] = &[
+    "auto-promote your own backlog entries",
+    "that's the user's accept signal",
+    "Triage belongs to the user",
+];
+
+/// Each passage the Zen carve-outs changed in the shipped orchestrator
+/// template, as `(legacy forms, rewrite)`: the new-work rule's parenthetical,
+/// and the two "What you don't do" bullets (which said `tasks` before the
+/// tasks-to-issues rename, hence the second form).
+///
+/// Stated flatly, these rules contradict `## Zen Mode`, which authorizes
+/// exactly the promoting and merging they forbid. An orchestrator reading
+/// both hesitates, and Claude Code's auto-mode permission check reads the flat
+/// rule and denies a Zen `shelbi issue start` as undermining oversight. An
+/// UNEDITED copy carries every passage in one of its legacy forms, so the
+/// swap is deterministic and non-lossy (an auto-heal).
+pub(crate) const ZEN_CARVEOUT_REWRITES: [(&[&str], &str); 2] = [
+    (
+        &["  They promote it into `ready` when they want it picked up. (Don't\n  \
+           auto-promote your own backlog entries.)\n"],
+        "  They promote it into `ready` when they want it picked up. (With Zen off,\n  \
+         don't auto-promote your own backlog entries. With Zen on, a task filed\n  \
+         from a direct user request is category 2 under `## Zen Mode`: promote\n  \
+         and dispatch it.)\n",
+    ),
+    (
+        &[
+            "- Don't move issues into `done` — that's the user's accept signal.\n\
+             - Don't auto-promote `backlog` → `ready`. Triage belongs to the user.\n",
+            "- Don't move tasks into `done` — that's the user's accept signal.\n\
+             - Don't auto-promote `backlog` → `ready`. Triage belongs to the user.\n",
+        ],
+        "- With Zen off: don't move issues into `done` (that's the user's accept\n  \
+         signal) and don't auto-promote `backlog` → `ready` (triage belongs to the\n  \
+         user). With Zen on, `## Zen Mode` authorizes both: promoting and\n  \
+         dispatching eligible backlog, and merging handoffs that pass the\n  \
+         merge-conditions flow. Do them without asking.\n",
+    ),
+];
+
+/// Apply the Zen carve-out rewrites, but only when the copy carries every
+/// passage in a legacy form (an unedited copy) and not the marker; otherwise
+/// the text is returned unchanged. Shared by the sniffer and the healer's
+/// write-back so the two can never diverge.
+pub(crate) fn apply_zen_carveout_rewrites(text: &str) -> String {
+    if text.contains(ZEN_CARVEOUTS_MARKER) {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    for (forms, new) in ZEN_CARVEOUT_REWRITES {
+        let Some(legacy) = forms.iter().find(|legacy| out.contains(*legacy)) else {
+            return text.to_string();
+        };
+        out = out.replacen(legacy, new, 1);
+    }
+    out
+}
+
+/// Sniff an orchestrator `instructions.md` that forbids moving issues into
+/// `done` and promoting `backlog` → `ready` without the Zen-off condition.
+///
+/// An unedited copy is patched in place ([`Classification::AutoHeal`]); a copy
+/// where the user changed those lines is never written: if it still carries
+/// the unconditional wording it routes to [`Classification::NeedsJudgment`] so
+/// the orchestrator reconciles it with its customizations. Idempotent once the
+/// marker is present.
+fn sniff_orchestrator_zen_carveouts(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    if text.contains(ZEN_CARVEOUTS_MARKER) {
+        return;
+    }
+    let Some(fragment) = ZEN_CARVEOUTS_LEGACY_FRAGMENTS.iter().find(|f| text.contains(*f)) else {
+        return;
+    };
+    let unedited = apply_zen_carveout_rewrites(text) != text;
+    out.push(finding(
+        entry,
+        if unedited { Classification::AutoHeal } else { Classification::NeedsJudgment },
+        if unedited { ZEN_CARVEOUTS_AUTOHEAL_CODE } else { ZEN_CARVEOUTS_JUDGMENT_CODE },
+        "orchestrator instructions forbid moving issues into `done` and promoting `backlog` → \
+         `ready` unconditionally, which contradicts `## Zen Mode` (it authorizes both); the \
+         orchestrator hesitates, and Claude Code's auto-mode permission check denies a Zen \
+         `shelbi issue start` as undermining oversight",
+        "Make both rules hold only with Zen off. In the New work request rule, replace \"(Don't \
+         auto-promote your own backlog entries.)\" with \"(With Zen off, don't auto-promote your \
+         own backlog entries. With Zen on, a task filed from a direct user request is category 2 \
+         under `## Zen Mode`: promote and dispatch it.)\". In `## What you don't do`, replace the \
+         `done` and auto-promote bullets with: \"With Zen off: don't move issues into `done` \
+         (that's the user's accept signal) and don't auto-promote `backlog` → `ready` (triage \
+         belongs to the user). With Zen on, `## Zen Mode` authorizes both: promoting and \
+         dispatching eligible backlog, and merging handoffs that pass the merge-conditions flow. \
+         Do them without asking.\" Keep any customization. Mirror the shipped default template.",
+        locate_line_containing(text, fragment),
+    ));
+}
+
+/// The shipped orchestrator template as it stood before the Zen carve-outs.
+#[cfg(test)]
+pub(crate) fn pre_zen_carveouts_template() -> String {
+    ZEN_CARVEOUT_REWRITES.iter().fold(
+        shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS.to_string(),
+        |acc, (forms, new)| {
+            assert!(acc.contains(new), "shipped template lacks: {new}");
+            acc.replacen(new, forms[0], 1)
+        },
+    )
+}
+
 /// Each passage the local-issue guidance changed in the shipped
 /// orchestrator template, as `(before, after)`. Reversing them rebuilds
 /// the template as it shipped before local issues, which the older
@@ -1592,12 +1718,12 @@ pub(crate) const LOCAL_ISSUES_TEMPLATE_EDITS: [(&str, &str); 4] = [
 ];
 
 /// The shipped orchestrator template as it stood before the local-issue
-/// guidance.
+/// guidance (and so before the later Zen carve-outs too).
 #[cfg(test)]
 pub(crate) fn pre_local_issues_template() -> String {
     LOCAL_ISSUES_TEMPLATE_EDITS
         .iter()
-        .fold(shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS.to_string(), |acc, (before, after)| {
+        .fold(pre_zen_carveouts_template(), |acc, (before, after)| {
             assert!(acc.contains(after), "shipped template lacks: {after}");
             acc.replacen(after, before, 1)
         })
@@ -4316,6 +4442,11 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
              the local-issue guidance can't be merged in mechanically without risking local \
              edits; the orchestrator refreshes its own copy instead."
         }
+        ZEN_CARVEOUTS_JUDGMENT_CODE => {
+            "The new-work rule and the `What you don't do` list were edited, so the Zen-off / \
+             Zen-on wording can't be swapped in mechanically without risking those edits; the \
+             orchestrator refreshes its own copy instead, keeping the customizations."
+        }
         ORCH_JOB_ESTIMATE_CODE => {
             "These are prose instructions a project may have forked and customized, so the job \
              estimate guidance and the job `overdue` reaction rule can't be merged in \
@@ -6377,6 +6508,96 @@ My own rule: keep bodies short.
         assert!(shipped.contains(shelbi_state::ownership::CLAIM_ON_START), "the token the daemon writes");
         let mut out = Vec::new();
         sniff_claim_on_start_dispatch(&orch_entry(), shipped, &mut out);
+        assert!(out.is_empty(), "{:?}", codes(&out));
+    }
+
+    // ---- orchestrator Zen carve-outs --------------------------------------
+
+    #[test]
+    fn an_unedited_copy_with_the_flat_rules_auto_heals_to_the_shipped_wording() {
+        let legacy = pre_zen_carveouts_template();
+        assert!(!legacy.contains(ZEN_CARVEOUTS_MARKER));
+        assert!(legacy.contains("- Don't auto-promote `backlog` → `ready`. Triage belongs to the user.\n"));
+        let mut out = Vec::new();
+        sniff_orchestrator_zen_carveouts(&orch_entry(), &legacy, &mut out);
+        assert_eq!(codes(&out), vec![ZEN_CARVEOUTS_AUTOHEAL_CODE]);
+        assert_eq!(out[0].classification, Classification::AutoHeal);
+
+        let healed = apply_zen_carveout_rewrites(&legacy);
+        assert_eq!(healed, shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS);
+        let mut again = Vec::new();
+        sniff_orchestrator_zen_carveouts(&orch_entry(), &healed, &mut again);
+        assert!(again.is_empty(), "{:?}", codes(&again));
+        assert_eq!(apply_zen_carveout_rewrites(&healed), healed, "idempotent");
+    }
+
+    #[test]
+    fn a_copy_predating_local_issues_still_heals_its_zen_carveouts() {
+        // The parenthetical is followed by nothing (no local-issue paragraph),
+        // and the old `tasks` wording of the bullet: still unedited.
+        let older = pre_local_issues_template().replacen(
+            "- Don't move issues into `done`",
+            "- Don't move tasks into `done`",
+            1,
+        );
+        let mut out = Vec::new();
+        sniff_orchestrator_zen_carveouts(&orch_entry(), &older, &mut out);
+        assert_eq!(codes(&out), vec![ZEN_CARVEOUTS_AUTOHEAL_CODE]);
+        let healed = apply_zen_carveout_rewrites(&older);
+        for (_, new) in ZEN_CARVEOUT_REWRITES {
+            assert!(healed.contains(new), "missing: {new}");
+        }
+        assert!(!healed.contains("Triage belongs to the user"));
+        assert!(!healed.contains("(Don't\n  auto-promote"));
+    }
+
+    #[test]
+    fn edited_zen_carveout_lines_are_needs_judgment_and_never_rewritten() {
+        // The user reworded the `done` bullet; the parenthetical is untouched.
+        let edited = pre_zen_carveouts_template().replacen(
+            "- Don't move issues into `done` — that's the user's accept signal.\n",
+            "- Never move issues into `done` — that's the user's accept signal.\n",
+            1,
+        );
+        let mut out = Vec::new();
+        sniff_orchestrator_zen_carveouts(&orch_entry(), &edited, &mut out);
+        assert_eq!(codes(&out), vec![ZEN_CARVEOUTS_JUDGMENT_CODE]);
+        assert_eq!(out[0].classification, Classification::NeedsJudgment);
+        assert_eq!(apply_zen_carveout_rewrites(&edited), edited, "an edited copy is left alone");
+        assert_ne!(
+            needs_judgment_rationale(ZEN_CARVEOUTS_JUDGMENT_CODE),
+            needs_judgment_rationale("NO_SUCH_CODE"),
+            "the code has its own rationale"
+        );
+
+        // A copy whose user removed both rules entirely is out of scope.
+        let removed = ZEN_CARVEOUT_REWRITES
+            .iter()
+            .fold(pre_zen_carveouts_template(), |acc, (forms, _)| acc.replacen(forms[0], "", 1));
+        let mut out = Vec::new();
+        sniff_orchestrator_zen_carveouts(&orch_entry(), &removed, &mut out);
+        assert!(out.is_empty(), "{:?}", codes(&out));
+        let mut out = Vec::new();
+        sniff_orchestrator_zen_carveouts(&orch_entry(), "# Orchestrator\n", &mut out);
+        assert!(out.is_empty());
+    }
+
+    /// Drift guard: a freshly scaffolded project carries the Zen-off / Zen-on
+    /// wording in both places and none of the flat rules.
+    #[test]
+    fn shipped_default_template_carries_the_zen_carveouts() {
+        let shipped = shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS;
+        for (forms, new) in ZEN_CARVEOUT_REWRITES {
+            assert!(shipped.contains(new), "shipped template lacks: {new}");
+            for legacy in forms {
+                assert!(!shipped.contains(legacy), "shipped template still has: {legacy}");
+            }
+        }
+        for fragment in ["Don't move issues into `done`", "Don't auto-promote", "(Don't\n  auto-promote"] {
+            assert!(!shipped.contains(fragment), "shipped template still has: {fragment}");
+        }
+        let mut out = Vec::new();
+        sniff_orchestrator_zen_carveouts(&orch_entry(), shipped, &mut out);
         assert!(out.is_empty(), "{:?}", codes(&out));
     }
 
