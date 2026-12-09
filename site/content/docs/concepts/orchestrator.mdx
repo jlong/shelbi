@@ -443,10 +443,12 @@ What you might *want* to change per project:
 
 - **It does not edit code.** The `developer` (and other workspace) agents
   do that.
-- **It does not move issues into the `done` category.** That's your
-  accept signal.
-- **It does not auto-promote `backlog` → `ready`.** Triage belongs to
-  the user.
+- **With Zen off, it does not move issues into the `done` category.**
+  That's your accept signal.
+- **With Zen off, it does not auto-promote `backlog` → `ready`.** Triage
+  belongs to the user. With [Zen Mode](/docs/concepts/zen-mode) on, it
+  does both without asking: it promotes and dispatches eligible backlog,
+  and merges handoffs that pass the merge-conditions flow.
 - **It does not itself restart a workspace whose session died.** The
   supervisor auto-restarts an ordinary crash; the orchestrator only
   surfaces the case the supervisor gives up on (a crash loop) and waits
