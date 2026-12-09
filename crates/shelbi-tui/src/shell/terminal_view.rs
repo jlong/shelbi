@@ -32,6 +32,8 @@ use shelbi_term::selection;
 use shelbi_term::view::TerminalView;
 use shelbi_term::Size;
 
+use crate::theme::TerminalPaint;
+
 use crate::theme::rgb_to_xterm256;
 
 /// What a mouse event over the pane resolved to. The gesture rules (a drag
@@ -234,6 +236,11 @@ fn render_grid(
         }
     }
 
+    // A palette theme paints the session in its own colors (its 16, its
+    // background and foreground, its selection); Roadster leaves them to the
+    // terminal.
+    let theme = crate::theme::installed().frame().map(|f| f.terminal);
+
     let emu = view.emulator();
     let grid = emu.grid();
     let offset = emu.display_offset() as i32;
@@ -266,14 +273,19 @@ fn render_grid(
             continue;
         }
         out.set_char(if cell.c == '\0' { ' ' } else { cell.c });
-        let mut style = cell_style(cell, truecolor);
+        let mut style = cell_style(cell, truecolor, theme.as_ref());
         if selection
             .is_some_and(|s| s.contains(indexed.point.line.0, indexed.point.column.0 as u16))
         {
-            // Reverse video is the toolkit- and theme-independent highlight (the
-            // same device the detach hint uses), so the selection reads on any
-            // palette without choosing a background color.
-            style = style.add_modifier(Modifier::REVERSED);
+            style = match &theme {
+                // The theme's own selection colors.
+                Some(t) => style.fg(t.selection_foreground).bg(t.selection_background),
+                // Reverse video is the toolkit- and theme-independent
+                // highlight (the same device the detach hint uses), so the
+                // selection reads on any palette without choosing a
+                // background color.
+                None => style.add_modifier(Modifier::REVERSED),
+            };
         }
         out.set_style(style);
     }
@@ -293,8 +305,14 @@ fn render_grid(
 /// Translate an alacritty cell into a ratatui style. When `truecolor` is false,
 /// explicit RGB is quantized to the xterm-256 palette so the pane renders on a
 /// terminal (or through an outer multiplexer) that cannot carry 24-bit color.
-fn cell_style(cell: &Cell, truecolor: bool) -> Style {
-    let (mut fg, mut bg) = (conv_color(cell.fg, truecolor), conv_color(cell.bg, truecolor));
+/// Under a palette theme (`theme`), the 16 named colors and the default
+/// foreground and background are the theme's.
+fn cell_style(cell: &Cell, truecolor: bool, theme: Option<&TerminalPaint>) -> Style {
+    let conv = |c| match theme {
+        Some(t) => themed_color(c, t, truecolor),
+        None => conv_color(c, truecolor),
+    };
+    let (mut fg, mut bg) = (conv(cell.fg), conv(cell.bg));
     let a = CellAttrs::from_flags(cell.flags);
     if a.inverse {
         std::mem::swap(&mut fg, &mut bg);
@@ -335,6 +353,38 @@ fn conv_color(c: VtColor, truecolor: bool) -> RatColor {
     }
 }
 
+/// A session color under a palette theme: the named and the first 16
+/// indexed colors are the theme's, the default foreground and background
+/// its own; the rest of the 256 and exact RGB are as the program asked.
+fn themed_color(c: VtColor, t: &TerminalPaint, truecolor: bool) -> RatColor {
+    use NamedColor::*;
+    let ansi = |i: usize| t.ansi[i];
+    match c {
+        VtColor::Named(n) => match n {
+            Black | DimBlack => ansi(0),
+            Red | DimRed => ansi(1),
+            Green | DimGreen => ansi(2),
+            Yellow | DimYellow => ansi(3),
+            Blue | DimBlue => ansi(4),
+            Magenta | DimMagenta => ansi(5),
+            Cyan | DimCyan => ansi(6),
+            White | DimWhite => ansi(7),
+            BrightBlack => ansi(8),
+            BrightRed => ansi(9),
+            BrightGreen => ansi(10),
+            BrightYellow => ansi(11),
+            BrightBlue => ansi(12),
+            BrightMagenta => ansi(13),
+            BrightCyan => ansi(14),
+            BrightWhite => ansi(15),
+            Background => t.background,
+            Cursor => t.cursor,
+            Foreground | BrightForeground | DimForeground => t.foreground,
+        },
+        VtColor::Indexed(i) if i < 16 => ansi(usize::from(i)),
+        other => conv_color(other, truecolor),
+    }
+}
 
 /// The sixteen ANSI colors as a session's cells draw them (regular 0 to 7,
 /// then bright 8 to 15): the host terminal's own palette. Settings ▸
@@ -490,10 +540,10 @@ mod tests {
             extra: None,
         };
         // Truecolor on: RGB is pinned exactly.
-        let s = cell_style(&cell, true);
+        let s = cell_style(&cell, true, None);
         assert_eq!(s.fg, Some(RatColor::Rgb(10, 200, 30)));
         // Truecolor off: downgraded to an xterm-256 index.
-        let s = cell_style(&cell, false);
+        let s = cell_style(&cell, false, None);
         match s.fg {
             Some(RatColor::Indexed(_)) => {}
             other => panic!("expected a 256-color index, got {other:?}"),
@@ -519,9 +569,43 @@ mod tests {
             flags: Flags::INVERSE,
             extra: None,
         };
-        let s = cell_style(&cell, true);
+        let s = cell_style(&cell, true, None);
         assert_eq!(s.fg, Some(RatColor::Blue));
         assert_eq!(s.bg, Some(RatColor::Red));
+    }
+
+    /// Under a palette theme a session's named colors, its first 16
+    /// indexed ones and its default colors are the theme's; RGB the program
+    /// asked for stays as asked.
+    #[test]
+    fn a_palette_theme_paints_the_session_in_its_own_colors() {
+        use shelbi_app::theme::{catalog, ClientTheme, ThemeChoice};
+        crate::theme::install(ClientTheme {
+            choice: ThemeChoice::parse("tokyo-night"),
+            ..ClientTheme::default()
+        });
+        let t = crate::theme::installed().frame().expect("a palette paints its frame").terminal;
+        let term = catalog::palette("tokyo-night").unwrap().terminal();
+        let rgb = |c: shelbi_app::theme::Rgb| RatColor::Rgb(c.r, c.g, c.b);
+        assert_eq!(t.ansi[1], rgb(term.ansi[1]));
+        let cell = |fg, bg| Cell { c: 'x', fg, bg, flags: Flags::empty(), extra: None };
+        let s = cell_style(&cell(VtColor::Named(NamedColor::Red), VtColor::Named(NamedColor::Background)), true, Some(&t));
+        assert_eq!((s.fg, s.bg), (Some(rgb(term.ansi[1])), Some(rgb(term.background))));
+        let s = cell_style(&cell(VtColor::Indexed(12), VtColor::Named(NamedColor::Foreground)), true, Some(&t));
+        assert_eq!((s.fg, s.bg), (Some(rgb(term.ansi[12])), Some(rgb(term.foreground))));
+        let asked = VtColor::Spec(Rgb { r: 10, g: 200, b: 30 });
+        assert_eq!(cell_style(&cell(asked, VtColor::Indexed(200)), true, Some(&t)).fg, Some(RatColor::Rgb(10, 200, 30)));
+        assert_eq!(cell_style(&cell(asked, VtColor::Indexed(200)), true, Some(&t)).bg, Some(RatColor::Indexed(200)));
+
+        // A drawn pane's default background is the theme's.
+        let mut pane = TerminalPane::new(Size::new(4, 1));
+        pane.view.feed(b"ab");
+        let area = Rect::new(0, 0, 4, 1);
+        let mut buf = Buffer::empty(area);
+        pane.render(&mut buf, area, true);
+        assert_eq!(buf[(0, 0)].bg, rgb(term.background), "the theme's background");
+        crate::theme::uninstall_for_test();
+        assert!(crate::theme::installed().frame().is_none(), "Roadster leaves the session to the terminal");
     }
 
     #[test]

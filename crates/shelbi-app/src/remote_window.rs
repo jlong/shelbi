@@ -226,6 +226,8 @@ pub fn command_unavailable(kind: &CommandKind, host: &str) -> Option<String> {
         | CommandKind::SendFeedback
         | CommandKind::OpenAbout
         | CommandKind::OpenAcknowledgements
+        // The theme is this machine's client setting.
+        | CommandKind::ChangeTheme
         | CommandKind::SwitchProject { .. }
         | CommandKind::ConnectRemote
         | CommandKind::ShowLaunchScreen

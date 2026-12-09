@@ -322,6 +322,13 @@ impl LaunchApp {
         }
     }
 
+    /// [`Self::draw`], then a palette theme's ground under it (the shell's
+    /// frame does the same).
+    pub fn draw_themed(&mut self, f: &mut Frame) {
+        self.draw(f);
+        crate::theme::paint_frame(f.buffer_mut());
+    }
+
     /// Draw the screen and whatever is over it.
     pub fn draw(&mut self, f: &mut Frame) {
         let area = f.area();
@@ -361,7 +368,7 @@ pub fn run(notice: Option<String>) -> Result<LaunchExit> {
 
     let _guard = crate::shell::RawGuard::enter().context("entering raw mode")?;
     let mut term = Terminal::new(CrosstermBackend::new(io::stdout())).context("initializing the terminal")?;
-    term.draw(|f| app.draw(f))?;
+    term.draw(|f| app.draw_themed(f))?;
     loop {
         let mut dirty = false;
         if event::poll(Duration::from_millis(50)).unwrap_or(false) {
@@ -381,7 +388,7 @@ pub fn run(notice: Option<String>) -> Result<LaunchExit> {
             return Ok(exit);
         }
         if dirty || changed {
-            term.draw(|f| app.draw(f))?;
+            term.draw(|f| app.draw_themed(f))?;
         }
     }
 }
