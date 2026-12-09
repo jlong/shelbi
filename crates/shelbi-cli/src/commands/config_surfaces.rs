@@ -828,6 +828,7 @@ fn lint_global(
     if let Some(entry) = find_entry(entries, "global.preferences") {
         if let Some(text) = texts.get(&entry.logical_id) {
             lint_typed_yaml::<UserConfig>(entry, text, out);
+            lint_theme_ids(entry, text, out);
         }
     }
     if let Some(entry) = find_entry(entries, "global.hub") {
@@ -844,6 +845,56 @@ fn lint_global(
             lint_keybindings(entry, text, &projects, out);
         }
     }
+}
+
+/// A client's `theme:` that names no theme Shelbi ships: a warning, never an
+/// error, since the client loads and shows its default theme instead.
+fn lint_theme_ids(entry: &InventoryEntry, text: &str, out: &mut Vec<Diagnostic>) {
+    let Ok(cfg) = yaml_serde::from_str::<UserConfig>(text) else {
+        return; // CONFIG_YAML_SYNTAX already says why
+    };
+    for (client, id) in shelbi_app::theme::resolve::unknown_ids(&cfg) {
+        let known: Vec<&str> = shelbi_app::theme::catalog::entries().map(|e| e.id()).collect();
+        out.push(diag(
+            entry,
+            Severity::Warning,
+            "CONFIG_THEME_UNKNOWN",
+            format!("`{}.theme: {id}` names a theme Shelbi doesn't ship", client.key()),
+            Some(format!(
+                "It shows its default theme instead (Omarchy's where Omarchy runs, else Roadster). \
+                 Name `omarchy` or one of: {}.",
+                known.join(", ")
+            )),
+            locate_nested_key(text, client.key(), "theme"),
+        ));
+    }
+}
+
+/// Where `parent.key` is in a YAML file: the first `key:` indented under the
+/// top-level `parent:`, else `parent:` itself, else the top of the file.
+fn locate_nested_key(text: &str, parent: &str, key: &str) -> Location {
+    let parent_at = locate_key(text, parent);
+    let mut inside = false;
+    for (line_index, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        let indented = line.len() != trimmed.len();
+        if !indented && !trimmed.is_empty() && !trimmed.starts_with('#') {
+            inside = line_index + 1 == parent_at.line;
+            continue;
+        }
+        if inside
+            && indented
+            && trimmed
+                .strip_prefix(key)
+                .is_some_and(|tail| tail.trim_start().starts_with(':'))
+        {
+            return Location {
+                line: line_index + 1,
+                column: line.len() - trimmed.len() + 1,
+            };
+        }
+    }
+    parent_at
 }
 
 fn lint_project(
@@ -1676,6 +1727,31 @@ mod tests {
         let mut diagnostics = Vec::new();
         lint_typed_yaml::<UserConfig>(&entry, "theme: purple\n", &mut diagnostics);
         assert!(diagnostics.iter().any(|d| d.code == "CONFIG_YAML_SYNTAX"));
+    }
+
+    #[test]
+    fn an_unknown_theme_id_is_a_warning_at_its_key() {
+        let entry = fake_entry("global.preferences", SurfaceFormat::Yaml);
+        let text = "theme: dark\ntui:\n  appearance: dark\n  theme: ristretto\ndesktop:\n  theme: nord\n";
+        let mut diagnostics = Vec::new();
+        lint_typed_yaml::<UserConfig>(&entry, text, &mut diagnostics);
+        lint_theme_ids(&entry, text, &mut diagnostics);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        let d = &diagnostics[0];
+        assert_eq!((d.code.as_str(), d.severity), ("CONFIG_THEME_UNKNOWN", Severity::Warning));
+        assert!(d.message.contains("tui.theme: ristretto"), "{}", d.message);
+        assert_eq!((d.location.line, d.location.column), (4, 3));
+        assert!(d.remediation.as_deref().unwrap().contains("tokyo-night"));
+
+        for fine in ["tui:\n  theme: roadster\n", "desktop:\n  theme: omarchy\n", "theme: auto\n", ""] {
+            let mut diagnostics = Vec::new();
+            lint_theme_ids(&entry, fine, &mut diagnostics);
+            assert!(diagnostics.is_empty(), "{fine:?}: {diagnostics:?}");
+        }
+        // The client keys are known fields with lenient values: no other finding.
+        let mut diagnostics = Vec::new();
+        lint_typed_yaml::<UserConfig>(&entry, "desktop:\n  theme: 7\n  appearance: purple\n", &mut diagnostics);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
     }
 
     #[test]

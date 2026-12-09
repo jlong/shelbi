@@ -37,10 +37,13 @@ use shelbi_term::render::Rgb as TermRgb;
 use super::palette::{pairing_list, Palette, Rgba};
 use super::TerminalPalette;
 
-/// What the desktop paints from while an Omarchy theme is active: the
-/// palette ([`palette`]) and the terminal's colors ([`terminal`]).
+/// What the desktop paints from while it follows an Omarchy theme, or paints
+/// a catalog palette: the palette ([`palette`]) and the terminal's colors
+/// ([`terminal`]), derived from the theme's colors.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SystemTheme {
+    /// The palette it was derived from.
+    pub colors: ThemeColors,
     pub palette: Palette,
     pub terminal: TerminalPalette,
 }
@@ -49,6 +52,7 @@ impl SystemTheme {
     pub fn from_colors(colors: &ThemeColors) -> Self {
         let palette = palette(colors);
         Self {
+            colors: *colors,
             palette,
             terminal: terminal(colors, &palette),
         }
@@ -495,8 +499,11 @@ mod tests {
     fn a_theme_switch_recolors_the_app_on_the_next_poll(cx: &mut gpui::TestAppContext) {
         use crate::theme::{hsla, Theme};
         use gpui::WindowAppearance;
-        use shelbi_app::theme::ThemePreference;
+        use shelbi_app::theme::ClientTheme;
 
+        // The desktop's default theme (no `desktop.theme`): it follows
+        // Omarchy while Omarchy is there, and is Roadster after.
+        let default = || Theme::resolve_in(None, ClientTheme::default(), 0, WindowAppearance::Dark);
         let dir = std::env::temp_dir().join(format!("shelbi-omarchy-watch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let switch_to = |name: &str| {
@@ -509,7 +516,7 @@ mod tests {
         };
         switch_to("tokyo-night");
         cx.update(|cx| {
-            cx.set_global(Theme::resolve(ThemePreference::Auto, WindowAppearance::Dark));
+            cx.set_global(default());
             gpui_kit::init(cx);
             crate::elements::terminal::TerminalSettings::init(cx);
             watch(dir.clone(), None, || Some("Omarchy Mono".into()), cx);
@@ -529,8 +536,7 @@ mod tests {
         std::fs::remove_dir_all(dir.join("theme")).unwrap();
         cx.executor().advance_clock(POLL);
         cx.run_until_parked();
-        let builtin = Theme::resolve(ThemePreference::Auto, WindowAppearance::Dark);
-        assert_eq!(cx.update(|cx| *cx.global::<Theme>()), builtin);
+        assert_eq!(cx.update(|cx| *cx.global::<Theme>()), default());
         assert_eq!(font(), None, "no Omarchy, no Omarchy font");
         let _ = std::fs::remove_dir_all(&dir);
     }

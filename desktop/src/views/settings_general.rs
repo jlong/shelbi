@@ -292,7 +292,7 @@ impl SettingsView {
                 .child(motion::probe(&self.theme_track, id))
                 .on_click(cx.listener(move |this, _, window, cx| this.set_theme(value, window, cx)))
         };
-        let current = self.theme;
+        let current = self.theme_appearance();
         let floating = |bounds| motion::floating_chip(bounds, |d| controls::selected_segment(d, theme));
         let segmented = controls::segmented_track(theme)
             .child(motion::origin_probe(&self.theme_track))

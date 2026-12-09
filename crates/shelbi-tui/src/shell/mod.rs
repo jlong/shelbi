@@ -13056,7 +13056,9 @@ mod tests {
         assert_eq!(crate::theme::appearance(), Appearance::Dark);
         pick_theme(&mut st, KeyCode::Right);
         assert_eq!(crate::theme::appearance(), Appearance::Light, "applied once saved");
-        assert_eq!(st.settings_store.lock().unwrap().config.as_ref().unwrap().theme, ThemePreference::Light);
+        let tui = |cfg: &shelbi_state::UserConfig| cfg.theme_keys(shelbi_state::ThemeClient::Tui);
+        let saved = tui(st.settings_store.lock().unwrap().config.as_ref().unwrap());
+        assert_eq!((saved.theme.as_deref(), saved.appearance), (Some("roadster"), Some(ThemePreference::Light)));
         draw_frame(&mut term, &mut st).unwrap();
         assert_ne!(term.backend().buffer(), &dark_canvas, "Settings itself repainted");
         crate::theme::assert_light_readable("live-light-settings", term.backend().buffer());
@@ -13100,7 +13102,7 @@ mod tests {
         assert_eq!(crate::theme::appearance(), Appearance::Dark, "nothing applied");
         assert_eq!(st.settings.form().theme(), ThemePreference::Auto, "the control went back");
         let store = st.settings_store.lock().unwrap();
-        assert_eq!(store.config.as_ref().unwrap().theme, ThemePreference::Auto);
+        assert!(store.config.as_ref().unwrap().theme_keys(shelbi_state::ThemeClient::Tui).is_empty());
         assert_eq!(store.writes, 0);
         drop(store);
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
@@ -13119,7 +13121,9 @@ mod tests {
         {
             let mut store = st.settings_store.lock().unwrap();
             let cfg = store.config.as_mut().unwrap();
-            cfg.theme = ThemePreference::Light;
+            // The legacy shared key, which the TUI reads until the config
+            // upgrade moves it.
+            cfg.legacy_theme = Some(ThemePreference::Light);
             cfg.editor = Some("zed --wait".into());
         }
         on_general_page(&mut st);
@@ -13128,7 +13132,7 @@ mod tests {
 
         // Edit config.yaml from Settings: on the editor's return the page
         // reads it again (the run loop's `load_settings(true)`).
-        st.settings_store.lock().unwrap().config.as_mut().unwrap().theme = ThemePreference::Dark;
+        st.settings_store.lock().unwrap().config.as_mut().unwrap().tui.appearance = Some(ThemePreference::Dark);
         st.load_settings(true);
         settle_until(&mut st, "the read after the editor lands", |st| st.settings.form().theme() == ThemePreference::Dark);
         assert_eq!(crate::theme::appearance(), Appearance::Dark);

@@ -284,10 +284,13 @@ fn yes_mode_with_one_runner_initializes_git_while_stdin_is_open() {
     assert!(branch.status.success());
     assert_eq!(String::from_utf8(branch.stdout).unwrap().trim(), "develop");
 
-    // A new install's global config: dark, and a translucent desktop window.
+    // A new install's global config: Roadster dark in each client (the theme
+    // itself left to its default), and a translucent desktop window.
     let text = fs::read_to_string(home.join("config.yaml")).unwrap();
     let cfg: shelbi_state::UserConfig = yaml_serde::from_str(&text).unwrap();
-    assert_eq!(cfg.theme, shelbi_state::ThemePreference::Dark);
+    assert_eq!(cfg.legacy_theme, None);
+    assert_eq!(cfg.tui.appearance, Some(shelbi_state::ThemePreference::Dark));
+    assert_eq!(cfg.desktop.appearance, Some(shelbi_state::ThemePreference::Dark));
     assert_eq!(cfg.desktop.contrast, Some(50));
     assert_eq!((cfg.desktop.window_opacity, cfg.desktop.window_blur), (Some(85), Some(30)));
 }

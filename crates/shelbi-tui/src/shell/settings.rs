@@ -101,6 +101,7 @@ use shelbi_app::settings::workflows::{Committed, Edit, Target};
 use shelbi_core::AwarenessMode;
 use shelbi_app::{EditTarget, Effect};
 use shelbi_state::keymap::{DisplayStyle, Key, Keymaps, SidebarAction};
+use shelbi_app::theme::ClientTheme;
 use shelbi_state::{AppIcon, ThemePreference, UserConfig};
 use shelbi_state::workflow_config::WorkflowConfig;
 use shelbi_state::agents_config::AgentsConfig;
@@ -493,7 +494,7 @@ pub(crate) struct SettingsShell {
     /// The tool pickers' list or Browse prompt, over the General page.
     tools: ToolLayer,
     /// A theme loaded or saved that the shell hasn't applied yet.
-    theme_out: Option<ThemePreference>,
+    theme_out: Option<ClientTheme>,
     /// The Workflows page.
     workflows: WorkflowsPage,
     /// The Keybindings page. It holds the bindings in effect for the whole
@@ -1156,7 +1157,7 @@ impl SettingsShell {
 
     /// The theme `config.yaml` now holds, once, when a load or a save brought
     /// it in: the shell applies it to every surface.
-    pub(crate) fn take_theme(&mut self) -> Option<ThemePreference> {
+    pub(crate) fn take_theme(&mut self) -> Option<ClientTheme> {
         self.theme_out.take()
     }
 
@@ -4287,17 +4288,18 @@ mod tests {
     }
 
     fn written(theme: ThemePreference, editor: Option<&str>) -> UserConfig {
-        UserConfig {
-            theme,
+        let mut cfg = UserConfig {
             editor: editor.map(shelbi_state::ToolChoice::from),
             ..UserConfig::default()
-        }
+        };
+        Change::Theme(theme).apply(&mut cfg);
+        cfg
     }
 
     #[test]
     fn the_theme_saves_at_once_shows_pending_and_a_failure_goes_back() {
         let mut s = on_general(fixture_summary(Some("proj")));
-        assert_eq!(s.take_theme(), Some(ThemePreference::Auto), "a load hands the file's theme to the shell");
+        assert_eq!(s.take_theme(), Some(ClientTheme::default()), "a load hands the file's theme to the shell");
         let km = keymaps();
         assert_eq!(
             s.handle_key(key(KeyCode::Right), &km),
@@ -4306,7 +4308,7 @@ mod tests {
         assert!(screen(&mut s, 100, 30).contains("Saving…"), "pending until the write lands");
         assert_eq!(s.handle_key(key(KeyCode::Right), &km), SettingsAction::Stay, "one save at a time");
         s.config_written(Ok(written(ThemePreference::Dark, None)));
-        assert_eq!(s.take_theme(), Some(ThemePreference::Dark));
+        assert_eq!(s.take_theme(), Some(ClientTheme::roadster(ThemePreference::Dark)));
         assert!(screen(&mut s, 100, 30).contains("Saved to ~/.shelbi/config.yaml"));
 
         // ← wraps, Enter steps on; a failed write puts the control back.
@@ -4665,7 +4667,7 @@ mod tests {
         crate::theme::with_appearance(shelbi_app::theme::Appearance::Light, || {
             let mut summary = fixture_summary(Some("proj"));
             summary.global.preferences = Ok(general::Preferences {
-                theme: ThemePreference::Light,
+                theme: ClientTheme::roadster(ThemePreference::Light),
                 editor: Some("code --wait".into()),
                 ..general::Preferences::default()
             });

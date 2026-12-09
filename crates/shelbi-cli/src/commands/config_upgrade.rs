@@ -3089,6 +3089,38 @@ fn sniff_user_config(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFi
             ));
         }
     }
+    // The shared top-level `theme:` both clients used before each had its
+    // own (`tui:` / `desktop:`). Clients read it until it moves, so the
+    // rewrite changes nothing anyone sees
+    // (`shelbi_app::theme::resolve::migrate_legacy`). A value that isn't one
+    // of the three fails the whole file's load, which the lint reports; the
+    // heal can't read it either, so it isn't flagged here.
+    if let Some(old) = get(&value, "theme").and_then(Value::as_str) {
+        if matches!(old, "auto" | "dark" | "light") {
+            out.push(finding(
+                entry,
+                Classification::AutoHeal,
+                THEME_SHARED_LEGACY,
+                &format!("`theme: {old}` in config.yaml is the theme both clients shared before each had its own"),
+                "Move it into `tui.theme` / `tui.appearance` and `desktop.theme` / `desktop.appearance` \
+                 (roadster in its appearance, or omarchy for `auto` on Omarchy) and remove it.",
+                top_level_key(text, "theme"),
+            ));
+        }
+    }
+}
+
+/// The deprecation code for the legacy shared `theme:` in `config.yaml`.
+pub(crate) const THEME_SHARED_LEGACY: &str = "THEME_SHARED_LEGACY";
+
+/// Where the top-level (unindented) `key:` is, else the top of the file.
+fn top_level_key(text: &str, key: &str) -> Location {
+    for (i, line) in text.lines().enumerate() {
+        if line.strip_prefix(key).is_some_and(|tail| tail.trim_start().starts_with(':')) {
+            return Location { line: i + 1, column: 1 };
+        }
+    }
+    Location { line: 1, column: 1 }
 }
 
 // ---------------------------------------------------------------------------
