@@ -89,6 +89,14 @@ const MAX_REDELIVERIES: u32 = 1;
 /// How long the delivery lock may take before an acknowledgement waits for the
 /// next queue refresh instead.
 const ACK_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a non-urgent batch waits for a turn a person started to end
+/// before it is steered in anyway, so a long-running user turn can't starve
+/// dispatch. See [`holds_for_user_turn`].
+const USER_TURN_HOLD_CAP: Duration = Duration::from_secs(10 * 60);
+/// The prefix of every `clientUserMessageId` the bridge sends: the event
+/// batches (`shelbi-event/…`, [`stable_message_id`]) and the bootstrap
+/// (`shelbi-bootstrap/…`, `shelbi-first-launch/…`, [`bootstrap_message_id`]).
+const SHELBI_CLIENT_ID_PREFIX: &str = "shelbi-";
 const THREAD_INIT_ITEM: &str =
     "[SHELBI_NATIVE_THREAD] Project-owned thread initialized; await the first turn.";
 
@@ -708,6 +716,9 @@ struct NativeBridge {
     bootstrap_message_id: String,
     blocked_generation: Option<u64>,
     awaiting_nonsteerable_completion: Option<AwaitingNonSteerableCompletion>,
+    /// The user turn the oldest pending batch is waiting out
+    /// ([`holds_for_user_turn`]), so the hold is logged once per turn.
+    holding_for: Option<String>,
     retry_not_before: Instant,
     next_scan: Instant,
     next_reconnect: Instant,
@@ -826,6 +837,7 @@ impl NativeBridge {
             bootstrap_message_id,
             blocked_generation: None,
             awaiting_nonsteerable_completion: None,
+            holding_for: None,
             retry_not_before: Instant::now(),
             next_scan: Instant::now(),
             next_reconnect: Instant::now(),
@@ -1189,6 +1201,12 @@ impl NativeBridge {
     }
 
     fn maybe_deliver_event(&mut self) -> Result<()> {
+        self.maybe_deliver_event_at(Instant::now())
+    }
+
+    /// [`Self::maybe_deliver_event`] with the clock the user-turn hold reads
+    /// ([`USER_TURN_HOLD_CAP`]) passed in, so a test can age a turn.
+    fn maybe_deliver_event_at(&mut self, now: Instant) -> Result<()> {
         if !self.tui_ready
             || (!self.bootstrap_sent && self.runtime.phase == ThreadPhase::Idle)
             || self.rpc.is_none()
@@ -1202,6 +1220,20 @@ impl NativeBridge {
             return Ok(());
         };
         self.queue.coalesce_catch_up(index);
+        if holds_for_user_turn(&self.queue.batches[index], self.runtime.user_turn_age(now)) {
+            let turn = active_turn_id(&self.runtime.phase);
+            if self.holding_for != turn {
+                tracing::info!(
+                    project = %self.project.name,
+                    batch = %self.queue.batches[index].message_id,
+                    turn = turn.as_deref().unwrap_or("-"),
+                    "holding a Codex event batch until the user's turn ends"
+                );
+                self.holding_for = turn;
+            }
+            return Ok(());
+        }
+        self.holding_for = None;
         let Some(delivery) = DeliveryCall::for_batch(
             self.transport,
             &self.runtime.phase,
@@ -3124,6 +3156,16 @@ struct ThreadRuntime {
     generation: u64,
     seen_client_ids: HashSet<String>,
     turns: TurnLedger,
+    /// Running turns Shelbi opened: the bootstrap and the event wakes it
+    /// started ([`Self::accept_started_turn`]), plus any a thread snapshot or
+    /// `turn/started` shows opening with a Shelbi message ([`opened_by_shelbi`]).
+    /// A running turn not in here is one a person started, and non-urgent
+    /// batches wait for it to end ([`holds_for_user_turn`]). Pruned as turns
+    /// complete.
+    shelbi_turns: HashSet<String>,
+    /// The running turn and when the bridge first saw it running, for
+    /// [`USER_TURN_HOLD_CAP`].
+    active_seen: Option<(String, Instant)>,
 }
 
 /// What the bridge knows about the owned thread's turns: how each one that
@@ -3199,6 +3241,21 @@ impl ThreadRuntime {
             .filter(|turn| turn.get("status").and_then(Value::as_str) == Some("inProgress"))
             .filter_map(|turn| turn.get("id").and_then(Value::as_str))
             .collect::<Vec<_>>();
+        for turn in thread
+            .get("turns")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|turn| turn.get("status").and_then(Value::as_str) == Some("inProgress"))
+        {
+            // A reconnect keeps what the bridge saw live; a restarted bridge
+            // reads the origin off the turn itself.
+            if let Some(turn_id) = turn.get("id").and_then(Value::as_str) {
+                if opened_by_shelbi(turn, true) {
+                    self.shelbi_turns.insert(turn_id.to_string());
+                }
+            }
+        }
         let phase = match in_progress.as_slice() {
             [turn_id] => ThreadPhase::Active((*turn_id).to_string()),
             [] if thread.pointer("/status/type").and_then(Value::as_str) == Some("idle") => {
@@ -3232,6 +3289,9 @@ impl ThreadRuntime {
             }
             "turn/started" => {
                 if let Some(turn_id) = params.pointer("/turn/id").and_then(Value::as_str) {
+                    if opened_by_shelbi(&params["turn"], false) {
+                        self.shelbi_turns.insert(turn_id.to_string());
+                    }
                     self.set_phase(ThreadPhase::Active(turn_id.to_string()));
                 }
             }
@@ -3240,6 +3300,9 @@ impl ThreadRuntime {
                     self.turns.record_ended(turn);
                 }
                 let completed = params.pointer("/turn/id").and_then(Value::as_str);
+                if let Some(done) = completed {
+                    self.shelbi_turns.remove(done);
+                }
                 if matches!((&self.phase, completed), (ThreadPhase::Active(active), Some(done)) if active == done)
                     || matches!(self.phase, ThreadPhase::Unknown)
                 {
@@ -3260,20 +3323,86 @@ impl ThreadRuntime {
         }
     }
 
+    /// Record the turn a bridge `turn/start` (bootstrap or event wake) opened
+    /// as Shelbi's. A `turn/start` on a busy thread joins the running turn
+    /// instead (the urgent retry), and that turn keeps the origin it had.
     fn accept_started_turn(&mut self, turn_id: Option<&str>) {
         if let Some(turn_id) = turn_id {
+            if active_turn_id(&self.phase).as_deref() != Some(turn_id) {
+                self.shelbi_turns.insert(turn_id.to_string());
+            }
             self.set_phase(ThreadPhase::Active(turn_id.to_string()));
         } else {
             self.set_phase(ThreadPhase::Unknown);
         }
     }
 
+    /// How long the running turn has run, when a person started it rather
+    /// than Shelbi. `None` while the thread is idle or its phase unknown, or
+    /// when the running turn is Shelbi's.
+    fn user_turn_age(&self, now: Instant) -> Option<Duration> {
+        let ThreadPhase::Active(turn_id) = &self.phase else {
+            return None;
+        };
+        if self.shelbi_turns.contains(turn_id) {
+            return None;
+        }
+        let since = self
+            .active_seen
+            .as_ref()
+            .filter(|(seen, _)| seen == turn_id)
+            .map_or(now, |(_, at)| *at);
+        Some(now.saturating_duration_since(since))
+    }
+
     fn set_phase(&mut self, phase: ThreadPhase) {
+        if let ThreadPhase::Active(turn_id) = &phase {
+            if self
+                .active_seen
+                .as_ref()
+                .is_none_or(|(seen, _)| seen != turn_id)
+            {
+                self.active_seen = Some((turn_id.clone(), Instant::now()));
+            }
+        }
         if self.phase != phase {
             self.phase = phase;
             self.generation = self.generation.saturating_add(1);
         }
     }
+}
+
+/// Whether Shelbi opened `turn`, read from its first user message: the
+/// bootstrap and every event wake carry a [`SHELBI_CLIENT_ID_PREFIX`] client
+/// id, and a person's turn opens with their own message. A quiet idle wake (an
+/// empty-input `turn/start`) has no user message at all; `no_message_is_shelbi`
+/// says whether to read that absence as one, which holds for a thread snapshot
+/// (a person's turn always records their message) but not for `turn/started`,
+/// which may list no items yet.
+fn opened_by_shelbi(turn: &Value, no_message_is_shelbi: bool) -> bool {
+    let Some(items) = turn.get("items").and_then(Value::as_array) else {
+        return false;
+    };
+    match items
+        .iter()
+        .find(|item| item.get("type").and_then(Value::as_str) == Some("userMessage"))
+    {
+        Some(message) => message
+            .get("clientId")
+            .and_then(Value::as_str)
+            .is_some_and(|client_id| client_id.starts_with(SHELBI_CLIENT_ID_PREFIX)),
+        None => no_message_is_shelbi,
+    }
+}
+
+/// Whether `batch` waits for the running turn to end instead of being steered
+/// into it: a person started that turn (`user_turn_age` is how long it has
+/// run, from [`ThreadRuntime::user_turn_age`]), so a steer would put a visible
+/// Shelbi line in their conversation. The batch keeps coalescing with later
+/// ones while it waits, and goes out as a quiet idle wake once the turn ends.
+/// An urgent batch never waits, and none waits past [`USER_TURN_HOLD_CAP`].
+fn holds_for_user_turn(batch: &QueuedBatch, user_turn_age: Option<Duration>) -> bool {
+    !batch.is_urgent() && user_turn_age.is_some_and(|age| age < USER_TURN_HOLD_CAP)
 }
 
 fn collect_client_ids(value: &Value, output: &mut HashSet<String>) {
@@ -3530,14 +3659,18 @@ impl QueuedBatch {
     }
 
     /// Whether this batch carries a reminder, a finished or overdue job, or an
-    /// overdue task:
-    /// the awareness lines the orchestrator asked to be woken for.
+    /// overdue task (the awareness lines the orchestrator asked to be woken
+    /// for), a supervision give-up (a worker that crash-looped), or a worker's
+    /// question. An urgent batch reaches a running turn at once, even one a
+    /// person started ([`holds_for_user_turn`]).
     fn is_urgent(&self) -> bool {
         self.events.iter().any(|event| {
             matches!(
                 event.kind.as_str(),
                 "reminder" | "job_done" | "job_overdue" | "task_overdue"
-            )
+            ) || (event.kind == "supervision"
+                && event.metadata.get("supervision").map(String::as_str) == Some("gave-up"))
+                || event.metadata.get("kind").map(String::as_str) == Some("clarification")
         })
     }
 
@@ -4729,6 +4862,10 @@ mod selection_tests;
 #[cfg(test)]
 #[path = "wake_awareness_tests.rs"]
 mod awareness_tests;
+
+#[cfg(test)]
+#[path = "wake_hold_tests.rs"]
+mod hold_tests;
 
 #[cfg(test)]
 mod tests {

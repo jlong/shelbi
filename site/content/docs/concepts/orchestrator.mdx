@@ -150,6 +150,14 @@ If the event cursor stops moving for 15 minutes while batches wait, Shelbi logs
 row in the sidebar. Restarting the orchestrator, or
 `shelbi orchestrator events ack --through <delivery-id>`, clears it.
 
+While a turn you started is running, the bridge holds routine batches (a task
+that became ready, a transition, a board digest) instead of adding a Shelbi
+line to your conversation. It delivers them as a silent wake as soon as your
+turn ends. Urgent batches still reach your turn at once: a reminder, a finished
+or overdue job, an overdue task, a worker that kept crashing, or a worker's
+question. A turn that runs past 10 minutes gets the held batch anyway, so
+dispatch never waits on a long answer.
+
 Switching the orchestrator from Codex to another runner is a setting and a
 restart. Batches the Codex orchestrator never confirmed don't block the switch:
 Shelbi names their actionable events in the new orchestrator's handoff, moves
