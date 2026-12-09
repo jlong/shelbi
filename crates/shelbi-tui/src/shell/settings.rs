@@ -101,7 +101,8 @@ use shelbi_app::settings::workflows::{Committed, Edit, Target};
 use shelbi_core::AwarenessMode;
 use shelbi_app::{EditTarget, Effect};
 use shelbi_state::keymap::{DisplayStyle, Key, Keymaps, SidebarAction};
-use shelbi_state::{AppIcon, ThemePreference, UserConfig};
+use shelbi_app::theme::ClientTheme;
+use shelbi_state::{AppIcon, UserConfig};
 use shelbi_state::workflow_config::WorkflowConfig;
 use shelbi_state::agents_config::AgentsConfig;
 
@@ -118,6 +119,7 @@ mod agents;
 pub(crate) mod issues;
 mod machine_form;
 pub(crate) mod properties;
+mod theme_list;
 mod tool_picker;
 pub(crate) mod docs;
 mod workflow_editor;
@@ -131,6 +133,7 @@ use agents::{AgentsHit, AgentsPage, Outcome};
 use issues::IssuesPage;
 use docs::DocsPage;
 use properties::PropertiesPage;
+use theme_list::ThemeList;
 use tool_picker::ToolLayer;
 pub(crate) use workflow_editor::{run_work, EditorDone, EditorWork};
 use workflow_editor::{EditorAction, Landed, WorkflowEditorPage};
@@ -410,8 +413,8 @@ struct PageAction {
 pub(crate) enum Hit {
     Stop(Stop),
     Action(usize),
-    /// A theme's segment.
-    Theme(ThemePreference),
+    /// The Theme field: opens Theme's list.
+    Theme,
     /// An app icon's segment.
     AppIcon(AppIcon),
     PromptSave,
@@ -493,7 +496,12 @@ pub(crate) struct SettingsShell {
     /// The tool pickers' list or Browse prompt, over the General page.
     tools: ToolLayer,
     /// A theme loaded or saved that the shell hasn't applied yet.
-    theme_out: Option<ThemePreference>,
+    theme_out: Option<ClientTheme>,
+    /// Theme's list over the General page, while it shows.
+    themes: ThemeList,
+    /// Change Theme… asked for the list before `config.yaml` read: it
+    /// opens when the read lands.
+    themes_pending: bool,
     /// The Workflows page.
     workflows: WorkflowsPage,
     /// The Keybindings page. It holds the bindings in effect for the whole
@@ -571,6 +579,8 @@ impl Default for SettingsShell {
             form: GeneralForm::default(),
             tools: ToolLayer::default(),
             theme_out: None,
+            themes: ThemeList::default(),
+            themes_pending: false,
             workflows: WorkflowsPage::default(),
             keys: KeysPage::new(None),
             agents: AgentsPage::new(0, None),
@@ -727,6 +737,7 @@ impl SettingsShell {
         self.form.clear_status();
         self.orchestrator.clear_status();
         self.tools.close();
+        self.close_theme_list();
         self.workflows.close_modal();
         self.keys.blur();
         if self.nav.page() == SettingsPage::Workspaces {
@@ -738,6 +749,7 @@ impl SettingsShell {
     /// open workspace form's draft goes (a request it sent still lands), and
     /// the Workspaces page stops probing.
     pub(crate) fn close(&mut self) {
+        self.close_theme_list();
         self.keys.blur();
         self.workspaces.hidden();
     }
@@ -1136,9 +1148,53 @@ impl SettingsShell {
     /// A preference write landed: the form takes it, and a theme it saved is
     /// handed to the shell to apply.
     pub(crate) fn config_written(&mut self, result: Result<UserConfig, String>) {
-        if let Some(theme) = self.form.saved_result(result) {
+        let theme_save = matches!(self.form.pending(), Some(Change::Theme(_)));
+        match self.form.saved_result(result) {
+            Some(theme) => self.theme_out = Some(theme),
+            // A theme kept from the list was painted before its save: a
+            // failed save puts back what the file holds.
+            None if theme_save => self.theme_out = Some(self.form.client_theme()),
+            None => {}
+        }
+    }
+
+    /// Change Theme…: Theme's list over the General page, on the theme in
+    /// effect (once `config.yaml` reads, if it hasn't yet).
+    pub(crate) fn open_theme_list(&mut self) {
+        if self.nav.page() != SettingsPage::General {
+            return;
+        }
+        self.region = Region::Page;
+        if let Some(i) = self.actions().iter().position(|a| a.does == Does::Theme) {
+            self.action = i;
+        }
+        self.form.cancel_edit();
+        self.tools.close();
+        let omarchy = crate::theme::omarchy_active();
+        self.themes_pending = !self.themes.open(&self.form, &crate::theme::environment(), omarchy.as_ref());
+    }
+
+    /// Close Theme's list, putting back what it previewed.
+    fn close_theme_list(&mut self) {
+        self.themes_pending = false;
+        if let Some(original) = self.themes.close() {
+            self.theme_out = Some(original);
+        }
+    }
+
+    /// A key or click on Theme's list: paint its preview, save what it
+    /// kept.
+    fn theme_outcome(&mut self, out: theme_list::Outcome) -> SettingsAction {
+        if let Some(theme) = out.install {
             self.theme_out = Some(theme);
         }
+        write(out.write)
+    }
+
+    /// Theme's list (the shell's tests read it).
+    #[cfg(test)]
+    pub(crate) fn theme_list(&self) -> &ThemeList {
+        &self.themes
     }
 
     /// The installed editors and diff tools were detected (off the UI
@@ -1156,7 +1212,7 @@ impl SettingsShell {
 
     /// The theme `config.yaml` now holds, once, when a load or a save brought
     /// it in: the shell applies it to every surface.
-    pub(crate) fn take_theme(&mut self) -> Option<ThemePreference> {
+    pub(crate) fn take_theme(&mut self) -> Option<ClientTheme> {
         self.theme_out.take()
     }
 
@@ -1679,8 +1735,12 @@ impl SettingsShell {
                 let global = &summary.global;
                 let waiting = self.form.saving();
                 self.form.load(global.preferences.clone(), global.env_editor.clone());
-                if let (Ok(prefs), false) = (&global.preferences, waiting) {
+                // A preview on the list holds the screen until it closes.
+                if let (Ok(prefs), false, false) = (&global.preferences, waiting, self.themes.is_open()) {
                     self.theme_out = Some(prefs.theme);
+                }
+                if self.themes_pending {
+                    self.open_theme_list();
                 }
             }
             let n = self.actions().len();
@@ -1873,7 +1933,10 @@ impl SettingsShell {
         match action.does {
             Does::Run(effect) => SettingsAction::Run(effect),
             Does::Reload => SettingsAction::Reload,
-            Does::Theme => write(self.form.step_theme(1)),
+            Does::Theme => {
+                self.open_theme_list();
+                SettingsAction::Stay
+            }
             Does::AppIcon => write(self.form.step_app_icon(1)),
             Does::Tool(setting) => {
                 self.form.cancel_edit();
@@ -1953,6 +2016,12 @@ impl SettingsShell {
         // A capture or the search holds every key (Esc, Tab, digits too).
         if self.keys_focused() && self.keys.holds_keys() {
             return self.keys_key(k, keymaps);
+        }
+        if self.nav.page() == SettingsPage::General && self.themes.is_open() {
+            // Theme's list holds every key.
+            self.region = Region::Page;
+            let out = self.themes.key(&mut self.form, k, nav_for(k, keymaps));
+            return self.theme_outcome(out);
         }
         if self.nav.page() == SettingsPage::General && self.tools.is_open() {
             // A tool's list or the Browse prompt holds every key.
@@ -2125,7 +2194,7 @@ impl SettingsShell {
                     self.action = self.action.saturating_sub(1);
                 } else if down {
                     self.action = (self.action + 1).min(n.saturating_sub(1));
-                } else if sideways && on == Some(&Does::Theme) {
+                } else if sideways && on == Some(&Does::Theme) && self.form.shows_roadster() {
                     return write(self.form.step_theme(step));
                 } else if sideways && on == Some(&Does::AppIcon) {
                     return write(self.form.step_app_icon(step));
@@ -2267,6 +2336,11 @@ impl SettingsShell {
                 return SettingsAction::Stay;
             }
         }
+        if self.nav.page() == SettingsPage::General && self.themes.is_open() && self.guard.prompt().is_none() {
+            // Theme's list is modal.
+            let out = self.themes.mouse(&mut self.form, m);
+            return self.theme_outcome(out);
+        }
         if self.nav.page() == SettingsPage::General && self.tools.is_open() && self.guard.prompt().is_none() {
             // A tool's list or the Browse prompt is modal.
             let change = self.tools.mouse(&mut self.form, m);
@@ -2373,11 +2447,9 @@ impl SettingsShell {
                         let outcome = self.agents.click(h, column);
                         self.outcome(outcome)
                     }
-                    Some(Hit::Theme(theme)) => {
-                        if let Some(i) = self.actions().iter().position(|a| a.does == Does::Theme) {
-                            self.action = i;
-                        }
-                        write(self.form.choose_theme(theme))
+                    Some(Hit::Theme) => {
+                        self.open_theme_list();
+                        SettingsAction::Stay
                     }
                     Some(Hit::AppIcon(icon)) => {
                         if let Some(i) = self.actions().iter().position(|a| a.does == Does::AppIcon) {
@@ -2439,6 +2511,8 @@ impl SettingsShell {
             self.workflows.hints(&moves)
         } else if self.region == Region::Page && self.nav.page() == SettingsPage::Agents {
             self.agents.hints(&moves)
+        } else if self.nav.page() == SettingsPage::General && self.themes.is_open() {
+            theme_list::HINTS.to_string()
         } else if self.nav.page() == SettingsPage::General && self.tools.is_open() {
             self.tools.hints(&moves)
         } else {
@@ -2456,6 +2530,7 @@ impl SettingsShell {
         }
         if self.nav.page() == SettingsPage::General {
             self.tools.render(&self.form, f, main);
+            self.themes.render(f, main);
         }
         if self.nav.page() == SettingsPage::Workspaces {
             self.workspaces.render_layer(f, main);
@@ -2602,7 +2677,7 @@ impl SettingsShell {
                 SettingsPage::Workflows => self.workflows.modal_open(),
                 SettingsPage::Agents => self.agents.menu_open(),
                 SettingsPage::Workspaces => self.workspaces.modal(),
-                SettingsPage::General => self.tools.is_open(),
+                SettingsPage::General => self.tools.is_open() || self.themes.is_open(),
                 _ => false,
             }
     }
@@ -2917,6 +2992,68 @@ impl Row {
     }
 }
 
+/// The Theme field on the General page: the theme in effect as its row in
+/// the list draws it (the swatch strip, then its name and its look), with
+/// `⏎` to open the list.
+fn theme_field(form: &GeneralForm, focused: bool, width: usize) -> Line<'static> {
+    use shelbi_app::settings::theme_gallery::{mode_label, Preview};
+    let theme = form.client_theme();
+    let resolved = shelbi_app::theme::resolve::resolve(theme, &crate::theme::environment());
+    let (name, detail, preview) = match resolved.paint {
+        shelbi_app::theme::Paint::Roadster(_) => {
+            let look = general::theme_label(theme.appearance);
+            let t = shelbi_app::theme::Theme::for_preference(theme.appearance, None);
+            let preview = Preview {
+                background: t.canvas.rgb,
+                title: t.white.rgb,
+                body: t.foreground.rgb,
+                accent: t.cyan.rgb,
+                selection: t.selection.rgb,
+                hues: [t.ansi_red.rgb, t.ansi_yellow.rgb, t.ansi_green.rgb, t.ansi_blue.rgb, t.ansi_magenta.rgb],
+            };
+            ("Roadster".to_string(), look.to_string(), preview)
+        }
+        shelbi_app::theme::Paint::Omarchy(colors) => {
+            let name = crate::theme::omarchy_active()
+                .map(|a| shelbi_app::settings::theme_gallery::omarchy_theme_name(&a.name))
+                .filter(|n| !n.is_empty());
+            let detail = match name {
+                Some(n) => format!("{n} · {}", mode_label(colors.mode)),
+                None => mode_label(colors.mode).to_string(),
+            };
+            ("Follow Omarchy".to_string(), detail, Preview::from_colors(&colors))
+        }
+        shelbi_app::theme::Paint::Palette(p) => (p.name.to_string(), mode_label(p.mode).to_string(), Preview::from_colors(&p.colors())),
+    };
+    let fill = if focused { palette().input_focus } else { palette().input };
+    let text = Style::default().fg(palette().foreground).bg(fill);
+    let quiet = Style::default().fg(palette().muted).bg(fill);
+    let mut spans = vec![Span::styled(" ", text)];
+    spans.extend(theme_list::strip(&preview));
+    let hint = "⏎ change ";
+    let used = 1 + 10 + 2 + panel::display_width(&name) + 2 + panel::display_width(&detail) + 1;
+    let gap = width.saturating_sub(used + panel::display_width(hint));
+    spans.push(Span::styled(format!("  {name}  "), text));
+    spans.push(Span::styled(format!("{detail} "), quiet));
+    spans.push(Span::styled(" ".repeat(gap), text));
+    spans.push(Span::styled(hint, quiet));
+    Line::from(spans)
+}
+
+/// What the resolver says about the TUI's theme setting: an id Shelbi
+/// doesn't know, or Follow Omarchy where Omarchy isn't running.
+fn theme_notice(form: &GeneralForm) -> Option<String> {
+    use shelbi_app::theme::{resolve, Notice};
+    let theme = form.client_theme();
+    let resolved = resolve::resolve(theme, &crate::theme::environment());
+    let unknown = form.saved().and_then(|p| p.unknown_theme.clone());
+    let notice = match unknown {
+        Some(id) => Some(Notice::UnknownTheme { id, fallback: resolved.choice }),
+        None => resolved.notice,
+    };
+    notice.map(|n| n.message())
+}
+
 /// The General page: the appearance and the editor, then where this
 /// computer's settings and the shown project's live, and the Open in editor
 /// paths. Each focusable row sits at its index in `actions`.
@@ -2976,20 +3113,17 @@ fn general_rows(
         }
         if let Some(i) = at(&Does::Theme) {
             heading(&mut rows, "Appearance");
-            // The label over its control, as the fields read: a segmented
-            // control, each segment a click target down its three rows.
+            // The label over its field: the theme in effect, drawn as its
+            // row in the list is (its swatch strip, name and look). Enter
+            // or a click opens the list.
             rows.push(Row::text(textbox::label("Theme", focus == Some(i), false, width)));
-            let labels: Vec<&str> = general::THEMES.iter().map(|t| general::theme_label(*t)).collect();
-            let chosen = general::THEMES.iter().position(|t| *t == form.theme()).unwrap_or(0);
-            let (lines, at) = button::segmented(&labels, chosen, focus == Some(i), width);
-            let targets: Vec<(u16, u16, Hit)> =
-                at.iter().zip(general::THEMES).map(|(&(x, w), t)| (x, w, Hit::Theme(t))).collect();
-            for line in lines {
-                rows.push(Row { action: Some(i), targets: targets.clone(), ..Row::text(line) });
+            rows.push(Row::hit(theme_field(form, focus == Some(i), width), Hit::Theme, focus == Some(i)));
+            if let Some(notice) = theme_notice(form) {
+                wrapped(&mut rows, &notice, width, Style::default().fg(palette().yellow));
             }
             wrapped(
                 &mut rows,
-                "Auto is dark here: a terminal doesn't report its appearance. The theme colors Shelbi's lists and panels, never your sessions.",
+                "⏎ lists every theme: ↑↓ preview each one live, ⏎ keeps it. Roadster follows your terminal's colors (Auto is dark here: a terminal doesn't report its appearance); any other theme paints its own.",
                 width,
                 Style::default().fg(palette().muted),
             );
@@ -3236,12 +3370,14 @@ fn terminal_rows(width: usize) -> Vec<Row> {
         width,
         Style::default().fg(palette().foreground),
     );
-    wrapped(
-        &mut rows,
-        "Shelbi never changes your terminal's colors. Its theme (General) colors only Shelbi's own lists and panels.",
-        width,
-        muted,
-    );
+    // Roadster leaves the ANSI colors to the terminal; a palette theme
+    // paints sessions in its own (the swatches below show them).
+    let note = if crate::theme::installed().frame().is_some() {
+        "Your theme (General) paints Shelbi and its sessions in its own colors, so the ANSI colors below are the theme's. Roadster leaves them to your terminal, which Shelbi never changes."
+    } else {
+        "Shelbi never changes your terminal's colors. Roadster, its theme (General), colors only Shelbi's own lists and panels; any other theme paints sessions in its own colors."
+    };
+    wrapped(&mut rows, note, width, muted);
     rows.push(Row::blank());
     // The desktop's ANSI colors section, read-only here: these are the
     // terminal's own.
@@ -4031,6 +4167,7 @@ pub(crate) fn unavailable_machine_service() -> shelbi_app::settings::machine_for
 mod tests {
     use super::*;
     use ratatui::style::Color;
+    use shelbi_state::ThemePreference;
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
@@ -4287,65 +4424,127 @@ mod tests {
     }
 
     fn written(theme: ThemePreference, editor: Option<&str>) -> UserConfig {
-        UserConfig {
-            theme,
+        let mut cfg = UserConfig {
             editor: editor.map(shelbi_state::ToolChoice::from),
             ..UserConfig::default()
-        }
+        };
+        Change::Theme(ClientTheme::roadster(theme)).apply(&mut cfg);
+        cfg
     }
 
     #[test]
     fn the_theme_saves_at_once_shows_pending_and_a_failure_goes_back() {
         let mut s = on_general(fixture_summary(Some("proj")));
-        assert_eq!(s.take_theme(), Some(ThemePreference::Auto), "a load hands the file's theme to the shell");
+        assert_eq!(s.take_theme(), Some(ClientTheme::default()), "a load hands the file's theme to the shell");
         let km = keymaps();
         assert_eq!(
             s.handle_key(key(KeyCode::Right), &km),
-            SettingsAction::Write(Change::Theme(ThemePreference::Dark))
+            SettingsAction::Write(Change::Theme(ClientTheme::roadster(ThemePreference::Dark)))
         );
         assert!(screen(&mut s, 100, 30).contains("Saving…"), "pending until the write lands");
         assert_eq!(s.handle_key(key(KeyCode::Right), &km), SettingsAction::Stay, "one save at a time");
         s.config_written(Ok(written(ThemePreference::Dark, None)));
-        assert_eq!(s.take_theme(), Some(ThemePreference::Dark));
+        assert_eq!(s.take_theme(), Some(ClientTheme::roadster(ThemePreference::Dark)));
         assert!(screen(&mut s, 100, 30).contains("Saved to ~/.shelbi/config.yaml"));
 
         // ← wraps, Enter steps on; a failed write puts the control back.
         assert_eq!(
             s.handle_key(key(KeyCode::Left), &km),
-            SettingsAction::Write(Change::Theme(ThemePreference::Auto))
+            SettingsAction::Write(Change::Theme(ClientTheme::roadster(ThemePreference::Auto)))
         );
         s.config_written(Err("Couldn't save config.yaml: read-only file system".into()));
-        assert_eq!(s.take_theme(), None, "nothing to apply");
+        assert_eq!(
+            s.take_theme(),
+            Some(ClientTheme::roadster(ThemePreference::Dark)),
+            "what the file holds is painted again"
+        );
         assert_eq!(s.form().theme(), ThemePreference::Dark);
         let text = screen(&mut s, 100, 30);
         assert!(text.contains("read-only file system"), "{text}");
-        assert_eq!(
-            s.handle_key(key(KeyCode::Enter), &km),
-            SettingsAction::Write(Change::Theme(ThemePreference::Light))
-        );
+        // Enter opens the list.
+        assert_eq!(s.handle_key(key(KeyCode::Enter), &km), SettingsAction::Stay);
+        assert!(s.theme_list().is_open());
     }
 
-    #[test]
-    fn a_click_on_a_segment_picks_that_theme() {
-        let mut s = on_general(fixture_summary(Some("proj")));
-        let text = screen(&mut s, 100, 30);
-        let (x, y) = text
-            .lines()
-            .enumerate()
-            .find_map(|(y, l)| l.find(" Light ").map(|x| (l[..x].chars().count() + 1, y)))
-            .unwrap_or_else(|| panic!("{text}"));
-        let click = MouseEvent {
+    fn click_at(x: usize, y: usize) -> MouseEvent {
+        MouseEvent {
             kind: MouseEventKind::Down(MouseButton::Left),
             column: x as u16,
             row: y as u16,
             modifiers: KeyModifiers::NONE,
-        };
-        let side = Rect::new(0, 0, 28, 30);
-        let main = Rect::new(28, 0, 72, 30);
-        assert_eq!(
-            s.handle_mouse(click, side, main),
-            SettingsAction::Write(Change::Theme(ThemePreference::Light))
-        );
+        }
+    }
+
+    /// Where `needle` first shows on `text`'s screen (its first column).
+    fn find(text: &str, needle: &str) -> (usize, usize) {
+        text.lines()
+            .enumerate()
+            .find_map(|(y, l)| l.find(needle).map(|x| (l[..x].chars().count(), y)))
+            .unwrap_or_else(|| panic!("no {needle:?} in\n{text}"))
+    }
+
+    /// The Theme field shows the theme in effect with its swatches; a
+    /// click opens the list, whose rows preview with ↓ and keep on a click.
+    #[test]
+    fn the_theme_field_opens_the_list_and_a_row_keeps_its_theme() {
+        let mut s = on_general(fixture_summary(Some("proj")));
+        s.take_theme();
+        let km = keymaps();
+        let text = screen(&mut s, 100, 30);
+        assert!(text.contains("Roadster  Auto"), "{text}");
+        let (x, y) = find(&text, "Roadster  Auto");
+        let (side, main) = (Rect::new(0, 0, 28, 30), Rect::new(28, 0, 72, 30));
+        assert_eq!(s.handle_mouse(click_at(x, y), side, main), SettingsAction::Stay);
+        assert!(s.theme_list().is_open());
+        assert_eq!(s.theme_list().cursor(), Some(shelbi_app::theme::ThemeChoice::Roadster));
+        let text = screen(&mut s, 100, 30);
+        for row in ["Catppuccin Mocha", "Tokyo Night", "Catppuccin Latte", "Matte Black", "[Auto]"] {
+            assert!(text.contains(row), "{row}:\n{text}");
+        }
+        assert!(!text.contains("Follow Omarchy"), "only on Omarchy");
+
+        // ↓ previews the next theme (the shell paints it), saving nothing.
+        assert_eq!(s.handle_key(key(KeyCode::Down), &km), SettingsAction::Stay);
+        let first = shelbi_app::settings::theme_gallery::palette_order()[0];
+        let preview = ClientTheme { choice: Some(shelbi_app::theme::ThemeChoice::Palette(first)), ..ClientTheme::default() };
+        assert_eq!(s.take_theme(), Some(preview));
+        // Esc puts back the theme in effect.
+        assert_eq!(s.handle_key(key(KeyCode::Esc), &km), SettingsAction::Stay);
+        assert_eq!(s.take_theme(), Some(ClientTheme::default()));
+        assert!(!s.theme_list().is_open());
+
+        // A click on Tokyo Night's row keeps it.
+        s.open_theme_list();
+        let text = screen(&mut s, 100, 30);
+        let (x, y) = find(&text, "Tokyo Night");
+        let tokyo = ClientTheme { choice: shelbi_app::theme::ThemeChoice::parse("tokyo-night"), ..ClientTheme::default() };
+        assert_eq!(s.handle_mouse(click_at(x, y), side, main), SettingsAction::Write(Change::Theme(tokyo)));
+        assert_eq!(s.take_theme(), Some(tokyo), "painted at once");
+        assert!(!s.theme_list().is_open());
+    }
+
+    /// Change Theme… before config.yaml reads: the list opens when it does.
+    #[test]
+    fn the_list_waits_for_the_config_to_read() {
+        let mut s = SettingsShell::default();
+        s.open(Some(SettingsPage::General));
+        s.open_theme_list();
+        assert!(!s.theme_list().is_open(), "nothing to list yet");
+        let ticket = s.begin_load(Some("proj"), false).unwrap();
+        assert!(s.loaded(&ticket, Ok(fixture_summary(Some("proj")))));
+        assert!(s.theme_list().is_open(), "opened once it read");
+    }
+
+    /// Leaving Settings under a preview puts back the theme in effect.
+    #[test]
+    fn leaving_settings_puts_back_a_preview() {
+        let mut s = on_general(fixture_summary(Some("proj")));
+        s.take_theme();
+        s.open_theme_list();
+        s.handle_key(key(KeyCode::Down), &keymaps());
+        assert!(s.take_theme().is_some());
+        s.close();
+        assert_eq!(s.take_theme(), Some(ClientTheme::default()));
     }
 
     /// The App icon row: ←/→ and Enter step through the icons, a click on
@@ -4665,7 +4864,7 @@ mod tests {
         crate::theme::with_appearance(shelbi_app::theme::Appearance::Light, || {
             let mut summary = fixture_summary(Some("proj"));
             summary.global.preferences = Ok(general::Preferences {
-                theme: ThemePreference::Light,
+                theme: ClientTheme::roadster(ThemePreference::Light),
                 editor: Some("code --wait".into()),
                 ..general::Preferences::default()
             });

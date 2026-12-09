@@ -1,5 +1,6 @@
 //! Settings ▸ General (`Plans/desktop-settings-redesign.md`, "General
-//! (Global)"): Appearance (Theme, Contrast, the window's translucency, App
+//! (Global)"): Theme (a gallery of every theme, `Plans/themes.md`
+//! "Desktop"), Appearance (Contrast, the window's translucency, App
 //! icon), Tools (Editor, Diff tool, Shelbi CLI) and Notifications, on the
 //! Settings scaffold ([`crate::views::settings_ui`]). The state these rows
 //! edit, and its saves, belong to the settings view ([`super`]); this draws
@@ -10,17 +11,25 @@
 //!  General
 //!  How Shelbi looks and works on this Mac.
 //!
-//!  Appearance       Theme · Contrast · Window transparency · Background
-//!                   blur · App icon (stacked, the card's last row)
+//!  Theme            the resolver's notice; the gallery: Roadster (with
+//!                   Auto / Dark / Light), Follow Omarchy (on Omarchy),
+//!                   the 22 palettes, dark then light
+//!  Appearance       Contrast · Window transparency · Background blur ·
+//!                   App icon (stacked, the card's last row)
 //!  Tools            Editor · Diff tool · Shelbi CLI, the PATH callout
 //!  Notifications    three switches
 //! ```
 
 use std::path::PathBuf;
 
-use gpui::{deferred, div, prelude::*, px, AnyElement, Bounds, Context, Focusable, Pixels, SharedString, Window};
+use gpui::{
+    canvas, deferred, div, prelude::*, px, relative, AnyElement, Bounds, Context, Div, Focusable, KeyDownEvent, Pixels,
+    SharedString, Stateful, Window,
+};
 use gpui_kit::component::input::{Escape, Input};
 use shelbi_app::settings::general::{theme_label, Change, SaveStatus, ToolSetting, THEMES};
+use shelbi_app::settings::theme_gallery::{mode_label, Card, Preview};
+use shelbi_app::theme::{Rgb, ThemeChoice};
 use shelbi_state::{AppIcon, ThemePreference};
 
 use super::{SettingsView, Switch};
@@ -48,6 +57,21 @@ pub const DESCRIPTION: &str = if crate::keys::MAC {
 /// The Appearance section's footnote, where the TUI is installed: the one
 /// useful fact from the Theme row's old helper.
 pub const TUI_THEME_FOOTNOTE: &str = "The TUI picks up a new theme when it next starts.";
+
+/// The Theme section's description: how the gallery previews and keeps.
+pub const THEME_DESCRIPTION: &str = "Hover over a theme or arrow to it to try it on. Click it or press Return to keep it.";
+
+/// A theme card's width, and the gap between cards, across and down.
+pub const THEME_CARD_W: f32 = 182.0;
+pub const THEME_CARD_GAP: f32 = 16.0;
+
+/// A theme card's corners: the icon tiles' well.
+const THEME_CARD_RADIUS: f32 = 10.0;
+
+/// A theme card's selector (and element id): `settings-theme-card-<id>`.
+pub fn theme_card_selector(choice: ThemeChoice) -> String {
+    format!("settings-theme-card-{}", choice.id())
+}
 
 /// Contrast's description.
 const CONTRAST_DESCRIPTION: &str = "Pushes text and backgrounds apart. Terminals keep their own colors.";
@@ -180,21 +204,11 @@ pub fn cli_path_warning(running: Option<(PathBuf, bool)>, home: Option<PathBuf>)
     ))
 }
 
-/// The Theme row's description: what Auto follows (on Omarchy, the active
-/// Omarchy theme, named when known).
-pub fn theme_description(omarchy: Option<String>) -> String {
-    match omarchy {
-        Some(name) if !name.is_empty() => format!("Auto follows your Omarchy theme ({name})."),
-        Some(_) => "Auto follows your Omarchy theme.".to_string(),
-        None => "Auto follows your system appearance.".to_string(),
-    }
-}
-
 impl SettingsView {
     /// The General page. `theme_chip`: Theme's sliding selection while it
     /// moves to a new choice.
     pub(super) fn render_general(
-        &self,
+        &mut self,
         theme_chip: Option<Bounds<Pixels>>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -211,7 +225,8 @@ impl SettingsView {
             Some(callout) => page.callout(callout),
             None => page,
         };
-        page.child(self.render_appearance(theme_chip, unread, &theme, cx))
+        page.child(self.render_theme(theme_chip, unread, &theme, window, cx))
+            .child(self.render_appearance(unread, &theme, cx))
             .child(self.render_tools(unread, &theme, window, cx))
             .child(self.render_notifications(unread, &theme, window, cx))
             .into_any_element()
@@ -275,31 +290,111 @@ impl SettingsView {
         div().child(button).children(menu)
     }
 
-    /// Appearance: Theme, Contrast, Window transparency, Background blur
-    /// (where the app sets it) and App icon, a callout under the card while
-    /// the windows are held opaque or Hyprland's blur is off, and the TUI's
-    /// footnote.
-    fn render_appearance(
-        &self,
+    /// Theme: the resolver's notice (a `desktop.theme` Shelbi doesn't ship,
+    /// Follow Omarchy off Omarchy) above the gallery, a card per theme.
+    /// Hovering a card or arrowing to it paints the whole app in it;
+    /// leaving the gallery or Esc puts the kept theme back; a click or
+    /// Return keeps it and saves `desktop.theme`. Roadster's card carries
+    /// its Auto / Dark / Light control (`theme_chip`: its sliding
+    /// selection while it moves), with no segment picked while another
+    /// theme is kept; a segment keeps Roadster in that appearance.
+    fn render_theme(
+        &mut self,
         theme_chip: Option<Bounds<Pixels>>,
         unread: bool,
         theme: &Theme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let cards = self.theme_cards(cx);
+        let resolved = self.resolved_theme(cx);
+        let kept = resolved.choice;
+        let focused = self.gallery_focus().is_focused(window);
+        let cursor = self.gallery.cursor();
+        let roadster_kept = kept == ThemeChoice::Roadster;
         let chip = |label: &'static str, value: ThemePreference, current: ThemePreference, cx: &mut Context<Self>| {
             let id = SharedString::from(format!("settings-theme-{label}"));
-            controls::segment(id.clone(), label, value == current, theme_chip.is_none(), theme)
+            controls::segment(id.clone(), label, roadster_kept && value == current, theme_chip.is_none(), theme)
                 .child(motion::probe(&self.theme_track, id))
-                .on_click(cx.listener(move |this, _, window, cx| this.set_theme(value, window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.set_theme(value, window, cx)
+                }))
         };
-        let current = self.theme;
+        let current = self.theme_appearance();
         let floating = |bounds| motion::floating_chip(bounds, |d| controls::selected_segment(d, theme));
         let segmented = controls::segmented_track(theme)
+            .debug_selector(|| "settings-theme-appearance".into())
             .child(motion::origin_probe(&self.theme_track))
-            .children(theme_chip.map(floating))
+            .children(theme_chip.filter(|_| roadster_kept).map(floating))
             .children(THEMES.map(|t| chip(theme_label(t), t, current, cx)));
-        let omarchy = theme.follows_omarchy().then(crate::theme::omarchy::current_name).flatten();
+        let mut segmented = Some(segmented);
 
+        let width = self.gallery_width();
+        let grid = div()
+            .id("settings-theme-gallery")
+            .debug_selector(|| "settings-theme-gallery".into())
+            .relative()
+            .w_full()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(THEME_CARD_GAP))
+            // Room for the picked card's glow and the focus bands.
+            .p(px(4.0))
+            .child(
+                canvas(move |bounds, _, _| width.set(f32::from(bounds.size.width) - 8.0), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .children(cards.iter().map(|card| {
+                let control = (card.choice == ThemeChoice::Roadster).then(|| segmented.take()).flatten();
+                let picked = card.choice == kept;
+                let at_cursor = focused && cursor == Some(card.choice);
+                theme_card(card, picked, at_cursor, control.map(|c| c.into_any_element()), theme)
+                    .when(!unread, |d| {
+                        let choice = card.choice;
+                        d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered {
+                                this.hover_theme(choice, cx);
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| this.pick_theme(choice, window, cx)))
+                    })
+            }))
+            .when(!unread, |d| {
+                d.track_focus(self.gallery_focus())
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if !*hovered {
+                            this.end_theme_preview(cx);
+                        }
+                    }))
+                    .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                        if this.gallery_key(&e.keystroke.key, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+            })
+            .when(unread, |d| d.opacity(0.4));
+        let notice = resolved
+            .notice
+            .map(|n| ui::callout("settings-theme-notice", CalloutTone::Warning, n.message(), theme));
+        let section = ui::section("settings-general-theme", theme)
+            .title("Theme")
+            .description(THEME_DESCRIPTION)
+            .children(notice)
+            .child(grid);
+        if crate::app::running_cli(cx).is_some() {
+            section.footnote(TUI_THEME_FOOTNOTE)
+        } else {
+            section
+        }
+    }
+
+    /// Appearance: Contrast, Window transparency, Background blur (where
+    /// the app sets it) and App icon, and a callout under the card while
+    /// the windows are held opaque or Hyprland's blur is off.
+    fn render_appearance(&self, unread: bool, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let look = WindowLook::current(cx);
         // Reduce Transparency (or a desktop that can't be translucent)
         // holds the windows opaque: the sliders are disabled, and one
@@ -337,12 +432,6 @@ impl SettingsView {
 
         let card = ui::card("settings-general-appearance-card", theme)
             .child(
-                ui::row_inline("settings-general-theme", "Theme", theme)
-                    .description(theme_description(omarchy))
-                    .control(segmented)
-                    .disabled(unread),
-            )
-            .child(
                 ui::row_inline("settings-general-contrast", "Contrast", theme)
                     .description(CONTRAST_DESCRIPTION)
                     .control(self.contrast_slider.clone())
@@ -372,15 +461,10 @@ impl SettingsView {
                 None => callout,
             }
         });
-        let section = ui::section("settings-general-appearance", theme)
+        ui::section("settings-general-appearance", theme)
             .title("Appearance")
             .child(card)
-            .children(note);
-        if crate::app::running_cli(cx).is_some() {
-            section.footnote(TUI_THEME_FOOTNOTE)
-        } else {
-            section
-        }
+            .children(note)
     }
 
     /// Tools: Editor, Diff tool and Shelbi CLI, and the callout under the
@@ -569,4 +653,148 @@ pub fn open_config_yaml() -> Result<(), String> {
         shelbi_state::update_user_config(|_| ()).map_err(|e| failed(&e))?;
     }
     crate::platform::os::open_text(&path).map_err(|e| failed(&e))
+}
+
+/// A palette color as gpui's.
+fn rgb(c: Rgb) -> gpui::Hsla {
+    gpui::rgb(u32::from_be_bytes([0, c.r, c.g, c.b])).into()
+}
+
+/// A card's preview, drawn from its palette alone: the background, a title
+/// line and a body line in the foreground colors, a selection band, the
+/// accent chip and five ANSI hues.
+pub fn theme_preview(p: &Preview) -> Div {
+    let line = |width: f32, height: f32, color: Rgb| {
+        div().flex_none().w(relative(width)).h(px(height)).rounded(px(height / 2.0)).bg(rgb(color))
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .w_full()
+        .p(px(12.0))
+        .rounded(px(6.0))
+        .bg(rgb(p.background))
+        .child(line(0.55, 6.0, p.title))
+        .child(line(0.8, 4.0, p.body))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .h(px(14.0))
+                .px(px(6.0))
+                .rounded(px(3.0))
+                .bg(rgb(p.selection))
+                .child(line(0.6, 4.0, p.body)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pt(px(2.0))
+                .child(div().w(px(28.0)).h(px(10.0)).rounded(px(5.0)).bg(rgb(p.accent)))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(4.0))
+                        .children(p.hues.map(|h| div().size(px(8.0)).rounded_full().bg(rgb(h)))),
+                ),
+        )
+}
+
+/// One theme's card: the preview in the icon tiles' well (picked, ringed in
+/// `check_fill` with its glow, as a picked icon tile; under the keyboard's
+/// cursor, the focus bands), then the name (Small, `text_loud` when picked)
+/// with its Light / Dark badge, Follow Omarchy's active theme under it, and
+/// `control` (Roadster's Auto / Dark / Light) last.
+fn theme_card(card: &Card, picked: bool, at_cursor: bool, control: Option<AnyElement>, theme: &Theme) -> Stateful<Div> {
+    let id = theme_card_selector(card.choice);
+    let selector = id.clone();
+    let well = div()
+        .id(SharedString::from(format!("{id}-well")))
+        .relative()
+        .p(px(6.0))
+        .rounded(px(THEME_CARD_RADIUS))
+        .bg(theme.search);
+    let clear = theme.background_hover.opacity(0.0);
+    let well = motion::fill_layer(
+        well,
+        SharedString::from(id.clone()),
+        px(THEME_CARD_RADIUS),
+        [clear, theme.background_hover, theme.background_active],
+    )
+    .child(theme_preview(&card.preview))
+    .when(picked, |d| {
+        d.child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .rounded(px(THEME_CARD_RADIUS))
+                .border(px(2.0))
+                .border_color(theme.check_fill),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(-3.0))
+                .left(px(-3.0))
+                .right(px(-3.0))
+                .bottom(px(-3.0))
+                .rounded(px(THEME_CARD_RADIUS + 3.0))
+                .border(px(3.0))
+                .border_color(theme.check_glow),
+        )
+    })
+    .when(at_cursor && !picked, |d| d.children(style::focus_bands(THEME_CARD_RADIUS, theme)));
+    let badge = card.mode.map(|mode| {
+        let (text, fill) = theme.hue(crate::theme::Hue::Neutral);
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .h(px(20.0))
+            .px(px(6.0))
+            .rounded(px(4.0))
+            .bg(fill)
+            .type_style(Type::XSmallMedium)
+            .text_color(text)
+            .child(mode_label(mode))
+    });
+    let name = div()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .min_h(px(20.0))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .type_style(Type::Small)
+                .text_color(if picked { theme.text_loud } else { theme.form_text })
+                .child(card.name),
+        )
+        .children(badge);
+    let detail = card.detail.clone().map(|d| {
+        div()
+            .truncate()
+            .type_style(Type::Small)
+            .text_color(theme.muted)
+            .child(d)
+    });
+    div()
+        .id(SharedString::from(id))
+        .debug_selector(move || selector.clone())
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap(px(8.0))
+        .w(px(THEME_CARD_W))
+        .cursor_pointer()
+        .child(well)
+        .child(div().flex().flex_col().gap(px(2.0)).child(name).children(detail))
+        .children(control)
 }

@@ -526,6 +526,8 @@ pub fn place(kind: &CommandKind) -> Placement {
         CommandKind::SendFeedback => Placement::Help,
         CommandKind::OpenAbout => Placement::App,
         CommandKind::OpenAcknowledgements => Placement::Help,
+        // View ▸ Change Theme…, beside the other looks.
+        CommandKind::ChangeTheme => Placement::View,
         CommandKind::SwitchProject { .. } => Placement::File,
         CommandKind::AddProject => Placement::File,
         CommandKind::NewIssue => Placement::File,
@@ -783,6 +785,9 @@ fn view_menu(
                 None => keyed("Focus Sidebar", AppCommand::FocusSidebar, GlobalAction::FocusSidebar),
             },
             keyed("Focus Main Area", AppCommand::FocusMain, GlobalAction::FocusMain),
+            MenuEntry::Separator,
+            // The registry's Change Theme… (Settings ▸ General's theme).
+            slot("action:change-theme", "Change Theme\u{2026}", None),
             MenuEntry::Separator,
             // The terminal font, in every terminal pane (the window zoom is
             // Window ▸ Zoom).
@@ -1404,6 +1409,8 @@ mod tests {
                 "-",
                 "Focus Sidebar",
                 "Focus Main Area",
+                "-",
+                "Change Theme…",
                 "-",
                 "Bigger",
                 "Smaller",

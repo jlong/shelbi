@@ -980,6 +980,7 @@ pub enum HostCall {
     ToggleZen,
     OpenErrorLog,
     OpenSettings,
+    ChangeTheme,
     SendFeedback,
     NewIssue,
     ConnectTracker,
@@ -1100,6 +1101,9 @@ impl CommandHost for Vec<HostCall> {
     }
     fn open_settings(&mut self) {
         self.push(HostCall::OpenSettings);
+    }
+    fn change_theme(&mut self) {
+        self.push(HostCall::ChangeTheme);
     }
     fn send_feedback(&mut self) {
         self.push(HostCall::SendFeedback);
@@ -4328,6 +4332,7 @@ impl ShelbiWindow {
             HostCall::ToggleZen => self.toggle_zen(window, cx),
             HostCall::OpenErrorLog => self.open_error_log(window, cx),
             HostCall::OpenSettings => self.open_settings(None, window, cx),
+            HostCall::ChangeTheme => self.change_theme(window, cx),
             HostCall::SendFeedback => self.open_feedback(window, cx),
             HostCall::NewIssue => self.open_new_task(window, cx),
             HostCall::ConnectTracker => self.open_tracker_connect(window, cx),
@@ -6634,6 +6639,16 @@ impl ShelbiWindow {
         self.client.focus_main();
         self.focus_main_view(window, cx);
         cx.notify();
+    }
+
+    /// Change Theme…: Settings ▸ General, scrolled to the top where the
+    /// Theme gallery is, with the gallery taking the keys (its cursor on
+    /// the theme kept, so an arrow previews the next one).
+    fn change_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings(Some(SettingsPage::General), window, cx);
+        if let Route::Settings(view) = &self.route {
+            view.update(cx, |v, cx| v.focus_theme_gallery(window, cx));
+        }
     }
 
     /// Show a Settings page (its row, ⌘N, Enter on its row). Not while the

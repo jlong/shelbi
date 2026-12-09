@@ -50,6 +50,9 @@ pub trait CommandHost {
     fn open_error_log(&mut self);
     /// Open Settings (on the page last used), as ⌘, does.
     fn open_settings(&mut self);
+    /// Change Theme…: Settings ▸ General with the Theme gallery taking the
+    /// keys, so the arrows preview at once.
+    fn change_theme(&mut self);
     /// Open Contact Us over the window.
     fn send_feedback(&mut self);
     /// Open New task over the window.
@@ -136,6 +139,9 @@ pub fn dispatch_command(kind: &CommandKind, host: &mut impl CommandHost) {
         // About's Acknowledgements link, Help ▸ Acknowledgements: its own
         // window.
         CommandKind::OpenAcknowledgements => host.open_acknowledgements(),
+        // Change Theme…: Settings ▸ General, the Theme gallery taking the
+        // keys.
+        CommandKind::ChangeTheme => host.change_theme(),
         // The window switches in place (dt-switch-project-in-window). A bare
         // switch (no target) opens the switcher (the desktop's New tab).
         CommandKind::SwitchProject { project } => {
@@ -226,6 +232,8 @@ pub fn sends_to_daemon(kind: &CommandKind) -> bool {
         CommandKind::OpenAbout => false,
         // Only shows the bundled software's licenses, built in.
         CommandKind::OpenAcknowledgements => false,
+        // Opens Settings; picking a theme is a config.yaml write.
+        CommandKind::ChangeTheme => false,
         // Edits a local file in the user's editor.
         CommandKind::OpenEditor { .. } => false,
         // Show what is already read.
@@ -352,6 +360,9 @@ mod tests {
         fn open_settings(&mut self) {
             self.0.push("settings".into());
         }
+        fn change_theme(&mut self) {
+            self.0.push("change-theme".into());
+        }
         fn send_feedback(&mut self) {
             self.0.push("send-feedback".into());
         }
@@ -458,6 +469,7 @@ mod tests {
             (CommandKind::SwitchSession { workspace: s("alpha") }, "switch-session:alpha"),
             (CommandKind::OpenAbout, "about"),
             (CommandKind::OpenAcknowledgements, "acknowledgements"),
+            (CommandKind::ChangeTheme, "change-theme"),
             (
                 CommandKind::SwitchProject {
                     project: String::new(),
@@ -609,6 +621,7 @@ mod tests {
                 "switch-session:alpha",
                 "about",
                 "acknowledgements",
+                "change-theme",
                 "connect-remote",
                 "launch-screen",
                 "open-terminal-view",

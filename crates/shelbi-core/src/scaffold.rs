@@ -526,10 +526,16 @@ keymap:
 ## review.diff_command takes precedence.
 # diff_tool: builtin
 
-## Color theme for the TUI and the desktop app: auto, dark, light. auto (what
-## a config without this key gets) follows the system appearance in the
-## desktop app and is dark in the TUI.
-theme: dark
+## Color theme, set for the TUI (tui:) and the desktop app (desktop:) apart.
+## theme is roadster (Shelbi's own), omarchy (follow Omarchy's active theme)
+## or a theme's id (tokyo-night, catppuccin, nord, ...). Without it a client
+## follows Omarchy on a machine that runs Omarchy and is roadster elsewhere.
+## appearance is Roadster's mode: auto, dark, light. auto (what a config
+## without the key gets) follows the system appearance in the desktop app and
+## is dark in the TUI.
+tui:
+  # theme: roadster
+  appearance: dark
 
 ## The desktop app's windows. contrast is a percentage, 0 to 100, of how far
 ## apart surfaces and their text sit: 0 is the palette as designed and 100 the
@@ -538,6 +544,8 @@ theme: dark
 ## window. Without these keys the contrast is 0 and a window is opaque and
 ## clear. Reduce Transparency in macOS's Accessibility settings makes it opaque.
 desktop:
+  # theme: roadster
+  appearance: dark
   contrast: 50
   window_opacity: 85
   window_blur: 30
@@ -785,7 +793,12 @@ agent_runners:
             .and_then(|z| z.as_str());
         assert_eq!(zen, Some("alt-z"));
         // The new-install look is seeded as explicit values.
-        assert_eq!(v.get("theme").and_then(|t| t.as_str()), Some("dark"));
+        assert!(v.get("theme").is_none(), "no legacy shared theme");
+        for client in ["tui", "desktop"] {
+            let block = v.get(client).unwrap_or_else(|| panic!("{client} block"));
+            assert_eq!(block.get("appearance").and_then(|t| t.as_str()), Some("dark"), "{client}");
+            assert!(block.get("theme").is_none(), "{client}: the theme takes its default");
+        }
         let desktop = v.get("desktop").expect("desktop block");
         assert_eq!(desktop.get("contrast").and_then(|c| c.as_u64()), Some(50));
         assert_eq!(desktop.get("window_opacity").and_then(|o| o.as_u64()), Some(85));

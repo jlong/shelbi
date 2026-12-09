@@ -95,9 +95,10 @@ change is written to `keys.yaml` with its comments kept and applies to the
 window at once.
 
 ```yaml
-theme: auto                          # auto (follows the system), dark, light; shared with the TUI
 editor: code --wait                  # edit:* commands, "Open in editor", Cmd+click; then $EDITOR, then vim
 desktop:
+  theme: roadster                    # roadster, omarchy, or a palette id (tokyo-night, ...); unset: omarchy on Omarchy, else roadster
+  appearance: auto                   # Roadster's mode: auto (follows the system), dark, light; the TUI has its own tui.theme / tui.appearance
   cli_path: ~/src/shelbi/target/debug/shelbi   # skip discovery (login PATH, Homebrew, ~/.cargo/bin, ~/bin) and the install
   terminal_font_family: Source Code Pro   # the default; bundled with the app
   terminal_font_size: 14             # points, 6 to 72 (Settings and ⌘+ / ⌘− step within 8 to 32)
@@ -206,9 +207,9 @@ from the Mac sits behind `src/platform/os/` (`linux.rs`):
 - The Editor and Diff tool pickers list desktop apps (VS Code, Zed, Sublime,
   the JetBrains IDEs, Meld, Sublime Merge...) by their desktop entries, with
   their icons from the icon theme.
-- On Omarchy, with `theme: auto`, the colors come from the active Omarchy
-  theme and the terminal font from Omarchy's monospace font, both followed
-  live (`src/theme/omarchy.rs`; `docs/theme.md` has the mapping).
+- On Omarchy, with `desktop.theme: omarchy` (the default there), the colors
+  come from the active Omarchy theme, and the terminal font (whatever the
+  theme) from Omarchy's monospace font, both followed live (`src/theme/omarchy.rs`; `docs/theme.md` has the mapping).
 - Confirmations (Close Project, Close All Other Projects, Quit Shelbi) are
   the app's own dialog (`src/views/prompt.rs`), since Linux has no native
   alert: Return takes the first button, Esc Cancel.

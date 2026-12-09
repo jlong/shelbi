@@ -93,7 +93,7 @@ pub fn gate() -> Result<PrereqExit> {
     let mut app = PrereqApp::new(platform, Arc::new(SystemProbe::login()), located, shelbi_core::home_dir());
     let _guard = crate::shell::RawGuard::enter().context("entering raw mode")?;
     let mut term = Terminal::new(CrosstermBackend::new(io::stdout())).context("initializing the terminal")?;
-    term.draw(|f| app.draw(f))?;
+    term.draw(|f| app.draw_themed(f))?;
     loop {
         let mut dirty = false;
         if event::poll(Duration::from_millis(80)).unwrap_or(false) {
@@ -113,7 +113,7 @@ pub fn gate() -> Result<PrereqExit> {
             return Ok(exit);
         }
         if dirty || changed {
-            term.draw(|f| app.draw(f))?;
+            term.draw(|f| app.draw_themed(f))?;
         }
     }
 }
@@ -559,6 +559,13 @@ impl PrereqApp {
             Phase::Missing => "↑↓ Move   c Copy   b Browse   r Check again   s Skip   Esc Quit",
             Phase::Ready => "⏎ Continue   r Check again   Esc Quit",
         }
+    }
+
+    /// [`Self::draw`], then a palette theme's ground under it (the shell's
+    /// frame does the same).
+    pub fn draw_themed(&mut self, f: &mut Frame) {
+        self.draw(f);
+        crate::theme::paint_frame(f.buffer_mut());
     }
 
     /// Draw the screen, and the skip confirmation over it.

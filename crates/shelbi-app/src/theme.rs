@@ -30,9 +30,43 @@
 //! darkened until text in them clears 4.5:1 against the background. The tests
 //! check that ratio for every text token in both themes.
 //!
+//! # The theme engine
+//!
+//! Besides Shelbi's own palette (Roadster: [`Theme::dark`] and
+//! [`Theme::light`]), any palette in Omarchy's `colors.toml` shape can
+//! paint both clients. The engine is client-neutral, so the TUI and the
+//! desktop read one result:
+//!
+//! - [`catalog`]: the palettes Shelbi ships (Roadster plus 22 adapted from
+//!   Omarchy), each with its id, name, mode and credits.
+//! - [`colors`]: the `colors.toml` parser ([`ThemeColors`]).
+//! - [`roles`]: the role mapping ([`derive`]), from a palette to the roles
+//!   both clients paint (with alpha, for the desktop's glass), and from
+//!   those to the shared tokens ([`Theme::from_colors`]).
+//! - [`contrast`]: the contrast pass ([`meet_contrast`]), which either
+//!   client runs on its final colors.
+//! - [`terminal`]: a palette's 16 terminal colors ([`TerminalColors`]).
+//! - [`omarchy`]: locating, reading and watching Omarchy's active theme.
+//! - [`resolve`]: a client's theme setting (`tui:` / `desktop:` in
+//!   `config.yaml`) resolved against the machine into what it paints.
+//!
 //! No UI toolkit types here (`tests/no_ui_deps.rs`).
 
-pub use shelbi_state::ThemePreference;
+pub mod catalog;
+pub mod colors;
+pub mod contrast;
+pub mod omarchy;
+pub mod resolve;
+pub mod roles;
+pub mod terminal;
+
+pub use catalog::{CatalogEntry, Credit, PaletteTheme};
+pub use colors::{Hues, ThemeColors};
+pub use contrast::{meet_contrast, Contrast, Pairing};
+pub use resolve::{resolve_config, ClientTheme, Environment, Notice, Paint, Resolved, ThemeChoice};
+pub use roles::{derive, Fills, Roles};
+pub use shelbi_state::{ThemeClient, ThemePreference, ThemeSetting};
+pub use terminal::TerminalColors;
 
 /// An sRGB color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -83,6 +117,77 @@ impl Rgb {
             (a + (b - a) * t).round().clamp(0.0, 255.0) as u8
         };
         Rgb::new(mix(self.r, to.r), mix(self.g, to.g), mix(self.b, to.b))
+    }
+
+    /// `#rrggbb`.
+    pub fn css(self) -> String {
+        format!("#{:02x}{:02x}{:02x}", self.r, self.g, self.b)
+    }
+}
+
+/// An sRGB color with straight alpha: how a derived role stores its value
+/// before a client turns it into a toolkit color (the desktop's tints over
+/// its glass) or flattens it onto a surface (the TUI, which can't draw
+/// alpha).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Rgba {
+    pub rgb: Rgb,
+    /// 0 (transparent) to 255 (opaque).
+    pub a: u8,
+}
+
+impl Rgba {
+    /// An opaque `0xRRGGBB`.
+    pub const fn hex(value: u32) -> Self {
+        Self {
+            rgb: Rgb::hex(value),
+            a: 0xff,
+        }
+    }
+
+    /// `0xRRGGBBAA`, as Figma writes a translucent token.
+    pub const fn hexa(value: u32) -> Self {
+        Self {
+            rgb: Rgb::hex(value >> 8),
+            a: (value & 0xff) as u8,
+        }
+    }
+
+    /// `rgb`, opaque.
+    pub const fn opaque(rgb: Rgb) -> Self {
+        Self { rgb, a: 0xff }
+    }
+
+    /// This color at `percent` opacity.
+    pub const fn alpha(self, percent: u8) -> Self {
+        Self {
+            rgb: self.rgb,
+            a: ((percent as u16 * 255 + 50) / 100) as u8,
+        }
+    }
+
+    /// This color at another's alpha: a hue at
+    /// `button/default/background`'s opacity is its chip tint.
+    pub const fn with_alpha_of(self, other: Rgba) -> Self {
+        Self {
+            rgb: self.rgb,
+            a: other.a,
+        }
+    }
+
+    /// `#rrggbb`, or `#rrggbbaa` when translucent (how `docs/theme.md` lists
+    /// it).
+    pub fn css(self) -> String {
+        if self.a == 0xff {
+            self.rgb.css()
+        } else {
+            format!("{}{:02x}", self.rgb.css(), self.a)
+        }
+    }
+
+    /// The opaque color this one paints over `under`.
+    pub fn over(self, under: Rgb) -> Rgb {
+        under.lerp(self.rgb, f32::from(self.a) / 255.0)
     }
 }
 
@@ -137,6 +242,11 @@ impl Swatch {
             rgb: Rgb::hex(hex),
             term: None,
         }
+    }
+
+    /// [`Swatch::rgb`] from an [`Rgb`].
+    pub const fn from_rgb(rgb: Rgb) -> Self {
+        Self { rgb, term: None }
     }
 
     /// A terminal palette color (`ansi`) whose stand-in off the terminal is
@@ -698,8 +808,14 @@ impl<C: Copy> Theme<C> {
     /// [`Theme::map`]'s exhaustive destructure, so it can't miss a field.
     pub fn tokens(&self) -> Vec<(&'static str, C)> {
         let mut out = Vec::new();
+        self.map_named(|name, c| out.push((name, c)));
+        out
+    }
+
+    /// [`Theme::map`] with each token's name.
+    pub fn map_named<D>(&self, mut f: impl FnMut(&'static str, C) -> D) -> Theme<D> {
         let mut names = TOKEN_NAMES.iter().copied();
-        self.map(|c| out.push((names.next().expect("TOKEN_NAMES covers every token"), c)));
+        let out = self.map(|c| f(names.next().expect("TOKEN_NAMES covers every token"), c));
         assert!(names.next().is_none(), "TOKEN_NAMES lists a token Theme lacks");
         out
     }

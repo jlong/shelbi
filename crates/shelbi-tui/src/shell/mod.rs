@@ -700,6 +700,11 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
         if state.poll_docs() {
             state.dirty = true;
         }
+        // Follow Omarchy: Omarchy switched themes, so every surface
+        // repaints in the new one from the next frame.
+        if state.omarchy.poll(Instant::now()) {
+            state.dirty = true;
+        }
         // An image finished decoding: draw it. One that couldn't be decoded
         // falls back to its placeholder, so the Changelog lays out again.
         let (landed, failed) = state.images.poll();
@@ -1726,6 +1731,11 @@ struct ShellState {
     /// The image escapes the last frame produced, written after ratatui's
     /// flush inside the same synchronized update ([`draw`]).
     kitty_out: Vec<u8>,
+    /// Follow Omarchy: Omarchy's active theme, polled from the loop.
+    omarchy: crate::theme::OmarchyFollow,
+    /// The cursor color last set on the terminal (a palette theme's), so it
+    /// is sent only when it changes; `None`: the terminal's own.
+    cursor_color: Option<shelbi_app::theme::Rgb>,
     /// A pending off-UI-thread job; its `Some` is the status to show when it
     /// finishes (`None`: show nothing). Blocking commands (e.g. the Zen toggle)
     /// run here so they never freeze the one event loop.
@@ -2057,6 +2067,8 @@ impl ShellState {
             full_redraw: false,
             images: crate::kitty::Images::new(),
             kitty_out: Vec::new(),
+            omarchy: crate::theme::OmarchyFollow::new(),
+            cursor_color: None,
             job: None,
             pending_editor: None,
             docs: None,
@@ -3641,6 +3653,13 @@ impl ShellState {
         self.dirty = true;
     }
 
+    /// Change Theme…: Settings ▸ General with the theme list open over it.
+    fn change_theme(&mut self) {
+        self.open_settings_at(Some(SettingsPage::General));
+        self.settings.open_theme_list();
+        self.dirty = true;
+    }
+
     /// Leave Settings (Back, Esc): the view under it shows again, with the
     /// focus and sidebar selection it was opened over.
     fn leave_settings(&mut self) {
@@ -5121,6 +5140,7 @@ impl ShellState {
             Effect::OpenAbout => self.overlay = Some(ActiveOverlay::about(self.caps.truecolor)),
             // Full screen over whatever is showing, Settings included.
             Effect::OpenAcknowledgements => self.open_acknowledgements(AckReturn { about: false }),
+            Effect::ChangeTheme => self.change_theme(),
             // A bare switch (the palette's "Switch Project") picks the target in
             // the Projects column; a named one switches.
             Effect::SwitchProject { project } if project.is_empty() => self.open_project_switcher(),
@@ -7173,6 +7193,7 @@ fn draw(
     // Bracket the frame in a synchronized update so the terminal never shows
     // it half-painted.
     let begin = execute!(io::stdout(), BeginSynchronizedUpdate);
+    sync_cursor_color(state);
     let res = draw_frame(term, state);
     // The images go up (and old ones come down) after ratatui's cells, in the
     // same update, so a moved picture never shows in two places.
@@ -7186,6 +7207,24 @@ fn draw(
         let _ = execute!(io::stdout(), EndSynchronizedUpdate);
     }
     res
+}
+
+/// OSC 112: the terminal's own cursor color again.
+const RESET_CURSOR_COLOR: &[u8] = b"\x1b]112\x1b\\";
+
+/// A palette theme's cursor color on the terminal (OSC 12), set when the
+/// theme changes; Roadster puts the terminal's own back (OSC 112).
+fn sync_cursor_color(state: &mut ShellState) {
+    let want = crate::theme::installed().frame().map(|f| f.terminal.cursor_rgb);
+    if want == state.cursor_color {
+        return;
+    }
+    state.cursor_color = want;
+    let mut out = io::stdout();
+    let _ = match want {
+        Some(c) => write!(out, "\x1b]12;{}\x1b\\", c.css()),
+        None => out.write_all(RESET_CURSOR_COLOR),
+    };
 }
 
 /// Paint one frame of the shell on `term`: the production terminal, or a
@@ -7581,6 +7620,10 @@ where
         } else if let Some((x, y)) = cursor {
             frame.set_cursor_position(Position::new(x, y));
         }
+
+        // A palette theme's ground under everything drawn: what was left on
+        // the terminal's default or named colors takes the theme's.
+        crate::theme::paint_frame(frame.buffer_mut());
 
         // Whatever was drawn over a picture's rows (the status band, a toast,
         // an overlay's dimmed backdrop) stays on top: the picture keeps only
@@ -8027,6 +8070,8 @@ fn native_clipboard(_text: &str) {
 /// an explicit call.
 fn restore_terminal() {
     let mut out = io::stdout();
+    // The terminal's own cursor color back (a palette theme set its own).
+    let _ = out.write_all(RESET_CURSOR_COLOR);
     // No picture stays over whatever has the terminal next.
     crate::kitty::wipe(&mut out);
     let _ = execute!(
@@ -13050,6 +13095,90 @@ mod tests {
         settle_until(st, "the theme's write lands", |st| !st.settings.form().saving());
     }
 
+    /// Change Theme… from the palette: Settings ▸ General with the theme
+    /// list open; ↓ previews a palette across the whole frame (every cell
+    /// on its ground), Enter saves `tui.theme`, the desktop's untouched.
+    #[test]
+    fn change_theme_previews_live_and_saves_the_tuis_own_theme() {
+        let mut st = settings_state();
+        st.dispatch_effect(Effect::ChangeTheme);
+        settle_until(&mut st, "the list opens once config.yaml reads", |st| st.settings.theme_list().is_open());
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(110, 40)).unwrap();
+        draw_frame(&mut term, &mut st).unwrap();
+        assert!(crate::theme::installed().frame().is_none(), "Roadster to start");
+
+        press(&mut st, KeyCode::Down);
+        st.poll_settings();
+        let first = shelbi_app::settings::theme_gallery::palette_order()[0];
+        assert_eq!(crate::theme::tokens(), &first.theme(), "previewed live");
+        draw_frame(&mut term, &mut st).unwrap();
+        let buf = term.backend().buffer();
+        let bare: Vec<String> = buf
+            .content
+            .iter()
+            .enumerate()
+            // The cell after a wide glyph (an emoji) is never sent: the
+            // glyph covers it on screen.
+            .filter(|(i, _)| *i == 0 || unicode_width::UnicodeWidthStr::width(buf.content[i - 1].symbol()) < 2)
+            .filter(|(_, c)| c.bg == Color::Reset || c.fg == Color::Reset)
+            .map(|(i, c)| format!("{i} {:?} fg={:?} bg={:?}", c.symbol(), c.fg, c.bg))
+            .take(10)
+            .collect();
+        assert!(bare.is_empty(), "the theme's ground under the whole frame: {bare:?}");
+
+        press(&mut st, KeyCode::Enter);
+        settle_until(&mut st, "the theme's write lands", |st| !st.settings.form().saving());
+        let cfg = st.settings_store.lock().unwrap().config.clone().unwrap();
+        assert_eq!(cfg.tui.theme.as_deref(), Some(first.id));
+        assert_eq!(cfg.desktop.theme, None, "the desktop's theme is its own");
+        assert_eq!(crate::theme::tokens(), &first.theme(), "kept");
+        crate::theme::uninstall_for_test();
+    }
+
+    /// The PR's captures: Settings ▸ General with the theme list open,
+    /// previewing Roadster Dark, Tokyo Night, Catppuccin Latte and Matte
+    /// Black, written as HTML and text to `$SHELBI_THEME_CAPTURES`. Does
+    /// nothing without it.
+    #[test]
+    fn theme_captures_for_review() {
+        use shelbi_app::theme::ThemeChoice;
+        let Ok(dir) = std::env::var("SHELBI_THEME_CAPTURES") else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        for (name, id) in [
+            ("roadster-dark", "roadster"),
+            ("tokyo-night", "tokyo-night"),
+            ("catppuccin-latte", "catppuccin-latte"),
+            ("matte-black", "matte-black"),
+        ] {
+            let mut st = settings_state();
+            st.dispatch_effect(Effect::ChangeTheme);
+            settle_until(&mut st, "the list opens", |st| st.settings.theme_list().is_open());
+            let want = ThemeChoice::parse(id).unwrap();
+            if want == ThemeChoice::Roadster {
+                // Auto → Dark on Roadster's row.
+                press(&mut st, KeyCode::Left);
+            }
+            while st.settings.theme_list().cursor() != Some(want) {
+                press(&mut st, KeyCode::Down);
+            }
+            st.poll_settings();
+            let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+            draw_frame(&mut term, &mut st).unwrap();
+            let buf = term.backend().buffer();
+            crate::theme::dump_dark_html(&dir, name, buf);
+            let text: String = (0..buf.area.height)
+                .map(|y| {
+                    let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect();
+                    format!("{}\n", row.trim_end())
+                })
+                .collect();
+            std::fs::write(dir.join(format!("{name}.txt")), text).unwrap();
+            crate::theme::uninstall_for_test();
+        }
+    }
+
     #[test]
     fn a_theme_change_repaints_every_surface_live() {
         use shelbi_app::theme::Appearance;
@@ -13065,7 +13194,9 @@ mod tests {
         assert_eq!(crate::theme::appearance(), Appearance::Dark);
         pick_theme(&mut st, KeyCode::Right);
         assert_eq!(crate::theme::appearance(), Appearance::Light, "applied once saved");
-        assert_eq!(st.settings_store.lock().unwrap().config.as_ref().unwrap().theme, ThemePreference::Light);
+        let tui = |cfg: &shelbi_state::UserConfig| cfg.theme_keys(shelbi_state::ThemeClient::Tui);
+        let saved = tui(st.settings_store.lock().unwrap().config.as_ref().unwrap());
+        assert_eq!((saved.theme.as_deref(), saved.appearance), (Some("roadster"), Some(ThemePreference::Light)));
         draw_frame(&mut term, &mut st).unwrap();
         assert_ne!(term.backend().buffer(), &dark_canvas, "Settings itself repainted");
         crate::theme::assert_light_readable("live-light-settings", term.backend().buffer());
@@ -13109,7 +13240,7 @@ mod tests {
         assert_eq!(crate::theme::appearance(), Appearance::Dark, "nothing applied");
         assert_eq!(st.settings.form().theme(), ThemePreference::Auto, "the control went back");
         let store = st.settings_store.lock().unwrap();
-        assert_eq!(store.config.as_ref().unwrap().theme, ThemePreference::Auto);
+        assert!(store.config.as_ref().unwrap().theme_keys(shelbi_state::ThemeClient::Tui).is_empty());
         assert_eq!(store.writes, 0);
         drop(store);
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
@@ -13128,7 +13259,9 @@ mod tests {
         {
             let mut store = st.settings_store.lock().unwrap();
             let cfg = store.config.as_mut().unwrap();
-            cfg.theme = ThemePreference::Light;
+            // The legacy shared key, which the TUI reads until the config
+            // upgrade moves it.
+            cfg.legacy_theme = Some(ThemePreference::Light);
             cfg.editor = Some("zed --wait".into());
         }
         on_general_page(&mut st);
@@ -13137,7 +13270,7 @@ mod tests {
 
         // Edit config.yaml from Settings: on the editor's return the page
         // reads it again (the run loop's `load_settings(true)`).
-        st.settings_store.lock().unwrap().config.as_mut().unwrap().theme = ThemePreference::Dark;
+        st.settings_store.lock().unwrap().config.as_mut().unwrap().tui.appearance = Some(ThemePreference::Dark);
         st.load_settings(true);
         settle_until(&mut st, "the read after the editor lands", |st| st.settings.form().theme() == ThemePreference::Dark);
         assert_eq!(crate::theme::appearance(), Appearance::Dark);

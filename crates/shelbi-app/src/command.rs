@@ -64,6 +64,9 @@ pub enum CommandKind {
     /// Acknowledgements link; the desktop's window, the TUI's full-screen
     /// view).
     OpenAcknowledgements,
+    /// Change Theme…: Settings ▸ General's theme list (the TUI) or gallery
+    /// (the desktop), where moving through the themes previews each live.
+    ChangeTheme,
     /// Switch to another project.
     SwitchProject { project: String },
     /// Begin the add-project flow.
@@ -263,6 +266,7 @@ impl CommandKind {
             CommandKind::SendFeedback => Effect::SendFeedback,
             CommandKind::OpenAbout => Effect::OpenAbout,
             CommandKind::OpenAcknowledgements => Effect::OpenAcknowledgements,
+            CommandKind::ChangeTheme => Effect::ChangeTheme,
             CommandKind::SwitchProject { project } => Effect::SwitchProject {
                 project: project.clone(),
             },
@@ -819,6 +823,23 @@ impl CommandRegistry {
             hidden_until_query: true,
         });
 
+        // Change Theme…: always offered (the theme is the client's own
+        // setting, no project needed). The host opens Settings ▸ General on
+        // its theme list.
+        out.push(Command {
+            id: "action:change-theme".to_string(),
+            title: "Change Theme…".to_string(),
+            kind: CommandKind::ChangeTheme,
+            entry_kind: EntryKind::Action,
+            decoration: Some(Decoration {
+                glyph: "🎨".into(),
+                color: DecorationColor::Default,
+            }),
+            subtitle: Some("Preview and pick Shelbi's colors".to_string()),
+            shortcut: None,
+            hidden_until_query: false,
+        });
+
         // Switch-project: the generic entry plus one per other project.
         // Hidden until the user types, matching the palette.
         out.push(Command {
@@ -1162,6 +1183,7 @@ impl CommandKind {
             "action:switch-orchestrator" => Some(CommandKind::SwitchOrchestrator),
             "action:about" => Some(CommandKind::OpenAbout),
             "action:acknowledgements" => Some(CommandKind::OpenAcknowledgements),
+            "action:change-theme" => Some(CommandKind::ChangeTheme),
             "action:switch-project" => Some(CommandKind::SwitchProject {
                 project: String::new(),
             }),
