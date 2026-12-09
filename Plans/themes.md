@@ -159,7 +159,7 @@ Decided by John on 2026-12-09:
 - **D1. Ristretto: dropped. Ship 22 themes.** No replacement palette.
 - **D2/D3. Keep Omarchy's names**, Lumon, Vantablack and Starship included. No renames. John accepted the trademark-collision risk noted under Licensing item 6.
 - **D4.** The TUI's Roadster Dark keeps following the terminal's own palette (today's behaviour).
-- **D5.** Left out: each theme is one mode. No light/dark pairing.
+- **D5.** ~~Left out: each theme is one mode. No light/dark pairing.~~ Revised 2026-12-09: each client picks one theme per mode. Settings shows the mode switcher (Auto / Light / Dark) on top, then a "Light mode theme" section listing the light themes and a "Dark mode theme" section listing the dark ones. The mode switcher picks which of the two is painted, so switching modes is visible. Config: `light_theme:` and `dark_theme:` beside `appearance:` in each client's block; a legacy `theme:` fills the slot for its own mode.
 - **D6 (new). On Omarchy, follow Omarchy by default.** On a machine where Omarchy's active `colors.toml` exists, the default theme is `omarchy`. Elsewhere the default is `roadster`.
 - **D7 (new). Separate settings for the TUI and the desktop app.** Each client has its own theme and appearance, so the TUI can run, say, Tokyo Night while the desktop app follows Omarchy. See "Settings and config".
 - **Done first, before approval of the rest:** `themes-fixture-cleanup` (remove the Ristretto fixture, add `THIRD_PARTY_NOTICES.md`).
