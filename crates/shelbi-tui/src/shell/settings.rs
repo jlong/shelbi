@@ -1969,7 +1969,7 @@ impl SettingsShell {
         match action.does {
             Does::Run(effect) => SettingsAction::Run(effect),
             Does::Reload => SettingsAction::Reload,
-            Does::Mode => write(self.form.step_mode(1)),
+            Does::Mode => write(self.form.step_mode(1, &crate::theme::environment())),
             Does::Theme(mode) => {
                 self.open_theme_list_on(Some(mode));
                 SettingsAction::Stay
@@ -2232,7 +2232,7 @@ impl SettingsShell {
                 } else if down {
                     self.action = (self.action + 1).min(n.saturating_sub(1));
                 } else if sideways && on == Some(&Does::Mode) {
-                    return write(self.form.step_mode(step));
+                    return write(self.form.step_mode(step, &crate::theme::environment()));
                 } else if sideways && on == Some(&Does::AppIcon) {
                     return write(self.form.step_app_icon(step));
                 } else if sideways && matches!(on, Some(Does::Awareness(_))) {
@@ -2492,7 +2492,7 @@ impl SettingsShell {
                         if let Some(i) = self.actions().iter().position(|a| a.does == Does::Mode) {
                             self.action = i;
                         }
-                        write(self.form.choose_mode(mode))
+                        write(self.form.choose_mode(mode, &crate::theme::environment()))
                     }
                     Some(Hit::AppIcon(icon)) => {
                         if let Some(i) = self.actions().iter().position(|a| a.does == Does::AppIcon) {
@@ -3146,7 +3146,7 @@ fn appearance_rows(
         rows.push(Row::text(textbox::label("Mode", focus == Some(i), false, width)));
         let offered = modes(env.omarchy.is_some());
         let labels: Vec<&str> = offered.iter().map(|m| mode_label(*m)).collect();
-        let chosen = offered.iter().position(|m| *m == form.mode()).unwrap_or(0);
+        let chosen = offered.iter().position(|m| *m == form.mode(&env)).unwrap_or(0);
         let (lines, spots) = button::segmented(&labels, chosen, focus == Some(i), width);
         let targets: Vec<(u16, u16, Hit)> =
             spots.iter().zip(offered).map(|(&(x, w), mode)| (x, w, Hit::Mode(*mode))).collect();
@@ -3155,7 +3155,7 @@ fn appearance_rows(
         }
         let follows = crate::theme::omarchy_active()
             .map(|a| theme_gallery::omarchy_theme_name(&a.name))
-            .filter(|n| !n.is_empty() && form.mode() == ThemePreference::Omarchy);
+            .filter(|n| !n.is_empty() && form.mode(&env) == ThemePreference::Omarchy);
         let note = match follows {
             Some(name) => format!("Following Omarchy's theme: {name}."),
             None => "Auto is dark here: a terminal doesn't report its appearance.".to_string(),
@@ -4590,7 +4590,7 @@ mod tests {
             Some(ClientTheme::roadster(ThemePreference::Dark)),
             "what the file holds is painted again"
         );
-        assert_eq!(s.form().mode(), ThemePreference::Dark);
+        assert_eq!(s.form().mode(&crate::theme::environment()), ThemePreference::Dark);
         let text = screen(&mut s, 100, 30);
         assert!(text.contains("read-only file system"), "{text}");
         // Enter on a theme field opens the list on its section.

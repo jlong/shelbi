@@ -3041,15 +3041,19 @@ zen:
         use shelbi_app::theme::{resolve_config, Environment, ThemeClient};
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let home = fresh_home();
-        let guard = EnvGuard::new(&["SHELBI_HOME", "SHELBI_HUB_SOCK"]);
+        let guard = EnvGuard::new(&["SHELBI_HOME", "SHELBI_HUB_SOCK", "XDG_STATE_HOME"]);
         guard.set("SHELBI_HOME", &home);
         guard.remove("SHELBI_HUB_SOCK");
+        // Off Omarchy whatever machine runs the test: Omarchy's state
+        // (`$XDG_STATE_HOME/omarchy/current`) isn't under this empty dir.
+        let state = home.join("xdg-state");
+        std::fs::create_dir_all(&state).unwrap();
+        guard.set("XDG_STATE_HOME", &state);
 
         let path = home.join("config.yaml");
         for (old, mode, appearance) in [
             ("dark", "dark", Some(shelbi_state::ThemePreference::Dark)),
             ("light", "light", Some(shelbi_state::ThemePreference::Light)),
-            // Off Omarchy (this machine, in a test).
             ("auto", "auto", Some(shelbi_state::ThemePreference::Auto)),
         ] {
             let text = format!("# mine\neditor: hx\ntheme: {old}\ndesktop:\n  contrast: 40\n");
