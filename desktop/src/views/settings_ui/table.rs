@@ -792,8 +792,9 @@ pub struct RowDrag {
     name: SharedString,
 }
 
-/// The row that follows the pointer.
-struct RowGhost(SharedString);
+/// The row that follows the pointer (a reorderable list outside a table,
+/// Settings ▸ Navigation's, draws the same one).
+pub struct RowGhost(pub SharedString);
 
 impl Render for RowGhost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

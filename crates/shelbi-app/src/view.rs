@@ -507,10 +507,17 @@ pub fn nav_item(view: NavView) -> NavItem {
 /// The Jobs & Reminders nav row's label.
 pub const JOBS_REMINDERS_LABEL: &str = "Jobs & Reminders";
 
-/// The nav rows for `views`, in the nav's fixed order whatever order they
-/// come in (Settings ▸ Navigation picks them; [`NavView::ALL`] orders them).
+/// The nav rows for `views`, in the order they come in (Settings ▸
+/// Navigation picks and orders them: [`shelbi_core::NavConfig::shown`]),
+/// each once.
 pub fn nav_items(views: &[NavView]) -> Vec<NavItem> {
-    NavView::ordered(views.iter().copied()).into_iter().map(nav_item).collect()
+    let mut seen = Vec::with_capacity(views.len());
+    for v in views {
+        if !seen.contains(v) {
+            seen.push(*v);
+        }
+    }
+    seen.into_iter().map(nav_item).collect()
 }
 
 /// The nav a project with no `nav:` setting shows: the orchestrator chat,
@@ -2236,10 +2243,16 @@ mod tests {
         let labels = |items: Vec<NavItem>| items.into_iter().map(|n| n.label).collect::<Vec<_>>();
         assert_eq!(labels(default_nav_items()), ["Orchestrator", "Issues", "Changelog"]);
         assert_eq!(SidebarModel::skeleton("demo").nav, default_nav_items());
-        // The fixed order, whatever order the views come in.
+        // The order they come in (the saved one), each once.
         assert_eq!(
-            labels(nav_items(&[NavView::Changelog, NavView::Docs, NavView::JobsReminders, NavView::Orchestrator])),
-            ["Orchestrator", "Jobs & Reminders", "Documentation", "Changelog"]
+            labels(nav_items(&[
+                NavView::Changelog,
+                NavView::Docs,
+                NavView::JobsReminders,
+                NavView::Orchestrator,
+                NavView::Docs
+            ])),
+            ["Changelog", "Documentation", "Jobs & Reminders", "Orchestrator"]
         );
         assert_eq!(nav_items(&[]), Vec::<NavItem>::new());
     }

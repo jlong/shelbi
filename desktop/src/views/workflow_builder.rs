@@ -1757,7 +1757,7 @@ fn list_menu(list: ActionList, slot: usize) -> Menu {
 /// [`style::focus_shadow`] draws it (the 1px ring under a 4px glow) but in
 /// borders: a shadow shows through the inspector's translucent fill as a
 /// solid block.
-fn focus_ring(size: f32, radius: f32, theme: &Theme) -> [Div; 2] {
+pub(super) fn focus_ring(size: f32, radius: f32, theme: &Theme) -> [Div; 2] {
     let around = |out: f32, width: f32, color: Hsla| {
         div()
             .absolute()
