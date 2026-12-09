@@ -29,7 +29,7 @@ use shelbi_state::{AppIcon, EditorSource, ThemeClient, ThemePreference, ToolChoi
 
 pub use crate::theme::resolve::mode_label;
 use crate::theme::resolve::{modes, UnknownTheme};
-use crate::theme::{omarchy, ClientTheme};
+use crate::theme::{ClientTheme, Environment};
 
 /// Where the last save of a page's settings stands.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -504,9 +504,10 @@ impl GeneralForm {
     }
 
     /// The mode the theme control shows (Auto / Light / Dark, or Omarchy):
-    /// the one being saved, else the file's, else the machine's default.
-    pub fn mode(&self) -> ThemePreference {
-        self.client_theme().mode_or_default(omarchy::is_present())
+    /// the one being saved, else the file's, else the default on a machine
+    /// like `env`.
+    pub fn mode(&self, env: &Environment) -> ThemePreference {
+        self.client_theme().mode_or_default(env.omarchy.is_some())
     }
 
     /// The TUI's theme setting the page shows: the one being saved, else
@@ -676,8 +677,8 @@ impl GeneralForm {
 
     /// Pick a mode, each mode's theme kept: the change to write, or `None`
     /// when it is already the one shown or the form can't save.
-    pub fn choose_mode(&mut self, mode: ThemePreference) -> Option<Change> {
-        if !self.editable() || self.mode() == mode {
+    pub fn choose_mode(&mut self, mode: ThemePreference, env: &Environment) -> Option<Change> {
+        if !self.editable() || self.mode(env) == mode {
             return None;
         }
         self.begin(Change::Theme(self.client_theme().with_mode(mode)))
@@ -696,11 +697,11 @@ impl GeneralForm {
 
     /// The mode `steps` places from the shown one, wrapping (a segmented
     /// control's ←/→), Omarchy among them where it runs.
-    pub fn step_mode(&mut self, steps: isize) -> Option<Change> {
-        let modes = modes(omarchy::is_present());
-        let at = modes.iter().position(|t| *t == self.mode()).unwrap_or(0) as isize;
+    pub fn step_mode(&mut self, steps: isize, env: &Environment) -> Option<Change> {
+        let modes = modes(env.omarchy.is_some());
+        let at = modes.iter().position(|t| *t == self.mode(env)).unwrap_or(0) as isize;
         let next = modes[(at + steps).rem_euclid(modes.len() as isize) as usize];
-        self.choose_mode(next)
+        self.choose_mode(next, env)
     }
 
     /// Pick an app icon: the change to write, or `None` when it is already
@@ -835,6 +836,9 @@ impl GeneralForm {
 mod tests {
     use super::*;
 
+    /// A machine without Omarchy, so the default theme is Roadster.
+    const OFF_OMARCHY: Environment = Environment { omarchy: None, system_is_dark: None };
+
     fn loaded(theme: ThemePreference, editor: Option<&str>, env: Option<&str>) -> GeneralForm {
         let mut f = GeneralForm::default();
         f.load(
@@ -860,24 +864,46 @@ mod tests {
     #[test]
     fn a_mode_shows_pending_then_saved_and_a_failure_goes_back() {
         let mut f = loaded(ThemePreference::Auto, None, None);
-        assert_eq!(f.choose_mode(ThemePreference::Auto), None, "already the file's");
-        assert_eq!(f.choose_mode(ThemePreference::Light), Some(Change::Theme(ClientTheme::roadster(ThemePreference::Light))));
-        assert_eq!((f.mode(), f.status()), (ThemePreference::Light, &SaveStatus::Saving));
-        assert_eq!(f.step_mode(1), None, "one save at a time");
+        assert_eq!(f.choose_mode(ThemePreference::Auto, &OFF_OMARCHY), None, "already the file's");
+        assert_eq!(f.choose_mode(ThemePreference::Light, &OFF_OMARCHY), Some(Change::Theme(ClientTheme::roadster(ThemePreference::Light))));
+        assert_eq!((f.mode(&OFF_OMARCHY), f.status()), (ThemePreference::Light, &SaveStatus::Saving));
+        assert_eq!(f.step_mode(1, &OFF_OMARCHY), None, "one save at a time");
         assert_eq!(
             f.saved_result(Ok(written(ThemePreference::Light, None))),
             Some(ClientTheme::roadster(ThemePreference::Light))
         );
-        assert_eq!((f.mode(), f.status()), (ThemePreference::Light, &SaveStatus::Saved));
+        assert_eq!((f.mode(&OFF_OMARCHY), f.status()), (ThemePreference::Light, &SaveStatus::Saved));
 
-        assert!(f.step_mode(1).is_some(), "Light steps to Dark");
-        assert_eq!(f.mode(), ThemePreference::Dark);
+        assert!(f.step_mode(1, &OFF_OMARCHY).is_some(), "Light steps to Dark");
+        assert_eq!(f.mode(&OFF_OMARCHY), ThemePreference::Dark);
         assert_eq!(f.saved_result(Err("disk full".into())), None);
-        assert_eq!(f.mode(), ThemePreference::Light, "a failed save doesn't look saved");
+        assert_eq!(f.mode(&OFF_OMARCHY), ThemePreference::Light, "a failed save doesn't look saved");
         assert_eq!(f.status(), &SaveStatus::Failed("disk full".into()));
-        f.choose_mode(ThemePreference::Dark);
+        f.choose_mode(ThemePreference::Dark, &OFF_OMARCHY);
         f.saved_result(Ok(written(ThemePreference::Dark, None)));
-        assert_eq!(f.step_mode(1), Some(Change::Theme(ClientTheme::roadster(ThemePreference::Auto))), "Dark wraps to Auto off Omarchy");
+        assert_eq!(f.step_mode(1, &OFF_OMARCHY), Some(Change::Theme(ClientTheme::roadster(ThemePreference::Auto))), "Dark wraps to Auto off Omarchy");
+    }
+
+    /// The default mode and the modes stepped through come from the
+    /// environment passed in, never from the machine the test runs on.
+    #[test]
+    fn the_default_mode_and_the_steps_follow_the_environment() {
+        let on_omarchy = Environment {
+            omarchy: crate::theme::catalog::palette("nord").map(|p| p.colors()),
+            system_is_dark: None,
+        };
+        let mut f = GeneralForm::default();
+        f.load(Ok(Preferences::default()), None);
+        assert_eq!(f.mode(&OFF_OMARCHY), ThemePreference::Auto);
+        assert_eq!(f.mode(&on_omarchy), ThemePreference::Omarchy);
+        assert_eq!(f.choose_mode(ThemePreference::Omarchy, &on_omarchy), None, "already the default there");
+        // Dark steps to Omarchy where it runs, and wraps to Auto elsewhere.
+        f.choose_mode(ThemePreference::Dark, &OFF_OMARCHY);
+        f.saved_result(Ok(written(ThemePreference::Dark, None)));
+        assert_eq!(f.clone().step_mode(1, &OFF_OMARCHY), Some(Change::Theme(ClientTheme::roadster(ThemePreference::Auto))));
+        assert_eq!(f.mode(&on_omarchy), ThemePreference::Dark);
+        let next = f.step_mode(1, &on_omarchy).expect("a change");
+        assert_eq!(f.mode(&on_omarchy), ThemePreference::Omarchy, "{next:?}");
     }
 
     /// Switching the mode keeps each mode's theme: only the mode moves.
@@ -889,7 +915,7 @@ mod tests {
             .with_slot(crate::theme::Appearance::Light, pal("white"))
             .with_slot(crate::theme::Appearance::Dark, pal("nord"));
         f.load(Ok(Preferences { theme: themes, ..Preferences::default() }), None);
-        assert_eq!(f.choose_mode(ThemePreference::Dark), Some(Change::Theme(themes.with_mode(ThemePreference::Dark))));
+        assert_eq!(f.choose_mode(ThemePreference::Dark, &OFF_OMARCHY), Some(Change::Theme(themes.with_mode(ThemePreference::Dark))));
         let mut cfg = UserConfig::default();
         Change::Theme(themes.with_mode(ThemePreference::Dark)).apply(&mut cfg);
         assert_eq!(
@@ -936,14 +962,14 @@ mod tests {
         assert!(!f.editable(), "not read yet");
         f.load(Err("bad indent".into()), None);
         assert_eq!(f.unreadable(), Some("bad indent"));
-        assert_eq!(f.choose_mode(ThemePreference::Light), None);
+        assert_eq!(f.choose_mode(ThemePreference::Light, &OFF_OMARCHY), None);
         assert!(!f.begin_edit());
 
         let mut f = loaded(ThemePreference::Auto, None, None);
-        f.choose_mode(ThemePreference::Dark);
+        f.choose_mode(ThemePreference::Dark, &OFF_OMARCHY);
         // A read that started before the write lands after it: ignored.
         f.load(Ok(Preferences::default()), None);
-        assert_eq!(f.mode(), ThemePreference::Dark);
+        assert_eq!(f.mode(&OFF_OMARCHY), ThemePreference::Dark);
         f.saved_result(Ok(written(ThemePreference::Dark, None)));
         // An external edit read later is taken.
         f.load(
@@ -954,7 +980,7 @@ mod tests {
             }),
             None,
         );
-        assert_eq!((f.mode(), f.editor()), (ThemePreference::Light, Some("zed")));
+        assert_eq!((f.mode(&OFF_OMARCHY), f.editor()), (ThemePreference::Light, Some("zed")));
     }
 
     /// A theme kept from the list saves it in its mode's slot and keeps

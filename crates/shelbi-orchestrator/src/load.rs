@@ -486,6 +486,13 @@ fn review_slot_busy_with_other(
 /// the booted Review agent are identical, and a concurrent manual Enter can't
 /// interleave to double-load a slot.
 pub fn autoload_review_queue(project_name: &str) -> Result<Vec<AutoLoadedReview>> {
+    autoload_review_queue_at(project_name, chrono::Utc::now().timestamp())
+}
+
+/// [`autoload_review_queue`] at `now_secs` (unix seconds), the clock the
+/// failure backoff is judged and recorded against. Tests pass a fixed one so
+/// a slow dispatch can't carry a tick past the backoff window.
+fn autoload_review_queue_at(project_name: &str, now_secs: i64) -> Result<Vec<AutoLoadedReview>> {
     shelbi_state::ensure_daemon_matches_for_mutation()?;
     // One lock across the whole batch: the free slots computed below stay valid
     // for the duration because no other claim (manual or a second tick) can
@@ -552,7 +559,6 @@ pub fn autoload_review_queue(project_name: &str) -> Result<Vec<AutoLoadedReview>
     // once for the whole batch; the planner drops any pair still inside its
     // backoff or already given up.
     let failures = shelbi_state::review_load_failures(project_name)?;
-    let now_secs = chrono::Utc::now().timestamp();
     let plan = plan_review_autoload(&eligible, &project, &free, &parked, &failures, now_secs);
     if plan.is_empty() {
         return Ok(Vec::new());
@@ -2230,9 +2236,14 @@ mod tests {
         // durable-failure shape the fix targets.
         shelbi_state::save_task("demo", &review_task("t-doomed", "alpha"), "body").unwrap();
 
+        // Both ticks run on an injected clock, so the second lands inside the
+        // backoff however long the failing dispatch took (on a loaded machine
+        // it can take longer than `BASE_BACKOFF` to fail).
+        let now = chrono::Utc::now().timestamp();
+
         // First tick: the pair is attempted and fails, so a failure record is
         // written. No success is ever reported.
-        let loaded = autoload_review_queue("demo").unwrap();
+        let loaded = autoload_review_queue_at("demo", now).unwrap();
         assert!(loaded.is_empty());
         let after_first = shelbi_state::review_load_failures("demo").unwrap();
         let rec = after_first
@@ -2245,7 +2256,7 @@ mod tests {
         // Second tick within the backoff window: the planner suppresses the
         // pair, so it is NOT re-attempted and the counter does not climb — the
         // identical retry the bug emitted every tick is gone.
-        let loaded = autoload_review_queue("demo").unwrap();
+        let loaded = autoload_review_queue_at("demo", now + 1).unwrap();
         assert!(loaded.is_empty());
         let after_second = shelbi_state::review_load_failures("demo").unwrap();
         assert_eq!(

@@ -640,9 +640,9 @@ pub(crate) struct OmarchyFollow {
 
 impl OmarchyFollow {
     /// Watch this machine's Omarchy state (nothing off Omarchy's platforms,
-    /// or in a test).
+    /// or in a test, which never sees the machine's Omarchy theme).
     pub(crate) fn new() -> OmarchyFollow {
-        OmarchyFollow::watching(omarchy::state_dir())
+        OmarchyFollow::watching(if cfg!(test) { None } else { omarchy::state_dir() })
     }
 
     /// Watch `dir` (`~/.local/state/omarchy/current`), or nothing.

@@ -327,9 +327,12 @@ fn a_signalled_session_records_the_signal_and_its_sender() {
     let host_pid = session_pid(&session);
 
     // A sender that stays alive past the signal, so its command is resolvable.
+    // The trailing `exit 0` keeps the shell itself the sender on every
+    // `/bin/sh`: bash (Arch's `/bin/sh`) execs the last command of `sh -c`,
+    // which would turn the sender into `sleep 5`.
     let mut sender = Command::new("/bin/sh")
         .arg("-c")
-        .arg(format!("kill -TERM {host_pid}; sleep 5"))
+        .arg(format!("kill -TERM {host_pid}; sleep 5; exit 0"))
         .spawn()
         .unwrap();
     let sender_pid = sender.id() as i64;
@@ -353,7 +356,7 @@ fn a_signalled_session_records_the_signal_and_its_sender() {
         "{reason}"
     );
     assert!(
-        rec["sender"].as_str().is_some_and(|s| s.contains("sh")),
+        rec["sender"].as_str().is_some_and(|s| s.starts_with("/bin/sh")),
         "sender command not resolved: {rec}"
     );
 }

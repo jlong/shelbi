@@ -13246,7 +13246,7 @@ mod tests {
         st.show(RowTarget::Session(SessionRef::Orchestrator));
         on_appearance_page(&mut st);
         pick_theme(&mut st, KeyCode::Left);
-        assert_eq!(st.settings.form().mode(), ThemePreference::Auto);
+        assert_eq!(st.settings.form().mode(&crate::theme::environment()), ThemePreference::Auto);
         assert_eq!(crate::theme::appearance(), Appearance::Dark, "Auto is dark in the TUI");
         crate::theme::uninstall_for_test();
     }
@@ -13260,7 +13260,7 @@ mod tests {
         press(&mut st, KeyCode::Left);
         settle_until(&mut st, "the failed write lands", |st| !st.settings.form().saving());
         assert_eq!(crate::theme::appearance(), Appearance::Dark, "nothing applied");
-        assert_eq!(st.settings.form().mode(), ThemePreference::Auto, "the control went back");
+        assert_eq!(st.settings.form().mode(&crate::theme::environment()), ThemePreference::Auto, "the control went back");
         let store = st.settings_store.lock().unwrap();
         assert!(store.config.as_ref().unwrap().theme_keys(shelbi_state::ThemeClient::Tui).is_empty());
         assert_eq!(store.writes, 0);
@@ -13294,7 +13294,7 @@ mod tests {
         // reads it again (the run loop's `load_settings(true)`).
         st.settings_store.lock().unwrap().config.as_mut().unwrap().tui.appearance = Some(ThemePreference::Dark);
         st.load_settings(true);
-        settle_until(&mut st, "the read after the editor lands", |st| st.settings.form().mode() == ThemePreference::Dark);
+        settle_until(&mut st, "the read after the editor lands", |st| st.settings.form().mode(&crate::theme::environment()) == ThemePreference::Dark);
         assert_eq!(crate::theme::appearance(), Appearance::Dark);
 
         // A file that doesn't read: the controls go, the file stays as it was.
