@@ -1,6 +1,5 @@
 //! Settings ▸ General (`Plans/desktop-settings-redesign.md`, "General
-//! (Global)"): Display (Contrast, the window's translucency), Tools
-//! (Editor, Diff tool, Shelbi CLI) and Notifications, on the
+//! (Global)"): Tools (Editor, Diff tool, Shelbi CLI) and Notifications, on the
 //! Settings scaffold ([`crate::views::settings_ui`]). The state these rows
 //! edit, and its saves, belong to the settings view ([`super`]); this draws
 //! the page.
@@ -9,13 +8,12 @@
 //!  Global                                                ✓ Saved   ⋯
 //!  General
 //!
-//!  Display          Contrast · Window transparency · Background blur
 //!  Tools            Editor · Diff tool · Shelbi CLI, the PATH callout
 //!  Notifications    three switches
 //! ```
 //!
-//! The theme and the App icon are on Settings ▸ Appearance
-//! (`settings_appearance.rs`).
+//! Display (Contrast, the windows' translucency), the theme and the App
+//! icon are on Settings ▸ Appearance (`settings_appearance.rs`).
 
 use std::path::PathBuf;
 
@@ -27,7 +25,6 @@ use super::{SettingsView, Switch};
 use crate::elements::controls;
 use crate::elements::placed::placed;
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
-use crate::theme::window::WindowLook;
 use crate::theme::Theme;
 use crate::views::settings_ui::{self as ui, CalloutTone};
 use crate::views::tool_select;
@@ -35,13 +32,6 @@ use crate::views::tool_select;
 /// The page's id: its scroll, and the prefix of its parts' selectors
 /// (`settings-general-column`, `settings-general-title`, ...).
 pub const PAGE_ID: &str = "settings-general";
-
-/// Contrast's description.
-const CONTRAST_DESCRIPTION: &str = "Pushes text and backgrounds apart. Terminals keep their own colors.";
-
-/// Window transparency's description where the app can't set the blur (a
-/// Linux compositor other than Hyprland blurs by its own rules).
-const COMPOSITOR_BLURS: &str = "Your compositor blurs what shows through.";
 
 /// Shelbi CLI's description.
 pub const CLI_DESCRIPTION: &str = "Found on your login PATH unless you choose one. Takes effect on next launch.";
@@ -67,17 +57,6 @@ pub fn tool_description(setting: ToolSetting) -> &'static str {
     match setting {
         ToolSetting::Editor => "Opens files from Edit in…. Terminal editors open in a pane.",
         ToolSetting::DiffTool => "Used by View Diff. A project's own diff command comes first.",
-    }
-}
-
-/// Background blur's description: what the slider does here, `None` where
-/// the label and the readout say it (macOS), and `None` while Hyprland's
-/// blur is off (the callout under the card says why instead).
-pub fn blur_help(look: WindowLook) -> Option<&'static str> {
-    if look.compositor_blur_off {
-        None
-    } else {
-        crate::platform::blur::blur_help()
     }
 }
 
@@ -156,8 +135,7 @@ impl SettingsView {
             Some(callout) => page.callout(callout),
             None => page,
         };
-        page.child(self.render_display(unread, &theme, cx))
-            .child(self.render_tools(unread, &theme, window, cx))
+        page.child(self.render_tools(unread, &theme, window, cx))
             .child(self.render_notifications(unread, &theme, window, cx))
             .into_any_element()
     }
@@ -223,64 +201,6 @@ impl SettingsView {
             deferred(menu).with_priority(1)
         });
         div().child(button).children(menu)
-    }
-
-    /// Display: Contrast, Window transparency and Background blur (where
-    /// the app sets it), and a callout under the card while the windows are
-    /// held opaque or Hyprland's blur is off.
-    fn render_display(&self, unread: bool, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let look = WindowLook::current(cx);
-        // Reduce Transparency (or a desktop that can't be translucent)
-        // holds the windows opaque: the sliders are disabled, and one
-        // callout under the card says why in place of their descriptions.
-        let reduced = look.reduce_transparency;
-        let adjustable = crate::platform::blur::radius_adjustable();
-        let blur_off = look.compositor_blur_off;
-        let opacity = ui::row_inline("settings-general-opacity", "Window transparency", theme)
-            .control(self.opacity_slider.clone())
-            .disabled(unread);
-        let opacity = match (reduced, adjustable) {
-            (false, false) => opacity.description(COMPOSITOR_BLURS),
-            _ => opacity,
-        };
-        let blur = adjustable.then(|| {
-            let row = ui::row_inline("settings-general-blur", "Background blur", theme)
-                .control(self.blur_slider.clone())
-                .disabled(unread);
-            match blur_help(look).filter(|_| !reduced) {
-                Some(help) => row.description(help),
-                None => row,
-            }
-        });
-        let card = ui::card("settings-general-appearance-card", theme)
-            .child(
-                ui::row_inline("settings-general-contrast", "Contrast", theme)
-                    .description(CONTRAST_DESCRIPTION)
-                    .control(self.contrast_slider.clone())
-                    .disabled(unread),
-            )
-            .child(opacity)
-            .children(blur);
-        let (note, note_detail, note_selector) = if reduced {
-            let (message, detail) = crate::platform::blur::opaque_note();
-            (Some(message), detail, "settings-reduce-transparency")
-        } else if adjustable && blur_off {
-            let (message, detail) = crate::platform::blur::BLUR_OFF_NOTE;
-            (Some(message), Some(detail), "settings-blur-off")
-        } else {
-            (None, None, "")
-        };
-        let note = note.map(|message| {
-            let callout = ui::callout(note_selector, CalloutTone::Warning, message, theme);
-            match note_detail {
-                Some(detail) => callout.detail(detail),
-                None => callout,
-            }
-        });
-        ui::section("settings-general-appearance", theme)
-            .title("Display")
-            .child(card)
-            .children(note)
     }
 
     /// Tools: Editor, Diff tool and Shelbi CLI, and the callout under the

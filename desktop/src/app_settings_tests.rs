@@ -93,8 +93,8 @@ impl Settings {
     }
 
     /// Scroll Settings' page until `selector` sits inside it, as a user
-    /// would before reaching for it (General's rows under the Theme
-    /// gallery start below a test window's fold).
+    /// would before reaching for it (Appearance's galleries under Display
+    /// start below a test window's fold).
     fn reveal(&mut self, selector: &'static str) {
         let (Some(target), Some(view)) = (self.bounds(selector), self.bounds("settings")) else {
             return;
@@ -183,14 +183,16 @@ fn each_page_shows_its_controls(cx: &mut TestAppContext) {
     let mut s = Settings::open(cx);
     s.open_settings();
     assert!(s.drawn("settings-cli-path") && s.drawn("settings-cli-browse"));
-    assert!(s.drawn("settings-notify-A task is ready for review") && s.drawn("settings-contrast"));
+    assert!(s.drawn("settings-notify-A task is ready for review"));
     assert!(!s.drawn("settings-font-size") && !s.drawn("settings-open-keys"));
-    // The theme and the App icon are Appearance's.
+    // Display, the theme and the App icon are Appearance's.
+    assert!(!s.drawn("settings-contrast"));
     assert!(!s.drawn("settings-theme-Auto") && !s.drawn("settings-theme-gallery") && !s.drawn("settings-app-icon-retro"));
     s.key(&crate::keys::test_keys::row_spec("ctrl-2"));
     assert!(s.drawn("settings-page-appearance"));
+    assert!(s.drawn("settings-contrast") && s.drawn("settings-window-opacity"));
     assert!(s.drawn("settings-theme-Auto") && s.drawn("settings-theme-gallery") && s.drawn("settings-app-icon-retro"));
-    assert!(!s.drawn("settings-cli-path") && !s.drawn("settings-contrast"));
+    assert!(!s.drawn("settings-cli-path"));
 
     s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
     // Open keys.yaml is the header's ⋯ menu's.
@@ -1234,6 +1236,26 @@ fn window_applied(s: &mut Settings) -> crate::theme::window::Translucency {
     s.h.cx.update(|window, _| crate::theme::window::applied(window.window_handle().window_id()))
 }
 
+/// Display (Contrast, Window transparency, Background blur) heads
+/// Appearance, above Theme; General no longer draws it.
+#[gpui::test]
+fn display_heads_appearance_and_general_has_none_of_it(cx: &mut TestAppContext) {
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    general_page(&mut s, shelbi_state::UserConfig::default());
+    for selector in ["settings-appearance-display", "settings-contrast", "settings-window-opacity", "settings-window-blur"]
+    {
+        assert!(!s.drawn(selector), "{selector} isn't on General");
+    }
+    appearance_page(&mut s, shelbi_state::UserConfig::default());
+    let top = |s: &mut Settings, selector| s.bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn")).top();
+    let display = s.bounds("settings-appearance-display").expect("Display is drawn");
+    assert!(display.bottom() <= top(&mut s, "settings-appearance-theme"), "Display sits above Theme");
+    let rows = ["settings-appearance-contrast", "settings-appearance-opacity", "settings-appearance-blur"]
+        .map(|selector| top(&mut s, selector));
+    assert!(rows[0] < rows[1] && rows[1] < rows[2], "Contrast, Window transparency, Background blur: {rows:?}");
+}
+
 #[gpui::test]
 fn the_sliders_apply_to_the_window_as_they_move_and_save(cx: &mut TestAppContext) {
     use crate::theme::window::Translucency;
@@ -1244,7 +1266,7 @@ fn the_sliders_apply_to_the_window_as_they_move_and_save(cx: &mut TestAppContext
     assert_eq!(theme_opacity(&mut s), 1.0);
     let mut cfg = shelbi_state::UserConfig::default();
     (cfg.desktop.window_opacity, cfg.desktop.window_blur) = (Some(85), Some(20));
-    let view = general_page(&mut s, cfg);
+    let view = appearance_page(&mut s, cfg);
     for selector in ["settings-window-opacity", "settings-window-blur"] {
         assert!(s.drawn(selector), "{selector}");
     }
@@ -1291,7 +1313,6 @@ fn the_sliders_apply_to_the_window_as_they_move_and_save(cx: &mut TestAppContext
     // A theme switch keeps the window's opacity.
     s.click("settings-window-opacity");
     s.key("home");
-    s.key(&crate::keys::test_keys::row_spec("ctrl-2"));
     s.click("settings-theme-Light");
     assert_eq!(theme_opacity(&mut s), 0.3);
     assert!(!s.read(|_, cx| cx.global::<Theme>().is_dark()));
@@ -1309,7 +1330,7 @@ fn the_contrast_slider_restyles_the_windows_as_it_moves_and_saves(cx: &mut TestA
     let standard = s.read(|_, cx| *cx.global::<Theme>());
     let mut cfg = shelbi_state::UserConfig::default();
     (cfg.desktop.contrast, cfg.desktop.window_opacity) = (Some(40), Some(90));
-    let view = general_page(&mut s, cfg);
+    let view = appearance_page(&mut s, cfg);
     assert!(s.drawn("settings-contrast"));
     let slider = s.read(|_, cx| view.read(cx).contrast_slider());
     let value = |s: &mut Settings| s.read(|_, cx| slider.read(cx).value());
@@ -1336,10 +1357,8 @@ fn the_contrast_slider_restyles_the_windows_as_it_moves_and_saves(cx: &mut TestA
     s.key("end");
     assert_eq!((theme_contrast(&mut s), saved(&mut s)), (100, Some(100)));
     // A theme switch keeps the contrast.
-    s.key(&crate::keys::test_keys::row_spec("ctrl-2"));
     s.click("settings-theme-Light");
     assert_eq!(theme_contrast(&mut s), 100);
-    s.key(&crate::keys::test_keys::row_spec("ctrl-1"));
     s.click("settings-contrast");
     s.key("home");
     assert_eq!((theme_contrast(&mut s), saved(&mut s)), (0, None), "0 isn't written");
@@ -1355,14 +1374,14 @@ fn a_sliders_track_sits_right_in_its_row_and_the_thumb_overhangs_at_the_ends(cx:
     use crate::elements::controls::THUMB;
     let mut s = Settings::open(cx);
     s.open_settings();
-    let view = general_page(&mut s, shelbi_state::UserConfig::default());
+    let view = appearance_page(&mut s, shelbi_state::UserConfig::default());
     let slider = s.read(|_, cx| view.read(cx).contrast_slider());
     let value = |s: &mut Settings| s.read(|_, cx| slider.read(cx).value());
     let saved = |s: &mut Settings| s.read(|_, cx| view.read(cx).saved().desktop.contrast);
     // The control sits right in its row: a 200pt track, then 12 and the
     // 48pt readout, 16 in from the row's edge. The other sliders line up.
-    s.reveal("settings-general-contrast");
-    let row = s.bounds("settings-general-contrast").expect("the row is drawn");
+    s.reveal("settings-appearance-contrast");
+    let row = s.bounds("settings-appearance-contrast").expect("the row is drawn");
     let track = s.bounds("settings-contrast").expect("the slider is drawn");
     assert_eq!(track.size.width, px(200.0));
     assert_eq!(track.right() + px(12.0 + 48.0 + 16.0), row.right());
@@ -1494,7 +1513,7 @@ fn reduce_transparency_makes_the_window_opaque_and_disables_the_sliders(cx: &mut
     s.open_settings();
     let mut cfg = shelbi_state::UserConfig::default();
     (cfg.desktop.window_opacity, cfg.desktop.window_blur) = (Some(70), Some(10));
-    let view = general_page(&mut s, cfg);
+    let view = appearance_page(&mut s, cfg);
     assert_eq!(theme_opacity(&mut s), 0.7);
 
     s.update(|_, _, cx| translucency::set_reduce_transparency(true, cx));
@@ -1529,7 +1548,7 @@ fn hyprland_shows_the_blur_slider(cx: &mut TestAppContext) {
     s.open_settings();
     let mut cfg = shelbi_state::UserConfig::default();
     (cfg.desktop.window_opacity, cfg.desktop.window_blur) = (Some(80), Some(20));
-    let view = general_page(&mut s, cfg);
+    let view = appearance_page(&mut s, cfg);
     assert!(s.drawn("settings-window-opacity"));
     assert!(s.drawn("settings-window-blur"), "Hyprland's blur is the app's to turn off");
     assert!(!s.drawn("settings-blur-off"));
@@ -1555,7 +1574,7 @@ fn hyprland_s_global_blur_off_disables_the_blur_slider(cx: &mut TestAppContext) 
     s.open_settings();
     let mut cfg = shelbi_state::UserConfig::default();
     (cfg.desktop.window_opacity, cfg.desktop.window_blur) = (Some(80), Some(20));
-    let view = general_page(&mut s, cfg);
+    let view = appearance_page(&mut s, cfg);
     let blur = s.read(|_, cx| view.read(cx).blur_slider());
     let opacity = s.read(|_, cx| view.read(cx).opacity_slider());
 
@@ -1592,7 +1611,7 @@ fn a_compositor_blur_leaves_only_the_transparency_slider(cx: &mut TestAppContext
     s.open_settings();
     let mut cfg = shelbi_state::UserConfig::default();
     cfg.desktop.window_opacity = Some(80);
-    general_page(&mut s, cfg);
+    appearance_page(&mut s, cfg);
     assert!(s.drawn("settings-window-opacity"));
     assert!(!s.drawn("settings-window-blur"), "the compositor's radius, not ours");
     assert_eq!(theme_opacity(&mut s), 0.8, "the window is still translucent");
