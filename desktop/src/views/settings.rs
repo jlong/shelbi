@@ -113,6 +113,7 @@ use super::font_picker::{FontPicker, FontPickerEvent};
 use super::keybindings::{KeybindingsEvent, KeybindingsPage};
 use super::machine_form::{self, MachineFormEvent, MachineFormView};
 use super::machine_form_state;
+use super::navigation::{NavigationEvent, NavigationPage};
 use super::orchestrator::OrchestratorPage;
 use super::issues_settings::IssuesSettingsPage;
 use super::docs_settings::DocsSettingsPage;
@@ -373,6 +374,9 @@ pub enum SettingsEvent {
     /// `editor:` or `diff_tool:` was saved: the Workspace and Review panels'
     /// Edit in … and View Diff should follow.
     ToolsChanged,
+    /// Settings ▸ Navigation saved `nav:`: the sidebar's nav lists these
+    /// views now.
+    NavChanged(Vec<shelbi_core::NavView>),
 }
 
 /// An open machine dialog.
@@ -465,6 +469,8 @@ pub struct SettingsView {
     workspaces: Entity<WorkspacesPage>,
     /// The project's Orchestrator page.
     orchestrator: Entity<OrchestratorPage>,
+    /// The project's Navigation page.
+    navigation: Entity<NavigationPage>,
     /// The project's Properties page.
     properties: Entity<PropertiesPage>,
     /// The project's Issues page.
@@ -522,6 +528,7 @@ impl SettingsView {
         let agents = cx.new(|cx| AgentsPage::new(handle, window, cx));
         let workspaces = cx.new(|cx| WorkspacesPage::new(handle, window, cx));
         let orchestrator = cx.new(|cx| OrchestratorPage::new(handle, window, cx));
+        let navigation = cx.new(|cx| NavigationPage::new(handle, window, cx));
         let properties = cx.new(|cx| PropertiesPage::new(handle, window, cx));
         let issues = cx.new(|cx| IssuesSettingsPage::new(handle, window, cx));
         let docs = cx.new(|cx| DocsSettingsPage::new(handle, window, cx));
@@ -566,6 +573,9 @@ impl SettingsView {
                 WorkspacesEvent::Open(intent) => cx.emit(SettingsEvent::OpenPoolForm(intent.clone())),
                 WorkspacesEvent::Changed => cx.emit(SettingsEvent::PoolChanged),
                 WorkspacesEvent::Leave => cx.emit(SettingsEvent::Leave),
+            }),
+            cx.subscribe(&navigation, |_, _, event: &NavigationEvent, cx| match event {
+                NavigationEvent::Saved(views) => cx.emit(SettingsEvent::NavChanged(views.clone())),
             }),
             cx.subscribe_in(&font_size_input, window, |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
@@ -650,6 +660,7 @@ impl SettingsView {
             agent_editor: None,
             workspaces,
             orchestrator,
+            navigation,
             properties,
             issues,
             docs,
@@ -780,6 +791,12 @@ impl SettingsView {
     #[cfg(any(test, feature = "visual-check"))]
     pub(crate) fn orchestrator(&self) -> Entity<OrchestratorPage> {
         self.orchestrator.clone()
+    }
+
+    /// The Navigation page's view.
+    #[cfg(any(test, feature = "visual-check"))]
+    pub(crate) fn navigation(&self) -> Entity<NavigationPage> {
+        self.navigation.clone()
     }
 
     /// The Properties page's view.
@@ -1025,6 +1042,7 @@ impl SettingsView {
                 SettingsPage::Agents => self.agents.update(cx, |p, _| p.reload_when_drawn()),
                 SettingsPage::Workspaces => self.workspaces.update(cx, |p, _| p.reload_when_drawn()),
                 SettingsPage::Orchestrator => self.orchestrator.update(cx, |p, _| p.reload_when_drawn()),
+                SettingsPage::Navigation => self.navigation.update(cx, |p, _| p.reload_when_drawn()),
                 SettingsPage::Properties => self.properties.update(cx, |p, _| p.reload_when_drawn()),
                 SettingsPage::Issues => self.issues.update(cx, |p, _| p.reload_when_drawn()),
                 SettingsPage::Docs => self.docs.update(cx, |p, _| p.reload_when_drawn()),
@@ -2116,6 +2134,8 @@ impl Render for SettingsView {
             // On the scaffold too: its event delivery and Restart
             // orchestrator.
             SettingsPage::Orchestrator => page.p_0().overflow_hidden().child(self.orchestrator.clone()),
+            // On the scaffold too: the nav's switches.
+            SettingsPage::Navigation => page.p_0().overflow_hidden().child(self.navigation.clone()),
             // On the scaffold too: the project YAML's own settings.
             SettingsPage::Properties => page.p_0().overflow_hidden().child(self.properties.clone()),
             // Drawn above, on its own scroll.
@@ -2137,6 +2157,7 @@ impl Render for SettingsView {
                     | SettingsPage::Agents
                     | SettingsPage::Workspaces
                     | SettingsPage::Orchestrator
+                    | SettingsPage::Navigation
                     | SettingsPage::Properties
                     | SettingsPage::Issues
                     | SettingsPage::Docs
@@ -2176,6 +2197,7 @@ pub fn page_selector(page: SettingsPage) -> &'static str {
         SettingsPage::Properties => "settings-page-properties",
         SettingsPage::Issues => "settings-page-issues",
         SettingsPage::Docs => "settings-page-docs",
+        SettingsPage::Navigation => "settings-page-navigation",
     }
 }
 

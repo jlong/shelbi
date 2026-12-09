@@ -1551,3 +1551,28 @@ agent_runners:
         .unwrap();
     crate::config_write::validate(PROJECT, &plan.plan).unwrap();
 }
+
+#[test]
+fn the_nav_saves_to_the_project_yaml_in_the_fixed_order() {
+    use shelbi_core::NavView;
+    let home = Home::new();
+    let cfg = load();
+    assert_eq!(cfg.nav(), NavView::DEFAULTS.to_vec(), "unset is the defaults");
+    assert_eq!(project_nav(PROJECT), NavView::DEFAULTS.to_vec());
+
+    let saved = save(&cfg.set_nav(&[NavView::Changelog, NavView::JobsReminders, NavView::Orchestrator]));
+    assert_eq!(saved.written, vec![home.projects.join(format!("{PROJECT}.yaml"))]);
+    let yaml = home.project_yaml();
+    assert!(yaml.starts_with("## Project header.\n"), "the comments stay: {yaml}");
+    assert!(yaml.contains("nav:"), "{yaml}");
+    let want = vec![NavView::Orchestrator, NavView::JobsReminders, NavView::Changelog];
+    assert_eq!(load().nav(), want);
+    assert_eq!(project_nav(PROJECT), want);
+    crate::load_project(PROJECT).expect("the loader still takes the file");
+
+    // Every view off is a list, not the defaults.
+    save(&load().set_nav(&[]));
+    assert_eq!(load().nav(), Vec::<NavView>::new());
+    assert_eq!(project_nav(PROJECT), Vec::<NavView>::new());
+    assert!(!load().set_nav(&[]).is_dirty(), "no change, no write");
+}

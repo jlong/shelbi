@@ -4070,7 +4070,9 @@ impl ShelbiWindow {
             }
         }
         let target = match chord {
-            NavChord::View(view) => Some(SidebarTarget::View(view)),
+            // A view Settings ▸ Navigation hides keeps no chord: the palette
+            // opens it.
+            NavChord::View(view) => self.model.nav_shows(&view).then_some(SidebarTarget::View(view)),
             NavChord::Row(n) => sidebar::layout(&self.model, &BTreeSet::new())
                 .into_iter()
                 .find(|e| e.shortcut == Some(n))
@@ -4659,6 +4661,22 @@ impl ShelbiWindow {
         if let Some(feed) = &self._feed {
             feed.request();
         }
+        cx.notify();
+    }
+
+    /// Settings ▸ Navigation saved `views`: the sidebar lists them now, not
+    /// at the feed's next read (which reads the same file), and the palette
+    /// and the Go menu's chords follow.
+    fn nav_changed(&mut self, views: &[shelbi_core::NavView], cx: &mut Context<Self>) {
+        self.model.nav = shelbi_app::view::nav_items(views);
+        let entries = self.palette_entries();
+        if let Some(ActiveOverlay::Palette { palette, .. }) = &mut self.overlay {
+            palette.set_entries(entries);
+        }
+        if let Some(feed) = &self._feed {
+            feed.request();
+        }
+        self.sync_menus(cx);
         cx.notify();
     }
 
@@ -6617,6 +6635,7 @@ impl ShelbiWindow {
                     SettingsEvent::ShowPage(page) => this.show_settings_page(*page, cx),
                     SettingsEvent::OpenPoolForm(intent) => this.open_pool_form(intent.clone(), window, cx),
                     SettingsEvent::PoolChanged => this.pool_changed(cx),
+                    SettingsEvent::NavChanged(views) => this.nav_changed(views, cx),
                     SettingsEvent::ToolsChanged => this.tools_changed(cx),
                     SettingsEvent::EditorClosed => {
                         // The settings sidebar comes back on the page the

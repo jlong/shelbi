@@ -40,6 +40,8 @@
 //!   its connection's fields and agent rules, and Connect).
 //! - [`docs`]: the Documentation page's form (where the project's docs live, its
 //!   auto-sync, and the hub's sync status with Sync now / Set up docs).
+//! - [`navigation`]: the Navigation page's toggles (`nav:`): which views the
+//!   sidebar's project nav lists.
 //! - [`orchestrator`]: the Orchestrator page's event delivery radio
 //!   (`orchestrator.awareness:`) and its Restart orchestrator.
 //! - [`workspaces`] and [`workspace_form`]: the Workspaces page (the pool,
@@ -62,6 +64,7 @@ pub mod general;
 pub mod keybindings;
 pub mod machine_check;
 pub mod machine_form;
+pub mod navigation;
 pub mod orchestrator;
 pub mod properties;
 pub mod store;
@@ -109,6 +112,8 @@ pub enum SettingsPage {
     /// Where the project's docs live (the `docs:` block), its auto-sync,
     /// and the hub's sync status.
     Docs,
+    /// Which views the sidebar's project nav lists (the `nav:` key).
+    Navigation,
 }
 
 /// Whose settings a page edits.
@@ -134,6 +139,7 @@ impl SettingsPage {
             SettingsPage::Properties => "Project",
             SettingsPage::Issues => "Issues",
             SettingsPage::Docs => "Documentation",
+            SettingsPage::Navigation => "Navigation",
         }
     }
 
@@ -141,7 +147,8 @@ impl SettingsPage {
     /// the project tabs), the digit key in the TUI. Counted in the order the
     /// sidebar lists every page, as the Figma frame (2252:27532) numbers
     /// them: General 1 onward. Only nine keys exist, so a page past the
-    /// ninth (Workflows and Workspaces, since Appearance joined) has no number. Both clients
+    /// ninth (Workflows, Workspaces and Navigation, since Appearance joined)
+    /// has no number. Both clients
     /// offer every page, so the count is the same whichever client draws it.
     pub fn shortcut(self) -> Option<u8> {
         let at = pages().position(|p| p == self).expect("every page is in a section");
@@ -165,7 +172,8 @@ impl SettingsPage {
             | SettingsPage::Agents
             | SettingsPage::Orchestrator
             | SettingsPage::Issues
-            | SettingsPage::Docs => Scope::Project,
+            | SettingsPage::Docs
+            | SettingsPage::Navigation => Scope::Project,
         }
     }
 
@@ -183,6 +191,7 @@ impl SettingsPage {
             SettingsPage::Issues => 1 << 8,
             SettingsPage::Docs => 1 << 9,
             SettingsPage::Appearance => 1 << 10,
+            SettingsPage::Navigation => 1 << 11,
         }
     }
 }
@@ -225,6 +234,7 @@ pub const SECTIONS: &[Section] = &[
             SettingsPage::Docs,
             SettingsPage::Workflows,
             SettingsPage::Workspaces,
+            SettingsPage::Navigation,
         ],
     },
 ];
@@ -251,7 +261,8 @@ impl PageSet {
             | SettingsPage::Orchestrator.bit()
             | SettingsPage::Properties.bit()
             | SettingsPage::Issues.bit()
-            | SettingsPage::Docs.bit(),
+            | SettingsPage::Docs.bit()
+            | SettingsPage::Navigation.bit(),
     );
 
     /// No page.
@@ -609,7 +620,7 @@ mod tests {
     fn the_pages_are_numbered_in_order() {
         let all: Vec<_> = pages().collect();
         // Project leads the project section, then Orchestrator, Agents,
-        // Issues, Documentation, Workflows, Workspaces.
+        // Issues, Documentation, Workflows, Workspaces, Navigation.
         assert_eq!(
             all,
             [
@@ -624,12 +635,13 @@ mod tests {
                 SettingsPage::Docs,
                 SettingsPage::Workflows,
                 SettingsPage::Workspaces,
+                SettingsPage::Navigation,
             ]
         );
-        // Numbered ⌃1 to ⌃9 in that order; the tenth and eleventh have no key.
+        // Numbered ⌃1 to ⌃9 in that order; the last three have no key.
         assert_eq!(
             all.iter().map(|p| p.shortcut()).collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Some).into_iter().chain([None, None]).collect::<Vec<_>>()
+            [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Some).into_iter().chain([None, None, None]).collect::<Vec<_>>()
         );
         assert_eq!(SettingsPage::for_shortcut(2), Some(SettingsPage::Appearance), "right under General");
         assert_eq!(SettingsPage::Appearance.scope(), Scope::Global);
@@ -645,7 +657,7 @@ mod tests {
         assert_eq!(SettingsPage::for_shortcut(0), None);
         assert_eq!(
             SECTIONS.iter().map(|s| (s.header, s.pages.len())).collect::<Vec<_>>(),
-            [(Header::Title("Global"), 4), (Header::Project, 7)]
+            [(Header::Title("Global"), 4), (Header::Project, 8)]
         );
         assert_eq!(SettingsPage::Terminal.scope(), Scope::Global);
         assert_eq!(SettingsPage::Properties.scope(), Scope::Project);
@@ -654,6 +666,7 @@ mod tests {
         assert_eq!(SettingsPage::Orchestrator.scope(), Scope::Project);
         assert_eq!(SettingsPage::Issues.scope(), Scope::Project);
         assert_eq!(SettingsPage::Docs.scope(), Scope::Project);
+        assert_eq!(SettingsPage::Navigation.scope(), Scope::Project);
         for (i, a) in all.iter().enumerate() {
             for b in &all[i + 1..] {
                 if a.shortcut().is_some() {
@@ -677,7 +690,7 @@ mod tests {
         assert_eq!(tui.pages().collect::<Vec<_>>(), [SettingsPage::General]);
         assert_eq!(tui.for_shortcut(1), Some(SettingsPage::General));
         assert_eq!(tui.for_shortcut(7), None, "Agents isn't offered");
-        assert_eq!(PageSet::ALL.pages().count(), 11);
+        assert_eq!(PageSet::ALL.pages().count(), 12);
         assert_eq!(PageSet::NONE.first(), None);
         // Reversed input still walks in sidebar order.
         let set = PageSet::of(&[SettingsPage::Agents, SettingsPage::General]);
@@ -718,19 +731,19 @@ mod tests {
         assert_eq!(nav.selected(), SettingsPage::General, "stops at the top");
         nav.step(true);
         assert_eq!(nav.selected(), SettingsPage::Appearance, "right under General");
-        for _ in 0..9 {
+        for _ in 0..10 {
             nav.step(true);
         }
         assert_eq!(
             nav.selected(),
-            SettingsPage::Workspaces,
+            SettingsPage::Navigation,
             "crosses into the project section and stops at the bottom"
         );
         assert_eq!(nav.page(), SettingsPage::General, "moving doesn't open");
         assert!(nav.activate());
         assert_eq!(
             (nav.page(), nav.selected()),
-            (SettingsPage::Workspaces, SettingsPage::Workspaces)
+            (SettingsPage::Navigation, SettingsPage::Navigation)
         );
         assert!(!nav.activate(), "already shown");
         // Project leads the project section: one up from Orchestrator,

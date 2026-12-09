@@ -413,6 +413,9 @@ pub struct ViewItem {
     pub title: String,
     pub view: View,
     pub decoration: Option<Decoration>,
+    /// Whether the sidebar's nav lists it (Settings ▸ Navigation). A view
+    /// off the nav is still offered here, without its nav chord.
+    pub in_nav: bool,
 }
 
 /// A dev workspace row.
@@ -1247,18 +1250,21 @@ mod tests {
                     title: "Chat".into(),
                     view: View::Session("orch".into()),
                     decoration: None,
+                    in_nav: true,
                 },
                 ViewItem {
                     id: "view:tasks".into(),
                     title: "Issues".into(),
                     view: View::Issues,
                     decoration: None,
+                    in_nav: true,
                 },
                 ViewItem {
                     id: "view:activity".into(),
                     title: "Activity".into(),
                     view: View::Activity,
                     decoration: None,
+                    in_nav: true,
                 },
             ],
             workspaces: vec![WorkspaceItem {

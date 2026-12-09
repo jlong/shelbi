@@ -1688,6 +1688,14 @@ mod tests {
     fn model() -> SidebarModel {
         let mut m = SidebarModel::skeleton("demo");
         m.board_loading = false;
+        // Documentation on (Settings ▸ Navigation), as the nav was before
+        // the setting.
+        m.nav = shelbi_app::view::nav_items(&[
+            shelbi_core::NavView::Orchestrator,
+            shelbi_core::NavView::Issues,
+            shelbi_core::NavView::Docs,
+            shelbi_core::NavView::Changelog,
+        ]);
         m.workspaces = vec![
             ws("alpha", "hub", Some("T-1"), WorkspaceBadge::Working),
             ws("bravo", "hub", None, WorkspaceBadge::Idle),
@@ -2129,6 +2137,14 @@ mod render_tests {
     fn fixture_model() -> SidebarModel {
         let mut model = SidebarModel::skeleton("Demo");
         model.board_loading = false;
+        // Documentation on (Settings ▸ Navigation), as the nav was before
+        // the setting.
+        model.nav = shelbi_app::view::nav_items(&[
+            shelbi_core::NavView::Orchestrator,
+            shelbi_core::NavView::Issues,
+            shelbi_core::NavView::Docs,
+            shelbi_core::NavView::Changelog,
+        ]);
         model.workspaces = vec![
             ws("alpha", "hub", Some("T-1"), WorkspaceBadge::Working),
             ws("bravo", "hub", None, WorkspaceBadge::Idle),

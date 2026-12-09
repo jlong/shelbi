@@ -29,7 +29,7 @@ pub fn nav_glyph(label: &str) -> &'static str {
         "Changelog" => "🚀",
         "Activity" => "⚡",
         "Machines" => "🖥",
-        "Jobs" => "⏳",
+        "Jobs" | crate::view::JOBS_REMINDERS_LABEL => "⏳",
         "Reminders" => "⏰",
         _ => "•",
     }
@@ -87,21 +87,32 @@ pub fn command_model_from(
             title: n.label.clone(),
             view: n.view.clone(),
             decoration: nav_decoration(&n.label),
+            in_nav: true,
         })
         .collect();
-    // Activity, Machines, Jobs and Reminders are palette-only (no sidebar
-    // row); add each once.
-    for (view, title) in [
+    // Every view stays in the palette: a nav view Settings ▸ Navigation
+    // hides follows the nav's, then the palette-only Activity, Machines, Jobs
+    // and Reminders (no sidebar row); each once. A hidden Jobs & Reminders
+    // is the palette's Jobs.
+    let hidden_nav = shelbi_core::NavView::ALL
+        .into_iter()
+        .filter(|v| *v != shelbi_core::NavView::JobsReminders)
+        .map(crate::view::nav_item)
+        .map(|n| (n.view, n.label));
+    let palette_only = [
         (View::Activity, "Activity"),
         (View::Machines, "Machines"),
         (View::Jobs, crate::jobs::TITLE),
         (View::Reminders, crate::reminders::TITLE),
-    ] {
+    ]
+    .map(|(view, title)| (view, title.to_string()));
+    for (view, title) in hidden_nav.chain(palette_only) {
         if !views.iter().any(|v| v.view == view) {
             views.push(ViewItem {
                 id: format!("view:{}", view.as_view_id()),
-                title: title.to_string(),
-                decoration: nav_decoration(title),
+                in_nav: false,
+                decoration: nav_decoration(&title),
+                title,
                 view,
             });
         }
@@ -366,28 +377,31 @@ mod tests {
         let m = command_model_from("alpha", &sidebar(), false, Vec::new(), Vec::new());
         assert!(m.zen_on);
         let ids: Vec<&str> = m.views.iter().map(|v| v.id.as_str()).collect();
-        // Activity, Machines, Jobs and Reminders follow the sidebar's nav as
-        // palette-only views.
+        // The nav's hidden Documentation, then Activity, Machines, Jobs and
+        // Reminders follow the sidebar's nav as palette-only views.
         assert_eq!(
             ids,
             [
                 "view:orch",
                 "view:tasks",
                 "view:changelog",
+                "view:docs",
                 "view:activity",
                 "view:machines",
                 "view:jobs",
                 "view:reminders"
             ]
         );
-        assert_eq!(m.views[5].title, "Jobs");
-        assert_eq!(m.views[5].view, View::Jobs);
-        assert_eq!(m.views[6].title, "Reminders");
-        assert_eq!(m.views[6].view, View::Reminders);
-        assert_eq!(m.views[6].decoration.as_ref().unwrap().glyph, "⏰");
+        assert_eq!(m.views.iter().map(|v| v.in_nav).collect::<Vec<_>>(), [true, true, true, false, false, false, false, false]);
+        assert_eq!(m.views[3].title, "Documentation");
+        assert_eq!(m.views[6].title, "Jobs");
+        assert_eq!(m.views[6].view, View::Jobs);
+        assert_eq!(m.views[7].title, "Reminders");
+        assert_eq!(m.views[7].view, View::Reminders);
+        assert_eq!(m.views[7].decoration.as_ref().unwrap().glyph, "⏰");
         assert_eq!(m.views[2].decoration.as_ref().unwrap().glyph, "🚀");
-        assert_eq!(m.views[3].title, "Activity");
-        assert_eq!(m.views[3].decoration.as_ref().unwrap().glyph, "⚡");
+        assert_eq!(m.views[4].title, "Activity");
+        assert_eq!(m.views[4].decoration.as_ref().unwrap().glyph, "⚡");
         assert_eq!(m.views[0].decoration.as_ref().unwrap().glyph, "💬");
         assert_eq!(m.workspaces[0].subtitle.as_deref(), Some("T-1"));
         assert_eq!(m.reviews[0].task_id, "T-9");
@@ -424,6 +438,42 @@ mod tests {
         assert_eq!(m.views.iter().filter(|v| v.view == View::Reminders).count(), 1);
     }
 
+    /// Every view Settings ▸ Navigation can hide still opens from the
+    /// palette: with the nav empty, and with every view on (no duplicates).
+    #[test]
+    fn hidden_nav_views_stay_in_the_palette() {
+        use shelbi_core::NavView;
+        let palette_views = |nav: &[NavView]| {
+            let mut s = sidebar();
+            s.nav = crate::view::nav_items(nav);
+            command_model_from("alpha", &s, false, Vec::new(), Vec::new()).views
+        };
+        let all_views = [
+            View::Session("orch".into()),
+            View::Issues,
+            View::Jobs,
+            View::Reminders,
+            View::Docs,
+            View::Changelog,
+            View::Activity,
+            View::Machines,
+        ];
+        for nav in [&[][..], &NavView::ALL[..], &NavView::DEFAULTS[..]] {
+            let views = palette_views(nav);
+            for want in &all_views {
+                assert_eq!(views.iter().filter(|v| v.view == *want).count(), 1, "{want:?} with nav {nav:?}");
+            }
+        }
+        // Nothing on the nav: every view is palette-only, none carries a chord.
+        assert!(palette_views(&[]).iter().all(|v| !v.in_nav));
+        // Jobs & Reminders on the nav is the palette's Jobs entry, by its
+        // nav label.
+        let on = palette_views(&[NavView::JobsReminders]);
+        let jobs = on.iter().find(|v| v.view == View::Jobs).unwrap();
+        assert_eq!((jobs.title.as_str(), jobs.in_nav), ("Jobs & Reminders", true));
+        assert_eq!(jobs.decoration.as_ref().unwrap().glyph, "⏳");
+    }
+
     /// The palette's whole default list for a fixture state, in order: the
     /// order both clients show.
     #[test]
@@ -448,6 +498,7 @@ mod tests {
                 "view:orch",
                 "view:tasks",
                 "view:changelog",
+                "view:docs",
                 "view:activity",
                 "view:machines",
                 "view:jobs",

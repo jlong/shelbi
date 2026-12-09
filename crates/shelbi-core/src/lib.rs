@@ -7,6 +7,7 @@ pub mod home;
 pub mod integration;
 pub mod login_env;
 pub mod model;
+pub mod nav;
 pub mod opencode;
 pub mod runner_models;
 pub mod process_group;
@@ -73,6 +74,7 @@ pub use runner_models::{
 pub use process_group::signal_process_group;
 pub use releases::{ReleasesConfig, TagGlob};
 pub use docs::{DocsConfig, DocsSource, DocsSyncMode};
+pub use nav::NavView;
 pub use placeholders::{extract_placeholders, substitute_placeholders};
 pub use session_health::{
     classify as classify_session, HealthTransition, RealSessionProbe, SessionHealthTracker,
