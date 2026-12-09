@@ -3578,7 +3578,7 @@ fn orchestrator_rows(
                     Span::styled(orch::mode_label(mode), style),
                 ]))
             });
-            for line in shelbi_app::overlay::error_log::wrap(orch::mode_description(mode), width.saturating_sub(4).max(1)) {
+            for line in shelbi_app::overlay::error_log::wrap(&form.description(mode), width.saturating_sub(4).max(1)) {
                 rows.push(Row {
                     action: Some(i),
                     ..Row::text(Line::from(vec![Span::raw("    "), Span::styled(line, muted)]))

@@ -624,7 +624,7 @@ pub fn ensure_dashboard(project_name: &str) -> Result<BootstrapStatus> {
         &host,
         hub.work_dir.as_path(),
         &runner_spec,
-        project.orchestrator.awareness,
+        project.orchestrator_awareness(),
     )?;
     // A successful bring-up answers any supervisor failure the sidebar is still
     // showing (e.g. a TUI open after the supervisor gave up). Best-effort.
@@ -673,7 +673,7 @@ pub fn relaunch_orchestrator_session(project_name: &str) -> Result<BootstrapStat
         &host,
         hub.work_dir.as_path(),
         &runner_spec,
-        project.orchestrator.awareness,
+        project.orchestrator_awareness(),
     )
 }
 

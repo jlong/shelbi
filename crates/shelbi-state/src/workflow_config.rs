@@ -94,7 +94,7 @@ use std::sync::Arc;
 
 use yaml_serde::Value;
 use shelbi_core::{
-    default_project_statuses, AwarenessMode, ConfigMode, default_workflow, validate_workflow_name, GitConfig, Owner,
+    default_project_statuses, AwarenessMode, ConfigMode, RunnerKind, default_workflow, validate_workflow_name, GitConfig, Owner,
     NavView, ProjectStatus, ProjectStatuses, ReviewServe, StatusCategory, TrackerName, Transition, DocsConfig, Workflow,
     WorkflowStatus,
 };
@@ -399,6 +399,9 @@ struct Disk {
     layout: ConfigMode,
     /// An in-repo project's `local.yaml`.
     local: Option<LocalFile>,
+    /// The kind of runner the orchestrator launches on
+    /// (`orchestrator.runner:`'s `agent_runners` entry).
+    orchestrator_runner: RunnerKind,
 }
 
 #[derive(Debug)]
@@ -507,6 +510,7 @@ impl WorkflowConfig {
         let properties = project_properties::read(&shared_tree);
         let (docs, docs_unreadable) = docs_in(&shared_tree);
         let issue_tracker = project_properties::issue_tracker(&shared_tree);
+        let orchestrator_runner = orchestrator_runner_in(&shared_tree);
         let layout = if local.is_some() || project_path.ends_with(Path::new(".shelbi").join("project.yaml")) {
             ConfigMode::InRepo
         } else {
@@ -548,6 +552,7 @@ impl WorkflowConfig {
                 issue_tracker,
                 layout,
                 local,
+                orchestrator_runner,
             }),
         })
     }
@@ -593,9 +598,22 @@ impl WorkflowConfig {
     }
 
     /// How events reach the project's orchestrator
-    /// (`orchestrator.awareness:`, unset is [`AwarenessMode::Heartbeat`]).
+    /// (`orchestrator.awareness:`, unset is [`AwarenessMode::Awareness`]).
     pub fn awareness(&self) -> AwarenessMode {
         self.awareness
+    }
+
+    /// The kind of runner the project's orchestrator launches on.
+    pub fn orchestrator_runner(&self) -> RunnerKind {
+        self.disk.orchestrator_runner
+    }
+
+    /// Whether the orchestrator's runner hears the awareness system's events:
+    /// when it doesn't, it runs the heartbeat whatever
+    /// [`awareness`](Self::awareness) says
+    /// ([`Project::orchestrator_awareness`](shelbi_core::Project::orchestrator_awareness)).
+    pub fn runner_delivers_awareness(&self) -> bool {
+        self.orchestrator_runner().delivers_awareness()
     }
 
     /// The views the sidebar's project nav lists (`nav:`), in the fixed
@@ -1374,7 +1392,13 @@ impl WorkflowConfig {
                 let block = orchestrator
                     .as_mapping_mut()
                     .ok_or_else(|| file_err(&disk.project_path, "`orchestrator:` isn't a mapping"))?;
-                block.insert("awareness".into(), self.awareness.as_str().into());
+                // The default is written as no key (as the loader's own
+                // serializer elides it); any other mode, explicitly.
+                if self.awareness.is_default() {
+                    block.remove("awareness");
+                } else {
+                    block.insert("awareness".into(), self.awareness.as_str().into());
+                }
             }
             if nav_changed {
                 match &self.nav {
@@ -1722,6 +1746,23 @@ fn awareness_in(project_text: &str) -> AwarenessMode {
         .ok()
         .and_then(|v| AwarenessMode::parse(v.get("orchestrator")?.get("awareness")?.as_str()?))
         .unwrap_or_default()
+}
+
+/// The kind of runner a project YAML's tree launches the orchestrator on, as
+/// [`Project::orchestrator_runner_kind`](shelbi_core::Project::orchestrator_runner_kind)
+/// reads it: the `agent_runners` entry `orchestrator.runner:` names (its
+/// `integration:`, else its `command:`), else the name read as a command.
+fn orchestrator_runner_in(tree: &Value) -> RunnerKind {
+    let Some(name) = tree.get("orchestrator").and_then(|o| o.get("runner")).and_then(Value::as_str) else {
+        return RunnerKind::Generic;
+    };
+    let Some(spec) = tree.get("agent_runners").and_then(|r| r.get(name)) else {
+        return RunnerKind::from_command(name);
+    };
+    if let Some(kind) = spec.get("integration").and_then(|v| yaml_serde::from_value::<RunnerKind>(v.clone()).ok()) {
+        return kind;
+    }
+    spec.get("command").and_then(Value::as_str).map_or(RunnerKind::Generic, RunnerKind::from_command)
 }
 
 /// The `docs:` block of a project YAML's tree (or, in a file the config

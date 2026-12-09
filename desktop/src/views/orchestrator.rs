@@ -16,8 +16,8 @@
 //!  └──────────────────────────────────────────────────────────────────────────┘
 //!  ┌──────────────────────────────────────────────────────────────────────────┐
 //!  │ (●) Awareness                                                            │
-//!  │     Wakes only for board changes, reminders, finished jobs and overdue   │
-//!  │     tasks.                                                               │
+//!  │     The default. Wakes only for board changes, reminders, finished jobs  │
+//!  │     and overdue tasks.                                                   │
 //!  └──────────────────────────────────────────────────────────────────────────┘
 //!  Takes effect when the orchestrator restarts.          [Restart orchestrator]
 //! ```
@@ -38,7 +38,7 @@ use std::time::Duration;
 
 use gpui::{div, prelude::*, px, AnyElement, ClickEvent, Context, Entity, FocusHandle, Role, Task, Window};
 use shelbi_app::settings::orchestrator::{
-    self as orch, mode_description, mode_label, OrchestratorForm, RestartStatus, SaveStatus, APPLIES_NOTE,
+    self as orch, mode_label, OrchestratorForm, RestartStatus, SaveStatus, APPLIES_NOTE,
     EVENT_DELIVERY_HELP, EVENT_DELIVERY_LABEL, MODES, RESTARTED, RESTARTING_LABEL, RESTART_FAILED, RESTART_LABEL,
 };
 use shelbi_app::settings::tracker::UNREADABLE;
@@ -313,7 +313,7 @@ impl OrchestratorPage {
         let current = self.form.mode();
         let options = MODES
             .iter()
-            .map(|mode| OptionItem::new(mode_label(*mode)).description(mode_description(*mode)).id(mode_selector(*mode)))
+            .map(|mode| OptionItem::new(mode_label(*mode)).description(self.form.description(*mode)).id(mode_selector(*mode)))
             .collect();
         let selected = MODES.iter().position(|m| *m == current).unwrap_or(0);
         let this = cx.entity().downgrade();

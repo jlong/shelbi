@@ -14094,36 +14094,40 @@ mod tests {
         let text = screen_text(&term);
         for want in [
             "Event delivery",
-            "(•) Heartbeat",
+            "( ) Heartbeat",
             "Checks in on a timer.",
-            "( ) Awareness",
+            "(•) Awareness",
+            "The default.",
             "Restart orchestrator",
             "Takes effect when the orchestrator restarts.",
         ] {
             assert!(text.contains(want), "{want:?} on the page:\n{text}");
         }
+        let yaml = || std::fs::read_to_string(shelbi_state::projects_dir().unwrap().join("proj.yaml")).unwrap();
+        assert!(!yaml().contains("awareness"), "a new project carries no key");
 
-        // The keys: into the page, down to v2, Enter picks it and saves.
+        // The keys: into the page, on v1, Enter picks it and saves.
         press(&mut st, KeyCode::Tab);
-        press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Enter);
-        assert_eq!(st.settings.orchestrator().mode(), AwarenessMode::Awareness, "shown at once, pending");
+        assert_eq!(st.settings.orchestrator().mode(), AwarenessMode::Heartbeat, "shown at once, pending");
         settle_agents(&mut st, "the save lands", |st| st.settings.orchestrator().status() == &SaveStatus::Saved);
         let project = shelbi_state::load_project("proj").unwrap();
-        assert_eq!(project.orchestrator.awareness, AwarenessMode::Awareness);
+        assert_eq!(project.orchestrator.awareness, AwarenessMode::Heartbeat);
+        assert!(yaml().contains("  awareness: heartbeat\n"), "{}", yaml());
         draw_frame(&mut term, &mut st).unwrap();
-        assert!(screen_text(&term).contains("(•) Awareness"));
+        assert!(screen_text(&term).contains("(•) Heartbeat"));
 
-        // ←/→ step the radio, saving each choice.
-        press(&mut st, KeyCode::Left);
+        // ←/→ step the radio, saving each choice; the default leaves no key.
+        press(&mut st, KeyCode::Right);
         settle_agents(&mut st, "the second save lands", |st| {
             st.settings.orchestrator().status() == &SaveStatus::Saved
-                && st.settings.orchestrator().mode() == AwarenessMode::Heartbeat
+                && st.settings.orchestrator().mode() == AwarenessMode::Awareness
         });
-        assert_eq!(shelbi_state::load_project("proj").unwrap().orchestrator.awareness, AwarenessMode::Heartbeat);
+        assert_eq!(shelbi_state::load_project("proj").unwrap().orchestrator.awareness, AwarenessMode::Awareness);
+        assert!(!yaml().contains("awareness"), "{}", yaml());
 
-        // Restart orchestrator, below the radio, runs off the UI thread.
-        press(&mut st, KeyCode::Down);
+        // Restart orchestrator, below the radio (the focus followed the choice
+        // onto Awareness), runs off the UI thread.
         press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Enter);
         settle_agents(&mut st, "the restart lands", |st| {

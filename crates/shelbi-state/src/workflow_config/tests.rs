@@ -655,27 +655,53 @@ statuses:
 fn the_orchestrator_awareness_saves_to_the_project_yaml_alone() {
     let home = Home::new();
     let cfg = load();
-    assert_eq!(cfg.awareness(), AwarenessMode::Heartbeat, "unset is the heartbeat");
-    assert!(!cfg.set_awareness(AwarenessMode::Heartbeat).is_dirty(), "no change, no write");
+    assert_eq!(cfg.awareness(), AwarenessMode::Awareness, "unset is the awareness system");
+    assert_eq!(
+        crate::load_project(PROJECT).unwrap().orchestrator.awareness,
+        AwarenessMode::Awareness,
+        "the loader agrees"
+    );
+    assert!(!cfg.set_awareness(AwarenessMode::Awareness).is_dirty(), "no change, no write");
     let task_before = home.read("task.yaml");
-    let saved = save(&cfg.set_awareness(AwarenessMode::Awareness));
+
+    // The heartbeat isn't the default, so choosing it writes the key.
+    let saved = save(&cfg.set_awareness(AwarenessMode::Heartbeat));
     assert_eq!(saved.written, vec![home.projects.join(format!("{PROJECT}.yaml"))]);
     assert_eq!(
         home.project_yaml(),
-        PROJECT_YAML.replace("  runner: claude\n", "  runner: claude\n  awareness: awareness\n"),
+        PROJECT_YAML.replace("  runner: claude\n", "  runner: claude\n  awareness: heartbeat\n"),
         "only the key is added; the comments stay"
     );
     assert_eq!(home.read("task.yaml"), task_before);
-    assert_eq!(load().awareness(), AwarenessMode::Awareness);
+    assert_eq!(load().awareness(), AwarenessMode::Heartbeat, "survives a reload");
     let project = crate::load_project(PROJECT).unwrap();
-    assert_eq!(project.orchestrator.awareness, AwarenessMode::Awareness, "the loader reads it");
+    assert_eq!(project.orchestrator.awareness, AwarenessMode::Heartbeat, "the loader reads it");
 
-    save(&load().set_awareness(AwarenessMode::Heartbeat));
+    // Back to the default takes the key out again.
+    save(&load().set_awareness(AwarenessMode::Awareness));
+    assert_eq!(home.project_yaml(), PROJECT_YAML, "the default leaves no key");
+    assert_eq!(load().awareness(), AwarenessMode::Awareness);
+    assert_eq!(crate::load_project(PROJECT).unwrap().orchestrator.awareness, AwarenessMode::Awareness);
+}
+
+#[test]
+fn an_explicit_awareness_key_reads_and_drops_on_the_next_awareness_change() {
+    let home = Home::new();
+    let explicit = PROJECT_YAML.replace("  runner: claude\n", "  runner: claude\n  awareness: awareness\n");
+    std::fs::write(home.projects.join(format!("{PROJECT}.yaml")), &explicit).unwrap();
+    let cfg = load();
+    assert_eq!(cfg.awareness(), AwarenessMode::Awareness);
+    assert!(!cfg.set_awareness(AwarenessMode::Awareness).is_dirty(), "no change, no write");
+    assert_eq!(home.project_yaml(), explicit, "a redundant key is left alone until a change");
+
+    save(&cfg.set_awareness(AwarenessMode::Heartbeat));
     assert_eq!(
         home.project_yaml(),
         PROJECT_YAML.replace("  runner: claude\n", "  runner: claude\n  awareness: heartbeat\n"),
+        "patched in place"
     );
-    assert_eq!(load().awareness(), AwarenessMode::Heartbeat);
+    save(&load().set_awareness(AwarenessMode::Awareness));
+    assert_eq!(home.project_yaml(), PROJECT_YAML);
 }
 
 #[test]

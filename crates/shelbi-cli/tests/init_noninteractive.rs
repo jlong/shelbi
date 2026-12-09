@@ -274,6 +274,16 @@ fn yes_mode_with_one_runner_initializes_git_while_stdin_is_open() {
     let project = load_project(&home, "demo");
     assert_eq!(project.default_branch, "develop");
     assert_eq!(project.orchestrator.runner, "claude");
+    // A new project runs the awareness system, the default, with no key.
+    assert_eq!(project.orchestrator.awareness, shelbi_core::AwarenessMode::Awareness);
+    assert_eq!(project.orchestrator_awareness(), shelbi_core::AwarenessMode::Awareness);
+    assert!(
+        snapshot_files(&home)
+            .iter()
+            .filter(|(path, _)| path.file_stem().and_then(|s| s.to_str()) == Some("demo"))
+            .all(|(_, contents)| !String::from_utf8_lossy(contents).contains("awareness:")),
+        "init writes no `awareness:` key"
+    );
     // The pool is provisioned by the orchestrator's first-boot interview.
     assert!(project.workspaces.is_empty());
     let branch = Command::new(real_program("git"))

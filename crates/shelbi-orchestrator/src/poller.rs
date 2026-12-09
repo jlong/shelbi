@@ -505,7 +505,7 @@ fn run_poller_loop(project_name: String, shutdown: Arc<AtomicBool>) {
                 // carry on a timer, written once right after this tick's board
                 // transitions and reminder / job / overdue lines (including the
                 // ones the tick above just wrote), coalescing a burst into one.
-                if project.orchestrator.awareness == AwarenessMode::Awareness {
+                if project.orchestrator_awareness() == AwarenessMode::Awareness {
                     maybe_emit_awareness_digest(&project, &mut heartbeat, &mut awareness_digest);
                 }
             }
@@ -1178,7 +1178,7 @@ fn emit_issue_reconcile_event(project: &str, ev: IssueReconcileEvent) {
 /// the defaults, so `heartbeat: off` on v2 doesn't stop it.
 fn issue_reconcile_bounds(project: &Project) -> Option<(Duration, Duration)> {
     let bounds = |hb: &shelbi_core::HeartbeatConfig| Some((hb.interval()?, hb.max()?));
-    match project.orchestrator.awareness {
+    match project.orchestrator_awareness() {
         AwarenessMode::Heartbeat => bounds(&project.heartbeat),
         AwarenessMode::Awareness => {
             bounds(&project.heartbeat).or_else(|| bounds(&shelbi_core::HeartbeatConfig::default()))
@@ -1489,7 +1489,7 @@ fn heartbeat_timer_tick(
     digest: &mut AwarenessDigest,
     is_online: impl Fn() -> bool,
 ) {
-    match project.orchestrator.awareness {
+    match project.orchestrator_awareness() {
         AwarenessMode::Heartbeat => {
             *digest = AwarenessDigest::default();
             maybe_emit_heartbeat(project, heartbeat, is_online);
@@ -14002,7 +14002,7 @@ transitions:
     /// One supervisor tick's event-delivery passes, in production order.
     fn delivery_tick(project: &Project, hb: &mut HeartbeatSchedule, digest: &mut AwarenessDigest) {
         heartbeat_timer_tick(project, hb, digest, || true);
-        if project.orchestrator.awareness == AwarenessMode::Awareness {
+        if project.orchestrator_awareness() == AwarenessMode::Awareness {
             maybe_emit_awareness_digest(project, hb, digest);
         }
     }
@@ -14107,6 +14107,7 @@ transitions:
     fn the_issue_reconcile_cadence_survives_the_awareness_system() {
         let work_dir = std::env::temp_dir();
         let mut project = local_project(&work_dir);
+        project.orchestrator.awareness = AwarenessMode::Heartbeat;
         let defaults = (shelbi_core::HEARTBEAT_DEFAULT, Duration::from_secs(300));
         assert_eq!(issue_reconcile_bounds(&project), Some(defaults));
         project.heartbeat = shelbi_core::HeartbeatConfig::Off;
@@ -14115,6 +14116,35 @@ transitions:
         assert_eq!(issue_reconcile_bounds(&project), Some(defaults), "v2 keeps its own timer");
         project.heartbeat = shelbi_core::HeartbeatConfig::every(Duration::from_secs(90));
         assert_eq!(issue_reconcile_bounds(&project), Some((Duration::from_secs(90), Duration::from_secs(300))));
+    }
+
+    #[test]
+    fn a_runner_with_no_awareness_delivery_keeps_the_periodic_heartbeat() {
+        let _g = crate::test_lock::acquire();
+        let home = std::env::temp_dir().join(format!("shelbi-poller-grok-hb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("SHELBI_HOME", &home);
+        let work_dir = home.join("repo");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let mut project = local_project(&work_dir);
+        project.heartbeat = shelbi_core::HeartbeatConfig::every(Duration::from_millis(1));
+        // The default (awareness), on a runner it can't reach.
+        project.orchestrator.awareness = AwarenessMode::Awareness;
+        project.orchestrator.runner = "grok".into();
+        project.agent_runners.remove("grok");
+        assert_eq!(project.orchestrator_awareness(), AwarenessMode::Heartbeat);
+
+        let mut hb = HeartbeatSchedule::default();
+        let mut digest = AwarenessDigest::default();
+        // The first tick seeds the timer, the next one past it writes a line.
+        heartbeat_timer_tick(&project, &mut hb, &mut digest, || true);
+        std::thread::sleep(Duration::from_millis(5));
+        heartbeat_timer_tick(&project, &mut hb, &mut digest, || true);
+        assert!(!heartbeat_lines().is_empty(), "the heartbeat keeps running");
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

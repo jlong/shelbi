@@ -1923,7 +1923,7 @@ impl Settings {
 
 #[gpui::test]
 fn the_orchestrator_page_saves_the_event_delivery_to_the_project_yaml(cx: &mut TestAppContext) {
-    let _home = Home::with_project("orch-page", "alpha");
+    let home = Home::with_project("orch-page", "alpha");
     let mut s = Settings::open_orchestrator(cx);
     assert_eq!((s.page(), s.selected_row()), (Some(SettingsPage::Orchestrator), Some(SettingsPage::Orchestrator)));
     for selector in [
@@ -1950,27 +1950,32 @@ fn the_orchestrator_page_saves_the_event_delivery_to_the_project_yaml(cx: &mut T
     assert!(v1.bottom() <= v2.top() && v2.bottom() <= note.top(), "in the wireframe's order");
     assert!(note.right() <= restart.left(), "the note beside the button");
     assert!(restart.top() < note.bottom() && note.top() < restart.bottom(), "on the footnote's line");
-    assert!(s.drawn("orchestrator-mode-heartbeat-dot"), "unset is Heartbeat");
+    assert!(s.drawn("orchestrator-mode-awareness-dot"), "unset is Awareness");
     let page = s.orchestrator();
     let mode = |s: &Settings| s.read(|_, cx| page.read(cx).form().mode());
-    assert_eq!(mode(&s), AwarenessMode::Heartbeat, "unset is Heartbeat");
+    assert_eq!(mode(&s), AwarenessMode::Awareness, "unset is Awareness");
+    let yaml_path = home.root.join("projects").join("alpha.yaml");
+    let yaml = || std::fs::read_to_string(&yaml_path).unwrap();
+    assert!(!yaml().contains("awareness"), "no key: {}", yaml());
 
-    s.click("orchestrator-mode-awareness");
+    s.click("orchestrator-mode-heartbeat");
     s.saved();
-    assert_eq!(mode(&s), AwarenessMode::Awareness);
-    assert!(s.drawn("orchestrator-mode-awareness-dot"));
+    assert_eq!(mode(&s), AwarenessMode::Heartbeat);
+    assert!(s.drawn("orchestrator-mode-heartbeat-dot"));
     // The header says Saved; the page's old bottom line is gone.
     assert!(s.drawn("settings-save-indicator-saved"), "the header's save indicator says Saved");
     assert!(!s.drawn("orchestrator-status"), "no Saved to … line");
     assert_eq!(
         shelbi_state::load_project("alpha").unwrap().orchestrator.awareness,
-        AwarenessMode::Awareness,
+        AwarenessMode::Heartbeat,
         "written as orchestrator.awareness"
     );
+    assert!(yaml().contains("  awareness: heartbeat\n"), "{}", yaml());
 
-    s.click("orchestrator-mode-heartbeat");
+    s.click("orchestrator-mode-awareness");
     s.saved();
-    assert_eq!(shelbi_state::load_project("alpha").unwrap().orchestrator.awareness, AwarenessMode::Heartbeat);
+    assert_eq!(shelbi_state::load_project("alpha").unwrap().orchestrator.awareness, AwarenessMode::Awareness);
+    assert!(!yaml().contains("awareness"), "the default leaves no key: {}", yaml());
 }
 
 #[gpui::test]

@@ -526,7 +526,7 @@ fn run_codex_bridge_until_shutdown(
             // On the awareness system (v2) the bridge delivers every event, so
             // the bootstrap arms no tail and runs no self-drain, matching the
             // v2 instructions the launch composed.
-            if project.orchestrator.awareness == AwarenessMode::Awareness {
+            if project.orchestrator_awareness() == AwarenessMode::Awareness {
                 crate::EventDelivery::CodexBridge
             } else {
                 crate::EventDelivery::SelfDrain
@@ -776,7 +776,7 @@ impl NativeBridge {
             system_skill_injection,
         )?;
 
-        if project.orchestrator.awareness == AwarenessMode::Awareness {
+        if project.orchestrator_awareness() == AwarenessMode::Awareness {
             inject_zen_policy(&mut rpc, &project.name, &thread_id);
         }
 
@@ -791,7 +791,7 @@ impl NativeBridge {
         let queue_path = workdir.join(EVENT_QUEUE_FILE);
         let mut queue = DurableQueue::load(&queue_path, &project.name)
             .map_err(NativeStartupError::transient)?;
-        queue.adopt_mode(project.orchestrator.awareness);
+        queue.adopt_mode(project.orchestrator_awareness());
         queue.reconcile_thread(&thread_id, &runtime.seen_client_ids, &runtime.turns);
         queue
             .save(&queue_path)
@@ -1288,7 +1288,7 @@ impl NativeBridge {
         // ending. Retry it once as `turn/start`, which starts a turn on an idle
         // thread and adds to the turn on a busy one.
         if method == "turn/steer"
-            && self.project.orchestrator.awareness == AwarenessMode::Awareness
+            && self.project.orchestrator_awareness() == AwarenessMode::Awareness
             && self.queue.batches[index].is_urgent()
             && matches!(
                 &result,
@@ -1402,7 +1402,7 @@ impl NativeBridge {
     /// the thread to go idle. Best-effort: a failed injection stays pending and
     /// a lost one costs only context, since the lines remain past the cursor.
     fn maybe_inject_digest(&mut self) {
-        if self.project.orchestrator.awareness != AwarenessMode::Awareness
+        if self.project.orchestrator_awareness() != AwarenessMode::Awareness
             || !self.tui_ready
             || !self.bootstrap_sent
             || self.rpc.is_none()
@@ -4262,7 +4262,7 @@ fn scan_batch(project: &Project, from: u64) -> Result<Option<QueuedBatch>> {
         return Ok(None);
     }
 
-    let mode = project.orchestrator.awareness;
+    let mode = project.orchestrator_awareness();
     // "In flight" is a Ready/Active/Handoff card — all non-terminal — so the
     // open-only read is the right, cheap scope (terminal history can't be in
     // flight). Only the heartbeat (v1) reads it: it is what makes a heartbeat
