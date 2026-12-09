@@ -1,0 +1,37 @@
+# Miasma: Omarchy's themes/miasma/colors.toml, as Shelbi ships it.
+# Source: https://github.com/omacom/omarchy, commit e828d50c (the same
+# palettes as v4.6.0). Omarchy is MIT, Copyright (c) David Heinemeier Hansson.
+# Scheme: Miasma by xero, CC0-1.0.
+# Credits and license texts: THIRD_PARTY_NOTICES.md at the repo root.
+
+mode = "dark"
+
+accent = "#78824b"
+selection = "#383838"
+muted = "#666666"
+
+background = "#222222"
+dark_background = "#191919"
+darker_background = "#121212"
+lighter_background = "#2c2c2c"
+
+foreground = "#c2c2b0"
+dark_foreground = "#555555"
+light_foreground = "#8a8a7e"
+bright_foreground = "#c2c2b0"
+
+red = "#685742"
+yellow = "#b36d43"
+orange = "#8d6242"
+green = "#5f875f"
+cyan = "#c9a554"
+blue = "#78824b"
+magenta = "#bb7744"
+brown = "#463121"
+
+bright_red = "#685742"
+bright_yellow = "#b36d43"
+bright_green = "#5f875f"
+bright_cyan = "#c9a554"
+bright_blue = "#78824b"
+bright_magenta = "#bb7744"

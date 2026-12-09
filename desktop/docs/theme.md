@@ -364,6 +364,17 @@ window within about a quarter second, and Omarchy's theme going away brings
 the built-in palette back. The contrast slider and the window's opacity
 apply over an Omarchy palette as over the built-in one.
 
+The engine behind this is shared with the TUI (`shelbi_app::theme`,
+`crates/shelbi-app/src/theme/`): the `colors.toml` parser (`colors.rs`), the
+role mapping (`roles.rs`, `derive`), the contrast pass (`contrast.rs`,
+`meet_contrast`), the terminal's sixteen colors (`terminal.rs`) and the
+reader and watcher of Omarchy's active theme (`omarchy.rs`). The palettes
+Shelbi ships (Roadster plus 22 adapted from Omarchy, never Ristretto) are its
+catalog (`catalog.rs`, files under `crates/shelbi-app/themes/`, credited in
+`THIRD_PARTY_NOTICES.md`). `src/theme/omarchy.rs` lays the shared roles over
+the desktop's `Palette`, runs the shared contrast pass on the desktop's own
+pairings, and keeps the gpui polling loop and the Omarchy font.
+
 ### The mapping
 
 Each role comes from one Omarchy color, or is derived from them where
@@ -430,9 +441,9 @@ white when it is lighter than what it sits on and toward black when darker
 goes. Only the role drawn in front moves: surfaces and fills are always the
 theme's own, and a role that already passes keeps its color. Unlike the
 built-in palette, an Omarchy palette has **no exceptions**:
-`every_shipped_theme_passes_every_contrast_pairing` holds every theme
-Omarchy ships (their `colors.toml` files are kept under
-`src/theme/omarchy_themes/`) to every pairing. In low-contrast themes the
+`every_shipped_theme_passes_every_contrast_pairing` holds every palette
+Shelbi ships (the shared catalog's `colors.toml` files, under
+`crates/shelbi-app/themes/`) to every pairing. In low-contrast themes the
 quiet text rises toward the body text to stay readable on the selected row,
 and a hued button's label lightens (Dark) or darkens (Light) on its pressed
 fill.

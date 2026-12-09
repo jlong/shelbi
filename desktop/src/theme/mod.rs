@@ -625,7 +625,7 @@ mod tests {
     fn tokyo_night() -> omarchy::SystemTheme {
         let text = "mode = \"dark\"\naccent = \"#7aa2f7\"\nselection = \"#292e42\"\nmuted = \"#414868\"\n\
                     background = \"#1a1b26\"\nforeground = \"#a9b1d6\"\nbright_foreground = \"#c0caf5\"\n";
-        omarchy::SystemTheme::from_colors(&omarchy::OmarchyColors::parse(text).unwrap())
+        omarchy::SystemTheme::from_colors(&shelbi_app::theme::ThemeColors::parse(text).unwrap())
     }
 
     #[test]
