@@ -6,7 +6,6 @@
 //! ```text
 //!  My project                                                    ✓ Saved   ⋯
 //!  Project
-//!  Name, repository and defaults for this project.
 //!
 //!  Details
 //!  ┌──────────────────────────────────────────────────────────────────────────┐
@@ -55,7 +54,7 @@ use gpui::{
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use shelbi_app::settings::orchestrator::SaveStatus;
 use shelbi_app::settings::properties::{
-    self as props, PropertiesForm, Text, DEFAULT_WORKFLOW_HELP, DEFAULT_WORKFLOW_LABEL, DESCRIPTION, DETAILS_SECTION,
+    self as props, PropertiesForm, Text, DEFAULT_WORKFLOW_HELP, DEFAULT_WORKFLOW_LABEL, DETAILS_SECTION,
     POLLING_SECTION, SECONDS_UNIT, TITLE,
 };
 use shelbi_app::settings::tracker::UNREADABLE;
@@ -623,7 +622,6 @@ impl Render for PropertiesPage {
             self.load(window, cx);
         }
         let mut page = ui::page("settings-properties", self.eyebrow(), TITLE, &theme)
-            .description(DESCRIPTION)
             .save_indicator(self.save.clone());
         if let Some(menu) = self.menu.render("settings-properties", "settings-properties-menu-panel", &self.handle.link, &theme, cx, |p: &mut Self| &mut p.menu) {
             page = page.menu(menu);

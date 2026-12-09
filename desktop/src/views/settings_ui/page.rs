@@ -1,5 +1,5 @@
 //! The page scaffold: the main area's scroll, the centered content column,
-//! the header (eyebrow, title, description and the header's actions), the
+//! the header (eyebrow, title and the header's actions), the
 //! callouts under it and the sections.
 //!
 //! ```text
@@ -7,7 +7,6 @@
 //!  ┌──────────── content column, max 800, ≥ 40 each side ────────────┐
 //!  │ My project                                          ✓ Saved  ⋯  │  eyebrow, save slot, ⋯
 //!  │ Agents                                           [+ New agent]  │  title, primary action
-//!  │ Roles, instructions and skills for this project.                │  description
 //!  │                              ↕ 32                               │
 //!  │ callouts (8 apart), ↕ 32, then sections 40 apart                │
 //!  └─────────────────────────────────────────────────────────────────┘
@@ -28,8 +27,7 @@
 //!  ┌──────────────── content, max 1440, ≥ 40 each side ────────────────┐
 //!  │ ┌ left, ≥ 520 ──────────────────┐ ↔ 40 ┌ aside, 60%, ≥ 480 ──────┐ │
 //!  │ │ Global              ✓ Saved ⋯ │      │ ┌─────────────────────┐ │ │
-//!  │ │ Terminal                      │      │ │                     │ │ │
-//!  │ │ Font, colors and keys for …   │      │ │ held while the      │ │ │
+//!  │ │ Terminal                      │      │ │ held while the      │ │ │
 //!  │ │              ↕ 32             │      │ │ sections scroll     │ │ │
 //!  │ │ ┌ sections, scroll ─────────┐ │      │ │                     │ │ │
 //!  │ │ │ Font                      │ │      │ │                     │ │ │
@@ -51,8 +49,8 @@ use gpui::{
 };
 
 use super::{
-    aside_width, ASIDE_GAP, ASIDE_PAD_BOTTOM, CALLOUT_GAP, WIDE_MAX_W, DESCRIPTION_MAX_W, EYEBROW_H, EYEBROW_TITLE_GAP, HEADER_ACTION_GAP, HEADER_GAP, MENU_BUTTON,
-    PAGE_MAX_W, PAGE_PAD_BOTTOM, PAGE_PAD_TOP, PAGE_PAD_X, SECTION_GAP, TITLE_DESCRIPTION_GAP,
+    aside_width, ASIDE_GAP, ASIDE_PAD_BOTTOM, CALLOUT_GAP, WIDE_MAX_W, EYEBROW_H, EYEBROW_TITLE_GAP, HEADER_ACTION_GAP, HEADER_GAP, MENU_BUTTON,
+    PAGE_MAX_W, PAGE_PAD_BOTTOM, PAGE_PAD_TOP, PAGE_PAD_X, SECTION_GAP,
 };
 use crate::assets::icons;
 use crate::theme::style::{icon_button, tooltip, IconButtonSize, Type, Typography};
@@ -72,7 +70,6 @@ pub fn page(
         id: id.into(),
         eyebrow: eyebrow.into(),
         title: title.into(),
-        description: None,
         action: None,
         save: None,
         menu: None,
@@ -131,7 +128,6 @@ pub struct Page {
     id: SharedString,
     eyebrow: SharedString,
     title: SharedString,
-    description: Option<SharedString>,
     action: Option<AnyElement>,
     save: Option<AnyElement>,
     menu: Option<AnyElement>,
@@ -143,13 +139,6 @@ pub struct Page {
 }
 
 impl Page {
-    /// The one-line description under the title (`Base`, `muted`, at most
-    /// 560 wide). Only when it says something the title can't.
-    pub fn description(mut self, text: impl Into<SharedString>) -> Self {
-        self.description = Some(text.into());
-        self
-    }
-
     /// The page's primary action, right of the title (a Small `Secondary`
     /// button with its icon, such as "New agent").
     pub fn action(mut self, action: impl IntoElement) -> Self {
@@ -281,17 +270,7 @@ impl RenderOnce for Page {
             .flex()
             .flex_col()
             .child(eyebrow_line)
-            .child(div().mt(px(EYEBROW_TITLE_GAP)).child(title_line))
-            .children(self.description.map(|text| {
-                div()
-                    .debug_selector(selector(sel("description")))
-                    .mt(px(TITLE_DESCRIPTION_GAP))
-                    .max_w(px(DESCRIPTION_MAX_W))
-                    .truncate()
-                    .type_style(Type::Base)
-                    .text_color(theme.muted)
-                    .child(text)
-            }));
+            .child(div().mt(px(EYEBROW_TITLE_GAP)).child(title_line));
         let callouts = (!self.callouts.is_empty()).then(|| {
             div()
                 .debug_selector(selector(sel("callouts")))

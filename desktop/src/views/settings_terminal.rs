@@ -6,7 +6,7 @@
 //! ```text
 //!  Global                         ✓ Saved  ⋯   ┌─────────────────────────┐
 //!  Terminal                                    │ the read-only preview,  │
-//!  Font, colors and keys for every terminal…   │ from the header's top   │
+//!                                              │ from the header's top   │
 //!                                              │ to the main area's foot │
 //!  Font                                        │                         │
 //!  Family [Select] · Size [14 pt][−][+]        │                         │
@@ -47,9 +47,6 @@ use crate::elements::terminal::colors;
 use crate::theme::motion;
 use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::{rgb_hsla, Theme};
-
-/// The page's description under its title.
-pub const DESCRIPTION: &str = "Font, colors and keys for every terminal in Shelbi.";
 
 /// The Option key's description.
 pub const OPTION_DESCRIPTION: &str = "Meta sends Esc and the key, for word motion in shells and Claude Code.";
@@ -204,7 +201,6 @@ impl SettingsView {
         let unreadable = !self.loaded && matches!(self.state, SaveStatus::Failed(_));
 
         let mut page = ui::page("settings-terminal", "Global", "Terminal", &theme)
-            .description(DESCRIPTION)
             .save_indicator(self.save_indicator.clone())
             .menu(self.terminal_menu(&theme, cx))
             .aside(self.render_preview(&theme), PREVIEW_H, &self.terminal.width)

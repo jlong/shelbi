@@ -6,7 +6,6 @@
 //! ```text
 //!  My project                                                ✓ Saved   ⋯
 //!  Documentation
-//!  Plans, designs and decisions everyone on the project shares.
 //!
 //!  Sync
 //!  ┌──────────────────────────────────────────────────────────────────────┐
@@ -48,7 +47,7 @@ use gpui::{
 use gpui_kit::component::input::{InputEvent, InputState};
 use shelbi_app::settings::docs::{
     self as wk, Ask, DocsDone, DocsForm, Tone, AUTO_SYNC_HELP, AUTO_SYNC_LABEL, BLOCK_UNREADABLE, EMPTY_HINT,
-    EMPTY_TITLE, HELP, SOURCES, STORAGE_TITLE, SYNC_TITLE, TITLE,
+    EMPTY_TITLE, SOURCES, STORAGE_TITLE, SYNC_TITLE, TITLE,
 };
 use shelbi_app::settings::general::SaveStatus;
 use shelbi_app::settings::store::Store;
@@ -635,7 +634,6 @@ impl Render for DocsSettingsPage {
         let name = self.project_label.as_deref().unwrap_or(self.handle.name());
         let eyebrow = ui::eyebrow(name, self.handle.key().host());
         let mut page = ui::page("settings-docs", eyebrow, TITLE, &theme)
-            .description(HELP)
             .save_indicator(self.save.clone())
             .track_scroll(&self.scroll);
         if let Some(menu) = self.menu.render(

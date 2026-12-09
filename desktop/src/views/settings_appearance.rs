@@ -7,7 +7,6 @@
 //! ```text
 //!  Global                                                ✓ Saved
 //!  Appearance
-//!  How Shelbi looks on this Mac.
 //!
 //!  Theme
 //!  Each mode keeps its own theme. ...
@@ -46,13 +45,6 @@ use crate::views::settings_ui::{self as ui, CalloutTone};
 /// The page's id: its scroll, and the prefix of its parts' selectors
 /// (`settings-appearance-column`, `settings-appearance-title`, ...).
 pub const PAGE_ID: &str = "settings-appearance";
-
-/// The page's one-line description.
-pub const DESCRIPTION: &str = if crate::keys::MAC {
-    "How Shelbi looks on this Mac."
-} else {
-    "How Shelbi looks on this computer."
-};
 
 /// The Theme section's footnote, where the TUI is installed.
 pub const TUI_THEME_FOOTNOTE: &str = "The TUI has its own theme, in its own Settings ▸ Appearance.";
@@ -156,7 +148,6 @@ impl SettingsView {
         // A config that won't read leaves the page read-only.
         let unread = !self.loaded && matches!(self.state, SaveStatus::Failed(_));
         let page = ui::page(PAGE_ID, "Global", "Appearance", &theme)
-            .description(DESCRIPTION)
             .track_scroll(&self.scroll)
             .save_indicator(self.save_indicator.clone());
         let page = match self.failure_callout(unread, &theme, cx) {

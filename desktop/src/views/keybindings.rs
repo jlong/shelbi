@@ -4,7 +4,6 @@
 //! ```text
 //!  Global                                                              ⋯
 //!  Keybindings                                            [Reset all]
-//!  Click a shortcut to record a new one. Shared with the TUI.
 //!
 //!  [⌕ Search actions or shortcuts           ] [All contexts ⇅]   ← sticks
 //!  ⚠ ⌘H won't reach Shelbi: macOS uses it for Hide Shelbi.          (callouts)
@@ -71,7 +70,6 @@ const PAGE: &str = "settings-keybindings";
 /// The page's eyebrow: the bindings are the viewer's own, in every project.
 const EYEBROW: &str = "Global";
 const TITLE: &str = "Keybindings";
-const DESCRIPTION: &str = "Click a shortcut to record a new one. Shared with the TUI.";
 const SEARCH_PLACEHOLDER: &str = "Search actions or shortcuts";
 const ALL_CONTEXTS: &str = "All contexts";
 const RESET_ALL: &str = "Reset all";
@@ -883,7 +881,6 @@ impl Render for KeybindingsPage {
         let pinned = self.toolbar_top.get().is_some_and(|top| top > 0.0 && scrolled > top - STICKY_PAD_Y);
 
         let mut page = ui::page(PAGE, EYEBROW, TITLE, &theme)
-            .description(DESCRIPTION)
             .action(self.render_reset_all(&theme, cx))
             .save_indicator(self.save.clone())
             .menu(self.render_menu(&theme, cx))

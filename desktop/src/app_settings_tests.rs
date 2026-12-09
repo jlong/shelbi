@@ -826,7 +826,7 @@ fn the_terminal_page_sets_its_preview_beside_font_behavior_and_colors(cx: &mut T
     s.settle();
     s.open_settings();
     let view = terminal_page(&mut s, shelbi_state::UserConfig::default());
-    for selector in ["settings-terminal-title", "settings-terminal-description", "settings-terminal-menu"] {
+    for selector in ["settings-terminal-title", "settings-terminal-menu"] {
         assert!(s.drawn(selector), "{selector}");
     }
     assert!(!s.drawn("settings-terminal-pinned"), "nothing is pinned over the sections");
@@ -2350,10 +2350,10 @@ fn the_issues_page_connects_linear_and_can_force_a_refused_switch(cx: &mut TestA
     let _home = Home::with_project("issues-tracker", "alpha");
     let mut s = Settings::open_issues(cx);
     assert_eq!((s.page(), s.selected_row()), (Some(SettingsPage::Issues), Some(SettingsPage::Issues)));
-    for selector in ["settings-nav-issues", "settings-page-issues", "settings-issues", "settings-issues-description", "tracker-section"] {
+    for selector in ["settings-nav-issues", "settings-page-issues", "settings-issues", "settings-issues-title", "tracker-section"] {
         assert!(s.drawn(selector), "{selector}");
     }
-    assert!(s.above("settings-issues-description", "tracker-choice-local"), "the page's help leads");
+    assert!(s.above("settings-issues-title", "tracker-choice-local"), "the title leads");
     assert!(!s.drawn("tracker-form-bar") && !s.drawn("tracker"), "no form bar until the draft differs");
     let page = s.issues();
     let section = s.read(|_, cx| page.read(cx).tracker());

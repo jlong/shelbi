@@ -7,7 +7,6 @@
 //! ```text
 //!  My project                                                         ⋯
 //!  Issues                                                [Guided setup…]
-//!  Where this project's issues live.
 //!
 //!  Tracker
 //!  ┌─────────────────┐ ┌─────────────────┐ ┌─────────────────┐
@@ -665,7 +664,6 @@ impl Render for TrackerSection {
         let guided = style::button("issues-settings-guided", tr::GUIDED_SETUP, ButtonKind::Secondary, ButtonSize::Small, false, &theme)
             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(TrackerEvent::GuidedSetup)));
         let mut page = ui::page("settings-issues", SharedString::from(self.page.eyebrow.clone()), SettingsPage::Issues.label(), &theme)
-            .description(tr::HELP)
             .action(guided)
             .track_scroll(&self.scroll);
         if let Some(file) = self.page.file_name() {
