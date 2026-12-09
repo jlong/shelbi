@@ -14,7 +14,9 @@
 //! A role names what a color is for, not its hue: views ask for `sidebar` or
 //! `muted`, never for `#acb4cf`.
 
-use shelbi_app::theme::{Appearance, Rgb};
+use shelbi_app::theme::Appearance;
+#[cfg(test)]
+use shelbi_app::theme::Rgb;
 
 /// The Figma variables, one `(dark, light)` pair each: the `03 Desktop`
 /// collection's Dark and Light modes, each constant documented with its
@@ -227,65 +229,8 @@ pub mod figma {
 }
 
 /// An sRGB color with straight alpha: how a role stores its value before a
-/// client turns it into a toolkit color.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct Rgba {
-    pub rgb: Rgb,
-    /// 0 (transparent) to 255 (opaque).
-    pub a: u8,
-}
-
-impl Rgba {
-    /// An opaque `0xRRGGBB`.
-    pub const fn hex(value: u32) -> Self {
-        Self {
-            rgb: Rgb::hex(value),
-            a: 0xff,
-        }
-    }
-
-    /// `0xRRGGBBAA`, as Figma writes a translucent token.
-    pub const fn hexa(value: u32) -> Self {
-        Self {
-            rgb: Rgb::hex(value >> 8),
-            a: (value & 0xff) as u8,
-        }
-    }
-
-    /// This color at `percent` opacity.
-    pub const fn alpha(self, percent: u8) -> Self {
-        Self {
-            rgb: self.rgb,
-            a: ((percent as u16 * 255 + 50) / 100) as u8,
-        }
-    }
-
-    /// This color at another's alpha: a hue at
-    /// `button/default/background`'s opacity is its chip tint.
-    pub const fn with_alpha_of(self, other: Rgba) -> Self {
-        Self {
-            rgb: self.rgb,
-            a: other.a,
-        }
-    }
-
-    /// `#rrggbb`, or `#rrggbbaa` when translucent (how `docs/theme.md` lists
-    /// it).
-    #[cfg(test)]
-    pub fn css(self) -> String {
-        let Rgb { r, g, b } = self.rgb;
-        if self.a == 0xff {
-            format!("#{r:02x}{g:02x}{b:02x}")
-        } else {
-            format!("#{r:02x}{g:02x}{b:02x}{:02x}", self.a)
-        }
-    }
-
-    /// The opaque color this one paints over `under`.
-    pub fn over(self, under: Rgb) -> Rgb {
-        under.lerp(self.rgb, f32::from(self.a) / 255.0)
-    }
-}
+/// client turns it into a toolkit color. Shared with the theme engine.
+pub use shelbi_app::theme::Rgba;
 
 /// Declares [`Palette`]: one field per role, plus the exhaustive `map` and
 /// the `roles` listing the tests and the docs walk.
@@ -792,9 +737,9 @@ pub const CONTRAST_EXCEPTIONS: &[(&str, &str)] = &[
 ];
 
 /// WCAG AA for text.
-pub(in crate::theme) const AA: f64 = 4.5;
+pub(in crate::theme) const AA: f64 = shelbi_app::theme::contrast::AA;
 /// WCAG 1.4.11 for icons, focus rings and a field's edge.
-pub(in crate::theme) const NON_TEXT: f64 = 3.0;
+pub(in crate::theme) const NON_TEXT: f64 = shelbi_app::theme::contrast::NON_TEXT;
 
 /// One color drawn on another, and the ratio it must reach.
 #[derive(Debug, Clone)]
@@ -808,6 +753,9 @@ pub(in crate::theme) struct Pairing {
 }
 
 impl Pairing {
+    /// The contrast `fg` reaches on `bg` (the tests' check; the contrast
+    /// pass reads the shared [`shelbi_app::theme::Pairing::ratio`]).
+    #[cfg(test)]
     pub fn ratio(&self) -> f64 {
         ratio(self.fg, self.bg)
     }
@@ -830,6 +778,7 @@ fn flatten(c: Rgba, under: Rgba) -> Rgba {
     }
 }
 
+#[cfg(test)]
 fn ratio(fg: Rgba, bg: Rgba) -> f64 {
     fg.over(bg.rgb).contrast_ratio(bg.rgb)
 }

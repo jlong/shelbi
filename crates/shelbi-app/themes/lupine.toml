@@ -1,0 +1,37 @@
+# Lupine: Omarchy's themes/lupine/colors.toml, as Shelbi ships it.
+# Source: https://github.com/omacom/omarchy, commit e828d50c (the same
+# palettes as v4.6.0). Omarchy is MIT, Copyright (c) David Heinemeier Hansson.
+# Scheme: Lupine by Bjarne Øverli, via Omarchy, MIT.
+# Credits and license texts: THIRD_PARTY_NOTICES.md at the repo root.
+
+mode = "light"
+
+accent = "#3264eb"
+selection = "#d0d0d0"
+muted = "#9e9e9e"
+
+background = "#fafafa"
+dark_background = "#ececec"
+darker_background = "#dedede"
+lighter_background = "#f5f5f5"
+
+foreground = "#212121"
+dark_foreground = "#757575"
+light_foreground = "#424242"
+bright_foreground = "#000000"
+
+red = "#c900c4"
+yellow = "#026fde"
+orange = "#026fde"
+green = "#4a2fd0"
+cyan = "#0c67de"
+blue = "#3264eb"
+magenta = "#8a4ad7"
+brown = "#013a6f"
+
+bright_red = "#f930fb"
+bright_yellow = "#358fff"
+bright_green = "#9f85e0"
+bright_cyan = "#3986ff"
+bright_blue = "#5482ff"
+bright_magenta = "#b363ff"

@@ -62,6 +62,7 @@ paths on every `cargo test`.
 | Switch Provider · <workspace> (<Agent>) | `action:switch-session:<workspace>` | Added after this walk (`session-switch-palette-key`), covered by both smoke tests and `the_palette_names_the_shown_sessions_switch_and_opens_its_dialog`: listed only while the main area shows a worker session (a working workspace's agent, a review's Review agent), found by typing (`switch`); it opens that session's Switch provider dialog, as its chip does. The global `switch_provider` key (Alt+S) opens the dialog of the session shown, the orchestrator's included, with no mouse; it is in Settings ▸ Keybindings' Global group | The same entry over a worker session, opening its panel (`open_worker_session_switch`); View ▸ Switch Provider… follows the session shown (the worker's, the orchestrator's over its view, gray elsewhere) beside Switch Orchestrator Provider…; Alt+S opens the shown session's panel (`app_orchestrator_switch_tests.rs`) | not walked: added after this walk |
 | Error log | `action:error-log` | Overlay ("No errors logged.") | Same (View ▸ Error Log) | ✓ ("No errors logged.") |
 | Settings | `action:settings` | Added after this walk (`tui-settings-shell`), covered by both smoke tests: Settings over the view, its sidebar in the sidebar's column (also `,` in the sidebar and the ⚙ beside the project title) | The existing Settings, on the page last used (Shelbi ▸ Settings…, ⌘,) | ✓ Ctrl+Shift+, (Shift+comma arrives as `<`); pages on Alt+1 to Alt+9 |
+| Change Theme… | `action:change-theme` | Added after this walk (`themes-tui`): Settings over the view on General, the theme list taking the keys | Added after this walk (`themes-desktop`): Settings ▸ General scrolled to the Theme gallery, which takes the keys (an arrow previews, Return keeps, Esc puts the kept theme back); also View ▸ Change Theme… | Not walked |
 | Switch Project | `action:switch-project` | Fixed here: was a switch to an empty project name; now the palette's Projects column, focused | The tab bar's `+` menu: the projects that aren't open, then Add project (File ▸ Switch Project…) | ✓ a New tab with the launch screen; it doesn't take keys until clicked (filed) |
 | Switch to a project | `action:switch-project:<slug>` | The client moves to `pb`, and back | The window switches to `pb` in place, and back to where `pa` was left (File ▸ Open Project ▸ pb; `dt-switch-project-in-window`) | ✓ tab clicks and Ctrl+Shift+1 to 9 |
 | New Window | `action:new-window` | Not offered: the registry lists it only for a multi-window client (`CommandModel::multi_window`); the TUI's arm says to run `shelbi` in another terminal | A second window whose only tab is a New tab on the launch screen, cascaded off the frontmost (File ▸ New Window, ⌘N, and the palette; `desktop-new-tab-window-shortcuts`). File ▸ New Tab (⌘T) adds the window's New tab, as the tab bar's `+` does | ✓ Ctrl+Shift+N; Hyprland tiles the second window. Close Window is Ctrl+Shift+W. New Tab is Ctrl+Shift+T |
@@ -254,14 +255,24 @@ paths on every `cargo test`.
   the sidebar's `,` and the page's digit, and adds pages as their follow-ups
   land. The TUI's switcher is the palette's Projects column, and a switch
   keeps Settings up for the new project. See [`status/tui-settings-shell.md`](status/tui-settings-shell.md).
-- **Settings ▸ General** (`tui-settings-general`): both clients edit the
-  shared `theme:` (Auto, Dark, Light, from `shelbi_app::settings::general`'s
-  `THEMES` and labels) as an immediate-save control with the shared
-  `SaveStatus` (Saving…, Saved, or why it failed). The TUI saves one narrow
-  change (`general::Change`) through `update_user_config` and applies the
-  theme once the write lands; the desktop applies it at once and writes its
-  whole form. Auto follows the system in the desktop and is dark in the TUI
-  (a terminal doesn't report its appearance). Both edit `editor:` and
+- **Settings ▸ General** (`tui-settings-general`, `themes-desktop`,
+  `themes-tui`): each client edits its own theme (`desktop.theme` /
+  `desktop.appearance`, `tui.theme` / `tui.appearance`) from one list,
+  `shelbi_app::settings::theme_gallery`: Roadster first with its Auto /
+  Dark / Light (`general::THEMES` and labels), Follow Omarchy second and
+  only on Omarchy (naming the active theme), then the 22 palettes, dark
+  ones first then light, each alphabetical. Each theme's preview is drawn
+  from its palette (`theme_gallery::Preview`), never an image, and the
+  shared `Gallery` previews live: hover or an arrow shows a theme
+  everywhere, leaving or Esc restores, a click or Return keeps it. The
+  desktop draws it as a grid of cards (the icon tiles' well, a Light/Dark
+  badge, the picked card ringed) under the resolver's notice (an unknown
+  id, Follow Omarchy off Omarchy); the TUI as a one-column list
+  (`themes-tui`). The TUI saves one narrow change (`general::Change`)
+  through `update_user_config` and applies the theme once the write lands;
+  the desktop applies it at once and writes its whole form. Roadster's Auto
+  follows the system in the desktop and is dark in the TUI (a terminal
+  doesn't report its appearance). Both edit `editor:` and
   `diff_tool:` (`editor-difftool-desktop`, `editor-difftool-tui`) from the
   shared `general::ToolPicker`: the default, the detected command-line tools
   and apps, the current setting, Browse… and Other command… (a typed command
@@ -431,9 +442,22 @@ paths on every `cargo test`.
 - **Quit confirmation**: the desktop confirms Quit Project and Quit Shelbi
   with a sheet (⌘Q only closes the client); the TUI runs them from the
   palette directly, as it always has.
-- **Color**: the desktop has its own palette, after the Figma design
-  system ([`theme.md`](theme.md)), in dark and light; the TUI keeps the
-  shared tokens (`shelbi_app::theme`) and its colors are unchanged. Colors
+- **Color**: each client paints its own theme setting, resolved by the
+  shared resolver (`shelbi_app::theme::resolve`), so the same `theme:`
+  means the same thing in both. **Roadster** differs by design: the
+  desktop's is its own palette, after the Figma design system
+  ([`theme.md`](theme.md)), and its Auto follows the system; the TUI's is
+  the shared tokens (`shelbi_app::theme`), its Dark painting through the
+  terminal's own palette slots and its Auto dark. **The 22 catalog palettes
+  and Follow Omarchy** come from one engine (`shelbi_app::theme`: the
+  `colors.toml` parser, `derive`, `meet_contrast`, the terminal colors) in
+  both: the desktop lays the roles over its `Palette` and its terminals take
+  the theme's sixteen colors; the TUI paints every token as exact RGB (on a
+  terminal without truecolor, the nearest xterm-256 color with the contrast
+  pass run again on it), fills the frame with the theme's background, and
+  gives session panes its sixteen colors, cursor and selection. Both follow
+  Omarchy's active theme live, checked four times a second
+  (`omarchy::POLL`). Colors
   that carry meaning in both clients (a workspace's state glyph, a review's
   sub-state, the Zen band, the activity feed's tones) map onto the Figma
   color for the same meaning (`Theme::tone`, `Theme::decoration`). The TUI's
@@ -541,7 +565,7 @@ checked in the Omarchy walk):
 - **Settings ▸ Terminal** lists fontconfig's monospaced families, and has no
   Option key setting (Alt is always Meta). Settings has no blur slider:
   Hyprland blurs.
-- **Colors** follow the active Omarchy theme with `theme: auto`.
+- **Colors** follow the active Omarchy theme by default (`desktop.theme` unset or `omarchy`); any of the 22 palettes or Roadster can be kept instead, on any OS.
 
 ## Known gaps
 

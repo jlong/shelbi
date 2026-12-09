@@ -573,7 +573,8 @@ mod tests {
 
     fn form() -> GeneralForm {
         let mut f = GeneralForm::default();
-        f.load(Ok(Preferences { theme: ThemePreference::Dark, ..Preferences::default() }), Some("nvim".into()));
+        let theme = shelbi_app::theme::ClientTheme::roadster(ThemePreference::Dark);
+        f.load(Ok(Preferences { theme, ..Preferences::default() }), Some("nvim".into()));
         f.set_detected(super::super::fixture_detected());
         f
     }

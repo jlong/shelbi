@@ -6,7 +6,7 @@ Only color values are included. No wallpapers, images, logos or other artwork fr
 
 ## Omarchy
 
-Color palettes in `desktop/src/theme/omarchy_themes/` are adapted from Omarchy's `themes/*/colors.toml` (https://github.com/omacom/omarchy, commit e828d50c, the same palettes as v4.6.0).
+Color palettes in `crates/shelbi-app/themes/` are adapted from Omarchy's `themes/*/colors.toml` (https://github.com/omacom/omarchy, commit e828d50c, the same palettes as v4.6.0).
 
 Omarchy is released under the MIT License:
 

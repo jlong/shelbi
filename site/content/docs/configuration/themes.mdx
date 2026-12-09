@@ -1,0 +1,256 @@
+---
+title: Themes
+order: 34.5
+summary: Pick Shelbi's colors. Roadster in Light, Dark or Auto, Follow Omarchy, or one of 22 palettes adapted from Omarchy's themes, set separately for the TUI and the desktop app.
+---
+
+Shelbi paints from one theme at a time, and you pick it in each client's
+Settings. The choices are:
+
+- **Roadster**, Shelbi's own palette, in Light, Dark or Auto.
+- **Follow Omarchy**, which tracks whatever theme
+  [Omarchy](https://github.com/omacom/omarchy) is set to. It's offered only
+  on a machine that runs Omarchy, and there it's the default.
+- **22 palettes** adapted from the themes Omarchy bundles: Tokyo Night,
+  Catppuccin, Nord, Gruvbox and the rest ([the full list](#the-22-palettes)).
+  They work on every OS, macOS included, not only on Omarchy.
+
+Picking a theme recolors everything at once, with no restart. Running agent
+sessions are untouched, apart from the colors Shelbi draws them in.
+
+![The desktop app in Tokyo Night](/docs/themes/desktop-tokyo-night.png)
+
+The TUI and the desktop app each keep **their own theme**, so the TUI can run
+Tokyo Night in your terminal while the desktop app follows Omarchy, or the
+other way around. Each client's Settings changes only its own.
+
+## Pick a theme
+
+<Tui>
+
+Open **Settings ▸ General** (or run **Change Theme…** from the palette) and
+press Enter on **Theme**. A list of every theme opens over the page: Roadster
+first, Follow Omarchy second (only on Omarchy, naming the theme Omarchy has
+active), then the 22 palettes, dark ones first and then light, each
+alphabetical. Each row starts with a strip of five swatches drawn in the
+theme's own colors, then its name and whether it's Light or Dark.
+
+- **↑ / ↓** move through the list and preview each theme live: the whole TUI
+  repaints in it.
+- **← / →** on Roadster's row pick its Light, Dark or Auto.
+- **Enter** keeps the theme and saves it to `tui.theme`.
+- **Esc** puts back the theme you had.
+
+![The TUI's theme list, previewing Tokyo Night](/docs/themes/tui-theme-list.png)
+
+</Tui>
+<Desktop>
+
+Open **Settings ▸ General** (⌘,), or run **Change Theme…** from the command
+palette or the **View** menu, which scrolls straight to it. The page opens on
+**Theme**: a gallery with a card per theme, in the same order as the TUI's
+list: Roadster, Follow Omarchy (only on Omarchy), then the 22 palettes, dark
+first, then light. Each card's preview is drawn from the palette itself (its
+background, text, selection, accent and a few of its hues) with the theme's
+name and a Light or Dark badge. Roadster's card carries its Auto / Dark /
+Light control instead of a badge.
+
+- **Point at a card** to preview it across every window, terminals included.
+  Move the pointer out of the gallery and the theme you kept comes back.
+- **Click a card** (or press Return or Space on it) to keep it. It saves to
+  `desktop.theme` at once.
+- **From the keyboard**, Tab into the gallery, then the arrow keys walk the
+  cards and preview each one, and Esc puts back the kept theme.
+
+![The desktop app's theme gallery in Settings ▸ General](/docs/themes/desktop-theme-gallery.png)
+
+</Desktop>
+
+A preview is never saved: leaving General or closing Settings puts the kept
+theme back.
+
+## Roadster
+
+Roadster is Shelbi's own palette, the colors both clients have always had. It
+is the only theme with both a light and a dark side, picked by its
+**appearance**:
+
+| Appearance | TUI | Desktop app |
+| --- | --- | --- |
+| `auto` | dark (a terminal doesn't report whether it's light or dark) | follows the system appearance, and switches live when the system does |
+| `dark` | dark | dark |
+| `light` | light, for a terminal with a light background | light |
+
+<Tui>
+
+In the TUI, Roadster Dark paints through your terminal's own palette, so its
+status colors follow your terminal's color scheme and the ground is your
+terminal's background. Roadster Light pins every color, so it reads the same
+in any light terminal.
+
+</Tui>
+<Desktop>
+
+The desktop app's [contrast and window opacity](/docs/configuration/global#desktop)
+apply on top of Roadster, as on any other theme.
+
+</Desktop>
+
+![The desktop app in Roadster Dark](/docs/themes/desktop-roadster-dark.png)
+
+## Follow Omarchy
+
+On [Omarchy](https://github.com/omacom/omarchy), every app takes its colors
+from one theme, switched with `omarchy-theme-set`. **Follow Omarchy** makes
+Shelbi one of them: it reads the active theme's `colors.toml` (under
+`~/.local/state/omarchy/current/theme/`) and paints from it, in the theme's
+own mode. Shelbi checks the file four times a second, so switching Omarchy's
+theme recolors Shelbi within a moment, in both clients.
+
+- **It's the default on Omarchy.** A client whose config names no theme
+  follows Omarchy on a machine where Omarchy's active `colors.toml` exists,
+  and uses Roadster everywhere else. The default is decided when Shelbi reads
+  the config, never written into it, so a `config.yaml` copied between
+  machines does the right thing on each.
+- **Off Omarchy, it isn't offered.** A config that names `omarchy` on a
+  machine without it shows Roadster, and Settings says why: "Omarchy isn't
+  running on this machine, so Shelbi shows Roadster."
+- **Any Omarchy theme with a `colors.toml` works**, including ones Shelbi
+  doesn't ship and themes you made yourself: Shelbi reads your own file at
+  runtime. A theme without one shows Roadster.
+- **On Omarchy, the desktop's terminals** take Omarchy's monospace font (the
+  one `omarchy-font-set` picks), unless you've set a font in Settings ▸
+  Terminal.
+
+Keeping any other theme stops following Omarchy, until you pick Follow
+Omarchy again.
+
+## The 22 palettes
+
+Each palette has one mode, its own, so Roadster's appearance doesn't apply
+to them (in the desktop's gallery, no segment of Roadster's control is picked
+while a palette is kept). The `id` is what
+`tui.theme` and `desktop.theme` take.
+
+| Theme | `id` | Mode |
+| --- | --- | --- |
+| Catppuccin Latte | `catppuccin-latte` | Light |
+| Catppuccin Mocha | `catppuccin` | Dark |
+| Ethereal | `ethereal` | Dark |
+| Everforest | `everforest` | Dark |
+| Flexoki Light | `flexoki-light` | Light |
+| Gruvbox | `gruvbox` | Dark |
+| Hackerman | `hackerman` | Dark |
+| Jade Horse | `jade-horse` | Dark |
+| Kanagawa | `kanagawa` | Dark |
+| Last Horizon | `last-horizon` | Dark |
+| Lumon | `lumon` | Dark |
+| Lupine | `lupine` | Light |
+| Matte Black | `matte-black` | Dark |
+| Miasma | `miasma` | Dark |
+| Nord | `nord` | Dark |
+| Retro 82 | `retro-82` | Dark |
+| Rosé Pine Dawn | `rose-pine` | Light |
+| Solitude | `solitude` | Dark |
+| Starship | `starship` | Dark |
+| Tokyo Night | `tokyo-night` | Dark |
+| Vantablack | `vantablack` | Dark |
+| White | `white` | Light |
+
+![The desktop app in Catppuccin Latte](/docs/themes/desktop-catppuccin-latte.png)
+
+Every palette is held to the same contrast rules as Roadster: after its
+colors are mapped onto Shelbi's, any text, icon or edge that would fall short
+of its minimum (4.5:1 for text, 3:1 for icons, rings and edges) is nudged just
+far enough to meet it. Backgrounds and fills stay the theme's own. Both
+clients use the same mapping, so a theme looks the same in each.
+
+<Tui>
+
+In the TUI, a palette paints every color exactly, ignoring your terminal's own
+palette: that's what makes it look like the theme. The theme's background
+fills the whole frame, and agent session panes take its sixteen terminal
+colors, cursor and selection. On a terminal that doesn't advertise truecolor
+(`COLORTERM` isn't `truecolor` or `24bit`), Shelbi picks the nearest of the
+256 standard colors and checks contrast again on what that leaves, so the
+theme still reads well. Your terminal's colors outside Shelbi's frame are
+untouched.
+
+</Tui>
+<Desktop>
+
+In the desktop app, the embedded terminals take the palette's sixteen colors,
+laid out as Omarchy lays them out for its own terminals. Any ANSI colors
+you've changed in Settings ▸ Terminal still go over them.
+
+</Desktop>
+
+<Callout type="note" title="Credits">
+
+The palettes are adapted from Omarchy and the projects credited in
+[`THIRD_PARTY_NOTICES.md`](https://github.com/jlong/shelbi/blob/main/THIRD_PARTY_NOTICES.md),
+which carries each one's author and license. Shelbi ships their color values
+only: no wallpapers, previews or other artwork. The names are the palettes'
+own, used to describe them; neither Omarchy nor any palette's author endorses
+Shelbi.
+
+</Callout>
+
+## In `config.yaml`
+
+Each client's theme lives in its own block of `~/.shelbi/config.yaml`.
+Settings writes these keys for you, and the TUI reads the file again whenever
+its Settings opens, so an edit made by hand or in the desktop app shows there.
+
+```yaml
+# ~/.shelbi/config.yaml
+tui:
+  theme: tokyo-night   # roadster | omarchy | a palette's id
+  appearance: auto     # auto | light | dark (Roadster only)
+desktop:
+  theme: omarchy
+  appearance: auto
+```
+
+| Key | Values | Default | Description |
+| --- | --- | --- | --- |
+| `tui.theme` | `roadster` \| `omarchy` \| a [palette id](#the-22-palettes) | `omarchy` on Omarchy, else `roadster` | The TUI's theme. |
+| `tui.appearance` | `auto` \| `light` \| `dark` | `auto` | Roadster's appearance in the TUI, where `auto` is dark. Ignored by the other themes. |
+| `desktop.theme` | `roadster` \| `omarchy` \| a [palette id](#the-22-palettes) | `omarchy` on Omarchy, else `roadster` | The desktop app's theme. |
+| `desktop.appearance` | `auto` \| `light` \| `dark` | `auto` | Roadster's appearance in the desktop app, where `auto` follows the system. Ignored by the other themes. |
+
+A new install's `config.yaml` sets `appearance: dark` for both clients and
+leaves `theme` to its default. An id is read in any case, with surrounding
+space ignored.
+
+**An id Shelbi doesn't ship** (a typo, or `ristretto`, an Omarchy theme
+Shelbi can't redistribute) is never an error: that client shows its default
+theme instead, and Settings says so ("Shelbi has no theme called
+"ristretto", so it shows Roadster."). [`shelbi config lint`](/docs/cli/config#lint)
+reports it as a `CONFIG_THEME_UNKNOWN` warning at the key.
+
+### Moving from the old `theme:`
+
+Before each client had its own theme, one top-level `theme: auto | dark |
+light` set both. Shelbi still reads it, and the [config
+upgrade](/docs/concepts/config-upgrade) moves it into both clients' keys the
+next time the hub starts (or on `shelbi config upgrade --apply`), so each
+looks exactly as it did:
+
+| Old | New, in both `tui:` and `desktop:` |
+| --- | --- |
+| `theme: dark` | `theme: roadster`, `appearance: dark` |
+| `theme: light` | `theme: roadster`, `appearance: light` |
+| `theme: auto`, on Omarchy | `theme: omarchy` |
+| `theme: auto`, elsewhere | `theme: roadster`, `appearance: auto` |
+
+A client that already has its own `theme` or `appearance` keeps them; the old
+key is then removed. The rewrite is recorded on `events.log` as a
+`config-upgrade` line (code `THEME_SHARED_LEGACY`).
+
+## See also
+
+- [Global config](/docs/configuration/global): every other key in
+  `config.yaml`, including the desktop app's contrast and window opacity.
+- [Config upgrade](/docs/concepts/config-upgrade): how Shelbi rewrites legacy
+  config forms on start.

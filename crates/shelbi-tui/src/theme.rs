@@ -1,24 +1,46 @@
 //! The TUI's colors: the shared tokens ([`shelbi_app::theme`]) as ratatui
 //! colors.
 //!
-//! The theme is chosen at startup from `~/.shelbi/config.yaml::theme`
-//! ([`install_from_config`]) and changes live when Settings ▸ General saves a
+//! The theme is chosen at startup from the TUI's own keys in
+//! `~/.shelbi/config.yaml` (`tui.theme` / `tui.appearance`,
+//! [`install_from_config`]) and changes live when Settings ▸ General saves a
 //! new one ([`install`] again); every surface reads it through [`palette`]
 //! (`palette().gray`, `palette().selection`, ...) as it draws, never a color
 //! literal or a color kept from an earlier frame, so the next frame paints
-//! everything in the new theme. `auto` is dark here, because a terminal
-//! doesn't report its appearance.
+//! everything in the new theme. Roadster's `auto` is dark here, because a
+//! terminal doesn't report its appearance.
 //!
-//! A token with a terminal palette slot ([`Swatch::term`]) converts to that
-//! slot (`Color::DarkGray`, `Color::Indexed(236)`), so the dark theme paints
-//! exactly what the TUI always has and follows the user's terminal colors.
+//! The setting is resolved by the shared resolver
+//! ([`shelbi_app::theme::resolve`]), as the desktop's is, into one of:
+//!
+//! - **Roadster**, Shelbi's own. A token with a terminal palette slot
+//!   ([`Swatch::term`]) converts to that slot (`Color::DarkGray`,
+//!   `Color::Indexed(236)`), so Roadster Dark paints exactly what the TUI
+//!   always has and follows the user's terminal colors. Roadster Light is
+//!   exact RGB. Either way the ground is the terminal's own.
+//! - **A palette** (a catalog theme, or Omarchy's active one under Follow
+//!   Omarchy): every token is the exact RGB the shared engine resolves,
+//!   ignoring the terminal's palette. On a terminal that doesn't advertise
+//!   truecolor the tokens are quantized to xterm-256 and the shared contrast
+//!   pass runs again on what that left ([`quantize`]). The theme's
+//!   background paints the whole frame ([`paint_frame`]), and session panes
+//!   take its 16 colors, background, cursor and selection
+//!   ([`FramePaint::terminal`]).
+//!
+//! Each look is built once per process and kept ([`Installed`]), so a
+//! preview stepping through the list costs nothing after its first pass.
+//! [`OmarchyFollow`] polls Omarchy's active theme from the shell's loop and
+//! installs it again when Omarchy switches.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, RwLock};
+use std::time::Instant;
 
 use ratatui::style::Color;
-use shelbi_app::theme::{Ansi, Appearance, Swatch, TermColor, Theme, ThemePreference};
+use shelbi_app::theme::{
+    omarchy, resolve, Ansi, Appearance, ClientTheme, Contrast, Environment, Pairing, Paint, Rgb, Rgba, Swatch,
+    TermColor, TerminalColors, Theme, ThemeChoice, ThemeClient,
+};
 
 /// The theme as ratatui colors, one field per shared token.
 pub type Palette = Theme<Color>;
@@ -94,7 +116,26 @@ pub(crate) fn diff_tints(truecolor: bool) -> DiffTints {
             Color::Indexed(indexed)
         }
     };
-    if appearance() == Appearance::Light {
+    let look = installed();
+    if look.frame.is_some() {
+        // A palette: its green and red laid over its canvas, at two
+        // strengths. Quantized on a 256-color terminal, a weak tint can land
+        // on the canvas's own gray; the stronger mix keeps the two apart.
+        let t = &look.tokens;
+        let (canvas, green, red) = (t.canvas.rgb, t.ansi_green.rgb, t.ansi_red.rgb);
+        let mix = |hue: Rgb, amount: f32| {
+            let c = canvas.lerp(hue, amount);
+            fit_color(Color::Rgb(c.r, c.g, c.b), truecolor)
+        };
+        let (line, word) = if truecolor { (0.16, 0.32) } else { (0.24, 0.42) };
+        return DiffTints {
+            add_bg: mix(green, line),
+            del_bg: mix(red, line),
+            add_word: mix(green, word),
+            del_word: mix(red, word),
+        };
+    }
+    if look.tokens.appearance == Appearance::Light {
         DiffTints {
             add_bg: tint((218, 245, 224), 194),
             del_bg: tint((252, 226, 226), 224),
@@ -161,18 +202,31 @@ fn dist2(r: u8, g: u8, b: u8, r2: u8, g2: u8, b2: u8) -> u32 {
     d(r, r2) + d(g, g2) + d(b, b2)
 }
 
-static DARK_TOKENS: LazyLock<Theme> = LazyLock::new(Theme::dark);
-static LIGHT_TOKENS: LazyLock<Theme> = LazyLock::new(Theme::light);
-static DARK: LazyLock<Palette> = LazyLock::new(|| DARK_TOKENS.map(to_color));
-static LIGHT: LazyLock<Palette> = LazyLock::new(|| LIGHT_TOKENS.map(to_color));
+/// Roadster's two looks, built once: they're what most TUIs paint, and what
+/// a test's [`with_appearance`] forces.
+static ROADSTER_DARK: LazyLock<&'static Installed> = LazyLock::new(|| Installed::leak(Paint::Roadster(Appearance::Dark), true));
+static ROADSTER_LIGHT: LazyLock<&'static Installed> =
+    LazyLock::new(|| Installed::leak(Paint::Roadster(Appearance::Light), true));
 
-/// The appearance in effect: [`DARK_SET`] or [`LIGHT_SET`]; unset (tests, or
-/// before startup) is dark.
-static INSTALLED: AtomicU8 = AtomicU8::new(UNSET);
-const UNSET: u8 = 0;
+/// Every look built so far, by what it paints and at which depth. A look is
+/// built once and lives for the process, so [`palette`] can hand out a
+/// `'static` borrow; there are at most a few dozen (the catalog at two
+/// depths, plus each Omarchy palette seen).
+static BUILT: Mutex<Vec<&'static Installed>> = Mutex::new(Vec::new());
+
+/// The look in effect process-wide; `None` (tests, or before startup) is
+/// Roadster Dark.
+static INSTALLED: RwLock<Option<&'static Installed>> = RwLock::new(None);
+
+/// The TUI's theme setting as last installed (Settings shows it, and Follow
+/// Omarchy re-resolves it when Omarchy switches).
+static SETTING: Mutex<Option<ClientTheme>> = Mutex::new(None);
+
+/// Whether the terminal advertises truecolor (`COLORTERM`), read once. A
+/// palette theme is quantized to xterm-256 when it doesn't.
 #[cfg_attr(test, allow(dead_code))]
-const DARK_SET: u8 = 1;
-const LIGHT_SET: u8 = 2;
+static TRUECOLOR: LazyLock<bool> =
+    LazyLock::new(|| crate::shell::caps::truecolor_from_env(std::env::var("COLORTERM").ok().as_deref()));
 
 thread_local! {
     /// A per-thread override, so a test can render one surface in light
@@ -181,50 +235,378 @@ thread_local! {
     /// What [`install`] chose, in a test: per thread, so one test's theme
     /// change doesn't repaint another's.
     #[cfg(test)]
-    static TEST_INSTALLED: Cell<Option<Appearance>> = const { Cell::new(None) };
-}
-
-/// Choose the theme from a `theme:` setting, for every surface from the next
-/// frame on (at startup, and again when Settings saves a new one). Returns
-/// the appearance it resolved to.
-pub fn install(pref: ThemePreference) -> Appearance {
-    // A terminal can't report its appearance, so `auto` resolves to dark.
-    let appearance = Theme::for_preference(pref, None).appearance;
+    static TEST_INSTALLED: Cell<Option<&'static Installed>> = const { Cell::new(None) };
     #[cfg(test)]
-    TEST_INSTALLED.with(|t| t.set(Some(appearance)));
-    #[cfg(not(test))]
-    INSTALLED.store(
-        match appearance {
-            Appearance::Dark => DARK_SET,
-            Appearance::Light => LIGHT_SET,
-        },
-        Ordering::Relaxed,
-    );
-    appearance
+    static TEST_SETTING: Cell<Option<ClientTheme>> = const { Cell::new(None) };
+    /// The color depth a test paints at (truecolor unless it says).
+    #[cfg(test)]
+    static TEST_TRUECOLOR: Cell<bool> = const { Cell::new(true) };
 }
 
-/// [`install`] from `~/.shelbi/config.yaml::theme`. A missing config is a new
-/// install's (`dark`); an unreadable one is `auto`.
+/// What the TUI paints with: one resolved theme at one color depth.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Installed {
+    /// What was resolved: Roadster in an appearance, Omarchy's palette, or a
+    /// catalog palette.
+    paint: Paint,
+    /// The depth it was built for (Roadster ignores it).
+    truecolor: bool,
+    /// The exact colors painted: the shared engine's tokens, quantized to
+    /// xterm-256 and run through the contrast pass again on a terminal
+    /// without truecolor.
+    tokens: Theme,
+    /// [`Installed::tokens`] as ratatui colors.
+    palette: Palette,
+    /// The theme's own frame and terminal colors; `None` for Roadster, which
+    /// leaves both to the terminal.
+    frame: Option<FramePaint>,
+}
+
+/// A palette theme's ground: what the TUI paints under everything it draws,
+/// and the colors a session pane it draws itself takes in place of the
+/// terminal's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FramePaint {
+    /// The frame's fill: every cell the TUI leaves on the terminal's default
+    /// background.
+    pub canvas: Color,
+    /// Text the TUI leaves on the terminal's default foreground.
+    pub foreground: Color,
+    /// The session panes' colors: the theme's 16, its background,
+    /// foreground, cursor and selection.
+    pub terminal: TerminalPaint,
+}
+
+/// A palette's terminal colors as ratatui colors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TerminalPaint {
+    pub foreground: Color,
+    pub background: Color,
+    pub cursor: Color,
+    pub cursor_text: Color,
+    pub selection_background: Color,
+    pub selection_foreground: Color,
+    pub ansi: [Color; 16],
+    /// The cursor's exact color (for the terminal's cursor-color escape).
+    pub cursor_rgb: Rgb,
+}
+
+impl Installed {
+    fn build(paint: Paint, truecolor: bool) -> Installed {
+        let exact = paint.theme();
+        let (tokens, frame) = match paint {
+            // Roadster paints as it always has: its dark tokens through the
+            // terminal's palette slots, its light ones as exact RGB, and the
+            // ground left to the terminal.
+            Paint::Roadster(_) => (exact, None),
+            _ => {
+                let tokens = if truecolor { exact } else { quantize(exact) };
+                let term = paint.colors().map(|c| TerminalColors::from_colors(&c));
+                (tokens, term.map(|t| FramePaint::new(&tokens, &t, truecolor)))
+            }
+        };
+        // A palette's exact colors go out as xterm-256 indexes on a terminal
+        // without truecolor (they're already xterm-256 colors, so exactly).
+        let depth = |c: Color| if frame.is_some() { fit_color(c, truecolor) } else { c };
+        Installed {
+            paint,
+            truecolor,
+            tokens,
+            palette: tokens.map(|s| depth(to_color(s))),
+            frame,
+        }
+    }
+
+    /// The look for `paint` at `truecolor`, built on first use.
+    fn leak(paint: Paint, truecolor: bool) -> &'static Installed {
+        let truecolor = truecolor || matches!(paint, Paint::Roadster(_));
+        let mut built = BUILT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = built.iter().find(|i| i.paint == paint && i.truecolor == truecolor) {
+            return found;
+        }
+        let made: &'static Installed = Box::leak(Box::new(Installed::build(paint, truecolor)));
+        built.push(made);
+        made
+    }
+
+    /// The theme's frame and terminal colors (`None`: Roadster's, the
+    /// terminal's own).
+    pub(crate) fn frame(&self) -> Option<&FramePaint> {
+        self.frame.as_ref()
+    }
+}
+
+impl FramePaint {
+    fn new(tokens: &Theme, term: &TerminalColors, truecolor: bool) -> FramePaint {
+        let fit = |rgb: Rgb| fit_color(Color::Rgb(rgb.r, rgb.g, rgb.b), truecolor);
+        FramePaint {
+            canvas: fit_color(to_color(tokens.canvas), truecolor),
+            foreground: fit_color(to_color(tokens.foreground), truecolor),
+            terminal: TerminalPaint {
+                foreground: fit(term.foreground),
+                background: fit(term.background),
+                cursor: fit(term.cursor),
+                cursor_text: fit(term.cursor_text),
+                selection_background: fit(term.selection_background),
+                selection_foreground: fit(term.selection_foreground),
+                ansi: term.ansi.map(fit),
+                cursor_rgb: term.cursor,
+            },
+        }
+    }
+
+    /// The color a cell left to the terminal's palette paints in this theme:
+    /// the default foreground or background becomes the theme's, and one of
+    /// the 16 named colors the theme's own.
+    fn color(&self, color: Color, background: bool) -> Color {
+        let ansi = |i: usize| self.terminal.ansi[i];
+        match color {
+            Color::Reset if background => self.canvas,
+            Color::Reset => self.foreground,
+            Color::Black => ansi(0),
+            Color::Red => ansi(1),
+            Color::Green => ansi(2),
+            Color::Yellow => ansi(3),
+            Color::Blue => ansi(4),
+            Color::Magenta => ansi(5),
+            Color::Cyan => ansi(6),
+            Color::Gray => ansi(7),
+            Color::DarkGray => ansi(8),
+            Color::LightRed => ansi(9),
+            Color::LightGreen => ansi(10),
+            Color::LightYellow => ansi(11),
+            Color::LightBlue => ansi(12),
+            Color::LightMagenta => ansi(13),
+            Color::LightCyan => ansi(14),
+            Color::White => ansi(15),
+            Color::Indexed(i) if i < 16 => ansi(usize::from(i)),
+            other => other,
+        }
+    }
+}
+
+/// Paint the theme's ground under the frame in `buf`: every cell the TUI
+/// left on the terminal's default colors, or on one of its 16 named ones,
+/// takes the theme's, so the page looks like the theme whatever the
+/// terminal's own colors are. Roadster leaves the frame alone. Cells outside
+/// `buf` (the terminal around the TUI) are never touched.
+pub(crate) fn paint_frame(buf: &mut ratatui::buffer::Buffer) {
+    let Some(frame) = installed().frame() else {
+        return;
+    };
+    for cell in buf.content.iter_mut() {
+        cell.fg = frame.color(cell.fg, false);
+        cell.bg = frame.color(cell.bg, true);
+        // An underline color is never drawn (no underline is set), but the
+        // image marker lives there: keep it.
+    }
+}
+
+/// A theme's tokens as a 256-color terminal shows them: every color moved to
+/// its nearest xterm-256 color, then the shared contrast pass run again on
+/// what quantizing left, each color it moves landing on an xterm-256 color
+/// too, so the pairings still meet their minimums.
+///
+/// The pass moves the color in front. Where that can't help (white text on
+/// a fill that rounded lighter is already as light as it goes), the fill
+/// moves away from the text instead, and the pass runs again.
+pub(crate) fn quantize(theme: Theme) -> Theme {
+    let mut t = theme.map(|s: Swatch| Swatch::from_rgb(nearest_xterm(s.rgb)));
+    for _ in 0..8 {
+        t = shelbi_app::theme::meet_contrast(Quantized(t)).0;
+        let short: Vec<Pairing> = t.pairings().into_iter().filter(|x| x.ratio() < x.min).collect();
+        if short.is_empty() {
+            break;
+        }
+        for x in short {
+            let Some((_, under)) = x.what.split_once(" on ") else {
+                continue;
+            };
+            t = Quantized(t)
+                .map_role(under, |c| shelbi_app::theme::contrast::raise(c, x.fg.rgb, x.min))
+                .0;
+        }
+    }
+    t
+}
+
+/// The nearest xterm-256 color (16..=255, never the terminal's own 16).
+fn nearest_xterm(rgb: Rgb) -> Rgb {
+    xterm256_rgb(rgb_to_xterm256(rgb.r, rgb.g, rgb.b))
+}
+
+/// A theme whose colors are all xterm-256 colors, for the contrast pass: a
+/// color the pass moves lands on the xterm-256 color nearest where it moved,
+/// at least as far from where it started, so it still passes.
+struct Quantized(Theme);
+
+impl Contrast for Quantized {
+    fn pairings(&self) -> Vec<Pairing> {
+        self.0.pairings()
+    }
+
+    fn map_role(self, role: &str, f: impl Fn(Rgba) -> Rgba) -> Self {
+        Quantized(self.0.map_role(role, |c| {
+            let moved = f(c);
+            if moved == c {
+                return c;
+            }
+            Rgba::opaque(snap_beyond(c.rgb, moved.rgb))
+        }))
+    }
+}
+
+/// The xterm-256 color nearest `moved` whose luminance is at least as far
+/// from `from`'s as `moved`'s is. Contrast depends only on luminance, so it
+/// passes wherever `moved` did.
+fn snap_beyond(from: Rgb, moved: Rgb) -> Rgb {
+    let (start, target) = (from.relative_luminance(), moved.relative_luminance());
+    let lighter = target >= start;
+    (16..=255u8)
+        .map(xterm256_rgb)
+        .filter(|c| {
+            let l = c.relative_luminance();
+            if lighter {
+                l >= target
+            } else {
+                l <= target
+            }
+        })
+        .min_by_key(|c| dist2(c.r, c.g, c.b, moved.r, moved.g, moved.b))
+        .unwrap_or_else(|| nearest_xterm(moved))
+}
+
+/// The RGB an xterm-256 index shows (16..=231 the 6×6×6 cube, 232..=255 the
+/// gray ramp). The 16 named colors are the terminal's own; xterm's defaults
+/// stand in for them.
+pub(crate) fn xterm256_rgb(index: u8) -> Rgb {
+    const ANSI: [u32; 16] = [
+        0x000000, 0xcd0000, 0x00cd00, 0xcdcd00, 0x0000ee, 0xcd00cd, 0x00cdcd, 0xe5e5e5, 0x7f7f7f, 0xff0000,
+        0x00ff00, 0xffff00, 0x5c5cff, 0xff00ff, 0x00ffff, 0xffffff,
+    ];
+    match index {
+        0..=15 => Rgb::hex(ANSI[usize::from(index)]),
+        232..=255 => {
+            let v = 8 + (index - 232) * 10;
+            Rgb::new(v, v, v)
+        }
+        _ => {
+            let i = index - 16;
+            let level = |n: u8| if n == 0 { 0 } else { 55 + n * 40 };
+            Rgb::new(level(i / 36), level((i / 6) % 6), level(i % 6))
+        }
+    }
+}
+
+/// The machine the TUI resolves its theme against: Omarchy's active theme,
+/// and no system appearance (a terminal can't report one, so Roadster's
+/// `auto` resolves to dark). Tests never read the machine's Omarchy theme.
+pub(crate) fn environment() -> Environment {
+    if cfg!(test) {
+        Environment::default()
+    } else {
+        Environment::current(None)
+    }
+}
+
+/// Omarchy's active theme (its name and palette), where Omarchy runs; never
+/// in a test.
+pub(crate) fn omarchy_active() -> Option<omarchy::ActiveTheme> {
+    if cfg!(test) {
+        return None;
+    }
+    omarchy::state_dir().and_then(|dir| omarchy::load(&dir))
+}
+
+/// Whether this terminal shows truecolor (a test's own depth in a test).
+pub fn truecolor() -> bool {
+    #[cfg(test)]
+    {
+        TEST_TRUECOLOR.with(Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        *TRUECOLOR
+    }
+}
+
+/// Paint at `truecolor` on this thread (a test of the 256-color path).
+#[cfg(test)]
+pub(crate) fn set_truecolor_for_test(truecolor: bool) {
+    TEST_TRUECOLOR.with(|t| t.set(truecolor));
+}
+
+/// Choose the theme from the TUI's theme setting, for every surface from
+/// the next frame on (at startup, when Settings previews or saves one, and
+/// when Omarchy switches under Follow Omarchy). Returns the appearance it
+/// resolved to.
+pub fn install(theme: ClientTheme) -> Appearance {
+    install_in(theme, &environment())
+}
+
+/// [`install`] against a given machine (Follow Omarchy hands in the palette
+/// it just read).
+pub fn install_in(theme: ClientTheme, env: &Environment) -> Appearance {
+    let resolved = resolve::resolve(theme, env);
+    let look = Installed::leak(resolved.paint, truecolor());
+    #[cfg(test)]
+    {
+        TEST_INSTALLED.with(|t| t.set(Some(look)));
+        TEST_SETTING.with(|t| t.set(Some(theme)));
+    }
+    #[cfg(not(test))]
+    {
+        *INSTALLED.write().unwrap_or_else(|e| e.into_inner()) = Some(look);
+        *SETTING.lock().unwrap_or_else(|e| e.into_inner()) = Some(theme);
+    }
+    look.tokens.appearance
+}
+
+/// [`install`] from the TUI's keys in `~/.shelbi/config.yaml` (or the
+/// legacy shared `theme:` the config upgrade hasn't moved yet). A missing
+/// config is a new install's (Roadster dark off Omarchy, Follow Omarchy on
+/// it); an unreadable one takes the default theme.
 pub fn install_from_config() -> Appearance {
-    let pref = shelbi_state::load_user_config()
-        .map(|c| c.theme)
+    let theme = shelbi_state::load_user_config()
+        .map(|c| ClientTheme::from_config(&c, ThemeClient::Tui).0)
         .unwrap_or_default();
-    install(pref)
+    install(theme)
+}
+
+/// The theme setting last installed (the default before startup).
+pub fn setting() -> ClientTheme {
+    #[cfg(test)]
+    if let Some(t) = TEST_SETTING.with(Cell::get) {
+        return t;
+    }
+    SETTING.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or_default()
+}
+
+/// The look every surface paints in now.
+pub(crate) fn installed() -> &'static Installed {
+    if let Some(a) = OVERRIDE.with(Cell::get) {
+        return roadster(a);
+    }
+    #[cfg(test)]
+    if let Some(look) = TEST_INSTALLED.with(Cell::get) {
+        return look;
+    }
+    INSTALLED
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|| roadster(Appearance::Dark))
+}
+
+fn roadster(appearance: Appearance) -> &'static Installed {
+    match appearance {
+        Appearance::Dark => &ROADSTER_DARK,
+        Appearance::Light => &ROADSTER_LIGHT,
+    }
 }
 
 /// The appearance every surface draws in now.
 pub fn appearance() -> Appearance {
-    if let Some(a) = OVERRIDE.with(Cell::get) {
-        return a;
-    }
-    #[cfg(test)]
-    if let Some(a) = TEST_INSTALLED.with(Cell::get) {
-        return a;
-    }
-    match INSTALLED.load(Ordering::Relaxed) {
-        LIGHT_SET => Appearance::Light,
-        _ => Appearance::Dark,
-    }
+    installed().tokens.appearance
 }
 
 /// Forget this thread's [`install`] (a test that installed a theme puts the
@@ -232,22 +614,73 @@ pub fn appearance() -> Appearance {
 #[cfg(test)]
 pub(crate) fn uninstall_for_test() {
     TEST_INSTALLED.with(|t| t.set(None));
+    TEST_SETTING.with(|t| t.set(None));
+    TEST_TRUECOLOR.with(|t| t.set(true));
 }
 
 /// The resolved theme's colors.
 pub fn palette() -> &'static Palette {
-    match appearance() {
-        Appearance::Dark => &DARK,
-        Appearance::Light => &LIGHT,
-    }
+    &installed().palette
 }
 
 /// The resolved theme's tokens (exact values), for the colors the TUI
 /// computes rather than reads (the project pulse).
 pub fn tokens() -> &'static Theme {
-    match appearance() {
-        Appearance::Dark => &DARK_TOKENS,
-        Appearance::Light => &LIGHT_TOKENS,
+    &installed().tokens
+}
+
+/// Follow Omarchy: watches Omarchy's active theme (a stat a few times a
+/// second, from the shell's loop) and installs it again when it switches,
+/// while the TUI's setting is Follow Omarchy (or the default, which is
+/// Follow Omarchy on an Omarchy machine).
+pub(crate) struct OmarchyFollow {
+    watch: Option<omarchy::Watch>,
+    last: Option<Instant>,
+}
+
+impl OmarchyFollow {
+    /// Watch this machine's Omarchy state (nothing off Omarchy's platforms,
+    /// or in a test).
+    pub(crate) fn new() -> OmarchyFollow {
+        OmarchyFollow::watching(omarchy::state_dir())
+    }
+
+    /// Watch `dir` (`~/.local/state/omarchy/current`), or nothing.
+    pub(crate) fn watching(dir: Option<std::path::PathBuf>) -> OmarchyFollow {
+        let mut watch = dir.map(omarchy::Watch::new);
+        // The first poll only records what's there: startup already
+        // installed it.
+        if let Some(w) = watch.as_mut() {
+            let _ = w.poll();
+        }
+        OmarchyFollow { watch, last: None }
+    }
+
+    /// Look again if [`omarchy::POLL`] has passed; when Omarchy switched (or
+    /// came or went) and the TUI follows it, install the theme again.
+    /// Whether the look changed.
+    pub(crate) fn poll(&mut self, now: Instant) -> bool {
+        let Some(watch) = self.watch.as_mut() else {
+            return false;
+        };
+        if self.last.is_some_and(|t| now.duration_since(t) < omarchy::POLL) {
+            return false;
+        }
+        self.last = Some(now);
+        let Some(active) = watch.poll() else {
+            return false;
+        };
+        let theme = setting();
+        if !matches!(theme.choice, None | Some(ThemeChoice::Omarchy)) {
+            return false;
+        }
+        let before = installed();
+        let env = Environment {
+            omarchy: active.map(|a| a.colors),
+            system_is_dark: None,
+        };
+        install_in(theme, &env);
+        !std::ptr::eq(before, installed())
     }
 }
 
@@ -284,7 +717,7 @@ pub(crate) fn with_appearance<R>(appearance: Appearance, f: impl FnOnce() -> R) 
 pub(crate) fn assert_light_readable(name: &str, buf: &ratatui::buffer::Buffer) {
     use shelbi_app::theme::Rgb;
 
-    let light = &*LIGHT_TOKENS;
+    let light = &roadster(Appearance::Light).tokens;
     let rgb_of = |c: Color, default: Rgb| -> Result<Rgb, String> {
         match c {
             Color::Rgb(r, g, b) => Ok(Rgb::new(r, g, b)),
@@ -399,8 +832,16 @@ pub use shelbi_app::theme::PROJECT_PULSE_PERIOD;
 /// `pulse_peak` (see [`Theme::project_pulse`]). The glyph is the same filled
 /// disc a loaded, idle project shows in solid green; only its color breathes.
 pub fn project_pulse_color(phase: f32) -> Color {
-    let rgb = tokens().project_pulse(phase);
-    Color::Rgb(rgb.r, rgb.g, rgb.b)
+    let look = installed();
+    let rgb = look.tokens.project_pulse(phase);
+    let color = Color::Rgb(rgb.r, rgb.g, rgb.b);
+    // A quantized palette stays on xterm-256; Roadster paints its exact
+    // breath, as it always has.
+    if look.frame.is_some() {
+        fit_color(color, look.truecolor)
+    } else {
+        color
+    }
 }
 
 /// Write `buf` as an HTML page in the dark theme, the way a dark terminal
@@ -460,8 +901,16 @@ pub(crate) fn dump_dark_html(dir: &std::path::Path, name: &str, buf: &ratatui::b
         fg = css(ink),
     );
     for y in buf.area.top()..buf.area.bottom() {
+        let mut covered = false;
         for x in buf.area.left()..buf.area.right() {
             let cell = &buf[(x, y)];
+            // A wide glyph (an emoji) covers the cell after it: drawn two
+            // cells wide, that one isn't drawn.
+            if std::mem::take(&mut covered) {
+                continue;
+            }
+            let wide = unicode_width::UnicodeWidthStr::width(cell.symbol()) > 1;
+            covered = wide;
             let (fg, bg) = (css(rgb(cell.fg, ink)), css(rgb(cell.bg, canvas)));
             let symbol = cell.symbol();
             // Half blocks as half cells, so they don't depend on the font.
@@ -476,6 +925,9 @@ pub(crate) fn dump_dark_html(dir: &std::path::Path, name: &str, buf: &ratatui::b
                 Some(gradient) => format!("background:{gradient}"),
                 None => format!("color:{fg};background:{bg}"),
             };
+            // Every cell a fixed box, so a row's fills meet the next row's
+            // and a glyph the font draws wider can't shift the row.
+            style.push_str(&format!(";display:inline-block;height:17px;vertical-align:top;width:{}ch", if wide { 2 } else { 1 }));
             if cell.modifier.contains(Modifier::BOLD) {
                 style.push_str(";font-weight:bold");
             }
@@ -554,25 +1006,241 @@ mod tests {
 
     #[test]
     fn unset_theme_is_dark_and_override_is_per_thread() {
-        assert_eq!(palette(), &*DARK);
+        let (dark, light) = (&roadster(Appearance::Dark).palette, &roadster(Appearance::Light).palette);
+        assert_eq!(palette(), dark);
         with_appearance(Appearance::Light, || {
-            assert_eq!(palette(), &*LIGHT);
+            assert_eq!(palette(), light);
             // Another thread still sees the process-wide (dark) choice.
-            let other = std::thread::spawn(|| palette() == &*DARK).join().unwrap();
+            let other = std::thread::spawn(|| palette() == &roadster(Appearance::Dark).palette).join().unwrap();
             assert!(other);
         });
-        assert_eq!(palette(), &*DARK, "override restored");
+        assert_eq!(palette(), dark, "override restored");
     }
 
     #[test]
     fn install_switches_the_palette_and_auto_is_dark() {
-        assert_eq!(install(ThemePreference::Light), Appearance::Light);
-        assert_eq!(palette(), &*LIGHT, "the next draw paints light");
-        assert_eq!(install(ThemePreference::Auto), Appearance::Dark, "a terminal can't report its appearance");
-        assert_eq!(palette(), &*DARK);
-        install(ThemePreference::Light);
-        assert_eq!(install(ThemePreference::Dark), Appearance::Dark, "not first-call-wins any more");
+        use shelbi_app::theme::ThemePreference;
+        let roadster = ClientTheme::roadster;
+        assert_eq!(install(roadster(ThemePreference::Light)), Appearance::Light);
+        assert_eq!(palette(), &super::roadster(Appearance::Light).palette, "the next draw paints light");
+        assert_eq!(install(roadster(ThemePreference::Auto)), Appearance::Dark, "a terminal can't report its appearance");
+        assert_eq!(palette(), &super::roadster(Appearance::Dark).palette);
+        install(roadster(ThemePreference::Light));
+        assert_eq!(install(roadster(ThemePreference::Dark)), Appearance::Dark, "not first-call-wins any more");
         uninstall_for_test();
+    }
+
+    fn chosen(id: &str) -> ClientTheme {
+        ClientTheme {
+            choice: ThemeChoice::parse(id),
+            ..ClientTheme::default()
+        }
+    }
+
+    /// A palette resolves to itself; `omarchy` off Omarchy and an unknown id
+    /// fall back to Roadster.
+    #[test]
+    fn install_resolves_through_the_shared_resolver() {
+        use shelbi_app::theme::ThemePreference;
+        let theme = |id: &str, appearance| ClientTheme {
+            choice: ThemeChoice::parse(id),
+            appearance,
+        };
+        assert_eq!(install(theme("catppuccin-latte", ThemePreference::Dark)), Appearance::Light);
+        assert_eq!(install(theme("tokyo-night", ThemePreference::Light)), Appearance::Dark);
+        assert!(installed().frame().is_some(), "a palette paints its own frame");
+        assert_eq!(install(theme("omarchy", ThemePreference::Light)), Appearance::Light, "no Omarchy here");
+        assert!(installed().frame().is_none(), "Roadster leaves the frame to the terminal");
+        assert_eq!(install(theme("ristretto", ThemePreference::Light)), Appearance::Light, "the default: Roadster");
+        uninstall_for_test();
+    }
+
+    /// On a truecolor terminal every token of every palette is the exact
+    /// color the shared engine resolves, never a terminal palette slot.
+    #[test]
+    fn a_palette_paints_the_engines_exact_colors() {
+        for p in shelbi_app::theme::catalog::PALETTES {
+            install(chosen(p.id));
+            let exact = p.theme();
+            assert_eq!(tokens(), &exact, "{}", p.id);
+            for (name, color) in palette().tokens() {
+                let want = exact.tokens().into_iter().find(|(n, _)| *n == name).unwrap().1.rgb;
+                assert_eq!(color, Color::Rgb(want.r, want.g, want.b), "{} {name}", p.id);
+            }
+        }
+        uninstall_for_test();
+    }
+
+    /// Roadster Dark still paints through the terminal's palette slots, and
+    /// the frame stays the terminal's.
+    #[test]
+    fn roadster_dark_still_follows_the_terminals_palette() {
+        use shelbi_app::theme::ThemePreference;
+        for truecolor in [true, false] {
+            set_truecolor_for_test(truecolor);
+            install(ClientTheme::roadster(ThemePreference::Dark));
+            assert_eq!(palette().ansi_red, Color::Red);
+            assert_eq!(palette().divider_active, Color::Cyan);
+            assert_eq!(palette().code_bg, Color::Indexed(236));
+            assert!(installed().frame().is_none());
+            let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 2, 1));
+            buf[(0, 0)].set_fg(Color::Red);
+            let before = buf.clone();
+            paint_frame(&mut buf);
+            assert_eq!(buf, before, "nothing repainted");
+        }
+        uninstall_for_test();
+    }
+
+    /// A palette's ground: cells left on the terminal's default or named
+    /// colors take the theme's; exact colors stay.
+    #[test]
+    fn a_palette_paints_the_whole_frame() {
+        install(chosen("tokyo-night"));
+        let term = shelbi_app::theme::catalog::palette("tokyo-night").unwrap().terminal();
+        let rgb = |c: Rgb| Color::Rgb(c.r, c.g, c.b);
+        let mut buf = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 3, 1));
+        buf[(1, 0)].set_fg(Color::Red).set_bg(Color::Indexed(4));
+        buf[(2, 0)].set_fg(Color::Rgb(1, 2, 3)).set_bg(Color::Indexed(200));
+        paint_frame(&mut buf);
+        assert_eq!((buf[(0, 0)].fg, buf[(0, 0)].bg), (palette().foreground, palette().canvas));
+        assert_eq!(palette().canvas, rgb(term.background), "the canvas is the palette's background");
+        assert_eq!((buf[(1, 0)].fg, buf[(1, 0)].bg), (rgb(term.ansi[1]), rgb(term.ansi[4])));
+        assert_eq!((buf[(2, 0)].fg, buf[(2, 0)].bg), (Color::Rgb(1, 2, 3), Color::Indexed(200)));
+        uninstall_for_test();
+    }
+
+    /// The 256-color path for one palette: every token lands on an
+    /// xterm-256 color (never one of the terminal's own 16), and every
+    /// contrast pairing still meets its minimum after quantizing.
+    fn quantized_meets_contrast(id: &str) {
+        set_truecolor_for_test(false);
+        install(chosen(id));
+        let mut failures = Vec::new();
+        for (name, color) in palette().tokens() {
+            match color {
+                Color::Indexed(i) if i >= 16 => {}
+                other => failures.push(format!("{name} is {other:?}, not an xterm-256 index")),
+            }
+        }
+        for ((name, s), (_, color)) in tokens().tokens().into_iter().zip(palette().tokens()) {
+            let Color::Indexed(i) = color else { continue };
+            if xterm256_rgb(i) != s.rgb {
+                failures.push(format!("{name} {:?} isn't what index {i} shows", s.rgb));
+            }
+        }
+        for x in tokens().pairings() {
+            if x.ratio() < x.min {
+                failures.push(format!("{}: {:.2} < {}", x.what, x.ratio(), x.min));
+            }
+        }
+        let frame = installed().frame().expect("a palette paints its frame");
+        for c in frame.terminal.ansi.iter().chain([&frame.canvas, &frame.foreground]) {
+            assert!(matches!(c, Color::Indexed(i) if *i >= 16), "{id}: {c:?}");
+        }
+        assert!(!matches!(project_pulse_color(0.5), Color::Rgb(..)), "{id}: the pulse is quantized too");
+        uninstall_for_test();
+        assert!(failures.is_empty(), "{id} on a 256-color terminal:\n{}", failures.join("\n"));
+    }
+
+    macro_rules! quantized_contrast_tests {
+        ($($name:ident => $id:literal,)*) => {
+            mod on_256_colors {
+                $(
+                    #[test]
+                    fn $name() {
+                        super::quantized_meets_contrast($id);
+                    }
+                )*
+
+                /// One test above per shipped palette.
+                #[test]
+                fn covers_every_palette() {
+                    let tested = [$($id),*];
+                    let shipped: Vec<&str> = shelbi_app::theme::catalog::PALETTES.iter().map(|p| p.id).collect();
+                    assert_eq!(tested.len(), shipped.len());
+                    for id in shipped {
+                        assert!(tested.contains(&id), "no 256-color test for {id}");
+                    }
+                }
+            }
+        };
+    }
+
+    quantized_contrast_tests! {
+        catppuccin => "catppuccin",
+        catppuccin_latte => "catppuccin-latte",
+        ethereal => "ethereal",
+        everforest => "everforest",
+        flexoki_light => "flexoki-light",
+        gruvbox => "gruvbox",
+        hackerman => "hackerman",
+        jade_horse => "jade-horse",
+        kanagawa => "kanagawa",
+        last_horizon => "last-horizon",
+        lumon => "lumon",
+        lupine => "lupine",
+        matte_black => "matte-black",
+        miasma => "miasma",
+        nord => "nord",
+        retro_82 => "retro-82",
+        rose_pine => "rose-pine",
+        solitude => "solitude",
+        starship => "starship",
+        tokyo_night => "tokyo-night",
+        vantablack => "vantablack",
+        white => "white",
+    }
+
+    #[test]
+    fn xterm_indexes_round_trip() {
+        for i in 16..=255u8 {
+            let c = xterm256_rgb(i);
+            assert_eq!(rgb_to_xterm256(c.r, c.g, c.b), i, "index {i}");
+        }
+    }
+
+    /// Follow Omarchy: an Omarchy switch installs the new palette on the
+    /// next poll (a quarter second apart), while the TUI follows Omarchy
+    /// (the setting, or the default); a chosen theme stays put.
+    #[test]
+    fn follow_omarchy_recolors_when_omarchy_switches() {
+        let dir = std::env::temp_dir().join(format!("shelbi-tui-omarchy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let switch = |id: &str| {
+            std::fs::create_dir_all(dir.join("theme")).unwrap();
+            let src = shelbi_app::theme::catalog::palette(id).unwrap().source;
+            // A new file each time (Omarchy swaps the folder), so the stat
+            // sees it even within one mtime tick.
+            let next = dir.join("colors.next");
+            std::fs::write(&next, src).unwrap();
+            std::fs::rename(&next, dir.join("theme/colors.toml")).unwrap();
+        };
+        switch("tokyo-night");
+        let start = Instant::now();
+        let at = |ms: u64| start + std::time::Duration::from_millis(ms);
+        let mut follow = OmarchyFollow::watching(Some(dir.clone()));
+        install(ClientTheme::default());
+        assert!(!follow.poll(at(0)), "nothing switched yet");
+
+        switch("catppuccin-latte");
+        assert!(!follow.poll(at(100)), "not a poll yet");
+        assert!(follow.poll(at(300)), "recolored within a second");
+        let latte = shelbi_app::theme::catalog::palette("catppuccin-latte").unwrap().theme();
+        assert_eq!(tokens(), &latte);
+        assert_eq!(appearance(), Appearance::Light);
+
+        install(chosen("nord"));
+        switch("everforest");
+        assert!(!follow.poll(at(700)), "a chosen theme doesn't follow");
+        assert_eq!(tokens(), &shelbi_app::theme::catalog::palette("nord").unwrap().theme());
+
+        install(chosen("omarchy"));
+        switch("gruvbox");
+        assert!(follow.poll(at(1100)));
+        assert_eq!(tokens(), &shelbi_app::theme::catalog::palette("gruvbox").unwrap().theme());
+        uninstall_for_test();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

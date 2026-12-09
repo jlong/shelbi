@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use shelbi_app::theme::ThemePreference;
+use shelbi_app::theme::{ClientTheme, ThemeChoice, ThemePreference};
 
 use crate::theme::Theme;
 
@@ -14,9 +14,11 @@ use crate::theme::Theme;
 ///
 /// Every visual run renders in both themes: with `SHELBI_VISUAL_THEME`
 /// unset, this runs the same command twice as child processes, once per
-/// theme (`dark`, then `light`), and exits with the combined result; each
-/// child renders into `<dir>/<theme>/` and paints with [`theme`]. Set the
-/// variable to render one theme only.
+/// theme (`dark`, then `light`: Roadster's two), and exits with the
+/// combined result; each child renders into `<dir>/<theme>/` and paints
+/// with [`theme`]. Set the variable to render one theme only: `dark`,
+/// `light`, or a catalog palette's id (`tokyo-night`, `catppuccin-latte`),
+/// which renders into `<dir>/<id>/`.
 pub fn out_dir(arg: Option<String>) -> PathBuf {
     let (dir, theme) = per_theme(arg);
     dir.join(theme)
@@ -50,7 +52,20 @@ const THEME_VAR: &str = "SHELBI_VISUAL_THEME";
 fn theme_name() -> Option<&'static str> {
     match std::env::var(THEME_VAR).ok()?.as_str() {
         "light" => Some("light"),
-        _ => Some("dark"),
+        id => Some(shelbi_app::theme::catalog::palette(id).map_or("dark", |p| p.id)),
+    }
+}
+
+/// The desktop theme setting a visual run paints and saves: Roadster in
+/// `dark` or `light`, or the catalog palette `SHELBI_VISUAL_THEME` names.
+pub fn theme_setting() -> ClientTheme {
+    match theme_name() {
+        Some("light") => ClientTheme::roadster(ThemePreference::Light),
+        Some(id) if id != "dark" => ClientTheme {
+            choice: ThemeChoice::parse(id),
+            appearance: ThemePreference::Auto,
+        },
+        _ => ClientTheme::roadster(ThemePreference::Dark),
     }
 }
 
@@ -70,11 +85,16 @@ pub fn theme() -> Theme {
         .ok()
         .and_then(|v| v.parse::<i32>().ok())
         .map_or(0, crate::theme::contrast::clamped);
-    let theme = if theme_name() == Some("light") {
-        Theme::resolve_with(ThemePreference::Light, contrast, gpui::WindowAppearance::Light)
-    } else {
-        Theme::resolve_with(ThemePreference::Dark, contrast, gpui::WindowAppearance::Dark)
+    let setting = theme_setting();
+    // The window's own appearance: the palette's mode, so a pinned chrome
+    // and the window agree.
+    let window = match setting.choice {
+        Some(ThemeChoice::Palette(p)) if p.mode == shelbi_app::theme::Appearance::Light => gpui::WindowAppearance::Light,
+        Some(ThemeChoice::Palette(_)) => gpui::WindowAppearance::Dark,
+        _ if setting.appearance == ThemePreference::Light => gpui::WindowAppearance::Light,
+        _ => gpui::WindowAppearance::Dark,
     };
+    let theme = Theme::resolve_in(None, setting, contrast, window);
     let opacity = std::env::var("SHELBI_VISUAL_OPACITY")
         .ok()
         .and_then(|v| v.parse::<i32>().ok())

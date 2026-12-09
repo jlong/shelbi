@@ -87,8 +87,33 @@ impl Settings {
     }
 
     fn click(&mut self, selector: &'static str) {
+        self.reveal(selector);
         self.h.click_selector(selector);
         self.settle();
+    }
+
+    /// Scroll Settings' page until `selector` sits inside it, as a user
+    /// would before reaching for it (General's rows under the Theme
+    /// gallery start below a test window's fold).
+    fn reveal(&mut self, selector: &'static str) {
+        let (Some(target), Some(view)) = (self.bounds(selector), self.bounds("settings")) else {
+            return;
+        };
+        let dy = if target.bottom() > view.bottom() {
+            f32::from(target.bottom() - view.bottom()) + 40.0
+        } else if target.top() < view.top() {
+            f32::from(target.top() - view.top()) - 40.0
+        } else {
+            return;
+        };
+        let page = self.read(|w, _| match &w.route {
+            Route::Settings(view) => Some(view.clone()),
+            _ => None,
+        });
+        if let Some(page) = page {
+            self.update(|_, _, cx| page.update(cx, |v, cx| v.scroll_by(dy, cx)));
+            self.settle();
+        }
     }
 
     fn bounds(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
@@ -1326,6 +1351,7 @@ fn a_sliders_track_sits_right_in_its_row_and_the_thumb_overhangs_at_the_ends(cx:
     let saved = |s: &mut Settings| s.read(|_, cx| view.read(cx).saved().desktop.contrast);
     // The control sits right in its row: a 200pt track, then 12 and the
     // 48pt readout, 16 in from the row's edge. The other sliders line up.
+    s.reveal("settings-general-contrast");
     let row = s.bounds("settings-general-contrast").expect("the row is drawn");
     let track = s.bounds("settings-contrast").expect("the slider is drawn");
     assert_eq!(track.size.width, px(200.0));
@@ -1403,6 +1429,7 @@ fn the_app_icon_tiles_pick_the_icon_live_and_save_it(cx: &mut TestAppContext) {
     // Picking moves only the ring: each tile keeps its bounds whichever is
     // picked (its name under it changes color, not weight), so nothing
     // reflows.
+    s.reveal("settings-app-icon-retro");
     let tiles = |s: &mut Settings| {
         TILES.map(|selector| s.bounds(selector))
     };
@@ -2946,6 +2973,7 @@ use gpui::{Modifiers, MouseButton, Point, ScrollDelta, ScrollWheelEvent, TouchPh
 
 impl Settings {
     fn center(&mut self, selector: &'static str) -> Point<Pixels> {
+        self.reveal(selector);
         self.bounds(selector).unwrap_or_else(|| panic!("{selector} is drawn")).center()
     }
 
@@ -6000,4 +6028,197 @@ fn the_track_switch_saves_the_setting_and_the_note_offers_the_move(cx: &mut Test
     s.saved();
     assert!(on_disk("subtask").tracked);
     assert!(!home.read("subtask.yaml").contains("tracked"));
+}
+
+// ---- The Theme gallery (`themes-desktop`) -------------------------------------
+
+fn painted(s: &mut Settings) -> shelbi_app::theme::ThemeChoice {
+    s.h.cx.update(|_, cx| cx.global::<Theme>().choice)
+}
+
+fn saved_theme(view: &Entity<SettingsView>, s: &mut Settings) -> Option<String> {
+    s.read(|_, cx| view.read(cx).saved().desktop.theme.clone())
+}
+
+fn palette(id: &str) -> shelbi_app::theme::ThemeChoice {
+    shelbi_app::theme::ThemeChoice::parse(id).expect("a shipped palette")
+}
+
+#[gpui::test]
+fn the_theme_gallery_lists_roadster_and_the_22_with_roadster_kept(cx: &mut TestAppContext) {
+    use shelbi_app::theme::ThemeChoice;
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    let view = general_page(&mut s, shelbi_state::UserConfig::default());
+    let choices = s.read(|_, cx| view.read(cx).gallery().choices().to_vec());
+    assert_eq!(choices.len(), 23, "Roadster and the 22; Follow Omarchy only on Omarchy");
+    assert_eq!(choices[0], ThemeChoice::Roadster);
+    assert!(!choices.contains(&ThemeChoice::Omarchy));
+    for selector in ["settings-theme-gallery", "settings-theme-card-roadster", "settings-theme-card-catppuccin", "settings-theme-Dark"] {
+        assert!(s.drawn(selector), "{selector}");
+    }
+    assert!(!s.drawn("settings-theme-card-omarchy"));
+    assert!(!s.drawn("settings-theme-notice"), "nothing to say");
+    // Roadster's control sits on its card.
+    let card = s.bounds("settings-theme-card-roadster").unwrap();
+    assert!(card.contains(&s.center("settings-theme-Auto")));
+}
+
+#[gpui::test]
+fn hovering_a_card_previews_it_and_leaving_the_gallery_restores(cx: &mut TestAppContext) {
+    use shelbi_app::theme::ThemeChoice;
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    let mut cfg = shelbi_state::UserConfig::default();
+    (cfg.desktop.theme, cfg.desktop.appearance) = (Some("roadster".into()), Some(shelbi_state::ThemePreference::Dark));
+    let view = general_page(&mut s, cfg);
+    assert_eq!(painted(&mut s), ThemeChoice::Roadster);
+    let dark_canvas = s.read(|_, cx| cx.global::<Theme>().canvas);
+
+    let mocha = s.center("settings-theme-card-catppuccin");
+    s.mouse_move(mocha, false);
+    assert_eq!(painted(&mut s), palette("catppuccin"), "the whole app shows it");
+    assert_ne!(s.read(|_, cx| cx.global::<Theme>().canvas), dark_canvas);
+    // Across the gap to the next card: no flash of the kept theme between.
+    let ethereal = s.center("settings-theme-card-ethereal");
+    let mocha_card = s.bounds("settings-theme-card-catppuccin").unwrap();
+    let gap = gpui::point(mocha_card.right() + px(crate::views::settings::THEME_CARD_GAP / 2.0), mocha.y);
+    assert!(!s.bounds("settings-theme-card-ethereal").unwrap().contains(&gap), "between the cards");
+    s.mouse_move(gap, false);
+    assert_eq!(painted(&mut s), palette("catppuccin"), "still inside the gallery");
+    s.mouse_move(ethereal, false);
+    assert_eq!(painted(&mut s), palette("ethereal"));
+    assert_eq!(saved_theme(&view, &mut s).as_deref(), Some("roadster"), "a preview isn't saved");
+
+    // Out of the gallery (the page's title): the kept theme again.
+    let title = s.center("settings-general-title");
+    s.mouse_move(title, false);
+    assert_eq!(painted(&mut s), ThemeChoice::Roadster);
+    assert_eq!(s.read(|_, cx| cx.global::<Theme>().canvas), dark_canvas);
+}
+
+#[gpui::test]
+fn clicking_a_card_keeps_and_saves_it_and_a_segment_brings_roadster_back(cx: &mut TestAppContext) {
+    use shelbi_app::theme::ThemeChoice;
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    let view = general_page(&mut s, shelbi_state::UserConfig::default());
+    s.click("settings-theme-card-everforest");
+    assert_eq!(painted(&mut s), palette("everforest"));
+    assert_eq!(saved_theme(&view, &mut s).as_deref(), Some("everforest"));
+    let roadster_terminal = Theme::resolve(shelbi_state::ThemePreference::Dark, gpui::WindowAppearance::Dark).terminal;
+    assert_ne!(s.read(|_, cx| cx.global::<Theme>().terminal), roadster_terminal, "the terminals take its colors");
+    let everforest_terminal = crate::theme::omarchy::catalog_theme(shelbi_app::theme::catalog::palette("everforest").unwrap()).terminal;
+    assert_eq!(s.read(|_, cx| cx.global::<Theme>().terminal), everforest_terminal);
+    // Moving off it now keeps it.
+    let title = s.center("settings-general-title");
+    s.mouse_move(title, false);
+    assert_eq!(painted(&mut s), palette("everforest"));
+    assert!(!s.drawn("sliding-chip"), "no segment is picked while another theme is kept");
+
+    s.click("settings-theme-Light");
+    assert_eq!(painted(&mut s), ThemeChoice::Roadster);
+    assert!(!s.read(|_, cx| cx.global::<Theme>().is_dark()));
+    let desktop = s.read(|_, cx| view.read(cx).saved().desktop.clone());
+    assert_eq!((desktop.theme.as_deref(), desktop.appearance), (Some("roadster"), Some(shelbi_state::ThemePreference::Light)));
+}
+
+#[gpui::test]
+fn change_theme_gives_the_gallery_the_keys_to_preview_keep_and_cancel(cx: &mut TestAppContext) {
+    use shelbi_app::theme::ThemeChoice;
+    let mut s = Settings::open(cx);
+    s.update(|w, window, cx| w.perform(HostCall::ChangeTheme, window, cx));
+    s.settle();
+    assert_eq!(s.page(), Some(SettingsPage::General));
+    let view = s.read(|w, _| match &w.route {
+        Route::Settings(view) => view.clone(),
+        _ => panic!("settings is open"),
+    });
+    s.update(|_, window, cx| view.update(cx, |v, cx| v.load_config(shelbi_state::UserConfig::default(), window, cx)));
+    s.update(|_, window, cx| view.update(cx, |v, cx| v.focus_theme_gallery(window, cx)));
+    s.settle();
+    let choices = s.read(|_, cx| view.read(cx).gallery().choices().to_vec());
+
+    s.key("right");
+    assert_eq!(painted(&mut s), choices[1], "an arrow previews the next card");
+    s.key("down");
+    let below = choices[1 + s.read(|_, cx| {
+        shelbi_app::settings::theme_gallery::columns(
+            view.read(cx).gallery_width().get(),
+            crate::views::settings::THEME_CARD_W,
+            crate::views::settings::THEME_CARD_GAP,
+        )
+    })];
+    assert_eq!(painted(&mut s), below, "down a row");
+    s.key("escape");
+    assert_eq!(painted(&mut s), ThemeChoice::Roadster, "Esc puts the kept theme back");
+    assert_eq!(s.page(), Some(SettingsPage::General), "the first Esc is the gallery's");
+    assert_eq!(saved_theme(&view, &mut s), None);
+
+    s.key("right");
+    s.key("enter");
+    assert_eq!(painted(&mut s), choices[1]);
+    assert_eq!(saved_theme(&view, &mut s).as_deref(), Some(choices[1].id()), "Return keeps and saves it");
+    s.key("escape");
+    assert_eq!(painted(&mut s), choices[1], "nothing to cancel once kept");
+}
+
+#[gpui::test]
+fn a_theme_shelbi_doesnt_ship_shows_a_notice_above_the_gallery(cx: &mut TestAppContext) {
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    let mut cfg = shelbi_state::UserConfig::default();
+    cfg.desktop.theme = Some("ristretto".into());
+    let view = general_page(&mut s, cfg);
+    assert!(s.drawn("settings-theme-notice"));
+    let gallery = s.bounds("settings-theme-gallery").unwrap();
+    assert!(s.bounds("settings-theme-notice").unwrap().bottom() <= gallery.top(), "above the gallery");
+    s.click("settings-theme-card-ethereal");
+    assert!(!s.drawn("settings-theme-notice"), "a pick settles it");
+    assert_eq!(saved_theme(&view, &mut s).as_deref(), Some("ethereal"));
+
+    let mut cfg = shelbi_state::UserConfig::default();
+    cfg.desktop.theme = Some("omarchy".into());
+    s.update(|_, window, cx| view.update(cx, |v, cx| v.load_config(cfg, window, cx)));
+    s.settle();
+    assert!(s.drawn("settings-theme-notice"), "Follow Omarchy off Omarchy");
+}
+
+#[gpui::test]
+fn on_omarchy_follow_omarchy_is_second_and_a_fixed_theme_stops_following(cx: &mut TestAppContext) {
+    use shelbi_app::theme::ThemeChoice;
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    let tokyo = crate::theme::omarchy::catalog_theme(shelbi_app::theme::catalog::palette("tokyo-night").unwrap());
+    s.update(|_, _, cx| crate::theme::set_system(Some(tokyo), cx));
+    // Unset: the default, which follows Omarchy where it runs.
+    let view = general_page(&mut s, shelbi_state::UserConfig::default());
+    s.update(|_, window, cx| {
+        crate::theme::apply_setting(shelbi_app::theme::ClientTheme::default(), window, cx)
+    });
+    s.settle();
+    assert_eq!(painted(&mut s), ThemeChoice::Omarchy);
+    let choices = s.read(|_, cx| view.read(cx).gallery().choices().to_vec());
+    assert_eq!(&choices[..2], &[ThemeChoice::Roadster, ThemeChoice::Omarchy]);
+    assert_eq!(choices.len(), 24);
+    assert!(s.drawn("settings-theme-card-omarchy"));
+    assert!(!s.drawn("settings-theme-notice"));
+
+    s.click("settings-theme-card-everforest");
+    assert_eq!(painted(&mut s), palette("everforest"));
+    assert!(!s.read(|_, cx| cx.global::<Theme>().follows_omarchy()), "a fixed theme stops following");
+    // An Omarchy switch now changes nothing painted.
+    let nord = crate::theme::omarchy::catalog_theme(shelbi_app::theme::catalog::palette("nord").unwrap());
+    s.update(|_, _, cx| crate::theme::set_system(Some(nord), cx));
+    s.settle();
+    assert_eq!(painted(&mut s), palette("everforest"));
+
+    s.click("settings-theme-card-omarchy");
+    assert_eq!(saved_theme(&view, &mut s).as_deref(), Some("omarchy"));
+    assert!(s.read(|_, cx| cx.global::<Theme>().follows_omarchy()));
+    assert_eq!(
+        s.read(|_, cx| cx.global::<Theme>().terminal),
+        nord.terminal,
+        "following again: the active theme's terminal colors"
+    );
 }

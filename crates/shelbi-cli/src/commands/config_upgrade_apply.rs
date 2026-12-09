@@ -392,6 +392,7 @@ fn heal_surface(entry: &InventoryEntry, findings: &[&UpgradeFinding], applied: &
         heal_workflow(entry, &codes, applied);
     } else if id == "global.preferences" {
         heal_keymap(entry, &codes, applied);
+        heal_legacy_theme(entry, &codes, applied);
     } else if matches!(entry.format, SurfaceFormat::Json)
         && (id.ends_with(".settings") || id.ends_with("workspace-settings-template"))
     {
@@ -1088,6 +1089,90 @@ fn heal_keymap(entry: &InventoryEntry, codes: &BTreeSet<&str>, applied: &mut Vec
             &entry.canonical_path,
             detail,
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// global config.yaml theme — the shared `theme:` into each client's keys
+
+/// Move the legacy shared `theme:` into `tui:` and `desktop:` and remove it
+/// ([`shelbi_app::theme::resolve::migrate_legacy`], which holds the table).
+/// Patched as text ([`shelbi_state::update_user_config`]), so comments and
+/// every other key survive. A file that doesn't read is left as it is and
+/// stays reported.
+fn heal_legacy_theme(entry: &InventoryEntry, codes: &BTreeSet<&str>, applied: &mut Vec<AppliedChange>) {
+    use shelbi_app::theme::{omarchy, resolve::migrate_legacy};
+    use shelbi_state::ThemeClient;
+
+    if !codes.contains(super::config_upgrade::THEME_SHARED_LEGACY) {
+        return;
+    }
+    let omarchy_present = omarchy::is_present();
+    let mut old = None;
+    let result = shelbi_state::update_user_config(|cfg| {
+        old = cfg.legacy_theme;
+        migrate_legacy(cfg, omarchy_present);
+    });
+    let (Ok(cfg), Some(old)) = (result, old) else {
+        return;
+    };
+    drop_legacy_theme_comment(&entry.canonical_path);
+    let keys = |client: ThemeClient| {
+        let s = cfg.theme_keys(client);
+        let theme = s.theme.unwrap_or_else(|| "default".into());
+        match s.appearance {
+            Some(a) => format!("{}:{theme}/{}", client.key(), appearance_label(a)),
+            None => format!("{}:{theme}", client.key()),
+        }
+    };
+    let detail = format!(
+        "theme:{}->{},{}",
+        appearance_label(old),
+        keys(ThemeClient::Tui),
+        keys(ThemeClient::Desktop)
+    );
+    record(
+        applied,
+        entry,
+        super::config_upgrade::THEME_SHARED_LEGACY,
+        &entry.canonical_path,
+        detail,
+    );
+}
+
+/// The comment the `shelbi init` scaffold wrote above the shared `theme:`,
+/// which says nothing true once the key has moved.
+const LEGACY_THEME_COMMENT: &str = "\
+## Color theme for the TUI and the desktop app: auto, dark, light. auto (what
+## a config without this key gets) follows the system appearance in the
+## desktop app and is dark in the TUI.
+";
+
+/// Remove [`LEGACY_THEME_COMMENT`] (and the blank line after it) from
+/// `path` when it's there word for word; a comment the user wrote or edited
+/// stays.
+fn drop_legacy_theme_comment(path: &Path) {
+    let Ok(text) = fs::read_to_string(path) else {
+        return;
+    };
+    let block = format!("{LEGACY_THEME_COMMENT}\n");
+    let out = if text.contains(&block) {
+        text.replacen(&block, "", 1)
+    } else {
+        text.replacen(LEGACY_THEME_COMMENT, "", 1)
+    };
+    if out != text {
+        if let Err(e) = write_atomic(path, &out) {
+            eprintln!("shelbi config-upgrade: writing {} failed: {e}", path.display());
+        }
+    }
+}
+
+fn appearance_label(a: shelbi_state::ThemePreference) -> &'static str {
+    match a {
+        shelbi_state::ThemePreference::Auto => "auto",
+        shelbi_state::ThemePreference::Dark => "dark",
+        shelbi_state::ThemePreference::Light => "light",
     }
 }
 
@@ -2852,6 +2937,78 @@ zen:
             !applied2.iter().any(|c| c.code == "KEYMAP_ZEN_TOGGLE_LEGACY"),
             "second pass re-healed: {applied2:?}"
         );
+    }
+
+    /// The shared `theme:` moves into both clients' keys on start, comments
+    /// and other keys kept, and what each client resolves is unchanged.
+    #[test]
+    fn legacy_shared_theme_auto_heals_into_both_clients() {
+        use shelbi_app::theme::{resolve_config, Environment, ThemeClient};
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let home = fresh_home();
+        let guard = EnvGuard::new(&["SHELBI_HOME", "SHELBI_HUB_SOCK"]);
+        guard.set("SHELBI_HOME", &home);
+        guard.remove("SHELBI_HUB_SOCK");
+
+        let path = home.join("config.yaml");
+        for (old, theme, appearance) in [
+            ("dark", "roadster", Some(shelbi_state::ThemePreference::Dark)),
+            ("light", "roadster", Some(shelbi_state::ThemePreference::Light)),
+            // Off Omarchy (this machine, in a test).
+            ("auto", "roadster", Some(shelbi_state::ThemePreference::Auto)),
+        ] {
+            let text = format!("# mine\neditor: hx\ntheme: {old}\ndesktop:\n  contrast: 40\n");
+            std::fs::write(&path, &text).unwrap();
+            let before = shelbi_state::load_user_config().unwrap();
+
+            let report = detect(&[]).unwrap();
+            let found = report.findings.iter().find(|f| f.code == "THEME_SHARED_LEGACY");
+            let found = found.unwrap_or_else(|| panic!("theme: {old}: {report:?}"));
+            assert_eq!((found.classification, found.location.line), (Classification::AutoHeal, 3));
+
+            let applied = apply_auto_heal(&[], &report);
+            let change = applied.iter().find(|c| c.code == "THEME_SHARED_LEGACY").expect("healed");
+            assert!(change.detail.starts_with(&format!("theme:{old}->tui:{theme}")), "{}", change.detail);
+
+            let after = shelbi_state::load_user_config().unwrap();
+            assert_eq!(after.legacy_theme, None);
+            let healed = std::fs::read_to_string(&path).unwrap();
+            assert!(healed.starts_with("# mine\neditor: hx\n") && healed.contains("contrast: 40"), "{healed}");
+            assert!(!healed.contains(&format!("theme: {old}")), "{healed}");
+            for client in ThemeClient::ALL {
+                let keys = after.theme_keys(client);
+                assert_eq!((keys.theme.as_deref(), keys.appearance), (Some(theme), appearance), "{client:?}: {healed}");
+                for system_is_dark in [None, Some(true), Some(false)] {
+                    let env = Environment { omarchy: None, system_is_dark };
+                    assert_eq!(
+                        resolve_config(&before, client, &env),
+                        resolve_config(&after, client, &env),
+                        "theme: {old} looks the same in {client:?}"
+                    );
+                }
+            }
+
+            let report2 = detect(&[]).unwrap();
+            assert!(!report2.findings.iter().any(|f| f.code == "THEME_SHARED_LEGACY"), "{report2:?}");
+            assert!(!apply_auto_heal(&[], &report2).iter().any(|c| c.code == "THEME_SHARED_LEGACY"));
+        }
+
+        // The scaffold's own comment about the shared key goes with it.
+        let scaffold = format!(
+            "editor: hx\n\n{}theme: dark\n\ndesktop:\n  contrast: 50\n",
+            super::LEGACY_THEME_COMMENT
+        );
+        std::fs::write(&path, &scaffold).unwrap();
+        apply_auto_heal(&[], &detect(&[]).unwrap());
+        let healed = std::fs::read_to_string(&path).unwrap();
+        assert!(healed.starts_with("editor: hx\n\ndesktop:\n"), "{healed}");
+        assert!(!healed.contains("## Color theme"), "{healed}");
+
+        // A value the file can't load is the lint's: not flagged, not touched.
+        std::fs::write(&path, "theme: purple\n").unwrap();
+        let report = detect(&[]).unwrap();
+        assert!(!report.findings.iter().any(|f| f.code == "THEME_SHARED_LEGACY"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theme: purple\n");
     }
 
     #[test]
