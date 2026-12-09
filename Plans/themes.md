@@ -79,28 +79,34 @@ What was verified, and what it means:
 
 ### Settings and config
 
-Replace the single `theme:` with two keys in `~/.shelbi/config.yaml`:
+Each client gets its own theme (D7). In `~/.shelbi/config.yaml`:
 
 ```yaml
-theme: roadster      # roadster | omarchy | <theme id>   (default roadster)
-appearance: auto     # auto | light | dark  (only used by roadster)
+tui:
+  theme: omarchy       # roadster | omarchy | <theme id>
+  appearance: auto     # auto | light | dark  (only used by roadster)
+desktop:
+  theme: omarchy
+  appearance: auto
 ```
 
+- **Default, per client:** `omarchy` on a machine where Omarchy's active `colors.toml` exists, else `roadster` (D6). A config without the key takes the default, so moving a config between machines does the right thing.
 - `roadster`: Shelbi's palette in `appearance`'s mode. `auto` follows the system (the desktop's window appearance; in the TUI, dark, as today).
 - `<theme id>`: that palette, in the theme's own mode. `appearance` doesn't apply (Settings greys it out).
-- `omarchy`: follow Omarchy's active theme, live. Only offered where `~/.local/state/omarchy/current/theme/colors.toml` exists. Elsewhere it falls back to Roadster with a note in Settings. If the active Omarchy theme has no `colors.toml`, that falls back to Roadster too, as today.
-- Contrast and window opacity still apply on top of any theme.
+- `omarchy`: follow Omarchy's active theme, live. It can't be chosen where Omarchy isn't present. A config that names it off Omarchy falls back to Roadster with a note in Settings. If the active Omarchy theme has no `colors.toml`, or it's Ristretto (we don't ship that one, but reading the user's own file at runtime is fine), it simply paints from the file as today.
+- Contrast and window opacity still apply on top of any theme. Contrast is shared; opacity is the desktop's.
+- Each client's Settings edits only its own `theme` / `appearance`.
 
-**Migration:** a `config_upgrade` sniffer rewrites the old values on load, so existing installs keep exactly what they see today:
+**Migration:** a `config_upgrade` sniffer rewrites the old top-level `theme:` into **both** clients' keys on load, so existing installs keep exactly what they see today:
 
-| Old | New |
+| Old | New (`tui.` and `desktop.`) |
 |---|---|
 | `theme: dark` | `theme: roadster`, `appearance: dark` |
 | `theme: light` | `theme: roadster`, `appearance: light` |
 | `theme: auto`, on Omarchy | `theme: omarchy` |
 | `theme: auto`, elsewhere | `theme: roadster`, `appearance: auto` |
 
-An unknown theme id (a renamed or removed theme in an old config) falls back to Roadster, with a one-line notice in Settings and `shelbi config lint`. Never an error.
+An unknown theme id (`ristretto` from an old hand-edit, or a typo) falls back to the default, with a one-line notice in Settings and `shelbi config lint`. Never an error.
 
 ### One shared theme engine
 
