@@ -470,9 +470,25 @@ pub fn checkbox(
 /// An [`icon_choice`]'s picture, in points.
 pub const CHOICE_IMAGE: f32 = 64.0;
 
+/// The gap between an [`icon_choice`]'s well and its picture, all round.
+const CHOICE_PAD: f32 = 12.0;
+
+/// The icon inside an [`icon_choice`]'s picture: an app icon as macOS
+/// draws it, on Apple's grid (an 824 squircle with 185.4 corners, centered
+/// on a 1024 canvas), so it sits 100/1024 of the picture in from each edge.
+/// Every Shelbi icon is masked to that grid (the Retro pair within a point
+/// and a half of it).
+const CHOICE_ICON_INSET: f32 = CHOICE_IMAGE * 100.0 / 1024.0;
+const CHOICE_ICON_RADIUS: f32 = CHOICE_IMAGE * 185.4 / 1024.0;
+
+/// An [`icon_choice`]'s well's corners, concentric with the icon's: its
+/// curve carried out across the transparent margin and the well's padding
+/// (about 30), so the gap is as wide at the corners as along the sides.
+const CHOICE_RADIUS: f32 = CHOICE_ICON_RADIUS + CHOICE_ICON_INSET + CHOICE_PAD;
+
 /// A picture to pick: `image` at [`CHOICE_IMAGE`] in a `theme.search` well
-/// 12px around it (its debug selector `id`), `name` under it (Small,
-/// `form_text`, `text_loud` when picked: the color changes, not the weight,
+/// [`CHOICE_PAD`] around it, its corners concentric with the icon's (its
+/// debug selector `id`), `name` under it (Small, `form_text`, `text_loud` when picked: the color changes, not the weight,
 /// so nothing widens), wrapping at the well's width. Picked, the well is
 /// ringed in `check_fill` with the glow around it, both laid over it, so a
 /// picked tile and an unpicked one have the same bounds. The tile (well and
@@ -484,7 +500,6 @@ pub fn icon_choice(
     selected: bool,
     theme: &Theme,
 ) -> Stateful<Div> {
-    const RADIUS: f32 = 10.0;
     let id: SharedString = id.into();
     let selector = id.clone();
     let well = div()
@@ -493,11 +508,11 @@ pub fn icon_choice(
         .flex()
         .items_center()
         .justify_center()
-        .p(px(12.0))
-        .rounded(px(RADIUS))
+        .p(px(CHOICE_PAD))
+        .rounded(px(CHOICE_RADIUS))
         .bg(theme.search);
     let clear = theme.background_hover.opacity(0.0);
-    let well = fill_layer(well, id.clone(), px(RADIUS), [clear, theme.background_hover, theme.background_active])
+    let well = fill_layer(well, id.clone(), px(CHOICE_RADIUS), [clear, theme.background_hover, theme.background_active])
         .child(img(image).size(px(CHOICE_IMAGE)).flex_none())
         .when(selected, |d| {
             d.child(
@@ -506,11 +521,11 @@ pub fn icon_choice(
                     .top_0()
                     .left_0()
                     .size_full()
-                    .rounded(px(RADIUS))
+                    .rounded(px(CHOICE_RADIUS))
                     .border(px(2.0))
                     .border_color(theme.check_fill),
             )
-            .child(glow(RADIUS, theme.check_glow))
+            .child(glow(CHOICE_RADIUS, theme.check_glow))
         });
     let tile = SharedString::from(format!("{id}-tile"));
     let tile_selector = tile.clone();
@@ -522,7 +537,7 @@ pub fn icon_choice(
         .flex_none()
         .items_center()
         .gap(px(8.0))
-        .w(px(CHOICE_IMAGE + 24.0))
+        .w(px(CHOICE_IMAGE + 2.0 * CHOICE_PAD))
         .cursor_pointer()
         .child(div().debug_selector(move || selector.to_string()).flex().flex_none().child(well))
         .child(
