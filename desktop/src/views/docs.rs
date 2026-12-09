@@ -618,6 +618,7 @@ impl DocsView {
                 other => Err(format!("the hub answered {other:?}")),
             });
             this.conflict_status_landed();
+            this.apply_image_base(cx);
             let set_up = matches!(&this.status, Some(Ok(s)) if s.set_up);
             if set_up && (!was_set_up || !this.tree.is_loaded()) {
                 this.read_tree(window, cx);
@@ -2135,6 +2136,10 @@ mod doc_tests;
 #[cfg(test)]
 #[path = "docs_conflict_tests.rs"]
 mod conflict_tests;
+
+#[cfg(test)]
+#[path = "docs_images_tests.rs"]
+mod images_tests;
 
 /// A fake hub for the tests and the visual check: docs in memory.
 #[cfg(any(test, feature = "visual-check"))]
