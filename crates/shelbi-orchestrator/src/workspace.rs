@@ -2587,6 +2587,14 @@ pub struct StartSpec<'a> {
     /// already holds the parsed task (a bare `task_id` without a frontmatter
     /// file yet carries no override).
     pub launch_override: Option<&'a shelbi_core::IssueLaunchConfig>,
+    /// This launch starts a new session (`issue start`, a load, an active
+    /// gate's dispatch, a bounced issue's re-dispatch), not the same session
+    /// coming back (the supervisor's crash relaunch, a provider switch's
+    /// relaunch, a stranded slot's resume). A fresh dispatch ends the
+    /// workspace's "This session" runner override even when it was made for
+    /// this same issue; a relaunch keeps it
+    /// ([`shelbi_state::session_runner::end_stale_workspace_session_runner`]).
+    pub fresh_dispatch: bool,
 }
 
 /// The runner spec + permission mode a dispatch should launch with, after the
@@ -2790,14 +2798,15 @@ pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
     // wrapper re-derives the same result from `$SHELBI_AGENT` so the two paths
     // launch identically.
     //
-    // A "This session" runner override made for another issue ended with
-    // that issue's session: drop it, so this issue starts on the agent's
-    // default (`agent-provider-switcher`). One made for this same issue is
-    // its own session relaunching and stays on top of the chain.
-    shelbi_state::session_runner::clear_stale_workspace_session_runner(
+    // A "This session" runner override ends with its session: a fresh
+    // dispatch drops it (even for this same issue, bounced back), so the
+    // session starts on the agent's default (`agent-provider-switcher`). A
+    // relaunch of the session it was made for keeps it on top of the chain.
+    shelbi_state::session_runner::end_stale_workspace_session_runner(
         &spec.project.name,
         &spec.workspace.name,
         spec.task_id,
+        spec.fresh_dispatch,
     );
     let ResolvedWorkspaceLaunch {
         runner,
@@ -3106,7 +3115,14 @@ pub fn resume_workspace_on_task_with(spec: StartSpec<'_>, continue_conversation:
         .ok_or_else(|| Error::UnknownMachine(spec.workspace.machine.clone()))?
         .clone();
     // Same manifest-chain resolution as the dev-start path, the session's own
-    // runner override (a provider switch) on top.
+    // runner override (a provider switch) on top. A resume is the same session
+    // coming back, so it keeps that override unless a caller says otherwise.
+    shelbi_state::session_runner::end_stale_workspace_session_runner(
+        &spec.project.name,
+        &spec.workspace.name,
+        spec.task_id,
+        spec.fresh_dispatch,
+    );
     let ResolvedWorkspaceLaunch {
         runner,
         permission_mode,
@@ -16230,6 +16246,7 @@ mod sync_worktree_freshcut_tests {
             task_body: "",
             agent: None,
             launch_override: None,
+            fresh_dispatch: true,
         });
         drop(phase);
 
@@ -16282,6 +16299,7 @@ mod sync_worktree_freshcut_tests {
             task_body: "",
             agent: None,
             launch_override: None,
+            fresh_dispatch: true,
         });
 
         let events = std::fs::read_to_string(home.join("events.log")).unwrap_or_default();
@@ -16559,6 +16577,7 @@ mod sync_worktree_freshcut_tests {
             task_body: "",
             agent: None,
             launch_override: None,
+            fresh_dispatch: true,
         });
 
         let events = std::fs::read_to_string(home.join("events.log")).unwrap_or_default();
@@ -16616,6 +16635,7 @@ mod sync_worktree_freshcut_tests {
                 task_body: "",
                 agent: None,
                 launch_override: None,
+                fresh_dispatch: true,
             });
         };
         let body_for = |task_id: &str| {

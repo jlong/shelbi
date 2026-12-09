@@ -121,7 +121,9 @@ pub fn load_task_by_id(project_name: &str, task_id: &str) -> Result<String> {
         })?;
     let ws = (*chosen).clone();
 
-    dispatch_task_onto(project_name, &project, &workflow, tf, &ws, agent)
+    // A load starts a new session, even on the slot the issue already names
+    // (a bounced issue coming back to its workspace).
+    dispatch_task_onto(project_name, &project, &workflow, tf, &ws, agent, true)
 }
 
 /// Idle `review`-tagged workspaces for `project_name`, in declaration order.
@@ -427,7 +429,12 @@ fn load_review_task_locked(
     let agent = workflow
         .status(tf.task.column.as_str())
         .and_then(|s| s.agent.clone());
-    dispatch_task_onto(project_name, &project, &workflow, tf, &ws, agent)
+    // A re-load onto the slot this issue already owns is that slot's session
+    // coming back (a stranded slot's resume, a provider switch's relaunch);
+    // a load onto any other slot starts a new one. A rejected issue's next
+    // review load is fresh: its dev re-dispatch reassigned it in between.
+    let fresh_dispatch = tf.task.assigned_to.as_deref() != Some(workspace_name);
+    dispatch_task_onto(project_name, &project, &workflow, tf, &ws, agent, fresh_dispatch)
 }
 
 /// If `task` is currently assigned to a review slot *other than* `target`,
@@ -846,7 +853,8 @@ fn dispatch_agent_for(
 /// dispatch `agent` there. The assignment is written before dispatch so a
 /// concurrent load can't grab the same slot, and rolled back if the dispatch
 /// fails. Returns the tmux target (`session:window`) to focus. Shared by
-/// [`load_task_by_id`] and [`load_review_task`].
+/// [`load_task_by_id`] and [`load_review_task`]. `fresh_dispatch` is
+/// [`StartSpec::fresh_dispatch`].
 fn dispatch_task_onto(
     project_name: &str,
     project: &Project,
@@ -854,6 +862,7 @@ fn dispatch_task_onto(
     mut tf: IssueFile,
     ws: &WorkspaceSpec,
     agent: Option<String>,
+    fresh_dispatch: bool,
 ) -> Result<String> {
     // Refuse to launch when the workflow's templated `base_branch` can't be
     // fully resolved from this task's frontmatter — a first-class guard at the
@@ -907,6 +916,7 @@ fn dispatch_task_onto(
         task_body: &tf.body,
         agent: agent.as_deref(),
         launch_override: tf.task.launch.as_ref(),
+        fresh_dispatch,
     }) {
         Ok(addr) => addr,
         Err(e) => {
@@ -1049,7 +1059,7 @@ pub fn dispatch_active_gate(project_name: &str, task_id: &str) -> Result<Dispatc
         "auto-dispatching the gate's agent onto a free workspace",
     );
 
-    let target = dispatch_task_onto(project_name, &project, &workflow, tf, &chosen, agent)?;
+    let target = dispatch_task_onto(project_name, &project, &workflow, tf, &chosen, agent, true)?;
 
     // Release the finishing developer workspace when the gate landed on a
     // *different* slot — best-effort, so a stale/dead prior pane never blocks
@@ -1498,7 +1508,7 @@ mod tests {
 
         // Dispatch refuses loudly, naming the missing frontmatter field, before
         // launching the worker or touching the board.
-        let err = dispatch_task_onto("demo", &project, &wf, tf, &ws, None).unwrap_err();
+        let err = dispatch_task_onto("demo", &project, &wf, tf, &ws, None, true).unwrap_err();
         assert!(
             err.to_string().contains("feature"),
             "error should name the missing `feature` field, got: {err}"

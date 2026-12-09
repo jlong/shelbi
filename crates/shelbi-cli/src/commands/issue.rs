@@ -1477,6 +1477,8 @@ fn resume(
             task_body: &tf.body,
             agent: Some(agent_name.as_str()),
             launch_override: tf.task.launch.as_ref(),
+            // `issue resume`: the stranded session coming back.
+            fresh_dispatch: false,
         },
     ) {
         Ok(addr) => addr,
