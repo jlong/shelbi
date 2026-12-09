@@ -794,7 +794,7 @@ impl gpui::Render for FeedbackSheet {
             }
             FeedbackFrame::FormBar | FeedbackFrame::FormBarRefused | FeedbackFrame::FormBarBusy => {
                 let rule = |id: &'static str, label: &'static str, description: &'static str, on: bool| {
-                    ui::row_inline(id, label, &theme).description(description).control(controls::switch(on, &theme))
+                    ui::row_inline(id, label, &theme).description(description).control(controls::switch(format!("{id}-switch"), on, &theme))
                 };
                 let page = ui::page("settings-feedback", "My project", "Issues", &theme)
                     .action(small_plain("settings-feedback-guided", "Guided setup…"))

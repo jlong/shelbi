@@ -326,6 +326,11 @@ tiles follow the galleries.
   mid-slide starts from where the chip is, with its velocity.
 - **Hover and press** fade a control's fill over about 200ms (a critically
   damped spring, no overshoot).
+- **Switches** (`controls::switch` and `controls::settings_switch`, so every
+  switch in the app) slide their knob across and crossfade their track
+  between the off and on fills when they change, on a critically damped
+  spring (36 rad/s, settled in about 185ms). A switch draws at rest when it
+  first appears; a toggle mid-slide reverses from where the knob is.
 - **Reduce Motion** (System Settings ▸ Accessibility ▸ Display) makes all of
   it instant. The app hands the setting to gpui at launch and each time a
   window comes forward, so gpui's own animations end where they would; the

@@ -260,7 +260,7 @@ pub(super) fn rule_card(id: &'static str, title: String, help: impl Into<gpui::S
                 .child(div().type_style(Type::BaseMedium).text_color(theme.text_loud).child(title))
                 .child(div().debug_selector(move || format!("{id}-help")).type_style(Type::Small).text_color(theme.muted).child(help.into())),
         )
-        .child(controls::switch(on, theme).debug_selector(move || format!("{id}-{}", if on { "on" } else { "off" })))
+        .child(controls::switch(id, on, theme).debug_selector(move || format!("{id}-{}", if on { "on" } else { "off" })))
 }
 
 /// The account line (`✓ Account connected · Change account`, in the accent).
