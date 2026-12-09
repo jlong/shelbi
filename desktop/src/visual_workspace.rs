@@ -13,6 +13,11 @@
 //! - `workspace-remote-reconnecting.png`: a remote workspace whose SSH
 //!   connection dropped, reconnecting.
 //!
+//! Beside it, in a second window of the same size and layout, the
+//! orchestrator's chat (`orchestrator.png`): the agent's, the shell's and the
+//! split's terminal background must be its pixels exactly, in whichever
+//! theme, contrast and opacity the run paints.
+//!
 //! The view renders as its panel; a host lays it out in a sidebar-width
 //! column beside [`WorkspaceView::render_main`], as the window does.
 
@@ -38,7 +43,7 @@ use shelbi_term::Size;
 
 use crate::elements::terminal::session::{Connected, SessionIo};
 use crate::theme::Theme;
-use crate::views::session_view::{SessionConnector, SessionDeps};
+use crate::views::session_view::{SessionConnector, SessionDeps, SessionView};
 use crate::views::diff_view::DiffDeps;
 use crate::views::workspace::ContentView;
 use crate::views::workspace::{WorkspaceDeps, WorkspaceOps, WorkspaceView};
@@ -178,16 +183,42 @@ impl Render for Host {
             .font_family("Geist")
             .type_style(Type::Base)
             .bg(theme.canvas)
-            .child(div().flex_none().w(px(300.0)).h_full().child(self.view.clone()))
+            .child(div().flex_none().w(px(PANEL_W)).h_full().child(self.view.clone()))
             .child(div().w(px(1.0)).h_full().bg(theme.divider))
             .child(div().flex().flex_1().min_w_0().h_full().child(main))
     }
 }
 
+/// The orchestrator's view in the same layout: an empty column where the
+/// panel is, the chat in the main area.
+struct OrchHost {
+    chat: Entity<SessionView>,
+}
+
+impl Render for OrchHost {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *cx.global::<Theme>();
+        div()
+            .flex()
+            .flex_row()
+            .size_full()
+            .bg(theme.canvas)
+            .child(div().flex_none().w(px(PANEL_W)).h_full())
+            .child(div().w(px(1.0)).h_full().bg(theme.divider))
+            .child(div().flex().flex_1().min_w_0().h_full().child(self.chat.clone()))
+    }
+}
+
+/// The windows' size, and the panel column's width.
+const WINDOW_W: f32 = 1200.0;
+const WINDOW_H: f32 = 700.0;
+const PANEL_W: f32 = 300.0;
+
 struct Run {
     cx: VisualTestAppContext,
     handle: WindowHandle<Host>,
     window: AnyWindowHandle,
+    orch: AnyWindowHandle,
     sessions: Arc<Sessions>,
     out: PathBuf,
     failures: usize,
@@ -211,8 +242,27 @@ pub fn run(out: PathBuf) -> ! {
     ]);
     sessions.idle.lock().unwrap().push("demo/ws/bravo".into());
     let deps_sessions = sessions.clone();
+    let orch_sessions = sessions.clone();
+    let orch = cx
+        .open_offscreen_window(size(px(WINDOW_W), px(WINDOW_H)), move |window, cx| {
+            let deps = SessionDeps {
+                connector: orch_sessions.clone(),
+                relauncher: orch_sessions,
+                retry: RetryPolicy::default(),
+                reconnect: ReconnectPolicy::default(),
+                clock: Rc::new(Instant::now),
+            };
+            let handle = window.window_handle();
+            let chat = cx.new(|cx| {
+                let mut chat = SessionView::orchestrator("demo", handle, deps, None, cx);
+                chat.show(cx);
+                chat
+            });
+            cx.new(|_| OrchHost { chat })
+        })
+        .expect("open the orchestrator's offscreen window");
     let handle = cx
-        .open_offscreen_window(size(px(1200.0), px(700.0)), move |window, cx| {
+        .open_offscreen_window(size(px(WINDOW_W), px(WINDOW_H)), move |window, cx| {
             let handle = window.window_handle();
             let deps = WorkspaceDeps {
                 ops: Arc::new(Ops),
@@ -238,6 +288,7 @@ pub fn run(out: PathBuf) -> ! {
         cx,
         handle,
         window,
+        orch: orch.into(),
         sessions,
         out,
         failures: 0,
@@ -306,12 +357,51 @@ impl Run {
         }
     }
 
-    fn save(&mut self, name: &str) {
+    fn save(&mut self, name: &str) -> image::RgbaImage {
         self.settle();
         let image = self.cx.capture_screenshot(self.window).expect("render to image");
         let path = self.out.join(name);
         image.save(&path).expect("save the frame");
         println!("saved {}", path.display());
+        image
+    }
+
+    /// The orchestrator's frame, saved as `orchestrator.png`.
+    fn orchestrator_frame(&mut self) -> image::RgbaImage {
+        for _ in 0..20 {
+            self.cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.cx.update_window(self.orch, |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+        self.cx.run_until_parked();
+        let image = self.cx.capture_screenshot(self.orch).expect("render the orchestrator to image");
+        let path = self.out.join("orchestrator.png");
+        image.save(&path).expect("save the frame");
+        println!("saved {}", path.display());
+        image
+    }
+
+    /// `frame`'s terminal background at `points` (window coordinates, on
+    /// blank grid cells or the insets around the grid) is the orchestrator's
+    /// pixel for pixel.
+    fn expect_orchestrator_background(
+        &mut self,
+        what: &str,
+        frame: &image::RgbaImage,
+        orch: &image::RgbaImage,
+        points: &[(f32, f32)],
+    ) {
+        let scale = frame.width() as f32 / WINDOW_W;
+        let pixel = |image: &image::RgbaImage, (x, y): (f32, f32)| {
+            image.get_pixel((x * scale) as u32, (y * scale) as u32).0
+        };
+        for &at in points {
+            let (got, want) = (pixel(frame, at), pixel(orch, at));
+            self.expect(
+                &format!("{what}: the terminal's background at {at:?} is the orchestrator's (got {got:?}, want {want:?})"),
+                got == want,
+            );
+        }
     }
 
     fn all(&mut self) {
@@ -329,11 +419,12 @@ impl Run {
         );
         let rows = self.rows();
         self.expect(
-            "the panel offers More, the folder, the view switch and the shell",
+            "the panel offers More, the folder, the branch, the view switch and the shell",
             rows == [
                 WsRow::Back,
                 WsRow::More,
                 WsRow::Folder,
+                WsRow::Branch,
                 WsRow::Switch(WsSwitch::Agent),
                 WsRow::Switch(WsSwitch::Diff),
                 WsRow::Switch(WsSwitch::Editor),
@@ -341,7 +432,19 @@ impl Run {
             ],
         );
 
-        self.save("workspace-working.png");
+        let working = self.save("workspace-working.png");
+        let orch = self.orchestrator_frame();
+        // The main area starts past the panel and its divider. Blank grid
+        // rows near the bottom, and the insets left of and under the grid.
+        let main_x = PANEL_W + 1.0;
+        let grid_y = WINDOW_H - 60.0;
+        let inset_y = WINDOW_H - 4.0;
+        self.expect_orchestrator_background(
+            "the agent",
+            &working,
+            &orch,
+            &[(main_x + 4.0, grid_y), (main_x + 400.0, grid_y), (WINDOW_W - 100.0, grid_y), (main_x + 400.0, inset_y)],
+        );
 
         // The keyboard on Back: the focus ring around it, the button's own
         // fill inside (a shadow under its translucent fill showed through
@@ -357,7 +460,13 @@ impl Run {
         self.settle();
         let shell = self.view().read_with(&self.cx, |v, _| v.shell_open());
         self.expect("the shell opens beside the agent", shell);
-        self.save("workspace-shell.png");
+        let split = self.save("workspace-shell.png");
+        self.expect_orchestrator_background(
+            "the split (agent | shell)",
+            &split,
+            &orch,
+            &[(main_x + 4.0, grid_y), (main_x + 200.0, grid_y), (WINDOW_W - 100.0, grid_y), (WINDOW_W - 4.0, grid_y), (WINDOW_W - 100.0, inset_y)],
+        );
 
         // Shelbi's own diff, beside the shell, then alone.
         self.update(|v, _, cx| v.select_view(ContentView::Diff, cx));
@@ -401,6 +510,7 @@ impl Run {
                 WsRow::Back,
                 WsRow::More,
                 WsRow::Folder,
+                WsRow::Branch,
                 WsRow::Switch(WsSwitch::Agent),
                 WsRow::Switch(WsSwitch::Diff),
                 WsRow::Switch(WsSwitch::Editor),

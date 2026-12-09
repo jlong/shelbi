@@ -291,9 +291,9 @@ pub struct SessionView {
     /// the host's frame says otherwise).
     inset_top: f32,
     inset_bottom: f32,
-    /// What the live pane's default background is: the orchestrator's sits
-    /// on the main area's canvas, as the Issues board beside it does; every
-    /// other session keeps the terminals' own.
+    /// What the live pane's default background is: the main area's terminals
+    /// (the orchestrator's, a workspace's agent and shell) sit on its canvas,
+    /// [`MAIN_AREA_SURFACE`]; every other session keeps the terminals' own.
     surface: TerminalSurface,
     /// The daemon supervisor's reason a dead orchestrator is not coming back
     /// (the sidebar model's `orchestrator_status`); the orchestrator view's
@@ -379,10 +379,15 @@ impl SessionView {
         cx: &mut Context<Self>,
     ) -> Self {
         let mut view = Self::new(project, SessionRef::Orchestrator, "orch", window, deps, sink, cx);
-        // One surface with the Issues board beside it: the board's canvas, at
-        // the contrast setting, not the terminal's own background.
-        view.surface = TerminalSurface::Canvas;
+        view.set_surface(MAIN_AREA_SURFACE);
         view
+    }
+
+    /// Paint the live pane's default background (and the insets around it)
+    /// as `surface`. Set before the pane attaches: a live pane keeps the
+    /// surface it attached with.
+    pub fn set_surface(&mut self, surface: TerminalSurface) {
+        self.surface = surface;
     }
 
     /// What the live pane's default background is.
@@ -1003,6 +1008,13 @@ impl Focusable for SessionView {
 /// frame's terminal sits 12 across ([`REVIEW_TERMINAL_INSET_X`]).
 pub const TERMINAL_INSET_X: f32 = 16.0;
 pub const TERMINAL_INSET_Y: f32 = 12.0;
+/// What a terminal in the main area sits on, the orchestrator's chat and a
+/// workspace's agent, diff tool, editor and shell alike: the main area's
+/// canvas at the contrast setting, so the chat sits on one surface with the
+/// Issues board beside it and switching between the orchestrator and a
+/// workspace never changes the terminal's background.
+pub const MAIN_AREA_SURFACE: TerminalSurface = TerminalSurface::Canvas;
+
 /// The Review frame's reviewer terminal inset across (Figma 2168:679).
 pub const REVIEW_TERMINAL_INSET_X: f32 = 12.0;
 
@@ -1051,7 +1063,7 @@ impl Render for SessionView {
                 .relative()
                 // The grid's insets are the pane's default background: the
                 // terminal's own (which the contrast setting doesn't move),
-                // or the canvas for the orchestrator.
+                // or the canvas for the main area's terminals.
                 .bg(theme.nested(theme.terminal_surface(self.surface)))
                 .pl(gpui::px(self.inset_x))
                 .pr(gpui::px(self.inset_x))
@@ -1400,10 +1412,11 @@ mod tests {
     #[gpui::test]
     fn the_orchestrator_pane_sits_on_the_canvas(cx: &mut TestAppContext) {
         let mut h = open(cx, vec![Outcome::Live(Size::new(80, 24))]);
-        assert_eq!(h.chat.read_with(&h.cx, |c, _| c.surface()), TerminalSurface::Canvas);
+        assert_eq!(MAIN_AREA_SURFACE, TerminalSurface::Canvas, "the Issues board's surface, not the terminal's");
+        assert_eq!(h.chat.read_with(&h.cx, |c, _| c.surface()), MAIN_AREA_SURFACE);
         h.update(|c, cx| c.show(cx));
         let surface = h.chat.read_with(&h.cx, |c, cx| c.pane().unwrap().read(cx).surface());
-        assert_eq!(surface, TerminalSurface::Canvas, "the Issues board's surface, not the terminal's");
+        assert_eq!(surface, MAIN_AREA_SURFACE, "the live pane keeps it");
     }
 
     #[gpui::test]

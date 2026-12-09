@@ -80,7 +80,7 @@ use shelbi_app::{ReviewRole, WorkspaceSessionOp};
 use shelbi_core::{Column, StatusCategory};
 
 use super::diff_view::{DiffDeps, DiffView, DiffViewEvent, FilePlace};
-use super::session_view::{OnDeath, SessionDeps, SessionView, SessionViewEvent};
+use super::session_view::{OnDeath, SessionDeps, SessionView, SessionViewEvent, MAIN_AREA_SURFACE};
 use super::sidebar;
 use super::task_panel;
 use super::workspace_layout::{render_split, ShellSplit};
@@ -289,8 +289,10 @@ impl WorkspaceView {
         cx: &mut Context<Self>,
     ) -> Self {
         let make = deps.sessions.clone();
+        // Both panes sit on the orchestrator's surface: the main area shows
+        // one terminal background whichever view is in it.
         let content = cx.new(|cx| {
-            SessionView::new(
+            let mut v = SessionView::new(
                 project,
                 SessionRef::Workspace(String::new()),
                 "",
@@ -298,11 +300,14 @@ impl WorkspaceView {
                 make(),
                 sink.clone(),
                 cx,
-            )
+            );
+            v.set_surface(MAIN_AREA_SURFACE);
+            v
         });
         let shell = cx.new(|cx| {
             let mut v = SessionView::new(project, SessionRef::workspace_shell(""), "", window, make(), None, cx);
             v.set_on_death(OnDeath::Close);
+            v.set_surface(MAIN_AREA_SURFACE);
             v
         });
         let subscriptions = vec![
@@ -2309,6 +2314,35 @@ pub(crate) mod tests {
         assert_eq!(h.shell_phase(), SessionPhase::Empty);
         assert!(!h.view.read_with(&h.cx, |v, _| v.shell_open()));
         assert_eq!(h.content_phase(), SessionPhase::Empty, "the agent detaches too");
+    }
+
+    #[gpui::test]
+    fn the_agent_and_shell_sit_on_the_orchestrators_surface(cx: &mut TestAppContext) {
+        // The orchestrator's chat paints `MAIN_AREA_SURFACE` (its own test
+        // pins that); a workspace's terminals paint the same, so the main
+        // area's background doesn't change between the two views.
+        let mut h = open(cx);
+        h.update(|v, cx| v.show("alpha", Some(working()), cx));
+        h.cx.update(|window, cx| h.view.update(cx, |v, cx| v.toggle_shell(window, cx)));
+        h.cx.run_until_parked();
+        assert_eq!(h.shell_phase(), SessionPhase::Live);
+        let surfaces = h.cx.update(|_, cx| {
+            let v = h.view.read(cx);
+            [&v.content, &v.shell].map(|pane| {
+                let view = pane.read(cx);
+                (view.surface(), view.pane().map(|p| p.read(cx).surface()))
+            })
+        });
+        assert_eq!(
+            surfaces,
+            [(MAIN_AREA_SURFACE, Some(MAIN_AREA_SURFACE)); 2],
+            "the agent's and the shell's views and live panes"
+        );
+
+        // The insets around the grid are the grid's color: the main area's
+        // canvas, as around the orchestrator's.
+        let theme = h.cx.update(|_, cx| *cx.global::<Theme>());
+        assert_eq!(theme.terminal_surface(MAIN_AREA_SURFACE), theme.canvas);
     }
 
     #[gpui::test]
