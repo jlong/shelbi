@@ -19,26 +19,17 @@
 //! so a failed save never looks persisted.
 //!
 //! Toolkit-free: the TUI's General page draws [`GeneralForm`]; the desktop
-//! app's Settings shares [`SaveStatus`], [`THEMES`] and [`theme_label`].
+//! app's Settings shares [`SaveStatus`] (the theme's modes and their labels
+//! are [`crate::theme::resolve::modes`] and [`mode_label`]).
 
 use std::path::Path;
 
 use shelbi_state::tools::{DetectedTools, ToolOption};
 use shelbi_state::{AppIcon, EditorSource, ThemeClient, ThemePreference, ToolChoice, ToolKind, UserConfig};
 
-use crate::theme::{omarchy, ClientTheme, ThemeChoice};
-
-/// The theme choices, in the order a segmented control shows them.
-pub const THEMES: [ThemePreference; 3] = [ThemePreference::Auto, ThemePreference::Dark, ThemePreference::Light];
-
-/// A theme choice's label.
-pub fn theme_label(theme: ThemePreference) -> &'static str {
-    match theme {
-        ThemePreference::Auto => "Auto",
-        ThemePreference::Dark => "Dark",
-        ThemePreference::Light => "Light",
-    }
-}
+pub use crate::theme::resolve::mode_label;
+use crate::theme::resolve::{modes, UnknownTheme};
+use crate::theme::{omarchy, ClientTheme};
 
 /// Where the last save of a page's settings stands.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -82,9 +73,9 @@ impl SaveStatus {
 pub struct Preferences {
     /// The TUI's theme (`tui:`; this form is the TUI's General page).
     pub theme: ClientTheme,
-    /// A `tui.theme` id Shelbi doesn't know (the page says what shows
-    /// instead).
-    pub unknown_theme: Option<String>,
+    /// The `tui:` theme keys that name nothing Shelbi ships (or a theme of
+    /// the other mode): the page says what shows instead.
+    pub unknown_themes: Vec<UnknownTheme>,
     /// The app icon (`desktop.app_icon`; unset is Command Grille).
     pub app_icon: AppIcon,
     /// The `editor:` setting, as written (a command may carry arguments).
@@ -98,7 +89,7 @@ impl Preferences {
         let tui = ClientTheme::from_config(cfg, ThemeClient::Tui);
         Preferences {
             theme: tui.0,
-            unknown_theme: tui.1.map(|u| u.id),
+            unknown_themes: tui.1,
             app_icon: AppIcon::from_config(&cfg.desktop),
             editor: cfg.editor.clone(),
             diff_tool: cfg.diff_tool.clone(),
@@ -148,9 +139,9 @@ pub const OTHER_COMMAND_LABEL: &str = "Other command…";
 /// nothing else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
-    /// The TUI's theme (`tui.theme`, `tui.appearance`), the desktop's keys
-    /// untouched: a theme from the list, or Roadster in an appearance (its
-    /// row's Light / Dark / Auto).
+    /// The TUI's theme (`tui.appearance`, `tui.light_theme`,
+    /// `tui.dark_theme`; the legacy `tui.theme` removed), the desktop's keys
+    /// untouched: a mode, and a theme for each mode.
     Theme(ClientTheme),
     /// The app icon (`desktop.app_icon`), written even when it is the
     /// default, as the desktop's picker writes it.
@@ -512,10 +503,10 @@ impl GeneralForm {
         self.saved.is_some() && self.pending.is_none()
     }
 
-    /// The appearance the theme control shows (Roadster's Light / Dark /
-    /// Auto): the one being saved, else the file's.
-    pub fn theme(&self) -> ThemePreference {
-        self.client_theme().appearance
+    /// The mode the theme control shows (Auto / Light / Dark, or Omarchy):
+    /// the one being saved, else the file's, else the machine's default.
+    pub fn mode(&self) -> ThemePreference {
+        self.client_theme().mode_or_default(omarchy::is_present())
     }
 
     /// The TUI's theme setting the page shows: the one being saved, else
@@ -525,15 +516,6 @@ impl GeneralForm {
             Some(Change::Theme(t)) => *t,
             _ => self.saved.as_ref().map(|p| p.theme).unwrap_or_default(),
         }
-    }
-
-    /// Whether the file's theme is Roadster on this machine (named, or the
-    /// default off Omarchy): only then is the control's appearance the one
-    /// painted, and picking it again changes nothing.
-    pub fn shows_roadster(&self) -> bool {
-        self.saved
-            .as_ref()
-            .is_some_and(|p| p.theme.choice_or_default(omarchy::is_present()) == ThemeChoice::Roadster)
     }
 
     /// The app icon the control shows: the one being saved, else the file's.
@@ -692,19 +674,18 @@ impl GeneralForm {
         shelbi_state::resolve_editor_source(None, self.env_editor.as_deref())
     }
 
-    /// Pick a theme: the change to write, or `None` when it is already the
-    /// file's or the form can't save.
-    pub fn choose_theme(&mut self, theme: ThemePreference) -> Option<Change> {
-        if !self.editable() || (self.theme() == theme && self.shows_roadster()) {
+    /// Pick a mode, each mode's theme kept: the change to write, or `None`
+    /// when it is already the one shown or the form can't save.
+    pub fn choose_mode(&mut self, mode: ThemePreference) -> Option<Change> {
+        if !self.editable() || self.mode() == mode {
             return None;
         }
-        self.begin(Change::Theme(ClientTheme::roadster(theme)))
+        self.begin(Change::Theme(self.client_theme().with_mode(mode)))
     }
 
-    /// Keep a theme from the list: the change to write, or `None` when the
-    /// file already says it (the same choice, and for Roadster the same
-    /// appearance) or the form can't save. A palette keeps the saved
-    /// appearance, so going back to Roadster finds it as it was.
+    /// Keep a theme setting from the list (a mode, and a theme per mode):
+    /// the change to write, or `None` when the file already says it or the
+    /// form can't save.
     pub fn choose_client_theme(&mut self, theme: ClientTheme) -> Option<Change> {
         let saved = self.saved.as_ref()?.theme;
         if !self.editable() || saved == theme {
@@ -713,12 +694,13 @@ impl GeneralForm {
         self.begin(Change::Theme(theme))
     }
 
-    /// The theme `steps` places from the shown one, wrapping (a segmented
-    /// control's ←/→).
-    pub fn step_theme(&mut self, steps: isize) -> Option<Change> {
-        let at = THEMES.iter().position(|t| *t == self.theme()).unwrap_or(0) as isize;
-        let next = THEMES[(at + steps).rem_euclid(THEMES.len() as isize) as usize];
-        self.choose_theme(next)
+    /// The mode `steps` places from the shown one, wrapping (a segmented
+    /// control's ←/→), Omarchy among them where it runs.
+    pub fn step_mode(&mut self, steps: isize) -> Option<Change> {
+        let modes = modes(omarchy::is_present());
+        let at = modes.iter().position(|t| *t == self.mode()).unwrap_or(0) as isize;
+        let next = modes[(at + steps).rem_euclid(modes.len() as isize) as usize];
+        self.choose_mode(next)
     }
 
     /// Pick an app icon: the change to write, or `None` when it is already
@@ -876,43 +858,44 @@ mod tests {
     }
 
     #[test]
-    fn a_theme_shows_pending_then_saved_and_a_failure_goes_back() {
+    fn a_mode_shows_pending_then_saved_and_a_failure_goes_back() {
         let mut f = loaded(ThemePreference::Auto, None, None);
-        assert_eq!(f.choose_theme(ThemePreference::Auto), None, "already the file's");
-        assert_eq!(f.choose_theme(ThemePreference::Light), Some(Change::Theme(ClientTheme::roadster(ThemePreference::Light))));
-        assert_eq!((f.theme(), f.status()), (ThemePreference::Light, &SaveStatus::Saving));
-        assert_eq!(f.step_theme(1), None, "one save at a time");
+        assert_eq!(f.choose_mode(ThemePreference::Auto), None, "already the file's");
+        assert_eq!(f.choose_mode(ThemePreference::Light), Some(Change::Theme(ClientTheme::roadster(ThemePreference::Light))));
+        assert_eq!((f.mode(), f.status()), (ThemePreference::Light, &SaveStatus::Saving));
+        assert_eq!(f.step_mode(1), None, "one save at a time");
         assert_eq!(
             f.saved_result(Ok(written(ThemePreference::Light, None))),
             Some(ClientTheme::roadster(ThemePreference::Light))
         );
-        assert_eq!((f.theme(), f.status()), (ThemePreference::Light, &SaveStatus::Saved));
+        assert_eq!((f.mode(), f.status()), (ThemePreference::Light, &SaveStatus::Saved));
 
-        assert!(f.step_theme(1).is_some(), "Light wraps to Auto");
-        assert_eq!(f.theme(), ThemePreference::Auto);
+        assert!(f.step_mode(1).is_some(), "Light steps to Dark");
+        assert_eq!(f.mode(), ThemePreference::Dark);
         assert_eq!(f.saved_result(Err("disk full".into())), None);
-        assert_eq!(f.theme(), ThemePreference::Light, "a failed save doesn't look saved");
+        assert_eq!(f.mode(), ThemePreference::Light, "a failed save doesn't look saved");
         assert_eq!(f.status(), &SaveStatus::Failed("disk full".into()));
+        f.choose_mode(ThemePreference::Dark);
+        f.saved_result(Ok(written(ThemePreference::Dark, None)));
+        assert_eq!(f.step_mode(1), Some(Change::Theme(ClientTheme::roadster(ThemePreference::Auto))), "Dark wraps to Auto off Omarchy");
     }
 
+    /// Switching the mode keeps each mode's theme: only the mode moves.
     #[test]
-    fn picking_the_shown_appearance_off_roadster_moves_to_roadster() {
+    fn a_mode_keeps_each_modes_theme() {
         let mut f = GeneralForm::default();
-        let nord = ClientTheme {
-            choice: crate::theme::ThemeChoice::parse("nord"),
-            appearance: ThemePreference::Auto,
-        };
-        f.load(Ok(Preferences { theme: nord, ..Preferences::default() }), None);
-        assert_eq!(f.theme(), ThemePreference::Auto);
+        let pal = |id| crate::theme::ThemeChoice::parse(id).unwrap();
+        let themes = ClientTheme::roadster(ThemePreference::Light)
+            .with_slot(crate::theme::Appearance::Light, pal("white"))
+            .with_slot(crate::theme::Appearance::Dark, pal("nord"));
+        f.load(Ok(Preferences { theme: themes, ..Preferences::default() }), None);
+        assert_eq!(f.choose_mode(ThemePreference::Dark), Some(Change::Theme(themes.with_mode(ThemePreference::Dark))));
+        let mut cfg = UserConfig::default();
+        Change::Theme(themes.with_mode(ThemePreference::Dark)).apply(&mut cfg);
         assert_eq!(
-            f.choose_theme(ThemePreference::Auto),
-            Some(Change::Theme(ClientTheme::roadster(ThemePreference::Auto)))
+            (cfg.tui.appearance, cfg.tui.light_theme.as_deref(), cfg.tui.dark_theme.as_deref(), cfg.tui.theme.as_deref()),
+            (Some(ThemePreference::Dark), Some("white"), Some("nord"), None)
         );
-        assert_eq!(
-            f.saved_result(Ok(written(ThemePreference::Auto, None))),
-            Some(ClientTheme::roadster(ThemePreference::Auto))
-        );
-        assert_eq!(f.choose_theme(ThemePreference::Auto), None, "now it is the file's");
     }
 
     #[test]
@@ -953,14 +936,14 @@ mod tests {
         assert!(!f.editable(), "not read yet");
         f.load(Err("bad indent".into()), None);
         assert_eq!(f.unreadable(), Some("bad indent"));
-        assert_eq!(f.choose_theme(ThemePreference::Light), None);
+        assert_eq!(f.choose_mode(ThemePreference::Light), None);
         assert!(!f.begin_edit());
 
         let mut f = loaded(ThemePreference::Auto, None, None);
-        f.choose_theme(ThemePreference::Dark);
+        f.choose_mode(ThemePreference::Dark);
         // A read that started before the write lands after it: ignored.
         f.load(Ok(Preferences::default()), None);
-        assert_eq!(f.theme(), ThemePreference::Dark);
+        assert_eq!(f.mode(), ThemePreference::Dark);
         f.saved_result(Ok(written(ThemePreference::Dark, None)));
         // An external edit read later is taken.
         f.load(
@@ -971,26 +954,24 @@ mod tests {
             }),
             None,
         );
-        assert_eq!((f.theme(), f.editor()), (ThemePreference::Light, Some("zed")));
+        assert_eq!((f.mode(), f.editor()), (ThemePreference::Light, Some("zed")));
     }
 
-    /// A theme kept from the list saves the choice and keeps the saved
-    /// appearance, so going back to Roadster finds Light / Dark / Auto as
-    /// it was; keeping the file's own theme writes nothing.
+    /// A theme kept from the list saves it in its mode's slot and keeps
+    /// the mode; keeping the file's own theme writes nothing.
     #[test]
-    fn a_listed_theme_saves_its_choice_and_keeps_the_appearance() {
+    fn a_listed_theme_saves_its_slot_and_keeps_the_mode() {
         let mut f = loaded(ThemePreference::Light, None, None);
-        let tokyo = ClientTheme {
-            choice: crate::theme::ThemeChoice::parse("tokyo-night"),
-            appearance: ThemePreference::Light,
-        };
+        let tokyo = ClientTheme::roadster(ThemePreference::Light)
+            .with_slot(crate::theme::Appearance::Dark, crate::theme::ThemeChoice::parse("tokyo-night").unwrap());
         assert_eq!(f.choose_client_theme(ClientTheme::roadster(ThemePreference::Light)), None, "the file's");
         assert_eq!(f.choose_client_theme(tokyo), Some(Change::Theme(tokyo)));
         assert_eq!(f.client_theme(), tokyo, "shown pending");
         assert_eq!(f.choose_client_theme(ClientTheme::roadster(ThemePreference::Dark)), None, "one save at a time");
         let mut cfg = UserConfig::default();
         Change::Theme(tokyo).apply(&mut cfg);
-        assert_eq!(cfg.tui.theme.as_deref(), Some("tokyo-night"));
+        assert_eq!(cfg.tui.dark_theme.as_deref(), Some("tokyo-night"));
+        assert_eq!(cfg.tui.light_theme.as_deref(), Some("roadster"));
         assert_eq!(cfg.tui.appearance, Some(ThemePreference::Light));
         assert_eq!(f.saved_result(Ok(cfg)), Some(tokyo));
         assert_eq!(f.client_theme(), tokyo);
@@ -1224,7 +1205,7 @@ mod tests {
 
     #[test]
     fn labels() {
-        assert_eq!(THEMES.map(theme_label), ["Auto", "Dark", "Light"]);
+        assert_eq!(modes(false).iter().map(|m| mode_label(*m)).collect::<Vec<_>>(), ["Auto", "Light", "Dark"]);
         assert_eq!(SaveStatus::Saving.message().as_deref(), Some("Saving…"));
         assert_eq!(SaveStatus::Idle.message(), None);
         assert_eq!(source_label(EditorSource::Env), "$EDITOR");

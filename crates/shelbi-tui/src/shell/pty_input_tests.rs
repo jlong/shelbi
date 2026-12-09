@@ -836,19 +836,21 @@ fn a_theme_change_in_settings_leaves_the_live_session_running() {
     };
 
     st.dispatch_effect(shelbi_app::Effect::OpenSettings);
+    // Appearance, its number.
+    st.handle_event(Event::Key(KeyEvent::new(KeyCode::Char('2'), NONE)));
     wait_for(Duration::from_secs(5), || {
         st.poll_settings();
         st.settings.form().saved().is_some().then_some(())
     })
-    .expect("General loads");
+    .expect("Appearance loads");
     st.handle_event(Event::Key(KeyEvent::new(KeyCode::Tab, NONE)));
-    st.handle_event(Event::Key(KeyEvent::new(KeyCode::Left, NONE)));
+    st.handle_event(Event::Key(KeyEvent::new(KeyCode::Right, NONE)));
     wait_for(Duration::from_secs(5), || {
         pump(&mut st);
         st.poll_settings();
         (crate::theme::appearance() == shelbi_app::theme::Appearance::Light).then_some(())
     })
-    .expect("Auto ← Light saves and applies");
+    .expect("Auto → Light saves and applies");
     let settle = Instant::now() + Duration::from_millis(300);
     while Instant::now() < settle {
         pump(&mut st);

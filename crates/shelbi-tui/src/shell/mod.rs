@@ -700,7 +700,7 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
         if state.poll_docs() {
             state.dirty = true;
         }
-        // Follow Omarchy: Omarchy switched themes, so every surface
+        // The Omarchy mode: Omarchy switched themes, so every surface
         // repaints in the new one from the next frame.
         if state.omarchy.poll(Instant::now()) {
             state.dirty = true;
@@ -1731,7 +1731,7 @@ struct ShellState {
     /// The image escapes the last frame produced, written after ratatui's
     /// flush inside the same synchronized update ([`draw`]).
     kitty_out: Vec<u8>,
-    /// Follow Omarchy: Omarchy's active theme, polled from the loop.
+    /// The Omarchy mode: Omarchy's active theme, polled from the loop.
     omarchy: crate::theme::OmarchyFollow,
     /// The cursor color last set on the terminal (a palette theme's), so it
     /// is sent only when it changes; `None`: the terminal's own.
@@ -3653,9 +3653,10 @@ impl ShellState {
         self.dirty = true;
     }
 
-    /// Change Theme…: Settings ▸ General with the theme list open over it.
+    /// Change Theme…: Settings ▸ Appearance with the theme list open over
+    /// it.
     fn change_theme(&mut self) {
-        self.open_settings_at(Some(SettingsPage::General));
+        self.open_settings_at(Some(SettingsPage::Appearance));
         self.settings.open_theme_list();
         self.dirty = true;
     }
@@ -12808,11 +12809,11 @@ mod tests {
     fn esc_closes_the_innermost_first_and_typing_in_the_switcher_stays_in_it() {
         let mut st = settings_state();
         st.dispatch_effect(Effect::OpenSettings);
-        // Down past Keybindings and Terminal to the project switcher; Enter
-        // opens the palette's Projects column.
-        press(&mut st, KeyCode::Down);
-        press(&mut st, KeyCode::Down);
-        press(&mut st, KeyCode::Down);
+        // Down past Appearance, Keybindings and Terminal to the project
+        // switcher; Enter opens the palette's Projects column.
+        for _ in 0..4 {
+            press(&mut st, KeyCode::Down);
+        }
         assert_eq!(st.settings.stop(), settings::Stop::Switcher);
         press(&mut st, KeyCode::Enter);
         assert!(
@@ -12907,7 +12908,7 @@ mod tests {
             draw_frame(&mut term, &mut st).unwrap();
             let screen = screen_text(&term);
             // The controls lead; a short terminal scrolls to the summary.
-            let mut wants = vec!["Settings", "Global", "General", "Terminal", " proj ", "Appearance", "Theme", "Editor", "Esc back"];
+            let mut wants = vec!["Settings", "Global", "General", "Appearance", "Terminal", " proj ", "Editor", "Esc back"];
             if h >= 48 {
                 wants.extend(["This computer", "Settings folder", "PROJ", "Open in editor", "Edit Project Settings"]);
             } else {
@@ -12919,13 +12920,13 @@ mod tests {
             // The nav sidebar's Orchestrator row is gone; only Settings' own
             // Orchestrator page row (its glyph and number) may show.
             assert!(
-                screen.lines().filter(|l| l.contains("Orchestrator")).all(|l| l.contains("📡") && l.contains('5')),
+                screen.lines().filter(|l| l.contains("Orchestrator")).all(|l| l.contains("📡") && l.contains('6')),
                 "{w}x{h}: the nav sidebar is replaced:\n{screen}"
             );
             // The settings sidebar sits in the sidebar's column, the page in main.
             let (bx, _) = find_on_screen(&term, "Settings").unwrap();
             assert!(contains(st.sidebar_rect, bx, 1), "{w}x{h}");
-            let (gx, gy) = find_on_screen(&term, "Appearance").unwrap();
+            let (gx, gy) = find_on_screen(&term, "Editor").unwrap();
             assert!(contains(st.main_rect, gx, gy), "{w}x{h}");
         }
     }
@@ -12963,9 +12964,9 @@ mod tests {
         settle_settings(&mut st);
         st.effect_tap = Some(Vec::new());
         press(&mut st, KeyCode::Tab);
-        // Past the theme, the app icon, the Editor and Diff tool pickers and
-        // Edit config.yaml, then Edit Project Settings, to Edit Zen Mode.
-        for _ in 0..6 {
+        // Past the Editor and Diff tool pickers and Edit config.yaml, then
+        // Edit Project Settings, to Edit Zen Mode.
+        for _ in 0..4 {
             press(&mut st, KeyCode::Char('j'));
         }
         press(&mut st, KeyCode::Enter);
@@ -12999,6 +13000,8 @@ mod tests {
         // The wheel over the sidebar moves its selection.
         let side = st.sidebar_content_rect();
         st.handle_event(Event::Mouse(wheel(false, side.x + 2, side.y + 6)));
+        assert_eq!(st.settings.stop(), settings::Stop::Page(shelbi_app::settings::SettingsPage::Appearance));
+        st.handle_event(Event::Mouse(wheel(false, side.x + 2, side.y + 6)));
         assert_eq!(st.settings.stop(), settings::Stop::Page(shelbi_app::settings::SettingsPage::Keybindings));
         st.handle_event(Event::Mouse(wheel(false, side.x + 2, side.y + 6)));
         assert_eq!(st.settings.stop(), settings::Stop::Page(shelbi_app::settings::SettingsPage::Terminal));
@@ -13016,9 +13019,6 @@ mod tests {
         settle_settings(&mut st);
         press(&mut st, KeyCode::Tab);
         // Editor ▸ Other command….
-        // (past Theme and App icon)
-        press(&mut st, KeyCode::Down);
-        press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Enter);
         press(&mut st, KeyCode::End);
         press(&mut st, KeyCode::Enter);
@@ -13090,14 +13090,22 @@ mod tests {
         press(st, KeyCode::Tab);
     }
 
+    /// Settings ▸ Appearance, read, with the focus on its Mode row.
+    fn on_appearance_page(st: &mut ShellState) {
+        st.open_settings_at(Some(SettingsPage::Appearance));
+        settle_settings(st);
+        st.poll_settings();
+    }
+
     fn pick_theme(st: &mut ShellState, key: KeyCode) {
         press(st, key);
         settle_until(st, "the theme's write lands", |st| !st.settings.form().saving());
     }
 
-    /// Change Theme… from the palette: Settings ▸ General with the theme
-    /// list open; ↓ previews a palette across the whole frame (every cell
-    /// on its ground), Enter saves `tui.theme`, the desktop's untouched.
+    /// Change Theme… from the palette: Settings ▸ Appearance with the
+    /// theme list open on the painted (dark) section; ↓ previews a dark
+    /// palette across the whole frame (every cell on its ground), Enter
+    /// saves `tui.dark_theme`, the desktop's untouched.
     #[test]
     fn change_theme_previews_live_and_saves_the_tuis_own_theme() {
         let mut st = settings_state();
@@ -13109,7 +13117,7 @@ mod tests {
 
         press(&mut st, KeyCode::Down);
         st.poll_settings();
-        let first = shelbi_app::settings::theme_gallery::palette_order()[0];
+        let first = shelbi_app::settings::theme_gallery::palettes(shelbi_app::theme::Appearance::Dark)[0];
         assert_eq!(crate::theme::tokens(), &first.theme(), "previewed live");
         draw_frame(&mut term, &mut st).unwrap();
         let buf = term.backend().buffer();
@@ -13129,19 +13137,22 @@ mod tests {
         press(&mut st, KeyCode::Enter);
         settle_until(&mut st, "the theme's write lands", |st| !st.settings.form().saving());
         let cfg = st.settings_store.lock().unwrap().config.clone().unwrap();
-        assert_eq!(cfg.tui.theme.as_deref(), Some(first.id));
-        assert_eq!(cfg.desktop.theme, None, "the desktop's theme is its own");
+        assert_eq!(cfg.tui.dark_theme.as_deref(), Some(first.id));
+        assert_eq!(cfg.tui.light_theme.as_deref(), Some("roadster"), "each slot written");
+        assert_eq!(cfg.tui.theme, None, "the legacy key isn't written");
+        assert_eq!(cfg.desktop.dark_theme, None, "the desktop's theme is its own");
         assert_eq!(crate::theme::tokens(), &first.theme(), "kept");
         crate::theme::uninstall_for_test();
     }
 
-    /// The PR's captures: Settings ▸ General with the theme list open,
+    /// The PR's captures: Settings ▸ Appearance with the theme list open,
     /// previewing Roadster Dark, Tokyo Night, Catppuccin Latte and Matte
     /// Black, written as HTML and text to `$SHELBI_THEME_CAPTURES`. Does
     /// nothing without it.
     #[test]
     fn theme_captures_for_review() {
-        use shelbi_app::theme::ThemeChoice;
+        use shelbi_app::settings::theme_gallery::CardId;
+        use shelbi_app::theme::{Appearance, ThemeChoice};
         let Ok(dir) = std::env::var("SHELBI_THEME_CAPTURES") else {
             return;
         };
@@ -13155,10 +13166,20 @@ mod tests {
             let mut st = settings_state();
             st.dispatch_effect(Effect::ChangeTheme);
             settle_until(&mut st, "the list opens", |st| st.settings.theme_list().is_open());
-            let want = ThemeChoice::parse(id).unwrap();
-            if want == ThemeChoice::Roadster {
-                // Auto → Dark on Roadster's row.
-                press(&mut st, KeyCode::Left);
+            let choice = ThemeChoice::parse(id).unwrap();
+            let mode = match choice {
+                ThemeChoice::Palette(p) => p.mode,
+                _ => Appearance::Dark,
+            };
+            let want = CardId::new(mode, choice);
+            if mode == Appearance::Light {
+                // Auto → Light: the light section paints.
+                press(&mut st, KeyCode::Right);
+                st.poll_settings();
+            }
+            // To the top, then down to the card.
+            for _ in 0..40 {
+                press(&mut st, KeyCode::Up);
             }
             while st.settings.theme_list().cursor() != Some(want) {
                 press(&mut st, KeyCode::Down);
@@ -13183,20 +13204,20 @@ mod tests {
     fn a_theme_change_repaints_every_surface_live() {
         use shelbi_app::theme::Appearance;
         let mut st = settings_state();
-        on_general_page(&mut st);
+        on_appearance_page(&mut st);
         assert_eq!(crate::theme::appearance(), Appearance::Dark);
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
         draw_frame(&mut term, &mut st).unwrap();
         let dark_canvas = term.backend().buffer().clone();
 
-        // Auto → Dark → Light, saved and applied without leaving Settings.
-        pick_theme(&mut st, KeyCode::Right);
-        assert_eq!(crate::theme::appearance(), Appearance::Dark);
+        // Auto → Light, saved and applied without leaving Settings.
         pick_theme(&mut st, KeyCode::Right);
         assert_eq!(crate::theme::appearance(), Appearance::Light, "applied once saved");
         let tui = |cfg: &shelbi_state::UserConfig| cfg.theme_keys(shelbi_state::ThemeClient::Tui);
         let saved = tui(st.settings_store.lock().unwrap().config.as_ref().unwrap());
-        assert_eq!((saved.theme.as_deref(), saved.appearance), (Some("roadster"), Some(ThemePreference::Light)));
+        assert_eq!(saved.theme, None, "the legacy key isn't written");
+        assert_eq!(saved.appearance, Some(ThemePreference::Light));
+        assert_eq!((saved.light_theme.as_deref(), saved.dark_theme.as_deref()), (Some("roadster"), Some("roadster")));
         draw_frame(&mut term, &mut st).unwrap();
         assert_ne!(term.backend().buffer(), &dark_canvas, "Settings itself repainted");
         crate::theme::assert_light_readable("live-light-settings", term.backend().buffer());
@@ -13223,8 +13244,9 @@ mod tests {
 
         // Auto goes back to dark: a terminal doesn't report its appearance.
         st.show(RowTarget::Session(SessionRef::Orchestrator));
-        on_general_page(&mut st);
-        pick_theme(&mut st, KeyCode::Right);
+        on_appearance_page(&mut st);
+        pick_theme(&mut st, KeyCode::Left);
+        assert_eq!(st.settings.form().mode(), ThemePreference::Auto);
         assert_eq!(crate::theme::appearance(), Appearance::Dark, "Auto is dark in the TUI");
         crate::theme::uninstall_for_test();
     }
@@ -13233,12 +13255,12 @@ mod tests {
     fn a_failed_theme_write_keeps_the_file_and_the_look() {
         use shelbi_app::theme::Appearance;
         let mut st = settings_state();
-        on_general_page(&mut st);
+        on_appearance_page(&mut st);
         st.settings_store.lock().unwrap().fail_writes = Some("Permission denied (os error 13)".into());
         press(&mut st, KeyCode::Left);
         settle_until(&mut st, "the failed write lands", |st| !st.settings.form().saving());
         assert_eq!(crate::theme::appearance(), Appearance::Dark, "nothing applied");
-        assert_eq!(st.settings.form().theme(), ThemePreference::Auto, "the control went back");
+        assert_eq!(st.settings.form().mode(), ThemePreference::Auto, "the control went back");
         let store = st.settings_store.lock().unwrap();
         assert!(store.config.as_ref().unwrap().theme_keys(shelbi_state::ThemeClient::Tui).is_empty());
         assert_eq!(store.writes, 0);
@@ -13272,7 +13294,7 @@ mod tests {
         // reads it again (the run loop's `load_settings(true)`).
         st.settings_store.lock().unwrap().config.as_mut().unwrap().tui.appearance = Some(ThemePreference::Dark);
         st.load_settings(true);
-        settle_until(&mut st, "the read after the editor lands", |st| st.settings.form().theme() == ThemePreference::Dark);
+        settle_until(&mut st, "the read after the editor lands", |st| st.settings.form().mode() == ThemePreference::Dark);
         assert_eq!(crate::theme::appearance(), Appearance::Dark);
 
         // A file that doesn't read: the controls go, the file stays as it was.
@@ -13293,9 +13315,6 @@ mod tests {
         let mut st = settings_state();
         on_general_page(&mut st);
         // The Editor picker's list, its last entry: Other command….
-        // (past Theme and App icon)
-        press(&mut st, KeyCode::Down);
-        press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Enter);
         press(&mut st, KeyCode::End);
         press(&mut st, KeyCode::Enter);
@@ -13336,9 +13355,6 @@ mod tests {
         on_general_page(&mut st);
         settle_until(&mut st, "the tools are detected", |st| !st.settings.form().detected().editors.is_empty());
         // Editor ▸ Zed (Default, Neovim, Helix, Visual Studio Code, Zed).
-        // (past Theme and App icon)
-        press(&mut st, KeyCode::Down);
-        press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Enter);
         for _ in 0..4 {
             press(&mut st, KeyCode::Down);
@@ -13385,13 +13401,16 @@ mod tests {
         }
     }
 
-    /// Settings open on Workflows (its number, `4`) over the test state,
+    /// Settings open on Workflows (one past Docs, `9`) over the test state,
     /// reading the real files under `_home`, loaded.
     fn workflows_state(_home: &WorkflowsHome) -> ShellState {
         let mut st = settings_state();
         st.workflows_reader = Arc::new(shelbi_app::settings::workflows::load);
         st.dispatch_effect(Effect::OpenSettings);
+        // Workflows has no number: Docs' (9), then one down.
         type_key(&mut st, '9');
+        press(&mut st, KeyCode::Down);
+        press(&mut st, KeyCode::Enter);
         settle_workflows(&mut st);
         st
     }
@@ -13535,7 +13554,7 @@ mod tests {
         }
 
         // Another page under the same pointer: nothing of the last one stays.
-        st.handle_event(Event::Key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE)));
+        st.handle_event(Event::Key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE)));
         assert_eq!(st.settings.page(), shelbi_app::settings::SettingsPage::Keybindings);
         draw_frame(&mut term, &mut st).unwrap();
         let lit = hover_lit(&term);
@@ -13944,7 +13963,7 @@ mod tests {
         let mut st = test_state_with(Arc::new(RecordingLifecycle::default()));
         st.dispatch_effect(Effect::OpenSettings);
         // Its number opens it, from the sidebar.
-        type_key(&mut st, '6');
+        type_key(&mut st, '7');
         assert_eq!(st.settings.page(), shelbi_app::settings::SettingsPage::Agents);
         settle_agents(&mut st, "the agents load", |st| st.settings.agents_page().state().config().is_some());
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(160, 48)).unwrap();
@@ -14004,7 +14023,7 @@ mod tests {
         });
         st.dispatch_effect(Effect::OpenSettings);
         // Its number opens it, from the sidebar.
-        type_key(&mut st, '5');
+        type_key(&mut st, '6');
         assert_eq!(st.settings.page(), shelbi_app::settings::SettingsPage::Orchestrator);
         settle_agents(&mut st, "the config loads", |st| st.settings.orchestrator().has_config());
 
@@ -14064,8 +14083,8 @@ mod tests {
         let mut st = test_state_with(Arc::new(RecordingLifecycle::default()));
         st.workflows_reader = Arc::new(shelbi_app::settings::workflows::load);
         st.dispatch_effect(Effect::OpenSettings);
-        // Its number opens it, from the sidebar: 4, the project section's first.
-        type_key(&mut st, '4');
+        // Its number opens it, from the sidebar: 5, the project section's first.
+        type_key(&mut st, '5');
         assert_eq!(st.settings.page(), shelbi_app::settings::SettingsPage::Properties);
         settle_agents(&mut st, "the config loads", |st| st.settings.properties().form().editable());
 
@@ -14236,7 +14255,7 @@ mod tests {
         st.docs_ports = fake_docs_ports(status.clone(), asked.clone());
         st.dispatch_effect(Effect::OpenSettings);
         // Its number (after Issues) opens it.
-        type_key(&mut st, '8');
+        type_key(&mut st, '9');
         assert_eq!(st.settings.page(), shelbi_app::settings::SettingsPage::Docs);
         settle_agents(&mut st, "the config and the status load", |st| {
             let f = st.settings.docs().form();
@@ -14245,7 +14264,7 @@ mod tests {
         press(&mut st, KeyCode::Tab);
         let text = capture_screen(&mut st, "settings-docs-not-set-up");
         for want in [
-            "📖  Documentation      8",
+            "📖  Documentation      9",
             "Plans, designs and decisions",
             "(•) Orphan branch",
             "( ) Repo folder",
@@ -14364,7 +14383,7 @@ mod tests {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         st.tracker_service = recording_tracker(asked.clone());
         st.dispatch_effect(Effect::OpenSettings);
-        type_key(&mut st, '7');
+        type_key(&mut st, '8');
         settle_agents(&mut st, "the config loads", |st| st.settings.issues().tracker().loaded());
         press(&mut st, KeyCode::Tab);
 
@@ -14447,7 +14466,7 @@ mod tests {
         let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
         st.tracker_service = recording_tracker(asked);
         st.dispatch_effect(Effect::OpenSettings);
-        type_key(&mut st, '7');
+        type_key(&mut st, '8');
         settle_agents(&mut st, "the config loads", |st| st.settings.issues().tracker().loaded());
         press(&mut st, KeyCode::Tab);
         // The local board has no rules to show.
@@ -14480,7 +14499,7 @@ mod tests {
             move_issues: Arc::new(shelbi_app::tracker_connect::fixture::moved),
         });
         st.dispatch_effect(Effect::OpenSettings);
-        type_key(&mut st, '7');
+        type_key(&mut st, '8');
         settle_agents(&mut st, "the config loads", |st| st.settings.issues().tracker().loaded());
         press(&mut st, KeyCode::Tab);
         cursor_to(&mut st, Item::Choice(Tracker::Linear));
@@ -14521,7 +14540,10 @@ mod tests {
         st.workflows_reader = Arc::new(shelbi_app::settings::workflows::load);
         st.tracker_service = recording_tracker(Arc::new(std::sync::Mutex::new(Vec::new())));
         st.dispatch_effect(Effect::OpenSettings);
+        // Workflows has no number: Docs' (9), then one down.
         type_key(&mut st, '9');
+        press(&mut st, KeyCode::Down);
+        press(&mut st, KeyCode::Enter);
         settle_agents(&mut st, "the workflows load", |st| {
             st.settings.workflows().state().is_some_and(|s| s.config().is_some())
         });
@@ -14570,7 +14592,7 @@ mod tests {
     /// agent (the orchestrator), through the keys.
     fn open_agent_editor(st: &mut ShellState) {
         st.dispatch_effect(Effect::OpenSettings);
-        type_key(st, '6');
+        type_key(st, '7');
         settle_agents(st, "the agents load", |st| st.settings.agents_page().state().config().is_some());
         press(st, KeyCode::Tab);
         press(st, KeyCode::Down);

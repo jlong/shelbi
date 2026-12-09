@@ -6,7 +6,7 @@ the Navigation component at `2220:17016`). The Figma file supersedes the
 Taskpage-derived palette and shapes this app used before. That palette is
 **Roadster**, the desktop's side of it: the TUI paints Roadster from the
 shared tokens in `crates/shelbi-app/src/theme.rs`, which the desktop doesn't
-read. The other themes (the 22 catalog palettes and Follow Omarchy) come from
+read. The other themes (the 22 catalog palettes and the Omarchy mode) come from
 one engine both clients share ([Themes and palettes](#themes-and-palettes)).
 
 - `src/theme/palette.rs`: the Figma variables (`figma`, a dark and a light
@@ -31,13 +31,17 @@ one engine both clients share ([Themes and palettes](#themes-and-palettes)).
   (markdown, inputs) set from the same roles.
 
 Views read roles, never a hue or a hex value. The desktop's theme setting
-(`desktop.theme` / `desktop.appearance` in `~/.shelbi/config.yaml`) picks
-the palette, on any OS: `roadster` is the built-in palette below in
-`appearance` (`auto` follows the system appearance live), `omarchy` follows
-the active Omarchy theme ([below](#follow-omarchy)), and a catalog id
-(`tokyo-night`, `catppuccin-latte`) paints that palette in its own mode.
-Unset is `omarchy` where Omarchy runs and `roadster` elsewhere. Settings ▸
-General picks it from a gallery ([Theme gallery](#theme-gallery)).
+(`desktop.appearance`, `desktop.light_theme`, `desktop.dark_theme` in
+`~/.shelbi/config.yaml`) picks the palette, on any OS. `appearance` is the
+mode: `light` and `dark` paint their slot's theme, `auto` the slot for the
+system appearance (live), and `omarchy` follows the active Omarchy theme
+([below](#the-omarchy-mode)); unset is `omarchy` where Omarchy runs and
+`auto` elsewhere. Each slot is `roadster` (the built-in palette below, and
+what unset means) or a catalog id of that mode (`catppuccin-latte` for
+light, `tokyo-night` for dark). The window's chrome is pinned only in Light
+and Dark; Auto and Omarchy leave it to the system, so a system switch
+swaps themes. Settings ▸ Appearance picks them
+([Theme gallery](#theme-gallery)).
 
 ## The look
 
@@ -262,40 +266,42 @@ are the reference renders; `figma-diff.sh` divergence on them is expected.
 
 ### Theme gallery
 
-Settings ▸ General opens on **Theme**: the resolver's notice, when there is
-one (a `desktop.theme` Shelbi doesn't ship, Follow Omarchy off Omarchy), as
-a Warning callout, then a card per theme, flat (no card frame, like the app
-icon tiles), wrapping 16px apart across the 800px column (four across).
-The order is the shared model's (`shelbi_app::settings::theme_gallery`):
-Roadster, Follow Omarchy (only on Omarchy), then the 22 palettes, dark
-first, then light, each alphabetical.
+Settings ▸ Appearance (right under General) opens on **Theme**: a Mode card
+with a segmented control (Auto, Light, Dark, and Omarchy only on Omarchy;
+a click saves `desktop.appearance` at once), the resolver's notice when
+there is one (an id Shelbi doesn't ship or of the other mode, the Omarchy
+mode off Omarchy) as a Warning callout, then two sections: **Light mode
+theme** and **Dark mode theme**, each Roadster then that mode's palettes,
+alphabetical (`shelbi_app::settings::theme_gallery::sections`). The section
+the mode paints carries an "Active" chip beside its heading. Each section
+is a grid of cards, flat (no card frame, like the app icon tiles),
+wrapping 16px apart across the 800px column (four across). The App icon
+tiles follow the galleries.
 
 - **A card** is 182px wide: the icon tiles' well (`search`, 10px corners,
   6px in, the hover fill fading in) holding the preview, then 8px down the
-  name (Small, `form_text`; `text_loud` when picked) with a Light / Dark
-  badge on the right (the neutral chip: X-Small medium,
-  `workflow_badge_text` on `workflow_badge`, 20px, 4px corners).
-  Follow Omarchy names the active Omarchy theme under its name (Small,
-  `muted`). Roadster has no badge; its Auto / Dark / Light segmented
-  control sits under its name, with no segment picked while another theme
-  is kept (a segment keeps Roadster in that appearance).
+  name (Small, `form_text`; `text_loud` when picked).
 - **The preview** is drawn from the palette's colors only, never an image:
-  its background (6px corners, 12px in), a title line in
+  a 34px sidebar down its left edge in the theme's `sidebar` color with four
+  item lines, the second highlighted on `selection` in the title color;
+  then, on its background (6px corners, 12px in), a title line in
   `bright_foreground`, a body line in `foreground`, a selection band in
   `selection` holding a body line, then the accent chip and five ANSI hue
   dots (red, yellow, green, blue, magenta). Roadster's comes from the
-  built-in palette in the appearance it shows now.
-- **Picked**: the well ringed 2px in `check_fill` with `check_glow` around
+  built-in palette in the card's mode.
+- **Picked**: each section's kept theme, its well ringed 2px in `check_fill` with `check_glow` around
   it, as a picked icon tile. **The keyboard's card** (the gallery focused,
   its cursor on another card) wears the focus bands.
-- **Live preview**: the pointer on a card paints the whole app (every
-  window, the terminals' colors included) in it; leaving the gallery (not
+- **Live preview**: the pointer on a card previews it in its own mode's
+  slot, so when that mode is the one painted the whole app (every window,
+  the terminals' colors included) repaints in it, and in the other section
+  nothing on screen changes; leaving the gallery (not
   just a card, so crossing a gap doesn't flash) puts the kept theme back.
   With the keys (Tab, or Change Theme… in the palette and View menu, which
   scrolls to it and focuses it), the arrows walk the grid and preview each
   card, Return or Space keeps it, Esc puts the kept one back. A click or
-  Return saves `desktop.theme` at once. A preview is never saved; leaving
-  General or closing Settings ends it. Contrast and window opacity apply
+  Return saves `desktop.light_theme` or `desktop.dark_theme` at once. A
+  preview is never saved; leaving Appearance or closing Settings ends it. Contrast and window opacity apply
   over a preview as over a kept theme.
 
 ## Motion (`src/theme/motion.rs`)
@@ -404,10 +410,11 @@ The palettes Shelbi ships: **22 adapted from Omarchy's bundled themes**, each
 an Omarchy `colors.toml` copied at commit `e828d50c` into
 `crates/shelbi-app/themes/<id>.toml` and embedded with `include_str!`.
 `catalog::PALETTES` gives each its id (Omarchy's folder name, what
-`desktop.theme` names), display name, its one mode and its credits;
-`catalog::entries()` is Roadster then the palettes. The Settings gallery's
-order (dark first, then light, each alphabetical) is the shared gallery
-model's, not the catalog's.
+`desktop.light_theme` / `desktop.dark_theme` name), display name, its one
+mode and its credits; `catalog::entries()` is Roadster then the palettes.
+The Settings galleries' order (one section per mode, Roadster then that
+mode's palettes, alphabetical) is the shared gallery model's, not the
+catalog's.
 
 | Mode | Themes |
 |---|---|
@@ -449,20 +456,20 @@ the shared contrast pass on the desktop's own pairings, and keeps the gpui
 polling loop and the Omarchy font. A catalog palette and a followed Omarchy
 theme go through the same mapping and contrast pass.
 
-### Follow Omarchy
+### The Omarchy mode
 
 On Omarchy, every app takes its colors from one theme. `omarchy-theme-set
 <name>` swaps the theme's files into `~/.local/state/omarchy/current/theme/`
 (`$XDG_STATE_HOME/omarchy/current` when that's set; the theme's name is in
 `current/theme.name`), and its `colors.toml` names the colors.
 
-While `desktop.theme` is `omarchy` (or unset, the default where that file
-exists), the desktop paints from it: the palette runs in the theme's `mode`
-whatever the window's appearance, and Settings ▸ General's Follow Omarchy
-card names the theme and previews its colors. Keeping Roadster or a catalog
-palette stops following it. A machine without the file (off Omarchy, macOS
-always, or a theme that ships no `colors.toml`, like `osaka-jade`) paints
-Roadster, and Settings says why when the setting names `omarchy`. Any theme
+While `desktop.appearance` is `omarchy` (or unset, the default where that
+file exists), the desktop paints from it: the palette runs in the theme's
+`mode` whatever the window's appearance, and Settings ▸ Appearance's Mode
+card names the theme. Picking another mode stops following it, and the two
+slots are kept meanwhile. A machine without the file (off Omarchy, macOS
+always, or a theme that ships no `colors.toml`, like `osaka-jade`) reads the
+mode as Auto, and Settings says why when the setting names `omarchy`. Any theme
 with a `colors.toml` is followed, Ristretto and the user's own included:
 reading the user's file at runtime isn't redistribution. The app checks the
 file four times a second (`stat` only), so a switch recolors every open
@@ -545,7 +552,7 @@ fill.
 
 ### Terminal colors
 
-Under any palette (a catalog theme or Follow Omarchy) the terminal takes the
+Under any palette (a catalog theme or the Omarchy mode) the terminal takes the
 theme's terminal colors as Omarchy's own Alacritty
 and Ghostty templates lay them out: the default foreground and background
 `foreground` and `background`, bold text and the cursor `bright_foreground`,

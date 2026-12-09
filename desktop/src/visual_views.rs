@@ -25,13 +25,14 @@
 //! `board-detail-format.png` (the format toolbar over a selection),
 //! `board-detail-unsaved.png` (a save that failed);
 //! then `settings.png`, Settings'
-//! General page, its Keybindings and Terminal pages
+//! General page, its Appearance page with both modes' galleries
+//! (`settings-appearance.png`), its Keybindings and Terminal pages
 //! (`settings-keybindings.png`, `settings-terminal.png`), Terminal with its
 //! font picker open (`settings-font-picker.png`), General's Editor and
 //! Diff tool pickers open (`settings-editor-menu.png`,
 //! `settings-diff-tool-menu.png`), the other choices
 //! selected with the size stepper at each end (`settings-size-min.png`,
-//! `settings-size-max.png`, `settings-option-right.png`), General's App
+//! `settings-size-max.png`, `settings-option-right.png`), Appearance's App
 //! icon tiles with each icon picked (`settings-app-icon-command-grille.png`,
 //! `settings-app-icon-retro.png`, `settings-app-icon-racing-s.png`,
 //! `settings-app-icon-retro-racing-s.png`), About with each icon chosen
@@ -359,8 +360,30 @@ pub fn run(out: PathBuf) -> ! {
             save(&mut cx, window, &out, name);
         }
     }
-    // The General page tall enough to show the App icon tiles, each icon
-    // picked in turn.
+    // Appearance: the mode switcher and both modes' galleries, each
+    // thumbnail with its sidebar down its left edge (a window tall enough
+    // for both sections).
+    {
+        let window: AnyWindowHandle = cx
+            .open_offscreen_window(size(px(1100.0), px(1700.0)), |window, cx| {
+                cx.new(|cx| crate::views::settings::SettingsView::new(&shelbi_orchestrator::source::local_handle(PROJECT), window, cx))
+            })
+            .expect("open the offscreen window")
+            .into();
+        let settings = window
+            .update(&mut cx, |root, _, _| root.downcast::<crate::views::settings::SettingsView>())
+            .expect("the settings window")
+            .expect("the settings view");
+        wait(&mut cx, window, Duration::from_secs(5), |cx| {
+            settings.read_with(cx, |v, _| v.offscreen_loaded())
+        });
+        settings.update(&mut cx, |v, cx| v.show_page(SettingsPage::Appearance, cx));
+        cx.update(crate::visual_theme::install_theme);
+        wait(&mut cx, window, Duration::from_millis(400), |_| false);
+        save(&mut cx, window, &out, "settings-appearance.png");
+    }
+    // The Appearance page at its end, showing the App icon tiles, each
+    // icon picked in turn.
     for (name, icon) in [
         ("settings-app-icon-command-grille.png", shelbi_state::AppIcon::CommandGrille),
         ("settings-app-icon-retro.png", shelbi_state::AppIcon::Retro),
@@ -380,7 +403,13 @@ pub fn run(out: PathBuf) -> ! {
         wait(&mut cx, window, Duration::from_secs(5), |cx| {
             settings.read_with(cx, |v, _| v.offscreen_loaded())
         });
-        settings.update(&mut cx, |v, cx| v.offscreen_show_app_icon(icon, cx));
+        settings.update(&mut cx, |v, cx| {
+            v.show_page(SettingsPage::Appearance, cx);
+            v.offscreen_show_app_icon(icon, cx);
+        });
+        // Laid out once, the page scrolls to its end (the tiles).
+        wait(&mut cx, window, Duration::from_millis(100), |_| false);
+        settings.update(&mut cx, |v, cx| v.offscreen_scroll_to_end(cx));
         // Reading config.yaml put its look on; paint the run's own theme,
         // contrast and opacity (`SHELBI_VISUAL_*`) instead.
         cx.update(crate::visual_theme::install_theme);

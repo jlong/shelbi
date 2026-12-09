@@ -423,6 +423,8 @@ heroicons! {
     DOCUMENT_PLUS = "document-plus";
     FOLDER_PLUS = "folder-plus";
     WRENCH_SCREWDRIVER = "wrench-screwdriver";
+    /// Settings ▸ Appearance.
+    SWATCH = "swatch";
     VIEW_COLUMNS = "view-columns";
     BARS_2 = "bars-2";
     /// The Changelog's sidebar row (the Navigation component's drawing), its

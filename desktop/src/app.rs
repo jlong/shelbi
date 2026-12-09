@@ -6641,11 +6641,11 @@ impl ShelbiWindow {
         cx.notify();
     }
 
-    /// Change Theme…: Settings ▸ General, scrolled to the top where the
-    /// Theme gallery is, with the gallery taking the keys (its cursor on
-    /// the theme kept, so an arrow previews the next one).
+    /// Change Theme…: Settings ▸ Appearance, scrolled to the top where the
+    /// theme galleries are, with the galleries taking the keys (the cursor
+    /// on the painted mode's theme, so an arrow previews the next one).
     fn change_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_settings(Some(SettingsPage::General), window, cx);
+        self.open_settings(Some(SettingsPage::Appearance), window, cx);
         if let Route::Settings(view) = &self.route {
             view.update(cx, |v, cx| v.focus_theme_gallery(window, cx));
         }

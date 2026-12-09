@@ -57,13 +57,15 @@ fn theme_name() -> Option<&'static str> {
 }
 
 /// The desktop theme setting a visual run paints and saves: Roadster in
-/// `dark` or `light`, or the catalog palette `SHELBI_VISUAL_THEME` names.
+/// `dark` or `light` mode, or the catalog palette `SHELBI_VISUAL_THEME`
+/// names as its mode's theme, in that mode.
 pub fn theme_setting() -> ClientTheme {
     match theme_name() {
         Some("light") => ClientTheme::roadster(ThemePreference::Light),
-        Some(id) if id != "dark" => ClientTheme {
-            choice: ThemeChoice::parse(id),
-            appearance: ThemePreference::Auto,
+        Some(id) if id != "dark" => match ThemeChoice::parse(id) {
+            Some(ThemeChoice::Palette(p)) => ClientTheme::roadster(shelbi_app::theme::resolve::preference(p.mode))
+                .with_slot(p.mode, ThemeChoice::Palette(p)),
+            _ => ClientTheme::roadster(ThemePreference::Dark),
         },
         _ => ClientTheme::roadster(ThemePreference::Dark),
     }
@@ -86,12 +88,10 @@ pub fn theme() -> Theme {
         .and_then(|v| v.parse::<i32>().ok())
         .map_or(0, crate::theme::contrast::clamped);
     let setting = theme_setting();
-    // The window's own appearance: the palette's mode, so a pinned chrome
-    // and the window agree.
-    let window = match setting.choice {
-        Some(ThemeChoice::Palette(p)) if p.mode == shelbi_app::theme::Appearance::Light => gpui::WindowAppearance::Light,
-        Some(ThemeChoice::Palette(_)) => gpui::WindowAppearance::Dark,
-        _ if setting.appearance == ThemePreference::Light => gpui::WindowAppearance::Light,
+    // The window's own appearance: the run's mode, so a pinned chrome and
+    // the window agree.
+    let window = match setting.mode {
+        Some(ThemePreference::Light) => gpui::WindowAppearance::Light,
         _ => gpui::WindowAppearance::Dark,
     };
     let theme = Theme::resolve_in(None, setting, contrast, window);

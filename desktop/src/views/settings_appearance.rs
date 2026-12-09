@@ -1,0 +1,500 @@
+//! Settings ▸ Appearance (`Plans/themes.md`, D5): the mode switcher, a
+//! gallery per mode (the themes that mode paints), and the App icon picker,
+//! on the Settings scaffold ([`crate::views::settings_ui`]). The state these
+//! rows edit, and its saves, belong to the settings view ([`super`]); this
+//! draws the page.
+//!
+//! ```text
+//!  Global                                                ✓ Saved
+//!  Appearance
+//!  How Shelbi looks on this Mac.
+//!
+//!  Theme            Mode  [ Auto | Light | Dark | Omarchy ]
+//!                   the resolver's notice
+//!                   Light mode theme            (active in Light)
+//!                     Roadster Light, then the light palettes
+//!                   Dark mode theme  [Active]
+//!                     Roadster Dark, then the dark palettes
+//!  App icon         the four tiles
+//! ```
+
+use gpui::{
+    canvas, div, prelude::*, px, relative, AnyElement, Bounds, Context, Div, KeyDownEvent, Pixels, SharedString,
+    Stateful, Window,
+};
+use shelbi_app::settings::general::{mode_label, SaveStatus};
+use shelbi_app::settings::theme_gallery::{Card, CardId, Preview};
+use shelbi_app::theme::{resolve::modes, Appearance, Rgb};
+use shelbi_state::{AppIcon, ThemePreference};
+
+use super::SettingsView;
+use crate::app_icon;
+use crate::elements::controls;
+use crate::theme::motion;
+use crate::theme::style::{self, Type, Typography};
+use crate::theme::Theme;
+use crate::views::settings_ui::{self as ui, CalloutTone};
+
+/// The page's id: its scroll, and the prefix of its parts' selectors
+/// (`settings-appearance-column`, `settings-appearance-title`, ...).
+pub const PAGE_ID: &str = "settings-appearance";
+
+/// The page's one-line description.
+pub const DESCRIPTION: &str = if crate::keys::MAC {
+    "How Shelbi looks on this Mac."
+} else {
+    "How Shelbi looks on this computer."
+};
+
+/// The Theme section's footnote, where the TUI is installed.
+pub const TUI_THEME_FOOTNOTE: &str = "The TUI has its own theme, in its own Settings ▸ Appearance.";
+
+/// The Theme section's description: how the galleries preview and keep.
+pub const THEME_DESCRIPTION: &str =
+    "Each mode keeps its own theme. Hover over a theme or arrow to it to try it on; click it or press Return to keep it.";
+
+/// A theme card's width, and the gap between cards, across and down.
+pub const THEME_CARD_W: f32 = 182.0;
+pub const THEME_CARD_GAP: f32 = 16.0;
+
+/// A theme card's corners: the icon tiles' well.
+const THEME_CARD_RADIUS: f32 = 10.0;
+
+/// The preview's sidebar: its width, as a share of the preview's.
+const PREVIEW_SIDEBAR_W: f32 = 34.0;
+
+/// App icon's description: where the picked icon shows. macOS draws it in
+/// the Dock; Linux saves it into the user's icon theme, ahead of the
+/// package's own (`platform::dock_icon`).
+pub const APP_ICON_DESCRIPTION: &str = if crate::keys::MAC {
+    "Shown in the Dock and About while Shelbi runs."
+} else {
+    "Shown in the launcher, the window switcher and About."
+};
+
+/// A mode's word in selectors: `light`, `dark`.
+fn mode_key(mode: Appearance) -> &'static str {
+    match mode {
+        Appearance::Light => "light",
+        Appearance::Dark => "dark",
+    }
+}
+
+/// A theme card's selector (and element id):
+/// `settings-theme-card-<mode>-<id>`.
+pub fn theme_card_selector(card: CardId) -> String {
+    format!("settings-theme-card-{}-{}", mode_key(card.mode), card.choice.id())
+}
+
+/// A mode's gallery's selector: `settings-theme-section-<mode>`.
+pub fn theme_section_selector(mode: Appearance) -> String {
+    format!("settings-theme-section-{}", mode_key(mode))
+}
+
+/// A mode segment's selector: `settings-theme-<Label>`.
+pub fn mode_selector(mode: ThemePreference) -> String {
+    format!("settings-theme-{}", mode_label(mode))
+}
+
+/// What the Mode row says under its label for `mode`; `omarchy`, the name
+/// of the Omarchy theme followed.
+pub fn mode_description(mode: ThemePreference, omarchy: Option<&str>) -> String {
+    match mode {
+        ThemePreference::Auto => "Follows your system's appearance.".to_string(),
+        ThemePreference::Light => "Always the light mode theme.".to_string(),
+        ThemePreference::Dark => "Always the dark mode theme.".to_string(),
+        ThemePreference::Omarchy => match omarchy {
+            Some(name) if !name.is_empty() => format!("Follows Omarchy's theme: {name}."),
+            _ => "Follows Omarchy's theme.".to_string(),
+        },
+    }
+}
+
+/// An app icon tile's selector (and element id).
+fn app_icon_selector(icon: AppIcon) -> &'static str {
+    match icon {
+        AppIcon::CommandGrille => "settings-app-icon-command-grille",
+        AppIcon::Retro => "settings-app-icon-retro",
+        AppIcon::RacingS => "settings-app-icon-racing-s",
+        AppIcon::RetroRacingS => "settings-app-icon-retro-racing-s",
+    }
+}
+
+/// An icon's name under its tile: "Racing S" kept on one line, so a long
+/// name wraps before it ("Retro / Racing S", as the wireframe draws it).
+fn tile_name(label: &str) -> String {
+    label.replace(" S", "\u{a0}S")
+}
+
+impl SettingsView {
+    /// The Appearance page. `mode_chip`: the Mode switcher's sliding
+    /// selection while it moves to a new mode.
+    pub(super) fn render_appearance_page(
+        &mut self,
+        mode_chip: Option<Bounds<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = *cx.global::<Theme>();
+        // A config that won't read leaves the page read-only.
+        let unread = !self.loaded && matches!(self.state, SaveStatus::Failed(_));
+        let page = ui::page(PAGE_ID, "Global", "Appearance", &theme)
+            .description(DESCRIPTION)
+            .track_scroll(&self.scroll)
+            .save_indicator(self.save_indicator.clone());
+        let page = match self.failure_callout(unread, &theme, cx) {
+            Some(callout) => page.callout(callout),
+            None => page,
+        };
+        page.child(self.render_theme(mode_chip, unread, &theme, window, cx))
+            .child(self.render_app_icon(unread, &theme, cx))
+            .into_any_element()
+    }
+
+    /// Theme: the Mode switcher (Auto, Light, Dark, and Omarchy where it
+    /// runs), the resolver's notice, then a gallery per mode, each its
+    /// mode's themes with the one kept for it picked, the one the mode
+    /// shown paints tagged Active. Hovering a card or arrowing to it
+    /// previews it in its mode's slot (the app repaints when that mode is
+    /// the one painted); leaving the galleries or Esc puts the kept theme
+    /// back; a click or Return keeps it for its mode.
+    fn render_theme(
+        &mut self,
+        mode_chip: Option<Bounds<Pixels>>,
+        unread: bool,
+        theme: &Theme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let sections = self.theme_sections(cx);
+        let resolved = self.resolved_theme(cx);
+        let active = resolved.section;
+        let kept = self.kept_theme();
+        let focused = self.gallery_focus().is_focused(window);
+        let cursor = self.gallery.cursor();
+        let mode = self.theme_mode(cx);
+        let omarchy_present = cx.global::<Theme>().environment().omarchy.is_some();
+
+        let chip = |value: ThemePreference, cx: &mut Context<Self>| {
+            let id = SharedString::from(mode_selector(value));
+            controls::segment(id.clone(), mode_label(value), value == mode, mode_chip.is_none(), theme)
+                .child(motion::probe(&self.theme_track, id))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.set_mode(value, window, cx)
+                }))
+        };
+        let floating = |bounds| motion::floating_chip(bounds, |d| controls::selected_segment(d, theme));
+        let switcher = controls::segmented_track(theme)
+            .debug_selector(|| "settings-theme-mode".into())
+            .child(motion::origin_probe(&self.theme_track))
+            .children(mode_chip.map(floating))
+            .children(modes(omarchy_present).iter().map(|m| chip(*m, cx)));
+        let omarchy_name = crate::theme::omarchy::current_name();
+        let mode_row = ui::card("settings-theme-mode-card", theme).child(
+            ui::row_inline("settings-theme-mode-row", "Mode", theme)
+                .description(mode_description(mode, omarchy_name.as_deref()))
+                .control(switcher)
+                .disabled(unread),
+        );
+
+        let width = self.gallery_width();
+        let galleries = sections.iter().enumerate().map(|(n, section)| {
+            let is_active = active == Some(section.mode);
+            let badge = is_active.then(|| {
+                let (text, fill) = theme.hue(crate::theme::Hue::Neutral);
+                div()
+                    .debug_selector({
+                        let mode = section.mode;
+                        move || format!("{}-active", theme_section_selector(mode))
+                    })
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .h(px(20.0))
+                    .px(px(6.0))
+                    .rounded(px(4.0))
+                    .bg(fill)
+                    .type_style(Type::XSmallMedium)
+                    .text_color(text)
+                    .child("Active")
+            });
+            let heading = div()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .min_h(px(20.0))
+                .child(
+                    div()
+                        .type_style(Type::SmallMedium)
+                        .text_color(if is_active { theme.text_loud } else { theme.form_text })
+                        .child(section.title()),
+                )
+                .children(badge);
+            let picked = kept.slot(section.mode);
+            let grid = div()
+                .relative()
+                .w_full()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .gap(px(THEME_CARD_GAP))
+                // Room for the picked card's glow and the focus bands.
+                .p(px(4.0))
+                .when(n == 0, |d| {
+                    let width = width.clone();
+                    d.child(
+                        canvas(move |bounds, _, _| width.set(f32::from(bounds.size.width) - 8.0), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
+                })
+                .children(section.cards.iter().map(|card| {
+                    let id = CardId::new(section.mode, card.choice);
+                    let at_cursor = focused && cursor == Some(id);
+                    theme_card(card, id, card.choice == picked, at_cursor, theme).when(!unread, |d| {
+                        d.on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                            if *hovered {
+                                this.hover_theme(id, cx);
+                            }
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| this.pick_theme(id, window, cx)))
+                    })
+                }));
+            let selector = theme_section_selector(section.mode);
+            div()
+                .id(SharedString::from(selector.clone()))
+                .debug_selector(move || selector.clone())
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(heading)
+                .child(grid)
+        });
+        let galleries: Vec<_> = galleries.collect();
+        let gallery = div()
+            .id("settings-theme-gallery")
+            .debug_selector(|| "settings-theme-gallery".into())
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(20.0))
+            .children(galleries)
+            .when(!unread, |d| {
+                d.track_focus(self.gallery_focus())
+                    .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                        if !*hovered {
+                            this.end_theme_preview(cx);
+                        }
+                    }))
+                    .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                        if this.gallery_key(&e.keystroke.key, window, cx) {
+                            cx.stop_propagation();
+                        }
+                    }))
+            })
+            .when(unread, |d| d.opacity(0.4));
+        let notice = resolved
+            .notice
+            .map(|n| ui::callout("settings-theme-notice", CalloutTone::Warning, n.message(), theme));
+        let section = ui::section("settings-appearance-theme", theme)
+            .title("Theme")
+            .description(THEME_DESCRIPTION)
+            .child(mode_row)
+            .children(notice)
+            .child(gallery);
+        if crate::app::running_cli(cx).is_some() {
+            section.footnote(TUI_THEME_FOOTNOTE)
+        } else {
+            section
+        }
+    }
+
+    /// App icon: a tile per icon, the one picked ringed.
+    fn render_app_icon(&self, unread: bool, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown_icon = self.app_icon.unwrap_or_default();
+        let tiles = controls::icon_choices().children(AppIcon::ALL.map(|icon| {
+            controls::icon_choice(
+                app_icon_selector(icon),
+                app_icon::tile_image(icon),
+                tile_name(icon.label()),
+                icon == shown_icon,
+                theme,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.set_app_icon(icon, cx)))
+        }));
+        ui::section("settings-appearance-app-icon", theme).child(
+            ui::card("settings-appearance-app-icon-card", theme).child(
+                ui::row_stacked("settings-general-app-icon", "App icon", theme)
+                    .description(APP_ICON_DESCRIPTION)
+                    .control(tiles)
+                    .disabled(unread),
+            ),
+        )
+    }
+}
+
+/// A palette color as gpui's.
+fn rgb(c: Rgb) -> gpui::Hsla {
+    gpui::rgb(u32::from_be_bytes([0, c.r, c.g, c.b])).into()
+}
+
+/// A card's preview, drawn from its palette alone: a narrow sidebar down
+/// the left edge in the theme's sidebar color (a few item lines, one
+/// highlighted in its selection color), and beside it the background with a
+/// title line and a body line in the foreground colors, a selection band,
+/// the accent chip and five ANSI hues.
+pub fn theme_preview(p: &Preview) -> Div {
+    let line = |width: f32, height: f32, color: Rgb| {
+        div().flex_none().w(relative(width)).h(px(height)).rounded(px(height / 2.0)).bg(rgb(color))
+    };
+    let item = |width: f32, lit: bool| {
+        let color = if lit { p.title } else { p.sidebar_item };
+        div()
+            .flex()
+            .items_center()
+            .h(px(9.0))
+            .px(px(3.0))
+            .rounded(px(2.0))
+            .when(lit, |d| d.bg(rgb(p.selection)))
+            .child(line(width, 3.0, color))
+    };
+    let sidebar = div()
+        .debug_selector(|| "theme-preview-sidebar".into())
+        .flex_none()
+        .flex()
+        .flex_col()
+        .gap(px(4.0))
+        .w(px(PREVIEW_SIDEBAR_W))
+        .px(px(3.0))
+        .py(px(10.0))
+        .bg(rgb(p.sidebar))
+        .child(item(0.8, false))
+        .child(item(0.65, true))
+        .child(item(0.75, false))
+        .child(item(0.55, false));
+    let content = div()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w_0()
+        .gap(px(6.0))
+        .p(px(10.0))
+        .child(line(0.55, 6.0, p.title))
+        .child(line(0.8, 4.0, p.body))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .h(px(14.0))
+                .px(px(6.0))
+                .rounded(px(3.0))
+                .bg(rgb(p.selection))
+                .child(line(0.6, 4.0, p.body)),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .pt(px(2.0))
+                .child(div().w(px(22.0)).h(px(10.0)).rounded(px(5.0)).bg(rgb(p.accent)))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(3.0))
+                        .children(p.hues.map(|h| div().size(px(7.0)).rounded_full().bg(rgb(h)))),
+                ),
+        );
+    div()
+        .flex()
+        .flex_row()
+        .w_full()
+        .rounded(px(6.0))
+        .overflow_hidden()
+        .bg(rgb(p.background))
+        .child(sidebar)
+        .child(content)
+}
+
+/// One theme's card: the preview in the icon tiles' well (picked, ringed in
+/// `check_fill` with its glow, as a picked icon tile; under the keyboard's
+/// cursor, the focus bands), then the name (Small, `text_loud` when
+/// picked).
+fn theme_card(card: &Card, id: CardId, picked: bool, at_cursor: bool, theme: &Theme) -> Stateful<Div> {
+    let id = theme_card_selector(id);
+    let selector = id.clone();
+    let well = div()
+        .id(SharedString::from(format!("{id}-well")))
+        .relative()
+        .p(px(6.0))
+        .rounded(px(THEME_CARD_RADIUS))
+        .bg(theme.search);
+    let clear = theme.background_hover.opacity(0.0);
+    let well = motion::fill_layer(
+        well,
+        SharedString::from(id.clone()),
+        px(THEME_CARD_RADIUS),
+        [clear, theme.background_hover, theme.background_active],
+    )
+    .child(theme_preview(&card.preview))
+    .when(picked, |d| {
+        d.child(
+            div()
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .rounded(px(THEME_CARD_RADIUS))
+                .border(px(2.0))
+                .border_color(theme.check_fill),
+        )
+        .child(
+            div()
+                .absolute()
+                .top(px(-3.0))
+                .left(px(-3.0))
+                .right(px(-3.0))
+                .bottom(px(-3.0))
+                .rounded(px(THEME_CARD_RADIUS + 3.0))
+                .border(px(3.0))
+                .border_color(theme.check_glow),
+        )
+    })
+    .when(at_cursor && !picked, |d| d.children(style::focus_bands(THEME_CARD_RADIUS, theme)));
+    let name = div()
+        .min_w_0()
+        .min_h(px(20.0))
+        .truncate()
+        .type_style(Type::Small)
+        .text_color(if picked { theme.text_loud } else { theme.form_text })
+        .child(card.name);
+    div()
+        .id(SharedString::from(id))
+        .debug_selector(move || selector.clone())
+        .flex()
+        .flex_col()
+        .flex_none()
+        .gap(px(8.0))
+        .w(px(THEME_CARD_W))
+        .cursor_pointer()
+        .child(well)
+        .child(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_mode_row_says_what_each_mode_paints() {
+        assert_eq!(mode_description(ThemePreference::Auto, None), "Follows your system's appearance.");
+        assert_eq!(mode_description(ThemePreference::Omarchy, Some("Tokyo Night")), "Follows Omarchy's theme: Tokyo Night.");
+        assert_eq!(mode_description(ThemePreference::Omarchy, None), "Follows Omarchy's theme.");
+        assert_eq!(
+            theme_card_selector(CardId::new(Appearance::Dark, shelbi_app::theme::ThemeChoice::Roadster)),
+            "settings-theme-card-dark-roadster"
+        );
+        assert_eq!(shelbi_app::settings::theme_gallery::section_title(Appearance::Light), "Light mode theme");
+    }
+}

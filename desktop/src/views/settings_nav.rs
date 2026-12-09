@@ -43,6 +43,7 @@ impl PageLook for SettingsPage {
     fn icon(self) -> Icon {
         match self {
             SettingsPage::General => icons::WRENCH_SCREWDRIVER,
+            SettingsPage::Appearance => icons::SWATCH,
             SettingsPage::Keybindings => icons::KEYBOARD_KEY,
             SettingsPage::Terminal => icons::COMMAND_LINE,
             SettingsPage::Workspaces => icons::FOLDER,
@@ -59,6 +60,7 @@ impl PageLook for SettingsPage {
     fn selector(self) -> &'static str {
         match self {
             SettingsPage::General => "settings-nav-general",
+            SettingsPage::Appearance => "settings-nav-appearance",
             SettingsPage::Keybindings => "settings-nav-keybindings",
             SettingsPage::Terminal => "settings-nav-terminal",
             SettingsPage::Workspaces => "settings-nav-workspaces",
@@ -266,12 +268,14 @@ mod tests {
         let distinct: std::collections::HashSet<_> = icons.iter().collect();
         assert_eq!(distinct.len(), all.len() - 1);
         // This client offers every page, numbered ⌃1 to ⌃9 in sidebar order
-        // (the tenth has no number).
+        // (the last two have no number).
         assert_eq!(SettingsNav::default().available(), shelbi_app::settings::PageSet::ALL);
         assert_eq!(
             all.iter().map(|p| p.shortcut()).collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Some).into_iter().chain([None]).collect::<Vec<_>>()
+            [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Some).into_iter().chain([None, None]).collect::<Vec<_>>()
         );
+        assert_eq!(SettingsPage::Appearance.icon(), icons::SWATCH);
+        assert_eq!(SettingsPage::Appearance.selector(), "settings-nav-appearance");
         // The redesign's icons: Project's folder, Agents' robot (John's drawing).
         assert_eq!(SettingsPage::Properties.icon(), icons::FOLDER);
         assert_eq!(SettingsPage::Agents.icon(), icons::ROBOT);

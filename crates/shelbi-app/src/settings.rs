@@ -85,6 +85,9 @@ pub enum SettingsPage {
     /// of where the settings live (the TUI's first page).
     #[default]
     General,
+    /// How each client looks: its mode and a theme per mode (each client's
+    /// own), and the app icon.
+    Appearance,
     /// `keys.yaml`.
     Keybindings,
     /// The terminals' font, size, and Option key.
@@ -121,6 +124,7 @@ impl SettingsPage {
     pub fn label(self) -> &'static str {
         match self {
             SettingsPage::General => "General",
+            SettingsPage::Appearance => "Appearance",
             SettingsPage::Keybindings => "Keybindings",
             SettingsPage::Terminal => "Terminal",
             SettingsPage::Workspaces => "Workspaces",
@@ -137,7 +141,7 @@ impl SettingsPage {
     /// the project tabs), the digit key in the TUI. Counted in the order the
     /// sidebar lists every page, as the Figma frame (2252:27532) numbers
     /// them: General 1 onward. Only nine keys exist, so a page past the
-    /// ninth (Workspaces, since Documentation joined) has no number. Both clients
+    /// ninth (Workflows and Workspaces, since Appearance joined) has no number. Both clients
     /// offer every page, so the count is the same whichever client draws it.
     pub fn shortcut(self) -> Option<u8> {
         let at = pages().position(|p| p == self).expect("every page is in a section");
@@ -152,7 +156,7 @@ impl SettingsPage {
 
     pub fn scope(self) -> Scope {
         match self {
-            SettingsPage::General | SettingsPage::Keybindings | SettingsPage::Terminal => {
+            SettingsPage::General | SettingsPage::Appearance | SettingsPage::Keybindings | SettingsPage::Terminal => {
                 Scope::Global
             }
             SettingsPage::Properties
@@ -178,6 +182,7 @@ impl SettingsPage {
             SettingsPage::Properties => 1 << 7,
             SettingsPage::Issues => 1 << 8,
             SettingsPage::Docs => 1 << 9,
+            SettingsPage::Appearance => 1 << 10,
         }
     }
 }
@@ -205,6 +210,7 @@ pub const SECTIONS: &[Section] = &[
         header: Header::Title("Global"),
         pages: &[
             SettingsPage::General,
+            SettingsPage::Appearance,
             SettingsPage::Keybindings,
             SettingsPage::Terminal,
         ],
@@ -236,6 +242,7 @@ impl PageSet {
     /// Every page (the desktop app).
     pub const ALL: PageSet = PageSet(
         SettingsPage::General.bit()
+            | SettingsPage::Appearance.bit()
             | SettingsPage::Keybindings.bit()
             | SettingsPage::Terminal.bit()
             | SettingsPage::Workspaces.bit()
@@ -607,6 +614,7 @@ mod tests {
             all,
             [
                 SettingsPage::General,
+                SettingsPage::Appearance,
                 SettingsPage::Keybindings,
                 SettingsPage::Terminal,
                 SettingsPage::Properties,
@@ -618,25 +626,26 @@ mod tests {
                 SettingsPage::Workspaces,
             ]
         );
-        // Numbered ⌃1 to ⌃9 in that order; the tenth has no key.
+        // Numbered ⌃1 to ⌃9 in that order; the tenth and eleventh have no key.
         assert_eq!(
             all.iter().map(|p| p.shortcut()).collect::<Vec<_>>(),
-            [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Some).into_iter().chain([None]).collect::<Vec<_>>()
+            [1, 2, 3, 4, 5, 6, 7, 8, 9].map(Some).into_iter().chain([None, None]).collect::<Vec<_>>()
         );
-        assert_eq!(SettingsPage::for_shortcut(4), Some(SettingsPage::Properties));
+        assert_eq!(SettingsPage::for_shortcut(2), Some(SettingsPage::Appearance), "right under General");
+        assert_eq!(SettingsPage::Appearance.scope(), Scope::Global);
+        assert_eq!(SettingsPage::for_shortcut(5), Some(SettingsPage::Properties));
         // The project's own page is named Project (`settings-project-rename`;
         // it was Properties, the enum's name still).
         assert_eq!(SettingsPage::Properties.label(), "Project");
-        assert_eq!(SettingsPage::for_shortcut(5), Some(SettingsPage::Orchestrator));
-        assert_eq!(SettingsPage::for_shortcut(6), Some(SettingsPage::Agents));
-        assert_eq!(SettingsPage::for_shortcut(7), Some(SettingsPage::Issues));
-        assert_eq!(SettingsPage::for_shortcut(8), Some(SettingsPage::Docs));
-        assert_eq!(SettingsPage::for_shortcut(9), Some(SettingsPage::Workflows));
+        assert_eq!(SettingsPage::for_shortcut(6), Some(SettingsPage::Orchestrator));
+        assert_eq!(SettingsPage::for_shortcut(7), Some(SettingsPage::Agents));
+        assert_eq!(SettingsPage::for_shortcut(8), Some(SettingsPage::Issues));
+        assert_eq!(SettingsPage::for_shortcut(9), Some(SettingsPage::Docs));
         assert_eq!(SettingsPage::for_shortcut(10), None);
         assert_eq!(SettingsPage::for_shortcut(0), None);
         assert_eq!(
             SECTIONS.iter().map(|s| (s.header, s.pages.len())).collect::<Vec<_>>(),
-            [(Header::Title("Global"), 3), (Header::Project, 7)]
+            [(Header::Title("Global"), 4), (Header::Project, 7)]
         );
         assert_eq!(SettingsPage::Terminal.scope(), Scope::Global);
         assert_eq!(SettingsPage::Properties.scope(), Scope::Project);
@@ -667,8 +676,8 @@ mod tests {
         assert!(!tui.contains(SettingsPage::Agents));
         assert_eq!(tui.pages().collect::<Vec<_>>(), [SettingsPage::General]);
         assert_eq!(tui.for_shortcut(1), Some(SettingsPage::General));
-        assert_eq!(tui.for_shortcut(6), None, "Agents isn't offered");
-        assert_eq!(PageSet::ALL.pages().count(), 10);
+        assert_eq!(tui.for_shortcut(7), None, "Agents isn't offered");
+        assert_eq!(PageSet::ALL.pages().count(), 11);
         assert_eq!(PageSet::NONE.first(), None);
         // Reversed input still walks in sidebar order.
         let set = PageSet::of(&[SettingsPage::Agents, SettingsPage::General]);
@@ -707,6 +716,8 @@ mod tests {
         assert_eq!((nav.page(), nav.selected()), (SettingsPage::General, SettingsPage::General));
         nav.step(false);
         assert_eq!(nav.selected(), SettingsPage::General, "stops at the top");
+        nav.step(true);
+        assert_eq!(nav.selected(), SettingsPage::Appearance, "right under General");
         for _ in 0..9 {
             nav.step(true);
         }

@@ -579,11 +579,10 @@ mod tests {
     /// asked for stays as asked.
     #[test]
     fn a_palette_theme_paints_the_session_in_its_own_colors() {
-        use shelbi_app::theme::{catalog, ClientTheme, ThemeChoice};
-        crate::theme::install(ClientTheme {
-            choice: ThemeChoice::parse("tokyo-night"),
-            ..ClientTheme::default()
-        });
+        use shelbi_app::theme::{catalog, Appearance, ClientTheme, ThemeChoice};
+        crate::theme::install(
+            ClientTheme::default().with_slot(Appearance::Dark, ThemeChoice::parse("tokyo-night").unwrap()),
+        );
         let t = crate::theme::installed().frame().expect("a palette paints its frame").terminal;
         let term = catalog::palette("tokyo-night").unwrap().terminal();
         let rgb = |c: shelbi_app::theme::Rgb| RatColor::Rgb(c.r, c.g, c.b);
