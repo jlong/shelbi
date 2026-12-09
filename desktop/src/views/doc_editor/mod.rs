@@ -56,8 +56,9 @@ use crate::theme::style::{self, Headings, Type, Typography};
 use crate::theme::Theme;
 
 /// The toolbar's Heading menu's rows: each one's id, label, level (`None`
-/// for Text, a paragraph) and chord.
-const HEADING_CHOICES: [(&str, &str, Option<u8>, &str); 7] = [
+/// for Text, a paragraph) and chord (⌥⌘N, Ctrl+Alt+N on Linux, as
+/// [`crate::keys::text_chord`] maps it and [`editing_mods`] reads it).
+pub(crate) const HEADING_CHOICES: [(&str, &str, Option<u8>, &str); 7] = [
     ("fmt-heading-text", "Text", None, "alt-super-0"),
     ("fmt-heading-1", "Heading 1", Some(1), "alt-super-1"),
     ("fmt-heading-2", "Heading 2", Some(2), "alt-super-2"),
@@ -1384,5 +1385,17 @@ mod mods_tests {
         assert!(editing_mods_in("s", &mods(true, false), false).0);
         // Ctrl still moves by word on Linux rather than commanding.
         assert_eq!(editing_mods_in("left", &mods(true, false), false), (false, true, false, false));
+    }
+
+    #[test]
+    fn the_heading_chords_are_alt_cmd_on_macos_and_ctrl_alt_on_linux() {
+        // `format_key` sets a heading on (cmd, alt) and a digit.
+        let with_alt = |control, platform| gpui::Modifiers { alt: true, ..mods(control, platform) };
+        for digit in ["0", "1", "6"] {
+            assert_eq!(editing_mods_in(digit, &with_alt(false, true), true), (true, true, false, false), "⌥⌘{digit}");
+            assert_eq!(editing_mods_in(digit, &with_alt(true, false), false), (true, true, false, false), "Ctrl+Alt+{digit}");
+            // macOS's ⌥⌘ isn't Linux's: Super is the desktop's there.
+            assert!(!editing_mods_in(digit, &with_alt(false, true), false).0, "Super+Alt+{digit}");
+        }
     }
 }
