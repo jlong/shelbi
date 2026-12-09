@@ -830,13 +830,17 @@ fn go_menu<'a, I: Iterator<Item = &'a Command>>(
     by_place: &impl Fn(Placement) -> I,
 ) -> MenuSpec {
     // The nav views, with the sidebar's chords (⌘O ⌘I ⌘L ⌘D; the window takes
-    // them itself, the menu labels them).
+    // them itself, the menu labels them). A view off the nav (Settings ▸
+    // Navigation) keeps no chord.
     let mut items: Vec<MenuEntry> = by_place(Placement::GoView)
         .map(|c| match c.kind() {
             CommandKind::ShowView(view) => {
                 let mut entry = command(c, c.title());
+                let in_nav = model.views.iter().any(|v| v.view == *view && v.in_nav);
                 if let MenuEntry::Item(item) = &mut entry {
-                    item.shortcut = crate::keys::nav_view_chord(view).and_then(|chord| shortcut(&chord));
+                    item.shortcut = crate::keys::nav_view_chord(view)
+                        .filter(|_| in_nav)
+                        .and_then(|chord| shortcut(&chord));
                 }
                 entry
             }
@@ -1050,6 +1054,7 @@ mod tests {
             title: title.into(),
             view,
             decoration: None,
+            in_nav: true,
         };
         CommandModel {
             project: Some("web".into()),
@@ -1490,6 +1495,7 @@ mod tests {
             title: "Documentation".into(),
             view: View::Docs,
             decoration: None,
+            in_nav: true,
         });
         let tree = build(&model, &defaults(), WindowFacts::default());
         let shortcut = find(&tree, "Documentation").shortcut.clone().unwrap();
@@ -1498,6 +1504,22 @@ mod tests {
         if MAC {
             assert_eq!(shortcut.display, want.1);
         }
+    }
+
+    /// A view Settings ▸ Navigation hides stays in the Go menu, without the
+    /// chord its nav row would carry.
+    #[test]
+    fn a_view_off_the_nav_keeps_no_chord() {
+        let mut model = fixture();
+        model.views.push(ViewItem {
+            id: "view:docs".into(),
+            title: "Documentation".into(),
+            view: View::Docs,
+            decoration: None,
+            in_nav: false,
+        });
+        let tree = build(&model, &defaults(), WindowFacts::default());
+        assert_eq!(find(&tree, "Documentation").shortcut, None);
     }
 
     // The macOS spellings; Linux's are `linux_*` below.

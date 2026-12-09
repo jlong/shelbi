@@ -50,6 +50,7 @@ fn fixture() -> CommandModel {
         title: title.into(),
         view,
         decoration: None,
+        in_nav: true,
     };
     CommandModel {
         project: Some(PROJECT.into()),

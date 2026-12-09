@@ -38,11 +38,21 @@ fn the_nav_chords_open_their_views(cx: &mut TestAppContext) {
         ("cmd-o", View::Session("orch".into())),
         ("cmd-i", View::Issues),
         ("cmd-l", View::Changelog),
-        ("cmd-d", View::Docs),
     ] {
         h.key(&crate::keys::test_keys::app_spec(keystroke));
         assert_eq!(h.take_calls(), calls_of(CommandKind::ShowView(view)), "{keystroke}");
     }
+    // Documentation is off the nav (Settings ▸ Navigation's default): its
+    // chord points at nothing until its row is shown.
+    h.key(&crate::keys::test_keys::app_spec("cmd-d"));
+    assert_eq!(h.take_calls(), Vec::new(), "no chord for a hidden view");
+    h.window.update(&mut h.cx, |w, _| {
+        w.model.nav = shelbi_app::view::nav_items(&[shelbi_core::NavView::Orchestrator, shelbi_core::NavView::Docs]);
+    });
+    h.key(&crate::keys::test_keys::app_spec("cmd-d"));
+    assert_eq!(h.take_calls(), calls_of(CommandKind::ShowView(View::Docs)), "cmd-d");
+    h.key(&crate::keys::test_keys::app_spec("cmd-i"));
+    assert_eq!(h.take_calls(), Vec::new(), "Issues is off the nav now");
 }
 
 #[gpui::test]

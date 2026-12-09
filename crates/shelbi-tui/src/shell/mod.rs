@@ -167,6 +167,10 @@ enum SettingsMsg {
     OrchestratorSaved(Ticket, Box<Result<WorkflowConfig, String>>),
     /// Restart orchestrator finished.
     OrchestratorRestarted(Ticket, Result<(), String>),
+    /// The Navigation page's read of its project's config.
+    NavigationLoaded(Ticket, Box<Result<WorkflowConfig, String>>),
+    /// The Navigation page's save: the config as now on disk.
+    NavigationSaved(Ticket, Box<Result<WorkflowConfig, String>>),
     /// The Properties page's read of its project's config.
     PropertiesLoaded(Ticket, Box<Result<WorkflowConfig, String>>),
     /// The Properties page's save: the config as now on disk.
@@ -3758,6 +3762,17 @@ impl ShellState {
                         let _ = tx.send(SettingsMsg::OrchestratorLoaded(sent, Box::new(config)));
                     })
             }
+            settings::Load::Navigation(sent, project) => {
+                // `nav:` lives in the project YAML, which the workflow
+                // config carries.
+                let reader = self.workflows_reader.clone();
+                std::thread::Builder::new()
+                    .name("shelbi-shell-settings-nav".into())
+                    .spawn(move || {
+                        let config = reader(&project);
+                        let _ = tx.send(SettingsMsg::NavigationLoaded(sent, Box::new(config)));
+                    })
+            }
             settings::Load::Properties(sent, project) => {
                 // The project YAML, as the workflow config carries it; then
                 // this machine's editors for the Editor's choices.
@@ -3805,6 +3820,9 @@ impl ShellState {
                 settings::Load::Orchestrator(ticket, _) => {
                     self.settings.orchestrator_loaded(&ticket, Err(why));
                 }
+                settings::Load::Navigation(ticket, _) => {
+                    self.settings.navigation_loaded(&ticket, Err(why));
+                }
                 settings::Load::Properties(ticket, _) => {
                     let action = self.settings.properties_loaded(&ticket, Err(why));
                     self.apply_settings_action(action);
@@ -3834,6 +3852,40 @@ impl ShellState {
         if let Err(e) = spawned {
             self.settings.orchestrator_saved(&ticket, Err(format!("Couldn't start the save: {e}")));
         }
+    }
+
+    /// Save the Navigation page's toggle off the UI thread, through this
+    /// machine's daemon (the same hash-checked project-YAML write).
+    fn save_navigation(&mut self, save: settings::NavigationSave) {
+        let tx = self.settings_tx.clone();
+        let settings::NavigationSave { ticket, project, config } = save;
+        let sent = ticket.clone();
+        let spawned = std::thread::Builder::new()
+            .name("shelbi-shell-settings-nav-save".into())
+            .spawn(move || {
+                let store = shelbi_app::settings::store::Local { project };
+                let saved = shelbi_app::settings::navigation::save(&store, &config);
+                let _ = tx.send(SettingsMsg::NavigationSaved(sent, Box::new(saved)));
+            });
+        if let Err(e) = spawned {
+            self.settings.navigation_saved(&ticket, Err(format!("Couldn't start the save: {e}")));
+        }
+    }
+
+    /// The Navigation page saved `views` for the shown project: the sidebar
+    /// lists them now, not at its next refresh (which reads the same file).
+    fn apply_nav(&mut self, views: &[shelbi_core::NavView]) {
+        if let Some(model) = self.sidebar_model.as_mut() {
+            model.nav = shelbi_app::view::nav_items(views);
+        }
+        if self.overlay.is_some() {
+            let entries = self.palette_entries_from_model();
+            if let Some(ov) = &mut self.overlay {
+                ov.refresh_palette(entries);
+            }
+        }
+        self.request_refresh();
+        self.dirty = true;
     }
 
     /// Save the Properties page's changes off the UI thread, through this
@@ -4295,6 +4347,14 @@ impl ShellState {
                 SettingsMsg::OrchestratorRestarted(ticket, result) => {
                     self.settings.orchestrator_restarted(&ticket, result);
                 }
+                SettingsMsg::NavigationLoaded(ticket, config) => {
+                    self.settings.navigation_loaded(&ticket, *config);
+                }
+                SettingsMsg::NavigationSaved(ticket, saved) => {
+                    if let Some(views) = self.settings.navigation_saved(&ticket, *saved) {
+                        self.apply_nav(&views);
+                    }
+                }
                 SettingsMsg::PropertiesLoaded(ticket, config) => {
                     let action = self.settings.properties_loaded(&ticket, *config);
                     self.apply_settings_action(action);
@@ -4458,6 +4518,7 @@ impl ShellState {
             SettingsAction::RunMachine(ticket, job) => self.run_machine(ticket, job),
             SettingsAction::RunCheck(job) => self.run_check(*job),
             SettingsAction::SaveOrchestrator(save) => self.save_orchestrator(*save),
+            SettingsAction::SaveNavigation(save) => self.save_navigation(*save),
             SettingsAction::RestartOrchestrator(ticket, project) => self.restart_orchestrator(ticket, project),
             SettingsAction::SaveProperties(save) => self.save_properties(*save),
             SettingsAction::DocsWork => self.start_docs_work(),
@@ -14068,6 +14129,55 @@ mod tests {
             st.settings.orchestrator().restart_status() == &RestartStatus::Restarted
         });
         assert_eq!(*restarts.lock().unwrap(), vec!["proj".to_string()]);
+    }
+
+    // --- Settings ▸ Navigation (nav-items-settings), through the real event path --
+
+    #[test]
+    fn the_navigation_page_toggles_the_sidebars_views() {
+        use shelbi_app::settings::navigation::SaveStatus;
+        use shelbi_core::NavView;
+        let _home = agents_home("navigation");
+        let mut st = test_state_with(Arc::new(RecordingLifecycle::default()));
+        st.workflows_reader = Arc::new(shelbi_app::settings::workflows::load);
+        st.sidebar_model = Some(SidebarModel::skeleton("proj"));
+        st.dispatch_effect(Effect::OpenSettings);
+        // The project section's last row: no number, so walk to it.
+        for _ in 0..12 {
+            press(&mut st, KeyCode::Down);
+        }
+        press(&mut st, KeyCode::Enter);
+        assert_eq!(st.settings.page(), shelbi_app::settings::SettingsPage::Navigation);
+        settle_agents(&mut st, "the config loads", |st| st.settings.navigation().has_config());
+
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(110, 32)).unwrap();
+        draw_frame(&mut term, &mut st).unwrap();
+        let text = screen_text(&term);
+        for want in ["Navigation", "Choose which views show in the sidebar.", "Jobs & Reminders", "Documentation (Wiki)"] {
+            assert!(text.contains(want), "{want:?} on the page:\n{text}");
+        }
+
+        // Into the page, down to Jobs & Reminders, Enter turns it on.
+        press(&mut st, KeyCode::Tab);
+        press(&mut st, KeyCode::Down);
+        press(&mut st, KeyCode::Down);
+        press(&mut st, KeyCode::Enter);
+        assert!(st.settings.navigation().is_on(NavView::JobsReminders), "shown at once, pending");
+        settle_agents(&mut st, "the save lands", |st| st.settings.navigation().status() == &SaveStatus::Saved);
+        assert_eq!(
+            shelbi_state::workflow_config::project_nav("proj"),
+            [NavView::Orchestrator, NavView::Issues, NavView::JobsReminders, NavView::Changelog]
+        );
+        // The sidebar lists it without waiting for a refresh.
+        let labels: Vec<String> = st.sidebar_model.as_ref().unwrap().nav.iter().map(|n| n.label.clone()).collect();
+        assert_eq!(labels, ["Orchestrator", "Issues", "Jobs & Reminders", "Changelog"]);
+
+        // ← turns it off again.
+        press(&mut st, KeyCode::Left);
+        settle_agents(&mut st, "the second save lands", |st| {
+            st.settings.navigation().status() == &SaveStatus::Saved && !st.settings.navigation().is_on(NavView::JobsReminders)
+        });
+        assert_eq!(shelbi_state::workflow_config::project_nav("proj"), NavView::DEFAULTS.to_vec());
     }
 
     // --- Settings ▸ Project (settings-properties-page), through the real event path --

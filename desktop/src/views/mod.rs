@@ -126,6 +126,7 @@ pub mod machine_form_state;
 pub mod markdown;
 pub mod onboarding;
 pub mod prereqs;
+pub mod navigation;
 pub mod orchestrator;
 pub mod orchestrator_switch;
 pub mod overlay;

@@ -95,7 +95,7 @@ use std::sync::Arc;
 use yaml_serde::Value;
 use shelbi_core::{
     default_project_statuses, AwarenessMode, ConfigMode, default_workflow, validate_workflow_name, GitConfig, Owner,
-    ProjectStatus, ProjectStatuses, ReviewServe, StatusCategory, TrackerName, Transition, DocsConfig, Workflow,
+    NavView, ProjectStatus, ProjectStatuses, ReviewServe, StatusCategory, TrackerName, Transition, DocsConfig, Workflow,
     WorkflowStatus,
 };
 
@@ -338,6 +338,10 @@ pub struct WorkflowConfig {
     /// The project YAML's `orchestrator.awareness:` (Settings ▸ Orchestrator),
     /// saved through the same project-file write as `default_workflow:`.
     awareness: AwarenessMode,
+    /// The project YAML's `nav:` (Settings ▸ Navigation): the views the
+    /// sidebar's project nav lists, in the fixed order. `None`: no key (the
+    /// defaults).
+    nav: Option<Vec<NavView>>,
     /// The project YAML's own settings (Settings ▸ Project), saved
     /// through the same project-file write.
     properties: Properties,
@@ -386,6 +390,7 @@ struct Disk {
     project_text: String,
     default_workflow: String,
     awareness: AwarenessMode,
+    nav: Option<Vec<NavView>>,
     properties: Properties,
     docs: Option<DocsConfig>,
     /// Why the file's `docs:` block doesn't parse, if it doesn't.
@@ -498,6 +503,7 @@ impl WorkflowConfig {
 
         let awareness = awareness_in(&project_text);
         let shared_tree = yaml_edit::parse(&project_text).unwrap_or(Value::Null);
+        let nav = NavView::from_project_tree(&shared_tree);
         let properties = project_properties::read(&shared_tree);
         let (docs, docs_unreadable) = docs_in(&shared_tree);
         let issue_tracker = project_properties::issue_tracker(&shared_tree);
@@ -520,6 +526,7 @@ impl WorkflowConfig {
             workflows: entries,
             default_workflow: default_workflow.clone(),
             awareness,
+            nav: nav.clone(),
             properties: properties.clone(),
             docs: docs.clone(),
             agents,
@@ -534,6 +541,7 @@ impl WorkflowConfig {
                 project_text,
                 default_workflow,
                 awareness,
+                nav,
                 properties,
                 docs,
                 docs_unreadable,
@@ -588,6 +596,12 @@ impl WorkflowConfig {
     /// (`orchestrator.awareness:`, unset is [`AwarenessMode::Heartbeat`]).
     pub fn awareness(&self) -> AwarenessMode {
         self.awareness
+    }
+
+    /// The views the sidebar's project nav lists (`nav:`), in the fixed
+    /// order: the defaults when the project YAML has no `nav:` key.
+    pub fn nav(&self) -> Vec<NavView> {
+        NavView::shown(self.nav.as_deref())
     }
 
     /// The project YAML's own settings (Settings ▸ Project), as edited.
@@ -942,6 +956,14 @@ impl WorkflowConfig {
     pub fn set_awareness(&self, mode: AwarenessMode) -> Self {
         let mut next = self.clone();
         next.awareness = mode;
+        next
+    }
+
+    /// Show `views` in the sidebar's project nav. Saved as `nav:` in the
+    /// project YAML, in the fixed order.
+    pub fn set_nav(&self, views: &[NavView]) -> Self {
+        let mut next = self.clone();
+        next.nav = Some(NavView::ordered(views.iter().copied()));
         next
     }
 
@@ -1322,11 +1344,12 @@ impl WorkflowConfig {
         let mut project_op = None;
         let default_changed = self.default_workflow != disk.default_workflow;
         let awareness_changed = self.awareness != disk.awareness;
+        let nav_changed = self.nav != disk.nav;
         let properties_changed = self.properties != disk.properties;
         // A block that didn't parse reads as `None`: it changes only when
         // something replaces it.
         let docs_changed = self.docs != disk.docs;
-        if default_changed || awareness_changed || properties_changed || docs_changed {
+        if default_changed || awareness_changed || nav_changed || properties_changed || docs_changed {
             let raw = yaml_edit::parse(&disk.project_text)
                 .map_err(|e| file_err(&disk.project_path, e))?;
             let mut target = raw.clone();
@@ -1352,6 +1375,17 @@ impl WorkflowConfig {
                     .as_mapping_mut()
                     .ok_or_else(|| file_err(&disk.project_path, "`orchestrator:` isn't a mapping"))?;
                 block.insert("awareness".into(), self.awareness.as_str().into());
+            }
+            if nav_changed {
+                match &self.nav {
+                    Some(views) => {
+                        let list = views.iter().map(|v| Value::from(v.as_str())).collect();
+                        map.insert("nav".into(), Value::Sequence(list));
+                    }
+                    None => {
+                        map.remove("nav");
+                    }
+                }
             }
             if docs_changed {
                 match &self.docs {
@@ -1642,6 +1676,19 @@ pub(crate) fn workflow_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     }
     out.sort();
     Ok(out)
+}
+
+/// The views `project`'s sidebar nav lists (its project YAML's `nav:`, in
+/// the fixed order): the defaults when the key is unset, or when the file
+/// doesn't read (the nav still draws then). Reads the file each call, so a
+/// Settings ▸ Navigation save shows on the next sidebar refresh.
+pub fn project_nav(project: &str) -> Vec<NavView> {
+    let configured = project_config_file(project)
+        .ok()
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|text| yaml_edit::parse(&text).ok())
+        .and_then(|tree| NavView::from_project_tree(&tree));
+    NavView::shown(configured.as_deref())
 }
 
 /// The project YAML that holds `default_workflow:`: the global

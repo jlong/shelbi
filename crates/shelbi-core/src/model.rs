@@ -285,6 +285,9 @@ pub const SHARED_PROJECT_FIELDS: &[&str] = &[
     // The `docs:` block's legacy name, so a project YAML the config upgrade
     // hasn't renamed yet still routes it to the shared half.
     "wiki",
+    // The sidebar's project nav (Settings ▸ Navigation, [`crate::NavView`]).
+    // Read off the YAML tree, not a `Project` field.
+    "nav",
 ];
 
 /// YAML keys that belong in the *user-local* half of a split project

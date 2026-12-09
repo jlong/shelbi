@@ -96,9 +96,10 @@ use shelbi_app::settings::terminal_preview;
 use shelbi_app::settings::{
     Header, Job, JobState, LeaveGuard, PageSet, SettingsNav, SettingsPage, Ticket,
 };
+use shelbi_app::settings::navigation::{self as navpage, NavigationForm};
 use shelbi_app::settings::orchestrator::{self as orch, OrchestratorForm};
 use shelbi_app::settings::workflows::{Committed, Edit, Target};
-use shelbi_core::AwarenessMode;
+use shelbi_core::{AwarenessMode, NavView};
 use shelbi_app::{EditTarget, Effect};
 use shelbi_state::keymap::{DisplayStyle, Key, Keymaps, SidebarAction};
 use shelbi_app::settings::theme_gallery;
@@ -176,7 +177,8 @@ pub(crate) const OFFERED: PageSet = PageSet::NONE
     .with(SettingsPage::Orchestrator)
     .with(SettingsPage::Properties)
     .with(SettingsPage::Issues)
-    .with(SettingsPage::Docs);
+    .with(SettingsPage::Docs)
+    .with(SettingsPage::Navigation);
 
 /// A page's background read the shell starts ([`SettingsShell::begin_page_load`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,6 +202,9 @@ pub(crate) enum Load {
     /// The Issues page: this project's workflow config (it carries the
     /// `issue_tracker:` block).
     Issues(Ticket, String),
+    /// The Navigation page: this project's workflow config (it carries
+    /// `nav:`).
+    Navigation(Ticket, String),
 }
 
 /// Where keyboard focus sits inside Settings.
@@ -305,6 +310,9 @@ pub(crate) enum SettingsAction {
     /// Restart `project`'s orchestrator off the UI thread
     /// ([`SettingsShell::orchestrator_restarted`] takes the result).
     RestartOrchestrator(Ticket, String),
+    /// Save the Navigation page's toggle off the UI thread
+    /// ([`SettingsShell::navigation_saved`] takes the result).
+    SaveNavigation(Box<NavigationSave>),
     /// Save the Properties page's changes off the UI thread
     /// ([`SettingsShell::properties_saved`] takes the result).
     SaveProperties(Box<PropertiesSave>),
@@ -375,6 +383,24 @@ impl PartialEq for OrchestratorSave {
 
 impl Eq for OrchestratorSave {}
 
+/// The Navigation page's save: `project`'s config with the new `nav:`.
+/// Compared by its ticket, project and views (the config itself has no
+/// equality).
+#[derive(Debug, Clone)]
+pub(crate) struct NavigationSave {
+    pub ticket: Ticket,
+    pub project: String,
+    pub config: WorkflowConfig,
+}
+
+impl PartialEq for NavigationSave {
+    fn eq(&self, other: &Self) -> bool {
+        self.ticket == other.ticket && self.project == other.project && self.config.nav() == other.config.nav()
+    }
+}
+
+impl Eq for NavigationSave {}
+
 /// A save the shell runs off the UI thread for the unsaved-edits prompt.
 pub(crate) enum SaveStart {
     /// A blocking save (General's editor command).
@@ -403,6 +429,9 @@ enum Does {
     Awareness(AwarenessMode),
     /// The Orchestrator page's Restart orchestrator.
     RestartOrchestrator,
+    /// One of the Navigation page's toggles (Enter or Space flips it, ←/→
+    /// turn it off and on).
+    NavToggle(NavView),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -471,6 +500,7 @@ fn page_glyph(page: SettingsPage) -> &'static str {
         SettingsPage::Properties => "📋",
         SettingsPage::Issues => "🎫",
         SettingsPage::Docs => "📖",
+        SettingsPage::Navigation => "🧭",
     }
 }
 
@@ -531,6 +561,11 @@ pub(crate) struct SettingsShell {
     orch_load: Job<()>,
     orch_save: Job<()>,
     orch_restart: Job<()>,
+    /// The Navigation page, and its read and save (keyed by project, as the
+    /// Orchestrator page's are).
+    navigation: NavigationForm,
+    nav_load: Job<()>,
+    nav_save: Job<()>,
     /// The Properties page, loaded per project.
     properties: PropertiesPage,
     /// The leave prompt's Save is the Properties page's typed field.
@@ -601,6 +636,9 @@ impl Default for SettingsShell {
             orch_load: Job::default(),
             orch_save: Job::default(),
             orch_restart: Job::default(),
+            navigation: NavigationForm::default(),
+            nav_load: Job::default(),
+            nav_save: Job::default(),
             properties: PropertiesPage::default(),
             prompt_properties: false,
             issues: IssuesPage::default(),
@@ -689,6 +727,11 @@ impl SettingsShell {
     }
 
     #[cfg(test)]
+    pub(crate) fn navigation(&self) -> &NavigationForm {
+        &self.navigation
+    }
+
+    #[cfg(test)]
     pub(crate) fn properties(&self) -> &PropertiesPage {
         &self.properties
     }
@@ -746,6 +789,7 @@ impl SettingsShell {
         self.form.cancel_edit();
         self.form.clear_status();
         self.orchestrator.clear_status();
+        self.navigation.clear_status();
         self.tools.close();
         self.close_theme_list();
         self.workflows.close_modal();
@@ -1348,6 +1392,9 @@ impl SettingsShell {
         self.orch_load.reset();
         self.orch_save.reset();
         self.orch_restart.reset();
+        self.navigation.reset();
+        self.nav_load.reset();
+        self.nav_save.reset();
         self.properties.project_changed();
         self.issues.project_changed();
         self.docs.project_changed();
@@ -1381,7 +1428,8 @@ impl SettingsShell {
             | SettingsPage::Orchestrator
             | SettingsPage::Properties
             | SettingsPage::Issues
-            | SettingsPage::Docs => None,
+            | SettingsPage::Docs
+            | SettingsPage::Navigation => None,
         }
     }
 
@@ -1422,6 +1470,15 @@ impl SettingsShell {
                 }
                 let ticket = self.orch_load.begin(Some(project));
                 Some(Load::Orchestrator(ticket, project.to_string()))
+            }
+            // Read on every visit, as the Orchestrator page is.
+            SettingsPage::Navigation => {
+                let project = project?;
+                if self.nav_load.project() != Some(project) {
+                    self.navigation.reset();
+                }
+                let ticket = self.nav_load.begin(Some(project));
+                Some(Load::Navigation(ticket, project.to_string()))
             }
             // Read on every visit, to show a hand edit of the project YAML.
             SettingsPage::Properties => {
@@ -1559,6 +1616,37 @@ impl SettingsShell {
         };
         let ticket = self.orch_save.begin(Some(&project));
         SettingsAction::SaveOrchestrator(Box::new(OrchestratorSave { ticket, project, config }))
+    }
+
+    /// The Navigation page's read landed.
+    pub(crate) fn navigation_loaded(&mut self, ticket: &Ticket, read: Result<WorkflowConfig, String>) {
+        if self.nav_load.complete(ticket, Ok(())) {
+            self.navigation.load(read);
+        } else {
+            self.dropped += 1;
+        }
+    }
+
+    /// The Navigation page's save landed. Returns the views the sidebar's
+    /// nav now lists when it saved for the project shown (the shell puts
+    /// them on its sidebar at once).
+    pub(crate) fn navigation_saved(&mut self, ticket: &Ticket, result: Result<WorkflowConfig, String>) -> Option<Vec<NavView>> {
+        if !self.nav_save.complete(ticket, Ok(())) {
+            self.dropped += 1;
+            return None;
+        }
+        let views = result.as_ref().ok().map(WorkflowConfig::nav);
+        self.navigation.saved_result(result);
+        views
+    }
+
+    /// Save the Navigation page's toggle, when it flipped one.
+    fn save_navigation(&mut self, next: Option<WorkflowConfig>) -> SettingsAction {
+        let (Some(config), Some(project)) = (next, self.nav_load.project().map(str::to_string)) else {
+            return SettingsAction::Stay;
+        };
+        let ticket = self.nav_save.begin(Some(&project));
+        SettingsAction::SaveNavigation(Box::new(NavigationSave { ticket, project, config }))
     }
 
     /// Restart orchestrator: one at a time.
@@ -1830,6 +1918,7 @@ impl SettingsShell {
             SettingsPage::General => self.general_actions(),
             SettingsPage::Appearance => self.appearance_actions(),
             SettingsPage::Orchestrator => self.orchestrator_actions(),
+            SettingsPage::Navigation => self.navigation_actions(),
             // Terminal only explains and shows: nothing on it acts.
             SettingsPage::Terminal
             | SettingsPage::Keybindings
@@ -1909,6 +1998,24 @@ impl SettingsShell {
         out
     }
 
+    /// The Navigation page's rows: a toggle per view once the project's
+    /// config reads (Try again when it doesn't). Nothing without a project.
+    fn navigation_actions(&self) -> Vec<PageAction> {
+        if self.nav_load.project().is_none() {
+            return Vec::new();
+        }
+        if self.navigation.has_config() {
+            navpage::VIEWS
+                .into_iter()
+                .map(|v| PageAction { label: navpage::view_label(v).into(), note: None, does: Does::NavToggle(v) })
+                .collect()
+        } else if self.navigation.unreadable().is_some() {
+            vec![PageAction { label: "Try again".into(), note: None, does: Does::Reload }]
+        } else {
+            Vec::new()
+        }
+    }
+
     /// The General summary's actions.
     fn summary_actions(&self) -> Vec<PageAction> {
         let switch = PageAction {
@@ -1986,6 +2093,10 @@ impl SettingsShell {
                 self.save_orchestrator(next)
             }
             Does::RestartOrchestrator => self.restart_orchestrator(),
+            Does::NavToggle(view) => {
+                let next = self.navigation.toggle(view);
+                self.save_navigation(next)
+            }
         }
     }
 
@@ -2244,6 +2355,12 @@ impl SettingsShell {
                         self.action = i;
                     }
                     return action;
+                } else if sideways && matches!(on, Some(Does::NavToggle(_))) {
+                    let Some(Does::NavToggle(view)) = on.cloned() else {
+                        return SettingsAction::Stay;
+                    };
+                    let next = self.navigation.set(view, k.code == KeyCode::Right);
+                    return self.save_navigation(next);
                 } else if activate {
                     return self.run_action(self.action);
                 } else {
@@ -2872,6 +2989,11 @@ impl SettingsShell {
                 let has_project = self.orch_load.project().is_some();
                 orchestrator_rows(&self.orchestrator, has_project, width, actions, focus)
             }
+            SettingsPage::Navigation => {
+                let focus = (self.region == Region::Page).then_some(self.action);
+                let has_project = self.nav_load.project().is_some();
+                navigation_rows(&self.navigation, has_project, width, actions, focus)
+            }
             SettingsPage::Workflows => self.workflows.rows(width, self.region == Region::Page, self.has_project),
             SettingsPage::Properties => self.properties.rows(width, self.region == Region::Page, self.has_project),
             SettingsPage::Issues => self.issues.rows(width, self.region == Region::Page, self.has_project),
@@ -3467,6 +3589,75 @@ fn orchestrator_rows(
     if let Some(i) = at(&Does::RestartOrchestrator) {
         rows.push(Row::blank());
         action_buttons(&mut rows, actions, i..i + 1, focus, width);
+    }
+    rows
+}
+
+/// The Navigation page (the shared wireframe): a toggle per view, in the
+/// nav's order. The save's line shows under the title.
+fn navigation_rows(
+    form: &NavigationForm,
+    has_project: bool,
+    width: usize,
+    actions: &[PageAction],
+    focus: Option<usize>,
+) -> Vec<Row> {
+    let at = |does: &Does| actions.iter().position(|a| a.does == *does);
+    let muted = Style::default().fg(palette().muted);
+    let mut rows = vec![Row::text(Line::from(Span::styled(
+        SettingsPage::Navigation.label(),
+        Style::default().fg(palette().white).add_modifier(Modifier::BOLD),
+    )))];
+    wrapped(&mut rows, navpage::HELP, width, muted);
+    if let Some(message) = form.status_message() {
+        let color = match form.status() {
+            navpage::SaveStatus::Failed(_) => palette().red,
+            navpage::SaveStatus::Saved => palette().green,
+            _ => palette().yellow,
+        };
+        wrapped(&mut rows, &message, width, Style::default().fg(color));
+    }
+    rows.push(Row::blank());
+    if !has_project {
+        wrapped(&mut rows, "Open a project to choose its sidebar's views.", width, muted);
+        return rows;
+    }
+    if let Some(e) = form.unreadable() {
+        wrapped(&mut rows, &format!("The project's settings don't read: {e}"), width, Style::default().fg(palette().red));
+        wrapped(&mut rows, "Press r, or choose Try again.", width, muted);
+        if let Some(i) = at(&Does::Reload) {
+            rows.push(Row::blank());
+            action_buttons(&mut rows, actions, i..i + 1, focus, width);
+        }
+    } else if !form.has_config() {
+        rows.push(Row::text(Line::from(Span::styled(
+            "Loading…",
+            Style::default().fg(palette().muted).add_modifier(Modifier::ITALIC),
+        ))));
+    } else {
+        // The label padded to one column, then the toggle.
+        let pad = navpage::VIEWS.iter().map(|v| navpage::view_label(*v).chars().count()).max().unwrap_or(0) + 2;
+        for view in navpage::VIEWS {
+            let Some(i) = at(&Does::NavToggle(view)) else {
+                continue;
+            };
+            let on = form.is_on(view);
+            let mut style = Style::default().fg(if on { palette().white } else { palette().gray });
+            if focus == Some(i) {
+                style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+            }
+            let label = navpage::view_label(view);
+            let gap = " ".repeat(pad.saturating_sub(label.chars().count()));
+            let toggle = if on {
+                Span::styled("[■■ on ]", Style::default().fg(palette().cyan))
+            } else {
+                Span::styled("[ off  ]", Style::default().fg(palette().gray))
+            };
+            rows.push(Row {
+                action: Some(i),
+                ..Row::text(Line::from(vec![Span::styled(label, style), Span::raw(gap), toggle]))
+            });
+        }
     }
     rows
 }
@@ -4110,6 +4301,9 @@ fn hints(region: Region, page: SettingsPage, typing: bool, moves: &str) -> Strin
         Region::Page if page == SettingsPage::Orchestrator => {
             format!("{moves} choose · ←→ pick · ⏎ select · r reload · Tab sidebar · Esc back")
         }
+        Region::Page if page == SettingsPage::Navigation => {
+            format!("{moves} choose · ⏎ toggle · ←→ off/on · r reload · Tab sidebar · Esc back")
+        }
         // Nothing on the page acts: the arrows scroll it.
         Region::Page => format!("{moves} scroll · Tab sidebar · Esc back"),
     }
@@ -4319,7 +4513,8 @@ mod tests {
                 Stop::Page(SettingsPage::Issues),
                 Stop::Page(SettingsPage::Docs),
                 Stop::Page(SettingsPage::Workflows),
-                Stop::Page(SettingsPage::Workspaces)
+                Stop::Page(SettingsPage::Workspaces),
+                Stop::Page(SettingsPage::Navigation)
             ]
         );
         assert_eq!(s.page(), SettingsPage::General);
@@ -4346,12 +4541,14 @@ mod tests {
             SettingsPage::Docs,
             SettingsPage::Workflows,
             SettingsPage::Workspaces,
+            SettingsPage::Navigation,
         ] {
             s.handle_key(key(KeyCode::Down), &km);
             assert_eq!(s.stop, Stop::Page(page));
         }
         s.handle_key(key(KeyCode::Down), &km);
-        assert_eq!(s.stop, Stop::Page(SettingsPage::Workspaces), "stops at the bottom");
+        assert_eq!(s.stop, Stop::Page(SettingsPage::Navigation), "stops at the bottom");
+        s.handle_key(key(KeyCode::Char('k')), &km);
         s.handle_key(key(KeyCode::Char('k')), &km);
         s.handle_key(key(KeyCode::Char('k')), &km);
         s.handle_key(key(KeyCode::Char('k')), &km);

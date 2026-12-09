@@ -15,7 +15,7 @@
 //! review slot an SSH liveness probe), so call them off the UI thread.
 
 use shelbi_app::view::{
-    default_nav_items, ReviewRow, ReviewState, SidebarModel, WorkspaceBadge, WorkspaceRow,
+    nav_items, ReviewRow, ReviewState, SidebarModel, WorkspaceBadge, WorkspaceRow,
 };
 use shelbi_core::Column;
 use shelbi_state::{
@@ -32,7 +32,9 @@ use shelbi_state::{
 pub fn read_sidebar_model(project: &str) -> Option<SidebarModel> {
     let mut model = SidebarModel {
         project_label: project.to_string(),
-        nav: default_nav_items(),
+        // Settings ▸ Navigation's choice, read each refresh so a save shows
+        // on the next tick.
+        nav: nav_items(&shelbi_state::workflow_config::project_nav(project)),
         workspaces: Vec::new(),
         reviews: Vec::new(),
         config_error: None,
@@ -171,7 +173,7 @@ pub fn read_config_skeleton(project: &str) -> Option<SidebarModel> {
             .clone()
             .or_else(|| p.label.clone())
             .unwrap_or_else(|| project.to_string()),
-        nav: default_nav_items(),
+        nav: nav_items(&shelbi_state::workflow_config::project_nav(project)),
         workspaces,
         reviews: Vec::new(),
         config_error: None,

@@ -227,8 +227,8 @@ fn the_numbered_chords_switch_pages_inside_settings_only(cx: &mut TestAppContext
     );
     s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
     assert_eq!(s.page(), Some(SettingsPage::Keybindings));
-    // ⌃4 to ⌃9 are the project's pages in sidebar order (the tenth,
-    // Workspaces, has none).
+    // ⌃4 to ⌃9 are the project's pages in sidebar order (the tenth and
+    // eleventh, Workspaces and Navigation, have none).
     for (key, page) in [
         ("ctrl-2", SettingsPage::Appearance),
         ("ctrl-5", SettingsPage::Properties),
@@ -299,6 +299,7 @@ fn up_down_and_enter_walk_the_settings_rows(cx: &mut TestAppContext) {
         SettingsPage::Docs,
         SettingsPage::Workflows,
         SettingsPage::Workspaces,
+        SettingsPage::Navigation,
     ] {
         s.key("down");
         assert_eq!(s.selected_row(), Some(page));
@@ -306,12 +307,12 @@ fn up_down_and_enter_walk_the_settings_rows(cx: &mut TestAppContext) {
     s.key("down");
     assert_eq!(
         s.selected_row(),
-        Some(SettingsPage::Workspaces),
+        Some(SettingsPage::Navigation),
         "it stops at the last row"
     );
     s.key("enter");
-    assert_eq!(s.page(), Some(SettingsPage::Workspaces));
-    for _ in 0..7 {
+    assert_eq!(s.page(), Some(SettingsPage::Navigation));
+    for _ in 0..8 {
         s.key("up");
     }
     s.key("enter");
@@ -6375,4 +6376,65 @@ fn on_omarchy_the_omarchy_mode_is_offered_and_another_mode_stops_following(cx: &
         nord.terminal,
         "following again: the active theme's terminal colors"
     );
+}
+
+// ---- Settings ▸ Navigation (`nav-items-settings`) ---------------------------
+
+use crate::views::navigation::{view_selector, NavigationPage};
+use shelbi_core::NavView;
+
+impl Settings {
+    /// Settings on Navigation, its page loaded from `home`'s files.
+    fn open_navigation(cx: &mut TestAppContext) -> Settings {
+        let mut s = Settings::open(cx);
+        s.open_settings();
+        s.click("settings-nav-navigation");
+        let page = s.navigation();
+        s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
+        s.saved();
+        s
+    }
+
+    fn navigation(&self) -> Entity<NavigationPage> {
+        self.read(|w, cx| match &w.route {
+            Route::Settings(view) => view.read(cx).navigation(),
+            _ => panic!("Settings is open"),
+        })
+    }
+
+    /// The labels of the sidebar's nav rows, as the window's model has them.
+    fn nav_labels(&self) -> Vec<String> {
+        self.read(|w, _| w.model.nav.iter().map(|n| n.label.clone()).collect())
+    }
+}
+
+#[gpui::test]
+fn the_navigation_page_toggles_the_sidebars_views(cx: &mut TestAppContext) {
+    let _home = Home::with_project("nav-page", "alpha");
+    let mut s = Settings::open_navigation(cx);
+    assert_eq!((s.page(), s.selected_row()), (Some(SettingsPage::Navigation), Some(SettingsPage::Navigation)));
+    for view in NavView::ALL {
+        assert!(s.drawn(view_selector(view)), "{view:?}");
+    }
+    // The defaults: Orchestrator, Issues and Changelog on.
+    let page = s.navigation();
+    let shown = |s: &Settings| s.read(|_, cx| page.read(cx).form().shown());
+    assert_eq!(shown(&s), NavView::DEFAULTS.to_vec());
+
+    // On: written, and the sidebar lists it at once, in the fixed order.
+    s.click("navigation-jobs-switch");
+    s.saved();
+    assert_eq!(shown(&s), [NavView::Orchestrator, NavView::Issues, NavView::JobsReminders, NavView::Changelog]);
+    assert_eq!(s.nav_labels(), ["Orchestrator", "Issues", "Jobs & Reminders", "Changelog"]);
+    assert_eq!(
+        shelbi_state::workflow_config::project_nav("alpha"),
+        [NavView::Orchestrator, NavView::Issues, NavView::JobsReminders, NavView::Changelog],
+        "written as nav:"
+    );
+
+    // Off: gone from the sidebar.
+    s.click("navigation-issues-switch");
+    s.saved();
+    assert_eq!(s.nav_labels(), ["Orchestrator", "Jobs & Reminders", "Changelog"]);
+    assert!(!s.read(|w, _| w.model.nav_shows(&shelbi_app::nav::View::Issues)), "no ⌘I for a hidden view");
 }

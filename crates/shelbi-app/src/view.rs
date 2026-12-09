@@ -15,7 +15,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
-use shelbi_core::{Column, IssuePr, Machine, MachineKind, Reachability, StatusCategory, WorkspaceSpec};
+use shelbi_core::{Column, IssuePr, Machine, MachineKind, NavView, Reachability, StatusCategory, WorkspaceSpec};
 use shelbi_palette::{Decoration, DecorationColor};
 use shelbi_state::machine_state::MachineRecord;
 use shelbi_state::{
@@ -95,7 +95,7 @@ pub struct SidebarModel {
     pub orchestrator_status: Option<String>,
 }
 
-/// A fixed nav builtin (Chat / Issues / Documentation / Changelog).
+/// A nav row: one of the views Settings ▸ Navigation shows ([`nav_items`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NavItem {
@@ -487,28 +487,56 @@ impl WorkspaceHeader {
     }
 }
 
-/// The fixed nav builtins, in sidebar order: the orchestrator chat, the issues
-/// board, the changelog. Activity and Machines are reachable from the command
-/// palette, not the sidebar nav.
+/// The nav row for `view`: its sidebar label and the view it opens. Jobs &
+/// Reminders opens the Jobs segment ([`View::Jobs`]); its row stays
+/// highlighted on the Reminders segment too ([`NavItem::shows`]).
+pub fn nav_item(view: NavView) -> NavItem {
+    let (label, view) = match view {
+        NavView::Orchestrator => ("Orchestrator", View::Session("orch".into())),
+        NavView::Issues => ("Issues", View::Issues),
+        NavView::JobsReminders => (JOBS_REMINDERS_LABEL, View::Jobs),
+        NavView::Docs => ("Documentation", View::Docs),
+        NavView::Changelog => ("Changelog", View::Changelog),
+    };
+    NavItem {
+        label: label.into(),
+        view,
+    }
+}
+
+/// The Jobs & Reminders nav row's label.
+pub const JOBS_REMINDERS_LABEL: &str = "Jobs & Reminders";
+
+/// The nav rows for `views`, in the nav's fixed order whatever order they
+/// come in (Settings ▸ Navigation picks them; [`NavView::ALL`] orders them).
+pub fn nav_items(views: &[NavView]) -> Vec<NavItem> {
+    NavView::ordered(views.iter().copied()).into_iter().map(nav_item).collect()
+}
+
+/// The nav a project with no `nav:` setting shows: the orchestrator chat,
+/// the issues board, the changelog. The other views (Jobs & Reminders,
+/// Documentation, Activity, Machines) are reachable from the command palette.
 pub fn default_nav_items() -> Vec<NavItem> {
-    vec![
-        NavItem {
-            label: "Orchestrator".into(),
-            view: View::Session("orch".into()),
-        },
-        NavItem {
-            label: "Issues".into(),
-            view: View::Issues,
-        },
-        NavItem {
-            label: "Documentation".into(),
-            view: View::Docs,
-        },
-        NavItem {
-            label: "Changelog".into(),
-            view: View::Changelog,
-        },
-    ]
+    nav_items(&NavView::DEFAULTS)
+}
+
+impl NavItem {
+    /// Whether this row is the one for `shown` (the view in the main area):
+    /// its own view, or for Jobs & Reminders either of its segments.
+    pub fn shows(&self, shown: &View) -> bool {
+        match (&self.view, shown) {
+            (View::Jobs, View::Reminders) => true,
+            (mine, shown) => mine == shown,
+        }
+    }
+}
+
+impl SidebarModel {
+    /// Whether the nav lists a row for `view` (as [`NavItem::shows`] reads
+    /// it): a view left off it keeps no chord or hotkey.
+    pub fn nav_shows(&self, view: &View) -> bool {
+        self.nav.iter().any(|n| n.shows(view))
+    }
 }
 
 /// Uppercase the first character of a lowercase identifier (`developer` →
@@ -2153,12 +2181,11 @@ mod tests {
         assert_eq!(model.project_label, "Alpha");
         assert_eq!(model.zen_mode, ZenModeState::On);
         assert_eq!(model.unread_errors, 4);
-        // Activity and Machines live in the command palette; the nav is
-        // Chat / Issues / Documentation / Changelog.
-        assert_eq!(model.nav.len(), 4);
+        // Activity and Machines live in the command palette; the default
+        // nav is Orchestrator / Issues / Changelog.
+        assert_eq!(model.nav.len(), 3);
         assert_eq!(model.nav[1].view, View::Issues);
-        assert_eq!(model.nav[2].view, View::Docs);
-        assert_eq!(model.nav[3].view, View::Changelog);
+        assert_eq!(model.nav[2].view, View::Changelog);
         for palette_only in [View::Machines, View::Activity, View::Jobs, View::Reminders] {
             assert!(
                 !model.nav.iter().any(|n| n.view == palette_only),
@@ -2205,6 +2232,32 @@ mod tests {
     }
 
     #[test]
+    fn the_default_nav_is_orchestrator_issues_changelog() {
+        let labels = |items: Vec<NavItem>| items.into_iter().map(|n| n.label).collect::<Vec<_>>();
+        assert_eq!(labels(default_nav_items()), ["Orchestrator", "Issues", "Changelog"]);
+        assert_eq!(SidebarModel::skeleton("demo").nav, default_nav_items());
+        // The fixed order, whatever order the views come in.
+        assert_eq!(
+            labels(nav_items(&[NavView::Changelog, NavView::Docs, NavView::JobsReminders, NavView::Orchestrator])),
+            ["Orchestrator", "Jobs & Reminders", "Documentation", "Changelog"]
+        );
+        assert_eq!(nav_items(&[]), Vec::<NavItem>::new());
+    }
+
+    #[test]
+    fn the_jobs_row_shows_for_either_segment() {
+        let jobs = nav_item(NavView::JobsReminders);
+        assert_eq!(jobs.view, View::Jobs);
+        assert!(jobs.shows(&View::Jobs) && jobs.shows(&View::Reminders));
+        assert!(!jobs.shows(&View::Issues));
+        let mut model = SidebarModel::skeleton("demo");
+        assert!(!model.nav_shows(&View::Docs), "Documentation is off by default");
+        assert!(model.nav_shows(&View::Changelog));
+        model.nav = nav_items(&[NavView::Docs]);
+        assert!(model.nav_shows(&View::Docs) && !model.nav_shows(&View::Changelog));
+    }
+
+    #[test]
     fn rows_lay_out_nav_workspaces_then_ready_and_queued_reviews() {
         let mut model = SidebarModel::skeleton("demo");
         model.board_loading = false;
@@ -2235,7 +2288,6 @@ mod tests {
             [
                 "nav:Orchestrator",
                 "nav:Issues",
-                "nav:Documentation",
                 "nav:Changelog",
                 "blank",
                 "section:Workspaces",
@@ -2252,10 +2304,10 @@ mod tests {
         );
         let targets: Vec<SidebarTarget> = rows.iter().filter_map(SidebarRow::target).collect();
         assert_eq!(targets[0], SidebarTarget::View(View::Session("orch".into())));
-        assert_eq!(targets[2], SidebarTarget::View(View::Docs));
-        assert_eq!(targets[4], SidebarTarget::Workspace("alpha".into()));
-        assert_eq!(targets[6], SidebarTarget::Review("T-3".into()));
-        assert_eq!(targets.len(), 8, "headers and blanks are not selectable");
+        assert_eq!(targets[2], SidebarTarget::View(View::Changelog));
+        assert_eq!(targets[3], SidebarTarget::Workspace("alpha".into()));
+        assert_eq!(targets[5], SidebarTarget::Review("T-3".into()));
+        assert_eq!(targets.len(), 7, "headers and blanks are not selectable");
     }
 
     #[test]
@@ -2306,14 +2358,14 @@ mod tests {
         let skeleton = SidebarModel::skeleton("demo");
         assert_eq!(skeleton.project_label, "demo");
         let rows = skeleton.rows();
-        assert_eq!(rows.len(), 6);
-        assert_eq!(rows[5], SidebarRow::Loading);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[4], SidebarRow::Loading);
 
         let mut broken = SidebarModel::skeleton("demo");
         broken.board_loading = false;
         broken.config_error = Some("demo.yaml: bad".into());
         assert_eq!(
-            broken.rows()[4..],
+            broken.rows()[3..],
             [
                 SidebarRow::Blank,
                 SidebarRow::Section("Workspaces".into()),

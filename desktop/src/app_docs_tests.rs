@@ -44,8 +44,14 @@ impl W {
             w.clock = Rc::new(move || n.get());
             w.reduce_motion = Rc::new(|| false);
             w.client.set_view(View::Issues);
-            // The shipped nav (the smoke fixture's predates the Documentation row).
-            w.model.nav = shelbi_app::view::default_nav_items();
+            // The nav with Documentation on (Settings ▸ Navigation; it is off
+            // by default, and the smoke fixture's predates the row).
+            w.model.nav = shelbi_app::view::nav_items(&[
+                shelbi_core::NavView::Orchestrator,
+                shelbi_core::NavView::Issues,
+                shelbi_core::NavView::Docs,
+                shelbi_core::NavView::Changelog,
+            ]);
         });
         h.focus_window();
         h.take_calls();
