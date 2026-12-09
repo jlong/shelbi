@@ -1,0 +1,218 @@
+name: arch-ci
+
+# Run the root workspace suite (as app-ci's `build` job does) and the desktop
+# app's build and tests (as desktop-linux-ci does) on Arch Linux, Shelbi's main
+# Linux desktop target (Omarchy). Every other suite runs on Ubuntu, where
+# failures that only show on Arch went unnoticed until someone ran the tests on
+# their own machine.
+#
+# GitHub has no Arch runner, so both jobs run in `archlinux:base-devel` on a
+# standard runner, as `aur-publish` in release.yml does. Clippy stays
+# Ubuntu-only: lints don't depend on the host.
+#
+# Cargo runs as an unprivileged `builder` user, never as the container's root:
+# tests that spawn daemons or check the sender of a signal behave differently
+# as root, and a root run wouldn't be the run an Arch user gets.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'desktop/**'
+      - 'vendor/**'
+      - 'plugins/**'
+      - 'scripts/ci/**'
+      - '.github/workflows/arch-ci.yml'
+  pull_request:
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'desktop/**'
+      - 'vendor/**'
+      - 'plugins/**'
+      - 'scripts/ci/**'
+      - '.github/workflows/arch-ci.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: arch-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Incremental artifacts only bloat the cache; CI builds from scratch or from
+  # the cache, never from a previous local edit.
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  arch-app:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+      # An init as PID 1 that reaps orphans, as systemd does on a real host.
+      # The runner's default PID 1 (`tail -f /dev/null`) never reaps, so a
+      # killed grandchild stays a zombie and the process-group kill tests see
+      # it still "alive".
+      options: --init
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      # The tools the root suite shells out to that an Ubuntu runner ships
+      # preinstalled (ssh, node, gh, python3, zsh, ...), plus rustup.
+      - name: Install packages
+        run: |
+          pacman -Syu --noconfirm --needed \
+            rustup git openssh nodejs github-cli python zsh curl tar zstd \
+            openssl pkgconf clang
+
+      - uses: actions/checkout@v4
+
+      - name: Add a build user
+        run: scripts/ci/arch-ci-user.sh
+
+      - name: Install Rust toolchain
+        run: as-builder rustup toolchain install stable --profile minimal
+
+      # Restore and save are separate steps so the cache is also saved when
+      # the tests fail (actions/cache's post step saves only on success), as
+      # rust-cache's `cache-on-failure` would. A red run still leaves a warm
+      # cache behind, which matters while a host-dependent test keeps it red.
+      - name: Cache cargo registry and target
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /home/builder/.cargo/registry/index
+            /home/builder/.cargo/registry/cache
+            /home/builder/.cargo/git/db
+            target
+          key: arch-app-${{ hashFiles('Cargo.lock') }}
+          restore-keys: arch-app-
+
+      # The cache restores as root; hand it back to the build user.
+      - name: Own the restored cache
+        run: chown -R builder:builder /home/builder "$GITHUB_WORKSPACE"
+
+      - name: Configure git identity
+        run: |
+          as-builder git config --global user.email "ci@shelbi.local"
+          as-builder git config --global user.name "shelbi CI"
+
+      - name: Build
+        id: build
+        run: as-builder cargo build --workspace
+
+      # app-ci's test step: one retry for timing flakiness under load, and a
+      # hard timeout per attempt so a wedged test fails the step fast. The
+      # step's shell runs with `-e`, so the exit code is caught with `||`
+      # (a bare failing command would end the step before the retry).
+      - name: Test
+        run: |
+          for attempt in 1 2; do
+            echo "::group::cargo test --workspace (attempt $attempt)"
+            rc=0
+            as-builder timeout --signal=KILL 600 cargo test --workspace || rc=$?
+            echo "::endgroup::"
+            if [ "$rc" = 0 ]; then
+              exit 0
+            fi
+            if [ "$rc" = 137 ]; then
+              echo "::warning::cargo test --workspace hit the 600s timeout on attempt $attempt (hang)"
+            else
+              echo "::warning::cargo test --workspace failed on attempt $attempt (exit $rc)"
+            fi
+          done
+          echo "::error::cargo test --workspace did not pass after 2 attempts"
+          exit 1
+
+      - name: Save the cache
+        if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /home/builder/.cargo/registry/index
+            /home/builder/.cargo/registry/cache
+            /home/builder/.cargo/git/db
+            target
+          key: arch-app-${{ hashFiles('Cargo.lock') }}
+
+      # The build user's home starts with no Shelbi state, so anything there
+      # now came from a test. Runs after a red test step too: a leak is worth
+      # knowing about whether or not the suite passed.
+      - name: Check that the tests left the Shelbi home alone
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: as-builder scripts/ci/check-test-home.sh --verify
+
+  arch-desktop:
+    runs-on: ubuntu-latest
+    container:
+      image: archlinux:base-devel
+      options: --init
+    steps:
+      # Arch's equivalents of what desktop-linux-ci installs with apt: what
+      # gpui's Linux backend links against and what the build scripts need.
+      # Plus one font family: the container has none, where an Ubuntu runner
+      # and any Arch desktop have several, and the rotated-label tests trace
+      # glyphs the bundled UI face lacks from a system font.
+      - name: Install packages
+        run: |
+          pacman -Syu --noconfirm --needed \
+            rustup git tar zstd \
+            libxkbcommon libxkbcommon-x11 wayland libx11 libxcb \
+            fontconfig freetype2 ttf-dejavu vulkan-icd-loader openssl pkgconf clang
+
+      - uses: actions/checkout@v4
+
+      - name: Add a build user
+        run: scripts/ci/arch-ci-user.sh
+
+      # rustup reads `desktop/rust-toolchain.toml` from the working directory,
+      # so this installs exactly the pinned channel, and every later cargo
+      # step in `desktop/` uses it.
+      - name: Install the pinned toolchain
+        working-directory: desktop
+        run: |
+          as-builder rustup toolchain install
+          as-builder rustc --version
+
+      # Restore and save are separate steps so the cache is also saved when
+      # the tests fail (actions/cache's post step saves only on success), as
+      # rust-cache's `cache-on-failure` would. A red run still leaves a warm
+      # cache behind, which matters while a host-dependent test keeps it red.
+      - name: Cache cargo registry and desktop/target
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /home/builder/.cargo/registry/index
+            /home/builder/.cargo/registry/cache
+            /home/builder/.cargo/git/db
+            desktop/target
+          key: arch-desktop-${{ hashFiles('desktop/Cargo.lock', 'desktop/rust-toolchain.toml') }}
+          restore-keys: arch-desktop-
+
+      - name: Own the restored cache
+        run: chown -R builder:builder /home/builder "$GITHUB_WORKSPACE"
+
+      - name: Build
+        working-directory: desktop
+        run: as-builder cargo build --locked
+
+      # No display: the view tests run on gpui's headless test platform.
+      - name: Test
+        working-directory: desktop
+        run: as-builder cargo test --locked
+
+      - name: Save the cache
+        if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /home/builder/.cargo/registry/index
+            /home/builder/.cargo/registry/cache
+            /home/builder/.cargo/git/db
+            desktop/target
+          key: arch-desktop-${{ hashFiles('desktop/Cargo.lock', 'desktop/rust-toolchain.toml') }}
