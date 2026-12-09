@@ -25,7 +25,7 @@
 //! `board-detail-format.png` (the format toolbar over a selection),
 //! `board-detail-unsaved.png` (a save that failed);
 //! then `settings.png`, Settings'
-//! General page, its Appearance page with both modes' galleries
+//! General page, its Appearance page with Display and both modes' galleries
 //! (`settings-appearance.png`), its Keybindings and Terminal pages
 //! (`settings-keybindings.png`, `settings-terminal.png`), Terminal with its
 //! font picker open (`settings-font-picker.png`), General's Editor and
@@ -360,12 +360,12 @@ pub fn run(out: PathBuf) -> ! {
             save(&mut cx, window, &out, name);
         }
     }
-    // Appearance: the mode switcher and both modes' galleries, each
-    // thumbnail with its sidebar down its left edge (a window tall enough
-    // for both sections).
+    // Appearance: Display's sliders, the mode switcher and both modes'
+    // galleries, each thumbnail with its sidebar down its left edge (a
+    // window tall enough for all three sections).
     {
         let window: AnyWindowHandle = cx
-            .open_offscreen_window(size(px(1100.0), px(1700.0)), |window, cx| {
+            .open_offscreen_window(size(px(1100.0), px(1950.0)), |window, cx| {
                 cx.new(|cx| crate::views::settings::SettingsView::new(&shelbi_orchestrator::source::local_handle(PROJECT), window, cx))
             })
             .expect("open the offscreen window")

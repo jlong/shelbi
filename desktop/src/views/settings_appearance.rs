@@ -1,12 +1,15 @@
-//! Settings ▸ Appearance (`Plans/themes.md`, D5): the mode switcher, a
-//! gallery per mode (the themes that mode paints), and the App icon picker,
-//! on the Settings scaffold ([`crate::views::settings_ui`]). The state these
-//! rows edit, and its saves, belong to the settings view ([`super`]); this
-//! draws the page.
+//! Settings ▸ Appearance (`Plans/themes.md`, D5): Display (Contrast, the
+//! windows' translucency), the mode switcher, a gallery per mode (the themes
+//! that mode paints), and the App icon picker, on the Settings scaffold
+//! ([`crate::views::settings_ui`]). The state these rows edit, and its
+//! saves, belong to the settings view ([`super`]); this draws the page.
 //!
 //! ```text
 //!  Global                                                ✓ Saved
 //!  Appearance
+//!
+//!  Display
+//!  ┌ Contrast · Window transparency · Background blur ┐
 //!
 //!  Theme
 //!  Each mode keeps its own theme. ...
@@ -22,8 +25,9 @@
 //!  the four tiles
 //! ```
 //!
-//! Nothing on the page sits in a card: the switcher, the galleries and the
-//! tiles are on the page itself, each under its section's heading.
+//! Display's sliders sit in a card, as the Settings rows do; nothing else on
+//! the page does: the switcher, the galleries and the tiles are on the page
+//! itself, each under its section's heading.
 
 use gpui::{
     canvas, div, prelude::*, px, relative, AnyElement, Bounds, Context, Div, KeyDownEvent, Pixels, SharedString,
@@ -39,12 +43,20 @@ use crate::app_icon;
 use crate::elements::controls;
 use crate::theme::motion;
 use crate::theme::style::{self, Type, Typography};
+use crate::theme::window::WindowLook;
 use crate::theme::Theme;
 use crate::views::settings_ui::{self as ui, CalloutTone};
 
 /// The page's id: its scroll, and the prefix of its parts' selectors
 /// (`settings-appearance-column`, `settings-appearance-title`, ...).
 pub const PAGE_ID: &str = "settings-appearance";
+
+/// Contrast's description.
+const CONTRAST_DESCRIPTION: &str = "Pushes text and backgrounds apart.";
+
+/// Window transparency's description where the app can't set the blur (a
+/// Linux compositor other than Hyprland blurs by its own rules).
+const COMPOSITOR_BLURS: &str = "Your compositor blurs what shows through.";
 
 /// The Theme section's footnote, where the TUI is installed.
 pub const TUI_THEME_FOOTNOTE: &str = "The TUI has its own theme, in its own Settings ▸ Appearance.";
@@ -101,6 +113,17 @@ pub const APP_ICON_DESCRIPTION: &str = if crate::keys::MAC {
 } else {
     "Shown in the launcher, the window switcher and About."
 };
+
+/// Background blur's description: what the slider does here, `None` where
+/// the label and the readout say it (macOS), and `None` while Hyprland's
+/// blur is off (the callout under the card says why instead).
+pub fn blur_help(look: WindowLook) -> Option<&'static str> {
+    if look.compositor_blur_off {
+        None
+    } else {
+        crate::platform::blur::blur_help()
+    }
+}
 
 /// A mode's word in selectors: `light`, `dark`.
 fn mode_key(mode: Appearance) -> &'static str {
@@ -168,9 +191,68 @@ impl SettingsView {
             Some(callout) => page.callout(callout),
             None => page,
         };
-        page.child(self.render_theme(mode_chip, unread, &theme, window, cx))
+        page.child(self.render_display(unread, &theme, cx))
+            .child(self.render_theme(mode_chip, unread, &theme, window, cx))
             .child(self.render_app_icon(unread, &theme, cx))
             .into_any_element()
+    }
+
+    /// Display: Contrast, Window transparency and Background blur (where
+    /// the app sets it), and a callout under the card while the windows are
+    /// held opaque or Hyprland's blur is off.
+    fn render_display(&self, unread: bool, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let look = WindowLook::current(cx);
+        // Reduce Transparency (or a desktop that can't be translucent)
+        // holds the windows opaque: the sliders are disabled, and one
+        // callout under the card says why in place of their descriptions.
+        let reduced = look.reduce_transparency;
+        let adjustable = crate::platform::blur::radius_adjustable();
+        let blur_off = look.compositor_blur_off;
+        let opacity = ui::row_inline("settings-appearance-opacity", "Window transparency", theme)
+            .control(self.opacity_slider.clone())
+            .disabled(unread);
+        let opacity = match (reduced, adjustable) {
+            (false, false) => opacity.description(COMPOSITOR_BLURS),
+            _ => opacity,
+        };
+        let blur = adjustable.then(|| {
+            let row = ui::row_inline("settings-appearance-blur", "Background blur", theme)
+                .control(self.blur_slider.clone())
+                .disabled(unread);
+            match blur_help(look).filter(|_| !reduced) {
+                Some(help) => row.description(help),
+                None => row,
+            }
+        });
+        let card = ui::card("settings-appearance-display-card", theme)
+            .child(
+                ui::row_inline("settings-appearance-contrast", "Contrast", theme)
+                    .description(CONTRAST_DESCRIPTION)
+                    .control(self.contrast_slider.clone())
+                    .disabled(unread),
+            )
+            .child(opacity)
+            .children(blur);
+        let (note, note_detail, note_selector) = if reduced {
+            let (message, detail) = crate::platform::blur::opaque_note();
+            (Some(message), detail, "settings-reduce-transparency")
+        } else if adjustable && blur_off {
+            let (message, detail) = crate::platform::blur::BLUR_OFF_NOTE;
+            (Some(message), Some(detail), "settings-blur-off")
+        } else {
+            (None, None, "")
+        };
+        let note = note.map(|message| {
+            let callout = ui::callout(note_selector, CalloutTone::Warning, message, theme);
+            match note_detail {
+                Some(detail) => callout.detail(detail),
+                None => callout,
+            }
+        });
+        ui::section("settings-appearance-display", theme)
+            .title("Display")
+            .child(card)
+            .children(note)
     }
 
     /// Theme: the mode switcher (Auto, Light, Dark, and Omarchy where it

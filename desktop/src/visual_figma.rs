@@ -2956,7 +2956,7 @@ impl Run {
 
     /// `state-settings-general-*`: Settings ▸ General on the redesign's
     /// scaffold (`Plans/desktop-settings-redesign.md`, "General (Global)")
-    /// past the first screen: `-end` scrolled to Tools and Notifications,
+    /// in its states: `-end` scrolled to its end (Notifications),
     /// `-menu` its header ⋯ open (Open config.yaml), `-command` the Editor's
     /// Other command… field open under its Select. Checked by eye against
     /// the plan's wireframe.

@@ -266,7 +266,9 @@ are the reference renders; `figma-diff.sh` divergence on them is expected.
 
 ### Theme gallery
 
-Settings ▸ Appearance (right under General) opens on **Theme**: a Mode card
+Settings ▸ Appearance (right under General) opens on **Display** (the
+Contrast, Window transparency and Background blur sliders), then **Theme**:
+a Mode card
 with a segmented control (Auto, Light, Dark, and Omarchy only on Omarchy;
 a click saves `desktop.appearance` at once), the resolver's notice when
 there is one (an id Shelbi doesn't ship or of the other mode, the Omarchy
@@ -331,7 +333,7 @@ tiles follow the galleries.
 
 ## Window translucency (`src/theme/window.rs`)
 
-`desktop.window_opacity` / `desktop.window_blur` (Settings ▸ General) make
+`desktop.window_opacity` / `desktop.window_blur` (Settings ▸ Appearance) make
 the windows see-through. The opacity is applied when the theme resolves
 (`Theme::with_opacity`), never as an opacity layer over a view:
 
@@ -579,7 +581,7 @@ The size stays the app's own setting.
 
 ## Contrast (`src/theme/contrast.rs`)
 
-`desktop.contrast` (Settings ▸ General's Contrast slider, 0 to 100%) moves
+`desktop.contrast` (Settings ▸ Appearance's Contrast slider, 0 to 100%) moves
 the surfaces and what is drawn on them apart. Like the opacity it is applied
 when the theme resolves (`Palette::with_contrast`, through
 `Theme::resolve_with`), never as an overlay, and before the opacity, so a

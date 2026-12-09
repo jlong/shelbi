@@ -1,9 +1,10 @@
 //! The settings view: the desktop's own preferences plus the shared theme,
-//! one page at a time (`dt-settings-sections`): General (the theme, the CLI,
-//! notifications), Keybindings (`keys.yaml`) and Terminal (the font, its
-//! size, the Option key). The settings sidebar picks the page
-//! ([`super::settings_nav`]); the view routes to it. General and Terminal
-//! draw from their own modules (`settings_general.rs`,
+//! one page at a time (`dt-settings-sections`): General (the tools, the CLI,
+//! notifications), Appearance (Display, the theme, the App icon),
+//! Keybindings (`keys.yaml`) and Terminal (the font, its size, the Option
+//! key). The settings sidebar picks the page ([`super::settings_nav`]); the
+//! view routes to it. General, Appearance and Terminal draw from their own
+//! modules (`settings_general.rs`, `settings_appearance.rs`,
 //! `settings_terminal.rs`) over the state this view keeps; every other page
 //! is a view of its own.
 //!
@@ -29,16 +30,16 @@
 //!   at launch ([`crate::app::automatic_cli`]), which is never written.
 //!
 //! - `desktop.contrast`: how far apart the surfaces and their text sit, a
-//!   slider under Theme (0 to 100%, 0 not written). It applies to every
-//!   open window as it moves ([`crate::theme::contrast`]) and is saved when
+//!   slider atop Appearance's Display (0 to 100%, 0 not written). It
+//!   applies to every open window as it moves ([`crate::theme::contrast`]) and is saved when
 //!   it is let go.
 //! - `desktop.window_opacity` / `desktop.window_blur`: the windows'
 //!   translucency, two sliders under Contrast. A slider applies to every open
 //!   window as it moves ([`crate::theme::window`]) and is saved when it is
 //!   let go; Reduce Transparency forces the windows opaque and disables them.
 //! - `desktop.app_icon`: the app's icon, Command Grille (the default),
-//!   Retro, Racing S or Retro Racing S, picked from a tile of each under Translucency. A pick shows in
-//!   the Dock at once ([`crate::app_icon`]), and in About, and is saved;
+//!   Retro, Racing S or Retro Racing S, picked from a tile of each under
+//!   Theme. A pick shows in the Dock at once ([`crate::app_icon`]), and in About, and is saved;
 //!   unset stays unset until one is picked.
 //! - `desktop.notifications`: which system notifications the app posts.
 //! - `editor:` / `diff_tool:`, shared with the TUI: what Edit in … and
@@ -151,7 +152,9 @@ mod terminal;
 
 // Tests reach these by their old paths.
 #[cfg(test)]
-pub use general::{blur_help, cli_path_warning};
+pub use appearance::blur_help;
+#[cfg(test)]
+pub use general::cli_path_warning;
 #[cfg(test)]
 pub use terminal::PREVIEW_H as TERMINAL_PREVIEW_H;
 
