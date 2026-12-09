@@ -101,6 +101,11 @@ pub(super) fn test_bridge(
     queue.save(&queue_path).unwrap();
     let (_event_tx, events) = mpsc::channel();
     let mut runtime = ThreadRuntime::default();
+    // A running turn here is one the bridge started (it steers as before);
+    // the user-turn hold tests clear it from `shelbi_turns` themselves.
+    if let ThreadPhase::Active(turn_id) = &phase {
+        runtime.shelbi_turns.insert(turn_id.clone());
+    }
     runtime.set_phase(phase);
     NativeBridge {
         project: test_project(),
@@ -134,6 +139,7 @@ pub(super) fn test_bridge(
         bootstrap_message_id: format!("shelbi-bootstrap/{THREAD_ID}/1"),
         blocked_generation: None,
         awaiting_nonsteerable_completion: None,
+        holding_for: None,
         retry_not_before: Instant::now(),
         next_scan: Instant::now() + Duration::from_secs(60),
         next_reconnect: Instant::now(),
