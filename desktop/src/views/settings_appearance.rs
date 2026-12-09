@@ -9,14 +9,22 @@
 //!  Appearance
 //!  How Shelbi looks on this Mac.
 //!
-//!  Theme            Mode  [ Auto | Light | Dark | Omarchy ]
-//!                   the resolver's notice
-//!                   Light mode theme            (active in Light)
-//!                     Roadster Light, then the light palettes
-//!                   Dark mode theme  [Active]
-//!                     Roadster Dark, then the dark palettes
-//!  App icon         the four tiles
+//!  Theme
+//!  Each mode keeps its own theme. ...
+//!  [ Auto | Light | Dark | Omarchy ]
+//!  the resolver's notice
+//!  Light mode theme            (active in Light)
+//!    Roadster Light, then the light palettes
+//!  Dark mode theme  [Active]
+//!    Roadster Dark, then the dark palettes
+//!
+//!  App icon
+//!  Shown in the Dock and About while Shelbi runs.
+//!  the four tiles
 //! ```
+//!
+//! Nothing on the page sits in a card: the switcher, the galleries and the
+//! tiles are on the page itself, each under its section's heading.
 
 use gpui::{
     canvas, div, prelude::*, px, relative, AnyElement, Bounds, Context, Div, KeyDownEvent, Pixels, SharedString,
@@ -96,19 +104,12 @@ pub fn mode_selector(mode: ThemePreference) -> String {
     format!("settings-theme-{}", mode_label(mode))
 }
 
-/// What the Mode row says under its label for `mode`; `omarchy`, the name
-/// of the Omarchy theme followed.
-pub fn mode_description(mode: ThemePreference, omarchy: Option<&str>) -> String {
-    match mode {
-        ThemePreference::Auto => "Follows your system's appearance.".to_string(),
-        ThemePreference::Light => "Always the light mode theme.".to_string(),
-        ThemePreference::Dark => "Always the dark mode theme.".to_string(),
-        ThemePreference::Omarchy => match omarchy {
-            Some(name) if !name.is_empty() => format!("Follows Omarchy's theme: {name}."),
-            _ => "Follows Omarchy's theme.".to_string(),
-        },
-    }
-}
+/// The gap between the Theme section's parts: the switcher, the notice and
+/// the galleries (the galleries' own gap, one to the next).
+const THEME_PARTS_GAP: f32 = 20.0;
+
+/// A control dimmed while the config won't read (the settings rows' 40%).
+const UNREAD_OPACITY: f32 = 0.4;
 
 /// An app icon tile's selector (and element id).
 fn app_icon_selector(icon: AppIcon) -> &'static str {
@@ -151,8 +152,9 @@ impl SettingsView {
             .into_any_element()
     }
 
-    /// Theme: the Mode switcher (Auto, Light, Dark, and Omarchy where it
-    /// runs), the resolver's notice, then a gallery per mode, each its
+    /// Theme: the mode switcher (Auto, Light, Dark, and Omarchy where it
+    /// runs) on its own under the section's description, the resolver's
+    /// notice, then a gallery per mode, each its
     /// mode's themes with the one kept for it picked, the one the mode
     /// shown paints tagged Active. Hovering a card or arrowing to it
     /// previews it in its mode's slot (the app repaints when that mode is
@@ -179,24 +181,22 @@ impl SettingsView {
             let id = SharedString::from(mode_selector(value));
             controls::segment(id.clone(), mode_label(value), value == mode, mode_chip.is_none(), theme)
                 .child(motion::probe(&self.theme_track, id))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.set_mode(value, window, cx)
-                }))
+                .when(!unread, |d| {
+                    d.on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.set_mode(value, window, cx)
+                    }))
+                })
         };
         let floating = |bounds| motion::floating_chip(bounds, |d| controls::selected_segment(d, theme));
         let switcher = controls::segmented_track(theme)
             .debug_selector(|| "settings-theme-mode".into())
             .child(motion::origin_probe(&self.theme_track))
             .children(mode_chip.map(floating))
-            .children(modes(omarchy_present).iter().map(|m| chip(*m, cx)));
-        let omarchy_name = crate::theme::omarchy::current_name();
-        let mode_row = ui::card("settings-theme-mode-card", theme).child(
-            ui::row_inline("settings-theme-mode-row", "Mode", theme)
-                .description(mode_description(mode, omarchy_name.as_deref()))
-                .control(switcher)
-                .disabled(unread),
-        );
+            .children(modes(omarchy_present).iter().map(|m| chip(*m, cx)))
+            .when(unread, |d| d.opacity(UNREAD_OPACITY));
+        // The switcher at its own width, not stretched across the page.
+        let switcher = div().flex().flex_row().child(switcher);
 
         let width = self.gallery_width();
         let galleries = sections.iter().enumerate().map(|(n, section)| {
@@ -293,16 +293,21 @@ impl SettingsView {
                         }
                     }))
             })
-            .when(unread, |d| d.opacity(0.4));
+            .when(unread, |d| d.opacity(UNREAD_OPACITY));
         let notice = resolved
             .notice
             .map(|n| ui::callout("settings-theme-notice", CalloutTone::Warning, n.message(), theme));
+        let parts = div()
+            .flex()
+            .flex_col()
+            .gap(px(THEME_PARTS_GAP))
+            .child(switcher)
+            .children(notice)
+            .child(gallery);
         let section = ui::section("settings-appearance-theme", theme)
             .title("Theme")
             .description(THEME_DESCRIPTION)
-            .child(mode_row)
-            .children(notice)
-            .child(gallery);
+            .child(parts);
         if crate::app::running_cli(cx).is_some() {
             section.footnote(TUI_THEME_FOOTNOTE)
         } else {
@@ -310,7 +315,8 @@ impl SettingsView {
         }
     }
 
-    /// App icon: a tile per icon, the one picked ringed.
+    /// App icon: its heading and description styled as Theme's, then a tile
+    /// per icon on the page, the one picked ringed.
     fn render_app_icon(&self, unread: bool, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
         let shown_icon = self.app_icon.unwrap_or_default();
         let tiles = controls::icon_choices().children(AppIcon::ALL.map(|icon| {
@@ -321,16 +327,15 @@ impl SettingsView {
                 icon == shown_icon,
                 theme,
             )
-            .on_click(cx.listener(move |this, _, _, cx| this.set_app_icon(icon, cx)))
+            .when(!unread, |d| d.on_click(cx.listener(move |this, _, _, cx| this.set_app_icon(icon, cx))))
         }));
-        ui::section("settings-appearance-app-icon", theme).child(
-            ui::card("settings-appearance-app-icon-card", theme).child(
-                ui::row_stacked("settings-general-app-icon", "App icon", theme)
-                    .description(APP_ICON_DESCRIPTION)
-                    .control(tiles)
-                    .disabled(unread),
-            ),
-        )
+        let tiles = tiles
+            .debug_selector(|| "settings-appearance-app-icon-tiles".into())
+            .when(unread, |d| d.opacity(UNREAD_OPACITY));
+        ui::section("settings-appearance-app-icon", theme)
+            .title("App icon")
+            .description(APP_ICON_DESCRIPTION)
+            .child(tiles)
     }
 }
 
@@ -487,10 +492,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_mode_row_says_what_each_mode_paints() {
-        assert_eq!(mode_description(ThemePreference::Auto, None), "Follows your system's appearance.");
-        assert_eq!(mode_description(ThemePreference::Omarchy, Some("Tokyo Night")), "Follows Omarchy's theme: Tokyo Night.");
-        assert_eq!(mode_description(ThemePreference::Omarchy, None), "Follows Omarchy's theme.");
+    fn the_page_names_its_parts() {
+        assert_eq!(mode_selector(ThemePreference::Auto), "settings-theme-Auto");
         assert_eq!(
             theme_card_selector(CardId::new(Appearance::Dark, shelbi_app::theme::ThemeChoice::Roadster)),
             "settings-theme-card-dark-roadster"
