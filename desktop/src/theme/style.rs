@@ -550,13 +550,7 @@ pub fn floating_icon_button(
     theme: &Theme,
 ) -> Stateful<Div> {
     let id: SharedString = id.into();
-    let canvas = Hsla { a: 1.0, ..theme.canvas };
-    let rest = super::glass::over(theme.raised, canvas);
-    let fills = [
-        rest,
-        super::glass::over(theme.background_hover, rest),
-        super::glass::over(theme.background_active, rest),
-    ];
+    let fills = floating_fills(theme);
     let radius = px(TOOLBAR_ICON_BUTTON / 2.0);
     let selector = id.clone();
     let d = div()
@@ -574,6 +568,33 @@ pub fn floating_icon_button(
         .cursor_pointer()
         .tooltip(tooltip(label));
     fill_layer(d, id, radius, fills).child(icon.text_color(theme.icon))
+}
+
+/// The rest, hover and pressed fills of a button floating over content it
+/// can't count on, every one opaque: the raised surface laid over the
+/// canvas, and the Secondary style's hover and pressed tints laid over that.
+pub fn floating_fills(theme: &Theme) -> [Hsla; 3] {
+    let canvas = Hsla { a: 1.0, ..theme.canvas };
+    let rest = super::glass::over(theme.raised, canvas);
+    [
+        rest,
+        super::glass::over(theme.background_hover, rest),
+        super::glass::over(theme.background_active, rest),
+    ]
+}
+
+/// [`button_base`]'s Secondary style for a button that floats over live
+/// content (a session's text): the same shape, label and states, on
+/// [`floating_fills`] with the 1px ring and soft drop
+/// ([`popover_shadow`]), so nothing behind it shows through its fill. The
+/// Secondary style's own fill is a tint, fine on a still surface but not
+/// over text. Paint it from [`Theme::opaque`] over a translucent window.
+pub fn floating_button_base(id: impl Into<SharedString>, size: ButtonSize, theme: &Theme) -> Stateful<Div> {
+    let id: SharedString = id.into();
+    let d = button_shell(id.clone(), ButtonKind::Secondary, size, theme)
+        .cursor_pointer()
+        .shadow(popover_shadow(theme));
+    fill_layer(d, id, px(6.0), floating_fills(theme))
 }
 
 /// A section heading: Base medium, loud.
@@ -1690,6 +1711,26 @@ mod tests {
     fn large_semibold_is_geist_16_on_24_at_600() {
         let ty = Type::LargeSemibold;
         assert_eq!((ty.size(), ty.line_height(), ty.weight()), (16.0, 24.0, FontWeight::SEMIBOLD));
+    }
+
+    /// A floating button (the provider chip over session text) hides what's
+    /// behind it in every state, in both themes and at the window's most
+    /// transparent setting, where the Secondary style's tint lets it through;
+    /// hover and pressed still change its fill.
+    #[test]
+    fn floating_fills_are_opaque_in_every_state() {
+        let clearest = f32::from(*super::super::window::OPACITY_RANGE.start()) / 100.0;
+        for theme in themes() {
+            assert!(button_colors(ButtonKind::Secondary, &theme).fill.a < 1.0, "the Secondary fill is a tint");
+            for glass in [theme, theme.with_opacity(clearest)] {
+                let painted = glass.opaque();
+                let [rest, hover, pressed] = floating_fills(&painted);
+                for (state, fill) in [("rest", rest), ("hover", hover), ("pressed", pressed)] {
+                    assert_eq!(fill.a, 1.0, "{state} at opacity {}", glass.opacity());
+                }
+                assert!(rest != hover && hover != pressed && rest != pressed, "the states read apart");
+            }
+        }
     }
 
     #[test]

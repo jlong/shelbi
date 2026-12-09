@@ -152,6 +152,27 @@ mod tests {
         assert!(chip.hit(rect.x, 2) && !chip.hit(rect.x, 3));
     }
 
+    /// Over session text the chip owns every cell it covers: its own
+    /// symbols on a solid fill, never a session glyph or an unset bg.
+    #[test]
+    fn the_chip_paints_a_solid_fill_over_session_text() {
+        let _home = home("solid");
+        let mut chip = ProviderChip::new("chip", alpha("t-1"), Box::new(InPlace));
+        chip.poll();
+        let area = Rect::new(0, 0, 60, 4);
+        let mut buf = Buffer::empty(area);
+        for y in 0..area.height {
+            buf.set_string(0, y, "x".repeat(area.width as usize), Style::default());
+        }
+        chip.render(&mut buf, area);
+        let rect = chip.rect.expect("drawn");
+        let painted: String = (rect.x..rect.right()).map(|x| buf[(x, rect.y)].symbol().to_string()).collect();
+        assert_eq!(painted, format!(" {} ", chip.label().unwrap()), "no session glyph left under it");
+        let fill = palette().dialog_control;
+        assert!(fill != ratatui::style::Color::Reset);
+        assert!((rect.x..rect.right()).all(|x| buf[(x, rect.y)].bg == fill), "a solid fill on every cell");
+    }
+
     #[test]
     fn the_chip_follows_its_workspace_and_its_override() {
         let _home = home("override");

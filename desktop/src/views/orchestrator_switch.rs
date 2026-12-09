@@ -321,14 +321,8 @@ impl SwitchPanel {
         let label = SharedString::from(format!("{}: {chip}", model::OPEN_LABEL));
         Some(
             div().absolute().top(px(CHIP_INSET)).right(px(CHIP_INSET)).child(
-                style::button_base("orch-switch-chip", ButtonKind::Secondary, ButtonSize::Small, false, theme)
-                    .debug_selector(|| "orch-switch-chip".into())
-                    .role(Role::Button)
+                chip_button(chip, theme)
                     .aria_label(label.clone())
-                    .tooltip(style::tooltip(model::OPEN_LABEL))
-                    .gap(px(4.0))
-                    .child(div().debug_selector(|| "orch-switch-chip-label".into()).child(chip))
-                    .child(style::dropdown_slot(ButtonSize::Small, theme.button_icon))
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open(window, cx))),
             ),
         )
@@ -529,6 +523,19 @@ impl Render for SwitchPanel {
                     .child(panel)
             }))
     }
+}
+
+/// The chip's button, naming `chip` (what the session runs on) with the
+/// dropdown chevron. Free of the view so the visual check can draw it over
+/// session text (`--visual-views`' `provider-chip*.png`).
+pub(crate) fn chip_button(chip: impl Into<SharedString>, theme: &Theme) -> gpui::Stateful<Div> {
+    style::floating_button_base("orch-switch-chip", ButtonSize::Small, theme)
+        .debug_selector(|| "orch-switch-chip".into())
+        .role(Role::Button)
+        .tooltip(style::tooltip(model::OPEN_LABEL))
+        .gap(px(4.0))
+        .child(div().debug_selector(|| "orch-switch-chip-label".into()).child(chip.into()))
+        .child(style::dropdown_slot(ButtonSize::Small, theme.button_icon))
 }
 
 /// The live runner, or in a test that set none, one that never reaches a
