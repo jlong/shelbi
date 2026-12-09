@@ -51,12 +51,12 @@ use std::sync::Arc;
 use gpui::{
     canvas, div, img, prelude::*, px, relative, App, Bounds, Context, DispatchPhase, Div, EventEmitter,
     FocusHandle, Focusable, Hsla, Image, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, SharedString, Stateful, Window,
+    MouseUpEvent, Pixels, SharedString, SpringAnimation, Stateful, Window, AnimationExt,
 };
 
 use crate::assets::{check_mark, heroicon, icons, Icon};
 use crate::elements::terminal::metrics::PRIMARY_FAMILY as MONO_FAMILY;
-use crate::theme::motion::fill_layer;
+use crate::theme::motion::{fill_layer, mix, SWITCH_EPSILON, SWITCH_SPRING};
 use crate::theme::style::{
     self, button, focus_shadow, raised_drops, tooltip, ButtonKind, ButtonSize, Type, Typography, BUTTON_H,
 };
@@ -409,29 +409,55 @@ fn check_parts(selected: bool, focused: bool, theme: &Theme, selector: Option<Sh
 /// in, at the left when off on the Default control fill (`background`),
 /// at the right when on in the checked-control tint (`check_fill`, the
 /// checkbox's). The caller gives it a visible label beside it and its role.
-pub fn switch(on: bool, theme: &Theme) -> Div {
+///
+/// `id` keys its motion ([`switch_motion`]): a change slides the thumb
+/// across and crossfades the track. Debug selectors: `switch-on` or
+/// `switch-off` on the whole, `{id}-knob` on the thumb.
+pub fn switch(id: impl Into<SharedString>, on: bool, theme: &Theme) -> Div {
     const W: f32 = 36.0;
     const H: f32 = 22.0;
     const THUMB: f32 = 18.0;
     const INSET: f32 = (H - THUMB) / 2.0;
-    let track = if on { theme.check_fill } else { theme.background };
+    let id: SharedString = id.into();
+    let knob = format!("{id}-knob");
+    let (off_fill, on_fill) = (theme.background, theme.check_fill);
     div()
         .debug_selector(move || if on { "switch-on".into() } else { "switch-off".into() })
         .relative()
         .flex_none()
         .w(px(W))
         .h(px(H))
-        .rounded_full()
-        .bg(track)
-        .child(
-            div()
-                .absolute()
-                .top(px(INSET))
-                .left(px(if on { W - THUMB - INSET } else { INSET }))
-                .size(px(THUMB))
-                .rounded_full()
-                .bg(gpui::white()),
-        )
+        .child(div().absolute().top_0().left_0().size_full().rounded_full().with_spring(
+            SharedString::from(format!("{id}-motion")),
+            switch_motion(on),
+            move |d, v: f32| {
+                let v = v.clamp(0.0, 1.0);
+                d.bg(mix(off_fill, on_fill, v)).child(
+                    div()
+                        .debug_selector(move || knob.clone())
+                        .absolute()
+                        .top(px(INSET))
+                        .left(px(switch_knob_left(v, W, THUMB, INSET)))
+                        .size(px(THUMB))
+                        .rounded_full()
+                        .bg(gpui::white()),
+                )
+            },
+        ))
+}
+
+/// A switch's spring toward `on` (1) or off (0): a newly drawn switch
+/// starts at rest there, a change eases to the other end on
+/// [`SWITCH_SPRING`], a change mid-way reverses from where the knob is,
+/// and under Reduce Motion gpui draws the end at once.
+fn switch_motion(on: bool) -> SpringAnimation<f32> {
+    SpringAnimation::new(SWITCH_SPRING).to(if on { 1.0 } else { 0.0 }).with_epsilon(SWITCH_EPSILON)
+}
+
+/// A switch knob's left edge at `v` of the way from off (0) to on (1): `inset`
+/// in from the track's left end, `inset` in from its right.
+fn switch_knob_left(v: f32, track_w: f32, knob: f32, inset: f32) -> f32 {
+    inset + (track_w - knob - 2.0 * inset) * v
 }
 
 /// A checkbox: the [`check`] and its label (Base; loud when checked,
@@ -1231,49 +1257,59 @@ pub fn settings_switch(
     const INSET: f32 = (SWITCH_H - SWITCH_KNOB) / 2.0;
     let id: SharedString = id.into();
     let selector = format!("{id}-{}", if on { "on" } else { "off" });
+    let knob = format!("{id}-knob");
     // Off, one step past the Default control fill (`background_hover`,
     // hovering `background_active`): on Light's `background` the white
     // knob vanished, so the switch read as an empty pill.
-    let track = if on { theme.check_fill } else { theme.background_hover };
-    let hover = theme.background_active;
+    let (off_fill, hover, edge, on_fill) =
+        (theme.background_hover, theme.background_active, theme.button_icon, theme.check_fill);
+    let (knob_fill, knob_drops) = (theme.text_on_color, raised_drops(theme));
+    // The track is the off track under an on fill that fades in over it, so
+    // the off track's hover and edge show through the crossfade; resting on,
+    // the off track isn't drawn at all, as before.
+    let track = div().absolute().top_0().left_0().size_full().rounded_full().with_spring(
+        SharedString::from(format!("{id}-motion")),
+        switch_motion(on),
+        move |d, v: f32| {
+            let v = v.clamp(0.0, 1.0);
+            let off_shows = v < 1.0;
+            d.when(off_shows, |d| d.bg(off_fill))
+                .when_some(hover_group.filter(|_| off_shows), |d, group| d.group_hover(group, move |s| s.bg(hover)))
+                // Off, the track's edge is what reads at rest: `button_icon`
+                // (the Default button's icon gray) is the faintest role at
+                // 3:1 or more against the canvas in both themes (the
+                // dividers and the hover fill reach 1.9 at most). Laid over
+                // the track, so the knob doesn't move.
+                .when(off_shows, |d| {
+                    d.child(
+                        div().absolute().top_0().left_0().size_full().rounded_full().border_1().border_color(edge),
+                    )
+                })
+                .when(v > 0.0, |d| {
+                    d.child(div().absolute().top_0().left_0().size_full().rounded_full().bg(on_fill.opacity(v)))
+                })
+                .child(
+                    div()
+                        .debug_selector(move || knob.clone())
+                        .absolute()
+                        .top(px(INSET))
+                        .left(px(switch_knob_left(v, SWITCH_W, SWITCH_KNOB, INSET)))
+                        .size(px(SWITCH_KNOB))
+                        .rounded_full()
+                        .bg(knob_fill)
+                        // The raised drops lift the white knob off a pale
+                        // track (Light's off `background` is barely a tint).
+                        .shadow(knob_drops),
+                )
+        },
+    );
     div()
         .debug_selector(move || selector)
         .relative()
         .flex_none()
         .w(px(SWITCH_W))
         .h(px(SWITCH_H))
-        .rounded_full()
-        .bg(track)
-        .when_some(hover_group.filter(|_| !on), |d, group| d.group_hover(group, move |s| s.bg(hover)))
-        // Off, the track's edge is what reads at rest: `button_icon` (the
-        // Default button's icon gray) is the faintest role at 3:1 or more
-        // against the canvas in both themes (the dividers and the hover
-        // fill reach 1.9 at most). Laid over the track, so the knob
-        // doesn't move.
-        .when(!on, |d| {
-            d.child(
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .size_full()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(theme.button_icon),
-            )
-        })
-        .child(
-            div()
-                .absolute()
-                .top(px(INSET))
-                .left(px(if on { SWITCH_W - SWITCH_KNOB - INSET } else { INSET }))
-                .size(px(SWITCH_KNOB))
-                .rounded_full()
-                .bg(theme.text_on_color)
-                // The raised drops lift the white knob off a pale track
-                // (Light's off `background` is barely a tint).
-                .shadow(raised_drops(theme)),
-        )
+        .child(track)
         .when(focused, |d| d.children(style::focus_bands(SWITCH_H / 2.0, theme)))
 }
 
@@ -1430,5 +1466,164 @@ mod tests {
         // Opaque, the edge is the box's fill, 1px of it around the well.
         let mut frame = textarea_frame(div(), true, &dark);
         assert_eq!(frame.style().background, Some(dark.focus_ring.into()));
+    }
+}
+
+/// The switches' motion, drawn in a window: a first paint at rest, a
+/// toggle that starts where the knob was and lands at the other end, a
+/// reversal mid-way, and Reduce Motion.
+#[cfg(test)]
+mod switch_motion_tests {
+    use super::*;
+    use gpui::{point, size, Entity, TestAppContext, VisualTestContext};
+    use std::time::{Duration, Instant};
+
+    /// The Settings switch (`set`) and the Figma one (`fig`), side by side.
+    struct Switches {
+        on: bool,
+        theme: Theme,
+    }
+
+    impl Render for Switches {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(10.0))
+                .child(settings_switch("set", self.on, false, Some("set".into()), &self.theme))
+                .child(switch("fig", self.on, &self.theme))
+        }
+    }
+
+    struct Harness {
+        view: Entity<Switches>,
+        cx: VisualTestContext,
+    }
+
+    /// Where a resting knob's left edge sits, from its track's left.
+    const SET_OFF: f32 = 2.0;
+    const SET_ON: f32 = SWITCH_W - SWITCH_KNOB - 2.0;
+    const FIG_OFF: f32 = 2.0;
+    const FIG_ON: f32 = 36.0 - 18.0 - 2.0;
+
+    impl Harness {
+        fn open(cx: &mut TestAppContext, on: bool, reduce_motion: bool) -> Harness {
+            use shelbi_app::theme::ThemePreference;
+            let theme = Theme::resolve(ThemePreference::Dark, gpui::WindowAppearance::Dark);
+            let bounds = gpui::Bounds::new(point(px(0.0), px(0.0)), size(px(200.0), px(60.0)));
+            let window = cx.update(|cx| {
+                cx.set_reduce_motion(reduce_motion);
+                cx.open_window(
+                    gpui::WindowOptions {
+                        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| Switches { on, theme }),
+                )
+                .unwrap()
+            });
+            let mut cx = VisualTestContext::from_window(window.into(), cx);
+            let view = window.root(&mut cx).unwrap();
+            let mut h = Harness { view, cx };
+            h.draw();
+            h
+        }
+
+        fn draw(&mut self) {
+            self.cx.update(|window, cx| window.draw(cx).clear(cx));
+            self.cx.run_until_parked();
+        }
+
+        fn set(&mut self, on: bool) {
+            self.view.update(&mut self.cx, |v, cx| {
+                v.on = on;
+                cx.notify();
+            });
+            self.draw();
+        }
+
+        /// Each knob's left edge from its track's left: (Settings, Figma).
+        fn knobs(&mut self) -> (f32, f32) {
+            let on = self.view.read_with(&self.cx, |v, _| v.on);
+            let (set_sel, fig_sel) = if on { ("set-on", "switch-on") } else { ("set-off", "switch-off") };
+            let set_track = self.cx.debug_bounds(set_sel).expect("settings switch");
+            let fig_track = self.cx.debug_bounds(fig_sel).expect("figma switch");
+            let set = self.cx.debug_bounds("set-knob").expect("settings knob");
+            let fig = self.cx.debug_bounds("fig-knob").expect("figma knob");
+            (f32::from(set.origin.x - set_track.origin.x), f32::from(fig.origin.x - fig_track.origin.x))
+        }
+
+        /// Draw until the springs settle (they run on the real clock).
+        fn settle(&mut self) {
+            let until = Instant::now() + Duration::from_millis(400);
+            while Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(16));
+                self.draw();
+            }
+        }
+    }
+
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.05
+    }
+
+    #[gpui::test]
+    fn a_switch_first_draws_at_rest_on_either_end(cx: &mut TestAppContext) {
+        let (set, fig) = Harness::open(cx, true, false).knobs();
+        assert!(near(set, SET_ON) && near(fig, FIG_ON), "on at once, no slide in: {set} {fig}");
+    }
+
+    #[gpui::test]
+    fn a_toggle_slides_the_knob_from_where_it_was_to_the_other_end(cx: &mut TestAppContext) {
+        let mut h = Harness::open(cx, false, false);
+        let (set, fig) = h.knobs();
+        assert!(near(set, SET_OFF) && near(fig, FIG_OFF), "rests off: {set} {fig}");
+        h.set(true);
+        let (set, fig) = h.knobs();
+        assert!(set < (SET_OFF + SET_ON) / 2.0 && fig < (FIG_OFF + FIG_ON) / 2.0, "starts at the off end: {set} {fig}");
+        h.settle();
+        let (set, fig) = h.knobs();
+        assert!(near(set, SET_ON) && near(fig, FIG_ON), "lands on: {set} {fig}");
+        h.set(false);
+        h.settle();
+        let (set, fig) = h.knobs();
+        assert!(near(set, SET_OFF) && near(fig, FIG_OFF), "and back off: {set} {fig}");
+    }
+
+    #[gpui::test]
+    fn a_toggle_mid_slide_reverses_from_where_the_knob_is(cx: &mut TestAppContext) {
+        let mut h = Harness::open(cx, false, false);
+        h.set(true);
+        // Draw until the knob is under way, a few points in.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut set = h.knobs().0;
+        while set < SET_OFF + 3.0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            h.draw();
+            set = h.knobs().0;
+        }
+        assert!(set > SET_OFF + 0.5 && set < SET_ON - 0.5, "mid-slide: {set}");
+        // Toggled back: no snap to either end.
+        h.set(false);
+        let back = h.knobs().0;
+        assert!(back > SET_OFF + 0.2 && back < SET_ON - 0.2, "reverses from the middle: {set} -> {back}");
+        h.settle();
+        let (set, fig) = h.knobs();
+        assert!(near(set, SET_OFF) && near(fig, FIG_OFF), "ends at the final value, off: {set} {fig}");
+    }
+
+    #[gpui::test]
+    fn reduce_motion_changes_a_switch_at_once(cx: &mut TestAppContext) {
+        let mut h = Harness::open(cx, false, true);
+        h.set(true);
+        let (set, fig) = h.knobs();
+        assert!(near(set, SET_ON) && near(fig, FIG_ON), "no slide: {set} {fig}");
+    }
+
+    #[test]
+    fn a_knob_rests_inset_from_either_end() {
+        assert_eq!(switch_knob_left(0.0, SWITCH_W, SWITCH_KNOB, 2.0), SET_OFF);
+        assert_eq!(switch_knob_left(1.0, SWITCH_W, SWITCH_KNOB, 2.0), SET_ON);
+        assert_eq!(switch_knob_left(0.5, 36.0, 18.0, 2.0), (FIG_OFF + FIG_ON) / 2.0);
     }
 }

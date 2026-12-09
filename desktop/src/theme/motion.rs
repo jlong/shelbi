@@ -13,6 +13,9 @@
 //! - Clickable things fade their fill on hover and press ([`fill_layer`])
 //!   instead of switching it, over about 200ms (Taskpage's
 //!   `transition-colors`).
+//! - A switch's knob slides across and its track crossfades between its
+//!   off and on fills when it changes, never on first paint
+//!   ([`SWITCH_SPRING`], about 185ms).
 //!
 //! Reduce Motion (System Settings ▸ Accessibility ▸ Display) makes every one
 //! of them instant: [`sync_reduce_motion`] hands the system setting to gpui,
@@ -52,6 +55,14 @@ pub const NAV_SPRING: SpringConfig = SpringConfig::new(484.0, 33.0, 1.0);
 /// A hover or press fade: critically damped (no overshoot), settled in about
 /// 200ms.
 pub const FADE_SPRING: SpringConfig = SpringConfig::new(900.0, 60.0, 1.0);
+/// A switch's knob sliding across and its track's color crossfading, as a
+/// macOS switch does: critically damped at 36 rad/s, so it settles within
+/// 1% of its travel in about 185ms. A toggle mid-way retargets from where
+/// the knob is, keeping its velocity.
+pub const SWITCH_SPRING: SpringConfig = SpringConfig::new(1296.0, 72.0, 1.0);
+/// How close a switch's spring (0 off, 1 on) comes before it rests: a
+/// hundredth of the knob's travel, well under a pixel.
+pub const SWITCH_EPSILON: f32 = 0.01;
 /// A slide settles once it is within half a pixel of its row.
 const SETTLE_PX: f32 = 0.5;
 
@@ -619,6 +630,24 @@ mod tests {
         assert!(peak > 100.5 && peak < 106.0, "a slight overshoot: {peak}");
         let ms = settled_at.expect("settles") as f32 * 1000.0 / 120.0;
         assert!((200.0..=420.0).contains(&ms), "settles in {ms}ms");
+    }
+
+    #[test]
+    fn the_switch_spring_lands_in_150_to_200ms_without_overshoot() {
+        let mut s = SpringState {
+            position: 0.0,
+            velocity: 0.0,
+        };
+        let mut settled_at = None;
+        for frame in 1..=120 {
+            s = SWITCH_SPRING.step(s, 1.0, 1.0 / 240.0);
+            assert!(s.position <= 1.0 + 1e-4, "no overshoot past the far end: {}", s.position);
+            if settled_at.is_none() && SWITCH_SPRING.is_settled(s, 1.0, SWITCH_EPSILON) {
+                settled_at = Some(frame);
+            }
+        }
+        let ms = settled_at.expect("settles") as f32 * 1000.0 / 240.0;
+        assert!((150.0..=200.0).contains(&ms), "settles in {ms}ms");
     }
 
     fn b(y: f32) -> Bounds<Pixels> {

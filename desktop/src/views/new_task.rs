@@ -537,7 +537,7 @@ impl NewTaskDialog {
                     .child(div().type_style(Type::BaseMedium).text_color(theme.text_loud).child(model::WRITE_UP))
                     .child(div().type_style(Type::Small).text_color(theme.muted).child(model::WRITE_UP_HELP)),
             )
-            .child(controls::switch(on, theme))
+            .child(controls::switch("new-task-write-up-switch", on, theme))
             .when(self.ring(Field::WriteUp, window), |d| d.children(style::focus_bands(RADIUS, theme)))
             .when(!m.creating, |d| {
                 d.on_click(cx.listener(|this, _: &ClickEvent, window, cx| {

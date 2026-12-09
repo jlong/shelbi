@@ -238,7 +238,7 @@ impl NavigationPage {
                         this.set(view, !on, window, cx)
                     }))
                 })
-                .child(controls::switch(on, theme));
+                .child(controls::switch(format!("{id}-switch"), on, theme));
             card = card.child(ui::row_inline(id, label, theme).control(switch).disabled(disabled));
         }
         ui::section("navigation-section", theme).child(card).into_any_element()
