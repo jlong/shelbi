@@ -42,6 +42,10 @@ pub enum GlobalAction {
     /// what Ctrl+L conventionally does: a full clear-and-redraw of the screen,
     /// which recovers the TUI from anything written over it.
     FocusMain,
+    /// Open the Switch provider dialog for the session the main area shows
+    /// (the Orchestrator, a workspace's agent, a review's Review agent): the
+    /// provider chip's click, from the keyboard.
+    SwitchProvider,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -194,6 +198,7 @@ impl Action {
                 GlobalAction::OpenPalette => "Open command palette",
                 GlobalAction::FocusSidebar => "Focus the nav sidebar (left)",
                 GlobalAction::FocusMain => "Focus the main pane (right) and redraw the screen",
+                GlobalAction::SwitchProvider => "Switch the shown session's provider (harness and model)",
             },
             Action::Sidebar(a) => match a {
                 SidebarAction::Quit => "Quit sidebar",
@@ -329,6 +334,7 @@ impl Action {
                 GlobalAction::OpenPalette => "Open command palette",
                 GlobalAction::FocusSidebar => "Focus sidebar",
                 GlobalAction::FocusMain => "Focus main pane and redraw",
+                GlobalAction::SwitchProvider => "Switch provider",
             },
             Action::Sidebar(a) => match a {
                 SidebarAction::Quit => "Quit",
@@ -460,6 +466,10 @@ impl Action {
                 GlobalAction::OpenPalette => &["ctrl-p"],
                 GlobalAction::FocusSidebar => &["ctrl-h"],
                 GlobalAction::FocusMain => &["ctrl-l"],
+                // Alt like the Zen toggle (`s` for switch): a terminal's
+                // Ctrl chords are its programs', and Claude Code keeps Alt+P
+                // (its own model picker) and Alt+T.
+                GlobalAction::SwitchProvider => &["alt-s"],
             },
             Action::Sidebar(a) => match a {
                 SidebarAction::Quit => &["q", "ctrl-c"],
@@ -626,6 +636,7 @@ impl Action {
                 GlobalAction::OpenPalette => "open_palette",
                 GlobalAction::FocusSidebar => "focus_sidebar",
                 GlobalAction::FocusMain => "focus_main",
+                GlobalAction::SwitchProvider => "switch_provider",
             },
             Action::Sidebar(a) => match a {
                 SidebarAction::Quit => "quit",
@@ -755,6 +766,7 @@ impl Action {
             GlobalAction::OpenPalette,
             GlobalAction::FocusSidebar,
             GlobalAction::FocusMain,
+            GlobalAction::SwitchProvider,
         ];
         const SIDEBAR: &[SidebarAction] = &[
             SidebarAction::Quit,

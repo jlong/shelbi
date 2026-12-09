@@ -153,6 +153,8 @@ pub fn command_model_from(
         // A client with shell tabs turns these on (the desktop app).
         shell_tabs: false,
         shell_workspace: None,
+        // Each client names the worker session its main area shows.
+        switch_session: None,
     }
 }
 

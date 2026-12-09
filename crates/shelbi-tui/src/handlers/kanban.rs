@@ -67,6 +67,8 @@ pub fn handle_kanban_key(app: &mut KanbanApp, key: KeyEvent, km: &Keymaps) -> Ou
             // which intercepts them before the key reaches this handler. The
             // standalone board process has no such split, so they're no-ops.
             GlobalAction::FocusSidebar | GlobalAction::FocusMain => Outcome::Continue,
+            // The provider switch is the shell's, over the session it shows.
+            GlobalAction::SwitchProvider => Outcome::Continue,
         };
     }
 

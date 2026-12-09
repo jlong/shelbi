@@ -361,3 +361,81 @@ fn a_review_switches_its_review_agent(cx: &mut TestAppContext) {
     let title = p.read_with(&h.cx, |p, _| p.state().model().title);
     assert_eq!(title, "Switch provider for review-1 (Review)");
 }
+
+/// The palette's Switch Provider · <workspace> (<Agent>) and View ▸ Switch
+/// Provider… follow the worker session shown (`session-switch-palette-key`):
+/// the registry names it, and it opens that session's panel. Over the
+/// Orchestrator view only Switch Orchestrator Provider is listed.
+#[gpui::test]
+fn the_palette_and_the_menu_switch_the_shown_worker_session(cx: &mut TestAppContext) {
+    let _home = Home::new("dt-osw-palette", "alpha", crate::test_env::lock());
+    let (mut h, _sent) = open_worker(cx, false);
+    let model = h.window.read_with(&h.cx, |w, _| w.command_model());
+    assert_eq!(
+        model.switch_session,
+        Some(shelbi_app::command::SessionSwitchItem { workspace: "alpha-1".into(), agent: "developer".into() })
+    );
+    let entries = h.window.read_with(&h.cx, |w, _| w.palette_entries());
+    let entry = entries.iter().find(|e| e.id == "action:switch-session:alpha-1").expect("listed");
+    assert_eq!(entry.label, "Switch Provider · alpha-1 (Developer)");
+    let facts = h.window.read_with(&h.cx, |w, _| w.window_facts());
+    let tree = crate::menus::tree::build(&model, &Keymaps::default(), facts);
+    let item = tree.items().into_iter().find(|i| i.title == "Switch Provider…").expect("View ▸ Switch Provider…");
+    assert_eq!(item.action, MenuAction::Command("action:switch-session:alpha-1".into()));
+    assert!(item.enabled);
+
+    h.cx.dispatch_action(menus::MenuInvoke {
+        target: MenuAction::Command("action:switch-session:alpha-1".into()),
+        generation: 0,
+    });
+    h.cx.run_until_parked();
+    let calls = h.take_calls();
+    assert_eq!(calls, [HostCall::SwitchSession("alpha-1".into())]);
+    h.perform(calls);
+    h.draw();
+    let p = worker_panel(&h);
+    assert!(p.read_with(&h.cx, |p, _| p.state().is_open()), "the shown session's panel");
+    assert_eq!(p.read_with(&h.cx, |p, _| p.state().model().title), "Switch provider for alpha-1 (Developer)");
+    assert!(h.window.read_with(&h.cx, |w, _| w.orchestrator_switch()).is_none(), "not the orchestrator's");
+
+    // The main area moved on: it says so rather than switch another.
+    h.cx.update(|win, cx| h.window.update(cx, |w, cx| w.perform(HostCall::SwitchSession("bravo".into()), win, cx)));
+    let status = h.window.read_with(&h.cx, |w, _| w.status.clone().map(|s| s.to_string()));
+    assert_eq!(status.as_deref(), Some("bravo's session isn't shown"));
+}
+
+#[gpui::test]
+fn the_palette_lists_only_the_orchestrators_switch_over_its_view(cx: &mut TestAppContext) {
+    let _home = Home::new("dt-osw-palette-orch", "alpha", crate::test_env::lock());
+    let (h, _sent) = open(cx, Ok(()));
+    let model = h.window.read_with(&h.cx, |w, _| w.command_model());
+    assert_eq!(model.switch_session, None);
+    let entries = h.window.read_with(&h.cx, |w, _| w.palette_entries());
+    let switches: Vec<&str> = entries.iter().filter(|e| e.label.contains("Provider")).map(|e| e.label.as_str()).collect();
+    assert_eq!(switches, ["Switch Orchestrator Provider"]);
+    // View ▸ Switch Provider… is the orchestrator's here.
+    let facts = h.window.read_with(&h.cx, |w, _| w.window_facts());
+    let tree = crate::menus::tree::build(&model, &Keymaps::default(), facts);
+    let item = tree.items().into_iter().find(|i| i.title == "Switch Provider…").unwrap();
+    assert_eq!(item.action, MenuAction::Command("action:switch-orchestrator".into()));
+}
+
+/// The `switch_provider` key (Alt+S) opens the shown session's panel, a
+/// worker's or the orchestrator's, with no mouse.
+#[gpui::test]
+fn the_switch_provider_key_opens_the_shown_sessions_panel(cx: &mut TestAppContext) {
+    let _home = Home::new("dt-osw-key", "alpha", crate::test_env::lock());
+    let (mut h, _sent) = open_worker(cx, false);
+    h.cx.simulate_keystrokes("alt-s");
+    h.draw();
+    assert!(worker_panel(&h).read_with(&h.cx, |p, _| p.state().is_open()), "the worker's");
+}
+
+#[gpui::test]
+fn the_switch_provider_key_opens_the_orchestrators_panel_over_its_view(cx: &mut TestAppContext) {
+    let _home = Home::new("dt-osw-key-orch", "alpha", crate::test_env::lock());
+    let (mut h, _sent) = open(cx, Ok(()));
+    h.cx.simulate_keystrokes("alt-s");
+    h.draw();
+    assert!(panel(&h).read_with(&h.cx, |p, _| p.state().is_open()), "the orchestrator's");
+}
