@@ -1,4 +1,4 @@
-# Themes: Roadster plus 23 Omarchy-based themes
+# Themes: Roadster plus 22 Omarchy-based themes
 
 Status: **draft for John's review. Nothing is built yet.**
 Date: 2026-12-09
@@ -8,7 +8,7 @@ Date: 2026-12-09
 Make Shelbi's colors a choice, in **both clients** (the TUI and the desktop app):
 
 - **Roadster**, Shelbi's own theme (today's built-in palette), with Light, Dark and Auto.
-- **23 themes based on Omarchy's bundled themes**, on every OS, not only on Omarchy.
+- **22 themes based on Omarchy's bundled themes** (Omarchy's 23 minus Ristretto, D1), on every OS, not only on Omarchy.
 - **Follow Omarchy**: on an Omarchy machine, track whatever theme Omarchy is set to (what `auto` does in the desktop today).
 
 Picking a theme recolors everything live (both clients already re-theme without a restart). Settings show each theme as a swatch preview.
@@ -47,10 +47,10 @@ The palette for each is its `colors.toml`: about 26 semantic keys (`background` 
 | 17 | `last-horizon` | Last Horizon | dark | HANCORE-linux | MIT | ship |
 | 18 | `solitude` | Solitude | dark | HANCORE-linux (ashen, noctokai) | MIT | ship |
 | 19 | `jade-horse` | Jade Horse | dark | Omarchy original (DHH) | Omarchy MIT | ship |
-| 20 | `starship` | Starship → **Orbit?** | dark | Erik Johansson | MIT | ship, rename optional (D3) |
-| 21 | `vantablack` | Vantablack → **Void?** | dark | Omarchy original | Omarchy MIT | ship, rename suggested (D3) |
-| 22 | `lumon` | Lumon → **Macrodata?** | dark | Omarchy original (DHH) | Omarchy MIT | ship **renamed** (D2) |
-| 23 | `ristretto` | Ristretto | dark | **Monokai Pro "Ristretto" filter** | **proprietary** | **do not ship** (D1) |
+| 20 | `starship` | Starship | dark | Erik Johansson | MIT | ship (name kept, D3) |
+| 21 | `vantablack` | Vantablack | dark | Omarchy original | Omarchy MIT | ship (name kept, D3) |
+| 22 | `lumon` | Lumon | dark | Omarchy original (DHH) | Omarchy MIT | ship (name kept, D2) |
+| – | `ristretto` | – | dark | **Monokai Pro "Ristretto" filter** | **proprietary** | **not shipped** (D1) |
 | – | `anduril-bluechip` | – | dark | Omarchy, built for one Anduril device | Omarchy MIT | not one of the 23; skip |
 
 ## Licensing and trademarks
@@ -59,13 +59,13 @@ What was verified, and what it means:
 
 1. **Omarchy is MIT**, "Copyright (c) David Heinemeier Hansson". There's no NOTICE, CLA or trademark file in the repo. Shipping its `colors.toml` values is fine with the MIT notice included.
 2. **The upstream schemes** are MIT or CC0, except Ristretto. Hex palettes have thin copyright protection, but the courteous and low-risk thing is to credit each one, and include its MIT notice where it has one.
-3. **Ristretto is Monokai Pro's palette.** Omarchy's original `ristretto/neovim.lua` used `monokai-pro.nvim` with `filter = "ristretto"`, and the hexes match. Monokai Pro's license (monokai.pro/license) forbids redistribution and derivatives without written consent. **We must not ship it**, under any name, with those values. (D1 has the options.)
-4. **A problem that exists today:** the public Shelbi repo already contains `desktop/src/theme/omarchy_themes/ristretto.toml` as a test fixture. That's redistribution, even if it's test-only. **Recommend removing it now**, whatever happens with this plan. The contrast test just drops that case. Reading a user's *own* active Omarchy Ristretto at runtime (Follow Omarchy) is fine: we don't distribute it.
+3. **Ristretto is Monokai Pro's palette.** Omarchy's original `ristretto/neovim.lua` used `monokai-pro.nvim` with `filter = "ristretto"`, and the hexes match. Monokai Pro's license (monokai.pro/license) forbids redistribution and derivatives without written consent. **We must not ship it**, under any name, with those values. (D1: dropped.)
+4. **A problem that exists today:** the public Shelbi repo already contains `desktop/src/theme/omarchy_themes/ristretto.toml` as a test fixture. That's redistribution, even if it's test-only. **Removed now** (`themes-fixture-cleanup`). The contrast test just drops that case. Reading a user's *own* active Omarchy Ristretto at runtime (Follow Omarchy) is fine: we don't distribute it.
 5. **Wallpapers, previews and art: ship none.** Omarchy moved backgrounds to `omacom/omarchy-themes-backgrounds` under a blanket MIT LICENSE with no per-image credits. At least one set (Starship's SpaceX photos) is explicitly *not* covered by MIT. We use colors only, and Settings previews are drawn from the palette, never Omarchy's `preview.png`.
 6. **Names and trademarks:**
    - "Omarchy" is reportedly a trademark of the Omacom Foundation. Use it only to credit and to describe the Follow Omarchy option ("Follow Omarchy", "palettes adapted from Omarchy"). Never use it as a theme or pack name, and never imply endorsement.
-   - "Lumon" is the fictional company from Apple TV+'s *Severance*. Rename it (D2).
-   - "Vantablack" is Surrey NanoSystems' trademark. "Starship" collides with SpaceX and the starship.rs prompt. Renaming both is optional but cheap (D3).
+   - "Lumon" is the fictional company from Apple TV+'s *Severance*. Name kept by John's decision (D2).
+   - "Vantablack" is Surrey NanoSystems' trademark. "Starship" collides with SpaceX and the starship.rs prompt. John chose to keep Omarchy's names (D2/D3).
    - Catppuccin, Nord, Rosé Pine, Kanagawa, Tokyo Night and the rest publish no trademark policy we could find. Use their names as the descriptive names of the palettes, with credit. That's normal practice across editors.
    - The built-in theme is **Roadster** (decided by John). It avoids Shelby American's marks ("Cobra", "Shelby", "427 Cobra", "Daytona Coupe").
 7. **Attribution file:** add `THIRD_PARTY_NOTICES.md` at the repo root, shipped in both app bundles and in the Homebrew and Linux packages, and linked from the desktop's Acknowledgements window and the TUI's About. It contains:
@@ -112,7 +112,7 @@ An unknown theme id (`ristretto` from an old hand-edit, or a typo) falls back to
 
 Today the mapping from an Omarchy palette to Shelbi's roles lives in the desktop crate. Move the client-neutral parts into `shelbi_app::theme`:
 
-- **The catalog:** the 22–23 theme files embedded with `include_str!`, each with id, display name, mode and credit. This is the single list both clients and `shelbi config lint` read.
+- **The catalog:** the 22 theme files embedded with `include_str!`, each with id, display name, mode and credit. This is the single list both clients and `shelbi config lint` read.
 - **The `colors.toml` parser and the role mapping** (`derive`): background shades, foreground shades, accent, selection, muted, and meaning hues (red for danger, green for success, and so on) mapped to the shared tokens both clients already use. The derived hover and pressed fills, borders and tints stay derived, by the rules in `desktop/docs/theme.md`.
 - **The contrast pass** (`meet_contrast`), so a theme reads equally well in both clients.
 - **The terminal's 16 colors**, using Omarchy's mapping (color0 = background, color1 = red, … color8 = muted, color15 = bright_foreground).
@@ -144,8 +144,8 @@ The desktop keeps its gpui-specific parts (glass, window opacity, motion), and r
 One umbrella feature with these subtasks, in order:
 
 1. **`themes-fixture-cleanup`** (can go first, today): remove `ristretto.toml` from the repo's test fixtures, add `THIRD_PARTY_NOTICES.md` with the Omarchy MIT text and per-scheme credits, and link it from the desktop's Acknowledgements.
-2. **`themes-shared-engine`**: move the parser, role mapping, contrast pass and terminal colors into `shelbi_app::theme`, with the catalog (ids, names, modes, credits) and the renamed entries. The desktop's Follow Omarchy keeps working, unchanged in behaviour.
-3. **`themes-config`**: the `theme` / `appearance` keys, the migration sniffer, unknown-id fallback, and `config lint`.
+2. **`themes-shared-engine`**: move the parser, role mapping, contrast pass and terminal colors into `shelbi_app::theme`, with the catalog (ids, names, modes, credits). The desktop's Follow Omarchy keeps working, unchanged in behaviour.
+3. **`themes-config`**: per-client `tui.` / `desktop.` `theme` / `appearance` keys, the Omarchy-aware default, the migration sniffer, unknown-id fallback, and `config lint`.
 4. **`themes-desktop`**: any theme on any OS, the Settings gallery with live preview, "Change Theme…", and terminal colors.
 5. **`themes-tui`**: RGB painting from the engine, the 256-color contrast pass, the Settings list with swatches and live preview, Follow Omarchy, and session pane colors.
 6. **`themes-docs`**: the site's settings docs, `desktop/docs/theme.md` and `parity.md`, plus a changelog entry with screenshots.
