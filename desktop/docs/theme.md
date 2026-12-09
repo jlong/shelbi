@@ -278,17 +278,24 @@ is a grid of cards, flat (no card frame, like the app icon tiles),
 wrapping 16px apart across the 800px column (four across). The App icon
 tiles follow the galleries.
 
-- **A card** is 182px wide: the icon tiles' well (`search`, 10px corners,
-  6px in, the hover fill fading in) holding the preview, then 8px down the
-  name (Small, `form_text`; `text_loud` when picked).
+- **A card** is 182px wide: a well like the icon tiles' (`search`, 6px
+  in, 121px tall, the hover fill fading in) holding the preview, then 8px down the
+  name (Small, `form_text`; `text_loud` when picked). The well's corners
+  are concentric with the preview's: 12px, the preview's 6 plus the 6px
+  gap, so the gap is as wide at the corners as along the sides; the picked
+  ring sits on that edge and its glow is 15 (3 out). The icon tiles' wells
+  follow the same rule around the icon's macOS squircle (about 30px: its
+  11.6 corners, its 6.25 transparent margin, the well's 12 padding).
 - **The preview** is drawn from the palette's colors only, never an image:
   a 34px sidebar down its left edge in the theme's `sidebar` color with four
   item lines, the second highlighted on `selection` in the title color;
-  then, on its background (6px corners, 12px in), a title line in
-  `bright_foreground`, a body line in `foreground`, a selection band in
-  `selection` holding a body line, then the accent chip and five ANSI hue
-  dots (red, yellow, green, blue, magenta). Roadster's comes from the
-  built-in palette in the card's mode.
+  then, on its background (6px corners, 10px across and 17px down, 109px
+  tall), a title line in `bright_foreground`, a body line in `foreground`,
+  a selection band in `selection` holding a body line, then the accent chip and five ANSI hue
+  dots (red, yellow, green, blue, magenta), 13px apart (the sidebar's
+  items 8px apart). The height is all in that padding and those gaps: the
+  widths and line sizes stay put. Roadster's comes from the built-in
+  palette in the card's mode.
 - **Picked**: each section's kept theme, its well ringed 2px in `check_fill` with `check_glow` around
   it, as a picked icon tile. **The keyboard's card** (the gallery focused,
   its cursor on another card) wears the focus bands.

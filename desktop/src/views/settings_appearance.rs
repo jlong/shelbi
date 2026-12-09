@@ -57,9 +57,6 @@ pub const THEME_DESCRIPTION: &str =
 pub const THEME_CARD_W: f32 = 182.0;
 pub const THEME_CARD_GAP: f32 = 16.0;
 
-/// A theme card's corners: the icon tiles' well.
-const THEME_CARD_RADIUS: f32 = 10.0;
-
 /// The preview's sidebar: its width, as a share of the preview's.
 const PREVIEW_SIDEBAR_W: f32 = 34.0;
 
@@ -67,17 +64,34 @@ const PREVIEW_SIDEBAR_W: f32 = 34.0;
 /// clips children to a rectangle, not to the preview's rounded shape.
 const PREVIEW_RADIUS: f32 = 6.0;
 
+/// The well around a theme card's preview: the gap between them, all round.
+pub const THEME_CARD_PAD: f32 = 6.0;
+
+/// A picked card's glow: its width, outside the well's edge.
+const PICKED_GLOW: f32 = 3.0;
+
+/// A theme card's corners, concentric with the preview's: the well's curve
+/// is the preview's carried out across the gap, so the gap is as wide at
+/// the corners as along the sides. The picked ring sits on this edge, its
+/// glow and the focus bands step out from it.
+const THEME_CARD_RADIUS: f32 = PREVIEW_RADIUS + THEME_CARD_PAD;
+
 /// A preview's vertical rhythm: the padding above and below each column, and
-/// the gaps between its lines (sidebar rows, content lines).
-const PREVIEW_PAD_Y: f32 = 13.0;
-const PREVIEW_SIDEBAR_GAP: f32 = 6.0;
-const PREVIEW_CONTENT_GAP: f32 = 9.0;
+/// the gaps between its lines (sidebar rows, content lines). The card's
+/// height lives here, not in its widths or line sizes: 109 tall, its well 121.
+const PREVIEW_PAD_Y: f32 = 17.0;
+const PREVIEW_SIDEBAR_GAP: f32 = 8.0;
+const PREVIEW_CONTENT_GAP: f32 = 13.0;
 
 /// A preview's height, from the content column's padding, lines and gaps:
 /// the title (6), the body line (4), the selected row (14) and the accent
 /// row (2 above a 10 high pill), three gaps between them.
 #[cfg(test)]
 pub const THEME_PREVIEW_H: f32 = 2.0 * PREVIEW_PAD_Y + 6.0 + 4.0 + 14.0 + 12.0 + 3.0 * PREVIEW_CONTENT_GAP;
+
+/// A theme card's well: the preview, [`THEME_CARD_PAD`] above and below.
+#[cfg(test)]
+pub const THEME_WELL_H: f32 = THEME_PREVIEW_H + 2.0 * THEME_CARD_PAD;
 
 /// App icon's description: where the picked icon shows. macOS draws it in
 /// the Dock; Linux saves it into the user's icon theme, ahead of the
@@ -441,7 +455,7 @@ fn theme_card(card: &Card, id: CardId, picked: bool, at_cursor: bool, theme: &Th
     let well = div()
         .id(SharedString::from(format!("{id}-well")))
         .relative()
-        .p(px(6.0))
+        .p(px(THEME_CARD_PAD))
         .rounded(px(THEME_CARD_RADIUS))
         .bg(theme.search);
     let clear = theme.background_hover.opacity(0.0);
@@ -466,12 +480,12 @@ fn theme_card(card: &Card, id: CardId, picked: bool, at_cursor: bool, theme: &Th
         .child(
             div()
                 .absolute()
-                .top(px(-3.0))
-                .left(px(-3.0))
-                .right(px(-3.0))
-                .bottom(px(-3.0))
-                .rounded(px(THEME_CARD_RADIUS + 3.0))
-                .border(px(3.0))
+                .top(px(-PICKED_GLOW))
+                .left(px(-PICKED_GLOW))
+                .right(px(-PICKED_GLOW))
+                .bottom(px(-PICKED_GLOW))
+                .rounded(px(THEME_CARD_RADIUS + PICKED_GLOW))
+                .border(px(PICKED_GLOW))
                 .border_color(theme.check_glow),
         )
     })
