@@ -67,3 +67,12 @@ pub use message::{
 /// refusing the connection. Bumping this is a deliberate, breaking act and
 /// should be rare.
 pub const PROTOCOL_VERSION: u16 = 1;
+
+#[cfg(test)]
+mod scratch_retry_check {
+    // Scratch: deliberately fails to exercise app-ci's retry. Never merge.
+    #[test]
+    fn deliberately_fails() {
+        panic!("scratch: deliberate failure to check app-ci's retry");
+    }
+}
