@@ -82,6 +82,9 @@ impl SaveStatus {
 pub struct Preferences {
     /// The TUI's theme (`tui:`; this form is the TUI's General page).
     pub theme: ClientTheme,
+    /// A `tui.theme` id Shelbi doesn't know (the page says what shows
+    /// instead).
+    pub unknown_theme: Option<String>,
     /// The app icon (`desktop.app_icon`; unset is Command Grille).
     pub app_icon: AppIcon,
     /// The `editor:` setting, as written (a command may carry arguments).
@@ -92,8 +95,10 @@ pub struct Preferences {
 
 impl Preferences {
     pub fn from_config(cfg: &UserConfig) -> Preferences {
+        let tui = ClientTheme::from_config(cfg, ThemeClient::Tui);
         Preferences {
-            theme: ClientTheme::from_config(cfg, ThemeClient::Tui).0,
+            theme: tui.0,
+            unknown_theme: tui.1.map(|u| u.id),
             app_icon: AppIcon::from_config(&cfg.desktop),
             editor: cfg.editor.clone(),
             diff_tool: cfg.diff_tool.clone(),
@@ -143,10 +148,10 @@ pub const OTHER_COMMAND_LABEL: &str = "Other command…";
 /// nothing else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
-    /// The TUI's theme: Roadster in this appearance (`tui.theme: roadster`,
-    /// `tui.appearance`), the desktop's keys untouched. The segmented
-    /// control's Auto / Dark / Light, until Settings lists every theme.
-    Theme(ThemePreference),
+    /// The TUI's theme (`tui.theme`, `tui.appearance`), the desktop's keys
+    /// untouched: a theme from the list, or Roadster in an appearance (its
+    /// row's Light / Dark / Auto).
+    Theme(ClientTheme),
     /// The app icon (`desktop.app_icon`), written even when it is the
     /// default, as the desktop's picker writes it.
     AppIcon(AppIcon),
@@ -168,9 +173,7 @@ impl Change {
     /// Apply this change, and only it, to `cfg`.
     pub fn apply(&self, cfg: &mut UserConfig) {
         match self {
-            Change::Theme(theme) => {
-                cfg.set_theme_keys(ThemeClient::Tui, ClientTheme::roadster(*theme).to_setting());
-            }
+            Change::Theme(theme) => cfg.set_theme_keys(ThemeClient::Tui, theme.to_setting()),
             Change::AppIcon(icon) => cfg.desktop.app_icon = Some(*icon),
             Change::Editor(editor) => cfg.editor = editor.clone(),
             Change::DiffTool(diff_tool) => cfg.diff_tool = diff_tool.clone(),
@@ -493,6 +496,11 @@ impl GeneralForm {
         &self.status
     }
 
+    /// The change being saved, if one is.
+    pub fn pending(&self) -> Option<&Change> {
+        self.pending.as_ref()
+    }
+
     /// Whether a save is in flight.
     pub fn saving(&self) -> bool {
         self.pending.is_some()
@@ -504,19 +512,25 @@ impl GeneralForm {
         self.saved.is_some() && self.pending.is_none()
     }
 
-    /// The appearance the theme control shows: the one being saved, else
-    /// the file's.
+    /// The appearance the theme control shows (Roadster's Light / Dark /
+    /// Auto): the one being saved, else the file's.
     pub fn theme(&self) -> ThemePreference {
+        self.client_theme().appearance
+    }
+
+    /// The TUI's theme setting the page shows: the one being saved, else
+    /// the file's.
+    pub fn client_theme(&self) -> ClientTheme {
         match &self.pending {
             Some(Change::Theme(t)) => *t,
-            _ => self.saved.as_ref().map(|p| p.theme.appearance).unwrap_or_default(),
+            _ => self.saved.as_ref().map(|p| p.theme).unwrap_or_default(),
         }
     }
 
     /// Whether the file's theme is Roadster on this machine (named, or the
     /// default off Omarchy): only then is the control's appearance the one
     /// painted, and picking it again changes nothing.
-    fn shows_roadster(&self) -> bool {
+    pub fn shows_roadster(&self) -> bool {
         self.saved
             .as_ref()
             .is_some_and(|p| p.theme.choice_or_default(omarchy::is_present()) == ThemeChoice::Roadster)
@@ -684,6 +698,18 @@ impl GeneralForm {
         if !self.editable() || (self.theme() == theme && self.shows_roadster()) {
             return None;
         }
+        self.begin(Change::Theme(ClientTheme::roadster(theme)))
+    }
+
+    /// Keep a theme from the list: the change to write, or `None` when the
+    /// file already says it (the same choice, and for Roadster the same
+    /// appearance) or the form can't save. A palette keeps the saved
+    /// appearance, so going back to Roadster finds it as it was.
+    pub fn choose_client_theme(&mut self, theme: ClientTheme) -> Option<Change> {
+        let saved = self.saved.as_ref()?.theme;
+        if !self.editable() || saved == theme {
+            return None;
+        }
         self.begin(Change::Theme(theme))
     }
 
@@ -845,7 +871,7 @@ mod tests {
             editor: editor.map(ToolChoice::from),
             ..UserConfig::default()
         };
-        Change::Theme(theme).apply(&mut cfg);
+        Change::Theme(ClientTheme::roadster(theme)).apply(&mut cfg);
         cfg
     }
 
@@ -853,7 +879,7 @@ mod tests {
     fn a_theme_shows_pending_then_saved_and_a_failure_goes_back() {
         let mut f = loaded(ThemePreference::Auto, None, None);
         assert_eq!(f.choose_theme(ThemePreference::Auto), None, "already the file's");
-        assert_eq!(f.choose_theme(ThemePreference::Light), Some(Change::Theme(ThemePreference::Light)));
+        assert_eq!(f.choose_theme(ThemePreference::Light), Some(Change::Theme(ClientTheme::roadster(ThemePreference::Light))));
         assert_eq!((f.theme(), f.status()), (ThemePreference::Light, &SaveStatus::Saving));
         assert_eq!(f.step_theme(1), None, "one save at a time");
         assert_eq!(
@@ -878,7 +904,10 @@ mod tests {
         };
         f.load(Ok(Preferences { theme: nord, ..Preferences::default() }), None);
         assert_eq!(f.theme(), ThemePreference::Auto);
-        assert_eq!(f.choose_theme(ThemePreference::Auto), Some(Change::Theme(ThemePreference::Auto)));
+        assert_eq!(
+            f.choose_theme(ThemePreference::Auto),
+            Some(Change::Theme(ClientTheme::roadster(ThemePreference::Auto)))
+        );
         assert_eq!(
             f.saved_result(Ok(written(ThemePreference::Auto, None))),
             Some(ClientTheme::roadster(ThemePreference::Auto))
@@ -945,6 +974,28 @@ mod tests {
         assert_eq!((f.theme(), f.editor()), (ThemePreference::Light, Some("zed")));
     }
 
+    /// A theme kept from the list saves the choice and keeps the saved
+    /// appearance, so going back to Roadster finds Light / Dark / Auto as
+    /// it was; keeping the file's own theme writes nothing.
+    #[test]
+    fn a_listed_theme_saves_its_choice_and_keeps_the_appearance() {
+        let mut f = loaded(ThemePreference::Light, None, None);
+        let tokyo = ClientTheme {
+            choice: crate::theme::ThemeChoice::parse("tokyo-night"),
+            appearance: ThemePreference::Light,
+        };
+        assert_eq!(f.choose_client_theme(ClientTheme::roadster(ThemePreference::Light)), None, "the file's");
+        assert_eq!(f.choose_client_theme(tokyo), Some(Change::Theme(tokyo)));
+        assert_eq!(f.client_theme(), tokyo, "shown pending");
+        assert_eq!(f.choose_client_theme(ClientTheme::roadster(ThemePreference::Dark)), None, "one save at a time");
+        let mut cfg = UserConfig::default();
+        Change::Theme(tokyo).apply(&mut cfg);
+        assert_eq!(cfg.tui.theme.as_deref(), Some("tokyo-night"));
+        assert_eq!(cfg.tui.appearance, Some(ThemePreference::Light));
+        assert_eq!(f.saved_result(Ok(cfg)), Some(tokyo));
+        assert_eq!(f.client_theme(), tokyo);
+    }
+
     #[test]
     fn a_change_touches_only_its_key() {
         let mut cfg = UserConfig {
@@ -953,7 +1004,7 @@ mod tests {
         };
         cfg.desktop.terminal_font_size = Some(15);
         cfg.desktop.theme = Some("nord".into());
-        Change::Theme(ThemePreference::Light).apply(&mut cfg);
+        Change::Theme(ClientTheme::roadster(ThemePreference::Light)).apply(&mut cfg);
         let tui = |cfg: &UserConfig| ClientTheme::from_config(cfg, ThemeClient::Tui).0;
         let light = ClientTheme::roadster(ThemePreference::Light);
         assert_eq!((tui(&cfg), cfg.editor.as_ref()), (light, Some(&"hx".into())));
