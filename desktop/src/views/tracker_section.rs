@@ -9,10 +9,18 @@
 //!  Issues                                                [Guided setup…]
 //!
 //!  Tracker
-//!  ┌─────────────────┐ ┌─────────────────┐ ┌─────────────────┐
-//!  │ (●) ▤ Local     │ │ ( )  GitHub    │ │ ( ) ◩ Linear    │   three across,
-//!  │ Markdown files… │ │ Issues in a …   │ │ Issues in a …   │   stacked below 640
-//!  └─────────────────┘ └─────────────────┘ └─────────────────┘
+//!  ┌──────────────────────────────────────────────────────────────┐
+//!  │ (●) ▤  Local board                                           │  full-width
+//!  │        Markdown files on this Mac.                           │  cards, one
+//!  └──────────────────────────────────────────────────────────────┘  under another
+//!  ┌──────────────────────────────────────────────────────────────┐
+//!  │ ( )   GitHub Issues                                         │
+//!  │        Issues in a GitHub repository.                        │
+//!  └──────────────────────────────────────────────────────────────┘
+//!  ┌──────────────────────────────────────────────────────────────┐
+//!  │ ( ) ◩  Linear                                                │
+//!  │        Issues in a Linear team.                              │
+//!  └──────────────────────────────────────────────────────────────┘
 //!
 //!  Connection                     (GitHub: Repository; Linear: Account,
 //!  ┌──────────────────────────────  Team, Project, Label, Assignee, and
@@ -37,12 +45,10 @@
 //! because the current board has issues shows the refusal's migrate hint
 //! there and offers Switch anyway in the bar.
 
-use std::cell::Cell;
 use std::path::PathBuf;
-use std::rc::Rc;
 
 use gpui::{
-    canvas, deferred, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
+    deferred, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
     Focusable, MouseDownEvent, Role, ScrollHandle, SharedString, Subscription, Window,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -66,8 +72,6 @@ use crate::elements::select::SelectEvent;
 use crate::theme::style::{self, ButtonKind, ButtonSize};
 use crate::theme::Theme;
 
-/// Below this the tracker cards stack rather than sit three across.
-pub const ACROSS_MIN_W: f32 = 640.0;
 /// The header ⋯ menu's width (the table's row menus').
 const MENU_W: f32 = 200.0;
 /// The header ⋯ menu's gap under its button.
@@ -150,8 +154,6 @@ pub struct TrackerSection {
     menu_open: bool,
     menu_anchor: style::Anchor,
     scroll: ScrollHandle,
-    /// The column's width as last painted (the cards stack when narrow).
-    width: Rc<Cell<Option<f32>>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -204,7 +206,6 @@ impl TrackerSection {
             menu_open: false,
             menu_anchor: Default::default(),
             scroll: ScrollHandle::new(),
-            width: Rc::new(Cell::new(None)),
             _subscriptions: subscriptions,
         }
     }
@@ -391,31 +392,13 @@ impl TrackerSection {
         }
     }
 
-    /// The Tracker section: the three boards as option cards.
+    /// The Tracker section: the three boards as option cards, stacked
+    /// full width so each description keeps to one line.
     fn trackers(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let probe = {
-            let width = self.width.clone();
-            canvas(
-                move |bounds, _, _| f32::from(bounds.size.width),
-                move |_, w, window, cx| {
-                    let before = width.replace(Some(w));
-                    // A refresh while the frame draws is dropped: ask for the
-                    // next one once this one is done.
-                    if before.is_none_or(|b| (b - w).abs() > 0.5) {
-                        window.defer(cx, |window, _| window.refresh());
-                    }
-                },
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-        };
         let content = if !self.form.loaded() && self.page.unreadable.is_none() {
             // Still reading: the skeleton, once the read has taken 150ms.
             self.skeleton.clone().into_any_element()
         } else {
-            let across = self.width.get().is_none_or(|w| w >= ACROSS_MIN_W);
             // Nothing picked while the project's settings don't read.
             let selected = if self.form.loaded() {
                 CHOICES.iter().position(|t| *t == self.form.tracker()).unwrap_or(0)
@@ -433,7 +416,6 @@ impl TrackerSection {
                 .collect();
             let this = cx.entity().downgrade();
             option_list("tracker-choices", options, selected, theme)
-                .across(across)
                 .focus(&self.choices_focus)
                 .disabled(!self.form.editable())
                 .on_select(move |ix, window, cx| {
@@ -450,8 +432,7 @@ impl TrackerSection {
                     .aria_label(tr::TITLE)
                     .relative()
                     .w_full()
-                    .child(content)
-                    .child(probe),
+                    .child(content),
             )
             .into_any_element()
     }
