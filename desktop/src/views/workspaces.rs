@@ -7,7 +7,7 @@
 //! On the Settings scaffold ([`settings_ui::page`]): the project's name as
 //! the eyebrow (with its host for a remote project), the save indicator and
 //! the ⋯ menu (Open the file the pool lives in) on its line; the title, New
-//! workspace beside it, and the one-line description. Then two sections,
+//! workspace beside it. Then two sections,
 //! each a [`settings_ui::table`]:
 //!
 //! - **Workspaces**: the workspace (its worktree, middle-truncated, under
@@ -98,12 +98,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const WORKSPACE_TABLE: &str = "workspace";
 const MACHINE_TABLE: &str = "machine";
 
-/// The page's description.
-const DESCRIPTION: &str = if crate::keys::MAC {
-    "Where agents work: a worktree each, on this Mac or another machine."
-} else {
-    "Where agents work: a worktree each, on this computer or another machine."
-};
 /// The Workspaces section's footnote.
 const WORKSPACES_FOOTNOTE: &str = "Tags let workflows route tasks to the right workspace.";
 /// The Machines section's description.
@@ -905,7 +899,6 @@ impl Render for WorkspacesPage {
         let machines = (!matches!(self.state.load(), Load::Failed(_))).then(|| self.render_machines(&theme, cx));
         let callouts = self.callouts(&theme, cx);
         let mut page = ui::page("settings-workspaces", eyebrow, "Workspaces", &theme)
-            .description(DESCRIPTION)
             .action(new_workspace)
             .save_indicator(self.save.clone());
         if let Some(button) = menu_button {

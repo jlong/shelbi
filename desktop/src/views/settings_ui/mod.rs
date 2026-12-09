@@ -2,10 +2,9 @@
 //! "The Settings design system"): the pieces every Settings page is built
 //! from, so pages built in parallel land on the same pixels.
 //!
-//! - [`page()`]: the centered 800pt column, its eyebrow, title, one-line
-//!   description and header actions (the primary action, the save
-//!   indicator's slot, the ⋯ menu), callouts under the header, then the
-//!   sections 40 apart. The whole page scrolls; the header doesn't stick.
+//! - [`page()`]: the centered 800pt column, its eyebrow, title and header
+//!   actions (the primary action, the save indicator's slot, the ⋯ menu),
+//!   callouts under the header, then the sections 40 apart. The whole page scrolls; the header doesn't stick.
 //!   A page with an aside (`Page::aside`, Terminal's preview) holds its
 //!   header and the aside while the sections scroll: the aside in a column
 //!   beside them on a wide main area, pinned over them on a narrow one.
@@ -79,10 +78,6 @@ pub const PAGE_PAD_BOTTOM: f32 = 80.0;
 pub const EYEBROW_H: f32 = 18.0;
 /// The eyebrow's foot to the title's line.
 pub const EYEBROW_TITLE_GAP: f32 = 2.0;
-/// The title's line to the description's.
-pub const TITLE_DESCRIPTION_GAP: f32 = 4.0;
-/// The page description's widest (one line).
-pub const DESCRIPTION_MAX_W: f32 = 560.0;
 /// The header to the first section (or the first callout under it).
 pub const HEADER_GAP: f32 = 32.0;
 /// Between sections.
@@ -229,7 +224,6 @@ mod tests {
             let theme = *cx.global::<Theme>();
             div().size_full().child(
                 page("settings-test", "Global", "General", &theme)
-                    .description("How Shelbi looks and works on this Mac.")
                     .menu(menu_button("settings-test-menu", false, &theme))
                     .child(
                         section("settings-test-section", &theme).title("Appearance").child(
@@ -268,6 +262,16 @@ mod tests {
         assert_eq!(column.size.width, px(PAGE_MAX_W));
         assert_eq!(column.origin.x, px((1160.0 - PAGE_MAX_W) / 2.0));
         assert_eq!(column.origin.y, px(PAGE_PAD_TOP));
+    }
+
+    #[gpui::test]
+    fn the_first_section_sits_a_header_gap_under_the_title(cx: &mut TestAppContext) {
+        let mut vcx = fixture(cx, 1160.0);
+        let title = vcx.debug_bounds("settings-test-title").unwrap();
+        let header = vcx.debug_bounds("settings-test-header").unwrap();
+        let section = vcx.debug_bounds("settings-test-section").unwrap();
+        assert_eq!(header.origin.y + header.size.height, title.origin.y + title.size.height, "the title ends the header");
+        assert_eq!(section.origin.y, title.origin.y + title.size.height + px(HEADER_GAP));
     }
 
     #[gpui::test]

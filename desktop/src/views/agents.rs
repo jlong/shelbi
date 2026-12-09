@@ -5,7 +5,6 @@
 //! ```text
 //!  My project                                                    ✓ Saved
 //!  Agents                                                     [+ New agent]
-//!  Roles, instructions and skills for this project's agents.
 //!
 //!  ┌──────────────────────────────────────────────────────────────────────┐
 //!  │ Agent ↓                     Runner        Statuses             Skills│
@@ -59,7 +58,7 @@ use shelbi_state::agents_config::{AgentSummary, AgentsConfig, Provenance};
 
 use super::agents_state::{
     commit, in_workflows, preview, runner_label, status_chips, unreadable_message, AgentsState, Committed, Confirm,
-    Edit, StatusChip, Target, AGENTS_HELPER, CUSTOMIZED, DROPPED_COMMENTS, NO_SHARED, NO_SHARED_HINT, PREVIEW_LINES,
+    Edit, StatusChip, Target, CUSTOMIZED, DROPPED_COMMENTS, NO_SHARED, NO_SHARED_HINT, PREVIEW_LINES,
     READ_FAILED, SHARED_FOOTNOTE, SHARED_HELPER, SHARED_TITLE, UNSET_RUNNER,
 };
 use super::settings_ui::table::{
@@ -1009,7 +1008,6 @@ impl Render for AgentsPage {
         let new_agent = style::small_icon_button("agents-new", icons::PLUS, "New agent", ButtonKind::Secondary, false, &theme)
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.open_draft(None, String::new(), window, cx)));
         let mut page = ui::page("settings-agents", eyebrow, "Agents", &theme)
-            .description(AGENTS_HELPER)
             .action(new_agent)
             .save_indicator(self.save.clone());
         for c in self.callouts(&theme, cx) {

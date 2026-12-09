@@ -5,7 +5,7 @@
 //! On the Settings scaffold ([`settings_ui::page`]): the project's name as
 //! the eyebrow (with its host for a remote project), the save indicator and
 //! the ⋯ menu (Open statuses.yaml) on its line; the title with New workflow
-//! beside it, and the one-line description. Then three sections:
+//! beside it. Then three sections:
 //!
 //! - **Workflows** (the page's title is its title): the workflows as a
 //!   [`settings_ui::table`]. Workflow (its name, a Default badge and its
@@ -72,7 +72,7 @@ use super::settings_ui::table::{
 use super::settings_ui::{self as ui, CalloutTone, DialogFocus, SaveIndicator};
 use super::workflows_state::{
     category_help, category_label, commit, prepare_statuses_yaml, prepare_workflow_yaml, tracked_label, Committed, Draft, Edit,
-    Target, WorkflowsState, CATEGORIES, STATUSES_HELP, SYNCING, SYNC_NOW, WORKFLOWS_HELP,
+    Target, WorkflowsState, CATEGORIES, STATUSES_HELP, SYNCING, SYNC_NOW,
 };
 use crate::assets::{icons, Icon};
 use crate::elements::controls;
@@ -1325,7 +1325,6 @@ impl Render for WorkflowsPage {
         let statuses = self.render_statuses(&theme, window, cx);
         let categories = self.render_categories(&theme);
         let mut page = ui::page("settings-workflows", eyebrow, "Workflows", &theme)
-            .description(WORKFLOWS_HELP)
             .action(new_workflow)
             .save_indicator(self.save.clone())
             .track_scroll(&self.scroll);

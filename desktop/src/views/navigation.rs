@@ -6,8 +6,7 @@
 //! ```text
 //!  My project                                                    ✓ Saved   ⋯
 //!  Navigation
-//!  Choose which views show in the sidebar. Hidden views stay in the
-//!  command palette.
+//!
 //!  ┌──────────────────────────────────────────────────────────────────────────┐
 //!  │ Orchestrator                                                     [■■ on] │
 //!  │ Issues                                                           [■■ on] │
@@ -26,7 +25,7 @@
 //! ([`NavigationEvent::Saved`]), which puts the new nav on its sidebar.
 
 use gpui::{div, prelude::*, AnyElement, ClickEvent, Context, Entity, EventEmitter, Role, SharedString, Window};
-use shelbi_app::settings::navigation::{self as navpage, view_label, NavigationForm, SaveStatus, HELP, VIEWS};
+use shelbi_app::settings::navigation::{self as navpage, view_label, NavigationForm, SaveStatus, VIEWS};
 use shelbi_app::settings::tracker::UNREADABLE;
 use shelbi_app::source::ProjectHandle;
 use shelbi_core::NavView;
@@ -253,7 +252,6 @@ impl Render for NavigationPage {
             self.load(window, cx);
         }
         let mut page = ui::page("settings-navigation", self.eyebrow(), SettingsPage::Navigation.label(), &theme)
-            .description(HELP)
             .save_indicator(self.save.clone());
         if let Some(menu) = self.menu.render(
             "settings-navigation",

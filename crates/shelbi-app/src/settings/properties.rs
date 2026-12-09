@@ -66,8 +66,6 @@ use crate::settings::summary::display_path;
 
 /// The page's title.
 pub const TITLE: &str = "Project";
-/// The line under the desktop page's title.
-pub const DESCRIPTION: &str = "Name, repository and defaults for this project.";
 /// The first section: the project's name, remote, branch and workflow.
 pub const DETAILS_SECTION: &str = "Details";
 /// The second section: the two intervals (the TUI's Advanced).
@@ -564,7 +562,6 @@ mod tests {
         );
         assert_eq!(DEFAULT_WORKFLOW_HELP, "For new issues that don’t name one.");
         assert_eq!(TITLE, "Project");
-        assert_eq!(DESCRIPTION, "Name, repository and defaults for this project.");
         assert_eq!((DETAILS_SECTION, POLLING_SECTION, SECONDS_UNIT), ("Details", "Polling", "sec"));
         let mono: Vec<Text> = TEXTS.into_iter().filter(|t| t.mono()).collect();
         assert_eq!(mono, [Text::Repository, Text::DefaultBranch]);

@@ -8,7 +8,6 @@
 //! ```text
 //!  Global                                                ✓ Saved   ⋯
 //!  General
-//!  How Shelbi looks and works on this Mac.
 //!
 //!  Display          Contrast · Window transparency · Background blur
 //!  Tools            Editor · Diff tool · Shelbi CLI, the PATH callout
@@ -36,13 +35,6 @@ use crate::views::tool_select;
 /// The page's id: its scroll, and the prefix of its parts' selectors
 /// (`settings-general-column`, `settings-general-title`, ...).
 pub const PAGE_ID: &str = "settings-general";
-
-/// The page's one-line description: its scope, said once so no row has to.
-pub const DESCRIPTION: &str = if crate::keys::MAC {
-    "How Shelbi works on this Mac."
-} else {
-    "How Shelbi works on this computer."
-};
 
 /// Contrast's description.
 const CONTRAST_DESCRIPTION: &str = "Pushes text and backgrounds apart. Terminals keep their own colors.";
@@ -157,7 +149,6 @@ impl SettingsView {
         // A config that won't read leaves the page read-only.
         let unread = !self.loaded && matches!(self.state, SaveStatus::Failed(_));
         let page = ui::page(PAGE_ID, "Global", "General", &theme)
-            .description(DESCRIPTION)
             .track_scroll(&self.scroll)
             .save_indicator(self.save_indicator.clone())
             .menu(self.render_general_menu(&theme, cx));

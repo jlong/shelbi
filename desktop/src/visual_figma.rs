@@ -572,7 +572,6 @@ impl gpui::Render for ScaffoldSheet {
                     .child(controls::segment("scaffold-dark", "Dark", false, true, &theme))
                     .child(controls::segment("scaffold-light", "Light", false, true, &theme));
                 ui::page("settings-scaffold", "My project", "Agents", &theme)
-                    .description("Roles, instructions and skills for this project's agents.")
                     .action(small("settings-scaffold-new", "New agent", icons::PLUS))
                     .save_indicator(saved)
                     .menu(ui::menu_button("settings-scaffold-menu", false, &theme))
@@ -651,7 +650,6 @@ impl gpui::Render for ScaffoldSheet {
                     .into_any_element()
             }
             ScaffoldFrame::States => ui::page("settings-scaffold", "Global", "Workspaces", &theme)
-                .description("Where agents work: a worktree each, on this Mac or another machine.")
                 .menu(ui::menu_button("settings-scaffold-menu", true, &theme))
                 .child(
                     ui::section("settings-scaffold-empty", &theme)
@@ -775,7 +773,6 @@ impl gpui::Render for FeedbackSheet {
                     .child(controls::segment("feedback-dark", "Dark", true, true, &theme))
                     .child(controls::segment("feedback-light", "Light", false, true, &theme));
                 ui::page("settings-feedback", "Global", "General", &theme)
-                    .description("How Shelbi looks and works on this Mac.")
                     .save_indicator(ui::save_indicator("settings-save-indicator", shown, &theme))
                     .menu(menu())
                     .child(
@@ -800,7 +797,6 @@ impl gpui::Render for FeedbackSheet {
                     ui::row_inline(id, label, &theme).description(description).control(controls::switch(on, &theme))
                 };
                 let page = ui::page("settings-feedback", "My project", "Issues", &theme)
-                    .description("Where this project's issues live.")
                     .action(small_plain("settings-feedback-guided", "Guided setup…"))
                     .menu(menu())
                     .child(
@@ -842,7 +838,6 @@ impl gpui::Render for FeedbackSheet {
                     ui::row_inline(id, name, &theme).description(role)
                 };
                 let page = ui::page("settings-feedback", "My project", "Agents", &theme)
-                    .description("Roles, instructions and skills for this project's agents.")
                     .action(small("settings-feedback-new", "New agent", icons::PLUS))
                     .menu(menu())
                     .child(
@@ -871,7 +866,6 @@ impl gpui::Render for FeedbackSheet {
                     ui::row_inline(id, name, &theme).description(machine)
                 };
                 let page = ui::page("settings-feedback", "My project", "Workspaces", &theme)
-                    .description("Where agents work: a worktree each, on this Mac or another machine.")
                     .action(small("settings-feedback-new", "New workspace", icons::PLUS))
                     .menu(menu())
                     .child(
@@ -1113,9 +1107,7 @@ impl gpui::Render for ControlsSheet {
         let text = |s: &'static str| div().flex_1().min_w_0().truncate().child(s);
         let hint = |s: &'static str| div().flex_1().min_w_0().truncate().text_color(theme.form_hint).child(s);
         let row = |id: &'static str, label: &'static str| ui::row_inline(id, label, &theme);
-        let page = |title: &'static str, description: &'static str| {
-            ui::page("settings-controls", "Global", title, &theme).description(description)
-        };
+        let page = |title: &'static str| ui::page("settings-controls", "Global", title, &theme);
         let s = &self.selects;
         let body = match self.frame {
             ControlsFrame::Selects => {
@@ -1138,7 +1130,7 @@ impl gpui::Render for ControlsSheet {
                         |_, _| {},
                     )
                 };
-                page("Select and switch", "The Select closed in its states, then switch rows.")
+                page("Select and switch")
                     .child(
                         ui::section("settings-controls-selects", &theme).title("Select").child(
                             ui::card("settings-controls-selects-card", &theme)
@@ -1179,7 +1171,7 @@ impl gpui::Render for ControlsSheet {
             ControlsFrame::Fields => {
                 let icon_button = |id: &'static str, icon| controls::form_icon_button(id, icon, false, &theme);
                 let w = |d: gpui::Div| d.w(px(control_w::TEXT));
-                page("Text and number fields", "The field treatment: the toolbar tint in the input edge.")
+                page("Text and number fields")
                     .child(
                         ui::section("settings-controls-fields", &theme).title("Text field").child(
                             ui::card("settings-controls-fields-card", &theme)
@@ -1250,7 +1242,7 @@ impl gpui::Render for ControlsSheet {
                         &theme,
                     )
                 };
-                page("Path, color and keys", "Path fields cut in the middle; colors and chords.")
+                page("Path, color and keys")
                     .child(
                         ui::section("settings-controls-paths", &theme).title("Path field").child(
                             ui::card("settings-controls-paths-card", &theme)
@@ -1310,7 +1302,7 @@ impl gpui::Render for ControlsSheet {
             }
             ControlsFrame::Options => {
                 let option = |label: &'static str, description: &'static str| OptionItem::new(label).description(description);
-                page("Option list", "Radio cards, 8 apart.")
+                page("Option list")
                     .child(
                         ui::section("settings-controls-options", &theme)
                             .title("Plain")
@@ -1377,7 +1369,7 @@ impl gpui::Render for ControlsSheet {
                     false,
                     &theme,
                 );
-                page("Select menus", "Groups and a rule, a search row, and the quiet variant.")
+                page("Select menus")
                     .child(
                         ui::section("settings-controls-menus", &theme).title("Open").child(
                             div()
