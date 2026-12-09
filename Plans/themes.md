@@ -154,16 +154,15 @@ Steps 4 and 5 can run in parallel once 2 and 3 land.
 
 ## Decisions for John
 
-- **D1. Ristretto (Monokai Pro).** It can't ship as is. Options:
-  - (a) ship 22 themes.
-  - (b) replace it with a palette we design ourselves: a warm, coffee-toned dark theme under a new name (e.g. "Espresso"), with genuinely new values, not a tweak of Monokai's.
-  - (c) bring back Osaka Jade, which Omarchy shipped until 2026-10. It was based on craftzdog/solarized-osaka, Apache-2.0, but Omarchy never gave it a `colors.toml`, so we'd write one from that upstream.
+Decided by John on 2026-12-09:
 
-  **Recommend (b)** if you want the count at 23, else (a).
-- **D2. Lumon** (a *Severance* / Apple name). Rename to *Macrodata*, *Severed*, or something else? **Recommend Macrodata.**
-- **D3. Vantablack and Starship.** Rename to *Void* and *Orbit*, or keep? **Recommend renaming both**: it's free, and it removes two trademark collisions.
-- **D4.** Should the TUI's Roadster Dark keep following the terminal's own palette (today's behaviour), or paint Shelbi's exact RGB too? **Recommend keeping it as is.** People who chose a terminal theme get it, and anyone wanting exact colors picks a theme.
-- **D5.** Should the appearance control (Light / Dark / Auto) be offered for paired themes too, so Catppuccin auto-switches between Mocha and Latte? **Recommend not in v1.** Keep each theme one mode, as Omarchy does, and revisit later.
+- **D1. Ristretto: dropped. Ship 22 themes.** No replacement palette.
+- **D2/D3. Keep Omarchy's names**, Lumon, Vantablack and Starship included. No renames. John accepted the trademark-collision risk noted under Licensing item 6.
+- **D4.** The TUI's Roadster Dark keeps following the terminal's own palette (today's behaviour).
+- **D5.** Left out: each theme is one mode. No light/dark pairing.
+- **D6 (new). On Omarchy, follow Omarchy by default.** On a machine where Omarchy's active `colors.toml` exists, the default theme is `omarchy`. Elsewhere the default is `roadster`.
+- **D7 (new). Separate settings for the TUI and the desktop app.** Each client has its own theme and appearance, so the TUI can run, say, Tokyo Night while the desktop app follows Omarchy. See "Settings and config".
+- **Done first, before approval of the rest:** `themes-fixture-cleanup` (remove the Ristretto fixture, add `THIRD_PARTY_NOTICES.md`).
 
 ## Sources
 
