@@ -2406,7 +2406,9 @@ impl Run {
     /// and the footer's notice, and `docs-conflict` with its inspector;
     /// `docs-palette` with the palette finding
     /// documents; `docs-setup` for a project with no docs (its first run's
-    /// intro) and `docs-setup-choose` its question.
+    /// intro) and `docs-setup-choose` its question; `docs-headings` with a
+    /// document holding every heading level, and `docs-heading-menu` its
+    /// format toolbar's Heading menu open on a heading.
     /// `SHELBI_VISUAL_ONLY=docs` renders just these.
     fn docs(&mut self) {
         use crate::views::docs::fake::{ask_of, FakeHub};
@@ -2620,6 +2622,42 @@ impl Run {
             .unwrap();
         self.settle(handle);
         self.save(handle, "docs-setup-choose");
+
+        // Every heading level, each over a line of body text.
+        let h = hub(true);
+        h.lock().unwrap().entries.insert(
+            "Plans/heading-levels.md".into(),
+            (false, "Heading levels".into(), HEADING_LEVELS_DOC.into()),
+        );
+        let (handle, docs, _) = open_docs(self, &h);
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                docs.update(cx, |v, cx| v.reveal("Plans/heading-levels.md", window, cx))
+            })
+            .unwrap();
+        self.settle(handle);
+        self.save(handle, "docs-headings");
+        // The format toolbar over the Section heading, its Heading menu open.
+        let at = HEADING_LEVELS_DOC.find("## Section").expect("the section heading") + 3;
+        let (handle, docs, _) = open_docs(self, &h);
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                docs.update(cx, |v, cx| v.reveal("Plans/heading-levels.md", window, cx))
+            })
+            .unwrap();
+        self.settle(handle);
+        handle
+            .update(&mut self.cx, |_, window, cx| {
+                let editor = docs.read(cx).doc_editor().expect("the document is open");
+                editor.update(cx, |e, cx| {
+                    e.focus_at(false, window, cx);
+                    e.model.select(at, at + "Section".len());
+                    e.toggle_heading_menu(cx);
+                })
+            })
+            .unwrap();
+        self.settle(handle);
+        self.save(handle, "docs-heading-menu");
         self.cx.update(|cx| cx.remove_global::<DocsPorts>());
     }
 
@@ -6832,3 +6870,6 @@ impl Run {
 const CODE_BODY: &str = "Run the plugin's unit tests in CI:\n\n```yaml\nopencode-plugin:\n  runs-on: ubuntu-latest\n  \
 timeout-minutes: 10 # node is quick\n  steps:\n    - uses: actions/checkout@v4\n    - run: npm test\n      \
 working-directory: \"plugins/opencode\"\n```\n\nThen require the job on main.";
+
+/// `docs-headings`' document: every heading level, each over body text.
+const HEADING_LEVELS_DOC: &str = "# Heading levels\n\nEach level has its own size and weight, as ContextStore's editor sets them.\n\n## Section\n\nA section heading over a paragraph of body text.\n\n### Subsection\n\nBody text reads at the document's size, which the terminal font size sets.\n\n#### Detail\n\nA detail heading, a step above the body.\n\n##### Minor\n\nA minor heading, close to the body's size.\n\n###### Note\n\nThe smallest level, in the secondary text color.\n";

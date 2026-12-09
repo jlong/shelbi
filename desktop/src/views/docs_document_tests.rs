@@ -323,7 +323,8 @@ fn the_document_reads_at_the_terminal_font_size_and_follows_it(cx: &mut TestAppC
     t.set_terminal_size(28.0);
     assert_eq!(t.scale(), 2.0);
     let at_28 = t.body_height();
-    assert!(at_28 > at_18 * 1.4, "headings and body grow with it: {at_18} -> {at_28}");
+    // (Headings keep their sizes: `document_headings_keep_their_sizes_while_the_body_scales`.)
+    assert!(at_28 > at_18 * 1.2, "the body grows with it: {at_18} -> {at_28}");
 
     // ⌘0: back to the default, the UI's own base size.
     t.set_terminal_size(DEFAULT_FONT_SIZE);
@@ -388,4 +389,134 @@ fn the_main_area_is_the_terminals_surface_in_every_theme(cx: &mut TestAppContext
     let mut t = T::open(cx, FakeHub::sample());
     t.open_doc();
     assert!(t.drawn("docs-main"));
+}
+
+/// Every heading level, then body text.
+const LEVELS: &str = "# One\n\nBody.\n\n## Two\n\nBody.\n\n### Three\n\nBody.\n\n#### Four\n\nBody.\n\n##### Five\n\nBody.\n\n###### Six\n\nBody.\n";
+
+impl T {
+    /// Open `DOC` holding `text`.
+    fn open_doc_with(&mut self, text: &str) {
+        self.hub.lock().unwrap().entries.get_mut(DOC).unwrap().2 = text.to_string();
+        self.open_doc();
+        assert_eq!(self.text(), text);
+    }
+
+    fn editor(&mut self) -> gpui::Entity<crate::views::doc_editor::DocEditor> {
+        self.read(|v| v.doc_editor()).expect("the editor shows")
+    }
+
+    /// Each row's (top, line height) as painted.
+    fn rows(&mut self) -> Vec<(f32, f32)> {
+        self.frame();
+        let editor = self.editor();
+        editor.read_with(&self.cx, |e, _| (0..e.model.doc().rows.len()).map_while(|r| e.row_metrics(r)).collect())
+    }
+
+    /// Put the keys in the editor with all of its text selected.
+    fn select_all(&mut self) {
+        let editor = self.editor();
+        self.cx.update(|window, cx| {
+            editor.update(cx, |e, cx| {
+                e.focus_at(true, window, cx);
+                e.model.select_all();
+                cx.notify();
+            })
+        });
+        self.frame();
+    }
+
+    /// Click `selector` in a fresh frame (the toolbar and menu are drawn
+    /// deferred, by the editor's last paint).
+    fn click_drawn(&mut self, selector: &str) {
+        self.frame();
+        self.click(selector);
+        self.frame();
+    }
+
+    fn heading_menu_open(&mut self) -> bool {
+        let editor = self.editor();
+        editor.read_with(&self.cx, |e, _| e.heading_menu_open())
+    }
+}
+
+/// The document sets its six heading levels in ContextStore's sizes, each
+/// level's line apart from the next, and they stay put while the body size
+/// changes; the body's lines follow it. The opening heading has no room
+/// above it, and each heading more room above it than under it.
+#[gpui::test]
+fn document_headings_keep_their_sizes_while_the_body_scales(cx: &mut TestAppContext) {
+    use crate::theme::style::Headings;
+    let mut t = T::open(cx, FakeHub::sample());
+    t.set_terminal_size(14.0);
+    t.open_doc_with(LEVELS);
+    let editor = t.editor();
+    assert_eq!(editor.read_with(&t.cx, |e, _| e.headings()), Headings::Document);
+    let at_14 = t.rows();
+    // Rows: a heading, then its body, six times.
+    assert_eq!(at_14.len(), 12);
+    let heading_lines = |rows: &[(f32, f32)]| rows.iter().step_by(2).map(|r| r.1).collect::<Vec<_>>();
+    let want: Vec<f32> = (1..=6).map(|l| Headings::Document.style(l).line_height).collect();
+    assert_eq!(heading_lines(&at_14), want);
+    assert_eq!(at_14[0].0, 0.0, "the opening H1 has no room above it");
+    for i in (2..12).step_by(2) {
+        let (above, below) = (at_14[i].0 - (at_14[i - 1].0 + at_14[i - 1].1), at_14[i + 1].0 - (at_14[i].0 + at_14[i].1));
+        assert!(above > below, "h{}: {above} above, {below} under", i / 2 + 1);
+    }
+
+    t.set_terminal_size(20.0);
+    let at_20 = t.rows();
+    assert_eq!(heading_lines(&at_20), want, "headings keep their sizes");
+    assert!(at_20[1].1 > at_14[1].1, "the body grows: {} -> {}", at_14[1].1, at_20[1].1);
+}
+
+/// The toolbar's Heading control is a menu of Text and the six levels:
+/// picking one sets the caret's block to it, Text turns a heading back into
+/// a paragraph, and Esc closes the menu without leaving the editor.
+#[gpui::test]
+fn the_toolbars_heading_menu_sets_each_level_and_text(cx: &mut TestAppContext) {
+    let mut t = T::open(cx, FakeHub::sample());
+    t.open_doc_with("Some words\n");
+    for level in 1..=6usize {
+        t.select_all();
+        assert!(!t.heading_menu_open());
+        t.click_drawn("fmt-heading");
+        assert!(t.heading_menu_open(), "a click opens it");
+        assert!(t.cx.debug_bounds("fmt-heading-menu").is_some(), "the menu is drawn");
+        let pick: &'static str = ["", "fmt-heading-1", "fmt-heading-2", "fmt-heading-3", "fmt-heading-4", "fmt-heading-5", "fmt-heading-6"][level];
+        t.click_drawn(pick);
+        assert_eq!(t.text(), format!("{} Some words\n", "#".repeat(level)));
+        assert!(!t.heading_menu_open(), "a pick closes it");
+    }
+    t.select_all();
+    t.click_drawn("fmt-heading");
+    t.click_drawn("fmt-heading-text");
+    assert_eq!(t.text(), "Some words\n");
+
+    // Esc closes the menu, the keys staying in the editor.
+    t.select_all();
+    t.click_drawn("fmt-heading");
+    assert!(t.heading_menu_open());
+    let editor = t.editor();
+    let has_keys = |t: &mut T| t.cx.update(|window, cx| gpui::Focusable::focus_handle(editor.read(cx), cx).is_focused(window));
+    assert!(has_keys(&mut t), "the editor has the keys");
+    t.keys("escape");
+    assert!(!t.heading_menu_open());
+    t.frame();
+    assert!(t.cx.debug_bounds("fmt-heading-menu").is_none());
+    assert!(has_keys(&mut t), "Esc only closed the menu");
+}
+
+/// ⌥⌘1–6 set the six levels, ⌥⌘0 Text.
+#[gpui::test]
+fn alt_cmd_digits_set_every_heading_level(cx: &mut TestAppContext) {
+    let mut t = T::open(cx, FakeHub::sample());
+    t.open_doc_with("Some words\n");
+    t.type_at_end("");
+    for level in 1..=6usize {
+        t.keys(&format!("alt-cmd-{level}"));
+        assert_eq!(t.text(), format!("{} Some words\n", "#".repeat(level)), "⌥⌘{level}");
+    }
+    t.keys("alt-cmd-0");
+    assert_eq!(t.text(), "Some words\n");
 }

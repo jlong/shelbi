@@ -377,6 +377,24 @@ fn toks_to_line(toks: &[Tok]) -> Line<'static> {
 
 // ---- whole documents (the Documentation) ---------------------------------------------
 
+/// A document heading's style, level by level, each apart from the levels
+/// beside it (a terminal can't change the size, so the weight, the color
+/// and the slant tell them apart): H1 bold in the loud cyan (with a rule
+/// under it, [`render_document_figures`]), H2 the same without the rule, H3
+/// bold in the text's color, H4 bold italic, H5 bold and gray, H6 gray (the
+/// muted role, as the desktop's H6).
+fn heading_style(level: u8) -> Style {
+    let p = palette();
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    match level {
+        1 | 2 => bold.fg(p.ansi_cyan),
+        3 => bold,
+        4 => bold.add_modifier(Modifier::ITALIC),
+        5 => bold.fg(p.ansi_gray),
+        _ => Style::default().fg(p.ansi_gray),
+    }
+}
+
 /// Render a whole Markdown document (docs page) into pre-wrapped lines for
 /// a pane `width` cells wide: headings, lists and task lists, quotes, code
 /// blocks and rules as blocks, and inside them the inline styles. The rows
@@ -423,10 +441,7 @@ pub(crate) fn render_document_figures(
                 wrap_segments(segs(), width, "", "", Style::default(), &mut out)
             }
             RowKind::Heading(level) => {
-                let mut base = Style::default().add_modifier(Modifier::BOLD);
-                if *level <= 2 {
-                    base = base.fg(p.ansi_cyan);
-                }
+                let base = heading_style(*level);
                 let start = out.len();
                 wrap_segments(segs(), width, "", "", base, &mut out);
                 if *level == 1 {
@@ -965,6 +980,35 @@ mod tests {
         let rendered = render_document("Some **bold** text.", 30);
         let bold = rendered[0].spans.iter().find(|s| s.content == "bold").unwrap();
         assert!(bold.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    /// Each heading level draws in its own style, apart from the levels
+    /// beside it; only H1 has a rule under it, and no `#` shows.
+    #[test]
+    fn each_heading_level_draws_apart_from_its_neighbors() {
+        let src = "# One\n\n## Two\n\n### Three\n\n#### Four\n\n##### Five\n\n###### Six\n";
+        let lines = render_document(src, 30);
+        let names = ["One", "Two", "Three", "Four", "Five", "Six"];
+        let styles: Vec<Style> = names
+            .iter()
+            .map(|name| {
+                let line = lines.iter().find(|l| line_text(l) == *name).unwrap_or_else(|| panic!("{name} draws"));
+                let word = line.spans.iter().find(|s| s.content == *name).expect("the heading's word");
+                line.style.patch(word.style)
+            })
+            .collect();
+        for (i, s) in styles.iter().enumerate() {
+            assert_eq!(*s, heading_style(i as u8 + 1), "{}", names[i]);
+        }
+        // H1 and H2 share a style; the rule under H1 sets it apart.
+        assert_eq!(styles[0], styles[1]);
+        for i in 1..5 {
+            assert_ne!(styles[i], styles[i + 1], "{} and {} look alike", names[i], names[i + 1]);
+        }
+        let rules = lines.iter().filter(|l| line_text(l).starts_with('─')).count();
+        assert_eq!(rules, 1, "only H1 has a rule under it");
+        assert!(!lines.iter().any(|l| line_text(l).contains('#')));
+        assert!(!styles[5].add_modifier.contains(Modifier::BOLD), "H6 is muted, not bold");
     }
 
     #[test]

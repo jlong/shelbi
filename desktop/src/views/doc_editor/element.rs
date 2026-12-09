@@ -69,8 +69,11 @@ impl Element for DocElement {
         let e = self.editor.read(cx);
         let doc = e.model.doc().clone();
         let field = e.field;
-        let scale = e.scale;
-        let body_line_height = e.body_line_height;
+        let sizing = layout::Sizing {
+            scale: e.scale,
+            body_line_height: e.body_line_height,
+            headings: e.headings,
+        };
         let marked = e.model.marked();
         let theme = e.theme(cx);
         let scroll = e.table_scroll.clone();
@@ -90,7 +93,7 @@ impl Element for DocElement {
                 grid: &grid,
                 scroll: Some(&scroll),
             };
-            let l = layout::layout(&doc, field, width, marked.clone(), code, scale, body_line_height, &theme, window, cx);
+            let l = layout::layout(&doc, field, width, marked.clone(), code, sizing, &theme, window, cx);
             let h = l.height;
             *out.borrow_mut() = Some(Rc::new(l));
             size(width, h)

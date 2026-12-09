@@ -47,13 +47,14 @@ use crate::views::{external_edit, sidebar, tab_bar};
 use crate::assets::{heroicon, icons};
 use crate::elements::placed::placed;
 use crate::elements::terminal::settings::TerminalSettings;
-use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
+use crate::theme::style::{self, ButtonKind, ButtonSize, Headings, Type, Typography};
 use crate::theme::Theme;
 
 /// The document's body size: the terminal font size
 /// ([`TerminalSettings::font_size`]), so the Documentation reads at the size of the
-/// panes beside it. Headings and code scale from it
-/// ([`DocEditor::set_body_size`]); the toolbar and bars keep the UI's sizes.
+/// panes beside it. Code and the room between blocks scale from it
+/// ([`DocEditor::set_body_size`]); headings keep the document scale's sizes
+/// ([`Headings::Document`]), and the toolbar and bars the UI's.
 pub fn body_size(cx: &App) -> f32 {
     TerminalSettings::current(cx).font_size
 }
@@ -180,6 +181,7 @@ impl DocsView {
         editor.update(cx, |e, cx| {
             e.set_body_size(size, cx);
             e.set_body_line_height(BODY_LINE_HEIGHT, cx);
+            e.set_headings(Headings::Document, cx);
         });
         let sub = cx.subscribe_in(&editor, window, |this, _, ev: &DocEvent, window, cx| this.doc_event(ev, window, cx));
         self.pane = Some(DocPane {
@@ -421,7 +423,7 @@ impl DocsView {
 
     // --- test reads ----------------------------------------------------------
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "visual-check"))]
     pub fn doc_editor(&self) -> Option<Entity<DocEditor>> {
         self.pane.as_ref().map(|p| p.editor.clone())
     }

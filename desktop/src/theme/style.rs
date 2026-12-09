@@ -120,6 +120,90 @@ impl Type {
     }
 }
 
+/// Which heading scale a Markdown body sets its headings in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Headings {
+    /// A panel's body (the task pane): the UI's own sizes, H1 in
+    /// [`Type::Heading`] and H2 in [`Type::BaseSemibold`] (the Figma pane's
+    /// "Acceptance criteria"), each level below a small step lighter or
+    /// smaller.
+    #[default]
+    Compact,
+    /// A document (the Docs view, the Changelog): ContextStore's editor's
+    /// scale, 32 / 24 / 20 / 17 / 15 / 14.
+    Document,
+}
+
+/// How a heading of one level is set ([`Headings::style`]). Its sizes are
+/// points at the UI's size: a body size setting doesn't scale them.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeadingStyle {
+    pub size: f32,
+    /// On whole points.
+    pub line_height: f32,
+    pub weight: FontWeight,
+    /// In the secondary text color (`theme.muted`) rather than the loud
+    /// role.
+    pub secondary: bool,
+    /// For a document heading, the room it wants above itself after body
+    /// text, and under itself before body text (ContextStore's margins,
+    /// collapsed with its paragraphs'). `None` leaves the body's own gaps.
+    pub above: Option<f32>,
+    pub below: Option<f32>,
+}
+
+/// The room above a document heading right after a horizontal rule
+/// (ContextStore's `hr + h*`, 0.75rem).
+pub const HEADING_AFTER_RULE: f32 = 12.0;
+
+impl Headings {
+    /// The style of a heading of `level` (1-6; past 6 reads as 6).
+    pub fn style(self, level: u8) -> HeadingStyle {
+        match self {
+            Headings::Compact => {
+                let (ty, secondary) = match level {
+                    1 => (Type::Heading, false),
+                    2 => (Type::BaseSemibold, false),
+                    3 => (Type::BaseMedium, false),
+                    4 => (Type::SmallMedium, false),
+                    5 => (Type::XSmallSemibold, false),
+                    _ => (Type::XSmallSemibold, true),
+                };
+                HeadingStyle {
+                    size: ty.size(),
+                    line_height: ty.line_height(),
+                    weight: ty.weight(),
+                    secondary,
+                    above: None,
+                    below: None,
+                }
+            }
+            Headings::Document => {
+                // ContextStore's `editor.css`: font size, weight, line height
+                // (over the size), and the margins above and below in ems.
+                // Its paragraphs' 1.2em of its 16px body collapse with them.
+                let (size, weight, ratio, top, bottom): (f32, FontWeight, f32, f32, f32) = match level {
+                    1 => (32.0, FontWeight::BOLD, 1.2, 1.0, 0.75),
+                    2 => (24.0, FontWeight::SEMIBOLD, 1.3, 1.25, 1.0),
+                    3 => (20.0, FontWeight::SEMIBOLD, 1.4, 1.5, 1.0),
+                    4 => (17.0, FontWeight::SEMIBOLD, 1.4, 1.5, 1.0),
+                    5 => (15.0, FontWeight::SEMIBOLD, 1.5, 1.5, 1.0),
+                    _ => (14.0, FontWeight::SEMIBOLD, 1.5, 1.5, 1.0),
+                };
+                const PARAGRAPH: f32 = 16.0 * 1.2;
+                HeadingStyle {
+                    size,
+                    line_height: (size * ratio).round(),
+                    weight,
+                    secondary: level >= 6,
+                    above: Some((size * top).max(PARAGRAPH).round()),
+                    below: Some((size * bottom).max(PARAGRAPH).round()),
+                }
+            }
+        }
+    }
+}
+
 /// Set an element's text in a [`Type`]: Geist at the style's size, line
 /// height and weight.
 pub trait Typography: Styled + Sized {
@@ -1731,6 +1815,52 @@ mod tests {
                 assert!(rest != hover && hover != pressed && rest != pressed, "the states read apart");
             }
         }
+    }
+
+    /// Each document heading level is ContextStore's size and weight, and
+    /// reads apart from the levels beside it; only H6 is secondary.
+    #[test]
+    fn document_headings_take_contextstores_sizes_and_weights() {
+        let got: Vec<_> = (1..=6)
+            .map(|l| {
+                let h = Headings::Document.style(l);
+                (h.size, h.weight)
+            })
+            .collect();
+        let (bold, semi) = (FontWeight::BOLD, FontWeight::SEMIBOLD);
+        assert_eq!(
+            got,
+            [(32.0, bold), (24.0, semi), (20.0, semi), (17.0, semi), (15.0, semi), (14.0, semi)]
+        );
+        let lines: Vec<_> = (1..=6).map(|l| Headings::Document.style(l).line_height).collect();
+        assert_eq!(lines, [38.0, 31.0, 28.0, 24.0, 23.0, 21.0]);
+        for l in 1..=6 {
+            let h = Headings::Document.style(l);
+            assert_eq!(h.secondary, l == 6, "h{l}");
+            let (above, below) = (h.above.unwrap(), h.below.unwrap());
+            assert!(above >= below && below >= 19.0, "h{l}: {above} / {below}");
+        }
+        assert_eq!(Headings::Document.style(9), Headings::Document.style(6));
+    }
+
+    /// The task pane's compact headings keep H1 and H2 at the Figma pane's
+    /// styles, and step each level below so no two neighbors look alike.
+    #[test]
+    fn compact_headings_step_down_level_by_level() {
+        let h = |l| Headings::Compact.style(l);
+        assert_eq!((h(1).size, h(1).weight), (20.0, FontWeight::BOLD));
+        assert_eq!((h(2).size, h(2).weight), (14.0, FontWeight::SEMIBOLD));
+        for l in 1..6 {
+            let (a, b) = (h(l), h(l + 1));
+            assert!(
+                (a.size, a.weight.0, a.secondary) != (b.size, b.weight.0, b.secondary),
+                "h{l} and h{} look alike",
+                l + 1
+            );
+            assert!(a.size >= b.size, "h{l} is no smaller than h{}", l + 1);
+            assert_eq!((a.above, a.below), (None, None), "compact headings keep the body's gaps");
+        }
+        assert!(h(6).secondary && !h(5).secondary);
     }
 
     #[test]
