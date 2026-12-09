@@ -193,7 +193,8 @@ impl Element for DocElement {
                 window.paint_quad(fill(at(thumb), theme.divider_strong).corner_radii(px(1.5)));
             }
         }
-        if focused {
+        // A find's match shows while the find field has the keys.
+        if focused || editor.find.is_some() {
             for b in l.selection(&doc, sel.clone()) {
                 window.paint_quad(fill(at(b), theme.text_selection));
             }

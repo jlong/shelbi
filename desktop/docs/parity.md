@@ -91,6 +91,27 @@ paths on every `cargo test`.
 
 ## Platform differences (by design)
 
+- **The document editor's keys** (`docs-contextstore-shortcuts`): the desktop
+  edits a document in place (`views/doc_editor`, over
+  `shelbi_app::markdown_edit`) and takes ContextStore's typed triggers and
+  chords, so moving between the two needs nothing relearned. Typed at a
+  line's start: `#` to `######` and a space for Heading 1 to 6 (also at the
+  start of a heading's text, which takes that level), `> `, `- ` `+ ` `* `
+  `• `, `1. ` (any number), `[ ] ` `[x] ` `[] ` (in a bullet item too),
+  ```` ```lang ```` and a space or Return, `---` `*** ` `___ `, and `|3x4| `
+  for a table; inline, closed `*` `_` `**` `__` `` ` `` `~` `~~` and image
+  Markdown. Each is two undo steps: ⌘Z takes back the conversion and leaves
+  the characters as typed (`markdown_edit::rules`). Chords: ⌘B ⌘I ⌘E, ⌥⌘X
+  (and ⇧⌘X), ⌘K, ⌘F (a find field: Return / ⇧Return step through the
+  matches, Esc closes), ⌥⌘0 to ⌥⌘6, ⇧⌘B, ⌥⌘C, ⌥⌘7 / ⌥⌘8 (and ⇧⌘7/8/9),
+  ⇧Return, Tab / ⌘] and ⇧Tab / ⌘[ (list nesting, or the next and previous
+  table cell), Return or ⌘Return in a table to leave it, Backspace at a
+  heading's start one level down, ⌘Z ⇧⌘Z ⌘Y. On Linux ⌘ is plain Ctrl in
+  each (Ctrl+B, Ctrl+Alt+X, Ctrl+Shift+7, Ctrl+Y), as in GTK's text fields.
+  While the editor has the keys it keeps ⌘K (the palette's elsewhere), ⌘I
+  (Issues) and ⌘F (the tree's filter); on Linux, Ctrl+Shift+7 to 9 (the
+  tab chords there) too. The TUI has no in-place editor: `e` hands the document to
+  `$EDITOR`, whose keys apply there.
 - **Orchestrator onboarding** (`orch-onboarding`): the same three steps,
   copy and saves in both clients (`shelbi_app::onboarding`). Default model
   ends with "Custom model…" (`shelbi_app::harness_picker::CUSTOM_MODEL`) in

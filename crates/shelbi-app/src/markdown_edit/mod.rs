@@ -26,6 +26,7 @@ pub mod code;
 pub mod editor;
 mod history;
 pub mod inline;
+mod rules;
 pub mod table;
 
 pub use blocks::{Align, Chunk, Doc, Gap, Item, Marker, Row, RowKind, TablePart, TableRow};

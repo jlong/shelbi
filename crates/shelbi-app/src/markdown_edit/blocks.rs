@@ -416,6 +416,20 @@ fn atx(line: &str) -> Option<(u8, usize)> {
     Some((n as u8, bytes + n + spaces))
 }
 
+/// A line holding only a block marker, nothing after it (not even a
+/// space): `#` to `######`, `-`, `+`, `*`, `1.`, `1)` or `>`.
+fn bare_marker(line: &str) -> bool {
+    let (cols, bytes) = indent(line);
+    let rest = &line[bytes..];
+    if cols > 3 || rest.is_empty() {
+        return false;
+    }
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    (rest.len() <= 6 && rest.bytes().all(|b| b == b'#'))
+        || matches!(rest, "-" | "+" | "*" | ">")
+        || ((1..=9).contains(&digits) && rest.len() == digits + 1 && rest.ends_with(['.', ')']))
+}
+
 fn is_rule(line: &str) -> bool {
     let (cols, bytes) = indent(line);
     if cols > 3 {
@@ -748,7 +762,11 @@ fn build(src: &str) -> Vec<Row> {
             list.clear();
             continue;
         }
-        if let Some((level, content)) = atx(line) {
+        // A block marker alone (`##`, `-`, `1.`, `>`) starting a block is
+        // text until a space follows it: what's being typed, as
+        // ContextStore's editor shows it, not an empty block.
+        let literal = !joinable && bare_marker(line);
+        if let Some((level, content)) = atx(line).filter(|_| !literal) {
             entries.push(row(RowKind::Heading(level), 0, whole(content)));
             list.clear();
             continue;
@@ -766,7 +784,7 @@ fn build(src: &str) -> Vec<Row> {
             entries.push(row(RowKind::Rule, 0, whole(line.len())));
             continue;
         }
-        if let Some(item) = list_item(line) {
+        if let Some(item) = list_item(line).filter(|_| !literal) {
             while list.last().is_some_and(|&c| c > item.indent_cols) {
                 list.pop();
             }
@@ -782,7 +800,7 @@ fn build(src: &str) -> Vec<Row> {
             entries.push(row(kind, level, whole(item.content)));
             continue;
         }
-        if let Some(content) = quote(line) {
+        if let Some(content) = quote(line).filter(|_| !literal) {
             match last_row(&mut entries) {
                 Some(b) if b.kind == RowKind::Quote && !line[content..].trim().is_empty() => {
                     b.parts.push(whole(content));

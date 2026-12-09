@@ -527,3 +527,323 @@ fn alt_cmd_digits_set_every_heading_level(cx: &mut TestAppContext) {
         assert_eq!(t.text(), want, "{label} ({shown})");
     }
 }
+
+
+// ---- ContextStore's triggers and chords (`docs-contextstore-shortcuts`) ----
+
+impl T {
+    /// Open `DOC` afresh holding `text` (another document first, so it
+    /// reads again).
+    fn fresh(&mut self, text: &str) {
+        self.update(|v, window, cx| v.open_doc("README.md", window, cx));
+        self.asked();
+        self.open_doc_with(text);
+    }
+
+    /// Put the keys in the editor with the caret at the start (`end`: the
+    /// end) of its text.
+    fn caret_at(&mut self, end: bool) {
+        let editor = self.editor();
+        self.cx.update(|window, cx| editor.update(cx, |e, cx| e.focus_at(end, window, cx)));
+        self.frame();
+    }
+
+    /// `chord`, written as the app binds it (`alt-super-x` for ⌥⌘X), typed
+    /// as this platform's keystroke: ⌘ on macOS, plain Ctrl on Linux
+    /// (Ctrl+Alt+X), as the editor reads a text chord there.
+    fn chord(&mut self, chord: &str) {
+        self.keys(&crate::keys::test_keys::text_spec(chord));
+    }
+
+    /// Type `text` a key at a time: letters, digits, `#` and the space as
+    /// keystrokes, the rest (`[`, `` ` ``, `•`, ...) as the input method
+    /// sends them.
+    fn type_keys(&mut self, text: &str) {
+        for c in text.chars() {
+            match c {
+                ' ' => self.keys("space"),
+                c if c.is_ascii_alphanumeric() || c == '#' => self.keys(&c.to_string()),
+                c => {
+                    self.cx.simulate_input(&c.to_string());
+                    self.cx.run_until_parked();
+                }
+            }
+        }
+    }
+
+    fn shown_rows(&mut self) -> Vec<String> {
+        let editor = self.editor();
+        editor.read_with(&self.cx, |e, _| e.model.doc().rows.iter().map(|r| r.display.clone()).collect())
+    }
+
+    /// The selection's text as it shows (its hidden syntax left out).
+    fn picked(&mut self) -> String {
+        let editor = self.editor();
+        editor.read_with(&self.cx, |e, _| e.model.text()[e.model.selection()].trim_start_matches('*').to_string())
+    }
+
+    fn find_status(&mut self) -> Option<String> {
+        let editor = self.editor();
+        editor.read_with(&self.cx, |e, _| e.find_status())
+    }
+}
+
+/// `#` to `######` and a space make Heading 1 to 6, by the count: on a new
+/// line, at the start of a line of text, and at the start of the document's
+/// `# Title` (which takes the new level).
+#[gpui::test]
+fn typed_hashes_make_that_level_of_heading(cx: &mut TestAppContext) {
+    let mut t = T::open(cx, FakeHub::sample());
+    for n in 1..=6usize {
+        let h = "#".repeat(n);
+        t.fresh("# Title\n");
+        t.caret_at(true);
+        t.keys("enter");
+        t.type_keys(&format!("{h} Hi"));
+        assert_eq!(t.text(), format!("# Title\n\n{h} Hi\n"), "a new line, {n}");
+        assert_eq!(t.shown_rows(), ["Title", "Hi"]);
+
+        t.fresh("Some words\n");
+        t.caret_at(false);
+        t.type_keys(&format!("{h} "));
+        assert_eq!(t.text(), format!("{h} Some words\n"), "before text, {n}");
+
+        t.fresh("# Title\n");
+        t.caret_at(false);
+        t.type_keys(&format!("{h} "));
+        assert_eq!(t.text(), format!("{h} Title\n"), "the title line, {n}");
+    }
+    // A new document's title emptied, then a heading typed over it.
+    t.fresh("# Title\n");
+    t.select_all();
+    t.keys("backspace");
+    t.type_keys("## Plan");
+    assert_eq!(t.text(), "## Plan\n");
+}
+
+/// Every typed trigger in ContextStore's table, typed on a new line, writes
+/// the Markdown it stands for.
+#[gpui::test]
+fn every_typed_trigger_converts_as_it_is_typed(cx: &mut TestAppContext) {
+    let mut t = T::open(cx, FakeHub::sample());
+    let cases: &[(&str, &str)] = &[
+        ("> q", "> q"),
+        ("- a", "- a"),
+        ("+ a", "+ a"),
+        ("* a", "* a"),
+        ("• a", "- a"),
+        ("1. a", "1. a"),
+        ("7. a", "7. a"),
+        ("[ ] a", "- [ ] a"),
+        ("[x] a", "- [x] a"),
+        ("[] a", "- [ ] a"),
+        ("- [] a", "- [ ] a"),
+        ("```rust x", "```rust\nx\n```"),
+        ("---x", "---\n\nx"),
+        ("___ x", "___\n\nx"),
+        ("*** x", "***\n\nx"),
+        ("|2x3| x", "| x |  |\n| --- | --- |\n|  |  |\n|  |  |"),
+        ("*it* z", "*it* z"),
+        ("_it_ z", "_it_ z"),
+        ("**bo** z", "**bo** z"),
+        ("__bo__ z", "__bo__ z"),
+        ("`co` z", "`co` z"),
+        ("~st~ z", "~st~ z"),
+        ("~~st~~ z", "~~st~~ z"),
+        ("![alt](a.png)", "![alt](a.png)"),
+    ];
+    for (typed, want) in cases {
+        t.fresh("Intro\n");
+        t.caret_at(true);
+        t.keys("enter");
+        t.type_keys(typed);
+        let text = t.text();
+        let body = text.strip_prefix("Intro\n\n").expect("the intro stays").trim_end_matches('\n');
+        assert_eq!(body, *want, "typed {typed:?}");
+    }
+    // The rows read formatted: a heading, a task, a rule and a table.
+    t.fresh("Intro\n");
+    t.caret_at(true);
+    t.keys("enter");
+    t.type_keys("[ ] todo");
+    let editor = t.editor();
+    let task = editor.read_with(&t.cx, |e, _| e.model.doc().rows[1].task());
+    assert_eq!(task, Some(false));
+    // ```` ``` ```` and Return make the block too.
+    t.fresh("Intro\n");
+    t.caret_at(true);
+    t.keys("enter");
+    t.type_keys("```py");
+    t.keys("enter");
+    t.type_keys("x");
+    assert_eq!(t.text(), "Intro\n\n```py\nx\n```\n");
+}
+
+/// ⌘Z takes back a trigger's conversion in one step and leaves what was
+/// typed; ⇧⌘Z and ⌘Y put it back.
+#[gpui::test]
+fn undo_takes_back_a_trigger_leaving_the_typed_characters(cx: &mut TestAppContext) {
+    let mut t = T::open(cx, FakeHub::sample());
+    t.fresh("Intro\n");
+    t.caret_at(true);
+    t.keys("enter");
+    t.type_keys("## ");
+    assert_eq!(t.text(), "Intro\n\n## \n");
+    t.chord("super-z");
+    assert_eq!(t.shown_rows(), ["Intro", "## "], "the hashes read as typed");
+    t.chord("shift-super-z");
+    assert_eq!(t.text(), "Intro\n\n## \n");
+    t.chord("super-z");
+    t.chord("super-y");
+    assert_eq!(t.text(), "Intro\n\n## \n", "⌘Y redoes");
+    t.fresh("Intro\n");
+    t.caret_at(true);
+    t.keys("enter");
+    t.type_keys("[ ] ");
+    assert_eq!(t.text(), "Intro\n\n- [ ] \n");
+    t.chord("super-z");
+    assert_eq!(t.shown_rows(), ["Intro", "[ ] "], "the box reads as typed");
+}
+
+/// ContextStore's chords, and Shelbi's own ones kept beside them, each typed
+/// as this platform's keystroke (Ctrl for ⌘ on Linux).
+#[gpui::test]
+fn every_chord_formats_the_selection(cx: &mut TestAppContext) {
+    let mut t = T::open(cx, FakeHub::sample());
+    let cases: &[(&str, &str)] = &[
+        ("super-b", "**Some words**\n"),
+        ("super-i", "*Some words*\n"),
+        ("super-e", "`Some words`\n"),
+        ("alt-super-x", "~~Some words~~\n"),
+        ("shift-super-x", "~~Some words~~\n"),
+        ("shift-super-b", "> Some words\n"),
+        ("alt-super-c", "```\nSome words\n```\n"),
+        ("alt-super-7", "1. Some words\n"),
+        ("alt-super-8", "- Some words\n"),
+        ("shift-super-7", "1. Some words\n"),
+        ("shift-super-8", "- Some words\n"),
+        ("shift-super-9", "- [ ] Some words\n"),
+        ("alt-super-3", "### Some words\n"),
+    ];
+    for (chord, want) in cases {
+        t.fresh("Some words\n");
+        t.select_all();
+        t.chord(chord);
+        assert_eq!(t.text(), *want, "{chord}");
+    }
+    // ⌥⌘0 makes text of a heading.
+    t.fresh("## Some words\n");
+    t.select_all();
+    t.chord("alt-super-0");
+    assert_eq!(t.text(), "Some words\n");
+    // ⌘K opens the link prompt.
+    t.fresh("Some words\n");
+    t.select_all();
+    t.chord("super-k");
+    t.frame();
+    assert!(t.cx.debug_bounds("doc-link-prompt").is_some());
+    // ⇧Return breaks the line inside the block.
+    t.fresh("Some words\n");
+    t.caret_at(true);
+    t.keys("shift-enter");
+    t.type_keys("x");
+    assert_eq!(t.text(), "Some words\\\nx\n");
+}
+
+/// Tab and ⌘] nest a list item, ⇧Tab and ⌘[ bring it back; in a table they
+/// step through the cells, and Return or ⌘Return leaves the table.
+#[gpui::test]
+fn tab_and_brackets_nest_items_and_step_through_cells(cx: &mut TestAppContext) {
+    let mut t = T::open(cx, FakeHub::sample());
+    for (inn, out) in [("tab", "shift-tab"), ("super-]", "super-[")] {
+        t.fresh("- a\n- b\n");
+        t.caret_at(true);
+        t.chord(inn);
+        assert_eq!(t.text(), "- a\n  - b\n", "{inn}");
+        t.chord(out);
+        assert_eq!(t.text(), "- a\n- b\n", "{out}");
+    }
+    const TABLE: &str = "| a | b |\n| - | - |\n| c | d |\n";
+    for (next, prev) in [("tab", "shift-tab"), ("super-]", "super-[")] {
+        t.fresh(TABLE);
+        t.caret_at(false);
+        t.chord(next);
+        assert_eq!(t.picked(), "b", "{next}");
+        t.chord(next);
+        assert_eq!(t.picked(), "c");
+        t.chord(prev);
+        assert_eq!(t.picked(), "b", "{prev}");
+        assert_eq!(t.text(), TABLE, "moving changes nothing");
+    }
+    for leave in ["enter", "super-enter"] {
+        t.fresh(TABLE);
+        t.caret_at(false);
+        t.chord(leave);
+        t.type_keys("after");
+        assert_eq!(t.text(), format!("{TABLE}\nafter\n"), "{leave}");
+    }
+}
+
+/// Return in a list makes the next item, in a task list the next task, and
+/// on an empty item ends the list; Backspace at a list's first item lifts
+/// it out.
+#[gpui::test]
+fn return_and_backspace_in_lists(cx: &mut TestAppContext) {
+    let mut t = T::open(cx, FakeHub::sample());
+    t.fresh("- [ ] one\n");
+    t.caret_at(true);
+    t.keys("enter");
+    t.type_keys("two");
+    assert_eq!(t.text(), "- [ ] one\n- [ ] two\n");
+    t.keys("enter");
+    t.keys("enter");
+    t.type_keys("out");
+    assert_eq!(t.shown_rows(), ["one", "two", "out"]);
+    assert!(t.text().ends_with("\n\nout\n"), "{:?}", t.text());
+    t.fresh("- a\n- b\n");
+    t.caret_at(false);
+    t.keys("backspace");
+    assert_eq!(t.text(), "a\n\n- b\n");
+}
+
+/// Backspace at the start of a heading steps it down a level, and an H1
+/// becomes text.
+#[gpui::test]
+fn backspace_steps_a_heading_down(cx: &mut TestAppContext) {
+    let mut t = T::open(cx, FakeHub::sample());
+    t.fresh("### Head\n");
+    t.caret_at(false);
+    for want in ["## Head\n", "# Head\n", "Head\n"] {
+        t.keys("backspace");
+        assert_eq!(t.text(), want);
+    }
+}
+
+/// ⌘F opens a find field: the matches step by Return and ⇧Return, each
+/// selected in the text, and Esc hands the keys back with it selected.
+#[gpui::test]
+fn cmd_f_finds_in_the_document(cx: &mut TestAppContext) {
+    let mut t = T::open(cx, FakeHub::sample());
+    t.fresh("One plan, two **Plans**, no PLAN.\n");
+    t.caret_at(false);
+    t.chord("super-f");
+    t.frame();
+    assert!(t.cx.debug_bounds("doc-find").is_some(), "the find field shows");
+    t.cx.simulate_input("plan");
+    t.cx.run_until_parked();
+    assert_eq!(t.find_status().as_deref(), Some("1 of 3"));
+    assert_eq!(t.picked(), "plan");
+    t.keys("enter");
+    assert_eq!((t.find_status().unwrap(), t.picked()), ("2 of 3".to_string(), "Plan".to_string()));
+    t.keys("enter");
+    assert_eq!(t.picked(), "PLAN");
+    t.keys("shift-enter");
+    assert_eq!(t.picked(), "Plan");
+    t.keys("escape");
+    assert_eq!(t.find_status(), None, "Esc closes it");
+    let editor = t.editor();
+    let has_keys = t.cx.update(|window, cx| gpui::Focusable::focus_handle(editor.read(cx), cx).is_focused(window));
+    assert!(has_keys, "the keys are back in the text");
+    assert_eq!(t.picked(), "Plan");
+    assert_eq!(t.text(), "One plan, two **Plans**, no PLAN.\n", "finding changes nothing");
+}
