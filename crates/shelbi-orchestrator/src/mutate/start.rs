@@ -247,6 +247,9 @@ pub(crate) fn start(
                 task_body: &body_owned,
                 agent: Some(agent_owned.as_str()),
                 launch_override: launch_owned.as_ref(),
+                // `issue start`: a new session, even for an issue bounced
+                // back to this same workspace.
+                fresh_dispatch: true,
             });
             let _ = tx.send(result);
         });

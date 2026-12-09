@@ -372,8 +372,23 @@ fn worker_project(developer: Option<&str>) {
         let dir = shelbi_state::agents_dir(PROJECT).unwrap().join("developer");
         fs::write(dir.join("agent.yaml"), manifest).unwrap();
     }
+    // The relaunch paths read the issue's workflow from disk.
+    let workflows = shelbi_state::workflows_dir(PROJECT).unwrap();
+    fs::create_dir_all(&workflows).unwrap();
+    fs::write(workflows.join("default.yaml"), DEFAULT_WORKFLOW).unwrap();
     put_issue("fix-login", "alpha");
 }
+
+const DEFAULT_WORKFLOW: &str = "\
+name: default
+statuses:
+  - { id: backlog,     owner: user }
+  - { id: todo,        owner: agent, agent: orchestrator }
+  - { id: in-progress, owner: agent, agent: developer }
+  - { id: review,      owner: user }
+  - { id: done,        owner: user }
+  - { id: canceled,    owner: user }
+";
 
 /// Seeds the local board directly. `#[cfg(test)]` is redundant here (this
 /// whole file is the `switch::tests` module) but tells the board-seam gate,
@@ -527,18 +542,176 @@ fn the_override_ends_with_the_issue() {
     worker_project(None);
     let ops = Worker::new(&[], &[true]);
     run_worker(&ops, RunnerKind::Codex, None, SwitchScope::Session).0.unwrap();
+    assert_eq!(launches_on("alpha", "fix-login"), RunnerKind::Codex, "the switched session");
+    assert_eq!(launches_on("alpha", "next-issue"), RunnerKind::Claude, "the next issue starts on the Developer default");
+
+    // The next issue's dispatch onto alpha removes it.
+    put_issue("next-issue", "alpha");
+    standing_down(|| crate::load::load_task_by_id(PROJECT, "next-issue"));
+    assert!(alpha_override().is_none());
+}
+
+// --- "This session" ends with the session (`session-override-ends-on-bounce`).
+// Each launch below runs while the project is quitting: it settles the
+// override, then stands down at its cancellation check before it touches a
+// worktree or a session.
+
+/// `fix-login`'s Developer session on alpha switched to Codex, "This session".
+fn switch_alpha_for_this_session() {
+    let ops = Worker::new(&[], &[true]);
+    run_worker(&ops, RunnerKind::Codex, None, SwitchScope::Session).0.unwrap();
+    assert_eq!(launches_on("alpha", "fix-login"), RunnerKind::Codex);
+}
+
+fn alpha_override() -> Option<shelbi_state::session_runner::WorkspaceSessionRunner> {
+    shelbi_state::session_runner::read_workspace_session_runner(PROJECT, "alpha")
+}
+
+/// The runner the Developer's session on `workspace` working `task` launches on.
+fn launches_on(workspace: &str, task: &str) -> RunnerKind {
+    let project = shelbi_state::load_project(PROJECT).unwrap();
+    let ws = project.workspace(workspace).unwrap();
+    let launch = crate::workspace::resolve_session_launch(&project, ws, Some("developer"), task, None).unwrap();
+    RunnerKind::detect(&launch.runner)
+}
+
+/// Run `launch` while the project quits, so it goes no further than its
+/// cancellation check, and check it got that far.
+fn standing_down<T, E: std::fmt::Display>(launch: impl FnOnce() -> std::result::Result<T, E>) {
+    let quit = crate::cancel::begin_quit(PROJECT);
+    let result = launch();
+    drop(quit);
+    match result {
+        Ok(_) => panic!("the launch got past its cancellation check"),
+        Err(e) => {
+            let e = e.to_string();
+            assert!(e.contains("was cancelled before spawning"), "stood down for another reason: {e}");
+        }
+    }
+}
+
+/// Move `id` to `column`, assigned to `workspace`.
+fn put_issue_at(id: &str, workspace: &str, column: shelbi_core::Column) {
+    put_issue(id, workspace);
+    let store = shelbi_state::issue_store_for(PROJECT).unwrap();
+    store.move_status(id, &column, "test").unwrap();
+}
+
+#[test]
+fn an_issue_bounced_back_to_its_workspace_starts_on_the_agent_default() {
+    let _home = crate::test_lock::isolated_home();
+    worker_project(None);
+    switch_alpha_for_this_session();
+
+    // fix-login goes to review, is bounced back to todo, and is dispatched
+    // onto alpha again: a new session, though the same issue and workspace.
+    put_issue_at("fix-login", "alpha", shelbi_core::Column::review());
+    put_issue_at("fix-login", "alpha", shelbi_core::Column::in_progress());
+    standing_down(|| crate::load::load_task_by_id(PROJECT, "fix-login"));
+    assert!(alpha_override().is_none(), "the override file is gone");
+    assert_eq!(launches_on("alpha", "fix-login"), RunnerKind::Claude);
+
+    // `issue start` launches the same way.
+    switch_alpha_for_this_session();
+    let project = shelbi_state::load_project(PROJECT).unwrap();
+    standing_down(|| {
+        crate::workspace::start_workspace_on_task(crate::workspace::StartSpec {
+            project: &project,
+            workspace: project.workspace("alpha").unwrap(),
+            task_id: "fix-login",
+            branch: "shelbi/fix-login",
+            task_body: "",
+            agent: Some("developer"),
+            launch_override: None,
+            fresh_dispatch: true,
+        })
+    });
+    assert!(alpha_override().is_none());
+}
+
+#[test]
+fn an_issue_bounced_onto_another_workspace_starts_on_the_agent_default() {
+    let _home = crate::test_lock::isolated_home();
+    worker_project(None);
+    switch_alpha_for_this_session();
+    let project = shelbi_state::load_project(PROJECT).unwrap();
+    let mut beta = project.workspace("alpha").unwrap().clone();
+    beta.name = "beta".into();
+    standing_down(|| {
+        crate::workspace::start_workspace_on_task(crate::workspace::StartSpec {
+            project: &project,
+            workspace: &beta,
+            task_id: "fix-login",
+            branch: "shelbi/fix-login",
+            task_body: "",
+            agent: Some("developer"),
+            launch_override: None,
+            fresh_dispatch: true,
+        })
+    });
+    let launch = crate::workspace::resolve_session_launch(&project, &beta, Some("developer"), "fix-login", None).unwrap();
+    assert_eq!(RunnerKind::detect(&launch.runner), RunnerKind::Claude, "beta's session starts on the default");
+}
+
+#[test]
+fn a_crash_relaunch_keeps_the_override() {
+    let _home = crate::test_lock::isolated_home();
+    worker_project(None);
+    switch_alpha_for_this_session();
     let project = shelbi_state::load_project(PROJECT).unwrap();
     let alpha = project.workspace("alpha").unwrap();
-    let on = |task: &str| {
-        let launch = crate::workspace::resolve_session_launch(&project, alpha, Some("developer"), task, None).unwrap();
-        RunnerKind::detect(&launch.runner)
-    };
-    assert_eq!(on("fix-login"), RunnerKind::Codex, "the switched session");
-    assert_eq!(on("next-issue"), RunnerKind::Claude, "the next issue starts on the Developer default");
+    standing_down(|| match crate::poller::redispatch_workspace(&project, alpha, "fix-login") {
+        Ok(crate::poller::Redispatch::Superseded(why)) => panic!("not relaunched: {why}"),
+        other => other.map(|_| ()),
+    });
+    assert!(alpha_override().is_some());
+    assert_eq!(launches_on("alpha", "fix-login"), RunnerKind::Codex);
+}
 
-    // The next dispatch removes it.
-    shelbi_state::session_runner::clear_stale_workspace_session_runner(PROJECT, "alpha", "next-issue");
-    assert!(shelbi_state::session_runner::read_workspace_session_runner(PROJECT, "alpha").is_none());
+#[test]
+fn a_resume_and_the_switch_relaunch_keep_the_override() {
+    let _home = crate::test_lock::isolated_home();
+    worker_project(None);
+    switch_alpha_for_this_session();
+    let project = shelbi_state::load_project(PROJECT).unwrap();
+    let alpha = project.workspace("alpha").unwrap();
+
+    // The stranded slot's resume after quit and reopen (`issue resume` makes
+    // the same launch).
+    standing_down(|| crate::poller::resume_dev_workspace(&project, alpha, "fix-login"));
+    assert!(alpha_override().is_some(), "resume");
+
+    // The switch's own relaunch onto the new runner.
+    let w = worker_session(&project, "alpha").unwrap();
+    standing_down(|| relaunch_worker(PROJECT, &w, false));
+    assert!(alpha_override().is_some(), "switch relaunch");
+    assert_eq!(launches_on("alpha", "fix-login"), RunnerKind::Codex);
+}
+
+#[test]
+fn a_review_slot_keeps_its_override_until_a_fresh_load() {
+    use shelbi_state::session_runner::{read_workspace_session_runner, write_workspace_session_runner, WorkspaceSessionRunner};
+    let _home = crate::test_lock::isolated_home();
+    worker_project(None);
+    put_issue_at("fix-login", "review-1", shelbi_core::Column::review());
+    let over = WorkspaceSessionRunner {
+        task: "fix-login".into(),
+        agent: shelbi_state::REVIEW_AGENT.into(),
+        runner: RunnerKind::Codex,
+        model: None,
+    };
+    write_workspace_session_runner(PROJECT, "review-1", &over).unwrap();
+
+    // A re-load onto the slot the issue owns is its session coming back (a
+    // stranded slot's resume, the switch's relaunch).
+    standing_down(|| crate::load::load_review_task(PROJECT, "fix-login", "review-1"));
+    assert_eq!(read_workspace_session_runner(PROJECT, "review-1"), Some(over));
+
+    // Rejected and re-dispatched to alpha, then back in review: its next
+    // load onto review-1 is a new session.
+    put_issue_at("fix-login", "alpha", shelbi_core::Column::review());
+    standing_down(|| crate::load::load_review_task(PROJECT, "fix-login", "review-1"));
+    assert!(read_workspace_session_runner(PROJECT, "review-1").is_none());
 }
 
 #[test]

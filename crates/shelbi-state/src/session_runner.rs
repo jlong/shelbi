@@ -9,10 +9,13 @@
 //! - A worker's override lives at
 //!   `~/.shelbi/projects/<project>/workspaces/<ws>/session-runner.json` and
 //!   names the issue and agent it was made for. A launch reads it only for
-//!   that same issue and agent ([`workspace_session_runner_for`]), so it ends
-//!   with the session: a new issue dispatched to the workspace starts on the
-//!   agent's default, and that dispatch removes it
-//!   ([`clear_stale_workspace_session_runner`]).
+//!   that same issue and agent ([`workspace_session_runner_for`]), and it
+//!   ends with the session ([`end_stale_workspace_session_runner`]): every
+//!   fresh dispatch onto the workspace removes it, even one of the same
+//!   issue (an issue bounced back from review and re-dispatched gets a new
+//!   session, on the agent's default). Only the same session coming back
+//!   keeps it: the supervisor's crash relaunch, the switch's own relaunch
+//!   onto the new runner, and the resume of a slot stranded by a quit.
 //! - The orchestrator's lives at
 //!   `~/.shelbi/projects/<project>/orchestrator-session-runner.json`. Its
 //!   launch paths read the project through [`load_orchestrator_project`],
@@ -209,11 +212,15 @@ pub fn clear_workspace_session_runner(project: &str, workspace: &str) -> Result<
     remove(&workspace_session_runner_path(project, workspace)?)
 }
 
-/// A dispatch of `task` onto `workspace`: an override made for another issue
-/// ended with that issue's session, so remove it. One for this same issue is
-/// kept (a relaunch of the session it was made for). Best-effort.
-pub fn clear_stale_workspace_session_runner(project: &str, workspace: &str, task: &str) {
-    if read_workspace_session_runner(project, workspace).is_some_and(|o| o.task != task) {
+/// A launch of `task` onto `workspace`: remove the override when the
+/// session it was made for has ended. A `fresh_dispatch` starts a new
+/// session, so any override ends, even one made for this same issue (a
+/// bounced issue's re-dispatch). A relaunch of the same session (a crash
+/// restart, a switch's relaunch, a stranded slot's resume) keeps one made
+/// for this issue; one made for another issue is stale either way.
+/// Best-effort.
+pub fn end_stale_workspace_session_runner(project: &str, workspace: &str, task: &str, fresh_dispatch: bool) {
+    if fresh_dispatch || read_workspace_session_runner(project, workspace).is_some_and(|o| o.task != task) {
         if let Err(error) = clear_workspace_session_runner(project, workspace) {
             tracing::warn!(project, workspace, %error, "couldn't remove an ended session's runner override");
         }
@@ -427,11 +434,36 @@ mod tests {
         assert_eq!(workspace_session_runner_for(PROJECT, "alpha", "next", "developer"), None, "another issue");
         assert_eq!(SessionRunners::read(PROJECT).workspaces.get("alpha"), Some(&over));
 
-        // The same issue relaunching keeps it; the next issue removes it.
-        clear_stale_workspace_session_runner(PROJECT, "alpha", "fix-login");
-        assert!(read_workspace_session_runner(PROJECT, "alpha").is_some());
-        clear_stale_workspace_session_runner(PROJECT, "alpha", "next");
-        assert!(read_workspace_session_runner(PROJECT, "alpha").is_none());
+    }
+
+    #[test]
+    fn a_worker_override_ends_with_its_session() {
+        let _home = setup();
+        let over = WorkspaceSessionRunner {
+            task: "fix-login".into(),
+            agent: "developer".into(),
+            runner: RunnerKind::Codex,
+            model: None,
+        };
+        let kept = |task: &str, fresh: bool| {
+            write_workspace_session_runner(PROJECT, "alpha", &over).unwrap();
+            end_stale_workspace_session_runner(PROJECT, "alpha", task, fresh);
+            read_workspace_session_runner(PROJECT, "alpha").is_some()
+        };
+        // The same session coming back (crash relaunch, switch, resume).
+        assert!(kept("fix-login", false), "a relaunch of its own session keeps it");
+        // A fresh dispatch is a new session, even for the same issue (a bounce).
+        assert!(!kept("fix-login", true), "the same issue re-dispatched starts fresh");
+        assert!(!kept("next", true), "the next issue removes it");
+        assert!(!kept("next", false), "another issue's override is stale either way");
+
+        // A file that no longer parses goes on a fresh dispatch too.
+        let path = workspace_session_runner_path(PROJECT, "alpha").unwrap();
+        fs::write(&path, b"not json").unwrap();
+        end_stale_workspace_session_runner(PROJECT, "alpha", "fix-login", false);
+        assert!(path.exists(), "a relaunch leaves what it can't read");
+        end_stale_workspace_session_runner(PROJECT, "alpha", "fix-login", true);
+        assert!(!path.exists());
     }
 
     #[test]

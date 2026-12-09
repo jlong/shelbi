@@ -589,6 +589,8 @@ fn relaunch_worker(project_name: &str, w: &WorkerSession, continue_conversation:
             task_body: &tf.body,
             agent: Some(&w.agent),
             launch_override: tf.task.launch.as_ref(),
+            // The switched session itself, now on its new runner.
+            fresh_dispatch: false,
         },
         continue_conversation,
     )

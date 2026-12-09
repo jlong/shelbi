@@ -5477,7 +5477,7 @@ fn resume_stood_down_workspace(
 
 /// What [`redispatch_workspace`] did.
 #[derive(Debug, PartialEq, Eq)]
-enum Redispatch {
+pub(crate) enum Redispatch {
     Relaunched,
     /// The task no longer belongs on this slot; nothing was launched. Carries
     /// the `reason=` token for the stand-down line.
@@ -5511,7 +5511,7 @@ fn redispatch_superseded(
 /// kill-then-respawns the pane and re-pastes the prompt), so a supervised
 /// restart is byte-for-byte the same as a fresh `task start` minus the board
 /// move — the card is already in its active status and stays there.
-fn redispatch_workspace(
+pub(crate) fn redispatch_workspace(
     project: &Project,
     workspace: &shelbi_core::WorkspaceSpec,
     task_id: &str,
@@ -5540,6 +5540,8 @@ fn redispatch_workspace(
             task_body: &tf.body,
             agent: Some(&agent),
             launch_override: tf.task.launch.as_ref(),
+            // A crash relaunch: the same session coming back.
+            fresh_dispatch: false,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -6671,7 +6673,7 @@ fn maybe_resume_stranded_dev_slots(
 /// context-clearing [`start_workspace_on_task`], so a claude worker comes back
 /// with `--continue`. The card is already `in_progress` and assigned to the
 /// slot, so no board move is made here.
-fn resume_dev_workspace(
+pub(crate) fn resume_dev_workspace(
     project: &Project,
     workspace: &shelbi_core::WorkspaceSpec,
     task_id: &str,
@@ -6692,6 +6694,8 @@ fn resume_dev_workspace(
             task_body: &tf.body,
             agent: Some(&agent),
             launch_override: tf.task.launch.as_ref(),
+            // The stranded session coming back after a quit.
+            fresh_dispatch: false,
         },
     )
     .map_err(|e| e.to_string())?;
