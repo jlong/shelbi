@@ -15,6 +15,7 @@
 #   icons/hicolor/<n>x<n>/apps/dev.shelbi.Desktop.png   (16 to 512)
 #   LICENSE
 #   README.md
+#   THIRD_PARTY_NOTICES.md
 #
 # In GitHub Actions it also writes `archive`, `sha256` and `version` to
 # $GITHUB_OUTPUT.
@@ -30,7 +31,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --out) out="$2"; shift 2 ;;
     --binary) binary="$2"; shift 2 ;;
-    -h|--help) sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "error: unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -62,6 +63,7 @@ for size in 16 24 32 48 64 128 256 512; do
 done
 install -Dm644 "$root/LICENSE" "$stage/LICENSE"
 install -Dm644 "$root/README.md" "$stage/README.md"
+install -Dm644 "$root/THIRD_PARTY_NOTICES.md" "$stage/THIRD_PARTY_NOTICES.md"
 
 # The binary must start and be the one this version describes. Its first line
 # is the app's version; the CLI check after it (and the exit status) depend on
@@ -79,7 +81,7 @@ fi
 archive="$out/shelbi-desktop_Linux_x86_64.tar.gz"
 # Sorted names and a root owner, flat like the CLI archive (no ./ prefix).
 tar --sort=name --owner=0 --group=0 --numeric-owner -C "$stage" -czf "$archive" \
-  shelbi-desktop dev.shelbi.Desktop.desktop icons LICENSE README.md
+  shelbi-desktop dev.shelbi.Desktop.desktop icons LICENSE README.md THIRD_PARTY_NOTICES.md
 (cd "$out" && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256")
 sha256="$(awk '{print $1}' "$archive.sha256")"
 

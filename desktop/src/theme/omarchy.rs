@@ -637,8 +637,12 @@ mod tests {
     use super::*;
     use crate::theme::palette::{AA, NON_TEXT};
 
-    /// The `colors.toml` of every theme Omarchy ships
-    /// (`/usr/share/omarchy/themes/*/colors.toml`, Omarchy 3.x, MIT).
+    /// The `colors.toml` of Omarchy's themes
+    /// (`/usr/share/omarchy/themes/*/colors.toml`, MIT; credited in
+    /// `THIRD_PARTY_NOTICES.md`), except Ristretto: its colors are Monokai
+    /// Pro's Ristretto filter, which Monokai Pro's license doesn't let us
+    /// redistribute, even as a fixture. A user whose own Omarchy theme is
+    /// Ristretto still gets it: [`follow`] reads their local file.
     /// `osaka-jade` ships no `colors.toml`, so Omarchy itself has no colors
     /// for it and the app keeps its own palette there.
     pub const SHIPPED: &[(&str, &str)] = &[
@@ -658,7 +662,6 @@ mod tests {
         ("miasma", include_str!("omarchy_themes/miasma.toml")),
         ("nord", include_str!("omarchy_themes/nord.toml")),
         ("retro-82", include_str!("omarchy_themes/retro-82.toml")),
-        ("ristretto", include_str!("omarchy_themes/ristretto.toml")),
         ("rose-pine", include_str!("omarchy_themes/rose-pine.toml")),
         ("solitude", include_str!("omarchy_themes/solitude.toml")),
         ("starship", include_str!("omarchy_themes/starship.toml")),
@@ -666,6 +669,25 @@ mod tests {
         ("vantablack", include_str!("omarchy_themes/vantablack.toml")),
         ("white", include_str!("omarchy_themes/white.toml")),
     ];
+
+    /// Ristretto (Monokai Pro's palette) can't ship, not even as a test
+    /// fixture: no file in `omarchy_themes/` is named for it or carries its
+    /// background.
+    #[test]
+    fn no_fixture_is_ristretto() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/theme/omarchy_themes");
+        let mut fixtures = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().to_lowercase();
+            assert!(!name.starts_with("ristretto"), "{} is Monokai Pro's palette", path.display());
+            let colors = OmarchyColors::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_ne!(colors.background, Rgb::hex(0x2c2525), "{} has Ristretto's background", path.display());
+            fixtures += 1;
+        }
+        assert_eq!(fixtures, SHIPPED.len(), "every fixture is in SHIPPED");
+        assert_eq!(SHIPPED.len(), 22);
+    }
 
     fn colors(name: &str) -> OmarchyColors {
         let text = SHIPPED.iter().find(|(n, _)| *n == name).unwrap().1;
