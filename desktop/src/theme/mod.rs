@@ -436,7 +436,8 @@ pub enum TerminalSurface {
     Terminal,
     /// The main area's `canvas` at the theme's contrast: the pane reads as
     /// part of the surface it shares with the views beside it (the
-    /// Orchestrator pane next to the Issues board).
+    /// Orchestrator pane next to the Issues board), and every terminal in the
+    /// main area matches it (a workspace's agent and shell).
     Canvas,
 }
 
