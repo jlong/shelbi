@@ -3,10 +3,26 @@
 //! palette-only now) and draws the shared [`ChangelogModel`].
 //!
 //! Entries run one after another, newest first, in a centered reading
-//! column, with a timeline down its left: a rule the length of the list, a
-//! `●` tick on each entry's title row, and a `◆` marker where each of the
-//! project's releases fell (its `releases:` tag glob), labeled with the
-//! release and its date ([`ChangelogModel::timeline`]). Each entry is
+//! column. Wherever one of the project's releases (its `releases:` tag glob)
+//! falls between entries, a version header: a rule, then the release's name
+//! on a cyan-tinted tag with its point to the left (`◀ v0.16.0 `) and its
+//! date spelled out, muted (several in one gap stack under one rule; one
+//! newer than every entry heads the list, one older than them all shows
+//! nothing). The rows are [`ChangelogModel::rows`], so row `k` is the
+//! strip's slot `k`.
+//!
+//! Down the page's left edge, the timeline strip ([`strip`]): a minimap of
+//! every match (not only the shown pages), a tick a row, a release's in cyan
+//! with its name beside it, the entry at the top of the view's loud. It
+//! slides with the reader so its last tick reaches the bottom as the last
+//! entry's top comes into view; under the pointer the ticks grow toward it,
+//! a label names the nearest entry, a click brings a tick's entry (or a
+//! release's header) to the top of the view, loading pages as it must, and
+//! the wheel over its column scrolls the strip. The strip takes the left
+//! margin, moving the column over only as much as it must; under
+//! [`strip::MIN_WIDTH`] columns it hides and the headers stay.
+//!
+//! Each entry is
 //! the title in bold with the date at the right, a rule, the
 //! description through the TUI's markdown renderer
 //! ([`crate::markdown::render_note`], each image as an `[image: alt]`
@@ -19,12 +35,15 @@
 //!
 //! Keys: `j` / `k` and the arrows scroll, Page Up / Page Down (Space,
 //! Ctrl+D / Ctrl+U) by the page, `n` / `p` (or `]` / `[`) jump to the
-//! next or previous entry, `g` / `G` (Home / End) to the newest or oldest.
+//! next or previous entry (never a header alone: an entry comes in with the
+//! headers over it, [`entry_starts`]), `g` / `G` (Home / End) to the newest
+//! or oldest.
 //! Tab / Shift+Tab step through the attachments and links, Enter opens the
 //! focused one
 //! or, with none, folds or unfolds the entry. `/` searches as you type;
 //! Enter keeps the query, Esc clears it. The wheel scrolls, a click on a
-//! title folds its entry, a click on a chip follows it. Older entries load
+//! title folds its entry, a click on a chip follows it, and the strip's
+//! column takes its own clicks and wheel. Older entries load
 //! as the reader nears the end ([`ChangelogModel::load_more`]).
 //!
 //! The focused entry's title and the focused link wear the half-block
@@ -44,8 +63,8 @@ use ratatui::{
     text::{Line, Span},
 };
 use shelbi_app::changelog::{
-    release_caption, ChangelogAttachment, ChangelogData, ChangelogEntryView, ChangelogLink,
-    ChangelogModel, LinkKind, LinkTarget, TimelineEntry,
+    entry_slot, entry_starts, release_date, strip_target, ChangelogAttachment, ChangelogData,
+    ChangelogEntryView, ChangelogLink, ChangelogModel, LinkKind, LinkTarget, StripSlot,
 };
 use unicode_width::UnicodeWidthStr;
 
@@ -73,16 +92,15 @@ const ENTRY_GAP: usize = 1;
 const MAX_MEASURE: u16 = 100;
 /// The search box's widest.
 const SEARCH_MAX: u16 = 34;
-/// Columns the timeline takes left of the reading column: the release
-/// line's lead-in, the rule, and a blank before the title pills (which
-/// reach one column left of the text).
-const GUTTER: u16 = 4;
-/// Where the timeline's rule sits, in columns left of the reading column.
-const RULE_INSET: u16 = 3;
-/// The timeline's rule, an entry's tick on it, and a release's marker.
-const RULE: &str = "│";
-const TICK: &str = "●";
-const RELEASE: &str = "◆";
+/// A version header's tag: its point, left of the release's name on the
+/// tag's tint.
+const TAG_POINT: &str = "◀";
+/// Columns between a version tag and its date.
+const TAG_DATE_GAP: u16 = 2;
+/// A row's height in lines, for the strip's progress, where its page
+/// isn't laid out and none of its kind is yet.
+const ENTRY_LINES_GUESS: f32 = 8.0;
+const VERSION_LINES_GUESS: f32 = 4.0;
 /// Rows the header takes: the search box's two caps around the title row.
 const HEADER_ROWS: u16 = 3;
 /// The key hints along the bottom show from this height up.
@@ -177,9 +195,6 @@ struct Chip {
 /// One entry laid out: where its rows land in the document.
 #[derive(Debug, Clone)]
 struct EntryRows {
-    /// The release markers over the entry, newest first: each one's
-    /// document line and caption (`v0.14.0 · Nov 19`).
-    releases: Vec<(usize, String)>,
     /// The gap row over the title (the pill's top bleed).
     top: usize,
     /// The description, wrapped to the measure; empty when folded.
@@ -206,12 +221,46 @@ impl EntryRows {
     }
 }
 
+/// A version header laid out: where a release falls between entries.
+#[derive(Debug, Clone)]
+struct VersionRows {
+    /// Its rule's document line; none on a header stacked under another
+    /// (several releases in one gap share the first one's rule).
+    rule: Option<usize>,
+    /// The tag's line: the release's name, then its date.
+    tag: usize,
+    /// The release's name and its day spelled out (`November 10, 2026`).
+    label: String,
+    date: String,
+}
+
+/// Where one of the list's rows ([`ChangelogModel::rows`]: an entry or a
+/// version header, row `k` being the strip's slot `k`) lands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RowSpan {
+    /// Its first line: a header's rule (or its tag, stacked), an entry's
+    /// top bleed row.
+    top: usize,
+    /// One past its last line.
+    end: usize,
+}
+
 /// The shown entries laid out for one measure.
 #[derive(Debug, Clone, Default)]
 struct Doc {
     width: u16,
     generation: u64,
+    /// Each row's lines, by row (the strip's slot).
+    rows: Vec<RowSpan>,
+    /// The shown entries, by their position among the matches.
     entries: Vec<EntryRows>,
+    /// The version headers, top to bottom.
+    versions: Vec<VersionRows>,
+    /// Where each entry's run starts (the first version header over it,
+    /// else its top): `n` / `p` bring an entry in with its headers.
+    starts: Vec<usize>,
+    /// Each entry's row.
+    entry_rows: Vec<usize>,
     /// The "Loading older entries…" row, when more are past the shown pages.
     more: Option<usize>,
     /// Why the releases couldn't be read, on the document's first line.
@@ -221,7 +270,7 @@ struct Doc {
 
 impl Doc {
     fn build(
-        timeline: &[TimelineEntry<'_>],
+        slots: &[StripSlot<'_>],
         releases_error: Option<&str>,
         collapsed: &HashSet<String>,
         has_more: bool,
@@ -231,23 +280,43 @@ impl Doc {
     ) -> Doc {
         // The releases' error, and a blank under it.
         let mut y = if releases_error.is_some() { 2 } else { 0 };
-        let mut rows = Vec::with_capacity(timeline.len());
-        for t in timeline {
-            let e = t.entry;
-            // Blank rows between one entry's end and the next's bleed row.
-            if !rows.is_empty() {
+        let mut rows = Vec::with_capacity(slots.len());
+        let mut spans = Vec::with_capacity(slots.len());
+        let mut versions = Vec::new();
+        for (k, slot) in slots.iter().enumerate() {
+            let after_entry = k > 0 && matches!(slots[k - 1], StripSlot::Entry { .. });
+            let e = match slot {
+                StripSlot::Release(release) => {
+                    // A gap after an entry, then the rule and a blank; a
+                    // header stacked under another goes on the next line.
+                    if after_entry {
+                        y += ENTRY_GAP;
+                    }
+                    let top = y;
+                    let stacked = k > 0 && matches!(slots[k - 1], StripSlot::Release(_));
+                    let rule = if stacked {
+                        None
+                    } else {
+                        y += 2;
+                        Some(top)
+                    };
+                    versions.push(VersionRows {
+                        rule,
+                        tag: y,
+                        label: release.label.clone(),
+                        date: release_date(release),
+                    });
+                    y += 1;
+                    spans.push(RowSpan { top, end: y });
+                    continue;
+                }
+                StripSlot::Entry { entry, .. } => *entry,
+            };
+            // Blank rows between one entry's end and the next's bleed row
+            // (under a version header, its tag's own blank line is enough).
+            if after_entry {
                 y += ENTRY_GAP;
             }
-            // Each release over the entry: its marker, then a blank.
-            let releases = t
-                .releases
-                .iter()
-                .map(|r| {
-                    let line = y;
-                    y += 2;
-                    (line, release_caption(r))
-                })
-                .collect();
             let top = y;
             let folded = collapsed.contains(&e.id);
             let mut body = Vec::new();
@@ -291,8 +360,8 @@ impl Doc {
                     y += 1;
                 }
             }
+            spans.push(RowSpan { top, end: y });
             rows.push(EntryRows {
-                releases,
                 top,
                 body,
                 figures,
@@ -309,10 +378,16 @@ impl Doc {
             y += 1;
             y - 1
         });
+        let starts = entry_starts(slots).into_iter().map(|k| spans[k].top).collect();
+        let entry_rows = (0..slots.len()).filter(|&k| matches!(slots[k], StripSlot::Entry { .. })).collect();
         Doc {
             width,
             generation,
+            rows: spans,
             entries: rows,
+            versions,
+            starts,
+            entry_rows,
             more,
             releases_error: releases_error.map(str::to_string),
             height: y,
@@ -320,10 +395,22 @@ impl Doc {
     }
 
     /// The entry whose rows hold document line `line` (or the last one
-    /// starting at or before it).
+    /// starting at or before it; the first, above them all, as under a
+    /// version header heading the list).
     fn entry_at(&self, line: usize) -> Option<usize> {
-        let ix = self.entries.partition_point(|e| e.top <= line);
-        ix.checked_sub(1)
+        if self.entries.is_empty() {
+            return None;
+        }
+        Some(self.entries.partition_point(|e| e.top <= line).saturating_sub(1))
+    }
+
+    /// The row holding document line `line` (or the last one starting at
+    /// or before it; the first above them all).
+    fn row_at(&self, line: usize) -> Option<usize> {
+        if self.rows.is_empty() {
+            return None;
+        }
+        Some(self.rows.partition_point(|r| r.top <= line).saturating_sub(1))
     }
 }
 
@@ -410,18 +497,28 @@ struct Plan {
     search: Option<Rect>,
     viewport: Rect,
     hints: Option<Rect>,
+    /// The timeline strip's column, at the page's left edge beside the
+    /// viewport: none on a screen under [`strip::MIN_WIDTH`].
+    strip: Option<Rect>,
 }
 
-fn plan(area: Rect) -> Plan {
+/// The page's plan for `area`, with a timeline strip `strip_w` wide when
+/// the screen has room for one.
+fn plan(area: Rect, strip_w: u16) -> Plan {
     let mut measure = area.width.saturating_sub(4).min(MAX_MEASURE);
     let mut x = area.x + (area.width - measure) / 2;
-    // The timeline hangs in the left margin; a screen too narrow for it
-    // there moves the column over and narrows it.
-    let margin = x - area.x;
-    if margin < GUTTER && measure > GUTTER * 4 {
-        let short = GUTTER - margin;
-        x += short;
-        measure -= short;
+    // The strip takes the left margin first; where the margin is narrower
+    // than the strip, the column moves over (and narrows) only as much as
+    // it must. The pills reach one column left of the text.
+    let strip_w = (area.width >= strip::MIN_WIDTH).then_some(strip_w);
+    if let Some(w) = strip_w {
+        let need = w + 1;
+        let margin = x - area.x;
+        if margin < need {
+            let short = (need - margin).min(measure.saturating_sub(1));
+            x += short;
+            measure -= short;
+        }
     }
     let column = Rect {
         x,
@@ -450,12 +547,19 @@ fn plan(area: Rect) -> Plan {
         width: search_w,
         height: 3,
     });
+    let strip = strip_w.map(|w| Rect {
+        x: area.x,
+        y: viewport.y,
+        width: w,
+        height: viewport.height,
+    });
     Plan {
         column,
         title_y: area.y + 1.min(area.height.saturating_sub(1)),
         search,
         viewport,
         hints,
+        strip,
     }
 }
 
@@ -485,6 +589,13 @@ pub struct ChangelogPage {
     graphics: Option<Graphics>,
     /// Where the last frame drew pictures, for the shell to put them up.
     placements: Vec<Placement>,
+    /// The timeline strip's state under the pointer.
+    strip: strip::Strip,
+    /// Where the strip last drew (none while it's hidden).
+    strip_frame: Option<strip::Frame>,
+    /// The row a strip click brought up, the current one until the reader
+    /// moves on (the end of the list can't scroll a late row to the top).
+    picked: Option<usize>,
 }
 
 impl Default for ChangelogPage {
@@ -509,6 +620,9 @@ impl ChangelogPage {
             reveal: None,
             graphics: None,
             placements: Vec::new(),
+            strip: strip::Strip::default(),
+            strip_frame: None,
+            picked: None,
         }
     }
 
@@ -600,6 +714,7 @@ impl ChangelogPage {
             .then(|| self.anchor())
             .flatten();
         self.model.set_data(data);
+        self.picked = None;
         self.relayout_now();
         if let Some((id, offset)) = anchor {
             if let Some(ix) = self.position_of(&id) {
@@ -618,6 +733,7 @@ impl ChangelogPage {
         }
         self.model.set_query(query);
         self.scroll = 0;
+        self.picked = None;
         self.selected = None;
         self.link = None;
         self.relayout_now();
@@ -629,7 +745,7 @@ impl ChangelogPage {
     fn anchor(&self) -> Option<(String, usize)> {
         let ix = self.doc.entry_at(self.scroll)?;
         let id = self.shown().get(ix)?.id.clone();
-        Some((id, self.scroll - self.doc.entries[ix].top))
+        Some((id, self.scroll.checked_sub(self.doc.entries[ix].top)?))
     }
 
     fn shown(&self) -> Vec<&ChangelogEntryView> {
@@ -672,9 +788,113 @@ impl ChangelogPage {
         }
     }
 
+    /// The page's plan for `area`, the strip as wide as its release names
+    /// need.
+    fn plan(&self, area: Rect) -> Plan {
+        let releases = self.model.data().map_or(&[][..], |d| &d.releases[..]);
+        plan(area, strip::width(releases))
+    }
+
+    /// The row at the top of the view: the one a strip click brought up,
+    /// else the one the screen starts in.
+    fn top_row(&self) -> Option<usize> {
+        self.picked
+            .filter(|&k| k < self.doc.rows.len())
+            .or_else(|| self.doc.row_at(self.scroll))
+    }
+
+    /// The reader's progress through every match
+    /// ([`shelbi_app::changelog::strip_progress`]), in rows (one per strip
+    /// slot): the view's top, against where it is when the last entry's
+    /// top reaches the bottom, walked through the rows' laid-out heights
+    /// and, past the shown pages, the average of their kind's.
+    fn strip_progress(&self, slots: &[StripSlot<'_>]) -> f32 {
+        let rows = &self.doc.rows;
+        let Some(k) = self.doc.row_at(self.scroll) else {
+            return 0.0;
+        };
+        let laid = |j: usize| {
+            let next = rows.get(j + 1).map_or(self.doc.height, |r| r.top);
+            next.saturating_sub(rows[j].top) as f32
+        };
+        let is_version = |j: usize| matches!(slots.get(j), Some(StripSlot::Release(_)));
+        let average = |version: bool, guess: f32| {
+            let (sum, n) = (0..rows.len())
+                .filter(|&j| is_version(j) == version)
+                .fold((0.0, 0usize), |(sum, n), j| (sum + laid(j), n + 1));
+            if n == 0 {
+                guess
+            } else {
+                sum / n as f32
+            }
+        };
+        let (entry_avg, version_avg) = (average(false, ENTRY_LINES_GUESS), average(true, VERSION_LINES_GUESS));
+        let height = |j: usize| {
+            if j < rows.len() {
+                laid(j)
+            } else if is_version(j) {
+                version_avg
+            } else {
+                entry_avg
+            }
+        };
+        let into = self.scroll.saturating_sub(rows[k].top) as f32 / height(k).max(1.0);
+        let top = k as f32 + into.min(1.0);
+        // The last entry's top comes into view on the bottom row: the view's
+        // top a row less than its height above it.
+        let bottom = self.viewport_height().saturating_sub(1) as f32;
+        let end = shelbi_app::changelog::strip_end(slots.len(), bottom, height);
+        shelbi_app::changelog::strip_progress(top, end)
+    }
+
+    /// Strip slot `k` was clicked: its row to the top of the view (an
+    /// entry's, or a release's version header), loading the pages it needs
+    /// (and those under it, so it can reach the top), its entry focused and
+    /// its tick the current one.
+    fn pick(&mut self, k: usize) {
+        if k >= self.model.strip().len() {
+            return;
+        }
+        // The row's page, then the pages under it until it can reach the
+        // top (a page loading after the jump never moves it: pages append).
+        let mut grew = false;
+        while self.model.rows().len() <= k && self.model.has_more() {
+            self.model.load_more();
+            grew = true;
+        }
+        if grew {
+            self.relayout_now();
+        }
+        let screen = self.viewport_height();
+        while self.model.has_more()
+            && self.doc.rows.get(k).is_some_and(|r| self.doc.height.saturating_sub(r.top) < screen)
+        {
+            self.model.load_more();
+            self.relayout_now();
+        }
+        let Some(row) = self.doc.rows.get(k).copied() else {
+            return;
+        };
+        self.searching = false;
+        self.scroll = row.top.min(self.max_scroll());
+        if let Some(ix) = strip_target(&self.model.rows(), k) {
+            self.select(ix);
+        }
+        self.link = None;
+        self.picked = Some(k);
+    }
+
+    /// The pointer left the page (into the sidebar, or the page is
+    /// covered): the strip's magnifier and label go, and it follows the
+    /// reader again.
+    pub fn pointer_left(&mut self) {
+        self.strip.point(None, None);
+        self.hover = None;
+    }
+
     fn relayout_now(&mut self) {
         self.generation += 1;
-        self.relayout(plan(self.last_area).column.width);
+        self.relayout(self.plan(self.last_area).column.width);
     }
 
     /// Lay the shown entries out for `width`, unless they already are.
@@ -682,9 +902,9 @@ impl ChangelogPage {
         if self.doc.width == width && self.doc.generation == self.generation {
             return;
         }
-        let timeline = self.model.timeline();
+        let rows = self.model.rows();
         self.doc = Doc::build(
-            &timeline,
+            &rows,
             self.model.releases_error(),
             &self.collapsed,
             self.model.has_more(),
@@ -695,7 +915,7 @@ impl ChangelogPage {
     }
 
     fn viewport_height(&self) -> usize {
-        (plan(self.last_area).viewport.height as usize).max(1)
+        (self.plan(self.last_area).viewport.height as usize).max(1)
     }
 
     fn max_scroll(&self) -> usize {
@@ -705,6 +925,7 @@ impl ChangelogPage {
     /// Scroll by `delta` lines; the focus follows when its entry leaves the
     /// screen.
     fn scroll_by(&mut self, delta: isize) {
+        self.picked = None;
         self.scroll = self.scroll.saturating_add_signed(delta).min(self.max_scroll());
         self.load_ahead();
         let (top, bottom) = (self.scroll, self.scroll + self.viewport_height());
@@ -737,12 +958,16 @@ impl ChangelogPage {
         }
     }
 
-    /// Focus entry `ix` and bring its title to the top of the screen.
+    /// Focus entry `ix` and bring it to the top of the screen, with the
+    /// version headers over it.
     fn jump_to(&mut self, ix: usize) {
-        let Some(e) = self.doc.entries.get(ix) else {
+        let Some(&start) = self.doc.starts.get(ix) else {
             return;
         };
-        self.scroll = e.top.min(self.max_scroll());
+        self.scroll = start.min(self.max_scroll());
+        // Near the end the list can't bring it to the top: its tick is the
+        // current one all the same.
+        self.picked = (self.scroll < start).then(|| self.doc.entry_rows.get(ix).copied()).flatten();
         self.select(ix);
         self.link = None;
         self.load_ahead();
@@ -852,6 +1077,7 @@ impl ChangelogPage {
         if !self.collapsed.remove(&id) {
             self.collapsed.insert(id);
         }
+        self.picked = None;
         self.select(ix);
         self.link = None;
         self.relayout_now();
@@ -966,6 +1192,32 @@ impl ChangelogPage {
     /// A mouse event over `area` (the main area).
     pub fn handle_mouse(&mut self, m: MouseEvent, area: Rect) -> Step {
         self.last_area = area;
+        // The strip follows the pointer over the page's body (the rows
+        // under the header, all the way across); its column takes clicks
+        // and the wheel before the entries.
+        let vp = self.plan(area).viewport;
+        let on_body = m.column >= area.x && m.column < area.right() && m.row >= vp.y && m.row < vp.bottom();
+        let frame = self.strip_frame;
+        self.strip.point(on_body.then_some((m.column, m.row)), frame.as_ref());
+        if let Some(frame) = frame.filter(|f| f.over(m.column, m.row)) {
+            match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    if let Some(k) = frame.slot_on(m.row) {
+                        self.pick(k);
+                    }
+                    return Step::Stay;
+                }
+                MouseEventKind::ScrollUp => {
+                    self.strip.wheel(-strip::WHEEL_ROWS, &frame);
+                    return Step::Stay;
+                }
+                MouseEventKind::ScrollDown => {
+                    self.strip.wheel(strip::WHEEL_ROWS, &frame);
+                    return Step::Stay;
+                }
+                _ => {}
+            }
+        }
         let hit = self.hit(m.column, m.row);
         match m.kind {
             MouseEventKind::Moved | MouseEventKind::Drag(_) => {
@@ -1005,7 +1257,7 @@ impl ChangelogPage {
     }
 
     fn hit(&self, col: u16, row: u16) -> Option<Hit> {
-        let plan = plan(self.last_area);
+        let plan = self.plan(self.last_area);
         let inside = |r: Rect| col >= r.x && col < r.right() && row >= r.y && row < r.bottom();
         if let Some(search) = plan.search.filter(|s| inside(*s)) {
             if !self.model.query().is_empty() && col == clear_x(search) && row == search.y + 1 {
@@ -1046,7 +1298,7 @@ impl ChangelogPage {
         if area.width < 8 || area.height < 4 {
             return None;
         }
-        let plan = plan(area);
+        let plan = self.plan(area);
         self.relayout(plan.column.width);
         self.apply_reveal();
         self.load_ahead();
@@ -1064,12 +1316,36 @@ impl ChangelogPage {
         if vp.height == 0 {
             return cursor;
         }
+        self.strip_frame = None;
         if let Some(notice) = self.notice() {
             render_notice(buf, vp, &notice);
             return cursor;
         }
         self.placements = self.render_doc(buf, vp);
+        if let Some(rect) = plan.strip {
+            self.render_strip(buf, rect, Rect { x: area.x, width: area.width, ..vp });
+        }
         cursor
+    }
+
+    /// The timeline strip in its column (see [`strip`]), slid to follow
+    /// the reader unless the pointer holds it, and the label naming the
+    /// entry nearest the pointer over the page's `body`.
+    fn render_strip(&mut self, buf: &mut Buffer, rect: Rect, body: Rect) {
+        let slots = self.model.strip();
+        let (len, room) = (slots.len(), rect.height as usize);
+        let progress = self.strip_progress(&slots);
+        // Whole rows, down: the last tick reaches the bottom only once the
+        // progress is all the way.
+        let follow = (shelbi_app::changelog::strip_offset(len as f32, room as f32, progress) + 1e-3).floor() as usize;
+        let offset = self.strip.offset(follow, len.saturating_sub(room));
+        let frame = strip::Frame { rect, len, offset };
+        // The current tick: the entry at the top of the view, or the one
+        // the version header there heads.
+        let current = self.top_row().and_then(|k| entry_slot(&slots, k));
+        self.strip.draw(buf, &frame, &slots, current);
+        self.strip.draw_label(buf, &frame, &slots, body);
+        self.strip_frame = Some(frame);
     }
 
     /// The page's message in place of entries, if it has one.
@@ -1181,7 +1457,9 @@ impl ChangelogPage {
             let room = vp.width as usize;
             buf.set_stringn(vp.x, y, truncate_right(&text, room), room, Style::default().fg(palette().yellow));
         }
-        self.render_timeline(buf, vp, &screen);
+        for v in &self.doc.versions {
+            self.render_version(buf, v, vp, &screen);
+        }
         for (ix, rows) in self.doc.entries.iter().enumerate() {
             if rows.end <= top || rows.top >= bottom {
                 continue;
@@ -1231,56 +1509,28 @@ impl ChangelogPage {
         placements
     }
 
-    /// The timeline down the reading column's left: the rule the length of
-    /// the list, a tick on each entry's title row (brighter on the focused
-    /// entry's), and each release's marker line, `─◆─ v0.14.0 · Nov 19 ───`.
-    /// A screen too narrow for the gutter keeps the release lines alone.
-    fn render_timeline(&self, buf: &mut Buffer, vp: Rect, screen: &dyn Fn(usize) -> Option<u16>) {
-        let gutter = vp.x >= self.last_area.x + GUTTER;
-        let rule_x = vp.x.saturating_sub(RULE_INSET);
-        let quiet = Style::default().fg(palette().divider);
-        let accent = Style::default().fg(palette().cyan);
-        let (Some(first), Some(last)) = (self.doc.entries.first(), self.doc.entries.last()) else {
+    /// A version header: a rule across the column (a header stacked under
+    /// another shares its), then the release's name on a cyan-tinted tag
+    /// with its point to the left, and its date spelled out, muted.
+    fn render_version(&self, buf: &mut Buffer, v: &VersionRows, vp: Rect, screen: &dyn Fn(usize) -> Option<u16>) {
+        if let Some(y) = v.rule.and_then(screen) {
+            buf.set_string(vp.x, y, "─".repeat(vp.width as usize), Style::default().fg(palette().divider));
+        }
+        let Some(y) = screen(v.tag) else {
             return;
         };
-        if gutter {
-            let start = first.releases.first().map_or(first.top, |(line, _)| *line);
-            let end = self.doc.more.map_or(last.end, |more| more + 1);
-            for line in start..end {
-                if let Some(y) = screen(line) {
-                    buf.set_string(rule_x, y, RULE, quiet);
-                }
-            }
-        }
-        let selected = self.selected_ix();
-        for (ix, rows) in self.doc.entries.iter().enumerate() {
-            if gutter {
-                if let Some(y) = screen(rows.title()) {
-                    let fg = if Some(ix) == selected { palette().white } else { palette().muted };
-                    buf.set_string(rule_x, y, TICK, Style::default().fg(fg));
-                }
-            }
-            for (line, caption) in &rows.releases {
-                let Some(y) = screen(*line) else {
-                    continue;
-                };
-                let mut x = vp.x;
-                if gutter {
-                    buf.set_string(rule_x - 1, y, "─", quiet);
-                    buf.set_string(rule_x, y, RELEASE, accent);
-                    buf.set_string(rule_x + 1, y, "─", quiet);
-                } else {
-                    buf.set_string(x, y, RELEASE, accent);
-                    x += 2;
-                }
-                let room = vp.right().saturating_sub(x) as usize;
-                let shown = truncate_right(caption, room);
-                let (end, _) = buf.set_stringn(x, y, &shown, room, accent.add_modifier(Modifier::BOLD));
-                if end + 1 < vp.right() {
-                    let fill = (vp.right() - end - 1) as usize;
-                    buf.set_string(end + 1, y, "─".repeat(fill), quiet);
-                }
-            }
+        let tint = palette().input_focus;
+        // The point hangs in the pills' column, left of the text's edge.
+        let x = vp.x.saturating_sub(1);
+        buf.set_string(x, y, TAG_POINT, Style::default().fg(tint));
+        let room = vp.right().saturating_sub(x + 1) as usize;
+        let label = format!(" {} ", truncate_right(&v.label, room.saturating_sub(2).max(1)));
+        let style = Style::default().bg(tint).fg(palette().cyan).add_modifier(Modifier::BOLD);
+        let (end, _) = buf.set_stringn(x + 1, y, &label, room, style);
+        let at = end + TAG_DATE_GAP;
+        if at < vp.right() {
+            let room = (vp.right() - at) as usize;
+            buf.set_stringn(at, y, truncate_right(&v.date, room), room, Style::default().fg(palette().muted));
         }
     }
 
@@ -1437,6 +1687,8 @@ fn render_notice(buf: &mut Buffer, vp: Rect, lines: &[(String, Style)]) {
         buf.set_stringn(x, y, text, width, *style);
     }
 }
+
+mod strip;
 
 #[cfg(test)]
 pub(crate) mod tests;

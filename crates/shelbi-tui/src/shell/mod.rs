@@ -6710,6 +6710,15 @@ impl ShellState {
                 self.dirty = true;
             }
         }
+        // The Changelog's strip lets go (magnifier, label, hold) once the
+        // pointer leaves the page, which then hears no more of it.
+        if matches!(m.kind, MouseEventKind::Moved | MouseEventKind::Drag(_))
+            && matches!(self.main_view, MainView::Native(View::Changelog))
+            && !contains(self.main_rect, m.column, m.row)
+        {
+            self.changelog.pointer_left();
+            self.dirty = true;
+        }
         // The sidebar/main divider drag takes priority over everything else,
         // including the review's mouse routing: while a review is open the panel
         // sits in the sidebar's column, so the divider between panel and content

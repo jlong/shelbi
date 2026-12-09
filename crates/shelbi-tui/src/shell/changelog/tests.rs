@@ -160,7 +160,9 @@ fn entries_read_as_a_blog_newest_first_at_every_size() {
         assert!(text.contains("4 entries"), "{w}x{h}: the count\n{text}");
         assert!(text.contains("Search"), "{w}x{h}: the search box\n{text}");
         let first = find(&buf, "Settings polish pass").expect("newest first");
-        let second = find(&buf, "Contact Us feedback dialog").expect("then the next");
+        // The next entry under it (below the fold on the narrowest screen,
+        // where the strip takes its margin from the column).
+        let second = find(&buf, "Contact Us feedback dialog").unwrap_or((0, h));
         assert!(first.1 < second.1, "{w}x{h}: newest on top\n{text}");
         // The date at the right of the title row; spelled out when it fits.
         let title_row = &rows(&buf)[first.1 as usize];
@@ -171,10 +173,10 @@ fn entries_read_as_a_blog_newest_first_at_every_size() {
         // A rule under the title (it's the selection's bleed on the
         // focused first entry, so look under the second), when it's on
         // screen.
-        let vp = plan(Rect::new(0, 0, w, h)).viewport;
+        let vp = page.plan(Rect::new(0, 0, w, h)).viewport;
         if second.1 + 1 < vp.bottom() {
-            // The reading column's part of the row (the timeline's rule is
-            // left of it).
+            // The reading column's part of the row (the strip is left of
+            // it).
             let rule: String = rows(&buf)[second.1 as usize + 1].chars().skip(vp.x as usize).collect();
             assert!(rule.trim().chars().all(|c| c == '─') && !rule.trim().is_empty(), "{w}x{h}: {rule:?}");
         }
@@ -198,9 +200,10 @@ fn a_blank_row_more_separates_consecutive_entries() {
     let mut page = page_with(entries);
     let buf = render(&mut page, 100, 45);
     let text = rows(&buf);
-    // Blank but for the timeline's rule.
+    // Blank across the reading column (the strip's ticks are left of it).
+    let pill_x = page.plan(Rect::new(0, 0, 100, 45)).viewport.x as usize - 1;
     let blank = |from: u16, to: u16| {
-        (from..to).all(|y| text[y as usize].trim_matches(|c| c == ' ' || c == '│').is_empty())
+        (from..to).all(|y| text[y as usize].chars().skip(pill_x).all(|c| c == ' '))
     };
     // Chips, then the gap and the next title's top bleed (which is the
     // chips' bottom bleed too): two blanks, one more than before.
@@ -230,7 +233,7 @@ fn the_gap_row_hits_nothing_and_scrolling_onto_it_focuses_the_next_entry() {
     let area = Rect::new(0, 0, 100, 30);
     render(&mut page, 100, 30);
     let gap = page.doc.entries[0].end;
-    let vp = plan(area).viewport;
+    let vp = page.plan(area).viewport;
     for x in vp.x.saturating_sub(1)..vp.right() + 1 {
         assert_eq!(page.hit(x, vp.y + gap as u16), None, "column {x}");
     }
@@ -255,14 +258,19 @@ fn the_reading_column_is_centered_and_capped() {
     let mut page = page_with(sample());
     let buf = render(&mut page, 160, 45);
     let (x, _) = find(&buf, "Changelog").unwrap();
-    assert_eq!(x, (160 - MAX_MEASURE) / 2, "a blog's measure, centered");
-    let buf = render(&mut page, 60, 20);
+    assert_eq!(x, (160 - MAX_MEASURE) / 2, "a blog's measure, centered: the strip fits in the margin");
+    // A narrower screen: the strip takes the margin, and the column moves
+    // over only as much as it must (its pills a blank right of the strip).
+    let buf = render(&mut page, 80, 30);
     let (x, _) = find(&buf, "Changelog").unwrap();
-    assert_eq!(x, 4, "a narrow screen moves over for the timeline");
-    // The timeline's rule, in its margin, beside every row of the list.
-    let buf = render(&mut page, 160, 45);
-    let vp = plan(Rect::new(0, 0, 160, 45)).viewport;
-    assert_eq!(buf[(vp.x - RULE_INSET, vp.y + 4)].symbol(), RULE);
+    let strip_w = strip::width(&[]);
+    assert_eq!(x, strip_w + 1, "{}", rows(&buf).join("\n"));
+    assert!(page.plan(Rect::new(0, 0, 80, 30)).column.right() <= 80 - 2);
+    // Under the strip's minimum width it hides and the column centers.
+    let buf = render(&mut page, 59, 20);
+    let (x, _) = find(&buf, "Changelog").unwrap();
+    assert_eq!(x, 2);
+    assert!(page.plan(Rect::new(0, 0, 59, 20)).strip.is_none());
 }
 
 #[test]
@@ -389,7 +397,7 @@ fn the_search_box_takes_the_caret_and_the_clear_button_clears() {
     let mut page = page_with(sample());
     let area = Rect::new(0, 0, 100, 30);
     render(&mut page, 100, 30);
-    let search = plan(area).search.unwrap();
+    let search = page.plan(area).search.unwrap();
     page.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), search.x + 4, search.y + 1), area);
     assert!(page.searching());
     type_str(&mut page, "about");
@@ -798,59 +806,400 @@ fn with_releases() -> ChangelogData {
     d
 }
 
-#[test]
-fn the_timeline_ticks_each_title_and_marks_releases_between_entries() {
-    let mut page = ChangelogPage::new();
-    page.set_data(with_releases());
-    let buf = render(&mut page, 160, 60);
-    let text = rows(&buf);
-    let vp = plan(Rect::new(0, 0, 160, 60)).viewport;
-    let rule_x = vp.x - RULE_INSET;
-    let at = |title: &str| find(&buf, title).unwrap_or_else(|| panic!("{title}\n{}", text.join("\n"))).1;
-    // A tick on every title row.
-    for title in ["Settings polish pass", "Contact Us feedback dialog", "About Shelbi", "Faster board"] {
-        assert_eq!(buf[(rule_x, at(title))].symbol(), TICK, "{title}");
-    }
-    // Each release between the entries before and after it, labeled with
-    // its date, its marker on the rule.
-    let (cx, v14) = find(&buf, "v0.14.0 · Oct 28").expect("v0.14.0");
-    assert_eq!(cx, vp.x, "the caption lines up with the titles");
-    assert!(at("Settings polish pass") < v14 && v14 < at("Contact Us feedback dialog"));
-    let (_, v13) = find(&buf, "v0.13.3 · Oct 26").expect("v0.13.3");
-    assert!(at("About Shelbi") < v13 && v13 < at("Faster board"));
-    for y in [v14, v13] {
-        assert_eq!(buf[(rule_x, y)].symbol(), RELEASE);
-        assert_eq!(buf[(rule_x, y)].fg, palette().cyan);
-        assert!(text[y as usize].ends_with('─'), "{:?}", text[y as usize]);
-    }
-    assert!(find(&buf, "v0.1.0").is_none(), "older than every entry");
-    // The rule runs unbroken from the first title to the last entry.
-    for y in at("Settings polish pass")..at("Faster board") {
-        let sym = buf[(rule_x, y)].symbol();
-        assert!([RULE, TICK, RELEASE].contains(&sym), "row {y}: {sym:?}");
-    }
-    // A blank under each marker, then the next entry's top bleed row.
-    assert_eq!(at("Contact Us feedback dialog"), v14 + 3);
 
-    // A narrow screen keeps the markers, at the column's edge.
-    let buf = render(&mut page, 20, 60);
-    let (x, _) = find(&buf, "◆ v0.14.0").expect("narrow marker");
-    assert_eq!(x, plan(Rect::new(0, 0, 20, 60)).viewport.x);
+/// `n` entries an hour apart from the newest, `Entry 0`, with a release
+/// after every tenth (between entries 10j + 4 and 10j + 5), named
+/// `v1.<j>`, and one newer than them all, `v2.0`.
+fn long_changelog(n: usize) -> ChangelogData {
+    let base = DateTime::parse_from_rfc3339("2026-11-30T12:00:00-08:00").unwrap();
+    let hours = |h: f64| (base - chrono::Duration::minutes((h * 60.0) as i64)).to_rfc3339();
+    let entries = (0..n)
+        .map(|i| entry(&format!("e{i:03}"), &format!("Entry {i}"), &hours(i as f64), &[], &[], "One line."))
+        .collect();
+    let mut d = data(entries);
+    d.releases = std::iter::once(release("v2.0", &hours(-1.0)))
+        .chain((0..n / 10).map(|j| release(&format!("v1.{j}"), &hours(10.0 * j as f64 + 4.5))))
+        .collect();
+    d
+}
+
+/// The strip's column as the last frame drew it, a string a row.
+fn strip_rows(page: &ChangelogPage, buf: &Buffer) -> Vec<String> {
+    let rect = page.strip_frame.expect("the strip drew").rect;
+    (rect.top()..rect.bottom())
+        .map(|y| {
+            (rect.left()..rect.right())
+                .map(|x| buf[(x, y)].symbol().to_string())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect()
+}
+
+/// Whether `row` is a rule from column `x` on (the strip's ticks are left
+/// of it).
+fn ruled(row: &str, x: u16) -> bool {
+    let rest: String = row.chars().skip(x as usize).collect();
+    !rest.trim().is_empty() && rest.trim().chars().all(|c| c == '─')
+}
+
+/// How long the tick on strip row `r` is.
+fn tick_len(rows: &[String], r: usize) -> usize {
+    rows[r].trim_start().chars().take_while(|c| *c == '─' || *c == '━').count()
 }
 
 #[test]
-fn no_releases_shows_ticks_only_and_a_bad_block_says_so() {
+fn the_strip_has_a_tick_per_match_and_a_named_one_per_release() {
+    let mut page = ChangelogPage::new();
+    page.set_data(with_releases());
+    let buf = render(&mut page, 100, 40);
+    let strip = strip_rows(&page, &buf);
+    let frame = page.strip_frame.unwrap();
+    assert_eq!(frame.rect.x, 0, "at the page's left edge");
+    assert_eq!(frame.rect.y, page.plan(Rect::new(0, 0, 100, 40)).viewport.y, "under the header");
+    // Newest first: the current entry (the one at the top), a release, two
+    // entries, the next release, the last entry. v0.1.0 is older than every
+    // entry: no slot.
+    assert_eq!(
+        &strip[..6],
+        &[" ━━", " ─── v0.14.0", " ─", " ─", " ─── v0.13.3", " ─"],
+        "{}",
+        strip.join("\n")
+    );
+    assert!(strip[6..].iter().all(|r| r.is_empty()));
+    let y = frame.rect.y;
+    assert_eq!(buf[(1, y)].fg, palette().white, "the current tick is loud");
+    assert_eq!(buf[(1, y + 2)].fg, palette().muted);
+    assert_eq!(buf[(1, y + 1)].fg, palette().cyan);
+    assert_eq!(buf[(5, y + 1)].fg, palette().cyan, "the name in the release color");
+    // The current tick follows the entry at the top.
+    press(&mut page, KeyCode::Char('n'));
+    let buf = render(&mut page, 100, 40);
+    let strip = strip_rows(&page, &buf);
+    assert_eq!(&strip[..3], &[" ─", " ─── v0.14.0", " ━━"], "{}", strip.join("\n"));
+}
+
+#[test]
+fn the_strip_ticks_every_match_not_only_the_shown_pages() {
+    let mut page = ChangelogPage::new();
+    page.set_data(long_changelog(120));
+    let buf = render(&mut page, 100, 160);
+    assert!(page.model().visible().count() < 120, "not every page is shown");
+    let strip = strip_rows(&page, &buf);
+    let ticks = strip.iter().filter(|r| !r.is_empty()).count();
+    assert_eq!(ticks, 120 + 12 + 1, "an entry's tick each, and the releases'");
+    assert_eq!(strip[0], " ─── v2.0", "a release newer than every entry heads it");
+    assert_eq!(strip[1], " ━━");
+}
+
+#[test]
+fn on_a_long_changelog_the_strip_follows_the_reader_to_its_end() {
+    let mut page = ChangelogPage::new();
+    page.set_data(long_changelog(120));
+    let area = Rect::new(0, 0, 100, 30);
+    let buf = render(&mut page, 100, 30);
+    let room = page.strip_frame.unwrap().rect.height as usize;
+    let len = 133;
+    assert_eq!(page.strip_frame.unwrap().offset, 0);
+    assert_eq!(strip_rows(&page, &buf).len(), room, "only the room's ticks draw");
+    // Every page, then the view's top where the last entry's top just
+    // comes into view at the bottom: the last tick reaches the bottom.
+    press(&mut page, KeyCode::Char('G'));
+    render(&mut page, 100, 30);
+    let last = page.doc.entries.last().unwrap().top;
+    let vp_h = page.plan(area).viewport.height as usize;
+    page.scroll = last + 1 - vp_h;
+    page.picked = None;
+    let buf = render(&mut page, 100, 30);
+    assert_eq!(page.strip_frame.unwrap().offset, len - room);
+    let strip = strip_rows(&page, &buf);
+    assert_eq!(strip[room - 1], " ─", "the last entry's tick at the bottom\n{}", strip.join("\n"));
+    // A line short of that, not yet.
+    page.scroll -= 1;
+    render(&mut page, 100, 30);
+    assert_eq!(page.strip_frame.unwrap().offset, len - room - 1);
+    // Halfway, about halfway along.
+    page.scroll = last / 2;
+    render(&mut page, 100, 30);
+    let offset = page.strip_frame.unwrap().offset as f32;
+    let overflow = (len - room) as f32;
+    assert!((offset / overflow - 0.5).abs() < 0.1, "{offset} of {overflow}");
+    // Well short of the end, short of the bottom.
+    page.scroll = last - vp_h - 20;
+    render(&mut page, 100, 30);
+    assert!(page.strip_frame.unwrap().offset < len - room);
+}
+
+#[test]
+fn hovering_near_the_strip_grows_the_ticks_and_names_the_nearest_entry() {
+    let mut page = ChangelogPage::new();
+    page.set_data(with_releases());
+    let area = Rect::new(0, 0, 100, 40);
+    render(&mut page, 100, 40);
+    let y = page.strip_frame.unwrap().rect.y;
+    // Over "About Shelbi"'s tick (slot 3).
+    page.handle_mouse(mouse(MouseEventKind::Moved, 2, y + 3), area);
+    let buf = render(&mut page, 100, 40);
+    let strip = strip_rows(&page, &buf);
+    let lens: Vec<usize> = (0..6).map(|r| tick_len(&strip, r)).collect();
+    // At rest 2 (current), 3 (release), 1, 1, 3, 1: grown by 0, 1, 2, 3,
+    // 2, 1 toward the pointer, the nearest the most.
+    assert_eq!(lens, vec![2, 4, 3, 4, 5, 2], "{}", strip.join("\n"));
+    assert!(strip[1].contains("──── v0.14.0"), "a release's name rides out at its tick's end");
+    // The label right of the ticks names it: its title, then its day.
+    let row = &rows(&buf)[(y + 3) as usize];
+    assert!(row.contains("About Shelbi  Oct 27"), "{row:?}");
+    let (lx, ly) = find(&buf, "About Shelbi  Oct 27").unwrap();
+    assert_eq!((lx, ly), (strip::TICKS_W + 2, y + 3));
+    assert_eq!(buf[(lx, ly)].bg, palette().dialog);
+    assert_eq!(buf[(lx + 14, ly)].fg, palette().muted, "the day muted");
+    // Nearest a release: no label.
+    page.handle_mouse(mouse(MouseEventKind::Moved, 2, y + 4), area);
+    let buf = render(&mut page, 100, 40);
+    assert!(find(&buf, "Oct 2").is_none_or(|(x, _)| x > 15), "{}", rows(&buf).join("\n"));
+    // Out among the entries, but within reach: still magnified and named.
+    page.handle_mouse(mouse(MouseEventKind::Moved, page.strip_frame.unwrap().rect.right() + 2, y + 2), area);
+    let buf = render(&mut page, 100, 40);
+    assert!(rows(&buf)[(y + 2) as usize].contains("Contact Us feedback dialog  Oct 28"));
+    // Far off: at rest, no label.
+    page.handle_mouse(mouse(MouseEventKind::Moved, 60, y + 20), area);
+    let buf = render(&mut page, 100, 40);
+    let strip = strip_rows(&page, &buf);
+    assert_eq!((0..6).map(|r| tick_len(&strip, r)).collect::<Vec<_>>(), vec![2, 3, 1, 1, 3, 1]);
+    assert!(!rows(&buf).iter().any(|r| r.contains("  Oct 2")));
+}
+
+#[test]
+fn over_the_column_below_the_ticks_the_label_names_the_last() {
+    let mut page = ChangelogPage::new();
+    page.set_data(with_releases());
+    let area = Rect::new(0, 0, 100, 40);
+    render(&mut page, 100, 40);
+    let y = page.strip_frame.unwrap().rect.y;
+    page.handle_mouse(mouse(MouseEventKind::Moved, 1, y + 25), area);
+    let buf = render(&mut page, 100, 40);
+    assert!(rows(&buf)[(y + 25) as usize].contains("Faster board  Oct 26"));
+}
+
+#[test]
+fn clicking_a_tick_brings_its_entry_and_a_release_its_header_to_the_top() {
+    let mut page = ChangelogPage::new();
+    // Slots: v2.0, Entry 0 to 4, v1.0, Entry 5 to 14, v1.1, ...
+    page.set_data(long_changelog(30));
+    let area = Rect::new(0, 0, 100, 30);
+    render(&mut page, 100, 30);
+    let vp = page.plan(area).viewport;
+    let y = page.strip_frame.unwrap().rect.y;
+    let click = |page: &mut ChangelogPage, col: u16, row: u16| {
+        page.handle_mouse(mouse(MouseEventKind::Moved, col, row), area);
+        page.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), col, row), area)
+    };
+    // "Entry 3" (slot 4): its title right under its top row (the pill's
+    // top bleed), where `n` puts an entry.
+    assert_eq!(click(&mut page, 2, y + 4), Step::Stay);
+    let buf = render(&mut page, 100, 30);
+    let (_, ty) = find(&buf, "Entry 3 ").or(find(&buf, "Entry 3")).unwrap();
+    assert_eq!(ty, vp.y + 1, "{}", rows(&buf).join("\n"));
+    assert_eq!(page.scroll, page.doc.entries[3].top);
+    assert_eq!(page.selected.as_deref(), Some("e003"));
+    assert!(strip_rows(&page, &buf)[4].starts_with(" ━━"), "its tick the current one");
+    // A release's name (v1.1, slot 17): its version header's rule on the
+    // top row, its tag under it, the entry it heads focused and current.
+    assert!(strip_rows(&page, &buf)[17].contains("v1.1"));
+    click(&mut page, 9, y + 17);
+    let buf = render(&mut page, 100, 30);
+    let text = rows(&buf);
+    assert!(ruled(&text[vp.y as usize], vp.x), "{}", text.join("\n"));
+    assert!(text[vp.y as usize + 2].contains("◀ v1.1 "), "{}", text.join("\n"));
+    assert_eq!(page.selected.as_deref(), Some("e015"));
+    assert!(strip_rows(&page, &buf)[18].starts_with(" ━━"));
+    // Below the slots (a short changelog): nothing.
+    let mut page = page_with(sample());
+    render(&mut page, 100, 30);
+    click(&mut page, 2, y + 20);
+    assert_eq!(page.scroll, 0);
+}
+
+#[test]
+fn a_click_on_a_tick_past_the_shown_pages_loads_them_and_lands_at_the_top() {
+    let mut page = ChangelogPage::new();
+    page.set_data(long_changelog(120));
+    let area = Rect::new(0, 0, 100, 30);
+    render(&mut page, 100, 30);
+    assert_eq!(page.model().visible().count(), shelbi_app::changelog::PAGE_SIZE);
+    // Wheel the strip down to its end, then click "Entry 112".
+    let frame = page.strip_frame.unwrap();
+    for _ in 0..60 {
+        page.handle_mouse(mouse(MouseEventKind::ScrollDown, 2, frame.rect.y + 5), area);
+    }
+    let buf = render(&mut page, 100, 30);
+    let frame = page.strip_frame.unwrap();
+    assert_eq!(frame.offset, frame.len - frame.rect.height as usize);
+    let slots = page.model().strip();
+    let k = slots
+        .iter()
+        .position(|s| matches!(s, StripSlot::Entry { entry, .. } if entry.title == "Entry 112"))
+        .unwrap();
+    let row = frame.rect.y + (k - frame.offset) as u16;
+    assert!(strip_rows(&page, &buf)[k - frame.offset].starts_with(" ─"));
+    page.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 2, row), area);
+    assert!(page.model().visible().count() > 112);
+    let buf = render(&mut page, 100, 30);
+    let vp = page.plan(area).viewport;
+    assert_eq!(find(&buf, "Entry 112").unwrap().1, vp.y + 1, "{}", rows(&buf).join("\n"));
+    assert_eq!(page.selected.as_deref(), Some("e112"));
+    // The strip held where it was, so the clicked tick is still under the
+    // pointer, and now the current one.
+    let strip = strip_rows(&page, &buf);
+    assert!(strip[(row - frame.rect.y) as usize].starts_with(" ━━"), "{}", strip.join("\n"));
+    // A click on a release past the shown pages: its header at the top.
+    let mut page = ChangelogPage::new();
+    page.set_data(long_changelog(120));
+    render(&mut page, 100, 30);
+    let k = page.model().strip().iter().position(|s| matches!(s, StripSlot::Release(r) if r.label == "v1.9")).unwrap();
+    page.pick(k);
+    let buf = render(&mut page, 100, 30);
+    let text = rows(&buf);
+    assert!(text[vp.y as usize + 2].contains("◀ v1.9"), "{}", text.join("\n"));
+    assert_eq!(page.selected.as_deref(), Some("e095"));
+}
+
+#[test]
+fn the_wheel_over_the_strip_scrolls_it_and_it_holds_until_the_pointer_is_well_away() {
+    let mut page = ChangelogPage::new();
+    page.set_data(long_changelog(120));
+    let area = Rect::new(0, 0, 100, 30);
+    render(&mut page, 100, 30);
+    let frame = page.strip_frame.unwrap();
+    let y = frame.rect.y + 5;
+    page.handle_mouse(mouse(MouseEventKind::Moved, 2, y), area);
+    assert!(page.strip.held(), "the column holds the strip");
+    page.handle_mouse(mouse(MouseEventKind::ScrollDown, 2, y), area);
+    render(&mut page, 100, 30);
+    assert_eq!(page.scroll, 0, "the entries stay");
+    assert_eq!(page.strip_frame.unwrap().offset, strip::WHEEL_ROWS as usize);
+    page.handle_mouse(mouse(MouseEventKind::ScrollUp, 2, y), area);
+    page.handle_mouse(mouse(MouseEventKind::ScrollUp, 2, y), area);
+    render(&mut page, 100, 30);
+    assert_eq!(page.strip_frame.unwrap().offset, 0, "never above its start");
+    page.handle_mouse(mouse(MouseEventKind::ScrollDown, 2, y), area);
+    render(&mut page, 100, 30);
+    // Drifting off the column, among the entries: still held, and the
+    // wheel there scrolls the entries.
+    let right = frame.rect.right();
+    page.handle_mouse(mouse(MouseEventKind::Moved, right + strip::HOLD_REACH - 1, y), area);
+    assert!(page.strip.held());
+    page.handle_mouse(mouse(MouseEventKind::ScrollDown, right + strip::HOLD_REACH - 1, y), area);
+    assert_eq!(page.scroll, WHEEL_LINES);
+    render(&mut page, 100, 30);
+    assert_eq!(page.strip_frame.unwrap().offset, strip::WHEEL_ROWS as usize, "held");
+    // Well away: back to following the reader (three lines down the
+    // first of 133 slots: about none).
+    page.handle_mouse(mouse(MouseEventKind::Moved, right + strip::HOLD_REACH, y), area);
+    assert!(!page.strip.held());
+    render(&mut page, 100, 30);
+    let slots = page.model().strip();
+    let follow = shelbi_app::changelog::strip_offset(slots.len() as f32, frame.rect.height as f32, page.strip_progress(&slots));
+    assert_eq!(page.strip_frame.unwrap().offset, (follow + 1e-3).floor() as usize);
+    assert!(page.strip_frame.unwrap().offset < strip::WHEEL_ROWS as usize);
+    // Coming near the column doesn't hold it: only the column does.
+    page.handle_mouse(mouse(MouseEventKind::Moved, right + 2, y), area);
+    assert!(!page.strip.held());
+    // Off the page (the sidebar): it lets go.
+    page.handle_mouse(mouse(MouseEventKind::Moved, 2, y), area);
+    assert!(page.strip.held());
+    page.pointer_left();
+    assert!(!page.strip.held());
+    // Into the header: off the body, it lets go too.
+    page.handle_mouse(mouse(MouseEventKind::Moved, 2, y), area);
+    page.handle_mouse(mouse(MouseEventKind::Moved, 2, 0), area);
+    assert!(!page.strip.held());
+}
+
+#[test]
+fn version_headers_fall_between_entries_and_stack() {
+    let mut d = with_releases();
+    // Two in the same gap, and one newer than every entry (newest first).
+    d.releases.insert(0, release("v0.14.1", "2026-10-28T13:00:00-07:00"));
+    d.releases.insert(0, release("v0.15.0", "2026-10-29T09:00:00-07:00"));
+    let mut page = ChangelogPage::new();
+    page.set_data(d);
+    let buf = render(&mut page, 100, 60);
+    let text = rows(&buf);
+    let at = |s: &str| find(&buf, s).unwrap_or_else(|| panic!("{s}\n{}", text.join("\n")));
+    let vp = page.plan(Rect::new(0, 0, 100, 60)).viewport;
+    // The newest heads the list: a rule on the first line, a blank, its tag.
+    // The entry under it is focused, as the first is with no header.
+    assert_eq!(page.selected.as_deref(), Some("2026-10-28-213005-settings-polish-pass"));
+    let (tx, ty) = at("◀ v0.15.0   October 29, 2026");
+    assert_eq!(ty, vp.y + 2);
+    assert!(ruled(&text[vp.y as usize], vp.x));
+    assert_eq!(tx, vp.x - 1, "the point hangs left of the text's edge");
+    assert_eq!(buf[(tx, ty)].fg, palette().input_focus, "the point in the tag's tint");
+    assert_eq!(buf[(tx + 2, ty)].bg, palette().input_focus);
+    assert_eq!(buf[(tx + 2, ty)].fg, palette().cyan);
+    assert_eq!(buf[(tx + 12, ty)].fg, palette().muted, "the date muted");
+    // Then the first entry, its title a blank under the tag.
+    assert_eq!(at("Settings polish pass").1, ty + 2);
+    // Two releases in one gap stack under one rule.
+    let (_, a) = at("◀ v0.14.1   October 28, 2026");
+    let (_, b) = at("◀ v0.14.0   October 28, 2026");
+    assert_eq!(b, a + 1);
+    assert!(ruled(&text[a as usize - 2], vp.x));
+    assert!(at("Settings polish pass").1 < a && b < at("Contact Us feedback dialog").1);
+    assert_eq!(at("Contact Us feedback dialog").1, b + 2);
+    // Older than every entry: none.
+    assert!(find(&buf, "v0.1.0").is_none());
+    // n / p step between entries, an entry under headers brought in with
+    // them over it.
+    render(&mut page, 100, 30);
+    press(&mut page, KeyCode::Char('g'));
+    assert_eq!(page.scroll, 0, "the newest release's header with the first entry");
+    assert_eq!(page.selected.as_deref(), Some("2026-10-28-213005-settings-polish-pass"));
+    press(&mut page, KeyCode::Char('n'));
+    assert_eq!(page.selected.as_deref(), Some("2026-10-28-170000-contact-us-feedback-dialog"));
+    let buf = render(&mut page, 100, 30);
+    let text = rows(&buf);
+    let vp = page.plan(Rect::new(0, 0, 100, 30)).viewport;
+    assert!(ruled(&text[vp.y as usize], vp.x), "{}", text.join("\n"));
+    assert!(text[vp.y as usize + 2].contains("◀ v0.14.1"), "{}", text.join("\n"));
+    press(&mut page, KeyCode::Char('n'));
+    assert_eq!(page.selected.as_deref(), Some("2026-10-27-190000-about-shelbi"));
+    press(&mut page, KeyCode::Char('p'));
+    assert_eq!(page.selected.as_deref(), Some("2026-10-28-170000-contact-us-feedback-dialog"));
+}
+
+#[test]
+fn a_narrow_screen_hides_the_strip_and_keeps_the_headers() {
+    let mut page = ChangelogPage::new();
+    page.set_data(with_releases());
+    let buf = render(&mut page, 50, 60);
+    assert!(page.strip_frame.is_none());
+    let vp = page.plan(Rect::new(0, 0, 50, 60)).viewport;
+    let (x, _) = find(&buf, "◀ v0.14.0").expect("the header");
+    assert_eq!(x, vp.x - 1);
+    // No strip ticks at the left edge.
+    assert!(rows(&buf).iter().all(|r| !r.starts_with(" ─") && !r.starts_with(" ━")));
+    // A click at the left edge does nothing.
+    let before = page.scroll;
+    page.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), 1, vp.y + 3), Rect::new(0, 0, 50, 60));
+    assert_eq!(page.scroll, before);
+}
+
+#[test]
+fn no_releases_and_a_bad_block_says_so() {
     let mut page = page_with(sample());
     let buf = render(&mut page, 160, 45);
-    assert!(!rows(&buf).join("\n").contains(RELEASE));
-    let vp = plan(Rect::new(0, 0, 160, 45)).viewport;
-    let (_, y) = find(&buf, "Settings polish pass").unwrap();
-    assert_eq!(buf[(vp.x - RULE_INSET, y)].symbol(), TICK);
+    assert!(!rows(&buf).join("\n").contains("◀"));
+    let strip = strip_rows(&page, &buf);
+    assert_eq!(&strip[..4], &[" ━━", " ─", " ─", " ─"]);
 
     let mut d = data(sample());
     d.releases_error = Some("releases.tags `v[0-9`: a `[` is never closed with `]`".into());
     page.set_data(d);
     let buf = render(&mut page, 160, 45);
+    let vp = page.plan(Rect::new(0, 0, 160, 45)).viewport;
     let (x, y) = find(&buf, "Couldn’t read the releases: releases.tags `v[0-9`").expect("the error");
     assert_eq!((x, y), (vp.x, vp.y));
     assert_eq!(buf[(x, y)].fg, palette().yellow);
