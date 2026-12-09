@@ -6132,6 +6132,52 @@ fn the_theme_galleries_list_each_modes_themes_with_roadster_kept(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn the_mode_switcher_and_the_app_icon_tiles_sit_on_the_page_unboxed(cx: &mut TestAppContext) {
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    appearance_page(&mut s, shelbi_state::UserConfig::default());
+    // No card, no Mode label, no per-mode description, no App icon row.
+    for gone in [
+        "settings-theme-mode-card",
+        "settings-theme-mode-row",
+        "settings-theme-mode-row-label",
+        "settings-theme-mode-row-description",
+        "settings-appearance-app-icon-card",
+        "settings-general-app-icon",
+    ] {
+        assert!(!s.drawn(gone), "{gone}");
+    }
+    // App icon is a section heading and description, as Theme is.
+    for part in [
+        "settings-appearance-theme-title",
+        "settings-appearance-theme-description",
+        "settings-appearance-app-icon-title",
+        "settings-appearance-app-icon-description",
+        "settings-appearance-app-icon-tiles",
+    ] {
+        assert!(s.drawn(part), "{part}");
+    }
+    // The switcher sits under Theme's description, at its left edge and at
+    // its own width, above the galleries.
+    let theme_title = s.bounds("settings-appearance-theme-title").unwrap();
+    let description = s.bounds("settings-appearance-theme-description").unwrap();
+    let switcher = s.bounds("settings-theme-mode").unwrap();
+    let light = s.bounds("settings-theme-section-light").unwrap();
+    assert_eq!(switcher.left(), theme_title.left(), "the switcher isn't inset in a card");
+    assert!(description.bottom() <= switcher.top() && switcher.bottom() <= light.top());
+    assert!(switcher.size.width < description.size.width, "not stretched across the page");
+    // App icon's heading lines up with Theme's; its tiles with the cards'.
+    s.reveal("settings-appearance-app-icon-tiles");
+    let theme_title = s.bounds("settings-appearance-theme-title").unwrap();
+    let icon_title = s.bounds("settings-appearance-app-icon-title").unwrap();
+    assert_eq!(icon_title.left(), theme_title.left());
+    assert_eq!(icon_title.size.height, theme_title.size.height, "the same type");
+    let tiles = s.bounds("settings-appearance-app-icon-tiles").unwrap();
+    assert_eq!(tiles.left(), icon_title.left(), "the tiles aren't inset in a card");
+    assert!(icon_title.bottom() <= tiles.top());
+}
+
+#[gpui::test]
 fn hovering_a_card_previews_it_in_its_mode_and_leaving_the_gallery_restores(cx: &mut TestAppContext) {
     use shelbi_app::theme::ThemeChoice;
     use shelbi_state::ThemePreference;

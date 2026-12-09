@@ -271,9 +271,10 @@ paths on every `cargo test`.
   image: a sidebar down its left edge with one item in the selection color,
   then the content. The shared `Gallery` previews live in the card's own
   slot: hover or an arrow shows it everywhere when that slot is painted,
-  leaving or Esc restores, a click or Return keeps it. The desktop draws a
-  segmented Mode control and two grids of cards under the resolver's notice
-  (an unknown or wrong-mode id, the Omarchy mode off Omarchy); the TUI a
+  leaving or Esc restores, a click or Return keeps it. The desktop draws the
+  mode switcher (a segmented control on the page, no label or card) and two
+  grids of cards under the resolver's notice (an unknown or wrong-mode id,
+  the Omarchy mode off Omarchy); the TUI a
   Mode row (←/→ saves) and one field per mode that opens the list over the
   page (`themes-tui`). The TUI saves one narrow change (`general::Change`)
   through `update_user_config` and applies the theme once the write lands;

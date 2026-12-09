@@ -281,26 +281,14 @@ pub fn load(dir: &Path) -> Option<(String, SystemTheme)> {
 
 /// The active theme, read once (startup).
 pub fn load_current() -> Option<SystemTheme> {
-    let (name, theme) = load(&state_dir()?)?;
-    set_name(Some(name));
-    Some(theme)
+    load(&state_dir()?).map(|(_, theme)| theme)
 }
 
-// What the follow loop last read. The loop's updates, the settings view and
-// the terminal settings all run on the UI thread, so these are per thread:
-// each gpui test (one thread each) keeps its own.
+// The font the follow loop last read. The loop's updates and the terminal
+// settings both run on the UI thread, so it is per thread: each gpui test
+// (one thread each) keeps its own.
 thread_local! {
-    static NAME: RefCell<Option<String>> = const { RefCell::new(None) };
     static FONT: RefCell<Option<String>> = const { RefCell::new(None) };
-}
-
-fn set_name(name: Option<String>) {
-    NAME.with(|n| *n.borrow_mut() = name);
-}
-
-/// The active Omarchy theme's name (`tokyo-night`), or `None` off Omarchy.
-pub fn current_name() -> Option<String> {
-    NAME.with(|n| n.borrow().clone())
 }
 
 /// Omarchy's monospace font family (`JetBrainsMono Nerd Font`), or `None`
@@ -361,7 +349,6 @@ fn watch(dir: PathBuf, fonts: Option<PathBuf>, read_font: fn() -> Option<String>
                 if let Some((name, _)) = &loaded {
                     tracing::info!(theme = %name, "following the Omarchy theme");
                 }
-                set_name(loaded.as_ref().map(|(n, _)| n.clone()));
                 let system = loaded.map(|(_, t)| t);
                 cx.update(|cx| super::set_system(system, cx));
                 // The font only means something while Omarchy is there.
@@ -537,7 +524,6 @@ mod tests {
         let canvas = |cx: &mut gpui::TestAppContext| cx.update(|cx| cx.global::<Theme>().canvas);
         cx.run_until_parked();
         assert_eq!(canvas(cx), hsla(Rgba::hex(0x1a1b26)));
-        assert_eq!(current_name().as_deref(), Some("tokyo-night"));
         assert_eq!(font().as_deref(), Some("Omarchy Mono"));
 
         switch_to("catppuccin-latte");
