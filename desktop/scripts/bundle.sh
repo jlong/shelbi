@@ -109,6 +109,10 @@ icon_digest="$(cd "$icon_dir" && find Shelbi.icon -type f ! -name .DS_Store -pri
   fail "assets/icon/Shelbi.icon changed since it was compiled: run desktop/scripts/app-icon.sh and commit the result"
 cp "$compiled/Assets.car" "$compiled/Shelbi.icns" "$app/Contents/Resources/"
 
+# The notices for the color palettes the app ships (the Acknowledgements
+# window shows the same text).
+cp "$here/../THIRD_PARTY_NOTICES.md" "$app/Contents/Resources/"
+
 # ---- sign -------------------------------------------------------------------
 keychain_args=()
 if [[ -n "${KEYCHAIN:-}" ]]; then keychain_args=(--keychain "$KEYCHAIN"); fi

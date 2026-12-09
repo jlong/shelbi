@@ -1,7 +1,7 @@
 //! What the app ships from others, for the Acknowledgements window
-//! (`dt-about-bundled-software`): the fonts, the icon sets and the notable
-//! crates, each with its full license text, plus one entry for the long
-//! tail of Rust crates.
+//! (`dt-about-bundled-software`): the fonts, the icon sets, the color
+//! palettes and the notable crates, each with its full license text, plus
+//! one entry for the long tail of Rust crates.
 //!
 //! Every text is embedded at build time. The fonts' and icons' come from
 //! the license files vendored beside them under `assets/`; the crates' are
@@ -67,6 +67,15 @@ fn build() -> Vec<Entry> {
     };
     let mut list = shared::shared_entries(&TABLE);
     list.extend([
+        entry(
+            "Color palettes",
+            "MIT, CC0 1.0",
+            "Omarchy and the color schemes' authors · Color palettes".into(),
+            "The Omarchy theme palettes Shelbi's colors are checked against, and the schemes they come from.",
+            "https://github.com/omacom/omarchy",
+            "Color palettes: notices and licenses",
+            PALETTE_TEXT.as_str(),
+        ),
         entry(
             "Geist",
             "SIL OFL 1.1",
@@ -159,6 +168,30 @@ fn build() -> Vec<Entry> {
     shared::listed(list, tail)
 }
 
+/// The palettes' notices: the repo's `THIRD_PARTY_NOTICES.md`, the one
+/// source for them, so the window and the file can't drift.
+const THIRD_PARTY_NOTICES: &str = include_str!("../../THIRD_PARTY_NOTICES.md");
+
+/// [`THIRD_PARTY_NOTICES`] as a license text the detail lays out: its title
+/// dropped (the detail has its own), each section heading in capitals (so
+/// [`shared::license_blocks`] sets it as one), code fences and backticks
+/// gone.
+static PALETTE_TEXT: LazyLock<String> = LazyLock::new(|| plain_notices(THIRD_PARTY_NOTICES));
+
+fn plain_notices(markdown: &str) -> String {
+    let mut out = Vec::new();
+    for line in markdown.lines() {
+        if line.trim_start().starts_with("```") || line.starts_with("# ") {
+            continue;
+        }
+        match line.strip_prefix("## ").or_else(|| line.strip_prefix("### ")) {
+            Some(heading) => out.push(heading.trim().to_uppercase()),
+            None => out.push(line.replace('`', "")),
+        }
+    }
+    out.join("\n").trim().to_string()
+}
+
 /// Symbols Nerd Font Mono's text: the build's MIT license, then what the
 /// glyph sets are under.
 static NERD_TEXT: LazyLock<String> = LazyLock::new(|| {
@@ -238,6 +271,34 @@ mod tests {
         assert!(text("termwiz").contains("Copyright (c) 2018 Wez Furlong"));
         assert!(text("Symbols Nerd Font Mono").contains("Ryan L McIntyre"));
         assert!(text("Symbols Nerd Font Mono").contains("Font Awesome"));
+    }
+
+    /// The palettes' entry is `THIRD_PARTY_NOTICES.md`: Omarchy's MIT
+    /// text and a line per scheme, its headings set as headings and its
+    /// Markdown gone.
+    #[test]
+    fn the_palette_credits_are_the_notices_file() {
+        let e = entries().iter().find(|e| e.name == "Color palettes").unwrap();
+        assert!(e.text.contains("Copyright (c) David Heinemeier Hansson"));
+        assert!(e.text.contains("Permission is hereby granted, free of charge"));
+        assert!(e.text.contains("Only color values are included."));
+        for scheme in ["Tokyo Night", "Catppuccin", "Nord", "Miasma", "Starship", "Jade Horse, Lumon"] {
+            assert!(e.text.contains(&format!("- {scheme}")), "{scheme} isn't credited");
+        }
+        assert!(!e.text.contains('`') && !e.text.contains('#'), "Markdown left in: {}", e.text);
+        let blocks = shared::license_blocks(e.text);
+        for heading in ["OMARCHY", "COLOR SCHEMES"] {
+            assert!(blocks.contains(&Block::Heading(heading.into())), "{heading} isn't a heading");
+        }
+        // Each scheme keeps a line of its own.
+        let schemes = blocks
+            .iter()
+            .find_map(|b| match b {
+                Block::Paragraph(lines) if lines[0].starts_with("- Tokyo Night") => Some(lines.len()),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(schemes, 17);
     }
 
     /// Every featured crate is one the app links, and the long tail lists
