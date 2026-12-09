@@ -142,7 +142,7 @@ impl Theme {
         let painted = match resolved.paint {
             Paint::Roadster(_) => None,
             Paint::Omarchy(_) => source,
-            Paint::Palette(p) => Some(omarchy::SystemTheme::from_colors(&p.colors())),
+            Paint::Palette(p) => Some(omarchy::catalog_theme(p)),
         };
         Self::build(Built {
             setting,
@@ -204,6 +204,21 @@ impl Theme {
     /// setting, contrast and opacity kept.
     pub fn with_system(self, source: Option<omarchy::SystemTheme>) -> Self {
         Self::resolve_in(source, self.setting, self.contrast, self.window).with_opacity(self.opacity)
+    }
+
+    /// What the machine says about the theme now: the active Omarchy
+    /// theme's colors and the window's appearance (the resolver's
+    /// [`Environment`]).
+    pub fn environment(&self) -> Environment {
+        Environment {
+            omarchy: self.system.map(|s| s.colors),
+            system_is_dark: Some(is_dark(self.window)),
+        }
+    }
+
+    /// The active Omarchy theme's colors, `None` off Omarchy.
+    pub fn omarchy_colors(&self) -> Option<shelbi_app::theme::ThemeColors> {
+        self.system.map(|s| s.colors)
     }
 
     /// Whether this theme paints from the active Omarchy theme.
@@ -601,6 +616,39 @@ pub fn apply_setting(setting: ClientTheme, window: &Window, cx: &mut App) {
             .with_opacity(current.opacity),
         cx,
     );
+}
+
+/// Paint `setting` now without saving it: the Theme gallery's live preview,
+/// and putting the kept theme back after one. Re-resolves against the
+/// window appearance the current theme was (not the chrome a previewed
+/// theme pinned), keeps the contrast and opacity, and pins or releases the
+/// window chrome as [`apply_setting`] does. Nothing when it already shows.
+pub fn preview_setting(setting: ClientTheme, cx: &mut App) {
+    let current = *cx.global::<Theme>();
+    if current.setting == setting {
+        return;
+    }
+    cx.set_window_appearance(chrome_appearance(setting, current.system));
+    install(
+        Theme::resolve_in(current.system, setting, current.contrast, current.window).with_opacity(current.opacity),
+        cx,
+    );
+}
+
+/// Roadster's card in the Theme gallery: the built-in palette in
+/// `appearance`, flattened over its canvas.
+pub fn roadster_preview(appearance: Appearance) -> shelbi_app::settings::theme_gallery::Preview {
+    let p = Palette::for_appearance(appearance);
+    let under = p.canvas.rgb;
+    let c = |role: Rgba| role.over(under);
+    shelbi_app::settings::theme_gallery::Preview {
+        background: under,
+        title: c(p.text_loud),
+        body: c(p.foreground),
+        accent: c(p.accent),
+        selection: c(p.text_selection),
+        hues: [c(p.red), c(p.yellow), c(p.green), c(p.blue), c(p.magenta)],
+    }
 }
 
 /// The machine's desktop theme changed (an Omarchy theme switch, or Omarchy

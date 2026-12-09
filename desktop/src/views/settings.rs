@@ -88,6 +88,8 @@
 
 use shelbi_app::source::ProjectHandle;
 use std::path::{Path, PathBuf};
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -99,6 +101,8 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use shelbi_app::settings::general::{
     theme_label, Change, GeneralForm, PickerEntry, Preferences, SaveStatus, ToolSetting,
 };
+use shelbi_app::settings::theme_gallery::{self, Arrow, Gallery};
+use shelbi_app::theme::{ClientTheme, ThemeChoice};
 use shelbi_state::{
     AppIcon, DesktopConfig, DesktopNotifications, OptionAsMeta, TerminalScrollbar, ThemeClient, ThemePreference,
     ThemeSetting, UserConfig,
@@ -139,6 +143,8 @@ use crate::theme::Theme;
 // Each page with its own render code: the view routes to it.
 #[path = "settings_general.rs"]
 mod general;
+#[cfg(test)]
+pub use general::{THEME_CARD_GAP, THEME_CARD_W};
 #[path = "settings_terminal.rs"]
 mod terminal;
 
@@ -401,6 +407,11 @@ pub struct SettingsView {
     cli_path: String,
     /// The desktop's theme keys ([`SettingsValues::theme`]).
     theme: ThemeSetting,
+    /// The Theme gallery's keyboard cursor and live preview, the key focus
+    /// it takes, and its width as last laid out (its arrows' columns).
+    gallery: Gallery,
+    gallery_focus: FocusHandle,
+    gallery_width: Rc<Cell<f32>>,
     /// The windows' translucency, and its two sliders.
     translucency: Translucency,
     opacity_slider: Entity<Slider>,
@@ -604,6 +615,9 @@ impl SettingsView {
             font_size_input,
             cli_path: String::new(),
             theme: ThemeSetting::default(),
+            gallery: Gallery::default(),
+            gallery_focus: cx.focus_handle(),
+            gallery_width: Rc::new(Cell::new(0.0)),
             translucency: initial,
             opacity_slider,
             blur_slider,
@@ -652,6 +666,16 @@ impl SettingsView {
             _subscriptions: subscriptions,
         };
         view.follow_window_look(cx);
+        // A preview still showing when Settings closes gives way to the
+        // theme kept.
+        cx.on_release(|this: &mut Self, cx| {
+            if this.gallery.preview().is_some() {
+                crate::theme::preview_setting(this.kept_theme(), cx);
+            }
+        })
+        .detach();
+        let blur = view.gallery_focus.clone();
+        cx.on_blur(&blur, window, |this, _, cx| this.end_theme_preview(cx)).detach();
         // A test's window never reads the real `~/.shelbi`.
         if !cfg!(test) {
             view.load(window, cx);
@@ -716,6 +740,16 @@ impl SettingsView {
     #[cfg(feature = "visual-check")]
     pub(crate) fn offscreen_open_general_menu(&mut self, cx: &mut Context<Self>) {
         self.general_menu = true;
+        cx.notify();
+    }
+
+    /// Scroll the page's own scroll (General's) by `dy` points down, within
+    /// its range (a test bringing a row under the Theme gallery into view).
+    #[cfg(test)]
+    pub fn scroll_by(&mut self, dy: f32, cx: &mut Context<Self>) {
+        let max = self.scroll.max_offset().y;
+        let y = (self.scroll.offset().y - gpui::px(dy)).clamp(-max, gpui::px(0.0));
+        self.scroll.set_offset(gpui::point(gpui::px(0.0), y));
         cx.notify();
     }
 
@@ -979,6 +1013,8 @@ impl SettingsView {
     /// Show `page`.
     pub fn show_page(&mut self, page: SettingsPage, cx: &mut Context<Self>) {
         if self.page != page {
+            // A theme previewed on General gives way to the one kept.
+            self.end_theme_preview(cx);
             // A capture on a page out of sight would take its keys.
             self.keybindings.update(cx, |p, cx| p.cancel_capture(cx));
             // The files may have been edited by hand (Edit YAML) since.
@@ -1438,11 +1474,174 @@ impl SettingsView {
     /// Pick Roadster in `theme`: it applies to the app now and is saved for
     /// next time, in the desktop's own keys (the TUI's are its own).
     fn set_theme(&mut self, theme: ThemePreference, window: &Window, cx: &mut Context<Self>) {
-        let setting = shelbi_app::theme::ClientTheme::roadster(theme);
+        let setting = ClientTheme::roadster(theme);
+        self.gallery.commit_choice(ThemeChoice::Roadster);
         self.theme = setting.to_setting();
         crate::theme::apply_setting(setting, window, cx);
         self.save(cx);
         cx.notify();
+    }
+
+    /// The desktop's theme as saved (a `theme:` Shelbi doesn't ship reads
+    /// as the default).
+    pub(crate) fn kept_theme(&self) -> ClientTheme {
+        ClientTheme::read(&self.theme).0
+    }
+
+    /// The theme the saved keys paint on this machine now, after the
+    /// resolver's fallbacks, and the notice saying why it isn't the one
+    /// they name, when it isn't.
+    pub(crate) fn resolved_theme(&self, cx: &App) -> shelbi_app::theme::Resolved {
+        let env = cx.global::<Theme>().environment();
+        shelbi_app::theme::resolve::resolve_setting(&self.theme, &env)
+    }
+
+    /// `choice` as a setting: Roadster keeps the appearance its control
+    /// shows; a palette ignores it but it's kept written, so coming back to
+    /// Roadster finds it.
+    fn setting_for(&self, choice: ThemeChoice) -> ClientTheme {
+        ClientTheme {
+            choice: Some(choice),
+            appearance: self.theme_appearance(),
+        }
+    }
+
+    /// The gallery's cards for the machine now (Follow Omarchy only on
+    /// Omarchy), with the gallery's list kept in step.
+    pub(crate) fn theme_cards(&mut self, cx: &App) -> Vec<theme_gallery::Card> {
+        let theme = cx.global::<Theme>();
+        let omarchy = theme.omarchy_colors();
+        let name = crate::theme::omarchy::current_name();
+        let roadster = shelbi_app::theme::resolve_appearance(self.theme_appearance(), theme.environment().system_is_dark);
+        let cards = theme_gallery::cards(
+            crate::theme::roadster_preview(roadster),
+            omarchy.as_ref().map(|colors| theme_gallery::OmarchyCard {
+                colors,
+                id: name.as_deref(),
+            }),
+        );
+        let choices: Vec<ThemeChoice> = cards.iter().map(|c| c.choice).collect();
+        let applied = self.resolved_theme(cx).choice;
+        if self.gallery.choices() != choices.as_slice() {
+            if self.gallery.choices().is_empty() {
+                self.gallery = Gallery::new(choices, applied);
+            } else {
+                self.gallery.set_choices(choices, applied);
+            }
+        } else {
+            self.gallery.follow(applied);
+        }
+        cards
+    }
+
+    /// The pointer moved onto `choice`'s card: the whole app shows it.
+    pub(crate) fn hover_theme(&mut self, choice: ThemeChoice, cx: &mut Context<Self>) {
+        if !self.loaded {
+            return;
+        }
+        if let Some(choice) = self.gallery.hover(choice) {
+            crate::theme::preview_setting(self.setting_for(choice), cx);
+            cx.notify();
+        }
+    }
+
+    /// The pointer left the gallery, Esc, a blur, another page: the theme
+    /// kept shows again.
+    pub(crate) fn end_theme_preview(&mut self, cx: &mut Context<Self>) {
+        if self.gallery.leave() {
+            crate::theme::preview_setting(self.kept_theme(), cx);
+            cx.notify();
+        }
+    }
+
+    /// A click on `choice`'s card: keep it, apply it and save it.
+    pub(crate) fn pick_theme(&mut self, choice: ThemeChoice, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.loaded || self.gallery.commit_choice(choice).is_none() {
+            return;
+        }
+        self.keep_theme(choice, window, cx);
+    }
+
+    fn keep_theme(&mut self, choice: ThemeChoice, window: &mut Window, cx: &mut Context<Self>) {
+        let setting = self.setting_for(choice);
+        let changed = self.theme != setting.to_setting();
+        self.theme = setting.to_setting();
+        crate::theme::apply_setting(setting, window, cx);
+        if changed {
+            self.save(cx);
+        }
+        cx.notify();
+    }
+
+    /// A key while the gallery has the keyboard: the arrows walk the cards
+    /// and preview each, Return or Space keeps the one under the cursor,
+    /// Esc puts back the theme kept. Whether the key was the gallery's.
+    pub(crate) fn gallery_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if !self.loaded {
+            return false;
+        }
+        let arrow = match key {
+            "left" => Some(Arrow::Left),
+            "right" => Some(Arrow::Right),
+            "up" => Some(Arrow::Up),
+            "down" => Some(Arrow::Down),
+            _ => None,
+        };
+        if let Some(arrow) = arrow {
+            let columns = theme_gallery::columns(
+                self.gallery_width.get(),
+                general::THEME_CARD_W,
+                general::THEME_CARD_GAP,
+            );
+            if let Some(choice) = self.gallery.arrow(arrow, columns) {
+                crate::theme::preview_setting(self.setting_for(choice), cx);
+            }
+            cx.notify();
+            return true;
+        }
+        match key {
+            "enter" | "space" => {
+                if let Some(choice) = self.gallery.commit() {
+                    self.keep_theme(choice, window, cx);
+                }
+                true
+            }
+            "escape" => {
+                let applied = self.resolved_theme(cx).choice;
+                if self.gallery.cancel(applied) {
+                    crate::theme::preview_setting(self.kept_theme(), cx);
+                    cx.notify();
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Bring the Theme gallery into view and give it the keys (Change
+    /// Theme…).
+    pub fn focus_theme_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.scroll.set_offset(gpui::point(gpui::px(0.0), gpui::px(0.0)));
+        self.gallery_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// The gallery's key focus.
+    pub(crate) fn gallery_focus(&self) -> &FocusHandle {
+        &self.gallery_focus
+    }
+
+    /// The gallery's width, as its layout reports it.
+    pub(crate) fn gallery_width(&self) -> Rc<Cell<f32>> {
+        self.gallery_width.clone()
+    }
+
+    /// The gallery's state (tests).
+    #[cfg(test)]
+    pub fn gallery(&self) -> &Gallery {
+        &self.gallery
     }
 
     /// Pick what Option does in terminals; saved and applied at once.
@@ -1771,7 +1970,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.theme = shelbi_app::theme::ClientTheme::roadster(theme).to_setting();
+        self.theme = ClientTheme::roadster(theme).to_setting();
         self.option_as_meta = option;
         self.show_size(size, window, cx);
     }
@@ -1812,9 +2011,10 @@ impl Render for SettingsView {
         }
         // The segmented controls' selections slide to a new choice.
         let now = Instant::now();
-        let slide = |track: &SharedTrack, key: String| {
+        let roadster_kept = self.resolved_theme(cx).choice == ThemeChoice::Roadster;
+        let slide = |track: &SharedTrack, key: Option<String>| {
             let mut track = track.borrow_mut();
-            track.select(Some(key.into()), now, || cx.reduce_motion());
+            track.select(key.map(Into::into), now, || cx.reduce_motion());
             let chip = track.frame(now);
             if chip.is_some() {
                 window.request_animation_frame();
@@ -1822,8 +2022,15 @@ impl Render for SettingsView {
             chip
         };
         let chips = (
-            slide(&self.theme_track, format!("settings-theme-{}", theme_label(self.theme_appearance()))),
-            slide(&self.scrollbar_track, format!("settings-scrollbar-{}", terminal::scrollbar_label(self.scrollbar))),
+            // No segment is picked while another theme than Roadster is kept.
+            slide(
+                &self.theme_track,
+                roadster_kept.then(|| format!("settings-theme-{}", theme_label(self.theme_appearance()))),
+            ),
+            slide(
+                &self.scrollbar_track,
+                Some(format!("settings-scrollbar-{}", terminal::scrollbar_label(self.scrollbar))),
+            ),
         );
         let status: Option<(SharedString, gpui::Hsla)> = self.state.message().map(|text| {
             let color = match &self.state {

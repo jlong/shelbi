@@ -50,6 +50,9 @@ pub trait CommandHost {
     fn open_error_log(&mut self);
     /// Open Settings (on the page last used), as ⌘, does.
     fn open_settings(&mut self);
+    /// Change Theme…: Settings ▸ General with the Theme gallery taking the
+    /// keys, so the arrows preview at once.
+    fn change_theme(&mut self);
     /// Open Contact Us over the window.
     fn send_feedback(&mut self);
     /// Open New task over the window.
@@ -136,9 +139,9 @@ pub fn dispatch_command(kind: &CommandKind, host: &mut impl CommandHost) {
         // About's Acknowledgements link, Help ▸ Acknowledgements: its own
         // window.
         CommandKind::OpenAcknowledgements => host.open_acknowledgements(),
-        // Change Theme…: Settings, on General (the theme gallery is
-        // `themes-desktop`'s).
-        CommandKind::ChangeTheme => host.open_settings(),
+        // Change Theme…: Settings ▸ General, the Theme gallery taking the
+        // keys.
+        CommandKind::ChangeTheme => host.change_theme(),
         // The window switches in place (dt-switch-project-in-window). A bare
         // switch (no target) opens the switcher (the desktop's New tab).
         CommandKind::SwitchProject { project } => {
@@ -357,6 +360,9 @@ mod tests {
         fn open_settings(&mut self) {
             self.0.push("settings".into());
         }
+        fn change_theme(&mut self) {
+            self.0.push("change-theme".into());
+        }
         fn send_feedback(&mut self) {
             self.0.push("send-feedback".into());
         }
@@ -463,7 +469,7 @@ mod tests {
             (CommandKind::SwitchSession { workspace: s("alpha") }, "switch-session:alpha"),
             (CommandKind::OpenAbout, "about"),
             (CommandKind::OpenAcknowledgements, "acknowledgements"),
-            (CommandKind::ChangeTheme, "settings"),
+            (CommandKind::ChangeTheme, "change-theme"),
             (
                 CommandKind::SwitchProject {
                     project: String::new(),
@@ -615,7 +621,7 @@ mod tests {
                 "switch-session:alpha",
                 "about",
                 "acknowledgements",
-                "settings",
+                "change-theme",
                 "connect-remote",
                 "launch-screen",
                 "open-terminal-view",

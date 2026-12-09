@@ -59,6 +59,17 @@ impl SystemTheme {
     }
 }
 
+/// A catalog palette as the desktop paints it, derived once per thread and
+/// kept: the Theme gallery previews one per hover or arrow, and the
+/// contrast pass is the costly part.
+pub fn catalog_theme(p: &'static shelbi_app::theme::PaletteTheme) -> SystemTheme {
+    thread_local! {
+        static DERIVED: RefCell<std::collections::HashMap<&'static str, SystemTheme>> =
+            RefCell::new(std::collections::HashMap::new());
+    }
+    DERIVED.with(|d| *d.borrow_mut().entry(p.id).or_insert_with(|| SystemTheme::from_colors(&p.colors())))
+}
+
 /// The palette for an Omarchy theme: [`derive`], then [`meet_contrast`].
 pub fn palette(colors: &ThemeColors) -> Palette {
     meet_contrast(derive(colors))
