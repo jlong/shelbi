@@ -38,9 +38,9 @@ defaults in the tables below (appearance `auto`, contrast `0`, an opaque window)
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `keymap.zen_toggle` | [chord](#zen_toggle-chords) | no | `alt-z` | Legacy. Set the Zen Mode chord in `keys.yaml` (`defaults.global.zen_toggle`) instead: a non-default value here is moved into `keys.yaml` on the next start and reset here, with a one-time notice. |
-| `tui` | [TUI](#tui) | no | — | The TUI's own settings: its theme. |
+| `tui` | [TUI](#tui) | no | — | The TUI's own settings: its mode and themes. |
 | `theme` | `auto` \| `dark` \| `light` | no | — | Legacy. The theme both clients shared before each had its own; the config upgrade moves it into `tui:` and `desktop:`. See [Theme](#theme). |
-| `desktop` | [Desktop](#desktop) | no | — | Desktop app settings. Ignored by the CLI and the TUI (except `app_icon`, which the TUI's About draws and its Settings ▸ General picks). |
+| `desktop` | [Desktop](#desktop) | no | — | Desktop app settings. Ignored by the CLI and the TUI (except `app_icon`, which the TUI's About draws and its Settings ▸ Appearance picks). |
 | `editor` | command \| `{ app: <path> }` | no | `$EDITOR`, else `vim` | Editor Shelbi opens for "Edit in `<editor>`" (in the [review interface](/docs/concepts/review-workspaces#the-review-editor) and the workspace panel) and for the desktop app's external edits (an issue body, a workflow's Edit YAML). Hub-wide, so it follows you across projects. A command (`hx`, `code --wait`) runs in a pane; an app opens in the app. See [Editor and diff tool](#editor-and-diff-tool). |
 | `diff_tool` | `builtin` \| `git` \| command \| `{ app: <path> }` | no | `builtin` | What View Diff shows over a branch's changes: Shelbi's own diff view, git's difftool, a command in a pane, or an app. A project's `review.diff_command` takes precedence. See [Editor and diff tool](#editor-and-diff-tool). |
 
@@ -48,10 +48,10 @@ defaults in the tables below (appearance `auto`, contrast `0`, an opaque window)
 # ~/.shelbi/config.yaml
 editor: code --wait
 tui:
-  theme: tokyo-night
+  dark_theme: tokyo-night
 desktop:
-  theme: roadster
   appearance: light
+  light_theme: roadster
   contrast: 50
   window_opacity: 85
   window_blur: 30
@@ -138,34 +138,39 @@ the TUI, Browse asks for a path, with Tab completion.
 
 ### Theme
 
-Each client has its own theme: `tui.theme` / `tui.appearance` for the TUI and
-`desktop.theme` / `desktop.appearance` for the desktop app. `theme` is
-`roadster` (Shelbi's own palette, in `appearance`'s mode), `omarchy` (follow
-Omarchy's active theme) or one of the 22 palettes' ids (`tokyo-night`,
-`catppuccin-latte`, ...). Unset, it follows Omarchy on a machine that runs
-Omarchy and is `roadster` elsewhere. Both clients set it in Settings ▸
-General. [Themes](/docs/configuration/themes) covers every choice, the keys
-and the move from the old shared `theme:`.
+Each client has its own mode and a theme for each mode, in its `tui:` or
+`desktop:` block. `appearance` is the mode: `auto`, `light`, `dark` or
+`omarchy` (follow Omarchy's active theme). Unset, it's `omarchy` on a machine
+that runs Omarchy and `auto` elsewhere. `light_theme` and `dark_theme` are
+`roadster` (Shelbi's own palette, and what unset means) or one of the 22
+palettes' ids of that mode (`catppuccin-latte` for light, `tokyo-night` for
+dark, ...). Both clients set them in Settings ▸ Appearance.
+[Themes](/docs/configuration/themes) covers every choice, the keys and the
+move from the older `theme:` keys.
 
 ### TUI
 
-The `tui:` block holds the TUI's own settings. Its Settings ▸ General writes
-them for you.
+The `tui:` block holds the TUI's own settings. Its Settings ▸ Appearance
+writes them for you.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `theme` | `roadster` \| `omarchy` \| a palette id | `omarchy` on Omarchy, else `roadster` | The TUI's theme. See [Themes](/docs/configuration/themes). |
-| `appearance` | `auto` \| `light` \| `dark` | `auto` | Roadster's appearance. `auto` is dark in the TUI, since a terminal doesn't report its appearance. A new install's file sets `dark`. |
+| `appearance` | `auto` \| `light` \| `dark` \| `omarchy` | `omarchy` on Omarchy, else `auto` | The TUI's mode. `auto` is dark in the TUI, since a terminal doesn't report its appearance. A new install's file sets `dark`. See [Themes](/docs/configuration/themes). |
+| `light_theme` | `roadster` \| a light palette id | `roadster` | The TUI's light mode theme. |
+| `dark_theme` | `roadster` \| a dark palette id | `roadster` | The TUI's dark mode theme. |
+| `theme` | `roadster` \| `omarchy` \| a palette id | none | Legacy: the TUI's single theme before it had one per mode. Read only while neither `light_theme` nor `dark_theme` is set. |
 
 ### Desktop
 
-The `desktop:` block holds the desktop app's settings. Its Settings ▸ General
-and Settings ▸ Terminal pages write these keys for you; every one is optional.
+The `desktop:` block holds the desktop app's settings. Its Settings ▸ General,
+Appearance and Terminal pages write these keys for you; every one is optional.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| `theme` | `roadster` \| `omarchy` \| a palette id | `omarchy` on Omarchy, else `roadster` | The desktop app's theme. See [Themes](/docs/configuration/themes). |
-| `appearance` | `auto` \| `light` \| `dark` | `auto` | Roadster's appearance. `auto` follows the system appearance live. A new install's file sets `dark`. |
+| `appearance` | `auto` \| `light` \| `dark` \| `omarchy` | `omarchy` on Omarchy, else `auto` | The desktop app's mode. `auto` follows the system appearance live. A new install's file sets `dark`. See [Themes](/docs/configuration/themes). |
+| `light_theme` | `roadster` \| a light palette id | `roadster` | The desktop app's light mode theme. |
+| `dark_theme` | `roadster` \| a dark palette id | `roadster` | The desktop app's dark mode theme. |
+| `theme` | `roadster` \| `omarchy` \| a palette id | none | Legacy: the desktop app's single theme before it had one per mode. Read only while neither `light_theme` nor `dark_theme` is set. |
 | `cli_path` | path | discovered | The `shelbi` CLI the app runs, overriding its discovery (the login-shell `PATH`, then the Homebrew prefixes and `~/.cargo/bin`). A leading `~/` is expanded. |
 | `terminal_font_family` | string | Geist Mono | Font family for the app's terminals. |
 | `terminal_font_size` | integer (points) | app default | Font size for the app's terminals. |

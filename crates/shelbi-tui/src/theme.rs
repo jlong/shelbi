@@ -2,13 +2,13 @@
 //! colors.
 //!
 //! The theme is chosen at startup from the TUI's own keys in
-//! `~/.shelbi/config.yaml` (`tui.theme` / `tui.appearance`,
-//! [`install_from_config`]) and changes live when Settings ▸ General saves a
+//! `~/.shelbi/config.yaml` (`tui.appearance`, `tui.light_theme`,
+//! `tui.dark_theme`, [`install_from_config`]) and changes live when Settings ▸ General saves a
 //! new one ([`install`] again); every surface reads it through [`palette`]
 //! (`palette().gray`, `palette().selection`, ...) as it draws, never a color
 //! literal or a color kept from an earlier frame, so the next frame paints
-//! everything in the new theme. Roadster's `auto` is dark here, because a
-//! terminal doesn't report its appearance.
+//! everything in the new theme. The `auto` mode is dark here (it paints
+//! `dark_theme`), because a terminal doesn't report its appearance.
 //!
 //! The setting is resolved by the shared resolver
 //! ([`shelbi_app::theme::resolve`]), as the desktop's is, into one of:
@@ -39,7 +39,7 @@ use std::time::Instant;
 use ratatui::style::Color;
 use shelbi_app::theme::{
     omarchy, resolve, Ansi, Appearance, ClientTheme, Contrast, Environment, Pairing, Paint, Rgb, Rgba, Swatch,
-    TermColor, TerminalColors, Theme, ThemeChoice, ThemeClient,
+    TermColor, TerminalColors, Theme, ThemeClient, ThemePreference,
 };
 
 /// The theme as ratatui colors, one field per shared token.
@@ -538,13 +538,13 @@ pub(crate) fn set_truecolor_for_test(truecolor: bool) {
 
 /// Choose the theme from the TUI's theme setting, for every surface from
 /// the next frame on (at startup, when Settings previews or saves one, and
-/// when Omarchy switches under Follow Omarchy). Returns the appearance it
+/// when Omarchy switches under the Omarchy mode). Returns the appearance it
 /// resolved to.
 pub fn install(theme: ClientTheme) -> Appearance {
     install_in(theme, &environment())
 }
 
-/// [`install`] against a given machine (Follow Omarchy hands in the palette
+/// [`install`] against a given machine (the Omarchy mode hands in the palette
 /// it just read).
 pub fn install_in(theme: ClientTheme, env: &Environment) -> Appearance {
     let resolved = resolve::resolve(theme, env);
@@ -564,7 +564,7 @@ pub fn install_in(theme: ClientTheme, env: &Environment) -> Appearance {
 
 /// [`install`] from the TUI's keys in `~/.shelbi/config.yaml` (or the
 /// legacy shared `theme:` the config upgrade hasn't moved yet). A missing
-/// config is a new install's (Roadster dark off Omarchy, Follow Omarchy on
+/// config is a new install's (Roadster dark off Omarchy, the Omarchy mode on
 /// it); an unreadable one takes the default theme.
 pub fn install_from_config() -> Appearance {
     let theme = shelbi_state::load_user_config()
@@ -629,10 +629,10 @@ pub fn tokens() -> &'static Theme {
     &installed().tokens
 }
 
-/// Follow Omarchy: watches Omarchy's active theme (a stat a few times a
+/// The Omarchy mode: watches Omarchy's active theme (a stat a few times a
 /// second, from the shell's loop) and installs it again when it switches,
-/// while the TUI's setting is Follow Omarchy (or the default, which is
-/// Follow Omarchy on an Omarchy machine).
+/// while the TUI's mode is Omarchy (or the default, which is Omarchy on an
+/// Omarchy machine).
 pub(crate) struct OmarchyFollow {
     watch: Option<omarchy::Watch>,
     last: Option<Instant>,
@@ -671,7 +671,7 @@ impl OmarchyFollow {
             return false;
         };
         let theme = setting();
-        if !matches!(theme.choice, None | Some(ThemeChoice::Omarchy)) {
+        if !matches!(theme.mode, None | Some(ThemePreference::Omarchy)) {
             return false;
         }
         let before = installed();
@@ -1019,7 +1019,6 @@ mod tests {
 
     #[test]
     fn install_switches_the_palette_and_auto_is_dark() {
-        use shelbi_app::theme::ThemePreference;
         let roadster = ClientTheme::roadster;
         assert_eq!(install(roadster(ThemePreference::Light)), Appearance::Light);
         assert_eq!(palette(), &super::roadster(Appearance::Light).palette, "the next draw paints light");
@@ -1030,28 +1029,48 @@ mod tests {
         uninstall_for_test();
     }
 
+    /// A theme as the legacy single `theme:` key names it: a palette in its
+    /// own mode's slot and that mode, `omarchy` the Omarchy mode.
     fn chosen(id: &str) -> ClientTheme {
-        ClientTheme {
-            choice: ThemeChoice::parse(id),
-            ..ClientTheme::default()
-        }
+        theme(id, None)
     }
 
-    /// A palette resolves to itself; `omarchy` off Omarchy and an unknown id
-    /// fall back to Roadster.
+    fn theme(id: &str, appearance: Option<ThemePreference>) -> ClientTheme {
+        let keys = shelbi_app::theme::ThemeSetting {
+            theme: Some(id.to_string()),
+            appearance,
+            ..Default::default()
+        };
+        ClientTheme::read(&keys).0
+    }
+
+    /// A palette resolves to itself; the Omarchy mode off Omarchy reads as
+    /// Auto (dark here), and an unknown id leaves Roadster.
     #[test]
     fn install_resolves_through_the_shared_resolver() {
-        use shelbi_app::theme::ThemePreference;
-        let theme = |id: &str, appearance| ClientTheme {
-            choice: ThemeChoice::parse(id),
-            appearance,
-        };
-        assert_eq!(install(theme("catppuccin-latte", ThemePreference::Dark)), Appearance::Light);
-        assert_eq!(install(theme("tokyo-night", ThemePreference::Light)), Appearance::Dark);
+        assert_eq!(install(theme("catppuccin-latte", Some(ThemePreference::Dark))), Appearance::Light);
+        assert_eq!(install(theme("tokyo-night", Some(ThemePreference::Light))), Appearance::Dark);
         assert!(installed().frame().is_some(), "a palette paints its own frame");
-        assert_eq!(install(theme("omarchy", ThemePreference::Light)), Appearance::Light, "no Omarchy here");
+        assert_eq!(install(theme("omarchy", Some(ThemePreference::Light))), Appearance::Dark, "no Omarchy here: Auto");
         assert!(installed().frame().is_none(), "Roadster leaves the frame to the terminal");
-        assert_eq!(install(theme("ristretto", ThemePreference::Light)), Appearance::Light, "the default: Roadster");
+        assert_eq!(install(theme("ristretto", Some(ThemePreference::Light))), Appearance::Light, "Roadster Light");
+        uninstall_for_test();
+    }
+
+    /// One theme per mode: switching the mode swaps between them.
+    #[test]
+    fn the_mode_swaps_between_each_modes_theme() {
+        let latte = shelbi_app::theme::catalog::palette("catppuccin-latte").unwrap();
+        let tokyo = shelbi_app::theme::catalog::palette("tokyo-night").unwrap();
+        let both = ClientTheme::roadster(ThemePreference::Light)
+            .with_slot(Appearance::Light, shelbi_app::theme::ThemeChoice::Palette(latte))
+            .with_slot(Appearance::Dark, shelbi_app::theme::ThemeChoice::Palette(tokyo));
+        install(both);
+        assert_eq!(tokens(), &latte.theme());
+        install(both.with_mode(ThemePreference::Dark));
+        assert_eq!(tokens(), &tokyo.theme());
+        install(both.with_mode(ThemePreference::Auto));
+        assert_eq!(tokens(), &tokyo.theme(), "a terminal's Auto is dark");
         uninstall_for_test();
     }
 
@@ -1075,7 +1094,6 @@ mod tests {
     /// the frame stays the terminal's.
     #[test]
     fn roadster_dark_still_follows_the_terminals_palette() {
-        use shelbi_app::theme::ThemePreference;
         for truecolor in [true, false] {
             set_truecolor_for_test(truecolor);
             install(ClientTheme::roadster(ThemePreference::Dark));
@@ -1200,7 +1218,7 @@ mod tests {
         }
     }
 
-    /// Follow Omarchy: an Omarchy switch installs the new palette on the
+    /// The Omarchy mode: an Omarchy switch installs the new palette on the
     /// next poll (a quarter second apart), while the TUI follows Omarchy
     /// (the setting, or the default); a chosen theme stays put.
     #[test]

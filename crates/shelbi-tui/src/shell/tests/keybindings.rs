@@ -103,7 +103,7 @@ fn keys_shell_on(mut st: ShellState, text: &str) -> (ShellState, Arc<MemKeys>) {
     assert!(st.settings.keys_mut().seed(text.to_string()));
     st.apply_keymaps();
     st.dispatch_effect(Effect::OpenSettings);
-    type_key(&mut st, '2');
+    type_key(&mut st, '3');
     assert_eq!(st.settings.page(), shelbi_app::settings::SettingsPage::Keybindings);
     press(&mut st, KeyCode::Tab);
     settle_keys(&mut st);
@@ -423,6 +423,8 @@ fn settings_navigation_survives_unbinding_its_keys() {
     press(&mut st, KeyCode::Down);
     assert_eq!(st.settings.keys().stop(), KeyStop::Context);
     press(&mut st, KeyCode::Tab);
+    press(&mut st, KeyCode::Up);
+    assert_eq!(st.settings.stop(), settings::Stop::Page(shelbi_app::settings::SettingsPage::Appearance));
     press(&mut st, KeyCode::Up);
     assert_eq!(st.settings.stop(), settings::Stop::Page(shelbi_app::settings::SettingsPage::General));
     press(&mut st, KeyCode::Enter);

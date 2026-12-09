@@ -1126,12 +1126,8 @@ fn heal_legacy_theme(entry: &InventoryEntry, codes: &BTreeSet<&str>, applied: &m
     };
     drop_legacy_theme_comment(&entry.canonical_path);
     let keys = |client: ThemeClient| {
-        let s = cfg.theme_keys(client);
-        let theme = s.theme.unwrap_or_else(|| "default".into());
-        match s.appearance {
-            Some(a) => format!("{}:{theme}/{}", client.key(), appearance_label(a)),
-            None => format!("{}:{theme}", client.key()),
-        }
+        let mode = cfg.theme_keys(client).appearance.map_or("default", appearance_label);
+        format!("{}:{mode}", client.key())
     };
     let detail = format!(
         "theme:{}->{},{}",
@@ -1181,6 +1177,7 @@ fn appearance_label(a: shelbi_state::ThemePreference) -> &'static str {
         shelbi_state::ThemePreference::Auto => "auto",
         shelbi_state::ThemePreference::Dark => "dark",
         shelbi_state::ThemePreference::Light => "light",
+        shelbi_state::ThemePreference::Omarchy => "omarchy",
     }
 }
 
@@ -3049,11 +3046,11 @@ zen:
         guard.remove("SHELBI_HUB_SOCK");
 
         let path = home.join("config.yaml");
-        for (old, theme, appearance) in [
-            ("dark", "roadster", Some(shelbi_state::ThemePreference::Dark)),
-            ("light", "roadster", Some(shelbi_state::ThemePreference::Light)),
+        for (old, mode, appearance) in [
+            ("dark", "dark", Some(shelbi_state::ThemePreference::Dark)),
+            ("light", "light", Some(shelbi_state::ThemePreference::Light)),
             // Off Omarchy (this machine, in a test).
-            ("auto", "roadster", Some(shelbi_state::ThemePreference::Auto)),
+            ("auto", "auto", Some(shelbi_state::ThemePreference::Auto)),
         ] {
             let text = format!("# mine\neditor: hx\ntheme: {old}\ndesktop:\n  contrast: 40\n");
             std::fs::write(&path, &text).unwrap();
@@ -3066,7 +3063,7 @@ zen:
 
             let applied = apply_auto_heal(&[], &report);
             let change = applied.iter().find(|c| c.code == "THEME_SHARED_LEGACY").expect("healed");
-            assert!(change.detail.starts_with(&format!("theme:{old}->tui:{theme}")), "{}", change.detail);
+            assert_eq!(change.detail, format!("theme:{old}->tui:{mode},desktop:{mode}"));
 
             let after = shelbi_state::load_user_config().unwrap();
             assert_eq!(after.legacy_theme, None);
@@ -3075,7 +3072,8 @@ zen:
             assert!(!healed.contains(&format!("theme: {old}")), "{healed}");
             for client in ThemeClient::ALL {
                 let keys = after.theme_keys(client);
-                assert_eq!((keys.theme.as_deref(), keys.appearance), (Some(theme), appearance), "{client:?}: {healed}");
+                let want = shelbi_state::ThemeSetting { appearance, ..Default::default() };
+                assert_eq!(keys, want, "{client:?}: {healed}");
                 for system_is_dark in [None, Some(true), Some(false)] {
                     let env = Environment { omarchy: None, system_is_dark };
                     assert_eq!(

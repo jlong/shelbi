@@ -457,18 +457,20 @@ workspaces:
     let contrast = if contrast == 0 { String::new() } else { format!("  contrast: {contrast}\n") };
     let opacity = (theme.opacity() * 100.0).round() as u8;
     let opacity = if opacity >= 100 { String::new() } else { format!("  window_opacity: {opacity}\n") };
-    // The run's theme is the saved one, so Settings' gallery shows it kept.
-    let setting = crate::visual_theme::theme_setting();
-    let appearance = match setting.appearance {
-        shelbi_app::theme::ThemePreference::Auto => "auto",
-        shelbi_app::theme::ThemePreference::Dark => "dark",
-        shelbi_app::theme::ThemePreference::Light => "light",
+    // The run's theme is the saved one, so Settings' galleries show it kept.
+    let keys = crate::visual_theme::theme_setting().to_setting();
+    let appearance = match keys.appearance {
+        Some(shelbi_app::theme::ThemePreference::Light) => "light",
+        Some(shelbi_app::theme::ThemePreference::Auto) => "auto",
+        Some(shelbi_app::theme::ThemePreference::Omarchy) => "omarchy",
+        _ => "dark",
     };
-    let theme_id = setting.choice.map_or("roadster", |c| c.id());
+    let light = keys.light_theme.as_deref().unwrap_or("roadster");
+    let dark = keys.dark_theme.as_deref().unwrap_or("roadster");
     std::fs::write(
         home.join("config.yaml"),
         format!(
-            "desktop:\n  theme: {theme_id}\n  appearance: {appearance}\n  cli_path: /opt/homebrew/bin/shelbi\n{contrast}{opacity}"
+            "desktop:\n  appearance: {appearance}\n  light_theme: {light}\n  dark_theme: {dark}\n  cli_path: /opt/homebrew/bin/shelbi\n{contrast}{opacity}"
         ),
     )
     .unwrap();

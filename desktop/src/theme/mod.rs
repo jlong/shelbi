@@ -216,11 +216,6 @@ impl Theme {
         }
     }
 
-    /// The active Omarchy theme's colors, `None` off Omarchy.
-    pub fn omarchy_colors(&self) -> Option<shelbi_app::theme::ThemeColors> {
-        self.system.map(|s| s.colors)
-    }
-
     /// Whether this theme paints from the active Omarchy theme.
     pub fn follows_omarchy(&self) -> bool {
         self.choice == ThemeChoice::Omarchy
@@ -558,32 +553,21 @@ pub fn rgb_hsla(c: TermRgb) -> Hsla {
 }
 
 /// The window chrome (title bar, borders) for the desktop's `setting` on a
-/// machine whose Omarchy theme is `source`: Roadster's pinned for `dark` /
-/// `light` and the system's for `auto`; the system's while following
-/// Omarchy (as before each client had its own theme); a catalog palette's
-/// own mode.
+/// machine whose Omarchy theme is `source`: pinned in Light and Dark mode;
+/// the system's in Auto (so a system switch reaches the window and swaps
+/// the theme) and while following Omarchy (as before each client had its
+/// own theme).
 fn chrome_appearance(setting: ClientTheme, source: Option<omarchy::SystemTheme>) -> Option<WindowAppearance> {
-    let env = Environment {
-        omarchy: source.map(|s| s.colors),
-        system_is_dark: None,
-    };
-    let pinned = |a: Appearance| match a {
-        Appearance::Dark => WindowAppearance::Dark,
-        Appearance::Light => WindowAppearance::Light,
-    };
-    match resolve(setting, &env).choice {
-        ThemeChoice::Roadster => match setting.appearance {
-            ThemePreference::Auto => None,
-            ThemePreference::Dark => Some(WindowAppearance::Dark),
-            ThemePreference::Light => Some(WindowAppearance::Light),
-        },
-        ThemeChoice::Omarchy => None,
-        ThemeChoice::Palette(p) => Some(pinned(p.mode)),
+    match setting.mode_or_default(source.is_some()) {
+        ThemePreference::Dark => Some(WindowAppearance::Dark),
+        ThemePreference::Light => Some(WindowAppearance::Light),
+        ThemePreference::Auto | ThemePreference::Omarchy => None,
     }
 }
 
-/// Read the desktop's theme setting (`desktop.theme` / `desktop.appearance`,
-/// or the legacy shared `theme:` the config upgrade hasn't moved yet) and
+/// Read the desktop's theme setting (`desktop.appearance` and its
+/// `light_theme` / `dark_theme`, else the legacy `desktop.theme` or shared
+/// `theme:`) and
 /// the window translucency and install the resolved theme. Call once at
 /// startup, before the first window opens. A missing config is a new
 /// install's (Roadster dark off Omarchy, translucent); an unreadable one
@@ -591,8 +575,8 @@ fn chrome_appearance(setting: ClientTheme, source: Option<omarchy::SystemTheme>)
 pub fn init(cx: &mut App) {
     let cfg = shelbi_state::load_user_config().unwrap_or_default();
     let (setting, unknown) = ClientTheme::from_config(&cfg, ThemeClient::Desktop);
-    if let Some(unknown) = unknown {
-        tracing::warn!(id = %unknown.id, "desktop.theme names no theme Shelbi ships; showing the default");
+    for unknown in unknown {
+        tracing::warn!(id = %unknown.id, key = unknown.key(), "names no theme Shelbi ships for that mode; showing Roadster");
     }
     let source = omarchy::load_current();
     cx.set_window_appearance(chrome_appearance(setting, source));
@@ -635,14 +619,17 @@ pub fn preview_setting(setting: ClientTheme, cx: &mut App) {
     );
 }
 
-/// Roadster's card in the Theme gallery: the built-in palette in
-/// `appearance`, flattened over its canvas.
+/// Roadster's card in a mode's gallery: the built-in palette in
+/// `appearance`, flattened over its canvas (the sidebar's tint over it too,
+/// as the window paints it).
 pub fn roadster_preview(appearance: Appearance) -> shelbi_app::settings::theme_gallery::Preview {
     let p = Palette::for_appearance(appearance);
     let under = p.canvas.rgb;
     let c = |role: Rgba| role.over(under);
     shelbi_app::settings::theme_gallery::Preview {
         background: under,
+        sidebar: c(p.sidebar),
+        sidebar_item: c(p.muted),
         title: c(p.text_loud),
         body: c(p.foreground),
         accent: c(p.accent),
@@ -768,11 +755,14 @@ mod tests {
         **a == **b && a.terminal == b.terminal && a.opacity() == b.opacity() && a.contrast() == b.contrast()
     }
 
+    /// The legacy `desktop.theme: id` with `appearance`, as read.
     fn named(id: &str, appearance: ThemePreference) -> ClientTheme {
-        ClientTheme {
-            choice: ThemeChoice::parse(id),
-            appearance,
-        }
+        ClientTheme::read(&shelbi_app::theme::ThemeSetting {
+            theme: Some(id.into()),
+            appearance: Some(appearance),
+            ..Default::default()
+        })
+        .0
     }
 
     #[test]
@@ -816,6 +806,7 @@ mod tests {
         let unknown = Theme::resolve_in(None, ClientTheme::read(&shelbi_app::theme::ThemeSetting {
             theme: Some("ristretto".into()),
             appearance: Some(ThemePreference::Light),
+            ..Default::default()
         }).0, 0, WindowAppearance::Dark);
         assert!(same_paint(&unknown, &Theme::resolve(ThemePreference::Light, WindowAppearance::Dark)));
     }
@@ -1118,6 +1109,10 @@ mod tests {
         assert_eq!(chrome(Light), Some(W::Light));
         assert_eq!(chrome_appearance(ClientTheme::default(), Some(tokyo_night())), None, "following Omarchy");
         assert_eq!(chrome_appearance(named("catppuccin-latte", Dark), None), Some(W::Light), "a palette's own mode");
-        assert_eq!(chrome_appearance(named("omarchy", Light), None), Some(W::Light), "Roadster, off Omarchy");
+        // Auto leaves it to the system whatever each mode's theme, so a
+        // system switch reaches the window and swaps the theme.
+        let auto = ClientTheme::roadster(Auto).with_slot(Appearance::Dark, ThemeChoice::parse("nord").unwrap());
+        assert_eq!(chrome_appearance(auto, None), None);
+        assert_eq!(chrome_appearance(named("omarchy", Light), None), None, "the Omarchy mode off Omarchy is Auto");
     }
 }

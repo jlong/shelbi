@@ -101,7 +101,8 @@ use shelbi_app::settings::workflows::{Committed, Edit, Target};
 use shelbi_core::AwarenessMode;
 use shelbi_app::{EditTarget, Effect};
 use shelbi_state::keymap::{DisplayStyle, Key, Keymaps, SidebarAction};
-use shelbi_app::theme::ClientTheme;
+use shelbi_app::settings::theme_gallery;
+use shelbi_app::theme::{Appearance, ClientTheme, ThemePreference};
 use shelbi_state::{AppIcon, UserConfig};
 use shelbi_state::workflow_config::WorkflowConfig;
 use shelbi_state::agents_config::AgentsConfig;
@@ -166,6 +167,7 @@ pub(crate) fn workflows_item_status(id: &str) -> workflows::Item {
 /// The pages the TUI offers. A follow-up page joins here once it draws.
 pub(crate) const OFFERED: PageSet = PageSet::NONE
     .with(SettingsPage::General)
+    .with(SettingsPage::Appearance)
     .with(SettingsPage::Keybindings)
     .with(SettingsPage::Terminal)
     .with(SettingsPage::Workspaces)
@@ -386,8 +388,10 @@ pub(crate) enum SaveStart {
 enum Does {
     Run(Effect),
     Reload,
-    /// The theme's segmented control (←/→, or Enter for the next one).
-    Theme,
+    /// The mode's segmented control (←/→, or Enter for the next one).
+    Mode,
+    /// A mode's theme field: Enter opens the theme list on its section.
+    Theme(Appearance),
     /// The app icon's segmented control (←/→, or Enter for the next one).
     AppIcon,
     /// A tool's picker (Editor, Diff tool): Enter opens its list.
@@ -413,8 +417,10 @@ struct PageAction {
 pub(crate) enum Hit {
     Stop(Stop),
     Action(usize),
-    /// The Theme field: opens Theme's list.
-    Theme,
+    /// A mode's theme field: opens the theme list on its section.
+    Theme(Appearance),
+    /// A mode's segment.
+    Mode(ThemePreference),
     /// An app icon's segment.
     AppIcon(AppIcon),
     PromptSave,
@@ -455,6 +461,7 @@ pub(crate) fn leave_buttons(choice: usize, enabled: bool) -> Vec<(Button<'static
 fn page_glyph(page: SettingsPage) -> &'static str {
     match page {
         SettingsPage::General => "🔧",
+        SettingsPage::Appearance => "🎨",
         SettingsPage::Keybindings => "🔤",
         SettingsPage::Terminal => "💻",
         SettingsPage::Workspaces => "📁",
@@ -502,6 +509,8 @@ pub(crate) struct SettingsShell {
     /// Change Theme… asked for the list before `config.yaml` read: it
     /// opens when the read lands.
     themes_pending: bool,
+    /// The section the pending list opens on.
+    themes_section: Option<Appearance>,
     /// The Workflows page.
     workflows: WorkflowsPage,
     /// The Keybindings page. It holds the bindings in effect for the whole
@@ -581,6 +590,7 @@ impl Default for SettingsShell {
             theme_out: None,
             themes: ThemeList::default(),
             themes_pending: false,
+            themes_section: None,
             workflows: WorkflowsPage::default(),
             keys: KeysPage::new(None),
             agents: AgentsPage::new(0, None),
@@ -1158,20 +1168,29 @@ impl SettingsShell {
         }
     }
 
-    /// Change Theme…: Theme's list over the General page, on the theme in
-    /// effect (once `config.yaml` reads, if it hasn't yet).
+    /// Change Theme…: the theme list over the Appearance page, on the
+    /// theme in effect (once `config.yaml` reads, if it hasn't yet).
     pub(crate) fn open_theme_list(&mut self) {
-        if self.nav.page() != SettingsPage::General {
+        self.open_theme_list_on(None);
+    }
+
+    /// The theme list over the Appearance page, its cursor on `section`'s
+    /// theme (else the painted section's).
+    fn open_theme_list_on(&mut self, section: Option<Appearance>) {
+        if self.nav.page() != SettingsPage::Appearance {
             return;
         }
         self.region = Region::Page;
-        if let Some(i) = self.actions().iter().position(|a| a.does == Does::Theme) {
+        let field = Does::Theme(section.unwrap_or_else(crate::theme::appearance));
+        if let Some(i) = self.actions().iter().position(|a| a.does == field) {
             self.action = i;
         }
         self.form.cancel_edit();
         self.tools.close();
+        self.themes_section = section;
         let omarchy = crate::theme::omarchy_active();
-        self.themes_pending = !self.themes.open(&self.form, &crate::theme::environment(), omarchy.as_ref());
+        self.themes_pending =
+            !self.themes.open(&self.form, &crate::theme::environment(), omarchy.as_ref(), section);
     }
 
     /// Close Theme's list, putting back what it previewed.
@@ -1343,7 +1362,8 @@ impl SettingsShell {
     /// it and `force` is off.
     pub(crate) fn begin_load(&mut self, project: Option<&str>, force: bool) -> Option<Ticket> {
         match self.nav.page() {
-            SettingsPage::General => {
+            // Appearance shows the same read: config.yaml's preferences.
+            SettingsPage::General | SettingsPage::Appearance => {
                 let current = self.general.project() == project
                     && !matches!(self.general.state(), JobState::Idle);
                 if current && !force {
@@ -1370,7 +1390,7 @@ impl SettingsShell {
     /// to show edits made in an editor or the desktop app).
     pub(crate) fn begin_page_load(&mut self, project: Option<&str>, force: bool) -> Option<Load> {
         match self.nav.page() {
-            SettingsPage::General => self.begin_load(project, force).map(Load::General),
+            SettingsPage::General | SettingsPage::Appearance => self.begin_load(project, force).map(Load::General),
             SettingsPage::Keybindings => self.keys.begin_load().map(Load::Keys),
             SettingsPage::Workflows => {
                 let ticket = self.workflows.begin_load(project, force)?;
@@ -1740,7 +1760,7 @@ impl SettingsShell {
                     self.theme_out = Some(prefs.theme);
                 }
                 if self.themes_pending {
-                    self.open_theme_list();
+                    self.open_theme_list_on(self.themes_section);
                 }
             }
             let n = self.actions().len();
@@ -1808,6 +1828,7 @@ impl SettingsShell {
     fn actions(&self) -> Vec<PageAction> {
         match self.nav.page() {
             SettingsPage::General => self.general_actions(),
+            SettingsPage::Appearance => self.appearance_actions(),
             SettingsPage::Orchestrator => self.orchestrator_actions(),
             // Terminal only explains and shows: nothing on it acts.
             SettingsPage::Terminal
@@ -1821,16 +1842,31 @@ impl SettingsShell {
         }
     }
 
-    /// General's rows: the theme, the app icon and the tools (once
-    /// `config.yaml` reads),
+    /// Appearance's rows, once `config.yaml` reads: the mode, each mode's
+    /// theme, the app icon.
+    fn appearance_actions(&self) -> Vec<PageAction> {
+        if !matches!(self.general.state(), JobState::Done(_)) || self.form.saved().is_none() {
+            return Vec::new();
+        }
+        let mut out = vec![PageAction { label: "Mode".into(), note: None, does: Does::Mode }];
+        for mode in theme_gallery::SECTION_ORDER {
+            out.push(PageAction {
+                label: theme_gallery::section_title(mode).into(),
+                note: None,
+                does: Does::Theme(mode),
+            });
+        }
+        out.push(PageAction { label: "App icon".into(), note: None, does: Does::AppIcon });
+        out
+    }
+
+    /// General's rows: the tools (once `config.yaml` reads),
     /// Edit config.yaml, the summary's actions, then About Shelbi (always:
     /// it reads nothing).
     fn general_actions(&self) -> Vec<PageAction> {
         let mut out = Vec::new();
         if let JobState::Done(summary) = self.general.state() {
             if self.form.saved().is_some() {
-                out.push(PageAction { label: "Theme".into(), note: None, does: Does::Theme });
-                out.push(PageAction { label: "App icon".into(), note: None, does: Does::AppIcon });
                 for setting in [ToolSetting::Editor, ToolSetting::DiffTool] {
                     out.push(PageAction { label: setting.label().into(), note: None, does: Does::Tool(setting) });
                 }
@@ -1933,8 +1969,9 @@ impl SettingsShell {
         match action.does {
             Does::Run(effect) => SettingsAction::Run(effect),
             Does::Reload => SettingsAction::Reload,
-            Does::Theme => {
-                self.open_theme_list();
+            Does::Mode => write(self.form.step_mode(1)),
+            Does::Theme(mode) => {
+                self.open_theme_list_on(Some(mode));
                 SettingsAction::Stay
             }
             Does::AppIcon => write(self.form.step_app_icon(1)),
@@ -2017,7 +2054,7 @@ impl SettingsShell {
         if self.keys_focused() && self.keys.holds_keys() {
             return self.keys_key(k, keymaps);
         }
-        if self.nav.page() == SettingsPage::General && self.themes.is_open() {
+        if self.nav.page() == SettingsPage::Appearance && self.themes.is_open() {
             // Theme's list holds every key.
             self.region = Region::Page;
             let out = self.themes.key(&mut self.form, k, nav_for(k, keymaps));
@@ -2194,8 +2231,8 @@ impl SettingsShell {
                     self.action = self.action.saturating_sub(1);
                 } else if down {
                     self.action = (self.action + 1).min(n.saturating_sub(1));
-                } else if sideways && on == Some(&Does::Theme) && self.form.shows_roadster() {
-                    return write(self.form.step_theme(step));
+                } else if sideways && on == Some(&Does::Mode) {
+                    return write(self.form.step_mode(step));
                 } else if sideways && on == Some(&Does::AppIcon) {
                     return write(self.form.step_app_icon(step));
                 } else if sideways && matches!(on, Some(Does::Awareness(_))) {
@@ -2336,7 +2373,7 @@ impl SettingsShell {
                 return SettingsAction::Stay;
             }
         }
-        if self.nav.page() == SettingsPage::General && self.themes.is_open() && self.guard.prompt().is_none() {
+        if self.nav.page() == SettingsPage::Appearance && self.themes.is_open() && self.guard.prompt().is_none() {
             // Theme's list is modal.
             let out = self.themes.mouse(&mut self.form, m);
             return self.theme_outcome(out);
@@ -2447,9 +2484,15 @@ impl SettingsShell {
                         let outcome = self.agents.click(h, column);
                         self.outcome(outcome)
                     }
-                    Some(Hit::Theme) => {
-                        self.open_theme_list();
+                    Some(Hit::Theme(mode)) => {
+                        self.open_theme_list_on(Some(mode));
                         SettingsAction::Stay
+                    }
+                    Some(Hit::Mode(mode)) => {
+                        if let Some(i) = self.actions().iter().position(|a| a.does == Does::Mode) {
+                            self.action = i;
+                        }
+                        write(self.form.choose_mode(mode))
                     }
                     Some(Hit::AppIcon(icon)) => {
                         if let Some(i) = self.actions().iter().position(|a| a.does == Does::AppIcon) {
@@ -2511,7 +2554,7 @@ impl SettingsShell {
             self.workflows.hints(&moves)
         } else if self.region == Region::Page && self.nav.page() == SettingsPage::Agents {
             self.agents.hints(&moves)
-        } else if self.nav.page() == SettingsPage::General && self.themes.is_open() {
+        } else if self.nav.page() == SettingsPage::Appearance && self.themes.is_open() {
             theme_list::HINTS.to_string()
         } else if self.nav.page() == SettingsPage::General && self.tools.is_open() {
             self.tools.hints(&moves)
@@ -2530,6 +2573,8 @@ impl SettingsShell {
         }
         if self.nav.page() == SettingsPage::General {
             self.tools.render(&self.form, f, main);
+        }
+        if self.nav.page() == SettingsPage::Appearance {
             self.themes.render(f, main);
         }
         if self.nav.page() == SettingsPage::Workspaces {
@@ -2677,7 +2722,8 @@ impl SettingsShell {
                 SettingsPage::Workflows => self.workflows.modal_open(),
                 SettingsPage::Agents => self.agents.menu_open(),
                 SettingsPage::Workspaces => self.workspaces.modal(),
-                SettingsPage::General => self.tools.is_open() || self.themes.is_open(),
+                SettingsPage::General => self.tools.is_open(),
+                SettingsPage::Appearance => self.themes.is_open(),
                 _ => false,
             }
     }
@@ -2815,6 +2861,10 @@ impl SettingsShell {
             SettingsPage::General => {
                 let focus = (self.region == Region::Page).then_some(self.action);
                 general_rows(&self.general, &self.form, self.save_error.as_deref(), width, actions, focus)
+            }
+            SettingsPage::Appearance => {
+                let focus = (self.region == Region::Page).then_some(self.action);
+                appearance_rows(&self.general, &self.form, self.save_error.as_deref(), width, actions, focus)
             }
             SettingsPage::Terminal => terminal_rows(width),
             SettingsPage::Orchestrator => {
@@ -2992,69 +3042,181 @@ impl Row {
     }
 }
 
-/// The Theme field on the General page: the theme in effect as its row in
-/// the list draws it (the swatch strip, then its name and its look), with
-/// `⏎` to open the list.
-fn theme_field(form: &GeneralForm, focused: bool, width: usize) -> Line<'static> {
-    use shelbi_app::settings::theme_gallery::{mode_label, Preview};
-    let theme = form.client_theme();
-    let resolved = shelbi_app::theme::resolve::resolve(theme, &crate::theme::environment());
-    let (name, detail, preview) = match resolved.paint {
-        shelbi_app::theme::Paint::Roadster(_) => {
-            let look = general::theme_label(theme.appearance);
-            let t = shelbi_app::theme::Theme::for_preference(theme.appearance, None);
-            let preview = Preview {
-                background: t.canvas.rgb,
-                title: t.white.rgb,
-                body: t.foreground.rgb,
-                accent: t.cyan.rgb,
-                selection: t.selection.rgb,
-                hues: [t.ansi_red.rgb, t.ansi_yellow.rgb, t.ansi_green.rgb, t.ansi_blue.rgb, t.ansi_magenta.rgb],
-            };
-            ("Roadster".to_string(), look.to_string(), preview)
+/// A mode's theme field on the Appearance page: the theme that mode
+/// paints, as its row in the list draws it (the swatch strip with its
+/// sidebar, then its name), with `⏎` to open the list on its section.
+fn theme_field(form: &GeneralForm, mode: Appearance, focused: bool, width: usize) -> Line<'static> {
+    use shelbi_app::settings::theme_gallery::Preview;
+    use shelbi_app::theme::ThemeChoice;
+    let choice = form.client_theme().slot(mode);
+    let preview = match choice {
+        ThemeChoice::Palette(p) => Preview::from_colors(&p.colors()),
+        ThemeChoice::Roadster | ThemeChoice::Omarchy => {
+            Preview::from_theme(&shelbi_app::theme::catalog::roadster(mode))
         }
-        shelbi_app::theme::Paint::Omarchy(colors) => {
-            let name = crate::theme::omarchy_active()
-                .map(|a| shelbi_app::settings::theme_gallery::omarchy_theme_name(&a.name))
-                .filter(|n| !n.is_empty());
-            let detail = match name {
-                Some(n) => format!("{n} · {}", mode_label(colors.mode)),
-                None => mode_label(colors.mode).to_string(),
-            };
-            ("Follow Omarchy".to_string(), detail, Preview::from_colors(&colors))
-        }
-        shelbi_app::theme::Paint::Palette(p) => (p.name.to_string(), mode_label(p.mode).to_string(), Preview::from_colors(&p.colors())),
     };
+    let name = theme_gallery::card_name(mode, choice);
     let fill = if focused { palette().input_focus } else { palette().input };
     let text = Style::default().fg(palette().foreground).bg(fill);
     let quiet = Style::default().fg(palette().muted).bg(fill);
     let mut spans = vec![Span::styled(" ", text)];
     spans.extend(theme_list::strip(&preview));
     let hint = "⏎ change ";
-    let used = 1 + 10 + 2 + panel::display_width(&name) + 2 + panel::display_width(&detail) + 1;
+    let used = 1 + theme_list::STRIP_W + 2 + panel::display_width(name) + 1;
     let gap = width.saturating_sub(used + panel::display_width(hint));
-    spans.push(Span::styled(format!("  {name}  "), text));
-    spans.push(Span::styled(format!("{detail} "), quiet));
+    spans.push(Span::styled(format!("  {name} "), text));
     spans.push(Span::styled(" ".repeat(gap), text));
     spans.push(Span::styled(hint, quiet));
     Line::from(spans)
 }
 
-/// What the resolver says about the TUI's theme setting: an id Shelbi
-/// doesn't know, or Follow Omarchy where Omarchy isn't running.
+/// What the resolver says about the TUI's theme setting: a key that names
+/// nothing Shelbi ships, or the Omarchy mode where Omarchy isn't running.
 fn theme_notice(form: &GeneralForm) -> Option<String> {
-    use shelbi_app::theme::{resolve, Notice};
-    let theme = form.client_theme();
-    let resolved = resolve::resolve(theme, &crate::theme::environment());
-    let unknown = form.saved().and_then(|p| p.unknown_theme.clone());
-    let notice = match unknown {
-        Some(id) => Some(Notice::UnknownTheme { id, fallback: resolved.choice }),
-        None => resolved.notice,
-    };
-    notice.map(|n| n.message())
+    use shelbi_app::theme::resolve;
+    let unknown = form.saved().map(|p| p.unknown_themes.clone()).unwrap_or_default();
+    let resolved = resolve::resolve(form.client_theme(), &crate::theme::environment());
+    resolve::with_unknown(resolved, &unknown).notice.map(|n| n.message())
 }
 
-/// The General page: the appearance and the editor, then where this
+/// The Appearance page: the mode, each mode's theme, and the app icon. Each
+/// focusable row sits at its index in `actions`.
+fn appearance_rows(
+    job: &Job<GeneralSummary>,
+    form: &GeneralForm,
+    save_error: Option<&str>,
+    width: usize,
+    actions: &[PageAction],
+    focus: Option<usize>,
+) -> Vec<Row> {
+    use shelbi_app::theme::resolve::{self, mode_label, modes};
+    let at = |does: &Does| actions.iter().position(|a| a.does == *does);
+    let mut rows = vec![Row::text(Line::from(Span::styled(
+        "Appearance",
+        Style::default().fg(palette().white).add_modifier(Modifier::BOLD),
+    )))];
+    wrapped(
+        &mut rows,
+        "The TUI's mode, a theme for each mode, and the app icon, saved to config.yaml as you change them. The desktop app has its own theme.",
+        width,
+        Style::default().fg(palette().muted),
+    );
+    if let Some(e) = save_error {
+        wrapped(&mut rows, &format!("Couldn't save: {e}"), width, Style::default().fg(palette().red));
+    }
+    if let Some(message) = form.status().message() {
+        let color = match form.status() {
+            SaveStatus::Failed(_) => palette().red,
+            SaveStatus::Saved => palette().green,
+            _ => palette().yellow,
+        };
+        wrapped(&mut rows, &message, width, Style::default().fg(color));
+    }
+    rows.push(Row::blank());
+    match job.state() {
+        JobState::Idle | JobState::Running => {
+            rows.push(Row::text(Line::from(Span::styled(
+                "Loading…",
+                Style::default().fg(palette().muted).add_modifier(Modifier::ITALIC),
+            ))));
+            return rows;
+        }
+        JobState::Failed(e) => {
+            wrapped(&mut rows, &format!("Couldn't read the settings: {e}"), width, Style::default().fg(palette().red));
+            wrapped(&mut rows, "Press r to try again.", width, Style::default().fg(palette().muted));
+            return rows;
+        }
+        JobState::Done(_) => {}
+    }
+    if let Some(e) = form.unreadable() {
+        wrapped(&mut rows, &format!("config.yaml doesn't read: {e}"), width, Style::default().fg(palette().red));
+        wrapped(
+            &mut rows,
+            "Shelbi leaves it as it is. Fix it in your editor; Settings reads it again when you come back.",
+            width,
+            Style::default().fg(palette().muted),
+        );
+        return rows;
+    }
+    let env = crate::theme::environment();
+    if let Some(i) = at(&Does::Mode) {
+        heading(&mut rows, "Theme");
+        // The mode: which of the two themes paints (Omarchy: neither, its
+        // own active theme).
+        rows.push(Row::text(textbox::label("Mode", focus == Some(i), false, width)));
+        let offered = modes(env.omarchy.is_some());
+        let labels: Vec<&str> = offered.iter().map(|m| mode_label(*m)).collect();
+        let chosen = offered.iter().position(|m| *m == form.mode()).unwrap_or(0);
+        let (lines, spots) = button::segmented(&labels, chosen, focus == Some(i), width);
+        let targets: Vec<(u16, u16, Hit)> =
+            spots.iter().zip(offered).map(|(&(x, w), mode)| (x, w, Hit::Mode(*mode))).collect();
+        for line in lines {
+            rows.push(Row { action: Some(i), targets: targets.clone(), ..Row::text(line) });
+        }
+        let follows = crate::theme::omarchy_active()
+            .map(|a| theme_gallery::omarchy_theme_name(&a.name))
+            .filter(|n| !n.is_empty() && form.mode() == ThemePreference::Omarchy);
+        let note = match follows {
+            Some(name) => format!("Following Omarchy's theme: {name}."),
+            None => "Auto is dark here: a terminal doesn't report its appearance.".to_string(),
+        };
+        wrapped(&mut rows, &note, width, Style::default().fg(palette().muted));
+        rows.push(Row::blank());
+    }
+    let active = resolve::resolve(form.client_theme(), &env).section;
+    for mode in theme_gallery::SECTION_ORDER {
+        let Some(i) = at(&Does::Theme(mode)) else { continue };
+        let title = theme_gallery::section_title(mode);
+        let label = if active == Some(mode) { format!("{title} · active") } else { title.to_string() };
+        rows.push(Row::text(textbox::label(&label, focus == Some(i), false, width)));
+        rows.push(Row::hit(theme_field(form, mode, focus == Some(i), width), Hit::Theme(mode), focus == Some(i)));
+        rows.push(Row::blank());
+    }
+    if at(&Does::Theme(Appearance::Dark)).is_some() {
+        if let Some(notice) = theme_notice(form) {
+            wrapped(&mut rows, &notice, width, Style::default().fg(palette().yellow));
+        }
+        wrapped(
+            &mut rows,
+            "⏎ on a theme lists them all: ↑↓ preview each one live, ←→ change the mode, ⏎ keeps it. Roadster Dark follows your terminal's colors; any other theme paints its own.",
+            width,
+            Style::default().fg(palette().muted),
+        );
+        rows.push(Row::blank());
+    }
+    if let Some(i) = at(&Does::AppIcon) {
+        // Shared with the desktop app, whose picker shows the icons as
+        // tiles: here, one segment per icon, by name.
+        rows.push(Row::text(textbox::label("App icon", focus == Some(i), false, width)));
+        let labels: Vec<&str> = AppIcon::ALL.iter().map(|icon| icon.label()).collect();
+        let chosen = AppIcon::ALL.iter().position(|icon| *icon == form.app_icon()).unwrap_or(0);
+        let (mut lines, at) = button::segmented(&labels, chosen, focus == Some(i), width);
+        let mut targets: Vec<(u16, u16, Hit)> =
+            at.iter().zip(AppIcon::ALL).map(|(&(x, w), icon)| (x, w, Hit::AppIcon(icon))).collect();
+        if at.len() < labels.len() {
+            // Too narrow for every name (the segments would cut off,
+            // the chosen one with them): the chosen one alone, a click
+            // on it the next, as Enter and → step.
+            let next = AppIcon::ALL[(chosen + 1) % AppIcon::ALL.len()];
+            let (one, at) = button::segmented(&labels[chosen..=chosen], 0, focus == Some(i), width);
+            lines = one;
+            targets = at.iter().map(|&(x, w)| (x, w, Hit::AppIcon(next))).collect();
+        }
+        for line in lines {
+            rows.push(Row { action: Some(i), targets: targets.clone(), ..Row::text(line) });
+        }
+        wrapped(
+            &mut rows,
+            "About draws it here, and the desktop app wears it in the Dock and its About.",
+            width,
+            Style::default().fg(palette().muted),
+        );
+        rows.push(Row::blank());
+    }
+    rows
+}
+
+/// The General page: the editor and diff tool, then where this
 /// computer's settings and the shown project's live, and the Open in editor
 /// paths. Each focusable row sits at its index in `actions`.
 fn general_rows(
@@ -3070,7 +3232,7 @@ fn general_rows(
         "General",
         Style::default().fg(palette().white).add_modifier(Modifier::BOLD),
     )))];
-    wrapped(&mut rows, "Your appearance, editor and diff tool, saved to config.yaml as you change them.", width, Style::default().fg(palette().muted));
+    wrapped(&mut rows, "Your editor and diff tool, saved to config.yaml as you change them.", width, Style::default().fg(palette().muted));
     if let Some(e) = save_error {
         wrapped(&mut rows, &format!("Couldn't save: {e}"), width, Style::default().fg(palette().red));
     }
@@ -3101,58 +3263,11 @@ fn general_rows(
     };
     if let Some(summary) = summary {
         if let Some(e) = form.unreadable() {
-            heading(&mut rows, "Appearance and tools");
+            heading(&mut rows, "Editor and diff tool");
             wrapped(&mut rows, &format!("config.yaml doesn't read: {e}"), width, Style::default().fg(palette().red));
             wrapped(
                 &mut rows,
                 "Shelbi leaves it as it is. Fix it in your editor; Settings reads it again when you come back.",
-                width,
-                Style::default().fg(palette().muted),
-            );
-            rows.push(Row::blank());
-        }
-        if let Some(i) = at(&Does::Theme) {
-            heading(&mut rows, "Appearance");
-            // The label over its field: the theme in effect, drawn as its
-            // row in the list is (its swatch strip, name and look). Enter
-            // or a click opens the list.
-            rows.push(Row::text(textbox::label("Theme", focus == Some(i), false, width)));
-            rows.push(Row::hit(theme_field(form, focus == Some(i), width), Hit::Theme, focus == Some(i)));
-            if let Some(notice) = theme_notice(form) {
-                wrapped(&mut rows, &notice, width, Style::default().fg(palette().yellow));
-            }
-            wrapped(
-                &mut rows,
-                "⏎ lists every theme: ↑↓ preview each one live, ⏎ keeps it. Roadster follows your terminal's colors (Auto is dark here: a terminal doesn't report its appearance); any other theme paints its own.",
-                width,
-                Style::default().fg(palette().muted),
-            );
-            rows.push(Row::blank());
-        }
-        if let Some(i) = at(&Does::AppIcon) {
-            // Shared with the desktop app, whose picker shows the icons as
-            // tiles: here, one segment per icon, by name.
-            rows.push(Row::text(textbox::label("App icon", focus == Some(i), false, width)));
-            let labels: Vec<&str> = AppIcon::ALL.iter().map(|icon| icon.label()).collect();
-            let chosen = AppIcon::ALL.iter().position(|icon| *icon == form.app_icon()).unwrap_or(0);
-            let (mut lines, at) = button::segmented(&labels, chosen, focus == Some(i), width);
-            let mut targets: Vec<(u16, u16, Hit)> =
-                at.iter().zip(AppIcon::ALL).map(|(&(x, w), icon)| (x, w, Hit::AppIcon(icon))).collect();
-            if at.len() < labels.len() {
-                // Too narrow for every name (the segments would cut off,
-                // the chosen one with them): the chosen one alone, a click
-                // on it the next, as Enter and → step.
-                let next = AppIcon::ALL[(chosen + 1) % AppIcon::ALL.len()];
-                let (one, at) = button::segmented(&labels[chosen..=chosen], 0, focus == Some(i), width);
-                lines = one;
-                targets = at.iter().map(|&(x, w)| (x, w, Hit::AppIcon(next))).collect();
-            }
-            for line in lines {
-                rows.push(Row { action: Some(i), targets: targets.clone(), ..Row::text(line) });
-            }
-            wrapped(
-                &mut rows,
-                "About draws it here, and the desktop app wears it in the Dock and its About.",
                 width,
                 Style::default().fg(palette().muted),
             );
@@ -3989,6 +4104,9 @@ fn hints(region: Region, page: SettingsPage, typing: bool, moves: &str) -> Strin
         Region::Page if page == SettingsPage::General => {
             format!("{moves} choose · ←→ pick · ⏎ run · r reload · Tab sidebar · Esc back")
         }
+        Region::Page if page == SettingsPage::Appearance => {
+            format!("{moves} choose · ←→ pick · ⏎ open · r reload · Tab sidebar · Esc back")
+        }
         Region::Page if page == SettingsPage::Orchestrator => {
             format!("{moves} choose · ←→ pick · ⏎ select · r reload · Tab sidebar · Esc back")
         }
@@ -4191,6 +4309,7 @@ mod tests {
             [
                 Stop::Back,
                 Stop::Page(SettingsPage::General),
+                Stop::Page(SettingsPage::Appearance),
                 Stop::Page(SettingsPage::Keybindings),
                 Stop::Page(SettingsPage::Terminal),
                 Stop::Switcher,
@@ -4212,6 +4331,8 @@ mod tests {
         s.open(None);
         let km = keymaps();
         s.handle_key(key(KeyCode::Char('j')), &km);
+        assert_eq!(s.stop, Stop::Page(SettingsPage::Appearance));
+        s.handle_key(key(KeyCode::Down), &km);
         assert_eq!(s.stop, Stop::Page(SettingsPage::Keybindings));
         s.handle_key(key(KeyCode::Down), &km);
         assert_eq!(s.stop, Stop::Page(SettingsPage::Terminal));
@@ -4242,6 +4363,7 @@ mod tests {
         s.handle_key(key(KeyCode::Up), &km);
         s.handle_key(key(KeyCode::Up), &km);
         s.handle_key(key(KeyCode::Up), &km);
+        s.handle_key(key(KeyCode::Up), &km);
         assert_eq!(s.stop, Stop::Back);
         s.handle_key(key(KeyCode::Up), &km);
         assert_eq!(s.stop, Stop::Back, "stops at the top");
@@ -4253,7 +4375,7 @@ mod tests {
         let mut s = SettingsShell::default();
         s.open(None);
         let km = keymaps();
-        for _ in 0..3 {
+        for _ in 0..4 {
             s.handle_key(key(KeyCode::Down), &km);
         }
         assert_eq!(s.handle_key(key(KeyCode::Enter), &km), SettingsAction::OpenSwitcher);
@@ -4274,7 +4396,7 @@ mod tests {
         s.handle_key(key(KeyCode::Char('w')), &km);
         assert_eq!(
             s.stop,
-            Stop::Page(SettingsPage::Keybindings),
+            Stop::Page(SettingsPage::Appearance),
             "the user's nav_down moves the selection"
         );
     }
@@ -4290,11 +4412,11 @@ mod tests {
         let labels: Vec<String> = s.actions().into_iter().map(|a| a.label).collect();
         assert_eq!(
             labels,
-            ["Theme", "App icon", "Editor", "Diff tool", "Edit config.yaml", "Edit Project Settings", "Edit Zen Mode", "About Shelbi"]
+            ["Editor", "Diff tool", "Edit config.yaml", "Edit Project Settings", "Edit Zen Mode", "About Shelbi"]
         );
         let km = keymaps();
         s.set_region(Region::Page);
-        for _ in 0..6 {
+        for _ in 0..4 {
             s.handle_key(key(KeyCode::Char('j')), &km);
         }
         assert_eq!(
@@ -4315,7 +4437,7 @@ mod tests {
         let labels: Vec<String> = s.actions().into_iter().map(|a| a.label).collect();
         assert_eq!(
             labels,
-            ["Theme", "App icon", "Editor", "Diff tool", "Edit config.yaml", "Switch project…", "Add project…", "About Shelbi"]
+            ["Editor", "Diff tool", "Edit config.yaml", "Switch project…", "Add project…", "About Shelbi"]
         );
         // A failed read offers Try again.
         let t = s.begin_load(Some("proj"), true).unwrap();
@@ -4423,6 +4545,15 @@ mod tests {
         s
     }
 
+    fn on_appearance(summary: GeneralSummary) -> SettingsShell {
+        let mut s = SettingsShell::default();
+        s.open(Some(SettingsPage::Appearance));
+        let t = s.begin_load(Some("proj"), false).unwrap();
+        assert!(s.loaded(&t, Ok(summary)));
+        s.set_region(Region::Page);
+        s
+    }
+
     fn written(theme: ThemePreference, editor: Option<&str>) -> UserConfig {
         let mut cfg = UserConfig {
             editor: editor.map(shelbi_state::ToolChoice::from),
@@ -4433,23 +4564,24 @@ mod tests {
     }
 
     #[test]
-    fn the_theme_saves_at_once_shows_pending_and_a_failure_goes_back() {
-        let mut s = on_general(fixture_summary(Some("proj")));
+    fn the_mode_saves_at_once_shows_pending_and_a_failure_goes_back() {
+        let mut s = on_appearance(fixture_summary(Some("proj")));
         assert_eq!(s.take_theme(), Some(ClientTheme::default()), "a load hands the file's theme to the shell");
         let km = keymaps();
         assert_eq!(
-            s.handle_key(key(KeyCode::Right), &km),
-            SettingsAction::Write(Change::Theme(ClientTheme::roadster(ThemePreference::Dark)))
+            s.handle_key(key(KeyCode::Left), &km),
+            SettingsAction::Write(Change::Theme(ClientTheme::roadster(ThemePreference::Dark))),
+            "Auto wraps back to Dark"
         );
         assert!(screen(&mut s, 100, 30).contains("Saving…"), "pending until the write lands");
-        assert_eq!(s.handle_key(key(KeyCode::Right), &km), SettingsAction::Stay, "one save at a time");
+        assert_eq!(s.handle_key(key(KeyCode::Left), &km), SettingsAction::Stay, "one save at a time");
         s.config_written(Ok(written(ThemePreference::Dark, None)));
         assert_eq!(s.take_theme(), Some(ClientTheme::roadster(ThemePreference::Dark)));
         assert!(screen(&mut s, 100, 30).contains("Saved to ~/.shelbi/config.yaml"));
 
-        // ← wraps, Enter steps on; a failed write puts the control back.
+        // → wraps, Enter steps on; a failed write puts the control back.
         assert_eq!(
-            s.handle_key(key(KeyCode::Left), &km),
+            s.handle_key(key(KeyCode::Right), &km),
             SettingsAction::Write(Change::Theme(ClientTheme::roadster(ThemePreference::Auto)))
         );
         s.config_written(Err("Couldn't save config.yaml: read-only file system".into()));
@@ -4458,12 +4590,31 @@ mod tests {
             Some(ClientTheme::roadster(ThemePreference::Dark)),
             "what the file holds is painted again"
         );
-        assert_eq!(s.form().theme(), ThemePreference::Dark);
+        assert_eq!(s.form().mode(), ThemePreference::Dark);
         let text = screen(&mut s, 100, 30);
         assert!(text.contains("read-only file system"), "{text}");
-        // Enter opens the list.
+        // Enter on a theme field opens the list on its section.
+        s.handle_key(key(KeyCode::Down), &km);
         assert_eq!(s.handle_key(key(KeyCode::Enter), &km), SettingsAction::Stay);
         assert!(s.theme_list().is_open());
+        assert_eq!(s.theme_list().cursor().map(|c| c.mode), Some(Appearance::Light));
+    }
+
+    /// Appearance holds the mode, both modes' themes and the app icon;
+    /// General doesn't.
+    #[test]
+    fn appearance_holds_the_theme_and_app_icon_and_general_doesnt() {
+        let mut s = on_appearance(fixture_summary(Some("proj")));
+        let text = screen(&mut s, 100, 50);
+        for want in ["Appearance", "Mode", "Auto", "Light mode theme", "Dark mode theme · active", "Roadster Light", "Roadster Dark", "App icon"] {
+            assert!(text.contains(want), "{want:?}:\n{text}");
+        }
+        let mut s = on_general(fixture_summary(Some("proj")));
+        let text = screen(&mut s, 100, 50);
+        for gone in ["Light mode theme", "Dark mode theme", "App icon"] {
+            assert!(!text.contains(gone), "{gone:?} left General:\n{text}");
+        }
+        assert!(text.contains("Editor"), "{text}");
     }
 
     fn click_at(x: usize, y: usize) -> MouseEvent {
@@ -4483,30 +4634,32 @@ mod tests {
             .unwrap_or_else(|| panic!("no {needle:?} in\n{text}"))
     }
 
-    /// The Theme field shows the theme in effect with its swatches; a
-    /// click opens the list, whose rows preview with ↓ and keep on a click.
+    /// Each mode's field shows its theme with its swatches; a click opens
+    /// the list on its section, whose rows preview with ↓ and keep on a
+    /// click.
     #[test]
     fn the_theme_field_opens_the_list_and_a_row_keeps_its_theme() {
-        let mut s = on_general(fixture_summary(Some("proj")));
+        let mut s = on_appearance(fixture_summary(Some("proj")));
         s.take_theme();
         let km = keymaps();
-        let text = screen(&mut s, 100, 30);
-        assert!(text.contains("Roadster  Auto"), "{text}");
-        let (x, y) = find(&text, "Roadster  Auto");
-        let (side, main) = (Rect::new(0, 0, 28, 30), Rect::new(28, 0, 72, 30));
+        let text = screen(&mut s, 100, 40);
+        let (x, y) = find(&text, "Roadster Dark");
+        let (side, main) = (Rect::new(0, 0, 28, 40), Rect::new(28, 0, 72, 40));
         assert_eq!(s.handle_mouse(click_at(x, y), side, main), SettingsAction::Stay);
         assert!(s.theme_list().is_open());
-        assert_eq!(s.theme_list().cursor(), Some(shelbi_app::theme::ThemeChoice::Roadster));
-        let text = screen(&mut s, 100, 30);
-        for row in ["Catppuccin Mocha", "Tokyo Night", "Catppuccin Latte", "Matte Black", "[Auto]"] {
+        let dark_roadster = shelbi_app::settings::theme_gallery::CardId::new(Appearance::Dark, shelbi_app::theme::ThemeChoice::Roadster);
+        assert_eq!(s.theme_list().cursor(), Some(dark_roadster));
+        let text = screen(&mut s, 100, 40);
+        for row in ["Catppuccin Mocha", "Tokyo Night", "Dark mode theme", "[Auto]"] {
             assert!(text.contains(row), "{row}:\n{text}");
         }
-        assert!(!text.contains("Follow Omarchy"), "only on Omarchy");
+        assert!(!text.contains("Omarchy"), "only on Omarchy");
 
-        // ↓ previews the next theme (the shell paints it), saving nothing.
+        // ↓ previews the next theme in its slot (the shell paints it),
+        // saving nothing.
         assert_eq!(s.handle_key(key(KeyCode::Down), &km), SettingsAction::Stay);
-        let first = shelbi_app::settings::theme_gallery::palette_order()[0];
-        let preview = ClientTheme { choice: Some(shelbi_app::theme::ThemeChoice::Palette(first)), ..ClientTheme::default() };
+        let first = shelbi_app::settings::theme_gallery::palettes(Appearance::Dark)[0];
+        let preview = ClientTheme::default().with_slot(Appearance::Dark, shelbi_app::theme::ThemeChoice::Palette(first));
         assert_eq!(s.take_theme(), Some(preview));
         // Esc puts back the theme in effect.
         assert_eq!(s.handle_key(key(KeyCode::Esc), &km), SettingsAction::Stay);
@@ -4515,9 +4668,9 @@ mod tests {
 
         // A click on Tokyo Night's row keeps it.
         s.open_theme_list();
-        let text = screen(&mut s, 100, 30);
+        let text = screen(&mut s, 100, 40);
         let (x, y) = find(&text, "Tokyo Night");
-        let tokyo = ClientTheme { choice: shelbi_app::theme::ThemeChoice::parse("tokyo-night"), ..ClientTheme::default() };
+        let tokyo = ClientTheme::default().with_slot(Appearance::Dark, shelbi_app::theme::ThemeChoice::parse("tokyo-night").unwrap());
         assert_eq!(s.handle_mouse(click_at(x, y), side, main), SettingsAction::Write(Change::Theme(tokyo)));
         assert_eq!(s.take_theme(), Some(tokyo), "painted at once");
         assert!(!s.theme_list().is_open());
@@ -4527,7 +4680,7 @@ mod tests {
     #[test]
     fn the_list_waits_for_the_config_to_read() {
         let mut s = SettingsShell::default();
-        s.open(Some(SettingsPage::General));
+        s.open(Some(SettingsPage::Appearance));
         s.open_theme_list();
         assert!(!s.theme_list().is_open(), "nothing to list yet");
         let ticket = s.begin_load(Some("proj"), false).unwrap();
@@ -4538,7 +4691,7 @@ mod tests {
     /// Leaving Settings under a preview puts back the theme in effect.
     #[test]
     fn leaving_settings_puts_back_a_preview() {
-        let mut s = on_general(fixture_summary(Some("proj")));
+        let mut s = on_appearance(fixture_summary(Some("proj")));
         s.take_theme();
         s.open_theme_list();
         s.handle_key(key(KeyCode::Down), &keymaps());
@@ -4551,13 +4704,15 @@ mod tests {
     /// a segment picks it, and a write shows pending.
     #[test]
     fn the_app_icon_row_picks_with_keys_and_clicks() {
-        let mut s = on_general(fixture_summary(Some("proj")));
+        let mut s = on_appearance(fixture_summary(Some("proj")));
         let km = keymaps();
         let text = screen(&mut s, 100, 40);
         for want in ["App icon", "Command Grille", " Retro ", " Racing S ", "Retro Racing S"] {
             assert!(text.contains(want), "{want:?}:\n{text}");
         }
-        s.handle_key(key(KeyCode::Down), &km);
+        for _ in 0..3 {
+            s.handle_key(key(KeyCode::Down), &km);
+        }
         assert_eq!(s.handle_key(key(KeyCode::Left), &km), SettingsAction::Write(Change::AppIcon(AppIcon::RetroRacingS)));
         assert_eq!(s.form().app_icon(), AppIcon::RetroRacingS, "pending shows the pick");
         let mut cfg = UserConfig::default();
@@ -4603,7 +4758,7 @@ mod tests {
     fn a_narrow_app_icon_row_keeps_the_chosen_icon() {
         let mut summary = fixture_summary(Some("proj"));
         summary.global.preferences = Ok(general::Preferences { app_icon: AppIcon::RacingS, ..general::Preferences::default() });
-        let mut s = on_general(summary);
+        let mut s = on_appearance(summary);
         // The segment showing `name`, alone on its row, clicked.
         let click_alone = |s: &mut SettingsShell, name: &str| {
             let text = screen(s, 60, 50);
@@ -4669,9 +4824,6 @@ mod tests {
     fn the_list_draws_the_choices_and_a_click_picks_an_app() {
         let mut s = with_tools(fixture_summary(Some("proj")));
         let km = keymaps();
-        // Past Theme and App icon to Editor.
-        s.handle_key(key(KeyCode::Down), &km);
-        s.handle_key(key(KeyCode::Down), &km);
         s.handle_key(key(KeyCode::Enter), &km);
         let text = screen(&mut s, 100, 40);
         for want in [
@@ -4714,9 +4866,7 @@ mod tests {
     fn a_failed_pick_goes_back_and_says_why() {
         let mut s = with_tools(fixture_summary(Some("proj")));
         let km = keymaps();
-        for _ in 0..3 {
-            s.handle_key(key(KeyCode::Down), &km);
-        }
+        s.handle_key(key(KeyCode::Down), &km);
         s.handle_key(key(KeyCode::Enter), &km);
         assert_eq!(s.tool_layer().setting(), Some(ToolSetting::DiffTool));
         // Past Git's difftool, to Difftastic.
@@ -4737,9 +4887,6 @@ mod tests {
     fn other_command_takes_every_key_while_typed_and_saves_only_on_enter() {
         let mut s = with_tools(fixture_summary(Some("proj")));
         let km = keymaps();
-        // Past Theme and App icon to Editor.
-        s.handle_key(key(KeyCode::Down), &km);
-        s.handle_key(key(KeyCode::Down), &km);
         // The list's last entry: Other command…, which types under the picker.
         s.handle_key(key(KeyCode::Enter), &km);
         s.handle_key(key(KeyCode::End), &km);
@@ -4784,9 +4931,6 @@ mod tests {
     fn browse_opens_a_path_prompt_over_the_page() {
         let mut s = with_tools(fixture_summary(Some("proj")));
         let km = keymaps();
-        // Past Theme and App icon to Editor.
-        s.handle_key(key(KeyCode::Down), &km);
-        s.handle_key(key(KeyCode::Down), &km);
         s.handle_key(key(KeyCode::Enter), &km);
         s.handle_key(key(KeyCode::End), &km);
         s.handle_key(key(KeyCode::Up), &km);
@@ -4820,9 +4964,6 @@ mod tests {
     fn leaving_with_a_typed_command_asks_and_save_writes_it() {
         let mut s = on_general(fixture_summary(Some("proj")));
         let km = keymaps();
-        // Past Theme and App icon to Editor.
-        s.handle_key(key(KeyCode::Down), &km);
-        s.handle_key(key(KeyCode::Down), &km);
         s.handle_key(key(KeyCode::Enter), &km);
         s.handle_key(key(KeyCode::End), &km);
         s.handle_key(key(KeyCode::Enter), &km);
@@ -4892,7 +5033,7 @@ mod tests {
     fn terminal_explains_what_the_host_owns_and_offers_no_controls() {
         let mut s = SettingsShell::default();
         s.open(None);
-        assert_eq!(s.handle_key(key(KeyCode::Char('3')), &keymaps()), SettingsAction::Load);
+        assert_eq!(s.handle_key(key(KeyCode::Char('4')), &keymaps()), SettingsAction::Load);
         assert_eq!(s.page(), SettingsPage::Terminal);
         assert!(s.actions().is_empty(), "nothing on it acts");
         let text = screen(&mut s, 110, 50);

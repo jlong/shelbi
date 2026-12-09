@@ -1,85 +1,107 @@
 ---
 title: Themes
 order: 34.5
-summary: Pick Shelbi's colors. Roadster in Light, Dark or Auto, Follow Omarchy, or one of 22 palettes adapted from Omarchy's themes, set separately for the TUI and the desktop app.
+summary: Pick Shelbi's colors. A mode (Auto, Light, Dark or Omarchy) and one theme for each of light and dark, from Roadster and 22 palettes adapted from Omarchy's themes, set separately for the TUI and the desktop app.
 ---
 
-Shelbi paints from one theme at a time, and you pick it in each client's
-Settings. The choices are:
+Shelbi paints from one theme at a time, picked by a **mode** and a theme
+**for each mode**. You set them on each client's **Settings ▸ Appearance**
+page:
 
-- **Roadster**, Shelbi's own palette, in Light, Dark or Auto.
-- **Follow Omarchy**, which tracks whatever theme
-  [Omarchy](https://github.com/omacom/omarchy) is set to. It's offered only
-  on a machine that runs Omarchy, and there it's the default.
-- **22 palettes** adapted from the themes Omarchy bundles: Tokyo Night,
-  Catppuccin, Nord, Gruvbox and the rest ([the full list](#the-22-palettes)).
-  They work on every OS, macOS included, not only on Omarchy.
+- **The mode** decides which side Shelbi shows: **Light**, **Dark**, **Auto**
+  (the desktop app follows the system appearance; the TUI stays dark) or
+  **Omarchy**, which follows whatever theme
+  [Omarchy](https://github.com/omacom/omarchy) is set to. Omarchy is offered
+  only on a machine that runs it, and there it's the default.
+- **A light mode theme** and **a dark mode theme**: Roadster, Shelbi's own
+  palette, or one of the **22 palettes** adapted from the themes Omarchy
+  bundles: Tokyo Night, Catppuccin, Nord, Gruvbox and the rest ([the full
+  list](#the-22-palettes)). Each palette has one mode, so it's offered only
+  for that mode. They work on every OS, macOS included, not only on Omarchy.
+
+So switching modes visibly swaps themes: with Catppuccin Latte for light and
+Tokyo Night for dark, the desktop app on Auto goes from one to the other when
+macOS switches between light and dark.
 
 Picking a theme recolors everything at once, with no restart. Running agent
 sessions are untouched, apart from the colors Shelbi draws them in.
 
 ![The desktop app in Tokyo Night](/docs/themes/desktop-tokyo-night.png)
 
-The TUI and the desktop app each keep **their own theme**, so the TUI can run
-Tokyo Night in your terminal while the desktop app follows Omarchy, or the
-other way around. Each client's Settings changes only its own.
+The TUI and the desktop app each keep **their own mode and themes**, so the
+TUI can run Tokyo Night in your terminal while the desktop app follows
+Omarchy, or the other way around. Each client's Settings changes only its
+own.
 
 ## Pick a theme
 
+Settings ▸ Appearance sits right under General. It holds the mode switcher,
+then a **Light mode theme** section (Roadster Light and the light palettes)
+and a **Dark mode theme** section (Roadster Dark and the dark ones). The
+section the current mode paints is tagged **active**. Picking a theme in the
+other section only changes its checkmark: it's what that mode will show when
+you switch to it. Each theme's preview is drawn in its own colors as a
+miniature Shelbi window, with a sidebar down its left edge and one item
+highlighted in the theme's selection color.
+
 <Tui>
 
-Open **Settings ▸ General** (or run **Change Theme…** from the palette) and
-press Enter on **Theme**. A list of every theme opens over the page: Roadster
-first, Follow Omarchy second (only on Omarchy, naming the theme Omarchy has
-active), then the 22 palettes, dark ones first and then light, each
-alphabetical. Each row starts with a strip of five swatches drawn in the
-theme's own colors, then its name and whether it's Light or Dark.
+Open **Settings ▸ Appearance** (or run **Change Theme…** from the palette).
 
-- **↑ / ↓** move through the list and preview each theme live: the whole TUI
-  repaints in it.
-- **← / →** on Roadster's row pick its Light, Dark or Auto.
-- **Enter** keeps the theme and saves it to `tui.theme`.
-- **Esc** puts back the theme you had.
+- **Mode**: ← / → step it (Auto, Light, Dark, and Omarchy where it runs). It
+  saves at once.
+- **Light mode theme** / **Dark mode theme**: each shows its mode's theme
+  with its swatch strip. Press Enter on one to open the theme list over the
+  page, on that section.
+
+In the list, the mode sits on top and both sections follow, each row a strip
+of swatches in the theme's own colors (its sidebar first), then its name, with
+a `✓` on each mode's theme.
+
+- **↑ / ↓** move through the list and preview each theme in its mode. The
+  whole TUI repaints when that mode is the one showing.
+- **← / →** change the mode.
+- **Enter** keeps the theme (and the mode) and saves them to `tui:`.
+- **Esc** puts back what you had.
 
 ![The TUI's theme list, previewing Tokyo Night](/docs/themes/tui-theme-list.png)
 
 </Tui>
 <Desktop>
 
-Open **Settings ▸ General** (⌘,), or run **Change Theme…** from the command
-palette or the **View** menu, which scrolls straight to it. The page opens on
-**Theme**: a gallery with a card per theme, in the same order as the TUI's
-list: Roadster, Follow Omarchy (only on Omarchy), then the 22 palettes, dark
-first, then light. Each card's preview is drawn from the palette itself (its
-background, text, selection, accent and a few of its hues) with the theme's
-name and a Light or Dark badge. Roadster's card carries its Auto / Dark /
-Light control instead of a badge.
+Open **Settings ▸ Appearance** (⌘, then ⌃2), or run **Change Theme…** from
+the command palette or the **View** menu. The page opens on **Theme**: the
+Mode switcher, then the two sections' galleries, a card per theme.
 
-- **Point at a card** to preview it across every window, terminals included.
-  Move the pointer out of the gallery and the theme you kept comes back.
-- **Click a card** (or press Return or Space on it) to keep it. It saves to
-  `desktop.theme` at once.
+- **Mode**: click Auto, Light, Dark or Omarchy. It saves at once.
+- **Point at a card** to preview it in its mode, across every window,
+  terminals included, when that mode is the one showing. Move the pointer out
+  of the gallery and the theme you kept comes back.
+- **Click a card** (or press Return or Space on it) to keep it for its mode.
+  It saves to `desktop.light_theme` or `desktop.dark_theme` at once.
 - **From the keyboard**, Tab into the gallery, then the arrow keys walk the
   cards and preview each one, and Esc puts back the kept theme.
 
-![The desktop app's theme gallery in Settings ▸ General](/docs/themes/desktop-theme-gallery.png)
+![The desktop app's Appearance page in Settings](/docs/themes/desktop-theme-gallery.png)
 
 </Desktop>
 
-A preview is never saved: leaving General or closing Settings puts the kept
-theme back.
+A preview is never saved: leaving Appearance or closing Settings puts the
+kept theme back. The **App icon** picker is on the same page, below the
+themes.
 
 ## Roadster
 
 Roadster is Shelbi's own palette, the colors both clients have always had. It
-is the only theme with both a light and a dark side, picked by its
-**appearance**:
+is the only theme with both a light and a dark side: Roadster Light and
+Roadster Dark. An unset theme for a mode is Roadster for that mode. How Auto
+picks between the two sides differs by client:
 
-| Appearance | TUI | Desktop app |
+| Mode | TUI | Desktop app |
 | --- | --- | --- |
-| `auto` | dark (a terminal doesn't report whether it's light or dark) | follows the system appearance, and switches live when the system does |
-| `dark` | dark | dark |
-| `light` | light, for a terminal with a light background | light |
+| `auto` | the dark mode theme (a terminal doesn't report whether it's light or dark) | the theme for the system appearance, switching live when the system does |
+| `dark` | the dark mode theme | the dark mode theme |
+| `light` | the light mode theme, for a terminal with a light background | the light mode theme |
 
 <Tui>
 
@@ -98,23 +120,23 @@ apply on top of Roadster, as on any other theme.
 
 ![The desktop app in Roadster Dark](/docs/themes/desktop-roadster-dark.png)
 
-## Follow Omarchy
+## The Omarchy mode
 
 On [Omarchy](https://github.com/omacom/omarchy), every app takes its colors
-from one theme, switched with `omarchy-theme-set`. **Follow Omarchy** makes
+from one theme, switched with `omarchy-theme-set`. The **Omarchy mode** makes
 Shelbi one of them: it reads the active theme's `colors.toml` (under
 `~/.local/state/omarchy/current/theme/`) and paints from it, in the theme's
 own mode. Shelbi checks the file four times a second, so switching Omarchy's
 theme recolors Shelbi within a moment, in both clients.
 
-- **It's the default on Omarchy.** A client whose config names no theme
+- **It's the default on Omarchy.** A client whose config sets no mode
   follows Omarchy on a machine where Omarchy's active `colors.toml` exists,
   and uses Roadster everywhere else. The default is decided when Shelbi reads
   the config, never written into it, so a `config.yaml` copied between
   machines does the right thing on each.
-- **Off Omarchy, it isn't offered.** A config that names `omarchy` on a
-  machine without it shows Roadster, and Settings says why: "Omarchy isn't
-  running on this machine, so Shelbi shows Roadster."
+- **Off Omarchy, it isn't offered.** A config that sets `appearance:
+  omarchy` on a machine without it reads as Auto, and Settings says why:
+  "Omarchy isn't running on this machine, so Shelbi uses Auto mode."
 - **Any Omarchy theme with a `colors.toml` works**, including ones Shelbi
   doesn't ship and themes you made yourself: Shelbi reads your own file at
   runtime. A theme without one shows Roadster.
@@ -122,15 +144,14 @@ theme recolors Shelbi within a moment, in both clients.
   one `omarchy-font-set` picks), unless you've set a font in Settings ▸
   Terminal.
 
-Keeping any other theme stops following Omarchy, until you pick Follow
-Omarchy again.
+Picking another mode stops following Omarchy, until you pick the Omarchy mode
+again. Your light and dark mode themes are kept meanwhile.
 
 ## The 22 palettes
 
-Each palette has one mode, its own, so Roadster's appearance doesn't apply
-to them (in the desktop's gallery, no segment of Roadster's control is picked
-while a palette is kept). The `id` is what
-`tui.theme` and `desktop.theme` take.
+Each palette has one mode, its own, and is offered only as that mode's
+theme. The `id` is what `light_theme` and `dark_theme` take (a light
+palette's in `light_theme`, a dark one's in `dark_theme`).
 
 | Theme | `id` | Mode |
 | --- | --- | --- |
@@ -198,38 +219,59 @@ Shelbi.
 
 ## In `config.yaml`
 
-Each client's theme lives in its own block of `~/.shelbi/config.yaml`.
-Settings writes these keys for you, and the TUI reads the file again whenever
-its Settings opens, so an edit made by hand or in the desktop app shows there.
+Each client's mode and themes live in its own block of
+`~/.shelbi/config.yaml`. Settings writes these keys for you, and the TUI reads
+the file again whenever its Settings opens, so an edit made by hand or in the
+desktop app shows there.
 
 ```yaml
 # ~/.shelbi/config.yaml
 tui:
-  theme: tokyo-night   # roadster | omarchy | a palette's id
-  appearance: auto     # auto | light | dark (Roadster only)
+  appearance: dark           # auto | light | dark | omarchy
+  light_theme: roadster      # roadster | a light palette's id
+  dark_theme: tokyo-night    # roadster | a dark palette's id
 desktop:
-  theme: omarchy
   appearance: auto
+  light_theme: catppuccin-latte
+  dark_theme: nord
 ```
 
 | Key | Values | Default | Description |
 | --- | --- | --- | --- |
-| `tui.theme` | `roadster` \| `omarchy` \| a [palette id](#the-22-palettes) | `omarchy` on Omarchy, else `roadster` | The TUI's theme. |
-| `tui.appearance` | `auto` \| `light` \| `dark` | `auto` | Roadster's appearance in the TUI, where `auto` is dark. Ignored by the other themes. |
-| `desktop.theme` | `roadster` \| `omarchy` \| a [palette id](#the-22-palettes) | `omarchy` on Omarchy, else `roadster` | The desktop app's theme. |
-| `desktop.appearance` | `auto` \| `light` \| `dark` | `auto` | Roadster's appearance in the desktop app, where `auto` follows the system. Ignored by the other themes. |
+| `tui.appearance` | `auto` \| `light` \| `dark` \| `omarchy` | `omarchy` on Omarchy, else `auto` | The TUI's mode. `auto` is dark in the TUI. |
+| `tui.light_theme` | `roadster` \| a light [palette id](#the-22-palettes) | `roadster` | The TUI's light mode theme. |
+| `tui.dark_theme` | `roadster` \| a dark [palette id](#the-22-palettes) | `roadster` | The TUI's dark mode theme. |
+| `desktop.appearance` | `auto` \| `light` \| `dark` \| `omarchy` | `omarchy` on Omarchy, else `auto` | The desktop app's mode. `auto` follows the system appearance. |
+| `desktop.light_theme` | `roadster` \| a light [palette id](#the-22-palettes) | `roadster` | The desktop app's light mode theme. |
+| `desktop.dark_theme` | `roadster` \| a dark [palette id](#the-22-palettes) | `roadster` | The desktop app's dark mode theme. |
 
 A new install's `config.yaml` sets `appearance: dark` for both clients and
-leaves `theme` to its default. An id is read in any case, with surrounding
-space ignored.
+leaves the themes to their default. An id is read in any case, with
+surrounding space ignored.
 
 **An id Shelbi doesn't ship** (a typo, or `ristretto`, an Omarchy theme
-Shelbi can't redistribute) is never an error: that client shows its default
-theme instead, and Settings says so ("Shelbi has no theme called
-"ristretto", so it shows Roadster."). [`shelbi config lint`](/docs/cli/config#lint)
+Shelbi can't redistribute), or a palette in the other mode's key (`nord` as
+a `light_theme`), is never an error: that mode shows Roadster instead, and
+Settings says so ("Shelbi has no light theme called "ristretto", so light
+mode shows Roadster."). [`shelbi config lint`](/docs/cli/config#lint)
 reports it as a `CONFIG_THEME_UNKNOWN` warning at the key.
 
-### Moving from the old `theme:`
+### Moving from a client's old `theme:`
+
+Before each mode had its own theme, each client had one `theme:` key
+(`tui.theme`, `desktop.theme`). Shelbi still reads it while neither
+`light_theme` nor `dark_theme` is set, so nothing changes on screen:
+
+| Old | Read as |
+| --- | --- |
+| `theme: tokyo-night` (any palette) | `dark_theme: tokyo-night`, in dark mode (a light palette fills `light_theme`, in light mode) |
+| `theme: omarchy` | `appearance: omarchy` |
+| `theme: roadster` | nothing changes: Roadster for both modes, in `appearance`'s mode |
+
+The first change you make in Settings ▸ Appearance writes the new keys and
+removes the old one.
+
+### Moving from the shared `theme:`
 
 Before each client had its own theme, one top-level `theme: auto | dark |
 light` set both. Shelbi still reads it, and the [config
@@ -239,14 +281,14 @@ looks exactly as it did:
 
 | Old | New, in both `tui:` and `desktop:` |
 | --- | --- |
-| `theme: dark` | `theme: roadster`, `appearance: dark` |
-| `theme: light` | `theme: roadster`, `appearance: light` |
-| `theme: auto`, on Omarchy | `theme: omarchy` |
-| `theme: auto`, elsewhere | `theme: roadster`, `appearance: auto` |
+| `theme: dark` | `appearance: dark` |
+| `theme: light` | `appearance: light` |
+| `theme: auto`, on Omarchy | `appearance: omarchy` |
+| `theme: auto`, elsewhere | `appearance: auto` |
 
-A client that already has its own `theme` or `appearance` keeps them; the old
-key is then removed. The rewrite is recorded on `events.log` as a
-`config-upgrade` line (code `THEME_SHARED_LEGACY`).
+A client that already has its own theme keys keeps them; the old key is then
+removed. The rewrite is recorded on `events.log` as a `config-upgrade` line
+(code `THEME_SHARED_LEGACY`).
 
 ## See also
 

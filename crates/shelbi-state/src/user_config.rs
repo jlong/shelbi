@@ -143,10 +143,12 @@ impl ToolPaths {
     }
 }
 
-/// Roadster's mode: a client's `appearance:` setting (and the legacy
-/// top-level `theme:`, [`UserConfig::legacy_theme`]). `Auto` follows the
-/// system appearance where a client can read it (the desktop app) and is
-/// dark where it can't (the TUI: terminals don't report their appearance).
+/// A client's mode: its `appearance:` setting (and the legacy top-level
+/// `theme:`, [`UserConfig::legacy_theme`]). `Light` and `Dark` paint that
+/// mode's theme (`light_theme:` / `dark_theme:`); `Auto` follows the system
+/// appearance where a client can read it (the desktop app) and is dark where
+/// it can't (the TUI: terminals don't report their appearance); `Omarchy`
+/// follows Omarchy's active theme, its palette and its mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemePreference {
@@ -154,6 +156,7 @@ pub enum ThemePreference {
     Auto,
     Dark,
     Light,
+    Omarchy,
 }
 
 impl ThemePreference {
@@ -183,29 +186,35 @@ impl ThemeClient {
     }
 }
 
-/// One client's theme keys as written: `theme` (`roadster`, `omarchy` or a
-/// theme's id, kept as written; `shelbi_app::theme` reads it) and
-/// `appearance` (Roadster's mode). Unset keys take the defaults
-/// `shelbi_app::theme` gives them at read time, never written into the file.
+/// One client's theme keys as written: `appearance` (the mode: `auto`,
+/// `light`, `dark` or `omarchy`), `light_theme` and `dark_theme` (the theme
+/// each mode paints: `roadster` or a theme's id, kept as written;
+/// `shelbi_app::theme` reads them), and the legacy `theme` (the single
+/// theme a client had before it had one per mode, only read now). Unset
+/// keys take the defaults `shelbi_app::theme` gives them at read time,
+/// never written into the file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct ThemeSetting {
     pub theme: Option<String>,
     pub appearance: Option<ThemePreference>,
+    pub light_theme: Option<String>,
+    pub dark_theme: Option<String>,
 }
 
 impl ThemeSetting {
-    /// Whether neither key is set.
+    /// Whether no key is set.
     pub fn is_empty(&self) -> bool {
-        self.theme.is_none() && self.appearance.is_none()
+        self.theme.is_none() && self.appearance.is_none() && self.light_theme.is_none() && self.dark_theme.is_none()
     }
 }
 
 /// The TUI's settings in `config.yaml` (`tui:`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TuiConfig {
-    /// The TUI's theme: `roadster`, `omarchy` or a theme's id. Unset is the
-    /// default (`omarchy` where Omarchy runs, else `roadster`). Kept as
-    /// written: an id Shelbi doesn't know falls back at read time.
+    /// The TUI's single theme from before it had one per mode: `roadster`,
+    /// `omarchy` or a theme's id. Only read now (`shelbi_app::theme` folds
+    /// it into the mode and the slots); Settings writes `light_theme` /
+    /// `dark_theme` and removes it.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -213,21 +222,41 @@ pub struct TuiConfig {
     )]
     pub theme: Option<String>,
 
-    /// Roadster's mode in the TUI: `auto` (dark, since a terminal doesn't
-    /// report its appearance), `dark` or `light`. Unset, or a value it
-    /// doesn't know, means `auto`.
+    /// The TUI's mode: `auto` (dark, since a terminal doesn't report its
+    /// appearance), `dark`, `light` or `omarchy` (Omarchy's active theme).
+    /// Unset is the default (`omarchy` where Omarchy runs, else `auto`); a
+    /// value it doesn't know is unset.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "lenient_appearance"
     )]
     pub appearance: Option<ThemePreference>,
+
+    /// The theme light mode paints: `roadster` (unset) or a light theme's
+    /// id. Kept as written: an id Shelbi doesn't know, or a dark theme's,
+    /// falls back to Roadster at read time.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_theme_id"
+    )]
+    pub light_theme: Option<String>,
+
+    /// The theme dark mode paints: `roadster` (unset) or a dark theme's id,
+    /// as [`TuiConfig::light_theme`] is light mode's.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_theme_id"
+    )]
+    pub dark_theme: Option<String>,
 }
 
 impl TuiConfig {
     /// Whether no TUI setting is present (so the block isn't written).
     pub fn is_empty(&self) -> bool {
-        self.theme.is_none() && self.appearance.is_none()
+        self.theme.is_none() && self.appearance.is_none() && self.light_theme.is_none() && self.dark_theme.is_none()
     }
 }
 
@@ -235,28 +264,43 @@ impl UserConfig {
     /// `client`'s own theme keys, as written (the legacy top-level `theme:`
     /// not consulted; `shelbi_app::theme` does that).
     pub fn theme_keys(&self, client: ThemeClient) -> ThemeSetting {
-        let (theme, appearance) = match client {
-            ThemeClient::Tui => (&self.tui.theme, self.tui.appearance),
-            ThemeClient::Desktop => (&self.desktop.theme, self.desktop.appearance),
-        };
-        ThemeSetting {
-            theme: theme.clone(),
-            appearance,
+        match client {
+            ThemeClient::Tui => ThemeSetting {
+                theme: self.tui.theme.clone(),
+                appearance: self.tui.appearance,
+                light_theme: self.tui.light_theme.clone(),
+                dark_theme: self.tui.dark_theme.clone(),
+            },
+            ThemeClient::Desktop => ThemeSetting {
+                theme: self.desktop.theme.clone(),
+                appearance: self.desktop.appearance,
+                light_theme: self.desktop.light_theme.clone(),
+                dark_theme: self.desktop.dark_theme.clone(),
+            },
         }
     }
 
     /// Write `client`'s theme keys (`None` removes a key), touching no
     /// other client's.
     pub fn set_theme_keys(&mut self, client: ThemeClient, setting: ThemeSetting) {
-        let ThemeSetting { theme, appearance } = setting;
+        let ThemeSetting {
+            theme,
+            appearance,
+            light_theme,
+            dark_theme,
+        } = setting;
         match client {
             ThemeClient::Tui => {
                 self.tui.theme = theme;
                 self.tui.appearance = appearance;
+                self.tui.light_theme = light_theme;
+                self.tui.dark_theme = dark_theme;
             }
             ThemeClient::Desktop => {
                 self.desktop.theme = theme;
                 self.desktop.appearance = appearance;
+                self.desktop.light_theme = light_theme;
+                self.desktop.dark_theme = dark_theme;
             }
         }
     }
@@ -275,8 +319,8 @@ fn lenient_theme_id<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Resu
     })
 }
 
-/// `appearance`: `auto`, `dark` or `light` (any case); anything else is
-/// ignored rather than failing the whole file.
+/// `appearance`: `auto`, `dark`, `light` or `omarchy` (any case); anything
+/// else is ignored rather than failing the whole file.
 fn lenient_appearance<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<ThemePreference>, D::Error> {
     let value = yaml_serde::Value::deserialize(d)?;
     let Some(text) = value.as_str() else {
@@ -286,6 +330,7 @@ fn lenient_appearance<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Re
         "auto" => Some(ThemePreference::Auto),
         "dark" => Some(ThemePreference::Dark),
         "light" => Some(ThemePreference::Light),
+        "omarchy" => Some(ThemePreference::Omarchy),
         _ => None,
     })
 }
@@ -293,8 +338,8 @@ fn lenient_appearance<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Re
 /// The desktop app's settings in `config.yaml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopConfig {
-    /// The desktop app's theme: `roadster`, `omarchy` or a theme's id, as
-    /// [`TuiConfig::theme`] is the TUI's.
+    /// The desktop app's single theme from before it had one per mode, as
+    /// [`TuiConfig::theme`] is the TUI's. Only read now.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -302,14 +347,32 @@ pub struct DesktopConfig {
     )]
     pub theme: Option<String>,
 
-    /// Roadster's mode in the desktop app: `auto` (the system appearance),
-    /// `dark` or `light`. Unset, or a value it doesn't know, means `auto`.
+    /// The desktop app's mode: `auto` (the system appearance), `dark`,
+    /// `light` or `omarchy`. Unset is the default (`omarchy` where Omarchy
+    /// runs, else `auto`).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "lenient_appearance"
     )]
     pub appearance: Option<ThemePreference>,
+
+    /// The theme the desktop app's light mode paints, as
+    /// [`TuiConfig::light_theme`] is the TUI's.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_theme_id"
+    )]
+    pub light_theme: Option<String>,
+
+    /// The theme the desktop app's dark mode paints.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "lenient_theme_id"
+    )]
+    pub dark_theme: Option<String>,
 
     /// The `shelbi` CLI the desktop app runs, overriding its discovery (the
     /// login-shell `PATH`, then the Homebrew prefixes and `~/.cargo/bin`).
@@ -572,6 +635,8 @@ impl DesktopConfig {
     pub fn is_empty(&self) -> bool {
         self.theme.is_none()
             && self.appearance.is_none()
+            && self.light_theme.is_none()
+            && self.dark_theme.is_none()
             && self.cli_path.is_none()
             && self.terminal_font_family.is_none()
             && self.terminal_font_size.is_none()
@@ -1050,11 +1115,11 @@ mod tests {
         assert_eq!(cfg.legacy_theme, Some(ThemePreference::Light));
         assert_eq!(
             cfg.theme_keys(ThemeClient::Tui),
-            ThemeSetting { theme: Some("nord".into()), appearance: None }
+            ThemeSetting { theme: Some("nord".into()), appearance: None, ..ThemeSetting::default() }
         );
         assert_eq!(
             cfg.theme_keys(ThemeClient::Desktop),
-            ThemeSetting { theme: Some("roadster".into()), appearance: Some(ThemePreference::Dark) }
+            ThemeSetting { theme: Some("roadster".into()), appearance: Some(ThemePreference::Dark), ..ThemeSetting::default() }
         );
         assert_eq!(
             cfg.desktop.cli_path.as_deref(),
@@ -1309,7 +1374,7 @@ mod tests {
     fn assert_new_install_look(cfg: &UserConfig) {
         assert_eq!(cfg.legacy_theme, None);
         for client in ThemeClient::ALL {
-            let want = ThemeSetting { theme: None, appearance: Some(ThemePreference::Dark) };
+            let want = ThemeSetting { theme: None, appearance: Some(ThemePreference::Dark), ..ThemeSetting::default() };
             assert_eq!(cfg.theme_keys(client), want, "{client:?}");
         }
         assert_eq!(cfg.desktop.contrast, Some(50));
@@ -1520,11 +1585,11 @@ mod tests {
         let mut cfg = UserConfig::default();
         cfg.set_theme_keys(
             ThemeClient::Tui,
-            ThemeSetting { theme: Some("tokyo-night".into()), appearance: None },
+            ThemeSetting { theme: Some("tokyo-night".into()), appearance: None, ..ThemeSetting::default() },
         );
         cfg.set_theme_keys(
             ThemeClient::Desktop,
-            ThemeSetting { theme: Some("roadster".into()), appearance: Some(ThemePreference::Light) },
+            ThemeSetting { theme: Some("roadster".into()), appearance: Some(ThemePreference::Light), ..ThemeSetting::default() },
         );
         save_user_config(&cfg).unwrap();
         assert_eq!(load_user_config().unwrap(), cfg);
@@ -1536,9 +1601,25 @@ mod tests {
         // An appearance it doesn't know, or an id that isn't text, loads
         // rather than failing the file: the id is kept to fall back on.
         let cfg: UserConfig = yaml_serde::from_str("tui:\n  theme: 12\n  appearance: purple\n").unwrap();
-        assert_eq!(cfg.theme_keys(ThemeClient::Tui), ThemeSetting { theme: Some("12".into()), appearance: None });
+        assert_eq!(cfg.theme_keys(ThemeClient::Tui), ThemeSetting { theme: Some("12".into()), appearance: None, ..ThemeSetting::default() });
         let cfg: UserConfig = yaml_serde::from_str("desktop:\n  appearance: Light\n").unwrap();
         assert_eq!(cfg.desktop.appearance, Some(ThemePreference::Light));
+
+        // One theme per mode, and `omarchy` as a mode: each client's own.
+        let text = "tui:\n  appearance: omarchy\n  light_theme: white\n  dark_theme: nord\n\
+                    desktop:\n  appearance: light\n  light_theme: catppuccin-latte\n";
+        let cfg: UserConfig = yaml_serde::from_str(text).unwrap();
+        let tui = cfg.theme_keys(ThemeClient::Tui);
+        assert_eq!(tui.appearance, Some(ThemePreference::Omarchy));
+        assert_eq!((tui.light_theme.as_deref(), tui.dark_theme.as_deref()), (Some("white"), Some("nord")));
+        let desktop = cfg.theme_keys(ThemeClient::Desktop);
+        assert_eq!((desktop.light_theme.as_deref(), desktop.dark_theme.as_deref()), (Some("catppuccin-latte"), None));
+        let yaml = yaml_serde::to_string(&cfg).unwrap();
+        assert!(yaml.ends_with(text), "the keys write back as read: {yaml}");
+        let mut moved = cfg.clone();
+        moved.set_theme_keys(ThemeClient::Tui, ThemeSetting::default());
+        assert!(moved.tui.is_empty());
+        assert_eq!(moved.theme_keys(ThemeClient::Desktop), desktop, "the other client's keys stay");
         std::env::remove_var("SHELBI_HOME");
     }
 

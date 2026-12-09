@@ -48,7 +48,8 @@
 //! - [`terminal`]: a palette's 16 terminal colors ([`TerminalColors`]).
 //! - [`omarchy`]: locating, reading and watching Omarchy's active theme.
 //! - [`resolve`]: a client's theme setting (`tui:` / `desktop:` in
-//!   `config.yaml`) resolved against the machine into what it paints.
+//!   `config.yaml`: a mode plus one theme per mode) resolved against the
+//!   machine into what it paints.
 //!
 //! No UI toolkit types here (`tests/no_ui_deps.rs`).
 
@@ -63,7 +64,7 @@ pub mod terminal;
 pub use catalog::{CatalogEntry, Credit, PaletteTheme};
 pub use colors::{Hues, ThemeColors};
 pub use contrast::{meet_contrast, Contrast, Pairing};
-pub use resolve::{resolve_config, ClientTheme, Environment, Notice, Paint, Resolved, ThemeChoice};
+pub use resolve::{resolve_config, ClientTheme, Environment, Notice, Paint, Resolved, ThemeChoice, MODES};
 pub use roles::{derive, Fills, Roles};
 pub use shelbi_state::{ThemeClient, ThemePreference, ThemeSetting};
 pub use terminal::TerminalColors;
@@ -658,7 +659,9 @@ pub fn resolve_appearance(pref: ThemePreference, system_is_dark: Option<bool>) -
     match pref {
         ThemePreference::Dark => Appearance::Dark,
         ThemePreference::Light => Appearance::Light,
-        ThemePreference::Auto => match system_is_dark {
+        // Omarchy's mode is its active theme's; where that isn't known here
+        // (or Omarchy isn't running), it reads as Auto.
+        ThemePreference::Auto | ThemePreference::Omarchy => match system_is_dark {
             Some(false) => Appearance::Light,
             Some(true) | None => Appearance::Dark,
         },

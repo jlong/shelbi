@@ -847,25 +847,38 @@ fn lint_global(
     }
 }
 
-/// A client's `theme:` that names no theme Shelbi ships: a warning, never an
-/// error, since the client loads and shows its default theme instead.
+/// A client's theme key (`light_theme`, `dark_theme`, or the legacy
+/// `theme`) that names no theme Shelbi ships, or a theme of the other mode:
+/// a warning, never an error, since the client loads and shows Roadster in
+/// that mode (or, for the legacy key, its default) instead.
 fn lint_theme_ids(entry: &InventoryEntry, text: &str, out: &mut Vec<Diagnostic>) {
+    use shelbi_app::theme::{catalog, Appearance};
     let Ok(cfg) = yaml_serde::from_str::<UserConfig>(text) else {
         return; // CONFIG_YAML_SYNTAX already says why
     };
-    for (client, id) in shelbi_app::theme::resolve::unknown_ids(&cfg) {
-        let known: Vec<&str> = shelbi_app::theme::catalog::entries().map(|e| e.id()).collect();
+    let ids = |mode: Option<Appearance>| -> String {
+        let mut ids: Vec<&str> = vec![catalog::ROADSTER_ID];
+        ids.extend(catalog::PALETTES.iter().filter(|p| mode.is_none_or(|m| p.mode == m)).map(|p| p.id));
+        ids.join(", ")
+    };
+    for (client, key, id) in shelbi_app::theme::resolve::unknown_ids(&cfg) {
+        let (what, instead, mode) = match key {
+            "light_theme" => ("a light theme", "Light mode shows Roadster instead", Some(Appearance::Light)),
+            "dark_theme" => ("a dark theme", "Dark mode shows Roadster instead", Some(Appearance::Dark)),
+            _ => (
+                "a theme",
+                "It shows its default theme instead (Omarchy's where Omarchy runs, else Roadster). \
+                 Prefer `appearance:` with `light_theme:` / `dark_theme:`",
+                None,
+            ),
+        };
         out.push(diag(
             entry,
             Severity::Warning,
             "CONFIG_THEME_UNKNOWN",
-            format!("`{}.theme: {id}` names a theme Shelbi doesn't ship", client.key()),
-            Some(format!(
-                "It shows its default theme instead (Omarchy's where Omarchy runs, else Roadster). \
-                 Name `omarchy` or one of: {}.",
-                known.join(", ")
-            )),
-            locate_nested_key(text, client.key(), "theme"),
+            format!("`{}.{key}: {id}` names {what} Shelbi doesn't ship", client.key()),
+            Some(format!("{instead}. Name one of: {}.", ids(mode))),
+            locate_nested_key(text, client.key(), key),
         ));
     }
 }
@@ -1743,7 +1756,24 @@ mod tests {
         assert_eq!((d.location.line, d.location.column), (4, 3));
         assert!(d.remediation.as_deref().unwrap().contains("tokyo-night"));
 
-        for fine in ["tui:\n  theme: roadster\n", "desktop:\n  theme: omarchy\n", "theme: auto\n", ""] {
+        // A dark theme in light mode's slot, at its own key.
+        let text = "desktop:\n  appearance: light\n  light_theme: nord\n  dark_theme: nord\n";
+        let mut diagnostics = Vec::new();
+        lint_theme_ids(&entry, text, &mut diagnostics);
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        let d = &diagnostics[0];
+        assert!(d.message.contains("desktop.light_theme: nord") && d.message.contains("a light theme"), "{}", d.message);
+        assert_eq!(d.location.line, 3);
+        let remedy = d.remediation.as_deref().unwrap();
+        assert!(remedy.contains("white") && !remedy.contains("tokyo-night"), "light ids only: {remedy}");
+
+        for fine in [
+            "tui:\n  theme: roadster\n",
+            "desktop:\n  theme: omarchy\n",
+            "theme: auto\n",
+            "tui:\n  appearance: omarchy\n  light_theme: white\n  dark_theme: roadster\n",
+            "",
+        ] {
             let mut diagnostics = Vec::new();
             lint_theme_ids(&entry, fine, &mut diagnostics);
             assert!(diagnostics.is_empty(), "{fine:?}: {diagnostics:?}");

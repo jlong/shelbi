@@ -183,19 +183,23 @@ fn each_page_shows_its_controls(cx: &mut TestAppContext) {
     let mut s = Settings::open(cx);
     s.open_settings();
     assert!(s.drawn("settings-cli-path") && s.drawn("settings-cli-browse"));
-    assert!(
-        s.drawn("settings-theme-Auto") && s.drawn("settings-notify-A task is ready for review")
-    );
+    assert!(s.drawn("settings-notify-A task is ready for review") && s.drawn("settings-contrast"));
     assert!(!s.drawn("settings-font-size") && !s.drawn("settings-open-keys"));
-
+    // The theme and the App icon are Appearance's.
+    assert!(!s.drawn("settings-theme-Auto") && !s.drawn("settings-theme-gallery") && !s.drawn("settings-app-icon-retro"));
     s.key(&crate::keys::test_keys::row_spec("ctrl-2"));
+    assert!(s.drawn("settings-page-appearance"));
+    assert!(s.drawn("settings-theme-Auto") && s.drawn("settings-theme-gallery") && s.drawn("settings-app-icon-retro"));
+    assert!(!s.drawn("settings-cli-path") && !s.drawn("settings-contrast"));
+
+    s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
     // Open keys.yaml is the header's ⋯ menu's.
     assert!(s.drawn("settings-page-keybindings") && !s.drawn("settings-open-keys"));
     s.click("settings-keybindings-menu");
     assert!(s.drawn("settings-open-keys"));
     assert!(!s.drawn("settings-cli-path") && !s.drawn("settings-font-size"));
 
-    s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
+    s.key(&crate::keys::test_keys::row_spec("ctrl-4"));
     assert!(s.drawn("settings-page-terminal"));
     assert!(
         s.drawn("settings-font-size")
@@ -205,7 +209,7 @@ fn each_page_shows_its_controls(cx: &mut TestAppContext) {
     assert_eq!(s.drawn("settings-option-button"), crate::keys::MAC);
     assert!(!s.drawn("settings-open-keys") && !s.drawn("settings-theme-Auto"));
 
-    s.key(&crate::keys::test_keys::row_spec("ctrl-9"));
+    s.click("settings-nav-workflows");
     assert!(s.drawn("settings-page-workflows") && s.drawn("settings-workflows"));
     assert!(s.drawn("workflows-new") && s.drawn("statuses-new") && s.drawn("statuses-edit-yaml"));
     assert!(s.drawn("status-categories"));
@@ -216,27 +220,27 @@ fn each_page_shows_its_controls(cx: &mut TestAppContext) {
 fn the_numbered_chords_switch_pages_inside_settings_only(cx: &mut TestAppContext) {
     let mut s = Settings::open(cx);
     s.open_settings();
-    s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
+    s.key(&crate::keys::test_keys::row_spec("ctrl-4"));
     assert_eq!(
         (s.page(), s.selected_row()),
         (Some(SettingsPage::Terminal), Some(SettingsPage::Terminal))
     );
-    s.key(&crate::keys::test_keys::row_spec("ctrl-2"));
+    s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
     assert_eq!(s.page(), Some(SettingsPage::Keybindings));
     // ⌃4 to ⌃9 are the project's pages in sidebar order (the tenth,
     // Workspaces, has none).
     for (key, page) in [
-        ("ctrl-4", SettingsPage::Properties),
-        ("ctrl-5", SettingsPage::Orchestrator),
-        ("ctrl-6", SettingsPage::Agents),
-        ("ctrl-7", SettingsPage::Issues),
-        ("ctrl-8", SettingsPage::Docs),
-        ("ctrl-9", SettingsPage::Workflows),
+        ("ctrl-2", SettingsPage::Appearance),
+        ("ctrl-5", SettingsPage::Properties),
+        ("ctrl-6", SettingsPage::Orchestrator),
+        ("ctrl-7", SettingsPage::Agents),
+        ("ctrl-8", SettingsPage::Issues),
+        ("ctrl-9", SettingsPage::Docs),
     ] {
         s.key(&crate::keys::test_keys::row_spec(key));
         assert_eq!(s.page(), Some(page), "{key}");
     }
-    s.key(&crate::keys::test_keys::row_spec("ctrl-2"));
+    s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
     s.key(&crate::keys::test_keys::row_spec("ctrl-0"));
     assert_eq!(s.page(), Some(SettingsPage::Keybindings), "no page is ⌃0");
     assert!(s.h.take_calls().is_empty(), "no sidebar row opened");
@@ -271,7 +275,7 @@ fn up_down_and_enter_walk_the_settings_rows(cx: &mut TestAppContext) {
     s.key("down");
     assert_eq!(
         s.selected_row(),
-        Some(SettingsPage::Keybindings),
+        Some(SettingsPage::Appearance),
         "the selection moves"
     );
     assert_eq!(
@@ -279,6 +283,8 @@ fn up_down_and_enter_walk_the_settings_rows(cx: &mut TestAppContext) {
         Some(SettingsPage::General),
         "but opens nothing yet"
     );
+    s.key("down");
+    assert_eq!(s.selected_row(), Some(SettingsPage::Keybindings));
     s.key("down");
     s.key("down");
     assert_eq!(
@@ -383,7 +389,7 @@ fn back_and_esc_return_to_the_view_with_its_sidebar_row_selected(cx: &mut TestAp
 fn settings_reopens_on_the_page_last_used(cx: &mut TestAppContext) {
     let mut s = Settings::open(cx);
     s.open_settings();
-    s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
+    s.key(&crate::keys::test_keys::row_spec("ctrl-4"));
     s.key("escape");
     s.open_settings();
     assert_eq!(
@@ -445,7 +451,7 @@ fn toggle_sidebar_collapses_the_settings_sidebar(cx: &mut TestAppContext) {
 fn a_typed_letter_in_a_field_stays_the_fields(cx: &mut TestAppContext) {
     let mut s = Settings::open(cx);
     s.open_settings();
-    s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
+    s.key(&crate::keys::test_keys::row_spec("ctrl-4"));
     s.click("settings-font-size");
     assert!(!s.window_focused(), "the field has focus");
     s.key("j");
@@ -691,7 +697,7 @@ fn browse_saves_an_app_and_refuses_what_isnt_a_tool(cx: &mut TestAppContext) {
 
 /// The Terminal page's view, with `config.yaml` "read" as `cfg`.
 fn terminal_page(s: &mut Settings, cfg: shelbi_state::UserConfig) -> Entity<SettingsView> {
-    s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
+    s.key(&crate::keys::test_keys::row_spec("ctrl-4"));
     let view = s.read(|w, _| match &w.route {
         Route::Settings(view) => view.clone(),
         _ => panic!("settings is open"),
@@ -1026,7 +1032,7 @@ impl Settings {
     fn open_keybindings(cx: &mut TestAppContext) -> Settings {
         let mut s = Settings::open(cx);
         s.open_settings();
-        s.key(&crate::keys::test_keys::row_spec("ctrl-2"));
+        s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
         s
     }
 
@@ -1114,16 +1120,16 @@ fn a_capture_takes_the_windows_own_chords_and_esc_only_cancels(cx: &mut TestAppC
     // an unbound one is a page chord once more.
     s.key(&crate::keys::test_keys::row_spec("ctrl-1"));
     assert_eq!(s.page(), Some(SettingsPage::Keybindings), "⌃1 is Move up's now");
-    s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
+    s.key(&crate::keys::test_keys::row_spec("ctrl-4"));
     assert_eq!(s.page(), Some(SettingsPage::Terminal));
 
     // A capture left open by a click on another page's row ends with it.
-    s.key(&crate::keys::test_keys::row_spec("ctrl-2"));
+    s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
     s.click("keybinding-sidebar-nav_up-key-0");
     s.click("settings-nav-terminal");
     assert!(s.page_read(|p| p.state().capture().is_none()));
-    s.key(&crate::keys::test_keys::row_spec("ctrl-2"));
-    assert_eq!(s.page(), Some(SettingsPage::Keybindings), "⌃2 reaches the window");
+    s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
+    assert_eq!(s.page(), Some(SettingsPage::Keybindings), "⌃3 reaches the window");
 }
 
 #[gpui::test]
@@ -1284,6 +1290,7 @@ fn the_sliders_apply_to_the_window_as_they_move_and_save(cx: &mut TestAppContext
     // A theme switch keeps the window's opacity.
     s.click("settings-window-opacity");
     s.key("home");
+    s.key(&crate::keys::test_keys::row_spec("ctrl-2"));
     s.click("settings-theme-Light");
     assert_eq!(theme_opacity(&mut s), 0.3);
     assert!(!s.read(|_, cx| cx.global::<Theme>().is_dark()));
@@ -1328,8 +1335,10 @@ fn the_contrast_slider_restyles_the_windows_as_it_moves_and_saves(cx: &mut TestA
     s.key("end");
     assert_eq!((theme_contrast(&mut s), saved(&mut s)), (100, Some(100)));
     // A theme switch keeps the contrast.
+    s.key(&crate::keys::test_keys::row_spec("ctrl-2"));
     s.click("settings-theme-Light");
     assert_eq!(theme_contrast(&mut s), 100);
+    s.key(&crate::keys::test_keys::row_spec("ctrl-1"));
     s.click("settings-contrast");
     s.key("home");
     assert_eq!((theme_contrast(&mut s), saved(&mut s)), (0, None), "0 isn't written");
@@ -1418,7 +1427,7 @@ fn the_app_icon_tiles_pick_the_icon_live_and_save_it(cx: &mut TestAppContext) {
     s.open_settings();
 
     // Unset: Command Grille, shown picked, and nothing written.
-    let view = general_page(&mut s, shelbi_state::UserConfig::default());
+    let view = appearance_page(&mut s, shelbi_state::UserConfig::default());
     for selector in TILES {
         assert!(s.drawn(selector), "{selector}");
     }
@@ -1596,11 +1605,12 @@ use crate::views::workflows_state::tests::Home;
 use shelbi_state::workflow_config::WorkflowConfig;
 
 impl Settings {
-    /// Settings on Workflows (⌃9), its page loaded from `home`'s files.
+    /// Settings on Workflows (its sidebar row), its page loaded from
+    /// `home`'s files.
     fn open_workflows(cx: &mut TestAppContext) -> Settings {
         let mut s = Settings::open(cx);
         s.open_settings();
-        s.key(&crate::keys::test_keys::row_spec("ctrl-9"));
+        s.click("settings-nav-workflows");
         let page = s.workflows();
         s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
         s.settle();
@@ -1875,7 +1885,7 @@ impl Settings {
     fn open_orchestrator(cx: &mut TestAppContext) -> Settings {
         let mut s = Settings::open(cx);
         s.open_settings();
-        s.key(&crate::keys::test_keys::row_spec("ctrl-5"));
+        s.key(&crate::keys::test_keys::row_spec("ctrl-6"));
         let page = s.orchestrator();
         s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
         s.saved();
@@ -2012,7 +2022,7 @@ impl Settings {
         use shelbi_app::docs::{SyncState, DocsReply, DocsRequest};
         let mut s = Settings::open(cx);
         s.open_settings();
-        s.key(&crate::keys::test_keys::row_spec("ctrl-8"));
+        s.key(&crate::keys::test_keys::row_spec("ctrl-9"));
         let page = s.docs();
         let ask: shelbi_app::settings::docs::Ask = std::sync::Arc::new(move |req: DocsRequest| {
             asked.lock().unwrap().push(req.clone());
@@ -2144,7 +2154,7 @@ impl Settings {
     fn open_properties(cx: &mut TestAppContext) -> Settings {
         let mut s = Settings::open(cx);
         s.open_settings();
-        s.key(&crate::keys::test_keys::row_spec("ctrl-4"));
+        s.key(&crate::keys::test_keys::row_spec("ctrl-5"));
         let page = s.properties();
         s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
         s.saved();
@@ -2286,7 +2296,7 @@ impl Settings {
     fn open_issues(cx: &mut TestAppContext) -> Settings {
         let mut s = Settings::open(cx);
         s.open_settings();
-        s.key(&crate::keys::test_keys::row_spec("ctrl-7"));
+        s.key(&crate::keys::test_keys::row_spec("ctrl-8"));
         let page = s.issues();
         s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
         s.saved();
@@ -3813,7 +3823,7 @@ impl Settings {
     fn open_agents(cx: &mut TestAppContext) -> Settings {
         let mut s = Settings::open(cx);
         s.open_settings();
-        s.key(&crate::keys::test_keys::row_spec("ctrl-6"));
+        s.key(&crate::keys::test_keys::row_spec("ctrl-7"));
         let page = s.agents();
         s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
         s.settle();
@@ -4515,14 +4525,14 @@ fn assignment_rows_open_their_workflow_and_the_link_shows_workflows(cx: &mut Tes
     assert_eq!((s.page(), s.selected_row()), (Some(SettingsPage::Workflows), Some(SettingsPage::Workflows)));
 
     // Manage assignments in Workflows.
-    s.key(&crate::keys::test_keys::row_spec("ctrl-6"));
+    s.key(&crate::keys::test_keys::row_spec("ctrl-7"));
     s.click("agent-edit-developer");
     s.click("agent-workflows-link");
     assert!(!s.drawn("agent-editor") && s.drawn("settings-workflows"));
     assert_eq!((s.page(), s.selected_row()), (Some(SettingsPage::Workflows), Some(SettingsPage::Workflows)));
 
     // With unsaved edits, a row asks first.
-    s.key(&crate::keys::test_keys::row_spec("ctrl-6"));
+    s.key(&crate::keys::test_keys::row_spec("ctrl-7"));
     s.click("agent-edit-developer");
     s.edit_agent(|e, window, cx| e.make(AgentChange::Permissions(Some("plan".into())), window, cx));
     s.click("agent-assignment-row-task-in-progress");
@@ -4690,9 +4700,9 @@ fn workspaces_sits_last_after_workflows_on_its_own_chord(cx: &mut TestAppContext
     assert_eq!((s.page(), s.selected_row()), (Some(SettingsPage::Workspaces), Some(SettingsPage::Workspaces)));
     assert!(s.drawn("settings-page-workspaces") && s.drawn("workspaces-heading"));
     s.key(&crate::keys::test_keys::row_spec("ctrl-9"));
-    assert_eq!(s.page(), Some(SettingsPage::Workflows), "⌃9 is Workflows'; Workspaces has no chord");
-    s.key(&crate::keys::test_keys::row_spec("ctrl-3"));
-    assert_eq!(s.page(), Some(SettingsPage::Terminal), "⌃3 stays Terminal's");
+    assert_eq!(s.page(), Some(SettingsPage::Docs), "⌃9 is Documentation's; Workflows and Workspaces have no chord");
+    s.key(&crate::keys::test_keys::row_spec("ctrl-4"));
+    assert_eq!(s.page(), Some(SettingsPage::Terminal), "⌃4 stays Terminal's");
     s.click("settings-nav-workspaces");
     assert_eq!(s.page(), Some(SettingsPage::Workspaces));
 
@@ -4760,7 +4770,7 @@ fn a_remote_that_cant_be_reached_keeps_its_configuration(cx: &mut TestAppContext
     assert!(s.drawn("machine-dir-Build server") && s.drawn("machine-configure-Build server"));
     assert!(s.drawn("workspace-row-charlie"), "its workspaces stay listed");
     assert_eq!(status(&s), "Unreachable");
-    s.key(&crate::keys::test_keys::row_spec("ctrl-9"));
+    s.click("settings-nav-workflows");
     assert_eq!(s.page(), Some(SettingsPage::Workflows), "the rest of Settings carries on");
 }
 
@@ -6030,191 +6040,289 @@ fn the_track_switch_saves_the_setting_and_the_note_offers_the_move(cx: &mut Test
     assert!(!home.read("subtask.yaml").contains("tracked"));
 }
 
-// ---- The Theme gallery (`themes-desktop`) -------------------------------------
+// ---- The theme galleries (`themes-desktop`, `themes-per-mode`) ----------------
 
 fn painted(s: &mut Settings) -> shelbi_app::theme::ThemeChoice {
     s.h.cx.update(|_, cx| cx.global::<Theme>().choice)
 }
 
-fn saved_theme(view: &Entity<SettingsView>, s: &mut Settings) -> Option<String> {
-    s.read(|_, cx| view.read(cx).saved().desktop.theme.clone())
+/// The desktop's saved theme keys.
+fn saved_keys(view: &Entity<SettingsView>, s: &mut Settings) -> shelbi_state::ThemeSetting {
+    s.read(|_, cx| view.read(cx).saved().theme_keys(shelbi_state::ThemeClient::Desktop))
 }
 
 fn palette(id: &str) -> shelbi_app::theme::ThemeChoice {
     shelbi_app::theme::ThemeChoice::parse(id).expect("a shipped palette")
 }
 
-#[gpui::test]
-fn the_theme_gallery_lists_roadster_and_the_22_with_roadster_kept(cx: &mut TestAppContext) {
-    use shelbi_app::theme::ThemeChoice;
-    let mut s = Settings::open(cx);
-    s.open_settings();
-    let view = general_page(&mut s, shelbi_state::UserConfig::default());
-    let choices = s.read(|_, cx| view.read(cx).gallery().choices().to_vec());
-    assert_eq!(choices.len(), 23, "Roadster and the 22; Follow Omarchy only on Omarchy");
-    assert_eq!(choices[0], ThemeChoice::Roadster);
-    assert!(!choices.contains(&ThemeChoice::Omarchy));
-    for selector in ["settings-theme-gallery", "settings-theme-card-roadster", "settings-theme-card-catppuccin", "settings-theme-Dark"] {
-        assert!(s.drawn(selector), "{selector}");
-    }
-    assert!(!s.drawn("settings-theme-card-omarchy"));
-    assert!(!s.drawn("settings-theme-notice"), "nothing to say");
-    // Roadster's control sits on its card.
-    let card = s.bounds("settings-theme-card-roadster").unwrap();
-    assert!(card.contains(&s.center("settings-theme-Auto")));
+/// Settings ▸ Appearance (⌃2) over `cfg`.
+fn appearance_page(s: &mut Settings, cfg: shelbi_state::UserConfig) -> Entity<SettingsView> {
+    s.key(&crate::keys::test_keys::row_spec("ctrl-2"));
+    let view = s.read(|w, _| match &w.route {
+        Route::Settings(view) => view.clone(),
+        _ => panic!("settings is open"),
+    });
+    s.update(|_, window, cx| view.update(cx, |v, cx| v.load_config(cfg, window, cx)));
+    s.settle();
+    view
+}
+
+/// A config in `mode`, its dark mode theme `dark` (if any).
+fn in_mode(mode: shelbi_state::ThemePreference, dark: Option<&str>) -> shelbi_state::UserConfig {
+    let mut cfg = shelbi_state::UserConfig::default();
+    cfg.desktop.appearance = Some(mode);
+    cfg.desktop.dark_theme = dark.map(Into::into);
+    cfg
 }
 
 #[gpui::test]
-fn hovering_a_card_previews_it_and_leaving_the_gallery_restores(cx: &mut TestAppContext) {
-    use shelbi_app::theme::ThemeChoice;
+fn the_theme_galleries_list_each_modes_themes_with_roadster_kept(cx: &mut TestAppContext) {
+    use shelbi_app::settings::theme_gallery::CardId;
+    use shelbi_app::theme::{Appearance, ThemeChoice};
     let mut s = Settings::open(cx);
     s.open_settings();
-    let mut cfg = shelbi_state::UserConfig::default();
-    (cfg.desktop.theme, cfg.desktop.appearance) = (Some("roadster".into()), Some(shelbi_state::ThemePreference::Dark));
-    let view = general_page(&mut s, cfg);
+    let view = appearance_page(&mut s, shelbi_state::UserConfig::default());
+    assert_eq!(s.page(), Some(SettingsPage::Appearance));
+    let cards = s.read(|_, cx| view.read(cx).gallery().cards());
+    assert_eq!(cards.len(), 24, "Roadster Light and the 5 light palettes, Roadster Dark and the 17 dark");
+    assert_eq!(cards[0], CardId::new(Appearance::Light, ThemeChoice::Roadster));
+    assert_eq!(cards[6], CardId::new(Appearance::Dark, ThemeChoice::Roadster));
+    assert!(cards.iter().all(|c| c.choice.fits(c.mode)), "each section only its mode's themes");
+    for selector in [
+        "settings-theme-gallery",
+        "settings-theme-section-light",
+        "settings-theme-section-dark",
+        "settings-theme-card-light-roadster",
+        "settings-theme-card-dark-roadster",
+        "settings-theme-card-dark-catppuccin",
+        "settings-theme-card-light-catppuccin-latte",
+        "settings-theme-Auto",
+        "settings-theme-Light",
+        "settings-theme-Dark",
+        "settings-app-icon-retro",
+    ] {
+        assert!(s.drawn(selector), "{selector}");
+    }
+    assert!(!s.drawn("settings-theme-Omarchy"), "the Omarchy mode only where it runs");
+    assert!(!s.drawn("settings-theme-card-dark-catppuccin-latte"), "a light palette isn't a dark mode theme");
+    assert!(!s.drawn("settings-theme-notice"), "nothing to say");
+    // The section Auto paints is the one tagged Active, and only it.
+    let active = s.read(|_, cx| view.read(cx).active_section(cx)).expect("Auto paints a section");
+    let other = match active {
+        Appearance::Light => Appearance::Dark,
+        Appearance::Dark => Appearance::Light,
+    };
+    let tag = |mode| -> &'static str {
+        Box::leak(format!("{}-active", crate::views::settings::theme_section_selector(mode)).into_boxed_str())
+    };
+    assert!(s.drawn(tag(active)) && !s.drawn(tag(other)));
+    // The light section sits above the dark one.
+    let (light, dark) = (s.bounds("settings-theme-section-light").unwrap(), s.bounds("settings-theme-section-dark").unwrap());
+    assert!(light.bottom() <= dark.top());
+    // A thumbnail's sidebar runs down its left edge.
+    let sidebar = s.bounds("theme-preview-sidebar").unwrap();
+    let card = cards
+        .iter()
+        .map(|c| Box::leak(crate::views::settings::theme_card_selector(*c).into_boxed_str()) as &'static str)
+        .filter_map(|selector| s.bounds(selector))
+        .find(|card| card.contains(&sidebar.center()))
+        .expect("the sidebar is in a card");
+    assert!(sidebar.size.height > sidebar.size.width, "a narrow column");
+    assert!(sidebar.left() - card.left() < px(12.0), "at the card's left edge");
+}
+
+#[gpui::test]
+fn hovering_a_card_previews_it_in_its_mode_and_leaving_the_gallery_restores(cx: &mut TestAppContext) {
+    use shelbi_app::theme::ThemeChoice;
+    use shelbi_state::ThemePreference;
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    let view = appearance_page(&mut s, in_mode(ThemePreference::Dark, Some("roadster")));
     assert_eq!(painted(&mut s), ThemeChoice::Roadster);
     let dark_canvas = s.read(|_, cx| cx.global::<Theme>().canvas);
 
-    let mocha = s.center("settings-theme-card-catppuccin");
+    let mocha = s.center("settings-theme-card-dark-catppuccin");
     s.mouse_move(mocha, false);
     assert_eq!(painted(&mut s), palette("catppuccin"), "the whole app shows it");
     assert_ne!(s.read(|_, cx| cx.global::<Theme>().canvas), dark_canvas);
     // Across the gap to the next card: no flash of the kept theme between.
-    let ethereal = s.center("settings-theme-card-ethereal");
-    let mocha_card = s.bounds("settings-theme-card-catppuccin").unwrap();
+    let ethereal = s.center("settings-theme-card-dark-ethereal");
+    let mocha_card = s.bounds("settings-theme-card-dark-catppuccin").unwrap();
     let gap = gpui::point(mocha_card.right() + px(crate::views::settings::THEME_CARD_GAP / 2.0), mocha.y);
-    assert!(!s.bounds("settings-theme-card-ethereal").unwrap().contains(&gap), "between the cards");
+    assert!(!s.bounds("settings-theme-card-dark-ethereal").unwrap().contains(&gap), "between the cards");
     s.mouse_move(gap, false);
     assert_eq!(painted(&mut s), palette("catppuccin"), "still inside the gallery");
     s.mouse_move(ethereal, false);
     assert_eq!(painted(&mut s), palette("ethereal"));
-    assert_eq!(saved_theme(&view, &mut s).as_deref(), Some("roadster"), "a preview isn't saved");
+    assert_eq!(saved_keys(&view, &mut s).dark_theme.as_deref(), Some("roadster"), "a preview isn't saved");
+    // A light theme previews in the light slot: Dark mode shows no change.
+    let latte = s.center("settings-theme-card-light-catppuccin-latte");
+    s.mouse_move(latte, false);
+    assert_eq!(painted(&mut s), ThemeChoice::Roadster, "the dark mode theme kept");
+    assert_eq!(s.read(|_, cx| cx.global::<Theme>().canvas), dark_canvas);
 
-    // Out of the gallery (the page's title): the kept theme again.
-    let title = s.center("settings-general-title");
+    // Out of the galleries (the page's title): the kept theme again.
+    s.mouse_move(ethereal, false);
+    let title = s.center("settings-appearance-title");
     s.mouse_move(title, false);
     assert_eq!(painted(&mut s), ThemeChoice::Roadster);
     assert_eq!(s.read(|_, cx| cx.global::<Theme>().canvas), dark_canvas);
 }
 
 #[gpui::test]
-fn clicking_a_card_keeps_and_saves_it_and_a_segment_brings_roadster_back(cx: &mut TestAppContext) {
+fn each_mode_keeps_its_own_theme_and_the_mode_switches_between_them(cx: &mut TestAppContext) {
     use shelbi_app::theme::ThemeChoice;
+    use shelbi_state::ThemePreference;
     let mut s = Settings::open(cx);
     s.open_settings();
-    let view = general_page(&mut s, shelbi_state::UserConfig::default());
-    s.click("settings-theme-card-everforest");
+    let view = appearance_page(&mut s, in_mode(ThemePreference::Dark, None));
+    s.click("settings-theme-card-dark-everforest");
     assert_eq!(painted(&mut s), palette("everforest"));
-    assert_eq!(saved_theme(&view, &mut s).as_deref(), Some("everforest"));
-    let roadster_terminal = Theme::resolve(shelbi_state::ThemePreference::Dark, gpui::WindowAppearance::Dark).terminal;
-    assert_ne!(s.read(|_, cx| cx.global::<Theme>().terminal), roadster_terminal, "the terminals take its colors");
+    assert_eq!(saved_keys(&view, &mut s).dark_theme.as_deref(), Some("everforest"));
     let everforest_terminal = crate::theme::omarchy::catalog_theme(shelbi_app::theme::catalog::palette("everforest").unwrap()).terminal;
-    assert_eq!(s.read(|_, cx| cx.global::<Theme>().terminal), everforest_terminal);
+    assert_eq!(s.read(|_, cx| cx.global::<Theme>().terminal), everforest_terminal, "the terminals take its colors");
     // Moving off it now keeps it.
-    let title = s.center("settings-general-title");
+    let title = s.center("settings-appearance-title");
     s.mouse_move(title, false);
     assert_eq!(painted(&mut s), palette("everforest"));
-    assert!(!s.drawn("sliding-chip"), "no segment is picked while another theme is kept");
 
+    // A pick in the section not painted moves only its check.
+    s.click("settings-theme-card-light-white");
+    assert_eq!(painted(&mut s), palette("everforest"), "Dark mode still paints the dark theme");
+    let keys = saved_keys(&view, &mut s);
+    assert_eq!((keys.light_theme.as_deref(), keys.dark_theme.as_deref()), (Some("white"), Some("everforest")));
+
+    // Light mode paints the light mode theme; Dark brings the dark one back.
     s.click("settings-theme-Light");
-    assert_eq!(painted(&mut s), ThemeChoice::Roadster);
+    assert_eq!(painted(&mut s), palette("white"));
     assert!(!s.read(|_, cx| cx.global::<Theme>().is_dark()));
-    let desktop = s.read(|_, cx| view.read(cx).saved().desktop.clone());
-    assert_eq!((desktop.theme.as_deref(), desktop.appearance), (Some("roadster"), Some(shelbi_state::ThemePreference::Light)));
+    s.click("settings-theme-Dark");
+    assert_eq!(painted(&mut s), palette("everforest"));
+    s.click("settings-theme-card-dark-roadster");
+    assert_eq!(painted(&mut s), ThemeChoice::Roadster);
+    let keys = saved_keys(&view, &mut s);
+    assert_eq!(keys.theme, None, "the legacy key isn't written");
+    assert_eq!(
+        (keys.appearance, keys.light_theme.as_deref(), keys.dark_theme.as_deref()),
+        (Some(ThemePreference::Dark), Some("white"), Some("roadster"))
+    );
 }
 
 #[gpui::test]
 fn change_theme_gives_the_gallery_the_keys_to_preview_keep_and_cancel(cx: &mut TestAppContext) {
     use shelbi_app::theme::ThemeChoice;
+    use shelbi_state::ThemePreference;
     let mut s = Settings::open(cx);
     s.update(|w, window, cx| w.perform(HostCall::ChangeTheme, window, cx));
     s.settle();
-    assert_eq!(s.page(), Some(SettingsPage::General));
+    assert_eq!(s.page(), Some(SettingsPage::Appearance));
     let view = s.read(|w, _| match &w.route {
         Route::Settings(view) => view.clone(),
         _ => panic!("settings is open"),
     });
-    s.update(|_, window, cx| view.update(cx, |v, cx| v.load_config(shelbi_state::UserConfig::default(), window, cx)));
+    s.update(|_, window, cx| view.update(cx, |v, cx| v.load_config(in_mode(ThemePreference::Dark, None), window, cx)));
     s.update(|_, window, cx| view.update(cx, |v, cx| v.focus_theme_gallery(window, cx)));
     s.settle();
-    let choices = s.read(|_, cx| view.read(cx).gallery().choices().to_vec());
+    let cards = s.read(|_, cx| view.read(cx).gallery().cards());
+    // The cursor starts on the painted section's theme: Roadster Dark.
+    let at = cards.iter().position(|c| c.mode == shelbi_app::theme::Appearance::Dark).unwrap();
+    assert_eq!(s.read(|_, cx| view.read(cx).gallery().cursor()), Some(cards[at]));
 
     s.key("right");
-    assert_eq!(painted(&mut s), choices[1], "an arrow previews the next card");
+    assert_eq!(painted(&mut s), cards[at + 1].choice, "an arrow previews the next card");
     s.key("down");
-    let below = choices[1 + s.read(|_, cx| {
+    let below = cards[at + 1 + s.read(|_, cx| {
         shelbi_app::settings::theme_gallery::columns(
             view.read(cx).gallery_width().get(),
             crate::views::settings::THEME_CARD_W,
             crate::views::settings::THEME_CARD_GAP,
         )
     })];
-    assert_eq!(painted(&mut s), below, "down a row");
+    assert_eq!(painted(&mut s), below.choice, "down a row");
     s.key("escape");
     assert_eq!(painted(&mut s), ThemeChoice::Roadster, "Esc puts the kept theme back");
-    assert_eq!(s.page(), Some(SettingsPage::General), "the first Esc is the gallery's");
-    assert_eq!(saved_theme(&view, &mut s), None);
+    assert_eq!(s.page(), Some(SettingsPage::Appearance), "the first Esc is the gallery's");
+    assert_eq!(saved_keys(&view, &mut s).dark_theme, None);
 
     s.key("right");
     s.key("enter");
-    assert_eq!(painted(&mut s), choices[1]);
-    assert_eq!(saved_theme(&view, &mut s).as_deref(), Some(choices[1].id()), "Return keeps and saves it");
+    assert_eq!(painted(&mut s), cards[at + 1].choice);
+    assert_eq!(
+        saved_keys(&view, &mut s).dark_theme.as_deref(),
+        Some(cards[at + 1].choice.id()),
+        "Return keeps and saves it"
+    );
     s.key("escape");
-    assert_eq!(painted(&mut s), choices[1], "nothing to cancel once kept");
+    assert_eq!(painted(&mut s), cards[at + 1].choice, "nothing to cancel once kept");
 }
 
 #[gpui::test]
-fn a_theme_shelbi_doesnt_ship_shows_a_notice_above_the_gallery(cx: &mut TestAppContext) {
+fn a_theme_shelbi_doesnt_ship_for_a_mode_shows_a_notice_above_the_gallery(cx: &mut TestAppContext) {
+    use shelbi_app::theme::ThemeChoice;
+    use shelbi_state::ThemePreference;
     let mut s = Settings::open(cx);
     s.open_settings();
-    let mut cfg = shelbi_state::UserConfig::default();
-    cfg.desktop.theme = Some("ristretto".into());
-    let view = general_page(&mut s, cfg);
+    let view = appearance_page(&mut s, in_mode(ThemePreference::Dark, Some("ristretto")));
     assert!(s.drawn("settings-theme-notice"));
+    assert_eq!(painted(&mut s), ThemeChoice::Roadster, "Roadster for that mode");
     let gallery = s.bounds("settings-theme-gallery").unwrap();
     assert!(s.bounds("settings-theme-notice").unwrap().bottom() <= gallery.top(), "above the gallery");
-    s.click("settings-theme-card-ethereal");
+    s.click("settings-theme-card-dark-ethereal");
     assert!(!s.drawn("settings-theme-notice"), "a pick settles it");
-    assert_eq!(saved_theme(&view, &mut s).as_deref(), Some("ethereal"));
+    assert_eq!(saved_keys(&view, &mut s).dark_theme.as_deref(), Some("ethereal"));
 
-    let mut cfg = shelbi_state::UserConfig::default();
-    cfg.desktop.theme = Some("omarchy".into());
-    s.update(|_, window, cx| view.update(cx, |v, cx| v.load_config(cfg, window, cx)));
+    // A light theme named for dark mode: Roadster there, with the notice.
+    s.update(|_, window, cx| {
+        view.update(cx, |v, cx| v.load_config(in_mode(ThemePreference::Dark, Some("catppuccin-latte")), window, cx))
+    });
     s.settle();
-    assert!(s.drawn("settings-theme-notice"), "Follow Omarchy off Omarchy");
+    assert!(s.drawn("settings-theme-notice"), "a light theme isn't a dark mode theme");
+
+    // The Omarchy mode off Omarchy reads as Auto, and says so.
+    s.update(|_, window, cx| view.update(cx, |v, cx| v.load_config(in_mode(ThemePreference::Omarchy, None), window, cx)));
+    s.settle();
+    assert!(s.drawn("settings-theme-notice"), "the Omarchy mode off Omarchy");
 }
 
 #[gpui::test]
-fn on_omarchy_follow_omarchy_is_second_and_a_fixed_theme_stops_following(cx: &mut TestAppContext) {
-    use shelbi_app::theme::ThemeChoice;
+fn on_omarchy_the_omarchy_mode_is_offered_and_another_mode_stops_following(cx: &mut TestAppContext) {
+    use shelbi_app::theme::{Appearance, ThemeChoice};
+    use shelbi_state::ThemePreference;
     let mut s = Settings::open(cx);
     s.open_settings();
     let tokyo = crate::theme::omarchy::catalog_theme(shelbi_app::theme::catalog::palette("tokyo-night").unwrap());
     s.update(|_, _, cx| crate::theme::set_system(Some(tokyo), cx));
     // Unset: the default, which follows Omarchy where it runs.
-    let view = general_page(&mut s, shelbi_state::UserConfig::default());
+    let view = appearance_page(&mut s, shelbi_state::UserConfig::default());
     s.update(|_, window, cx| {
         crate::theme::apply_setting(shelbi_app::theme::ClientTheme::default(), window, cx)
     });
     s.settle();
     assert_eq!(painted(&mut s), ThemeChoice::Omarchy);
-    let choices = s.read(|_, cx| view.read(cx).gallery().choices().to_vec());
-    assert_eq!(&choices[..2], &[ThemeChoice::Roadster, ThemeChoice::Omarchy]);
-    assert_eq!(choices.len(), 24);
-    assert!(s.drawn("settings-theme-card-omarchy"));
+    assert_eq!(s.read(|_, cx| view.read(cx).theme_mode(cx)), ThemePreference::Omarchy);
+    assert!(s.drawn("settings-theme-Omarchy"));
     assert!(!s.drawn("settings-theme-notice"));
+    for mode in [Appearance::Light, Appearance::Dark] {
+        let tag: &'static str =
+            Box::leak(format!("{}-active", crate::views::settings::theme_section_selector(mode)).into_boxed_str());
+        assert!(!s.drawn(tag), "neither section paints while following Omarchy");
+    }
+    // A pick keeps its mode's theme and goes on following Omarchy.
+    s.click("settings-theme-card-dark-everforest");
+    assert_eq!(painted(&mut s), ThemeChoice::Omarchy);
+    assert_eq!(saved_keys(&view, &mut s).appearance, None, "the machine's default mode stays");
 
-    s.click("settings-theme-card-everforest");
+    s.click("settings-theme-Dark");
     assert_eq!(painted(&mut s), palette("everforest"));
-    assert!(!s.read(|_, cx| cx.global::<Theme>().follows_omarchy()), "a fixed theme stops following");
+    assert!(!s.read(|_, cx| cx.global::<Theme>().follows_omarchy()), "another mode stops following");
     // An Omarchy switch now changes nothing painted.
     let nord = crate::theme::omarchy::catalog_theme(shelbi_app::theme::catalog::palette("nord").unwrap());
     s.update(|_, _, cx| crate::theme::set_system(Some(nord), cx));
     s.settle();
     assert_eq!(painted(&mut s), palette("everforest"));
 
-    s.click("settings-theme-card-omarchy");
-    assert_eq!(saved_theme(&view, &mut s).as_deref(), Some("omarchy"));
+    s.click("settings-theme-Omarchy");
+    assert_eq!(saved_keys(&view, &mut s).appearance, Some(ThemePreference::Omarchy));
     assert!(s.read(|_, cx| cx.global::<Theme>().follows_omarchy()));
     assert_eq!(
         s.read(|_, cx| cx.global::<Theme>().terminal),

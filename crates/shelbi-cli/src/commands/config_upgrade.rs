@@ -3219,17 +3219,17 @@ fn sniff_user_config(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFi
     // own (`tui:` / `desktop:`). Clients read it until it moves, so the
     // rewrite changes nothing anyone sees
     // (`shelbi_app::theme::resolve::migrate_legacy`). A value that isn't one
-    // of the three fails the whole file's load, which the lint reports; the
+    // of the four fails the whole file's load, which the lint reports; the
     // heal can't read it either, so it isn't flagged here.
     if let Some(old) = get(&value, "theme").and_then(Value::as_str) {
-        if matches!(old, "auto" | "dark" | "light") {
+        if matches!(old, "auto" | "dark" | "light" | "omarchy") {
             out.push(finding(
                 entry,
                 Classification::AutoHeal,
                 THEME_SHARED_LEGACY,
                 &format!("`theme: {old}` in config.yaml is the theme both clients shared before each had its own"),
-                "Move it into `tui.theme` / `tui.appearance` and `desktop.theme` / `desktop.appearance` \
-                 (roadster in its appearance, or omarchy for `auto` on Omarchy) and remove it.",
+                "Move it into `tui.appearance` and `desktop.appearance` (the same mode, or omarchy for \
+                 `auto` on Omarchy) and remove it.",
                 top_level_key(text, "theme"),
             ));
         }
