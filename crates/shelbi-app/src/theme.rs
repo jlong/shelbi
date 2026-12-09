@@ -47,6 +47,8 @@
 //!   client runs on its final colors.
 //! - [`terminal`]: a palette's 16 terminal colors ([`TerminalColors`]).
 //! - [`omarchy`]: locating, reading and watching Omarchy's active theme.
+//! - [`resolve`]: a client's theme setting (`tui:` / `desktop:` in
+//!   `config.yaml`) resolved against the machine into what it paints.
 //!
 //! No UI toolkit types here (`tests/no_ui_deps.rs`).
 
@@ -54,14 +56,16 @@ pub mod catalog;
 pub mod colors;
 pub mod contrast;
 pub mod omarchy;
+pub mod resolve;
 pub mod roles;
 pub mod terminal;
 
 pub use catalog::{CatalogEntry, Credit, PaletteTheme};
 pub use colors::{Hues, ThemeColors};
 pub use contrast::{meet_contrast, Contrast, Pairing};
+pub use resolve::{resolve_config, ClientTheme, Environment, Notice, Paint, Resolved, ThemeChoice};
 pub use roles::{derive, Fills, Roles};
-pub use shelbi_state::ThemePreference;
+pub use shelbi_state::{ThemeClient, ThemePreference, ThemeSetting};
 pub use terminal::TerminalColors;
 
 /// An sRGB color.

@@ -9,10 +9,15 @@
 //! [`Theme::tone`] and [`Theme::decoration`] map it onto the Figma color for
 //! the same meaning.
 //!
-//! The `theme:` setting (`~/.shelbi/config.yaml`) picks the theme. `auto`
-//! follows the window's appearance, and [`follow_system`] re-resolves it when
-//! the system switches between light and dark while the app runs; `dark` and
-//! `light` pin the theme and the window chrome with it.
+//! The desktop's theme setting (`desktop.theme` / `desktop.appearance` in
+//! `~/.shelbi/config.yaml`) picks the theme, through the resolver the TUI
+//! shares ([`shelbi_app::theme::resolve`]): unset follows Omarchy where it
+//! runs and is Roadster elsewhere; `roadster` is the built-in palette in
+//! `appearance` (`auto` follows the window's appearance, and
+//! [`follow_system`] re-resolves it when the system switches between light
+//! and dark while the app runs; `dark` and `light` pin the theme and the
+//! window chrome with it); `omarchy` follows Omarchy's active theme; a
+//! theme's id paints that catalog palette ([`omarchy::SystemTheme`]).
 //!
 //! The window's translucency ([`window`]) is a resolve-time change too: the
 //! surface roles take the window opacity as their alpha, and the opaque
@@ -38,7 +43,8 @@ pub mod window;
 use std::ops::Deref;
 
 use gpui::{rgba, App, Context, Global, Hsla, Subscription, Window, WindowAppearance};
-use shelbi_app::theme::{resolve_appearance, Appearance, ThemePreference, Tone};
+use shelbi_app::theme::resolve::resolve;
+use shelbi_app::theme::{Appearance, ClientTheme, Environment, Paint, ThemeChoice, ThemeClient, ThemePreference, Tone};
 use shelbi_palette::DecorationColor;
 use shelbi_term::render::Rgb as TermRgb;
 
@@ -48,9 +54,11 @@ pub use palette::{Palette, Rgba};
 /// through it (`cx.global::<Theme>().muted`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
-    /// The setting this theme was resolved from, kept so an appearance change
-    /// can re-resolve `auto`.
-    pub preference: ThemePreference,
+    /// The desktop's theme setting this theme was resolved from, kept so an
+    /// appearance change or an Omarchy switch can re-resolve it.
+    pub setting: ClientTheme,
+    /// The theme painted, after the resolver's fallbacks.
+    pub choice: ThemeChoice,
     colors: Palette<Hsla>,
     /// The terminal element's colors for this appearance.
     pub terminal: TerminalPalette,
@@ -63,9 +71,13 @@ pub struct Theme {
     /// The contrast setting the roles were moved by, in percent (0 is the
     /// palette as designed).
     contrast: u8,
-    /// The active Omarchy theme, which `auto` paints from in place of the
-    /// built-in palette ([`omarchy`]); `None` off Omarchy.
+    /// The active Omarchy theme, which following Omarchy paints from in
+    /// place of the built-in palette ([`omarchy`]); `None` off Omarchy.
     system: Option<omarchy::SystemTheme>,
+    /// The palette painted when it isn't Roadster (Omarchy's, or a catalog
+    /// palette), derived once when resolved, so a contrast or opacity
+    /// change doesn't derive it again.
+    painted: Option<omarchy::SystemTheme>,
     /// The window's appearance this theme was resolved against (which an
     /// Omarchy theme or a pinned setting can paint over), kept so a
     /// re-resolve (the contrast, the opacity, Omarchy coming or going)
@@ -93,69 +105,110 @@ pub enum Hue {
 }
 
 impl Theme {
-    /// The theme for `preference` in a window whose system appearance is
+    /// Roadster in `preference` in a window whose system appearance is
     /// `system`.
     #[cfg(test)]
     pub fn resolve(preference: ThemePreference, system: WindowAppearance) -> Self {
         Self::resolve_with(preference, 0, system)
     }
 
-    /// The theme for `preference` at `contrast` percent ([`contrast`]), in a
+    /// Roadster in `preference` at `contrast` percent ([`contrast`]), in a
     /// window whose system appearance is `system`. The terminal palette is
     /// the standard palette's at every contrast: a session's default colors
     /// and its ANSI sixteen don't move with the setting.
     #[cfg(any(test, feature = "visual-check"))]
     pub fn resolve_with(preference: ThemePreference, contrast: u8, system: WindowAppearance) -> Self {
-        Self::resolve_in(None, preference, contrast, system)
+        Self::resolve_in(None, ClientTheme::roadster(preference), contrast, system)
     }
 
-    /// [`Theme::resolve_with`] on a machine whose desktop theme is `source`
-    /// (the active Omarchy theme, [`omarchy`]): `auto` paints from it, in
-    /// its own appearance, whatever the window's; `dark` and `light` keep
-    /// the built-in palette.
+    /// The theme for the desktop's `setting` at `contrast` percent, in a
+    /// window whose system appearance is `system`, on a machine whose
+    /// desktop theme is `source` (the active Omarchy theme, [`omarchy`]):
+    /// the shared resolver ([`shelbi_app::theme::resolve`]) picks what to
+    /// paint. Following Omarchy paints from `source` and a catalog palette
+    /// from its colors, each in its own appearance whatever the window's;
+    /// Roadster is the built-in palette.
     pub fn resolve_in(
         source: Option<omarchy::SystemTheme>,
-        preference: ThemePreference,
+        setting: ClientTheme,
         contrast: u8,
         system: WindowAppearance,
     ) -> Self {
-        let followed = source.filter(|_| preference == ThemePreference::Auto);
-        let (standard, terminal) = match followed {
+        let env = Environment {
+            omarchy: source.map(|s| s.colors),
+            system_is_dark: Some(is_dark(system)),
+        };
+        let resolved = resolve(setting, &env);
+        let painted = match resolved.paint {
+            Paint::Roadster(_) => None,
+            Paint::Omarchy(_) => source,
+            Paint::Palette(p) => Some(omarchy::SystemTheme::from_colors(&p.colors())),
+        };
+        Self::build(Built {
+            setting,
+            choice: resolved.choice,
+            appearance: resolved.paint.appearance(),
+            painted,
+            system: source,
+            contrast,
+            window: system,
+        })
+    }
+
+    /// The theme for what was resolved, at its contrast, opaque.
+    fn build(b: Built) -> Self {
+        let (standard, terminal) = match b.painted {
             Some(theme) => (theme.palette, theme.terminal),
             None => {
-                let standard = Palette::for_appearance(resolve_appearance(preference, Some(is_dark(system))));
+                let standard = Palette::for_appearance(b.appearance);
                 (standard, TerminalPalette::for_palette(&standard))
             }
         };
-        let contrast = contrast.min(*contrast::CONTRAST_RANGE.end());
+        let contrast = b.contrast.min(*contrast::CONTRAST_RANGE.end());
         let colors = standard.with_contrast(contrast);
         let canvas = colors.canvas.rgb;
         Self {
-            preference,
+            setting: b.setting,
+            choice: b.choice,
             terminal,
             canvas_rgb: TermRgb::new(canvas.r, canvas.g, canvas.b),
             colors: colors.map(hsla),
             opacity: 1.0,
             contrast,
-            system: source,
-            window: if is_dark(system) { WindowAppearance::Dark } else { WindowAppearance::Light },
+            system: b.system,
+            painted: b.painted,
+            window: if is_dark(b.window) { WindowAppearance::Dark } else { WindowAppearance::Light },
         }
+    }
+
+    /// What this theme was built from, at `contrast`: re-building it
+    /// re-derives nothing.
+    fn rebuilt(&self, contrast: u8) -> Self {
+        Self::build(Built {
+            setting: self.setting,
+            choice: self.choice,
+            appearance: self.appearance,
+            painted: self.painted,
+            system: self.system,
+            contrast,
+            window: self.window,
+        })
     }
 
     /// This theme at `contrast` percent, its opacity kept.
     pub fn with_contrast(self, contrast: u8) -> Self {
-        Self::resolve_in(self.system, self.preference, contrast, self.window).with_opacity(self.opacity)
+        self.rebuilt(contrast).with_opacity(self.opacity)
     }
 
     /// This theme on a machine whose desktop theme is now `source`, its
     /// setting, contrast and opacity kept.
     pub fn with_system(self, source: Option<omarchy::SystemTheme>) -> Self {
-        Self::resolve_in(source, self.preference, self.contrast, self.window).with_opacity(self.opacity)
+        Self::resolve_in(source, self.setting, self.contrast, self.window).with_opacity(self.opacity)
     }
 
     /// Whether this theme paints from the active Omarchy theme.
     pub fn follows_omarchy(&self) -> bool {
-        self.system.is_some() && self.preference == ThemePreference::Auto
+        self.choice == ThemeChoice::Omarchy
     }
 
     /// The contrast setting the roles carry, in percent.
@@ -223,7 +276,7 @@ impl Theme {
         if !self.translucent() {
             return *self;
         }
-        Self::resolve_in(self.system, self.preference, self.contrast, self.window)
+        self.rebuilt(self.contrast)
     }
 
     /// The tint for the fill role `fill` laid on the fill role `base`
@@ -336,6 +389,18 @@ impl Theme {
             DecorationColor::Blue => self.blue,
         }
     }
+}
+
+/// What [`Theme::build`] paints from.
+struct Built {
+    setting: ClientTheme,
+    choice: ThemeChoice,
+    /// Roadster's mode, when nothing is `painted`.
+    appearance: Appearance,
+    painted: Option<omarchy::SystemTheme>,
+    system: Option<omarchy::SystemTheme>,
+    contrast: u8,
+    window: WindowAppearance,
 }
 
 fn is_dark(appearance: WindowAppearance) -> bool {
@@ -477,41 +542,62 @@ pub fn rgb_hsla(c: TermRgb) -> Hsla {
     gpui::rgb(u32::from_be_bytes([0, c.r, c.g, c.b])).into()
 }
 
-/// The window chrome (title bar, borders) for a setting: pinned for `dark` /
-/// `light`, the system's for `auto`.
-fn chrome_appearance(preference: ThemePreference) -> Option<WindowAppearance> {
-    match preference {
-        ThemePreference::Auto => None,
-        ThemePreference::Dark => Some(WindowAppearance::Dark),
-        ThemePreference::Light => Some(WindowAppearance::Light),
+/// The window chrome (title bar, borders) for the desktop's `setting` on a
+/// machine whose Omarchy theme is `source`: Roadster's pinned for `dark` /
+/// `light` and the system's for `auto`; the system's while following
+/// Omarchy (as before each client had its own theme); a catalog palette's
+/// own mode.
+fn chrome_appearance(setting: ClientTheme, source: Option<omarchy::SystemTheme>) -> Option<WindowAppearance> {
+    let env = Environment {
+        omarchy: source.map(|s| s.colors),
+        system_is_dark: None,
+    };
+    let pinned = |a: Appearance| match a {
+        Appearance::Dark => WindowAppearance::Dark,
+        Appearance::Light => WindowAppearance::Light,
+    };
+    match resolve(setting, &env).choice {
+        ThemeChoice::Roadster => match setting.appearance {
+            ThemePreference::Auto => None,
+            ThemePreference::Dark => Some(WindowAppearance::Dark),
+            ThemePreference::Light => Some(WindowAppearance::Light),
+        },
+        ThemeChoice::Omarchy => None,
+        ThemeChoice::Palette(p) => Some(pinned(p.mode)),
     }
 }
 
-/// Read the `theme:` setting and the window translucency and install the
-/// resolved theme. Call once at startup, before the first window opens. A
-/// missing config is a new install's (dark, translucent); an unreadable one is
-/// `auto`, opaque.
+/// Read the desktop's theme setting (`desktop.theme` / `desktop.appearance`,
+/// or the legacy shared `theme:` the config upgrade hasn't moved yet) and
+/// the window translucency and install the resolved theme. Call once at
+/// startup, before the first window opens. A missing config is a new
+/// install's (Roadster dark off Omarchy, translucent); an unreadable one
+/// takes the default theme, opaque.
 pub fn init(cx: &mut App) {
     let cfg = shelbi_state::load_user_config().unwrap_or_default();
-    let preference = cfg.theme;
-    cx.set_window_appearance(chrome_appearance(preference));
+    let (setting, unknown) = ClientTheme::from_config(&cfg, ThemeClient::Desktop);
+    if let Some(unknown) = unknown {
+        tracing::warn!(id = %unknown.id, "desktop.theme names no theme Shelbi ships; showing the default");
+    }
+    let source = omarchy::load_current();
+    cx.set_window_appearance(chrome_appearance(setting, source));
     window::init(window::Translucency::from_config(&cfg.desktop), cx);
     let opacity = window::WindowLook::current(cx).effective().alpha();
     let contrast = contrast::from_config(&cfg.desktop);
     install(
-        Theme::resolve_in(omarchy::load_current(), preference, contrast, cx.window_appearance()).with_opacity(opacity),
+        Theme::resolve_in(source, setting, contrast, cx.window_appearance()).with_opacity(opacity),
         cx,
     );
 }
 
-/// Switch to `preference` now (the settings view's theme choice): re-resolve
+/// Switch to `setting` now (the settings view's theme choice): re-resolve
 /// against `window`'s appearance, pin or release the window chrome, and
 /// repaint.
-pub fn apply_preference(preference: ThemePreference, window: &Window, cx: &mut App) {
-    cx.set_window_appearance(chrome_appearance(preference));
+pub fn apply_setting(setting: ClientTheme, window: &Window, cx: &mut App) {
     let current = *cx.global::<Theme>();
+    cx.set_window_appearance(chrome_appearance(setting, current.system));
     install(
-        Theme::resolve_in(current.system, preference, current.contrast, window.appearance())
+        Theme::resolve_in(current.system, setting, current.contrast, window.appearance())
             .with_opacity(current.opacity),
         cx,
     );
@@ -546,7 +632,8 @@ pub(crate) fn install(theme: Theme, cx: &mut App) {
         gpui_kit::component::ThemeMode::Light
     };
     tracing::info!(
-        preference = ?theme.preference,
+        setting = ?theme.setting,
+        theme = theme.choice.id(),
         appearance = ?theme.appearance,
         contrast = theme.contrast,
         omarchy = theme.follows_omarchy(),
@@ -610,7 +697,7 @@ pub fn follow_system<V: 'static>(window: &mut Window, cx: &mut Context<V>) -> Su
 
 fn sync(window: &Window, cx: &mut App) {
     let current = *cx.global::<Theme>();
-    let next = Theme::resolve_in(current.system, current.preference, current.contrast, window.appearance())
+    let next = Theme::resolve_in(current.system, current.setting, current.contrast, window.appearance())
         .with_opacity(current.opacity);
     if next != current {
         install(next, cx);
@@ -628,27 +715,67 @@ mod tests {
         omarchy::SystemTheme::from_colors(&shelbi_app::theme::ThemeColors::parse(text).unwrap())
     }
 
-    #[test]
-    fn auto_paints_from_the_omarchy_theme_and_a_pinned_setting_does_not() {
-        let omarchy = tokyo_night();
-        for system in [WindowAppearance::Dark, WindowAppearance::Light] {
-            let t = Theme::resolve_in(Some(omarchy), ThemePreference::Auto, 0, system);
-            assert!(t.follows_omarchy() && t.is_dark(), "Omarchy's mode wins over the window's");
-            assert_eq!(t.canvas, hsla(Rgba::hex(0x1a1b26)));
-            assert_eq!(t.terminal, omarchy.terminal);
+    /// The same colors painted (the setting each came from aside).
+    fn same_paint(a: &Theme, b: &Theme) -> bool {
+        **a == **b && a.terminal == b.terminal && a.opacity() == b.opacity() && a.contrast() == b.contrast()
+    }
+
+    fn named(id: &str, appearance: ThemePreference) -> ClientTheme {
+        ClientTheme {
+            choice: ThemeChoice::parse(id),
+            appearance,
         }
-        let pinned = Theme::resolve_in(Some(omarchy), ThemePreference::Light, 0, WindowAppearance::Dark);
+    }
+
+    #[test]
+    fn the_default_paints_from_the_omarchy_theme_and_roadster_does_not() {
+        let omarchy = tokyo_night();
+        for setting in [ClientTheme::default(), named("omarchy", ThemePreference::Light)] {
+            for system in [WindowAppearance::Dark, WindowAppearance::Light] {
+                let t = Theme::resolve_in(Some(omarchy), setting, 0, system);
+                assert!(t.follows_omarchy() && t.is_dark(), "Omarchy's mode wins over the window's");
+                assert_eq!(t.canvas, hsla(Rgba::hex(0x1a1b26)));
+                assert_eq!(t.terminal, omarchy.terminal);
+            }
+        }
+        let pinned = Theme::resolve_in(Some(omarchy), ClientTheme::roadster(ThemePreference::Light), 0, WindowAppearance::Dark);
         assert!(!pinned.follows_omarchy());
         assert_eq!(pinned.canvas, hsla(Palette::light().canvas));
-        // Off Omarchy, `auto` is the built-in palette.
-        let off = Theme::resolve_in(None, ThemePreference::Auto, 0, WindowAppearance::Dark);
-        assert_eq!(off, Theme::resolve(ThemePreference::Auto, WindowAppearance::Dark));
+        // Off Omarchy, the default (and `omarchy` itself) is Roadster, auto.
+        let roadster = Theme::resolve(ThemePreference::Auto, WindowAppearance::Dark);
+        for setting in [ClientTheme::default(), named("omarchy", ThemePreference::Auto)] {
+            let off = Theme::resolve_in(None, setting, 0, WindowAppearance::Dark);
+            assert!(same_paint(&off, &roadster) && off.choice == ThemeChoice::Roadster);
+        }
+    }
+
+    #[test]
+    fn a_catalog_palette_paints_in_its_own_mode_with_its_terminal_colors() {
+        let latte = shelbi_app::theme::catalog::palette("catppuccin-latte").unwrap();
+        let want = omarchy::SystemTheme::from_colors(&latte.colors());
+        for source in [None, Some(tokyo_night())] {
+            let t = Theme::resolve_in(source, named("catppuccin-latte", ThemePreference::Dark), 30, WindowAppearance::Dark);
+            assert_eq!(t.choice, ThemeChoice::Palette(latte));
+            assert!(!t.is_dark() && !t.follows_omarchy(), "its own mode, whatever the window or Omarchy");
+            assert_eq!(t.terminal, want.terminal);
+            assert_eq!(*t, want.palette.with_contrast(30).map(hsla));
+            // Contrast and opacity keep the palette.
+            let glass = t.with_opacity(0.8).with_contrast(0);
+            assert_eq!(glass.choice, t.choice);
+            assert_eq!(*glass.opaque(), want.palette.map(hsla));
+        }
+        // An id Shelbi doesn't ship is the default.
+        let unknown = Theme::resolve_in(None, ClientTheme::read(&shelbi_app::theme::ThemeSetting {
+            theme: Some("ristretto".into()),
+            appearance: Some(ThemePreference::Light),
+        }).0, 0, WindowAppearance::Dark);
+        assert!(same_paint(&unknown, &Theme::resolve(ThemePreference::Light, WindowAppearance::Dark)));
     }
 
     #[test]
     fn the_omarchy_theme_survives_contrast_opacity_and_a_switch() {
         let omarchy = tokyo_night();
-        let t = Theme::resolve_in(Some(omarchy), ThemePreference::Auto, 0, WindowAppearance::Light)
+        let t = Theme::resolve_in(Some(omarchy), ClientTheme::default(), 0, WindowAppearance::Light)
             .with_opacity(0.8)
             .with_contrast(40);
         assert!(t.follows_omarchy());
@@ -660,9 +787,10 @@ mod tests {
         let off = t.with_system(None);
         assert!(!off.follows_omarchy() && !off.is_dark());
         assert_eq!((off.contrast(), off.opacity()), (40, 0.8));
-        assert!(
-            off == Theme::resolve(ThemePreference::Auto, WindowAppearance::Light).with_contrast(40).with_opacity(0.8)
-        );
+        assert!(same_paint(
+            &off,
+            &Theme::resolve(ThemePreference::Auto, WindowAppearance::Light).with_contrast(40).with_opacity(0.8)
+        ));
     }
 
     fn rgba8(c: Hsla) -> (u8, u8, u8, u8) {
@@ -759,7 +887,14 @@ mod tests {
     fn a_canvas_pane_is_the_canvas_at_every_contrast_and_opacity() {
         let omarchy = tokyo_night();
         for source in [None, Some(omarchy)] {
-            for pref in [ThemePreference::Auto, ThemePreference::Dark, ThemePreference::Light] {
+            let settings = [
+                ClientTheme::default(),
+                ClientTheme::roadster(ThemePreference::Auto),
+                ClientTheme::roadster(ThemePreference::Dark),
+                ClientTheme::roadster(ThemePreference::Light),
+                named("nord", ThemePreference::Auto),
+            ];
+            for pref in settings {
                 for system in [WindowAppearance::Dark, WindowAppearance::Light] {
                     for contrast in [0, 25, 50, 100] {
                         let t = Theme::resolve_in(source, pref, contrast, system);
@@ -927,10 +1062,14 @@ mod tests {
         ] {
             let theme = Theme::resolve(pref, system);
             assert_eq!(theme.is_dark(), dark, "{pref:?} under {system:?}");
-            assert_eq!(theme.preference, pref);
+            assert_eq!(theme.setting, ClientTheme::roadster(pref));
         }
-        assert_eq!(chrome_appearance(Auto), None, "auto leaves the chrome to the system");
-        assert_eq!(chrome_appearance(Dark), Some(W::Dark));
-        assert_eq!(chrome_appearance(Light), Some(W::Light));
+        let chrome = |pref| chrome_appearance(ClientTheme::roadster(pref), None);
+        assert_eq!(chrome(Auto), None, "auto leaves the chrome to the system");
+        assert_eq!(chrome(Dark), Some(W::Dark));
+        assert_eq!(chrome(Light), Some(W::Light));
+        assert_eq!(chrome_appearance(ClientTheme::default(), Some(tokyo_night())), None, "following Omarchy");
+        assert_eq!(chrome_appearance(named("catppuccin-latte", Dark), None), Some(W::Light), "a palette's own mode");
+        assert_eq!(chrome_appearance(named("omarchy", Light), None), Some(W::Light), "Roadster, off Omarchy");
     }
 }

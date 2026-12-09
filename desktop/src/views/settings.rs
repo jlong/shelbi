@@ -19,8 +19,10 @@
 //!   `TerminalSettings` global, which a change sets at once (before the
 //!   write), and which the view follows, so a size changed elsewhere shows
 //!   here too;
-//! - `theme:` (`auto | dark | light`), shared with the TUI, which reads it
-//!   when it starts and whenever its Settings opens (and edits it there too);
+//! - `desktop.theme` / `desktop.appearance`, the desktop's own theme (the
+//!   TUI has its own, `tui:`): the Theme control (Auto / Dark / Light)
+//!   picks Roadster in that appearance. Any other theme the file names is
+//!   kept as written until the control is used;
 //! - `desktop.cli_path`: the `shelbi` CLI override the platform bootstrap
 //!   reads, chosen with Browse and cleared with Reset. Its field is
 //!   read-only: it shows the override, or with none the CLI discovery found
@@ -98,7 +100,8 @@ use shelbi_app::settings::general::{
     theme_label, Change, GeneralForm, PickerEntry, Preferences, SaveStatus, ToolSetting,
 };
 use shelbi_state::{
-    AppIcon, DesktopConfig, DesktopNotifications, OptionAsMeta, TerminalScrollbar, ThemePreference, UserConfig,
+    AppIcon, DesktopConfig, DesktopNotifications, OptionAsMeta, TerminalScrollbar, ThemeClient, ThemePreference,
+    ThemeSetting, UserConfig,
 };
 use shelbi_term::render::Rgb as TermRgb;
 
@@ -161,7 +164,9 @@ pub struct SettingsValues {
     /// here, anywhere in [`FONT_SIZE_RANGE`] when `config.yaml` says so.
     pub font_size: u16,
     pub cli_path: String,
-    pub theme: ThemePreference,
+    /// The desktop's theme keys (`desktop.theme` / `desktop.appearance`), as
+    /// read: kept as written, so a save of another setting doesn't move them.
+    pub theme: ThemeSetting,
     pub option_as_meta: OptionAsMeta,
     /// When the terminals' scrollbar shows.
     pub scrollbar: TerminalScrollbar,
@@ -233,7 +238,7 @@ impl Default for SettingsValues {
             font_family: PRIMARY_FAMILY.to_string(),
             font_size: DEFAULT_SIZE,
             cli_path: String::new(),
-            theme: ThemePreference::default(),
+            theme: ThemeSetting::default(),
             option_as_meta: OptionAsMeta::default(),
             scrollbar: TerminalScrollbar::default(),
             notifications: Switches::default(),
@@ -274,7 +279,7 @@ impl SettingsValues {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
-            theme: cfg.theme,
+            theme: shelbi_app::theme::resolve::setting(cfg, ThemeClient::Desktop),
             option_as_meta: cfg.desktop.option_as_meta.unwrap_or_default(),
             scrollbar: terminal.scrollbar,
             notifications: Switches::from(&cfg.desktop.notifications),
@@ -300,6 +305,8 @@ impl SettingsValues {
         let n = self.notifications;
         notifications.set(n.workspace_blocked, n.review_ready, n.orchestrator_waiting);
         cfg.desktop = DesktopConfig {
+            theme: self.theme.theme.clone(),
+            appearance: self.theme.appearance,
             cli_path: blank(&self.cli_path).map(PathBuf::from),
             terminal_font_family: family,
             terminal_font_size: (size != DEFAULT_SIZE).then_some(size),
@@ -318,7 +325,12 @@ impl SettingsValues {
         };
         self.translucency.apply(&mut cfg.desktop);
         contrast::apply(self.contrast, &mut cfg.desktop);
-        cfg.theme = self.theme;
+    }
+
+    /// The appearance the Theme control shows.
+    #[cfg(test)]
+    pub fn appearance(&self) -> ThemePreference {
+        self.theme.appearance.unwrap_or_default()
     }
 }
 
@@ -387,7 +399,8 @@ pub struct SettingsView {
     font_size_input: Entity<InputState>,
     /// The `desktop.cli_path` override, blank when none is set.
     cli_path: String,
-    theme: ThemePreference,
+    /// The desktop's theme keys ([`SettingsValues::theme`]).
+    theme: ThemeSetting,
     /// The windows' translucency, and its two sliders.
     translucency: Translucency,
     opacity_slider: Entity<Slider>,
@@ -590,7 +603,7 @@ impl SettingsView {
             font_size: DEFAULT_SIZE,
             font_size_input,
             cli_path: String::new(),
-            theme: ThemePreference::Auto,
+            theme: ThemeSetting::default(),
             translucency: initial,
             opacity_slider,
             blur_slider,
@@ -1052,7 +1065,7 @@ impl SettingsView {
             font_family: self.font_family.read(cx).family().to_string(),
             font_size: self.font_size,
             cli_path: self.cli_path.clone(),
-            theme: self.theme,
+            theme: self.theme.clone(),
             option_as_meta: self.option_as_meta,
             scrollbar: self.scrollbar,
             notifications: self.notifications,
@@ -1417,11 +1430,17 @@ impl SettingsView {
         .detach();
     }
 
-    /// Pick a theme: it applies to the app now and is saved for next time
-    /// (and for the TUI's next start).
+    /// The appearance the Theme control shows.
+    pub(crate) fn theme_appearance(&self) -> ThemePreference {
+        self.theme.appearance.unwrap_or_default()
+    }
+
+    /// Pick Roadster in `theme`: it applies to the app now and is saved for
+    /// next time, in the desktop's own keys (the TUI's are its own).
     fn set_theme(&mut self, theme: ThemePreference, window: &Window, cx: &mut Context<Self>) {
-        self.theme = theme;
-        crate::theme::apply_preference(theme, window, cx);
+        let setting = shelbi_app::theme::ClientTheme::roadster(theme);
+        self.theme = setting.to_setting();
+        crate::theme::apply_setting(setting, window, cx);
         self.save(cx);
         cx.notify();
     }
@@ -1752,7 +1771,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.theme = theme;
+        self.theme = shelbi_app::theme::ClientTheme::roadster(theme).to_setting();
         self.option_as_meta = option;
         self.show_size(size, window, cx);
     }
@@ -1803,7 +1822,7 @@ impl Render for SettingsView {
             chip
         };
         let chips = (
-            slide(&self.theme_track, format!("settings-theme-{}", theme_label(self.theme))),
+            slide(&self.theme_track, format!("settings-theme-{}", theme_label(self.theme_appearance()))),
             slide(&self.scrollbar_track, format!("settings-scrollbar-{}", terminal::scrollbar_label(self.scrollbar))),
         );
         let status: Option<(SharedString, gpui::Hsla)> = self.state.message().map(|text| {
@@ -1969,7 +1988,10 @@ mod tests {
             font_family: "Berkeley Mono".into(),
             font_size: 15,
             cli_path: "~/bin/shelbi".into(),
-            theme: ThemePreference::Light,
+            theme: ThemeSetting {
+                theme: Some("roadster".into()),
+                appearance: Some(ThemePreference::Light),
+            },
             option_as_meta: OptionAsMeta::Left,
             scrollbar: TerminalScrollbar::Scrolling,
             notifications: Switches {
@@ -1998,7 +2020,9 @@ mod tests {
             cfg.desktop.cli_path.as_deref(),
             Some(std::path::Path::new("~/bin/shelbi"))
         );
-        assert_eq!(cfg.theme, ThemePreference::Light);
+        assert_eq!(cfg.desktop.theme.as_deref(), Some("roadster"));
+        assert_eq!(cfg.desktop.appearance, Some(ThemePreference::Light));
+        assert_eq!(cfg.tui, Default::default(), "the TUI's theme is its own");
         assert_eq!(cfg.desktop.option_as_meta, Some(OptionAsMeta::Left));
         assert_eq!(cfg.desktop.terminal_scrollbar, Some(TerminalScrollbar::Scrolling));
         let ansi = &cfg.desktop.terminal_colors;
@@ -2032,6 +2056,30 @@ mod tests {
         assert_eq!(shown.app_icon, None, "unset shows Command Grille and stays unset");
     }
 
+    #[test]
+    fn a_save_keeps_the_desktops_theme_and_reads_the_legacy_one() {
+        let mut cfg = UserConfig {
+            legacy_theme: Some(ThemePreference::Light),
+            ..UserConfig::default()
+        };
+        cfg.tui.theme = Some("nord".into());
+        cfg.desktop.theme = Some("kanagawa".into());
+        let shown = SettingsValues::from_config(&cfg);
+        assert_eq!(shown.theme.theme.as_deref(), Some("kanagawa"));
+        let mut saved = cfg.clone();
+        SettingsValues { font_size: 16, ..shown }.apply(&mut saved);
+        assert_eq!(saved.desktop.theme.as_deref(), Some("kanagawa"), "kept as written");
+        assert_eq!((saved.tui.theme.as_deref(), saved.legacy_theme), (Some("nord"), Some(ThemePreference::Light)));
+
+        // No desktop keys yet: the legacy shared key, as the upgrade writes it.
+        let cfg = UserConfig {
+            legacy_theme: Some(ThemePreference::Light),
+            ..UserConfig::default()
+        };
+        let shown = SettingsValues::from_config(&cfg);
+        assert_eq!((shown.theme.theme.as_deref(), shown.appearance()), (Some("roadster"), ThemePreference::Light));
+    }
+
     /// A first launch (no `config.yaml`) shows a new install's look, and the
     /// first settings save writes it with the change: the read and write
     /// [`SettingsView::load`] and [`SettingsView::write`] make, in a throwaway
@@ -2046,14 +2094,15 @@ mod tests {
         std::env::set_var("SHELBI_HOME", &home);
 
         let shown = SettingsValues::from_config(&shelbi_state::load_user_config().unwrap());
-        assert_eq!(shown.theme, ThemePreference::Dark);
+        assert_eq!(shown.appearance(), ThemePreference::Dark);
+        assert_eq!(shown.theme.theme, None, "the theme takes its default");
         assert_eq!(shown.contrast, 50);
         assert_eq!(shown.translucency, Translucency { opacity: 85, blur: 30 });
 
         let changed = SettingsValues { font_size: 16, ..shown };
         shelbi_state::update_user_config(|cfg| changed.apply(cfg)).unwrap();
         let text = std::fs::read_to_string(home.join("config.yaml")).unwrap();
-        assert!(text.contains("theme: dark") && text.contains("contrast: 50"), "{text}");
+        assert!(text.contains("  appearance: dark\n  contrast: 50"), "{text}");
         assert!(text.contains("window_opacity: 85") && text.contains("window_blur: 30"), "{text}");
         assert!(text.contains("terminal_font_size: 16"), "{text}");
 

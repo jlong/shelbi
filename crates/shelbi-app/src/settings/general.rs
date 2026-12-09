@@ -1,5 +1,5 @@
 //! The General page's shared preferences (`tui-settings-general`): the
-//! appearance (`theme:`), the app icon (`desktop.app_icon`), the editor
+//! TUI's theme (`tui.theme` / `tui.appearance`), the app icon (`desktop.app_icon`), the editor
 //! (`editor:`) and the diff tool (`diff_tool:`) in `~/.shelbi/config.yaml`,
 //! and where a save of them stands.
 //!
@@ -24,7 +24,9 @@
 use std::path::Path;
 
 use shelbi_state::tools::{DetectedTools, ToolOption};
-use shelbi_state::{AppIcon, EditorSource, ThemePreference, ToolChoice, ToolKind, UserConfig};
+use shelbi_state::{AppIcon, EditorSource, ThemeClient, ThemePreference, ToolChoice, ToolKind, UserConfig};
+
+use crate::theme::{omarchy, ClientTheme, ThemeChoice};
 
 /// The theme choices, in the order a segmented control shows them.
 pub const THEMES: [ThemePreference; 3] = [ThemePreference::Auto, ThemePreference::Dark, ThemePreference::Light];
@@ -78,7 +80,8 @@ impl SaveStatus {
 /// What `config.yaml` says about the General page's settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Preferences {
-    pub theme: ThemePreference,
+    /// The TUI's theme (`tui:`; this form is the TUI's General page).
+    pub theme: ClientTheme,
     /// The app icon (`desktop.app_icon`; unset is Command Grille).
     pub app_icon: AppIcon,
     /// The `editor:` setting, as written (a command may carry arguments).
@@ -90,7 +93,7 @@ pub struct Preferences {
 impl Preferences {
     pub fn from_config(cfg: &UserConfig) -> Preferences {
         Preferences {
-            theme: cfg.theme,
+            theme: ClientTheme::from_config(cfg, ThemeClient::Tui).0,
             app_icon: AppIcon::from_config(&cfg.desktop),
             editor: cfg.editor.clone(),
             diff_tool: cfg.diff_tool.clone(),
@@ -140,6 +143,9 @@ pub const OTHER_COMMAND_LABEL: &str = "Other command…";
 /// nothing else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Change {
+    /// The TUI's theme: Roadster in this appearance (`tui.theme: roadster`,
+    /// `tui.appearance`), the desktop's keys untouched. The segmented
+    /// control's Auto / Dark / Light, until Settings lists every theme.
     Theme(ThemePreference),
     /// The app icon (`desktop.app_icon`), written even when it is the
     /// default, as the desktop's picker writes it.
@@ -162,7 +168,9 @@ impl Change {
     /// Apply this change, and only it, to `cfg`.
     pub fn apply(&self, cfg: &mut UserConfig) {
         match self {
-            Change::Theme(theme) => cfg.theme = *theme,
+            Change::Theme(theme) => {
+                cfg.set_theme_keys(ThemeClient::Tui, ClientTheme::roadster(*theme).to_setting());
+            }
             Change::AppIcon(icon) => cfg.desktop.app_icon = Some(*icon),
             Change::Editor(editor) => cfg.editor = editor.clone(),
             Change::DiffTool(diff_tool) => cfg.diff_tool = diff_tool.clone(),
@@ -496,12 +504,22 @@ impl GeneralForm {
         self.saved.is_some() && self.pending.is_none()
     }
 
-    /// The theme the control shows: the one being saved, else the file's.
+    /// The appearance the theme control shows: the one being saved, else
+    /// the file's.
     pub fn theme(&self) -> ThemePreference {
         match &self.pending {
             Some(Change::Theme(t)) => *t,
-            _ => self.saved.as_ref().map(|p| p.theme).unwrap_or_default(),
+            _ => self.saved.as_ref().map(|p| p.theme.appearance).unwrap_or_default(),
         }
+    }
+
+    /// Whether the file's theme is Roadster on this machine (named, or the
+    /// default off Omarchy): only then is the control's appearance the one
+    /// painted, and picking it again changes nothing.
+    fn shows_roadster(&self) -> bool {
+        self.saved
+            .as_ref()
+            .is_some_and(|p| p.theme.choice_or_default(omarchy::is_present()) == ThemeChoice::Roadster)
     }
 
     /// The app icon the control shows: the one being saved, else the file's.
@@ -663,7 +681,7 @@ impl GeneralForm {
     /// Pick a theme: the change to write, or `None` when it is already the
     /// file's or the form can't save.
     pub fn choose_theme(&mut self, theme: ThemePreference) -> Option<Change> {
-        if !self.editable() || self.theme() == theme {
+        if !self.editable() || (self.theme() == theme && self.shows_roadster()) {
             return None;
         }
         self.begin(Change::Theme(theme))
@@ -777,9 +795,10 @@ impl GeneralForm {
     }
 
     /// The write landed. On success the form holds what was written and
-    /// returns the theme now in effect (for the client to apply); on failure
-    /// the controls go back to what the file holds and the status says why.
-    pub fn saved_result(&mut self, result: Result<UserConfig, String>) -> Option<ThemePreference> {
+    /// returns the TUI's theme now in effect (for the client to apply); on
+    /// failure the controls go back to what the file holds and the status
+    /// says why.
+    pub fn saved_result(&mut self, result: Result<UserConfig, String>) -> Option<ClientTheme> {
         self.pending.take()?;
         match result {
             Ok(cfg) => {
@@ -812,7 +831,7 @@ mod tests {
         let mut f = GeneralForm::default();
         f.load(
             Ok(Preferences {
-                theme,
+                theme: ClientTheme::roadster(theme),
                 editor: editor.map(ToolChoice::from),
                 ..Preferences::default()
             }),
@@ -822,11 +841,12 @@ mod tests {
     }
 
     fn written(theme: ThemePreference, editor: Option<&str>) -> UserConfig {
-        UserConfig {
-            theme,
+        let mut cfg = UserConfig {
             editor: editor.map(ToolChoice::from),
             ..UserConfig::default()
-        }
+        };
+        Change::Theme(theme).apply(&mut cfg);
+        cfg
     }
 
     #[test]
@@ -838,7 +858,7 @@ mod tests {
         assert_eq!(f.step_theme(1), None, "one save at a time");
         assert_eq!(
             f.saved_result(Ok(written(ThemePreference::Light, None))),
-            Some(ThemePreference::Light)
+            Some(ClientTheme::roadster(ThemePreference::Light))
         );
         assert_eq!((f.theme(), f.status()), (ThemePreference::Light, &SaveStatus::Saved));
 
@@ -847,6 +867,23 @@ mod tests {
         assert_eq!(f.saved_result(Err("disk full".into())), None);
         assert_eq!(f.theme(), ThemePreference::Light, "a failed save doesn't look saved");
         assert_eq!(f.status(), &SaveStatus::Failed("disk full".into()));
+    }
+
+    #[test]
+    fn picking_the_shown_appearance_off_roadster_moves_to_roadster() {
+        let mut f = GeneralForm::default();
+        let nord = ClientTheme {
+            choice: crate::theme::ThemeChoice::parse("nord"),
+            appearance: ThemePreference::Auto,
+        };
+        f.load(Ok(Preferences { theme: nord, ..Preferences::default() }), None);
+        assert_eq!(f.theme(), ThemePreference::Auto);
+        assert_eq!(f.choose_theme(ThemePreference::Auto), Some(Change::Theme(ThemePreference::Auto)));
+        assert_eq!(
+            f.saved_result(Ok(written(ThemePreference::Auto, None))),
+            Some(ClientTheme::roadster(ThemePreference::Auto))
+        );
+        assert_eq!(f.choose_theme(ThemePreference::Auto), None, "now it is the file's");
     }
 
     #[test]
@@ -897,7 +934,14 @@ mod tests {
         assert_eq!(f.theme(), ThemePreference::Dark);
         f.saved_result(Ok(written(ThemePreference::Dark, None)));
         // An external edit read later is taken.
-        f.load(Ok(Preferences { theme: ThemePreference::Light, editor: Some("zed".into()), ..Preferences::default() }), None);
+        f.load(
+            Ok(Preferences {
+                theme: ClientTheme::roadster(ThemePreference::Light),
+                editor: Some("zed".into()),
+                ..Preferences::default()
+            }),
+            None,
+        );
         assert_eq!((f.theme(), f.editor()), (ThemePreference::Light, Some("zed")));
     }
 
@@ -908,10 +952,14 @@ mod tests {
             ..UserConfig::default()
         };
         cfg.desktop.terminal_font_size = Some(15);
+        cfg.desktop.theme = Some("nord".into());
         Change::Theme(ThemePreference::Light).apply(&mut cfg);
-        assert_eq!((cfg.theme, cfg.editor.as_ref()), (ThemePreference::Light, Some(&"hx".into())));
+        let tui = |cfg: &UserConfig| ClientTheme::from_config(cfg, ThemeClient::Tui).0;
+        let light = ClientTheme::roadster(ThemePreference::Light);
+        assert_eq!((tui(&cfg), cfg.editor.as_ref()), (light, Some(&"hx".into())));
+        assert_eq!(cfg.desktop.theme.as_deref(), Some("nord"), "the desktop's theme is its own");
         Change::Editor(None).apply(&mut cfg);
-        assert_eq!((cfg.theme, cfg.editor.as_ref()), (ThemePreference::Light, None));
+        assert_eq!((tui(&cfg), cfg.editor.as_ref()), (light, None));
         Change::DiffTool(Some("difft".into())).apply(&mut cfg);
         assert_eq!((cfg.editor.as_ref(), cfg.diff_tool.as_ref()), (None, Some(&"difft".into())));
         assert_eq!(cfg.desktop.terminal_font_size, Some(15));
