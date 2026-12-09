@@ -507,16 +507,23 @@ fn the_toolbars_heading_menu_sets_each_level_and_text(cx: &mut TestAppContext) {
     assert!(has_keys(&mut t), "Esc only closed the menu");
 }
 
-/// ⌥⌘1–6 set the six levels, ⌥⌘0 Text.
+/// ⌥⌘1–6 set the six levels, ⌥⌘0 Text (Ctrl+Alt on Linux): each chord the
+/// toolbar's Heading menu shows, typed as this platform's keystroke, sets
+/// the menu row's block.
 #[gpui::test]
 fn alt_cmd_digits_set_every_heading_level(cx: &mut TestAppContext) {
+    use crate::views::doc_editor::HEADING_CHOICES;
     let mut t = T::open(cx, FakeHub::sample());
     t.open_doc_with("Some words\n");
     t.type_at_end("");
-    for level in 1..=6usize {
-        t.keys(&format!("alt-cmd-{level}"));
-        assert_eq!(t.text(), format!("{} Some words\n", "#".repeat(level)), "⌥⌘{level}");
+    // Text last, so it turns Heading 6 back into a paragraph.
+    for &(_, label, level, chord) in HEADING_CHOICES.iter().cycle().skip(1).take(HEADING_CHOICES.len()) {
+        let digit = level.unwrap_or(0);
+        let shown = crate::keys::text_label(chord);
+        assert_eq!(shown, if crate::keys::MAC { format!("⌥⌘{digit}") } else { format!("Ctrl+Alt+{digit}") }, "{label}");
+        t.keys(&crate::keys::test_keys::text_spec(chord));
+        let marks = "#".repeat(usize::from(digit));
+        let want = if marks.is_empty() { "Some words\n".to_string() } else { format!("{marks} Some words\n") };
+        assert_eq!(t.text(), want, "{label} ({shown})");
     }
-    t.keys("alt-cmd-0");
-    assert_eq!(t.text(), "Some words\n");
 }
