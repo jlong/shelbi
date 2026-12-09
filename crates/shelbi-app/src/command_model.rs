@@ -457,6 +457,7 @@ mod tests {
                 "action:error-log",
                 "action:settings",
                 "action:send-feedback",
+                "action:change-theme",
                 "action:detach",
                 "action:quit-project",
                 "action:quit-shelbi",

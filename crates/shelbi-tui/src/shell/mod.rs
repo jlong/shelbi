@@ -3641,6 +3641,12 @@ impl ShellState {
         self.dirty = true;
     }
 
+    /// Change Theme…: Settings ▸ General with the theme list open over it.
+    fn change_theme(&mut self) {
+        self.open_settings_at(Some(SettingsPage::General));
+        self.dirty = true;
+    }
+
     /// Leave Settings (Back, Esc): the view under it shows again, with the
     /// focus and sidebar selection it was opened over.
     fn leave_settings(&mut self) {
@@ -5121,6 +5127,7 @@ impl ShellState {
             Effect::OpenAbout => self.overlay = Some(ActiveOverlay::about(self.caps.truecolor)),
             // Full screen over whatever is showing, Settings included.
             Effect::OpenAcknowledgements => self.open_acknowledgements(AckReturn { about: false }),
+            Effect::ChangeTheme => self.change_theme(),
             // A bare switch (the palette's "Switch Project") picks the target in
             // the Projects column; a named one switches.
             Effect::SwitchProject { project } if project.is_empty() => self.open_project_switcher(),

@@ -231,6 +231,14 @@ impl Executor for Scenario {
             // Acknowledgements likewise (the desktop's window, the TUI's
             // full-screen view, Done returning to what was under it).
             Effect::OpenAcknowledgements => Performed::Host(effect.clone()),
+            // Change Theme… opens Settings on General, like Settings does,
+            // and reaches the host, which brings its theme list or gallery
+            // into view.
+            Effect::ChangeTheme => {
+                self.settings.open(Some(SettingsPage::General));
+                self.settings_open = true;
+                Performed::Host(effect.clone())
+            }
             // The Connect dialog and the launch screen are each client's own
             // surface too; neither needs (or changes) the current project.
             Effect::ConnectRemote | Effect::ShowLaunchScreen => Performed::Host(effect.clone()),
@@ -312,6 +320,7 @@ fn scenario_for(kind: &CommandKind) -> &'static str {
         CommandKind::SwitchSession { .. } => "switch_session_names_the_shown_worker_session",
         CommandKind::OpenAbout => "about_reaches_the_host_with_or_without_a_project",
         CommandKind::OpenAcknowledgements => "acknowledgements_reach_the_host_with_or_without_a_project",
+        CommandKind::ChangeTheme => "change_theme_opens_settings_on_general_and_reaches_the_host",
         CommandKind::SwitchProject { .. } => "switch_project_moves_the_client_or_opens_the_switcher",
         CommandKind::AddProject => "add_project_collects_the_form_then_mutates",
         CommandKind::NewWindow => "new_window_reaches_the_host_on_a_multi_window_client",
@@ -378,6 +387,7 @@ fn every_command_kind_has_a_scenario() {
             "action:send-feedback",
             "action:about",
             "action:acknowledgements",
+            "action:change-theme",
             "action:switch-project",
             "action:switch-project:beta",
             "action:add-project",
@@ -564,6 +574,23 @@ fn the_error_log_opens_its_overlay() {
         }
     );
     assert_eq!(s.client.overlay(), Some(&Overlay::ErrorLog));
+}
+
+#[test]
+fn change_theme_opens_settings_on_general_and_reaches_the_host() {
+    let mut s = Scenario::new();
+    s.client.set_view(View::Activity);
+    // Settings was last left on another page: Change Theme… still opens
+    // General, where the theme is.
+    s.settings.open(Some(SettingsPage::Terminal));
+    assert_eq!(s.invoke("action:change-theme"), Effect::ChangeTheme);
+    assert_eq!(s.last(), &Performed::Host(Effect::ChangeTheme), "nothing reaches the daemon");
+    assert!(s.settings_open);
+    assert_eq!(s.settings.page(), SettingsPage::General);
+    assert_eq!(s.client.view(), &View::Activity, "the view under Settings stays for Back");
+    // No project is needed: the theme is the client's own setting.
+    let none = shelbi_app::command::CommandKind::from_id("action:change-theme");
+    assert_eq!(none, Some(shelbi_app::command::CommandKind::ChangeTheme));
 }
 
 #[test]

@@ -51,6 +51,9 @@ pub enum Effect {
     /// Show Acknowledgements: the bundled software and each license (a
     /// client-local view; nothing stops).
     OpenAcknowledgements,
+    /// Change Theme…: open Settings on General with its theme list (a
+    /// client-local view; picking a theme is the page's own save).
+    ChangeTheme,
     /// Open the New task dialog over the current view (a client-local
     /// dialog; its create is a [`Mutation::AddIssue`]).
     NewIssue { project: String },

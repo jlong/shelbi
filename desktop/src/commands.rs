@@ -136,6 +136,9 @@ pub fn dispatch_command(kind: &CommandKind, host: &mut impl CommandHost) {
         // About's Acknowledgements link, Help ▸ Acknowledgements: its own
         // window.
         CommandKind::OpenAcknowledgements => host.open_acknowledgements(),
+        // Change Theme…: Settings, on General (the theme gallery is
+        // `themes-desktop`'s).
+        CommandKind::ChangeTheme => host.open_settings(),
         // The window switches in place (dt-switch-project-in-window). A bare
         // switch (no target) opens the switcher (the desktop's New tab).
         CommandKind::SwitchProject { project } => {
@@ -226,6 +229,8 @@ pub fn sends_to_daemon(kind: &CommandKind) -> bool {
         CommandKind::OpenAbout => false,
         // Only shows the bundled software's licenses, built in.
         CommandKind::OpenAcknowledgements => false,
+        // Opens Settings; picking a theme is a config.yaml write.
+        CommandKind::ChangeTheme => false,
         // Edits a local file in the user's editor.
         CommandKind::OpenEditor { .. } => false,
         // Show what is already read.
@@ -458,6 +463,7 @@ mod tests {
             (CommandKind::SwitchSession { workspace: s("alpha") }, "switch-session:alpha"),
             (CommandKind::OpenAbout, "about"),
             (CommandKind::OpenAcknowledgements, "acknowledgements"),
+            (CommandKind::ChangeTheme, "settings"),
             (
                 CommandKind::SwitchProject {
                     project: String::new(),

@@ -526,6 +526,8 @@ pub fn place(kind: &CommandKind) -> Placement {
         CommandKind::SendFeedback => Placement::Help,
         CommandKind::OpenAbout => Placement::App,
         CommandKind::OpenAcknowledgements => Placement::Help,
+        // View ▸ Change Theme…, beside the other looks.
+        CommandKind::ChangeTheme => Placement::View,
         CommandKind::SwitchProject { .. } => Placement::File,
         CommandKind::AddProject => Placement::File,
         CommandKind::NewIssue => Placement::File,
