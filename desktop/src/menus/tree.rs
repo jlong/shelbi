@@ -786,6 +786,9 @@ fn view_menu(
             },
             keyed("Focus Main Area", AppCommand::FocusMain, GlobalAction::FocusMain),
             MenuEntry::Separator,
+            // The registry's Change Theme… (Settings ▸ General's theme).
+            slot("action:change-theme", "Change Theme\u{2026}", None),
+            MenuEntry::Separator,
             // The terminal font, in every terminal pane (the window zoom is
             // Window ▸ Zoom).
             app("Bigger", AppCommand::FontBigger),
@@ -1406,6 +1409,8 @@ mod tests {
                 "-",
                 "Focus Sidebar",
                 "Focus Main Area",
+                "-",
+                "Change Theme…",
                 "-",
                 "Bigger",
                 "Smaller",

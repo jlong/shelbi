@@ -615,6 +615,7 @@ mod tests {
                 "switch-session:alpha",
                 "about",
                 "acknowledgements",
+                "settings",
                 "connect-remote",
                 "launch-screen",
                 "open-terminal-view",
