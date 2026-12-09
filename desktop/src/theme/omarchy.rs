@@ -8,10 +8,12 @@
 //! desktop's [`Palette`] and keeps what only the desktop does: its polling
 //! loop and Omarchy's monospace font.
 //!
-//! While the `theme:` setting is `auto`, the desktop paints from Omarchy's
-//! active `colors.toml`: [`derive`] takes every role of [`Palette`] from the
-//! shared roles (the hover and pressed fills, the borders and the tints
-//! Omarchy doesn't define, by the rules `desktop/docs/theme.md` records),
+//! While `desktop.theme` is `omarchy` (or unset on Omarchy), the desktop
+//! paints from Omarchy's active `colors.toml`, and a catalog palette
+//! ([`catalog_theme`]) goes the same way: [`derive`] takes every role of
+//! [`Palette`] from the shared roles (the hover and pressed fills, the
+//! borders and the tints Omarchy doesn't define, by the rules
+//! `desktop/docs/theme.md` records),
 //! and [`meet_contrast`] then moves any text, icon or edge that falls short
 //! of the pairing rules `pairing_list` checks until it passes, so every
 //! theme Omarchy ships reads as well as the built-in one. The terminal takes
@@ -24,8 +26,8 @@
 //! (`omarchy-font-set` rewrites fontconfig's `monospace` alias; [`font`]),
 //! which the terminal uses unless `desktop.terminal_font_family` names one.
 //!
-//! Off Omarchy (no `current/theme/colors.toml`), nothing changes: the
-//! built-in Shelbi palette.
+//! Off Omarchy (no `current/theme/colors.toml`), there's nothing to follow:
+//! `omarchy` falls back to Roadster.
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};

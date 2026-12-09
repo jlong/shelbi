@@ -421,9 +421,22 @@ paths on every `cargo test`.
 - **Quit confirmation**: the desktop confirms Quit Project and Quit Shelbi
   with a sheet (⌘Q only closes the client); the TUI runs them from the
   palette directly, as it always has.
-- **Color**: the desktop has its own palette, after the Figma design
-  system ([`theme.md`](theme.md)), in dark and light; the TUI keeps the
-  shared tokens (`shelbi_app::theme`) and its colors are unchanged. Colors
+- **Color**: each client paints its own theme setting, resolved by the
+  shared resolver (`shelbi_app::theme::resolve`), so the same `theme:`
+  means the same thing in both. **Roadster** differs by design: the
+  desktop's is its own palette, after the Figma design system
+  ([`theme.md`](theme.md)), and its Auto follows the system; the TUI's is
+  the shared tokens (`shelbi_app::theme`), its Dark painting through the
+  terminal's own palette slots and its Auto dark. **The 22 catalog palettes
+  and Follow Omarchy** come from one engine (`shelbi_app::theme`: the
+  `colors.toml` parser, `derive`, `meet_contrast`, the terminal colors) in
+  both: the desktop lays the roles over its `Palette` and its terminals take
+  the theme's sixteen colors; the TUI paints every token as exact RGB (on a
+  terminal without truecolor, the nearest xterm-256 color with the contrast
+  pass run again on it), fills the frame with the theme's background, and
+  gives session panes its sixteen colors, cursor and selection. Both follow
+  Omarchy's active theme live, checked four times a second
+  (`omarchy::POLL`). Colors
   that carry meaning in both clients (a workspace's state glyph, a review's
   sub-state, the Zen band, the activity feed's tones) map onto the Figma
   color for the same meaning (`Theme::tone`, `Theme::decoration`). The TUI's

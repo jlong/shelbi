@@ -108,6 +108,18 @@ export const mdxComponents: MDXComponents = {
     <td className="px-2 py-1 align-top leading-relaxed" {...props} />
   ),
   hr: (props) => <hr className="my-6 border-gray-4" {...props} />,
+  // Screenshots (`![alt](/docs/<page>/<name>.png)`, files under
+  // `public/docs/`): full column width, framed like a table. A plain <img>,
+  // not next/image, because MDX images carry no intrinsic size.
+  img: ({ alt = "", ...props }) => (
+    // eslint-disable-next-line @next/next/no-img-element
+    <img
+      alt={alt}
+      loading="lazy"
+      className="my-3 block h-auto w-full rounded-md border border-gray-4"
+      {...props}
+    />
+  ),
   blockquote: (props) => (
     <blockquote
       className="my-3 border-l-2 border-gray-5 pl-3 text-prose italic"
