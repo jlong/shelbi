@@ -350,7 +350,10 @@ fn backspace_at_a_rows_start_unformats_then_joins() {
     e.backspace(false);
     assert_eq!(show(&e), "- a|b\n\n- c");
 
+    // A heading steps down a level at a time, then becomes text.
     let mut e = ed("## |Head\ntext");
+    e.backspace(false);
+    assert_eq!(show(&e), "# |Head\ntext");
     e.backspace(false);
     assert_eq!(show(&e), "|Head\n\ntext");
 
@@ -895,4 +898,262 @@ fn floor(s: &str, mut i: usize) -> usize {
         i -= 1;
     }
     i
+}
+
+
+// ---- typed triggers (ContextStore's input rules, `docs-contextstore-shortcuts`)
+
+/// Type `text` into `fixture` a character at a time: the editor after.
+fn typing(fixture: &str, text: &str) -> Editor {
+    let mut e = ed(fixture);
+    typed(&mut e, text);
+    e
+}
+
+/// The kind of the row the caret is in.
+fn caret_kind(e: &Editor) -> RowKind {
+    e.doc().rows[e.caret_row()].kind.clone()
+}
+
+#[test]
+fn hashes_and_a_space_make_that_level_of_heading() {
+    for n in 1..=6u8 {
+        let hashes = "#".repeat(n as usize);
+        let typed_in = format!("{hashes} ");
+        // A new document, a blank line under text, a line with text after
+        // the caret.
+        for (fixture, want) in [
+            ("|", format!("{hashes} |")),
+            ("para\n\n|\n", format!("para\n\n{hashes} |\n")),
+            ("|text", format!("{hashes} |text")),
+        ] {
+            let e = typing(fixture, &typed_in);
+            assert_eq!(show(&e), want, "{typed_in:?} into {fixture:?}");
+            assert_eq!(caret_kind(&e), RowKind::Heading(n));
+        }
+    }
+    // Until the space, the hashes read as typed.
+    assert_eq!(shown(&typing("|", "##")), ["##"]);
+    // Seven is text.
+    assert_eq!(caret_kind(&typing("|", "####### ")), RowKind::Paragraph);
+    // At the start of a heading's text (a new document's `# Title`), the
+    // heading takes that level.
+    let e = typing("# |Title\n", "## ");
+    assert_eq!(show(&e), "## |Title\n");
+    assert_eq!(caret_kind(&e), RowKind::Heading(2));
+    let e = typing("## |Title\n", "# ");
+    assert_eq!(show(&e), "# |Title\n");
+    // A title emptied of its text.
+    let e = typing("# |\n", "### Hi");
+    assert_eq!(show(&e), "### Hi|\n");
+    assert_eq!(shown(&e), ["Hi"]);
+}
+
+#[test]
+fn block_markers_and_a_space_make_their_blocks() {
+    let item = |e: &Editor| match caret_kind(e) {
+        RowKind::Item(i) => (i.marker, i.task),
+        k => panic!("not an item: {k:?}"),
+    };
+    let e = typing("|", "> q");
+    assert_eq!((show(&e), caret_kind(&e)), ("> q|".to_string(), RowKind::Quote));
+    for m in ['-', '+', '*'] {
+        let e = typing("|", &format!("{m} a"));
+        assert_eq!(show(&e), format!("{m} a|"));
+        assert_eq!(item(&e), (Marker::Bullet(m), None));
+    }
+    // ContextStore's own: a bullet character makes a bullet list.
+    let e = typing("|", "• a");
+    assert_eq!(show(&e), "- a|");
+    assert_eq!(item(&e), (Marker::Bullet('-'), None));
+    // An ordered list starts at the number typed.
+    for n in [1u64, 7, 42] {
+        let e = typing("|", &format!("{n}. a"));
+        assert_eq!(show(&e), format!("{n}. a|"));
+        assert_eq!(item(&e), (Marker::Ordered { number: n, delim: '.' }, None));
+    }
+    // With text after the caret, the line becomes the block.
+    let e = typing("|text", "> ");
+    assert_eq!(show(&e), "> |text");
+    assert_eq!(caret_kind(&e), RowKind::Quote);
+}
+
+#[test]
+fn a_box_typed_at_a_lines_start_makes_a_task() {
+    for (box_, want) in [("[ ] ", "- [ ] a|"), ("[] ", "- [ ] a|"), ("[x] ", "- [x] a|")] {
+        let e = typing("|", &format!("{box_}a"));
+        assert_eq!(show(&e), want, "{box_:?}");
+        assert_eq!(e.doc().rows[0].task(), Some(want.contains('x')));
+    }
+    // Typed in a bullet item, it makes that item a task.
+    for (box_, want) in [("[ ] ", "- [ ] |b"), ("[] ", "- [ ] |b"), ("[x] ", "- [x] |b")] {
+        let e = typing("- |b", box_);
+        assert_eq!(show(&e), want, "{box_:?} in an item");
+        assert!(e.doc().rows[0].task().is_some());
+    }
+    // In an ordered item too.
+    let e = typing("1. |b", "[ ] ");
+    assert_eq!(show(&e), "1. [ ] |b");
+    assert_eq!(e.doc().rows[0].task(), Some(false));
+}
+
+#[test]
+fn backticks_and_a_space_or_enter_make_a_code_block() {
+    let e = typing("|", "```rust ");
+    assert_eq!(show(&e), "```rust\n|\n```");
+    assert_eq!(caret_kind(&e), RowKind::Code);
+    // Text after the caret goes into the block; one under it keeps a blank
+    // line away.
+    let e = typing("|x = 1\n\nafter", "``` ");
+    assert_eq!(show(&e), "```\n|x = 1\n```\n\nafter");
+    let e = typing("|x\nnext", "```sh ");
+    assert_eq!(show(&e), "```sh\n|x\n```\n\nnext");
+    // Enter does the same (the fence closes itself).
+    let mut e = typing("|", "```py");
+    e.enter();
+    assert_eq!(show(&e), "```py\n|\n```");
+}
+
+#[test]
+fn dashes_or_stars_or_underscores_make_a_rule() {
+    // `---` needs no space; `***` and `___` do. The caret goes to a new
+    // paragraph under the rule.
+    for (typed_in, rule) in [("---", "---"), ("*** ", "***"), ("___ ", "___")] {
+        let e = typing("|", typed_in);
+        assert_eq!(show(&e), format!("{rule}\n\n|\n"), "{typed_in:?}");
+        assert_eq!(e.doc().rows[0].kind, RowKind::Rule);
+        assert_eq!(caret_kind(&e), RowKind::Empty);
+        let e = typing("para\n\n|\n\nafter", typed_in);
+        assert_eq!(show(&e), format!("para\n\n{rule}\n\n|\n\nafter"));
+    }
+    let mut e = typing("|", "---");
+    typed(&mut e, "next");
+    assert_eq!(e.text(), "---\n\nnext\n");
+}
+
+#[test]
+fn pipes_around_a_size_make_a_table() {
+    let e = typing("|", "|3x4| ");
+    assert_eq!(e.text(), "|  |  |  |\n| --- | --- | --- |\n|  |  |  |\n|  |  |  |\n|  |  |  |");
+    assert!(matches!(caret_kind(&e), RowKind::Table(_)));
+    assert_eq!(e.head(), 2, "the caret is in the first header cell");
+    let tables: Vec<_> = e.doc().rows.iter().filter_map(|r| r.table()).collect();
+    assert_eq!(tables.len(), 5);
+    assert_eq!(tables[0].cells.len(), 3);
+    // A capital X, and what follows on the line goes under the table.
+    let e = typing("|\n\nnext", "|2X1| ");
+    assert_eq!(e.text(), "|  |  |\n| --- | --- |\n|  |  |\n\nnext");
+    // Out of bounds, nothing.
+    assert_eq!(typing("|", "|0x3| ").text(), "|0x3| ");
+}
+
+#[test]
+fn closed_delimiters_format_inline() {
+    for (typed_in, kind) in [
+        ("*it*", MarkKind::Italic),
+        ("_it_", MarkKind::Italic),
+        ("**bo**", MarkKind::Bold),
+        ("__bo__", MarkKind::Bold),
+        ("`co`", MarkKind::Code),
+        ("~st~", MarkKind::Strike),
+        ("~~st~~", MarkKind::Strike),
+    ] {
+        let e = typing("|", &format!("a {typed_in} z"));
+        assert_eq!(e.text(), format!("a {typed_in} z"), "the source is what was typed");
+        assert_eq!(shown(&e), [format!("a {} z", typed_in.trim_matches(['*', '_', '`', '~']))]);
+        assert!(e.doc().rows[0].marks.iter().any(|m| m.kind == kind), "{typed_in:?}");
+        let mid = e.doc().rows[0].display.find(typed_in.trim_matches(['*', '_', '`', '~'])).unwrap();
+        let s = e.doc().rows[0].style_at(mid);
+        assert!(s.italic || s.bold || s.code || s.strike, "{typed_in:?} formats");
+    }
+    // An image is written as its Markdown.
+    let e = typing("|", "![alt](a.png \"t\")");
+    assert_eq!(e.text(), "![alt](a.png \"t\")");
+}
+
+#[test]
+fn undo_takes_back_a_trigger_and_leaves_what_was_typed() {
+    // A heading: the hashes come back as text.
+    let mut e = typing("|", "## ");
+    assert_eq!(caret_kind(&e), RowKind::Heading(2));
+    assert!(e.undo());
+    assert_eq!(e.text(), "\\## ", "written so it reads as typed");
+    assert_eq!(shown(&e), ["## "]);
+    assert_eq!(caret_kind(&e), RowKind::Paragraph);
+    assert!(e.redo());
+    assert_eq!(e.text(), "## ");
+    // A rewrite: the typed text comes back as it was.
+    for (typed_in, undone) in [("[ ] ", "[ ] "), ("• ", "• "), ("|2x2| ", "|2x2| ")] {
+        let mut e = typing("|", typed_in);
+        assert_ne!(e.text(), undone);
+        assert!(e.undo());
+        assert_eq!(e.text(), undone, "{typed_in:?}");
+        assert_eq!(shown(&e), [undone]);
+    }
+    // A code block and a rule.
+    let mut e = typing("|", "```js ");
+    e.undo();
+    assert_eq!(shown(&e), ["```js "]);
+    let mut e = typing("|", "---");
+    e.undo();
+    assert_eq!(shown(&e), ["---"]);
+    // Inline: the delimiters come back as text.
+    let mut e = typing("|", "a **b**");
+    e.undo();
+    assert_eq!(shown(&e), ["a **b**"]);
+    // A heading's level change.
+    let mut e = typing("# |Title", "## ");
+    e.undo();
+    assert_eq!(shown(&e), ["## Title"]);
+    assert_eq!(caret_kind(&e), RowKind::Heading(1));
+}
+
+#[test]
+fn a_title_and_pasted_text_fire_no_triggers() {
+    let mut t = Editor::plain("");
+    typed(&mut t, "## [ ] ");
+    assert_eq!(t.text(), "## [ ] ");
+    let mut e = ed("|");
+    e.insert("[ ] pasted");
+    assert_eq!(e.text(), "[ ] pasted");
+    // The input method naming the caret as its range is typing.
+    let mut e = ed("|");
+    for c in ["[", " ", "]", " "] {
+        let at = e.head();
+        e.commit(Some(at..at), c);
+    }
+    assert_eq!(e.text(), "- [ ] ");
+}
+
+#[test]
+fn tab_steps_through_a_tables_cells_and_enter_leaves_it() {
+    let src = "| a | bb |\n| - | - |\n| c |  |\n\nafter";
+    let mut e = Editor::markdown(src);
+    e.select(2, 2);
+    assert!(e.in_table());
+    assert!(e.step_cell(false));
+    assert_eq!(&e.text()[e.selection()], "bb");
+    assert!(e.step_cell(false), "past the delimiter line");
+    assert_eq!(&e.text()[e.selection()], "c");
+    assert!(e.step_cell(false));
+    assert_eq!(e.head(), src.find("|  |").unwrap() + 2, "an empty cell: after its pipe's space");
+    assert!(e.step_cell(false), "the last cell keeps the caret");
+    assert!(e.step_cell(true));
+    assert_eq!(&e.text()[e.selection()], "c");
+    // Enter leaves the table for a new paragraph under it.
+    e.move_to(e.selection().end, false);
+    assert!(e.enter());
+    assert_eq!(e.text(), "| a | bb |\n| - | - |\n| c |  |\n\n\n\nafter");
+    assert_eq!(e.head(), src.find("after").unwrap(), "on the new empty line");
+    assert!(!e.in_table());
+    assert!(!e.step_cell(false), "outside a table Tab isn't the table's");
+}
+
+#[test]
+fn find_matches_what_shows_ignoring_case() {
+    let e = ed("|# Plan\n\nThe **plan** is a PLAN.\n\n| plan |\n| - |\n");
+    let found: Vec<&str> = e.find_all("plan").iter().map(|r| &e.text()[r.clone()]).collect();
+    assert_eq!(found, ["Plan", "plan", "PLAN", "plan"]);
+    assert!(e.find_all("").is_empty());
+    assert!(e.find_all("**").is_empty(), "hidden syntax isn't text");
 }

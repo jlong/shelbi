@@ -347,6 +347,9 @@ impl Editor {
         if text.is_empty() && !self.has_selection() {
             return;
         }
+        if self.type_trigger(&text) {
+            return;
+        }
         let typing = !self.has_selection() && !text.contains('\n') && text.chars().count() <= 2;
         let (range, mut new, mut caret) = self.deletion(self.selection());
         let (open, close) = self.pending_markers();
@@ -361,6 +364,61 @@ impl Editor {
             Kind::Other
         };
         self.apply(range, &new, (caret, caret), kind);
+    }
+
+    /// Typing one character that completes a Markdown trigger
+    /// ([`super::rules`]): the typed characters, reading as typed, as one
+    /// undo step, then the conversion as another. False when it fires none.
+    fn type_trigger(&mut self, text: &str) -> bool {
+        let mut chars = text.chars();
+        let (Some(c), None) = (chars.next(), chars.next()) else {
+            return false;
+        };
+        if self.plain || self.has_selection() || !self.pending.is_empty() {
+            return false;
+        }
+        let at = self.head;
+        let Some(t) = super::rules::find(&self.doc, &self.text, at, c) else {
+            return false;
+        };
+        let len = c.len_utf8();
+        let mut typed = self.text.clone();
+        typed.insert(at, c);
+        // The typed characters, escaped where Markdown would format them.
+        let mut escapes = t.escapes.clone();
+        escapes.sort_unstable();
+        escapes.dedup();
+        let from = escapes.first().copied().unwrap_or(at).min(at);
+        let mut literal = String::new();
+        let mut last = from;
+        for &e in &escapes {
+            literal.push_str(&typed[last..e]);
+            literal.push('\\');
+            last = e;
+        }
+        literal.push_str(&typed[last..at + len]);
+        let caret = at + len + escapes.len();
+        let kind = if escapes.is_empty() {
+            Kind::Typing
+        } else {
+            Kind::Other
+        };
+        self.apply(from..at, &literal, (caret, caret), kind);
+        // The conversion.
+        let mut converted = typed;
+        for (r, s) in t.edits.iter().rev() {
+            converted.replace_range(r.clone(), s);
+        }
+        let to = t.caret.unwrap_or(at + len);
+        if converted != self.text {
+            let splice = Splice::between(&self.text, &converted);
+            self.apply(splice.start..splice.end, &splice.text, (to, to), Kind::Other);
+        }
+        let to = floor_char(&self.text, to.min(self.text.len()));
+        self.anchor = to;
+        self.head = to;
+        self.history.seal();
+        true
     }
 
     fn clean(&self, text: &str) -> String {
@@ -427,6 +485,7 @@ impl Editor {
             RowKind::Item(_) if row.level > 0 => {
                 self.outdent();
             }
+            RowKind::Heading(n) if *n > 1 => self.lower_heading(r),
             RowKind::Item(_) | RowKind::Heading(_) | RowKind::Quote => self.unformat(r),
             RowKind::Empty if r > 0 => {
                 let prev = &self.doc.rows[r - 1];
@@ -637,13 +696,16 @@ impl Editor {
         let row = self.doc.rows[r].clone();
         let at_end = d == row.display.len();
         match &row.kind {
-            RowKind::Code | RowKind::Raw | RowKind::Table(_) => {
+            RowKind::Table(_) => {
+                self.leave_table();
+            }
+            RowKind::Code | RowKind::Raw => {
                 let line_start = self.text[..self.head].rfind('\n').map_or(0, |i| i + 1);
                 let indent: String = self.text[line_start..]
                     .chars()
                     .take_while(|c| *c == ' ' || *c == '\t')
                     .collect();
-                let indent = if matches!(row.kind, RowKind::Raw | RowKind::Table(_)) {
+                let indent = if row.kind == RowKind::Raw {
                     String::new()
                 } else {
                     indent
@@ -810,6 +872,31 @@ impl Editor {
         let new = format!("{prefix}{suffix}");
         let caret = row.lines.start + prefix.len();
         self.apply(row.lines.clone(), &new, (caret, caret), Kind::Other);
+    }
+
+    /// Step heading row `r` down a level (Backspace at its start): an ATX
+    /// heading loses a `#`, a setext one's `---` becomes `===`.
+    fn lower_heading(&mut self, r: usize) {
+        let row = self.doc.rows[r].clone();
+        let start = row.lines.start;
+        let lead = self.text[start..].len() - self.text[start..].trim_start_matches(' ').len();
+        let (range, new) = if self.text[start + lead..].starts_with('#') {
+            (start + lead..start + lead + 1, String::new())
+        } else {
+            // Setext: the underline is the row's last line.
+            let line = self.text[..row.lines.end].rfind('\n').map_or(start, |i| i + 1);
+            let under = &self.text[line..row.lines.end];
+            (line..row.lines.end, under.replace('-', "="))
+        };
+        let caret = if range.start < self.head {
+            self.head - range.len() + new.len()
+        } else {
+            self.head
+        };
+        self.apply(range, &new, (caret, caret), Kind::Other);
+        let at = self.doc.snap(caret);
+        self.anchor = at;
+        self.head = at;
     }
 
     /// Drop row `r`'s block formatting (list marker, heading, quote) so it
@@ -1207,6 +1294,123 @@ impl Editor {
         self.head = self.doc.snap(sel.end);
     }
 
+    // ---- tables ------------------------------------------------------------------------------
+
+    /// Whether the caret is in a table.
+    pub fn in_table(&self) -> bool {
+        matches!(self.doc.rows[self.doc.row_of(self.head)].kind, RowKind::Table(_))
+    }
+
+    /// The source rows of the table the caret is in.
+    fn table_rows(&self) -> Option<Vec<usize>> {
+        let r = self.doc.row_of(self.head);
+        let row = &self.doc.rows[r];
+        if !matches!(row.kind, RowKind::Table(_)) {
+            return None;
+        }
+        let block = row.block;
+        Some(
+            (0..self.doc.rows.len())
+                .filter(|&i| {
+                    self.doc.rows[i].block == block && matches!(self.doc.rows[i].kind, RowKind::Table(_))
+                })
+                .collect(),
+        )
+    }
+
+    /// Enter (or Cmd+Enter) in a table: out of it, into a new paragraph
+    /// under it.
+    pub fn leave_table(&mut self) -> bool {
+        let Some(rows) = self.table_rows() else {
+            return false;
+        };
+        let last = *rows.last().expect("a table has a row");
+        self.history.seal();
+        self.open_after(last);
+        true
+    }
+
+    /// Tab in a table (Shift+Tab, `back`): the next (previous) cell, its
+    /// text selected. False outside a table; at its last (first) cell the
+    /// caret stays.
+    pub fn step_cell(&mut self, back: bool) -> bool {
+        let Some(rows) = self.table_rows() else {
+            return false;
+        };
+        // Every cell's source range, in reading order.
+        let cells: Vec<Range<usize>> = rows
+            .iter()
+            .filter_map(|&r| self.doc.rows[r].table())
+            .flat_map(|t| t.cells.iter().map(|c| c.lines.clone()))
+            .collect();
+        let head = self.head;
+        // A cell's room starts after the pipe before it (an empty cell's
+        // text sits at its closing pipe).
+        let room = |c: &Range<usize>| self.text[..c.start].rfind('|').map_or(c.start, |p| p + 1);
+        let here = cells.iter().rposition(|c| room(c) <= head).unwrap_or(0);
+        let to = if back {
+            here.checked_sub(1)
+        } else {
+            Some(here + 1).filter(|&i| i < cells.len())
+        };
+        let Some(to) = to else {
+            return true;
+        };
+        let cell = cells[to].clone();
+        if cell.is_empty() {
+            // An empty cell: after its opening pipe's space.
+            let pipe = self.text[..cell.start].rfind('|').map_or(cell.start, |p| p + 1);
+            let at = if self.text[pipe..cell.start].starts_with(' ') {
+                pipe + 1
+            } else {
+                cell.start
+            };
+            self.anchor = at;
+            self.head = at;
+        } else {
+            self.anchor = cell.start;
+            self.head = cell.end;
+        }
+        self.moved();
+        true
+    }
+
+    // ---- find ------------------------------------------------------------------------------
+
+    /// Where `query` shows in the text, ignoring case: the source ranges of
+    /// what each match covers, in order. A table's cells are searched, not
+    /// its pipes.
+    pub fn find_all(&self, query: &str) -> Vec<Range<usize>> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut search = |row: &Row| {
+            for d in matches_in(&row.display, query) {
+                // The start inside the text after any opening delimiter,
+                // the end before any closing one.
+                let start = row
+                    .chunks
+                    .iter()
+                    .find(|c| c.display <= d.start && d.start < c.display + c.len)
+                    .map_or_else(|| row.source_of(d.start), |c| c.source + (d.start - c.display));
+                let end = row
+                    .chunks
+                    .iter()
+                    .find(|c| c.display < d.end && d.end <= c.display + c.len)
+                    .map_or_else(|| row.source_of(d.end), |c| c.source + (d.end - c.display));
+                out.push(start..end);
+            }
+        };
+        for row in &self.doc.rows {
+            match &row.kind {
+                RowKind::Table(t) => t.cells.iter().for_each(&mut search),
+                _ => search(row),
+            }
+        }
+        out
+    }
+
     // ---- links ------------------------------------------------------------------------------
 
     /// The link the link command edits: the one the caret is in, else the
@@ -1469,6 +1673,10 @@ impl Editor {
         let text = self.clean(text);
         if self.composing.is_none() {
             match range {
+                // Typing, the platform naming the caret as the range.
+                Some(r) if r == self.selection() && !self.has_selection() => {
+                    self.insert(&text);
+                }
                 Some(r) => {
                     let r = clamp_range(&self.text, r);
                     let caret = r.start + text.len();
@@ -1540,6 +1748,40 @@ impl Editor {
         }
         self.text.len()
     }
+}
+
+/// Where `query` shows in `s`, ignoring case: byte ranges of `s`.
+fn matches_in(s: &str, query: &str) -> Vec<Range<usize>> {
+    let fold = |c: char| c.to_lowercase();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < s.len() {
+        let mut q = query.chars().flat_map(fold).peekable();
+        let mut end = at;
+        let mut ok = true;
+        for (i, c) in s[at..].char_indices() {
+            if q.peek().is_none() {
+                break;
+            }
+            for f in fold(c) {
+                if q.next() != Some(f) {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            end = at + i + c.len_utf8();
+        }
+        if ok && q.peek().is_none() && end > at {
+            out.push(at..end);
+            at = end;
+        } else {
+            at = next_boundary(s, at);
+        }
+    }
+    out
 }
 
 /// A mark's delimiter as the formatting commands write it.

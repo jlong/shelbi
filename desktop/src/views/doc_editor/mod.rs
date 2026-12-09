@@ -7,9 +7,14 @@
 //! the text you were reading and nothing moves. The editing itself is
 //! `shelbi_app::markdown_edit::Editor`'s, over the Markdown source: typing,
 //! Enter and Backspace keep the Markdown well formed, the formatting
-//! commands (⌘B, ⌘I, ⌘E, ⌘K, ⌥⌘0–6, ⇧⌘7/8/9, and a small toolbar over a
-//! selection, its Heading control a menu of the six levels and Text)
-//! rewrite only the syntax they touch, and a click on a checkbox checks it.
+//! commands (⌘B, ⌘I, ⌘E, ⌥⌘X / ⇧⌘X, ⌘K, ⌥⌘0–6, ⇧⌘B, ⌥⌘C, ⌥⌘7/8, ⇧⌘7/8/9,
+//! and a small toolbar over a selection, its Heading control a menu of the
+//! six levels and Text) rewrite only the syntax they touch, and a click on a
+//! checkbox checks it. ContextStore's typed triggers (`## `, `> `, `[ ] `,
+//! `|3x4| `, ...) and chords work as they do there
+//! (`docs-contextstore-shortcuts`, `markdown_edit::rules`): Tab / ⌘] and
+//! ⇧Tab / ⌘[ nest list items or step through a table's cells, Return leaves
+//! a table, and ⌘F opens a find field over the text.
 //! Headings are set in the editor's heading scale ([`Headings`]): the task
 //! pane's compact one, or a document's (the Docs view's). The view emits [`DocEvent`]s; the board hands each change to
 //! the issue's draft, which saves itself.
@@ -105,6 +110,17 @@ struct LinkPrompt {
     _sub: Subscription,
 }
 
+/// Find in the document (⌘F): a field at the editor's top, the match it's
+/// on selected in the text.
+struct FindBar {
+    input: Entity<InputState>,
+    /// Every match's source range, in order.
+    matches: Vec<std::ops::Range<usize>>,
+    /// The one selected.
+    current: Option<usize>,
+    _sub: Subscription,
+}
+
 pub struct DocEditor {
     pub model: Editor,
     focus: FocusHandle,
@@ -122,6 +138,7 @@ pub struct DocEditor {
     /// The scroll the editor sits in.
     scroll: Option<ScrollHandle>,
     link: Option<LinkPrompt>,
+    find: Option<FindBar>,
     /// The body's code blocks' highlights, a block at a time.
     code: CodeHighlights,
     /// Each row's spans, for the text revision they were read at.
@@ -222,6 +239,7 @@ impl DocEditor {
             reveal: false,
             scroll,
             link: None,
+            find: None,
             code: CodeHighlights::default(),
             code_spans: None,
             scale: 1.0,
@@ -402,8 +420,9 @@ impl DocEditor {
     // ---- keys -----------------------------------------------------------------
 
     fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // An input method mid-composition owns the keys.
-        if self.model.is_composing() {
+        // An input method mid-composition owns the keys, and a field over
+        // the text (the link prompt, find) its own.
+        if self.model.is_composing() || !self.focus.is_focused(window) {
             return;
         }
         let k = &crate::keys::normalized(&ev.keystroke);
@@ -420,9 +439,12 @@ impl DocEditor {
                 cx.emit(DocEvent::Escape);
                 true
             }
+            // ⌘Return leaves a table, else checks the task.
             "enter" if cmd && body => {
                 self.edit(cx, |e| {
-                    e.toggle_task_at_caret();
+                    if !e.leave_table() {
+                        e.toggle_task_at_caret();
+                    }
                 });
                 true
             }
@@ -440,23 +462,16 @@ impl DocEditor {
                 });
                 true
             }
-            "tab" => {
-                let mut ours = false;
-                if body {
-                    let before = self.model.revision();
-                    ours = if shift {
-                        self.model.outdent()
-                    } else {
-                        self.model.indent()
-                    };
-                    if self.model.revision() != before {
-                        cx.emit(DocEvent::Changed);
-                        cx.notify();
-                    }
-                }
-                if !ours {
+            "tab" if !cmd && !alt && !ctrl => {
+                if !(body && self.nest(shift, cx)) {
                     cx.emit(DocEvent::Tab { back: shift });
                 }
+                true
+            }
+            // ⌘] / ⌘[: Tab's indent and outdent (and table cells) as
+            // chords.
+            "]" | "[" if cmd && body && !alt && !shift => {
+                self.nest(k.key == "[", cx);
                 true
             }
             "backspace" if cmd => {
@@ -541,6 +556,8 @@ impl DocEditor {
                 self.moved(cx, |e| e.move_to(to, shift));
                 true
             }
+            // (⌥ makes these the formatting chords: ⌥⌘C a code block, ⌥⌘X
+            // strikethrough.)
             "z" if cmd && shift => {
                 self.edit(cx, |e| {
                     e.redo();
@@ -553,31 +570,35 @@ impl DocEditor {
                 });
                 true
             }
-            // Linux's other Redo.
-            "y" if cmd && !crate::keys::MAC => {
+            // The other Redo.
+            "y" if cmd && !alt && !shift => {
                 self.edit(cx, |e| {
                     e.redo();
                 });
                 true
             }
-            "a" if cmd => {
+            "a" if cmd && !alt && !shift => {
                 self.moved(cx, |e| e.select_all());
                 true
             }
-            "c" if cmd => {
+            "c" if cmd && !alt && !shift => {
                 self.copy(cx);
                 true
             }
-            "x" if cmd => {
+            "x" if cmd && !alt && !shift => {
                 self.cut(cx);
                 true
             }
-            "v" if cmd => {
+            "v" if cmd && !alt && !shift => {
                 self.paste(cx);
                 true
             }
             "s" if cmd => {
                 cx.emit(DocEvent::Save);
+                true
+            }
+            "f" if cmd && body && !alt && !shift => {
+                self.open_find(window, cx);
                 true
             }
             key if cmd && body => self.format_key(key, alt, shift, window, cx),
@@ -588,13 +609,34 @@ impl DocEditor {
         }
     }
 
+    /// Tab (Shift+Tab, `back`) in the body: the next (previous) table
+    /// cell, or the list item in (out) a level. False when it's neither's.
+    fn nest(&mut self, back: bool, cx: &mut Context<Self>) -> bool {
+        let before = self.model.revision();
+        let ours = if self.model.step_cell(back) {
+            self.reveal = true;
+            self.caret_on = true;
+            true
+        } else if back {
+            self.model.outdent()
+        } else {
+            self.model.indent()
+        };
+        if self.model.revision() != before {
+            cx.emit(DocEvent::Changed);
+        }
+        cx.notify();
+        ours
+    }
+
     /// The formatting chords.
     fn format_key(&mut self, key: &str, alt: bool, shift: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match (key, alt, shift) {
             ("b", false, false) => self.edit(cx, |e| e.toggle_mark(MarkKind::Bold)),
             ("i", false, false) => self.edit(cx, |e| e.toggle_mark(MarkKind::Italic)),
             ("e", false, false) => self.edit(cx, |e| e.toggle_mark(MarkKind::Code)),
-            ("x", false, true) => self.edit(cx, |e| e.toggle_mark(MarkKind::Strike)),
+            // ⌥⌘X (ContextStore's) and ⇧⌘X.
+            ("x", true, false) | ("x", false, true) => self.edit(cx, |e| e.toggle_mark(MarkKind::Strike)),
             ("k", false, false) => self.open_link(window, cx),
             ("1", true, false) => self.edit(cx, |e| e.set_block(BlockKind::Heading(1))),
             ("2", true, false) => self.edit(cx, |e| e.set_block(BlockKind::Heading(2))),
@@ -604,8 +646,10 @@ impl DocEditor {
             ("6", true, false) => self.edit(cx, |e| e.set_block(BlockKind::Heading(6))),
             ("0", true, false) => self.edit(cx, |e| e.set_block(BlockKind::Paragraph)),
             ("c", true, false) => self.edit(cx, |e| e.set_block(BlockKind::Code)),
-            ("7", false, true) => self.edit(cx, |e| e.set_block(BlockKind::Ordered)),
-            ("8", false, true) => self.edit(cx, |e| e.set_block(BlockKind::Bullet)),
+            ("b", false, true) => self.edit(cx, |e| e.set_block(BlockKind::Quote)),
+            // ⌥⌘7 / ⌥⌘8 (ContextStore's) and ⇧⌘7 / ⇧⌘8.
+            ("7", true, false) | ("7", false, true) => self.edit(cx, |e| e.set_block(BlockKind::Ordered)),
+            ("8", true, false) | ("8", false, true) => self.edit(cx, |e| e.set_block(BlockKind::Bullet)),
             ("9", false, true) => self.edit(cx, |e| e.set_block(BlockKind::Task)),
             _ => return false,
         }
@@ -735,7 +779,7 @@ impl DocEditor {
     /// Keep the caret inside the scroll it sits in (after a keyboard move
     /// or an edit).
     fn reveal_caret(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
-        if !std::mem::take(&mut self.reveal) || !self.focused {
+        if !std::mem::take(&mut self.reveal) || !(self.focused || self.find.is_some()) {
             return;
         }
         let (Some(scroll), Some(p)) = (&self.scroll, &self.painted) else {
@@ -816,6 +860,123 @@ impl DocEditor {
         self.link = None;
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    // ---- find ----------------------------------------------------------------------
+
+    /// ⌘F: the find field, holding the selection's text (within a line) or
+    /// the last search.
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let sel = self.model.selection();
+        let picked = &self.model.text()[sel.clone()];
+        let query = if !sel.is_empty() && !picked.contains('\n') {
+            picked.to_string()
+        } else {
+            self.find_query(cx)
+        };
+        if let Some(find) = &self.find {
+            let input = find.input.clone();
+            input.update(cx, |s, cx| {
+                s.set_value(query, window, cx);
+                s.focus(window, cx);
+            });
+            self.search(true, cx);
+            return;
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find").default_value(query));
+        input.update(cx, |s, cx| s.focus(window, cx));
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| match ev {
+            InputEvent::Change => this.search(true, cx),
+            InputEvent::PressEnter { shift, .. } => this.find_step(*shift, window, cx),
+            _ => {}
+        });
+        self.find = Some(FindBar {
+            input,
+            matches: Vec::new(),
+            current: None,
+            _sub: sub,
+        });
+        self.search(true, cx);
+    }
+
+    fn find_query(&self, cx: &App) -> String {
+        self.find
+            .as_ref()
+            .map(|f| f.input.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    /// Search again for the find field's text, selecting the first match at
+    /// or after the selection (`from_here`) or the one it was on.
+    fn search(&mut self, from_here: bool, cx: &mut Context<Self>) {
+        let query = self.find_query(cx);
+        let matches = self.model.find_all(&query);
+        let start = self.model.selection().start;
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        let current = if matches.is_empty() {
+            None
+        } else if from_here {
+            Some(matches.iter().position(|m| m.start >= start).unwrap_or(0))
+        } else {
+            find.current.map(|c| c.min(matches.len() - 1))
+        };
+        find.matches = matches;
+        find.current = current;
+        self.show_match();
+        cx.notify();
+    }
+
+    /// Return in the find field (Shift+Return, `back`): the next (previous)
+    /// match, round the end.
+    fn find_step(&mut self, back: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(find) = &mut self.find else {
+            return;
+        };
+        let n = find.matches.len();
+        if n == 0 {
+            return;
+        }
+        find.current = Some(match find.current {
+            None => 0,
+            Some(c) if back => (c + n - 1) % n,
+            Some(c) => (c + 1) % n,
+        });
+        self.show_match();
+        cx.notify();
+    }
+
+    /// Select the current match and keep it in view.
+    fn show_match(&mut self) {
+        let Some(m) = self
+            .find
+            .as_ref()
+            .and_then(|f| f.current.and_then(|c| f.matches.get(c)).cloned())
+        else {
+            return;
+        };
+        self.model.select(m.start, m.end);
+        self.goal_x = None;
+        self.reveal = true;
+    }
+
+    /// Esc in the find field: it closes, the keys back in the text with the
+    /// match selected.
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// Whether the find field is open, and "n of m" for it.
+    pub fn find_status(&self) -> Option<String> {
+        let f = self.find.as_ref()?;
+        Some(match (f.current, f.matches.len()) {
+            (_, 0) => "No matches".to_string(),
+            (Some(c), n) => format!("{} of {n}", c + 1),
+            (None, n) => format!("{n} matches"),
+        })
     }
 
     /// The caret's (or the selection start's) box in window coordinates.
@@ -908,7 +1069,7 @@ impl DocEditor {
             .child(button(
                 "fmt-strike",
                 "S",
-                format!("Strikethrough ({})", crate::keys::text_label("shift-super-x")),
+                format!("Strikethrough ({})", crate::keys::text_label("alt-super-x")),
                 s.strike,
                 Type::Base,
                 |e| e.toggle_mark(MarkKind::Strike),
@@ -975,7 +1136,7 @@ impl DocEditor {
             .child(button(
                 "fmt-list",
                 "•",
-                format!("Bulleted list ({})", crate::keys::text_label("shift-super-8")),
+                format!("Bulleted list ({})", crate::keys::text_label("alt-super-8")),
                 false,
                 Type::Base,
                 |e| e.set_block(BlockKind::Bullet),
@@ -1045,6 +1206,60 @@ impl DocEditor {
             deferred(
                 anchored()
                     .position(point(at.origin.x - px(8.0), at.origin.y + at.size.height + px(6.0)))
+                    .snap_to_window()
+                    .child(panel),
+            )
+            .with_priority(2)
+            .into_any_element(),
+        )
+    }
+
+    /// The find field, at the top right of the editor's visible part.
+    fn find_bar(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let find = self.find.as_ref()?;
+        let p = self.painted.as_ref()?;
+        let view = self
+            .scroll
+            .as_ref()
+            .map(|s| s.bounds())
+            .filter(|b| b.size.height > px(0.0))
+            .unwrap_or(p.bounds);
+        let width = px(300.0);
+        let status = self.find_status().unwrap_or_default();
+        let panel = div()
+            .debug_selector(|| "doc-find".into())
+            .occlude()
+            .w(width)
+            .p(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .border_1()
+            .border_color(theme.divider)
+            .key_context("DocFind")
+            .on_action(cx.listener(|this, _: &Escape, window, cx| this.close_find(window, cx)))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" {
+                    this.close_find(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(div().flex_1().min_w_0().child(Input::new(&find.input)))
+            .child(
+                div()
+                    .debug_selector(|| "doc-find-count".into())
+                    .flex_none()
+                    .text_color(theme.muted)
+                    .type_style(Type::Small)
+                    .child(status),
+            );
+        let panel = style::popover(panel, theme);
+        let right = view.origin.x.max(p.bounds.origin.x) + view.size.width.min(p.bounds.size.width);
+        let top = view.origin.y.max(p.bounds.origin.y);
+        Some(
+            deferred(
+                anchored()
+                    .position(point(right - width - px(8.0), top + px(8.0)))
                     .snap_to_window()
                     .child(panel),
             )
@@ -1228,6 +1443,7 @@ impl Render for DocEditor {
         let toolbar = self.toolbar(focused, &theme, cx);
         let menu = self.heading_menu(focused, &theme, cx);
         let prompt = self.link_prompt(&theme, cx);
+        let find = self.find_bar(&theme, cx);
         let selector: &'static str = if self.field == Field::Title {
             "pane-title-editor"
         } else {
@@ -1256,6 +1472,7 @@ impl Render for DocEditor {
             .children(toolbar)
             .children(menu)
             .children(prompt)
+            .children(find)
     }
 }
 
@@ -1396,6 +1613,36 @@ mod mods_tests {
             assert_eq!(editing_mods_in(digit, &with_alt(true, false), false), (true, true, false, false), "Ctrl+Alt+{digit}");
             // macOS's ⌥⌘ isn't Linux's: Super is the desktop's there.
             assert!(!editing_mods_in(digit, &with_alt(false, true), false).0, "Super+Alt+{digit}");
+        }
+    }
+
+    /// Every chord the editor takes, pressed on Linux (⌘ as plain Ctrl), as
+    /// gpui's Linux keyboard reports it (Ctrl+Shift+7 as Ctrl+`&`) and
+    /// `key_down` reads it: the same key and (cmd, alt, ctrl, shift) as the
+    /// macOS chord, so a macOS run of the key tests covers Linux too.
+    #[test]
+    fn every_editor_chord_reads_the_same_on_linux() {
+        use crate::keys::normalized_in;
+        use crate::menus::tree::keystroke_in;
+        use shelbi_state::keymap::{KeyChord, Mods};
+        let read = |chord: &KeyChord, mac: bool| {
+            let spec = keystroke_in(chord, mac).unwrap_or_else(|| panic!("{chord:?}: no keystroke"));
+            let ks = normalized_in(&gpui::Keystroke::parse(&spec).unwrap(), mac);
+            let m = editing_mods_in(&ks.key, &ks.modifiers, mac);
+            (ks.key, m)
+        };
+        for spec in [
+            "super-b", "super-i", "super-e", "super-k", "super-f", "super-s",
+            "alt-super-x", "shift-super-x", "shift-super-b", "alt-super-c",
+            "alt-super-0", "alt-super-1", "alt-super-6",
+            "alt-super-7", "alt-super-8", "shift-super-7", "shift-super-8", "shift-super-9",
+            "super-]", "super-[", "super-enter",
+            "super-z", "shift-super-z", "super-y",
+            "super-a", "super-c", "super-x", "super-v",
+        ] {
+            let mac = KeyChord::parse(spec).unwrap();
+            let linux = KeyChord { mods: mac.mods.without(Mods::SUPER) | Mods::CONTROL, ..mac };
+            assert_eq!(read(&linux, false), read(&mac, true), "{spec}");
         }
     }
 }
