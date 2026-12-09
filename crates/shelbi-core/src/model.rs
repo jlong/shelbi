@@ -1433,6 +1433,24 @@ impl Project {
         self.agent_runners.get(name)
     }
 
+    /// The kind of runner the orchestrator launches on: its
+    /// `agent_runners` entry's ([`RunnerKind::detect`]), else (a runner the
+    /// project doesn't declare, which only an unvalidated fixture has) the
+    /// name read as a command.
+    pub fn orchestrator_runner_kind(&self) -> RunnerKind {
+        let name = &self.orchestrator.runner;
+        self.runner(name).map_or_else(|| RunnerKind::from_command(name), RunnerKind::detect)
+    }
+
+    /// The event system the orchestrator actually runs on: the configured
+    /// `orchestrator.awareness`, except that a runner with no awareness
+    /// delivery path runs the heartbeat ([`AwarenessMode::on_runner`]). Every
+    /// runtime decision (the poller's heartbeat, the wake queue, the launch)
+    /// reads this; Settings shows the configured value.
+    pub fn orchestrator_awareness(&self) -> AwarenessMode {
+        self.orchestrator.awareness.on_runner(self.orchestrator_runner_kind())
+    }
+
     /// The concrete launcher for a runner **kind** — the single source of
     /// truth now that `Workspace.runner` is gone and agents own runner
     /// selection (see [`crate::agent_manifest::resolve_agent_launch`]).
@@ -2040,6 +2058,15 @@ impl RunnerKind {
             .unwrap_or_else(|| Self::from_command(&spec.command))
     }
 
+    /// Whether an orchestrator on this runner hears the awareness system's
+    /// (v2) events: Claude and OpenCode through Shelbi's plugin, Codex through
+    /// its app-server bridge. Grok, Antigravity, Pi and custom runners have no
+    /// delivery path, so they run the heartbeat (v1) whatever
+    /// `orchestrator.awareness` says ([`AwarenessMode::on_runner`]).
+    pub fn delivers_awareness(self) -> bool {
+        matches!(self, RunnerKind::Claude | RunnerKind::Codex | RunnerKind::OpenCode)
+    }
+
     /// The lowercase wire / diagnostic token for this kind — matches the
     /// `integration:` YAML values.
     pub fn as_str(self) -> &'static str {
@@ -2267,9 +2294,10 @@ pub struct OrchestratorSpec {
     /// Name of an agent runner declared in `agent_runners`.
     pub runner: String,
     /// How events reach the orchestrator (`orchestrator.awareness`): the
-    /// periodic heartbeat (the default) or the awareness system. Elided from
-    /// the wire form when it is the default, so an existing project YAML
-    /// round-trips unchanged. See [`AwarenessMode`].
+    /// awareness system (the default) or the periodic heartbeat. Elided from
+    /// the wire form when it is the default, so a project on the default
+    /// carries no key and choosing the heartbeat writes
+    /// `awareness: heartbeat`. See [`AwarenessMode`].
     #[serde(default, skip_serializing_if = "AwarenessMode::is_default")]
     pub awareness: AwarenessMode,
     /// The model the running orchestrator session was switched onto for that
@@ -2295,23 +2323,25 @@ impl OrchestratorSpec {
 /// How the orchestrator learns that something happened
 /// (`orchestrator.awareness` in the project YAML).
 ///
-/// * [`AwarenessMode::Heartbeat`] (v1, the default): the hub poller writes a
-///   periodic `heartbeat` line ([`HeartbeatConfig`]) that wakes the
-///   orchestrator to sweep the board even when nothing changed.
-/// * [`AwarenessMode::Awareness`] (v2): no periodic heartbeat. The board
+/// * [`AwarenessMode::Heartbeat`] (v1): the hub poller writes a periodic
+///   `heartbeat` line ([`HeartbeatConfig`]) that wakes the orchestrator to
+///   sweep the board even when nothing changed.
+/// * [`AwarenessMode::Awareness`] (v2, the default): no periodic heartbeat. The board
 ///   digest a heartbeat carries is written only right after a board
 ///   transition, a reminder, a finished job or an overdue task, so a quiet
 ///   board stays quiet.
 ///
 /// The orchestrator reads the mode at launch, so a change applies when it
-/// restarts.
+/// restarts. A runner the awareness system can't deliver to (Grok,
+/// Antigravity, Pi, a custom runner) runs the heartbeat whatever is
+/// configured ([`Project::orchestrator_awareness`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AwarenessMode {
     /// The simple heartbeat system (v1).
-    #[default]
     Heartbeat,
-    /// The awareness system (v2).
+    /// The awareness system (v2), the default.
+    #[default]
     Awareness,
 }
 
@@ -2334,6 +2364,18 @@ impl AwarenessMode {
     /// The mode a YAML value names; `None` for anything else.
     pub fn parse(value: &str) -> Option<AwarenessMode> {
         AwarenessMode::ALL.into_iter().find(|m| m.as_str() == value)
+    }
+
+    /// The mode an orchestrator on a `kind` runner runs when this one is
+    /// configured: the awareness system only where its events reach the
+    /// runner ([`RunnerKind::delivers_awareness`]), the heartbeat otherwise,
+    /// so a runner that can't hear v2 events keeps its periodic wake-up.
+    pub fn on_runner(self, kind: RunnerKind) -> AwarenessMode {
+        if kind.delivers_awareness() {
+            self
+        } else {
+            AwarenessMode::Heartbeat
+        }
     }
 }
 
@@ -7299,5 +7341,73 @@ agent_runners:
             "an explicit file_system backend with no refresh_secs is still the default"
         );
         assert_eq!(parsed.refresh_secs, None);
+    }
+
+    #[test]
+    fn the_awareness_system_is_the_default_and_round_trips_both_ways() {
+        let base = "\
+name: p
+repo: r
+machines:
+  - { name: hub, kind: local, work_dir: /tmp }
+orchestrator: { runner: claude }
+agent_runners:
+  claude: { command: claude, flags: [] }
+";
+        let plain = Project::from_yaml_str(base).unwrap();
+        assert_eq!(plain.orchestrator.awareness, AwarenessMode::Awareness, "no key is the awareness system");
+        assert!(AwarenessMode::Awareness.is_default());
+        let wire = yaml_serde::to_string(&plain).unwrap();
+        assert!(!wire.contains("awareness"), "the default is elided: {wire}");
+        let back = Project::from_yaml_str(&wire).unwrap();
+        assert_eq!(back.orchestrator.awareness, AwarenessMode::Awareness);
+
+        let mut heartbeat = plain.clone();
+        heartbeat.orchestrator.awareness = AwarenessMode::Heartbeat;
+        let wire = yaml_serde::to_string(&heartbeat).unwrap();
+        assert!(wire.contains("awareness: heartbeat"), "the heartbeat is written: {wire}");
+        let back = Project::from_yaml_str(&wire).unwrap();
+        assert_eq!(back.orchestrator.awareness, AwarenessMode::Heartbeat, "and survives a reload");
+
+        // An explicit `awareness: awareness` still reads, and drops on the next write.
+        let explicit = base.replace("{ runner: claude }", "{ runner: claude, awareness: awareness }");
+        let p = Project::from_yaml_str(&explicit).unwrap();
+        assert_eq!(p.orchestrator.awareness, AwarenessMode::Awareness);
+        assert!(!yaml_serde::to_string(&p).unwrap().contains("awareness"));
+    }
+
+    #[test]
+    fn a_runner_with_no_awareness_delivery_runs_the_heartbeat() {
+        let yaml = |command: &str, awareness: &str| {
+            format!(
+                "name: p\nrepo: r\nmachines:\n  - {{ name: hub, kind: local, work_dir: /tmp }}\n\
+                 orchestrator: {{ runner: orch{awareness} }}\n\
+                 agent_runners:\n  orch: {{ command: {command}, flags: [] }}\n"
+            )
+        };
+        for (command, kind, delivers) in [
+            ("claude", RunnerKind::Claude, true),
+            ("codex", RunnerKind::Codex, true),
+            ("opencode", RunnerKind::OpenCode, true),
+            ("grok", RunnerKind::Grok, false),
+            ("agy", RunnerKind::Antigravity, false),
+            ("pi", RunnerKind::Pi, false),
+            ("my-agent", RunnerKind::Generic, false),
+        ] {
+            assert_eq!(kind.delivers_awareness(), delivers, "{command}");
+            let unset = Project::from_yaml_str(&yaml(command, "")).unwrap();
+            assert_eq!(unset.orchestrator_runner_kind(), kind, "{command}");
+            assert_eq!(unset.orchestrator.awareness, AwarenessMode::Awareness, "{command}: configured");
+            let expected = if delivers { AwarenessMode::Awareness } else { AwarenessMode::Heartbeat };
+            assert_eq!(unset.orchestrator_awareness(), expected, "{command}: unset");
+            let explicit = Project::from_yaml_str(&yaml(command, ", awareness: awareness")).unwrap();
+            assert_eq!(explicit.orchestrator_awareness(), expected, "{command}: awareness");
+            let v1 = Project::from_yaml_str(&yaml(command, ", awareness: heartbeat")).unwrap();
+            assert_eq!(v1.orchestrator_awareness(), AwarenessMode::Heartbeat, "{command}: heartbeat");
+        }
+
+        // An `integration:` override decides, as it does for the launch.
+        let wrapped = yaml("my-wrapper", "").replace("flags: [] }", "flags: [], integration: claude }");
+        assert_eq!(Project::from_yaml_str(&wrapped).unwrap().orchestrator_awareness(), AwarenessMode::Awareness);
     }
 }

@@ -216,6 +216,6 @@ Board events are never pushed into the session. There is no awareness plugin
 for these CLIs and no app-server bridge, so the orchestrator polls the event
 feed itself: before every reply and on every heartbeat it runs
 `shelbi orchestrator events next`, reacts to the batch, and acks it. That is the
-`heartbeat` [event system](/docs/configuration/project#event-systems), and it is
-the one to use. On `awareness` these runners still get the heartbeat
-instructions, but the periodic heartbeat they rely on stops.
+`heartbeat` [event system](/docs/configuration/project#event-systems). Shelbi
+runs these runners on it whatever `orchestrator.awareness` says (the default,
+`awareness`, included), so the periodic heartbeat they rely on keeps running.

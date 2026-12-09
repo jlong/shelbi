@@ -177,7 +177,7 @@ work. See [the orchestrator concept](/docs/concepts/orchestrator).
 | Field | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
 | `runner` | string | yes | — | Name of an entry in [`agent_runners`](#agent_runners) used to boot the orchestrator. |
-| `awareness` | `heartbeat` \| `awareness` | no | `heartbeat` | Which event system keeps the orchestrator informed. See [event systems](#event-systems). |
+| `awareness` | `heartbeat` \| `awareness` | no | `awareness` | Which event system keeps the orchestrator informed. See [event systems](#event-systems). |
 
 ```yaml
 orchestrator:
@@ -216,13 +216,16 @@ change when it next starts.
 
 | Value | System | How it works |
 | --- | --- | --- |
-| `heartbeat` (default) | v1, the heartbeat | The hub writes a periodic [`heartbeat`](#heartbeat) line. The orchestrator runs a Monitor on `shelbi events tail`, drains pending events itself with `shelbi orchestrator events next` before every reply, and on each heartbeat sweeps the board for missed review markers, missed dispatches and unseen CI verdicts. |
-| `awareness` | v2, the awareness system | Events reach the orchestrator on their own: through the `shelbi-awareness` plugin for Claude, through the app-server bridge for Codex. There is no periodic heartbeat; the hub writes one board digest after each issue move instead. The orchestrator passes `--estimate` when it starts an issue (the workflow's [`default_estimate`](/docs/configuration/workflow#top-level-fields) applies otherwise) and hears when the issue runs past it, sets [`shelbi remind`](/docs/cli/remind) reminders for anything that produces no event, and runs long commands and watches CI and PRs with [`shelbi job`](/docs/cli/job) instead of blocking or polling. |
+| `heartbeat` | v1, the heartbeat | The hub writes a periodic [`heartbeat`](#heartbeat) line. The orchestrator runs a Monitor on `shelbi events tail`, drains pending events itself with `shelbi orchestrator events next` before every reply, and on each heartbeat sweeps the board for missed review markers, missed dispatches and unseen CI verdicts. |
+| `awareness` (default) | v2, the awareness system | Events reach the orchestrator on their own: through the `shelbi-awareness` plugin for Claude, through the app-server bridge for Codex. There is no periodic heartbeat; the hub writes one board digest after each issue move instead. The orchestrator passes `--estimate` when it starts an issue (the workflow's [`default_estimate`](/docs/configuration/workflow#top-level-fields) applies otherwise) and hears when the issue runs past it, sets [`shelbi remind`](/docs/cli/remind) reminders for anything that produces no event, and runs long commands and watches CI and PRs with [`shelbi job`](/docs/cli/job) instead of blocking or polling. |
+
+A project with no `awareness` key runs on the awareness system. To use the
+heartbeat instead, set it explicitly:
 
 ```yaml
 orchestrator:
   runner: claude
-  awareness: awareness
+  awareness: heartbeat
 ```
 
 The orchestrator's instructions teach whichever system is set. The passages
@@ -230,9 +233,10 @@ that differ sit in marked blocks, and each launch keeps only the blocks for the
 current setting (see
 [customizing the prompt](/docs/concepts/orchestrator#customizing-the-prompt-per-project)).
 A runner other than Claude, Codex or OpenCode (Grok, Antigravity, Pi or a
-custom runner) has no v2 delivery path, so on `awareness`
-it keeps the heartbeat instructions and bootstrap while the periodic heartbeat
-stays off. Leave such projects on `heartbeat`.
+custom runner) has no v2 delivery path, so its orchestrator runs on the
+heartbeat whatever `awareness` says: the periodic heartbeat, the heartbeat
+instructions and the heartbeat bootstrap. Settings ▸ Orchestrator still shows
+the saved value and notes that the runner uses Heartbeat.
 
 Worker hooks are deployed into each worktree under `.shelbi/hooks/`, and the
 worktree's `.claude/settings.local.json` wires
@@ -409,8 +413,8 @@ signal. See
 orchestrator consumes it.
 
 The periodic heartbeat runs only on the heartbeat event system
-(`orchestrator.awareness: heartbeat`, the default). On the
-[awareness system](#event-systems) it stands down, and the same line is written
+(`orchestrator.awareness: heartbeat`). On the
+[awareness system](#event-systems), the default, it stands down, and the same line is written
 once after each issue move as a board digest; these settings don't apply to it.
 
 The cadence is **adaptive**: it holds at `interval` whenever there's

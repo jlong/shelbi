@@ -147,7 +147,8 @@ silently regresses. The recurring line is the orchestrator's fallback
 trigger to wake up and check active issues.
 
 On the [awareness system](/docs/configuration/project#event-systems)
-(`orchestrator.awareness: awareness`) the periodic heartbeat stands down. The
+(`orchestrator.awareness: awareness`, the default) the periodic heartbeat
+stands down. The
 same line, there called the board digest, is written right after an issue moves
 or a reminder, job or overdue line lands: one per burst, never on a quiet board,
 so the orchestrator still sees `zen_eligible` and `idle_workspaces` whenever

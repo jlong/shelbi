@@ -7,11 +7,11 @@
 //!  Orchestrator
 //!    Event delivery
 //!    How the orchestrator learns that something happened.
-//!    (•) Heartbeat
+//!    ( ) Heartbeat
 //!        Checks in on a timer.
-//!    ( ) Awareness
-//!        Wakes only for board changes, reminders, finished jobs and
-//!        overdue tasks.
+//!    (•) Awareness
+//!        The default. Wakes only for board changes, reminders, finished
+//!        jobs and overdue tasks.
 //!    Takes effect when the orchestrator restarts.  [ Restart orchestrator ]
 //! ```
 //!
@@ -66,13 +66,21 @@ pub fn mode_label(mode: AwarenessMode) -> &'static str {
     }
 }
 
-/// A mode's description, under its label.
+/// A mode's description, under its label. The default's says so: a
+/// project without `orchestrator.awareness:` runs on it.
 pub fn mode_description(mode: AwarenessMode) -> &'static str {
     match mode {
         AwarenessMode::Heartbeat => "Checks in on a timer.",
-        AwarenessMode::Awareness => "Wakes only for board changes, reminders, finished jobs and overdue tasks.",
+        AwarenessMode::Awareness => {
+            "The default. Wakes only for board changes, reminders, finished jobs and overdue tasks."
+        }
     }
 }
+
+/// The note the Awareness option adds when the orchestrator's runner (Grok,
+/// Antigravity, Pi, a custom runner) can't hear the awareness system's
+/// events, so it runs the heartbeat whatever is saved.
+pub const RUNNER_USES_HEARTBEAT: &str = "This orchestrator's runner can't receive Awareness events, so it uses Heartbeat.";
 
 /// Where the last save of the setting stands: the General page's status,
 /// so the desktop's save indicator follows it as it does General's.
@@ -173,6 +181,24 @@ impl OrchestratorForm {
         self.pending
             .or_else(|| self.config.as_ref().map(WorkflowConfig::awareness))
             .unwrap_or_default()
+    }
+
+    /// Whether the orchestrator's runner hears the awareness system's events
+    /// (`true` until the config reads: no note before there's a runner).
+    pub fn runner_delivers_awareness(&self) -> bool {
+        self.config.as_ref().is_none_or(WorkflowConfig::runner_delivers_awareness)
+    }
+
+    /// `mode`'s description under its label: [`mode_description`], and on
+    /// Awareness, when the orchestrator's runner can't hear its events,
+    /// [`RUNNER_USES_HEARTBEAT`] after it (the saved value stays shown).
+    pub fn description(&self, mode: AwarenessMode) -> String {
+        let text = mode_description(mode);
+        if mode == AwarenessMode::Awareness && !self.runner_delivers_awareness() {
+            format!("{text} {RUNNER_USES_HEARTBEAT}")
+        } else {
+            text.to_string()
+        }
     }
 
     /// Pick `mode`: the config to save ([`save`]), or `None` when it is
@@ -291,8 +317,9 @@ mod tests {
         assert_eq!(mode_description(AwarenessMode::Heartbeat), "Checks in on a timer.");
         assert_eq!(
             mode_description(AwarenessMode::Awareness),
-            "Wakes only for board changes, reminders, finished jobs and overdue tasks."
+            "The default. Wakes only for board changes, reminders, finished jobs and overdue tasks."
         );
+        assert!(AwarenessMode::Awareness.is_default(), "the description that says so names the default");
         assert_eq!(EVENT_DELIVERY_HELP, "How the orchestrator learns that something happened.");
         assert_eq!(APPLIES_NOTE, "Takes effect when the orchestrator restarts.");
         assert_eq!(RESTART_LABEL, "Restart orchestrator");
@@ -302,8 +329,8 @@ mod tests {
     fn nothing_saves_before_the_config_reads() {
         let mut form = OrchestratorForm::default();
         assert!(!form.loaded());
-        assert_eq!(form.mode(), AwarenessMode::Heartbeat);
-        assert!(form.choose(AwarenessMode::Awareness).is_none());
+        assert_eq!(form.mode(), AwarenessMode::Awareness);
+        assert!(form.choose(AwarenessMode::Heartbeat).is_none());
         form.load(Err("no project YAML".into()));
         assert!(form.loaded());
         assert_eq!(form.unreadable(), Some("no project YAML"));
@@ -321,27 +348,70 @@ mod tests {
         let mut form = OrchestratorForm::default();
         form.load(store.workflows());
         assert!(form.editable());
-        assert_eq!(form.mode(), AwarenessMode::Heartbeat);
-        assert!(form.choose(AwarenessMode::Heartbeat).is_none(), "already the file's");
+        assert_eq!(form.mode(), AwarenessMode::Awareness, "no key is the default");
+        assert!(form.choose(AwarenessMode::Awareness).is_none(), "already the file's");
+        let yaml = || std::fs::read_to_string(shelbi_state::projects_dir().unwrap().join("orch-page.yaml")).unwrap();
 
-        let next = form.step(1).expect("a change to save");
-        assert_eq!(form.mode(), AwarenessMode::Awareness, "pending shows at once");
+        let next = form.step(-1).expect("a change to save");
+        assert_eq!(form.mode(), AwarenessMode::Heartbeat, "pending shows at once");
         assert!(!form.editable() && form.status() == &SaveStatus::Saving);
-        assert!(form.choose(AwarenessMode::Heartbeat).is_none(), "one save at a time");
+        assert!(form.choose(AwarenessMode::Awareness).is_none(), "one save at a time");
         form.load(store.workflows());
-        assert_eq!(form.mode(), AwarenessMode::Awareness, "a reload doesn't undo a pending save");
+        assert_eq!(form.mode(), AwarenessMode::Heartbeat, "a reload doesn't undo a pending save");
         form.saved_result(save(store.as_ref(), &next));
         assert_eq!(form.status(), &SaveStatus::Saved);
         assert!(form.status_message().unwrap().starts_with("Saved to "));
-        assert_eq!(form.mode(), AwarenessMode::Awareness);
+        assert_eq!(form.mode(), AwarenessMode::Heartbeat);
+        assert!(yaml().contains("  awareness: heartbeat\n"), "the heartbeat is written: {}", yaml());
         let project = shelbi_state::load_project("orch-page").unwrap();
-        assert_eq!(project.orchestrator.awareness, AwarenessMode::Awareness);
+        assert_eq!(project.orchestrator.awareness, AwarenessMode::Heartbeat);
+        let mut reread = OrchestratorForm::default();
+        reread.load(store.workflows());
+        assert_eq!(reread.mode(), AwarenessMode::Heartbeat, "survives a reload");
 
         // A failed write puts the radio back on the file's.
-        let _ = form.choose(AwarenessMode::Heartbeat).unwrap();
+        let _ = form.choose(AwarenessMode::Awareness).unwrap();
         form.saved_result(Err("changed since it was loaded".into()));
-        assert_eq!(form.mode(), AwarenessMode::Awareness);
+        assert_eq!(form.mode(), AwarenessMode::Heartbeat);
         assert_eq!(form.status_message().as_deref(), Some("changed since it was loaded"));
+
+        // Back on the default, the key goes.
+        let next = form.choose(AwarenessMode::Awareness).unwrap();
+        form.saved_result(save(store.as_ref(), &next));
+        assert_eq!(form.mode(), AwarenessMode::Awareness);
+        assert!(!yaml().contains("awareness"), "the default leaves no key: {}", yaml());
+        assert_eq!(shelbi_state::load_project("orch-page").unwrap().orchestrator.awareness, AwarenessMode::Awareness);
+        drop(home);
+    }
+
+    #[test]
+    fn a_runner_with_no_awareness_delivery_says_it_uses_the_heartbeat() {
+        let lock = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = crate::settings::agents::fixture::Home::new("orch", "orch-grok", lock);
+        let store = store::Disk::store("orch-grok");
+        let mut form = OrchestratorForm::default();
+        assert!(form.runner_delivers_awareness(), "no note before the config reads");
+        form.load(store.workflows());
+        assert!(form.runner_delivers_awareness(), "the fixture's orchestrator is on Claude");
+        assert_eq!(form.description(AwarenessMode::Awareness), mode_description(AwarenessMode::Awareness));
+
+        let path = shelbi_state::projects_dir().unwrap().join("orch-grok.yaml");
+        let yaml = std::fs::read_to_string(&path).unwrap();
+        let grok = yaml.replace("    command: claude\n", "    command: grok\n");
+        assert_ne!(grok, yaml);
+        std::fs::write(&path, grok).unwrap();
+        form.load(store.workflows());
+        assert!(!form.runner_delivers_awareness());
+        assert_eq!(form.mode(), AwarenessMode::Awareness, "the saved value stays shown");
+        assert_eq!(
+            form.description(AwarenessMode::Awareness),
+            format!("{} {RUNNER_USES_HEARTBEAT}", mode_description(AwarenessMode::Awareness))
+        );
+        assert_eq!(form.description(AwarenessMode::Heartbeat), "Checks in on a timer.", "no note on Heartbeat");
+        let project = shelbi_state::load_project("orch-grok").unwrap();
+        assert_eq!(project.orchestrator_awareness(), AwarenessMode::Heartbeat, "and the runtime agrees");
         drop(home);
     }
 

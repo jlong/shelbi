@@ -199,7 +199,7 @@ These CLIs have no awareness plugin and no app-server bridge, so board events
 are never pushed into the session. The orchestrator polls the event feed
 itself, running `shelbi orchestrator events next` before every reply and on
 every heartbeat and acking each batch, which is the `heartbeat` event system.
-Leave `orchestrator.awareness` on `heartbeat` for them. See
+Shelbi runs them on it whatever `orchestrator.awareness` says. See
 [Grok, Antigravity and Pi](/docs/concepts/grok-antigravity-pi) for model
 discovery, effort and permission flags, and what these runners can't do yet.
 
@@ -238,8 +238,8 @@ the user:
 5. **Read config-upgrade findings.** `shelbi config upgrade --needs-judgment
    --format json` lists config drift that needs the orchestrator's judgment.
 
-Steps 3 and 4 belong to the heartbeat event system, the default. On the
-[awareness system](#two-event-systems) the orchestrator starts no watch and runs
+Steps 3 and 4 belong to the heartbeat event system. On the
+[awareness system](#two-event-systems), the default, the orchestrator starts no watch and runs
 no drain of its own; instead it lists the reminders and jobs it left pending
 (`shelbi remind list`, `shelbi job list`) so it knows what their events will
 mean.
@@ -306,13 +306,13 @@ The project setting
 [`orchestrator.awareness`](/docs/configuration/project#event-systems) picks how
 the orchestrator stays informed.
 
-- **Heartbeat** (`heartbeat`, the default, v1). The hub writes a periodic
+- **Heartbeat** (`heartbeat`, v1). The hub writes a periodic
   `heartbeat` line. The orchestrator watches the log with a Monitor on
   `shelbi events tail`, claims and acks pending events itself with
   `shelbi orchestrator events next` before every reply, and on each heartbeat
   runs a bounded sweep: recover missed review markers, catch missed dispatches,
   reconcile in-review CI. A quiet board still costs a wake-up every few minutes.
-- **Awareness** (`awareness`, v2). Events reach the orchestrator on their own:
+- **Awareness** (`awareness`, the default, v2). Events reach the orchestrator on their own:
   Claude through the `shelbi-awareness` plugin (each event arrives as a
   notification, already acknowledged), Codex through its app-server bridge.
   There is no periodic heartbeat. After each issue move the hub writes one board

@@ -836,6 +836,7 @@ fn v1_urgent_steer_rejection_keeps_the_rehydrate_path() {
         },
         true,
     );
+    bridge.project.orchestrator.awareness = AwarenessMode::Heartbeat;
 
     bridge.maybe_deliver_event().unwrap();
     release_tx.send(()).unwrap();

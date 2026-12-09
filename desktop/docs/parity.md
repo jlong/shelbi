@@ -347,11 +347,12 @@ paths on every `cargo test`.
   [`status/tui-agent-editor.md`](status/tui-agent-editor.md).
 - **Settings ▸ Orchestrator** (`awareness-setting`): both clients draw the
   page over one form (`shelbi_app::settings::orchestrator`: the Event
-  delivery radio, "Simple heartbeat system (v1)" and "Awareness system
-  (v2)" with their descriptions, the save status, "Applies when the
-  orchestrator restarts." and Restart orchestrator). A pick saves
+  delivery radio, "Heartbeat" and "Awareness" with their descriptions,
+  Awareness's saying it is the default, the save status, "Takes effect when
+  the orchestrator restarts." and Restart orchestrator). A pick saves
   `orchestrator.awareness:` at once through the project's `WorkflowConfig`
-  (the hash-checked project-YAML write `default_workflow:` takes); Restart
+  (the hash-checked project-YAML write `default_workflow:` takes): Heartbeat
+  as `awareness: heartbeat`, the default, Awareness, as no key. Restart
   orchestrator sends `StateWrite::RestartOrchestrator`, which the project's
   daemon runs as `shelbi reload` replaces the orchestrator (handoff, then a
   fresh session, workers left running). The TUI picks with Enter or ←/→ on
