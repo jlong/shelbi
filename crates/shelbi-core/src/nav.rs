@@ -1,16 +1,27 @@
-//! The sidebar's project nav: which views it lists (Settings ▸ Navigation).
+//! The sidebar's project nav: which views it lists, and in what order
+//! (Settings ▸ Navigation).
 //!
-//! The project YAML's `nav:` key lists the views shown, by their YAML
-//! names:
+//! Two keys in the project YAML hold it, both by the views' YAML names:
 //!
 //! ```yaml
 //! nav: [orchestrator, issues, changelog]
+//! nav_order: [orchestrator, issues, changelog, jobs, docs]
 //! ```
 //!
-//! No `nav:` key is [`NavView::DEFAULTS`]. The nav always draws its views in
-//! the fixed [`NavView::ALL`] order, whatever order the list names them in.
-//! A name this binary doesn't know is skipped, so a file written by a newer
-//! Shelbi still loads. A view left off the nav stays in the command palette.
+//! - `nav:` lists the views shown. No `nav:` key is [`NavView::DEFAULTS`].
+//!   The order it lists them in doesn't matter: `nav_order:` says that.
+//! - `nav_order:` lists every view, shown and hidden, in the order the nav
+//!   draws them, so a hidden view keeps its place and comes back to it when
+//!   it is turned on again. No `nav_order:` key is the fixed
+//!   [`NavView::ALL`] order (what every project had before the nav could be
+//!   reordered, so a file without the key reads as it always did). A view
+//!   the list leaves out (one a newer Shelbi added) goes after the ones it
+//!   names, in the fixed order.
+//!
+//! A name this binary doesn't know is skipped in either list, and a name
+//! listed twice counts once, so a file written by a newer Shelbi still
+//! loads. A view left off the nav stays in the command palette.
+//! [`NavConfig`] reads and orders the two.
 
 /// A view the sidebar's project nav can list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -62,23 +73,116 @@ impl NavView {
         NavView::ALL.into_iter().filter(|v| set.contains(v)).collect()
     }
 
-    /// The views a project YAML's tree lists under `nav:`, in the fixed
-    /// order; `None` when it has no `nav:` key (or a null one), or one that
-    /// isn't a list (the defaults apply).
-    pub fn from_project_tree(tree: &yaml_serde::Value) -> Option<Vec<NavView>> {
-        let list = tree.get("nav")?.as_sequence()?;
-        Some(NavView::ordered(
-            list.iter().filter_map(|v| v.as_str()).filter_map(NavView::parse),
-        ))
+    /// Every view, in the order `order` names them (each once), then the
+    /// ones it leaves out in the fixed order.
+    pub fn complete_order(order: impl IntoIterator<Item = NavView>) -> Vec<NavView> {
+        let mut out: Vec<NavView> = Vec::with_capacity(NavView::ALL.len());
+        for v in order.into_iter().chain(NavView::ALL) {
+            if !out.contains(&v) {
+                out.push(v);
+            }
+        }
+        out
+    }
+}
+
+/// The nav's two project-YAML keys as read (`nav:`, `nav_order:`). See the
+/// module docs for the format.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NavConfig {
+    /// `nav:`: the views shown, in [`NavConfig::order`]. `None`: no key
+    /// (the defaults).
+    shown: Option<Vec<NavView>>,
+    /// `nav_order:`: every view in the nav's order. `None`: no key (the
+    /// fixed order).
+    order: Option<Vec<NavView>>,
+}
+
+/// The known views a YAML list names, each once, in its order; `None` when
+/// `key` is missing, null, or not a list.
+fn list_in(tree: &yaml_serde::Value, key: &str) -> Option<Vec<NavView>> {
+    let list = tree.get(key)?.as_sequence()?;
+    let mut out = Vec::new();
+    for v in list.iter().filter_map(|v| v.as_str()).filter_map(NavView::parse) {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    Some(out)
+}
+
+impl NavConfig {
+    /// A config with these keys (`None`: the key is unset).
+    pub fn new(shown: Option<Vec<NavView>>, order: Option<Vec<NavView>>) -> Self {
+        let order = order.map(NavView::complete_order);
+        let mut config = NavConfig { shown: None, order };
+        config.shown = shown.map(|views| config.in_order(views));
+        config
     }
 
-    /// The views shown for a project whose YAML lists `configured` (`None`:
-    /// no `nav:` key).
-    pub fn shown(configured: Option<&[NavView]>) -> Vec<NavView> {
-        match configured {
-            Some(views) => NavView::ordered(views.iter().copied()),
-            None => NavView::DEFAULTS.to_vec(),
+    /// The nav's keys in a project YAML's tree. A `nav:` or `nav_order:`
+    /// that isn't a list reads as unset.
+    pub fn from_project_tree(tree: &yaml_serde::Value) -> Self {
+        NavConfig::new(list_in(tree, "nav"), list_in(tree, "nav_order"))
+    }
+
+    /// `views` in this nav's order, each once.
+    fn in_order(&self, views: impl IntoIterator<Item = NavView>) -> Vec<NavView> {
+        let set: std::collections::BTreeSet<NavView> = views.into_iter().collect();
+        self.order().into_iter().filter(|v| set.contains(v)).collect()
+    }
+
+    /// Every view, shown and hidden, in the nav's order (the Navigation
+    /// page's rows).
+    pub fn order(&self) -> Vec<NavView> {
+        match &self.order {
+            Some(order) => order.clone(),
+            None => NavView::ALL.to_vec(),
         }
+    }
+
+    /// The views the sidebar lists, in the nav's order: the defaults when
+    /// there's no `nav:` key.
+    pub fn shown(&self) -> Vec<NavView> {
+        match &self.shown {
+            Some(views) => views.clone(),
+            None => self.in_order(NavView::DEFAULTS),
+        }
+    }
+
+    /// The `nav:` key's list (in the nav's order), `None` when unset.
+    pub fn shown_key(&self) -> Option<&[NavView]> {
+        self.shown.as_deref()
+    }
+
+    /// The `nav_order:` key's list (every view), `None` when unset.
+    pub fn order_key(&self) -> Option<&[NavView]> {
+        self.order.as_deref()
+    }
+
+    /// Show `views` (sets `nav:`); the order is kept.
+    pub fn with_shown(&self, views: impl IntoIterator<Item = NavView>) -> Self {
+        NavConfig::new(Some(views.into_iter().collect()), self.order.clone())
+    }
+
+    /// Draw the views in `order` (sets `nav_order:`); which are shown is
+    /// kept.
+    pub fn with_order(&self, order: impl IntoIterator<Item = NavView>) -> Self {
+        NavConfig::new(self.shown.clone(), Some(order.into_iter().collect()))
+    }
+
+    /// Move `view` `by` places in the order (negative: up), clamped to the
+    /// ends; `None` when it doesn't move.
+    pub fn moved(&self, view: NavView, by: isize) -> Option<Self> {
+        let mut order = self.order();
+        let from = order.iter().position(|v| *v == view)?;
+        let to = (from as isize + by).clamp(0, order.len() as isize - 1) as usize;
+        if to == from {
+            return None;
+        }
+        let v = order.remove(from);
+        order.insert(to, v);
+        Some(self.with_order(order))
     }
 }
 
@@ -92,25 +196,75 @@ mod tests {
 
     #[test]
     fn no_key_is_the_defaults() {
-        assert_eq!(NavView::from_project_tree(&tree("name: x\n")), None);
-        assert_eq!(NavView::from_project_tree(&tree("nav:\n")), None);
-        assert_eq!(
-            NavView::shown(None),
-            vec![NavView::Orchestrator, NavView::Issues, NavView::Changelog]
-        );
+        for yaml in ["name: x\n", "nav:\n", "nav: issues\n"] {
+            let nav = NavConfig::from_project_tree(&tree(yaml));
+            assert_eq!(nav, NavConfig::default(), "{yaml}");
+            assert_eq!(nav.shown(), vec![NavView::Orchestrator, NavView::Issues, NavView::Changelog]);
+            assert_eq!(nav.order(), NavView::ALL.to_vec());
+        }
     }
 
     #[test]
-    fn the_list_reads_in_the_fixed_order_and_skips_unknown_names() {
-        let got = NavView::from_project_tree(&tree(
-            "nav: [changelog, jobs, someday, orchestrator, jobs]\n",
-        ));
+    fn without_nav_order_the_list_reads_in_the_fixed_order_and_skips_unknown_names() {
+        let nav = NavConfig::from_project_tree(&tree("nav: [changelog, jobs, someday, orchestrator, jobs]\n"));
         assert_eq!(
-            got,
-            Some(vec![NavView::Orchestrator, NavView::JobsReminders, NavView::Changelog])
+            nav.shown(),
+            vec![NavView::Orchestrator, NavView::JobsReminders, NavView::Changelog]
         );
-        assert_eq!(NavView::from_project_tree(&tree("nav: []\n")), Some(vec![]));
-        assert_eq!(NavView::shown(Some(&[])), Vec::<NavView>::new());
+        assert_eq!(nav.order_key(), None);
+        let none = NavConfig::from_project_tree(&tree("nav: []\n"));
+        assert_eq!(none.shown(), Vec::<NavView>::new());
+        assert_eq!(none.shown_key(), Some(&[][..]));
+    }
+
+    #[test]
+    fn nav_order_orders_shown_and_hidden_views() {
+        let nav = NavConfig::from_project_tree(&tree(
+            "nav: [orchestrator, changelog, issues]\nnav_order: [changelog, docs, someday, orchestrator, changelog, issues]\n",
+        ));
+        // Jobs, left out of `nav_order:`, goes last.
+        assert_eq!(
+            nav.order(),
+            [NavView::Changelog, NavView::Docs, NavView::Orchestrator, NavView::Issues, NavView::JobsReminders]
+        );
+        assert_eq!(nav.shown(), [NavView::Changelog, NavView::Orchestrator, NavView::Issues]);
+        // No `nav:`: the defaults, in the saved order.
+        let defaults = NavConfig::from_project_tree(&tree("nav_order: [changelog, issues]\n"));
+        assert_eq!(defaults.shown(), [NavView::Changelog, NavView::Issues, NavView::Orchestrator]);
+        assert_eq!(defaults.shown_key(), None);
+    }
+
+    #[test]
+    fn a_hidden_view_keeps_its_place() {
+        let nav = NavConfig::default().with_order([
+            NavView::Changelog,
+            NavView::JobsReminders,
+            NavView::Orchestrator,
+            NavView::Issues,
+            NavView::Docs,
+        ]);
+        let shown = nav.with_shown([NavView::Issues, NavView::Changelog]);
+        assert_eq!(shown.shown(), [NavView::Changelog, NavView::Issues]);
+        let jobs = shown.with_shown(shown.shown().into_iter().chain([NavView::JobsReminders]));
+        assert_eq!(jobs.shown(), [NavView::Changelog, NavView::JobsReminders, NavView::Issues]);
+        assert_eq!(jobs.order(), nav.order(), "toggling never reorders");
+    }
+
+    #[test]
+    fn moving_a_view() {
+        let nav = NavConfig::default();
+        let down = nav.moved(NavView::Issues, 1).unwrap();
+        assert_eq!(
+            down.order(),
+            [NavView::Orchestrator, NavView::JobsReminders, NavView::Issues, NavView::Docs, NavView::Changelog]
+        );
+        assert_eq!(down.shown(), [NavView::Orchestrator, NavView::Issues, NavView::Changelog]);
+        assert_eq!(down.shown_key(), None, "a move leaves `nav:` unset");
+        assert!(nav.moved(NavView::Orchestrator, -1).is_none(), "already first");
+        assert!(nav.moved(NavView::Changelog, 3).is_none(), "already last");
+        let first = nav.moved(NavView::Changelog, -10).unwrap();
+        assert_eq!(first.order()[0], NavView::Changelog);
+        assert_eq!(first.shown(), [NavView::Changelog, NavView::Orchestrator, NavView::Issues]);
     }
 
     #[test]

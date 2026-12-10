@@ -6505,3 +6505,57 @@ fn the_navigation_page_toggles_the_sidebars_views(cx: &mut TestAppContext) {
     assert_eq!(s.nav_labels(), ["Orchestrator", "Jobs & Reminders", "Changelog"]);
     assert!(!s.read(|w, _| w.model.nav_shows(&shelbi_app::nav::View::Issues)), "no ⌘I for a hidden view");
 }
+
+#[gpui::test]
+fn the_navigation_page_reorders_by_drag_and_by_keys(cx: &mut TestAppContext) {
+    use NavView::*;
+    let _home = Home::with_project("nav-order", "alpha");
+    let mut s = Settings::open_navigation(cx);
+    let page = s.navigation();
+    let rows = |s: &Settings| s.read(|_, cx| page.read(cx).form().rows());
+    assert_eq!(rows(&s), NavView::ALL);
+    for view in NavView::ALL {
+        let handle: &'static str = Box::leak(format!("{}-handle", view_selector(view)).into_boxed_str());
+        assert!(s.drawn(handle), "{view:?} has a handle");
+    }
+    assert!(s.above("navigation-jobs", "navigation-changelog"));
+
+    // Changelog dragged by its handle onto the top half of Jobs &
+    // Reminders: the line shows above Jobs while it's carried, and the
+    // drop lands it there and saves.
+    let handle = s.center("navigation-changelog-handle");
+    s.mouse_down(handle);
+    s.mouse_move(gpui::point(handle.x, handle.y - px(6.0)), true);
+    let jobs = s.bounds("navigation-jobs").expect("Jobs' row is drawn");
+    let over = gpui::point(jobs.center().x, jobs.top() + px(4.0));
+    s.mouse_move(over, true);
+    assert!(s.drawn("navigation-jobs-drop-line"), "the drop line shows where it lands");
+    s.mouse_up(over);
+    s.saved();
+    assert!(!s.drawn("navigation-jobs-drop-line"), "gone once dropped");
+    assert_eq!(rows(&s), [Orchestrator, Issues, Changelog, JobsReminders, Docs]);
+    assert!(s.above("navigation-changelog", "navigation-jobs"), "drawn in the new order");
+    assert_eq!(s.nav_labels(), ["Orchestrator", "Issues", "Changelog"]);
+    assert_eq!(shelbi_state::workflow_config::project_nav("alpha"), [Orchestrator, Issues, Changelog]);
+
+    // Hidden Documentation, ⌥↑ on its focused handle: up one row, saved;
+    // turned on, it shows in the sidebar where the list has it.
+    let docs = s.read(|_, cx| page.read(cx).handle(Docs).clone());
+    s.update(|_, window, cx| docs.focus(window, cx));
+    s.key("alt-up");
+    s.saved();
+    assert_eq!(rows(&s), [Orchestrator, Issues, Changelog, Docs, JobsReminders]);
+    s.key("alt-up");
+    s.saved();
+    s.key("alt-up");
+    s.saved();
+    assert_eq!(rows(&s), [Orchestrator, Docs, Issues, Changelog, JobsReminders]);
+    s.click("navigation-docs-switch");
+    s.saved();
+    assert_eq!(s.nav_labels(), ["Orchestrator", "Documentation", "Issues", "Changelog"]);
+
+    // A reload (a restart) reads the same order.
+    s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
+    s.saved();
+    assert_eq!(rows(&s), [Orchestrator, Docs, Issues, Changelog, JobsReminders]);
+}

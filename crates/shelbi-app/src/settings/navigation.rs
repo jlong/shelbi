@@ -1,18 +1,23 @@
 //! The Navigation page's shared state (`nav-items-settings`): which views
 //! the sidebar's project nav lists (`nav:` in the project YAML), one toggle
-//! each.
+//! each, and their order (`nav_order:`, [`shelbi_core::NavConfig`]).
 //!
 //! ```text
 //!  Navigation
 //!  Choose which views show in the sidebar. Hidden views stay in the
 //!  command palette.
 //!
-//!  Orchestrator              [■■ on ]
-//!  Issues                    [■■ on ]
-//!  Jobs & Reminders          [ off  ]
-//!  Documentation             [ off  ]
-//!  Changelog                 [■■ on ]
+//!  ═ Orchestrator              [■■ on ]
+//!  ═ Issues                    [■■ on ]
+//!  ═ Changelog                 [■■ on ]
+//!  ═ Jobs & Reminders          [ off  ]
+//!  ═ Documentation             [ off  ]
 //! ```
+//!
+//! The rows are every view, shown or hidden, in the nav's order; a move
+//! ([`NavigationForm::move_to`], a drag on the desktop or a key in either
+//! client) saves at once, as a toggle does, and a hidden view keeps its
+//! place.
 //!
 //! The setting lives in the project YAML beside `orchestrator.awareness:`,
 //! so the page loads and saves it through the project's
@@ -27,16 +32,13 @@
 //! Toolkit-free: the TUI's and the desktop app's Navigation pages both draw
 //! [`NavigationForm`] with the labels here.
 
-use shelbi_core::NavView;
+use shelbi_core::{NavConfig, NavView};
 use shelbi_state::workflow_config::WorkflowConfig;
 
 use crate::settings::store::{self, ConfigStore};
 
 /// The page's line under its title.
 pub const HELP: &str = "Choose which views show in the sidebar. Hidden views stay in the command palette.";
-
-/// The views, in the order the page lists them (the nav's own order).
-pub const VIEWS: [NavView; 5] = NavView::ALL;
 
 /// A view's toggle label.
 pub fn view_label(view: NavView) -> &'static str {
@@ -61,8 +63,8 @@ pub struct NavigationForm {
     /// doesn't read (then nothing can be saved over it).
     config: Option<WorkflowConfig>,
     unreadable: Option<String>,
-    /// The views being written.
-    pending: Option<Vec<NavView>>,
+    /// The nav being written.
+    pending: Option<NavConfig>,
     status: SaveStatus,
 }
 
@@ -117,14 +119,25 @@ impl NavigationForm {
         self.pending.is_some()
     }
 
-    /// The views the toggles show on: the ones being saved, else the
-    /// file's (the defaults with no `nav:` key).
-    pub fn shown(&self) -> Vec<NavView> {
+    /// The nav the page shows: the one being saved, else the file's.
+    fn nav(&self) -> NavConfig {
         match (&self.pending, &self.config) {
             (Some(pending), _) => pending.clone(),
-            (None, Some(config)) => config.nav(),
-            (None, None) => NavView::DEFAULTS.to_vec(),
+            (None, Some(config)) => config.nav_config().clone(),
+            (None, None) => NavConfig::default(),
         }
+    }
+
+    /// The page's rows: every view, in the nav's order (the one being
+    /// saved, else the file's).
+    pub fn rows(&self) -> Vec<NavView> {
+        self.nav().order()
+    }
+
+    /// The views the toggles show on, in the nav's order: the ones being
+    /// saved, else the file's (the defaults with no `nav:` key).
+    pub fn shown(&self) -> Vec<NavView> {
+        self.nav().shown()
     }
 
     /// Whether `view`'s toggle is on.
@@ -151,16 +164,39 @@ impl NavigationForm {
         } else {
             views.retain(|v| *v != view);
         }
-        let views = NavView::ordered(views);
-        let next = self.config.as_ref()?.set_nav(&views);
-        self.pending = Some(views);
+        let nav = self.nav().with_shown(views);
+        self.propose(nav)
+    }
+
+    /// Move `view` `by` rows (negative: up), clamped to the ends: the
+    /// config to save, or `None` when it doesn't move or the form can't
+    /// save.
+    pub fn move_by(&mut self, view: NavView, by: isize) -> Option<WorkflowConfig> {
+        if !self.editable() {
+            return None;
+        }
+        let nav = self.nav().moved(view, by)?;
+        self.propose(nav)
+    }
+
+    /// Move `view` to row `to` (a drop): the config to save, or `None` as
+    /// for [`move_by`](Self::move_by).
+    pub fn move_to(&mut self, view: NavView, to: usize) -> Option<WorkflowConfig> {
+        let from = self.rows().iter().position(|v| *v == view)?;
+        self.move_by(view, to as isize - from as isize)
+    }
+
+    /// Save `nav`: the config to write, the form showing it pending.
+    fn propose(&mut self, nav: NavConfig) -> Option<WorkflowConfig> {
+        let next = self.config.as_ref()?.set_nav_config(nav.clone());
+        self.pending = Some(nav);
         self.status = SaveStatus::Saving;
         Some(next)
     }
 
     /// The save landed: on success the form holds the config as now on
-    /// disk; on failure the toggles go back to the file's and the status
-    /// says why.
+    /// disk; on failure the toggles and the order go back to the file's and
+    /// the status says why.
     pub fn saved_result(&mut self, result: Result<WorkflowConfig, String>) {
         if self.pending.take().is_none() {
             return;
@@ -200,7 +236,7 @@ impl NavigationForm {
     }
 }
 
-/// Write `config` (from [`NavigationForm::toggle`]) through `store` and read
+/// Write `config` (from [`NavigationForm::toggle`] or a move) through `store` and read
 /// it back. Blocking: run it off the UI thread.
 pub fn save(store: &dyn ConfigStore, config: &WorkflowConfig) -> Result<WorkflowConfig, String> {
     store::save_workflows(store, config)
@@ -215,7 +251,7 @@ mod tests {
     #[test]
     fn the_labels_match_the_wireframe() {
         assert_eq!(
-            VIEWS.map(view_label),
+            NavigationForm::default().rows().into_iter().map(view_label).collect::<Vec<_>>(),
             ["Orchestrator", "Issues", "Jobs & Reminders", "Documentation", "Changelog"]
         );
         assert_eq!(
@@ -230,6 +266,7 @@ mod tests {
         assert!(!form.loaded());
         assert_eq!(form.shown(), NavView::DEFAULTS.to_vec());
         assert!(form.toggle(NavView::Docs).is_none());
+        assert!(form.move_by(NavView::Docs, -1).is_none());
         form.load(Err("no project YAML".into()));
         assert_eq!(form.unreadable(), Some("no project YAML"));
         assert!(form.toggle(NavView::Docs).is_none());
@@ -247,7 +284,7 @@ mod tests {
         form.load(store.workflows());
         assert!(form.editable());
         // The defaults: Orchestrator, Issues, Changelog.
-        assert_eq!(VIEWS.map(|v| form.is_on(v)), [true, true, false, false, true]);
+        assert_eq!(NavView::ALL.map(|v| form.is_on(v)), [true, true, false, false, true]);
         assert!(form.set(NavView::Issues, true).is_none(), "already on");
 
         let next = form.toggle(NavView::JobsReminders).expect("a change to save");
@@ -273,12 +310,58 @@ mod tests {
         // A reload (a new visit, a restart) reads the same.
         let mut again = NavigationForm::default();
         again.load(store.workflows());
-        assert_eq!(VIEWS.map(|v| again.is_on(v)), [false, true, true, false, true]);
+        assert_eq!(NavView::ALL.map(|v| again.is_on(v)), [false, true, true, false, true]);
 
         // A failed write puts the toggle back on the file's.
         let _ = form.toggle(NavView::Docs).unwrap();
         form.saved_result(Err("changed since it was loaded".into()));
         assert!(!form.is_on(NavView::Docs));
+        assert_eq!(form.status_message().as_deref(), Some("changed since it was loaded"));
+        drop(home);
+    }
+
+    #[test]
+    fn moving_a_row_saves_the_order_and_a_hidden_view_keeps_its_place() {
+        let lock = crate::test_env::ENV_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let home = crate::settings::agents::fixture::Home::new("nav", "nav-order", lock);
+        let store = store::Disk::store("nav-order");
+        let mut form = NavigationForm::default();
+        form.load(store.workflows());
+        use NavView::*;
+        assert_eq!(form.rows(), NavView::ALL);
+
+        // Changelog dragged above Jobs & Reminders.
+        let next = form.move_to(Changelog, 2).expect("a move to save");
+        assert_eq!(form.rows(), [Orchestrator, Issues, Changelog, JobsReminders, Docs], "pending shows at once");
+        assert!(form.move_by(Docs, -1).is_none(), "one save at a time");
+        form.saved_result(save(store.as_ref(), &next));
+        assert_eq!(form.status(), &SaveStatus::Saved);
+        assert_eq!(shelbi_state::workflow_config::project_nav("nav-order"), [Orchestrator, Issues, Changelog]);
+        assert!(form.move_to(Orchestrator, 0).is_none(), "already there");
+
+        // Hide Issues, move Docs to the top, turn Issues back on: it comes
+        // back second, where it was.
+        let next = form.toggle(Issues).unwrap();
+        form.saved_result(save(store.as_ref(), &next));
+        let next = form.move_by(Docs, -10).unwrap();
+        form.saved_result(save(store.as_ref(), &next));
+        let next = form.toggle(Issues).unwrap();
+        form.saved_result(save(store.as_ref(), &next));
+        assert_eq!(form.rows(), [Docs, Orchestrator, Issues, Changelog, JobsReminders]);
+        assert_eq!(shelbi_state::workflow_config::project_nav("nav-order"), [Orchestrator, Issues, Changelog]);
+
+        // A reload reads the same order.
+        let mut again = NavigationForm::default();
+        again.load(store.workflows());
+        assert_eq!(again.rows(), form.rows());
+
+        // A failed move snaps back to the file's order.
+        let _ = form.move_by(JobsReminders, -4).unwrap();
+        assert_eq!(form.rows()[0], JobsReminders);
+        form.saved_result(Err("changed since it was loaded".into()));
+        assert_eq!(form.rows(), [Docs, Orchestrator, Issues, Changelog, JobsReminders]);
         assert_eq!(form.status_message().as_deref(), Some("changed since it was loaded"));
         drop(home);
     }

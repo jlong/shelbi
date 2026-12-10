@@ -14184,6 +14184,42 @@ mod tests {
             st.settings.navigation().status() == &SaveStatus::Saved && !st.settings.navigation().is_on(NavView::JobsReminders)
         });
         assert_eq!(shelbi_state::workflow_config::project_nav("proj"), NavView::DEFAULTS.to_vec());
+
+        // Down to Changelog, Shift+↑ twice: it moves above Jobs &
+        // Reminders, the focus going with it, and the sidebar follows.
+        press(&mut st, KeyCode::Down);
+        press(&mut st, KeyCode::Down);
+        let shift = |st: &mut ShellState, code| st.handle_event(Event::Key(KeyEvent::new(code, KeyModifiers::SHIFT)));
+        shift(&mut st, KeyCode::Up);
+        settle_agents(&mut st, "the move lands", |st| st.settings.navigation().status() == &SaveStatus::Saved);
+        shift(&mut st, KeyCode::Up);
+        settle_agents(&mut st, "the second move lands", |st| {
+            st.settings.navigation().status() == &SaveStatus::Saved && st.settings.navigation().rows()[2] == NavView::Changelog
+        });
+        assert_eq!(
+            st.settings.navigation().rows(),
+            [NavView::Orchestrator, NavView::Issues, NavView::Changelog, NavView::JobsReminders, NavView::Docs]
+        );
+        assert_eq!(
+            shelbi_state::workflow_config::project_nav("proj"),
+            [NavView::Orchestrator, NavView::Issues, NavView::Changelog]
+        );
+        let labels: Vec<String> = st.sidebar_model.as_ref().unwrap().nav.iter().map(|n| n.label.clone()).collect();
+        assert_eq!(labels, ["Orchestrator", "Issues", "Changelog"]);
+        // The page draws the new order.
+        draw_frame(&mut term, &mut st).unwrap();
+        let text = screen_text(&term);
+        // Row by row: each screen line holds the settings sidebar, then the
+        // page.
+        let at = |label: &str| {
+            text.lines()
+                .position(|l| l.contains(label) && l.contains(" ]"))
+                .unwrap_or_else(|| panic!("{label:?} on the page:\n{text}"))
+        };
+        assert!(at("Changelog") < at("Jobs & Reminders"), "{text}");
+        // Enter on the moved row (the focus followed it) turns Changelog off.
+        press(&mut st, KeyCode::Enter);
+        assert!(!st.settings.navigation().is_on(NavView::Changelog));
     }
 
     // --- Settings ▸ Project (settings-properties-page), through the real event path --

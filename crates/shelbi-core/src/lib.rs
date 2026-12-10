@@ -74,7 +74,7 @@ pub use runner_models::{
 pub use process_group::signal_process_group;
 pub use releases::{ReleasesConfig, TagGlob};
 pub use docs::{DocsConfig, DocsSource, DocsSyncMode};
-pub use nav::NavView;
+pub use nav::{NavConfig, NavView};
 pub use placeholders::{extract_placeholders, substitute_placeholders};
 pub use session_health::{
     classify as classify_session, HealthTransition, RealSessionProbe, SessionHealthTracker,

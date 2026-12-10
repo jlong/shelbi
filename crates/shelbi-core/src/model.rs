@@ -286,8 +286,10 @@ pub const SHARED_PROJECT_FIELDS: &[&str] = &[
     // hasn't renamed yet still routes it to the shared half.
     "wiki",
     // The sidebar's project nav (Settings ▸ Navigation, [`crate::NavView`]).
-    // Read off the YAML tree, not a `Project` field.
+    // Read off the YAML tree, not a `Project` field. `nav_order:` is the
+    // order its views draw in.
     "nav",
+    "nav_order",
 ];
 
 /// YAML keys that belong in the *user-local* half of a split project

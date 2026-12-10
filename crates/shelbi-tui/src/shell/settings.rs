@@ -430,7 +430,7 @@ enum Does {
     /// The Orchestrator page's Restart orchestrator.
     RestartOrchestrator,
     /// One of the Navigation page's toggles (Enter or Space flips it, ←/→
-    /// turn it off and on).
+    /// turn it off and on, Shift+↑/↓ or Alt+↑/↓ move its row).
     NavToggle(NavView),
 }
 
@@ -2005,7 +2005,8 @@ impl SettingsShell {
             return Vec::new();
         }
         if self.navigation.has_config() {
-            navpage::VIEWS
+            self.navigation
+                .rows()
                 .into_iter()
                 .map(|v| PageAction { label: navpage::view_label(v).into(), note: None, does: Does::NavToggle(v) })
                 .collect()
@@ -2335,6 +2336,17 @@ impl SettingsShell {
                 let on = actions.get(self.action).map(|a| &a.does);
                 let sideways = matches!(k.code, KeyCode::Left | KeyCode::Right);
                 let step = if k.code == KeyCode::Left { -1 } else { 1 };
+                let moving = (up || down) && k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT);
+                if let (true, Some(Does::NavToggle(view))) = (moving, on) {
+                    // Shift+↑/↓ move the focused view's row; the focus
+                    // goes with it.
+                    let view = *view;
+                    let next = self.navigation.move_by(view, if down { 1 } else { -1 });
+                    if let Some(i) = self.navigation.rows().iter().position(|v| *v == view) {
+                        self.action = i;
+                    }
+                    return self.save_navigation(next);
+                }
                 if n == 0 && (up || down) {
                     // Nothing to choose: the arrows scroll.
                     self.scroll = if down { self.scroll.saturating_add(1) } else { self.scroll.saturating_sub(1) };
@@ -3636,8 +3648,9 @@ fn navigation_rows(
         ))));
     } else {
         // The label padded to one column, then the toggle.
-        let pad = navpage::VIEWS.iter().map(|v| navpage::view_label(*v).chars().count()).max().unwrap_or(0) + 2;
-        for view in navpage::VIEWS {
+        let views = form.rows();
+        let pad = views.iter().map(|v| navpage::view_label(*v).chars().count()).max().unwrap_or(0) + 2;
+        for view in views {
             let Some(i) = at(&Does::NavToggle(view)) else {
                 continue;
             };
@@ -4302,7 +4315,7 @@ fn hints(region: Region, page: SettingsPage, typing: bool, moves: &str) -> Strin
             format!("{moves} choose · ←→ pick · ⏎ select · r reload · Tab sidebar · Esc back")
         }
         Region::Page if page == SettingsPage::Navigation => {
-            format!("{moves} choose · ⏎ toggle · ←→ off/on · r reload · Tab sidebar · Esc back")
+            format!("{moves} choose · ⏎ toggle · ←→ off/on · ⇧↑↓ move · r reload · Tab sidebar · Esc back")
         }
         // Nothing on the page acts: the arrows scroll it.
         Region::Page => format!("{moves} scroll · Tab sidebar · Esc back"),

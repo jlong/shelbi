@@ -1602,3 +1602,34 @@ fn the_nav_saves_to_the_project_yaml_in_the_fixed_order() {
     assert_eq!(project_nav(PROJECT), Vec::<NavView>::new());
     assert!(!load().set_nav(&[]).is_dirty(), "no change, no write");
 }
+
+#[test]
+fn the_nav_order_saves_beside_the_nav_and_a_toggle_keeps_it() {
+    use shelbi_core::NavView;
+    let home = Home::new();
+    let cfg = load();
+    // A move with no `nav:` key writes only `nav_order:`.
+    let moved = cfg.nav_config().moved(NavView::Changelog, -4).unwrap();
+    save(&cfg.set_nav_config(moved));
+    let yaml = home.project_yaml();
+    assert!(yaml.starts_with("## Project header.\n"), "the comments stay: {yaml}");
+    assert!(yaml.contains("nav_order:") && !yaml.contains("\nnav:"), "{yaml}");
+    let want = vec![NavView::Changelog, NavView::Orchestrator, NavView::Issues];
+    assert_eq!(load().nav(), want);
+    assert_eq!(project_nav(PROJECT), want);
+    crate::load_project(PROJECT).expect("the loader still takes the file");
+
+    // A toggle writes `nav:` and keeps the order: Jobs, turned on, comes
+    // back where `nav_order:` has it.
+    save(&load().set_nav(&[NavView::Changelog, NavView::JobsReminders, NavView::Issues]));
+    assert_eq!(
+        project_nav(PROJECT),
+        [NavView::Changelog, NavView::Issues, NavView::JobsReminders]
+    );
+    let cfg = load();
+    assert_eq!(
+        cfg.nav_config().order(),
+        [NavView::Changelog, NavView::Orchestrator, NavView::Issues, NavView::JobsReminders, NavView::Docs]
+    );
+    assert!(!cfg.set_nav_config(cfg.nav_config().clone()).is_dirty(), "no change, no write");
+}

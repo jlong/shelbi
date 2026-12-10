@@ -57,6 +57,7 @@ pub struct SettingRow {
     label: SharedString,
     description: Option<SharedString>,
     control: Option<AnyElement>,
+    leading: Option<AnyElement>,
     error: Option<SharedString>,
     disabled: bool,
     layout: RowLayout,
@@ -70,6 +71,7 @@ impl SettingRow {
             label,
             description: None,
             control: None,
+            leading: None,
             error: None,
             disabled: false,
             layout,
@@ -88,6 +90,12 @@ impl SettingRow {
     /// The row's control, at its width (`control_w`).
     pub fn control(mut self, control: impl IntoElement) -> Self {
         self.control = Some(control.into_any_element());
+        self
+    }
+
+    /// What sits before the label in an inline row (a reorder handle).
+    pub fn leading(mut self, leading: impl IntoElement) -> Self {
+        self.leading = Some(leading.into_any_element());
         self
     }
 
@@ -190,6 +198,7 @@ impl RenderOnce for SettingRow {
                 .flex_row()
                 .items_center()
                 .gap(px(ROW_CONTROL_GAP))
+                .children(self.leading)
                 .child(text.flex_1().max_w(px(ROW_TEXT_MAX_W)))
                 .children(control.map(|c| c.ml_auto())),
             RowLayout::Stacked => row

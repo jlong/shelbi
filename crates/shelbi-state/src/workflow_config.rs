@@ -95,7 +95,7 @@ use std::sync::Arc;
 use yaml_serde::Value;
 use shelbi_core::{
     default_project_statuses, AwarenessMode, ConfigMode, RunnerKind, default_workflow, validate_workflow_name, GitConfig, Owner,
-    NavView, ProjectStatus, ProjectStatuses, ReviewServe, StatusCategory, TrackerName, Transition, DocsConfig, Workflow,
+    NavConfig, NavView, ProjectStatus, ProjectStatuses, ReviewServe, StatusCategory, TrackerName, Transition, DocsConfig, Workflow,
     WorkflowStatus,
 };
 
@@ -338,10 +338,9 @@ pub struct WorkflowConfig {
     /// The project YAML's `orchestrator.awareness:` (Settings ▸ Orchestrator),
     /// saved through the same project-file write as `default_workflow:`.
     awareness: AwarenessMode,
-    /// The project YAML's `nav:` (Settings ▸ Navigation): the views the
-    /// sidebar's project nav lists, in the fixed order. `None`: no key (the
-    /// defaults).
-    nav: Option<Vec<NavView>>,
+    /// The project YAML's `nav:` and `nav_order:` (Settings ▸ Navigation):
+    /// the views the sidebar's project nav lists, and their order.
+    nav: NavConfig,
     /// The project YAML's own settings (Settings ▸ Project), saved
     /// through the same project-file write.
     properties: Properties,
@@ -390,7 +389,7 @@ struct Disk {
     project_text: String,
     default_workflow: String,
     awareness: AwarenessMode,
-    nav: Option<Vec<NavView>>,
+    nav: NavConfig,
     properties: Properties,
     docs: Option<DocsConfig>,
     /// Why the file's `docs:` block doesn't parse, if it doesn't.
@@ -506,7 +505,7 @@ impl WorkflowConfig {
 
         let awareness = awareness_in(&project_text);
         let shared_tree = yaml_edit::parse(&project_text).unwrap_or(Value::Null);
-        let nav = NavView::from_project_tree(&shared_tree);
+        let nav = NavConfig::from_project_tree(&shared_tree);
         let properties = project_properties::read(&shared_tree);
         let (docs, docs_unreadable) = docs_in(&shared_tree);
         let issue_tracker = project_properties::issue_tracker(&shared_tree);
@@ -616,10 +615,16 @@ impl WorkflowConfig {
         self.orchestrator_runner().delivers_awareness()
     }
 
-    /// The views the sidebar's project nav lists (`nav:`), in the fixed
-    /// order: the defaults when the project YAML has no `nav:` key.
+    /// The views the sidebar's project nav lists (`nav:`), in its order
+    /// (`nav_order:`): the defaults when the project YAML has no `nav:` key.
     pub fn nav(&self) -> Vec<NavView> {
-        NavView::shown(self.nav.as_deref())
+        self.nav.shown()
+    }
+
+    /// The sidebar's project nav as the project YAML has it: which views it
+    /// shows and the order of all of them.
+    pub fn nav_config(&self) -> &NavConfig {
+        &self.nav
     }
 
     /// The project YAML's own settings (Settings ▸ Project), as edited.
@@ -978,10 +983,16 @@ impl WorkflowConfig {
     }
 
     /// Show `views` in the sidebar's project nav. Saved as `nav:` in the
-    /// project YAML, in the fixed order.
+    /// project YAML, in the nav's order (which this keeps).
     pub fn set_nav(&self, views: &[NavView]) -> Self {
+        self.set_nav_config(self.nav.with_shown(views.iter().copied()))
+    }
+
+    /// Set the sidebar's project nav, its order included (`nav:` and
+    /// `nav_order:`).
+    pub fn set_nav_config(&self, nav: NavConfig) -> Self {
         let mut next = self.clone();
-        next.nav = Some(NavView::ordered(views.iter().copied()));
+        next.nav = nav;
         next
     }
 
@@ -1401,13 +1412,24 @@ impl WorkflowConfig {
                 }
             }
             if nav_changed {
-                match &self.nav {
-                    Some(views) => {
-                        let list = views.iter().map(|v| Value::from(v.as_str())).collect();
-                        map.insert("nav".into(), Value::Sequence(list));
+                // Each key is written only when it changes, so a toggle
+                // never adds `nav_order:` and a move never adds `nav:`.
+                let keys = [
+                    ("nav", self.nav.shown_key(), disk.nav.shown_key()),
+                    ("nav_order", self.nav.order_key(), disk.nav.order_key()),
+                ];
+                for (key, views, was) in keys {
+                    if views == was {
+                        continue;
                     }
-                    None => {
-                        map.remove("nav");
+                    match views {
+                        Some(views) => {
+                            let list = views.iter().map(|v| Value::from(v.as_str())).collect();
+                            map.insert(key.into(), Value::Sequence(list));
+                        }
+                        None => {
+                            map.remove(key);
+                        }
                     }
                 }
             }
@@ -1703,7 +1725,7 @@ pub(crate) fn workflow_files(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
 }
 
 /// The views `project`'s sidebar nav lists (its project YAML's `nav:`, in
-/// the fixed order): the defaults when the key is unset, or when the file
+/// its `nav_order:`): the defaults when the key is unset, or when the file
 /// doesn't read (the nav still draws then). Reads the file each call, so a
 /// Settings ▸ Navigation save shows on the next sidebar refresh.
 pub fn project_nav(project: &str) -> Vec<NavView> {
@@ -1711,8 +1733,9 @@ pub fn project_nav(project: &str) -> Vec<NavView> {
         .ok()
         .and_then(|path| fs::read_to_string(path).ok())
         .and_then(|text| yaml_edit::parse(&text).ok())
-        .and_then(|tree| NavView::from_project_tree(&tree));
-    NavView::shown(configured.as_deref())
+        .map(|tree| NavConfig::from_project_tree(&tree))
+        .unwrap_or_default();
+    configured.shown()
 }
 
 /// The project YAML that holds `default_workflow:`: the global
