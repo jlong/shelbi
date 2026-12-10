@@ -2788,11 +2788,21 @@ impl ShellState {
     /// A changelog read that landed since the last tick, if the changelog
     /// changed (`None` when it didn't, or nothing landed). Like
     /// [`Self::latest_snapshot`], only ever the current project's.
+    ///
+    /// Each queued read is looked at, not just the newest: a read that found
+    /// the changelog changed can be followed, before this tick, by one that
+    /// found it unchanged since (two requests in a row, as starting the
+    /// workers and the first tick make). Taking only the newest would drop
+    /// the change, and the page would wait on it until the next one.
     fn latest_changelog(&self) -> Option<shelbi_app::changelog::ChangelogData> {
-        self.workers
-            .as_ref()
-            .and_then(|w| w.changelog_refresher.latest())
-            .flatten()
+        let w = self.workers.as_ref()?;
+        let mut newest = None;
+        while let Some(read) = w.changelog_refresher.recv_timeout(Duration::ZERO) {
+            if read.is_some() {
+                newest = read;
+            }
+        }
+        newest
     }
 
     fn switch_project(&mut self, project: &str) {
@@ -15926,7 +15936,11 @@ workspaces:
                 }),
                 activity_refresher: refresh::spawn(|_g| ActivityData::tagged_for_test("x")),
                 closed_refresher: refresh::spawn(|_g| None),
-                changelog_refresher: refresh::spawn(move |_g| reads.lock().unwrap().pop()),
+                // Inline: each request reads before it returns, so the test
+                // sets up exactly the queue it means to (no thread to wait on).
+                changelog_refresher: shelbi_app::refresh::inline_worker(move |_g| {
+                    reads.lock().unwrap().pop()
+                }),
                 change_rx,
                 connected: Arc::new(AtomicBool::new(true)),
                 layout_rx,
@@ -15938,19 +15952,15 @@ workspaces:
         st.make_workers = factory;
         st.start_project_workers();
         assert!(st.changelog.model().is_loading());
+        // A second read before the tick folds anything in: it finds the
+        // changelog unchanged, and must not hide the first read's change.
         st.request_refresh();
-        assert!(
-            wait_until(Duration::from_secs(5), || {
-                st.poll_changelog();
-                !st.changelog.model().is_loading()
-            }),
-            "the first read lands"
-        );
+        st.poll_changelog();
+        assert!(!st.changelog.model().is_loading(), "the first read lands");
         assert_eq!(st.changelog.model().total(), 4);
         // Unchanged since: the next reads hand over nothing, and the page
         // keeps what it has.
         st.request_refresh();
-        std::thread::sleep(Duration::from_millis(50));
         st.poll_changelog();
         assert_eq!(st.changelog.model().total(), 4);
     }
