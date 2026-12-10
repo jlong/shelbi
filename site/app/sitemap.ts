@@ -10,6 +10,7 @@ import { SITE_URL } from "@/lib/llms"
 export default function sitemap(): MetadataRoute.Sitemap {
   const paths = [
     "/",
+    "/install",
     "/docs",
     ...sortedDocs.map((doc) => doc.url),
     "/vs",

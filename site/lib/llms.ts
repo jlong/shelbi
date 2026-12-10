@@ -1,6 +1,9 @@
 import { DESKTOP_INSTALL_COMMAND, INSTALL_COMMAND } from "@/components/InstallCommand"
+import { CLIENTS, type ClientKind } from "@/lib/client-preference"
 import { visibleComparisons, type Comparison } from "@/lib/comparisons"
 import { getSections, humanizeSection, sortedDocs, type Doc } from "@/lib/docs"
+import { INSTALL_METHODS, type InstallMethod } from "@/lib/install-methods"
+import { OPERATING_SYSTEMS } from "@/lib/os-preference"
 
 // Canonical origin for absolute links in the agent-facing artifacts. Kept in
 // step with the `SITE_URL` in `app/layout.tsx`; both point at production.
@@ -295,13 +298,42 @@ function describeSize(text: string): string {
 // /llms.txt
 // ---------------------------------------------------------------------------
 
-const UBUNTU_INSTALL = `sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://apt.shelbi.dev/shelbi-archive-keyring.gpg \\
-  | sudo tee /etc/apt/keyrings/shelbi-archive-keyring.gpg >/dev/null
-echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/shelbi-archive-keyring.gpg] https://apt.shelbi.dev stable main" \\
-  | sudo tee /etc/apt/sources.list.d/shelbi.list >/dev/null
-sudo apt update
-sudo apt install shelbi`
+/** The page that shows the install commands for one system and client. */
+export const INSTALL_PAGE_URL = `${SITE_URL}/install`
+
+/** One install method as markdown: its code blocks, then its note. */
+function renderInstallMethod(method: InstallMethod): string {
+  const blocks = method.blocks.map((block) => {
+    const download = block.download ? ` (or download: ${block.download.href})` : ""
+    const lead = block.label ? `${block.label}${download}:\n\n` : ""
+    return `${lead}\`\`\`bash\n${block.code}\n\`\`\``
+  })
+  return [...blocks, method.note].join("\n\n")
+}
+
+/**
+ * The commands `/install` shows, one per system and client, read from the same
+ * `lib/install-methods.ts` the page renders so the two can't drift. Systems
+ * that share a method (Arch and Omarchy, while both build from source) are
+ * printed once under a joint heading.
+ */
+function renderInstallCommands(): string {
+  const groups: { labels: string[]; methods: Record<ClientKind, InstallMethod> }[] = []
+  for (const { value, label } of OPERATING_SYSTEMS) {
+    const methods = INSTALL_METHODS[value]
+    const same = groups.find((g) => g.methods === methods)
+    if (same) same.labels.push(label)
+    else groups.push({ labels: [label], methods })
+  }
+  return groups
+    .flatMap(({ labels, methods }) =>
+      CLIENTS.map(
+        ({ value, label }) =>
+          `**${labels.join(" and ")}, ${label}:**\n\n${renderInstallMethod(methods[value])}`,
+      ),
+    )
+    .join("\n\n")
+}
 
 /**
  * The free-form overview between the blockquote and the link lists: the facts
@@ -315,32 +347,18 @@ function renderOverview(fullSize: string): string {
 ### At a glance
 
 - **Clients:** a terminal UI (run \`shelbi\`) and a native desktop app (\`Shelbi.app\`). Same projects, sessions and commands in both.
-- **Platforms:** macOS (Apple silicon and Intel) and Ubuntu amd64 have prebuilt packages. The desktop app is packaged for macOS 15 or later on Apple silicon. GitHub Releases also carry Linux x86_64 archives of the CLI and the desktop app. Elsewhere, build from source (needs Rust).
+- **Platforms:** macOS (Apple silicon and Intel) and Ubuntu amd64 have prebuilt packages. The desktop app is packaged for macOS 15 or later on Apple silicon. GitHub Releases also carry Linux x86_64 archives of the CLI and the desktop app. Arch, Omarchy and everything else build from source (needs Rust).
 - **Coding agent CLIs it runs:** Claude Code (\`claude\`), Codex (\`codex\`), OpenCode 2.3 or later (\`opencode\`), Grok (\`grok\`), Antigravity (\`agy\`) and Pi (\`pi\`). Install and sign in to at least one.
 - **Requirements:** \`git\`, \`gh\` and at least one agent CLI (plus \`brew\` on macOS); Shelbi checks for them on every start. A remote machine needs \`ssh\` access without a password prompt, plus \`git\`, the agent CLI and a compatible \`shelbi\` binary (\`shelbi machine setup\` installs one).
 - **License and source:** MIT, ${REPO_URL}. Issues: ${REPO_URL}/issues.
 
 ### Install
 
-macOS, terminal UI (installs and starts Shelbi):
+Pick a system (macOS, Ubuntu / Debian, Arch, Omarchy) and a client (TUI or desktop app) at ${INSTALL_PAGE_URL}. It shows exactly the commands below.
 
-\`\`\`bash
-${INSTALL_COMMAND} && shelbi
-\`\`\`
+${renderInstallCommands()}
 
-macOS desktop app (the cask depends on the CLI formula, so name both), then open Shelbi from Applications:
-
-\`\`\`bash
-${DESKTOP_INSTALL_COMMAND}
-\`\`\`
-
-Ubuntu (amd64), from the signed APT repository:
-
-\`\`\`bash
-${UBUNTU_INSTALL}
-\`\`\`
-
-From source (any platform with a Rust toolchain; for contributors and unreleased builds):
+Any other platform with a Rust toolchain builds from source:
 
 \`\`\`bash
 curl -fsSL ${SITE_URL}/install.sh | sh
@@ -402,16 +420,19 @@ export function renderLlmsTxt(): string {
   const linked = new Set<Doc>()
   const out: string[] = [`# Shelbi`, `> ${SITE_TAGLINE}`, renderOverview(fullSize)]
 
-  const addSection = (heading: string, intro: string, docs: Doc[]) => {
+  const addSection = (heading: string, intro: string, docs: Doc[], lead: string[] = []) => {
     if (docs.length === 0) return
     docs.forEach((doc) => linked.add(doc))
-    out.push(`## ${heading}\n\n${intro}\n\n${docs.map(docLink).join("\n")}`)
+    out.push(`## ${heading}\n\n${intro}\n\n${[...lead, ...docs.map(docLink)].join("\n")}`)
   }
 
   addSection(
     "Getting started",
     "Install Shelbi, set up a project, run a first issue, then scale to a pool of workspaces.",
     guides.filter(isGettingStarted),
+    [
+      `- [Install Shelbi](${INSTALL_PAGE_URL}): pick a system and a client (TUI or desktop app) and copy its commands. The install guide below has verification and troubleshooting.`,
+    ],
   )
   addSection(
     "Guides",
