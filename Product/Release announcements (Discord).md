@@ -1,6 +1,6 @@
 # Release announcements (Discord)
 
-How we write the Discord post that announces a Shelbi release. Use it every time a release ships, so the announcements read the same way. The 0.17.0 post at the end is the reference example: it went through the user's own edits and reflects what they want.
+**Keep it punchy.** How we write the Discord post that announces a Shelbi release. Use it every time a release ships, so the announcements read the same way. The 0.17.0 post at the end is the reference example: it went through the user's own edits and reflects what they want.
 
 ## When to write it
 
@@ -39,7 +39,7 @@ Ubuntu:
 
 ## Style rules
 
-- **Punchy above all.** This is the rule that matters most. One short bold lead plus at most one short sentence, about 15 words per bullet. Name the payoff, not the mechanism. If a word can go, cut it. Draft, then cut again before handing it over: the user's verdict on a long first draft was "keep it punchy".
+- **Keep it punchy.** This is the rule that matters most. One short bold lead plus at most one short sentence, about 15 words per bullet. Name the payoff, not the mechanism. If a word can go, cut it. Draft, then cut again before handing it over: the user's verdict on a long first draft was "keep it punchy".
 - **Discord shortcodes for emoji** (`:tada:`, `:art:`, `:zap:`), not Unicode characters. The user switched 🎉 to `:tada:`.
 - **One emoji per highlight**, at the start of the bullet, chosen to fit it. Previous picks: :art: themes, :repeat: switching, :robot: new agents/harnesses, :compass: navigation, :zap: speed or events, :pencil: editor, :sparkles: polish, :lock: security, :bug: fixes, :desktop: desktop app, :computer: TUI.
 - Cut qualifiers, internal names, counts of things nobody cares about, and how it works. Say what the user gets.
