@@ -9,9 +9,9 @@
 //!
 //!  ═ Orchestrator              [■■ on ]
 //!  ═ Issues                    [■■ on ]
-//!  ═ Changelog                 [■■ on ]
 //!  ═ Jobs & Reminders          [ off  ]
-//!  ═ Documentation             [ off  ]
+//!  ═ Documentation             [■■ on ]
+//!  ═ Changelog                 [■■ on ]
 //! ```
 //!
 //! The rows are every view, shown or hidden, in the nav's order; a move
@@ -283,8 +283,8 @@ mod tests {
         let mut form = NavigationForm::default();
         form.load(store.workflows());
         assert!(form.editable());
-        // The defaults: Orchestrator, Issues, Changelog.
-        assert_eq!(NavView::ALL.map(|v| form.is_on(v)), [true, true, false, false, true]);
+        // The defaults: Orchestrator, Issues, Documentation, Changelog.
+        assert_eq!(NavView::ALL.map(|v| form.is_on(v)), [true, true, false, true, true]);
         assert!(form.set(NavView::Issues, true).is_none(), "already on");
 
         let next = form.toggle(NavView::JobsReminders).expect("a change to save");
@@ -295,7 +295,7 @@ mod tests {
         assert!(form.status_message().unwrap().starts_with("Saved to "));
         assert_eq!(
             shelbi_state::workflow_config::project_nav("nav-page"),
-            [NavView::Orchestrator, NavView::Issues, NavView::JobsReminders, NavView::Changelog],
+            [NavView::Orchestrator, NavView::Issues, NavView::JobsReminders, NavView::Docs, NavView::Changelog],
             "the sidebar reads it in the fixed order"
         );
 
@@ -304,18 +304,19 @@ mod tests {
         form.saved_result(save(store.as_ref(), &next));
         assert_eq!(
             shelbi_state::workflow_config::project_nav("nav-page"),
-            [NavView::Issues, NavView::JobsReminders, NavView::Changelog]
+            [NavView::Issues, NavView::JobsReminders, NavView::Docs, NavView::Changelog]
         );
 
         // A reload (a new visit, a restart) reads the same.
         let mut again = NavigationForm::default();
         again.load(store.workflows());
-        assert_eq!(NavView::ALL.map(|v| again.is_on(v)), [false, true, true, false, true]);
+        assert_eq!(NavView::ALL.map(|v| again.is_on(v)), [false, true, true, true, true]);
 
         // A failed write puts the toggle back on the file's.
         let _ = form.toggle(NavView::Docs).unwrap();
+        assert!(!form.is_on(NavView::Docs), "pending: off");
         form.saved_result(Err("changed since it was loaded".into()));
-        assert!(!form.is_on(NavView::Docs));
+        assert!(form.is_on(NavView::Docs));
         assert_eq!(form.status_message().as_deref(), Some("changed since it was loaded"));
         drop(home);
     }
@@ -338,11 +339,11 @@ mod tests {
         assert!(form.move_by(Docs, -1).is_none(), "one save at a time");
         form.saved_result(save(store.as_ref(), &next));
         assert_eq!(form.status(), &SaveStatus::Saved);
-        assert_eq!(shelbi_state::workflow_config::project_nav("nav-order"), [Orchestrator, Issues, Changelog]);
+        assert_eq!(shelbi_state::workflow_config::project_nav("nav-order"), [Orchestrator, Issues, Changelog, Docs]);
         assert!(form.move_to(Orchestrator, 0).is_none(), "already there");
 
         // Hide Issues, move Docs to the top, turn Issues back on: it comes
-        // back second, where it was.
+        // back after Orchestrator, where it was.
         let next = form.toggle(Issues).unwrap();
         form.saved_result(save(store.as_ref(), &next));
         let next = form.move_by(Docs, -10).unwrap();
@@ -350,7 +351,7 @@ mod tests {
         let next = form.toggle(Issues).unwrap();
         form.saved_result(save(store.as_ref(), &next));
         assert_eq!(form.rows(), [Docs, Orchestrator, Issues, Changelog, JobsReminders]);
-        assert_eq!(shelbi_state::workflow_config::project_nav("nav-order"), [Orchestrator, Issues, Changelog]);
+        assert_eq!(shelbi_state::workflow_config::project_nav("nav-order"), [Docs, Orchestrator, Issues, Changelog]);
 
         // A reload reads the same order.
         let mut again = NavigationForm::default();
