@@ -14,10 +14,10 @@ export function InstallCloser() {
             <InstallCommand />
           </div>
           <Link
-            href="/docs/guides/getting-started/install#install-from-source-for-development"
+            href="/install"
             className="inline-flex items-center gap-1 self-start font-mono text-sm text-gray-7 transition-colors hover:text-fg"
           >
-            <span>Build from source</span>
+            <span>Linux and other ways to install</span>
             <ArrowRightIcon className="h-2 w-2" />
           </Link>
         </div>
