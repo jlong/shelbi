@@ -43,6 +43,7 @@ export async function generateMetadata({
   return {
     title: `Shelbi vs ${comparison.competitor} — Shelbi`,
     description: comparison.summary,
+    alternates: { types: { "text/markdown": `${comparison.url}.md` } },
     openGraph: { images: [ogImage] },
     twitter: { card: "summary_large_image", images: [ogImage] },
   }

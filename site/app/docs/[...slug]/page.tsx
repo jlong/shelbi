@@ -50,6 +50,9 @@ export async function generateMetadata({
   return {
     title: `${doc.title} — Shelbi`,
     description: doc.summary,
+    // `<link rel="alternate" type="text/markdown">` → the page's `.md` twin,
+    // so an agent that lands on the HTML can find the clean markdown.
+    alternates: { types: { "text/markdown": `${doc.url}.md` } },
     openGraph: { images: [ogImage] },
     twitter: { card: "summary_large_image", images: [ogImage] },
   }
