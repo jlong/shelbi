@@ -67,12 +67,14 @@ jobs:
       # Each attempt runs under a hard `timeout`: a wedged test (a detached
       # session that never detaches, a shell capture that never returns) must
       # fail the step fast, never hang the runner for the job's full length.
+      # The step's shell runs with `-e`, so the exit code is caught with `||`
+      # (a bare failing command would end the step before the retry).
       - name: Test
         run: |
           for attempt in 1 2; do
             echo "::group::cargo test --workspace (attempt $attempt)"
-            timeout --signal=KILL 600 cargo test --workspace
-            rc=$?
+            rc=0
+            timeout --signal=KILL 600 cargo test --workspace || rc=$?
             echo "::endgroup::"
             if [ "$rc" = 0 ]; then
               exit 0
