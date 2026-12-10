@@ -23,7 +23,9 @@ export function Hero() {
         </h2>
 
         <p className="-my-2.5 font-mono text-xs uppercase tracking-[0.25em] text-accent sm:text-sm">
-          open source · one binary · multi-machine
+          <span className="whitespace-nowrap">open source ·</span>{" "}
+          <span className="whitespace-nowrap">terminal multiplexer ·</span>{" "}
+          <span className="whitespace-nowrap">agent orchestrator</span>
         </p>
 
         <div className="mt-2 flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:gap-3">
