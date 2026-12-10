@@ -9,6 +9,126 @@ on `main`, newest first. This page is hand-curated: it tracks capabilities, not
 every commit, so small copy edits and cosmetic tweaks are folded away. Entries
 are prose with `code` and links where they earn their place.
 
+### December 10, 2026
+
+**v0.17.0. Switch any session's provider and model, Grok, Antigravity and Pi, a theme per mode, and a sidebar nav you choose.**
+
+**Switch provider and model from the app.** Every agent session, the
+Orchestrator, a workspace's Developer or gate agent and a review slot's Review
+agent, has a provider chip in both clients. It opens a Switch panel: pick a
+harness and a model, and choose whether it applies to **This session** or to
+the agent's default. Shelbi has the agent write a handoff, waits for a busy
+worker's turn to end, and relaunches it on the same issue and branch with the
+handoff in its prompt. A runner that won't start rolls the settings back and
+relaunches on the previous one. A "This session" choice ends with the session,
+even when its issue comes back from review onto the same workspace. The
+palette's **Switch Provider**, Alt+S and the desktop's **View ▸ Switch
+Provider…** open the panel for the session on screen. In the desktop app the
+chip sits on a solid fill over terminal text, and in a window with several
+project tabs the switch follows the selected tab
+([#2629](https://github.com/jlong/shelbi/pull/2629),
+[#2646](https://github.com/jlong/shelbi/pull/2646),
+[#2651](https://github.com/jlong/shelbi/pull/2651),
+[#2654](https://github.com/jlong/shelbi/pull/2654),
+[#2653](https://github.com/jlong/shelbi/pull/2653),
+[#2642](https://github.com/jlong/shelbi/pull/2642)).
+
+**Grok, Antigravity and Pi.** Three more harnesses join Claude Code, Codex
+and OpenCode. Shelbi reads each CLI's live model catalog, maps model, effort,
+permission mode and resume to its flags, and offers all three in onboarding,
+the model pickers, the agent editor and `shelbi init --runner`. Agents that
+must not edit files are held to it on all three. See
+[Grok, Antigravity and Pi](/docs/concepts/grok-antigravity-pi)
+([#2616](https://github.com/jlong/shelbi/pull/2616),
+[#2632](https://github.com/jlong/shelbi/pull/2632),
+[#2633](https://github.com/jlong/shelbi/pull/2633)).
+
+**A theme per mode.** The TUI and the desktop app each keep a mode (Light,
+Dark, Auto, or Omarchy where Omarchy runs) and one theme for each of light and
+dark, so switching modes swaps themes. Both clients pick from the same
+catalog: Roadster and 22 palettes adapted from Omarchy. A new Settings ▸
+Appearance page holds the mode switcher, a gallery for each mode's theme
+(every preview now shows the theme's sidebar), and the App icon picker. In
+the desktop app, the Contrast, Window transparency and Background blur
+sliders move there from General. The old per-client `theme:` key is still
+read until you pick a theme. See [Themes](/docs/configuration/themes)
+([#2676](https://github.com/jlong/shelbi/pull/2676),
+[#2669](https://github.com/jlong/shelbi/pull/2669),
+[#2679](https://github.com/jlong/shelbi/pull/2679),
+[#2691](https://github.com/jlong/shelbi/pull/2691)).
+
+**A sidebar nav you choose.** Settings ▸ Navigation, right under Project,
+has a switch for each of the project's nav views: Orchestrator, Issues, Jobs
+& Reminders, Documentation and Changelog. Turning one off takes it out of the
+sidebar only; it stays in the command palette. Drag a row by its handle (or
+move it with ⌥↑/⌥↓, Shift+↑/↓ in the TUI) to reorder the sidebar.
+Documentation is now on by default, so a project with no setting shows
+Orchestrator, Issues, Documentation and Changelog
+([#2681](https://github.com/jlong/shelbi/pull/2681),
+[#2695](https://github.com/jlong/shelbi/pull/2695),
+[#2703](https://github.com/jlong/shelbi/pull/2703),
+[#2706](https://github.com/jlong/shelbi/pull/2706)).
+
+**Awareness by default.** [Awareness](/docs/concepts/orchestrator#two-event-systems)
+is now the default event delivery, for new projects and for any project that
+never chose. Grok, Antigravity, Pi and custom runners keep the heartbeat, and
+Settings says so. A Codex orchestrator gets quieter: its batches carry only
+what it acts on, arrive as context rather than as user messages (Codex
+0.174.0 and later), and non-urgent ones wait while a turn you started
+runs instead of breaking into it. Switching away from Codex never strands on its event
+queue, and an issue someone files straight into the tracker's backlog now
+reaches the orchestrator
+([#2702](https://github.com/jlong/shelbi/pull/2702),
+[#2628](https://github.com/jlong/shelbi/pull/2628),
+[#2634](https://github.com/jlong/shelbi/pull/2634),
+[#2652](https://github.com/jlong/shelbi/pull/2652),
+[#2626](https://github.com/jlong/shelbi/pull/2626),
+[#2610](https://github.com/jlong/shelbi/pull/2610)).
+
+**The docs editor.** The desktop Docs editor draws a document's images in
+place, capped to the column, and shows an image's source only while the
+caret is on its row. Headings have six distinct levels, and the toolbar's
+Heading button is a menu of them. ContextStore's typed triggers and shortcuts
+work as they do there: `## ` makes a heading even at the start of an existing
+one, `[ ] ` a task, `|3x4| ` a table, ```` ```lang ```` a code block, and ⌘Z
+takes back only the conversion. ⌘F finds within the document
+([#2674](https://github.com/jlong/shelbi/pull/2674),
+[#2658](https://github.com/jlong/shelbi/pull/2658),
+[#2670](https://github.com/jlong/shelbi/pull/2670)).
+
+**Around the apps.** Every switch in the desktop app slides its knob and
+crossfades its track, and Reduce Motion makes it instant.
+`scripts/install/desktop.sh` builds and installs the desktop app, as
+`~/Applications/Shelbi.app` on macOS or as `shelbi-desktop` with its icons
+and launcher entry on Linux. A workspace stopped at Claude Code's weekly
+limit shows a raised hand with the time it resets, and a long label like that
+gives way to the workspace's name. The TUI's Changelog gets the desktop's
+timeline minimap and version headers, and a workspace's terminals in the
+desktop app now sit on the same surface as the orchestrator's
+([#2697](https://github.com/jlong/shelbi/pull/2697),
+[#2705](https://github.com/jlong/shelbi/pull/2705),
+[#2619](https://github.com/jlong/shelbi/pull/2619),
+[#2627](https://github.com/jlong/shelbi/pull/2627),
+[#2666](https://github.com/jlong/shelbi/pull/2666),
+[#2689](https://github.com/jlong/shelbi/pull/2689)).
+
+**Steadier underneath.** OpenCode lists every model its plugins provide,
+keeps a custom model selected while you type it, and launches on the
+configured model and effort rather than the last one used. A worker's
+`shelbi job run` files under its own project even when the daemon was started
+from another project's pane. `shelbi zen status` counts in-flight issues from
+the board index, not a stale snapshot. The shipped orchestrator instructions
+forbid moving issues to done and promoting backlog only with Zen off, so a
+Zen orchestrator's `shelbi issue start` is no longer refused, and existing
+projects with the old wording heal on their next start. A review reject that lands after a tab
+change goes to its own project
+([#2612](https://github.com/jlong/shelbi/pull/2612),
+[#2618](https://github.com/jlong/shelbi/pull/2618),
+[#2644](https://github.com/jlong/shelbi/pull/2644),
+[#2638](https://github.com/jlong/shelbi/pull/2638),
+[#2673](https://github.com/jlong/shelbi/pull/2673),
+[#2645](https://github.com/jlong/shelbi/pull/2645)).
+
 ### December 6, 2026
 
 **v0.16.0. Documentation for every project, the Changelog as a timeline, local issues on a tracked project, and a redesigned Settings.**
