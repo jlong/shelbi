@@ -140,6 +140,13 @@ export function Footer() {
               MIT License
             </Link>
             <span className="px-2 text-gray-5">&middot;</span>
+            <Link
+              href="/llms.txt"
+              className="transition-colors hover:text-fg"
+            >
+              llms.txt
+            </Link>
+            <span className="px-2 text-gray-5">&middot;</span>
             Sponsored by{" "}
             <Link
               href="https://32pixels.co"

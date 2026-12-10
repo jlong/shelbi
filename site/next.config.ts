@@ -22,6 +22,17 @@ const nextConfig: NextConfig = {
         source: "/docs/:slug(.*).md",
         destination: "/docs-md/:slug",
       },
+      // The same for comparison pages: `/vs/<slug>.md`.
+      {
+        source: "/vs/:slug([^/]+).md",
+        destination: "/vs-md/:slug",
+      },
+      // Per-section full-text bundles for agents, e.g.
+      // `/docs/cli/llms-full.txt` (see `app/docs-full/[section]`).
+      {
+        source: "/docs/:section/llms-full.txt",
+        destination: "/docs-full/:section",
+      },
     ];
   },
   async redirects() {
