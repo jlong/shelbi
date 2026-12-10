@@ -7,6 +7,12 @@
    attribute value; neither client is "no attribute". */
 @custom-variant client-desktop (&:where([data-client="desktop"], [data-client="desktop"] *));
 @custom-variant client-tui (&:where([data-client="tui"], [data-client="tui"] *));
+/* The install page's system choice (lib/os-preference.ts), the same way:
+   `<html data-os="macos">` server-rendered, rewritten before paint. */
+@custom-variant os-macos (&:where([data-os="macos"], [data-os="macos"] *));
+@custom-variant os-debian (&:where([data-os="debian"], [data-os="debian"] *));
+@custom-variant os-arch (&:where([data-os="arch"], [data-os="arch"] *));
+@custom-variant os-omarchy (&:where([data-os="omarchy"], [data-os="omarchy"] *));
 
 /* ============================================================
    Mono symbol supplement (box-drawing, arrows, block/geometry)

@@ -4,7 +4,7 @@ import { Wordmark } from "./Wordmark"
 const REPO_URL = "https://github.com/jlong/shelbi"
 
 const PRODUCT = [
-  { label: "Install", href: "/docs/guides/getting-started/install" },
+  { label: "Install", href: "/install" },
   { label: "Changelog", href: "/docs/changelog" },
 ] as const
 

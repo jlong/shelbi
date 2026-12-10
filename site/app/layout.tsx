@@ -6,6 +6,7 @@ import { Header } from "@/components/Header"
 import { Footer } from "@/components/Footer"
 import { getSections, humanizeSection } from "@/lib/docs"
 import { CLIENT_BOOT_SCRIPT, DEFAULT_CLIENT } from "@/lib/client-preference"
+import { DEFAULT_OS, OS_BOOT_SCRIPT } from "@/lib/os-preference"
 import "./globals.css"
 
 // Mono family for code, CLI hints, and the hero mockup, exposed as the
@@ -75,15 +76,20 @@ export default function RootLayout({
       // carries the default so it paints with JS off; the boot script below
       // rewrites it to a stored choice (hence suppressHydrationWarning).
       data-client={DEFAULT_CLIENT}
+      // The install page's system (lib/os-preference.ts), the same way.
+      data-os={DEFAULT_OS}
       suppressHydrationWarning
       className={`${GeistSans.variable} ${sourceCodePro.variable} antialiased`}
     >
       <head>
         <script
           suppressHydrationWarning
-          // The theme, then the TUI / Desktop illustration choice
-          // (lib/client-preference.ts), both applied before first paint.
-          dangerouslySetInnerHTML={{ __html: `${THEME_BOOT_SCRIPT};${CLIENT_BOOT_SCRIPT}` }}
+          // The theme, the TUI / Desktop illustration choice
+          // (lib/client-preference.ts) and the install page's system
+          // (lib/os-preference.ts), all applied before first paint.
+          dangerouslySetInnerHTML={{
+            __html: `${THEME_BOOT_SCRIPT};${CLIENT_BOOT_SCRIPT};${OS_BOOT_SCRIPT}`,
+          }}
         />
       </head>
       <body className="bg-bg text-fg flex min-h-screen flex-col font-sans">
