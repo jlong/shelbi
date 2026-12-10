@@ -11787,7 +11787,8 @@ mod tests {
         st.palette_inputs = Arc::new(FixturePaletteInputs);
         st.other_clients.store(1, Ordering::SeqCst);
         if let Some(model) = st.sidebar_model.as_mut() {
-            // The shipped nav (Changelog in the sidebar, Activity palette-only).
+            // The shipped nav (Documentation and Changelog in the sidebar,
+            // Activity palette-only).
             model.nav = shelbi_app::view::default_nav_items();
             model.reviews = vec![shelbi_app::view::ReviewRow {
                 task_id: "T-9".into(),
@@ -14172,11 +14173,11 @@ mod tests {
         settle_agents(&mut st, "the save lands", |st| st.settings.navigation().status() == &SaveStatus::Saved);
         assert_eq!(
             shelbi_state::workflow_config::project_nav("proj"),
-            [NavView::Orchestrator, NavView::Issues, NavView::JobsReminders, NavView::Changelog]
+            [NavView::Orchestrator, NavView::Issues, NavView::JobsReminders, NavView::Docs, NavView::Changelog]
         );
         // The sidebar lists it without waiting for a refresh.
         let labels: Vec<String> = st.sidebar_model.as_ref().unwrap().nav.iter().map(|n| n.label.clone()).collect();
-        assert_eq!(labels, ["Orchestrator", "Issues", "Jobs & Reminders", "Changelog"]);
+        assert_eq!(labels, ["Orchestrator", "Issues", "Jobs & Reminders", "Documentation", "Changelog"]);
 
         // ← turns it off again.
         press(&mut st, KeyCode::Left);
@@ -14202,10 +14203,10 @@ mod tests {
         );
         assert_eq!(
             shelbi_state::workflow_config::project_nav("proj"),
-            [NavView::Orchestrator, NavView::Issues, NavView::Changelog]
+            [NavView::Orchestrator, NavView::Issues, NavView::Changelog, NavView::Docs]
         );
         let labels: Vec<String> = st.sidebar_model.as_ref().unwrap().nav.iter().map(|n| n.label.clone()).collect();
-        assert_eq!(labels, ["Orchestrator", "Issues", "Changelog"]);
+        assert_eq!(labels, ["Orchestrator", "Issues", "Changelog", "Documentation"]);
         // The page draws the new order.
         draw_frame(&mut term, &mut st).unwrap();
         let text = screen_text(&term);

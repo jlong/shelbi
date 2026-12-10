@@ -15,15 +15,8 @@ fn docs_state() -> (ShellState, Arc<Mutex<FakeDocs>>) {
     let mut st = smoke_state();
     st.effect_tap = None;
     st.client.set_sidebar_width(shelbi_app::nav::DEFAULT_SIDEBAR_WIDTH);
-    // Documentation on (Settings ▸ Navigation; it is off by default).
-    if let Some(model) = st.sidebar_model.as_mut() {
-        model.nav = shelbi_app::view::nav_items(&[
-            shelbi_core::NavView::Orchestrator,
-            shelbi_core::NavView::Issues,
-            shelbi_core::NavView::Docs,
-            shelbi_core::NavView::Changelog,
-        ]);
-    }
+    // Documentation is on the shipped nav (Settings ▸ Navigation's default).
+    assert!(st.sidebar_model.as_ref().is_some_and(|m| m.nav_shows(&shelbi_app::nav::View::Docs)));
     let docs = Arc::new(Mutex::new(FakeDocs::sample()));
     let ask = ask_of(&docs);
     st.docs_ports = Arc::new(move |_: &str| {

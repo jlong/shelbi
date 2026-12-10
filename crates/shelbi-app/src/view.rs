@@ -521,8 +521,8 @@ pub fn nav_items(views: &[NavView]) -> Vec<NavItem> {
 }
 
 /// The nav a project with no `nav:` setting shows: the orchestrator chat,
-/// the issues board, the changelog. The other views (Jobs & Reminders,
-/// Documentation, Activity, Machines) are reachable from the command palette.
+/// the issues board, the docs, the changelog. The other views (Jobs &
+/// Reminders, Activity, Machines) are reachable from the command palette.
 pub fn default_nav_items() -> Vec<NavItem> {
     nav_items(&NavView::DEFAULTS)
 }
@@ -2189,10 +2189,11 @@ mod tests {
         assert_eq!(model.zen_mode, ZenModeState::On);
         assert_eq!(model.unread_errors, 4);
         // Activity and Machines live in the command palette; the default
-        // nav is Orchestrator / Issues / Changelog.
-        assert_eq!(model.nav.len(), 3);
+        // nav is Orchestrator / Issues / Documentation / Changelog.
+        assert_eq!(model.nav.len(), 4);
         assert_eq!(model.nav[1].view, View::Issues);
-        assert_eq!(model.nav[2].view, View::Changelog);
+        assert_eq!(model.nav[2].view, View::Docs);
+        assert_eq!(model.nav[3].view, View::Changelog);
         for palette_only in [View::Machines, View::Activity, View::Jobs, View::Reminders] {
             assert!(
                 !model.nav.iter().any(|n| n.view == palette_only),
@@ -2239,9 +2240,12 @@ mod tests {
     }
 
     #[test]
-    fn the_default_nav_is_orchestrator_issues_changelog() {
+    fn the_default_nav_is_orchestrator_issues_documentation_changelog() {
         let labels = |items: Vec<NavItem>| items.into_iter().map(|n| n.label).collect::<Vec<_>>();
-        assert_eq!(labels(default_nav_items()), ["Orchestrator", "Issues", "Changelog"]);
+        assert_eq!(
+            labels(default_nav_items()),
+            ["Orchestrator", "Issues", "Documentation", "Changelog"]
+        );
         assert_eq!(SidebarModel::skeleton("demo").nav, default_nav_items());
         // The order they come in (the saved one), each once.
         assert_eq!(
@@ -2264,7 +2268,8 @@ mod tests {
         assert!(jobs.shows(&View::Jobs) && jobs.shows(&View::Reminders));
         assert!(!jobs.shows(&View::Issues));
         let mut model = SidebarModel::skeleton("demo");
-        assert!(!model.nav_shows(&View::Docs), "Documentation is off by default");
+        assert!(model.nav_shows(&View::Docs), "Documentation is on by default");
+        assert!(!model.nav_shows(&View::Jobs), "Jobs & Reminders is off by default");
         assert!(model.nav_shows(&View::Changelog));
         model.nav = nav_items(&[NavView::Docs]);
         assert!(model.nav_shows(&View::Docs) && !model.nav_shows(&View::Changelog));
@@ -2301,6 +2306,7 @@ mod tests {
             [
                 "nav:Orchestrator",
                 "nav:Issues",
+                "nav:Documentation",
                 "nav:Changelog",
                 "blank",
                 "section:Workspaces",
@@ -2317,10 +2323,10 @@ mod tests {
         );
         let targets: Vec<SidebarTarget> = rows.iter().filter_map(SidebarRow::target).collect();
         assert_eq!(targets[0], SidebarTarget::View(View::Session("orch".into())));
-        assert_eq!(targets[2], SidebarTarget::View(View::Changelog));
-        assert_eq!(targets[3], SidebarTarget::Workspace("alpha".into()));
-        assert_eq!(targets[5], SidebarTarget::Review("T-3".into()));
-        assert_eq!(targets.len(), 7, "headers and blanks are not selectable");
+        assert_eq!(targets[3], SidebarTarget::View(View::Changelog));
+        assert_eq!(targets[4], SidebarTarget::Workspace("alpha".into()));
+        assert_eq!(targets[6], SidebarTarget::Review("T-3".into()));
+        assert_eq!(targets.len(), 8, "headers and blanks are not selectable");
     }
 
     #[test]
@@ -2371,14 +2377,14 @@ mod tests {
         let skeleton = SidebarModel::skeleton("demo");
         assert_eq!(skeleton.project_label, "demo");
         let rows = skeleton.rows();
-        assert_eq!(rows.len(), 5);
-        assert_eq!(rows[4], SidebarRow::Loading);
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[5], SidebarRow::Loading);
 
         let mut broken = SidebarModel::skeleton("demo");
         broken.board_loading = false;
         broken.config_error = Some("demo.yaml: bad".into());
         assert_eq!(
-            broken.rows()[3..],
+            broken.rows()[4..],
             [
                 SidebarRow::Blank,
                 SidebarRow::Section("Workspaces".into()),

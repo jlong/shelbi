@@ -4,7 +4,7 @@
 //! Two keys in the project YAML hold it, both by the views' YAML names:
 //!
 //! ```yaml
-//! nav: [orchestrator, issues, changelog]
+//! nav: [orchestrator, issues, docs, changelog]
 //! nav_order: [orchestrator, issues, changelog, jobs, docs]
 //! ```
 //!
@@ -49,7 +49,7 @@ impl NavView {
     ];
 
     /// The views a project with no `nav:` key shows.
-    pub const DEFAULTS: [NavView; 3] = [NavView::Orchestrator, NavView::Issues, NavView::Changelog];
+    pub const DEFAULTS: [NavView; 4] = [NavView::Orchestrator, NavView::Issues, NavView::Docs, NavView::Changelog];
 
     /// The YAML spelling.
     pub fn as_str(self) -> &'static str {
@@ -199,7 +199,10 @@ mod tests {
         for yaml in ["name: x\n", "nav:\n", "nav: issues\n"] {
             let nav = NavConfig::from_project_tree(&tree(yaml));
             assert_eq!(nav, NavConfig::default(), "{yaml}");
-            assert_eq!(nav.shown(), vec![NavView::Orchestrator, NavView::Issues, NavView::Changelog]);
+            assert_eq!(
+                nav.shown(),
+                vec![NavView::Orchestrator, NavView::Issues, NavView::Docs, NavView::Changelog]
+            );
             assert_eq!(nav.order(), NavView::ALL.to_vec());
         }
     }
@@ -230,7 +233,10 @@ mod tests {
         assert_eq!(nav.shown(), [NavView::Changelog, NavView::Orchestrator, NavView::Issues]);
         // No `nav:`: the defaults, in the saved order.
         let defaults = NavConfig::from_project_tree(&tree("nav_order: [changelog, issues]\n"));
-        assert_eq!(defaults.shown(), [NavView::Changelog, NavView::Issues, NavView::Orchestrator]);
+        assert_eq!(
+            defaults.shown(),
+            [NavView::Changelog, NavView::Issues, NavView::Orchestrator, NavView::Docs]
+        );
         assert_eq!(defaults.shown_key(), None);
     }
 
@@ -258,13 +264,19 @@ mod tests {
             down.order(),
             [NavView::Orchestrator, NavView::JobsReminders, NavView::Issues, NavView::Docs, NavView::Changelog]
         );
-        assert_eq!(down.shown(), [NavView::Orchestrator, NavView::Issues, NavView::Changelog]);
+        assert_eq!(
+            down.shown(),
+            [NavView::Orchestrator, NavView::Issues, NavView::Docs, NavView::Changelog]
+        );
         assert_eq!(down.shown_key(), None, "a move leaves `nav:` unset");
         assert!(nav.moved(NavView::Orchestrator, -1).is_none(), "already first");
         assert!(nav.moved(NavView::Changelog, 3).is_none(), "already last");
         let first = nav.moved(NavView::Changelog, -10).unwrap();
         assert_eq!(first.order()[0], NavView::Changelog);
-        assert_eq!(first.shown(), [NavView::Changelog, NavView::Orchestrator, NavView::Issues]);
+        assert_eq!(
+            first.shown(),
+            [NavView::Changelog, NavView::Orchestrator, NavView::Issues, NavView::Docs]
+        );
     }
 
     #[test]

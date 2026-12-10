@@ -6483,7 +6483,7 @@ fn the_navigation_page_toggles_the_sidebars_views(cx: &mut TestAppContext) {
     for view in NavView::ALL {
         assert!(s.drawn(view_selector(view)), "{view:?}");
     }
-    // The defaults: Orchestrator, Issues and Changelog on.
+    // The defaults: Orchestrator, Issues, Documentation and Changelog on.
     let page = s.navigation();
     let shown = |s: &Settings| s.read(|_, cx| page.read(cx).form().shown());
     assert_eq!(shown(&s), NavView::DEFAULTS.to_vec());
@@ -6491,18 +6491,19 @@ fn the_navigation_page_toggles_the_sidebars_views(cx: &mut TestAppContext) {
     // On: written, and the sidebar lists it at once, in the fixed order.
     s.click("navigation-jobs-switch");
     s.saved();
-    assert_eq!(shown(&s), [NavView::Orchestrator, NavView::Issues, NavView::JobsReminders, NavView::Changelog]);
-    assert_eq!(s.nav_labels(), ["Orchestrator", "Issues", "Jobs & Reminders", "Changelog"]);
+    let on = [NavView::Orchestrator, NavView::Issues, NavView::JobsReminders, NavView::Docs, NavView::Changelog];
+    assert_eq!(shown(&s), on);
+    assert_eq!(s.nav_labels(), ["Orchestrator", "Issues", "Jobs & Reminders", "Documentation", "Changelog"]);
     assert_eq!(
         shelbi_state::workflow_config::project_nav("alpha"),
-        [NavView::Orchestrator, NavView::Issues, NavView::JobsReminders, NavView::Changelog],
+        on,
         "written as nav:"
     );
 
     // Off: gone from the sidebar.
     s.click("navigation-issues-switch");
     s.saved();
-    assert_eq!(s.nav_labels(), ["Orchestrator", "Jobs & Reminders", "Changelog"]);
+    assert_eq!(s.nav_labels(), ["Orchestrator", "Jobs & Reminders", "Documentation", "Changelog"]);
     assert!(!s.read(|w, _| w.model.nav_shows(&shelbi_app::nav::View::Issues)), "no ⌘I for a hidden view");
 }
 
@@ -6535,27 +6536,25 @@ fn the_navigation_page_reorders_by_drag_and_by_keys(cx: &mut TestAppContext) {
     assert!(!s.drawn("navigation-jobs-drop-line"), "gone once dropped");
     assert_eq!(rows(&s), [Orchestrator, Issues, Changelog, JobsReminders, Docs]);
     assert!(s.above("navigation-changelog", "navigation-jobs"), "drawn in the new order");
-    assert_eq!(s.nav_labels(), ["Orchestrator", "Issues", "Changelog"]);
-    assert_eq!(shelbi_state::workflow_config::project_nav("alpha"), [Orchestrator, Issues, Changelog]);
+    assert_eq!(s.nav_labels(), ["Orchestrator", "Issues", "Changelog", "Documentation"]);
+    assert_eq!(shelbi_state::workflow_config::project_nav("alpha"), [Orchestrator, Issues, Changelog, Docs]);
 
-    // Hidden Documentation, ⌥↑ on its focused handle: up one row, saved;
-    // turned on, it shows in the sidebar where the list has it.
-    let docs = s.read(|_, cx| page.read(cx).handle(Docs).clone());
-    s.update(|_, window, cx| docs.focus(window, cx));
+    // Hidden Jobs & Reminders, ⌥↑ on its focused handle: up one row,
+    // saved; turned on, it shows in the sidebar where the list has it.
+    let jobs = s.read(|_, cx| page.read(cx).handle(JobsReminders).clone());
+    s.update(|_, window, cx| jobs.focus(window, cx));
     s.key("alt-up");
     s.saved();
-    assert_eq!(rows(&s), [Orchestrator, Issues, Changelog, Docs, JobsReminders]);
+    assert_eq!(rows(&s), [Orchestrator, Issues, JobsReminders, Changelog, Docs]);
     s.key("alt-up");
     s.saved();
-    s.key("alt-up");
+    assert_eq!(rows(&s), [Orchestrator, JobsReminders, Issues, Changelog, Docs]);
+    s.click("navigation-jobs-switch");
     s.saved();
-    assert_eq!(rows(&s), [Orchestrator, Docs, Issues, Changelog, JobsReminders]);
-    s.click("navigation-docs-switch");
-    s.saved();
-    assert_eq!(s.nav_labels(), ["Orchestrator", "Documentation", "Issues", "Changelog"]);
+    assert_eq!(s.nav_labels(), ["Orchestrator", "Jobs & Reminders", "Issues", "Changelog", "Documentation"]);
 
     // A reload (a restart) reads the same order.
     s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
     s.saved();
-    assert_eq!(rows(&s), [Orchestrator, Docs, Issues, Changelog, JobsReminders]);
+    assert_eq!(rows(&s), [Orchestrator, JobsReminders, Issues, Changelog, Docs]);
 }

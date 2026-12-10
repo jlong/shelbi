@@ -1614,7 +1614,7 @@ fn the_nav_order_saves_beside_the_nav_and_a_toggle_keeps_it() {
     let yaml = home.project_yaml();
     assert!(yaml.starts_with("## Project header.\n"), "the comments stay: {yaml}");
     assert!(yaml.contains("nav_order:") && !yaml.contains("\nnav:"), "{yaml}");
-    let want = vec![NavView::Changelog, NavView::Orchestrator, NavView::Issues];
+    let want = vec![NavView::Changelog, NavView::Orchestrator, NavView::Issues, NavView::Docs];
     assert_eq!(load().nav(), want);
     assert_eq!(project_nav(PROJECT), want);
     crate::load_project(PROJECT).expect("the loader still takes the file");
