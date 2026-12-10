@@ -61,6 +61,9 @@ sudo apt update
 sudo apt install shelbi
 ```
 
+To build and install the desktop app from a checkout (macOS, or Linux with a
+launcher entry), run `scripts/install/desktop.sh`.
+
 For build-from-source, manual artifact verification, and the full walkthrough,
 see the [install guide](https://shelbi.dev/docs/guides/getting-started/install).
 
