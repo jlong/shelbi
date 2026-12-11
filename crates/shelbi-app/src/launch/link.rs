@@ -40,7 +40,7 @@ use shelbi_proto::{RelayService, RelaySession, RELAY_SERVICES_VERSION};
 use shelbi_ssh::askpass::{wait_for_output, Askpass, PromptWatch};
 
 use super::remote::{validate_host, RemoteError};
-use super::ssh::{classify_ssh_failure, relay_command, remote_control_path, SshAuth, SshOutput, STEP_DEADLINE};
+use super::ssh::{classify_relay_failure, relay_command, remote_control_path, SshAuth, SshOutput, STEP_DEADLINE};
 use crate::source::remote::RelayLink;
 use crate::source::wire::Querier;
 
@@ -147,7 +147,7 @@ impl RemoteLink {
                     asked: askpass.is_some(),
                     ..Default::default()
                 };
-                return Err(classify_ssh_failure(host, &out).unwrap_or_else(|| RemoteError::Unreachable {
+                return Err(classify_relay_failure(host, &out).unwrap_or_else(|| RemoteError::Unreachable {
                     host: host.to_string(),
                     reason,
                 }));
@@ -607,6 +607,15 @@ mod tests {
                 reason: "the relay didn't start".into(),
             }
         );
+    }
+
+    #[test]
+    fn a_relay_on_a_host_without_shelbi_is_no_shelbi() {
+        // What `relay_command`'s script does on a host with no `shelbi`:
+        // before, this surfaced as Unreachable (catalog row 5).
+        let script = "echo \"Shelbi isn't installed on this machine.\" >&2; exit 127";
+        let err = RemoteLink::spawn("devbox", stand_in(script)).err().unwrap();
+        assert_eq!(err, RemoteError::NoShelbi { host: "devbox".into() });
     }
 
     #[test]
