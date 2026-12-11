@@ -3,11 +3,23 @@
 # current user. The app is a client of the `shelbi` CLI; install that with
 # scripts/install.sh.
 #
-#   scripts/install/desktop.sh [-h|--help]
+#   scripts/install/desktop.sh [--notary-profile NAME | --no-notarize] [-h|--help]
 #
-# macOS: builds Shelbi.app with desktop/scripts/bundle.sh (signed and
-#   notarized only when its credentials are present; otherwise ad-hoc signed,
-#   which runs on this Mac) and installs it to ~/Applications/Shelbi.app.
+# macOS: builds Shelbi.app with desktop/scripts/bundle.sh and installs it to
+#   ~/Applications/Shelbi.app. bundle.sh signs it with Developer ID when that
+#   identity is in the keychain (otherwise ad-hoc, which runs on this Mac
+#   only), then notarizes and staples it when it has notary credentials.
+#   This script picks them, first match wins:
+#     --notary-profile NAME   a `notarytool store-credentials` keychain profile
+#     NOTARY_PROFILE=NAME     the same, from the environment
+#     NOTARY_KEY_ID, NOTARY_ISSUER_ID and NOTARY_KEY_PATH or NOTARY_KEY_P8
+#                             an App Store Connect API key, passed through
+#     the shelbi-notary profile, only when it exists in the keychain
+#   A profile named by the flag or NOTARY_PROFILE must exist, or the install
+#   fails; without any of them the app is installed signed but not notarized.
+#   Notarizing uploads the app to Apple and can take a few minutes.
+#     --no-notarize           skip notarization even when credentials exist
+#   Both flags are macOS only; Linux ignores them.
 #
 # Linux: builds desktop/ with `cargo build --release --locked` and installs
 #   ~/.local/bin/shelbi-desktop
@@ -24,10 +36,20 @@ set -euo pipefail
 
 repo="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 desktop="$repo/desktop"
+notary_flag=""
+no_notarize=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -h|--help) sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,33p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --notary-profile)
+      [[ $# -ge 2 && -n "$2" ]] || { echo "error: --notary-profile needs a profile name" >&2; exit 2; }
+      notary_flag="$2"; shift 2 ;;
+    --notary-profile=*)
+      notary_flag="${1#*=}"
+      [[ -n "$notary_flag" ]] || { echo "error: --notary-profile needs a profile name" >&2; exit 2; }
+      shift ;;
+    --no-notarize) no_notarize=1; shift ;;
     *)
       echo "error: unknown argument: $1" >&2
       echo "       run \`$0 --help\` for usage." >&2
@@ -35,6 +57,11 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+if [[ -n "$notary_flag" && "$no_notarize" == 1 ]]; then
+  echo "error: --notary-profile and --no-notarize contradict each other" >&2
+  exit 2
+fi
 
 warn() { printf 'warning: %s\n' "$*" >&2; }
 fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -50,21 +77,129 @@ if ! command -v shelbi >/dev/null 2>&1; then
   warn "install it with scripts/install.sh. Installing the app anyway."
 fi
 
+# The keychain profile notarytool stores by default (`xcrun notarytool
+# store-credentials shelbi-notary`); only the maintainer's Mac has it.
+default_notary_profile="shelbi-notary"
+
+# Whether a notarytool keychain profile exists. Prints one of
+#   present             the profile exists and authenticates
+#   missing             no such profile
+#   unavailable REASON  notarytool or the keychain can't be used here (no
+#                       Xcode tools, a locked keychain)
+#   broken REASON       the profile exists, but Apple refused it or couldn't
+#                       be reached (offline, revoked key)
+# notarytool keeps profiles in the data protection keychain, out of `security
+# find-generic-password`'s sight, so ask notarytool itself. `history` uploads
+# nothing: a missing profile fails locally, before any request; a present one
+# makes one small authenticated read of the past submissions.
+notary_profile_state() {
+  local profile="$1" err
+  if ! err="$(xcrun --find notarytool 2>&1 >/dev/null </dev/null)"; then
+    echo "unavailable $(printf '%s' "$err" | head -1)"
+    return 0
+  fi
+  if err="$(xcrun notarytool history --keychain-profile "$profile" \
+      ${KEYCHAIN:+--keychain "$KEYCHAIN"} --output-format json 2>&1 >/dev/null </dev/null)"; then
+    echo "present"
+  elif [[ "$err" == *"No Keychain password item found"* ]]; then
+    echo "missing"
+  elif [[ "$err" == xcrun:* || "$err" == *[Kk]eychain* ]]; then
+    # xcrun itself failed (license not accepted), or the keychain couldn't be
+    # read (locked, or an SSH session): whether the profile exists is unknown.
+    echo "unavailable $(printf '%s' "$err" | grep -m1 . || true)"
+  else
+    echo "broken $(printf '%s' "$err" | grep -m1 . || true)"
+  fi
+}
+
+# bundle.sh signs with Developer ID only when this identity is in the keychain,
+# and Apple only notarizes such an app. Mirrors bundle.sh's has_identity.
+has_sign_identity() {
+  local identity="${SIGN_IDENTITY:-Developer ID Application: 32pixels, LLC (6L5M94R7K7)}"
+  security find-identity -v -p codesigning ${KEYCHAIN:+"$KEYCHAIN"} 2>/dev/null |
+    grep -qF "\"$identity\""
+}
+
+# Settles the notary credentials bundle.sh sees (see the header for the
+# order) and prints what it will do: exports NOTARY_PROFILE when a profile
+# is chosen; --no-notarize unsets every notary variable.
+choose_notary() {
+  local profile="" explicit=0 state
+  local api_key=0
+  if [[ -n "${NOTARY_KEY_ID:-}" && -n "${NOTARY_ISSUER_ID:-}" &&
+        (-n "${NOTARY_KEY_PATH:-}" || -n "${NOTARY_KEY_P8:-}") ]]; then
+    api_key=1
+  fi
+
+  if [[ "$no_notarize" == 1 ]]; then
+    unset NOTARY_PROFILE NOTARY_KEY_ID NOTARY_ISSUER_ID NOTARY_KEY_PATH NOTARY_KEY_P8
+    echo "==> not notarizing (--no-notarize)"
+    return 0
+  fi
+
+  if [[ -n "$notary_flag" ]]; then
+    profile="$notary_flag"; explicit=1
+  elif [[ -n "${NOTARY_PROFILE:-}" ]]; then
+    profile="$NOTARY_PROFILE"; explicit=1
+  elif [[ "$api_key" == 1 ]]; then
+    if has_sign_identity; then
+      echo "==> notarizing (App Store Connect API key $NOTARY_KEY_ID); this uploads to Apple and can take a few minutes"
+    fi
+    return 0
+  elif has_sign_identity; then
+    profile="$default_notary_profile"
+  else
+    # Unsigned, so nothing to notarize: don't even look for the profile.
+    return 0
+  fi
+
+  state="$(notary_profile_state "$profile")"
+  case "$state" in
+    present) ;;
+    missing|unavailable*)
+      if [[ "$explicit" == 1 ]]; then
+        if [[ "$state" == missing ]]; then
+          fail "notary profile '$profile' isn't in the keychain. Create it with \`xcrun notarytool store-credentials $profile\`, or pass --no-notarize."
+        fi
+        fail "can't use notary profile '$profile': notarytool isn't usable here (${state#unavailable }). Pass --no-notarize to install without notarizing."
+      fi
+      return 0
+      ;;
+    *)
+      # Present but failing: bundle.sh's submit would fail the same way, after
+      # the whole build. Say so now instead of installing un-notarized.
+      fail "notary profile '$profile' is in the keychain but notarytool can't use it: ${state#broken }. Fix it (\`xcrun notarytool store-credentials $profile\`), or pass --no-notarize."
+      ;;
+  esac
+
+  # A flag beats the API key vars too: bundle.sh prefers NOTARY_PROFILE.
+  export NOTARY_PROFILE="$profile"
+  if has_sign_identity; then
+    echo "==> notarizing (profile $profile); this uploads to Apple and can take a few minutes"
+  else
+    warn "notary profile '$profile' is set, but no Developer ID identity is in the keychain, so the app can't be notarized"
+  fi
+}
+
 install_macos() {
   local out="$desktop/target/bundle"
   local apps="$HOME/Applications"
   local dest="$apps/Shelbi.app"
-  local stage
+  local stage notarized
+
+  choose_notary
 
   echo "==> building Shelbi.app"
   "$desktop/scripts/bundle.sh" --out "$out"
   [[ -d "$out/Shelbi.app" ]] || fail "bundle.sh produced no $out/Shelbi.app"
+  notarized="$(sed -n 's/^notarized=//p' "$out/bundle-result.env" 2>/dev/null || true)"
 
   echo "==> installing Shelbi.app to $dest"
   mkdir -p "$apps"
   # Stage beside the destination and swap it in, so a re-run replaces the
   # whole bundle (no stale files) and an interrupted copy never leaves a
-  # half-written app. ditto keeps the code signature intact.
+  # half-written app. ditto keeps the code signature and the stapled
+  # notarization ticket intact.
   stage="$(mktemp -d "$apps/.Shelbi.app.XXXXXX")"
   trap 'rm -rf "$stage"' EXIT
   ditto "$out/Shelbi.app" "$stage/Shelbi.app"
@@ -73,7 +208,13 @@ install_macos() {
   rm -rf "$stage"
   trap - EXIT
 
-  echo "==> installed; open it from Launchpad, Spotlight, or ~/Applications"
+  if [[ "$notarized" == true ]]; then
+    xcrun stapler validate "$dest" >/dev/null ||
+      fail "the installed $dest lost its stapled notarization ticket"
+    echo "==> installed (signed, notarized and stapled); open it from Launchpad, Spotlight, or ~/Applications"
+  else
+    echo "==> installed; open it from Launchpad, Spotlight, or ~/Applications"
+  fi
 }
 
 # A Desktop Entry Exec= argument holding a reserved character is
