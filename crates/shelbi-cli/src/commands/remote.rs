@@ -44,12 +44,7 @@ pub enum RemoteCmd {
 pub fn run(cmd: RemoteCmd) -> Result<()> {
     match cmd {
         RemoteCmd::List { json } => {
-            let listing = RemoteListing::local().map_err(|e| anyhow!(e))?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&listing)?);
-            } else {
-                print!("{}", human(&listing));
-            }
+            print!("{}", list(json)?);
             Ok(())
         }
         RemoteCmd::Connect { host, project } => connect(&host, project.as_deref()),
@@ -112,6 +107,17 @@ fn start_accepted(host: &str) -> Result<bool> {
         .with_default(true)
         .prompt()
         .context("confirm prompt `Start it?`")
+}
+
+/// What `shelbi remote list` prints: the listing as JSON (with `--json`, what
+/// another machine reads over `ssh`) or as plain text.
+fn list(json: bool) -> Result<String> {
+    let listing = RemoteListing::local().map_err(|e| anyhow!(e))?;
+    Ok(if json {
+        format!("{}\n", serde_json::to_string_pretty(&listing)?)
+    } else {
+        human(&listing)
+    })
 }
 
 /// The plain-text listing.
@@ -183,11 +189,13 @@ mod tests {
                     name: "shelbi".into(),
                     label: Some("Shelbi".into()),
                     path: "~/Workspaces/shelbi".into(),
+                    open: true,
                 },
                 RemoteProject {
                     name: "web".into(),
                     label: None,
                     path: "/srv/web".into(),
+                    open: false,
                 },
             ],
             native: None,
@@ -196,5 +204,58 @@ mod tests {
             human(&listing),
             "Shelbi 0.42.0 as jlong (daemon not running)\n  shelbi  ~/Workspaces/shelbi\n  web     /srv/web\n"
         );
+    }
+
+    /// `--json` says which projects are open, from the same open records
+    /// the desktop's tabs follow, for open and closed projects alike.
+    #[test]
+    fn the_json_listing_says_which_projects_are_open() {
+        use crate::commands::test_support::{EnvGuard, ENV_LOCK};
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let env = EnvGuard::new(&["SHELBI_HOME"]);
+        let home = tempfile::tempdir().unwrap();
+        env.set("SHELBI_HOME", home.path());
+        let projects = home.path().join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        for name in ["api", "web"] {
+            std::fs::write(
+                projects.join(format!("{name}.yaml")),
+                format!(
+                    "repo: /srv/{name}\nmachines: []\norchestrator:\n  runner: claude\nagent_runners: {{}}\n"
+                ),
+            )
+            .unwrap();
+        }
+        shelbi_state::set_project_open("api", true).unwrap();
+        // Open but unregistered: not a project, so not listed.
+        shelbi_state::set_project_open("ghost", true).unwrap();
+
+        let text = list(true).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let mut rows: Vec<(String, serde_json::Value)> = json["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| (p["name"].as_str().unwrap().to_string(), p["open"].clone()))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            rows,
+            [
+                ("api".to_string(), serde_json::Value::Bool(true)),
+                ("web".to_string(), serde_json::Value::Bool(false)),
+            ],
+            "{text}"
+        );
+        // The typed read agrees, and the protocol is unchanged.
+        let listing: RemoteListing = serde_json::from_str(&text).unwrap();
+        assert_eq!(listing.protocol, REMOTE_PROTOCOL);
+        assert!(listing.projects.iter().any(|p| p.name == "api" && p.open));
+        assert!(listing.projects.iter().any(|p| p.name == "web" && !p.open));
+
+        // Closing it shows on the next listing.
+        shelbi_state::set_project_open("api", false).unwrap();
+        let listing: RemoteListing = serde_json::from_str(&list(true).unwrap()).unwrap();
+        assert!(listing.projects.iter().all(|p| !p.open), "{:?}", listing.projects);
     }
 }

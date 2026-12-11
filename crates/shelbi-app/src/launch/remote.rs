@@ -194,6 +194,8 @@ pub struct FakeRemote {
     started: std::sync::Mutex<Vec<String>>,
     /// Hosts whose listing names another version or no native capability.
     versions: std::sync::Mutex<std::collections::HashMap<String, (String, Option<super::NativeCapability>)>>,
+    /// `(host, project)` pairs whose listing marks the project open.
+    open: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -290,6 +292,18 @@ impl FakeRemote {
             .insert(host.to_string(), (version.to_string(), native));
     }
 
+    /// `host`'s listing marks `project` open (`true`) or closed, as its
+    /// `shelbi remote list --json` would ([`super::ssh::RemoteProject::open`]).
+    pub fn set_far_open(&self, host: &str, project: &str, open: bool) {
+        let key = (host.to_string(), project.to_string());
+        let mut set = self.open.lock().unwrap_or_else(|p| p.into_inner());
+        if open {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
+    }
+
     /// The hosts searched, in order.
     pub fn searched(&self) -> Vec<String> {
         self.searched.lock().unwrap_or_else(|p| p.into_inner()).clone()
@@ -367,6 +381,7 @@ impl RemoteConnector for FakeRemote {
             .get(&host)
             .cloned()
             .unwrap_or_else(|| (env!("CARGO_PKG_VERSION").to_string(), Some(super::NativeCapability::current())));
+        let open = self.open.lock().unwrap_or_else(|p| p.into_inner()).clone();
         Ok(super::RemoteListing {
             protocol: super::ssh::REMOTE_PROTOCOL,
             version,
@@ -375,6 +390,7 @@ impl RemoteConnector for FakeRemote {
             projects: sessions
                 .into_iter()
                 .map(|s| super::ssh::RemoteProject {
+                    open: open.contains(&(host.clone(), s.project.clone())),
                     name: s.project,
                     label: s.label,
                     path: s.path,
@@ -523,5 +539,23 @@ mod tests {
     fn the_dialog_lines_name_the_host_and_user() {
         assert_eq!(choose_intro("build-server"), "Choose a session on build-server.");
         assert_eq!(connected_as("jlong"), "Connected as jlong");
+    }
+
+    #[test]
+    fn the_fake_listing_marks_the_projects_set_open() {
+        let fake = FakeRemote::new()
+            .with_host("devbox", "jlong", &[("api", "~/api"), ("web", "~/web")])
+            .with_host("other", "jlong", &[("api", "~/api")]);
+        let open = |host: &str| -> Vec<(String, bool)> {
+            let listing = fake.listing(host).unwrap();
+            listing.projects.into_iter().map(|p| (p.name, p.open)).collect()
+        };
+        assert_eq!(open("devbox"), [("api".into(), false), ("web".into(), false)]);
+        fake.set_far_open("devbox", "api", true);
+        assert_eq!(open("devbox"), [("api".into(), true), ("web".into(), false)]);
+        // Per host: the same project elsewhere stays closed.
+        assert_eq!(open("other"), [("api".into(), false)]);
+        fake.set_far_open("devbox", "api", false);
+        assert_eq!(open("devbox"), [("api".into(), false), ("web".into(), false)]);
     }
 }

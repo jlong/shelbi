@@ -9,7 +9,7 @@ catalog, is `Plans/desktop-machine-switcher.md` in the project docs
 | Subtask | State |
 |---|---|
 | `ms-model` | Landed (below) |
-| `ms-listing-open` | |
+| `ms-listing-open` | Landed (below) |
 | `ms-registry` | Landed (below) |
 | `ms-window-machine` | |
 | `ms-machine-scope` | |
@@ -18,6 +18,51 @@ catalog, is `Plans/desktop-machine-switcher.md` in the project docs
 | `ms-new-tab-machines` | |
 | `ms-command` | |
 | `ms-qa` | |
+
+## `ms-listing-open`: the listing says which far projects are open
+
+### What landed
+
+- `RemoteProject.open: bool` (`crates/shelbi-app/src/launch/ssh.rs`):
+  whether the project is recorded open on its machine. `#[serde(default)]`,
+  so a listing from a host that predates it reads every project closed.
+- `RemoteListing::local()` fills it from `shelbi_state::list_open_projects()`,
+  the open set the desktop Catalog (`ProjectLiveness::read`) and the daemon
+  follow. `shelbi remote list --json` prints it for every project.
+- `FakeRemote::set_far_open(host, project, open)`
+  (`crates/shelbi-app/src/launch/remote.rs`), so later subtasks' tests can
+  give a fake host an open set (the first-visit tab set of plan section 4
+  starts from it).
+
+### Decisions
+
+- **No `REMOTE_PROTOCOL` bump.** The field is additive: an older client
+  ignores it (no `deny_unknown_fields`), and a native window needs an exact
+  version match anyway.
+- **Always written, `false` included** (no `skip_serializing_if`), so a
+  listing that has the field says so for every project. A reader can't tell
+  "old host" from "nothing open" by the field alone; plan section 4's
+  fallback (the listed projects up to 8 when none is open) covers both.
+- **The open set fails soft.** An unreadable open set lists every project
+  closed rather than failing `shelbi remote list`, as the clients' own read
+  of it does. A failure to list the projects still fails the listing.
+- `shelbi remote list` builds its output in `list(json)` so the CLI test reads
+  exactly what the command prints.
+
+### Verified
+
+- `ssh.rs`: `a_listing_says_which_projects_are_open_and_round_trips` (written
+  for open and closed, round-trips, an older client's shape still parses) and
+  `a_listing_without_open_reads_every_project_closed` (an old host's listing,
+  and a bare project object, read `open: false`).
+- `remote.rs` (shelbi-app): `the_fake_listing_marks_the_projects_set_open`.
+- `shelbi-cli` `commands::remote`: `the_json_listing_says_which_projects_are_open`
+  registers `api` and `web` under a throwaway `SHELBI_HOME`, opens `api`
+  (and an unregistered `ghost`), and checks the `--json` output lists `api`
+  open, `web` closed and no `ghost`; closing `api` shows on the next listing.
+- Root: `cargo clippy -p shelbi-app -p shelbi --all-targets -- -D warnings`,
+  `cargo test -p shelbi-app`, `cargo check --workspace --locked`. Desktop:
+  `cargo build`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
 
 ## `ms-registry`: one app-wide registry per machine
 

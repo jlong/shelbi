@@ -171,6 +171,14 @@ pub struct RemoteProject {
     pub label: Option<String>,
     /// Its folder, with the host's home shown as `~`.
     pub path: String,
+    /// Whether the project is open on its machine (recorded open: running
+    /// in some window or terminal there), read from the same open set the
+    /// desktop's tabs follow ([`shelbi_state::list_open_projects`]). A
+    /// window switched to the machine for the first time starts on these.
+    /// Always written; `false` in a listing from a host that predates it.
+    /// Additive, so [`REMOTE_PROTOCOL`] is unchanged.
+    #[serde(default)]
+    pub open: bool,
 }
 
 /// The protocols a host's Shelbi speaks for a native remote window (one that
@@ -224,11 +232,19 @@ impl RemoteListing {
     /// This machine's listing, read from the Shelbi home. Starts nothing.
     pub fn local() -> shelbi_core::Result<RemoteListing> {
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        // The open set fails soft, as the clients' own read of it does
+        // (`ProjectLiveness::read`): an unreadable one lists every project
+        // closed rather than refusing the listing.
+        let open: std::collections::HashSet<String> = shelbi_state::list_open_projects()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         let projects = shelbi_state::list_projects()?
             .into_iter()
             .map(|p| RemoteProject {
                 path: super::display_path(&p.repo_path, home.as_deref()),
                 label: p.display_name,
+                open: open.contains(&p.name),
                 name: p.name,
             })
             .collect();
@@ -900,11 +916,13 @@ mod tests {
                     name: "shelbi".into(),
                     label: Some("Shelbi".into()),
                     path: "~/Workspaces/shelbi".into(),
+                    open: true,
                 },
                 RemoteProject {
                     name: "web".into(),
                     label: None,
                     path: "/srv/web".into(),
+                    open: false,
                 },
             ],
             native: None,
@@ -1398,6 +1416,82 @@ mod tests {
         let text = serde_json::to_string(&new).unwrap();
         assert!(!text.contains("native"), "{text}");
         assert_eq!(serde_json::from_str::<ListingV1>(&text).unwrap(), old);
+    }
+
+    /// A project as a Shelbi from before `open` wrote and read it.
+    #[derive(Debug, Serialize, Deserialize, PartialEq)]
+    struct ProjectV1 {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        path: String,
+    }
+
+    /// The listing as a Shelbi from before `open` wrote and read it.
+    #[derive(Debug, Serialize, Deserialize, PartialEq)]
+    struct ListingV2 {
+        protocol: u32,
+        version: String,
+        user: String,
+        daemon_running: bool,
+        projects: Vec<ProjectV1>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native: Option<NativeCapability>,
+    }
+
+    #[test]
+    fn a_listing_says_which_projects_are_open_and_round_trips() {
+        let new = listing("0.42.0", true);
+        let text = serde_json::to_string(&new).unwrap();
+        // Written for open and closed projects alike.
+        assert!(text.contains("\"name\":\"shelbi\""), "{text}");
+        assert_eq!(text.matches("\"open\":true").count(), 1, "{text}");
+        assert_eq!(text.matches("\"open\":false").count(), 1, "{text}");
+        let back: RemoteListing = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, new);
+        let open: Vec<(&str, bool)> = back.projects.iter().map(|p| (p.name.as_str(), p.open)).collect();
+        assert_eq!(open, [("shelbi", true), ("web", false)]);
+        // An older client ignores the field, and the protocol is unchanged.
+        let old: ListingV2 = serde_json::from_str(&text).unwrap();
+        assert_eq!(old.protocol, REMOTE_PROTOCOL);
+        let names: Vec<&str> = old.projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["shelbi", "web"]);
+    }
+
+    #[test]
+    fn a_listing_without_open_reads_every_project_closed() {
+        // An old host's listing: projects with no `open`.
+        let old = ListingV2 {
+            protocol: REMOTE_PROTOCOL,
+            version: "0.41.0".into(),
+            user: "jlong".into(),
+            daemon_running: true,
+            projects: vec![
+                ProjectV1 {
+                    name: "shelbi".into(),
+                    label: Some("Shelbi".into()),
+                    path: "~/Workspaces/shelbi".into(),
+                },
+                ProjectV1 {
+                    name: "web".into(),
+                    label: None,
+                    path: "/srv/web".into(),
+                },
+            ],
+            native: Some(NativeCapability::current()),
+        };
+        let text = serde_json::to_string(&old).unwrap();
+        assert!(!text.contains("open"), "{text}");
+        let new: RemoteListing = serde_json::from_str(&text).unwrap();
+        assert_eq!(new.projects.len(), 2);
+        assert!(new.projects.iter().all(|p| !p.open), "{:?}", new.projects);
+        // Everything else reads as before.
+        assert_eq!(new.projects[0].label.as_deref(), Some("Shelbi"));
+        assert_eq!(new.projects[1].path, "/srv/web");
+        assert_eq!(new.native, Some(NativeCapability::current()));
+        // A project object written by hand, with `open` alone missing.
+        let one: RemoteProject = serde_json::from_str(r#"{"name":"api","path":"~/api"}"#).unwrap();
+        assert!(!one.open);
     }
 
     fn native_listing(version: &str, native: Option<NativeCapability>) -> RemoteListing {
