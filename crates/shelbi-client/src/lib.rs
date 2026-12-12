@@ -69,5 +69,5 @@ pub use relay::{
     SessionOpener,
 };
 pub use snapshot::{snapshot, Snapshot, SnapshotSource};
-pub use spawn::{spawn, spawn_with_exe, SpawnSpec, SpawnedSession};
+pub use spawn::{spawn, spawn_with_exe, ExitRecord, Meta, PaneMeta, SpawnSpec, SpawnedSession};
 pub use transport::{LocalTransport, Transport};

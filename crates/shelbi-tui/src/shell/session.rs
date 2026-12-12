@@ -318,7 +318,8 @@ impl SessionManager {
         let label = match target {
             SessionRef::Review { slot, role } => format!("{slot}/{role}"),
             SessionRef::WorkspaceContent { workspace, role } => format!("{workspace}/{role}"),
-            SessionRef::Orchestrator | SessionRef::Workspace(_) => return,
+            // A split pane's session is the user's own: nothing restarts it.
+            SessionRef::Orchestrator | SessionRef::Workspace(_) | SessionRef::Pane(_) => return,
         };
         let _ = shelbi_state::append_supervision_event(&self.project, Some(&label), action, reason);
     }
@@ -857,6 +858,8 @@ pub(crate) mod tests {
         let id = shelbi_session::layout::derive_id_now(name);
         let paths = SessionPaths::new(&home.join("sessions"), &id);
         let args = RunArgs {
+            env: Vec::new(),
+            pane: None,
             id,
             name: name.to_string(),
             cwd: std::env::temp_dir(),
@@ -1247,6 +1250,7 @@ pub(crate) mod tests {
         let zdir = home.path().join("sessions").join(&zid);
         std::fs::create_dir_all(&zdir).unwrap();
         let zmeta = shelbi_session::Meta {
+            pane: None,
             id: zid.clone(),
             name: "ztest/ws/review".into(),
             argv: vec!["cat".into()],
@@ -1362,6 +1366,8 @@ pub(crate) mod tests {
         let id = shelbi_session::layout::derive_id_now(name);
         let paths = SessionPaths::new(&home.join("sessions"), &id);
         let args = RunArgs {
+            env: Vec::new(),
+            pane: None,
             id,
             name: name.to_string(),
             cwd: std::env::temp_dir(),

@@ -1552,6 +1552,8 @@ pub fn orchestrator_session_spec(
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
     let (cols, rows) = session_process_backend::SessionProcessBackend::default_size();
     shelbi_session::SpawnSpec {
+        env: Vec::new(),
+        pane: None,
         // Keyed identically to what every `SessionTarget::session(session)`
         // lookup (probe / kill / send) resolves to, so spawn and lookup agree.
         name: session_process_backend::session_name(&SessionTarget::session(session.to_string())),

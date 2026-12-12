@@ -92,6 +92,8 @@ fn local_dispatch_to_handoff_cycle_on_the_session_backend() {
     // Spawn the worker as a real detached session (the dispatch), named exactly
     // as the backend's `spawn_local_pane` would name it.
     let spec = SpawnSpec {
+        env: Vec::new(),
+        pane: None,
         name: "demo/ws/alice".into(),
         cwd: cwd.path().to_path_buf(),
         cols: 80,
@@ -367,6 +369,8 @@ fn diff_comments_reach_a_real_session_as_a_submitted_prompt() {
     // to a real agent; this one asks for none, so each line is its own.
     let received = home.path().join("received.txt");
     let spec = SpawnSpec {
+        env: Vec::new(),
+        pane: None,
         name: "demo/ws/alice".into(),
         cwd: work_dir.path().to_path_buf(),
         cols: 80,
@@ -478,6 +482,8 @@ fn a_session_says_how_it_ended() {
 
     let run = |slot: &str, script: &str| -> SessionTarget {
         let spec = SpawnSpec {
+            env: Vec::new(),
+            pane: None,
             name: format!("demo/ws/{slot}"),
             cwd: cwd.path().to_path_buf(),
             cols: 80,

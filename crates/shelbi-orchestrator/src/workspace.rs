@@ -2199,6 +2199,8 @@ pub fn open_user_shell(project: &Project, workspace: &WorkspaceSpec) -> Result<(
         };
         let (cols, rows) = crate::session_process_backend::SessionProcessBackend::default_size();
         let spec = shelbi_session::SpawnSpec {
+            env: Vec::new(),
+            pane: None,
             name: crate::session_process_backend::session_name(&target),
             cwd,
             cols,
@@ -6154,6 +6156,8 @@ impl LocalDispatchArgs<'_> {
         );
         let (cols, rows) = crate::session_process_backend::SessionProcessBackend::default_size();
         shelbi_session::SpawnSpec {
+            env: Vec::new(),
+            pane: None,
             name: crate::session_process_backend::session_name(self.target),
             cwd: self.worktree.to_path_buf(),
             cols,

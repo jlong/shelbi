@@ -212,6 +212,8 @@ impl TerminalConnector {
             other => ConnectFailure::Message(other.to_string()),
         })?;
         let spec = SpawnSpec {
+            env: Vec::new(),
+            pane: None,
             name: local_session_name(&self.session),
             cwd: std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| "/".into()),
             cols: self.size.cols.max(1),

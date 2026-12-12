@@ -28,11 +28,15 @@
 //!   to a session on another machine.
 //! - [`remote::RemoteSessionConnector`] ([`remote`]): a remote window's
 //!   panes, attached over the host's relay link.
+//! - [`PaneConnector`] ([`pane`]): a split pane's session, attached by
+//!   name or spawned by the client when there is none; [`probe_pane`] is
+//!   the attach-only look a restore takes first.
 //! - The notices the views show ([`connecting_notice`], [`failed_notice`],
 //!   [`restarting_notice`], [`gave_up_notice`], [`orchestrator_down_notice`],
 //!   [`exit_line`]), so both
 //!   clients word them identically.
 
+pub mod pane;
 pub mod reconnect;
 pub mod remote;
 pub mod relaunch;
@@ -50,6 +54,9 @@ pub use relaunch::{
 };
 pub use reconnect::{ReconnectController, ReconnectPolicy};
 pub use restart::{DeathAction, RestartController};
+pub use pane::{probe_pane, PaneConnector, PaneEnded, PaneProbe, PaneSpawn, Shown, ShownSessions};
+
+use crate::panes::PaneId;
 
 use crate::supervision::MAX_RESTARTS_IN_WINDOW;
 
@@ -88,6 +95,10 @@ pub enum SessionRef {
     /// [`SessionRef::Review`]: the daemon owns their lifetime; a client only
     /// attaches. The workspace's agent session is a [`SessionRef::Workspace`].
     WorkspaceContent { workspace: String, role: String },
+    /// A split pane's session (`<project>/pane/<id>`, or `/pane/<id>` in a
+    /// desktop shell tab, whose project is `""`). The client that split the
+    /// tab spawns it ([`PaneConnector`]); nothing in the daemon owns it.
+    Pane(PaneId),
 }
 
 /// The role token of a workspace's user shell
@@ -122,6 +133,10 @@ impl SessionRef {
                 workspace: workspace.clone(),
                 role: role.clone(),
             },
+            // The relay has no pane target yet (`sp-relay-panes` adds it), so
+            // a far side refuses this one with an `OpenError` rather than
+            // attaching to something else.
+            SessionRef::Pane(_) => SessionTarget::Unknown,
         }
     }
 
@@ -149,7 +164,7 @@ impl SessionRef {
     pub fn workspace(&self) -> Option<&str> {
         match self {
             SessionRef::Workspace(w) | SessionRef::WorkspaceContent { workspace: w, .. } => Some(w),
-            SessionRef::Orchestrator | SessionRef::Review { .. } => None,
+            SessionRef::Orchestrator | SessionRef::Review { .. } | SessionRef::Pane(_) => None,
         }
     }
 
@@ -160,6 +175,7 @@ impl SessionRef {
             SessionRef::Workspace(w) => w.clone(),
             SessionRef::Review { slot, role } => format!("{slot} {role}"),
             SessionRef::WorkspaceContent { workspace, role } => format!("{workspace} {role}"),
+            SessionRef::Pane(id) => format!("pane {id}"),
         }
     }
 
@@ -183,7 +199,43 @@ pub fn discovery_name(project: &str, r: &SessionRef) -> String {
         SessionRef::WorkspaceContent { workspace, role } => {
             format!("{project}/ws/{workspace}/{role}")
         }
+        SessionRef::Pane(id) => pane_session_name(project, id),
     }
+}
+
+/// The segment that marks a split pane's session name: `<project>/pane/<id>`.
+pub const PANE_SEGMENT: &str = "pane";
+
+/// A split pane's session name: `<project>/pane/<id>`, or `/pane/<id>` for
+/// a pane in a desktop shell tab (`project` is `""`: no project id is
+/// empty, so nothing that walks a project's sessions counts it). The
+/// `pane` segment keeps it out of `<project>/ws/` slot enumeration.
+pub fn pane_session_name(project: &str, id: &PaneId) -> String {
+    format!("{project}/{PANE_SEGMENT}/{id}")
+}
+
+/// The project and pane a split pane's session name names (`None` for any
+/// other session): exactly `<project>/pane/<id>` with a valid [`PaneId`],
+/// the project empty for a shell tab's pane.
+pub fn parse_pane_session(name: &str) -> Option<(&str, PaneId)> {
+    let (project, id) = name.split_once(&format!("/{PANE_SEGMENT}/"))?;
+    if project.contains('/') {
+        return None;
+    }
+    Some((project, PaneId::parse(id)?))
+}
+
+/// Whether `name` is a split pane's session. Quit ends these with a hangup,
+/// as closing a terminal does: a pane's shell ignores the default SIGTERM.
+pub fn is_pane_session(name: &str) -> bool {
+    parse_pane_session(name).is_some()
+}
+
+/// Whether `name` is a desktop shell tab's session (`/shell/<pid>-<n>`),
+/// which Quit also ends with a hangup.
+pub fn is_shell_tab_session(name: &str) -> bool {
+    name.strip_prefix(crate::launch::shell::SHELL_TAB_PREFIX)
+        .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
 }
 
 /// A freshly connected, attached session: its connection, its event stream

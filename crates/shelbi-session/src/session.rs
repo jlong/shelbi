@@ -128,6 +128,12 @@ pub struct RunArgs {
     pub raw_output_log: bool,
     /// The child program and its arguments.
     pub child_argv: Vec<String>,
+    /// Variables the child gets on top of the scrubbed login environment
+    /// (a split pane's `SHELBI_PANE`, an agent pane's `SHELBI_AGENT`, ...).
+    /// Applied last, so they override a login variable of the same name.
+    pub env: Vec<(String, String)>,
+    /// What a split pane launched, recorded in `meta.json` ([`Meta::pane`]).
+    pub pane: Option<crate::meta::PaneMeta>,
     /// Whether this session acts as a daemon watchdog (see
     /// [`crate::daemon_watchdog`]). True for a real `shelbi __session`; set
     /// `false` by in-process tests that drive [`run`] on a thread. The watchdog
@@ -466,6 +472,7 @@ pub fn run(args: RunArgs) -> Result<()> {
     let _lock = SessionLock::acquire(&paths.lock())?;
 
     let meta = Meta {
+        pane: args.pane.clone(),
         id: args.id.clone(),
         name: args.name.clone(),
         argv: args.child_argv.clone(),
@@ -508,6 +515,10 @@ pub fn run(args: RunArgs) -> Result<()> {
     // environment with Shelbi's own TERM variables.
     cmd.env_clear();
     for (k, v) in shelbi_core::session_child_env() {
+        cmd.env(k, v);
+    }
+    // The spawner's own variables go on top (a pane's `SHELBI_PANE`, ...).
+    for (k, v) in &args.env {
         cmd.env(k, v);
     }
 

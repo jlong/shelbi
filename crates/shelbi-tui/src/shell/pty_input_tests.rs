@@ -458,6 +458,8 @@ fn spawn_cat(home: &std::path::Path, name: &str) -> PathBuf {
     let id = shelbi_session::layout::derive_id_now(name);
     let paths = SessionPaths::new(&home.join("sessions"), &id);
     let args = RunArgs {
+        env: Vec::new(),
+        pane: None,
         id,
         name: name.to_string(),
         cwd: std::env::temp_dir(),

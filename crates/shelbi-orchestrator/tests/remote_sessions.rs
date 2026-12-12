@@ -107,6 +107,8 @@ impl Far {
         let id = shelbi_session::layout::derive_id_now(name);
         let paths = SessionPaths::new(&self.root, &id);
         let args = RunArgs {
+            env: Vec::new(),
+            pane: None,
             id,
             name: name.to_string(),
             cwd: std::env::temp_dir(),
@@ -644,6 +646,8 @@ fn edit_starts_a_far_editor_session_the_window_attaches_to_by_name() {
                 let id = shelbi_session::layout::derive_id_now(name);
                 let paths = SessionPaths::new(&root, &id);
                 let args = RunArgs {
+                    env: Vec::new(),
+                    pane: None,
                     id,
                     name: name.to_string(),
                     cwd: cwd.to_path_buf(),

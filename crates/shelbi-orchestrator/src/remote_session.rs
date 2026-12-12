@@ -730,6 +730,8 @@ pub fn remote_launch_spec(name: String, worktree: PathBuf, task: Option<String>,
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
     let (cols, rows) = crate::session_process_backend::SessionProcessBackend::default_size();
     SpawnSpec {
+        env: Vec::new(),
+        pane: None,
         name,
         cwd: worktree,
         cols,
@@ -830,6 +832,8 @@ mod tests {
     #[test]
     fn remote_session_new_argv_is_the_session_new_cli() {
         let spec = SpawnSpec {
+            env: Vec::new(),
+            pane: None,
             name: "demo/ws/alice".into(),
             cwd: PathBuf::from("/home/u/wt/alice"),
             cols: 120,
@@ -866,6 +870,8 @@ mod tests {
     #[test]
     fn remote_session_new_argv_omits_optional_flags() {
         let spec = SpawnSpec {
+            env: Vec::new(),
+            pane: None,
             name: "demo/orch".into(),
             cwd: PathBuf::from("/tmp"),
             cols: 80,

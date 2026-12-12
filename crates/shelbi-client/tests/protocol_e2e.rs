@@ -77,6 +77,8 @@ impl Session {
         let id = shelbi_session::layout::derive_id_now(name);
         let paths = SessionPaths::new(&home.path().join("sessions"), &id);
         let args = RunArgs {
+            env: Vec::new(),
+            pane: None,
             id: id.clone(),
             name: name.to_string(),
             cwd: cwd.to_path_buf(),
@@ -1004,6 +1006,7 @@ fn discovery_lists_sessions_and_reaps_dead_directories() {
     std::fs::write(
         dead.join("meta.json"),
         shelbi_session::Meta {
+            pane: None,
             id: "deaddeaddeaddead".into(),
             name: "demo/ws/gone".into(),
             argv: vec!["claude".into()],

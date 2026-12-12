@@ -184,6 +184,8 @@ pub fn ensure_content_session(
         // The command `cd`s into the worktree itself; the session starts in
         // the machine's `work_dir` (as the remote user shell does).
         let spec = shelbi_session::SpawnSpec {
+            env: Vec::new(),
+            pane: None,
             name,
             cwd: machine.work_dir.clone(),
             cols,
@@ -196,6 +198,8 @@ pub fn ensure_content_session(
         return crate::remote_session::spawn_remote_session(&host, &bin, &spec);
     }
     let spec = shelbi_session::SpawnSpec {
+        env: Vec::new(),
+        pane: None,
         name,
         cwd: worktree,
         cols,
@@ -332,6 +336,8 @@ pub fn ensure_user_shell(project_name: &str, workspace: &str) -> Result<()> {
     );
     let (cols, rows) = SessionProcessBackend::default_size();
     let spec = shelbi_session::SpawnSpec {
+        env: Vec::new(),
+        pane: None,
         name,
         cwd,
         cols,

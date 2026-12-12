@@ -244,6 +244,9 @@ pub fn attach_over(link: &dyn RelayLink, project: &str, target: &SessionRef) -> 
             SessionRef::Review { .. } | SessionRef::WorkspaceContent { .. } => {
                 ConnectFailure::Starting(starting_error(&want))
             }
+            // Nothing brings a pane's session back by itself: only its
+            // pane's Relaunch does.
+            SessionRef::Pane(_) => ConnectFailure::Message(no_live_session_error(&want, None)),
         });
     };
     attach_stream(link, &session.short_id, &want)
