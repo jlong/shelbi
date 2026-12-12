@@ -97,8 +97,8 @@ const CARD_RADIUS: f32 = 12.0;
 /// semibold) and its line's width.
 const EMPTY_TITLE_SIZE: f32 = 18.0;
 const EMPTY_BODY_W: f32 = 360.0;
-/// A machine's dot: its slot and glyph (the switcher's).
-const DOT_SLOT: f32 = 20.0;
+/// A machine's dot: the switcher's 16pt glyph, centered in a slot as wide
+/// as a project row's folder, so the machine and project titles line up.
 const DOT_GLYPH: f32 = 16.0;
 
 /// The daemon start behind opening a project, and the bootstrap run it
@@ -374,9 +374,9 @@ pub fn card_led(
         .children(trailing)
 }
 
-/// A machine's status dot: a 16pt glyph in a 20pt slot (the switcher's), a
-/// disc for green, yellow and red, a gray ring for a machine that isn't
-/// held. Red is `theme.error` until the switcher's `icon_red` token lands
+/// A machine's status dot: a 16pt glyph (the switcher's) in a slot as wide
+/// as a card's folder, a disc for green, yellow and red, a gray ring for a
+/// machine that isn't held. Red is `theme.error` until the switcher's `icon_red` token lands
 /// (`ms-switcher-ui`).
 pub fn machine_dot(id: impl Into<SharedString>, dot: Dot, theme: &Theme) -> Stateful<Div> {
     let (icon, color) = match dot {
@@ -394,7 +394,7 @@ pub fn machine_dot(id: impl Into<SharedString>, dot: Dot, theme: &Theme) -> Stat
         .flex_none()
         .items_center()
         .justify_center()
-        .size(px(DOT_SLOT))
+        .size(crate::assets::ICON_SIZE_LARGE)
         .child(heroicon(icon).size(px(DOT_GLYPH)).text_color(color))
 }
 
