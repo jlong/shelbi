@@ -56,6 +56,10 @@ pub trait AgentSource: Send + Sync {
     fn prompt(&self, agent: &str) -> Result<String, String>;
     /// The agent's `agent.yaml`, when it has one.
     fn manifest(&self, agent: &str) -> Result<Option<AgentManifest>, String>;
+    /// The project's agent names, sorted (the orchestrator among them).
+    fn names(&self) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
 }
 
 /// The [`AgentSource`] over a project's `agents/` folder.
@@ -70,6 +74,10 @@ impl AgentSource for ProjectAgents {
 
     fn manifest(&self, agent: &str) -> Result<Option<AgentManifest>, String> {
         shelbi_state::load_agent_manifest(&self.project, agent).map_err(|e| e.to_string())
+    }
+
+    fn names(&self) -> Result<Vec<String>, String> {
+        shelbi_state::list_agents(&self.project).map_err(|e| e.to_string())
     }
 }
 
@@ -140,7 +148,8 @@ impl LaunchEnv {
         })
     }
 
-    fn project_config(&self) -> Option<&Project> {
+    /// The tab's project config, when it has one.
+    pub fn project_config(&self) -> Option<&Project> {
         self.project.as_ref().map(|p| &p.config)
     }
 
@@ -176,8 +185,10 @@ impl ResolvedLaunch {
     }
 }
 
-/// Why a launch can't start.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Why a launch can't start. It rides the relay's `pane` service when a far
+/// machine refuses one.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum LaunchRefused {
     /// Its program isn't on the login `PATH`. `from` says where it came
     /// from: [`EDITOR_SETTING`] for an editor, the runner's name otherwise.
@@ -289,7 +300,7 @@ fn with_first_line(argv: Vec<String>, line: Option<String>) -> Vec<String> {
 }
 
 /// A command line's program: its first word.
-fn program_of(command: &str) -> String {
+pub(crate) fn program_of(command: &str) -> String {
     command.split_whitespace().next().unwrap_or("").to_string()
 }
 
@@ -523,7 +534,8 @@ fn availability(env: &LaunchEnv, spec: &AgentRunnerSpec) -> Availability {
 }
 
 /// Whether a load-menu row can launch.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Availability {
     Ready,
     /// Its program isn't installed: the row is dimmed, "not installed".

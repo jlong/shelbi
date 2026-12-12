@@ -198,6 +198,10 @@ fn relay(dir: &std::path::Path) -> ChannelLink {
         put_dir: Some(dir.join("drops")),
         // The far side's real opener, as `shelbi relay` injects it.
         session: Some(shelbi_orchestrator::session_connect::relay_opener()),
+        // No `pane` service yet: spawning a far pane needs a `shelbi` binary
+        // (this is the test binary), which `sp-desktop-restore` wires in
+        // with the desktop's remote panes.
+        pane: None,
     };
     let root = dir.join("sessions");
     std::thread::spawn(move || {

@@ -26,8 +26,10 @@
 //! the client); the load menu and the two clients' pane hosts are later
 //! subtasks that build on both.
 
+pub mod facts;
 pub mod launch;
 pub mod layout;
+pub mod remote;
 pub mod solve;
 pub mod store;
 
