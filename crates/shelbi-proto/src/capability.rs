@@ -19,7 +19,7 @@
 //!
 //! Each name gates one or more [`ExtFrame`](crate::ExtFrame) kinds, defined in
 //! [`crate::ext`]. A **request** capability ([`INFO`], [`PASTE`], [`SET_META`],
-//! [`DETACH`]) is used by a client only when the *session* announced it, falling
+//! [`DETACH`], [`CWD`]) is used by a client only when the *session* announced it, falling
 //! back to the frozen core otherwise. A **pushed** capability ([`EVENT_TITLE`],
 //! [`EVENT_BELL`], [`EVENT_RESIZED`], [`OUTPUT_RESIZED`], [`RESYNC`]) is sent by
 //! the session only to clients that announced understanding it, so an unknown
@@ -43,6 +43,9 @@
 //!   snapshot and the sequence to resume from instead of blocking the PTY.
 //! - [`KEEPALIVE`]: `ping`/`pong`, so a dead connection is noticed (the relay
 //!   depends on it).
+//! - [`CWD`]: `cwd` request/reply — the session's *live* working directory
+//!   (the last local OSC 7, else the foreground process's cwd, else the spawn
+//!   cwd). [`InfoData::cwd`](crate::InfoData::cwd) stays the spawn cwd.
 
 /// `info`: request current title, size, mode flags, metadata, and child state.
 pub const INFO: &str = "info";
@@ -76,6 +79,11 @@ pub const RESYNC: &str = "resync";
 /// Keepalive `ping`/`pong`, so a dead connection is noticed.
 pub const KEEPALIVE: &str = "keepalive";
 
+/// `cwd`: request the session's live working directory. A session without it
+/// (built before it existed) only knows its spawn cwd, which
+/// [`InfoData::cwd`](crate::InfoData::cwd) and `meta.json` carry.
+pub const CWD: &str = "cwd";
+
 /// Every additive capability name this build knows about, for use in a
 /// [`Hello`](crate::Hello)'s capability list. NOT FROZEN.
 pub const ALL: &[&str] = &[
@@ -89,4 +97,5 @@ pub const ALL: &[&str] = &[
     OUTPUT_RESIZED,
     RESYNC,
     KEEPALIVE,
+    CWD,
 ];

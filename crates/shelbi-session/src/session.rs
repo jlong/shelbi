@@ -196,6 +196,9 @@ pub struct Shared {
     writer: Mutex<Box<dyn Write + Send>>,
     /// The child's process group id, for group kill.
     child_pgid: libc::pid_t,
+    /// What answers the `cwd` request: the last local OSC 7, the foreground
+    /// process's cwd, the spawn cwd.
+    pub live_dir: crate::cwd::LiveDir,
     /// Connected clients the reader broadcasts output to.
     pub clients: ClientRegistry,
 }
@@ -236,6 +239,12 @@ impl Shared {
     /// The [`InfoData`](shelbi_proto::InfoData) reply for an `info` request.
     pub fn info_data(&self) -> shelbi_proto::InfoData {
         info_data(self)
+    }
+
+    /// The [`CwdData`](shelbi_proto::CwdData) reply for a `cwd` request: where
+    /// the program is now, not where it was spawned.
+    pub fn cwd_data(&self) -> shelbi_proto::CwdData {
+        self.live_dir.current()
     }
 
     /// Update `meta.json`: set `name` and/or `task` (`Some("")` clears the task),
@@ -518,6 +527,10 @@ pub fn run(args: RunArgs) -> Result<()> {
         -1
     };
 
+    // The master's descriptor, for `tcgetpgrp` when answering `cwd`. It stays
+    // open for as long as `Shared` owns the master.
+    let master_fd = pair.master.as_raw_fd().unwrap_or(-1);
+
     let reader = pair
         .master
         .try_clone_reader()
@@ -543,6 +556,7 @@ pub fn run(args: RunArgs) -> Result<()> {
         master: Mutex::new(pair.master),
         writer: Mutex::new(writer),
         child_pgid,
+        live_dir: crate::cwd::LiveDir::new(master_fd, child_pid, args.cwd.clone()),
         clients: ClientRegistry::default(),
     });
 
@@ -761,6 +775,9 @@ fn process_output(
     let answers = responder.scan(data, &FixedCursor(cursor.0, cursor.1));
     for answer in answers {
         shared.write_to_child(&answer.reply);
+    }
+    if let Some(dir) = responder.take_reported_dir() {
+        shared.live_dir.report(dir);
     }
 
     // Surface title/bell as pushed events.

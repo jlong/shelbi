@@ -29,8 +29,10 @@
 //! - [`history`] — the bounded recent-bytes ring and the optional raw output log.
 //! - [`transport`] — the Unix-socket frame server: the full session protocol
 //!   (frozen core plus every additive capability — `info`, `paste`, `set-meta`,
-//!   `detach`, the pushed title/bell/resized events, in-band sequenced resize,
-//!   backpressure `resync`, and keepalive).
+//!   `detach`, `cwd`, the pushed title/bell/resized events, in-band sequenced
+//!   resize, backpressure `resync`, and keepalive).
+//! - [`cwd`] — the live working directory the `cwd` request answers: the last
+//!   local OSC 7, else the foreground process's cwd, else the spawn cwd.
 //! - [`replay`] — attach replay: serialize the emulator's *full* state (both
 //!   buffers, scrollback, saved cursors, scroll region, tabs, charsets, modes,
 //!   the kitty keyboard-protocol stack) into a byte stream a fresh client
@@ -45,6 +47,7 @@
 //!   daemon while this session's project is open (the service units are retired,
 //!   so sessions are the watchers).
 
+pub mod cwd;
 pub mod daemon_watchdog;
 pub mod emulator;
 pub mod history;

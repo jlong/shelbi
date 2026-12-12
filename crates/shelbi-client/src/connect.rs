@@ -10,28 +10,30 @@
 //! [`attach`](Connection::attach), [`detach`](Connection::detach),
 //! [`input`](Connection::input), [`paste`](Connection::paste),
 //! [`resize`](Connection::resize), [`snapshot`](Connection::snapshot),
-//! [`info`](Connection::info), [`set_meta`](Connection::set_meta), and
-//! [`kill`](Connection::kill). Output and pushed events do **not** come back
-//! through these methods; they are delivered by the reader over the event
-//! channel, because they are a continuous stream rather than a reply.
+//! [`info`](Connection::info), [`cwd`](Connection::cwd),
+//! [`set_meta`](Connection::set_meta), and [`kill`](Connection::kill). Output
+//! and pushed events do **not** come back through these methods; they are
+//! delivered by the reader over the event channel, because they are a
+//! continuous stream rather than a reply.
 //!
 //! The client records which capabilities the session announced
 //! ([`Connection::supports`]) and uses an additive one only when it is present,
 //! falling back to the frozen core otherwise: [`paste`](Connection::paste) sends
 //! raw [`Input`](shelbi_proto::Input) when `paste` was not announced, and
 //! [`detach`](Connection::detach) is a no-op the caller handles by just dropping
-//! the connection.
+//! the connection, and [`cwd`](Connection::cwd) answers `None` so the caller
+//! uses the spawn directory instead.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use shelbi_proto::{
-    capability, ClientColors, ExtFrame, Frame, Hello, Info, Input, Kill, Resize, SetMeta, Snapshot,
-    SnapshotData, PROTOCOL_VERSION,
+    capability, ClientColors, Cwd, CwdData, ExtFrame, Frame, Hello, Info, Input, Kill, Resize,
+    SetMeta, Snapshot, SnapshotData, PROTOCOL_VERSION,
 };
 
 use crate::error::ClientError;
@@ -334,7 +336,7 @@ impl Connection {
     pub fn snapshot(&self, history_lines: Option<u32>) -> Result<SnapshotData, ClientError> {
         match self.request(&Frame::Snapshot(Snapshot { history_lines }).encode()?)? {
             Reply::Snapshot(s) => Ok(s),
-            Reply::Info(_) => Err(ClientError::UnexpectedEof),
+            Reply::Info(_) | Reply::Cwd(_) => Err(ClientError::UnexpectedEof),
         }
     }
 
@@ -346,8 +348,41 @@ impl Connection {
         }
         match self.request(&ExtFrame::Info(Info::default()).encode()?)? {
             Reply::Info(i) => Ok(i),
-            Reply::Snapshot(_) => Err(ClientError::UnexpectedEof),
+            Reply::Snapshot(_) | Reply::Cwd(_) => Err(ClientError::UnexpectedEof),
         }
+    }
+
+    /// The session's live working directory and where the answer came from
+    /// (the last local OSC 7, the foreground process's cwd, or the spawn cwd).
+    /// Requires the `cwd` capability; most callers want [`cwd`](Self::cwd).
+    pub fn cwd_data(&self) -> Result<CwdData, ClientError> {
+        if !self.supports(capability::CWD) {
+            return Err(ClientError::Unsupported(capability::CWD));
+        }
+        match self.request(&ExtFrame::Cwd(Cwd::default()).encode()?)? {
+            Reply::Cwd(c) => Ok(c),
+            Reply::Snapshot(_) | Reply::Info(_) => Err(ClientError::UnexpectedEof),
+        }
+    }
+
+    /// The directory the session's program is in now, or `None` when the
+    /// session can't say: it predates the `cwd` capability, or the request
+    /// failed. The caller then falls back to the spawn directory
+    /// ([`InfoData::cwd`](shelbi_proto::InfoData::cwd) or `meta.json`), as
+    /// [`dir`](Self::dir) does.
+    pub fn cwd(&self) -> Option<PathBuf> {
+        let data = self.cwd_data().ok()?;
+        (!data.path.is_empty()).then(|| PathBuf::from(data.path))
+    }
+
+    /// The best directory this connection can name for the session: its live
+    /// [`cwd`](Self::cwd), else the spawn directory its `info` reports. `None`
+    /// only when the session answers neither.
+    pub fn dir(&self) -> Option<PathBuf> {
+        self.cwd().or_else(|| {
+            let spawn = self.info().ok()?.cwd;
+            (!spawn.is_empty()).then(|| PathBuf::from(spawn))
+        })
     }
 
     /// Update the session's metadata (`None` leaves a field unchanged; a `task`
