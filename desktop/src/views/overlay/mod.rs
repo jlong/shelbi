@@ -62,6 +62,9 @@ pub enum OverlayEvent {
     ClearErrors { project: String },
     /// Put this text on the clipboard (the error log's copy).
     Copy(String),
+    /// The load menu's pick (or its Esc, a Shell): close, then load the
+    /// pane the menu was opened for with it.
+    LoadPane(shelbi_app::panes::LaunchKind),
 }
 
 /// The open overlay and its state.
@@ -286,11 +289,9 @@ pub(crate) fn palette_event(step: PaletteStep) -> OverlayEvent {
         PaletteStep::Close => OverlayEvent::Close,
         PaletteStep::FocusSidebar => OverlayEvent::FocusSidebar,
         PaletteStep::Activate(entry) => OverlayEvent::RunEntry(entry),
-        // Only a pane host opens a menu (the load menu after a split), and
-        // the window has none yet: `sp-desktop-panes` adds it, with the
-        // event that hands it the pick. Until then nothing opens one, and a
-        // pick just closes the palette.
-        PaletteStep::Pick(MenuAction::LoadPane(_)) => OverlayEvent::Close,
+        // Only the panes open a menu (the load menu after a split): the
+        // window loads the pane it was opened for.
+        PaletteStep::Pick(MenuAction::LoadPane(kind)) => OverlayEvent::LoadPane(kind),
     }
 }
 
@@ -597,8 +598,7 @@ mod tests {
 
     #[test]
     fn esc_in_the_load_menu_opens_a_shell() {
-        // The pick closes the palette; the pane host it goes to is
-        // `sp-desktop-panes`'.
+        // The pick closes the palette and goes to the pane.
         let mut o = menu_overlay();
         let ActiveOverlay::Palette { palette, .. } = &mut o else { unreachable!() };
         let esc = chord("esc");
@@ -606,7 +606,10 @@ mod tests {
             palette.clone().handle_key(esc, keymaps().palette.dispatch(esc)),
             PaletteStep::Pick(MenuAction::LoadPane(shelbi_app::panes::LaunchKind::Shell))
         );
-        assert_eq!(o.handle_key(esc, &keymaps()), OverlayEvent::Close);
+        assert_eq!(
+            o.handle_key(esc, &keymaps()),
+            OverlayEvent::LoadPane(shelbi_app::panes::LaunchKind::Shell)
+        );
         // The palette's own chord runs the cancel too, from any depth.
         let mut o = menu_overlay();
         o.handle_key(chord("down"), &keymaps());
@@ -615,7 +618,10 @@ mod tests {
         assert_eq!(depth(&o), 2);
         let ActiveOverlay::Palette { palette, .. } = &mut o else { unreachable!() };
         assert_eq!(palette.cancel(), PaletteStep::Pick(MenuAction::LoadPane(shelbi_app::panes::LaunchKind::Shell)));
-        assert_eq!(o.handle_key(crate::keys::palette_chord(), &keymaps()), OverlayEvent::Close);
+        assert_eq!(
+            o.handle_key(crate::keys::palette_chord(), &keymaps()),
+            OverlayEvent::LoadPane(shelbi_app::panes::LaunchKind::Shell)
+        );
     }
 
     #[test]
@@ -1031,10 +1037,13 @@ mod render_tests {
         cx.simulate_click(crumb.center(), Modifiers::none());
         assert_eq!(menu_depth(&root, &cx), 1);
         assert!(cx.debug_bounds("palette-menu-row-Shell").is_some());
-        // A click on an action row picks it, which closes the palette.
+        // A click on an action row picks it: the pane loads it.
         let editor = cx.debug_bounds("palette-menu-row-Editor").unwrap();
         cx.simulate_click(editor.center(), Modifiers::none());
-        assert_eq!(root.read_with(&cx, |f, _| f.events.clone()), [OverlayEvent::Close]);
+        assert_eq!(
+            root.read_with(&cx, |f, _| f.events.clone()),
+            [OverlayEvent::LoadPane(shelbi_app::panes::LaunchKind::Editor)]
+        );
     }
 
     #[gpui::test]
@@ -1043,7 +1052,11 @@ mod render_tests {
         let runner = vcx.debug_bounds("palette-menu-row-Runner").unwrap();
         vcx.simulate_click(runner.center(), Modifiers::none());
         vcx.simulate_click(gpui::point(px(5.0), px(790.0)), Modifiers::none());
-        assert_eq!(root.read_with(&vcx, |f, _| f.events.clone()), [OverlayEvent::Close]);
+        // The menu's cancel: a Shell, as Esc at the top.
+        assert_eq!(
+            root.read_with(&vcx, |f, _| f.events.clone()),
+            [OverlayEvent::LoadPane(shelbi_app::panes::LaunchKind::Shell)]
+        );
     }
 
     #[gpui::test]

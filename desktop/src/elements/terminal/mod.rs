@@ -210,6 +210,8 @@ pub enum PaneEvent {
     /// Something to say over the pane for a moment: why dropped files
     /// weren't pasted, why a far file didn't open.
     Note(String),
+    /// The program rang the bell (a split pane flashes its edge for it).
+    Bell,
 }
 
 impl gpui::EventEmitter<PaneEvent> for TerminalPane {}
@@ -506,9 +508,41 @@ impl TerminalPane {
         pane
     }
 
+    /// The last `n` non-empty lines of the visible screen, oldest first,
+    /// trimmed at the end: what a split pane's ended card shows once its
+    /// program exits.
+    pub fn last_lines(&self, n: usize) -> Vec<String> {
+        let text = self.screen_text();
+        let mut lines: Vec<String> = text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(str::to_string)
+            .collect();
+        let skip = lines.len().saturating_sub(n);
+        lines.drain(..skip);
+        lines
+    }
+
+    /// Ask the session where its program is now (see
+    /// [`session::SessionIo::cwd`]).
+    pub fn ask_cwd(&self) -> Option<std::sync::mpsc::Receiver<Option<PathBuf>>> {
+        self.io.as_ref()?.cwd()
+    }
+
+    /// Whether the program is on the alternate screen (a full-screen
+    /// program: vim, less, top). A split pane asks before closing one.
+    pub fn on_alt_screen(&self) -> bool {
+        self.view.emulator().on_alt_screen()
+    }
+
     /// The visible screen as text, one line per row (tests).
     #[cfg(test)]
     pub fn terminal_text(&self) -> String {
+        self.screen_text()
+    }
+
+    /// The visible screen as text, one line per row.
+    fn screen_text(&self) -> String {
         use alacritty_terminal::grid::Dimensions;
         use alacritty_terminal::index::{Column, Line};
         let grid = self.view.emulator().grid();
@@ -953,7 +987,7 @@ impl TerminalPane {
                     self.title = if t.is_empty() { None } else { Some(t) };
                     cx.notify();
                 }
-                SessionEvent::Bell => {}
+                SessionEvent::Bell => cx.emit(PaneEvent::Bell),
                 SessionEvent::Exited(e) => {
                     self.status = PaneStatus::Exited(match (e.code, e.signal) {
                         (Some(c), _) => format!("exited with code {c}"),

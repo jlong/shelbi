@@ -781,3 +781,126 @@ how they ended and offer Relaunch.
   Both pass when run alone (all 9 `pty_input_tests`). `desktop/` `cargo
   build`, `cargo clippy --all-targets -- -D warnings` and `cargo test`
   (1689 pass), since `shelbi-app` gained `PaneEnded::how()`.
+
+## sp-desktop-panes: splits in the desktop app
+
+Plan sections 2, 3.2, 5, 6 and 9 for the desktop. A project tab's main area
+is a `shelbi_app::panes::Layout`: the main pane shows what the tab always
+showed there (the chat, the board, a workspace, a review, docs, settings),
+and each other pane runs its own `<project>/pane/<id>` session in a
+`SessionView`. A split opens the palette's load menu, and the pick starts
+the pane's session in the split's directory.
+
+### What landed
+
+- **`desktop/src/panes/`**: `PaneSet` (one tab's layout, its session panes'
+  views and how each ended, the load menu's facts, the split area's last
+  bounds and the minimum pane size, the divider drag, a pending Close's
+  confirm, the pane the open menu is for), the `PaneEnv` seam (facts, the
+  workspace's worktree, a pane's link) with `LivePaneEnv` (resolves the
+  launch on the connect worker and attaches or spawns with `PaneConnector`,
+  as the TUI's `LaunchLink`) and `TestPanes` for tests and the visual
+  check, and `render` (below).
+- **Ownership** (`app.rs`, `app_panes.rs`): `ShelbiWindow::panes` keeps a
+  `PaneSet` per tab id from the tab's first split for as long as the tab is
+  open. `teardown_project` detaches the shown tab's session panes (their
+  sessions keep running) and `finish_switch` attaches them again, the pane
+  it left focused focused. A tab that closes lets its set go.
+- **Rendering** (`panes/render.rs`): the split area is measured by a canvas
+  while the tab is split or a split is on its way (a split waits a frame
+  for it; a tab that never split draws its view bare), and solved with the shared solver in points, so what is drawn
+  and what a split or resize allows stay in step. Panes and dividers are
+  placed absolutely: a 1pt `divider` line in its 5pt grab area (the icon
+  color while dragged). A tab of one pane returns the main view unchanged.
+  Session panes in a split are inset 8 × 6 (16 × 12 with one pane, as
+  today).
+- **Focus indicator**: unfocused session panes carry `pane_inactive_scrim`
+  (new token: `#ffffff0f` Dark, `#0000000f` Light, the built-in value in
+  Omarchy themes, contrast-checked for text on it). A press on the scrim
+  focuses the pane and stops there, so the program never sees it; the
+  wheel still scrolls it. The main pane has no scrim and a press in it goes
+  on to its view.
+- **Zoom chip** "Zoomed · N panes" at the zoomed pane's top right, styled
+  as the tab bar's selected chip (`nav_chip`); a click un-zooms. **Squeezed
+  band** "Window too small for N panes" under the focused pane, a Yellow
+  `notice_band` like the main area's. **Bell**: an unfocused pane's edge
+  flashes in `pane_bell` (new token: the theme's yellow, checked at the
+  non-text ratio) for 300ms. **Choosing** placeholder "Open a shell, editor,
+  runner or agent · ↵"; a click or Return reopens the menu (row 20).
+  **Ended card**: what ran, how it ended, its last screen lines, Relaunch
+  and Close Pane.
+- **Keys** (`keys.rs`): `PANE_CHORDS` with the 3.2 macOS and Linux columns
+  and `pane_chord`. The window runs them
+  in its bubble phase and takes them from a focused terminal
+  (`takes_from_terminal`), so a focused text editor claims its own first.
+  ⌘W closes the focused pane first (`close_window`): a shell at its prompt,
+  a card or a choosing pane at once; an editor, runner, agent or a shell on
+  the alternate screen asks with a toast and closes on a second ⌘W within
+  3s (row 26). ⌘W on the main pane keeps the window's meaning, and closing
+  the main pane is refused with `CloseRefused::Main`'s text (row 27).
+- **Doc editor**: its ⌘-arrow arms match exact modifiers, and an arrow
+  that is a pane chord (⌥⌘, ⌃⌘, ⇧⌥⌘; Linux's Ctrl+Alt and friends) goes
+  on to the window. ⌘[ and ⌘] stay the editor's.
+- **Focus routing**: `chat_focused` and `focus_main_view` ask the shown
+  tab's `PaneSet` (a session pane's terminal, else the main pane's view as
+  before). Closing the palette returns to the pane that last had focus; a
+  pick in the sidebar, a review or Settings focuses the main pane; a tab
+  switch keeps its pane's focus. `keep_pane_keys` puts the keyboard back on
+  the focused pane when nothing else holds it, as `keep_shell_keys` does
+  for a shell tab.
+- **Split directory**: the focused session pane's live directory (a new
+  `SessionIo::cwd` request answered by the session's writer thread, which
+  owns the connection), else where it started; the main pane's workspace
+  worktree (a workspace view, or the slot a review is loaded on); else the
+  project's checkout; else home. Read off the UI thread with the facts.
+- **Sessions**: `OnDeath::Pane` and `SessionViewEvent::{PaneEnded, Bell}`
+  (`session_view.rs`); `TerminalPane::last_lines`, `on_alt_screen` and
+  `PaneEvent::Bell`. A shell or editor that exits 0 after 2s closes its pane
+  (row 1); anything else keeps the card (rows 2 and 3). One session in one
+  pane at most (row 25).
+- **Resize hold**: a divider drag ORs into the window's `ResizeHold`, so the
+  layout follows the mouse live and each terminal takes its new size once
+  on release (row 23). A double-click equalizes that split.
+- **Overlay**: `OverlayEvent::LoadPane(LaunchKind)` replaces the
+  `sp-palette-menus` stopgap; any other close leaves the pane choosing.
+
+### Decisions
+
+- **No Figma frames yet** for the scrim, chip, band, divider and card
+  (plan 9.3 items 1 and 4). Per the reply to q-001 they are built from the
+  9.1 wireframes and existing tokens, and every new value is a token
+  (`pane_inactive_scrim`, `pane_bell`) or an existing style, so the Figma
+  pass only changes numbers. **Awaiting Figma**: the scrim's strength, the
+  divider (1pt `divider` in a 5pt grab), the zoom chip (`nav_chip`, 8pt from
+  the pane's corner), the squeezed band (Yellow `notice_band`), the bell
+  edge (1pt `pane_bell`), the choosing placeholder and the ended card.
+- **Shell tabs aren't splittable here**: the plan has them move to
+  `/pane/<id>` sessions in `sp-desktop-restore`, which splits them.
+- **Remote tabs refuse a split** with a toast for now;
+  `sp-desktop-restore` wires `RemotePaneConnector`.
+- **Persistence** (`panes.json`), quit and Relaunch All are
+  `sp-desktop-restore`'s; registry commands and menu items are
+  `sp-commands'`. A tab that closes lets its panes' views go but not their
+  sessions, which `sp-desktop-restore` brings back.
+- **"A shell with a foreground job"** (row 26) means the alternate screen,
+  as the TUI decided.
+- The ended card shows the pane's last screen lines (the TUI's rule) and the
+  session's exit reason, for agents too.
+
+### Verified
+
+- `desktop/`: `cargo build`, `cargo clippy --all-targets -- -D warnings`
+  and `cargo test` pass (1820 tests). The window's pane tests are in
+  `app_pane_tests.rs`, over a fake `PaneEnv` whose sessions are in-process
+  terminals: catalog rows 1, 2, 3, 20, 21, 22, 23, 25, 26 and 27, plus
+  `cmd_w_closes_the_focused_pane_first`,
+  `the_doc_editor_keeps_its_bracket_chords` and
+  `focus_returns_to_the_last_focused_pane_after_the_palette`.
+- Visual check (`SHELBI_VISUAL_ONLY=panes`, both themes): a tab that never
+  split and one split then closed back to one pane give byte-identical PNGs,
+  and both are byte-identical to the base commit's orchestrator frame.
+  Captures for the Figma pass (`before/` at the base commit, `after/` with
+  the split scenes: load menu, choosing, two, three, zoomed) are under
+  `~/.shelbi/projects/shelbi/scratch/split-panes/sp-desktop-panes/`.
+- No root crate changed, so the root suite was not rerun and the root
+  `Cargo.lock` is untouched.
