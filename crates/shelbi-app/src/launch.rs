@@ -25,6 +25,7 @@
 
 pub mod connect;
 pub mod link;
+pub mod machines;
 pub mod recent;
 pub mod remote;
 pub mod route;
@@ -37,7 +38,10 @@ use std::path::Path;
 use shelbi_state::ProjectSummary;
 
 pub use connect::ConnectFlow;
-pub use recent::{RecentRemote, RecentRemotes, MAX_RECENT_REMOTES, RECENT_REMOTES_FILE};
+pub use machines::{Dot, MachineError, MachineId, MachineLife, MachineNames, MachineStatus};
+pub use recent::{
+    RecentMachine, RecentRemote, RecentRemotes, MAX_RECENT_MACHINES, MAX_RECENT_REMOTES, RECENT_REMOTES_FILE,
+};
 pub use remote::{validate_host, RemoteConnector, RemoteError, RemoteSession};
 pub use route::{decide, route, Client, DaemonState, LaunchRoute};
 pub use link::{HostLink, RemoteLink};

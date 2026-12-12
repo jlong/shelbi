@@ -479,7 +479,7 @@ pub fn terminal_command(session: &RemoteSession) -> Vec<String> {
 /// helper and say to use it, and carry nothing secret.
 pub fn terminal_command_with(session: &RemoteSession, auth: &SshAuth, control_path: Option<&str>) -> Vec<String> {
     let script = format!(
-        "{FIND_SHELBI}if [ -z \"$P\" ]; then echo 'Shelbi isn'\\''t installed on this machine.' >&2; exit 127; fi
+        "{FIND_SHELBI}if [ -z \"$P\" ]; then echo 'Shelbi isn'\\''t installed on this machine.' >&2; exit {NO_SHELBI_EXIT}; fi
 exec \"$P\" --project {}
 ",
         shelbi_core::shell_escape(&session.project)
@@ -529,7 +529,7 @@ exec \"$P\" --project {}
 /// [`super::link::RemoteLink::spawn_asking`].
 pub fn relay_command(host: &str, auth: &SshAuth, control_path: Option<&str>) -> Vec<String> {
     let script = format!(
-        "{FIND_SHELBI}if [ -z \"$P\" ]; then echo 'Shelbi isn'\\''t installed on this machine.' >&2; exit 127; fi
+        "{FIND_SHELBI}if [ -z \"$P\" ]; then echo 'Shelbi isn'\\''t installed on this machine.' >&2; exit {NO_SHELBI_EXIT}; fi
 exec \"$P\" relay
 "
     );
@@ -721,6 +721,34 @@ pub fn parse_probe(host: &str, out: &SshOutput, local_version: &str) -> Result<R
         binary: binary.to_string(),
         listing,
     })
+}
+
+/// The exit status of the scripts that look for `shelbi` on a host
+/// ([`relay_command`], [`terminal_command_with`]) when they find none: the
+/// shell's own "command not found".
+pub const NO_SHELBI_EXIT: i32 = 127;
+
+/// The line those scripts print on stderr before [`NO_SHELBI_EXIT`].
+const NO_SHELBI_LINE: &str = "shelbi isn't installed on this machine";
+
+/// Why a [`super::link::RemoteLink`]'s `ssh … shelbi relay` ended before the
+/// relay said hello: a host with no Shelbi ([`NO_SHELBI_EXIT`], or the
+/// script's line when the exit status was lost to a signal) is
+/// [`RemoteError::NoShelbi`], whatever else ssh said; otherwise `ssh`'s own
+/// failures ([`classify_ssh_failure`]). `None` when neither explains it.
+pub fn classify_relay_failure(host: &str, out: &SshOutput) -> Option<RemoteError> {
+    let no_shelbi = || RemoteError::NoShelbi { host: host.to_string() };
+    // ssh exits 255 on its own failures, so 127 is the far shell's.
+    if out.code == Some(NO_SHELBI_EXIT) {
+        return Some(no_shelbi());
+    }
+    if let Some(error) = classify_ssh_failure(host, out) {
+        return Some(error);
+    }
+    if out.stderr.to_ascii_lowercase().contains(NO_SHELBI_LINE) {
+        return Some(no_shelbi());
+    }
+    None
 }
 
 /// `ssh`'s own failures: the connection, the sign-in, or the host key. `None`
@@ -1175,6 +1203,44 @@ mod tests {
         out.asked = false;
         let err = classify_ssh_failure("devbox", &out).unwrap().to_string();
         assert!(err.contains("ssh-add"), "without a dialog it says what to do: {err}");
+    }
+
+    #[test]
+    fn classify_relay_exit_127_as_no_shelbi() {
+        // The relay script's own exit when it finds no `shelbi` (catalog row 5).
+        let out = failed(NO_SHELBI_EXIT, "Shelbi isn't installed on this machine.");
+        assert_eq!(
+            classify_relay_failure("devbox", &out),
+            Some(RemoteError::NoShelbi { host: "devbox".into() })
+        );
+        // The status lost to a signal: the line still says it.
+        let mut signalled = out.clone();
+        signalled.code = None;
+        assert_eq!(
+            classify_relay_failure("devbox", &signalled),
+            Some(RemoteError::NoShelbi { host: "devbox".into() })
+        );
+        // A plain ssh check doesn't read the relay's exit (the probe has its
+        // own marker), so the relay needs its own classifier.
+        assert_eq!(classify_ssh_failure("devbox", &out), None);
+        // Both scripts that look for `shelbi` exit with it.
+        let relay = relay_command("devbox", &SshAuth::Batch, None).join(" ");
+        assert!(relay.contains(&format!("exit {NO_SHELBI_EXIT}")), "{relay}");
+    }
+
+    #[test]
+    fn a_relay_failing_in_ssh_keeps_ssh_s_reason() {
+        let refused = failed(255, "ssh: connect to host devbox port 22: Connection refused");
+        assert!(matches!(
+            classify_relay_failure("devbox", &refused),
+            Some(RemoteError::Unreachable { .. })
+        ));
+        let key = failed(255, "Host key verification failed.");
+        assert_eq!(
+            classify_relay_failure("devbox", &key),
+            Some(RemoteError::HostKey { host: "devbox".into() })
+        );
+        assert_eq!(classify_relay_failure("devbox", &failed(3, "")), None);
     }
 
     #[test]
