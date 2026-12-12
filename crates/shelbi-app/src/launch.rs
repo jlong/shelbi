@@ -25,6 +25,7 @@
 
 pub mod connect;
 pub mod link;
+pub mod machine_rows;
 pub mod machines;
 pub mod recent;
 pub mod remote;
@@ -103,6 +104,11 @@ pub struct LaunchModel {
     pub projects: Vec<LocalProject>,
     /// Newest first.
     pub remotes: Vec<RecentRemote>,
+    /// The recent machines, newest first ([`RecentRemotes::machines`]): the
+    /// desktop's "Remote machines" ([`machine_rows`]). The TUI's rows
+    /// ([`Self::row_count`], [`Self::action_at`], [`Self::state`]) leave them
+    /// out: it lists sessions.
+    pub machines: Vec<RecentMachine>,
 }
 
 impl LaunchModel {
@@ -122,18 +128,21 @@ impl LaunchModel {
                 slug: p.name,
             })
             .collect();
-        LaunchModel { projects, remotes }
+        LaunchModel {
+            projects,
+            remotes,
+            machines: Vec::new(),
+        }
     }
 
-    /// The model read from disk: this machine's registered projects and the
-    /// recent remote sessions in `recents`.
+    /// The model read from disk: this machine's registered projects, and the
+    /// recent remote sessions and machines in `recents`.
     pub fn load(recents: &RecentRemotes) -> shelbi_core::Result<LaunchModel> {
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-        Ok(LaunchModel::build(
-            shelbi_state::list_projects()?,
-            recents.load(),
-            home.as_deref(),
-        ))
+        Ok(LaunchModel {
+            machines: recents.machines(),
+            ..LaunchModel::build(shelbi_state::list_projects()?, recents.load(), home.as_deref())
+        })
     }
 
     /// The rows the keyboard moves through: the projects, then the recent
@@ -529,6 +538,29 @@ mod tests {
         assert_eq!(slugs, ["alpha", "gamma", "beta"]);
         assert_eq!(model.remotes.len(), 1);
         assert_eq!(model.remotes[0].session.project, "shelbi");
+        assert_eq!(model.machines.iter().map(|m| m.host.as_str()).collect::<Vec<_>>(), ["devbox"]);
+    }
+
+    /// Catalog row 24, the TUI's half: a file a desktop wrote, with a
+    /// machine no session is on, loads; the TUI's rows are its projects and
+    /// sessions as before, and a machine alone is still nothing to list.
+    #[test]
+    fn the_tui_rows_leave_the_machines_out() {
+        let sandbox = Sandbox::new("launch-machines");
+        let recents = RecentRemotes::live();
+        recents.remember_machine("build1", Utc::now()).unwrap();
+        let model = LaunchModel::load(&recents).unwrap();
+        assert_eq!(model.machines.len(), 1);
+        assert_eq!((model.row_count(), model.state()), (0, LaunchState::NoProjects));
+        assert_eq!(model.action_at(0), None);
+
+        sandbox.register_project("alpha");
+        recents.remember(remote_session("shelbi"), Utc::now()).unwrap();
+        let model = LaunchModel::load(&recents).unwrap();
+        let hosts: Vec<&str> = model.machines.iter().map(|m| m.host.as_str()).collect();
+        assert_eq!(hosts, ["devbox", "build1"]);
+        assert_eq!(model.row_count(), 2, "alpha and the one session");
+        assert_eq!(model.action_at(1), Some(LaunchAction::Reconnect(remote_session("shelbi"))));
     }
 
     #[test]

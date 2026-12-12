@@ -597,8 +597,13 @@ enum Opening {
 
 /// What was picked on a New tab's launch screen.
 enum NewTabChoice {
-    Project(String),
+    /// A project on the window's machine (this Mac's, or its remote's from
+    /// the listing).
+    Project(ProjectKey),
+    /// A remote session the Connect dialog connected to.
     Remote(RemoteSession),
+    /// A machine row (`ms-new-tab-machines`).
+    Machine(crate::views::launch::MachinePick),
 }
 
 /// A pick on window `me`'s New tab (`weak`, its [`ShelbiWindow`]) lands
@@ -615,15 +620,29 @@ enum NewTabChoice {
 /// ([`crate::views::remote_session::open_remote_session_in`]); one that
 /// can't opens its terminal window, and the New tab goes. "Has a tab" is per
 /// project key: a local `api` and `devbox:api` are two projects.
+///
+/// A machine row moves the window to that machine
+/// ([`ShelbiWindow::pick_machine`]), the New tab used up by the pick; with
+/// ⌥ (or Open in New Window) a new window opens on it instead and the New
+/// tab stays ([`open_machine_window`]).
 fn new_tab_chose(choice: NewTabChoice, me: AnyWindowHandle, weak: gpui::WeakEntity<ShelbiWindow>, cx: &mut App) {
-    let project = match choice {
+    let key = match choice {
         NewTabChoice::Remote(session) => {
             crate::views::remote_session::open_remote_session_in(session, Some(me), cx);
             return;
         }
-        NewTabChoice::Project(slug) => slug,
+        NewTabChoice::Machine(pick) => {
+            if pick.new_window {
+                open_machine_window(pick.machine, None, true, cx);
+                return;
+            }
+            let _ = me.update(cx, |_, window, cx| {
+                weak.update(cx, |w, cx| w.pick_machine(pick.machine, window, cx)).ok();
+            });
+            return;
+        }
+        NewTabChoice::Project(key) => key,
     };
-    let key = ProjectKey::local(&project);
     let id = tab_id(&key);
     let Ok(here) = weak.read_with(cx, |w, _| w.tabs.contains(&id)) else {
         return;
@@ -671,8 +690,55 @@ pub(crate) fn hosts_in_use(cx: &App) -> BTreeSet<String> {
     shelbi_windows(cx)
         .into_iter()
         .filter_map(|h| h.read(cx).ok())
-        .flat_map(|w| w.hosts_here().map(str::to_string).collect::<Vec<_>>())
+        // A window on a machine with no tab yet (a machine row picked, its
+        // connect in flight or failed) is on it all the same: it stays
+        // held (red, with why) until the window leaves.
+        .flat_map(|w| w.hosts_here().chain(w.machine.host()).map(str::to_string).collect::<Vec<_>>())
         .collect()
+}
+
+/// A machine picked where no window of the app's moves (the launch window's
+/// machine row, a remote project there, a row's Open in New Window): the
+/// frontmost window already on `machine` comes up (on `then`'s tab, when
+/// given), unless `new_window` asks for another; else a new window opens on
+/// it, connecting it first when it isn't up ([`ShelbiWindow::pick_machine`]),
+/// showing its machine screen meanwhile. This Mac's new window opens on a New
+/// tab. The launch window closes once a window opens or comes up. `None` when
+/// no window could open (logged).
+pub(crate) fn open_machine_window(
+    machine: MachineId,
+    then: Option<ProjectKey>,
+    new_window: bool,
+    cx: &mut App,
+) -> Option<WindowHandle<ShelbiWindow>> {
+    let existing = (!new_window).then(|| window_on(&machine, cx)).flatten();
+    let handle = match existing {
+        Some(handle) => {
+            let _ = handle.update(cx, |w, window, cx| {
+                window.activate_window();
+                if let Some(key) = &then {
+                    w.switch_to_key(key, window, cx);
+                }
+            });
+            handle
+        }
+        None if machine.is_local() && then.is_none() => open_new_tab_window(&MachineId::Local, cx)?,
+        None => {
+            let (slot, state, bounds) = cascade_off_frontmost(cx);
+            let handle = open_window_as(Opening::Blank, slot, state, bounds, cx)?;
+            let _ = handle.update(cx, |w, window, cx| {
+                w.pick_machine(machine, window, cx);
+                if let Some(key) = &then {
+                    w.switch_to_key(key, window, cx);
+                }
+                window.activate_window();
+            });
+            handle
+        }
+    };
+    cx.activate(true);
+    crate::views::launch::project_window_opened(cx);
+    Some(handle)
 }
 
 /// What a tab of `host` says once the host was let go (Disconnect), with
@@ -2091,6 +2157,59 @@ impl ShelbiWindow {
     /// that moves the window takes the New tab's place: it goes from the set
     /// left, whose selection falls to its neighbor.
     fn switch_machine_then(&mut self, to: MachineId, then: Option<ProjectKey>, window: &mut Window, cx: &mut Context<Self>) {
+        let used_new_tab = then.is_some() && self.on_new_tab();
+        self.switch_machine_with(to, then, used_new_tab, window, cx);
+    }
+
+    /// A machine picked on the window's New tab (`ms-new-tab-machines`): the
+    /// window moves there ([`Self::switch_machine`]) and the New tab, used
+    /// up by the pick, stays behind in no set. A remote the app's registry
+    /// doesn't have up is connected first (a recent machine; a red one,
+    /// tried again now; one connecting already is joined): the window shows
+    /// its machine screen at once, then its tabs, or why it couldn't, with
+    /// Switch to This Mac throughout.
+    pub(crate) fn pick_machine(&mut self, to: MachineId, window: &mut Window, cx: &mut Context<Self>) {
+        if to == self.machine {
+            return;
+        }
+        if let Some(host) = to.host() {
+            self.connect_machine(host, cx);
+        }
+        let used_new_tab = self.on_new_tab();
+        self.switch_machine_with(to, None, used_new_tab, window, cx);
+    }
+
+    /// Ask the app's registry to connect `host` unless it's up or on its
+    /// way: a recent machine, or a red one (tried again now). The window
+    /// learns how it went from the registry (observed): its listing lands
+    /// it on its tabs ([`Self::registry_changed`]), a failure shows on its
+    /// machine screen.
+    fn connect_machine(&mut self, host: &str, cx: &mut Context<Self>) {
+        match self.registry.read(cx).status(host) {
+            MachineStatus::Connected | MachineStatus::Connecting | MachineStatus::Reconnecting => return,
+            MachineStatus::Recent | MachineStatus::Error(_) => {}
+        }
+        let stub = RemoteSession {
+            host: host.to_string(),
+            user: String::new(),
+            project: String::new(),
+            label: None,
+            path: String::new(),
+        };
+        self.registry.update(cx, |r, cx| r.connect(stub, Box::new(|_, _| {}), cx));
+    }
+
+    /// [`Self::switch_machine_then`]; `used_new_tab`: the pick was made on
+    /// the selected New tab, which goes from the set left (its selection
+    /// falling to its neighbor).
+    fn switch_machine_with(
+        &mut self,
+        to: MachineId,
+        then: Option<ProjectKey>,
+        used_new_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if to == self.machine {
             if let Some(key) = then {
                 self.switch_to_key(&key, window, cx);
@@ -2100,7 +2219,7 @@ impl ShelbiWindow {
         let from = self.machine.clone();
         self.tab_menu.close((self.clock)());
         let mut selected = self.selected_tab();
-        if then.is_some() && self.on_new_tab() {
+        if used_new_tab {
             selected = self.tabs.neighbor(NEW_TAB).map(str::to_string);
             self.tabs.remove(NEW_TAB);
         }
@@ -2140,6 +2259,11 @@ impl ShelbiWindow {
             self.sync_tabs(cx);
         }
         tracing::info!(?from, ?to, "the window switched machine");
+        if !from.is_local() {
+            // A machine that never connected is let go once no window is on
+            // it (hollow again), whether or not the window had a tab there.
+            cx.defer(crate::machine_registry::sweep);
+        }
         let target = then
             .map(|key| tab_id(&key))
             .or(selection)
@@ -3834,7 +3958,14 @@ impl ShelbiWindow {
         self.model = SidebarModel::skeleton("");
         self.palette_inputs = PaletteInputs::default();
         let deps = self.new_tab_deps(window, cx);
-        let launch = cx.new(|cx| LaunchView::in_tab(deps, window, cx));
+        let place = self.new_tab_place();
+        let launch = cx.new(|cx| LaunchView::in_tab(deps, place, window, cx));
+        // A remote's projects may have come or gone (plan 2.2: opening a
+        // New tab on it reads its listing again; the view follows the
+        // registry).
+        if let Some(host) = self.machine.host() {
+            self.registry.update(cx, |r, cx| r.refresh_listing(host, cx));
+        }
         self._new_tab_shell = Some(cx.subscribe_in(&launch, window, |this, _, _: &OpenShell, window, cx| {
             this.open_shell(window, cx)
         }));
@@ -4031,6 +4162,30 @@ impl ShelbiWindow {
         }
     }
 
+    /// Where the New tab is: the window's machine (its projects listed), and
+    /// the projects the window left open on each other machine (their rows'
+    /// lines), by name in tab order.
+    fn new_tab_place(&self) -> crate::views::launch::Place {
+        let away = self
+            .away
+            .iter()
+            .map(|(machine, set)| {
+                let names = set
+                    .tabs
+                    .order()
+                    .iter()
+                    .filter(|id| crate::project_tabs::machine_of(id).is_some())
+                    .map(|id| tab_key(id).name)
+                    .collect();
+                (machine.clone(), names)
+            })
+            .collect();
+        crate::views::launch::Place {
+            machine: self.machine.clone(),
+            away,
+        }
+    }
+
     /// Where the New tab's picks go: back to this window
     /// ([`new_tab_chose`]), and Add project's wizard opened from it.
     fn new_tab_deps(&self, window: &mut Window, cx: &mut Context<Self>) -> crate::views::launch::Deps {
@@ -4039,9 +4194,19 @@ impl ShelbiWindow {
         let weak = cx.weak_entity();
         let opened = weak.clone();
         deps.open = Rc::new(move |slug, cx| {
-            let (slug, weak) = (slug.to_string(), opened.clone());
+            let (key, weak) = (ProjectKey::local(slug), opened.clone());
             // After the launch view's update, which this window's drops.
-            cx.defer(move |cx| new_tab_chose(NewTabChoice::Project(slug), me, weak, cx));
+            cx.defer(move |cx| new_tab_chose(NewTabChoice::Project(key), me, weak, cx));
+        });
+        let far = weak.clone();
+        deps.far = Rc::new(move |key, cx| {
+            let weak = far.clone();
+            cx.defer(move |cx| new_tab_chose(NewTabChoice::Project(key), me, weak, cx));
+        });
+        let machine = weak.clone();
+        deps.machine = Rc::new(move |pick, cx| {
+            let weak = machine.clone();
+            cx.defer(move |cx| new_tab_chose(NewTabChoice::Machine(pick), me, weak, cx));
         });
         deps.remote = Rc::new(move |session, cx| {
             let weak = weak.clone();
@@ -9843,6 +10008,9 @@ mod machine_scope_tests;
 #[cfg(test)]
 #[path = "app_machine_screen_tests.rs"]
 mod machine_screen_tests;
+#[cfg(test)]
+#[path = "app_new_tab_machines_tests.rs"]
+mod new_tab_machines_tests;
 
 #[cfg(test)]
 #[path = "app_lightbox_tests.rs"]

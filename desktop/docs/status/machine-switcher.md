@@ -15,9 +15,128 @@ catalog, is `Plans/desktop-machine-switcher.md` in the project docs
 | `ms-machine-scope` | Landed (below) |
 | `ms-switcher-ui` | |
 | `ms-machine-screens` | Landed (below) |
-| `ms-new-tab-machines` | |
+| `ms-new-tab-machines` | Landed (below) |
 | `ms-command` | |
 | `ms-qa` | |
+
+## `ms-new-tab-machines`: the New tab and launch window list machines
+
+The right panel of the New tab and the launch window now lists the
+projects on the view's machine, then "Remote machines": one row per recent
+machine, by recency. Picking a row goes to that machine. The per-project
+"Recent remote sessions" list is gone from the desktop (plan question 5);
+the TUI launch screen still lists sessions and is unchanged.
+
+### What landed
+
+- **`shelbi_app::launch::machine_rows`** (new, toolkit-free): `MachineList`
+  builds `MachineRow`s from the recent machines, the recent sessions (for a
+  far user) and a `MachineFacts` the client implements (registry status,
+  held hosts, far user, the window's away sets). Rows run This Mac first on
+  a remote window, then recent machines newest first, then any held machine
+  the recent list lacks. The window's own machine is never listed. Each row
+  has its dot, its name (`MachineNames`), a line (`user@host`, then why it's
+  red, else the projects the window left there, else "last used 3 days
+  ago"), and a trailing status word (Connected, Connecting…, Reconnecting…,
+  Can't connect, This Mac's Switch) or a Connect button for a hollow one.
+  `MachineRow::menu()` gives the context menu: Open in New Window, then
+  Disconnect (held) or Remove from Recents (not held). Also
+  `projects_heading`, `no_projects_on`, `short_line` (every
+  `MachineError`, no wildcard) and `last_used`.
+- **`LaunchModel.machines`**: `LaunchModel::load` fills it from
+  `RecentRemotes::machines()`. The TUI's `row_count`, `action_at` and
+  `state` leave it out.
+- **`LaunchView`** (`views/launch.rs`):
+  - It carries a `Place { machine, away }`: the launch window is on this
+    Mac, and a New tab is on its window's machine (`ShelbiWindow::new_tab_place`).
+  - It observes the registry, so dots, words and a remote's projects
+    follow it.
+  - `rows()`: "Projects on mac1" (registered projects), or "Projects on
+    devbox" (the registry's listing, with "No projects on devbox yet."
+    when empty), then the machine rows.
+  - A click anywhere on a row picks it, and so does Return. ⌥-click opens
+    a new window instead. Right-click opens the row's context menu (Esc or
+    a click outside closes it).
+  - The empty state shows only on this Mac with no project and no machine.
+  - Open Shell is hidden on a remote's New tab, and the action is refused
+    there too.
+  - The shared `card` gained `card_led` (a lead element in the folder's
+    place) and `machine_dot` (its slot as wide as the folder, so machine and
+    project titles line up).
+  - Selectors: `launch-machines` (`-heading`, `-empty`),
+    `launch-machine-<i>`, `-dot`, `-connect`, `-status`,
+    `launch-machine-local`, `launch-machine-menu-{new-window,disconnect,remove}`,
+    `launch-projects-heading`, `launch-projects-empty`.
+- **`Deps`** gained `far` (open a project on the view's remote) and
+  `machine` (`MachinePick { machine, new_window }`).
+- **`app.rs`**:
+  - `NewTabChoice::Project` takes a `ProjectKey`, and
+    `NewTabChoice::Machine(MachinePick)` is new.
+  - `ShelbiWindow::pick_machine(to)` connects a remote the registry
+    doesn't have up (`connect_machine`: a recent machine, or a red one,
+    tried again now; connected, connecting or reconnecting ones are left
+    alone). It then switches the window there, and the New tab the pick
+    was made on goes (`switch_machine_with(.., used_new_tab)`).
+  - `open_machine_window(machine, then, new_window)` is the launch
+    window's pick, a far project there, and Open in New Window. Without
+    `new_window`, the frontmost window already on the machine comes up.
+    Otherwise a new window opens: a blank one that picks the machine, or
+    for this Mac one on a New tab. The launch window then closes.
+- **Leaving a machine that never connected lets it go.**
+  - `hosts_in_use` counts each window's machine, so a window on a red
+    machine with no tab keeps it held. Before, the post-failure sweep let
+    it go and the `Released` event pulled the window home.
+  - `switch_machine_with` sweeps when a window leaves a remote, so the
+    machine turns hollow again (catalog row 1's "drops back to hollow").
+
+### Decisions
+
+- **A red row's line says why it's red** ("Shelbi isn't running there"),
+  ahead of the projects left there or the last-used time. 5.2 lists the
+  three as alternatives, and the wireframe shows the error for the red row.
+- **A held machine missing from the recent list is still listed** (after
+  the recent ones), so a failed recents write or an adopted host never
+  hides a connected machine.
+- **A machine pick from the New tab uses the New tab up**, like a project
+  pick that moves the window. Coming back to the machine left finds its
+  tabs without it.
+- **The Connect button is drawn, but the row takes the click.** The whole
+  row connects, so the button has no handler of its own and a click on it
+  is the row's.
+- **The connect for a machine pick uses a stub session** (host only), as
+  the pending-tab flow's `open_host` already does. The window learns the
+  result from the registry it observes, not from a waiter.
+- **Red is `theme.error` for now**: `icon_red` arrives with
+  `ms-switcher-ui`. `machine_dot` is the one place to switch it.
+- **Opening a remote's New tab reads its listing again** (plan 2.2), through
+  `ms-machine-scope`'s `MachineRegistry::refresh_listing`. The view shows
+  the registry's listing meanwhile and follows it when the read lands.
+
+### Verified
+
+- Root: `cargo test -p shelbi-app -p shelbi-tui`, `cargo clippy -p
+  shelbi-app -p shelbi-tui --all-targets -- -D warnings`, `cargo check
+  --workspace --locked` (lockfile unchanged). New unit tests in
+  `launch::machine_rows` (8) and `the_tui_rows_leave_the_machines_out`
+  (catalog row 24, the TUI's half).
+- Desktop: `cargo build`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo test`. New tests:
+  - `views/launch_tests.rs`: `the_new_tab_lists_machines_by_recency`,
+    `no_machine_yet_says_where_they_show`,
+    `a_machine_row_picks_its_machine_anywhere_on_it`,
+    `a_machine_rows_context_menu_opens_a_window_or_forgets_it`.
+  - `app_new_tab_machines_tests.rs`:
+    `a_remote_new_tab_lists_that_machines_projects`,
+    `a_remote_new_tab_with_no_project_says_so`,
+    `open_shell_is_hidden_on_a_remote`,
+    `picking_this_mac_on_a_remote_new_tab_switches_home`,
+    `a_hollow_machine_row_connects_and_switches`,
+    `a_machine_that_cant_be_reached_keeps_the_window_on_it_red`,
+    `disconnect_on_a_machine_row_lets_it_go`,
+    `option_click_opens_another_window_on_the_machine`,
+    `the_launch_window_opens_a_window_on_a_picked_machine`.
+- Captures (`SHELBI_VISUAL_ONLY=launch`, before and after, Light and Dark)
+  are in `~/.shelbi/projects/shelbi/scratch/machine-switcher/ms-new-tab-machines/`.
 
 ## `ms-machine-screens`: every error state has its screen and action
 

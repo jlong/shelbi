@@ -4395,6 +4395,15 @@ impl Run {
                 project("32pixels", "32pixels"),
             ],
             remotes: vec![remote("Shelbi", "shelbi"), remote("ContextStore", "ContextStore")],
+            // The machine rows (`ms-new-tab-machines`): none held here, so
+            // each is hollow with Connect.
+            machines: [("devbox", 0), ("build-server", 1), ("win1", 3)]
+                .into_iter()
+                .map(|(host, days)| shelbi_app::launch::RecentMachine {
+                    host: host.into(),
+                    last_connected: chrono::Utc::now() - chrono::Duration::days(days) - chrono::Duration::hours(2),
+                })
+                .collect(),
         };
         let fake = FakeRemote::new()
             .with_host("build-server", "jlong", &[("Shelbi", "~/Workspaces/shelbi"), ("ContextStore", "~/Workspaces/ContextStore")])
@@ -4421,6 +4430,8 @@ impl Run {
                 open: Rc::new(|_, _| {}),
                 add: Rc::new(|_| {}),
                 remote: Rc::new(|_, _| {}),
+                far: Rc::new(|_, _| {}),
+                machine: Rc::new(|_, _| {}),
             };
             let handle = self
                 .cx

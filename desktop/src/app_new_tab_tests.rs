@@ -38,6 +38,7 @@ pub(super) fn launch_deps(cx: &mut TestAppContext) -> Arc<FakeDaemon> {
         load: Arc::new(|recents| LaunchModel {
             projects: vec![project("alpha"), project("beta"), project("gamma")],
             remotes: recents.load(),
+            machines: recents.machines(),
         }),
         daemon: Rc::new({
             let daemon = daemon.clone();
@@ -47,6 +48,8 @@ pub(super) fn launch_deps(cx: &mut TestAppContext) -> Arc<FakeDaemon> {
         open: Rc::new(|slug, _| panic!("the launch window's open ran for {slug}")),
         add: Rc::new(|_| panic!("the launch window's Add project ran")),
         remote: Rc::new(|_, _| panic!("the launch window's remote open ran")),
+        far: Rc::new(|key, _| panic!("the launch window's far open ran for {key:?}")),
+        machine: Rc::new(|pick, _| panic!("the launch window's machine pick ran for {pick:?}")),
     };
     cx.update(|cx| cx.set_global(TestDeps(deps)));
     daemon
@@ -293,7 +296,7 @@ fn a_project_with_a_tab_here_is_selected_and_the_new_tab_goes(cx: &mut TestAppCo
     let h = with_new_tab(cx, &f);
     update(cx, h, |w, window, cx| w.switch_to("alpha", window, cx));
     update(cx, h, |w, window, cx| w.open_new_tab(window, cx));
-    chose(cx, h, NewTabChoice::Project("beta".into()));
+    chose(cx, h, NewTabChoice::Project(ProjectKey::local("beta")));
     assert_eq!(shown(cx, h), "beta");
     assert_eq!(tabs_of(cx, h), ["alpha", "beta"]);
     assert!(!on_new_tab(cx, h));
@@ -309,7 +312,7 @@ fn a_project_in_another_window_comes_up_there_and_the_new_tab_goes(cx: &mut Test
     update(cx, a, |w, window, cx| w.switch_to("alpha", window, cx));
     let b = open(cx, &f, "gamma", 1);
     update(cx, b, |w, window, cx| w.open_new_tab(window, cx));
-    chose(cx, b, NewTabChoice::Project("beta".into()));
+    chose(cx, b, NewTabChoice::Project(ProjectKey::local("beta")));
     assert_eq!(shown(cx, a), "beta", "the window with its tab comes up on it");
     assert_eq!(tabs_of(cx, a), ["alpha", "beta"]);
     assert_eq!(tabs_of(cx, b), ["gamma"], "the New tab went");
@@ -322,7 +325,7 @@ fn a_project_in_another_window_comes_up_there_and_the_new_tab_goes(cx: &mut Test
         w.tabs.remove("gamma");
         w.tabs_changed(cx);
     });
-    chose(cx, b, NewTabChoice::Project("alpha".into()));
+    chose(cx, b, NewTabChoice::Project(ProjectKey::local("alpha")));
     assert_eq!(shown(cx, a), "alpha");
     let open: Vec<String> = windows(cx).into_iter().map(|(p, _)| p).collect();
     assert_eq!(open, ["alpha"], "{open:?}");
@@ -612,12 +615,12 @@ fn command_n_opens_a_window_on_a_new_tab_from_any_window(cx: &mut TestAppContext
     assert_eq!(super::window_tests::taken(cx, a), [HostCall::NewWindow]);
 
     // A project picked there opens in the New tab's place.
-    chose(cx, b, NewTabChoice::Project("beta".into()));
+    chose(cx, b, NewTabChoice::Project(ProjectKey::local("beta")));
     assert_eq!(tabs_of(cx, b), ["beta"]);
     assert_eq!(shown(cx, b), "beta");
     // One open in another window: that window comes up on it, and this
     // window, its New tab its only tab, goes.
-    chose(cx, c, NewTabChoice::Project("alpha".into()));
+    chose(cx, c, NewTabChoice::Project(ProjectKey::local("alpha")));
     assert_eq!(shown(cx, a), "alpha");
     assert!(cx.update(|cx| c.read(cx).is_err()), "the window closed");
     assert_eq!(windows(cx).len(), 3);
