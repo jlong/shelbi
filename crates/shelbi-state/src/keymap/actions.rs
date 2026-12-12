@@ -1,7 +1,7 @@
 //! Customizable keybindings — the action hierarchy.
 //!
 //! Every key in shelbi's TUI maps to an [`Action`]. Actions are split per
-//! mode (global, sidebar, kanban, popover, activity, diff, palette) so
+//! mode (global, sidebar, kanban, popover, activity, diff, pane, palette) so
 //! that the same chord can mean different things in different views
 //! without ambiguity.
 //!
@@ -24,6 +24,7 @@ pub enum Action {
     Popover(PopoverAction),
     Activity(ActivityAction),
     Diff(DiffAction),
+    Pane(PaneAction),
     Palette(PaletteAction),
 }
 
@@ -173,6 +174,33 @@ pub enum DiffAction {
     PrInfo,
 }
 
+/// Split-pane actions (`Plans/split-panes.md` 3.2): consulted from anywhere
+/// in the shell after the palette opener and before a session gets the key,
+/// so each chord here no longer reaches the program in a pane. Alt chords,
+/// never a prefix, so they can't clash with a tmux prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PaneAction {
+    SplitRight,
+    SplitDown,
+    Close,
+    FocusLeft,
+    FocusDown,
+    FocusUp,
+    FocusRight,
+    FocusNext,
+    FocusPrevious,
+    ResizeLeft,
+    ResizeDown,
+    ResizeUp,
+    ResizeRight,
+    SwapLeft,
+    SwapDown,
+    SwapUp,
+    SwapRight,
+    Zoom,
+    Equalize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PaletteAction {
     Close,
@@ -185,7 +213,7 @@ pub enum PaletteAction {
 /// Lowercase mode names — also the top-level YAML keys under
 /// `keys.yaml::defaults` and `keys.yaml::projects.<name>`.
 pub const MODE_NAMES: &[&str] = &[
-    "global", "sidebar", "kanban", "popover", "activity", "diff", "palette",
+    "global", "sidebar", "kanban", "popover", "activity", "diff", "pane", "palette",
 ];
 
 impl Action {
@@ -309,6 +337,27 @@ impl Action {
                 DiffAction::ToggleCommentTarget => "Diff: new comments go to GitHub or stay here",
                 DiffAction::SubmitReview => "Diff: submit a review of the pull request",
                 DiffAction::PrInfo => "Diff: every check and review on the pull request",
+            },
+            Action::Pane(a) => match a {
+                PaneAction::SplitRight => "Split the focused pane: a new pane to its right",
+                PaneAction::SplitDown => "Split the focused pane: a new pane below it",
+                PaneAction::Close => "Close the focused pane (not the project's own view)",
+                PaneAction::FocusLeft => "Focus the pane to the left",
+                PaneAction::FocusDown => "Focus the pane below",
+                PaneAction::FocusUp => "Focus the pane above",
+                PaneAction::FocusRight => "Focus the pane to the right",
+                PaneAction::FocusNext => "Focus the next pane",
+                PaneAction::FocusPrevious => "Focus the previous pane",
+                PaneAction::ResizeLeft => "Move the focused pane's divider left",
+                PaneAction::ResizeDown => "Move the focused pane's divider down",
+                PaneAction::ResizeUp => "Move the focused pane's divider up",
+                PaneAction::ResizeRight => "Move the focused pane's divider right",
+                PaneAction::SwapLeft => "Swap the focused pane with the one to its left",
+                PaneAction::SwapDown => "Swap the focused pane with the one below",
+                PaneAction::SwapUp => "Swap the focused pane with the one above",
+                PaneAction::SwapRight => "Swap the focused pane with the one to its right",
+                PaneAction::Zoom => "Zoom the focused pane to the whole area, or unzoom",
+                PaneAction::Equalize => "Give every pane an equal share",
             },
             Action::Palette(a) => match a {
                 PaletteAction::Close => "Palette: close",
@@ -443,6 +492,27 @@ impl Action {
                 DiffAction::ToggleCommentTarget => "New comments go to GitHub or stay here",
                 DiffAction::SubmitReview => "Submit a review of the pull request",
                 DiffAction::PrInfo => "Every check and review on the pull request",
+            },
+            Action::Pane(a) => match a {
+                PaneAction::SplitRight => "Split right",
+                PaneAction::SplitDown => "Split down",
+                PaneAction::Close => "Close pane",
+                PaneAction::FocusLeft => "Focus pane left",
+                PaneAction::FocusDown => "Focus pane down",
+                PaneAction::FocusUp => "Focus pane up",
+                PaneAction::FocusRight => "Focus pane right",
+                PaneAction::FocusNext => "Focus next pane",
+                PaneAction::FocusPrevious => "Focus previous pane",
+                PaneAction::ResizeLeft => "Resize pane left",
+                PaneAction::ResizeDown => "Resize pane down",
+                PaneAction::ResizeUp => "Resize pane up",
+                PaneAction::ResizeRight => "Resize pane right",
+                PaneAction::SwapLeft => "Swap pane left",
+                PaneAction::SwapDown => "Swap pane down",
+                PaneAction::SwapUp => "Swap pane up",
+                PaneAction::SwapRight => "Swap pane right",
+                PaneAction::Zoom => "Zoom pane",
+                PaneAction::Equalize => "Equalize panes",
             },
             Action::Palette(a) => match a {
                 PaletteAction::Close => "Close command palette",
@@ -595,6 +665,27 @@ impl Action {
                 DiffAction::SubmitReview => &["R"],
                 DiffAction::PrInfo => &["i"],
             },
+            Action::Pane(a) => match a {
+                PaneAction::SplitRight => &["alt-\\"],
+                PaneAction::SplitDown => &["alt--"],
+                PaneAction::Close => &["alt-w"],
+                PaneAction::FocusLeft => &["alt-h"],
+                PaneAction::FocusDown => &["alt-j"],
+                PaneAction::FocusUp => &["alt-k"],
+                PaneAction::FocusRight => &["alt-l"],
+                PaneAction::FocusNext => &["alt-o"],
+                PaneAction::FocusPrevious => &["alt-O"],
+                PaneAction::ResizeLeft => &["alt-shift-left"],
+                PaneAction::ResizeDown => &["alt-shift-down"],
+                PaneAction::ResizeUp => &["alt-shift-up"],
+                PaneAction::ResizeRight => &["alt-shift-right"],
+                PaneAction::SwapLeft => &["alt-H"],
+                PaneAction::SwapDown => &["alt-J"],
+                PaneAction::SwapUp => &["alt-K"],
+                PaneAction::SwapRight => &["alt-L"],
+                PaneAction::Zoom => &["alt-m"],
+                PaneAction::Equalize => &["alt-="],
+            },
             Action::Palette(a) => match a {
                 PaletteAction::Close => &["esc", "ctrl-c", "ctrl-p"],
                 PaletteAction::Activate => &["enter"],
@@ -614,6 +705,7 @@ impl Action {
             Action::Popover(_) => "popover",
             Action::Activity(_) => "activity",
             Action::Diff(_) => "diff",
+            Action::Pane(_) => "pane",
             Action::Palette(_) => "palette",
         }
     }
@@ -746,6 +838,27 @@ impl Action {
                 DiffAction::SubmitReview => "submit_review",
                 DiffAction::PrInfo => "pr_info",
             },
+            Action::Pane(a) => match a {
+                PaneAction::SplitRight => "split_right",
+                PaneAction::SplitDown => "split_down",
+                PaneAction::Close => "close",
+                PaneAction::FocusLeft => "focus_left",
+                PaneAction::FocusDown => "focus_down",
+                PaneAction::FocusUp => "focus_up",
+                PaneAction::FocusRight => "focus_right",
+                PaneAction::FocusNext => "focus_next",
+                PaneAction::FocusPrevious => "focus_previous",
+                PaneAction::ResizeLeft => "resize_left",
+                PaneAction::ResizeDown => "resize_down",
+                PaneAction::ResizeUp => "resize_up",
+                PaneAction::ResizeRight => "resize_right",
+                PaneAction::SwapLeft => "swap_left",
+                PaneAction::SwapDown => "swap_down",
+                PaneAction::SwapUp => "swap_up",
+                PaneAction::SwapRight => "swap_right",
+                PaneAction::Zoom => "zoom",
+                PaneAction::Equalize => "equalize",
+            },
             Action::Palette(a) => match a {
                 PaletteAction::Close => "close",
                 PaletteAction::Activate => "activate",
@@ -876,6 +989,27 @@ impl Action {
             DiffAction::SubmitReview,
             DiffAction::PrInfo,
         ];
+        const PANE: &[PaneAction] = &[
+            PaneAction::SplitRight,
+            PaneAction::SplitDown,
+            PaneAction::Close,
+            PaneAction::FocusLeft,
+            PaneAction::FocusDown,
+            PaneAction::FocusUp,
+            PaneAction::FocusRight,
+            PaneAction::FocusNext,
+            PaneAction::FocusPrevious,
+            PaneAction::ResizeLeft,
+            PaneAction::ResizeDown,
+            PaneAction::ResizeUp,
+            PaneAction::ResizeRight,
+            PaneAction::SwapLeft,
+            PaneAction::SwapDown,
+            PaneAction::SwapUp,
+            PaneAction::SwapRight,
+            PaneAction::Zoom,
+            PaneAction::Equalize,
+        ];
         const PALETTE: &[PaletteAction] = &[
             PaletteAction::Close,
             PaletteAction::Activate,
@@ -892,6 +1026,7 @@ impl Action {
             .chain(POPOVER.iter().copied().map(Action::Popover))
             .chain(ACTIVITY.iter().copied().map(Action::Activity))
             .chain(DIFF.iter().copied().map(Action::Diff))
+            .chain(PANE.iter().copied().map(Action::Pane))
             .chain(PALETTE.iter().copied().map(Action::Palette))
     }
 }

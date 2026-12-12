@@ -28,7 +28,8 @@ use std::hash::Hash;
 use std::path::Path;
 
 use super::actions::{
-    Action, ActivityAction, DiffAction, GlobalAction, KanbanAction, PaletteAction, PopoverAction,
+    Action, ActivityAction, DiffAction, GlobalAction, KanbanAction, PaletteAction, PaneAction,
+    PopoverAction,
     SidebarAction, MODE_NAMES,
 };
 use super::chord::KeyChord;
@@ -52,6 +53,9 @@ pub struct Keymaps {
     pub popover: ModeKeymap<PopoverAction>,
     pub activity: ModeKeymap<ActivityAction>,
     pub diff: ModeKeymap<DiffAction>,
+    /// Split panes: consulted from anywhere in the shell, after the palette
+    /// opener and the focus moves, before a session or view gets the key.
+    pub pane: ModeKeymap<PaneAction>,
     pub palette: ModeKeymap<PaletteAction>,
 }
 
@@ -86,6 +90,7 @@ impl Keymaps {
             Action::Popover(a) => of(&self.popover, a),
             Action::Activity(a) => of(&self.activity, a),
             Action::Diff(a) => of(&self.diff, a),
+            Action::Pane(a) => of(&self.pane, a),
             Action::Palette(a) => of(&self.palette, a),
         }
     }
@@ -683,8 +688,67 @@ fn load_keymaps_source(
         ));
     }
 
+    // The same for the pane keys: they are consulted from anywhere in the
+    // shell, before a view's own keys (the diff view's bindings excepted: it
+    // claims its chords first) and after the global ones. A view binding on
+    // a pane chord is dead, and so is a pane binding on a global chord.
+    let baseline_pane = pane_shadows(&default_keymap_chords());
+    for (action, chord, owner) in pane_shadows(&parsed) {
+        if baseline_pane.iter().any(|(a, c, _)| *a == action && *c == chord) {
+            continue;
+        }
+        diags.push(KeymapDiagnostic::warn(
+            WarningKind::ShadowedByGlobal,
+            format!(
+                "chord `{}` for `{}.{}` is also bound to {} `{}`; that \
+                 binding fires first, so this one is dead",
+                chord.canonical(),
+                action.mode(),
+                action.key_name(),
+                owner.mode(),
+                owner.key_name(),
+            ),
+            Some(format!("{}.{}", action.mode(), action.key_name())),
+        ));
+    }
+
     let keymaps = build_keymaps(&parsed);
     (keymaps, diags)
+}
+
+/// Modes whose keys the pane keys are consulted before: every view the
+/// shell routes keys to, but not the diff view (it claims its own chords
+/// first) or the modal palette.
+const PANE_CONSULTING_MODES: &[&str] = &["sidebar", "kanban", "popover", "activity"];
+
+/// `(action, chord, owner)` where `action`'s chord is dead because `owner`
+/// takes it first: a view's binding under a pane binding, or a pane
+/// binding under a global one.
+fn pane_shadows(chords: &HashMap<Action, Vec<KeyChord>>) -> Vec<(Action, KeyChord, Action)> {
+    let owned = |mode: &str| -> HashMap<KeyChord, Action> {
+        let mut map = HashMap::new();
+        for action in Action::all().filter(|a| a.mode() == mode) {
+            for c in chords.get(&action).into_iter().flatten() {
+                map.entry(*c).or_insert(action);
+            }
+        }
+        map
+    };
+    let (pane, global) = (owned("pane"), owned("global"));
+    let mut out = Vec::new();
+    for action in Action::all() {
+        let owner = match action.mode() {
+            "pane" => &global,
+            mode if PANE_CONSULTING_MODES.contains(&mode) => &pane,
+            _ => continue,
+        };
+        for c in chords.get(&action).into_iter().flatten() {
+            if let Some(o) = owner.get(c) {
+                out.push((action, *c, *o));
+            }
+        }
+    }
+    out
 }
 
 /// Apply one layer of overrides (defaults or a project block) onto the
@@ -758,6 +822,7 @@ fn build_keymaps(parsed: &HashMap<Action, Vec<KeyChord>>) -> Keymaps {
             Action::Popover(a) => insert_into(&mut km.popover, a, chords),
             Action::Activity(a) => insert_into(&mut km.activity, a, chords),
             Action::Diff(a) => insert_into(&mut km.diff, a, chords),
+            Action::Pane(a) => insert_into(&mut km.pane, a, chords),
             Action::Palette(a) => insert_into(&mut km.palette, a, chords),
         }
     }
@@ -1474,6 +1539,37 @@ mod tests {
 
     fn chord(s: &str) -> KeyChord {
         KeyChord::parse(s).unwrap()
+    }
+
+
+    #[test]
+    fn a_view_binding_on_a_pane_chord_is_reported_dead() {
+        let (km, diags) = validate_keymaps_yaml("defaults:\n  sidebar:\n    refresh: alt-h\n", None);
+        assert!(
+            diags.iter().any(|d| matches!(d, KeymapDiagnostic::Warning { message, .. }
+                if message.contains("`sidebar.refresh`") && message.contains("pane `focus_left`"))),
+            "{diags:?}"
+        );
+        assert_eq!(km.pane.dispatch(KeyChord::parse("alt-h").unwrap()), Some(PaneAction::FocusLeft));
+        let (_, clean) = validate_keymaps_yaml("", None);
+        assert!(clean.is_empty(), "the defaults overlap nothing: {clean:?}");
+    }
+
+    #[test]
+    fn the_pane_defaults_are_the_plans_alt_chords() {
+        let (km, _) = validate_keymaps_yaml("", None);
+        let at = |s: &str| km.pane.dispatch(KeyChord::parse(s).unwrap());
+        assert_eq!(at("alt-\\"), Some(PaneAction::SplitRight));
+        assert_eq!(at("alt--"), Some(PaneAction::SplitDown));
+        assert_eq!(at("alt-w"), Some(PaneAction::Close));
+        assert_eq!(at("alt-m"), Some(PaneAction::Zoom));
+        assert_eq!(at("alt-="), Some(PaneAction::Equalize));
+        assert_eq!(at("alt-o"), Some(PaneAction::FocusNext));
+        // A terminal sending Alt+Shift+O as `Char('O')` with Alt alone.
+        let shifted = KeyChord::new(super::super::Key::Char('O'), super::super::Mods::ALT);
+        assert_eq!(km.pane.dispatch(shifted), Some(PaneAction::FocusPrevious));
+        assert_eq!(at("alt-shift-left"), Some(PaneAction::ResizeLeft));
+        assert_eq!(at("alt-H"), Some(PaneAction::SwapLeft));
     }
 
     #[test]

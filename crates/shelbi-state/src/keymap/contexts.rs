@@ -7,8 +7,8 @@
 //! in exactly one context (tested below).
 
 use super::actions::{
-    Action, ActivityAction, DiffAction, GlobalAction, KanbanAction, PaletteAction, PopoverAction,
-    SidebarAction,
+    Action, ActivityAction, DiffAction, GlobalAction, KanbanAction, PaletteAction, PaneAction,
+    PopoverAction, SidebarAction,
 };
 
 /// One keymap mode, for display.
@@ -171,6 +171,32 @@ pub const CONTEXTS: &[KeymapContext] = &[
             Action::Diff(DiffAction::ToggleCommentTarget),
             Action::Diff(DiffAction::SubmitReview),
             Action::Diff(DiffAction::PrInfo),
+        ],
+    },
+    KeymapContext {
+        mode: "pane",
+        title: "Panes",
+        hint: "Anywhere: these keys no longer reach a program in a pane",
+        actions: &[
+            Action::Pane(PaneAction::SplitRight),
+            Action::Pane(PaneAction::SplitDown),
+            Action::Pane(PaneAction::Close),
+            Action::Pane(PaneAction::Zoom),
+            Action::Pane(PaneAction::Equalize),
+            Action::Pane(PaneAction::FocusLeft),
+            Action::Pane(PaneAction::FocusDown),
+            Action::Pane(PaneAction::FocusUp),
+            Action::Pane(PaneAction::FocusRight),
+            Action::Pane(PaneAction::FocusNext),
+            Action::Pane(PaneAction::FocusPrevious),
+            Action::Pane(PaneAction::ResizeLeft),
+            Action::Pane(PaneAction::ResizeDown),
+            Action::Pane(PaneAction::ResizeUp),
+            Action::Pane(PaneAction::ResizeRight),
+            Action::Pane(PaneAction::SwapLeft),
+            Action::Pane(PaneAction::SwapDown),
+            Action::Pane(PaneAction::SwapUp),
+            Action::Pane(PaneAction::SwapRight),
         ],
     },
     KeymapContext {
