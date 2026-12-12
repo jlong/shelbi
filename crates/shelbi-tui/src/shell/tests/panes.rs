@@ -3,7 +3,10 @@
 //! through `draw_frame` into a test terminal, and each pane's session is a
 //! real `shelbi __session` host running in this process under a throwaway
 //! `SHELBI_HOME` (never the real hub). Only the launch is faked: a
-//! [`FakeEnv`] says what program each pane runs.
+//! [`FakeEnv`] says what program each pane runs. Restores
+//! (`sp-tui-restore`) find those sessions by name the real way
+//! ([`probe_pane`]), and keep the layout in the real `panes.json` under the
+//! throwaway home.
 
 use super::*;
 use crate::shell::panes::{
@@ -14,7 +17,7 @@ use ratatui::backend::TestBackend;
 use shelbi_app::panes::facts::{EditorFact, MenuFacts};
 use shelbi_app::panes::launch::Availability;
 use shelbi_app::panes::{LaunchKind, PaneContent, PaneId, PaneLaunch, SplitDir};
-use shelbi_app::session::GridSize;
+use shelbi_app::session::{probe_pane, GridSize, PaneProbe};
 use shelbi_client::Connection;
 use shelbi_proto::capability;
 use std::collections::HashMap;
@@ -113,6 +116,15 @@ impl PaneEnv for FakeEnv {
             ended: AtomicBool::new(false),
         })
     }
+
+    fn probe(&self, project: &str, id: &PaneId) -> Result<PaneProbe, String> {
+        let name = shelbi_app::session::pane_session_name(project, id);
+        Ok(probe_pane(&self.0.home.join("sessions"), &name))
+    }
+
+    fn layout_path(&self, project: &str) -> Option<PathBuf> {
+        Some(self.0.home.join("projects").join(project).join("panes.json"))
+    }
 }
 
 struct FakeLink {
@@ -131,8 +143,17 @@ impl FakeLink {
         if let Some(s) = sock.as_ref() {
             return Ok(s.clone());
         }
+        // Attach only: to the live session under the name, as
+        // `PaneConnector::attach_only` does. (A spawning link always spawns,
+        // so a test can relaunch a pane whose program still runs.)
         if !self.spawn {
-            return Err(session::ConnectFailure::Message(format!("no live session `{}`", self.name)));
+            return match probe_pane(&self.shared.home.join("sessions"), &self.name) {
+                PaneProbe::Live(live) => {
+                    *sock = Some(live.sock.clone());
+                    Ok(live.sock)
+                }
+                _ => Err(session::ConnectFailure::Message(format!("no live session `{}`", self.name))),
+            };
         }
         let path = spawn_session(&self.shared.home, &self.name, self.argv.clone(), self.size);
         self.shared.sockets.lock().unwrap().push(path.clone());
@@ -234,6 +255,8 @@ impl Rig {
         let env = FakeEnv::new(home.path());
         let mut st = test_state();
         st.panes = PaneHost::new("proj", Arc::new(env.clone()));
+        // As the TUI's startup does: the project's saved layout (none yet).
+        st.panes.open();
         let term = Terminal::new(TestBackend::new(cols, rows)).unwrap();
         let mut rig = Rig { st, term, env, _home: home, _lock: lock };
         rig.draw();
@@ -297,6 +320,55 @@ impl Rig {
 
     fn focused(&self) -> PaneId {
         self.st.panes.focused().clone()
+    }
+
+    /// Quit the TUI: the layout is saved and every pane detaches (their
+    /// sessions keep running). [`Self::open`] is the reopen.
+    fn quit(&mut self) {
+        self.st.panes.flush();
+        let old = std::mem::replace(&mut self.st.panes, PaneHost::new("proj", Arc::new(self.env.clone())));
+        drop(old);
+        self.draw();
+    }
+
+    /// Open the TUI again on the project's saved layout.
+    fn open(&mut self) {
+        self.st.panes.open();
+        self.draw();
+    }
+
+    /// The live session behind pane `id`.
+    fn session_of(&self, id: &PaneId) -> Option<shelbi_client::DiscoveredSession> {
+        let name = shelbi_app::session::pane_session_name("proj", id);
+        match probe_pane(&self.env.0.home.join("sessions"), &name) {
+            PaneProbe::Live(live) => Some(live),
+            _ => None,
+        }
+    }
+
+    /// Wait for pane `id`'s session to be gone, its exit written.
+    fn until_gone(&mut self, id: &PaneId) {
+        let name = shelbi_app::session::pane_session_name("proj", id);
+        let sessions = self.env.0.home.join("sessions");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !matches!(probe_pane(&sessions, &name), PaneProbe::Gone(_)) {
+            assert!(Instant::now() < deadline, "pane {id}'s session never ended");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn layout_file(&self) -> PathBuf {
+        self.env.0.home.join("projects/proj/panes.json")
+    }
+
+    /// Every pane live, as the poll sees it.
+    fn all_live(&mut self) -> bool {
+        self.st
+            .panes
+            .layout()
+            .panes()
+            .filter(|(_, c)| matches!(c, PaneContent::Session(_)))
+            .all(|(id, _)| self.view(id) == Some(PaneView::Live))
     }
 
     fn rect(&self, id: &PaneId) -> Rect {
@@ -894,4 +966,313 @@ fn capture_panes() {
     r.term.backend_mut().resize(90, 20);
     r.draw();
     save(&r, "after-squeezed");
+}
+
+// ----- restore (`sp-tui-restore`) ------------------------------------------------
+
+/// The column of `needle` on row `y`, by cells.
+fn col_of(r: &Rig, y: u16, needle: &str) -> Option<u16> {
+    let buf = r.term.backend().buffer();
+    let cells: Vec<&str> = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+    let first = needle.chars().next()?.to_string();
+    (0..cells.len()).find(|&x| {
+        cells[x] == first && needle.chars().enumerate().all(|(i, c)| cells.get(x + i).is_some_and(|s| *s == c.to_string()))
+    })
+    .map(|x| x as u16)
+}
+
+/// The `tui` section of the project's `panes.json`, when it reads.
+fn saved_layout(r: &Rig) -> Option<shelbi_app::panes::SavedLayout> {
+    let bytes = std::fs::read(r.layout_file()).ok()?;
+    let file = shelbi_app::panes::PanesFile::parse(&bytes).ok()?;
+    file.section(shelbi_app::panes::Client::Tui)?.ok()
+}
+
+/// End pane `id`'s session as Quit Project does: the reason first, then a
+/// hangup.
+fn quit_session(r: &Rig, id: &PaneId) {
+    let live = r.session_of(id).expect("the pane's session runs");
+    live.record_kill_reason("quit").unwrap();
+    let (conn, _) = Connection::open(&live.sock, None, capability::ALL).unwrap();
+    conn.kill(Some(libc::SIGHUP)).unwrap();
+}
+
+/// Quit and reopen the TUI with four panes (the task's acceptance): the
+/// layout, its sizes, focus and zoom come back, and every pane reattaches to
+/// its own session (nothing new is spawned) with its screen replayed
+/// (catalog row 5).
+#[test]
+fn a_restored_layout_reattaches_every_live_pane() {
+    let mut r = Rig::new(200, 50);
+    let mut panes = Vec::new();
+    for (i, how) in [SplitDir::Right, SplitDir::Down, SplitDir::Right, SplitDir::Down].into_iter().enumerate() {
+        r.env.runs("shell", cat_with(&format!("pane-{i}-here")));
+        panes.push(r.split_and_load(how, LaunchKind::Shell));
+    }
+    for (i, id) in panes.iter().enumerate() {
+        r.until("its greeting", |r| r.pane_text(id).contains(&format!("pane-{i}-here")));
+    }
+    // Sizes, focus and zoom to come back: a resize, focus on the second
+    // pane, zoomed.
+    r.key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT | KeyModifiers::SHIFT));
+    let (x, y) = centre(r.rect(&panes[1]));
+    r.mouse(press(x, y));
+    r.mouse(release(x, y));
+    assert_eq!(r.focused(), panes[1]);
+    r.alt('m');
+    // The change is written once it has been still for a moment, without
+    // waiting for the quit.
+    let want = r.st.panes.layout().save();
+    assert_eq!(want.zoomed.as_ref(), Some(&panes[1]));
+    r.until("the layout's save", |r| saved_layout(r).as_ref() == Some(&want));
+
+    let spawned = r.env.0.sockets.lock().unwrap().len();
+    r.quit();
+    assert_eq!(r.st.panes.layout().len(), 1, "quitting detached every pane");
+    r.open();
+    assert_eq!(r.st.panes.layout().save(), want, "the same layout, focus and zoom");
+    r.until("every pane to reattach", Rig::all_live);
+    assert_eq!(r.env.0.sockets.lock().unwrap().len(), spawned, "nothing was spawned");
+    assert_eq!(r.env.ends(), 0, "nothing was ended");
+    // Unzoomed, each pane shows its own session's screen again.
+    r.alt('m');
+    for (i, id) in panes.iter().enumerate() {
+        r.until("its replayed screen", |r| r.pane_text(id).contains(&format!("pane-{i}-here")));
+    }
+    // And it is still the program: what's typed reaches it.
+    r.type_text("after-reopen");
+    r.until("the echo", |r| r.pane_text(&panes[1]).contains("after-reopen"));
+}
+
+/// A pane whose session ended while the TUI was closed shows its card on
+/// reopen, with how it ended and Relaunch; the others attach (row 6).
+#[test]
+fn a_pane_whose_session_is_gone_offers_relaunch() {
+    let mut r = Rig::new(160, 40);
+    let a = r.split_and_load(SplitDir::Right, LaunchKind::Shell);
+    r.env.runs("shell", cat_with("second-pane"));
+    let b = r.split_and_load(SplitDir::Down, LaunchKind::Shell);
+    r.quit();
+    // While the TUI is away, b's program is killed.
+    let live = r.session_of(&b).expect("b's session runs");
+    let (conn, _) = Connection::open(&live.sock, None, capability::ALL).unwrap();
+    conn.kill(Some(libc::SIGKILL)).unwrap();
+    drop(conn);
+    r.until_gone(&b);
+    let spawned = r.env.0.sockets.lock().unwrap().len();
+    r.open();
+    r.until("a live, b's card", |r| {
+        r.view(&a) == Some(PaneView::Live) && matches!(r.view(&b), Some(PaneView::Ended(_)))
+    });
+    let Some(PaneView::Ended(ended)) = r.view(&b) else { unreachable!() };
+    assert!(!ended.how.is_empty() && ended.how != "not found", "how it ended: {}", ended.how);
+    assert!(!ended.by_quit);
+    let card = r.pane_text(&b);
+    assert!(card.contains("[ Relaunch ]") && card.contains("second-pane"), "{card}");
+    assert!(!r.st.panes.wants_band(), "one gone pane is no Relaunch All");
+    assert_eq!(r.env.0.sockets.lock().unwrap().len(), spawned, "a restore spawns nothing by itself");
+    // Return on the card (b kept focus) relaunches it under the same name.
+    assert_eq!(r.focused(), b);
+    r.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    r.until("b live again", |r| r.view(&b) == Some(PaneView::Live));
+    assert_eq!(r.env.0.sockets.lock().unwrap().len(), spawned + 1);
+    assert!(r.session_of(&b).is_some(), "under the pane's own name");
+}
+
+/// Quit Project ended the panes (a recorded `quit`, then a hangup): reopening
+/// shows each one's card and one Relaunch All band, which brings them all
+/// back (row 7, the reopen half).
+#[test]
+fn reopening_after_quit_project_offers_relaunch_all() {
+    let mut r = Rig::new(160, 40);
+    let panes: Vec<PaneId> = [SplitDir::Right, SplitDir::Down, SplitDir::Down]
+        .into_iter()
+        .map(|how| r.split_and_load(how, LaunchKind::Shell))
+        .collect();
+    r.quit();
+    for id in &panes {
+        quit_session(&r, id);
+    }
+    for id in &panes {
+        r.until_gone(id);
+    }
+    r.open();
+    r.until("three quit cards", |r| {
+        panes.iter().all(|id| matches!(r.view(id), Some(PaneView::Ended(e)) if e.by_quit))
+    });
+    let Some(PaneView::Ended(ended)) = r.view(&panes[0]) else { unreachable!() };
+    assert_eq!(ended.how, "ended when the project was quit");
+    assert!(r.st.panes.wants_band());
+    let band = r.st.panes.laid().band.expect("the band's row");
+    let row = r.row(band.y);
+    assert!(row.contains("3 panes ended when the project was quit. [ Relaunch All ]"), "{row}");
+    assert!(r.pane_text(&panes[2]).contains("a relaunch all"), "the card names the key");
+    // A click on the band's button relaunches every one.
+    let x = col_of(&r, band.y, "[ Relaunch All ]").expect("the button") + 2;
+    r.mouse(press(x, band.y));
+    r.mouse(release(x, band.y));
+    r.until("every pane live again", Rig::all_live);
+    assert!(!r.st.panes.wants_band() && r.st.panes.laid().band.is_none(), "the band went");
+}
+
+/// `a` on a quit card is Relaunch All from the keyboard.
+#[test]
+fn relaunch_all_from_a_card_by_its_key() {
+    let mut r = Rig::new(160, 40);
+    let a = r.split_and_load(SplitDir::Right, LaunchKind::Shell);
+    let b = r.split_and_load(SplitDir::Down, LaunchKind::Shell);
+    r.quit();
+    quit_session(&r, &a);
+    quit_session(&r, &b);
+    r.until_gone(&a);
+    r.until_gone(&b);
+    r.open();
+    r.until("two quit cards", |r| r.st.panes.wants_band());
+    r.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+    r.until("both live", Rig::all_live);
+}
+
+/// A pane's program exited while its project wasn't shown (the TUI switched
+/// away): on the way back a shell that exited cleanly closes, and anything
+/// else shows its card (row 8).
+#[test]
+fn a_pane_that_exited_while_hidden_closes_or_says_so() {
+    let mut r = Rig::new(160, 40);
+    let exits = |code: i32| sh(&format!("stty raw -echo 2>/dev/null; printf ready; head -c1 >/dev/null; exit {code}"));
+    r.env.runs("shell", exits(0));
+    let clean = r.split_and_load(SplitDir::Right, LaunchKind::Shell);
+    r.env.runs("shell", exits(3));
+    let failed = r.split_and_load(SplitDir::Down, LaunchKind::Shell);
+    r.until("both ready", |r| r.pane_text(&clean).contains("ready") && r.pane_text(&failed).contains("ready"));
+    let main = r.st.panes.main_id();
+
+    r.st.panes.switch_project("beta");
+    r.draw();
+    assert_eq!(r.st.panes.layout().len(), 1, "beta was never split");
+    for id in [&clean, &failed] {
+        let live = r.session_of(id).expect("its session runs");
+        let (conn, _) = Connection::open(&live.sock, None, capability::ALL).unwrap();
+        conn.input(b"x").unwrap();
+    }
+    r.until_gone(&clean);
+    r.until_gone(&failed);
+
+    r.st.panes.switch_project("proj");
+    r.draw();
+    r.until("the clean shell closed, the other's card", |r| {
+        r.st.panes.layout().pane(&clean).is_none() && matches!(r.view(&failed), Some(PaneView::Ended(_)))
+    });
+    let Some(PaneView::Ended(ended)) = r.view(&failed) else { unreachable!() };
+    assert_eq!(ended.how, "exited with status 3");
+    assert_eq!(r.st.panes.layout().len(), 2);
+    assert!(r.st.panes.layout().pane(&main).is_some());
+}
+
+/// A corrupt `panes.json` opens the project with its main pane alone, keeps
+/// the file as `panes.json.bad`, and the next save starts a good one (row
+/// 24, the client half).
+#[test]
+fn a_corrupt_layout_file_falls_back_to_one_pane() {
+    let mut r = Rig::new(160, 40);
+    let path = r.layout_file();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, b"{ not json").unwrap();
+    r.open();
+    assert_eq!(r.st.panes.layout().len(), 1);
+    assert!(!path.exists());
+    assert_eq!(
+        std::fs::read(shelbi_app::panes::store::bad_path(&path)).unwrap(),
+        b"{ not json",
+        "the bad file is kept"
+    );
+    let id = r.split_and_load(SplitDir::Right, LaunchKind::Shell);
+    r.quit();
+    assert!(saved_layout(&r).is_some_and(|s| s.panes.contains_key(&id)));
+    r.open();
+    r.until("the pane back", Rig::all_live);
+    assert!(r.st.panes.layout().pane(&id).is_some());
+}
+
+/// A pane still choosing when the TUI quit comes back choosing, its menu a
+/// Return away.
+#[test]
+fn a_choosing_pane_comes_back_choosing() {
+    let mut r = Rig::new(160, 40);
+    let id = r.split(SplitDir::Right);
+    r.st.apply_overlay_event(OverlayEvent::Close);
+    r.draw();
+    assert_eq!(r.view(&id), Some(PaneView::Choosing));
+    r.quit();
+    r.open();
+    assert!(matches!(r.st.panes.layout().pane(&id), Some(PaneContent::Choosing { .. })));
+    assert_eq!(r.view(&id), Some(PaneView::Choosing));
+    assert_eq!(r.focused(), id);
+    r.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    r.until("its menu", |r| r.palette_open());
+    assert_eq!(r.st.panes.menu_for(), Some(&id));
+}
+
+/// Inside tmux, a root table that takes pane chords gets one notice naming
+/// them (row 29, the shell's half).
+#[test]
+fn a_tmux_that_takes_pane_keys_says_so_once() {
+    let mut st = test_state();
+    let table = "bind-key    -T root   M-h    select-pane -L\nbind-key    -T root   M-l    select-pane -R\n";
+    assert!(st.tmux_root_table_read(table));
+    let text = st.notice_text(Instant::now()).expect("the notice shows");
+    assert!(text.contains("Your tmux takes") && text.contains("Settings ▸ Keybindings"), "{text}");
+    let later = Instant::now() + Duration::from_secs(NOTICE_SECS + 1);
+    assert!(st.notice_text(later).is_none());
+    assert!(st.notice_text(Instant::now()).is_none(), "once");
+    // A table that takes none of them says nothing.
+    assert!(!st.tmux_root_table_read("bind-key -T root C-q kill-server\n"));
+}
+
+/// Frames of a restore, as text and with their colors: before the quit
+/// (three panes live), and after reopening (one killed pane's card, then a
+/// quit's cards with the Relaunch All band). Run by hand for the status doc.
+#[test]
+#[ignore = "writes captures for review; run with SHELBI_CAPTURE_DIR set"]
+fn capture_restore() {
+    let Ok(dir) = std::env::var("SHELBI_CAPTURE_DIR") else { return };
+    let dir = PathBuf::from(dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let save = |r: &Rig, name: &str| {
+        let buf = r.term.backend().buffer();
+        std::fs::write(dir.join(format!("{name}.txt")), r.screen()).unwrap();
+        std::fs::write(dir.join(format!("{name}.ansi")), ansi(buf)).unwrap();
+    };
+    let mut r = Rig::new(160, 40);
+    let mut panes = Vec::new();
+    for (text, how) in [
+        ("$ cargo test -p shelbi-tui\\r\\n   Compiling shelbi-tui\\r\\n", SplitDir::Right),
+        ("$ tail -f tui.log\\r\\n", SplitDir::Down),
+        ("$ git status\\r\\nOn branch jlong/sp-tui-restore\\r\\n$ ", SplitDir::Down),
+    ] {
+        r.env.runs("shell", cat_with(text));
+        panes.push(r.split_and_load(how, LaunchKind::Shell));
+    }
+    for id in &panes {
+        r.until("its text", |r| r.pane_text(id).contains('$'));
+    }
+    save(&r, "before-quit");
+    r.quit();
+    save(&r, "after-quit-unsplit");
+    let live = r.session_of(&panes[1]).unwrap();
+    let (conn, _) = Connection::open(&live.sock, None, capability::ALL).unwrap();
+    conn.kill(Some(libc::SIGKILL)).unwrap();
+    r.until_gone(&panes[1]);
+    r.open();
+    r.until("one card", |r| matches!(r.view(&panes[1]), Some(PaneView::Ended(_))) && r.view(&panes[0]) == Some(PaneView::Live));
+    r.until("replayed", |r| r.pane_text(&panes[2]).contains("git status"));
+    save(&r, "after-reopen-one-gone");
+    r.quit();
+    for id in [&panes[0], &panes[2]] {
+        quit_session(&r, id);
+        r.until_gone(id);
+    }
+    r.open();
+    r.until("the band", |r| r.st.panes.wants_band());
+    r.until("every card", |r| panes.iter().all(|id| matches!(r.view(id), Some(PaneView::Ended(_)))));
+    save(&r, "after-reopen-quit-relaunch-all");
 }

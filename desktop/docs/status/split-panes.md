@@ -667,3 +667,117 @@ session in the focused pane's directory.
     `sp-relay-panes`).
   - `daemon_root_isolation`'s signal sender resolves as `/bin/bash`.
   - Two `shelbi-docs` trash tests: Finder timed out answering an AppleEvent.
+
+## sp-tui-restore: the TUI's layouts persist and reattach
+
+Plan sections 2.4, 2.5, 2.6 and 3.4 for the TUI. A project's split panes
+come back after the TUI quits and reopens, or switches project and back:
+each pane whose session still runs reattaches by name, and the others say
+how they ended and offer Relaunch.
+
+### What landed
+
+- **Saving** (`shelbi-tui/src/shell/panes.rs`): `PaneHost` keeps the
+  project's layout in the `tui` section of its `panes.json`
+  (`ProjectKey::local(p).state_dir()`), through `shelbi_app::panes::store`.
+  Each poll compares the layout with what it last saw; a change is written
+  500ms after the last one (`SaveDebounce`), and a pending one is written at
+  once on exit (after the run loop, before a quit or re-exec runs) and
+  before a project switch. An unchanged layout is never written, so a
+  project that was never split gets no file.
+- **Restoring**: `PaneHost::open` reads the layout at startup (`run_with`)
+  and on a project switch, which replaces the in-memory stash
+  `sp-tui-split` kept. One thread then looks for each session pane's
+  session (`PaneEnv::probe`, `probe_pane` on the real machine), waiting out
+  one still exiting for up to `EXIT_WAIT` and a little. Meanwhile the pane
+  shows "Starting …". The answers (plan 2.5):
+  - live: attach only (`PaneConnector::attach_only`), with replay;
+  - gone, a shell that exited 0 with no kill reason: the pane closes;
+  - gone otherwise: the ended card, with `PaneEnded::how()` ("ended when the
+    project was quit", "exited with status 3", "killed by signal 9", "not
+    found") and `final.txt`'s last lines;
+  - the look failed, or the last session never let go: a card saying it
+    can't attach, with Relaunch.
+  Nothing relaunches by itself.
+- **Relaunch All**: when a quit ended two or more of the panes still showing
+  cards, the split area keeps a band row (laid out in the one layout pass,
+  like the zoom band): "3 panes ended when the project was quit. [ Relaunch
+  All ]", followed by the zoom marker and the status line. A click on the
+  button, or `a` on one of those cards (its hint says so), relaunches each
+  under its own name.
+- **`PaneEnded::how()`** in `shelbi-app` (shared): the card's second line,
+  for the desktop's restore to use too.
+- **tmux** (`caps.rs`, plan 3.4): inside tmux, `tmux list-keys -T root`
+  runs once after the first frame, off the UI thread, with a 1s deadline.
+  `tmux_root_keys` parses its lines (`-T root`, `-n`, `-r`, `-N`; tmux's key
+  names, `\` escapes and quotes; uppercase letters as Shift), and
+  `hidden_pane_chords` compares them with the pane chords in effect
+  (rebindings included). Any taken chord gets one notice: "⚠ Your tmux takes
+  Alt+H and Alt+L. Rebind Shelbi's pane keys in Settings ▸ Keybindings, or
+  use the palette" (the first four named, then "and N more"). Notices now
+  queue, so this one shows after the keyboard-protocol notice, never over
+  it.
+
+### Decisions
+
+- **A clean exit while nobody watched closes only a Shell pane**, as the
+  plan's restore table (2.5) and row 8 say. Open question 13 also closes an
+  Editor on a clean exit while it's watched; a restored Editor that exited 0
+  keeps its card instead, so a pane never disappears without anyone having
+  seen it go.
+- **Relaunch All counts the panes a quit ended**, the ones its sentence
+  names, and shows from two of them. One such pane has its own Relaunch.
+- **Relaunch All's key is `a` on one of its cards.** The band is a row in
+  the split area, so the keyboard gets to it through a card. There is no
+  palette command: registry commands are `sp-commands`' (both clients).
+- **The layout file is the truth on a project switch.** The leaving
+  project's layout is written, and the target's is read back, rather than
+  kept in memory, so a switch and a reopen take the same path.
+- **A layout save that fails is tried once per change** (logged), so a
+  `panes.json` from a newer Shelbi, which the store refuses to overwrite,
+  doesn't cost a write attempt every tick.
+- **The tmux notice uses the TUI's chord display** (`format_chord` with the
+  display style), so on Linux it reads "Alt+H", matching Settings ▸
+  Keybindings, rather than the plan's "Alt+h".
+
+### Verified
+
+- TUI (`shell/tests/panes.rs`, real session hosts under a throwaway
+  `SHELBI_HOME`; the fake attach-only link finds sessions by name with
+  `probe_pane`, and the rig opens the layout as startup does):
+  - row 5 `a_restored_layout_reattaches_every_live_pane` (the acceptance:
+    four session panes, a resize, focus moved and zoomed; the debounced save
+    lands by itself; quit and reopen gives the same saved layout, every pane
+    live with its screen replayed, nothing spawned, nothing ended, and typing
+    still reaches the program);
+  - row 6 `a_pane_whose_session_is_gone_offers_relaunch` (killed while
+    closed: its card, the other attaches, Return relaunches under the same
+    name);
+  - row 7 `reopening_after_quit_project_offers_relaunch_all` (a recorded
+    `quit` and a hangup, as `quit.rs` does: three cards and the band; a
+    click on the button brings all three back), and
+    `relaunch_all_from_a_card_by_its_key`;
+  - row 8 `a_pane_that_exited_while_hidden_closes_or_says_so` (switched to
+    another project and back: the clean shell closed, the failed one's card
+    says "exited with status 3");
+  - row 24 `a_corrupt_layout_file_falls_back_to_one_pane` (one pane, the
+    file kept as `panes.json.bad`, the next save good);
+  - `a_choosing_pane_comes_back_choosing`;
+  - row 29 `a_tmux_that_takes_pane_keys_says_so_once`, and in `caps.rs`
+    `tmux_root_bindings_that_hide_pane_keys_are_reported` and
+    `tmux_key_names_read_as_chords`.
+- `shelbi-app`: `an_ended_pane_says_how_it_ended`.
+- Captures in `~/.shelbi/projects/shelbi/scratch/split-panes/sp-tui-restore/`
+  from the ignored `capture_restore` test: `before-quit`,
+  `after-quit-unsplit`, `after-reopen-one-gone` and
+  `after-reopen-quit-relaunch-all` (`.txt` and `.ansi`).
+- Root `cargo clippy --workspace --all-targets -- -D warnings` and `cargo
+  check --workspace --locked` (the root `Cargo.lock` didn't move), on the
+  rebased base. `cargo test -p shelbi-app` (1456) and `-p shelbi-tui`
+  (1352 of 1354 in the full run). The two failures,
+  `pty_input_tests::a_copy_chord_with_a_selection_is_not_forwarded_to_the_agent`
+  and `settings_keys_never_reach_the_agent_and_back_returns_to_the_live_session`,
+  timed out attaching an observer while two other builds were running.
+  Both pass when run alone (all 9 `pty_input_tests`). `desktop/` `cargo
+  build`, `cargo clippy --all-targets -- -D warnings` and `cargo test`
+  (1689 pass), since `shelbi-app` gained `PaneEnded::how()`.
