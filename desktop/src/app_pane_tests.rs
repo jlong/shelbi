@@ -1,0 +1,637 @@
+//! Split panes in a project tab (`sp-desktop-panes`): the chords, the load
+//! menu, focus, close, the ended card, the squeeze and the dividers' drag.
+//!
+//! Windows are the window tests' inert ones. The panes' facts and sessions
+//! are fakes ([`TestPanes`]): nothing spawns a process or reads a config.
+
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use futures::channel::mpsc::{unbounded, UnboundedSender};
+use gpui::{point, size, Modifiers, MouseButton, TestAppContext};
+use shelbi_app::panes::facts::{EditorFact, MenuFacts};
+use shelbi_app::panes::launch::Availability;
+use shelbi_app::panes::{LaunchKind, PaneContent, PaneId, PaneLaunch, MAX_PANES};
+use shelbi_app::session::{ConnectFailure, GridSize, RetryPolicy, SessionRef};
+use shelbi_client::SessionEvent;
+use shelbi_term::Size;
+
+use super::window_tests::{bounds_in, draw, fixture, open, read, release_at, update, vcx, Fixture};
+use super::*;
+use crate::elements::terminal::session::{Connected, SessionIo};
+use crate::keys::test_keys::pane_spec;
+use crate::keys::PaneChord;
+use crate::panes::{PaneEnv, PaneFacts, PaneLink, TestPanes};
+use crate::views::overlay::{ActiveOverlay, OverlayEvent};
+use crate::views::session_view::SessionConnector;
+
+/// What the fake panes saw.
+#[derive(Default)]
+struct State {
+    /// Each connect: the pane, and its stream (to push output or an exit).
+    streams: Mutex<Vec<(PaneId, UnboundedSender<SessionEvent>)>>,
+    /// Each link made: the pane and what it runs.
+    links: Mutex<Vec<(PaneId, PaneLaunch)>>,
+    /// The panes whose session was ended.
+    ended: Mutex<Vec<PaneId>>,
+    /// Every resize a pane's terminal sent.
+    resizes: Mutex<Vec<(PaneId, Size)>>,
+    /// Where a pane's program is now (its `cwd` answer).
+    cwd: Mutex<Option<PathBuf>>,
+    /// How many times the facts were read.
+    facts_read: Mutex<usize>,
+}
+
+impl State {
+    fn stream(&self, id: &PaneId) -> UnboundedSender<SessionEvent> {
+        let streams = self.streams.lock().unwrap();
+        streams.iter().rev().find(|(p, _)| p == id).map(|(_, s)| s.clone()).expect("a connect")
+    }
+
+    fn connects(&self, id: &PaneId) -> usize {
+        self.streams.lock().unwrap().iter().filter(|(p, _)| p == id).count()
+    }
+
+    fn ended(&self) -> Vec<PaneId> {
+        self.ended.lock().unwrap().clone()
+    }
+
+    fn resizes(&self) -> usize {
+        self.resizes.lock().unwrap().len()
+    }
+
+    fn output(&self, id: &PaneId, text: &str) {
+        let data = text.as_bytes().to_vec();
+        self.stream(id).unbounded_send(SessionEvent::Output { seq: 0, data }).unwrap();
+    }
+
+    fn exit(&self, id: &PaneId, code: Option<i32>, reason: Option<&str>) {
+        let exited = shelbi_proto::Exited {
+            code,
+            signal: None,
+            reason: reason.map(str::to_string),
+        };
+        self.stream(id).unbounded_send(SessionEvent::Exited(exited)).unwrap();
+    }
+}
+
+struct FakePanes(Arc<State>);
+
+impl PaneEnv for FakePanes {
+    fn facts(&self, project: &str) -> Result<PaneFacts, String> {
+        *self.0.facts_read.lock().unwrap() += 1;
+        Ok(PaneFacts {
+            menu: MenuFacts {
+                has_project: true,
+                shell: Some("zsh".into()),
+                editor: EditorFact {
+                    detail: "Vim".into(),
+                    available: Availability::Ready,
+                },
+                runners: Vec::new(),
+                agents: Vec::new(),
+            },
+            home: "/Users/me".into(),
+            checkout: Some(format!("/repo/{project}").into()),
+        })
+    }
+
+    fn workspace_dir(&self, project: &str, ws: &str) -> Option<PathBuf> {
+        Some(format!("/repo/{project}/.shelbi/wt/{ws}").into())
+    }
+
+    fn link(&self, _: &str, id: &PaneId, launch: &PaneLaunch, _: GridSize) -> PaneLink {
+        self.0.links.lock().unwrap().push((id.clone(), launch.clone()));
+        let (state, ender, pane) = (self.0.clone(), self.0.clone(), id.clone());
+        PaneLink {
+            connector: Arc::new(FakePane { state, id: id.clone() }),
+            end: Arc::new(move || ender.ended.lock().unwrap().push(pane.clone())),
+            end_in_background: false,
+        }
+    }
+}
+
+struct FakePane {
+    state: Arc<State>,
+    id: PaneId,
+}
+
+impl SessionConnector for FakePane {
+    fn connect(&self, _: &str, _: &SessionRef, _: RetryPolicy) -> Result<Connected, ConnectFailure> {
+        let (tx, rx) = unbounded();
+        self.state.streams.lock().unwrap().push((self.id.clone(), tx));
+        Ok(Connected {
+            link: Box::new(FakeIo {
+                state: self.state.clone(),
+                id: self.id.clone(),
+            }),
+            events: rx,
+            size: Size::new(80, 24),
+            name: format!("alpha/pane/{}", self.id),
+            cwd: None,
+        })
+    }
+}
+
+struct FakeIo {
+    state: Arc<State>,
+    id: PaneId,
+}
+
+impl SessionIo for FakeIo {
+    fn input(&self, _: Vec<u8>) {}
+    fn paste(&self, _: String, _: bool) {}
+    fn resize(&self, size: Size) {
+        self.state.resizes.lock().unwrap().push((self.id.clone(), size));
+    }
+    fn cwd(&self) -> Option<std::sync::mpsc::Receiver<Option<PathBuf>>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(self.state.cwd.lock().unwrap().clone());
+        Some(rx)
+    }
+}
+
+/// A window on alpha (its chat shown) with the fake panes, at 1600 × 1000.
+fn setup(cx: &mut TestAppContext) -> (Fixture, WindowHandle<ShelbiWindow>, Arc<State>) {
+    let f = fixture(cx);
+    let state = Arc::new(State::default());
+    let env = FakePanes(state.clone());
+    cx.update(|cx| cx.set_global(TestPanes(Arc::new(env))));
+    let h = open(cx, &f, "alpha", 0);
+    vcx(cx, h).simulate_resize(size(px(1600.0), px(1000.0)));
+    draw(cx, h);
+    (f, h, state)
+}
+
+fn leak(s: String) -> &'static str {
+    Box::leak(s.into_boxed_str())
+}
+
+/// Press pane chord `cmd` (this platform's keys). Two frames: a split
+/// measures the split area on the first and is made on the second, as the
+/// window's own redraw would.
+fn chord(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, cmd: PaneChord) {
+    vcx(cx, h).simulate_keystrokes(&pane_spec(cmd));
+    cx.run_until_parked();
+    draw(cx, h);
+    draw(cx, h);
+}
+
+fn keys(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, spec: &str) {
+    vcx(cx, h).simulate_keystrokes(spec);
+    cx.run_until_parked();
+    draw(cx, h);
+}
+
+fn layout(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> shelbi_app::panes::Layout {
+    read(cx, h, |w, _| w.shown_panes().map(|s| s.layout().clone()).unwrap_or_else(shelbi_app::panes::Layout::project))
+}
+
+fn focused(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> PaneId {
+    layout(cx, h).focused().clone()
+}
+
+fn main_id(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> PaneId {
+    layout(cx, h).main_pane().cloned().expect("a main pane")
+}
+
+/// Whether the load menu is open.
+fn menu_open(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> bool {
+    read(cx, h, |w, _| matches!(&w.overlay, Some(ActiveOverlay::Palette { palette, .. }) if palette.menu_open()))
+}
+
+/// Split `how` and pick `kind` in the load menu: the new pane.
+fn split_with(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, how: PaneChord, kind: LaunchKind) -> PaneId {
+    chord(cx, h, how);
+    assert!(menu_open(cx, h), "the split opens the load menu");
+    let id = focused(cx, h);
+    update(cx, h, |w, window, cx| w.apply_overlay_event(OverlayEvent::LoadPane(kind), window, cx));
+    draw(cx, h);
+    id
+}
+
+fn shell_pane(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> PaneId {
+    split_with(cx, h, PaneChord::SplitRight, LaunchKind::Shell)
+}
+
+/// Whether pane `id`'s terminal holds keyboard focus.
+fn pane_has_keys(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &PaneId) -> bool {
+    update(cx, h, |w, window, cx| {
+        w.shown_panes().and_then(|s| s.sessions.get(id)).is_some_and(|s| s.view.read(cx).contains_focus(window, cx))
+    })
+}
+
+/// Let pane `id`'s program have run past the quick-exit window.
+fn age(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &PaneId) {
+    update(cx, h, |w, _, _| {
+        let tab = w.shown_id();
+        let s = w.panes.get_mut(&tab).unwrap().sessions.get_mut(id).unwrap();
+        s.started = Instant::now() - Duration::from_secs(10);
+    });
+}
+
+fn drawn(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, selector: String) -> bool {
+    bounds_in(cx, h, leak(selector)).is_some()
+}
+
+// ----- one pane ---------------------------------------------------------------
+
+#[gpui::test]
+fn a_tab_of_one_pane_draws_as_before(cx: &mut TestAppContext) {
+    let (_f, h, _) = setup(cx);
+    assert!(read(cx, h, |w, _| w.shown_panes().is_none()), "no set until a split");
+    assert!(bounds_in(cx, h, "panes").is_none(), "the main view, not a pane layout");
+    assert!(bounds_in(cx, h, "pane-main").is_none());
+}
+
+// ----- split and load (plan 2.2, 9.1) -------------------------------------------
+
+#[gpui::test]
+fn a_split_opens_the_load_menu_and_starts_in_the_checkout(cx: &mut TestAppContext) {
+    let (_f, h, state) = setup(cx);
+    chord(cx, h, PaneChord::SplitRight);
+    let l = layout(cx, h);
+    assert_eq!(l.len(), 2);
+    let id = l.focused().clone();
+    assert_eq!(l.pane(&id), Some(&PaneContent::Choosing { dir: "/repo/alpha".into() }));
+    assert!(menu_open(cx, h));
+    assert!(drawn(cx, h, format!("pane-choosing-{id}")), "its placeholder shows under the menu");
+    // Esc in the menu is a Shell.
+    keys(cx, h, "escape");
+    assert!(!menu_open(cx, h));
+    let launch = PaneLaunch {
+        kind: LaunchKind::Shell,
+        dir: "/repo/alpha".into(),
+    };
+    assert_eq!(layout(cx, h).pane(&id), Some(&PaneContent::Session(launch.clone())));
+    assert_eq!(*state.links.lock().unwrap(), [(id.clone(), launch)]);
+    assert_eq!(state.connects(&id), 1);
+    assert!(pane_has_keys(cx, h, &id), "the new pane takes the keys");
+    assert!(drawn(cx, h, "pane-main".into()) && drawn(cx, h, format!("pane-{id}")));
+    let main = main_id(cx, h);
+    assert!(!drawn(cx, h, format!("pane-scrim-{main}")), "the main pane has no scrim");
+}
+
+#[gpui::test]
+fn a_split_from_a_session_pane_starts_where_its_program_is(cx: &mut TestAppContext) {
+    let (_f, h, state) = setup(cx);
+    let first = shell_pane(cx, h);
+    *state.cwd.lock().unwrap() = Some("/repo/alpha/src".into());
+    let second = split_with(cx, h, PaneChord::SplitDown, LaunchKind::Editor);
+    assert_ne!(first, second);
+    assert_eq!(layout(cx, h).pane(&second).and_then(PaneContent::dir), Some(&PathBuf::from("/repo/alpha/src")));
+    assert_eq!(*state.facts_read.lock().unwrap(), 1, "the facts are read once per tab");
+}
+
+#[gpui::test]
+fn a_pane_left_choosing_offers_its_menu_again(cx: &mut TestAppContext) {
+    let (_f, h, _) = setup(cx);
+    chord(cx, h, PaneChord::SplitRight);
+    let id = focused(cx, h);
+    // The menu goes without a pick (closed under it, as a tab switch does).
+    update(cx, h, |w, window, cx| w.close_overlay(window, cx));
+    draw(cx, h);
+    assert!(!menu_open(cx, h));
+    assert!(matches!(layout(cx, h).pane(&id), Some(PaneContent::Choosing { .. })));
+    // Return on its placeholder opens it again.
+    keys(cx, h, "enter");
+    assert!(menu_open(cx, h), "Return reopens the menu");
+    update(cx, h, |w, window, cx| w.close_overlay(window, cx));
+    // And so does a click.
+    let at = bounds_in(cx, h, leak(format!("pane-choosing-{id}"))).unwrap().center();
+    vcx(cx, h).simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    assert!(menu_open(cx, h), "a click reopens it");
+}
+
+#[gpui::test]
+fn splitting_past_the_minimum_size_is_refused(cx: &mut TestAppContext) {
+    let (_f, h, _) = setup(cx);
+    vcx(cx, h).simulate_resize(size(px(700.0), px(600.0)));
+    draw(cx, h);
+    chord(cx, h, PaneChord::SplitRight);
+    assert_eq!(layout(cx, h).len(), 1, "no room beside the main pane");
+    assert!(!menu_open(cx, h));
+    let toast = read(cx, h, |w, _| w.toast_showing().map(|t| t.text));
+    assert_eq!(toast.as_deref(), Some("No room to split: make the window bigger or close a pane"));
+}
+
+#[gpui::test]
+fn the_seventeenth_pane_is_refused(cx: &mut TestAppContext) {
+    let (_f, h, _) = setup(cx);
+    vcx(cx, h).simulate_resize(size(px(8000.0), px(8000.0)));
+    draw(cx, h);
+    for _ in 1..MAX_PANES {
+        let how = if layout(cx, h).len().is_multiple_of(2) { PaneChord::SplitDown } else { PaneChord::SplitRight };
+        // Focus the main pane, so the splits spread out.
+        let main = main_id(cx, h);
+        update(cx, h, |w, _, _| {
+            let tab = w.shown_id();
+            if let Some(set) = w.panes.get_mut(&tab) {
+                set.layout.focus_pane(&main);
+            }
+        });
+        split_with(cx, h, how, LaunchKind::Shell);
+    }
+    assert_eq!(layout(cx, h).len(), MAX_PANES);
+    chord(cx, h, PaneChord::SplitRight);
+    assert_eq!(layout(cx, h).len(), MAX_PANES, "the layout is unchanged");
+    assert!(!menu_open(cx, h));
+    assert!(read(cx, h, |w, _| w.toast_showing().is_some()), "refused with a reason");
+}
+
+// ----- focus (plan 5) -------------------------------------------------------------
+
+#[gpui::test]
+fn focus_moves_between_panes_and_a_click_focuses_without_reaching_the_program(cx: &mut TestAppContext) {
+    let (_f, h, _) = setup(cx);
+    let shell = shell_pane(cx, h);
+    let main = main_id(cx, h);
+    assert!(!drawn(cx, h, format!("pane-scrim-{shell}")), "the focused pane is clear");
+    chord(cx, h, PaneChord::Focus(shelbi_app::panes::Direction::Left));
+    assert_eq!(focused(cx, h), main);
+    assert!(drawn(cx, h, format!("pane-scrim-{shell}")), "the unfocused shell has its scrim");
+    chord(cx, h, PaneChord::FocusNext);
+    assert_eq!(focused(cx, h), shell);
+    assert!(pane_has_keys(cx, h, &shell));
+    chord(cx, h, PaneChord::FocusPrevious);
+    assert_eq!(focused(cx, h), main);
+    // A click on the shell's scrim focuses it.
+    let at = bounds_in(cx, h, leak(format!("pane-scrim-{shell}"))).unwrap().center();
+    vcx(cx, h).simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(focused(cx, h), shell);
+    assert!(pane_has_keys(cx, h, &shell));
+}
+
+#[gpui::test]
+fn focus_returns_to_the_last_focused_pane_after_the_palette(cx: &mut TestAppContext) {
+    let (_f, h, _) = setup(cx);
+    let shell = shell_pane(cx, h);
+    assert!(pane_has_keys(cx, h, &shell));
+    update(cx, h, |w, window, cx| w.open_palette(window, cx));
+    assert!(!pane_has_keys(cx, h, &shell), "the palette has the keys");
+    keys(cx, h, "escape");
+    assert!(read(cx, h, |w, _| w.overlay.is_none()));
+    assert!(pane_has_keys(cx, h, &shell), "back to the shell, not the main pane");
+    assert_eq!(focused(cx, h), shell);
+    // A pick in the sidebar shows in the main pane, which takes focus.
+    update(cx, h, |w, window, cx| w.perform(HostCall::ShowView(View::Issues), window, cx));
+    assert_eq!(focused(cx, h), main_id(cx, h));
+}
+
+#[gpui::test]
+fn a_tab_switch_detaches_the_panes_and_coming_back_reattaches_them(cx: &mut TestAppContext) {
+    let (_f, h, state) = setup(cx);
+    let shell = shell_pane(cx, h);
+    assert_eq!(state.connects(&shell), 1);
+    update(cx, h, |w, window, cx| w.switch_to("beta", window, cx));
+    draw(cx, h);
+    assert!(read(cx, h, |w, _| w.shown_panes().is_none()), "beta has none");
+    assert!(read(cx, h, |w, _| w.panes.contains_key("alpha")), "alpha keeps its set");
+    assert!(state.ended().is_empty(), "its session keeps running");
+    update(cx, h, |w, window, cx| w.switch_to("alpha", window, cx));
+    draw(cx, h);
+    assert_eq!(layout(cx, h).len(), 2);
+    assert_eq!(state.connects(&shell), 2, "attached again");
+    assert_eq!(focused(cx, h), shell, "the pane it left focused");
+}
+
+// ----- arrange (plan 2.1, 5) ---------------------------------------------------------
+
+#[gpui::test]
+fn zoom_shows_one_pane_with_its_chip(cx: &mut TestAppContext) {
+    let (_f, h, _) = setup(cx);
+    let shell = shell_pane(cx, h);
+    chord(cx, h, PaneChord::Zoom);
+    assert_eq!(layout(cx, h).zoomed(), Some(&shell));
+    assert!(bounds_in(cx, h, "pane-zoom-chip").is_some());
+    assert!(bounds_in(cx, h, "pane-main").is_none(), "the main pane hides behind the zoom");
+    chord(cx, h, PaneChord::Zoom);
+    assert!(layout(cx, h).zoomed().is_none());
+    assert!(bounds_in(cx, h, "pane-zoom-chip").is_none());
+}
+
+#[gpui::test]
+fn resize_swap_and_equalize_move_the_layout(cx: &mut TestAppContext) {
+    let (_f, h, _) = setup(cx);
+    let shell = shell_pane(cx, h);
+    let before = bounds_in(cx, h, leak(format!("pane-{shell}"))).unwrap();
+    chord(cx, h, PaneChord::Resize(shelbi_app::panes::Direction::Left));
+    let wider = bounds_in(cx, h, leak(format!("pane-{shell}"))).unwrap();
+    assert!(wider.size.width > before.size.width, "⌃⌘← grows the right pane leftward");
+    chord(cx, h, PaneChord::Equalize);
+    let even = bounds_in(cx, h, leak(format!("pane-{shell}"))).unwrap();
+    assert!((even.size.width - before.size.width).abs() < px(1.0));
+    chord(cx, h, PaneChord::Swap(shelbi_app::panes::Direction::Left));
+    let swapped = bounds_in(cx, h, leak(format!("pane-{shell}"))).unwrap();
+    let main = bounds_in(cx, h, "pane-main").unwrap();
+    assert!(swapped.origin.x < main.origin.x, "the shell is on the left now");
+    assert_eq!(focused(cx, h), shell, "focus goes with it");
+}
+
+#[gpui::test]
+fn a_window_too_small_for_its_layout_shows_the_focused_pane_only(cx: &mut TestAppContext) {
+    let (_f, h, _) = setup(cx);
+    let shell = shell_pane(cx, h);
+    let weights = layout(cx, h);
+    vcx(cx, h).simulate_resize(size(px(700.0), px(600.0)));
+    draw(cx, h);
+    draw(cx, h);
+    assert!(bounds_in(cx, h, "pane-squeezed").is_some(), "the band says so");
+    assert!(drawn(cx, h, format!("pane-{shell}")));
+    assert!(bounds_in(cx, h, "pane-main").is_none());
+    assert_eq!(layout(cx, h), weights, "the layout is unchanged");
+    vcx(cx, h).simulate_resize(size(px(1600.0), px(1000.0)));
+    draw(cx, h);
+    draw(cx, h);
+    assert!(bounds_in(cx, h, "pane-squeezed").is_none(), "back when it grows");
+    assert!(bounds_in(cx, h, "pane-main").is_some());
+}
+
+#[gpui::test]
+fn dragging_a_divider_holds_pty_resizes_until_release(cx: &mut TestAppContext) {
+    let (_f, h, state) = setup(cx);
+    let shell = shell_pane(cx, h);
+    draw(cx, h);
+    let before = bounds_in(cx, h, leak(format!("pane-{shell}"))).unwrap();
+    let sent = state.resizes();
+    let grab = bounds_in(cx, h, "pane-grab-0").expect("a divider").center();
+    vcx(cx, h).simulate_mouse_down(grab, MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    for dx in [20.0, 40.0, 60.0, 80.0] {
+        let to = point(grab.x - px(dx), grab.y);
+        vcx(cx, h).simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+        cx.run_until_parked();
+        draw(cx, h);
+        assert!(update(cx, h, |_, window, cx| ResizeHold::holds(window, cx)), "held while dragging");
+    }
+    let during = bounds_in(cx, h, leak(format!("pane-{shell}"))).unwrap();
+    assert!(during.size.width > before.size.width, "the layout follows the mouse live");
+    assert_eq!(state.resizes(), sent, "no PTY resize mid-drag");
+    release_at(cx, h, point(grab.x - px(80.0), grab.y));
+    draw(cx, h);
+    draw(cx, h);
+    assert!(!update(cx, h, |_, window, cx| ResizeHold::holds(window, cx)));
+    assert!(state.resizes() > sent, "the terminal takes its size once let go");
+    assert!(state.resizes() - sent <= 2, "once, not per pixel");
+}
+
+// ----- ending (catalog rows 1 to 3) -------------------------------------------------------
+
+#[gpui::test]
+fn exiting_a_shell_closes_its_pane(cx: &mut TestAppContext) {
+    let (_f, h, state) = setup(cx);
+    let shell = shell_pane(cx, h);
+    age(cx, h, &shell);
+    state.exit(&shell, Some(0), None);
+    cx.run_until_parked();
+    draw(cx, h);
+    assert_eq!(layout(cx, h).len(), 1, "a clean exit closes the pane");
+    assert_eq!(focused(cx, h), main_id(cx, h), "focus goes to the pane before it");
+}
+
+#[gpui::test]
+fn a_failed_pane_keeps_its_last_lines_and_offers_relaunch(cx: &mut TestAppContext) {
+    let (_f, h, state) = setup(cx);
+    let shell = shell_pane(cx, h);
+    age(cx, h, &shell);
+    state.output(&shell, "building\r\nerror: it broke\r\n");
+    cx.run_until_parked();
+    state.exit(&shell, Some(1), None);
+    cx.run_until_parked();
+    draw(cx, h);
+    assert_eq!(layout(cx, h).len(), 2, "the pane stays");
+    let ended = read(cx, h, |w, _| w.shown_panes().unwrap().sessions[&shell].ended.clone()).expect("its card");
+    assert_eq!(ended.how, "exited with status 1");
+    assert_eq!(ended.lines, ["building", "error: it broke"]);
+    assert!(drawn(cx, h, format!("pane-ended-{shell}")));
+    // Relaunch: a fresh session under the same name.
+    let connects = state.connects(&shell);
+    let at = bounds_in(cx, h, leak(format!("pane-relaunch-{shell}"))).unwrap().center();
+    vcx(cx, h).simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    draw(cx, h);
+    assert_eq!(state.connects(&shell), connects + 1);
+    assert!(!drawn(cx, h, format!("pane-ended-{shell}")));
+    assert!(read(cx, h, |w, _| w.shown_panes().unwrap().sessions[&shell].ended.is_none()));
+}
+
+#[gpui::test]
+fn an_agent_that_exits_at_once_keeps_its_pane_with_the_reason(cx: &mut TestAppContext) {
+    let (_f, h, state) = setup(cx);
+    let agent = split_with(cx, h, PaneChord::SplitRight, LaunchKind::Agent("developer".into()));
+    state.exit(&agent, Some(0), Some("claude: not logged in"));
+    cx.run_until_parked();
+    draw(cx, h);
+    assert_eq!(layout(cx, h).len(), 2, "an agent's exit keeps its pane");
+    let ended = read(cx, h, |w, _| w.shown_panes().unwrap().sessions[&agent].ended.clone()).unwrap();
+    assert_eq!(ended.how, "claude: not logged in");
+    assert!(drawn(cx, h, format!("pane-ended-{agent}")));
+    // A shell exiting at once keeps its pane too (its error shows).
+    let shell = split_with(cx, h, PaneChord::SplitDown, LaunchKind::Shell);
+    state.exit(&shell, Some(0), None);
+    cx.run_until_parked();
+    assert_eq!(layout(cx, h).len(), 3, "a quick exit keeps the pane");
+}
+
+// ----- close (catalog rows 26, 27) -------------------------------------------------------------
+
+#[gpui::test]
+fn cmd_w_closes_the_focused_pane_first(cx: &mut TestAppContext) {
+    let (_f, h, state) = setup(cx);
+    let shell = shell_pane(cx, h);
+    vcx(cx, h).dispatch_action(CloseWindow);
+    cx.run_until_parked();
+    draw(cx, h);
+    assert_eq!(layout(cx, h).len(), 1, "the shell at its prompt closes at once");
+    assert_eq!(state.ended(), [shell], "and its session ends");
+    assert!(read(cx, h, |w, _| !w.chooser), "the window stays");
+    assert_eq!(super::window_tests::windows(cx).len(), 1);
+}
+
+#[gpui::test]
+fn closing_a_busy_pane_asks_first(cx: &mut TestAppContext) {
+    let (_f, h, state) = setup(cx);
+    let editor = split_with(cx, h, PaneChord::SplitRight, LaunchKind::Editor);
+    vcx(cx, h).dispatch_action(CloseWindow);
+    cx.run_until_parked();
+    assert_eq!(layout(cx, h).len(), 2, "an editor asks first");
+    let toast = read(cx, h, |w, _| w.toast_showing().map(|t| t.text)).expect("it asks");
+    assert!(toast.starts_with("Editor in /repo/alpha is running"), "{toast}");
+    vcx(cx, h).dispatch_action(CloseWindow);
+    cx.run_until_parked();
+    assert_eq!(layout(cx, h).len(), 1, "the second ⌘W closes it");
+    assert_eq!(state.ended(), [editor]);
+
+    // A shell with a full-screen program in front asks too.
+    let shell = shell_pane(cx, h);
+    state.output(&shell, "\x1b[?1049h");
+    cx.run_until_parked();
+    vcx(cx, h).dispatch_action(CloseWindow);
+    cx.run_until_parked();
+    assert_eq!(layout(cx, h).len(), 2, "vim in the shell: it asks");
+    state.output(&shell, "\x1b[?1049l");
+    cx.run_until_parked();
+    // Past the confirm window a press asks again; back at the prompt it
+    // closes at once.
+    update(cx, h, |w, _, _| {
+        let tab = w.shown_id();
+        w.panes.get_mut(&tab).unwrap().close_confirm = None;
+    });
+    vcx(cx, h).dispatch_action(CloseWindow);
+    cx.run_until_parked();
+    assert_eq!(layout(cx, h).len(), 1);
+}
+
+#[gpui::test]
+fn the_main_pane_is_never_closed(cx: &mut TestAppContext) {
+    let (_f, h, _) = setup(cx);
+    let _shell = shell_pane(cx, h);
+    let main = main_id(cx, h);
+    update(cx, h, |w, window, cx| {
+        let tab = w.shown_id();
+        w.pane_close(&tab, &main, window, cx)
+    });
+    assert_eq!(layout(cx, h).len(), 2, "refused");
+    let toast = read(cx, h, |w, _| w.toast_showing().map(|t| t.text));
+    assert_eq!(toast.as_deref(), Some("The project view stays; zoom a pane to hide it"));
+    // With the main pane focused, ⌘W is the window's.
+    update(cx, h, |w, window, cx| {
+        w.focus_main_pane();
+        assert!(!w.close_focused_pane(window, cx), "⌘W keeps its window meaning");
+    });
+}
+
+#[gpui::test]
+fn a_session_is_shown_in_one_pane_at_most(cx: &mut TestAppContext) {
+    let (_f, h, _) = setup(cx);
+    let shell = shell_pane(cx, h);
+    chord(cx, h, PaneChord::SplitDown);
+    let other = focused(cx, h);
+    // Something claims `other`'s session for the shell's pane already.
+    update(cx, h, |w, _, _| {
+        let tab = w.shown_id();
+        let set = w.panes.get_mut(&tab).unwrap();
+        let name = set.session_name(&other);
+        set.shown.show(&name, &shell);
+    });
+    update(cx, h, |w, window, cx| w.apply_overlay_event(OverlayEvent::LoadPane(LaunchKind::Shell), window, cx));
+    assert_eq!(focused(cx, h), shell, "the pane that has it takes focus");
+    assert!(matches!(layout(cx, h).pane(&other), Some(PaneContent::Choosing { .. })), "the other keeps what it had");
+}
+
+// ----- the bell -------------------------------------------------------------------------------
+
+#[gpui::test]
+fn an_unfocused_pane_flashes_for_its_bell(cx: &mut TestAppContext) {
+    let (_f, h, state) = setup(cx);
+    let shell = shell_pane(cx, h);
+    chord(cx, h, PaneChord::FocusPrevious);
+    assert_ne!(focused(cx, h), shell);
+    // The session reports the bell on its own (the emulator's, server side).
+    state.stream(&shell).unbounded_send(SessionEvent::Bell).unwrap();
+    cx.run_until_parked();
+    assert!(bounds_in(cx, h, "pane-bell").is_some(), "its edge flashes");
+}

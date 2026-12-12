@@ -1574,6 +1574,14 @@ impl SessionConnector for Sessions {
         let screen = over
             .or_else(|| self.screens.iter().find(|(n, _)| *n == name).map(|(_, s)| s.clone()))
             .unwrap_or_else(|| Arc::new(|_, _| String::new()));
+        Ok(attach(name, screen))
+    }
+}
+
+/// A fake session attached: `screen` drawn at its size, redrawn at each
+/// size the pane asks for.
+fn attach(name: String, screen: Screen) -> Connected {
+    {
         let size = Size::new(120, 40);
         let (tx, rx) = unbounded();
         tx.unbounded_send(SessionEvent::Resync {
@@ -1581,7 +1589,7 @@ impl SessionConnector for Sessions {
             replay: redraw(&screen, size.cols, size.rows),
         })
         .unwrap();
-        Ok(Connected {
+        Connected {
             link: Box::new(ScreenIo {
                 tx,
                 screen,
@@ -1591,8 +1599,70 @@ impl SessionConnector for Sessions {
             size,
             name,
             cwd: None,
+        }
+    }
+}
+
+/// The split panes' facts and sessions: each pane a shell at its prompt
+/// after a test run (`sp-desktop-panes`).
+struct VisualPanes;
+
+impl crate::panes::PaneEnv for VisualPanes {
+    fn facts(&self, _project: &str) -> Result<crate::panes::PaneFacts, String> {
+        use shelbi_app::panes::facts::{EditorFact, MenuFacts};
+        Ok(crate::panes::PaneFacts {
+            menu: MenuFacts {
+                has_project: true,
+                shell: Some("zsh".into()),
+                editor: EditorFact {
+                    detail: "Neovim".into(),
+                    available: shelbi_app::panes::launch::Availability::Ready,
+                },
+                runners: Vec::new(),
+                agents: Vec::new(),
+            },
+            home: "/Users/john".into(),
+            checkout: Some("/Users/john/Workspaces/shelbi".into()),
         })
     }
+
+    fn workspace_dir(&self, _project: &str, ws: &str) -> Option<PathBuf> {
+        Some(worktree(ws).into())
+    }
+
+    fn link(
+        &self,
+        project: &str,
+        id: &shelbi_app::panes::PaneId,
+        _launch: &shelbi_app::panes::PaneLaunch,
+        _size: shelbi_app::session::GridSize,
+    ) -> crate::panes::PaneLink {
+        crate::panes::PaneLink {
+            connector: Arc::new(ShellPane(app_session::pane_session_name(project, id))),
+            end: Arc::new(|| {}),
+            end_in_background: false,
+        }
+    }
+}
+
+struct ShellPane(String);
+
+impl SessionConnector for ShellPane {
+    fn connect(&self, _project: &str, _target: &SessionRef, _retry: RetryPolicy) -> Result<Connected, ConnectFailure> {
+        Ok(attach(self.0.clone(), Arc::new(shell_pane_screen)))
+    }
+}
+
+/// A shell pane: a test run finished, back at the prompt.
+fn shell_pane_screen(_cols: u16, _rows: u16) -> String {
+    lines(&[
+        format!("{} cargo test -p shelbi-app panes", paint(GREEN, "~/Workspaces/shelbi ❯")),
+        paint(DIM, "    Finished `test` profile in 4.21s"),
+        "running 48 tests".into(),
+        format!("test result: {}. 48 passed; 0 failed", paint(GREEN, "ok")),
+        String::new(),
+        paint(GREEN, "~/Workspaces/shelbi ❯"),
+    ])
 }
 
 impl Relauncher for Sessions {
@@ -1992,6 +2062,7 @@ pub fn run(out: PathBuf, theme: &'static str, native: bool) -> ! {
         crate::visual_theme::install_theme(cx);
         crate::assets::load_fonts(cx);
         crate::elements::terminal::TerminalSettings::init(cx);
+        cx.set_global(crate::panes::TestPanes(Arc::new(VisualPanes)));
         let entry = |name: &str, label: &str| crate::projects::ProjectEntry {
             name: name.into(),
             label: label.into(),
@@ -2218,6 +2289,100 @@ impl Run {
         if !ok {
             self.failures += 1;
         }
+    }
+
+    /// Split panes (`sp-desktop-panes`; no Figma frame draws them yet, so
+    /// checked by eye against the plan's wireframes, 9.1):
+    ///
+    /// - `panes-one`: the chat in a tab that split and closed back to one
+    ///   pane, which must be `panes-unsplit`'s pixels exactly (checked; the
+    ///   chat in a tab that never split, as `orchestrator` draws it);
+    /// - `panes-load-menu`: just split, the load menu over the new pane;
+    /// - `panes-choosing`: the menu gone, the pane's placeholder;
+    /// - `panes-two`: a shell beside the chat, focused (the chat clear, as
+    ///   the main pane always is);
+    /// - `panes-three`: a second shell below it, focused, the first under
+    ///   the inactive scrim;
+    /// - `panes-zoomed`: that shell zoomed, its chip at its top right.
+    ///
+    /// `SHELBI_VISUAL_ONLY=panes` renders just these.
+    fn split_panes(&mut self, orch: &View) {
+        use crate::keys::PaneChord;
+        use shelbi_app::panes::LaunchKind;
+        // Each step settles, then reports the panes' terminals' new sizes
+        // (debounced, and gpui timers don't fire offscreen) and settles
+        // again, so each frame shows its terminals at their own size.
+        let settle = |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
+            run.settle(handle);
+            handle
+                .update(&mut run.cx, |w, _, cx| w.offscreen_flush_pane_resizes(cx))
+                .unwrap();
+            run.settle(handle);
+        };
+        let chord = move |run: &mut Self, handle: WindowHandle<ShelbiWindow>, cmd: PaneChord| {
+            handle
+                .update(&mut run.cx, |w, window, cx| w.run_pane_chord(cmd, window, cx))
+                .unwrap();
+            settle(run, handle);
+        };
+        let load = move |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
+            handle
+                .update(&mut run.cx, |w, window, cx| w.load_pane(LaunchKind::Shell, window, cx))
+                .unwrap();
+            settle(run, handle);
+        };
+
+        // One pane: unchanged, pixel for pixel. `panes-unsplit` is the chat
+        // as `orchestrator` draws it, rendered here so this scene checks
+        // itself when run alone.
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.settle(handle);
+        self.save(handle, "panes-unsplit");
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.settle(handle);
+        chord(self, handle, PaneChord::SplitRight);
+        load(self, handle);
+        chord(self, handle, PaneChord::Close);
+        self.save(handle, "panes-one");
+        let same = |run: &Self| -> std::io::Result<bool> {
+            let read = |screen: &str| std::fs::read(run.out.join(format!("{screen}-{}.png", run.theme)));
+            Ok(read("panes-one")? == read("panes-unsplit")?)
+        };
+        let ok = matches!(same(self), Ok(true));
+        self.expect("panes: a tab back to one pane draws as one that never split", ok);
+
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.settle(handle);
+        chord(self, handle, PaneChord::SplitRight);
+        self.capture(handle, "panes-load-menu");
+        handle
+            .update(&mut self.cx, |w, window, cx| w.offscreen_close_overlay(window, cx))
+            .unwrap();
+        self.capture(handle, "panes-choosing");
+        handle
+            .update(&mut self.cx, |w, window, cx| {
+                let tab = w.offscreen_shown_id();
+                let id = w.shown_panes().map(|s| s.layout().focused().clone()).unwrap();
+                w.pane_open_menu(&tab, &id, window, cx);
+            })
+            .unwrap();
+        load(self, handle);
+        self.capture(handle, "panes-two");
+        chord(self, handle, PaneChord::SplitDown);
+        load(self, handle);
+        self.capture(handle, "panes-three");
+        let (count, on_shell) = handle
+            .update(&mut self.cx, |w, _, _| {
+                let set = w.shown_panes().unwrap();
+                (set.layout().len(), set.layout().focused_content().is_session())
+            })
+            .unwrap();
+        self.expect("panes: three panes, a shell focused", count == 3 && on_shell);
+        chord(self, handle, PaneChord::Zoom);
+        self.save(handle, "panes-zoomed");
     }
 
     /// The palette's search (no Figma frame draws it; checked by eye): `zen`
@@ -5969,6 +6134,11 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "panes") {
+            self.split_panes(&orch);
+            return;
+        }
+
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "orchestrator-switch") {
             self.orchestrator_switch_running(&orch);
             return;
@@ -5986,6 +6156,7 @@ impl Run {
         self.settle(handle);
         self.save(handle, "orchestrator");
         self.terminal_states(&orch);
+        self.split_panes(&orch);
         self.orchestrator_onboarding(&orch);
 
         self.issues();
