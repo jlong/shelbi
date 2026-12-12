@@ -163,10 +163,13 @@ fn the_remote_window_names_its_host_and_switches_among_its_projects(cx: &mut Tes
     assert_eq!(title, format!("{USER}@{HOST} · {PROJECT}"));
     assert!(remote);
     assert_eq!(key, ProjectKey::remote(HOST, PROJECT));
-    // The sidebar names who and where, with the link's dot.
+    // The machine switcher names the machine, its tooltip who and where
+    // (the sidebar's old `user@host` badge is gone: plan open question 10).
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
-    assert!(vcx.debug_bounds("sidebar-remote-host").is_some());
-    assert!(vcx.debug_bounds("sidebar-remote-dot").is_some());
+    assert!(vcx.debug_bounds("machine-switcher").is_some());
+    assert!(vcx.debug_bounds("sidebar-remote-host").is_none());
+    let address = read(cx, handle, |w, cx| w.switcher_props(1.0, None, false, 900.0, cx).address);
+    assert_eq!(address.as_deref(), Some(format!("{USER}@{HOST}").as_str()));
 
     // A local project of the same name is another key: a local open doesn't
     // find this window.

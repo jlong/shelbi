@@ -160,7 +160,9 @@ pub trait RemoteConnector: Send + Sync {
 
     /// Check that `session` can be opened right now: the host answers, its
     /// Shelbi still has the project, and its daemon is running
-    /// ([`RemoteError::DaemonStopped`] otherwise; never started here). The
+    /// ([`RemoteError::DaemonStopped`] otherwise; never started here). A
+    /// session with an empty project is the machine itself (a switcher pick
+    /// on a host that may have no projects): only the daemon is checked. The
     /// client then opens the session's terminal
     /// ([`super::ssh::terminal_command`]).
     fn connect(&self, session: &RemoteSession) -> Result<(), RemoteError>;
@@ -357,6 +359,16 @@ impl RemoteConnector for FakeRemote {
     fn connect(&self, session: &RemoteSession) -> Result<(), RemoteError> {
         if let Some(error) = self.connect_error.lock().unwrap_or_else(|p| p.into_inner()).clone() {
             return Err(error);
+        }
+        // As [`super::SshRemote`]: a listed host must still have the project
+        // (an empty one is the machine itself).
+        if let Some(Ok((_, sessions))) = self.lock_hosts().get(&session.host) {
+            if !session.project.is_empty() && !sessions.iter().any(|s| s.project == session.project) {
+                return Err(RemoteError::Failed(format!(
+                    "{} has no Shelbi project named {}.",
+                    session.host, session.project
+                )));
+            }
         }
         if self.stopped.lock().unwrap_or_else(|p| p.into_inner()).contains(&session.host) {
             return Err(RemoteError::DaemonStopped {

@@ -1,7 +1,7 @@
 //! The app's one registry of remote machines (`ms-registry`): every window on
 //! a host shares one connection, one watch and one state, whatever window
 //! asked. Catalog rows (`Plans/desktop-machine-switcher.md` section 9) 7, 8,
-//! 9, 12, 14 and the registry's half of 18, plus the one-watch pin.
+//! 9, 12, 14 and 18 (with the switcher hiding, `ms-qa`), plus the one-watch pin.
 //!
 //! The far hosts are [`FarHost`]s, reached as the app reaches a real host
 //! (its connector decides, over its in-process link); [`FarHost::drop_link`]
@@ -18,7 +18,7 @@ use shelbi_app::launch::machines::{Dot, MachineError, MachineId, MachineStatus, 
 use shelbi_app::launch::RecentRemotes;
 
 use super::remote_tests::reach;
-use super::window_tests::{draw, frame, open_at, read, shown, tabs_of, tearoff_fixture, update, vcx, Fixture};
+use super::window_tests::{bounds_in, draw, frame, open_at, read, shown, tabs_of, tearoff_fixture, update, vcx, Fixture};
 use super::*;
 use crate::machine_registry::{registry, MachineRegistry, REMOTE_WATCH};
 use crate::remote_fixture::{FarHost, HOST, PROJECT, USER};
@@ -459,6 +459,64 @@ fn disconnect_lets_the_machine_go_in_every_window(cx: &mut TestAppContext) {
     assert_eq!(status_of(cx, &far), MachineStatus::Connected);
     assert!(read(cx, a, |w, _| w.shows_key(&far_key()) && w.is_remote()));
     assert_eq!(tabs_of(cx, a), [FAR]);
+}
+
+/// Catalog row 18 end to end, with a second machine held: Disconnect moves
+/// only the windows on the machine home (their sets kept), lets its link
+/// go (the relay ends: nothing in the app holds it), and the switcher stays
+/// while another machine is held, then hides in every window once none is.
+#[gpui::test]
+fn disconnect_moves_every_window_home_and_hides_the_switcher(cx: &mut TestAppContext) {
+    let f = tearoff_fixture(cx, &["alpha"]);
+    let far = FarHost::new("ms-row18");
+    let far2 = far.another("ms-row18-2", "mac2", "api");
+    reach_all(cx, &[&far, &far2]);
+    // What the test itself holds of each link: the app holds the rest.
+    let idle = (Arc::strong_count(&far.link), Arc::strong_count(&far2.link));
+    let a = open_at(cx, &f, "alpha", 0, frame(0.0, 0.0), &["alpha"]);
+    open_far_in(cx, &far, a);
+    let b = open_at(cx, &f, "alpha", 1, frame(1000.0, 0.0), &["alpha"]);
+    open_far_in(cx, &far2, b);
+    let c = open_at(cx, &f, "alpha", 2, frame(2000.0, 0.0), &["alpha"]);
+    assert_eq!(reg(cx, |r| r.held()), ["devbox", "mac2"]);
+    assert!(Arc::strong_count(&far.link) > idle.0, "the app holds devbox's link");
+    for w in [a, b, c] {
+        assert!(bounds_in(cx, w, "machine-switcher").is_some());
+    }
+
+    // Let devbox go.
+    let machines = machines(cx);
+    cx.update(|cx| machines.update(cx, |r, cx| r.disconnect(HOST, cx)));
+    cx.run_until_parked();
+    for w in [a, b, c] {
+        draw(cx, w);
+    }
+    // a comes home with its devbox set kept; b stays on mac2; c untouched.
+    assert!(read(cx, a, |w, _| w.machine.is_local() && !w.is_remote()));
+    assert_eq!(tabs_of(cx, a), ["alpha"]);
+    assert_eq!(away_tabs(cx, a, HOST), [FAR]);
+    assert!(read(cx, b, |w, _| w.machine == MachineId::Host("mac2".into()) && w.is_remote()));
+    assert!(read(cx, c, |w, _| w.machine.is_local()));
+    // devbox: hollow, its relay ended (the app holds no clone of its link).
+    assert_eq!(dot_of(cx, &far), Dot::Hollow);
+    assert_eq!(Arc::strong_count(&far.link), idle.0, "nothing in the app holds devbox's link");
+    // mac2 is still held, so every window keeps the switcher.
+    assert_eq!(reg(cx, |r| r.held()), ["mac2"]);
+    for w in [a, b, c] {
+        assert!(bounds_in(cx, w, "machine-switcher").is_some(), "mac2 is still held");
+    }
+
+    // Let mac2 go too: b comes home and the switcher hides everywhere.
+    cx.update(|cx| machines.update(cx, |r, cx| r.disconnect("mac2", cx)));
+    cx.run_until_parked();
+    assert!(read(cx, b, |w, _| w.machine.is_local()));
+    assert_eq!(away_tabs(cx, b, "mac2"), ["mac2:api"]);
+    assert_eq!(Arc::strong_count(&far2.link), idle.1);
+    assert!(reg(cx, |r| r.held().is_empty()));
+    for w in [a, b, c] {
+        assert!(bounds_in(cx, w, "machine-switcher").is_none(), "nothing is held");
+        assert_eq!(shown(cx, w), "alpha");
+    }
 }
 
 #[gpui::test]

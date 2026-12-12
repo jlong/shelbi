@@ -1152,6 +1152,7 @@ impl gpui::Render for SwitcherView {
             switcher: &self.switcher,
             focus: &self.focus,
             name: name.into(),
+            address: scene.on_devbox.then(|| "jlong@devbox".to_string()),
             dot,
             said: said(dot).into(),
             phase: 1.0,

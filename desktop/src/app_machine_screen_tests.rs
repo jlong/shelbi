@@ -396,3 +396,64 @@ fn every_machine_screen_has_switch_to_this_mac(cx: &mut TestAppContext) {
     assert!(read(cx, a, |w, _| w.machine.is_local()));
     assert_eq!(shown(cx, a), "alpha");
 }
+
+/// Catalog row 1 from the switcher (no tab to retry for, `ms-qa`): a
+/// recent machine picked in the switcher whose first connect fails is red
+/// with Try Again, not a screen whose only way out is home, and Try Again
+/// connects it and lands the window on its projects.
+#[gpui::test]
+fn a_failed_switcher_pick_offers_try_again_and_it_connects(cx: &mut TestAppContext) {
+    let f = tearoff_fixture(cx, &["alpha"]);
+    let far = FarHost::new("msc-pick-retry");
+    reach(cx, &far);
+    far.remote.fail_host(
+        HOST,
+        RemoteError::Unreachable {
+            host: HOST.into(),
+            reason: "ssh: connect to host devbox port 22: Operation timed out".into(),
+        },
+    );
+    let a = open_at(cx, &f, "alpha", 0, frame(0.0, 0.0), &["alpha"]);
+    update(cx, a, |w, window, cx| w.pick_from_switcher(MachineId::Host(HOST.into()), window, cx));
+    cx.run_until_parked();
+    draw(cx, a);
+    assert_eq!(dot(cx), Dot::Red);
+    let s = screen(cx, a);
+    assert_eq!(s.kind, MachineScreenKind::Unreachable);
+    assert!(s.body.iter().any(|l| l.contains("Operation timed out")), "{:?}", s.body);
+    assert_eq!(s.action, Some(MachineAction::TryAgain), "a way to try again, not only home");
+    assert!(drawn(cx, a, "machine-screen-local"));
+    assert_eq!(reg(cx, |r| r.connects(HOST)), 1);
+
+    // devbox answers again: Try Again connects it and the window lands.
+    far.remote.add_host(HOST, USER, &[(PROJECT, "~/Workspaces/far")]);
+    click(cx, a, "machine-screen-action");
+    cx.run_until_parked();
+    draw(cx, a);
+    assert_eq!(reg(cx, |r| r.connects(HOST)), 2);
+    assert_eq!(status_of(cx, &far), MachineStatus::Connected);
+    assert_eq!(dot(cx), Dot::Green);
+    assert!(read(cx, a, |w, _| w.shows_key(&far_key()) && w.is_remote()));
+}
+
+/// A window on a machine nothing is connecting (let go elsewhere while it
+/// waited, say) says so with Try Again, which connects it.
+#[gpui::test]
+fn not_connected_offers_try_again(cx: &mut TestAppContext) {
+    let f = tearoff_fixture(cx, &["alpha"]);
+    let far = FarHost::new("msc-not-connected");
+    reach(cx, &far);
+    let a = open_at(cx, &f, "alpha", 0, frame(0.0, 0.0), &["alpha"]);
+    // On devbox with nothing asked: what `switch_machine` alone leaves.
+    update(cx, a, |w, window, cx| w.switch_machine(MachineId::Host(HOST.into()), window, cx));
+    draw(cx, a);
+    assert_eq!(status_of(cx, &far), MachineStatus::Recent);
+    let s = screen(cx, a);
+    assert_eq!(s.kind, MachineScreenKind::NotConnected);
+    assert_eq!(s.action, Some(MachineAction::TryAgain));
+    click(cx, a, "machine-screen-action");
+    cx.run_until_parked();
+    draw(cx, a);
+    assert_eq!(status_of(cx, &far), MachineStatus::Connected);
+    assert!(read(cx, a, |w, _| w.shows_key(&far_key()) && w.is_remote()));
+}

@@ -2496,11 +2496,17 @@ impl ShelbiWindow {
             }),
             row_menu_anchor: self.switcher.row_menu_anchor.clone(),
         });
+        // Who and where, once the far listing named its user.
+        let address = self
+            .remote()
+            .filter(|r| self.machine.host() == Some(r.session.host.as_str()) && !r.session.user.is_empty())
+            .map(|r| format!("{}@{}", r.session.user, shelbi_app::remote_window::bare_host(&r.session.host)));
         machine_switcher::SwitcherProps {
             switcher: &self.switcher,
             focus: &self.switcher_focus,
             said: machine_switcher::spoken(&self.machine, &status),
             name,
+            address,
             dot,
             phase,
             narrow: window_width < machine_switcher::NARROW_W,
@@ -3013,9 +3019,9 @@ impl ShelbiWindow {
                 MachineAction::SignIn => self.sign_in_to_far_host(host, window, cx),
                 MachineAction::TryAgain | MachineAction::Reopen if pending => self.retry_pending(window, cx),
                 MachineAction::Reopen => self.reopen_remote(window, cx),
-                MachineAction::TryAgain | MachineAction::TryNow => {
-                    self.registry.update(cx, |r, cx| r.probe_now(&host, cx));
-                }
+                // A held link is probed now; a machine that never got
+                // through (nothing held to probe) connects again.
+                MachineAction::TryAgain | MachineAction::TryNow => self.connect_machine(&host, cx),
             },
         }
         cx.notify();
@@ -3211,7 +3217,10 @@ impl ShelbiWindow {
                 }
             }
         } else if self.awaiting_machine() {
-            facts.can_connect = registry.remote(full).is_some();
+            // A machine can always be connected by its host alone (Try
+            // Again runs `connect_machine`), held or not: a switcher pick
+            // whose first connect failed has no tab to retry for.
+            facts.can_connect = true;
             line = format!("Shelbi isn’t connected to {}.", shelbi_app::remote_window::bare_host(full));
             facts.line = Some(&line);
         } else if !self.chooser && self.shown_host() == Some(full) {
@@ -9621,14 +9630,6 @@ impl ShelbiWindow {
                         scroll: self.sidebar_scroll.clone(),
                         track: self.nav_track.clone(),
                         chip,
-                        remote: self.remote().map(|r| sidebar::RemoteBadge {
-                            address: format!(
-                                "{}@{}",
-                                r.session.user,
-                                shelbi_app::remote_window::bare_host(&r.session.host)
-                            ),
-                            connected: self.link == Some(DaemonLink::Live),
-                        }),
                         palette_chord: &self.palette_chord,
                     },
                     &theme,
@@ -10440,6 +10441,9 @@ mod machine_screen_tests;
 #[cfg(test)]
 #[path = "app_new_tab_machines_tests.rs"]
 mod new_tab_machines_tests;
+#[cfg(test)]
+#[path = "app_real_host_tests.rs"]
+mod real_host_tests;
 
 #[cfg(test)]
 #[path = "app_lightbox_tests.rs"]

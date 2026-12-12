@@ -643,7 +643,9 @@ impl RemoteConnector for SshRemote {
 
     fn connect(&self, session: &RemoteSession) -> Result<(), RemoteError> {
         let found = self.probe(&session.host)?;
-        if !found.listing.projects.iter().any(|p| p.name == session.project) {
+        // An empty project is the machine itself (a switcher pick on a host
+        // with no projects yet): only its daemon is checked.
+        if !session.project.is_empty() && !found.listing.projects.iter().any(|p| p.name == session.project) {
             return Err(RemoteError::Failed(format!(
                 "{} has no Shelbi project named {}.",
                 found.host, session.project
@@ -1115,6 +1117,30 @@ mod tests {
         assert!(
             fake.runs.lock().unwrap().iter().all(|(_, s)| !s.contains("__ensure-daemon")),
             "nothing but start_daemon starts the far daemon"
+        );
+    }
+
+    #[test]
+    fn connecting_to_a_machine_with_no_projects_checks_only_its_daemon() {
+        // A machine picked in the switcher names no project (`ms-qa`: a
+        // real devbox with none read "has no Shelbi project named .").
+        let empty = |running| {
+            let mut l = listing("0.42.0", running);
+            l.projects.clear();
+            answered("shelbi 0.42.0", &serde_json::to_string_pretty(&l).unwrap(), 0)
+        };
+        let (remote, _) = remote(FakeSsh::default().answer("bare", empty(true)).answer("idle", empty(false)));
+        let machine = |host: &str| RemoteSession {
+            host: host.into(),
+            user: String::new(),
+            project: String::new(),
+            label: None,
+            path: String::new(),
+        };
+        remote.connect(&machine("bare")).unwrap();
+        assert_eq!(
+            remote.connect(&machine("idle")),
+            Err(RemoteError::DaemonStopped { host: "idle".into() })
         );
     }
 

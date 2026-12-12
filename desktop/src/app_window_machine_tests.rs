@@ -501,7 +501,9 @@ fn a_remote_with_no_listing_yet_shows_its_machine_screen_until_it_lands(cx: &mut
     assert!(tabs_of(cx, a).is_empty());
     assert!(read(cx, a, |w, _| w.awaiting_machine()));
     assert!(vcx(cx, a).debug_bounds("machine-screen").is_some());
-    assert!(vcx(cx, a).debug_bounds("machine-screen-action").is_none(), "nothing to retry: no connect asked");
+    // Nothing asked yet, but the screen can connect it (`ms-qa`: a window
+    // on a machine is never left with only the way home).
+    assert!(vcx(cx, a).debug_bounds("machine-screen-action").is_some(), "Try Again connects it");
     assert_eq!(read(cx, a, |w, _| w.window_state.tabs.clone()), Vec::<ProjectKey>::new());
 
     // The host is held now (another window connected it): the set lands.

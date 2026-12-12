@@ -211,6 +211,15 @@ pub fn button_label(name: &str, said: &str) -> String {
     format!("Machine: {name}, {said}. Switch machine")
 }
 
+/// The button's tooltip: the machine and its state, "devbox (connected)".
+/// On a remote whose user is known it names who and where,
+/// "jlong@devbox (connected)": the one place the far user shows in the
+/// window (the sidebar's old `user@host` badge is gone, plan open
+/// question 10).
+pub fn tooltip_text(name: &str, address: Option<&str>, said: &str) -> String {
+    format!("{} ({said})", address.unwrap_or(name))
+}
+
 /// A row's accessibility label: "devbox, can't connect", and
 /// "mac1, this Mac, current" for the window's machine.
 pub fn row_label(row: &MachineRow, said: &str) -> String {
@@ -513,6 +522,9 @@ pub struct SwitcherProps<'a> {
     pub focus: &'a FocusHandle,
     /// The window's machine's name, dot and state said aloud.
     pub name: String,
+    /// Who and where on a remote whose listing named its user
+    /// (`jlong@devbox`), for the tooltip; `None` on this Mac.
+    pub address: Option<String>,
     pub dot: Dot,
     pub said: &'static str,
     /// How far into the bar it is ([`MachineSwitcher::slide`]).
@@ -567,7 +579,7 @@ fn render_button<H: SidebarHost>(props: &SwitcherProps<'_>, theme: &Theme, cx: &
     let hover = theme.background_hover;
     let pressed = theme.surface_depth_20;
     let label = button_label(&props.name, props.said);
-    let tooltip = format!("{} ({})", props.name, props.said);
+    let tooltip = tooltip_text(&props.name, props.address.as_deref(), props.said);
     let anchor = style::anchor_probe(&props.switcher.anchor);
     // The app's focus ring, inside the button's edge (the slot clips
     // whatever lies outside it while it slides).
@@ -991,6 +1003,13 @@ mod tests {
         let far = MachineRow { id: host("devbox"), name: "devbox".into(), current: false };
         let red = MachineStatus::Error(shelbi_app::launch::machines::MachineError::HostKey);
         assert_eq!(row_label(&far, spoken(&far.id, &red)), "devbox, can't connect");
+    }
+
+    #[test]
+    fn the_tooltip_names_the_far_user_when_it_is_known() {
+        assert_eq!(tooltip_text("devbox", Some("jlong@devbox"), "connected"), "jlong@devbox (connected)");
+        assert_eq!(tooltip_text("devbox", None, "connecting"), "devbox (connecting)");
+        assert_eq!(tooltip_text("mac1", None, "this Mac"), "mac1 (this Mac)");
     }
 
     #[test]

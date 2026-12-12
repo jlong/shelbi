@@ -509,19 +509,8 @@ pub struct SidebarProps<'a> {
     pub track: SharedTrack,
     /// The sliding selection chip's bounds while it moves between rows.
     pub chip: Option<Bounds<Pixels>>,
-    /// A remote window's host (`jlong@devbox`), drawn over the project with
-    /// its link's dot; `None` for a project on this machine.
-    pub remote: Option<RemoteBadge>,
     /// The palette-open chord, for the header's Search tooltip (`⌘K`).
     pub palette_chord: &'a str,
-}
-
-/// A remote window's host row: who and where, and whether the far link is
-/// live (a green dot) or reconnecting (yellow).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RemoteBadge {
-    pub address: String,
-    pub connected: bool,
 }
 
 /// One row's text: the primary label, the right-aligned label, and a
@@ -938,7 +927,6 @@ pub fn render<H: SidebarHost>(
         .child(motion::origin_probe(&props.track))
         .children(chip)
         .child(header)
-        .children(render_remote(props.remote.as_ref(), theme))
         .child(
             div()
                 .flex()
@@ -988,38 +976,6 @@ pub fn render_panel_column<H: SidebarHost>(
         .child(render_footer(model, link, theme, cx))
         .into_any_element()
 }
-
-/// A remote window's host row, between the header row and the nav: who and
-/// where, with its link's dot.
-fn render_remote(remote: Option<&RemoteBadge>, theme: &Theme) -> Option<Div> {
-    let badge = remote?;
-    let dot = if badge.connected { theme.success } else { theme.warning };
-    Some(
-        div()
-            .debug_selector(|| "sidebar-remote-host".into())
-            .flex()
-            .flex_row()
-            .flex_none()
-            .items_center()
-            .gap(px(6.0))
-            .px(px(BLOCK_X + 8.0))
-            .max_w_full()
-            .type_style(Type::Small)
-            .text_color(theme.muted)
-            .child(
-                div()
-                    .debug_selector(|| "sidebar-remote-dot".into())
-                    .flex_none()
-                    .size(px(REMOTE_DOT))
-                    .rounded_full()
-                    .bg(dot),
-            )
-            .child(div().truncate().child(badge.address.clone())),
-    )
-}
-
-/// A remote window's link dot.
-const REMOTE_DOT: f32 = 7.0;
 
 fn render_nav_row<H: SidebarHost>(
     row: &SidebarRow,
@@ -2135,7 +2091,6 @@ mod render_tests {
                     scroll: gpui::ScrollHandle::new(),
                     track: motion::SlideTrack::shared(),
                     chip: None,
-                    remote: None,
                     palette_chord: "⌃P",
                 },
                 &theme,

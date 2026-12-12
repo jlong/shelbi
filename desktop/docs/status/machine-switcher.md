@@ -17,7 +17,141 @@ catalog, is `Plans/desktop-machine-switcher.md` in the project docs
 | `ms-machine-screens` | Landed (below) |
 | `ms-new-tab-machines` | Landed (below) |
 | `ms-command` | Landed (below) |
-| `ms-qa` | |
+| `ms-qa` | Landed (below) |
+
+## `ms-qa`: the failure catalog end to end, and the real host
+
+The last pass. Every row of the plan's failure catalog (section 9) has a
+passing test. The real `devbox` was reached through the app's own ssh
+connector. Open question 10 is decided. The pass found three bugs, fixed
+here.
+
+### The catalog, row by row
+
+| # | Failure | Test(s) |
+|---|---|---|
+| 1 | Unreachable on first connect | `machine_screen_tests::an_unreachable_machine_turns_red_and_drops_to_recent_when_left`, `a_failed_switcher_pick_offers_try_again_and_it_connects` (new), `real_host_tests::real_host_unreachable_is_red_with_the_ssh_reason` (real ssh, ignored) |
+| 2 | Sign-in refused | `machine_screen_tests::a_refused_sign_in_is_red_until_sign_in_is_pressed` |
+| 3 | Needs a key | `machine_screen_tests::a_host_needing_a_key_says_so_and_offers_change_host` |
+| 4 | Host key untrusted | `machine_screen_tests::an_untrusted_host_key_is_never_accepted` |
+| 5 | No Shelbi | `launch::ssh::classify_relay_exit_127_as_no_shelbi`, `machine_screen_tests::a_host_without_shelbi_shows_install` |
+| 6 | Other version | `machine_screen_tests::a_machine_on_another_version_offers_terminal_view_per_project` |
+| 7 | Host upgraded while connected | `machine_tests::a_changed_host_shows_reopen_in_every_window_on_it` |
+| 8 | Far daemon stopped | `machine_tests::a_stopped_far_daemon_is_red_and_starts_only_on_click`, `real_host_tests::real_host_from_the_switcher` (devbox, real ssh) |
+| 9 | Link drops while connected | `machine_tests::a_dropped_link_is_yellow_then_red_after_the_grace`, `launch::machines` unit of the same name |
+| 10 | Link drops mid-switch | `window_machine_tests::a_link_lost_during_a_switch_lands_reconnecting` |
+| 11 | Switch while connecting | `window_machine_tests::a_switch_away_while_connecting_is_not_undone_by_the_connect` |
+| 12 | Two windows, one host | `machine_tests::two_windows_switching_to_one_host_share_one_connect` |
+| 13 | Far project removed | `machine_scope_tests::a_removed_far_project_closes_its_tab_or_says_so` |
+| 14 | Sleep and wake | `machine_tests::a_clock_jump_probes_every_held_link`, `launch::machines` unit of the same name |
+| 15 | Quit and relaunch | `window_machine_tests::quit_and_relaunch_restores_a_window_onto_its_remote` |
+| 16 | Relaunch, unreachable | `window_machine_tests::a_restored_window_on_an_unreachable_remote_keeps_its_tabs` |
+| 17 | Old mixed save | `window_state::split_by_machine_keeps_every_tab`, `a_mixed_save_restores_as_one_machine_with_the_rest_away` (unit and window) |
+| 18 | Disconnect | `machine_tests::disconnect_moves_every_window_home_and_hides_the_switcher` (new), `disconnect_lets_the_machine_go_in_every_window` |
+| 19 | Drag onto another machine's window | `machine_scope_tests::a_tab_never_drops_into_a_window_on_another_machine` |
+| 20 | Local project quit while away | `machine_scope_tests::a_quit_project_leaves_away_sets_too` |
+| 21 | Notice for an away window | `machine_scope_tests::a_notice_brings_its_window_back_to_its_machine` |
+| 22 | Local shell while on a remote | `shell_tab_tests::a_shell_tab_keeps_running_while_the_window_is_on_a_remote` |
+| 23 | Two aliases for one box | `launch::machines::two_aliases_are_two_machines` (unit; the integration is the same code path as two hosts, row 12's fixture) |
+| 24 | Old recents file, TUI reading `machines` | `launch::recent::recent_machines_derive_from_old_sessions`, `the_tui_loads_a_file_with_machines` |
+| 25 | Remove a recent with sessions | `launch::recent::forget_machine_drops_its_sessions` |
+
+Row 18 was the only row without its named test. The new one holds two
+machines: Disconnect moves only the windows on devbox home (their devbox
+sets kept), the app lets go of every clone of devbox's link (the relay
+ends), the switcher stays while mac2 is held, and it hides in every window
+once mac2 goes too.
+
+### What the pass found and fixed
+
+| Found | Fix |
+|---|---|
+| A recent machine picked in the switcher whose first connect failed was red with only **Switch to This Mac**: no Try Again. The window had no tab to retry for, `can_connect` required a held link, and Try Again only probed a held link, so it did nothing with none. Plan 3.1 promises Try Again. | The no-tab machine screen always offers Try Again, and Try Again (and Try Now) run the window's `connect_machine`: a held link is probed now, a recent or never-connected machine connects. "Not connected" (a window on a machine nothing is connecting) gets Try Again too, so a window on a machine always has a way to reach it besides going home. Tests `a_failed_switcher_pick_offers_try_again_and_it_connects`, `not_connected_offers_try_again`; `a_remote_with_no_listing_yet_shows_its_machine_screen_until_it_lands` now expects the button. |
+| On the real devbox, which has no projects yet, a switcher pick failed with "devbox has no Shelbi project named ." (an empty name). A machine pick names no project, and `SshRemote::connect` checked the empty name against the listing. `FakeRemote` never checked projects at all, so no test could see it. | `SshRemote::connect` treats an empty project as the machine itself and checks only its daemon (documented on `RemoteConnector::connect`). `FakeRemote::connect` now checks a listed host's project the way the real one does. Unit test `connecting_to_a_machine_with_no_projects_checks_only_its_daemon`. |
+| Catalog row 18 had no test of its own (see above). | Added. |
+
+### Decisions
+
+- **Open question 10: the sidebar's `user@host` badge is gone.** It
+  repeated the switcher's machine name with a dot of its own that followed
+  the daemon link (green or yellow) while the switcher's follows the
+  registry (green, yellow or red), so the two could disagree. The switcher
+  shows whenever a window is on a remote (plan 3.4), so the badge never told
+  the user anything the switcher didn't. The far user, the one thing only
+  the badge showed, is now in the switcher's tooltip: `jlong@devbox
+  (connected)` (`machine_switcher::tooltip_text`, `SwitcherProps.address`),
+  and the window title keeps `jlong@devbox · api`.
+- **The real-host check is a test file, not a manual walk.**
+  `app_real_host_tests.rs` runs the app's own `SshRemote` and
+  `HostLink::shared` through the registry and a real `ShelbiWindow`, picked
+  from the switcher as a click picks. Both tests are `#[ignore]`d (they reach
+  the network) and only read the far host: neither starts nor stops a far
+  daemon. Run them with `TMPDIR=/tmp` (the test home's `ssh/r-%C` must fit
+  the 104-byte socket path; the default `/var/folders/…` doesn't). The
+  app's own path, `~/.shelbi/ssh/r-%C`, is about 75 bytes.
+- **Try Again's label stays on "Not connected"** rather than adding a
+  Connect label: the screen's one connect button is Try Again everywhere
+  else, and its behaviour (connect, or probe a held link) is the same.
+
+### The real-host check
+
+`devbox` had Shelbi 0.13.3, which this build can only open in the terminal
+view. With the user's go-ahead, `shelbi machine setup devbox` installed
+0.17.0, which speaks this branch's native protocols (the listing's `open`
+is additive, `REMOTE_PROTOCOL` 1, relay unchanged since v0.17.0). devbox
+has no Shelbi projects of its own and its daemon isn't running.
+
+| Step (plan section 9) | Result |
+|---|---|
+| Connect from the switcher | Done over real ssh (`real_host_from_the_switcher`, `SHELBI_REAL_HOST=devbox SHELBI_REAL_HOST_EXPECT=daemon-stopped`): the window went to devbox at once, then red "Shelbi isn't running on devbox" with Start Shelbi, and it was still stopped five seconds later (nothing starts it but the click). Before the fix above this read "devbox has no Shelbi project named .". Switch to This Mac brought the window home on alpha. An unresolvable host (`real_host_unreachable_is_red_with_the_ssh_reason`) was red with ssh's own "Could not resolve hostname" and Try Again, connected once, and went back to hollow when left. |
+| Stop the far daemon (red, Start Shelbi) | The stopped state above, on the real host. Pressing Start Shelbi wasn't done: see below. |
+| Switch back and forth with a local orchestrator chat open; quit and relaunch with a window on devbox | Not done on the real host. A native connect needs a project and a running far daemon on devbox. devbox's real `~/.shelbi` also holds the sessions of the hub's devbox workspaces, so a daemon there could reap them. The isolated root this needs (a temporary `shelbi` on devbox's login PATH pointing at `~/.shelbi-msqa`) was held back for the user's approval. `real_host_from_the_switcher` with `SHELBI_REAL_HOST_EXPECT=connected` runs this check (connect, home and back with no second connect, Disconnect) once such a host is up. In-process: `local_sessions_survive_a_round_trip_to_a_remote`, `quit_and_relaunch_restores_a_window_onto_its_remote`. |
+| Drop Wi-Fi 30s (yellow then green) and 90s (red then green); sleep the laptop 5 minutes | **Manual.** They would stall every agent on the hub. In-process: rows 9 and 14 (`a_dropped_link_is_yellow_then_red_after_the_grace`, `a_clock_jump_probes_every_held_link`). |
+
+No process was left on devbox: the check started no daemon there, and
+its ssh masters closed with the test homes.
+
+### Linux, Reduce Motion, VoiceOver
+
+- **Linux.** No Omarchy host is reachable from this worker. `desktop-linux-ci`
+  (Ubuntu 24.04: build, `clippy --all-targets -D warnings`, `cargo test`) was
+  dispatched on `jlong/ms-qa` and passed (run 49012515067). The parity
+  walk's Omarchy column for Switch Machine… stays "Not walked": the
+  switcher, its keys (Ctrl+Shift+M) and the in-window popover are a
+  **manual check** on Omarchy.
+- **Reduce Motion.** Covered by tests: the switcher jumps in and out
+  (`machine_switcher::the_switcher_slides_and_waits_for_its_menu`,
+  `the_switcher_waits_for_its_menu_to_close_before_hiding`), and the menu
+  fades only without it (`MachineSwitcher::phase`).
+- **VoiceOver.** The labels are set (`role` and `aria_label` on the button,
+  rows and Connect to remote) and pinned by
+  `the_labels_say_the_machine_and_its_state`. gpui-pre 0.3.9 does hand
+  them to AccessKit (`accesskit` is its dependency, and
+  `Window::debug_a11y_tree_json` dumps the tree). A test can't read that
+  tree, though: gpui's test window doesn't implement `a11y_init`, so the
+  tree is never activated there (tried in this pass). A walk with VoiceOver
+  on the running app is a **manual check**.
+
+### Verified
+
+- Desktop: `cargo build`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo test` (VERIFY_COUNT).
+- Root: `cargo test -p shelbi-app`, `cargo clippy -p shelbi-app -p
+  shelbi-tui --all-targets -- -D warnings`, `cargo check --workspace
+  --locked`. Neither lockfile moved.
+- Real host: both `real_host_tests` against devbox and an unresolvable
+  host, as above.
+- Visual (`--visual-views`, Dark and `-light`), saved under
+  `~/.shelbi/projects/shelbi/scratch/machine-switcher/ms-qa/after/`:
+  every machine screen and switcher scene in both themes. Against the
+  captures `ms-machine-screens` and `ms-switcher-ui` saved, every frame is
+  pixel-identical except `machine-screen-connecting` and
+  `machine-screen-unreachable` (under 1% of pixels, and none at a 10% fuzz:
+  glyph antialiasing). `machine-screen-project-gone` (from
+  `ms-machine-scope`) has no earlier capture and was checked by eye. The
+  removed sidebar badge was only drawn in a real remote window, which these
+  scenes don't build: its absence is asserted in
+  `the_remote_window_names_its_host_and_switches_among_its_projects`.
 
 ## `ms-command`: Switch Machine… in the registry, menus, palette and keys
 
