@@ -62,6 +62,9 @@
 //!   make of a project ([`source::ProjectSource`]), named by a
 //!   [`source::ProjectKey`], and the window's link for everything that isn't
 //!   a read ([`source::ProjectLink`]).
+//! - [`panes`] — split panes: a tab's layout tree of panes (the main pane
+//!   and session panes), its operations, the solver that places panes and
+//!   dividers in points or cells, and the per-project `panes.json` store.
 //! - [`licenses`] — Acknowledgements: the bundled software's entries and
 //!   license tables, the search / selection browser over them, and a
 //!   license text's paragraph layout.
@@ -111,6 +114,7 @@ pub mod onboarding;
 pub mod orchestrator_switch;
 pub mod opencode_models;
 pub mod overlay;
+pub mod panes;
 pub mod prereqs;
 pub mod reachability;
 pub mod refresh;

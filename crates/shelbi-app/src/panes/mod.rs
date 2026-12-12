@@ -1,0 +1,256 @@
+//! Split panes: a tab's layout tree, shared by the desktop app and the TUI.
+//!
+//! A tab (a project tab, or a desktop shell tab) is a tree of panes, as in
+//! tmux, iTerm or Zellij. **Split Right** puts a new pane beside the focused
+//! one and **Split Down** puts it below. A project tab's own view (chat,
+//! board, workspace, review, docs, settings) is one special pane in the tree,
+//! the **main pane**; every other pane runs its own daemon session.
+//!
+//! This module is the toolkit-free model the two clients render
+//! (`Plans/split-panes.md`, section 2):
+//!
+//! - [`layout`]: the tree ([`Node`], [`Layout`]), its operations (split,
+//!   close, focus, resize, swap, zoom, equalize, drag, load) and the
+//!   invariants [`Layout::check`] asserts after each one.
+//! - [`solve`]: where each pane and divider goes in an area, in points (the
+//!   desktop) or in whole cells (the TUI), with minimum sizes and the
+//!   squeezed fallback for a window too small for its layout.
+//! - [`store`]: [`SavedLayout`] and the per-project `panes.json` that keeps a
+//!   section per client.
+//!
+//! Nothing here spawns a session or draws: the pane sessions, the load menu
+//! and the two clients' pane hosts are later subtasks that build on it.
+
+pub mod layout;
+pub mod solve;
+pub mod store;
+
+use std::fmt;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use shelbi_core::RunnerKind;
+
+pub use layout::{
+    Axis, Child, CloseRefused, Closed, Direction, Layout, LayoutError, LoadRefused, Node,
+    SplitDir, SplitRefused, Step, TabKind,
+};
+pub use solve::{Divider, DividerPath, Metrics, Rect, Size, Solved, Unit};
+pub use store::{Client, Loaded, PanesFile, SaveDebounce, SavedLayout, SavedPane};
+
+/// The most panes one tab holds (open question 10). Before this, the minimum
+/// sizes refuse splits on most screens anyway; the cap protects the TUI's
+/// pump loop and the number of session connections.
+pub const MAX_PANES: usize = 16;
+
+/// A pane's id: 8 characters of lowercase base32 (`a`-`z`, `2`-`7`), random
+/// per split. It names the pane's session (`<project>/pane/<id>`), so it is
+/// never reused while a session under that name is live ([`PaneId::roll`]).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct PaneId(String);
+
+/// The base32 alphabet (RFC 4648, lowercase) a [`PaneId`] is spelled in.
+const ID_ALPHABET: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
+/// How many characters a [`PaneId`] has.
+const ID_LEN: usize = 8;
+
+impl PaneId {
+    /// `text` as a pane id, when it is one: exactly 8 characters of the
+    /// lowercase base32 alphabet. Anything else (a path separator, a dot) is
+    /// refused, since the id goes into session names and file paths.
+    pub fn parse(text: &str) -> Option<Self> {
+        let valid = text.len() == ID_LEN && text.bytes().all(|b| ID_ALPHABET.contains(&b));
+        valid.then(|| Self(text.to_string()))
+    }
+
+    /// The id spelled by the low 40 bits of `bits`.
+    fn from_bits(bits: u64) -> Self {
+        let id = (0..ID_LEN)
+            .map(|i| ID_ALPHABET[((bits >> (5 * i)) & 31) as usize] as char)
+            .collect();
+        Self(id)
+    }
+
+    /// A fresh random id that `taken` doesn't claim.
+    pub fn fresh(taken: &dyn Fn(&PaneId) -> bool) -> Self {
+        Self::roll(&mut random_bits, taken)
+    }
+
+    /// An id from `source` that `taken` doesn't claim: a collision re-rolls.
+    /// Each re-roll also adds its attempt number, so even a source that keeps
+    /// repeating itself reaches a free id, as long as finitely many are taken.
+    pub fn roll(source: &mut dyn FnMut() -> u64, taken: &dyn Fn(&PaneId) -> bool) -> Self {
+        let mut attempt = 0u64;
+        loop {
+            let id = Self::from_bits(source().wrapping_add(attempt));
+            if !taken(&id) {
+                return id;
+            }
+            attempt += 1;
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for PaneId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for PaneId {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        Self::parse(&text).ok_or_else(|| format!("{text:?} isn't a pane id"))
+    }
+}
+
+impl From<PaneId> for String {
+    fn from(id: PaneId) -> Self {
+        id.0
+    }
+}
+
+/// 64 random bits from the standard library's per-process hash keys, mixed
+/// with a counter and the clock, so no random-number crate is needed.
+fn random_bits() -> u64 {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(SEQ.fetch_add(1, Ordering::Relaxed));
+    hasher.write_u32(std::process::id());
+    if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.write_u128(now.as_nanos());
+    }
+    hasher.finish()
+}
+
+/// What a pane shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneContent {
+    /// The tab's own view: the orchestrator chat, the board, a workspace, a
+    /// review, docs or settings. A project tab has exactly one; a shell tab
+    /// has none. It can't be closed.
+    Main,
+    /// Just split: the load menu hasn't been answered yet. `dir` is where
+    /// what gets picked will start.
+    Choosing { dir: PathBuf },
+    /// A pane running its own session.
+    Session(PaneLaunch),
+}
+
+impl PaneContent {
+    /// Whether this is a pane with a session (not the main pane, not one
+    /// still choosing).
+    pub fn is_session(&self) -> bool {
+        matches!(self, PaneContent::Session(_))
+    }
+
+    pub fn is_main(&self) -> bool {
+        matches!(self, PaneContent::Main)
+    }
+
+    /// The directory the pane starts (or started) in; `None` for the main
+    /// pane, whose directory is whatever it shows.
+    pub fn dir(&self) -> Option<&PathBuf> {
+        match self {
+            PaneContent::Main => None,
+            PaneContent::Choosing { dir } => Some(dir),
+            PaneContent::Session(launch) => Some(&launch.dir),
+        }
+    }
+}
+
+/// What a session pane launched, and where: enough to relaunch it and to
+/// name it on an ended card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneLaunch {
+    pub kind: LaunchKind,
+    pub dir: PathBuf,
+}
+
+/// The load menu's choices (`Plans/split-panes.md` section 4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchKind {
+    /// The user's login shell.
+    Shell,
+    /// The resolved editor (`editor:`, then `$EDITOR`, then vim).
+    Editor,
+    /// A coding CLI, run interactively with none of Shelbi's task flags.
+    Runner(RunnerKey),
+    /// One of the project's Shelbi agents, by name, with its instructions.
+    Agent(String),
+}
+
+/// Which coding CLI a Runner pane runs: one Shelbi knows by kind, or a
+/// generic runner the project configures, by its name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunnerKey {
+    /// Claude Code, Codex, OpenCode, Grok, Antigravity or Pi.
+    Cli(RunnerKind),
+    /// A generic runner from the project's `runners:`, by name (aider).
+    Generic(String),
+}
+
+/// What the command registry needs to know about the tab's panes
+/// (`CommandModel::panes`): `None` there means the client shows something
+/// that can't split (the New tab, the chooser, a machine screen).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PaneModel {
+    /// Whether another pane fits under [`MAX_PANES`]. The size check runs
+    /// when the split does, against the area at that moment.
+    pub can_split: bool,
+    /// How many panes the tab has (1 when it isn't split).
+    pub count: usize,
+    /// Whether the focused pane runs a session: what Close Pane closes.
+    pub focused_is_session: bool,
+    /// Whether a pane is zoomed (Zoom Pane reads Unzoom Pane).
+    pub zoomed: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn pane_ids_never_reuse_a_live_name() {
+        // A source that keeps answering the same bits, as a clash would.
+        let live = PaneId::from_bits(42);
+        let mut repeats = || 42u64;
+        let id = PaneId::roll(&mut repeats, &|id| *id == live);
+        assert_ne!(id, live, "a collision re-rolls");
+
+        // Every id already in use is skipped, whatever the source says.
+        let mut taken = BTreeSet::new();
+        for _ in 0..200 {
+            let id = PaneId::roll(&mut repeats, &|id| taken.contains(id));
+            assert!(taken.insert(id), "a live id came back");
+        }
+
+        // The real source spells valid ids.
+        let id = PaneId::fresh(&|_| false);
+        assert_eq!(PaneId::parse(id.as_str()), Some(id.clone()), "{id}");
+    }
+
+    #[test]
+    fn only_eight_base32_characters_parse_as_an_id() {
+        assert!(PaneId::parse("k3v9q2xa").is_none(), "9 isn't base32");
+        assert!(PaneId::parse("k3v7q2xa").is_some());
+        assert!(PaneId::parse("k3v7q2x").is_none(), "too short");
+        assert!(PaneId::parse("../../et").is_none());
+        assert!(PaneId::parse("K3V7Q2XA").is_none(), "lowercase only");
+        let parsed: Result<PaneId, _> = serde_json::from_str("\"a/b/c/de\"");
+        assert!(parsed.is_err());
+    }
+}

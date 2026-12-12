@@ -166,6 +166,8 @@ pub fn command_model_from(
         shell_workspace: None,
         // Each client names the worker session its main area shows.
         switch_session: None,
+        // A client with split panes fills this from the tab's layout.
+        panes: None,
     }
 }
 

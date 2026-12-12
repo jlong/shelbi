@@ -121,6 +121,7 @@ fn fixture() -> CommandModel {
             workspace: "alpha-1".into(),
             agent: "developer".into(),
         }),
+        panes: None,
     }
 }
 
