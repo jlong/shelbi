@@ -21,7 +21,12 @@
 //!
 //! Ported from the Phase 0 `rt-spike-agents` responder, which proved it end to
 //! end against real Claude Code and Codex.
+//!
+//! The same scan also notes the last **OSC 7** (`file://host/path`) naming
+//! this machine, the freshest answer to the session's `cwd` request (see
+//! [`crate::cwd`]). It is not a query, so nothing is written back for it.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 use std::sync::Arc;
 
@@ -132,6 +137,8 @@ pub struct Responder {
     // output splitter uses, and retains only a capped run of bytes to read.
     tokenizer: Tokenizer,
     queries: Queries,
+    /// The last local OSC 7 seen since [`take_reported_dir`](Self::take_reported_dir).
+    reported_dir: Option<PathBuf>,
 }
 
 impl Responder {
@@ -144,7 +151,14 @@ impl Responder {
                 colors,
                 kitty_stack: Vec::new(),
             },
+            reported_dir: None,
         }
+    }
+
+    /// The directory the last local OSC 7 in the scanned output reported, if
+    /// one arrived since the last call. A remote-host OSC 7 is never recorded.
+    pub fn take_reported_dir(&mut self) -> Option<PathBuf> {
+        self.reported_dir.take()
     }
 
     /// Handle to the shared Kitty flags (for the input encoder).
@@ -162,7 +176,16 @@ impl Responder {
                 Some(Token::Csi { params, final_byte }) => {
                     self.queries.on_csi(params, final_byte, cursor)
                 }
-                Some(Token::Osc { body }) => self.queries.on_osc(body),
+                Some(Token::Osc { body }) => {
+                    if body.starts_with(b"7;") {
+                        if let Some(dir) =
+                            crate::cwd::parse_osc7(body, crate::cwd::local_hostname())
+                        {
+                            self.reported_dir = Some(dir);
+                        }
+                    }
+                    self.queries.on_osc(body)
+                }
                 None => None,
             };
             answers.extend(answer);
@@ -337,6 +360,31 @@ mod tests {
         assert!(r
             .scan(b"\x1b]11;rgb:1234/1234/1234\x07", &FixedCursor(1, 1))
             .is_empty());
+    }
+
+    #[test]
+    fn a_local_osc7_is_noted_and_never_answered() {
+        let mut r = resp();
+        assert_eq!(r.take_reported_dir(), None);
+        // Split across reads, ST-terminated: noted once complete.
+        assert!(r.scan(b"\x1b]7;file:///srv/a", &FixedCursor(1, 1)).is_empty());
+        assert_eq!(r.take_reported_dir(), None);
+        assert!(r.scan(b"pp\x1b\\$ ", &FixedCursor(1, 1)).is_empty());
+        assert_eq!(r.take_reported_dir(), Some(PathBuf::from("/srv/app")));
+        assert_eq!(r.take_reported_dir(), None, "taken once");
+        // The last of several wins.
+        r.scan(
+            b"\x1b]7;file://localhost/one\x07\x1b]7;file:///two\x07",
+            &FixedCursor(1, 1),
+        );
+        assert_eq!(r.take_reported_dir(), Some(PathBuf::from("/two")));
+    }
+
+    #[test]
+    fn osc7_from_another_host_is_not_noted() {
+        let mut r = resp();
+        r.scan(b"\x1b]7;file://far-away.example/home/me\x07", &FixedCursor(1, 1));
+        assert_eq!(r.take_reported_dir(), None);
     }
 
     #[test]

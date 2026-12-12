@@ -21,6 +21,7 @@ stub arms it implemented. `dt-parity-audit` removed the stub for good.
 | [`gpui.md`](gpui.md) | The gpui channel: what is pinned and why, the breakage log, gpui quirks met along the way |
 | [`status/desktop-app.md`](status/desktop-app.md) | The umbrella: foundation, and the record of the whole effort |
 | [`status/desktop-linux.md`](status/desktop-linux.md) | The Linux port's umbrella: what runs on Linux, how it ships, and where each piece is recorded |
+| [`status/split-panes.md`](status/split-panes.md) | Split panes' umbrella (desktop and TUI): what each `sp-*` subtask landed, its decisions, and what was verified |
 
 ## The Linux port (`desktop-linux`)
 

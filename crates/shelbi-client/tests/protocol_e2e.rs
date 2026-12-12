@@ -61,6 +61,17 @@ struct Session {
 
 impl Session {
     fn start(name: &str, cols: u16, rows: u16, child_argv: &[&str]) -> Self {
+        Self::start_in(name, &std::env::temp_dir(), cols, rows, child_argv)
+    }
+
+    /// [`start`](Self::start), with the child spawned in `cwd`.
+    fn start_in(
+        name: &str,
+        cwd: &std::path::Path,
+        cols: u16,
+        rows: u16,
+        child_argv: &[&str],
+    ) -> Self {
         let home = tempfile::tempdir().expect("tempdir");
         std::env::set_var("SHELBI_HOME", home.path());
         let id = shelbi_session::layout::derive_id_now(name);
@@ -68,7 +79,7 @@ impl Session {
         let args = RunArgs {
             id: id.clone(),
             name: name.to_string(),
-            cwd: std::env::temp_dir(),
+            cwd: cwd.to_path_buf(),
             cols,
             rows,
             task: None,
@@ -762,6 +773,223 @@ fn client_falls_back_to_core_when_a_capability_was_not_announced() {
         conn.info(),
         Err(shelbi_client::ClientError::Unsupported(_))
     ));
+}
+
+// --- live cwd (`sp-session-cwd`) ---------------------------------------------
+
+/// An interactive POSIX shell with a clean environment, so no rc file or
+/// prompt integration emits an OSC 7 the test didn't ask for. `env` execs the
+/// shell, which leads the PTY's foreground group like a user's would.
+const PLAIN_SHELL: &[&str] = &[
+    "/usr/bin/env",
+    "-i",
+    "PATH=/usr/bin:/bin",
+    "PS1=$ ",
+    "/bin/sh",
+    "-i",
+];
+
+fn canon(p: impl AsRef<std::path::Path>) -> std::path::PathBuf {
+    p.as_ref()
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("canonicalize {}: {e}", p.as_ref().display()))
+}
+
+/// Poll the session's `cwd` answer until `want` holds, returning the last
+/// answer either way so a failure says what the session actually reported.
+fn wait_for_cwd(
+    conn: &Connection,
+    want: impl Fn(&shelbi_proto::CwdData) -> bool,
+) -> (bool, Option<shelbi_proto::CwdData>) {
+    let mut last = None;
+    let hit = wait_for(DEADLINE, || {
+        let data = conn.cwd_data().ok()?;
+        let ok = want(&data);
+        last = Some(data);
+        ok.then_some(())
+    });
+    (hit.is_some(), last)
+}
+
+/// Run `line` in the shell, then wait until its `marker` output (spelled
+/// `MA""RK`-style in `line` so the echo of the typed command can't match) shows
+/// on screen: every byte printed before it has then been through the session.
+fn run_and_wait(conn: &Connection, line: &str, marker: &str) {
+    conn.input(format!("{line}\n").as_bytes()).unwrap();
+    wait_for(DEADLINE, || {
+        conn.snapshot(None).ok().filter(|s| s.text.contains(marker))
+    })
+    .unwrap_or_else(|| panic!("{marker:?} never appeared after {line:?}"));
+}
+
+#[test]
+fn cwd_follows_cd_in_a_shell_without_osc7() {
+    let _g = serial();
+    let spawn = tempfile::tempdir().unwrap();
+    let sub = tempfile::tempdir().unwrap();
+    let mut sess = Session::start_in("demo/pane/cwd-cd", spawn.path(), 100, 30, PLAIN_SHELL);
+    let (conn, _events) = sess.client();
+    assert!(conn.supports(capability::CWD));
+
+    // Before any cd: the shell's own cwd, the spawn dir.
+    let (ok, last) = wait_for_cwd(&conn, |d| {
+        d.source == shelbi_proto::CwdSource::Process && canon(&d.path) == canon(spawn.path())
+    });
+    assert!(ok, "the shell starts in its spawn dir, got {last:?}");
+
+    // `cd /tmp` with no OSC 7 anywhere: read off the foreground process.
+    conn.input(b"cd /tmp\n").unwrap();
+    let (ok, last) = wait_for_cwd(&conn, |d| {
+        d.source == shelbi_proto::CwdSource::Process && canon(&d.path) == canon("/tmp")
+    });
+    assert!(ok, "cwd should follow `cd /tmp`, got {last:?}");
+    assert_eq!(conn.cwd().map(canon), Some(canon("/tmp")));
+
+    // A program in front of the shell answers with its own directory (the
+    // `vim` in a subdirectory case): a subshell job leads the foreground group.
+    let sub_path = sub.path().to_str().unwrap();
+    conn.input(format!("(cd '{sub_path}' && exec sleep 30)\n").as_bytes()).unwrap();
+    let (ok, last) = wait_for_cwd(&conn, |d| canon(&d.path) == canon(sub.path()));
+    assert!(ok, "the foreground job's directory should answer, got {last:?}");
+    // Interrupt it: the shell, still in /tmp, is back in front.
+    conn.input(b"\x03").unwrap();
+    let (ok, last) = wait_for_cwd(&conn, |d| canon(&d.path) == canon("/tmp"));
+    assert!(ok, "the shell's cwd answers again once the job ends, got {last:?}");
+
+    // `info` keeps reporting the spawn cwd, for compatibility.
+    let info = conn.info().unwrap();
+    assert_eq!(canon(&info.cwd), canon(spawn.path()));
+    sess.kill_and_join();
+}
+
+#[test]
+fn cwd_prefers_a_local_osc7() {
+    let _g = serial();
+    let spawn = tempfile::tempdir().unwrap();
+    let reported = tempfile::tempdir().unwrap();
+    let mut sess = Session::start_in("demo/pane/cwd-osc7", spawn.path(), 100, 30, PLAIN_SHELL);
+    let (conn, _events) = sess.client();
+
+    // The shell really is in /tmp...
+    conn.input(b"cd /tmp\n").unwrap();
+    let (ok, last) = wait_for_cwd(&conn, |d| canon(&d.path) == canon("/tmp"));
+    assert!(ok, "cwd should follow `cd /tmp`, got {last:?}");
+
+    // ...but its prompt integration says otherwise, with an empty host: the
+    // OSC 7 is the fresher answer and wins.
+    let dir = reported.path().to_str().unwrap();
+    conn.input(format!("printf '\\033]7;file://%s\\007' '{dir}'\n").as_bytes()).unwrap();
+    let (ok, last) = wait_for_cwd(&conn, |d| {
+        d.source == shelbi_proto::CwdSource::Osc7 && d.path == dir
+    });
+    assert!(ok, "a local OSC 7 should win over the process cwd, got {last:?}");
+
+    // This machine's own name counts as local too; `cd /tmp` plus an OSC 7 for
+    // /tmp is what a prompt that emits one does on every directory change.
+    let host = shelbi_session::cwd::local_hostname();
+    if !host.is_empty() {
+        conn.input(format!("cd / && printf '\\033]7;file://%s/tmp\\007' '{host}'\n").as_bytes())
+            .unwrap();
+        let (ok, last) = wait_for_cwd(&conn, |d| {
+            d.source == shelbi_proto::CwdSource::Osc7 && d.path == "/tmp"
+        });
+        assert!(ok, "an OSC 7 naming {host:?} should be read, got {last:?}");
+    }
+    sess.kill_and_join();
+}
+
+#[test]
+fn osc7_from_another_host_is_ignored() {
+    let _g = serial();
+    let spawn = tempfile::tempdir().unwrap();
+    // A directory that exists here, so only the host can rule the OSC 7 out.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let mut sess = Session::start_in("demo/pane/cwd-ssh", spawn.path(), 100, 30, PLAIN_SHELL);
+    let (conn, _events) = sess.client();
+
+    conn.input(b"cd /tmp\n").unwrap();
+    let (ok, last) = wait_for_cwd(&conn, |d| canon(&d.path) == canon("/tmp"));
+    assert!(ok, "cwd should follow `cd /tmp`, got {last:?}");
+
+    // What a shell inside `ssh far-away` prints at its prompt. Wait for the
+    // marker printed after it, twice over, so the OSC 7 has surely been read.
+    let dir = elsewhere.path().to_str().unwrap();
+    run_and_wait(
+        &conn,
+        &format!("printf '\\033]7;file://far-away.invalid%s\\007' '{dir}'; echo OS\"\"C7SENT"),
+        "OSC7SENT",
+    );
+    run_and_wait(&conn, "echo AF\"\"TER", "AFTER");
+
+    let data = conn.cwd_data().unwrap();
+    assert_eq!(data.source, shelbi_proto::CwdSource::Process, "got {data:?}");
+    assert_eq!(canon(&data.path), canon("/tmp"));
+    sess.kill_and_join();
+}
+
+#[test]
+fn an_old_session_without_cwd_falls_back_to_its_spawn_dir() {
+    let _g = serial();
+    // A mock of a session built before `cwd`: it announces everything else. The
+    // client must not send it a `cwd` frame (an unknown type to that session),
+    // and `dir()` falls back to the spawn cwd `info` reports.
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join("old.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(DEADLINE)).unwrap();
+        let mut buf = Vec::new();
+        assert!(matches!(read_any(&mut stream, &mut buf), Some(AnyFrame::Core(Frame::Hello(_)))));
+        let old_caps = capability::ALL
+            .iter()
+            .filter(|c| **c != capability::CWD)
+            .map(|c| c.to_string())
+            .collect();
+        stream
+            .write_all(
+                &Frame::Hello(Hello {
+                    protocol_version: PROTOCOL_VERSION,
+                    colors: None,
+                    capabilities: old_caps,
+                })
+                .encode()
+                .unwrap(),
+            )
+            .unwrap();
+        // The first request to reach it is `info`, never `cwd`.
+        match read_any(&mut stream, &mut buf) {
+            Some(AnyFrame::Ext(ExtFrame::Info(_))) => {}
+            other => panic!("an old session must only be asked for info, got {other:?}"),
+        }
+        let info = shelbi_proto::InfoData {
+            title: None,
+            cols: 80,
+            rows: 24,
+            alt_screen: false,
+            bracketed_paste: false,
+            kitty_flags: 0,
+            name: "demo/pane/old".into(),
+            task: None,
+            argv: vec!["/bin/sh".into()],
+            cwd: "/spawned/here".into(),
+            child_running: true,
+        };
+        stream.write_all(&ExtFrame::InfoData(info).encode().unwrap()).unwrap();
+        // Hold the connection until the client is done with it.
+        let _ = read_any(&mut stream, &mut buf);
+    });
+
+    let (conn, _events) = Connection::open(&sock, None, capability::ALL).unwrap();
+    assert!(!conn.supports(capability::CWD));
+    assert_eq!(conn.cwd(), None, "an old session can't name its live cwd");
+    assert!(matches!(
+        conn.cwd_data(),
+        Err(shelbi_client::ClientError::Unsupported(capability::CWD))
+    ));
+    assert_eq!(conn.dir(), Some(std::path::PathBuf::from("/spawned/here")));
+    drop(conn);
+    server.join().unwrap();
 }
 
 #[test]

@@ -7,7 +7,7 @@
 //! - output, the in-band `resized` marker, and the pushed events (title, bell,
 //!   out-of-band resized, resync, exited) go to the caller's
 //!   [`SessionEvent`] channel;
-//! - request **replies** ([`SnapshotData`], [`InfoData`]) go to a private reply
+//! - request **replies** ([`SnapshotData`], [`InfoData`], [`CwdData`]) go to a private reply
 //!   channel the blocking request methods wait on;
 //! - a keepalive `ping` is answered with a `pong` on the shared write half, so
 //!   neither the caller nor the request path sees keepalive traffic.
@@ -36,6 +36,8 @@ pub(crate) enum Reply {
     Snapshot(shelbi_proto::SnapshotData),
     /// Reply to an `info` request.
     Info(shelbi_proto::InfoData),
+    /// Reply to a `cwd` request.
+    Cwd(shelbi_proto::CwdData),
 }
 
 /// Something the reader delivers to the client: a chunk of output, a pushed
@@ -206,6 +208,11 @@ fn route(
         }
         AnyFrame::Ext(ExtFrame::InfoData(i)) => {
             if replies.send(Reply::Info(i)).is_err() {
+                return Break(());
+            }
+        }
+        AnyFrame::Ext(ExtFrame::CwdData(c)) => {
+            if replies.send(Reply::Cwd(c)).is_err() {
                 return Break(());
             }
         }
