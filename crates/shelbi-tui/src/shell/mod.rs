@@ -7318,67 +7318,25 @@ where
         // The clear may have taken the pictures with it: put them up again.
         state.images.forget_placements();
     }
-    // Compute layout up front so we can report the main-area size to the live
-    // session before painting.
-    let full = Rect {
-        x: 0,
-        y: 0,
-        width: term.size()?.width,
-        height: term.size()?.height,
-    };
     // A persistent, full-width banner when the daemon has lost its macOS login
     // session — shown in every view (the sidebar footer is too narrow and is
-    // suppressed under a review/workspace panel). Carve one row off the top and
-    // lay the rest of the shell out below it.
+    // suppressed under a review/workspace panel). Its row is carved off the top
+    // of the layout.
     let session_lost_banner = state
         .sidebar_model
         .as_ref()
         .and_then(|m| m.session_lost.clone());
-    let (banner_rect, area) = match &session_lost_banner {
-        Some(_) if full.height > 1 => (
-            Some(Rect {
-                x: 0,
-                y: 0,
-                width: full.width,
-                height: 1,
-            }),
-            Rect {
-                x: 0,
-                y: 1,
-                width: full.width,
-                height: full.height - 1,
-            },
-        ),
-        _ => (None, full),
-    };
-    // Clamp the saved width to the live window for display only (at least 24,
-    // at most half the window). A narrow window shrinks the sidebar on screen
-    // without touching the saved value, so widening restores the user's choice.
-    let display_width = shelbi_app::nav::clamp_sidebar_width(state.sidebar_width(), area.width);
-    let (sidebar_rect, main_rect) = layout(area, display_width);
-    state.sidebar_rect = sidebar_rect;
-    state.main_rect = main_rect;
-    // The sidebar/review content stops one column short of the sidebar's right
-    // edge; that last column carries the drag-handle line (drawn after the
-    // content, below), lit while the pointer hovers it or a resize is underway.
-    let content_rect = state.sidebar_content_rect();
+    let has_banner = session_lost_banner.is_some();
+    let sidebar_width = state.sidebar_width();
+    // Lay out up front, from one read of the size, so the live session hears
+    // the main area's size before painting. `term.draw` reads the size again
+    // (it autoresizes), and a resize in between (a dragged window edge sends a
+    // burst) would leave this layout painting past a smaller buffer: the draw
+    // lays out again from its own frame when the two differ.
+    let size = term.size()?;
+    let planned = ShellLayout::new(Rect::new(0, 0, size.width, size.height), has_banner, sidebar_width);
+    planned.apply(state);
     let divider_active = state.sidebar_dragging || state.divider_hover;
-
-    // Report our viewport so the session reflows to fill the main area when we
-    // are the most-recently-active client.
-    let main_size = Size::new(main_rect.width, main_rect.height);
-    if state.reported_main != Some(main_size) {
-        state.sessions.resize(main_size.cols, main_size.rows);
-        // The review content view fills the whole main area (the panel now sits
-        // in the sidebar column), so it reflows to the same `main_rect`.
-        if let Some(r) = state.review.as_mut() {
-            r.resize(main_rect);
-        }
-        if let Some(w) = state.workspace.as_mut() {
-            w.resize(main_rect);
-        }
-        state.reported_main = Some(main_size);
-    }
 
     let truecolor = state.caps.truecolor;
     let focus_main = state.focus_is_main();
@@ -7466,7 +7424,21 @@ where
     let mut placements: Vec<crate::kitty::Placement> = Vec::new();
 
     let mut cursor: Option<(u16, u16)> = None;
+    let mut drawn = planned;
     let res = term.draw(|frame| {
+        // One size per frame: the frame's own. A resize since the layout above
+        // lays the frame out again at the size it draws into.
+        if frame.area() != planned.full {
+            drawn = ShellLayout::new(frame.area(), has_banner, sidebar_width);
+        }
+        let ShellLayout {
+            banner: banner_rect,
+            area,
+            sidebar: sidebar_rect,
+            main: main_rect,
+            content: content_rect,
+            ..
+        } = drawn;
         // Native views render through the `Frame` (their own `render_full`), so
         // they must run before the shared buffer is taken below.
         match &main_view {
@@ -7709,6 +7681,11 @@ where
     state.workspace = workspace;
     state.provider_chip = provider_chip;
     state.acknowledgements = acknowledgements;
+    // The frame was laid out again (a resize landed mid-frame): what input
+    // hit-tests against, and the session's size, follow what was drawn.
+    if drawn != planned {
+        drawn.apply(state);
+    }
     res.context("drawing the shell")?;
     let out = state.images.frame(&placements);
     state.kitty_out.extend(out);
@@ -7793,6 +7770,60 @@ fn render_session_lost_banner(buf: &mut ratatui::buffer::Buffer, area: Rect, msg
         if let Some(cell) = buf.cell_mut((x, y)) {
             cell.set_char(ch);
             cell.set_style(style);
+        }
+    }
+}
+
+/// The shell's rects for one frame, all derived from one size: the window
+/// (`full`), the lost-login banner's row, the area below it, and its sidebar
+/// and main columns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ShellLayout {
+    full: Rect,
+    banner: Option<Rect>,
+    area: Rect,
+    sidebar: Rect,
+    main: Rect,
+    /// The sidebar less its right column, which carries the drag handle.
+    content: Rect,
+}
+
+impl ShellLayout {
+    /// Lay the shell out in `full`, the banner's row off the top when there
+    /// is one (and room for it), the sidebar at the saved width clamped to
+    /// the window for display only (at least 24, at most half the window):
+    /// a narrow window shrinks the sidebar on screen without touching the
+    /// saved value, so widening restores the user's choice.
+    fn new(full: Rect, banner: bool, saved_sidebar_width: u16) -> Self {
+        let (banner, area) = if banner && full.height > 1 {
+            let (top, rest) = (Rect { height: 1, ..full }, Rect { y: full.y + 1, height: full.height - 1, ..full });
+            (Some(top), rest)
+        } else {
+            (None, full)
+        };
+        let display_width = shelbi_app::nav::clamp_sidebar_width(saved_sidebar_width, area.width);
+        let (sidebar, main) = layout(area, display_width);
+        let content = Rect { width: sidebar.width.saturating_sub(1), ..sidebar };
+        Self { full, banner, area, sidebar, main, content }
+    }
+
+    /// Record the columns for input, and report the main area so the session
+    /// reflows to fill it when we are the most-recently-active client.
+    fn apply(&self, state: &mut ShellState) {
+        state.sidebar_rect = self.sidebar;
+        state.main_rect = self.main;
+        let main_size = Size::new(self.main.width, self.main.height);
+        if state.reported_main != Some(main_size) {
+            state.sessions.resize(main_size.cols, main_size.rows);
+            // The review content view fills the whole main area (the panel
+            // sits in the sidebar column), so it reflows to the same rect.
+            if let Some(r) = state.review.as_mut() {
+                r.resize(self.main);
+            }
+            if let Some(w) = state.workspace.as_mut() {
+                w.resize(self.main);
+            }
+            state.reported_main = Some(main_size);
         }
     }
 }
@@ -8284,6 +8315,8 @@ mod tests {
     mod diff_view;
     // The Documentation: its nav row, tree, document and editor (`tests/docs.rs`).
     mod docs;
+    // A resize between layout and draw never panics (`tests/resize.rs`).
+    mod resize;
 
     #[test]
     fn orchestrator_view_names_the_supervisor_failure_while_down() {
