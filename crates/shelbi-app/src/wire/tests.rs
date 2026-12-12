@@ -110,6 +110,7 @@ fn sidebar_model_round_trips() {
             state: ReviewState::Serving,
             number: Some(401),
             pr: None,
+            review_path: None,
         }],
         config_error: Some("bad yaml".into()),
         board_loading: true,

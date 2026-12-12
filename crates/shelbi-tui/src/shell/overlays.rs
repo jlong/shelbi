@@ -1223,6 +1223,7 @@ mod tests {
                 state: ReviewState::Pending,
                 number: None,
                 pr: None,
+                review_path: None,
             }],
             config_error: None,
             board_loading: false,

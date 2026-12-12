@@ -56,9 +56,14 @@ pub struct ReviewOpenInfo {
     pub apps: shelbi_state::AppTools,
     /// Whether the workflow declares a review URL (gates the Browser entry).
     pub has_review_url: bool,
-    /// The review URL itself (the workflow's `review:` template with the
-    /// slot's `$PORT` / `$SLOT` substituted), when declared.
+    /// The review server's base URL (the workflow's `review:` template with
+    /// the slot's `$PORT` / `$SLOT` substituted), when declared. The browser
+    /// opens it with [`review_path`](Self::review_path) joined on.
     pub review_url: Option<String>,
+    /// The task's review entry point (`/about`), checked: a value naming
+    /// another origin reads as none. Joined onto
+    /// [`review_url`](Self::review_url) with [`shelbi_core::join_review_url`].
+    pub review_path: Option<String>,
     /// Whether the workflow declares a `ready:` health check for the review
     /// server.
     pub has_health_check: bool,
@@ -148,6 +153,7 @@ mod tests {
             worktree: "/w".into(),
             editor_name: "Vim".into(),
             review_url: Some("http://localhost:4001".into()),
+            review_path: None,
             has_review_url: true,
             ..Default::default()
         });

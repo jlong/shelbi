@@ -58,6 +58,7 @@ pub(super) fn fixture_model() -> SidebarModel {
         state: ReviewState::Pending,
         number: None,
         pr: None,
+        review_path: None,
     }];
     m.board_loading = false;
     m

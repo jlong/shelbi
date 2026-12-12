@@ -431,6 +431,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         && (id.ends_with(".instructions") || id.contains(".skill."))
     {
         sniff_review_instructions(entry, &text, out);
+        sniff_review_path_step(entry, &text, out);
         sniff_tmux_commands(entry, &text, out);
     } else if matches!(entry.format, SurfaceFormat::Markdown)
         && id.ends_with(".agent.developer.instructions")
@@ -659,6 +660,39 @@ fn sniff_review_instructions(entry: &InventoryEntry, text: &str, out: &mut Vec<U
     }
 }
 
+/// The worktree marker an agent writes to name the page the review browser
+/// opens on (`shelbi_orchestrator::review_path_marker`). Kept in sync with the
+/// shipped review and developer templates by the drift guards in this module's
+/// tests.
+const REVIEW_PATH_MARKER_PATH: &str = ".shelbi/review-path";
+
+/// Sniff the review agent's instructions for the review-path step: the agent
+/// picks the page the task changes and writes it to `.shelbi/review-path`, so
+/// the human's Web browser opens there instead of the site root. Scoped to the
+/// real review instructions by their tweak section (the load-run skill has
+/// none). An absence sniff over forkable prose: [`Classification::NeedsJudgment`].
+fn sniff_review_path_step(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    if markdown_section(text, REVIEW_TWEAK_SECTION_HEADING).is_none()
+        || text.contains(REVIEW_PATH_MARKER_PATH)
+    {
+        return;
+    }
+    out.push(finding(
+        entry,
+        Classification::NeedsJudgment,
+        "REVIEW_INSTRUCTIONS_REVIEW_PATH_MISSING",
+        "the review agent's instructions never name `.shelbi/review-path`, so it can't tell \
+         Shelbi which page the change is on and the reviewer's Web browser always opens the \
+         site root",
+        "Add a `Name the page to open` step before the ready summary: when a recipe brought up \
+         something with a URL, the agent picks the route the task and diff change most directly \
+         and writes that path alone (`/about`, `/settings?tab=billing`) to `.shelbi/review-path` \
+         at the top of its worktree; Shelbi records it on the task and the browser opens there. \
+         A full URL or another host is refused. Mirror the shipped default template.",
+        Location { line: 1, column: 1 },
+    ));
+}
+
 /// Distinctive phrases the post-Rule-1 "Start every branch from a fresh
 /// primary" guidance introduces. A developer `instructions.md` carrying any one
 /// of them already teaches the fresh-primary base discipline; a file with none
@@ -723,6 +757,23 @@ fn sniff_developer_instructions(entry: &InventoryEntry, text: &str, out: &mut Ve
             "Add an `Answering review comments` section: `shelbi diff comment list --task <id>` and \
              `shelbi diff comment reply --task <id> -i <thread> \"...\"` answer a thread inline, \
              mirroring the shipped default template.",
+            Location { line: 1, column: 1 },
+        ));
+    }
+
+    // Rule 3: the developer may name the page the review opens on, through
+    // the same worktree marker the review agent writes.
+    if !text.contains(REVIEW_PATH_MARKER_PATH) {
+        out.push(finding(
+            entry,
+            Classification::NeedsJudgment,
+            "DEV_INSTRUCTIONS_REVIEW_PATH_MISSING",
+            "developer agent prose doesn't mention `.shelbi/review-path`, so a developer who \
+             knows which page its change is on can't point the review browser at it",
+            "Add a short `Naming the page to review` section: at handoff, when the right page is \
+             obvious, the developer may write its path alone (`/about`) to `.shelbi/review-path` \
+             in its worktree beside the ready marker; it only fills an empty one (the review \
+             agent's choice wins). Mirror the shipped default template.",
             Location { line: 1, column: 1 },
         ));
     }
@@ -5605,6 +5656,39 @@ mod tests {
             "the shipped template trips its own sniffer: {:?}",
             codes(&out)
         );
+    }
+
+    #[test]
+    fn instructions_without_the_review_path_marker_are_needs_judgment() {
+        // Developer: absent → finding; the shipped template carries it.
+        let mut out = Vec::new();
+        sniff_developer_instructions(&dev_instr_entry(), "# Developer\n\nWrite the ready marker.\n", &mut out);
+        let f = find(&out, "DEV_INSTRUCTIONS_REVIEW_PATH_MISSING").expect("finding");
+        assert_eq!(f.classification, Classification::NeedsJudgment);
+        assert!(!f.rationale.is_empty(), "needs-judgment finding needs a rationale");
+        let mut out = Vec::new();
+        sniff_developer_instructions(&dev_instr_entry(), shelbi_state::DEFAULT_DEVELOPER_INSTRUCTIONS, &mut out);
+        assert!(find(&out, "DEV_INSTRUCTIONS_REVIEW_PATH_MISSING").is_none(), "{:?}", codes(&out));
+
+        // Review: only the real instructions (they carry the tweak section).
+        let old = format!(
+            "# Review\n\nBring it up, then summarize.\n\n{REVIEW_TWEAK_SECTION_HEADING}\n\nMake it.\n"
+        );
+        let mut out = Vec::new();
+        sniff_review_path_step(&review_instr_entry(), &old, &mut out);
+        let f = find(&out, "REVIEW_INSTRUCTIONS_REVIEW_PATH_MISSING").expect("finding");
+        assert_eq!(f.classification, Classification::NeedsJudgment);
+        assert!(!f.rationale.is_empty(), "needs-judgment finding needs a rationale");
+
+        let mut out = Vec::new();
+        sniff_review_path_step(&review_instr_entry(), &format!("{old}\nWrite `.shelbi/review-path`.\n"), &mut out);
+        assert!(out.is_empty(), "{:?}", codes(&out));
+        let mut out = Vec::new();
+        sniff_review_path_step(&review_instr_entry(), shelbi_state::DEFAULT_REVIEW_LOAD_RUN_SKILL, &mut out);
+        assert!(out.is_empty(), "the load-run skill has no review-path step to add: {:?}", codes(&out));
+        let mut out = Vec::new();
+        sniff_review_path_step(&review_instr_entry(), shelbi_state::DEFAULT_REVIEW_INSTRUCTIONS, &mut out);
+        assert!(out.is_empty(), "the shipped template trips its own sniffer: {:?}", codes(&out));
     }
 
     fn technical_writer_entry() -> InventoryEntry {

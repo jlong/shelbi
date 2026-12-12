@@ -3251,6 +3251,18 @@ pub(crate) fn maybe_apply_ready_handoff(
             if tf.task.column == Column::in_progress()
                 && tf.task.assigned_to.as_deref() == Some(workspace.name.as_str()) =>
         {
+            // A developer may name the page the review should open on, beside
+            // its ready marker. Read only here, at handoff, so an idle dev slot
+            // costs no extra read per tick; it fills an empty path only (the
+            // review agent's choice wins).
+            crate::review_path_marker::apply_review_path_marker(
+                project,
+                machine,
+                workspace,
+                host,
+                &task_id,
+                crate::review_path_marker::MarkerSource::Developer,
+            );
             // Resolve the forward target from the task's workflow, in order:
             //
             //   1. A declared forward edge to an agent-owned active **gate**
@@ -6733,6 +6745,16 @@ fn handle_review_slot(
         crate::workspace::workspace_review_loaded_marker(machine, workspace);
     match assigned_review_task_for(project, &workspace.name) {
         AssignedReviewTask::Assigned(task_id) => {
+            // The review agent names the page to open on while it loads the
+            // branch: record it whenever it appears, served yet or not.
+            crate::review_path_marker::apply_review_path_marker(
+                project,
+                machine,
+                workspace,
+                host,
+                &task_id,
+                crate::review_path_marker::MarkerSource::Reviewer,
+            );
             match crate::workspace::probe_review_slot_serving(
                 project, workspace, &task_id,
             ) {
@@ -10274,6 +10296,67 @@ Auto mode works better when it knows your environment. Takes about a minute.
         );
 
         std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// An agent's `.shelbi/review-path` marker lands on the task as its
+    /// `review_path:` and is removed: a developer's fills an empty path only,
+    /// the review agent's replaces it, and another origin is refused.
+    #[test]
+    fn review_path_marker_is_recorded_on_the_task_and_removed() {
+        use crate::review_path_marker::{
+            apply_review_path_marker, workspace_review_path_marker, MarkerDecision, MarkerSource,
+        };
+        let _g = crate::test_lock::acquire();
+        let home = review_serving_home();
+        let prior_home = std::env::var_os("SHELBI_HOME");
+        std::env::set_var("SHELBI_HOME", &home);
+
+        let work_dir = home.join("repo");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let project = local_project(&work_dir);
+        let ws = project.workspaces[0].clone();
+        let machine = project.machine(&ws.machine).unwrap().clone();
+        let host = machine.host();
+        shelbi_state::save_task("demo", &in_progress_task("about-page", "alpha"), "body").unwrap();
+        let marker = workspace_review_path_marker(&machine, &ws);
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        let apply = |source| apply_review_path_marker(&project, &machine, &ws, &host, "about-page", source);
+        let stored = || {
+            shelbi_state::issue_store_for_project(&project)
+                .unwrap()
+                .get("about-page")
+                .unwrap()
+                .unwrap()
+                .task
+                .review_path()
+        };
+
+        assert_eq!(apply(MarkerSource::Reviewer), None, "no marker, nothing to do");
+
+        std::fs::write(&marker, "about\n").unwrap();
+        assert_eq!(apply(MarkerSource::Developer), Some(MarkerDecision::Set("/about".into())));
+        assert!(!marker.exists(), "the marker is consumed");
+        assert_eq!(stored().as_deref(), Some("/about"));
+
+        std::fs::write(&marker, "/pricing\n").unwrap();
+        assert_eq!(apply(MarkerSource::Developer), Some(MarkerDecision::Keep));
+        assert!(!marker.exists());
+        assert_eq!(stored().as_deref(), Some("/about"), "a developer never replaces a path");
+
+        std::fs::write(&marker, "/pricing\n").unwrap();
+        assert_eq!(apply(MarkerSource::Reviewer), Some(MarkerDecision::Set("/pricing".into())));
+        assert_eq!(stored().as_deref(), Some("/pricing"), "the review agent's wins");
+
+        std::fs::write(&marker, "https://evil.example/\n").unwrap();
+        assert!(matches!(apply(MarkerSource::Reviewer), Some(MarkerDecision::Refuse(_))));
+        assert!(!marker.exists(), "a refused marker is dropped, not retried");
+        assert_eq!(stored().as_deref(), Some("/pricing"));
+
+        match prior_home {
+            Some(h) => std::env::set_var("SHELBI_HOME", h),
+            None => std::env::remove_var("SHELBI_HOME"),
+        }
         let _ = std::fs::remove_dir_all(&home);
     }
 

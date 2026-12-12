@@ -313,6 +313,7 @@ fn map_to_kind(m: &Mutation) -> Result<(String, String, MutationKind), ExecError
                 top: *top,
                 tracked: None,
                 reason: Some("user:app:add".to_string()),
+                review_path: None,
             })),
         ),
         Mutation::PrioritizeIssue {

@@ -109,7 +109,8 @@ pub fn read_machines_input(project_name: &str) -> anyhow::Result<MachinesInput> 
             })
             .map(|template| {
                 let port = ws.slot.and_then(|s| u16::try_from(s).ok());
-                shelbi_core::substitute_review_url(&template, port)
+                let base = shelbi_core::substitute_review_url(&template, port);
+                shelbi_core::review_url_for_issue(&base, &tf.task)
             });
         review_slots.insert(
             ws.name.clone(),

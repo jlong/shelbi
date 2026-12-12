@@ -458,6 +458,7 @@ fn review_info() -> ReviewInfo {
         editor_name: "Vim".into(),
         apps: Default::default(),
         review_url: None,
+        review_path: None,
         has_health_check: false,
         remote_machine: None,
         pr: None,

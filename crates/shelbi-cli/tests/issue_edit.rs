@@ -177,6 +177,17 @@ impl Home {
             .expect("run shelbi issue edit")
     }
 
+    /// Run `shelbi -p p issue <args>`.
+    fn issue(&self, args: &[&str]) -> Output {
+        let mut cmd = Command::new(BIN);
+        self.env(&mut cmd);
+        cmd.args(["--project", "p", "issue"])
+            .args(args)
+            .env("EDITOR", "false")
+            .output()
+            .expect("run shelbi issue")
+    }
+
     /// Run `shelbi -p p issue edit <args>` with stdin a pipe. `Some(text)` is
     /// written and the pipe closed; `None` holds the write end open for the
     /// whole run, the shape of an agent's shell or a backgrounded script, so a
@@ -407,6 +418,63 @@ fn param_flags_set_and_clear_on_the_file_backend() {
     let task = home.task();
     assert!(!task.contains("task:"), "{task}");
     assert!(task.contains("keep: me"), "{task}");
+}
+
+#[test]
+fn review_path_sets_and_clears_on_github() {
+    let home = Home::new("rpgh", true);
+    let stdout = assert_ok(&home.edit("false", &["t", "--review-path", "about"]));
+    assert!(stdout.contains("t edited (params)"), "{stdout}");
+    let body = home.gh_file("body");
+    assert!(body.contains("review_path: /about"), "stored with its leading slash: {body}");
+    assert!(body.contains("keep: me"), "{body}");
+
+    let stdout = assert_ok(&home.edit("false", &["t", "--review-path", ""]));
+    assert!(stdout.contains("t edited (params)"), "{stdout}");
+    let body = home.gh_file("body");
+    assert!(!body.contains("review_path"), "{body}");
+    assert!(body.contains("keep: me"), "{body}");
+}
+
+#[test]
+fn review_path_on_the_file_backend_refuses_other_origins_and_shows() {
+    let home = Home::new("rpfs", false);
+    home.write_task();
+
+    let stdout = assert_ok(&home.edit("false", &["t", "--review-path", "/settings?tab=billing"]));
+    assert!(stdout.contains("t edited (params)"), "{stdout}");
+    assert!(home.task().contains("review_path: /settings?tab=billing"), "{}", home.task());
+
+    let show = assert_ok(&home.issue(&["show", "t"]));
+    assert!(show.contains("→ review path: /settings?tab=billing"), "{show}");
+
+    for bad in ["https://evil.example/", "//evil.example/x"] {
+        let out = home.edit("false", &["t", "--review-path", bad]);
+        assert!(!out.status.success(), "{bad} must be refused");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("invalid --review-path"), "{stderr}");
+    }
+    // `--param` reaches the daemon unchecked by the client; the daemon checks.
+    let out = home.edit("false", &["t", "--param", "review_path=https://evil.example/"]);
+    assert!(!out.status.success(), "the daemon refuses another origin too");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid review path"));
+    assert!(home.task().contains("review_path: /settings?tab=billing"), "{}", home.task());
+
+    let stdout = assert_ok(&home.edit("false", &["t", "--review-path", ""]));
+    assert!(stdout.contains("t edited (params)"), "{stdout}");
+    assert!(!home.task().contains("review_path"), "{}", home.task());
+}
+
+#[test]
+fn review_path_can_be_set_when_filing() {
+    let home = Home::new("rpadd", false);
+    assert_ok(&home.issue(&["add", "About page", "--id", "about", "--review-path", "about#team"]));
+    let task = std::fs::read_to_string(home.task_path().with_file_name("about.md")).unwrap();
+    assert!(task.contains("review_path: /about#team"), "{task}");
+
+    let out = home.issue(&["add", "Bad", "--id", "bad", "--review-path", "javascript:alert(1)"]);
+    assert!(!out.status.success(), "a scheme is refused when filing");
+    assert!(!home.task_path().with_file_name("bad.md").exists());
 }
 
 /// The daemon path, where a clear crosses the wire as JSON `null`.
