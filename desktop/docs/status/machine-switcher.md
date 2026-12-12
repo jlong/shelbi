@@ -13,11 +13,171 @@ catalog, is `Plans/desktop-machine-switcher.md` in the project docs
 | `ms-registry` | Landed (below) |
 | `ms-window-machine` | Landed (below) |
 | `ms-machine-scope` | Landed (below) |
-| `ms-switcher-ui` | |
+| `ms-switcher-ui` | Landed (below) |
 | `ms-machine-screens` | Landed (below) |
 | `ms-new-tab-machines` | Landed (below) |
 | `ms-command` | |
 | `ms-qa` | |
+
+## `ms-switcher-ui`: the switcher and its menu
+
+The tab bar has a machine switcher at its left, before the tabs, while the
+app holds a remote. It names the window's machine with its status dot; its
+menu lists This Mac, then the remote machines by recency, then Connect to
+remote. With no remote held the bar is as it was.
+
+### What landed
+
+- **`views/machine_switcher.rs`** (new):
+  - `rows(current, local, held, recents)`: This Mac first, then held
+    machines the recents store doesn't have yet (the newest), then the
+    window's own machine if it's in neither, then the recents in the store's
+    order (plan 2.6: never by status, so rows don't jump). Two users on one
+    box keep `user@host`; one user's is the bare host (`MachineNames`).
+  - `MachineSwitcher`, the toolkit-free state: open/close with the
+    `MENU_IN` fade, the highlight (`step` wraps over the machines and
+    Connect to remote, `type_ahead` jumps to the next machine starting with
+    a letter), a row's context menu, and the slide in and out
+    (`slide(wants, now, reduce_motion)`, `TAB_MORPH`, jumping under Reduce
+    Motion; it stays while its menu shows).
+  - The drawing: the button (`machine-switcher`, plan 7.2: 28pt, a 16pt dot
+    in a 20pt slot, the name at most 160pt, `chevron-up-down`; no fill at
+    rest, `background_hover` hovered, `surface_depth_20` pressed or open; the
+    app's focus ring), the menu (`machine-menu`, plan 7.3: 236pt growing to
+    320, `canvas`, `input_border`, radius 12, headers, 36pt rows, a check on
+    the window's machine, Connect to remote with a plus) and a row's context
+    menu (`machine-row-menu`).
+  - Accessibility: the button is `Role::Button` labelled "Machine: devbox,
+    reconnecting. Switch machine"; rows read "devbox, can't connect" and
+    "mac1, this Mac, current". The tooltip is "devbox (reconnecting)".
+- **`tab_bar.rs`**: `TabBarProps.switcher`, drawn between the sidebar
+  toggle and the strip, so the strip's origin probe (`first_x`) moves with
+  it. Its menu is a `deferred` layer at priority 1 (the row menu at 2), as
+  the tab menu's.
+- **`app.rs`**:
+  - Visibility (plan 3.4): the registry holds a remote, or any window is on
+    one. Windows observe the registry; a window changing machine repaints
+    the others. The empty chooser on this Mac draws the bar while the
+    switcher is in it, so a window sent home with no tab here can still go
+    back.
+  - `pick_from_switcher` (plan 3.2): the window's own machine closes the
+    menu; This Mac, green and yellow switch; red switches and retries now
+    (`MachineRegistry::retry`); hollow connects and switches at once, so
+    the window says "Connecting to devbox…" and can leave. It shares the
+    window's `connect_machine` with the New tab's `pick_machine`
+    (`ms-new-tab-machines`), but leaves a New tab in the set it leaves.
+  - The row menu: Open in New Window (`open_machine_window` with a new
+    window, as the New tab's: it connects a hollow machine and retries a
+    red one),
+    Disconnect (held machines) and Remove from Recents (the others; the menu
+    stays, without the row). This Mac's offers only Open in New Window.
+  - Keys while the menu is open, in the window's capture phase (ahead of a
+    terminal or the New tab's list): ↑/↓ and Tab/⇧Tab, Return or Space
+    picks, Esc closes and gives focus back, a letter jumps; → opens the lit
+    row's menu, where ↑/↓, Return, ← and Esc work. The menu holds the
+    window's focus while open, as the tab menu does: the bar is beside the
+    element whose handler reads keys, not inside it.
+  - `hosts_in_use` counts each window's machine, so a machine whose first
+    connect failed stays red while a window is on it. A window leaving a
+    remote sweeps, so it goes back to a recent once no window is on it.
+- **`machine_registry.rs`**: `connect_machine(host)` connects a machine
+  with no project named. `reach_machine` (`remote_session.rs`) reads the
+  listing and checks the link with its first open project, else its first
+  listed, else no project (a host with none yet, as the New tab's connect
+  did with its stub session, which this replaces). `retry(host)` probes a
+  held machine now, or connects it again. The window's `connect_machine`
+  (from `ms-new-tab-machines`) now goes through these two. A
+  visual-check-only `stage(host, dot)` holds a machine with no link for the
+  `--visual-figma` scenes.
+- **Theme**: `icon_red` (Figma `icon/red`: `#ff66ab` Dark, `#f21478`
+  Light; Omarchy's red) and `surface_depth_20` (Figma `surface/depth-20`,
+  `#acb4cf33` in both modes; Omarchy's `neutral.rest`). The switcher's
+  name and red dot on the bar at rest and pressed, and the red dot on the
+  menu, are in the contrast pass. One shortfall is a documented exception
+  (dark, red on the pressed pill, 2.74: Figma's values, and the label says
+  it too).
+
+### Decisions
+
+- **`surface_depth_20` is a new fill role, against plan 7.2's "map it to
+  the existing token with that value".** The only token with
+  `#acb4cf33` in both modes is `divider_strong`, a stroke. The contrast
+  setting strengthens strokes (alpha doubled), so the pill would darken
+  under the machine's name as the setting rises:
+  `no_pairing_loses_contrast_as_the_setting_rises` failed with it (Dark,
+  foreground on the pressed pill, 5.380 to 5.340 at 5%). Section 10's entry
+  names the new token too. (`palette.rs` also notes `background` as
+  `surface/depth-20` at 18% / 12%: an older value of the variable.)
+- **Only `icon_red`'s pairings join the Omarchy contrast pass.** Pairing
+  the green and yellow dots with the bar would move every Omarchy theme's
+  dots and foreground. Those dots are the app's own tokens, checked where
+  the rest of the app draws them.
+- **A hollow pick needs a machine-level connect**, since a connect took a
+  project. `reach_machine` picks the session. Rebased onto
+  `ms-new-tab-machines`, which had its own `pick_machine`,
+  `open_machine_window` and a stub-session connect: there is one of each
+  now, and the switcher uses them.
+- **The button never shows a hollow ring** (plan 7.3): a window on a
+  remote nothing is connecting yet shows yellow.
+- **→ opens a row's menu from the keys.** The plan names no key for it;
+  macOS has no context-menu key, and → reads as "more about this row".
+- **The menu's dividers are `style::menu_divider`** (`divider_strong`, as
+  the tab menu's), which is Figma's `theme.divider` value; the plan's
+  `divider` is a lighter token.
+
+### Verified
+
+- `desktop/src/app_switcher_tests.rs` (12 tests):
+  - `the_tab_bar_is_unchanged_with_no_remote`: recents alone bring no
+    switcher; the first tab's rule is at `LEAD_X + 1`, in two windows and
+    with the sidebar hidden.
+  - `the_switcher_shows_in_every_window_once_a_remote_is_held`: both
+    windows, the button at `LEAD_X`, the strip 8pt past it, each naming its
+    own window's machine, both gone after Disconnect.
+  - `the_switcher_menu_lists_local_then_remotes_by_recency`: the order, a
+    red row keeping its place, the dots, the check, the menu 4pt under the
+    button and 236 wide, 36pt rows, a press outside closing it.
+  - `keyboard_drives_the_switcher_menu`: the focus ring, Return and Space,
+    ↑/↓ wrapping, type-ahead, Esc, the row menu from the keys (Disconnect),
+    picking a machine and This Mac, and Connect to remote.
+  - `a_hollow_pick_connects_then_switches` and
+    `a_hollow_pick_that_fails_is_red_while_the_window_is_on_it` (back to a
+    recent once left).
+  - `a_red_pick_switches_and_retries`: one probe on the pick, none on the
+    window's own machine, green once the daemon is back.
+  - `the_switcher_waits_for_its_menu_to_close_before_hiding` and
+    `the_switcher_slides_in_and_out_with_motion`.
+  - `a_rows_menu_removes_a_recent_and_opens_a_new_window` (the store is
+    rewritten; Disconnect offered only for a held machine; new windows on
+    This Mac and on devbox).
+  - `a_narrow_window_drops_the_name_and_a_long_one_truncates`.
+- Unit tests in `machine_switcher.rs` (10): the row order, a held machine
+  not yet remembered, the window's machine always listed, two users on one
+  box, the keys' wrapping, type-ahead, each row's actions, the slide
+  waiting for the menu, the labels, each dot's drawing.
+- The tests that hard-coded `LEAD_X + 1.0` read `first_x`
+  (`app_tabs_tests.rs`, `app_column_tests.rs`) and also check it's still
+  `LEAD_X + 1` with no remote.
+- `theme::` tests: the contrast exceptions, the theme doc's rows, the
+  Omarchy golden (only the `icon_red` lines are new).
+- Visual checks, saved under
+  `~/.shelbi/projects/shelbi/scratch/machine-switcher/ms-switcher-ui/`:
+  - **No remote, pixel-identical**: `SHELBI_VISUAL_ONLY=sidebar
+    --visual-figma` from the base commit (`before/`) and from this branch
+    (`after/`). All 54 frames the base draws (every sidebar and tab-bar
+    state, Light and Dark) are identical, 0 pixels apart
+    (`magick compare -metric AE`).
+  - **The real shell** (`after/state-switcher-*`, same run): at rest on
+    `mac1` with mac2 and devbox held (2952:13153), the menu open (2952:33504
+    in Dark), the menu with devbox red (2952:26308 in Light), and the window
+    on devbox for each dot. The registry holds each machine as staged
+    (`MachineRegistry::stage`, visual-check only), with no listing. So the
+    dot scenes show the button over an empty New tab, not the machine
+    screen, which the tests cover.
+  - **`--visual-views`** (`views/*/switcher-*`): the real tab bar over a
+    plain body, Dark and `-light`: rest, open, open with devbox red, each
+    dot, the focus ring, a 440pt window (dot and chevron only) and
+    `switcher-none` (no remote).
 
 ## `ms-new-tab-machines`: the New tab and launch window list machines
 

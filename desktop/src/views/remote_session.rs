@@ -151,6 +151,56 @@ pub fn reach_with(
             return Reached::Failed { error, notice: None };
         }
     };
+    reach_listed(session, listing, remote, link_for)
+}
+
+/// Reach the machine `host` itself (blocking: `ssh`), as a pick in the
+/// machine switcher does (`ms-switcher-ui`): no project was picked, so the
+/// listing names the one its link checks ([`machine_session`]: the first
+/// open there, else the most recently opened; a host with no project yet is
+/// checked with no project named, as a bare machine). The session it checked
+/// comes back with how it went.
+pub fn reach_machine(
+    host: &str,
+    remote: Arc<dyn RemoteConnector>,
+    link_for: &dyn Fn(&str) -> Arc<HostLink>,
+) -> (Reached, Option<RemoteSession>) {
+    let listing = match remote.listing(host) {
+        Ok(listing) => listing,
+        Err(error) => {
+            tracing::info!(host, %error, "no listing for a machine picked in the switcher");
+            return (Reached::Failed { error, notice: None }, None);
+        }
+    };
+    let session = machine_session(host, &listing).unwrap_or_else(|| RemoteSession {
+        host: host.to_string(),
+        user: String::new(),
+        project: String::new(),
+        label: None,
+        path: String::new(),
+    });
+    let reached = reach_listed(&session, listing, remote, link_for);
+    (reached, Some(session))
+}
+
+/// The project a connect to the machine `host` checks its link with: the
+/// first one open there, else the most recently opened (`listing`'s order).
+pub fn machine_session(host: &str, listing: &RemoteListing) -> Option<RemoteSession> {
+    let sessions = listing.sessions(host);
+    let open = listing.projects.iter().position(|p| p.open);
+    match open {
+        Some(ix) => sessions.into_iter().nth(ix),
+        None => sessions.into_iter().next(),
+    }
+}
+
+/// [`reach_with`] once `session`'s host has given its `listing`.
+fn reach_listed(
+    session: &RemoteSession,
+    listing: RemoteListing,
+    remote: Arc<dyn RemoteConnector>,
+    link_for: &dyn Fn(&str) -> Arc<HostLink>,
+) -> Reached {
     let decision = listing.window_decision();
     if !decision.is_native() {
         return Reached::NotNative {

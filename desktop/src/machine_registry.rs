@@ -71,6 +71,15 @@ pub enum MachineEvent {
 /// machine was let go meanwhile (the result holds nothing).
 pub type Waiter = Box<dyn FnOnce(Option<Reached>, &mut App)>;
 
+/// What a connect is for: a project there (a tab opening on it), or the
+/// machine itself (a pick in the machine switcher), whose project its
+/// listing names ([`crate::views::remote_session::reach_machine`]).
+#[derive(Debug, Clone)]
+enum Target {
+    Session(RemoteSession),
+    Machine(String),
+}
+
 /// What the one flight in the air for a machine is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Flight {
@@ -96,7 +105,7 @@ struct Machine {
     waiters: Vec<Waiter>,
     /// A connect asked for while a probe was in the air: it starts when the
     /// probe lands.
-    connect_next: Option<RemoteSession>,
+    connect_next: Option<Target>,
     /// A far action (Start Shelbi, Sign In) brought the link up while a probe
     /// was in the air: probe again once it lands, so its older answer
     /// doesn't stand.
@@ -279,7 +288,6 @@ impl MachineRegistry {
     }
 
     /// The dot `id` shows: this Mac's is always green.
-    #[cfg_attr(not(test), allow(dead_code))] // The switcher and machine screens' (`ms-switcher-ui`, `ms-machine-screens`).
     pub fn dot(&self, id: &MachineId) -> Dot {
         match id {
             MachineId::Local => shelbi_app::launch::machines::LOCAL_DOT,
@@ -288,13 +296,11 @@ impl MachineRegistry {
     }
 
     /// Whether `host` is held (anything but a recent machine).
-    #[cfg_attr(not(test), allow(dead_code))] // The switcher and machine screens' (`ms-switcher-ui`, `ms-machine-screens`).
     pub fn is_held(&self, host: &str) -> bool {
         self.status(host).is_held()
     }
 
     /// The hosts held, in order.
-    #[cfg_attr(not(test), allow(dead_code))] // The switcher and machine screens' (`ms-switcher-ui`, `ms-machine-screens`).
     pub fn held(&self) -> Vec<String> {
         self.machines
             .iter()
@@ -395,24 +401,56 @@ impl MachineRegistry {
     /// holds the machine, starts its watch and remembers it as a recent
     /// machine; one that fails leaves it red with why.
     pub fn connect(&mut self, session: RemoteSession, done: Waiter, cx: &mut Context<Self>) {
-        let now = self.clock.now();
         let host = session.host.clone();
-        let machine = self.machines.entry(host.clone()).or_insert_with(|| Machine::new(now));
+        self.connect_to(host, Target::Session(session), done, cx);
+    }
+
+    /// Connect to the machine `host` itself (`ms-switcher-ui`: a hollow or
+    /// red pick in the machine switcher, which names no project): its
+    /// listing decides as [`Self::connect`]'s does, and its link checks the
+    /// project the listing names first. Joins a connect already in the air,
+    /// as any connect does.
+    pub fn connect_machine(&mut self, host: &str, done: Waiter, cx: &mut Context<Self>) {
+        self.connect_to(host.to_string(), Target::Machine(host.to_string()), done, cx);
+    }
+
+    /// Try `host` again now (a red pick in the switcher): a held link is
+    /// probed at once; a machine whose connect never got through connects
+    /// again. Nothing happens while a connect or probe is already in the
+    /// air (it answers sooner), or for one connected now.
+    pub fn retry(&mut self, host: &str, cx: &mut Context<Self>) {
+        match self.machines.get(host) {
+            Some(machine) if machine.flight.is_some() => {}
+            Some(machine) if machine.remote.is_some() => {
+                if !matches!(machine.life.status(), MachineStatus::Connected) {
+                    self.probe_now(host, cx);
+                }
+            }
+            _ => self.connect_machine(host, Box::new(|_, _| {}), cx),
+        }
+    }
+
+    fn connect_to(&mut self, host: String, target: Target, done: Waiter, cx: &mut Context<Self>) {
+        let now = self.clock.now();
+        let machine = self.machines.entry(host).or_insert_with(|| Machine::new(now));
         machine.waiters.push(done);
         match machine.flight {
             Some(Flight::Connect(_)) => {}
-            // It starts when the probe lands (the first ask's session).
+            // It starts when the probe lands (the first ask's target).
             Some(Flight::Probe(_)) => {
-                machine.connect_next.get_or_insert(session);
+                machine.connect_next.get_or_insert(target);
             }
-            None => self.start_connect(session, cx),
+            None => self.start_connect(target, cx),
         }
         cx.notify();
     }
 
-    fn start_connect(&mut self, session: RemoteSession, cx: &mut Context<Self>) {
+    fn start_connect(&mut self, target: Target, cx: &mut Context<Self>) {
         let now = self.clock.now();
-        let host = session.host.clone();
+        let host = match &target {
+            Target::Session(session) => session.host.clone(),
+            Target::Machine(host) => host.clone(),
+        };
         let Some(machine) = self.machines.get_mut(&host) else {
             return;
         };
@@ -427,12 +465,21 @@ impl MachineRegistry {
         let connector = crate::platform::launch::services(cx).remote;
         let links = crate::views::remote_session::host_links(cx);
         let reach = cx.background_executor().spawn({
-            let (session, connector) = (session.clone(), connector.clone());
-            async move { crate::views::remote_session::reach_with(&session, connector, &*links.0) }
+            let connector = connector.clone();
+            async move {
+                use crate::views::remote_session::{reach_machine, reach_with};
+                match target {
+                    Target::Session(session) => {
+                        let reached = reach_with(&session, connector, &*links.0);
+                        (reached, Some(session))
+                    }
+                    Target::Machine(host) => reach_machine(&host, connector, &*links.0),
+                }
+            }
         });
         cx.spawn(async move |this, cx| {
-            let reached = reach.await;
-            this.update(cx, |this, cx| this.connect_landed(session, connector, attempt, reached, cx))
+            let (reached, session) = reach.await;
+            this.update(cx, |this, cx| this.connect_landed(&host, session, connector, attempt, reached, cx))
                 .ok();
         })
         .detach();
@@ -441,14 +488,15 @@ impl MachineRegistry {
     /// A connect for `session` landed with `reached`.
     fn connect_landed(
         &mut self,
-        session: RemoteSession,
+        host: &str,
+        session: Option<RemoteSession>,
         connector: Arc<dyn shelbi_app::launch::remote::RemoteConnector>,
         attempt: Attempt,
         reached: Reached,
         cx: &mut Context<Self>,
     ) {
         let now = self.clock.now();
-        let host = session.host.clone();
+        let host = host.to_string();
         let Some(machine) = self.machines.get_mut(&host) else {
             return;
         };
@@ -458,6 +506,8 @@ impl MachineRegistry {
         machine.flight = None;
         let held = match &reached {
             Reached::Native { listing, link } => {
+                // A native reach always checked a project's session.
+                let session = session.expect("a native reach names its session");
                 let landed = machine.life.connected(attempt, now);
                 if landed {
                     machine.not_native = None;
@@ -663,8 +713,8 @@ impl MachineRegistry {
         if *machine.life.status() != before {
             tracing::info!(host, status = ?machine.life.status(), "a held machine's status changed");
         }
-        if let Some(session) = machine.connect_next.take() {
-            self.start_connect(session, cx);
+        if let Some(target) = machine.connect_next.take() {
+            self.start_connect(target, cx);
         } else if std::mem::take(&mut machine.recheck) {
             self.start_probe(host, cx);
         }
@@ -882,7 +932,6 @@ impl MachineRegistry {
     /// [`MachineEvent::Released`]), its watch stops, a connect in flight is
     /// dropped when it lands, and it's a recent machine again (hollow). Far
     /// agents and sessions keep running.
-    #[cfg_attr(not(test), allow(dead_code))] // The switcher and machine screens' (`ms-switcher-ui`, `ms-machine-screens`).
     pub fn disconnect(&mut self, host: &str, cx: &mut Context<Self>) {
         self.release(host, cx);
     }
@@ -930,6 +979,37 @@ impl MachineRegistry {
         for host in unused {
             self.release(&host, cx);
         }
+    }
+
+    /// Hold `host` with its dot `dot` and no link, for a visual check's
+    /// switcher (`--visual-figma`: nothing there reaches a host). Green is
+    /// connected, yellow connecting, red can't connect (a hollow machine is
+    /// a recent one, never held).
+    #[cfg(feature = "visual-check")]
+    pub fn stage(&mut self, host: &str, dot: shelbi_app::launch::machines::Dot, cx: &mut Context<Self>) {
+        use shelbi_app::launch::machines::Dot;
+        let now = self.clock.now();
+        let machine = self.machines.entry(host.to_string()).or_insert_with(|| Machine::new(now));
+        machine.life = MachineLife::new(now);
+        if dot == Dot::Hollow {
+            self.machines.remove(host);
+            cx.notify();
+            return;
+        }
+        let Some(attempt) = machine.life.begin_connect(now) else {
+            return;
+        };
+        match dot {
+            Dot::Green => {
+                machine.life.connected(attempt, now);
+            }
+            Dot::Red => {
+                let error = RemoteError::Unreachable { host: host.into(), reason: "timed out".into() };
+                machine.life.failed(attempt, &error, now);
+            }
+            Dot::Yellow | Dot::Hollow => {}
+        }
+        cx.notify();
     }
 
     /// `host`'s link checked out now, as a probe would have found it (a

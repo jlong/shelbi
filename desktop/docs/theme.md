@@ -665,6 +665,7 @@ until a new role has its row here, with the values the palette really has.
 | `background` | `#acb4cf2e` | `#acb4cf1f` | `button/default/background` (`surface/hover`): buttons, dropdowns, chips, count badges, the Zen pill off, a hovered row |
 | `background_hover` | `#acb4cf47` | `#acb4cf38` | `button/default/background-hover`: a control's hover |
 | `background_active` | `#acb4cf66` | `#acb4cf52` | `button/default/background-active`: pressed, or open |
+| `surface_depth_20` | `#acb4cf33` | `#acb4cf33` | `surface/depth-20`: the machine switcher's pill while pressed or its menu is open (the same value as `stroke/medium`, kept a fill role: the contrast setting strengthens strokes) |
 | `select_fill` | `#62cdf62e` | `#62cdf61f` | `button/select/background` (`Cyan/400` at the overlay's alphas): a set filter's chip on the board toolbar |
 | `select_fill_hover` | `#62cdf647` | `#62cdf638` | `button/select/background-hover`: that chip hovered |
 | `select_fill_active` | `#62cdf666` | `#62cdf652` | `button/select/background-active`: that chip pressed, or its menu open |
@@ -701,6 +702,7 @@ until a new role has its row here, with the values the palette really has.
 | `icon_green` | `#31d924` | `#5ac351` | `icon/green`: a working workspace |
 | `icon_yellow` | `#ffdd64` | `#ffca0d` | `icon/yellow`: awaiting input |
 | `icon_purple` | `#e374ff` | `#b247e7` | `icon/purple`: a review status |
+| `icon_red` | `#ff66ab` | `#f21478` | `icon/red`: a machine that can't be reached (the machine switcher's red dot) |
 | `progress` | `#62cdf6` | `#f21478` | `progress/default` (`icon/cyan` / `icon/red`): the Add Project checklist's spinner, fading to transparent along its tail |
 
 ### Rules
@@ -860,6 +862,7 @@ with its worst ratio. **Flagged for John.**
 | dark | gray on row_selected | 3.84 | The same on the selected row over the sidebar |
 | dark | magenta on | 3.64 | `text/ansi_magenta` `#d259d7` as `[review]`: AA on the canvas (4.60), 3.80 on the sidebar and raised surfaces, 3.64 on its (derived) chip tint |
 | dark | cyan on | 4.04 | `text/ansi_cyan` `#00a6b2` as a working actor: AA on the canvas (5.30), 4.38 on the sidebar and raised surfaces, 4.04 on its (derived) chip tint |
+| dark | icon_red on pressed switcher | 2.74 | `icon/red` on the machine switcher's open pill (`surface/depth-20` over the tab bar): Figma's values. The dot isn't the only signal: the menu row and the button's label and tooltip say "can't connect" |
 | dark | red on red_tint | 4.39 | The Danger pink on its (derived) chip tint |
 | dark | text_loud on selection | 3.91 | `text/bold` `#f2f3f7` on the selected segment (`surface/selection`) over the sidebar; 4.27 on the canvas |
 | dark | theme_green on selection | 2.30 | The selected Machines row: `working` and `● reachable` in `other/green` |
