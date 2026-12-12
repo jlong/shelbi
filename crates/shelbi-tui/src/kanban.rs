@@ -872,9 +872,10 @@ impl KanbanApp {
     /// so keeping it off the core snapshot means the open board, sidebar and
     /// machines paint from their fast local caches without waiting on it. Served
     /// from the done-history cache otherwise, so this adds no backend request
-    /// volume beyond what that cache already does. `None` when the store can't be
-    /// built or the read fails — the UI thread then keeps the last-known lanes.
-    pub(crate) fn read_closed_page(project: &str) -> Option<ClosedPageRead> {
+    /// volume beyond what that cache already does. `Err` when the store can't be
+    /// built or the read fails: before any page landed the done column says so,
+    /// after one it keeps the last-known lanes.
+    pub(crate) fn read_closed_page(project: &str) -> Result<ClosedPageRead, String> {
         shelbi_app::board::read_closed_page(project)
     }
 
@@ -925,11 +926,12 @@ impl KanbanApp {
 
     /// Fold a closed-page read (its own refresher, [`read_closed_page`](Self::read_closed_page))
     /// into the terminal `done`/`canceled` lanes without touching the open board.
-    /// `None` — the store couldn't be built or the fetch failed — keeps the
-    /// last-known lanes rather than blanking the done column on a transient blip.
+    /// A failure (the store couldn't be built or the fetch failed) before any
+    /// page landed shows in the done column until a read succeeds; after one,
+    /// it keeps the last-known lanes rather than blanking the column on a blip.
     /// Fills in progressively after the open board, so a stale-cache GraphQL fetch
     /// never delays the board's first paint.
-    pub(crate) fn apply_closed_page(&mut self, closed: Option<ClosedPageRead>) {
+    pub(crate) fn apply_closed_page(&mut self, closed: Result<ClosedPageRead, String>) {
         self.input.apply_closed(closed);
         self.rebuild_tasks();
         self.clamp_selection();
@@ -2652,10 +2654,22 @@ fn render_column(
             items.push(ListItem::new(Line::from("")));
         }
     }
-    if items.is_empty() {
+    // Until its first history page lands the done column says it's filling,
+    // or, when the read failed, that it couldn't load (the closed refresher
+    // keeps re-reading on the refresh cadence), never a bare "(empty)".
+    let history = (column.category == StatusCategory::Done)
+        .then(|| done_history_row(app))
+        .flatten();
+    if items.is_empty() && history.is_none() {
         items.push(ListItem::new(Line::from(Span::styled(
             "(empty)",
             Style::default().fg(palette().ansi_dark_gray),
+        ))));
+    }
+    if let Some((text, color)) = history {
+        items.push(ListItem::new(Line::from(Span::styled(
+            text,
+            Style::default().fg(color).add_modifier(Modifier::ITALIC),
         ))));
     }
     // The done column is history loaded on demand (§4): when the closed page
@@ -2715,6 +2729,26 @@ fn render_column(
         }
     }
 }
+
+/// The row the done column shows under its cards while it has no history:
+/// "loading history…" while the first page is on its way, or "couldn't load
+/// history" when the read failed. `None` once a page landed, and while a
+/// search's results stand in for the history.
+fn done_history_row(app: &KanbanApp) -> Option<(&'static str, Color)> {
+    if app.search.showing_results() {
+        return None;
+    }
+    if app.input.closed.failure().is_some() {
+        Some((DONE_HISTORY_FAILED, palette().ansi_yellow))
+    } else if app.input.closed.filling() {
+        Some(("loading history…", palette().ansi_dark_gray))
+    } else {
+        None
+    }
+}
+
+/// The done column's row when its first history read failed.
+const DONE_HISTORY_FAILED: &str = "couldn't load history · retrying";
 
 fn render_footer(f: &mut Frame, app: &KanbanApp, area: Rect) {
     // Nav / move / reorder / open / refresh / workflow glyphs come from
@@ -3817,12 +3851,25 @@ mod tests {
     const BACKLOG_IDX: usize = 0;
 
     #[test]
+    fn the_done_column_says_when_its_history_is_loading_or_failed() {
+        let mut app = KanbanApp::new("demo");
+        let text = |app: &KanbanApp| done_history_row(app).map(|(t, _)| t);
+        assert_eq!(text(&app), Some("loading history…"), "nothing read yet");
+        app.apply_closed_page(Err("history read failed: no token".into()));
+        assert_eq!(text(&app), Some(DONE_HISTORY_FAILED), "a failed read isn't loading forever");
+        app.apply_closed_page(Ok(closed(vec![done_card("d1")], None)));
+        assert_eq!(text(&app), None, "a page landed: the cards show");
+        app.apply_closed_page(Err("history read failed: timed out".into()));
+        assert_eq!(text(&app), None, "a later failure keeps the last-known lanes");
+    }
+
+    #[test]
     fn has_more_done_tracks_the_closed_page_cursor() {
         // The "load more" affordance in the done column is offered exactly when
         // the on-demand closed page reported a next cursor.
         let mut app = KanbanApp::new("demo");
         assert!(!app.has_more_done(), "no cursor ⇒ no load-more row");
-        app.apply_closed_page(Some(closed(Vec::new(), Some("PAGE2"))));
+        app.apply_closed_page(Ok(closed(Vec::new(), Some("PAGE2"))));
         assert!(app.has_more_done(), "a cursor ⇒ a load-more row");
     }
 
@@ -3875,7 +3922,7 @@ mod tests {
             connection: None,
         });
         app.apply_board_data(data);
-        app.apply_closed_page(Some(closed(
+        app.apply_closed_page(Ok(closed(
             vec![task_file("d1", Column::done(), 0, "2026-06-20T10:00:00Z")],
             Some("PAGE2"),
         )));
@@ -3958,7 +4005,7 @@ mod tests {
     #[test]
     fn repeated_m_presses_page_through_the_history_with_refreshes_running() {
         let mut app = KanbanApp::new("demo");
-        let first_page = || Some(closed(vec![done_card("d1")], Some("PAGE2")));
+        let first_page = || Ok(closed(vec![done_card("d1")], Some("PAGE2")));
         app.apply_closed_page(first_page());
         let asked = fetch_from(
             &mut app,
@@ -3988,7 +4035,7 @@ mod tests {
     #[test]
     fn load_more_runs_off_the_ui_thread() {
         let mut app = KanbanApp::new("demo");
-        app.apply_closed_page(Some(closed(vec![done_card("d1")], Some("PAGE2"))));
+        app.apply_closed_page(Ok(closed(vec![done_card("d1")], Some("PAGE2"))));
         // The fetch can't answer until this thread lets it: run inline, the
         // press would wait out the timeout and answer with a failure.
         let (release, gate) = std::sync::mpsc::channel::<()>();
@@ -4025,13 +4072,13 @@ mod tests {
     #[test]
     fn a_new_first_page_resets_the_loaded_pages() {
         let mut app = KanbanApp::new("demo");
-        app.apply_closed_page(Some(closed(vec![done_card("d1")], Some("PAGE2"))));
+        app.apply_closed_page(Ok(closed(vec![done_card("d1")], Some("PAGE2"))));
         fetch_from(&mut app, vec![("PAGE2", vec![done_card("d2")], Some("PAGE3"))]);
         press_m(&mut app);
         settle_load_more(&mut app);
         assert_eq!(ids_in(&app, DONE_IDX).len(), 2);
 
-        app.apply_closed_page(Some(closed(vec![done_card("new")], Some("NEW2"))));
+        app.apply_closed_page(Ok(closed(vec![done_card("new")], Some("NEW2"))));
 
         assert_eq!(ids_in(&app, DONE_IDX), ["new"]);
         assert_eq!(app.input.closed.next_cursor(), Some("NEW2"));
@@ -4042,7 +4089,7 @@ mod tests {
         let _g = crate::test_support::ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let _env = IsolatedKanbanEnv::new("load-more-failure");
         let mut app = KanbanApp::new("demo");
-        app.apply_closed_page(Some(closed(vec![done_card("d1")], Some("PAGE2"))));
+        app.apply_closed_page(Ok(closed(vec![done_card("d1")], Some("PAGE2"))));
         let asked = fetch_from(&mut app, Vec::new());
 
         press_m(&mut app);
@@ -4060,7 +4107,7 @@ mod tests {
         // The terminal history now lands on its own refresher: applying a closed
         // page with no prior board read still populates the done column.
         let mut app = KanbanApp::new("demo");
-        app.apply_closed_page(Some(closed(
+        app.apply_closed_page(Ok(closed(
             vec![task_file("d1", Column::done(), 0, "2026-06-20T10:00:00Z")],
             Some("CUR"),
         )));
@@ -4074,7 +4121,7 @@ mod tests {
         // closed page, so a periodic open-board refresh must keep the separately
         // applied terminal history rather than blanking it.
         let mut app = KanbanApp::new("demo");
-        app.apply_closed_page(Some(closed(
+        app.apply_closed_page(Ok(closed(
             vec![task_file("d1", Column::done(), 0, "2026-06-20T10:00:00Z")],
             None,
         )));
@@ -4100,7 +4147,7 @@ mod tests {
             0,
             "2026-06-21T10:00:00Z",
         )]));
-        app.apply_closed_page(Some(closed(
+        app.apply_closed_page(Ok(closed(
             vec![task_file("d1", Column::done(), 0, "2026-06-20T10:00:00Z")],
             None,
         )));
@@ -4113,11 +4160,11 @@ mod tests {
         // `None` is a transient closed-read failure (store build / fetch). It must
         // keep the last-known terminal lanes rather than blank the done column.
         let mut app = KanbanApp::new("demo");
-        app.apply_closed_page(Some(closed(
+        app.apply_closed_page(Ok(closed(
             vec![task_file("d1", Column::done(), 0, "2026-06-20T10:00:00Z")],
             None,
         )));
-        app.apply_closed_page(None);
+        app.apply_closed_page(Err("history read failed".into()));
         assert_eq!(ids_in(&app, DONE_IDX), vec!["d1"], "done column retained");
     }
 

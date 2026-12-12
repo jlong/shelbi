@@ -1351,7 +1351,7 @@ fn the_task_panes_session_follows_the_screen_and_never_doubles_the_workspaces(cx
             v.stop_workers();
             let mut t = issue("t-1", "in-progress");
             t.task.assigned_to = Some("alpha-1".into());
-            v.state_for_test().apply_reads(Some(read(vec![t])), Some(None));
+            v.state_for_test().apply_reads(Some(read(vec![t])), Some(Err("history read failed".into())));
             v.open_task("t-1", cx);
         });
         w.update_task_rows(cx);

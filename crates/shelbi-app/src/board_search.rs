@@ -657,7 +657,7 @@ mod tests {
             tracker: Default::default(),
             ..BoardInput::default()
         };
-        input.apply_closed(Some(ClosedPage {
+        input.apply_closed(Ok(ClosedPage {
             issues: vec![issue("d-1", "Recent change", "done")],
             next_cursor: Some("c".into()),
         }));

@@ -908,9 +908,14 @@ pub struct IssuesModel {
     pub connection: Option<String>,
     /// The last read's error, for the status line.
     pub error: Option<String>,
-    /// True until the first terminal-history page lands: the done column is
-    /// still filling (the open board never waits on it).
+    /// True until the first terminal-history page lands, while no read has
+    /// failed: the done column is still filling (the open board never waits
+    /// on it).
     pub done_loading: bool,
+    /// Why the done column has no history, when the first read failed and no
+    /// page has landed since: the column shows it with a retry in place of
+    /// the loading row. The board keeps re-reading on its refresh cadence.
+    pub done_error: Option<String>,
     /// The done column offers "load more": more terminal history, or, while
     /// a remote search's results show, more of them.
     pub has_more_done: bool,
@@ -1126,7 +1131,12 @@ impl IssuesModel {
             banner: input.banner.clone(),
             connection: input.connection.as_deref().map(crate::tracker_connect::import_copy::connected),
             error: input.error.clone(),
-            done_loading: !input.closed.landed() && !search.showing_results(),
+            done_loading: input.closed.filling() && !search.showing_results(),
+            done_error: input
+                .closed
+                .failure()
+                .filter(|_| !search.showing_results())
+                .map(str::to_string),
             has_more_done: match search.status() {
                 Some(status) if search.showing_results() => status.has_more,
                 _ => input.closed.has_more(),
@@ -2699,7 +2709,7 @@ mod tests {
             loading: false,
             ..BoardInput::default()
         };
-        input.apply_closed(Some(board::ClosedPage {
+        input.apply_closed(Ok(board::ClosedPage {
             issues: Vec::new(),
             next_cursor: None,
         }));
@@ -2780,7 +2790,7 @@ mod tests {
         let mut older = issue("D-1", "done");
         older.task.updated_at -= chrono::Duration::hours(2);
         let newer = issue("D-2", "done");
-        input.apply_closed(Some(board::ClosedPage {
+        input.apply_closed(Ok(board::ClosedPage {
             issues: vec![older, newer],
             next_cursor: Some("next".into()),
         }));
@@ -2789,6 +2799,43 @@ mod tests {
         assert!(model.has_more_done);
         let done: Vec<&str> = model.columns[4].cards.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(done, ["D-2", "D-1"]);
+    }
+
+    #[test]
+    fn issues_board_done_column_says_when_its_history_failed_to_load() {
+        let mut input = BoardInput {
+            open: vec![issue("T-1", "todo")],
+            loading: false,
+            ..BoardInput::default()
+        };
+        input.apply_closed(Err("history read failed: no token".into()));
+        let model = IssuesModel::build(&input, &BoardFilters::default());
+        assert!(!model.done_loading, "a failed read isn't \"Loading history…\"");
+        assert_eq!(model.done_error.as_deref(), Some("history read failed: no token"));
+
+        // The next read that succeeds replaces the error with the cards.
+        input.apply_closed(Ok(board::ClosedPage {
+            issues: vec![issue("D-1", "done")],
+            next_cursor: None,
+        }));
+        let model = IssuesModel::build(&input, &BoardFilters::default());
+        assert!(!model.done_loading);
+        assert_eq!(model.done_error, None);
+        assert_eq!(model.columns[4].cards.len(), 1);
+    }
+
+    #[test]
+    fn issues_board_done_column_with_no_history_is_just_empty() {
+        let mut input = BoardInput {
+            loading: false,
+            ..BoardInput::default()
+        };
+        input.apply_closed(Ok(board::ClosedPage::default()));
+        let model = IssuesModel::build(&input, &BoardFilters::default());
+        assert!(!model.done_loading);
+        assert_eq!(model.done_error, None);
+        assert!(!model.has_more_done);
+        assert!(model.columns[4].cards.is_empty(), "the column shows its empty state");
     }
 
     #[test]

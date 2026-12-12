@@ -232,7 +232,7 @@ pub struct IssuesView {
     pub(super) focus: FocusHandle,
     pub(super) needs_focus: bool,
     open_refresher: shelbi_app::Refresher<(BoardRead, u64)>,
-    closed_refresher: shelbi_app::Refresher<(Option<ClosedPage>, u64)>,
+    closed_refresher: shelbi_app::Refresher<(Result<ClosedPage, String>, u64)>,
     /// The fingerprints of the last reads folded in: a refresh that reads
     /// the same board again (most of them) is not folded, which would
     /// rebuild the whole model on the UI thread every 750 ms.
@@ -846,7 +846,7 @@ impl IssuesView {
     fn fold_reads(
         &mut self,
         open: Option<(BoardRead, u64)>,
-        closed: Option<(Option<ClosedPage>, u64)>,
+        closed: Option<(Result<ClosedPage, String>, u64)>,
     ) -> bool {
         let pending = self.state.has_pending();
         let open = to_fold(open, &mut self.open_print, pending);
@@ -960,6 +960,13 @@ impl IssuesView {
         self.open_refresher.request();
         self.closed_refresher.request();
         self.last_refresh = Instant::now();
+    }
+
+    /// The Done column's Retry: read the history again now, and fold the
+    /// answer even when it's the same failure as before.
+    fn retry_history(&mut self) {
+        self.closed_print = None;
+        self.closed_refresher.request();
     }
 
     /// The open detail's model, rebuilt only when the detail or the board
@@ -2030,6 +2037,31 @@ impl IssuesView {
                     .child("No issues. Drag a card here.")
                     .into_any_element(),
                 Some(Item::LoadingHistory) => muted_row(&theme, "Loading history…").into_any_element(),
+                // The first read failed (its error is in the log): say so,
+                // and offer to read again now. The refresh cadence re-reads
+                // it anyway.
+                Some(Item::HistoryFailed) => div()
+                    .debug_selector(|| "history-failed".into())
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .type_style(Type::XSmall)
+                    .child(div().text_color(theme.muted).child(HISTORY_FAILED))
+                    .child(
+                        div()
+                            .id("history-retry")
+                            .text_color(theme.link)
+                            .hover(|s| s.text_color(theme.link_hover))
+                            .cursor_pointer()
+                            .child("Retry")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.retry_history();
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element(),
                 Some(Item::LoadMore) => {
                     let hint = "m";
                     div()
@@ -2622,7 +2654,7 @@ fn column_rows(col: &IssueColumn, model: &shelbi_app::IssuesModel) -> Vec<Item> 
     board_list::trailing(
         col.cards.is_empty(),
         col.category == shelbi_core::StatusCategory::Done,
-        model.done_loading,
+        board_list::History::of(model),
         model.has_more_done,
     )
 }
@@ -2753,6 +2785,9 @@ fn drop_highlight(s: gpui::StyleRefinement, theme: &Theme) -> gpui::StyleRefinem
     }])
 }
 
+/// The Done column's row when its first history read failed.
+const HISTORY_FAILED: &str = "Couldn't load history";
+
 fn muted_row(theme: &Theme, text: &'static str) -> gpui::Div {
     div().px_2().py_1().type_style(Type::XSmall).text_color(theme.muted).child(text)
 }
@@ -2872,7 +2907,7 @@ mod tests {
         let view = handle.root(&mut vcx).unwrap();
         view.update(&mut vcx, |v, cx| {
             v.stop_workers();
-            v.state.apply_reads(Some(read(tasks)), Some(None));
+            v.state.apply_reads(Some(read(tasks)), Some(Err("history read failed".into())));
             cx.notify();
         });
         vcx.update(|window, cx| window.draw(cx).clear(cx));
@@ -2918,7 +2953,7 @@ mod tests {
         };
         let (view, mut cx) = open_board(cx, vec![issue("A", "todo")]);
         view.update(&mut cx, |v, cx| {
-            v.fold_reads(None, Some((Some(page("D-1", "first", "p2")), 1)));
+            v.fold_reads(None, Some((Ok(page("D-1", "first", "p2")), 1)));
             let request = v.state.begin_more().expect("a next page");
             assert_eq!(request.cursor, "p2");
             v.done_tx.send(Done::More(request, Ok(page("D-2", "second", "p3")))).unwrap();
@@ -2926,7 +2961,7 @@ mod tests {
             assert!(v.state.model().card("D-2").is_some());
             assert!(!v.state.input().closed.fetching());
 
-            assert!(v.fold_reads(None, Some((Some(page("D-1", "edited", "p2")), 2))));
+            assert!(v.fold_reads(None, Some((Ok(page("D-1", "edited", "p2")), 2))));
 
             assert_eq!(v.state.model().card("D-1").unwrap().title, "edited");
             assert!(v.state.model().card("D-2").is_some(), "the loaded page stays");
@@ -4676,7 +4711,7 @@ mod tests {
         board.apply_open(super::super::board_state::tests::read(vec![
             super::super::board_state::tests::issue("A", "todo"),
         ]));
-        board.apply_closed(None);
+        board.apply_closed(Err("history read failed".into()));
         let job = board
             .begin_mutation(&CommandKind::MoveIssue { id: "A".into(), to_status: "review".into() })
             .unwrap();

@@ -200,6 +200,9 @@ pub enum Answer {
     ProjectSummary(ProjectSummary),
     EditTargets(Vec<EditItem>),
     OpenBoard(Box<BoardRead>),
+    /// Always `Some` from this release, which answers a failed read as a
+    /// [`QueryError::Failed`] with its reason; an older far side answers a
+    /// failure as `None`.
     ClosedPage(Option<ClosedPage>),
     MoreClosed(ClosedPage),
     Search(Result<SearchPage, SearchFailure>),

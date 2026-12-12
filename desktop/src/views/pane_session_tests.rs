@@ -169,7 +169,7 @@ fn open_sized(cx: &mut TestAppContext, size: GpuiSize<gpui::Pixels>) -> Pane {
     };
     view.update(&mut vcx, |v, cx| {
         v.stop_workers();
-        v.state.apply_reads(Some(read(tasks())), Some(None));
+        v.state.apply_reads(Some(read(tasks())), Some(Err("history read failed".into())));
         v.host_sessions(handle.into(), deps, None, cx);
         v.set_task_rows(vec![ws("alpha", Some("A")), ws("bravo", Some("B"))], Vec::new(), cx);
         v.set_shown(true, MainShows::default(), cx);
@@ -505,7 +505,7 @@ fn a_reassigned_or_deleted_task_drops_its_session(cx: &mut TestAppContext) {
     assert_eq!(p.fake.live(), vec![name("bravo")]);
     p.view.update(&mut p.cx, |v, cx| {
         let rest: Vec<IssueFile> = tasks().into_iter().filter(|t| t.task.id != "B").collect();
-        v.state.apply_reads(Some(read(rest)), Some(None));
+        v.state.apply_reads(Some(read(rest)), Some(Err("history read failed".into())));
         cx.notify();
     });
     p.draw();

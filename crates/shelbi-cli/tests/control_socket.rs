@@ -282,7 +282,7 @@ fn a_board_move_from_a_stale_card_is_refused_after_a_cli_move() {
             loading: false,
             ..Default::default()
         };
-        input.apply_closed(Some(shelbi_app::board::ClosedPage {
+        input.apply_closed(Ok(shelbi_app::board::ClosedPage {
             issues: Vec::new(),
             next_cursor: None,
         }));

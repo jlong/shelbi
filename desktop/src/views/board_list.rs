@@ -28,18 +28,46 @@ pub(super) enum Item {
     Empty,
     /// "Loading history…" under the Done column.
     LoadingHistory,
+    /// "Couldn't load history" and its Retry under the Done column.
+    HistoryFailed,
     /// The Done column's "Load more".
     LoadMore,
 }
 
+/// Where the Done column's history stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum History {
+    /// A page landed (or a search's results stand in for it).
+    Landed,
+    /// The first page is on its way.
+    Filling,
+    /// The first read failed and no page has landed since.
+    Failed,
+}
+
+impl History {
+    pub fn of(model: &shelbi_app::IssuesModel) -> History {
+        if model.done_error.is_some() {
+            History::Failed
+        } else if model.done_loading {
+            History::Filling
+        } else {
+            History::Landed
+        }
+    }
+}
+
 /// The rows a column shows under its cards, in order.
-pub(super) fn trailing(empty: bool, is_done: bool, done_loading: bool, has_more: bool) -> Vec<Item> {
+pub(super) fn trailing(empty: bool, is_done: bool, history: History, has_more: bool) -> Vec<Item> {
     let mut rows = Vec::new();
-    if empty && !(is_done && done_loading) {
+    let history = if is_done { history } else { History::Landed };
+    if empty && history == History::Landed {
         rows.push(Item::Empty);
     }
-    if is_done && done_loading {
-        rows.push(Item::LoadingHistory);
+    match history {
+        History::Landed => {}
+        History::Filling => rows.push(Item::LoadingHistory),
+        History::Failed => rows.push(Item::HistoryFailed),
     }
     if is_done && has_more {
         rows.push(Item::LoadMore);
@@ -214,13 +242,19 @@ mod tests {
     #[test]
     fn trailing_rows_follow_the_column() {
         use Item::*;
-        assert_eq!(trailing(true, false, false, false), vec![Empty]);
-        assert_eq!(trailing(false, false, false, false), vec![]);
+        use History::{Failed, Filling, Landed};
+        assert_eq!(trailing(true, false, Landed, false), vec![Empty]);
+        assert_eq!(trailing(false, false, Landed, false), vec![]);
+        // Only the Done column has a history.
+        assert_eq!(trailing(true, false, Failed, false), vec![Empty]);
         // The Done column: loading its history instead of the empty row,
         // then its Load more.
-        assert_eq!(trailing(true, true, true, true), vec![LoadingHistory, LoadMore]);
-        assert_eq!(trailing(false, true, false, true), vec![LoadMore]);
-        assert_eq!(trailing(true, true, false, false), vec![Empty]);
+        assert_eq!(trailing(true, true, Filling, true), vec![LoadingHistory, LoadMore]);
+        assert_eq!(trailing(false, true, Landed, true), vec![LoadMore]);
+        assert_eq!(trailing(true, true, Landed, false), vec![Empty]);
+        // A failed first read: the error row (with its Retry), not the
+        // empty row or the loading one.
+        assert_eq!(trailing(true, true, Failed, false), vec![HistoryFailed]);
     }
 
     #[test]

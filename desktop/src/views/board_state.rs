@@ -570,7 +570,7 @@ impl BoardState {
     }
 
     #[cfg(test)]
-    pub fn apply_closed(&mut self, page: Option<ClosedPage>) {
+    pub fn apply_closed(&mut self, page: Result<ClosedPage, String>) {
         self.apply_reads(None, Some(page));
     }
 
@@ -578,7 +578,7 @@ impl BoardState {
     /// of the model, not one per read. The persisted workspace filter is
     /// reloaded from the open read, so another client's (or the TUI's)
     /// filter change shows up.
-    pub fn apply_reads(&mut self, open: Option<BoardRead>, closed: Option<Option<ClosedPage>>) {
+    pub fn apply_reads(&mut self, open: Option<BoardRead>, closed: Option<Result<ClosedPage, String>>) {
         if open.is_none() && closed.is_none() {
             return;
         }
@@ -2711,7 +2711,7 @@ pub(crate) mod tests {
     fn board(tasks: Vec<IssueFile>) -> BoardState {
         let mut b = fresh_board();
         b.apply_open(read(tasks));
-        b.apply_closed(None);
+        b.apply_closed(Err("history read failed".into()));
         b
     }
 
@@ -2731,7 +2731,7 @@ pub(crate) mod tests {
             issues: vec![issue("D", "done")],
             next_cursor: None,
         };
-        b.apply_reads(Some(read(vec![issue("A", "todo"), issue("B", "todo")])), Some(Some(done)));
+        b.apply_reads(Some(read(vec![issue("A", "todo"), issue("B", "todo")])), Some(Ok(done)));
         assert_eq!(b.generation(), before + 1, "one rebuild");
         assert!(b.model().card("B").is_some() && b.model().card("D").is_some());
         b.apply_reads(None, None);
@@ -2799,7 +2799,7 @@ pub(crate) mod tests {
         let mut r = read(vec![issue("A", "todo"), issue("B", "todo")]);
         r.project.as_mut().unwrap().remote_search = true;
         b.apply_open(r);
-        b.apply_closed(Some(ClosedPage {
+        b.apply_closed(Ok(ClosedPage {
             issues: vec![issue("D-1", "done")],
             next_cursor: Some("c1".into()),
         }));
@@ -2870,7 +2870,7 @@ pub(crate) mod tests {
         }
         let mut b = fresh_board();
         b.apply_open(r);
-        b.apply_closed(None);
+        b.apply_closed(Err("history read failed".into()));
 
         assert_eq!(b.start("A"), vec![Intent::Command(CommandKind::StartIssue { id: "A".into() })]);
         assert!(b.start("B").is_empty(), "a teammate's card is not started");
@@ -3611,7 +3611,7 @@ pub(crate) mod tests {
         b.apply_open(read(vec![issue("A", "todo")]));
         assert!(b.model().done_loading);
         assert_eq!(b.model().columns[1].cards.len(), 1);
-        b.apply_closed(Some(ClosedPage {
+        b.apply_closed(Ok(ClosedPage {
             issues: vec![issue("D", "done")],
             next_cursor: Some("p2".into()),
         }));
@@ -3639,14 +3639,14 @@ pub(crate) mod tests {
     fn loaded_pages_survive_a_refresh_that_keeps_page_one() {
         let mut b = fresh_board();
         b.apply_open(read(vec![issue("A", "todo")]));
-        b.apply_closed(Some(closed_page(&["D-1"], Some("p2"))));
+        b.apply_closed(Ok(closed_page(&["D-1"], Some("p2"))));
         assert_eq!(load_more(&mut b, closed_page(&["D-2"], Some("p3"))), "p2");
 
         // The refresher's read differs (its fingerprint does, so it's folded),
         // but page 1 holds the same card.
         let mut edited = closed_page(&["D-1"], Some("p2"));
         edited.issues[0].task.title = "edited".into();
-        b.apply_closed(Some(edited));
+        b.apply_closed(Ok(edited));
 
         assert!(b.model().card("D-2").is_some(), "the loaded page stays");
         assert_eq!(b.model().card("D-1").unwrap().title, "edited");
@@ -3659,10 +3659,10 @@ pub(crate) mod tests {
     fn a_refresh_that_changes_page_one_resets_the_loaded_pages() {
         let mut b = fresh_board();
         b.apply_open(read(vec![issue("A", "todo")]));
-        b.apply_closed(Some(closed_page(&["D-1"], Some("p2"))));
+        b.apply_closed(Ok(closed_page(&["D-1"], Some("p2"))));
         load_more(&mut b, closed_page(&["D-2"], Some("p3")));
 
-        b.apply_closed(Some(closed_page(&["NEW"], Some("p2-new"))));
+        b.apply_closed(Ok(closed_page(&["NEW"], Some("p2-new"))));
 
         assert!(b.model().card("D-2").is_none());
         assert_eq!(b.closed_cursor(), Some("p2-new"));
@@ -3672,11 +3672,11 @@ pub(crate) mod tests {
     fn a_fetch_a_new_page_one_abandoned_doesnt_land() {
         let mut b = fresh_board();
         b.apply_open(read(vec![issue("A", "todo")]));
-        b.apply_closed(Some(closed_page(&["D-1"], Some("p2"))));
+        b.apply_closed(Ok(closed_page(&["D-1"], Some("p2"))));
         let stale = b.begin_more().expect("a next page");
         assert_eq!(b.status.as_deref(), Some(LOADING_MORE_STATUS));
 
-        b.apply_closed(Some(closed_page(&["NEW"], Some("p2-new"))));
+        b.apply_closed(Ok(closed_page(&["NEW"], Some("p2-new"))));
         b.apply_more(&stale, Ok(closed_page(&["OLD"], Some("p3-old"))));
 
         assert!(b.model().card("OLD").is_none());
@@ -3688,7 +3688,7 @@ pub(crate) mod tests {
     fn load_more_shows_its_status_until_it_lands_and_a_failure_retries_the_page() {
         let mut b = fresh_board();
         b.apply_open(read(vec![issue("A", "todo")]));
-        b.apply_closed(Some(closed_page(&["D-1"], Some("p2"))));
+        b.apply_closed(Ok(closed_page(&["D-1"], Some("p2"))));
 
         let request = b.begin_more().expect("a next page");
         assert!(b.begin_more().is_none(), "one fetch at a time");
@@ -3713,7 +3713,7 @@ pub(crate) mod tests {
     fn shipped_board(tasks: Vec<IssueFile>) -> BoardState {
         let mut b = fresh_board();
         b.apply_open(shipped_read(tasks));
-        b.apply_closed(None);
+        b.apply_closed(Err("history read failed".into()));
         b
     }
 
@@ -3896,7 +3896,7 @@ pub(crate) mod tests {
         let mut r = read(vec![on_github(issue("A", "todo")), issue("B", "todo"), busy]);
         r.project.as_mut().unwrap().tracker = shelbi_core::IssueTrackerBackend::Github;
         b.apply_open(r);
-        b.apply_closed(None);
+        b.apply_closed(Err("history read failed".into()));
 
         // Named for where each goes, just above Delete.
         let actions = b.actions("A");
@@ -3935,7 +3935,7 @@ pub(crate) mod tests {
         let mut r = read(vec![on_github(issue("A", "todo")), issue("B", "todo")]);
         r.project.as_mut().unwrap().tracker = shelbi_core::IssueTrackerBackend::Github;
         b.apply_open(r);
-        b.apply_closed(None);
+        b.apply_closed(Err("history read failed".into()));
         b.open_detail("A");
         assert_eq!(b.pane_action_label("A", PaneAction::Delete), "Close issue…");
         // B is kept local: deleting it removes it, as on a filesystem board.
@@ -3967,7 +3967,7 @@ pub(crate) mod tests {
         let mut r = read(vec![on_github(issue("A", "todo")), issue("B", "todo")]);
         r.project.as_mut().unwrap().tracker = shelbi_core::IssueTrackerBackend::Github;
         b.apply_open(r);
-        b.apply_closed(None);
+        b.apply_closed(Err("history read failed".into()));
         ask_delete(&mut b, "B");
         let confirm = b.delete_confirm().unwrap();
         assert_eq!(confirm.title, "Delete “Issue B”?");
@@ -4229,7 +4229,7 @@ pub(crate) mod tests {
         r.workflows = Ok(vec![shelbi_core::default_workflow(), subtask]);
         let mut b = fresh_board();
         b.apply_open(r);
-        b.apply_closed(None);
+        b.apply_closed(Err("history read failed".into()));
         b
     }
 
@@ -4411,7 +4411,7 @@ pub(crate) mod tests {
     fn board_again(b: &BoardState, tasks: Vec<IssueFile>) -> BoardState {
         let mut again = BoardState::with_edits("demo", default_keymaps(), b.edits());
         again.apply_open(read(tasks));
-        again.apply_closed(None);
+        again.apply_closed(Err("history read failed".into()));
         again
     }
 
