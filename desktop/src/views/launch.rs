@@ -9,11 +9,23 @@
 //!
 //! A 900 × 620 window, traffic lights over its left panel: "Welcome to
 //! Shelbi", the line under it, Add project and Connect to remote. The right
-//! panel lists [`LaunchModel`]: Projects on this Mac (folder, name, path),
-//! most recently opened first, then Recent remote sessions (name,
-//! `user@host:path`, Connect), each section left out when it has no rows; or,
-//! with nothing to list, "No projects yet", where Add project is the Primary
-//! button.
+//! panel (`ms-new-tab-machines`, `Plans/desktop-machine-switcher.md` 5.2)
+//! lists the projects on the view's machine ([`Place::machine`]: "Projects
+//! on mac1" from [`LaunchModel`], most recently opened first; "Projects on
+//! devbox" from the app's machine registry's listing), then "Remote
+//! machines" ([`machine_rows`]): one row per recent machine by recency, This
+//! Mac first on a remote window's New tab, the view's own machine never
+//! listed, with "Machines you connect to show here." when there's none. With
+//! nothing at all to list (this Mac, no project, no machine), "No projects
+//! yet", where Add project is the Primary button.
+//!
+//! - A machine row (its dot, name, `user@host` and what is known, and its
+//!   status word or Connect) picks the machine on a click anywhere on it, or
+//!   Return ([`Deps::machine`]): a New tab's window moves there (connecting
+//!   it first when it isn't up); the launch window opens or raises a window
+//!   on it. ⌥-click, or Open in New Window in its context menu, opens a new
+//!   window on it instead. The context menu also has Disconnect (held) or
+//!   Remove from Recents (not held).
 //!
 //! - A project opens through [`launch::open_project`]: off the UI thread, the
 //!   app's bootstrap starts the daemon ([`LaunchDaemon`]), the project is
@@ -25,37 +37,46 @@
 //! - Connect to remote opens the Connect to Remote Session dialog over this
 //!   window ([`ConnectDialog`]); a recent session's Connect reconnects to it
 //!   ([`launch::connect_remote`]), moving it to the top.
-//! - Open Shell (`desktop-open-shell`), on a New tab only
-//!   ([`LaunchView::offers_shell`]: never the launch window or the "No
-//!   projects yet" first run), turns the tab into a login shell: the view
-//!   tells its window ([`OpenShell`]), which opens it.
+//! - Open Shell (`desktop-open-shell`), on a New tab on this Mac only
+//!   ([`LaunchView::offers_shell`]: never the launch window, the "No
+//!   projects yet" first run or a remote's New tab), turns the tab into a
+//!   login shell: the view tells its window ([`OpenShell`]), which opens it.
 //!
 //! Keys: ↑ / ↓ move through the rows (the pointer over a row selects it too;
 //! the first starts selected, as the frame draws it), Return opens the
 //! selected row (Add project when there are none), ⌘W closes the window
 //! (the last one quits the app, as any window's).
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable,
-    Global, KeyDownEvent, Role, SharedString, Stateful, Subscription, Window, WindowHandle,
+    deferred, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
+    Focusable, Global, KeyDownEvent, MouseButton, MouseDownEvent, Role, SharedString, Stateful, Subscription, Window,
+    WindowHandle,
 };
 use shelbi_app::add_project_wizard::Origin;
+use shelbi_app::launch::machine_rows::{
+    self, MachineFacts, MachineList, MachineRow, RowMenuItem, Trailing, CONNECT_LABEL, MACHINES_EMPTY,
+    MACHINES_HEADING,
+};
+use shelbi_app::launch::machines::{Dot, MachineId, MachineStatus};
 use shelbi_app::launch::shell::{self, OPEN_SHELL_LABEL};
 use shelbi_app::launch::{
     self, LaunchAction, LaunchModel, LaunchState, RecentRemotes, RemoteSession, ADD_PROJECT_LABEL,
-    CONNECT_REMOTE_LABEL, EMPTY_BODY, EMPTY_TITLE, PROJECTS_HEADING, RECONNECT_LABEL, REMOTES_HEADING, WELCOME_INTRO,
-    WELCOME_TITLE,
+    CONNECT_REMOTE_LABEL, EMPTY_BODY, EMPTY_TITLE, WELCOME_INTRO, WELCOME_TITLE,
 };
+use shelbi_app::source::ProjectKey;
 use shelbi_state::keymap::{Key as Code, KeyChord, Mods};
 
 use super::connect_remote::{ConnectDialog, ConnectEvent};
 use crate::app::CloseWindow;
 use crate::assets::{heroicon, icons};
+use crate::elements::placed::placed;
 use crate::elements::spinner;
 use crate::keys::chord_from_keystroke;
+use crate::machine_registry::MachineRegistry;
 use crate::platform::launch::{services, Booted, BootstrapDaemon, LaunchServices};
 use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::{self, Theme};
@@ -76,6 +97,9 @@ const CARD_RADIUS: f32 = 12.0;
 /// semibold) and its line's width.
 const EMPTY_TITLE_SIZE: f32 = 18.0;
 const EMPTY_BODY_W: f32 = 360.0;
+/// A machine's dot: its slot and glyph (the switcher's).
+const DOT_SLOT: f32 = 20.0;
+const DOT_GLYPH: f32 = 16.0;
 
 /// The daemon start behind opening a project, and the bootstrap run it
 /// leaves for the windows to share.
@@ -106,6 +130,20 @@ pub type OpenFn = dyn Fn(&str, &mut App);
 pub type AddFn = dyn Fn(&mut App);
 /// Opens a remote session connected to (and remembered).
 pub type RemoteFn = dyn Fn(RemoteSession, &mut App);
+/// Opens a project on the view's remote machine (a remote New tab's row).
+pub type FarFn = dyn Fn(ProjectKey, &mut App);
+/// Goes to a machine picked under "Remote machines".
+pub type MachineFn = dyn Fn(MachinePick, &mut App);
+
+/// A machine picked on a machine row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachinePick {
+    pub machine: MachineId,
+    /// A new window on it (⌥-click, Open in New Window) rather than this
+    /// window moving there (a New tab), or the window already on it coming
+    /// up (the launch window).
+    pub new_window: bool,
+}
 
 /// What the view runs; a test swaps in its own (a canned model, a fake
 /// daemon, recorders for where it went).
@@ -116,6 +154,8 @@ pub struct Deps {
     pub open: Rc<OpenFn>,
     pub add: Rc<AddFn>,
     pub remote: Rc<RemoteFn>,
+    pub far: Rc<FarFn>,
+    pub machine: Rc<MachineFn>,
 }
 
 impl Deps {
@@ -126,8 +166,9 @@ impl Deps {
                 LaunchModel::load(recents).unwrap_or_else(|e| {
                     tracing::warn!(error = %e, "couldn't list the projects");
                     LaunchModel {
-                        projects: Vec::new(),
                         remotes: recents.load(),
+                        machines: recents.machines(),
+                        ..LaunchModel::default()
                     }
                 })
             }),
@@ -139,6 +180,31 @@ impl Deps {
             open: Rc::new(crate::app::open_project_window),
             add: Rc::new(|cx| super::add_project::show(Origin::Workspace, None, cx)),
             remote: Rc::new(crate::views::remote_session::open_remote_session),
+            far: Rc::new(|key, cx| {
+                crate::app::open_machine_window(MachineId::from_host(key.host()), Some(key), false, cx);
+            }),
+            machine: Rc::new(|pick, cx| {
+                crate::app::open_machine_window(pick.machine, None, pick.new_window, cx);
+            }),
+        }
+    }
+}
+
+/// Where a launch view is: the machine it lists the projects of (a New tab's
+/// window's; the launch window's is this Mac), and the projects (by name) the
+/// window left open on each other machine, for the machine rows' lines.
+#[derive(Debug, Clone)]
+pub struct Place {
+    pub machine: MachineId,
+    pub away: BTreeMap<MachineId, Vec<String>>,
+}
+
+impl Default for Place {
+    /// This Mac, nothing left open elsewhere (the launch window's).
+    fn default() -> Self {
+        Place {
+            machine: MachineId::Local,
+            away: BTreeMap::new(),
         }
     }
 }
@@ -254,6 +320,20 @@ pub fn card(
     trailing: Option<AnyElement>,
     theme: &Theme,
 ) -> Stateful<Div> {
+    let folder = heroicon(icons::FOLDER_LARGE).text_color(theme.icon).into_any_element();
+    card_led(id, folder, title, subtitle, selected, trailing, theme)
+}
+
+/// [`card`] with `lead` in the folder's place (a machine's dot).
+pub fn card_led(
+    id: impl Into<SharedString>,
+    lead: AnyElement,
+    title: String,
+    subtitle: String,
+    selected: bool,
+    trailing: Option<AnyElement>,
+    theme: &Theme,
+) -> Stateful<Div> {
     let id: SharedString = id.into();
     let selector = id.clone();
     div()
@@ -269,7 +349,7 @@ pub fn card(
         .p(px(12.0))
         .rounded(px(CARD_RADIUS))
         .when(selected, |d| d.bg(theme.background))
-        .child(heroicon(icons::FOLDER_LARGE).text_color(theme.icon))
+        .child(lead)
         .child(
             div()
                 .flex()
@@ -294,12 +374,83 @@ pub fn card(
         .children(trailing)
 }
 
+/// A machine's status dot: a 16pt glyph in a 20pt slot (the switcher's), a
+/// disc for green, yellow and red, a gray ring for a machine that isn't
+/// held. Red is `theme.error` until the switcher's `icon_red` token lands
+/// (`ms-switcher-ui`).
+pub fn machine_dot(id: impl Into<SharedString>, dot: Dot, theme: &Theme) -> Stateful<Div> {
+    let (icon, color) = match dot {
+        Dot::Green => (icons::CIRCLE_SOLID_MENU, theme.icon_green),
+        Dot::Yellow => (icons::CIRCLE_SOLID_MENU, theme.icon_yellow),
+        Dot::Red => (icons::CIRCLE_SOLID_MENU, theme.error),
+        Dot::Hollow => (icons::CIRCLE_MENU, theme.gray),
+    };
+    let id: SharedString = id.into();
+    let selector = id.clone();
+    div()
+        .id(id)
+        .debug_selector(move || selector.to_string())
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(DOT_SLOT))
+        .child(heroicon(icon).size(px(DOT_GLYPH)).text_color(color))
+}
+
+/// One row the keyboard moves through, in order: the projects on the view's
+/// machine, then the machines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row {
+    /// A project on this Mac (a local view).
+    Local(launch::LocalProject),
+    /// A project on the view's remote machine, from its listing.
+    Far { key: ProjectKey, label: String, path: String },
+    Machine(MachineRow),
+}
+
+/// What the app's registry and the window know about the machines.
+struct Facts<'a> {
+    registry: Option<&'a MachineRegistry>,
+    away: &'a BTreeMap<MachineId, Vec<String>>,
+}
+
+impl MachineFacts for Facts<'_> {
+    fn status(&self, host: &str) -> MachineStatus {
+        self.registry.map_or(MachineStatus::Recent, |r| r.status(host))
+    }
+
+    fn held(&self) -> Vec<String> {
+        self.registry.map(|r| r.held()).unwrap_or_default()
+    }
+
+    fn user(&self, host: &str) -> Option<String> {
+        Some(self.registry?.remote(host)?.session.user.clone())
+    }
+
+    fn open_here(&self, machine: &MachineId) -> Vec<String> {
+        self.away.get(machine).cloned().unwrap_or_default()
+    }
+}
+
+/// A machine row's context menu, open.
+struct RowMenu {
+    row: MachineRow,
+    /// Where it opened (the pointer).
+    anchor: style::Anchor,
+}
+
 /// The launch screen: the launch window's root view, or a New tab's content
 /// ([`Host`]).
 pub struct LaunchView {
     host: Host,
+    /// The machine it lists the projects of, and what the window left on
+    /// the others.
+    place: Place,
+    /// This Mac's short host name ("Projects on mac1", This Mac's row).
+    local_name: String,
     model: LaunchModel,
-    /// The keyboard's row ([`LaunchModel::action_at`]).
+    /// The keyboard's row ([`Self::rows`]).
     selected: usize,
     /// The row being opened or reconnected.
     busy: Option<usize>,
@@ -307,6 +458,10 @@ pub struct LaunchView {
     dialog: Option<(Entity<ConnectDialog>, Subscription)>,
     /// Bumped per load: a load's late answer never replaces a newer one.
     load: u64,
+    /// A machine row's context menu, while open.
+    menu: Option<RowMenu>,
+    /// The app's machines: their status, listings and hold, observed.
+    registry: Entity<MachineRegistry>,
     focus: FocusHandle,
     services: LaunchServices,
     deps: Deps,
@@ -314,20 +469,24 @@ pub struct LaunchView {
 }
 
 impl LaunchView {
-    /// The launch window's view.
+    /// The launch window's view (on this Mac).
     pub fn new(deps: Deps, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::hosted(Host::Window, deps, window, cx)
+        Self::hosted(Host::Window, Place::default(), deps, window, cx)
     }
 
-    /// A New tab's: the window it is in keeps its own theme and menus.
-    pub fn in_tab(deps: Deps, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::hosted(Host::Tab, deps, window, cx)
+    /// A New tab's, on its window's machine (`place`): the window it is in
+    /// keeps its own theme and menus.
+    pub fn in_tab(deps: Deps, place: Place, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::hosted(Host::Tab, place, deps, window, cx)
     }
 
-    fn hosted(host: Host, deps: Deps, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn hosted(host: Host, place: Place, deps: Deps, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let mut subscriptions = Vec::new();
+        let registry = crate::machine_registry::registry(cx);
+        // A machine's dot, word and line follow it; a remote's projects
+        // come with its listing.
+        let mut subscriptions = vec![cx.observe(&registry, |_, _, cx| cx.notify())];
         if host == Host::Window {
             theme::window::apply_to(window, cx);
             subscriptions.push(theme::follow_system(window, cx));
@@ -342,12 +501,16 @@ impl LaunchView {
         }
         let mut this = LaunchView {
             host,
+            place,
+            local_name: launch::machines::local_name(),
             model: LaunchModel::default(),
             selected: 0,
             busy: None,
             error: None,
             dialog: None,
             load: 0,
+            menu: None,
+            registry,
             focus,
             services: services(cx),
             deps,
@@ -382,10 +545,89 @@ impl LaunchView {
         self.error.as_deref()
     }
 
-    /// Whether the left column offers Open Shell: on a New tab with
-    /// something to list ([`shell::offers_shell`]).
-    pub fn offers_shell(&self) -> bool {
-        shell::offers_shell(self.host == Host::Tab, self.model.state())
+    /// The machine it lists the projects of.
+    #[cfg(test)]
+    pub fn machine(&self) -> &MachineId {
+        &self.place.machine
+    }
+
+    /// Whether a machine row's context menu is open.
+    #[cfg(test)]
+    pub fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    /// Whether the left column offers Open Shell: on a New tab on this Mac
+    /// with something to list ([`shell::offers_shell`]). A remote's New tab
+    /// doesn't (a shell there is a far shell: a feature of its own).
+    pub fn offers_shell(&self, cx: &App) -> bool {
+        self.place.machine.is_local() && shell::offers_shell(self.host == Host::Tab, self.state(cx))
+    }
+
+    /// The machine's name as its heading says it ("mac1", "devbox").
+    fn machine_name(&self) -> String {
+        match &self.place.machine {
+            MachineId::Local => self.local_name.clone(),
+            MachineId::Host(host) => shelbi_app::remote_window::bare_host(host).to_string(),
+        }
+    }
+
+    /// The project rows: this Mac's registered projects, or the remote
+    /// machine's from its listing (none until the registry has one).
+    fn project_rows(&self, cx: &App) -> Vec<Row> {
+        match &self.place.machine {
+            MachineId::Local => self.model.projects.iter().cloned().map(Row::Local).collect(),
+            MachineId::Host(host) => {
+                let registry = self.registry.read(cx);
+                let Some(remote) = registry.remote(host) else {
+                    return Vec::new();
+                };
+                remote
+                    .listing
+                    .projects
+                    .iter()
+                    .map(|p| Row::Far {
+                        key: ProjectKey::remote(host, &p.name),
+                        label: p.label.clone().unwrap_or_else(|| p.name.clone()),
+                        path: p.path.clone(),
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// The machine rows ([`machine_rows`]).
+    pub fn machine_rows(&self, cx: &App) -> Vec<MachineRow> {
+        let facts = Facts {
+            registry: Some(self.registry.read(cx)),
+            away: &self.place.away,
+        };
+        MachineList {
+            on: &self.place.machine,
+            local_name: &self.local_name,
+            recent: &self.model.machines,
+            sessions: &self.model.remotes,
+            now: chrono::Utc::now(),
+        }
+        .rows(&facts)
+    }
+
+    /// Every row the keyboard moves through: the projects, then the
+    /// machines.
+    pub fn rows(&self, cx: &App) -> Vec<Row> {
+        let mut rows = self.project_rows(cx);
+        rows.extend(self.machine_rows(cx).into_iter().map(Row::Machine));
+        rows
+    }
+
+    /// Which right panel shows: the empty state only on this Mac with no
+    /// project and no machine (a remote's always lists This Mac).
+    pub fn state(&self, cx: &App) -> LaunchState {
+        if self.rows(cx).is_empty() {
+            LaunchState::NoProjects
+        } else {
+            LaunchState::Projects
+        }
     }
 
     /// The open Connect dialog.
@@ -403,8 +645,8 @@ impl LaunchView {
             let model = work.await;
             let _ = this.update(cx, |this, cx| {
                 if load == this.load {
-                    this.selected = this.selected.min(model.row_count().saturating_sub(1));
                     this.model = model;
+                    this.selected = this.selected.min(this.rows(cx).len().saturating_sub(1));
                     cx.notify();
                 }
             });
@@ -448,21 +690,91 @@ impl LaunchView {
             LaunchAction::ConnectToRemote => self.open_connect(window, cx),
             LaunchAction::Reconnect(session) => self.reconnect(session, cx),
             LaunchAction::OpenShell => {
-                if self.offers_shell() {
+                if self.offers_shell(cx) {
                     cx.emit(OpenShell);
                 }
             }
         }
     }
 
-    /// The row a slug or session is on.
-    fn row_of(&self, action: &LaunchAction) -> Option<usize> {
-        (0..self.model.row_count()).find(|i| self.model.action_at(*i).as_ref() == Some(action))
+    /// Pick row `row`: open its project (on this Mac through
+    /// [`Self::perform`], on the remote straight to the window: its daemon
+    /// is the far one's), or go to its machine.
+    pub fn pick(&mut self, row: Row, new_window: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy.is_some() {
+            return;
+        }
+        self.menu = None;
+        match row {
+            Row::Local(project) => self.perform(LaunchAction::OpenProject(project.slug), window, cx),
+            Row::Far { key, .. } => {
+                let far = self.deps.far.clone();
+                cx.defer(move |cx| far(key, cx));
+            }
+            Row::Machine(machine) => self.pick_machine(machine.id, new_window, cx),
+        }
+    }
+
+    /// Go to `machine` ([`Deps::machine`]): after this update, so the window
+    /// that moves (and drops this view) isn't mid-update.
+    fn pick_machine(&mut self, machine: MachineId, new_window: bool, cx: &mut Context<Self>) {
+        tracing::info!(?machine, new_window, "a machine picked on the launch screen");
+        let go = self.deps.machine.clone();
+        cx.defer(move |cx| go(MachinePick { machine, new_window }, cx));
+    }
+
+    /// A context menu item on `row`.
+    pub fn choose_menu(&mut self, row: &MachineRow, item: RowMenuItem, cx: &mut Context<Self>) {
+        self.menu = None;
+        match (item, &row.id) {
+            (RowMenuItem::OpenInNewWindow, id) => self.pick_machine(id.clone(), true, cx),
+            (RowMenuItem::Disconnect, MachineId::Host(host)) => {
+                let host = host.clone();
+                self.registry.update(cx, |r, cx| r.disconnect(&host, cx));
+            }
+            (RowMenuItem::RemoveFromRecents, MachineId::Host(host)) => self.forget_machine(host.clone(), cx),
+            // This Mac offers neither.
+            (RowMenuItem::Disconnect | RowMenuItem::RemoveFromRecents, MachineId::Local) => {}
+        }
+        cx.notify();
+    }
+
+    /// Remove from Recents: the machine and its sessions go from the recent
+    /// list (off the UI thread), and the list is read again. A machine held
+    /// meanwhile is still listed (the registry has it).
+    fn forget_machine(&mut self, host: String, cx: &mut Context<Self>) {
+        let recents = self.services.recents.clone();
+        let work = cx.background_executor().spawn(async move { recents.forget_machine(&host) });
+        cx.spawn(async move |this, cx| {
+            if let Err(error) = work.await {
+                tracing::warn!(%error, "couldn't remove the machine from the recent list");
+            }
+            let _ = this.update(cx, |this, cx| this.reload(cx));
+        })
+        .detach();
+    }
+
+    /// Open a machine row's context menu at `at`.
+    fn open_menu(&mut self, row: MachineRow, at: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let anchor = style::Anchor::default();
+        anchor.set(Some(gpui::Bounds::new(at, gpui::Size::default())));
+        self.menu = Some(RowMenu { row, anchor });
+        cx.notify();
+    }
+
+    /// The row a project is on.
+    fn row_of(&self, action: &LaunchAction, cx: &App) -> Option<usize> {
+        let LaunchAction::OpenProject(slug) = action else {
+            return None;
+        };
+        self.rows(cx)
+            .iter()
+            .position(|r| matches!(r, Row::Local(p) if &p.slug == slug))
     }
 
     /// Start the daemon and open `slug` (off the UI thread), then its window.
     fn open_project(&mut self, slug: String, cx: &mut Context<Self>) {
-        self.busy = self.row_of(&LaunchAction::OpenProject(slug.clone()));
+        self.busy = self.row_of(&LaunchAction::OpenProject(slug.clone()), cx);
         self.error = None;
         let daemon = (self.deps.daemon)(cx);
         let starter = daemon.clone();
@@ -496,7 +808,7 @@ impl LaunchView {
 
     /// Reconnect to a recent remote session (off the UI thread).
     fn reconnect(&mut self, session: RemoteSession, cx: &mut Context<Self>) {
-        self.busy = self.row_of(&LaunchAction::Reconnect(session.clone()));
+        self.busy = None;
         self.error = None;
         let LaunchServices { remote, recents } = self.services.clone();
         let work = cx
@@ -523,7 +835,6 @@ impl LaunchView {
     fn connected(&mut self, session: RemoteSession, cx: &mut Context<Self>) {
         tracing::info!(host = %session.host, project = %session.project, "connected to a remote session");
         (self.deps.remote.clone())(session, cx);
-        self.selected = self.model.projects.len();
         self.reload(cx);
     }
 
@@ -543,14 +854,24 @@ impl LaunchView {
         if chord.mods != Mods::NONE {
             return false;
         }
-        let rows = self.model.row_count();
-        match chord.code {
-            Code::Up if rows > 0 => self.selected = self.selected.saturating_sub(1),
-            Code::Down if rows > 0 => self.selected = (self.selected + 1).min(rows - 1),
-            Code::Enter => {
-                let action = self.model.action_at(self.selected).unwrap_or(LaunchAction::AddProject);
-                self.perform(action, window, cx);
+        if self.menu.is_some() {
+            // The context menu is the pointer's; Esc closes it.
+            if chord.code != Code::Esc {
+                return false;
             }
+            self.menu = None;
+            cx.notify();
+            return true;
+        }
+        let rows = self.rows(cx);
+        let count = rows.len();
+        match chord.code {
+            Code::Up if count > 0 => self.selected = self.selected.saturating_sub(1),
+            Code::Down if count > 0 => self.selected = (self.selected + 1).min(count - 1),
+            Code::Enter => match rows.into_iter().nth(self.selected) {
+                Some(row) => self.pick(row, false, window, cx),
+                None => self.perform(LaunchAction::AddProject, window, cx),
+            },
             _ => return false,
         }
         cx.notify();
@@ -565,7 +886,7 @@ impl LaunchView {
     }
 
     fn render_welcome(&self, theme: &Theme, cx: &mut Context<Self>) -> Div {
-        let empty = self.model.state() == LaunchState::NoProjects;
+        let empty = self.state(cx) == LaunchState::NoProjects;
         let add_kind = if empty { ButtonKind::Primary } else { ButtonKind::Secondary };
         let add = style::content_button(
             "launch-add-project",
@@ -593,7 +914,7 @@ impl LaunchView {
         .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
             this.perform(LaunchAction::ConnectToRemote, window, cx)
         }));
-        let open_shell = self.offers_shell().then(|| {
+        let open_shell = self.offers_shell(cx).then(|| {
             style::content_button(
                 "launch-open-shell",
                 ButtonContent::label(OPEN_SHELL_LABEL).left(icons::COMMAND_LINE),
@@ -653,7 +974,7 @@ impl LaunchView {
     }
 
     fn render_lists(&self, theme: &Theme, cx: &mut Context<Self>) -> Stateful<Div> {
-        let section = |id: &'static str, heading: &'static str, rows: Vec<Stateful<Div>>| {
+        let section = |id: &'static str, heading: String, rows: Vec<Stateful<Div>>, empty: Option<String>| {
             div()
                 .debug_selector(move || id.into())
                 .flex()
@@ -662,9 +983,10 @@ impl LaunchView {
                 .w_full()
                 .child(
                     div()
+                        .debug_selector(move || format!("{id}-heading"))
                         .type_style(Type::BaseSemibold)
                         .text_color(theme.text_loud)
-                        .child(heading),
+                        .child(heading.clone()),
                 )
                 .child(
                     div()
@@ -677,71 +999,114 @@ impl LaunchView {
                         .w_full()
                         .children(rows),
                 )
+                .children(empty.map(|line| {
+                    div()
+                        .debug_selector(move || format!("{id}-empty"))
+                        .type_style(Type::Small)
+                        .text_color(theme.muted)
+                        .child(line)
+                }))
         };
         let spinner_at = |row: usize| {
             (self.busy == Some(row)).then(|| {
                 spinner::spinner_sized(format!("launch-row-{row}-spinner"), theme.icon, 16.0).into_any_element()
             })
         };
-        let projects: Vec<Stateful<Div>> = self
-            .model
-            .projects
-            .iter()
-            .enumerate()
-            .map(|(row, p)| {
-                let slug = p.slug.clone();
-                card(
-                    format!("launch-project-{row}"),
-                    p.label.clone(),
-                    p.display_path.clone(),
-                    row == self.selected,
-                    spinner_at(row),
-                    theme,
-                )
-                .cursor_pointer()
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if *hovered {
-                        this.select(row, cx);
-                    }
-                }))
-                .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                    this.perform(LaunchAction::OpenProject(slug.clone()), window, cx)
-                }))
+        let hover = |row: usize| {
+            cx.listener(move |this: &mut Self, hovered: &bool, _, cx| {
+                if *hovered {
+                    this.select(row, cx);
+                }
             })
-            .collect();
-        let offset = self.model.projects.len();
-        let remotes: Vec<Stateful<Div>> = self
-            .model
-            .remotes
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                let row = offset + i;
-                let session = r.session.clone();
-                let trailing = spinner_at(row).unwrap_or_else(|| {
-                    style::button(format!("launch-remote-{i}-connect"), RECONNECT_LABEL, ButtonKind::Secondary, ButtonSize::Small, false, theme)
+        };
+        let rows = self.rows(cx);
+        let mut projects: Vec<Stateful<Div>> = Vec::new();
+        let mut machines: Vec<Stateful<Div>> = Vec::new();
+        let registry = self.registry.read(cx);
+        for (row, item) in rows.iter().enumerate() {
+            let picked = item.clone();
+            let click = cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.pick(picked.clone(), event.modifiers().alt, window, cx)
+            });
+            match item {
+                Row::Local(p) => projects.push(
+                    card(format!("launch-project-{row}"), p.label.clone(), p.display_path.clone(), row == self.selected, spinner_at(row), theme)
+                        .cursor_pointer()
+                        .on_hover(hover(row))
+                        .on_click(click),
+                ),
+                Row::Far { label, path, .. } => projects.push(
+                    card(format!("launch-project-{row}"), label.clone(), path.clone(), row == self.selected, None, theme)
+                        .cursor_pointer()
+                        .on_hover(hover(row))
+                        .on_click(click),
+                ),
+                Row::Machine(m) => {
+                    let i = machines.len();
+                    let status = match &m.id {
+                        MachineId::Local => MachineStatus::Connected,
+                        MachineId::Host(host) => registry.status(host),
+                    };
+                    let id = match m.id {
+                        MachineId::Local => "launch-machine-local".to_string(),
+                        MachineId::Host(_) => format!("launch-machine-{i}"),
+                    };
+                    let trailing = match m.trailing {
+                        // The whole row connects: the button is where the eye
+                        // goes, and a click on it is the row's.
+                        Trailing::Connect => style::button(
+                            format!("{id}-connect"),
+                            CONNECT_LABEL,
+                            ButtonKind::Secondary,
+                            ButtonSize::Small,
+                            false,
+                            theme,
+                        )
                         .role(Role::Button)
-                        .aria_label(format!("{RECONNECT_LABEL} {}", session.display_label()))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.perform(LaunchAction::Reconnect(session.clone()), window, cx)
-                        }))
-                        .into_any_element()
-                });
-                card(
-                    format!("launch-remote-{i}"),
-                    r.session.display_label().to_string(),
-                    r.session.address(),
-                    row == self.selected,
-                    Some(trailing),
-                    theme,
-                )
-                .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                    if *hovered {
-                        this.select(row, cx);
-                    }
-                }))
-            })
-            .collect();
+                        .aria_label(format!("{CONNECT_LABEL} {}", m.title))
+                        .into_any_element(),
+                        Trailing::Word(word) => div()
+                            .debug_selector({
+                                let id = id.clone();
+                                move || format!("{id}-status")
+                            })
+                            .flex_none()
+                            .type_style(Type::Small)
+                            .text_color(theme.muted)
+                            .child(word)
+                            .into_any_element(),
+                    };
+                    let lead = machine_dot(format!("{id}-dot"), m.dot, theme).into_any_element();
+                    let spoken = m.spoken(&status);
+                    let menu_row = m.clone();
+                    machines.push(
+                        card_led(id, lead, m.title.clone(), m.subtitle.clone(), row == self.selected, Some(trailing), theme)
+                            .aria_label(spoken)
+                            .cursor_pointer()
+                            .on_hover(hover(row))
+                            .on_click(click)
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_menu(menu_row.clone(), ev.position, cx);
+                                }),
+                            ),
+                    );
+                }
+            }
+        }
+        let projects_section = match &self.place.machine {
+            // This Mac with none leaves the section out, as ever.
+            MachineId::Local if projects.is_empty() => None,
+            MachineId::Local => Some(section("launch-projects", machine_rows::projects_heading(&self.machine_name()), projects, None)),
+            MachineId::Host(_) => {
+                let empty = projects.is_empty().then(|| machine_rows::no_projects_on(&self.machine_name()));
+                Some(section("launch-projects", machine_rows::projects_heading(&self.machine_name()), projects, empty))
+            }
+        };
+        let machines_empty = machines.is_empty().then(|| MACHINES_EMPTY.to_string());
+        let machines_section = section("launch-machines", MACHINES_HEADING.to_string(), machines, machines_empty);
         // Under the launch window's title bar it starts lower; under the tab
         // bar, at the panel's inset.
         let top = match self.host {
@@ -757,8 +1122,8 @@ impl LaunchView {
             .pt(px(top))
             .pb(px(INSET))
             .px(px(INSET))
-            .when(!projects.is_empty(), |d| d.child(section("launch-projects", PROJECTS_HEADING, projects)))
-            .when(!remotes.is_empty(), |d| d.child(section("launch-remotes", REMOTES_HEADING, remotes)))
+            .children(projects_section)
+            .child(machines_section)
             .children(self.error.as_ref().map(|e| {
                 div()
                     .debug_selector(|| "launch-error".into())
@@ -773,6 +1138,30 @@ impl LaunchView {
             .h_full()
             .overflow_y_scroll()
             .child(inner)
+    }
+
+    /// A machine row's context menu at the pointer, over everything.
+    fn render_menu(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.menu.as_ref()?;
+        let items: Vec<Stateful<Div>> = menu
+            .row
+            .menu()
+            .into_iter()
+            .map(|item| {
+                let row = menu.row.clone();
+                style::menu_item(format!("launch-machine-menu-{}", item.slug()), false, theme)
+                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| this.choose_menu(&row, item, cx)))
+                    .child(div().flex_1().min_w_0().truncate().child(item.label()))
+            })
+            .collect();
+        let body = style::menu_panel("launch-machine-menu", style::MENU_WIDTH, theme).children(items);
+        let placed = placed(&menu.anchor, body)
+            .gap(super::tab_bar::CONTEXT_GAP)
+            .on_dismiss(cx.listener(|this, _: &MouseDownEvent, _, cx| {
+                this.menu = None;
+                cx.notify();
+            }));
+        Some(deferred(placed).with_priority(1).into_any_element())
     }
 
     fn render_empty(&self, theme: &Theme) -> Div {
@@ -857,7 +1246,7 @@ impl Focusable for LaunchView {
 impl Render for LaunchView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        let right = match self.model.state() {
+        let right = match self.state(cx) {
             // Each column paints its own surface: one coat of the glass each
             // while the window is translucent.
             LaunchState::Projects => self.render_lists(&theme, cx).bg(theme.canvas).into_any_element(),
@@ -885,6 +1274,7 @@ impl Render for LaunchView {
             .font_family(style::UI_FAMILY)
             .child(self.render_welcome(&theme, cx))
             .child(right)
+            .children(self.render_menu(&theme, cx))
             .children(self.dialog())
     }
 }

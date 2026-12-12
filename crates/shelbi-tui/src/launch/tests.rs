@@ -106,6 +106,7 @@ fn figma_model() -> LaunchModel {
             RecentRemote { session: session("shelbi", "Shelbi"), last_connected: at },
             RecentRemote { session: session("ContextStore", "ContextStore"), last_connected: at },
         ],
+        machines: Vec::new(),
     }
 }
 
