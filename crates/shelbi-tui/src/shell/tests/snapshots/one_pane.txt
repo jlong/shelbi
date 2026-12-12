@@ -1,0 +1,170 @@
+                    ▄▄▄▄▄  ▏                                                                                            
+  proj                🔍    ▏                                                                                            
+                    ▀▀▀▀▀  ▏                                                                                            
+                           ▏                                                                                            
+ ▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄▄ ▏                                                                                            
+  💬  Orchestrator          ▏                                                                                            
+ ▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀ ▏                                                                                            
+  📋  Issues                ▏                                                                                            
+                           ▏                                                                                            
+  ⚡  Activity              ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+ — Workspaces —            ▏                                                                                            
+ · alpha              idle ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏ No session                                                                                 
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+                           ▏                                                                                            
+ ▄▄▄▄▄ ▄▄▄▄▄               ▏                                                                                            
+   ⚙     📣                 ▏                                                                                            
+ ▀▀▀▀▀ ▀▀▀▀▀               ▏                                                                                            
+0,0: Reset Reset NONE
+20,0: Rgb(41, 41, 41) Reset NONE
+25,0: Reset Reset NONE
+27,0: Rgb(65, 65, 65) Reset NONE
+28,0: Reset Reset NONE
+2,1: Rgb(0, 166, 178) Reset BOLD
+6,1: Reset Reset NONE
+20,1: Rgb(186, 186, 186) Rgb(41, 41, 41) NONE
+23,1: Reset Reset NONE
+24,1: Rgb(186, 186, 186) Rgb(41, 41, 41) NONE
+25,1: Reset Reset NONE
+27,1: Rgb(65, 65, 65) Reset NONE
+28,1: Reset Reset NONE
+20,2: Rgb(41, 41, 41) Reset NONE
+25,2: Reset Reset NONE
+27,2: Rgb(65, 65, 65) Reset NONE
+28,2: Reset Reset NONE
+27,3: Rgb(65, 65, 65) Reset NONE
+28,3: Reset Reset NONE
+1,4: Rgb(63, 63, 63) Reset NONE
+26,4: Reset Reset NONE
+27,4: Rgb(65, 65, 65) Reset NONE
+28,4: Reset Reset NONE
+1,5: Rgb(255, 255, 255) Rgb(63, 63, 63) BOLD
+3,5: Reset Reset NONE
+4,5: Rgb(255, 255, 255) Rgb(63, 63, 63) BOLD
+26,5: Reset Reset NONE
+27,5: Rgb(65, 65, 65) Reset NONE
+28,5: Reset Reset NONE
+1,6: Rgb(63, 63, 63) Reset NONE
+26,6: Reset Reset NONE
+27,6: Rgb(65, 65, 65) Reset NONE
+28,6: Reset Reset NONE
+1,7: Rgb(186, 186, 186) Reset NONE
+3,7: Reset Reset NONE
+4,7: Rgb(186, 186, 186) Reset NONE
+11,7: Reset Reset NONE
+27,7: Rgb(65, 65, 65) Reset NONE
+28,7: Reset Reset NONE
+27,8: Rgb(65, 65, 65) Reset NONE
+28,8: Reset Reset NONE
+1,9: Rgb(186, 186, 186) Reset NONE
+3,9: Reset Reset NONE
+4,9: Rgb(186, 186, 186) Reset NONE
+13,9: Reset Reset NONE
+27,9: Rgb(65, 65, 65) Reset NONE
+28,9: Reset Reset NONE
+27,10: Rgb(65, 65, 65) Reset NONE
+28,10: Reset Reset NONE
+27,11: Rgb(65, 65, 65) Reset NONE
+28,11: Reset Reset NONE
+1,12: Rgb(122, 122, 122) Reset NONE
+15,12: Reset Reset NONE
+27,12: Rgb(65, 65, 65) Reset NONE
+28,12: Reset Reset NONE
+1,13: Rgb(122, 122, 122) Reset NONE
+3,13: Rgb(186, 186, 186) Reset NONE
+8,13: Reset Reset NONE
+22,13: Rgb(122, 122, 122) Reset NONE
+26,13: Reset Reset NONE
+27,13: Rgb(65, 65, 65) Reset NONE
+28,13: Reset Reset NONE
+27,14: Rgb(65, 65, 65) Reset NONE
+28,14: Reset Reset NONE
+27,15: Rgb(65, 65, 65) Reset NONE
+28,15: Reset Reset NONE
+27,16: Rgb(65, 65, 65) Reset NONE
+28,16: Reset Reset NONE
+27,17: Rgb(65, 65, 65) Reset NONE
+28,17: Reset Reset NONE
+27,18: Rgb(65, 65, 65) Reset NONE
+28,18: Reset Reset NONE
+27,19: Rgb(65, 65, 65) Reset NONE
+28,19: Reset Reset NONE
+27,20: Rgb(65, 65, 65) Reset NONE
+28,20: Reset Reset NONE
+29,20: DarkGray Reset NONE
+39,20: Reset Reset NONE
+27,21: Rgb(65, 65, 65) Reset NONE
+28,21: Reset Reset NONE
+27,22: Rgb(65, 65, 65) Reset NONE
+28,22: Reset Reset NONE
+27,23: Rgb(65, 65, 65) Reset NONE
+28,23: Reset Reset NONE
+27,24: Rgb(65, 65, 65) Reset NONE
+28,24: Reset Reset NONE
+27,25: Rgb(65, 65, 65) Reset NONE
+28,25: Reset Reset NONE
+27,26: Rgb(65, 65, 65) Reset NONE
+28,26: Reset Reset NONE
+27,27: Rgb(65, 65, 65) Reset NONE
+28,27: Reset Reset NONE
+27,28: Rgb(65, 65, 65) Reset NONE
+28,28: Reset Reset NONE
+27,29: Rgb(65, 65, 65) Reset NONE
+28,29: Reset Reset NONE
+27,30: Rgb(65, 65, 65) Reset NONE
+28,30: Reset Reset NONE
+27,31: Rgb(65, 65, 65) Reset NONE
+28,31: Reset Reset NONE
+27,32: Rgb(65, 65, 65) Reset NONE
+28,32: Reset Reset NONE
+27,33: Rgb(65, 65, 65) Reset NONE
+28,33: Reset Reset NONE
+27,34: Rgb(65, 65, 65) Reset NONE
+28,34: Reset Reset NONE
+27,35: Rgb(65, 65, 65) Reset NONE
+28,35: Reset Reset NONE
+27,36: Rgb(65, 65, 65) Reset NONE
+28,36: Reset Reset NONE
+1,37: Rgb(63, 63, 63) Reset NONE
+6,37: Reset Reset NONE
+7,37: Rgb(63, 63, 63) Reset NONE
+12,37: Reset Reset NONE
+27,37: Rgb(65, 65, 65) Reset NONE
+28,37: Reset Reset NONE
+1,38: Gray Rgb(63, 63, 63) NONE
+6,38: Reset Reset NONE
+7,38: Gray Rgb(63, 63, 63) NONE
+10,38: Reset Reset NONE
+11,38: Gray Rgb(63, 63, 63) NONE
+12,38: Reset Reset NONE
+27,38: Rgb(65, 65, 65) Reset NONE
+28,38: Reset Reset NONE
+1,39: Rgb(63, 63, 63) Reset NONE
+6,39: Reset Reset NONE
+7,39: Rgb(63, 63, 63) Reset NONE
+12,39: Reset Reset NONE
+27,39: Rgb(65, 65, 65) Reset NONE
+28,39: Reset Reset NONE

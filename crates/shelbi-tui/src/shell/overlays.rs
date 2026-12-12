@@ -79,6 +79,8 @@ pub enum OverlayEvent {
     CloseOthersConfirmed(Vec<String>),
     /// Switch orchestrator provider landed: close the dialog and say this.
     OrchestratorSwitched(String),
+    /// The load menu's pick, for the pane it was opened for.
+    LoadPane(shelbi_app::panes::LaunchKind),
 }
 
 /// The overlay currently drawn over the main area, with its runtime state.
@@ -699,11 +701,8 @@ fn palette_event(step: overlay::palette::PaletteStep) -> OverlayEvent {
         PaletteStep::Close => OverlayEvent::Close,
         PaletteStep::FocusSidebar => OverlayEvent::FocusSidebar,
         PaletteStep::Activate(e) => OverlayEvent::RunEntry(e),
-        // Only a pane host opens a menu (the load menu after a split), and
-        // the shell has none yet: `sp-tui-split` adds it, with the event
-        // that hands it the pick. Until then nothing opens one, and a pick
-        // just closes the palette.
-        PaletteStep::Pick(MenuAction::LoadPane(_)) => OverlayEvent::Close,
+        // The load menu a split opened: the pane host loads the pick.
+        PaletteStep::Pick(MenuAction::LoadPane(kind)) => OverlayEvent::LoadPane(kind),
     }
 }
 fn confirm_event(task_id: &str, outcome: overlay::review_confirm::Outcome) -> OverlayEvent {

@@ -145,3 +145,41 @@ fn a_resize_burst_draws_every_frame() {
         last = next;
     }
 }
+
+/// Catalog row 23: with four panes, the window resizes at every point a
+/// frame can read its size, every frame. No panic, and every pane, divider
+/// and band lands inside the frame it was drawn in, laid out once.
+#[test]
+fn resizing_every_frame_with_four_panes_never_panics() {
+    use shelbi_app::panes::SplitDir;
+    let mut st = sidebar_state();
+    let mut term = Terminal::new(ResizingBackend::new((200, 60), (200, 60), 0)).unwrap();
+    draw_frame(&mut term, &mut st).unwrap();
+    for how in [SplitDir::Right, SplitDir::Down, SplitDir::Right] {
+        st.panes.split(how, std::env::temp_dir()).unwrap();
+        draw_frame(&mut term, &mut st).unwrap();
+    }
+    assert_eq!(st.panes.layout().len(), 4);
+    let mut last = (200u16, 60u16);
+    for i in 0..400u16 {
+        let next = (1 + (i * 37) % 220, 1 + (i * 11) % 70);
+        *term.backend_mut() = ResizingBackend::new(last, next, (i % 3) as usize);
+        draw_frame(&mut term, &mut st).unwrap_or_else(|e| panic!("{last:?} -> {next:?}: {e}"));
+        let frame = term.get_frame().area();
+        let laid = st.panes.laid();
+        let inside = |x: u16, y: u16, w: u16, h: u16| {
+            w == 0 || h == 0 || (x + w <= frame.right() && y + h <= frame.bottom())
+        };
+        for (id, r) in &laid.solved.panes {
+            assert!(inside(r.x, r.y, r.w, r.h), "{id:?} {r:?} outside {frame:?}");
+        }
+        for d in &laid.solved.dividers {
+            assert!(inside(d.rect.x, d.rect.y, d.rect.w, d.rect.h), "{d:?} outside {frame:?}");
+        }
+        if let Some(band) = laid.band {
+            assert!(inside(band.x, band.y, band.width, band.height), "{band:?} outside {frame:?}");
+        }
+        assert_eq!(st.panes.layout().len(), 4, "a resize never changes the layout");
+        last = next;
+    }
+}

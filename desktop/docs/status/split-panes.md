@@ -529,3 +529,141 @@ it yet: the pane hosts (`sp-tui-split`, `sp-desktop-panes`) do.
   this branch. Neither `Cargo.lock` moved. One root run timed out
   `diff_fixture::the_large_diff_opens_in_under_a_second` at a load average
   near 440; it passes alone.
+
+## sp-tui-split: splits in the TUI
+
+Plan sections 3.2, 4, 5 and 9 for the TUI. The area right of the sidebar is
+a `shelbi_app::panes::Layout`: the main pane shows what the TUI always showed
+there, and each other pane runs its own `<project>/pane/<id>` session. A
+split opens the palette on the load menu, and the pick starts the pane's
+session in the focused pane's directory.
+
+### What landed
+
+- **Keys** (`shelbi-state/src/keymap`): `Action::Pane(PaneAction)` with the
+  19 actions and the 3.2 TUI defaults (Alt+\ / Alt+-, Alt+w, Alt+h/j/k/l,
+  Alt+o / Alt+Shift+O, Alt+Shift+arrows, Alt+Shift+H/J/K/L, Alt+m, Alt+=), a
+  `pane` mode and a **Panes** context, so Settings ▸ Keybindings, `shelbi
+  config list-actions` and `dump-keybindings` list them and `keys.yaml`
+  rebinds them. The loader reports a view's binding on a pane chord (and a
+  pane binding on a global chord) as dead, since the pane keys are consulted
+  first.
+- **Pane host** (`shelbi-tui/src/shell/panes.rs`): `PaneHost` in
+  `ShellState` holds the layout, one `SessionManager` per session pane
+  (without the main view's supervision), the size last reported to each, the
+  last frame's `PaneLayout`, `ShownSessions`, the load menu's facts (read off
+  the UI thread once, on the first split) and the mouse capture. Its
+  sessions come from a `PaneEnv`: `LivePaneEnv` resolves the launch
+  (`panes::launch::resolve`, `write_files`) on the connect worker and
+  attaches or spawns with `PaneConnector`; tests use a fake that runs chosen
+  programs in real session hosts.
+- **One layout pass** (`ShellLayout::with_panes`): the frame's pane rects,
+  dividers and band come from the same size as the sidebar and main rects,
+  laid out again inside `term.draw` when the frame's size differs (the
+  16e5f102 rule). `ShellLayout::apply` reports each pane's size to its
+  session; the main pane's managers hear only while it shows.
+- **Drawing**: dividers with junction glyphs (`├┤┬┴┼`), the focused pane's
+  edges in `divider_active` while the split area has the keyboard, an
+  unfocused pane's edges flashing yellow on a bell, the `Choosing`
+  placeholder, "Starting …", the ended card (what ran, how it ended, its
+  last lines, `[ Relaunch ]  [ Close Pane ]`), "Can't start …", a pane's own
+  search prompt on its bottom row, and a band on the split area's last row
+  while zoomed (`[Z 3]`) or squeezed (`[squeezed 4] Window too small for 4
+  panes`). The status line gains ` · N panes` while split, and an overlay
+  dims the whole split area.
+- **Input**: pane keys work from anywhere outside Settings. A focused session
+  pane takes the keys the main session did (copy, scrollback, `/` search,
+  `n`/`N`, Shift+PageUp, everything else encoded to the program), pastes and
+  focus events. Focus moves send focus-out and focus-in and `claim_size` to
+  the pane that gains it. Mouse: a press on a divider drags it, a
+  double-click equalizes that split, a press in an unfocused pane focuses it
+  without reaching the program, a selection stays in its pane (clamped at
+  its edges), and the wheel scrolls the pane under the pointer. A click on
+  a card's buttons relaunches or closes; a click or Return on a `Choosing`
+  pane reopens its menu.
+- **Exits**: a shell or editor that exits with status 0 after 2s closes its
+  pane (row 1); any other exit, or any exit within 2s, keeps the ended card
+  (rows 2 and 3), and Return or the button relaunches under the same name.
+- **Close**: Alt+w on the main pane is refused with `CloseRefused::Main`'s
+  text (row 27). An editor, runner or agent, or a shell on the alternate
+  screen, asks first: the status line says what runs, and a second Alt+w
+  within 3s closes (row 26). Closing ends the session (SIGHUP) off the UI
+  thread.
+- **Projects**: switching project keeps the old project's layout in memory
+  and detaches its panes (their sessions keep running); switching back
+  reattaches each by name.
+- **Output pump**: each pane applies at most 256 events a tick, and all of
+  them share a 12ms budget, starting from a different pane each tick (row
+  32). The main session's pump is unchanged.
+- **Overlay**: `OverlayEvent::LoadPane(LaunchKind)` replaces the
+  `sp-palette-menus` stopgap that mapped a pick to Close. Closing the menu
+  any other way leaves the pane `Choosing`.
+
+### Decisions
+
+- **"A shell with a foreground job" is a shell on the alternate screen.**
+  The session protocol can't name a pane's foreground process yet, so row 26
+  asks first for a shell running a full-screen program (vim, less, top) and
+  closes a shell at its prompt at once. A shell running a plain foreground
+  job (a build) closes without asking. A session capability for the
+  foreground process group would close that gap.
+- **Ctrl+H from a session pane focuses the sidebar and keeps the pane's
+  focus in the layout**, so Ctrl+L returns to the same pane. From a pane
+  while a review or workspace is open, Ctrl+H first moves the layout focus
+  to the main pane, whose panel is the left column.
+- **A focusing click in the main pane reaches the main view, except over a
+  session terminal**, where (as in a session pane) it only focuses.
+- **The main pane's split directory** is the open workspace's or review's
+  worktree, else the project's checkout from the load menu's facts, else the
+  TUI's working directory. A session pane's is its live cwd, else its spawn
+  directory.
+- **While the main pane is hidden** (zoomed away or squeezed), its view still
+  renders into the whole split area and the shown pane draws over it, so no
+  view ever gets a zero-size rect; its sessions keep their last size.
+- **Persistence is `sp-tui-restore`'s.** Quitting the TUI detaches the
+  panes, whose sessions keep running; until that task lands nothing
+  reattaches them after a restart.
+- **Kanban's old `alt-h` override test** now uses `alt-y`: Alt+h is Focus
+  Pane Left, and the loader rightly reports a board binding on it as dead.
+
+### Verified
+
+- TUI (`shell/tests/panes.rs`, real session hosts under a throwaway
+  `SHELBI_HOME`): the round trip by keys and by mouse;
+  `one_pane_draws_exactly_as_before` (every cell's symbol and style against
+  `tests/snapshots/one_pane.txt`, cut from the commit before this branch);
+  rows 1 `exiting_a_shell_closes_its_pane`, 2
+  `a_failed_pane_keeps_its_last_lines_and_offers_relaunch`, 3
+  `an_agent_that_exits_at_once_keeps_its_pane_with_the_reason`, 19/20
+  `a_pane_left_choosing_offers_its_menu_again`, 21
+  `splitting_past_the_minimum_size_is_refused` and
+  `the_seventeenth_pane_is_refused`, 22
+  `a_window_too_small_for_its_layout_shows_the_focused_pane_only`, 25
+  `a_session_is_shown_in_one_pane_at_most`, 26
+  `closing_a_busy_pane_asks_first`, 27 `the_main_pane_is_never_closed`, 32
+  `sixteen_busy_panes_keep_the_ui_responsive`; plus
+  `selection_never_leaves_its_pane`, `search_runs_in_the_focused_pane` and
+  `a_paste_reaches_the_focused_pane`. Row 23:
+  `resizing_every_frame_with_four_panes_never_panics` in `tests/resize.rs`.
+- Keymap: `a_view_binding_on_a_pane_chord_is_reported_dead`,
+  `the_pane_defaults_are_the_plans_alt_chords`; `shelbi-app`'s keybindings
+  page test lists the Panes group.
+- Captures in `~/.shelbi/projects/shelbi/scratch/split-panes/sp-tui-split/`:
+  `before-one-pane.txt` (the commit before), and `after-*.{txt,ansi}` (one
+  pane, the load menu, a `Choosing` pane, three panes with an ended card,
+  zoomed, squeezed) from the ignored `capture_panes` test.
+- Root `cargo clippy --workspace --all-targets -- -D warnings` and `cargo
+  check --workspace --locked` (the root `Cargo.lock` didn't move). `cargo
+  test` for `shelbi-tui` (1344), `shelbi-state`, `shelbi-app` and the CLI's
+  config tests. `desktop/` `cargo build`, `cargo clippy --all-targets -- -D
+  warnings` and `cargo test` (1689 pass): the desktop's Keybindings page
+  lists the new Panes context like every other.
+- `scripts/ci/check-test-home.sh`: the run left the throwaway `.shelbi` alone.
+  The new dead-chord warning caught two fixtures binding a pane chord
+  (`remote_source.rs`'s `kanban.nav_up: alt-k` and kanban's `alt-h`
+  override), both moved to `alt-y`. Four failures predate this branch or
+  come from the machine:
+  - `project_paths::scan` flags `shelbi-cli/tests/relay_panes.rs` (from
+    `sp-relay-panes`).
+  - `daemon_root_isolation`'s signal sender resolves as `/bin/bash`.
+  - Two `shelbi-docs` trash tests: Finder timed out answering an AppleEvent.

@@ -922,10 +922,10 @@ mod tests {
     }
 
     #[test]
-    fn project_override_move_card_left_to_alt_h() {
+    fn project_override_move_card_left_to_an_alt_chord() {
         // Acceptance criterion: a project override of move_card_left
-        // to `alt-h` makes Alt+H fire MoveCardLeft and bare `H` no
-        // longer.
+        // to an Alt chord (`alt-y`; `alt-h` is Focus Pane Left now) makes
+        // Alt+Y fire MoveCardLeft and bare `H` no longer.
         let _g = ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let home = std::env::temp_dir().join(format!(
             "shelbi-kanban-handler-override-{}-{}",
@@ -940,7 +940,7 @@ mod tests {
 
         std::fs::write(
             home.join("keys.yaml"),
-            "defaults:\n  kanban:\n    move_card_left: alt-h\n",
+            "defaults:\n  kanban:\n    move_card_left: alt-y\n",
         )
         .unwrap();
 
@@ -949,7 +949,7 @@ mod tests {
 
         assert_eq!(
             km.kanban
-                .dispatch(crate::keymap::chord_from_event(key_with(KeyCode::Char('h'), KeyModifiers::ALT)).unwrap()),
+                .dispatch(crate::keymap::chord_from_event(key_with(KeyCode::Char('y'), KeyModifiers::ALT)).unwrap()),
             Some(KanbanAction::MoveCardLeft)
         );
         // Bare `H` is no longer the binding.

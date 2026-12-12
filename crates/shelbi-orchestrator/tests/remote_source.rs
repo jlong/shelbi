@@ -53,7 +53,7 @@ fn fixture() -> Home {
     .unwrap();
     std::fs::write(
         home.root.join("keys.yaml"),
-        format!("defaults:\n  global:\n    zen_toggle: alt-z\nprojects:\n  {PROJECT}:\n    kanban:\n      nav_up: [alt-k]\n"),
+        format!("defaults:\n  global:\n    zen_toggle: alt-z\nprojects:\n  {PROJECT}:\n    kanban:\n      nav_up: [alt-y]\n"),
     )
     .unwrap();
     std::fs::write(
