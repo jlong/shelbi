@@ -127,8 +127,8 @@ fn the_launch_window_adds_a_remote_project_to_the_frontmost_window(cx: &mut Test
 fn local_and_remote_tabs_switch_by_click_and_command_n_each_on_its_own_machine(cx: &mut TestAppContext) {
     let (_f, far, a) = mixed(cx, "mix-switch");
     update(cx, a, |w, _, cx| {
-        w.hosts.get_mut(HOST).unwrap().bar = Some(RemoteBar::Stopped("Shelbi isn't running on devbox.".into()));
-        cx.notify();
+        // The bar is the host's, in the app's machine registry.
+        w.set_remote_bar(Some(RemoteError::DaemonStopped { host: HOST.into() }), cx);
     });
 
     // ⌘1: the local tab, read here. The host stays open behind it, its
@@ -136,7 +136,7 @@ fn local_and_remote_tabs_switch_by_click_and_command_n_each_on_its_own_machine(c
     update(cx, a, |w, window, cx| w.select_tab(1, window, cx));
     assert_eq!(perform_taken(cx, a), [HostCall::SwitchProject("alpha".into())]);
     let (key, remote, title, bar) =
-        read(cx, a, |w, _| (w.project_handle.key().clone(), w.is_remote(), w.window_title(), w.remote_bar()));
+        read(cx, a, |w, cx| (w.project_handle.key().clone(), w.is_remote(), w.window_title(), w.remote_bar(cx)));
     assert_eq!(key, ProjectKey::local("alpha"));
     assert!(!remote);
     assert_eq!(title, "Alpha", "the title follows the tab");
@@ -155,7 +155,7 @@ fn local_and_remote_tabs_switch_by_click_and_command_n_each_on_its_own_machine(c
     assert_eq!(perform_taken(cx, a), [HostCall::SwitchProject(FAR.into())]);
     assert!(read(cx, a, |w, _| w.shows_key(&far_key()) && w.is_remote()));
     assert_eq!(read(cx, a, |w, _| w.window_title()), format!("{USER}@{HOST} · {PROJECT}"));
-    assert!(read(cx, a, |w, _| w.remote_bar()).is_some());
+    assert!(read(cx, a, |w, cx| w.remote_bar(cx)).is_some());
 
     // The host changes: only its tab shows Reopen; the local one goes on.
     update(cx, a, |w, _, cx| w.host_changed(HOST, "Shelbi on devbox changed.".into(), cx));
@@ -171,7 +171,7 @@ fn local_and_remote_tabs_switch_by_click_and_command_n_each_on_its_own_machine(c
     // Back where alpha was left (a test window opens on Machines), its
     // shell up.
     assert_eq!(read(cx, a, |w, _| w.client.view().clone()), View::Machines);
-    assert!(read(cx, a, |w, _| w.machines.is_some() && !w.is_remote() && w.remote_changed().is_none()));
+    assert!(read(cx, a, |w, cx| w.machines.is_some() && !w.is_remote() && w.remote_changed(cx).is_none()));
 }
 
 #[gpui::test]

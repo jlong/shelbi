@@ -491,7 +491,7 @@ fn open_in_terminal_view_opens_the_far_tui_beside_the_native_window(cx: &mut Tes
     let opened = TERMINAL_OPENED.with(|o| o.borrow().clone());
     assert_eq!(opened, vec![far.session()], "the far TUI opens for this window's project");
     // The native window stays, as it was.
-    assert!(read(cx, handle, |w, _| w.remote_changed().is_none() && w.is_remote()));
+    assert!(read(cx, handle, |w, cx| w.remote_changed(cx).is_none() && w.is_remote()));
     assert_eq!(cx.update(|cx| shelbi_windows(cx)).len(), 1);
 }
 
@@ -520,9 +520,9 @@ fn a_host_that_changed_closes_the_panes_and_reopen_decides_again(cx: &mut TestAp
     // stays), and its panes and views close.
     update(cx, handle, |w, _, cx| w.host_changed(HOST, message.clone(), cx));
     draw(cx, handle);
-    let (changed, open) = read(cx, handle, |w, _| {
+    let (changed, open) = read(cx, handle, |w, cx| {
         (
-            w.remote_changed(),
+            w.remote_changed(cx),
             w.chat.is_some() || w.issues.is_some() || w.workspace.is_some() || w.review.is_some(),
         )
     });
@@ -546,7 +546,7 @@ fn a_host_that_changed_closes_the_panes_and_reopen_decides_again(cx: &mut TestAp
     far.remote.set_far_version(HOST, &current, Some(shelbi_app::launch::NativeCapability::current()));
     update(cx, handle, |w, window, cx| w.retry_pending(window, cx));
     let key = ProjectKey::remote(HOST, PROJECT);
-    assert!(read(cx, handle, |w, _| w.shows_key(&key) && w.is_remote() && w.remote_changed().is_none()));
+    assert!(read(cx, handle, |w, cx| w.shows_key(&key) && w.is_remote() && w.remote_changed(cx).is_none()));
 }
 
 #[gpui::test]
@@ -581,11 +581,10 @@ fn a_refused_sign_in_stops_asking_and_the_bar_signs_in_again(cx: &mut TestAppCon
 
     // The window shows it with Sign In, in plain words.
     update(cx, handle, |w, _, cx| {
-        w.set_remote_bar(Some(RemoteBar::of(&refused)));
-        cx.notify();
+        w.set_remote_bar(Some(refused.clone()), cx);
     });
     draw(cx, handle);
-    let bar = read(cx, handle, |w, _| w.remote_bar()).expect("the bar");
+    let bar = read(cx, handle, |w, cx| w.remote_bar(cx)).expect("the bar");
     assert_eq!(bar.label(), shelbi_app::launch::remote::SIGN_IN_LABEL);
     assert!(bar.line().contains(&format!("ssh-copy-id {HOST}")), "{}", bar.line());
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
@@ -594,7 +593,7 @@ fn a_refused_sign_in_stops_asking_and_the_bar_signs_in_again(cx: &mut TestAppCon
 
     // Sign In: the link comes up, and the bar goes.
     update(cx, handle, |w, _, cx| w.remote_bar_action(cx));
-    settle(cx, "the bar to clear", |cx| read(cx, handle, |w, _| w.remote_bar().is_none()));
+    settle(cx, "the bar to clear", |cx| read(cx, handle, |w, cx| w.remote_bar(cx).is_none()));
 }
 
 #[test]

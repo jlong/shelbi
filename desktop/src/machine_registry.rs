@@ -1,0 +1,882 @@
+//! The app's one registry of remote machines (`ms-registry`, plan
+//! `Plans/desktop-machine-switcher.md` section 2.2): what every window knows
+//! about a host it has tabs on, kept once for the whole app.
+//!
+//! Per host it owns:
+//!
+//! - **the hold**: the host's session, listing and the strong
+//!   `Arc<HostLink>` ([`RemoteWindow`]) from the first successful connect
+//!   until the user disconnects (or quits), so a window letting its last tab
+//!   on the host go doesn't end the connection. Windows clone the
+//!   [`RemoteWindow`] (the same link) for their tabs.
+//! - **its state** ([`MachineLife`], toolkit-free in
+//!   `shelbi_app::launch::machines`): connecting, connected, reconnecting
+//!   within the grace, or the error that's red. The window's remote bar
+//!   (Start Shelbi, Sign In) and the changed-host screen (Reopen) are read
+//!   from it ([`MachineRegistry::bar`], [`MachineRegistry::changed`]), so
+//!   every window on the host shows the same thing at the same time.
+//! - **one single-flight connect** ([`MachineRegistry::connect`]): a second
+//!   ask while one is in flight joins it, and every asker gets its result.
+//!   A successful one is remembered as a recent machine.
+//! - **one watch**: every [`REMOTE_WATCH`] the link is checked off the UI
+//!   thread, and a link found down is brought back after the host checks out
+//!   (never starting its daemon). A stopped far daemon (found by the check or
+//!   by a pane's reconnect) and a refused sign-in wait for their button;
+//!   a host that changed waits for Reopen; a dropped link is retried, backing
+//!   off, yellow for the grace and then red.
+//! - **the wake probe**: the watch notices a wall-clock jump (a wake from
+//!   sleep, on every platform) and macOS's `didWake` notice
+//!   ([`crate::platform::wake`]); either probes every held link at once.
+//!
+//! Windows observe the registry (to redraw) and subscribe to its
+//! [`MachineEvent`]s (a link back up refreshes the shown tab; a released
+//! machine's tabs let their link go).
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
+
+use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, SharedString, Task};
+use shelbi_app::launch::link::sign_in_refused;
+use shelbi_app::launch::machines::{
+    Attempt, Clock, Dot, MachineError, MachineId, MachineLife, MachineStatus, SystemClock, WakeWatch,
+};
+use shelbi_app::launch::remote::{RemoteError, RemoteSession};
+use shelbi_app::session::remote::RemoteSessionConnector;
+
+use crate::app::RemoteWindow;
+use crate::views::remote_session::Reached;
+
+/// How often the watch looks at a held machine's link.
+pub const REMOTE_WATCH: Duration = Duration::from_secs(3);
+
+/// The bar a window shows above its shell when the selected tab's host is
+/// waiting on the user, with the one thing they can do about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteBar {
+    /// The far daemon isn't running: Start Shelbi.
+    Stopped(SharedString),
+    /// The user refused a sign-in on reconnect, and the link won't ask again
+    /// unprompted: Sign In.
+    SignIn(SharedString),
+}
+
+impl RemoteBar {
+    /// The bar for `error`, one of [`RemoteWindow::refusal`]'s.
+    pub fn of(error: &RemoteError) -> RemoteBar {
+        if sign_in_refused(error) {
+            RemoteBar::SignIn(shelbi_app::remote_window::sign_in_notice(error).into())
+        } else {
+            RemoteBar::Stopped(error.to_string().into())
+        }
+    }
+
+    pub fn id(&self) -> &'static str {
+        match self {
+            RemoteBar::Stopped(_) => "remote-stopped",
+            RemoteBar::SignIn(_) => "remote-sign-in",
+        }
+    }
+
+    pub fn line(&self) -> SharedString {
+        match self {
+            RemoteBar::Stopped(line) | RemoteBar::SignIn(line) => line.clone(),
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            RemoteBar::Stopped(_) => shelbi_app::launch::remote::START_DAEMON_LABEL,
+            RemoteBar::SignIn(_) => shelbi_app::launch::remote::SIGN_IN_LABEL,
+        }
+    }
+}
+
+/// What the registry tells the windows, beyond a redraw.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachineEvent {
+    /// The host's link was down and is up again: a window showing one of its
+    /// projects reads it again (its reads and change stream came back).
+    Reconnected(String),
+    /// The host was let go (Disconnect, or a connect that never got through
+    /// and that no window is on any more): windows drop their hold on its
+    /// link, and a tab showing it goes back to its opening screen.
+    Released(String),
+}
+
+/// Who asked for a connect, told its result once it lands: `None` when the
+/// machine was let go meanwhile (the result holds nothing).
+pub type Waiter = Box<dyn FnOnce(Option<Reached>, &mut App)>;
+
+/// What the one flight in the air for a machine is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flight {
+    /// A connect (the listing decides, then the link opens): its askers wait.
+    Connect(Attempt),
+    /// The watch's (or a wake's) check of a held link.
+    Probe(Attempt),
+}
+
+/// One remote machine.
+struct Machine {
+    life: MachineLife,
+    /// The hold: session, listing, the strong link, the connector. Set by the
+    /// first connect that gets through (or a window adopting a host it got
+    /// otherwise); dropped by a release.
+    remote: Option<RemoteWindow>,
+    /// The panes' connectors on this host, which remember a reconnect the
+    /// far side refused (its daemon stopped): the watch reads them.
+    panes: Vec<Weak<RemoteSessionConnector>>,
+    /// The connect or probe in the air, if any (one at a time).
+    flight: Option<Flight>,
+    /// Askers waiting on the connect in flight (or queued behind a probe).
+    waiters: Vec<Waiter>,
+    /// A connect asked for while a probe was in the air: it starts when the
+    /// probe lands.
+    connect_next: Option<RemoteSession>,
+    /// A far action (Start Shelbi, Sign In) brought the link up while a probe
+    /// was in the air: probe again once it lands, so its older answer
+    /// doesn't stand.
+    recheck: bool,
+    /// The watch doesn't probe before this (a dropped link's back-off).
+    next_probe: Option<Instant>,
+    /// The one watch of this machine's link ([`MachineRegistry::watch_step`]).
+    watch: Option<Task<()>>,
+}
+
+impl Machine {
+    fn new(now: Instant) -> Machine {
+        Machine {
+            life: MachineLife::new(now),
+            remote: None,
+            panes: Vec::new(),
+            flight: None,
+            waiters: Vec::new(),
+            connect_next: None,
+            recheck: false,
+            next_probe: None,
+            watch: None,
+        }
+    }
+
+    /// Why a pane's last reconnect was refused, when it's one the window
+    /// answers (the far daemon stopped, a refused sign-in, a changed host).
+    fn pane_refusal(&mut self) -> Option<RemoteError> {
+        self.panes.retain(|pane| pane.strong_count() > 0);
+        self.panes
+            .iter()
+            .filter_map(Weak::upgrade)
+            .find_map(|pane| RemoteWindow::refusal(pane.refusal()?))
+    }
+
+    /// Whether the watch checks the link now (its back-off aside).
+    fn watched(&self) -> bool {
+        match self.life.status() {
+            MachineStatus::Connected | MachineStatus::Reconnecting => true,
+            MachineStatus::Recent | MachineStatus::Connecting => false,
+            MachineStatus::Error(error) => match error {
+                // Reopen decides again: nothing more is sent to it.
+                MachineError::Changed { .. } => false,
+                // As before the registry: checked every few seconds, which
+                // never starts the daemon or asks for a sign-in, so the bar
+                // goes when it's fixed elsewhere.
+                MachineError::DaemonStopped | MachineError::SignIn { asked: true } => true,
+                _ => self.life.retries_on_its_own(),
+            },
+        }
+    }
+}
+
+/// The app's machines (see the module docs). One per app, a global
+/// ([`registry`]).
+pub struct MachineRegistry {
+    clock: Arc<dyn Clock>,
+    wake: WakeWatch,
+    machines: BTreeMap<String, Machine>,
+    /// Whether held machines are watched: the live app's are; a test's only
+    /// when it asks ([`Self::set_watching`]).
+    watching: bool,
+    /// How many probes each host's watch started (the one-watch pin).
+    #[cfg(test)]
+    probes: BTreeMap<String, usize>,
+    /// How many connects each host flew (the single-flight pin).
+    #[cfg(test)]
+    connects: BTreeMap<String, usize>,
+}
+
+impl EventEmitter<MachineEvent> for MachineRegistry {}
+
+/// The registry's global handle.
+#[derive(Clone)]
+pub struct Machines(pub Entity<MachineRegistry>);
+
+impl Global for Machines {}
+
+/// The app's registry, made on first use: a live app's watches its machines
+/// (`main` installs it first); a test's doesn't unless the test asks.
+pub fn registry(cx: &mut App) -> Entity<MachineRegistry> {
+    if let Some(machines) = cx.try_global::<Machines>() {
+        return machines.0.clone();
+    }
+    let entity = cx.new(|_| MachineRegistry::new(Arc::new(SystemClock), !cfg!(test)));
+    cx.set_global(Machines(entity.clone()));
+    entity
+}
+
+/// The app's registry, when there is one (a read with no way to make one).
+#[cfg_attr(not(test), allow(dead_code))] // Read by the switcher (`ms-switcher-ui`).
+pub fn try_registry(cx: &App) -> Option<&MachineRegistry> {
+    Some(cx.try_global::<Machines>()?.0.read(cx))
+}
+
+/// Install the live registry and its wake hook (`main`).
+pub fn install(cx: &mut App) {
+    let registry = registry(cx);
+    crate::platform::wake::on_wake(cx, move |cx| {
+        registry.update(cx, |r, cx| r.woke(cx));
+    });
+}
+
+/// Let go of every machine that never connected and that no window has a tab
+/// on any more (a mistyped host, one that was off), so it doesn't stay held.
+/// Run after windows' tabs change (deferred, so no window is being updated).
+pub fn sweep(cx: &mut App) {
+    let Some(machines) = cx.try_global::<Machines>().map(|m| m.0.clone()) else {
+        return;
+    };
+    let in_use = crate::app::hosts_in_use(cx);
+    machines.update(cx, |r, cx| r.sweep(&in_use, cx));
+}
+
+impl MachineRegistry {
+    pub fn new(clock: Arc<dyn Clock>, watching: bool) -> MachineRegistry {
+        MachineRegistry {
+            clock,
+            wake: WakeWatch::new(),
+            machines: BTreeMap::new(),
+            watching,
+            #[cfg(test)]
+            probes: BTreeMap::new(),
+            #[cfg(test)]
+            connects: BTreeMap::new(),
+        }
+    }
+
+    /// Watch held machines from now on (a test's registry), or stop.
+    #[cfg(test)]
+    pub fn set_watching(&mut self, watching: bool, cx: &mut Context<Self>) {
+        self.watching = watching;
+        if !watching {
+            for machine in self.machines.values_mut() {
+                machine.watch = None;
+            }
+            return;
+        }
+        let held: Vec<String> = self
+            .machines
+            .iter()
+            .filter(|(_, m)| m.remote.is_some() && m.life.status().is_held())
+            .map(|(host, _)| host.clone())
+            .collect();
+        for host in held {
+            self.ensure_watch(&host, cx);
+        }
+    }
+
+    /// Read time from `clock` (a test's manual one).
+    #[cfg(test)]
+    pub fn set_clock(&mut self, clock: Arc<dyn Clock>) {
+        self.clock = clock;
+    }
+
+    // ----- reads -----
+
+    /// `host`'s status: [`MachineStatus::Recent`] for one the registry
+    /// doesn't hold.
+    #[cfg_attr(not(test), allow(dead_code))] // The switcher and machine screens' (`ms-switcher-ui`, `ms-machine-screens`).
+    pub fn status(&self, host: &str) -> MachineStatus {
+        self.machines
+            .get(host)
+            .map(|m| m.life.status().clone())
+            .unwrap_or(MachineStatus::Recent)
+    }
+
+    /// The dot `id` shows: this Mac's is always green.
+    #[cfg_attr(not(test), allow(dead_code))] // The switcher and machine screens' (`ms-switcher-ui`, `ms-machine-screens`).
+    pub fn dot(&self, id: &MachineId) -> Dot {
+        match id {
+            MachineId::Local => shelbi_app::launch::machines::LOCAL_DOT,
+            MachineId::Host(host) => self.status(host).dot(),
+        }
+    }
+
+    /// Whether `host` is held (anything but a recent machine).
+    #[cfg_attr(not(test), allow(dead_code))] // The switcher and machine screens' (`ms-switcher-ui`, `ms-machine-screens`).
+    pub fn is_held(&self, host: &str) -> bool {
+        self.status(host).is_held()
+    }
+
+    /// The hosts held, in order.
+    #[cfg_attr(not(test), allow(dead_code))] // The switcher and machine screens' (`ms-switcher-ui`, `ms-machine-screens`).
+    pub fn held(&self) -> Vec<String> {
+        self.machines
+            .iter()
+            .filter(|(_, m)| m.life.status().is_held())
+            .map(|(host, _)| host.clone())
+            .collect()
+    }
+
+    /// `host`'s connection, while held and connected once: what a window
+    /// opening a tab there adopts (the same link).
+    #[cfg_attr(not(test), allow(dead_code))] // The switcher and machine screens' (`ms-switcher-ui`, `ms-machine-screens`).
+    pub fn remote(&self, host: &str) -> Option<&RemoteWindow> {
+        self.machines.get(host)?.remote.as_ref()
+    }
+
+    /// The failure behind `host`'s error (ssh's reason), while it's red.
+    #[cfg_attr(not(test), allow(dead_code))] // The switcher and machine screens' (`ms-switcher-ui`, `ms-machine-screens`).
+    pub fn cause(&self, host: &str) -> Option<&RemoteError> {
+        self.machines.get(host)?.life.cause()
+    }
+
+    /// The bar `host`'s tabs show: its far daemon stopped (Start Shelbi), or
+    /// a sign-in the user refused (Sign In).
+    pub fn bar(&self, host: &str) -> Option<RemoteBar> {
+        let machine = self.machines.get(host)?;
+        match machine.life.status() {
+            MachineStatus::Error(MachineError::DaemonStopped) => Some(match machine.life.cause() {
+                Some(cause) => RemoteBar::of(cause),
+                None => RemoteBar::of(&RemoteError::DaemonStopped { host: host.to_string() }),
+            }),
+            MachineStatus::Error(MachineError::SignIn { asked: true }) => machine.life.cause().map(RemoteBar::of),
+            _ => None,
+        }
+    }
+
+    /// The line `host`'s tabs show in place of the shell when it no longer
+    /// opens natively (it changed while open): Reopen decides again.
+    pub fn changed(&self, host: &str) -> Option<SharedString> {
+        match self.machines.get(host)?.life.status() {
+            MachineStatus::Error(MachineError::Changed { notice }) => Some(notice.clone().into()),
+            _ => None,
+        }
+    }
+
+    /// Whether `host`'s link is watched (the one watch per machine).
+    #[cfg_attr(not(test), allow(dead_code))] // The switcher and machine screens' (`ms-switcher-ui`, `ms-machine-screens`).
+    pub fn is_watched(&self, host: &str) -> bool {
+        self.machines.get(host).is_some_and(|m| m.watch.is_some())
+    }
+
+    /// How many machines have a watch running.
+    #[cfg(test)]
+    pub fn watches(&self) -> usize {
+        self.machines.values().filter(|m| m.watch.is_some()).count()
+    }
+
+    /// How many probes `host`'s watch has started.
+    #[cfg(test)]
+    pub fn probes(&self, host: &str) -> usize {
+        self.probes.get(host).copied().unwrap_or(0)
+    }
+
+    /// How many connects `host` flew.
+    #[cfg(test)]
+    pub fn connects(&self, host: &str) -> usize {
+        self.connects.get(host).copied().unwrap_or(0)
+    }
+
+    // ----- connecting -----
+
+    /// Connect to `session`'s host (a pick on the New tab or the Connect
+    /// dialog, a restored or reopened tab): its listing decides, then its
+    /// link opens, off the UI thread ([`crate::views::remote_session::reach_with`],
+    /// over the app's [`crate::views::remote_session::HostLinks`]). One
+    /// connect per host at a time: an ask while one is in flight joins it,
+    /// and `done` gets its result either way. A connect that gets through
+    /// holds the machine, starts its watch and remembers it as a recent
+    /// machine; one that fails leaves it red with why.
+    pub fn connect(&mut self, session: RemoteSession, done: Waiter, cx: &mut Context<Self>) {
+        let now = self.clock.now();
+        let host = session.host.clone();
+        let machine = self.machines.entry(host.clone()).or_insert_with(|| Machine::new(now));
+        machine.waiters.push(done);
+        match machine.flight {
+            Some(Flight::Connect(_)) => {}
+            // It starts when the probe lands (the first ask's session).
+            Some(Flight::Probe(_)) => {
+                machine.connect_next.get_or_insert(session);
+            }
+            None => self.start_connect(session, cx),
+        }
+        cx.notify();
+    }
+
+    fn start_connect(&mut self, session: RemoteSession, cx: &mut Context<Self>) {
+        let now = self.clock.now();
+        let host = session.host.clone();
+        let Some(machine) = self.machines.get_mut(&host) else {
+            return;
+        };
+        let Some(attempt) = machine.life.begin_connect(now) else {
+            return;
+        };
+        machine.flight = Some(Flight::Connect(attempt));
+        #[cfg(test)]
+        {
+            *self.connects.entry(host.clone()).or_default() += 1;
+        }
+        let connector = crate::platform::launch::services(cx).remote;
+        let links = crate::views::remote_session::host_links(cx);
+        let reach = cx.background_executor().spawn({
+            let (session, connector) = (session.clone(), connector.clone());
+            async move { crate::views::remote_session::reach_with(&session, connector, &*links.0) }
+        });
+        cx.spawn(async move |this, cx| {
+            let reached = reach.await;
+            this.update(cx, |this, cx| this.connect_landed(session, connector, attempt, reached, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// A connect for `session` landed with `reached`.
+    fn connect_landed(
+        &mut self,
+        session: RemoteSession,
+        connector: Arc<dyn shelbi_app::launch::remote::RemoteConnector>,
+        attempt: Attempt,
+        reached: Reached,
+        cx: &mut Context<Self>,
+    ) {
+        let now = self.clock.now();
+        let host = session.host.clone();
+        let Some(machine) = self.machines.get_mut(&host) else {
+            return;
+        };
+        if machine.flight != Some(Flight::Connect(attempt)) {
+            return;
+        }
+        machine.flight = None;
+        let held = match &reached {
+            Reached::Native { listing, link } => {
+                let landed = machine.life.connected(attempt, now);
+                if landed {
+                    let session = RemoteWindow::session_from(session, listing);
+                    machine.remote = Some(RemoteWindow::new(session, listing.clone(), link.clone(), connector));
+                    machine.next_probe = None;
+                    remember(&host, cx);
+                }
+                landed
+            }
+            Reached::NotNative { notice } => {
+                let notice = notice.clone().unwrap_or_else(|| {
+                    format!(
+                        "Shelbi on {} doesn't open in the full window here.",
+                        shelbi_app::remote_window::bare_host(&host)
+                    )
+                });
+                machine.life.not_native(attempt, notice, now)
+            }
+            Reached::Failed { error, .. } => machine.life.failed(attempt, error, now),
+        };
+        tracing::info!(host, status = ?machine.life.status(), "a machine connect landed");
+        let waiters = std::mem::take(&mut machine.waiters);
+        let told = held.then_some(reached);
+        for waiter in waiters {
+            let told = told.clone();
+            cx.defer(move |cx| waiter(told, cx));
+        }
+        if machine.remote.is_some() {
+            self.ensure_watch(&host, cx);
+        } else {
+            // A first connect that failed: let go if no window is on it now.
+            cx.defer(sweep);
+        }
+        cx.notify();
+    }
+
+    /// A window took `remote` in without connecting through here (a tab
+    /// dragged in or torn off, a test's window): the registry holds it too,
+    /// so the host has its one watch. A host already held over the same link
+    /// keeps its state (its bar, a change) and takes the newer listing; one
+    /// over another link, or not held, starts over connected.
+    pub fn adopt(&mut self, remote: &RemoteWindow, cx: &mut Context<Self>) {
+        let now = self.clock.now();
+        let host = remote.host().to_string();
+        let machine = self.machines.entry(host.clone()).or_insert_with(|| Machine::new(now));
+        let same_link = machine
+            .remote
+            .as_ref()
+            .is_some_and(|held| Arc::ptr_eq(&held.link, &remote.link));
+        match &mut machine.remote {
+            Some(held) if same_link => {
+                held.listing = remote.listing.clone();
+                held.session.user = remote.session.user.clone();
+                held.session.project = remote.session.project.clone();
+            }
+            _ => machine.remote = Some(remote.bare()),
+        }
+        if !(same_link && machine.life.status().is_held()) && machine.flight.is_none() {
+            if let Some(attempt) = machine.life.begin_connect(now) {
+                machine.life.connected(attempt, now);
+                machine.next_probe = None;
+            }
+        }
+        if let Some(sessions) = remote.sessions() {
+            add_pane(machine, sessions);
+        }
+        self.ensure_watch(&host, cx);
+        cx.notify();
+    }
+
+    /// A window made a pane connector for one of `host`'s projects (it shows
+    /// that project now): the watch reads what its reconnects were refused.
+    pub fn add_panes(&mut self, host: &str, sessions: &Arc<RemoteSessionConnector>) {
+        if let Some(machine) = self.machines.get_mut(host) {
+            add_pane(machine, sessions);
+        }
+    }
+
+    // ----- the watch -----
+
+    fn ensure_watch(&mut self, host: &str, cx: &mut Context<Self>) {
+        if !self.watching {
+            return;
+        }
+        let Some(machine) = self.machines.get_mut(host) else {
+            return;
+        };
+        if machine.watch.is_some() || machine.remote.is_none() {
+            return;
+        }
+        let host = host.to_string();
+        machine.watch = Some(cx.spawn(async move |this, cx| loop {
+            let Ok(Some(wait)) = this.update(cx, |this, cx| this.watch_step(&host, cx)) else {
+                return;
+            };
+            cx.background_executor().timer(wait).await;
+        }));
+    }
+
+    /// One look at `host`'s link: notice a wake (every held link is probed
+    /// at once), let the grace run out, and probe when it's due. `None` ends
+    /// the watch (the machine was let go); else how long until the next look.
+    fn watch_step(&mut self, host: &str, cx: &mut Context<Self>) -> Option<Duration> {
+        let (now, wall) = (self.clock.now(), self.clock.wall());
+        if self.wake.tick(now, wall) {
+            tracing::info!("the clock jumped (a wake from sleep?): probing every held link");
+            self.woke(cx);
+        }
+        let machine = self.machines.get_mut(host)?;
+        if !machine.life.status().is_held() || machine.remote.is_none() {
+            machine.watch = None;
+            return None;
+        }
+        if machine.life.tick(now) {
+            tracing::info!(host, "a dropped link stayed down past the grace");
+            cx.notify();
+        }
+        let due = machine.next_probe.is_none_or(|at| now >= at);
+        if due && machine.watched() {
+            self.start_probe(host, cx);
+        }
+        Some(REMOTE_WATCH)
+    }
+
+    /// Check `host`'s held link off the UI thread, unless a connect or probe
+    /// is in the air: a link found down turns the machine yellow at once and
+    /// is brought back once the host checks out (never starting its daemon).
+    fn start_probe(&mut self, host: &str, cx: &mut Context<Self>) {
+        let now = self.clock.now();
+        let Some(machine) = self.machines.get_mut(host) else {
+            return;
+        };
+        if machine.flight.is_some() {
+            return;
+        }
+        let Some(remote) = machine.remote.clone() else {
+            return;
+        };
+        if !remote.link.is_up() && machine.life.lost(now) {
+            tracing::info!(host, "a held link dropped: reconnecting");
+            cx.notify();
+        }
+        let Some(attempt) = machine.life.begin_connect(now) else {
+            return;
+        };
+        machine.flight = Some(Flight::Probe(attempt));
+        #[cfg(test)]
+        {
+            *self.probes.entry(host.to_string()).or_default() += 1;
+        }
+        let probe = cx.background_executor().spawn(async move {
+            RemoteWindow::probe(&remote.link, remote.remote.as_ref(), &remote.session)
+        });
+        let host = host.to_string();
+        cx.spawn(async move |this, cx| {
+            let probed = probe.await;
+            this.update(cx, |this, cx| this.probed(&host, attempt, probed, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// A probe of `host` came back with `probed`: `Ok(true)` the link was
+    /// down and is up again, `Ok(false)` it was up (a pane may still have
+    /// found the far daemon stopped), `Err` why it couldn't come back.
+    fn probed(&mut self, host: &str, attempt: Attempt, probed: Result<bool, RemoteError>, cx: &mut Context<Self>) {
+        let now = self.clock.now();
+        let Some(machine) = self.machines.get_mut(host) else {
+            return;
+        };
+        if machine.flight != Some(Flight::Probe(attempt)) {
+            return;
+        }
+        machine.flight = None;
+        let before = machine.life.status().clone();
+        match probed {
+            Ok(reconnected) => {
+                let refused = if reconnected { None } else { machine.pane_refusal() };
+                match refused {
+                    Some(error) => machine.life.failed(attempt, &error, now),
+                    None => machine.life.connected(attempt, now),
+                };
+                if reconnected {
+                    tracing::info!(host, "a held link is back up");
+                    cx.emit(MachineEvent::Reconnected(host.to_string()));
+                }
+            }
+            Err(error) => {
+                machine.life.failed(attempt, &error, now);
+            }
+        }
+        machine.next_probe = machine
+            .life
+            .retries_on_its_own()
+            .then(|| now + machine.life.retry_delay());
+        if *machine.life.status() != before {
+            tracing::info!(host, status = ?machine.life.status(), "a held machine's status changed");
+        }
+        if let Some(session) = machine.connect_next.take() {
+            self.start_connect(session, cx);
+        } else if std::mem::take(&mut machine.recheck) {
+            self.start_probe(host, cx);
+        }
+        cx.notify();
+    }
+
+    /// The machine woke from sleep (a clock jump, or the OS said so): every
+    /// held link is probed now rather than at its next turn, and one that
+    /// was retrying gets a fresh grace.
+    pub fn woke(&mut self, cx: &mut Context<Self>) {
+        let now = self.clock.now();
+        let due: Vec<String> = self
+            .machines
+            .iter_mut()
+            .filter(|(_, m)| m.remote.is_some() && m.flight.is_none())
+            .filter_map(|(host, m)| {
+                let probe = m.life.woke(now);
+                if probe {
+                    m.next_probe = None;
+                }
+                probe.then(|| host.clone())
+            })
+            .collect();
+        for host in due {
+            self.start_probe(&host, cx);
+        }
+        cx.notify();
+    }
+
+    /// Probe `host` now (Try Now), when it's held.
+    #[cfg_attr(not(test), allow(dead_code))] // The switcher and machine screens' (`ms-switcher-ui`, `ms-machine-screens`).
+    pub fn probe_now(&mut self, host: &str, cx: &mut Context<Self>) {
+        if let Some(machine) = self.machines.get_mut(host) {
+            machine.next_probe = None;
+        }
+        self.start_probe(host, cx);
+    }
+
+    // ----- the user's actions -----
+
+    /// Start Shelbi on `host` (only ever on the user's say-so: the bar's
+    /// button), then bring its link back up. `None` when it isn't held.
+    pub fn start_daemon(&mut self, host: &str, cx: &mut Context<Self>) -> Option<Task<Result<(), RemoteError>>> {
+        let remote = self.remote(host)?.clone();
+        let work = cx.background_executor().spawn(async move {
+            remote.remote.start_daemon(&remote.session.host)?;
+            remote
+                .link
+                .connect(&|| shelbi_app::remote_window::reconnect_check(remote.remote.as_ref(), &remote.session))
+                .map(|_| ())
+        });
+        Some(self.after_action(host, work, cx))
+    }
+
+    /// Sign In: the user wants `host` again after refusing a sign-in, so its
+    /// link may ask once more. `None` when it isn't held.
+    pub fn sign_in(&mut self, host: &str, cx: &mut Context<Self>) -> Option<Task<Result<(), RemoteError>>> {
+        let remote = self.remote(host)?.clone();
+        let work = cx.background_executor().spawn(async move {
+            remote.link.allow_sign_in();
+            remote
+                .link
+                .connect(&|| shelbi_app::remote_window::reconnect_check(remote.remote.as_ref(), &remote.session))
+                .map(|_| ())
+        });
+        Some(self.after_action(host, work, cx))
+    }
+
+    /// A far action on `host` that brings its link back up: its outcome sets
+    /// the machine's state (green, or what still stands in the way), and the
+    /// result is handed on (the window that asked says so).
+    fn after_action(
+        &mut self,
+        host: &str,
+        work: Task<Result<(), RemoteError>>,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), RemoteError>> {
+        let host = host.to_string();
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| this.action_landed(&host, &result, cx));
+            result
+        })
+    }
+
+    fn action_landed(&mut self, host: &str, result: &Result<(), RemoteError>, cx: &mut Context<Self>) {
+        let now = self.clock.now();
+        let Some(machine) = self.machines.get_mut(host) else {
+            return;
+        };
+        if !machine.life.status().is_held() {
+            return;
+        }
+        if machine.flight.is_some() {
+            // What's in the air started before the action: look again after.
+            machine.recheck = true;
+            if result.is_ok() {
+                cx.emit(MachineEvent::Reconnected(host.to_string()));
+            }
+            return;
+        }
+        let Some(attempt) = machine.life.begin_connect(now) else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                machine.life.connected(attempt, now);
+                machine.next_probe = None;
+                cx.emit(MachineEvent::Reconnected(host.to_string()));
+            }
+            Err(error) => {
+                machine.life.failed(attempt, error, now);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Disconnect: let `host` go. Its link is no longer held here (it ends
+    /// once no window's tab holds it either: every window drops its hold on
+    /// [`MachineEvent::Released`]), its watch stops, a connect in flight is
+    /// dropped when it lands, and it's a recent machine again (hollow). Far
+    /// agents and sessions keep running.
+    #[cfg_attr(not(test), allow(dead_code))] // The switcher and machine screens' (`ms-switcher-ui`, `ms-machine-screens`).
+    pub fn disconnect(&mut self, host: &str, cx: &mut Context<Self>) {
+        self.release(host, cx);
+    }
+
+    fn release(&mut self, host: &str, cx: &mut Context<Self>) {
+        let now = self.clock.now();
+        let Some(machine) = self.machines.get_mut(host) else {
+            return;
+        };
+        tracing::info!(host, "a machine was let go");
+        machine.life.release(now);
+        machine.remote = None;
+        machine.panes.clear();
+        machine.flight = None;
+        machine.connect_next = None;
+        machine.recheck = false;
+        machine.next_probe = None;
+        machine.watch = None;
+        for waiter in std::mem::take(&mut machine.waiters) {
+            cx.defer(move |cx| waiter(None, cx));
+        }
+        cx.emit(MachineEvent::Released(host.to_string()));
+        cx.notify();
+    }
+
+    /// Let go of each held machine that never connected in this hold and
+    /// whose host isn't `in_use` by any window (its tabs all went). One whose
+    /// first connect is still in the air is left to land: it turns green if
+    /// it gets through, and is let go then if it doesn't
+    /// ([`Self::connect_landed`] sweeps again).
+    fn sweep(&mut self, in_use: &std::collections::BTreeSet<String>, cx: &mut Context<Self>) {
+        let unused: Vec<String> = self
+            .machines
+            .iter()
+            .filter(|(host, m)| {
+                m.life.status().is_held()
+                    && !m.life.was_up()
+                    && m.remote.is_none()
+                    && m.flight.is_none()
+                    && !in_use.contains(*host)
+            })
+            .map(|(host, _)| host.clone())
+            .collect();
+        for host in unused {
+            self.release(&host, cx);
+        }
+    }
+
+    /// `host`'s link checked out now, as a probe would have found it (a
+    /// test's).
+    #[cfg(test)]
+    pub fn connected_now(&mut self, host: &str, cx: &mut Context<Self>) {
+        let now = self.clock.now();
+        let Some(machine) = self.machines.get_mut(host) else {
+            return;
+        };
+        if let Some(attempt) = machine.life.begin_connect(now) {
+            machine.life.connected(attempt, now);
+            cx.notify();
+        }
+    }
+
+    /// `host` failed with `error` now, as a probe would have found it (a
+    /// test's).
+    #[cfg(test)]
+    pub fn fail_now(&mut self, host: &str, error: RemoteError, cx: &mut Context<Self>) {
+        let now = self.clock.now();
+        let Some(machine) = self.machines.get_mut(host) else {
+            return;
+        };
+        let Some(attempt) = machine.life.begin_connect(now) else {
+            return;
+        };
+        machine.life.failed(attempt, &error, now);
+        cx.notify();
+    }
+}
+
+fn add_pane(machine: &mut Machine, sessions: &Arc<RemoteSessionConnector>) {
+    machine.panes.retain(|pane| pane.strong_count() > 0);
+    if !machine.panes.iter().any(|pane| pane.as_ptr() == Arc::as_ptr(sessions)) {
+        machine.panes.push(Arc::downgrade(sessions));
+    }
+}
+
+/// Remember `host` as a recent machine (off the UI thread: a file write),
+/// in the store the app's launch services name (a test's: none, or its own).
+fn remember(host: &str, cx: &mut App) {
+    let recents = crate::platform::launch::services(cx).recents;
+    let host = host.to_string();
+    cx.background_executor()
+        .spawn(async move {
+            if let Err(error) = recents.remember_machine(&host, chrono::Utc::now()) {
+                tracing::warn!(host, %error, "couldn't remember a recent machine");
+            }
+        })
+        .detach();
+}

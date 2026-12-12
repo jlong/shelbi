@@ -22,9 +22,9 @@ use gpui::{
     WindowHandle,
 };
 use shelbi_app::launch::link::HostLink;
-use shelbi_app::launch::remote::{RemoteConnector, RemoteSession};
+use shelbi_app::launch::remote::{RemoteConnector, RemoteError, RemoteSession};
 use shelbi_app::launch::RemoteListing;
-use shelbi_app::remote_window::{self, RemoteOpen};
+use shelbi_app::remote_window;
 use shelbi_app::launch::terminal::{self, TerminalConnector};
 use shelbi_app::session::{
     self as app_session, ConnectFailure, GridSize, NoopRelauncher, ReconnectPolicy, RetryPolicy,
@@ -102,42 +102,96 @@ pub fn open_remote_session_in(session: RemoteSession, into: Option<AnyWindowHand
         }
         return;
     }
+    // The app's one connect to the host (a second ask joins one in
+    // flight), which holds it once it gets through.
     let remote = crate::platform::launch::services(cx).remote;
-    let links = host_links(cx);
-    let decide = cx.background_executor().spawn({
-        let (session, remote) = (session.clone(), remote.clone());
-        async move { decide_with(&session, remote, &*links.0) }
+    let registry = crate::machine_registry::registry(cx);
+    registry.update(cx, |r, cx| {
+        r.connect(
+            session.clone(),
+            Box::new(move |reached, cx| match reached {
+                Some(reached) => open_decided(session, remote, reached.decided(), into, cx),
+                // Let go of meanwhile (Disconnect): nothing opens.
+                None => {
+                    if let Some(into) = into {
+                        crate::app::leave_new_tab(into, cx);
+                    }
+                }
+            }),
+            cx,
+        )
     });
-    cx.spawn(async move |cx| {
-        let decided = decide.await;
-        cx.update(|cx| open_decided(session, remote, decided, into, cx));
-    })
-    .detach();
 }
 
 /// [`decide`] with the host's link from `link_for` (a test's in-process
 /// relay).
+#[cfg(test)]
 pub fn decide_with(
     session: &RemoteSession,
     remote: Arc<dyn RemoteConnector>,
     link_for: &dyn Fn(&str) -> Arc<HostLink>,
 ) -> Decided {
-    match remote_window::choose(&session.host, || remote.listing(&session.host)) {
-        RemoteOpen::Terminal { notice } => Decided::Terminal { notice },
-        RemoteOpen::Native(listing) => {
-            let link = link_for(&session.host);
-            // The user is opening this host, and its listing just came back:
-            // an earlier No to a sign-in no longer stands.
-            link.allow_sign_in();
-            match link.connect(&|| remote.connect(session)) {
-                Ok(_) => Decided::Native { listing, link },
-                Err(error) => {
-                    tracing::warn!(host = %session.host, %error, "the remote link didn't open");
-                    Decided::Terminal {
-                        notice: Some(remote_window::link_failed_notice(&session.host, &error)),
-                    }
-                }
+    reach_with(session, remote, link_for).decided()
+}
+
+/// Reach `session`'s host (blocking: `ssh`): its listing decides
+/// ([`remote_window::choose`]'s rule: this exact version, these protocols),
+/// then its link from `link_for` opens, checking the host first
+/// ([`RemoteConnector::connect`], which never starts its daemon). What
+/// failed, and how, is kept for the machine registry's state.
+pub fn reach_with(
+    session: &RemoteSession,
+    remote: Arc<dyn RemoteConnector>,
+    link_for: &dyn Fn(&str) -> Arc<HostLink>,
+) -> Reached {
+    let listing = match remote.listing(&session.host) {
+        Ok(listing) => listing,
+        Err(error) => {
+            tracing::info!(host = %session.host, %error, "no listing: the remote session opens in its terminal view");
+            return Reached::Failed { error, notice: None };
+        }
+    };
+    let decision = listing.window_decision();
+    if !decision.is_native() {
+        return Reached::NotNative {
+            notice: decision.notice(&session.host),
+        };
+    }
+    let link = link_for(&session.host);
+    // The user is opening this host, and its listing just came back: an
+    // earlier No to a sign-in no longer stands.
+    link.allow_sign_in();
+    match link.connect(&|| remote.connect(session)) {
+        Ok(_) => Reached::Native { listing, link },
+        Err(error) => {
+            tracing::warn!(host = %session.host, %error, "the remote link didn't open");
+            Reached::Failed {
+                notice: Some(remote_window::link_failed_notice(&session.host, &error)),
+                error,
             }
+        }
+    }
+}
+
+/// How reaching a host went ([`reach_with`]).
+#[derive(Clone)]
+pub enum Reached {
+    /// The same Shelbi, its link up.
+    Native { listing: RemoteListing, link: Arc<HostLink> },
+    /// Its listing read, but it can't have the full window here (another
+    /// version, other protocols): the line saying so.
+    NotNative { notice: Option<String> },
+    /// No listing (`notice` is `None`: the terminal view says what's wrong
+    /// on its own), or the link didn't open (the line saying why).
+    Failed { error: RemoteError, notice: Option<String> },
+}
+
+impl Reached {
+    /// Where the project opens: natively, or in the terminal window.
+    pub fn decided(self) -> Decided {
+        match self {
+            Reached::Native { listing, link } => Decided::Native { listing, link },
+            Reached::NotNative { notice } | Reached::Failed { notice, .. } => Decided::Terminal { notice },
         }
     }
 }

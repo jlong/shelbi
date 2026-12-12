@@ -33,6 +33,7 @@ mod feeds;
 mod keys;
 mod licenses;
 mod links;
+mod machine_registry;
 mod menus;
 mod notify;
 mod platform;
@@ -425,6 +426,9 @@ fn main() {
                 Some(control),
                 session,
             ));
+            // The app's one registry of remote machines: their links, their
+            // one watch each, and a probe of every held link on wake.
+            machine_registry::install(cx);
 
             // Once a day, off-thread: is there a newer release? Every
             // project window shows the notice when there is.
