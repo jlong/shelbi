@@ -1680,6 +1680,7 @@ mod tests {
             state,
             number,
             pr: None,
+            review_path: None,
         }
     }
 
@@ -2159,6 +2160,7 @@ mod render_tests {
             state: ReviewState::Serving,
             number: Some(401),
             pr: None,
+            review_path: None,
         }];
         model.zen_mode = ZenModeState::On;
         model.unread_errors = 2;

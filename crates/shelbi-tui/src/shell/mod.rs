@@ -10506,6 +10506,7 @@ mod tests {
                 state: shelbi_app::view::ReviewState::Serving,
                 number: None,
                 pr: None,
+                review_path: None,
             }];
         }
         st.apply_review_action(ReviewAction::Approve);
@@ -11860,6 +11861,7 @@ mod tests {
                 state: shelbi_app::view::ReviewState::Pending,
                 number: None,
                 pr: None,
+                review_path: None,
             }];
         }
         st.effect_tap = Some(Vec::new());

@@ -170,6 +170,7 @@ impl ReviewInterface {
         let description = task.as_ref().map(|t| t.body.clone()).unwrap_or_default();
         let mut panel = ReviewPanel::new(worktree, editor_name, has_review_url, title, description);
         panel.pr = task.as_ref().and_then(|t| shelbi_app::board::task_pr(&t.task));
+        panel.review_path = task.as_ref().and_then(|t| t.task.review_path());
         panel.set_branch(task.as_ref().and_then(|t| t.task.branch.as_deref()));
         let mut content = SessionManager::new(project, connector).with_relauncher(Arc::new(
             shelbi_app::session::ReviewRelauncher {
@@ -513,10 +514,21 @@ impl ReviewInterface {
         let branch = shelbi_app::task_rows::branch_label(row.map(|r| r.branch.as_str()))
             .or_else(|| self.task.as_ref().and_then(|t| shelbi_app::task_rows::branch_label(t.task.branch.as_deref())))
             .map(str::to_string);
-        if self.panel.server == server && self.panel.pr == pr && self.panel.branch == branch {
+        // The row's review path keeps the Open Browser label current (the
+        // click itself reads the URL fresh); the task's until there is a row.
+        let review_path = match row {
+            Some(r) => r.review_path.clone(),
+            None => self.panel.review_path.clone(),
+        };
+        if self.panel.server == server
+            && self.panel.pr == pr
+            && self.panel.branch == branch
+            && self.panel.review_path == review_path
+        {
             return false;
         }
         self.panel.server = server;
+        self.panel.review_path = review_path;
         self.panel.set_branch(branch.as_deref());
         // The description popover shows the same PR.
         if let Some(task) = self.task.as_mut() {
@@ -1461,6 +1473,35 @@ mod tests {
         it.panel.nav_up();
         it.panel.nav_down();
         assert_eq!(map_effect(it.panel.activate()), ReviewAction::OpenPr);
+    }
+
+    #[test]
+    fn the_browser_entry_follows_the_tasks_review_path() {
+        let mut task = sample_task();
+        task.task
+            .params
+            .insert(shelbi_core::ISSUE_REVIEW_PATH_KEY.into(), "about".into());
+        let mut it = ReviewInterface::new(
+            "proj",
+            Arc::new(NeverConnector),
+            "fix-login",
+            "review-1",
+            "/wt",
+            "Vim",
+            true,
+            Some(task),
+        );
+        // Read from the task at opening, tidied with its leading slash.
+        assert_eq!(it.panel.review_path.as_deref(), Some("/about"));
+        // The sidebar row is fresher: a path recorded later replaces it.
+        let row = shelbi_app::view::ReviewRow {
+            task_id: "fix-login".into(),
+            review_path: Some("/settings?tab=billing".into()),
+            ..Default::default()
+        };
+        assert!(it.set_server(Some(&row)));
+        assert_eq!(it.panel.review_path.as_deref(), Some("/settings?tab=billing"));
+        assert!(!it.set_server(Some(&row)), "nothing new the second time");
     }
 
     #[test]

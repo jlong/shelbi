@@ -159,6 +159,7 @@ impl ReviewOps for LiveOps {
                     editor_name: info.editor_name,
                     apps: info.apps,
                     review_url: info.review_url,
+                    review_path: info.review_path,
                     has_health_check: info.has_health_check,
                     remote_machine: info.remote_machine,
                     pr,
@@ -494,6 +495,7 @@ impl ReviewView {
             editor_name: String::new(),
             apps: Default::default(),
             review_url: None,
+            review_path: None,
             has_health_check: false,
             remote_machine: None,
             pr: None,
@@ -1557,7 +1559,7 @@ impl ReviewView {
                         ReviewSwitch::Editor => panel.active() == ActiveView::Editor,
                         ReviewSwitch::Browser => false,
                     };
-                    let label = switch_label(item, &model.editor_name);
+                    let label = switch_label(item, &model.editor_name, model.review_path.as_deref());
                     if item == ReviewSwitch::Browser && !serving {
                         views.push(self.render_waiting_browser(model, selected(row), theme).into_any_element());
                         continue;
@@ -1726,7 +1728,7 @@ impl ReviewView {
             .text_color(theme.muted)
             .child("loading…")
             .into_any_element();
-        task_panel::view_row(d, icons::GLOBE_ALT, switch_label(ReviewSwitch::Browser, ""), None, Some(waiting), false, theme)
+        task_panel::view_row(d, icons::GLOBE_ALT, switch_label(ReviewSwitch::Browser, "", model.review_path.as_deref()), None, Some(waiting), false, theme)
             .cursor_default()
     }
 }
@@ -1883,10 +1885,13 @@ fn switch_id_icon(item: ReviewSwitch) -> (&'static str, Icon) {
 
 /// A view switch entry's label: the shared one, except the browser reads
 /// "Web Browser" here (the component's; the TUI keeps "Open Browser").
-fn switch_label(item: ReviewSwitch, editor_name: &str) -> String {
-    match item {
-        ReviewSwitch::Browser => "Web Browser".to_string(),
-        other => other.label(editor_name),
+/// A view row's label; the browser's names the task's review entry point
+/// when it has one (`Web Browser · /about`).
+fn switch_label(item: ReviewSwitch, editor_name: &str, review_path: Option<&str>) -> String {
+    match (item, review_path) {
+        (ReviewSwitch::Browser, Some(path)) => shelbi_app::review::with_review_path("Web Browser", path),
+        (ReviewSwitch::Browser, None) => "Web Browser".to_string(),
+        (other, _) => other.label(editor_name),
     }
 }
 
@@ -2180,6 +2185,7 @@ pub(crate) mod tests {
             editor_name: "Vim".into(),
             apps: Default::default(),
             review_url: Some("http://localhost:4101".into()),
+            review_path: None,
             has_health_check: true,
             remote_machine: None,
             pr: None,
@@ -2197,6 +2203,7 @@ pub(crate) mod tests {
             state,
             number: None,
             pr: None,
+            review_path: None,
         }
     }
 
@@ -2260,6 +2267,17 @@ pub(crate) mod tests {
             ops,
             events,
         }
+    }
+
+    #[test]
+    fn the_web_browser_row_names_the_review_path() {
+        assert_eq!(switch_label(ReviewSwitch::Browser, "Vim", Some("/about")), "Web Browser · /about");
+        assert_eq!(switch_label(ReviewSwitch::Browser, "Vim", None), "Web Browser");
+        assert_eq!(switch_label(ReviewSwitch::Editor, "Vim", Some("/about")), "Edit in Vim");
+        // The model it reads opens the path on the server.
+        let info = ReviewInfo { review_path: Some("/about".into()), ..info() };
+        let model = ReviewPanelModel::build(&info, None);
+        assert_eq!(model.review_url.as_deref(), Some("http://localhost:4101/about"));
     }
 
     #[gpui::test]

@@ -1614,6 +1614,7 @@ fn review_info() -> ReviewInfo {
         editor_name: "Vi".into(),
         apps: Default::default(),
         review_url: Some("http://localhost:4101".into()),
+        review_path: None,
         has_health_check: true,
         remote_machine: None,
         // State=Review's PR row: `PR #1234` and a green dot.
@@ -1639,6 +1640,7 @@ fn review_row(id: &str, title: &str, branch: &str, state: ReviewState) -> Review
         // The mockups number every review #401.
         number: Some(401),
         pr: None,
+        review_path: None,
     }
 }
 

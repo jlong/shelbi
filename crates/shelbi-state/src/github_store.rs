@@ -6089,6 +6089,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn meta_block_carries_the_review_path() {
+        let body = "P\n\n<!-- shelbi:begin -->\n```yaml\nreview_path: /settings?tab=billing#plan\n```\n<!-- shelbi:end -->";
+        let (_prose, meta) = split_shelbi_meta(body);
+        let meta = meta.expect("a well-formed block parses");
+        assert_eq!(
+            meta.params
+                .get(shelbi_core::ISSUE_REVIEW_PATH_KEY)
+                .and_then(|v| v.as_str()),
+            Some("/settings?tab=billing#plan")
+        );
+    }
+
+    #[test]
     fn prose_quoting_the_markers_parses_the_real_trailing_block() {
         // The #1385 shape: a bullet quotes both markers in inline code, then the
         // real block Shelbi appends at the end carries `workflow` + `depends_on`.

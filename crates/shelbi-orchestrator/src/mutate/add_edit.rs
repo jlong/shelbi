@@ -70,6 +70,16 @@ pub(crate) fn add(
         None => format!("{}\n", spec.title),
     };
 
+    let mut params = std::collections::BTreeMap::new();
+    if let Some(raw) = spec.review_path.as_deref() {
+        if let Some(path) = checked_review_path(raw)? {
+            params.insert(
+                shelbi_core::ISSUE_REVIEW_PATH_KEY.to_string(),
+                yaml_serde::Value::String(path),
+            );
+        }
+    }
+
     let new = shelbi_state::NewIssue {
         id: id.clone(),
         title: spec.title.clone(),
@@ -82,7 +92,7 @@ pub(crate) fn add(
         zen: None,
         pr: None,
         launch: None,
-        params: std::collections::BTreeMap::new(),
+        params,
         priority: None,
         tracked,
     };
@@ -425,6 +435,22 @@ fn decode_frontmatter(
                 edit.updates.launch = Some(decode_field(key, value)?);
                 edit.fields.push("launch");
             }
+            shelbi_core::ISSUE_REVIEW_PATH_KEY => {
+                // The review entry point: a path on the review server, checked
+                // and tidied here so no client can store another origin.
+                let raw: Option<String> = decode_field(key, value)?;
+                let path = match raw.as_deref() {
+                    Some(raw) => checked_review_path(raw)?,
+                    None => None,
+                };
+                let value = path.map(yaml_serde::Value::String);
+                if tf.task.params.get(key) != value.as_ref() {
+                    edit.updates.params.insert(key.to_string(), value);
+                    if !edit.fields.contains(&"params") {
+                        edit.fields.push("params");
+                    }
+                }
+            }
             key if Issue::FIELD_KEYS.contains(&key) => {
                 return Err(MutateError::Backend(format!(
                     "`{key}` can't be changed by an edit"
@@ -442,6 +468,13 @@ fn decode_frontmatter(
         }
     }
     Ok(edit)
+}
+
+/// A review path as given, checked and tidied
+/// ([`shelbi_core::normalize_review_path`]); `None` when blank (clear it).
+fn checked_review_path(raw: &str) -> Result<Option<String>, MutateError> {
+    shelbi_core::normalize_review_path(raw)
+        .map_err(|e| MutateError::Backend(format!("invalid review path `{}`: {e}", raw.trim())))
 }
 
 /// Decode one [`EditSpec::frontmatter`] value into its field's type; `None`

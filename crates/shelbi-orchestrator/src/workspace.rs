@@ -2881,6 +2881,12 @@ pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
         &host,
         &workspace_review_loaded_marker(&machine, spec.workspace),
     );
+    // And a review-path marker the slot's last task left unread: it names a
+    // page of that task's change, not this one's.
+    let _ = clear_ready_marker(
+        &host,
+        &crate::review_path_marker::workspace_review_path_marker(&machine, spec.workspace),
+    );
 
     // 1. Make sure the worktree exists + is on the right branch, clean.
     //    Lock order is workspace -> Git worktrees/refs everywhere. Hold the

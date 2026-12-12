@@ -182,6 +182,7 @@ fn info() -> ReviewInfo {
         editor_name: "Vim".into(),
         apps: Default::default(),
         review_url: Some("http://localhost:4101".into()),
+        review_path: None,
         has_health_check: true,
         remote_machine: None,
         pr: None,
@@ -211,6 +212,7 @@ fn sidebar_model() -> SidebarModel {
         state: ReviewState::Serving,
         number: None,
         pr: None,
+        review_path: None,
     }];
     m.board_loading = false;
     m

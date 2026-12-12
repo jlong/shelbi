@@ -100,6 +100,7 @@ Pass `--status todo` to skip triage when you're already sure.
 | `--top` | flag | off | Land the new issue at the top of its status's queue instead of the end. |
 | `--local` | flag | off | With an issue tracker connected, keep this issue on Shelbi's board only, even when its workflow is tracked. Ignored when the project has no tracker. Can't be combined with `--tracked`. |
 | `--tracked` | flag | off | With an issue tracker connected, create this issue in the tracker (Linear or GitHub), even when its workflow keeps issues local. Ignored when the project has no tracker. Can't be combined with `--local`. |
+| `--review-path <PATH>` | string | — | The page the review browser opens on, such as `/about`. See [the review entry point](/docs/concepts/review-workspaces#the-review-entry-point). |
 
 With neither flag, the issue's workflow decides where it lives: a workflow
 with `tracked: false` keeps its issues on Shelbi's board, and any other
@@ -141,7 +142,9 @@ shelbi issue show <ID>
 Print an issue's frontmatter and body, plus the resolved status of each
 `depends_on` entry and, for an active issue with an [estimate](#estimate), the
 estimate and time elapsed. An issue that lives in the connected tracker also
-gets a line naming it there, such as `→ id: tpw  linear: ENG-482 <url>`. The
+gets a line naming it there, such as `→ id: tpw  linear: ENG-482 <url>`. An
+issue with a [review entry point](/docs/concepts/review-workspaces#the-review-entry-point)
+gets `→ review path: /about (opens http://localhost:4101/about)`. The
 same view the orchestrator reads before deciding whether an issue is ready to
 dispatch.
 
@@ -359,6 +362,7 @@ command (`move`, `prio`, `assign`, `depends`) are out of scope; use those.
 | `--no-prefers-machine` | flag | Clear the machine-affinity hint. |
 | `--param <KEY=VALUE>` | string | Set a workflow param, a free-form frontmatter key a workflow reads as `{{KEY}}`, such as a subtask's `task`. The value is stored as a string. Repeatable. Works on every backend. |
 | `--no-param <KEY>` | string | Clear a workflow param. Repeatable. Works on every backend. |
+| `--review-path <PATH>` | string | Set the page the review browser opens on, a path on the review server such as `/about`, `/settings?tab=billing` or `/docs#install`. A missing leading `/` is added; a URL with a scheme or host is refused. `--review-path ''` clears it. Works on every backend. |
 | `--sub <OLD> <NEW>` | 2× string | Literal in-place body substitution. Repeatable. |
 | `--sub-regex <PATTERN> <REPLACEMENT>` | 2× string | Regex body substitution; `REPLACEMENT` may reference capture groups (`$1`). Repeatable. |
 | `--allow-no-match` | flag | Permit a substitution that matches zero occurrences (default: error, writing nothing). |
