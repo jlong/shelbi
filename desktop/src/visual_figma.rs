@@ -425,6 +425,69 @@ fn button_sheet_id(i: usize, j: usize) -> String {
     format!("sheet-button-{i}-{j}")
 }
 
+/// A window that draws only the overlay layer over the canvas: the
+/// palette's menus (`palette-menu-*`), which only a pane host opens and the
+/// shell has none yet.
+struct MenuSheet(Option<crate::views::overlay::ActiveOverlay>);
+
+impl crate::views::overlay::OverlayHost for MenuSheet {
+    fn overlay_mut(&mut self) -> Option<&mut crate::views::overlay::ActiveOverlay> {
+        self.0.as_mut()
+    }
+    fn overlay_event(&mut self, _: crate::views::overlay::OverlayEvent, _: &mut gpui::Window, _: &mut gpui::Context<Self>) {}
+}
+
+impl gpui::Render for MenuSheet {
+    fn render(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{div, ParentElement, Styled};
+        let theme = *cx.global::<crate::theme::Theme>();
+        let keymaps = shelbi_state::keymap::validate_keymaps_yaml("", None).0;
+        let size = window.viewport_size();
+        let layer = self
+            .0
+            .as_ref()
+            .map(|o| crate::views::overlay::render_layer(o, size, None, &keymaps, &theme, window, cx));
+        div().relative().size_full().bg(theme.canvas).font_family("Geist").children(layer)
+    }
+}
+
+/// The load menu as a split on this machine would show it: zsh, Neovim,
+/// Claude Code and Codex installed, Grok and Antigravity not; the shipped
+/// agents, `adversarial` on Grok.
+fn sample_load_menu() -> shelbi_app::overlay::palette_menu::Menu {
+    use shelbi_app::panes::facts::{AgentFact, EditorFact, MenuFacts, RunnerFact};
+    use shelbi_app::panes::launch::Availability;
+    use shelbi_app::panes::menu::load_menu;
+    use shelbi_app::panes::RunnerKey;
+    use shelbi_core::RunnerKind;
+    let missing = |p: &str| Availability::Missing { program: p.into() };
+    let cli = |kind, name: &str, available| RunnerFact { key: RunnerKey::Cli(kind), name: name.into(), available };
+    let agent = |name: &str, runner: &str, available| AgentFact { name: name.into(), runner: runner.into(), available };
+    let facts = MenuFacts {
+        has_project: true,
+        shell: Some("zsh".into()),
+        editor: EditorFact { detail: "Neovim".into(), available: Availability::Ready },
+        runners: vec![
+            cli(RunnerKind::Claude, "Claude Code", Availability::Ready),
+            cli(RunnerKind::Codex, "Codex", Availability::Ready),
+            cli(RunnerKind::OpenCode, "OpenCode", Availability::Ready),
+            cli(RunnerKind::Grok, "Grok", missing("grok")),
+            cli(RunnerKind::Antigravity, "Antigravity", missing("agy")),
+            cli(RunnerKind::Pi, "Pi", Availability::Ready),
+            RunnerFact { key: RunnerKey::Generic("aider".into()), name: "aider".into(), available: Availability::Ready },
+        ],
+        agents: vec![
+            agent("adversarial", "Grok", missing("grok")),
+            agent("developer", "Claude Code", Availability::Ready),
+            agent("qa", "Codex", Availability::Ready),
+            agent("review", "Claude Code", Availability::Ready),
+            agent("security", "Claude Code", Availability::Ready),
+        ],
+    };
+    let home = std::path::Path::new("/Users/me");
+    load_menu(&facts, std::path::Path::new("/Users/me/src/shelbi"), Some(home))
+}
+
 /// One component sheet, by name.
 struct Sheet(&'static str);
 
@@ -2177,6 +2240,51 @@ impl Run {
             let keys = std::iter::once("z e n").chain(std::iter::repeat_n("tab", tabs)).collect::<Vec<_>>().join(" ");
             self.cx.simulate_keystrokes(handle.into(), &keys);
             self.save(handle, screen);
+        }
+    }
+
+    /// The palette's load menu (`sp-palette-menus`; no Figma frame draws it
+    /// yet, checked by eye against the plan's 9.1 wireframes), over the
+    /// canvas, after the keys of each state: `palette-menu` (as it opens),
+    /// `palette-menu-runner`, `palette-menu-agent`, `palette-menu-notice` (a
+    /// dimmed row picked) and `palette-menu-filter`.
+    /// `SHELBI_VISUAL_ONLY=palette-menu` renders just these.
+    fn palette_menu(&mut self) {
+        use crate::views::overlay::ActiveOverlay;
+        for (keys, screen) in [
+            ("", "palette-menu"),
+            ("down down right", "palette-menu-runner"),
+            ("down down down right", "palette-menu-agent"),
+            ("down down right down down down enter", "palette-menu-notice"),
+            ("down down right c o", "palette-menu-filter"),
+        ] {
+            let handle = self
+                .cx
+                .open_offscreen_window(size(px(WIDTH as f32), px(self.height as f32)), |_, cx| {
+                    cx.new(|_| {
+                        MenuSheet(Some(ActiveOverlay::Palette {
+                            palette: shelbi_app::overlay::palette::Palette::for_menu(sample_load_menu()),
+                            scroll: gpui::ScrollHandle::new(),
+                        }))
+                    })
+                })
+                .expect("open the offscreen window");
+            self.settle_sheet(handle.into());
+            for key in keys.split_whitespace() {
+                let chord = shelbi_state::keymap::KeyChord::parse(key).expect("a chord");
+                let keymaps = shelbi_state::keymap::validate_keymaps_yaml("", None).0;
+                handle
+                    .update(&mut self.cx, |sheet, _, cx| {
+                        if let Some(o) = sheet.0.as_mut() {
+                            o.handle_key(chord, &keymaps);
+                        }
+                        cx.notify();
+                    })
+                    .unwrap();
+            }
+            self.settle_sheet(handle.into());
+            self.write_sized(handle.into(), screen, WIDTH);
+            let _ = self.cx.update_window(handle.into(), |_, window, _| window.remove_window());
         }
     }
 
@@ -5799,6 +5907,11 @@ impl Run {
 
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "lightbox") {
             self.lightbox();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "palette-menu") {
+            self.palette_menu();
             return;
         }
 

@@ -18,10 +18,16 @@
 //! and the results are [`Palette::rows`], grouped by kind under All. Tab and
 //! Shift-Tab change the filter then (an empty query keeps Tab's old job), as
 //! do ←/→ once ↑ from the first result has put focus on the filter row.
+//!
+//! The palette can also show a menu in place of the commands
+//! ([`Palette::open_menu`], [`super::palette_menu`]): the load menu a split
+//! opens. While it is open the menu has the keys, the Projects column and
+//! the search step aside, and picking a row yields [`PaletteStep::Pick`].
 
 use shelbi_palette::{Entry, EntryKind};
 use shelbi_state::keymap::{Key, KeyChord, Mods, PaletteAction};
 
+use super::palette_menu::{Menu, MenuAction, MenuStack, MenuStep, MenuView};
 use super::palette_search::{
     match_count, result_rows, FilterChip, PaletteSearch, ResultItem, ResultRow, SearchCorpus,
     SearchFilter,
@@ -102,6 +108,9 @@ pub enum PaletteStep {
     FocusSidebar,
     /// Run this entry's command, then close.
     Activate(Entry),
+    /// An open menu's row was picked (or the menu was cancelled into its
+    /// `on_cancel`): close, then carry this out.
+    Pick(MenuAction),
 }
 
 /// The palette's state: the query, the command selection, the switch-target
@@ -122,6 +131,10 @@ pub struct Palette {
     /// Whether the filter row has the keys (↑ from the first result).
     filter_focus: bool,
     search: PaletteSearch,
+    /// The menu the palette is showing in place of the commands
+    /// ([`Self::open_menu`]), with its open submenus. Boxed: the palette
+    /// sits in each client's overlay enum, and the menu would double it.
+    menu: Option<Box<MenuStack>>,
 }
 
 impl Palette {
@@ -139,6 +152,69 @@ impl Palette {
             filter: SearchFilter::All,
             filter_focus: false,
             search: PaletteSearch::default(),
+            menu: None,
+        }
+    }
+
+    /// A palette showing `menu` (the load menu after a split) and nothing
+    /// else.
+    pub fn for_menu(menu: Menu) -> Self {
+        let mut palette = Self::new(Vec::new(), Vec::new());
+        palette.open_menu(menu);
+        palette
+    }
+
+    /// Show `menu` in place of the commands, at its top level. Keys and
+    /// clicks walk it until a row is picked or it is cancelled; both close
+    /// the palette ([`PaletteStep::Pick`]).
+    pub fn open_menu(&mut self, menu: Menu) {
+        self.menu = Some(Box::new(MenuStack::new(menu)));
+    }
+
+    /// Whether a menu is showing.
+    pub fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+
+    /// The open menu as the clients draw it.
+    pub fn menu_view(&self) -> Option<MenuView> {
+        self.menu.as_deref().map(MenuStack::view)
+    }
+
+    /// How many menu levels are open (0 with no menu).
+    pub fn menu_depth(&self) -> usize {
+        self.menu.as_deref().map_or(0, MenuStack::depth)
+    }
+
+    /// The palette was dismissed from outside (a click off the panel): a
+    /// menu runs its cancel ([`super::palette_menu::Menu::on_cancel`], the
+    /// load menu's Shell); the commands just close.
+    pub fn cancel(&mut self) -> PaletteStep {
+        match &mut self.menu {
+            Some(menu) => menu_step(menu.cancel()),
+            None => PaletteStep::Close,
+        }
+    }
+
+    /// A click on the `index`-th row of the open menu ([`MenuView::rows`]).
+    pub fn click_menu_row(&mut self, index: usize) -> PaletteStep {
+        match &mut self.menu {
+            Some(menu) => menu_step(menu.click_row(index)),
+            None => PaletteStep::Continue,
+        }
+    }
+
+    /// The pointer moved onto the `index`-th row of the open menu. Returns
+    /// whether the selection changed.
+    pub fn hover_menu_row(&mut self, index: usize) -> bool {
+        self.menu.as_mut().is_some_and(|menu| menu.hover_row(index))
+    }
+
+    /// A click on the breadcrumb's `level`-th crumb: back to that level.
+    pub fn click_crumb(&mut self, level: usize) -> PaletteStep {
+        match &mut self.menu {
+            Some(menu) => menu_step(menu.back_to(level)),
+            None => PaletteStep::Continue,
         }
     }
 
@@ -171,10 +247,10 @@ impl Palette {
         self.searching() && self.search.pending()
     }
 
-    /// Whether the palette is searching: the query isn't blank. The filter
-    /// row shows, and the Projects column doesn't.
+    /// Whether the palette is searching: the query isn't blank (and no menu
+    /// is open). The filter row shows, and the Projects column doesn't.
     pub fn searching(&self) -> bool {
-        !self.query.trim().is_empty()
+        self.menu.is_none() && !self.query.trim().is_empty()
     }
 
     pub fn filter(&self) -> SearchFilter {
@@ -186,10 +262,10 @@ impl Palette {
         self.searching() && self.filter_focus
     }
 
-    /// Whether the Projects column shows: there are projects and the
-    /// palette isn't searching.
+    /// Whether the Projects column shows: there are projects, the palette
+    /// isn't searching, and no menu is open.
     pub fn shows_projects(&self) -> bool {
-        !self.projects.is_empty() && !self.searching()
+        self.menu.is_none() && !self.projects.is_empty() && !self.searching()
     }
 
     /// The filter row's chips, left to right, each with its match count.
@@ -390,6 +466,10 @@ impl Palette {
     /// Space, the arrows and unbound printable characters are matched on the
     /// chord itself so they behave whatever is bound.
     pub fn handle_key(&mut self, chord: KeyChord, action: Option<PaletteAction>) -> PaletteStep {
+        // An open menu has the keys to itself.
+        if let Some(menu) = &mut self.menu {
+            return menu_step(menu.key(chord, action));
+        }
         // Tab leaves for the sidebar (or crosses to the other column), ahead
         // of the keymap so no binding can shadow it.
         // While searching, Tab and Shift-Tab change the filter.
@@ -566,6 +646,19 @@ impl Palette {
         self.search.ask(&self.query);
     }
 }
+
+/// A menu's step as the palette's.
+fn menu_step(step: MenuStep) -> PaletteStep {
+    match step {
+        MenuStep::Stay => PaletteStep::Continue,
+        MenuStep::Close => PaletteStep::Close,
+        MenuStep::Pick(action) => PaletteStep::Pick(action),
+    }
+}
+
+#[cfg(test)]
+#[path = "palette_menu_tests.rs"]
+mod menu_tests;
 
 #[cfg(test)]
 mod tests {

@@ -29,11 +29,15 @@ impl AgentSource for FakeAgents {
     fn manifest(&self, _: &str) -> Result<Option<AgentManifest>, String> {
         Ok(None)
     }
+
+    fn names(&self) -> Result<Vec<String>, String> {
+        Ok(self.0.keys().cloned().collect())
+    }
 }
 
 /// A login `PATH` of one folder holding `programs`, and a launch env over
 /// it. The folder lives as long as the returned guard.
-fn env_with(programs: &[&str], project: bool) -> (LaunchEnv, TempDir) {
+pub(in crate::panes) fn env_with(programs: &[&str], project: bool) -> (LaunchEnv, TempDir) {
     let bin = tempfile::tempdir().unwrap();
     for program in programs {
         let path = bin.path().join(program);
