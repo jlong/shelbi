@@ -17,19 +17,28 @@
 //! directory. Nothing reaches the real
 //! `~/.shelbi`, the real hub or a network; both "sides" share the temp home,
 //! as one process.
+//!
+//! More than one far host (the machine registry's tests): [`FarHost::another`]
+//! is a second host with its own relay, far daemon and hub, sharing the first
+//! one's temp home and connector. Each host's link opens a fresh in-process
+//! relay on every reconnect, and [`FarHost::drop_link`] /
+//! [`FarHost::restore_link`] take the host off the network and back.
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use shelbi_app::launch::link::HostLink;
-use shelbi_app::launch::remote::RemoteSession;
+use shelbi_app::launch::remote::{RemoteError, RemoteSession};
 use shelbi_app::launch::{FakeRemote, RemoteConnector, RemoteListing};
 use shelbi_app::settings::agents::fixture::Home;
 use shelbi_app::source::remote::{ChannelLink, RelayLink};
-use shelbi_client::{RelayChannel, RelayServices};
+use shelbi_client::{ClientError, QueryStream, RelayChannel, RelayServices, RelayStream};
 use shelbi_core::{Column, Issue};
+use shelbi_proto::{RelayService, RelaySession};
 use shelbi_proto::control::{
     self, ChangeNote, ClientMsg, MutationError, MutationKind, ServerMsg, StateWrite, CONTROL_PROTOCOL_VERSION,
 };
@@ -56,7 +65,11 @@ pub struct FarAsked {
 }
 
 pub struct FarHost {
-    _home: Home,
+    _home: Rc<Home>,
+    /// The host, as typed.
+    pub host: String,
+    /// Its project.
+    pub project: String,
     dir: PathBuf,
     /// The mutations the far daemon took, in order.
     pub taken: Arc<Mutex<Vec<Taken>>>,
@@ -69,6 +82,10 @@ pub struct FarHost {
     /// The host's link, already up, over the in-process relay.
     pub link: Arc<HostLink>,
     pub remote: Arc<FakeRemote>,
+    /// Whether the host answers: while it doesn't, the link opens no channel.
+    reachable: Arc<AtomicBool>,
+    /// The channel the link has now (its liveness), for [`Self::drop_link`].
+    current: Arc<Mutex<Option<Arc<AtomicBool>>>>,
 }
 
 /// An open issue on the far board.
@@ -104,24 +121,44 @@ impl FarHost {
     /// The far host, its project's board holding `t-1` (To Do) and `t-2`
     /// (Backlog), its event log a few lines.
     pub fn new(tag: &str) -> FarHost {
+        FarHost::on(tag, HOST, PROJECT)
+    }
+
+    /// [`Self::new`] for `host` and its project `project`.
+    pub fn on(tag: &str, host: &str, project: &str) -> FarHost {
         // The real hub's sockets stay out of it.
         for var in ["SHELBI_HUB_SOCK", "SHELBI_CONTROL_SOCK", "SHELBI_HUB_ADDR"] {
             std::env::remove_var(var);
         }
-        let home = Home::new(tag, PROJECT, crate::test_env::lock());
+        let home = Home::new(tag, project, crate::test_env::lock());
         for (id, status) in [("t-1", "in-progress"), ("t-2", "backlog")] {
             let issue = issue(id, status);
-            shelbi_state::save_task(PROJECT, &issue.task, &issue.body).unwrap();
+            shelbi_state::save_task(project, &issue.task, &issue.body).unwrap();
         }
         std::fs::write(
             home.root.join("events.log"),
             format!(
-                "2026-11-02T10:00:00Z project={PROJECT} workspace=alpha task=t-1 -> working\n\
-                 2026-11-02T10:05:00Z project={PROJECT} workspace=alpha task=t-1 -> awaiting_input\n"
+                "2026-11-02T10:00:00Z project={project} workspace=alpha task=t-1 -> working\n\
+                 2026-11-02T10:05:00Z project={project} workspace=alpha task=t-1 -> awaiting_input\n"
             ),
         )
         .unwrap();
+        let remote = Arc::new(FakeRemote::new().with_host(host, USER, &[(project, "~/Workspaces/far")]));
+        FarHost::serve(Rc::new(home), tag, host, project, remote)
+    }
 
+    /// A second far host, `host` with its project `project`: its own relay,
+    /// far daemon and hub, the same temp home (both sides are one process)
+    /// and the same connector, which lists it too.
+    pub fn another(&self, tag: &str, host: &str, project: &str) -> FarHost {
+        if project != self.project {
+            self._home.add_project(project);
+        }
+        self.remote.add_host(host, USER, &[(project, "~/Workspaces/far")]);
+        FarHost::serve(self._home.clone(), tag, host, project, self.remote.clone())
+    }
+
+    fn serve(home: Rc<Home>, tag: &str, host: &str, project: &str, remote: Arc<FakeRemote>) -> FarHost {
         // Short: sockets live here (macOS caps socket paths).
         let dir = std::env::temp_dir().join(format!("rwf-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -142,12 +179,34 @@ impl FarHost {
             subscribers.clone(),
         );
 
-        let channel: Arc<dyn RelayLink> = Arc::new(relay(&dir));
-        let link = Arc::new(HostLink::new(HOST, move |_| Ok(channel.clone())));
+        // Every (re)open is a fresh in-process relay, while the host answers.
+        let reachable = Arc::new(AtomicBool::new(true));
+        let current: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::default();
+        let link = Arc::new(
+            HostLink::new(host, {
+                let (dir, reachable, current) = (dir.clone(), reachable.clone(), current.clone());
+                move |host: &str| -> Result<Arc<dyn RelayLink>, RemoteError> {
+                    if !reachable.load(Ordering::SeqCst) {
+                        return Err(RemoteError::Unreachable {
+                            host: host.to_string(),
+                            reason: "ssh: connect to host: Network is unreachable".into(),
+                        });
+                    }
+                    let alive = Arc::new(AtomicBool::new(true));
+                    *current.lock().unwrap() = Some(alive.clone());
+                    Ok(Arc::new(Droppable {
+                        inner: relay(&dir, host),
+                        alive,
+                    }))
+                }
+            })
+            .with_pause(std::time::Duration::ZERO),
+        );
         link.connect(&|| Ok(())).expect("the in-process relay is up");
-        let remote = Arc::new(FakeRemote::new().with_host(HOST, USER, &[(PROJECT, "~/Workspaces/far")]));
         FarHost {
             _home: home,
+            host: host.to_string(),
+            project: project.to_string(),
             dir,
             taken,
             writes,
@@ -155,7 +214,23 @@ impl FarHost {
             asked,
             link,
             remote,
+            reachable,
+            current,
         }
+    }
+
+    /// The host drops off the network: its relay goes quiet (the link reads
+    /// down) and no new one opens until [`Self::restore_link`].
+    pub fn drop_link(&self) {
+        self.reachable.store(false, Ordering::SeqCst);
+        if let Some(alive) = self.current.lock().unwrap().as_ref() {
+            alive.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// The host answers again: the link's next reconnect opens a fresh relay.
+    pub fn restore_link(&self) {
+        self.reachable.store(true, Ordering::SeqCst);
     }
 
     /// Where the relay's `put` saves dropped files.
@@ -165,12 +240,12 @@ impl FarHost {
 
     /// The far host's listing, as the Connect dialog's probe reads it.
     pub fn listing(&self) -> RemoteListing {
-        self.remote.listing(HOST).unwrap()
+        self.remote.listing(&self.host).unwrap()
     }
 
     /// The session the Connect dialog would open.
     pub fn session(&self) -> RemoteSession {
-        self.remote.find_sessions(HOST).unwrap().1.remove(0)
+        self.remote.find_sessions(&self.host).unwrap().1.remove(0)
     }
 
     /// The far side moves `id` to `status` on its own (another client there),
@@ -188,7 +263,7 @@ impl Drop for FarHost {
 }
 
 /// A relay serving the far side: the query handler, and the far sockets.
-fn relay(dir: &std::path::Path) -> ChannelLink {
+fn relay(dir: &Path, host: &str) -> ChannelLink {
     let (near, far) = UnixStream::pair().unwrap();
     let far_read = far.try_clone().unwrap();
     let services = RelayServices {
@@ -204,7 +279,48 @@ fn relay(dir: &std::path::Path) -> ChannelLink {
         let _ = shelbi_client::serve_relay_with(Box::new(far_read), Box::new(far), &root, services);
     });
     let near_read = near.try_clone().unwrap();
-    ChannelLink::new(HOST, RelayChannel::new(Box::new(near_read), Box::new(near)).unwrap())
+    ChannelLink::new(host, RelayChannel::new(Box::new(near_read), Box::new(near)).unwrap())
+}
+
+/// A relay channel the fixture can take off the network ([`FarHost::drop_link`]).
+struct Droppable {
+    inner: ChannelLink,
+    alive: Arc<AtomicBool>,
+}
+
+impl RelayLink for Droppable {
+    fn host(&self) -> &str {
+        self.inner.host()
+    }
+    fn is_reachable(&self) -> bool {
+        self.alive.load(Ordering::SeqCst) && self.inner.is_reachable()
+    }
+    fn open_query(&self) -> Result<QueryStream, ClientError> {
+        self.up()?;
+        self.inner.open_query()
+    }
+    fn open_service(&self, service: RelayService) -> Result<RelayStream, ClientError> {
+        self.up()?;
+        self.inner.open_service(service)
+    }
+    fn list_sessions(&self) -> Result<Vec<RelaySession>, ClientError> {
+        self.up()?;
+        self.inner.list_sessions()
+    }
+    fn open_session(&self, short_id: &str) -> Result<RelayStream, ClientError> {
+        self.up()?;
+        self.inner.open_session(short_id)
+    }
+}
+
+impl Droppable {
+    fn up(&self) -> Result<(), ClientError> {
+        if self.alive.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(ClientError::RelayUnreachable)
+        }
+    }
 }
 
 /// The far hub: takes each subscriber's line and keeps it open.

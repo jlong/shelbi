@@ -160,7 +160,9 @@ pub trait RemoteConnector: Send + Sync {
 
     /// Check that `session` can be opened right now: the host answers, its
     /// Shelbi still has the project, and its daemon is running
-    /// ([`RemoteError::DaemonStopped`] otherwise; never started here). The
+    /// ([`RemoteError::DaemonStopped`] otherwise; never started here). A
+    /// session with an empty project is the machine itself (a switcher pick
+    /// on a host that may have no projects): only the daemon is checked. The
     /// client then opens the session's terminal
     /// ([`super::ssh::terminal_command`]).
     fn connect(&self, session: &RemoteSession) -> Result<(), RemoteError>;
@@ -194,6 +196,8 @@ pub struct FakeRemote {
     started: std::sync::Mutex<Vec<String>>,
     /// Hosts whose listing names another version or no native capability.
     versions: std::sync::Mutex<std::collections::HashMap<String, (String, Option<super::NativeCapability>)>>,
+    /// `(host, project)` pairs whose listing marks the project open.
+    open: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -227,6 +231,13 @@ impl FakeRemote {
         self
     }
 
+    /// [`Self::with_failing_host`] on a fake already in use: `host` stops
+    /// answering (its listing and search fail with `error`) until
+    /// [`Self::add_host`] gives it projects again.
+    pub fn set_failing(&self, host: &str, error: RemoteError) {
+        self.lock_hosts().insert(host.to_string(), Err(error));
+    }
+
     /// `host`'s daemon isn't running: connecting there fails with
     /// [`RemoteError::DaemonStopped`] until [`RemoteConnector::start_daemon`].
     pub fn with_stopped_daemon(self, host: &str) -> FakeRemote {
@@ -235,6 +246,40 @@ impl FakeRemote {
             .unwrap_or_else(|p| p.into_inner())
             .insert(host.to_string());
         self
+    }
+
+    /// [`Self::with_host`] on a fake already in use (a second far host).
+    pub fn add_host(&self, host: &str, user: &str, projects: &[(&str, &str)]) {
+        let sessions = projects
+            .iter()
+            .map(|(project, path)| RemoteSession {
+                host: host.to_string(),
+                user: user.to_string(),
+                project: project.to_string(),
+                label: None,
+                path: path.to_string(),
+            })
+            .collect();
+        self.lock_hosts().insert(host.to_string(), Ok((user.to_string(), sessions)));
+    }
+
+    /// [`Self::with_failing_host`] on a fake already in use: reaching `host`
+    /// (its listing, a search) fails with `error` until [`Self::add_host`]
+    /// lists it again.
+    pub fn fail_host(&self, host: &str, error: RemoteError) {
+        self.lock_hosts().insert(host.to_string(), Err(error));
+    }
+
+    /// [`Self::with_stopped_daemon`] on a fake already in use: `host`'s
+    /// daemon stopped (`true`) or runs again (`false`) while a window had it
+    /// open.
+    pub fn set_stopped(&self, host: &str, stopped: bool) {
+        let mut set = self.stopped.lock().unwrap_or_else(|p| p.into_inner());
+        if stopped {
+            set.insert(host.to_string());
+        } else {
+            set.remove(host);
+        }
     }
 
     /// Every connect fails with `error`.
@@ -261,6 +306,18 @@ impl FakeRemote {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(host.to_string(), (version.to_string(), native));
+    }
+
+    /// `host`'s listing marks `project` open (`true`) or closed, as its
+    /// `shelbi remote list --json` would ([`super::ssh::RemoteProject::open`]).
+    pub fn set_far_open(&self, host: &str, project: &str, open: bool) {
+        let key = (host.to_string(), project.to_string());
+        let mut set = self.open.lock().unwrap_or_else(|p| p.into_inner());
+        if open {
+            set.insert(key);
+        } else {
+            set.remove(&key);
+        }
     }
 
     /// The hosts searched, in order.
@@ -303,6 +360,16 @@ impl RemoteConnector for FakeRemote {
         if let Some(error) = self.connect_error.lock().unwrap_or_else(|p| p.into_inner()).clone() {
             return Err(error);
         }
+        // As [`super::SshRemote`]: a listed host must still have the project
+        // (an empty one is the machine itself).
+        if let Some(Ok((_, sessions))) = self.lock_hosts().get(&session.host) {
+            if !session.project.is_empty() && !sessions.iter().any(|s| s.project == session.project) {
+                return Err(RemoteError::Failed(format!(
+                    "{} has no Shelbi project named {}.",
+                    session.host, session.project
+                )));
+            }
+        }
         if self.stopped.lock().unwrap_or_else(|p| p.into_inner()).contains(&session.host) {
             return Err(RemoteError::DaemonStopped {
                 host: session.host.clone(),
@@ -340,6 +407,7 @@ impl RemoteConnector for FakeRemote {
             .get(&host)
             .cloned()
             .unwrap_or_else(|| (env!("CARGO_PKG_VERSION").to_string(), Some(super::NativeCapability::current())));
+        let open = self.open.lock().unwrap_or_else(|p| p.into_inner()).clone();
         Ok(super::RemoteListing {
             protocol: super::ssh::REMOTE_PROTOCOL,
             version,
@@ -348,6 +416,7 @@ impl RemoteConnector for FakeRemote {
             projects: sessions
                 .into_iter()
                 .map(|s| super::ssh::RemoteProject {
+                    open: open.contains(&(host.clone(), s.project.clone())),
                     name: s.project,
                     label: s.label,
                     path: s.path,
@@ -361,6 +430,35 @@ impl RemoteConnector for FakeRemote {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fake_in_use_takes_a_second_host_and_stops_and_starts_its_daemon() {
+        let fake = FakeRemote::new().with_host("devbox", "jlong", &[("far", "~/far")]);
+        fake.add_host("mac2", "jlong", &[("api", "~/api")]);
+        assert_eq!(fake.find_sessions("mac2").unwrap().1[0].project, "api");
+        assert_eq!(fake.listing("mac2").unwrap().projects[0].name, "api");
+
+        let devbox = session("devbox", "jlong", "far");
+        fake.fail_host("mac2", RemoteError::NoShelbi { host: "mac2".into() });
+        assert!(matches!(fake.listing("mac2"), Err(RemoteError::NoShelbi { .. })));
+        fake.add_host("mac2", "jlong", &[("api", "~/api")]);
+        assert!(fake.listing("mac2").is_ok(), "listed again");
+
+        fake.set_stopped("devbox", true);
+        assert!(matches!(fake.connect(&devbox), Err(RemoteError::DaemonStopped { .. })));
+        fake.set_stopped("devbox", false);
+        assert!(fake.connect(&devbox).is_ok());
+        fake.set_stopped("devbox", true);
+        fake.start_daemon("devbox").unwrap();
+        assert!(fake.connect(&devbox).is_ok(), "started");
+
+        // It stops answering, then answers again with its projects.
+        let down = RemoteError::Unreachable { host: "mac2".into(), reason: "timed out".into() };
+        fake.set_failing("mac2", down.clone());
+        assert_eq!(fake.listing("mac2").unwrap_err(), down);
+        fake.add_host("mac2", "jlong", &[("web", "~/web")]);
+        assert_eq!(fake.listing("mac2").unwrap().projects[0].name, "web");
+    }
 
     fn session(host: &str, user: &str, project: &str) -> RemoteSession {
         RemoteSession {
@@ -479,5 +577,23 @@ mod tests {
     fn the_dialog_lines_name_the_host_and_user() {
         assert_eq!(choose_intro("build-server"), "Choose a session on build-server.");
         assert_eq!(connected_as("jlong"), "Connected as jlong");
+    }
+
+    #[test]
+    fn the_fake_listing_marks_the_projects_set_open() {
+        let fake = FakeRemote::new()
+            .with_host("devbox", "jlong", &[("api", "~/api"), ("web", "~/web")])
+            .with_host("other", "jlong", &[("api", "~/api")]);
+        let open = |host: &str| -> Vec<(String, bool)> {
+            let listing = fake.listing(host).unwrap();
+            listing.projects.into_iter().map(|p| (p.name, p.open)).collect()
+        };
+        assert_eq!(open("devbox"), [("api".into(), false), ("web".into(), false)]);
+        fake.set_far_open("devbox", "api", true);
+        assert_eq!(open("devbox"), [("api".into(), true), ("web".into(), false)]);
+        // Per host: the same project elsewhere stays closed.
+        assert_eq!(open("other"), [("api".into(), false)]);
+        fake.set_far_open("devbox", "api", false);
+        assert_eq!(open("devbox"), [("api".into(), false), ("web".into(), false)]);
     }
 }

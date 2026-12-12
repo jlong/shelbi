@@ -84,6 +84,10 @@ pub enum Effect {
     /// offers it to the TUI). The desktop opens it on a New tab, not on
     /// `project`.
     NewWindow { project: String },
+    /// Open the window's machine switcher (a client that switches a window
+    /// between machines only, [`crate::CommandModel::switch_machine`]; the
+    /// TUI's model never lists it). Nothing reaches a daemon.
+    SwitchMachine,
     /// Open `project`, a project on another machine shown in a native
     /// window, in its terminal view: that machine's own Shelbi over `ssh -t`
     /// (the registry lists it only in a remote window,

@@ -104,11 +104,11 @@ pub fn class(role: &str) -> Option<Class> {
         "text_loud" | "foreground" | "gray" | "form_text" | "form_hint" | "muted" | "log_text" | "table_text"
         | "code_fg" | "icon" | "button_icon" | "dark_gray" | "workflow_badge_text" | "link_hover" => Text,
         "divider" | "divider_strong" | "input_border" | "check_border" | "ring" => Border,
-        "link" | "accent" | "icon_cyan" | "icon_green" | "icon_yellow" | "icon_purple" | "progress"
+        "link" | "accent" | "icon_cyan" | "icon_green" | "icon_yellow" | "icon_purple" | "icon_red" | "progress"
         | "focus_ring" | "success_focus_ring" | "danger_focus_ring" | "select_label" | "primary_label"
         | "success_label" | "success" | "warning" | "info" | "error" | "theme_green" | "theme_cyan"
         | "theme_red" | "green" | "yellow" | "blue" | "magenta" | "cyan" | "red" => Hue,
-        "toolbar" | "background" | "background_hover" | "background_active" | "select_fill"
+        "toolbar" | "background" | "background_hover" | "background_active" | "surface_depth_20" | "select_fill"
         | "select_fill_hover" | "select_fill_active" | "selection" | "search" | "button_keycap_edge"
         | "text_on_color" | "focus_glow" | "success_focus_glow" | "danger_focus_glow" | "check_fill"
         | "check_glow" | "green_tint" | "yellow_tint" | "cyan_tint" | "blue_tint" | "magenta_tint"
