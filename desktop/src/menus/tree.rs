@@ -1103,6 +1103,7 @@ mod tests {
                 workspace: "alpha".into(),
                 agent: "developer".into(),
             }),
+            panes: None,
         }
     }
 

@@ -505,6 +505,11 @@ pub struct CommandModel {
     /// <workspace> (<Agent>) opens. `None` hides it (the Orchestrator view,
     /// whose switch is Switch Orchestrator Provider, or no session).
     pub switch_session: Option<SessionSwitchItem>,
+    /// The tab's panes, when the client shows something that can split (a
+    /// project tab, a shell tab): what the pane commands are listed by.
+    /// `None` for the New tab, the chooser or a machine screen, and until a
+    /// client has split panes.
+    pub panes: Option<crate::panes::PaneModel>,
 }
 
 /// The worker session a Switch Provider command is for.
@@ -1307,6 +1312,7 @@ mod tests {
             shell_tabs: true,
             shell_workspace: Some("alpha-1".into()),
             switch_session: None,
+            panes: None,
         }
     }
 

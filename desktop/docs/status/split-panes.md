@@ -73,3 +73,75 @@ session has to say where its program is now, not only where it was spawned.
   for `shelbi-proto`, `shelbi-session`, `shelbi-client`; the new e2e tests
   six runs in a row on macOS. `desktop/` build, clippy and tests (it builds
   these crates).
+
+## sp-layout: the shared layout model
+
+`crates/shelbi-app/src/panes/`, toolkit-free, used by neither client yet.
+
+- `mod.rs`: `PaneId` (8 characters of lowercase base32, random, validated on
+  parse and on deserialize), `PaneContent` (`Main`, `Choosing { dir }`,
+  `Session(PaneLaunch)`), `PaneLaunch`, `LaunchKind` (`Shell`, `Editor`,
+  `Runner(RunnerKey)`, `Agent(name)`), `RunnerKey` (`Cli(RunnerKind)` or
+  `Generic(name)`), `PaneModel`, and `MAX_PANES` = 16.
+- `layout.rs`: `Node` / `Child` (n-ary, weighted), `Layout` and every
+  operation of the plan's 2.1: `split`, `close`, `focus` (geometric, most
+  recent neighbour first), `focus_next` / `focus_previous`, `focus_pane`
+  (click), `resize` (by a length or a share of the split), `drag`,
+  `equalize`, `equalize_split` (double-click on a divider), `swap`, `zoom`,
+  `load`. `check()` is asserted (debug builds) after every operation.
+- `solve.rs`: `Layout::solve(area, metrics)` over the `Unit` trait, for
+  `f32` points and `u16` cells. Children share a split by weight, a child
+  under its minimum is held at it and the rest share again, and cells are
+  rounded by largest remainder, so panes and dividers tile the area exactly.
+  A layout too big for the area is squeezed to the focused pane. Dividers
+  carry a `DividerPath` (split plus the child they follow), their rect and
+  a grab rect. `Metrics::cells()` and `Metrics::points(min_session)` hold
+  the plan's 2.3 sizes.
+- `store.rs`: `SavedLayout` / `SavedPane` (`{ "kind": "shell", "dir": … }`),
+  `PanesFile` (version plus raw per-client sections), `load` / `save` of
+  `<state_dir>/panes.json` (`path_for(ProjectKey)`), and `SaveDebounce`
+  (the 500ms write delay plus the flush on quit).
+- `CommandModel.panes: Option<PaneModel>`, `None` everywhere for now.
+
+### Decisions
+
+- **`split` takes the new pane's directory** (`start_in`), since a
+  `Choosing` pane holds the directory its launch starts in and only the
+  client knows the focused pane's live cwd. `split_avoiding` also takes a
+  `taken` predicate, so a client that knows live `<p>/pane/*` sessions never
+  reuses one's id (catalog 28).
+- **The split's size check is "the layout after the split fits"**: it splits
+  a copy and solves it at the area, refusing when that copy would be
+  squeezed. That is the plan's "either half under its minimum" for the usual
+  case; when a sibling has room to spare, the solver takes it from the
+  sibling instead of refusing.
+- **The focus and swap moves reason over weights alone** (the unit square,
+  no dividers or minimums), so they work the same while zoomed, squeezed or
+  before the first frame has an area.
+- **`resize` un-zooms**, as tmux's does; it moves only the two weights
+  beside the divider, so the other children keep theirs.
+- **`Layout` carries a `TabKind`** (project or shell), so `check()` can
+  hold the main-pane invariant, and a saved layout restores only as the
+  kind it was.
+- **A bad file is moved to `panes.json.bad`; a bad section is copied there**,
+  so the other client's section stays in use. A file from a newer version is
+  set aside on load and is never overwritten by a save (the save errors).
+  Saves keep the other client's section as raw JSON, byte for byte.
+- **The property test uses a seeded SplitMix64 generator** rather than a new
+  crate, so neither lockfile changes.
+- Not handled: two clients saving the same file at the same instant can
+  lose one write (read, modify, rename). Each rewrites on its next change.
+
+### Verified
+
+- `cargo test -p shelbi-app`: the catalog rows 21 (unit:
+  `splitting_past_the_minimum_size_is_refused`,
+  `the_seventeenth_pane_is_refused`), 22 (solver half:
+  `a_window_too_small_for_its_layout_shows_the_focused_pane_only`), 23
+  (`solve_never_overlaps_or_overflows`, 400 random layouts × 15 areas, 0×0
+  included, exact tiling in cells), 24
+  (`a_corrupt_layout_file_falls_back_to_one_pane`), 28
+  (`pane_ids_never_reuse_a_live_name`), and the named operation tests.
+- Root clippy (`-D warnings`), `cargo check --workspace --locked` with the
+  lockfile unchanged, and the desktop build, clippy and tests (the
+  `CommandModel` field touches `desktop/src/menus/tree.rs`'s fixture).
