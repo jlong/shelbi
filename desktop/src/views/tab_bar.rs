@@ -174,11 +174,9 @@ pub struct Tab {
     /// The tab id (`crate::project_tabs::tab_id`): a project's name here,
     /// `host:name` for one on another machine.
     pub name: String,
-    /// What the tab says: the project's display name.
+    /// What the tab says: the project's display name. Every tab is on the
+    /// machine the window is on (`ms-window-machine`), so none names it.
     pub label: SharedString,
-    /// The machine a remote project is on (`mixed-host-tabs`), named in the
-    /// tab before its label; `None` for a project here.
-    pub host: Option<SharedString>,
     /// The window shows this project.
     pub selected: bool,
     /// One of its workspaces' agents is working: the dot breathes. A tab's
@@ -757,24 +755,14 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
         .into_any_element()
 }
 
-/// What a tab reads as in one line: its label, after its host for a project
-/// on another machine (`devbox · api`): the drag ghost's text.
-pub fn tab_title(tab: &Tab) -> SharedString {
-    match &tab.host {
-        Some(host) => format!("{host} · {}", tab.label).into(),
-        None => tab.label.clone(),
-    }
-}
-
-/// A tab's name: a remote project's host first, quieter than its label.
-/// While the project quits, "Closing…" reads over it instead: the name stays
-/// laid out, unseen, so the tab keeps its width.
+/// A tab's name. While the project quits, "Closing…" reads over it
+/// instead: the name stays laid out, unseen, so the tab keeps its width.
 fn tab_name(tab: &Tab, theme: &Theme) -> Div {
     let key = &tab.name;
-    let (muted, foreground) = if tab.closing {
-        (gpui::transparent_black(), gpui::transparent_black())
+    let foreground = if tab.closing {
+        gpui::transparent_black()
     } else {
-        (theme.muted, theme.foreground)
+        theme.foreground
     };
     let closing = tab.closing.then(|| {
         let selector = format!("tab-closing-label-{key}");
@@ -801,15 +789,6 @@ fn tab_name(tab: &Tab, theme: &Theme) -> Div {
         .items_center()
         .gap(px(TAB_GAP))
         .min_w_0()
-        .children(tab.host.clone().map(|host| {
-            let selector = format!("tab-host-{key}");
-            div()
-                .flex_none()
-                .debug_selector(move || selector)
-                .type_style(Type::BaseMedium)
-                .text_color(muted)
-                .child(format!("{host} ·"))
-        }))
         .child(
             div()
                 .min_w_0()
@@ -821,8 +800,8 @@ fn tab_name(tab: &Tab, theme: &Theme) -> Div {
         .children(closing)
 }
 
-/// One project's tab (never the New tab: the `+` slot is that): its dot (an `×` while hovered), its host when it is
-/// on another machine, its name, and its ⌘N while ⌘ is held; dragged, it
+/// One project's tab (never the New tab: the `+` slot is that): its dot (an
+/// `×` while hovered), its name, and its ⌘N while ⌘ is held; dragged, it
 /// moves to another place in the bar. A shell's tab draws the terminal mark
 /// for its dot, and stays put.
 fn render_tab<H: SidebarHost>(
@@ -842,7 +821,7 @@ fn render_tab<H: SidebarHost>(
     let menu_anchor = menu_anchor.clone();
     let drag = TabDrag {
         project: tab.name.clone(),
-        label: tab_title(tab),
+        label: tab.label.clone(),
         working: tab.working,
     };
     let host = cx.entity().downgrade();

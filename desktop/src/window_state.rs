@@ -122,13 +122,101 @@ pub struct WindowState {
     /// The user's chosen task pane width, in points. Saved as chosen, so a
     /// window too narrow to honor it narrows the pane for display only.
     pub task_pane_width: f32,
-    /// The window's project tabs, in order (`crate::project_tabs`): kept
-    /// across restarts. A project here is saved as its bare name (all a
-    /// file from before remote tabs holds), one on another machine as
-    /// `{"host": .., "name": ..}`, so a restart reopens it on its host
-    /// (`mixed-host-tabs`). Empty in a file from before tabs.
+    /// The window's project tabs on the machine it is on, in order
+    /// (`crate::project_tabs`): kept across restarts. A project here is saved
+    /// as its bare name (all a file from before remote tabs holds), one on
+    /// another machine as `{"host": .., "name": ..}`, so a restart reopens it
+    /// on its host. Empty in a file from before tabs. A file from before
+    /// machines (`mixed-host-tabs`) may mix machines here:
+    /// [`split_by_machine`] sorts it out on load.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tabs: Vec<ProjectKey>,
+    /// The machine the window is on (`ms-window-machine`): `None` is this
+    /// Mac, `Some(host)` a remote one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+    /// The tab sets of the machines the window isn't on, each with the tab
+    /// selected there (`crate::machine_tabs`). A list, not a map, so no host
+    /// name collides with a key standing for this Mac. An older build drops
+    /// it on its next save and keeps [`Self::tabs`]: a valid one-machine
+    /// window.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub away: Vec<SavedMachineTabs>,
+}
+
+/// One machine's tab set, saved for a window that isn't on it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedMachineTabs {
+    /// The machine: `None` is this Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Its project tabs, in order.
+    #[serde(default)]
+    pub tabs: Vec<ProjectKey>,
+    /// The project selected there, if a project was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<ProjectKey>,
+}
+
+/// `state` with every tab on its machine's set, the window on `machine`
+/// (`None`: this Mac): that machine's tabs are [`WindowState::tabs`], every
+/// other machine's are in [`WindowState::away`] (each set in the order its
+/// tabs were saved, its selected tab kept, else its first). Nothing is lost:
+/// a tab is dropped only when it repeats one already placed.
+///
+/// What a window from before machines (`mixed-host-tabs`), whose `tabs`
+/// mix machines, loads as: on the machine of the project it showed, the
+/// rest away. Idempotent on a state already split.
+pub fn split_by_machine(mut state: WindowState, machine: Option<&str>) -> WindowState {
+    let tabs = std::mem::take(&mut state.tabs);
+    let away = std::mem::take(&mut state.away);
+    // Each machine's tabs and selection, in the order a machine first
+    // appears: the current tabs, then the away sets.
+    let mut sets: Vec<SavedMachineTabs> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut place = |sets: &mut Vec<SavedMachineTabs>, key: ProjectKey| {
+        if !seen.insert(key.clone()) {
+            return;
+        }
+        let host = key.host().map(str::to_string);
+        match sets.iter_mut().find(|s| s.host == host) {
+            Some(set) => set.tabs.push(key),
+            None => sets.push(SavedMachineTabs {
+                host,
+                tabs: vec![key],
+                selected: None,
+            }),
+        }
+    };
+    for key in tabs {
+        place(&mut sets, key);
+    }
+    for set in &away {
+        for key in &set.tabs {
+            place(&mut sets, key.clone());
+        }
+    }
+    for saved in &away {
+        if let Some(set) = sets.iter_mut().find(|s| s.host == saved.host) {
+            if set.selected.is_none() {
+                set.selected = saved.selected.clone().filter(|k| set.tabs.contains(k));
+            }
+        }
+    }
+    let machine = machine.map(str::to_string);
+    let here = sets.iter().position(|s| s.host == machine).map(|at| sets.remove(at));
+    WindowState {
+        tabs: here.map(|s| s.tabs).unwrap_or_default(),
+        away: sets
+            .into_iter()
+            .map(|mut s| {
+                s.selected = s.selected.or_else(|| s.tabs.first().cloned());
+                s
+            })
+            .collect(),
+        machine,
+        ..state
+    }
 }
 
 impl Default for WindowState {
@@ -140,6 +228,8 @@ impl Default for WindowState {
             sidebar_collapsed: false,
             task_pane_width: DEFAULT_W,
             tabs: Vec::new(),
+            machine: None,
+            away: Vec::new(),
         }
     }
 }
@@ -249,7 +339,9 @@ pub struct LaunchWindow {
 /// The windows a launch opens:
 ///
 /// - With a session, every slot that was open on a project that still
-///   exists (`exists`), each on its project and state. A project named on
+///   exists (`exists`), each on its project and state, on that project's
+///   machine (a window saved mixing machines splits:
+///   [`split_by_machine`]). A project named on
 ///   the command line (`named`, on this machine) takes the first window
 ///   unless one already shows it.
 /// - Without one (the first launch after the upgrade), one window on `named`
@@ -288,13 +380,16 @@ pub fn launch_plan(
             Some(LaunchWindow {
                 slot,
                 project: project.clone(),
-                state: s.state.clone(),
+                state: split_by_machine(s.state.clone(), project.host()),
             })
         })
         .collect();
     let shows_named = named.as_ref().is_some_and(|n| windows.iter().any(|w| w.project == *n));
     match (windows.first_mut(), named) {
-        (Some(first), Some(named)) if !shows_named => first.project = named,
+        (Some(first), Some(named)) if !shows_named => {
+            first.state = split_by_machine(std::mem::take(&mut first.state), None);
+            first.project = named;
+        }
         (Some(_), _) => {}
         (None, named) => {
             if let Some(project) = named.or(fallback.map(ProjectKey::local)) {
@@ -441,13 +536,28 @@ mod tests {
             sidebar_width: 33,
             sidebar_collapsed: true,
             task_pane_width: 812.0,
-            tabs: vec![ProjectKey::local("web"), ProjectKey::remote("devbox", "api"), ProjectKey::local("api")],
+            tabs: vec![ProjectKey::local("web"), ProjectKey::local("api")],
+            machine: None,
+            away: vec![SavedMachineTabs {
+                host: Some("devbox".into()),
+                tabs: vec![ProjectKey::remote("devbox", "api")],
+                selected: Some(ProjectKey::remote("devbox", "api")),
+            }],
         };
         state.save_to(&path).unwrap();
         assert_eq!(WindowState::load_from(&path), state);
         // A local tab is its bare name, a remote one names its host.
         let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved["tabs"], serde_json::json!(["web", {"host": "devbox", "name": "api"}, "api"]));
+        assert_eq!(saved["tabs"], serde_json::json!(["web", "api"]));
+        assert_eq!(
+            saved["away"],
+            serde_json::json!([{
+                "host": "devbox",
+                "tabs": [{"host": "devbox", "name": "api"}],
+                "selected": {"host": "devbox", "name": "api"},
+            }])
+        );
+        assert!(saved.get("machine").is_none(), "this Mac is the default");
         // No temp file is left behind.
         let leftovers: Vec<_> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -550,6 +660,8 @@ mod tests {
             sidebar_collapsed: false,
             task_pane_width: DEFAULT_W,
             tabs: Vec::new(),
+            machine: None,
+            away: Vec::new(),
         }
     }
 
@@ -721,6 +833,131 @@ mod tests {
         let local_only = |p: &ProjectKey| p.is_local();
         let never = |_: &str| -> WindowState { panic!("a session never reads the legacy file") };
         assert!(launch_plan(Some(&remote), None, None, &local_only, &never).is_empty());
+    }
+
+    fn local(name: &str) -> ProjectKey {
+        ProjectKey::local(name)
+    }
+
+    fn far(host: &str, name: &str) -> ProjectKey {
+        ProjectKey::remote(host, name)
+    }
+
+    #[test]
+    fn split_by_machine_keeps_every_tab() {
+        // A `mixed-host-tabs` window: local and two remotes' tabs together.
+        let mixed = WindowState {
+            tabs: vec![local("web"), far("devbox", "api"), local("docs"), far("mac2", "x"), far("devbox", "ops")],
+            ..WindowState::default()
+        };
+        // On devbox (the project it showed was there).
+        let split = split_by_machine(mixed.clone(), Some("devbox"));
+        assert_eq!(split.machine.as_deref(), Some("devbox"));
+        assert_eq!(split.tabs, [far("devbox", "api"), far("devbox", "ops")]);
+        assert_eq!(
+            split.away,
+            [
+                SavedMachineTabs {
+                    host: None,
+                    tabs: vec![local("web"), local("docs")],
+                    selected: Some(local("web")),
+                },
+                SavedMachineTabs {
+                    host: Some("mac2".into()),
+                    tabs: vec![far("mac2", "x")],
+                    selected: Some(far("mac2", "x")),
+                },
+            ],
+            "each other machine's tabs away, in saved order, its first selected"
+        );
+        let count = |s: &WindowState| s.tabs.len() + s.away.iter().map(|a| a.tabs.len()).sum::<usize>();
+        assert_eq!(count(&split), mixed.tabs.len(), "no tab lost");
+        // Idempotent, and back onto this Mac it swaps, keeping selections.
+        assert_eq!(split_by_machine(split.clone(), Some("devbox")), split);
+        let home = split_by_machine(split, None);
+        assert_eq!(home.tabs, [local("web"), local("docs")]);
+        assert_eq!(home.machine, None);
+        assert_eq!(home.away[0].host.as_deref(), Some("devbox"));
+        assert_eq!(home.away[0].tabs, [far("devbox", "api"), far("devbox", "ops")]);
+        assert_eq!(count(&home), mixed.tabs.len());
+        // A machine with no tab yet: no current tab, every set away.
+        let elsewhere = split_by_machine(mixed.clone(), Some("studio"));
+        assert!(elsewhere.tabs.is_empty());
+        assert_eq!(count(&elsewhere), mixed.tabs.len());
+    }
+
+    #[test]
+    fn a_saved_away_selection_survives_the_split_and_a_repeat_is_dropped() {
+        let state = WindowState {
+            tabs: vec![local("web"), far("devbox", "api")],
+            machine: None,
+            away: vec![SavedMachineTabs {
+                host: Some("devbox".into()),
+                tabs: vec![far("devbox", "ops"), far("devbox", "api")],
+                selected: Some(far("devbox", "ops")),
+            }],
+            ..WindowState::default()
+        };
+        let split = split_by_machine(state, None);
+        assert_eq!(split.tabs, [local("web")]);
+        assert_eq!(split.away.len(), 1);
+        assert_eq!(split.away[0].tabs, [far("devbox", "api"), far("devbox", "ops")]);
+        assert_eq!(split.away[0].selected, Some(far("devbox", "ops")));
+    }
+
+    #[test]
+    fn a_mixed_save_restores_as_one_machine_with_the_rest_away() {
+        // As `mixed-host-tabs` saved it: no `machine`, `tabs` mixing.
+        let json = br#"{"slots": [{"project": {"host": "devbox", "name": "api"}, "open": true,
+            "tabs": ["web", {"host": "devbox", "name": "api"}, "docs"]},
+            {"project": "web", "open": true, "tabs": ["web", {"host": "devbox", "name": "ops"}]}]}"#;
+        let session: WindowSession = serde_json::from_slice(json).unwrap();
+        let plan = launch_plan(Some(&session), None, None, &all_exist, &|_| WindowState::default());
+        assert_eq!(plan.len(), 2);
+        // On the machine of the project it showed.
+        assert_eq!(plan[0].state.machine.as_deref(), Some("devbox"));
+        assert_eq!(plan[0].state.tabs, [far("devbox", "api")]);
+        assert_eq!(plan[0].state.away[0].tabs, [local("web"), local("docs")]);
+        assert_eq!(plan[1].state.machine, None);
+        assert_eq!(plan[1].state.tabs, [local("web")]);
+        assert_eq!(plan[1].state.away[0].tabs, [far("devbox", "ops")]);
+        // A project named on the command line takes the first window, on
+        // this Mac.
+        let plan = launch_plan(Some(&session), Some("docs"), None, &all_exist, &|_| WindowState::default());
+        assert_eq!(plan[0].project, local("docs"));
+        assert_eq!(plan[0].state.machine, None);
+        assert_eq!(plan[0].state.tabs, [local("web"), local("docs")]);
+        assert_eq!(plan[0].state.away[0].tabs, [far("devbox", "api")]);
+    }
+
+    #[test]
+    fn a_saved_machine_and_away_sets_round_trip_in_the_session_file() {
+        let mut session = WindowSession::default();
+        let state = WindowState {
+            tabs: vec![far("devbox", "api")],
+            machine: Some("devbox".into()),
+            away: vec![SavedMachineTabs {
+                host: None,
+                tabs: vec![local("web")],
+                selected: Some(local("web")),
+            }],
+            ..WindowState::default()
+        };
+        session.set(
+            0,
+            Slot {
+                project: Some(far("devbox", "api")),
+                open: true,
+                state: state.clone(),
+            },
+        );
+        let json = serde_json::to_string(&session).unwrap();
+        let back: WindowSession = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.slots[0].state, state);
+        // An older build's file (no `machine`, no `away`) reads as this Mac.
+        let old: WindowSession = serde_json::from_slice(br#"{"slots": [{"project": "web", "open": true, "tabs": ["web"]}]}"#).unwrap();
+        assert_eq!(old.slots[0].state.machine, None);
+        assert!(old.slots[0].state.away.is_empty());
     }
 
     #[test]

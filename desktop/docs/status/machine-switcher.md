@@ -11,13 +11,148 @@ catalog, is `Plans/desktop-machine-switcher.md` in the project docs
 | `ms-model` | Landed (below) |
 | `ms-listing-open` | Landed (below) |
 | `ms-registry` | Landed (below) |
-| `ms-window-machine` | |
+| `ms-window-machine` | Landed (below) |
 | `ms-machine-scope` | |
 | `ms-switcher-ui` | |
 | `ms-machine-screens` | |
 | `ms-new-tab-machines` | |
 | `ms-command` | |
 | `ms-qa` | |
+
+## `ms-window-machine`: a window is on one machine
+
+A window now shows one machine's tabs. Picking a project on another machine
+moves the window there; its tabs here wait, and come back as they were. The
+`devbox ·` tab marker is gone, since every tab is on the window's machine.
+There is no switcher yet (`ms-switcher-ui`).
+
+### What landed
+
+- **`ProjectTabs` carries its machine** (`project_tabs.rs`): `on(machine,
+  order)`, `empty_on`, `machine()`, `belongs(id)`, `is_one_machine()`.
+  `insert`, `insert_at` and `replace` refuse a project tab from another
+  machine, and only this Mac's set follows the open set. `machine_of(id)`
+  gives a tab id's machine (`None` for the New tab and shell tabs, which
+  belong anywhere). The mixed-tab retention clause is gone.
+- **`machine_tabs.rs`** (new): `MachineTabs { tabs, selected }`, the
+  `Away` map (`MachineId` to set), `first_visit` (plan 2.3 step 3: the
+  listing's open projects minus those tabbed in another window on that
+  machine, else the listed projects up to 8, else the New tab), and the
+  saved shape (`to_saved` / `from_saved`).
+- **`ShelbiWindow.machine` and `away`** (`app.rs`).
+  `switch_machine(to)` / `switch_machine_then(to, key)` does this:
+  - closes the tab menu, and an overlay or the panes (it remembers the
+    view state first);
+  - parks the current set with its selection;
+  - loads the target's away set, else its first-visit set;
+  - selects the picked key, else the saved selection, else the first tab.
+    A remote with no tab shows its machine screen; this Mac with none shows
+    the chooser.
+
+  It connects nothing: it adopts the registry's held `RemoteWindow`, and a
+  tab whose host isn't held goes through the pending flow.
+  `registry_changed` fills a remote's first-visit set once the registry
+  has its listing.
+- **Every way in switches the machine.** `switch_to_key` on a key from
+  another machine calls `switch_machine_then` first. That covers tab
+  clicks, notices, the palette, the New tab and Connect dialog picks
+  (`open_remote_in` with a window), and restore. `open_remote_in` with no
+  window (the launch window, a recent session) goes to the frontmost window
+  on that machine, else opens a window of its own. It never takes over a
+  window on another machine.
+- **The invariant**: `tabs_changed` asserts (`debug_assert!`) that the set
+  is one machine's and the window's. Both tab moves between windows
+  (`move_tab` for a drag, `move_tab_to` for Move to Window) refuse a window
+  on another machine, so the tab stays where it was.
+- **Saved state** (`window_state.rs`): `WindowState.machine:
+  Option<String>` and `away: Vec<SavedMachineTabs { host, tabs, selected
+  }>`, both left out of the file when empty. `split_by_machine(state,
+  machine)` is the #2325 migration, and is idempotent:
+  - the current machine is the selected project's host;
+  - its tabs stay in `tabs`, and each other machine's tabs go to `away` in
+    saved order, with nothing dropped and repeats removed;
+  - an away set's saved `selected` is kept while it is still among its
+    tabs.
+
+  `launch_plan` and `build_on` apply it, so every restored window opens
+  split.
+- **Restore onto the remote** (plan 2.5): a window saved on devbox reopens
+  on devbox through the pending flow. The machine screen says Connecting,
+  then Can't reach with Try Again. This Mac's tabs wait in `away`.
+- **The machine screen, first version** (`views/bootstrap.rs`):
+  `MachineScreen::{Connecting, Unreachable}` and `render_machine_screen`
+  replace `render_remote_opening` / `render_remote_unopened`. Its
+  selectors are `machine-screen`, `machine-screen-action` (Try Again) and
+  `machine-screen-local` (Switch to This Mac, always shown).
+  `render_remote_changed` stays until `ms-machine-screens`.
+- **Disconnect moves the windows on that machine home** (plan 3.3,
+  `host_released`), keeping their sets there in `away`. Switching back
+  connects again. `show_pending_as` is gone: Disconnect no longer leaves a
+  pending tab.
+- **The tab marker is removed**: `tab_bar::Tab.host`, `tab_title` and the
+  `tab-host-*` child are gone.
+
+### Decisions
+
+- **The invariant is structural.** A set knows its machine and refuses
+  foreign project ids, so code that tries to mix machines fails before the
+  assertion ever runs.
+- **A pick from the New tab that moves the window uses up the New tab.**
+  The parked set's selection becomes the New tab's neighbor.
+- **On a remote, an empty set is a New tab, not the chooser**
+  (`show_chooser`). Quitting the last devbox project leaves the window on
+  devbox with a New tab.
+- **A remote with no tab and no listing shows the machine screen alone,
+  with no Try Again.** A connect needs a project (`RemoteConnector::connect`
+  takes a session), so a machine-level connect from a hollow pick is left to
+  `ms-switcher-ui`. Switch to This Mac works there.
+- **Shell tabs belong to no machine.** They park with the set they were in,
+  stay attached, and come back with it.
+- **Away sets aren't reconciled** with this Mac's open set while parked.
+  The reconcile runs when the window comes home (`sync_tabs`).
+  `ms-machine-scope` owns the rest.
+- **Known edge:** a window showing a remote's machine screen with no tab
+  saves `project: None`. A relaunch then doesn't restore it, and the next
+  window opens on this Mac.
+- **The plan's earlier sections win**: section 2.1's "The launch window
+  opens or raises a window on that machine" decides `open_remote_in` with
+  no window. A launch-window pick no longer goes into the frontmost window
+  of any machine.
+
+### Verified
+
+- `desktop/src/app_window_machine_tests.rs` (rewritten from
+  `app_mixed_tabs_tests.rs`, 19 tests):
+  - Catalog rows 10 (`a_link_lost_during_a_switch_lands_reconnecting`), 11
+    (`a_switch_away_while_connecting_is_not_undone_by_the_connect`), 15
+    (`quit_and_relaunch_restores_a_window_onto_its_remote`), 16
+    (`a_restored_window_on_an_unreachable_remote_keeps_its_tabs`) and 17
+    (`a_mixed_save_restores_as_one_machine_with_the_rest_away`).
+  - The round trips: `switch_machine_does_no_ssh` (no new ssh connect, link
+    channel or registry connect), `local_sessions_survive_a_round_trip_to_a_remote`
+    and `the_selected_tab_is_kept_per_machine`.
+  - First visits: `a_first_visit_leaves_out_what_another_window_has_there`
+    and `a_remote_with_no_listing_yet_shows_its_machine_screen_until_it_lands`.
+  - Every way in: the New tab, the launch window, a local project from a
+    remote window, Move to Window across machines (refused) and within one,
+    a closed last remote tab, a reject landing after a machine change, and
+    the image menu.
+  - Each test checks `assert_one_machine_everywhere`.
+- Row 22: `a_shell_tab_keeps_running_while_the_window_is_on_a_remote`
+  (`app_shell_tab_tests.rs`).
+- Unit tests:
+  - `window_state`: `split_by_machine_keeps_every_tab` (row 17),
+    `a_mixed_save_restores_as_one_machine_with_the_rest_away`,
+    `a_saved_away_selection_survives_the_split_and_a_repeat_is_dropped` and
+    `a_saved_machine_and_away_sets_round_trip_in_the_session_file`.
+  - `machine_tabs`: `first_visit_takes_the_far_open_projects`, the
+    up-to-8 fallback, the New tab fallback,
+    `the_selected_tab_is_kept_per_machine` and the saved round trip.
+  - `project_tabs`: `a_set_holds_one_machines_projects_only`,
+    `a_tab_names_its_machine` and `only_this_macs_set_follows_the_open_set`.
+- `disconnect_lets_the_machine_go_in_every_window` (`app_machine_tests.rs`)
+  now checks the window's half of row 18: every window on devbox goes home,
+  and switching back reconnects.
 
 ## `ms-listing-open`: the listing says which far projects are open
 

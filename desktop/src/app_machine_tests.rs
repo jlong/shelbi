@@ -24,19 +24,19 @@ use crate::machine_registry::{registry, MachineRegistry, REMOTE_WATCH};
 use crate::remote_fixture::{FarHost, HOST, PROJECT, USER};
 
 /// The far project's tab id.
-const FAR: &str = "devbox:far";
+pub(super) const FAR: &str = "devbox:far";
 
-fn far_key() -> ProjectKey {
+pub(super) fn far_key() -> ProjectKey {
     ProjectKey::remote(HOST, PROJECT)
 }
 
 /// The app's registry.
-fn machines(cx: &mut TestAppContext) -> Entity<MachineRegistry> {
+pub(super) fn machines(cx: &mut TestAppContext) -> Entity<MachineRegistry> {
     cx.update(registry)
 }
 
 /// Read the registry.
-fn reg<R>(cx: &mut TestAppContext, f: impl FnOnce(&MachineRegistry) -> R) -> R {
+pub(super) fn reg<R>(cx: &mut TestAppContext, f: impl FnOnce(&MachineRegistry) -> R) -> R {
     let machines = machines(cx);
     cx.update(|cx| f(machines.read(cx)))
 }
@@ -44,7 +44,7 @@ fn reg<R>(cx: &mut TestAppContext, f: impl FnOnce(&MachineRegistry) -> R) -> R {
 /// The registry watches its machines from here on, reading time from a
 /// manual clock the test moves (before any window holds a host, so the
 /// watch's first look is on that clock).
-fn watch_with_clock(cx: &mut TestAppContext) -> Arc<ManualClock> {
+pub(super) fn watch_with_clock(cx: &mut TestAppContext) -> Arc<ManualClock> {
     let clock = Arc::new(ManualClock::new());
     let machines = machines(cx);
     let set = clock.clone();
@@ -60,7 +60,7 @@ fn watch_with_clock(cx: &mut TestAppContext) -> Arc<ManualClock> {
 /// Time passes while awake: the manual clock and gpui's both move by
 /// [`REMOTE_WATCH`], `n` times (one look of each watch each time), letting
 /// the far relay's threads answer.
-fn tick(cx: &mut TestAppContext, clock: &ManualClock, n: usize) {
+pub(super) fn tick(cx: &mut TestAppContext, clock: &ManualClock, n: usize) {
     for _ in 0..n {
         clock.advance(REMOTE_WATCH);
         cx.executor().advance_clock(REMOTE_WATCH);
@@ -87,7 +87,7 @@ fn reach_all(cx: &mut TestAppContext, fars: &[&FarHost]) {
 
 /// `far`'s project opened natively into window `into`, as a pick there does
 /// once the host's listing decided.
-fn open_far_in(cx: &mut TestAppContext, far: &FarHost, into: WindowHandle<ShelbiWindow>) {
+pub(super) fn open_far_in(cx: &mut TestAppContext, far: &FarHost, into: WindowHandle<ShelbiWindow>) {
     let remote = RemoteWindow::new(far.session(), far.listing(), far.link.clone(), far.remote.clone());
     cx.update(|cx| open_remote_in(remote, Some(into.into()), cx));
     cx.run_until_parked();
@@ -97,7 +97,7 @@ fn open_far_in(cx: &mut TestAppContext, far: &FarHost, into: WindowHandle<Shelbi
 
 /// A window restored onto `key`'s tab (beside alpha's) in `slot`: its host
 /// opens through the registry, as at launch.
-fn restored_on(cx: &mut TestAppContext, f: &Fixture, key: &ProjectKey, slot: usize) -> WindowHandle<ShelbiWindow> {
+pub(super) fn restored_on(cx: &mut TestAppContext, f: &Fixture, key: &ProjectKey, slot: usize) -> WindowHandle<ShelbiWindow> {
     let state = WindowState {
         frame: Some(frame(slot as f32 * 1000.0, 0.0)),
         tabs: vec![ProjectKey::local("alpha"), key.clone()],
@@ -131,8 +131,14 @@ fn second_window_on_far(cx: &mut TestAppContext, f: &Fixture) -> WindowHandle<Sh
     b
 }
 
+/// Window `h`'s tabs parked for `host` (empty when it has none there).
+pub(super) fn away_tabs(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, host: &str) -> Vec<String> {
+    let machine = MachineId::Host(host.to_string());
+    read(cx, h, |w, _| w.away.get(&machine).map(|s| s.tabs.order().to_vec()).unwrap_or_default())
+}
+
 /// The status of `far`'s machine.
-fn status_of(cx: &mut TestAppContext, far: &FarHost) -> MachineStatus {
+pub(super) fn status_of(cx: &mut TestAppContext, far: &FarHost) -> MachineStatus {
     let host = far.host.clone();
     reg(cx, |r| r.status(&host))
 }
@@ -425,23 +431,24 @@ fn disconnect_lets_the_machine_go_in_every_window(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(reg(cx, |r| r.probes(HOST)), probes, "nothing watches it, or probes it");
 
-    // Every window drops its hold on the link; the tabs stay. The one
-    // showing it closes its panes and says so, with Try Again.
+    // Every window drops its hold on the link. The one on it moves to this
+    // Mac (`ms-window-machine`), its panes closed; its devbox tabs wait in
+    // its away set. The one already home stays where it was.
     for w in [a, b] {
-        assert!(read(cx, w, |w, _| w.hosts.get(HOST).is_some_and(|h| h.remote.is_none())));
+        assert!(read(cx, w, |w, _| !w.hosts.contains_key(HOST) && w.machine.is_local()));
+        assert_eq!(tabs_of(cx, w), ["alpha"]);
+        assert_eq!(away_tabs(cx, w, HOST), [FAR], "kept for a reconnect");
+        assert_eq!(shown(cx, w), "alpha");
     }
-    assert_eq!(tabs_of(cx, a), ["alpha", FAR]);
-    assert_eq!(tabs_of(cx, b), ["alpha", FAR]);
-    assert_eq!(shown(cx, b), "alpha", "a window on another tab stays there");
     draw(cx, a);
-    assert!(read(cx, a, |w, _| w.on_pending_tab() && w.chat.is_none()));
-    assert!(vcx(cx, a).debug_bounds("remote-retry").is_some());
+    assert!(read(cx, a, |w, _| !w.is_remote()));
 
-    // Try Again connects again: held, green, the tab back.
-    update(cx, a, |w, window, cx| w.retry_pending(window, cx));
+    // Back on devbox, it connects again: held, green, the tab back.
+    update(cx, a, |w, window, cx| w.switch_machine(MachineId::Host(HOST.into()), window, cx));
     cx.run_until_parked();
     assert_eq!(status_of(cx, &far), MachineStatus::Connected);
     assert!(read(cx, a, |w, _| w.shows_key(&far_key()) && w.is_remote()));
+    assert_eq!(tabs_of(cx, a), [FAR]);
 }
 
 #[gpui::test]
@@ -458,9 +465,11 @@ fn a_connect_landing_after_disconnect_holds_nothing(cx: &mut TestAppContext) {
 
     assert_eq!(status_of(cx, &far), MachineStatus::Recent, "the late connect never holds it again");
     assert!(reg(cx, |r| r.remote(HOST).is_none()));
-    assert!(read(cx, a, |w, _| w.on_pending_tab() && !w.is_remote()));
-    draw(cx, a);
-    assert!(vcx(cx, a).debug_bounds("remote-retry").is_some(), "the tab says so, with Try Again");
+    // The window went home with the Disconnect; the late connect never
+    // pulls it back.
+    assert!(read(cx, a, |w, _| w.machine.is_local() && !w.is_remote()));
+    assert_eq!(shown(cx, a), "alpha");
+    assert_eq!(away_tabs(cx, a, HOST), [FAR]);
 }
 
 #[gpui::test]
@@ -475,7 +484,7 @@ fn a_machine_that_never_connected_is_let_go_with_its_last_tab(cx: &mut TestAppCo
         "{status:?}"
     );
     draw(cx, a);
-    assert!(vcx(cx, a).debug_bounds("remote-retry").is_some());
+    assert!(vcx(cx, a).debug_bounds("machine-screen-action").is_some());
 
     // Its tab goes: no window is on it, so it's no longer held (hollow).
     update(cx, a, |w, window, cx| {

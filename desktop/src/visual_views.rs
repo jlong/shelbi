@@ -38,7 +38,9 @@
 //! `settings-app-icon-retro-racing-s.png`), About with each icon chosen
 //! (`about-command-grille.png`, `about-retro.png`, `about-racing-s.png`,
 //! `about-retro-racing-s.png`), the bootstrap
-//! screens (`bootstrap-progress.png`, `bootstrap-failure.png`) and the
+//! screens (`bootstrap-progress.png`, `bootstrap-failure.png`), the machine
+//! screen (`machine-screen-connecting.png`, `machine-screen-unreachable.png`,
+//! `machine-screen-waiting.png`) and the
 //! notices where the window draws them, along the main area's foot and the
 //! window's (`notice-bars.png` dark, `notice-bars-light.png`,
 //! `notice-bars-glass.png` dark at 84% over a bright desktop), the
@@ -464,6 +466,42 @@ pub fn run(out: PathBuf) -> ! {
         })))
     });
     save(&mut cx, window, &out, "bootstrap-failure.png");
+    // The machine screen (`ms-window-machine`): a remote's tab connecting,
+    // that connect failed (Try Again), and a remote with no tab yet.
+    {
+        use crate::views::bootstrap::{render_machine_screen, MachineScreen};
+        let screens = [
+            (
+                "machine-screen-connecting.png",
+                MachineScreen::Connecting {
+                    host: "devbox".into(),
+                    project: Some("shelbi".into()),
+                },
+            ),
+            (
+                "machine-screen-unreachable.png",
+                MachineScreen::Unreachable {
+                    host: "devbox".into(),
+                    line: "ssh: Could not resolve hostname devbox: nodename nor servname provided, or not known".into(),
+                    retry: true,
+                },
+            ),
+            (
+                "machine-screen-waiting.png",
+                MachineScreen::Unreachable {
+                    host: "devbox".into(),
+                    line: "Shelbi isn’t connected to devbox.".into(),
+                    retry: false,
+                },
+            ),
+        ];
+        for (name, screen) in screens {
+            let (_, window) = open(&mut cx, |cx| {
+                cx.new(|_| Screen(Box::new(move |theme, _| render_machine_screen(&screen, theme, |_, _| {}, |_, _| {}))))
+            });
+            save(&mut cx, window, &out, name);
+        }
+    }
     // ---- The built-in diff, on real git, through the deps a window uses ----
     let worktree = write_diff_worktree(&home);
     let handle = shelbi_orchestrator::source::local_handle(PROJECT);

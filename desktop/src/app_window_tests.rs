@@ -28,7 +28,7 @@ pub(super) struct Fixture {
     hub: FeedHub,
     /// The feeds started, and which still run.
     feeds: Started,
-    sessions: Arc<FakeSessions>,
+    pub(super) sessions: Arc<FakeSessions>,
     pub(super) deps: WorkspaceDeps,
 }
 

@@ -222,9 +222,10 @@ fn a_clicked_notice_opens_in_its_remote_window_and_keeps_the_project(cx: &mut Te
 }
 
 #[gpui::test]
-fn a_local_notice_opens_as_a_tab_beside_the_remote_one(cx: &mut TestAppContext) {
-    // A window mixes machines (`mixed-host-tabs`): the frontmost one takes a
-    // local project's notice, as a tab of its own, keeping the far tab.
+fn a_local_notice_brings_a_remote_window_home(cx: &mut TestAppContext) {
+    // A window is on one machine (`ms-window-machine`): the frontmost one
+    // takes a local project's notice by moving to this Mac, its far tab
+    // waiting in its away set, the host still held by the app.
     setup(cx);
     let far = FarHost::new("localnotice");
     let handle = open(cx, &far);
@@ -234,9 +235,18 @@ fn a_local_notice_opens_as_a_tab_beside_the_remote_one(cx: &mut TestAppContext) 
     cx.run_until_parked();
 
     assert_eq!(read(cx, handle, |w, _| w.project_handle.key().clone()), ProjectKey::local("gamma"));
-    assert_eq!(read(cx, handle, |w, _| w.tabs.order().to_vec()), [format!("{HOST}:{PROJECT}"), "gamma".to_string()]);
+    assert!(read(cx, handle, |w, _| w.machine.is_local()));
+    assert!(read(cx, handle, |w, _| w.tabs.contains("gamma") && !w.tabs.contains(&format!("{HOST}:{PROJECT}"))));
+    let far_id = format!("{HOST}:{PROJECT}");
+    let away = read(cx, handle, |w, _| {
+        w.away
+            .get(&shelbi_app::launch::machines::MachineId::Host(HOST.into()))
+            .map(|s| s.tabs.order().to_vec())
+    });
+    assert_eq!(away, Some(vec![far_id]), "the far tab waits");
     assert_eq!(cx.update(|cx| shelbi_windows(cx)).len(), 1, "no other window");
-    assert!(read(cx, handle, |w, _| w.hosts.contains_key(HOST)), "the far tab's host stays open");
+    let held = cx.update(|cx| crate::machine_registry::registry(cx).read(cx).remote(HOST).is_some());
+    assert!(held, "the host stays held");
 }
 
 #[gpui::test]
@@ -539,7 +549,7 @@ fn a_host_that_changed_closes_the_panes_and_reopen_decides_again(cx: &mut TestAp
     draw(cx, handle);
     assert!(read(cx, handle, |w, _| w.on_pending_tab() && w.shows(&format!("{HOST}:{PROJECT}"))));
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
-    assert!(vcx.debug_bounds("remote-retry").is_some(), "Try Again");
+    assert!(vcx.debug_bounds("machine-screen-action").is_some(), "Try Again");
     assert_eq!(cx.update(|cx| shelbi_windows(cx)).len(), 1, "no window opened");
 
     // The same Shelbi again: Try Again shows the project natively.

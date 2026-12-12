@@ -342,7 +342,7 @@ fn the_wizards_new_project_opens_in_the_new_tab(cx: &mut TestAppContext) {
 fn a_remote_session_that_opens_elsewhere_closes_the_new_tab(cx: &mut TestAppContext) {
     // No host link (the session is only recorded, as the terminal window
     // would open it): the New tab it was picked on goes. One that opens
-    // natively takes the New tab's place (`app_mixed_tabs_tests`).
+    // natively moves the window to its machine (`app_window_machine_tests`).
     let f = setup(cx);
     let h = with_new_tab(cx, &f);
     crate::views::remote_session::tests::OPENED.with(|o| o.borrow_mut().clear());
