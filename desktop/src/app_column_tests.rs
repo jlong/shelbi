@@ -1223,10 +1223,11 @@ fn the_toggle_slides_the_sidebar_out_at_its_full_width_and_back(cx: &mut TestApp
     assert!(!c.drawn("leading-column") && !c.drawn("sidebar"));
     let at = c.bounds("tab-bar-sidebar").expect("the toggle stays reachable").origin;
     assert_eq!((at.x.as_f32(), at.y.as_f32()), toggle_origin());
+    assert_eq!(c.left("tab-alpha"), c.read(|w, _| w.tab_reorder.layout.borrow().first_x));
     assert_eq!(
         c.left("tab-alpha"),
         crate::views::tab_bar::LEAD_X + crate::views::tab_bar::TOGGLE_ROOM + 1.0,
-        "the toggle's room, then the first tab's rule"
+        "the toggle's room, then the first tab's rule (no remote: no switcher)"
     );
     assert!(!held(&mut c));
 
@@ -1244,7 +1245,7 @@ fn the_toggle_slides_the_sidebar_out_at_its_full_width_and_back(cx: &mut TestApp
     assert_eq!(c.left("sidebar"), 0.0);
     assert!(!held(&mut c));
     assert!(!c.drawn("tab-bar-sidebar"), "the tab bar's toggle leaves with the sidebar's return");
-    assert_eq!(c.left("tab-alpha"), crate::views::tab_bar::LEAD_X + 1.0);
+    assert_eq!(c.left("tab-alpha"), c.read(|w, _| w.tab_reorder.layout.borrow().first_x));
 }
 
 #[gpui::test]

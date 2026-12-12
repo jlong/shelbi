@@ -11,6 +11,7 @@ textbox #0e0e14
 background #8088b02e
 background_hover #8088b047
 background_active #8088b066
+surface_depth_20 #8088b02e
 select_fill #7aa2f724
 select_fill_hover #7aa2f733
 select_fill_active #7aa2f742
@@ -37,6 +38,7 @@ icon_cyan #449dab
 icon_green #9ece6a
 icon_yellow #e0af68
 icon_purple #ad8ee6
+icon_red #f7768e
 progress #7aa2f7
 divider #8088b01a
 divider_strong #8088b033
@@ -111,6 +113,7 @@ textbox #101019
 background #9da3bd2e
 background_hover #9da3bd47
 background_active #9da3bd66
+surface_depth_20 #9da3bd2e
 select_fill #89b4fa24
 select_fill_hover #89b4fa33
 select_fill_active #89b4fa42
@@ -137,6 +140,7 @@ icon_cyan #94e2d5
 icon_green #a6e3a1
 icon_yellow #f9e2af
 icon_purple #f5c2e7
+icon_red #f38ba8
 progress #89b4fa
 divider #9da3bd1a
 divider_strong #9da3bd33
@@ -211,6 +215,7 @@ textbox #eff1f5
 background #74788d1f
 background_hover #74788d38
 background_active #74788d52
+surface_depth_20 #74788d1f
 select_fill #1e66f51a
 select_fill_hover #1e66f529
 select_fill_active #1e66f538
@@ -237,6 +242,7 @@ icon_cyan #179299
 icon_green #40a02b
 icon_yellow #df8e1d
 icon_purple #ea76cb
+icon_red #d20f39
 progress #1e66f5
 divider #74788d1a
 divider_strong #74788d33
@@ -311,6 +317,7 @@ textbox #181d20
 background #918f842e
 background_hover #918f8447
 background_active #918f8466
+surface_depth_20 #918f842e
 select_fill #7fbbb324
 select_fill_hover #7fbbb333
 select_fill_active #7fbbb342
@@ -337,6 +344,7 @@ icon_cyan #83c092
 icon_green #a7c080
 icon_yellow #dbbc7f
 icon_purple #d699b6
+icon_red #e78486
 progress #7fbbb3
 divider #918f841a
 divider_strong #918f8433
@@ -411,6 +419,7 @@ textbox #161616
 background #a8977e2e
 background_hover #a8977e47
 background_active #a8977e66
+surface_depth_20 #a8977e2e
 select_fill #7daea324
 select_fill_hover #7daea333
 select_fill_active #7daea342
@@ -437,6 +446,7 @@ icon_cyan #89b482
 icon_green #a9b665
 icon_yellow #d8a657
 icon_purple #d3869b
+icon_red #ec7872
 progress #7daea3
 divider #a8977e1a
 divider_strong #a8977e33
@@ -511,6 +521,7 @@ textbox #111116
 background #a7a4922e
 background_hover #a7a49247
 background_active #a7a49266
+surface_depth_20 #a7a4922e
 select_fill #dcd7ba24
 select_fill_hover #dcd7ba33
 select_fill_active #dcd7ba42
@@ -537,6 +548,7 @@ icon_cyan #6a9589
 icon_green #76946a
 icon_yellow #c0a36e
 icon_purple #957fb8
+icon_red #d88182
 progress #dcd7ba
 divider #a7a4921a
 divider_strong #a7a49233
@@ -611,6 +623,7 @@ textbox #191c23
 background #9fa7b52e
 background_hover #9fa7b547
 background_active #9fa7b566
+surface_depth_20 #9fa7b52e
 select_fill #81a1c124
 select_fill_hover #81a1c133
 select_fill_active #81a1c142
@@ -637,6 +650,7 @@ icon_cyan #88c0d0
 icon_green #a3be8c
 icon_yellow #ebcb8b
 icon_purple #b48ead
+icon_red #d79ca2
 progress #81a1c1
 divider #9fa7b51a
 divider_strong #9fa7b533
@@ -711,6 +725,7 @@ textbox #faf4ed
 background #78738f1f
 background_hover #78738f38
 background_active #78738f52
+surface_depth_20 #78738f1f
 select_fill #56949f1a
 select_fill_hover #56949f29
 select_fill_active #56949f38
@@ -737,6 +752,7 @@ icon_cyan #d7827e
 icon_green #286983
 icon_yellow #ea9d34
 icon_purple #907aa9
+icon_red #b06178
 progress #56949f
 divider #78738f1a
 divider_strong #78738f33
@@ -811,6 +827,7 @@ textbox #fffcf0
 background #4c4a481f
 background_hover #4c4a4838
 background_active #4c4a4852
+surface_depth_20 #4c4a481f
 select_fill #205ea61a
 select_fill_hover #205ea629
 select_fill_active #205ea638
@@ -837,6 +854,7 @@ icon_cyan #3aa99f
 icon_green #879a39
 icon_yellow #d0a215
 icon_purple #ce5d97
+icon_red #cb4b3f
 progress #205ea6
 divider #4c4a481a
 divider_strong #4c4a4833
@@ -911,6 +929,7 @@ textbox #090909
 background #8a8a8a2e
 background_hover #8a8a8a47
 background_active #8a8a8a66
+surface_depth_20 #8a8a8a2e
 select_fill #e68e0d24
 select_fill_hover #e68e0d33
 select_fill_active #e68e0d42
@@ -937,6 +956,7 @@ icon_cyan #bebebe
 icon_green #ffc107
 icon_yellow #b91c1c
 icon_purple #d35f5f
+icon_red #d35f5f
 progress #e68e0d
 divider #8a8a8a1a
 divider_strong #8a8a8a33
@@ -1011,6 +1031,7 @@ textbox #030610
 background #b6a6b22e
 background_hover #b6a6b247
 background_active #b6a6b266
+surface_depth_20 #b6a6b22e
 select_fill #7d82d924
 select_fill_hover #7d82d933
 select_fill_active #7d82d942
@@ -1037,6 +1058,7 @@ icon_cyan #a3bfd1
 icon_green #92a593
 icon_yellow #e9bb4f
 icon_purple #c89dc1
+icon_red #ed5b5a
 progress #7d82d9
 divider #b6a6b21a
 divider_strong #b6a6b233
@@ -1111,6 +1133,7 @@ textbox #06060c
 background #a4b3ca2e
 background_hover #a4b3ca47
 background_active #a4b3ca66
+surface_depth_20 #a4b3ca2e
 select_fill #82fb9c24
 select_fill_hover #82fb9c33
 select_fill_active #82fb9c42
@@ -1137,6 +1160,7 @@ icon_cyan #7cf8f7
 icon_green #4fe88f
 icon_yellow #50f7d4
 icon_purple #86a7df
+icon_red #50f872
 progress #82fb9c
 divider #a4b3ca1a
 divider_strong #a4b3ca33
@@ -1211,6 +1235,7 @@ textbox #ffffff
 background #6060601f
 background_hover #60606038
 background_active #60606052
+surface_depth_20 #6060601f
 select_fill #6e6e6e1a
 select_fill_hover #6e6e6e29
 select_fill_active #6e6e6e38
@@ -1237,6 +1262,7 @@ icon_cyan #3e3e3e
 icon_green #3a3a3a
 icon_yellow #4a4a4a
 icon_purple #2e2e2e
+icon_red #2a2a2a
 progress #6e6e6e
 divider #6060601a
 divider_strong #60606033
@@ -1311,6 +1337,7 @@ textbox #fafafa
 background #4b4b4b1f
 background_hover #4b4b4b38
 background_active #4b4b4b52
+surface_depth_20 #4b4b4b1f
 select_fill #3264eb1a
 select_fill_hover #3264eb29
 select_fill_active #3264eb38
@@ -1337,6 +1364,7 @@ icon_cyan #0c67de
 icon_green #4a2fd0
 icon_yellow #026fde
 icon_purple #8a4ad7
+icon_red #c900c4
 progress #3264eb
 divider #4b4b4b1a
 divider_strong #4b4b4b33
@@ -1411,6 +1439,7 @@ textbox #121212
 background #8c8c832e
 background_hover #8c8c8347
 background_active #8c8c8366
+surface_depth_20 #8c8c832e
 select_fill #78824b24
 select_fill_hover #78824b33
 select_fill_active #78824b42
@@ -1437,6 +1466,7 @@ icon_cyan #c9a554
 icon_green #5f875f
 icon_yellow #b36d43
 icon_purple #bb7744
+icon_red #9a8f81
 progress #78824b
 divider #8c8c831a
 divider_strong #8c8c8333
@@ -1511,6 +1541,7 @@ textbox #020c17
 background #9bb69b2e
 background_hover #9bb69b47
 background_active #9bb69b66
+surface_depth_20 #9bb69b2e
 select_fill #faa96824
 select_fill_hover #faa96833
 select_fill_active #faa96842
@@ -1537,6 +1568,7 @@ icon_cyan #8cbfb8
 icon_green #028391
 icon_yellow #e97b3c
 icon_purple #3f8f8a
+icon_red #f9663b
 progress #faa968
 divider #9bb69b1a
 divider_strong #9bb69b33
@@ -1611,6 +1643,7 @@ textbox #060606
 background #a9a5a62e
 background_hover #a9a5a647
 background_active #a9a5a666
+surface_depth_20 #a9a5a62e
 select_fill #b5979024
 select_fill_hover #b5979033
 select_fill_active #b5979042
@@ -1637,6 +1670,7 @@ icon_cyan #a5a0b6
 icon_green #87a9b0
 icon_yellow #6b5e73
 icon_purple #c4d8e2
+icon_red #c38b7b
 progress #b59790
 divider #a9a5a61a
 divider_strong #a9a5a633
@@ -1711,6 +1745,7 @@ textbox #080a0b
 background #8b8d912e
 background_hover #8b8d9147
 background_active #8b8d9166
+surface_depth_20 #8b8d912e
 select_fill #79818624
 select_fill_hover #79818633
 select_fill_active #79818642
@@ -1737,6 +1772,7 @@ icon_cyan #707070
 icon_green #9fa5a9
 icon_yellow #d9dbdc
 icon_purple #aeaeae
+icon_red #808587
 progress #798186
 divider #8b8d911a
 divider_strong #8b8d9133
@@ -1811,6 +1847,7 @@ textbox #0a1713
 background #b8cdc22e
 background_hover #b8cdc247
 background_active #b8cdc266
+surface_depth_20 #b8cdc22e
 select_fill #8bcbb124
 select_fill_hover #8bcbb133
 select_fill_active #8bcbb142
@@ -1837,6 +1874,7 @@ icon_cyan #86c7c5
 icon_green #8bcbb1
 icon_yellow #c5cc91
 icon_purple #b7a1c8
+icon_red #dc999d
 progress #8bcbb1
 divider #b8cdc21a
 divider_strong #b8cdc233
@@ -1911,6 +1949,7 @@ textbox #0e0e10
 background #c7c7ca2e
 background_hover #c7c7ca47
 background_active #c7c7ca66
+surface_depth_20 #c7c7ca2e
 select_fill #ff9f0a24
 select_fill_hover #ff9f0a33
 select_fill_active #ff9f0a42
@@ -1937,6 +1976,7 @@ icon_cyan #a6dcef
 icon_green #ff9f0a
 icon_yellow #ffc27a
 icon_purple #ff8fa3
+icon_red #ff7d6b
 progress #ff9f0a
 divider #c7c7ca1a
 divider_strong #c7c7ca33
@@ -2011,6 +2051,7 @@ textbox #070707
 background #a8a8a82e
 background_hover #a8a8a847
 background_active #a8a8a866
+surface_depth_20 #a8a8a82e
 select_fill #8d8d8d24
 select_fill_hover #8d8d8d33
 select_fill_active #8d8d8d42
@@ -2037,6 +2078,7 @@ icon_cyan #b0b0b0
 icon_green #b6b6b6
 icon_yellow #cecece
 icon_purple #9b9b9b
+icon_red #a4a4a4
 progress #8d8d8d
 divider #a8a8a81a
 divider_strong #a8a8a833
@@ -2111,6 +2153,7 @@ textbox #0b1216
 background #92b4cf2e
 background_hover #92b4cf47
 background_active #92b4cf66
+surface_depth_20 #92b4cf2e
 select_fill #8bc9eb24
 select_fill_hover #8bc9eb33
 select_fill_active #8bc9eb42
@@ -2137,6 +2180,7 @@ icon_cyan #b4e4f6
 icon_green #5e95bc
 icon_yellow #6fa4c9
 icon_purple #8bc9eb
+icon_red #7aa4c4
 progress #8bc9eb
 divider #92b4cf1a
 divider_strong #92b4cf33

@@ -113,6 +113,7 @@ use crate::views::launch::{LaunchView, OpenShell};
 use crate::views::shell_tab::ShellTab;
 use shelbi_app::launch::shell::{ShellPlace, ShellSpec};
 use crate::views::bootstrap::{self as boot_view, ScreenAction};
+use crate::views::machine_switcher;
 use crate::views::tab_bar::{self, TabBarProps};
 use crate::views::chat::{ChatDeps, ChatEvent, ChatView};
 use crate::views::orchestrator_switch::{SwitchEvent, SwitchPanel};
@@ -144,7 +145,7 @@ use crate::keys::{
 };
 use crate::machine_registry::{MachineEvent, MachineRegistry};
 use crate::machine_tabs::{self, Away, MachineTabs};
-use shelbi_app::launch::machines::{MachineId, MachineStatus};
+use shelbi_app::launch::machines::{Dot, MachineId, MachineStatus};
 use crate::menus;
 use crate::notify;
 use crate::projects::{self, Catalog, ProjectEntry};
@@ -414,6 +415,16 @@ pub fn open_new_tab_window(machine: &MachineId, cx: &mut App) -> Option<WindowHa
     });
     Some(handle)
 }
+
+/// This Mac's name in the machine switcher (its short host name, read
+/// once).
+fn this_mac() -> &'static str {
+    THIS_MAC.get_or_init(shelbi_app::launch::machines::local_name)
+}
+
+/// This Mac's name, once read ([`this_mac`]). A visual check sets it first
+/// (`mac1`, as the mockups name it).
+pub(crate) static THIS_MAC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Where a new window opens: the lowest free slot, and a frame cascaded off
 /// the frontmost window (on its display, taking its sidebar width and
@@ -1693,6 +1704,11 @@ pub struct ShelbiWindow {
     shells: HashMap<String, (ShellTab, Subscription)>,
     /// A tab's context menu (a right-click on it).
     tab_menu: tab_bar::TabMenu,
+    /// The machine switcher at the bar's left and its menu
+    /// (`ms-switcher-ui`).
+    switcher: machine_switcher::MachineSwitcher,
+    /// The switcher button's keyboard focus.
+    switcher_focus: FocusHandle,
     /// A Changelog image's context menu (a right-click on it, in the column
     /// or the lightbox).
     pub(crate) image_menu: Option<crate::views::image_menu::ImageMenu>,
@@ -2186,17 +2202,12 @@ impl ShelbiWindow {
     /// machine screen.
     fn connect_machine(&mut self, host: &str, cx: &mut Context<Self>) {
         match self.registry.read(cx).status(host) {
-            MachineStatus::Connected | MachineStatus::Connecting | MachineStatus::Reconnecting => return,
-            MachineStatus::Recent | MachineStatus::Error(_) => {}
+            MachineStatus::Connected | MachineStatus::Connecting | MachineStatus::Reconnecting => {}
+            MachineStatus::Recent => self
+                .registry
+                .update(cx, |r, cx| r.connect_machine(host, Box::new(|_, _| {}), cx)),
+            MachineStatus::Error(_) => self.registry.update(cx, |r, cx| r.retry(host, cx)),
         }
-        let stub = RemoteSession {
-            host: host.to_string(),
-            user: String::new(),
-            project: String::new(),
-            label: None,
-            path: String::new(),
-        };
-        self.registry.update(cx, |r, cx| r.connect(stub, Box::new(|_, _| {}), cx));
     }
 
     /// [`Self::switch_machine_then`]; `used_new_tab`: the pick was made on
@@ -2218,6 +2229,7 @@ impl ShelbiWindow {
         }
         let from = self.machine.clone();
         self.tab_menu.close((self.clock)());
+        self.switcher.close((self.clock)());
         let mut selected = self.selected_tab();
         if used_new_tab {
             selected = self.tabs.neighbor(NEW_TAB).map(str::to_string);
@@ -2244,6 +2256,17 @@ impl ShelbiWindow {
         let parked = std::mem::replace(&mut self.tabs, ProjectTabs::empty_on(to.clone()));
         machine_tabs::park(&mut self.away, MachineTabs::new(parked, selected));
         self.machine = to.clone();
+        // The machine this window leaves may be one whose first connect
+        // failed while it was on it: let go now if no window is on it.
+        if from.host().is_some() {
+            cx.defer(crate::machine_registry::sweep);
+        }
+        // The switcher is app-wide (plan 3.4): the other windows repaint.
+        cx.defer(|cx| {
+            for handle in shelbi_windows(cx) {
+                let _ = handle.update(cx, |_, _, cx| cx.notify());
+            }
+        });
         let arrived = match self.away.remove(&to).filter(|set| !set.is_empty()) {
             Some(set) => Some(set),
             None => self.first_visit(&to, cx),
@@ -2371,6 +2394,265 @@ impl ShelbiWindow {
     /// The window's machine screen's Switch to This Mac.
     fn switch_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.switch_machine(MachineId::Local, window, cx);
+    }
+
+    // --- the machine switcher (`ms-switcher-ui`) ----------------------------
+
+    /// Whether the app wants the switcher in this window's bar (plan 3.4):
+    /// the registry holds a remote (connecting, connected, reconnecting or
+    /// red), or any window is on one. App-wide: every window observes the
+    /// registry, and a window changing machine repaints the others.
+    fn switcher_wanted(&self, cx: &App) -> bool {
+        !self.machine.is_local()
+            || !self.registry.read(cx).held().is_empty()
+            || shelbi_windows(cx)
+                .into_iter()
+                .filter_map(|h| h.read(cx).ok())
+                .any(|w| !w.machine.is_local())
+    }
+
+    /// The machines the switcher's menu lists now ([`machine_switcher::rows`]).
+    fn machine_rows(&self, cx: &App) -> Vec<machine_switcher::MachineRow> {
+        let recents = crate::platform::launch::services(cx).recents.machines();
+        let held = self.registry.read(cx).held();
+        machine_switcher::rows(&self.machine, this_mac(), &held, &recents)
+    }
+
+    /// The switcher as this frame draws it.
+    fn switcher_props<'a>(
+        &'a self,
+        phase: f32,
+        menu_phase: Option<f32>,
+        focused: bool,
+        window_width: f32,
+        cx: &App,
+    ) -> machine_switcher::SwitcherProps<'a> {
+        let registry = self.registry.read(cx);
+        let status_of = |id: &MachineId| match id {
+            MachineId::Local => MachineStatus::Connected,
+            MachineId::Host(host) => registry.status(host),
+        };
+        let name = self
+            .switcher
+            .rows()
+            .iter()
+            .find(|r| r.id == self.machine)
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| match &self.machine {
+                MachineId::Local => this_mac().to_string(),
+                MachineId::Host(host) => shelbi_app::remote_window::bare_host(host).to_string(),
+            });
+        let status = status_of(&self.machine);
+        // The button never shows a hollow ring: a remote the window is on
+        // and nothing is connecting yet is on its way (yellow).
+        let dot = match registry.dot(&self.machine) {
+            Dot::Hollow => Dot::Yellow,
+            dot => dot,
+        };
+        let menu = menu_phase.map(|phase| machine_switcher::MenuProps {
+            rows: self
+                .switcher
+                .rows()
+                .iter()
+                .map(|row| machine_switcher::RowLook {
+                    dot: registry.dot(&row.id),
+                    said: machine_switcher::spoken(&row.id, &status_of(&row.id)),
+                    row,
+                })
+                .collect(),
+            highlight: self.switcher.highlight(),
+            phase,
+            open: self.switcher.is_open(),
+            row_menu: self.switcher.row_menu_machine().map(|machine| {
+                let held = machine.host().is_some_and(|h| registry.is_held(h));
+                (
+                    machine.clone(),
+                    machine_switcher::row_actions(machine, held),
+                    self.switcher.row_menu_action(),
+                )
+            }),
+            row_menu_anchor: self.switcher.row_menu_anchor.clone(),
+        });
+        machine_switcher::SwitcherProps {
+            switcher: &self.switcher,
+            focus: &self.switcher_focus,
+            said: machine_switcher::spoken(&self.machine, &status),
+            name,
+            dot,
+            phase,
+            narrow: window_width < machine_switcher::NARROW_W,
+            focused,
+            menu,
+        }
+    }
+
+    /// Open the switcher's menu on the machines as they are now; `keyboard`
+    /// lights the window's machine. The menu takes the keys: the window's
+    /// own focus, as the tab menu's (the bar is beside the element whose
+    /// capture handler reads them, not in it), given back to the button or
+    /// wherever it was when the menu closes without a pick.
+    fn open_machine_menu(&mut self, keyboard: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.switcher.is_open() {
+            return;
+        }
+        self.tab_menu.close((self.clock)());
+        let rows = self.machine_rows(cx);
+        self.switcher.focus_before = window.focused(cx);
+        self.switcher.open(rows, keyboard, (self.clock)());
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Close the switcher's menu; `give_back` returns focus to where it was
+    /// (Esc, a press outside): a pick moves it with the window instead.
+    fn close_machine_menu(&mut self, give_back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.switcher.is_open() {
+            return;
+        }
+        self.switcher.close((self.clock)());
+        let before = self.switcher.focus_before.take();
+        if give_back {
+            if let Some(before) = before {
+                before.focus(window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The switcher's keys while its menu is open: ↑/↓ (Tab too), Return,
+    /// Esc, a letter's type-ahead, and the row menu's own while it shows.
+    /// `true` when the key was the menu's.
+    fn switcher_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        if mods.platform || mods.control || mods.alt {
+            return false;
+        }
+        if self.switcher.row_menu_open() {
+            match key {
+                "up" => self.switcher.step_row_menu(-1),
+                "down" | "tab" => self.switcher.step_row_menu(1),
+                "escape" | "left" => self.switcher.close_row_menu(),
+                "enter" => {
+                    if let (Some(machine), Some(action)) =
+                        (self.switcher.row_menu_machine().cloned(), self.switcher.row_menu_action())
+                    {
+                        self.machine_row_action(machine, action, window, cx);
+                    }
+                }
+                _ => {}
+            }
+            return true;
+        }
+        match key {
+            "up" => self.switcher.step(-1),
+            "tab" if mods.shift => self.switcher.step(-1),
+            "down" | "tab" => self.switcher.step(1),
+            "escape" => self.close_machine_menu(true, window, cx),
+            "enter" | "space" => match self.switcher.highlight() {
+                Some(machine_switcher::MenuItem::Connect) => {
+                    self.sidebar_event(SidebarEvent::ConnectFromSwitcher, window, cx)
+                }
+                Some(item) => {
+                    if let Some(machine) = self.switcher.row(item).map(|r| r.id.clone()) {
+                        self.pick_from_switcher(machine, window, cx);
+                    }
+                }
+                None => {}
+            },
+            // The row menu from the keys (the context-menu key's stand-in).
+            "right" => {
+                if let Some(machine) = self.switcher.highlight().and_then(|i| self.switcher.row(i)).map(|r| r.id.clone()) {
+                    self.switcher.row_menu_anchor.set(self.switcher.anchor.get());
+                    self.open_machine_row_menu(machine, true, cx);
+                }
+            }
+            _ => {
+                let mut chars = key.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    if ch.is_alphanumeric() {
+                        self.switcher.type_ahead(ch);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// A machine picked in the switcher (plan 3.2): the window's own closes
+    /// the menu; This Mac and a connected or connecting machine switch at
+    /// once; a red one switches and tries again now; a hollow one (a recent
+    /// machine not connected) connects and switches at once, so the window
+    /// says "Connecting to devbox…" while it does and can leave.
+    /// The New tab, if the window shows one, stays in the set left (the
+    /// pick wasn't made on it, as [`Self::pick_machine`]'s is).
+    pub(crate) fn pick_from_switcher(&mut self, machine: MachineId, window: &mut Window, cx: &mut Context<Self>) {
+        let same = machine == self.machine;
+        self.close_machine_menu(same, window, cx);
+        if same {
+            return;
+        }
+        if let Some(host) = machine.host() {
+            tracing::info!(host, status = ?self.registry.read(cx).status(host), "a machine picked in the switcher");
+            self.connect_machine(host, cx);
+        }
+        self.switch_machine(machine, window, cx);
+    }
+
+    /// Open `machine`'s row menu (its anchor already set).
+    fn open_machine_row_menu(&mut self, machine: MachineId, keyboard: bool, cx: &mut Context<Self>) {
+        if !self.switcher.is_open() {
+            return;
+        }
+        let held = machine.host().is_some_and(|h| self.registry.read(cx).is_held(h));
+        let actions = machine_switcher::row_actions(&machine, held);
+        self.switcher.open_row_menu(machine, actions, keyboard);
+        cx.notify();
+    }
+
+    /// One of a machine row's actions (plan 3.3, 2.6, 5.1).
+    fn machine_row_action(
+        &mut self,
+        machine: MachineId,
+        action: machine_switcher::RowAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use machine_switcher::RowAction;
+        tracing::info!(?machine, ?action, "a machine row's action");
+        match action {
+            RowAction::OpenInNewWindow => {
+                self.close_machine_menu(false, window, cx);
+                cx.defer(move |cx| {
+                    open_machine_window(machine, None, true, cx);
+                });
+            }
+            RowAction::Disconnect => {
+                self.close_machine_menu(true, window, cx);
+                if let Some(host) = machine.host().map(str::to_string) {
+                    self.registry.update(cx, |r, cx| r.disconnect(&host, cx));
+                }
+            }
+            RowAction::RemoveFromRecents => {
+                let Some(host) = machine.host().map(str::to_string) else {
+                    return;
+                };
+                if self.registry.read(cx).is_held(&host) {
+                    // Only a machine that isn't held can be forgotten.
+                    self.switcher.close_row_menu();
+                    return;
+                }
+                if let Err(error) = crate::platform::launch::services(cx).recents.forget_machine(&host) {
+                    tracing::warn!(host, %error, "couldn't forget a recent machine");
+                    self.flash(format!("Couldn't remove {} from Recents.", shelbi_app::remote_window::bare_host(&host)), cx);
+                }
+                // The menu stays, without the row.
+                let rows = self.machine_rows(cx);
+                self.switcher.close_row_menu();
+                self.switcher.open(rows, false, (self.clock)());
+            }
+        }
+        cx.notify();
     }
 
     /// Hosts no tab is on any more (and the selected project isn't on) go
@@ -3059,6 +3341,8 @@ impl ShelbiWindow {
             shell: None,
             shells: HashMap::new(),
             tab_menu: tab_bar::TabMenu::default(),
+            switcher: machine_switcher::MachineSwitcher::new(),
+            switcher_focus: cx.focus_handle().tab_stop(true),
             image_menu: None,
             save_panel: crate::views::image_menu::system_save_panel(),
             plus_morph: tab_bar::PlusMorph::default(),
@@ -8354,6 +8638,13 @@ impl ShelbiWindow {
             cx.stop_propagation();
             return;
         }
+        // The machine switcher's menu takes the keys while it's open, ahead of
+        // a terminal, the New tab's list or the chooser.
+        if self.switcher.is_open() && self.switcher_key(event, window, cx) {
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         // Esc closes the image menu, and nothing else (the lightbox under it
         // stays, the Changelog keeps its search).
         if event.keystroke.key == "escape" && self.close_image_menu(cx) {
@@ -9027,6 +9318,28 @@ impl SidebarHost for ShelbiWindow {
             SidebarEvent::DragTab(project) => self.tab_drag_started(project, window, cx),
             SidebarEvent::DragTabMoved => self.tab_drag_moved(window, cx),
             SidebarEvent::DropTab => self.tab_drag_dropped(window, cx),
+            SidebarEvent::ToggleMachineMenu => {
+                if self.switcher.is_open() {
+                    self.close_machine_menu(true, window, cx);
+                } else {
+                    self.open_machine_menu(false, window, cx);
+                }
+            }
+            SidebarEvent::OpenMachineMenuKeys => self.open_machine_menu(true, window, cx),
+            SidebarEvent::CloseMachineMenu => self.close_machine_menu(true, window, cx),
+            SidebarEvent::LightMachineItem(item) => {
+                if !self.switcher.row_menu_open() {
+                    self.switcher.light(item);
+                }
+            }
+            SidebarEvent::PickMachine(machine) => self.pick_from_switcher(machine, window, cx),
+            SidebarEvent::ConnectFromSwitcher => {
+                self.close_machine_menu(false, window, cx);
+                self.open_connect(window, cx);
+            }
+            SidebarEvent::OpenMachineRowMenu(machine) => self.open_machine_row_menu(machine, false, cx),
+            SidebarEvent::CloseMachineRowMenu => self.switcher.close_row_menu(),
+            SidebarEvent::MachineRowAction(machine, action) => self.machine_row_action(machine, action, window, cx),
             SidebarEvent::ToggleSection(section) => self.toggle_section(section, cx),
             SidebarEvent::ToggleZen => self.run(CommandKind::ToggleZen, window, cx),
             SidebarEvent::OpenErrors => self.run(CommandKind::OpenErrorLog, window, cx),
@@ -9373,8 +9686,22 @@ impl ShelbiWindow {
         } else {
             Vec::new()
         };
-        let tab_bar = (!editing_workflow && (!self.chooser || self.on_projectless_tab())).then(|| {
+        let switcher_phase = {
+            let wants = self.switcher_wanted(cx);
+            self.switcher.slide(wants, now, reduce_motion)
+        };
+        if self.switcher.sliding(now, reduce_motion) || self.switcher.animating(now, reduce_motion) {
+            window.request_animation_frame();
+        }
+        let switcher_menu_phase = self.switcher.phase(now, reduce_motion);
+        let switcher_focused = self.switcher_focus.is_focused(window);
+        // The empty chooser on this Mac has no bar, except while the switcher
+        // is in it: a window sent home with no tab here can still go back.
+        let tab_bar = (!editing_workflow && (!self.chooser || self.on_projectless_tab() || switcher_phase > 0.0)).then(|| {
             let tabs = self.tab_props(cx);
+            let switcher = (switcher_phase > 0.0).then(|| {
+                self.switcher_props(switcher_phase, switcher_menu_phase, switcher_focused, window_width, cx)
+            });
             tab_bar::render(
                 TabBarProps {
                     tabs: &tabs,
@@ -9398,6 +9725,7 @@ impl ShelbiWindow {
                     slide: &tab_slide,
                     layout: &self.tab_reorder.layout,
                     plus_phase,
+                    switcher,
                 },
                 &theme,
                 cx,
@@ -9999,6 +10327,9 @@ mod shell_tab_tests;
 #[cfg(test)]
 #[path = "app_window_machine_tests.rs"]
 mod window_machine_tests;
+#[cfg(test)]
+#[path = "app_switcher_tests.rs"]
+mod switcher_tests;
 #[cfg(test)]
 #[path = "app_machine_tests.rs"]
 mod machine_tests;

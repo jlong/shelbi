@@ -107,6 +107,7 @@ pub fn derive(c: &ThemeColors) -> Palette {
         background: r.neutral.rest,
         background_hover: r.neutral.hover,
         background_active: r.neutral.active,
+        surface_depth_20: r.neutral.rest,
         select_fill: r.accent_fill.rest,
         select_fill_hover: r.accent_fill.hover,
         select_fill_active: r.accent_fill.active,
@@ -137,6 +138,7 @@ pub fn derive(c: &ThemeColors) -> Palette {
         icon_green: r.green,
         icon_yellow: r.yellow,
         icon_purple: r.magenta,
+        icon_red: r.red,
         progress: r.accent,
 
         divider: r.divider,

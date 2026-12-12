@@ -438,6 +438,30 @@ pub enum SidebarEvent {
     /// The dragged tab was released: it lands in the bar it is over (in the
     /// gap there, if any), or, torn off, in a window of its own.
     DropTab,
+    /// The machine switcher's button was clicked: open its menu, or close
+    /// it (`ms-switcher-ui`).
+    ToggleMachineMenu,
+    /// Space or Return on the focused switcher: open its menu with the
+    /// window's machine lit.
+    OpenMachineMenuKeys,
+    /// Close the switcher's menu (a press outside it).
+    CloseMachineMenu,
+    /// The pointer moved onto a row of the switcher's menu.
+    LightMachineItem(super::machine_switcher::MenuItem),
+    /// A machine picked in the switcher's menu.
+    PickMachine(shelbi_app::launch::machines::MachineId),
+    /// The switcher's Connect to remote.
+    ConnectFromSwitcher,
+    /// Open a machine row's context menu (a right-click on it; its anchor is
+    /// already set to the pointer).
+    OpenMachineRowMenu(shelbi_app::launch::machines::MachineId),
+    /// Close a machine row's context menu (a press outside it).
+    CloseMachineRowMenu,
+    /// One of a machine row's context menu's actions.
+    MachineRowAction(
+        shelbi_app::launch::machines::MachineId,
+        super::machine_switcher::RowAction,
+    ),
     /// Collapse or expand a section (its header).
     ToggleSection(Section),
     /// The Zen pill.

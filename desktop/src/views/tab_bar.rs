@@ -76,6 +76,13 @@
 //! The bar stays where it is while the sidebar hides and shows; only the
 //! tabs step right to make room for the toggle.
 //!
+//! While a remote machine is in use the machine switcher
+//! ([`super::machine_switcher`], `ms-switcher-ui`) sits between the lead
+//! (and the toggle) and the first tab's rule, sliding in and out with the
+//! tabs moving by its width. With no remote, nothing of it is drawn and the
+//! bar is as it was. The strip's measured origin (`first_x`) follows it, so
+//! the drop gaps and tear-off are judged where the tabs really are.
+//!
 //! The window owns its titlebar drag (`app_owns_titlebar_drag`), so a press
 //! on a tab is the tab's. The bar's empty space moves the window instead
 //! ([`window_drag::region`]): the traffic lights' room before the first
@@ -219,6 +226,9 @@ pub struct TabBarProps<'a> {
     /// How far the `+` slot has turned into the New tab, 0 (a `+`) to 1
     /// (the New tab), eased ([`PlusMorph::phase`]).
     pub plus_phase: f32,
+    /// The machine switcher, while it's in the bar or sliding (`None`, or a
+    /// phase of 0: not drawn).
+    pub switcher: Option<super::machine_switcher::SwitcherProps<'a>>,
 }
 
 /// The value a tab drag carries.
@@ -711,6 +721,14 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
         .tab_menu
         .as_ref()
         .map(|menu| render_tab_menu_layer(menu, props.tab_menu_anchor, theme, cx));
+    let switcher = props
+        .switcher
+        .as_ref()
+        .and_then(|s| super::machine_switcher::render_slot(s, theme, cx));
+    let switcher_menu = props
+        .switcher
+        .as_ref()
+        .and_then(|s| super::machine_switcher::render_menu_layer(s, theme, cx));
 
     div()
         .id("tab-bar")
@@ -736,6 +754,7 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
                 .h(px(TAB_BAR_H)),
         )
         .children(toggle)
+        .children(switcher)
         .child(
             // The tabs run the bar's full height, over its rule, so the
             // selected one covers it and joins the main area.
@@ -752,6 +771,7 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
         .child(bar_probe)
         .child(follow)
         .children(tab_menu)
+        .children(switcher_menu)
         .into_any_element()
 }
 

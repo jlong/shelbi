@@ -51,7 +51,10 @@
 //! `provider-chip-glass-light.png` at the clearest window setting), and the
 //! built-in diff over a real worktree through the live deps, as a window opens
 //! it: `diff-review.png` (the branch), `diff-workspace.png` (plus what isn't
-//! committed), `diff-workspace-edited.png` (after an edit it noticed by itself).
+//! committed), `diff-workspace-edited.png` (after an edit it noticed by itself),
+//! and the machine switcher in the real tab bar, Dark then `-light`
+//! (`switcher-rest`, `-open`, `-open-red`, `-dot-green`/`-yellow`/`-red`,
+//! `-focused`, `-narrow`, and `switcher-none`: no remote, the bar as before).
 //! It prints
 //! one line per check and exits non-zero if any failed.
 
@@ -663,6 +666,48 @@ pub fn run(out: PathBuf) -> ! {
         save(&mut cx, window, &out, name);
     }
 
+    // The machine switcher (`ms-switcher-ui`) in the real tab bar, in each
+    // theme: at rest on This Mac, the menu open (2952:33504, and devbox red
+    // as in 2952:26308), each dot the button shows on a remote, and the
+    // narrow window's dot-only button.
+    for (preference, suffix) in [
+        (shelbi_app::theme::ThemePreference::Dark, ""),
+        (shelbi_app::theme::ThemePreference::Light, "-light"),
+    ] {
+        use shelbi_app::launch::machines::Dot;
+        let appearance = match preference {
+            shelbi_app::theme::ThemePreference::Light => gpui::WindowAppearance::Light,
+            _ => gpui::WindowAppearance::Dark,
+        };
+        let theme = crate::theme::Theme::resolve_with(preference, 0, appearance);
+        let scenes = [
+            ("switcher-rest", SwitcherScene::at_rest()),
+            ("switcher-open", SwitcherScene::open(Dot::Green)),
+            ("switcher-open-red", SwitcherScene::open(Dot::Red)),
+            ("switcher-dot-green", SwitcherScene::on_devbox(Dot::Green)),
+            ("switcher-dot-yellow", SwitcherScene::on_devbox(Dot::Yellow)),
+            ("switcher-dot-red", SwitcherScene::on_devbox(Dot::Red)),
+            ("switcher-focused", SwitcherScene { focused: true, ..SwitcherScene::at_rest() }),
+            ("switcher-narrow", SwitcherScene { narrow: true, ..SwitcherScene::on_devbox(Dot::Green) }),
+            ("switcher-none", SwitcherScene { none: true, ..SwitcherScene::at_rest() }),
+        ];
+        for (name, scene) in scenes {
+            let (_, window) = open(&mut cx, |cx| {
+                cx.new(|cx| SwitcherView {
+                    scene,
+                    theme,
+                    focus: cx.focus_handle(),
+                    switcher: crate::views::machine_switcher::MachineSwitcher::new(),
+                    tab_menu_anchor: Default::default(),
+                    slide: Default::default(),
+                    layout: Default::default(),
+                })
+            });
+            draw(&mut cx, window);
+            save(&mut cx, window, &out, &format!("{name}{suffix}.png"));
+        }
+    }
+
     drop(sandbox);
     println!("\n{failures} check(s) failed; frames saved under {}", out.display());
     std::process::exit(if failures == 0 { 0 } else { 1 })
@@ -1007,4 +1052,162 @@ workspaces:
         format!("{} project=demo task=d1 workflow=default review -> done reason=orchestrator:zen-merge_pr=1694", at(2)),
     ];
     std::fs::write(home.join("events.log"), lines.join("\n") + "\n").unwrap();
+}
+
+/// One machine switcher scene (`switcher-*.png`).
+#[derive(Clone, Copy)]
+struct SwitcherScene {
+    /// The window is on devbox (else This Mac, `mac1`).
+    on_devbox: bool,
+    /// The button's dot (and devbox's row's).
+    dot: shelbi_app::launch::machines::Dot,
+    open: bool,
+    focused: bool,
+    narrow: bool,
+    /// No remote held: the bar as it was before the switcher.
+    none: bool,
+}
+
+impl SwitcherScene {
+    fn at_rest() -> SwitcherScene {
+        SwitcherScene {
+            on_devbox: false,
+            dot: shelbi_app::launch::machines::Dot::Green,
+            open: false,
+            focused: false,
+            narrow: false,
+            none: false,
+        }
+    }
+
+    fn open(devbox: shelbi_app::launch::machines::Dot) -> SwitcherScene {
+        SwitcherScene { open: true, dot: devbox, ..SwitcherScene::at_rest() }
+    }
+
+    fn on_devbox(dot: shelbi_app::launch::machines::Dot) -> SwitcherScene {
+        SwitcherScene { on_devbox: true, dot, ..SwitcherScene::at_rest() }
+    }
+}
+
+/// The real tab bar, with the switcher as a window draws it, over a plain
+/// window body (`switcher-*.png`).
+struct SwitcherView {
+    scene: SwitcherScene,
+    theme: crate::theme::Theme,
+    focus: gpui::FocusHandle,
+    switcher: crate::views::machine_switcher::MachineSwitcher,
+    tab_menu_anchor: crate::theme::style::Anchor,
+    slide: crate::views::tab_drag::TabFrame,
+    layout: crate::views::tab_drag::SharedLayout,
+}
+
+impl crate::views::sidebar::SidebarHost for SwitcherView {
+    fn sidebar_event(&mut self, _: crate::views::sidebar::SidebarEvent, _: &mut gpui::Window, _: &mut gpui::Context<Self>) {}
+}
+
+impl gpui::Render for SwitcherView {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use crate::views::machine_switcher::{MachineRow, MenuProps, RowLook, SwitcherProps};
+        use crate::views::tab_bar::{self, Tab, TabBarProps};
+        use gpui::{div, ParentElement, Styled};
+        use shelbi_app::launch::machines::{Dot, MachineId};
+        let scene = self.scene;
+        let theme = self.theme;
+        let current = if scene.on_devbox { MachineId::Host("devbox".into()) } else { MachineId::Local };
+        let rows: Vec<MachineRow> = [
+            (MachineId::Local, "mac1"),
+            (MachineId::Host("mac2".into()), "mac2"),
+            (MachineId::Host("devbox".into()), "devbox"),
+            (MachineId::Host("win1".into()), "win1"),
+        ]
+        .into_iter()
+        .map(|(id, name)| MachineRow { current: id == current, id, name: name.into() })
+        .collect();
+        if scene.open && !self.switcher.is_open() {
+            self.switcher.open(rows.clone(), false, Instant::now() - Duration::from_secs(1));
+        }
+        let dots = [Dot::Green, Dot::Green, scene.dot, Dot::Hollow];
+        let said = |dot: Dot| match dot {
+            Dot::Green => "connected",
+            Dot::Yellow => "reconnecting",
+            Dot::Red => "can't connect",
+            Dot::Hollow => "not connected",
+        };
+        let menu = scene.open.then(|| MenuProps {
+            rows: self
+                .switcher
+                .rows()
+                .iter()
+                .zip(dots)
+                .map(|(row, dot)| RowLook { row, dot, said: said(dot).into() })
+                .collect(),
+            highlight: None,
+            phase: 1.0,
+            open: true,
+            row_menu: None,
+            row_menu_anchor: self.switcher.row_menu_anchor.clone(),
+        });
+        let (name, dot) = if scene.on_devbox { ("devbox", scene.dot) } else { ("mac1", Dot::Green) };
+        let switcher = (!scene.none).then(|| SwitcherProps {
+            switcher: &self.switcher,
+            focus: &self.focus,
+            name: name.into(),
+            dot,
+            said: said(dot).into(),
+            phase: 1.0,
+            narrow: scene.narrow,
+            focused: scene.focused,
+            menu,
+        });
+        let tabs: Vec<Tab> = ["Shelbi", "ChartMe", "ContextStore", "Website"]
+            .into_iter()
+            .enumerate()
+            .map(|(ix, label)| Tab {
+                name: label.to_lowercase(),
+                label: label.into(),
+                selected: ix == 0,
+                working: false,
+                closing: false,
+                shell: false,
+            })
+            .collect();
+        let bar = tab_bar::render(
+            TabBarProps {
+                tabs: &tabs,
+                hovered: None,
+                command_held: false,
+                sidebar_shown: true,
+                reveal: 1.0,
+                tab_menu: None,
+                tab_menu_anchor: &self.tab_menu_anchor,
+                slide: &self.slide,
+                layout: &self.layout,
+                plus_phase: 0.0,
+                switcher,
+            },
+            &theme,
+            cx,
+        );
+        let column = div();
+        let column = if scene.narrow { column.w(px(440.0)) } else { column.w_full() };
+        div()
+            .size_full()
+            .bg(theme.canvas)
+            .child(
+                column
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .bg(theme.canvas)
+                    .child(bar)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_1()
+                            .child(div().w(px(280.0)).h_full().bg(theme.sidebar))
+                            .child(div().flex_1().h_full().bg(theme.canvas)),
+                    ),
+            )
+    }
 }
