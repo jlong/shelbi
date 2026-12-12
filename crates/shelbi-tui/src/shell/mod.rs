@@ -661,7 +661,7 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
                 .unwrap_or_else(|| Arc::new(SshRemote::new()));
             state.status = Some(remote_session::run(&session, remote.as_ref()));
             let _ = enter_terminal_modes();
-            let _ = term.clear();
+            let _ = clear_screen(&mut term);
             state.reported_main = None;
             state.dirty = true;
         }
@@ -7299,6 +7299,18 @@ fn sync_cursor_color(state: &mut ShellState) {
     };
 }
 
+/// Clear the whole screen and forget the last frame, so the next draw paints
+/// every cell. Never `Terminal::clear`: it first asks the terminal where its
+/// cursor is (`CSI 6n`) and waits up to 2 s for the answer, erroring when
+/// none comes (a slow SSH link, an embedded terminal, a test harness). A
+/// fullscreen viewport doesn't need the cursor to clear, and `resize` to the
+/// current size is that clear without the query: it clears the screen and
+/// resets the previous frame's buffer. Only the size is read (an ioctl).
+fn clear_screen<B: ratatui::backend::Backend>(term: &mut Terminal<B>) -> Result<(), B::Error> {
+    let size = term.size()?;
+    term.resize(Rect::new(0, 0, size.width, size.height))
+}
+
 /// Paint one frame of the shell on `term`: the production terminal, or a
 /// `TestBackend` in the smoke tests.
 fn draw_frame<B: ratatui::backend::Backend>(
@@ -7313,8 +7325,12 @@ where
     // Ctrl+L / resize / focus regained: clear the screen and forget the last
     // frame, so every cell is painted again (stray text over the frame is
     // wiped, not just the cells ratatui thinks changed).
+    // A clear that fails (the terminal stopped taking writes) is logged, not
+    // fatal: the frame still draws, and the next Ctrl+L tries again.
     if std::mem::take(&mut state.full_redraw) {
-        term.clear()?;
+        if let Err(e) = clear_screen(term) {
+            tracing::warn!(error = %e, "couldn't clear the screen for a full repaint");
+        }
         // The clear may have taken the pictures with it: put them up again.
         state.images.forget_placements();
     }
@@ -8239,7 +8255,7 @@ fn run_docs_editor(term: &mut Terminal<CrosstermBackend<io::Stdout>>, file: &std
     restore_terminal();
     let outcome = std::process::Command::new(&argv[0]).args(&argv[1..]).status();
     let _ = enter_terminal_modes();
-    let _ = term.clear();
+    let _ = clear_screen(term);
     match outcome {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => Err(format!("{} exited with {status}", argv[0])),
@@ -8269,7 +8285,7 @@ fn run_editor(
         .args(shelbi_state::tools::editor_args_at_line(&program, &path.to_string_lossy(), line))
         .status();
     let _ = enter_terminal_modes();
-    let _ = term.clear();
+    let _ = clear_screen(term);
     match outcome {
         Ok(status) if status.success() => format!("edited {}", path.display()),
         Ok(status) => format!("{program} exited with {status}"),
@@ -8317,6 +8333,8 @@ mod tests {
     mod docs;
     // A resize between layout and draw never panics (`tests/resize.rs`).
     mod resize;
+    // A full repaint never asks where the cursor is (`tests/cursor_query.rs`).
+    mod cursor_query;
 
     #[test]
     fn orchestrator_view_names_the_supervisor_failure_while_down() {
