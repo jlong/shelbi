@@ -14,10 +14,151 @@ catalog, is `Plans/desktop-machine-switcher.md` in the project docs
 | `ms-window-machine` | Landed (below) |
 | `ms-machine-scope` | Landed (below) |
 | `ms-switcher-ui` | |
-| `ms-machine-screens` | |
+| `ms-machine-screens` | Landed (below) |
 | `ms-new-tab-machines` | |
 | `ms-command` | |
 | `ms-qa` | |
+
+## `ms-machine-screens`: every error state has its screen and action
+
+A window on a remote machine that isn't up for it shows that machine's
+state in place of its shell, under the tab bar, with the one button that
+fits it and always Switch to This Mac. The foot bar (Start Shelbi, Sign
+In) and the separate changed-host screen are gone: they are two of these
+screens now.
+
+### What landed
+
+- **One model, one renderer** (`views/bootstrap.rs`). `MachineScreen::of`
+  builds the screen from `MachineFacts`: the registry's status, cause,
+  busy flag, connect and down times and NotNative listing, plus the
+  window's waiting tab and its own line. It is pure and unit-tested.
+  `render_machine_screen` draws it, and its clicks come back as
+  `MachineClick` (`Action`, `Home`, `ChangeHost`, `TerminalView(session)`,
+  `Install`). Each state of plan 3.1 has a `MachineScreenKind`:
+
+  | Kind | Title | Button | Also |
+  |---|---|---|---|
+  | Connecting | Connecting to devbox… | none | the waiting tab; "N seconds so far." from 3s |
+  | Reconnecting | Reconnecting to devbox… | none | only with no project drawn (one drawn stays as last drawn) |
+  | Unreachable (first connect) | Can’t reach devbox | Try Again | ssh's reason |
+  | Unreachable (retrying, past the grace) | Can’t reach devbox | Try Now | "lost its connection 2 minutes ago and is still trying" |
+  | SignIn (asked) | Sign in to devbox | Sign In | the `ssh-copy-id` hint |
+  | NeedsKey (not asked) | devbox needs an SSH key | Try Again | Change Host… |
+  | HostKey | devbox’s host key isn’t trusted | Try Again | `ssh devbox` with Copy; Change Host… |
+  | NoShelbi | Shelbi isn’t installed on devbox | Try Again | Install Instructions (shelbi.dev/install); Change Host… |
+  | NotNative | devbox opens in its terminal view | Try Again | version line; each project with Open in Terminal View |
+  | Changed | Shelbi on devbox changed | Reopen | the panes close |
+  | Stopped | Shelbi isn’t running on devbox | Start Shelbi | started only on the click |
+  | Failed | Can’t connect to devbox | Try Again | Change Host… |
+  | NotConnected | Not connected to devbox | Try Again | the window's line (let go) |
+  | ProjectGone | api was removed from devbox | Close Tab | `ms-machine-scope`'s screen (plan 6.6), folded in |
+
+  The selectors are `machine-screen`, `machine-screen-action`,
+  `machine-screen-local`, `machine-screen-change-host`,
+  `machine-screen-install` and `machine-screen-terminal-<n>`. While the
+  button's connect, probe or start runs, it waits, disabled with a spinner
+  ("Trying…", "Signing In…", "Starting Shelbi…"). The error stays up until
+  the retry lands.
+- **When it shows** (`ShelbiWindow::machine_screen`): the window is on a
+  remote, and the selected tab isn't a New tab or a shell tab, and one of
+  these holds:
+  - its pending tab is opening or couldn't;
+  - it has no tab yet;
+  - the shown project's machine is red (any `MachineStatus::Error`).
+
+  A red machine's panes stay attached under the screen and come back when
+  it does. Only Changed closes them, as before.
+- **Actions** (`machine_click`):
+  - Try Again on a pending tab connects again (`retry_pending`); on a held
+    machine it, like Try Now, probes now (`probe_now`).
+  - Sign In on a held machine is the registry's `sign_in`. On a first
+    connect it connects again, and that connect may ask.
+  - Start Shelbi on a held machine is the registry's `start_daemon`. On a
+    first connect that found the daemon stopped (nothing held yet),
+    `start_daemon` now only starts it (through the connector), and the
+    window connects again once it's up.
+  - Reopen decides again.
+  - Open in Terminal View opens that project's far TUI beside the window
+    (`remote_session::open_terminal_view`). The window and its tabs stay.
+- **Change Host…** opens the Connect dialog over the window with the host
+  in the field and its error under it: `ConnectDialog::with_host(host,
+  error)`, from `ConnectFlow::with_host` and the now-public
+  `ConnectFlow::set_error` (`shelbi-app`). Editing the field clears the
+  line, as for any refusal.
+- **Registry reads** (`machine_registry.rs`): `busy`, `connecting_for`,
+  `down_for` (from the new `MachineLife::down_since`), and
+  `not_native_listing`. `Reached::NotNative` now carries the listing it
+  read, and the registry keeps it while the machine is NotNative.
+  `RemoteBar`, `bar()`, the window's `remote_bar*`, `test_bar` and
+  `render_remote_changed` are gone. Tests set a machine error with
+  `set_machine_error`.
+- `FakeRemote::fail_host(host, error)` (test-support): a fake already in
+  use refuses a host until `add_host` lists it again.
+
+### Decisions
+
+- **NotNative offers Try Again too.** The plan lists only Open in Terminal
+  View per project. Without Try Again, a host updated to the same version
+  can only be retried by leaving and coming back (until `ms-switcher-ui`'s
+  red-pick retry lands). The terminal view per project is still the
+  screen's point.
+- **Change Host… shows for HostKey, NoShelbi, Failed and NeedsKey**
+  (`SignIn { asked: false }`). That is plan 3.2's list plus row 3's. It
+  does not show for Unreachable, which row 1 gives only Try Again and
+  Switch to This Mac.
+- **A red machine covers the shown project** (plan 3.1: "What a window on
+  it shows" is the machine screen for every red state). This includes
+  Start Shelbi and Sign In, which used to be a bar under the still-drawn
+  project. Reconnecting (yellow) still draws the project as it was.
+- **Try Again shows only where there's something to connect**: a waiting
+  tab, or a held machine to probe. A window on a remote with no tab and
+  nothing held (`awaiting_machine`) keeps `ms-window-machine`'s screen
+  with no Try Again. The switcher's red pick (`ms-switcher-ui`) is that
+  connect.
+- **NoShelbi links to `https://shelbi.dev/install`** rather than showing a
+  command, since the far host's OS isn't known.
+- **The connecting count** redraws once a second through a one-shot timer
+  (`machine_tick`) while the Connecting screen shows. Its time is the
+  registry's clock, so tests drive it.
+- Copy uses curly apostrophes like the screen before it, and no em dashes
+  (`the_copy_has_no_em_dash`).
+
+### Verified
+
+- `desktop/src/app_machine_screen_tests.rs` (new, 10):
+  - row 1: `an_unreachable_machine_turns_red_and_drops_to_recent_when_left`
+    (connecting, red with ssh's reason, no retry loop, the busy Try
+    Again, and hollow once the window leaves);
+  - row 2: `a_refused_sign_in_is_red_until_sign_in_is_pressed`;
+  - row 3: `a_host_needing_a_key_says_so_and_offers_change_host`;
+  - row 4: `an_untrusted_host_key_is_never_accepted` (no connect and no
+    channel, even on Try Again);
+  - row 5: `a_host_without_shelbi_shows_install`;
+  - row 6: `a_machine_on_another_version_offers_terminal_view_per_project`;
+  - row 8, first connect: `a_first_connect_to_a_stopped_daemon_starts_it_only_on_click`;
+  - `a_link_down_past_the_grace_covers_the_project_with_try_now`;
+  - `change_host_prefills_the_connect_dialog_with_the_error`;
+  - `every_machine_screen_has_switch_to_this_mac`.
+- Row 8 held: `a_stopped_far_daemon_is_red_and_starts_only_on_click` now
+  checks the screen in both windows. Row 7:
+  `a_changed_host_shows_reopen_in_every_window_on_it` checks the Changed
+  screen.
+- `app_remote_tests`: the changed host's Reopen lands on the NotNative
+  screen with its project's Open in Terminal View, and the refused
+  sign-in shows the Sign In screen and clears on Sign In.
+  `app_notice_tests` keeps the relaunch bar only.
+- Unit tests:
+  - `views::bootstrap::tests::machine_screens` (9): every error's kind
+    and action, no em dash, Try Again only with a connect, busy, the
+    seconds count from 3s, "how long ago", the host key command, the
+    NotNative version line and projects, and a machine let go.
+  - `ConnectFlow::with_host` (`with_host_prefills_the_field_and_the_error_until_an_edit`).
+  - `MachineLife::down_since` (in `a_dropped_link_is_yellow_then_red_after_the_grace`).
+  - `FakeRemote::fail_host`.
+- Visual: `--visual-views` renders `machine-screen-<state>.png` for every
+  state, Dark and Light. Before and after captures are in
+  `~/.shelbi/projects/shelbi/scratch/machine-switcher/ms-machine-screens/`.
 
 ## `ms-machine-scope`: everything else follows the machine
 
@@ -71,7 +212,7 @@ takes its tab with it.
   - A window on that machine (`listing_refreshed`) drops each unselected
     tab whose project is no longer listed, with one flash ("api is no
     longer on devbox."). The selected one shows the machine screen's new
-    **Project gone** (`MachineScreen::ProjectGone`, "api was removed from
+    **Project gone** (`MachineScreenKind::ProjectGone` since `ms-machine-screens`, "api was removed from
     devbox", Close Tab and Switch to This Mac), its panes closed. Close Tab
     moves to the neighbor, else a New tab on the machine; nothing is quit.
     A gone project listed again opens again. The window's own copy of the

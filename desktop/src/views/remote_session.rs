@@ -155,6 +155,7 @@ pub fn reach_with(
     if !decision.is_native() {
         return Reached::NotNative {
             notice: decision.notice(&session.host),
+            listing,
         };
     }
     let link = link_for(&session.host);
@@ -179,8 +180,9 @@ pub enum Reached {
     /// The same Shelbi, its link up.
     Native { listing: RemoteListing, link: Arc<HostLink> },
     /// Its listing read, but it can't have the full window here (another
-    /// version, other protocols): the line saying so.
-    NotNative { notice: Option<String> },
+    /// version, other protocols): the line saying so, and the listing (its
+    /// machine screen offers each project in the terminal view).
+    NotNative { notice: Option<String>, listing: RemoteListing },
     /// No listing (`notice` is `None`: the terminal view says what's wrong
     /// on its own), or the link didn't open (the line saying why).
     Failed { error: RemoteError, notice: Option<String> },
@@ -191,7 +193,7 @@ impl Reached {
     pub fn decided(self) -> Decided {
         match self {
             Reached::Native { listing, link } => Decided::Native { listing, link },
-            Reached::NotNative { notice } | Reached::Failed { notice, .. } => Decided::Terminal { notice },
+            Reached::NotNative { notice, .. } | Reached::Failed { notice, .. } => Decided::Terminal { notice },
         }
     }
 }

@@ -39,8 +39,10 @@
 //! (`about-command-grille.png`, `about-retro.png`, `about-racing-s.png`,
 //! `about-retro-racing-s.png`), the bootstrap
 //! screens (`bootstrap-progress.png`, `bootstrap-failure.png`), the machine
-//! screen (`machine-screen-connecting.png`, `machine-screen-unreachable.png`,
-//! `machine-screen-waiting.png`, `machine-screen-project-gone.png`) and the
+//! screens (`machine-screen-<state>.png`, one per state: connecting,
+//! reconnecting, unreachable, unreachable-busy, still-trying, sign-in,
+//! needs-key, host-key, no-shelbi, not-native, changed, stopped, failed,
+//! not-connected, project-gone) and the
 //! notices where the window draws them, along the main area's foot and the
 //! window's (`notice-bars.png` dark, `notice-bars-light.png`,
 //! `notice-bars-glass.png` dark at 84% over a bright desktop), the
@@ -466,48 +468,95 @@ pub fn run(out: PathBuf) -> ! {
         })))
     });
     save(&mut cx, window, &out, "bootstrap-failure.png");
-    // The machine screen (`ms-window-machine`): a remote's tab connecting,
-    // that connect failed (Try Again), and a remote with no tab yet.
+    // The machine screens (`ms-machine-screens`, plan section 3.1): one per
+    // state a window on a remote machine can be in, built from the state as
+    // the window builds it.
     {
-        use crate::views::bootstrap::{render_machine_screen, MachineScreen};
-        let screens = [
-            (
-                "machine-screen-connecting.png",
-                MachineScreen::Connecting {
-                    host: "devbox".into(),
-                    project: Some("shelbi".into()),
+        use crate::views::bootstrap::{render_machine_screen, MachineFacts, MachineScreen};
+        use shelbi_app::launch::machines::{MachineError, MachineStatus};
+        use shelbi_app::launch::remote::RemoteError;
+        use std::time::Duration;
+        let host = "devbox";
+        let unreachable = RemoteError::Unreachable {
+            host: host.into(),
+            reason: "ssh: Could not resolve hostname devbox: nodename nor servname provided, or not known".into(),
+        };
+        let refused = RemoteError::AuthFailed {
+            host: host.into(),
+            reason: "Permission denied (publickey,password)".into(),
+            asked: true,
+        };
+        let no_key = RemoteError::AuthFailed {
+            host: host.into(),
+            reason: "Permission denied (publickey)".into(),
+            asked: false,
+        };
+        let listing = shelbi_app::launch::RemoteListing {
+            protocol: shelbi_app::launch::ssh::REMOTE_PROTOCOL,
+            version: "0.12.1".into(),
+            user: "jlong".into(),
+            daemon_running: true,
+            projects: vec![
+                shelbi_app::launch::ssh::RemoteProject {
+                    name: "shelbi".into(),
+                    label: Some("Shelbi".into()),
+                    path: "~/Workspaces/shelbi".into(),
+                    open: true,
                 },
-            ),
-            (
-                "machine-screen-unreachable.png",
-                MachineScreen::Unreachable {
-                    host: "devbox".into(),
-                    line: "ssh: Could not resolve hostname devbox: nodename nor servname provided, or not known".into(),
-                    retry: true,
+                shelbi_app::launch::ssh::RemoteProject {
+                    name: "api".into(),
+                    label: None,
+                    path: "~/Workspaces/api".into(),
+                    open: false,
                 },
-            ),
+            ],
+            native: Some(shelbi_app::launch::NativeCapability::current()),
+        };
+        let err = |e: MachineError| MachineStatus::Error(e);
+        let states: Vec<(&str, MachineStatus, Option<RemoteError>, bool)> = vec![
+            ("connecting", MachineStatus::Connecting, None, false),
+            ("reconnecting", MachineStatus::Reconnecting, None, false),
+            ("unreachable", err(MachineError::Unreachable { retrying: false }), Some(unreachable.clone()), false),
+            ("unreachable-busy", err(MachineError::Unreachable { retrying: false }), Some(unreachable.clone()), true),
+            ("still-trying", err(MachineError::Unreachable { retrying: true }), Some(unreachable), false),
+            ("sign-in", err(MachineError::SignIn { asked: true }), Some(refused), false),
+            ("needs-key", err(MachineError::SignIn { asked: false }), Some(no_key), false),
+            ("host-key", err(MachineError::HostKey), Some(RemoteError::HostKey { host: host.into() }), false),
+            ("no-shelbi", err(MachineError::NoShelbi), Some(RemoteError::NoShelbi { host: host.into() }), false),
+            ("not-native", err(MachineError::NotNative { notice: String::new() }), None, false),
             (
-                "machine-screen-waiting.png",
-                MachineScreen::Unreachable {
-                    host: "devbox".into(),
-                    line: "Shelbi isn’t connected to devbox.".into(),
-                    retry: false,
-                },
+                "changed",
+                err(MachineError::Changed {
+                    notice: shelbi_app::remote_window::changed_notice(host, "0.13.0", "0.13.1"),
+                }),
+                None,
+                false,
             ),
+            ("stopped", err(MachineError::DaemonStopped), Some(RemoteError::DaemonStopped { host: host.into() }), false),
+            ("failed", err(MachineError::Failed("Shelbi couldn't read devbox's listing.".into())), None, false),
+            ("not-connected", MachineStatus::Recent, None, false),
             // `ms-machine-scope`: the selected tab's project left its host.
-            (
-                "machine-screen-project-gone.png",
-                MachineScreen::ProjectGone {
-                    host: "devbox".into(),
-                    project: "api".into(),
-                },
-            ),
+            ("project-gone", MachineStatus::Connected, None, false),
         ];
-        for (name, screen) in screens {
-            let (_, window) = open(&mut cx, |cx| {
-                cx.new(|_| Screen(Box::new(move |theme, _| render_machine_screen(&screen, theme, |_, _| {}, |_, _| {}))))
+        for (name, status, cause, busy) in states {
+            let line = "Shelbi disconnected from devbox. Try again to connect.";
+            let screen = MachineScreen::of(&MachineFacts {
+                host,
+                status: Some(&status),
+                cause: cause.as_ref(),
+                project: Some("shelbi"),
+                can_connect: true,
+                busy,
+                connecting_for: Some(Duration::from_secs(7)),
+                down_for: Some(Duration::from_secs(130)),
+                listing: Some(&listing),
+                line: (name == "not-connected").then_some(line),
+                gone: (name == "project-gone").then_some("api"),
             });
-            save(&mut cx, window, &out, name);
+            let (_, window) = open(&mut cx, |cx| {
+                cx.new(|_| Screen(Box::new(move |theme, _| render_machine_screen(&screen, theme, |_, _, _| {}))))
+            });
+            save(&mut cx, window, &out, &format!("machine-screen-{name}.png"));
         }
     }
     // ---- The built-in diff, on real git, through the deps a window uses ----
@@ -705,13 +754,6 @@ fn notice_layout(theme: &crate::theme::Theme) -> gpui::AnyElement {
         .child(tabs)
         .child(body)
         .child(crate::views::bootstrap::render_relaunch_bar(&relaunch, theme, |_, _| {}))
-        .child(crate::views::bootstrap::render_action_bar(
-            "remote-stopped",
-            "Shelbi isn't running on devbox.",
-            shelbi_app::launch::remote::START_DAEMON_LABEL,
-            theme,
-            |_, _| {},
-        ))
         .into_any_element()
 }
 

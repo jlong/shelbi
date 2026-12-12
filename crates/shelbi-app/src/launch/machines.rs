@@ -318,6 +318,13 @@ impl MachineLife {
         self.status.dot()
     }
 
+    /// When the link was first seen down since it was last up (kept while
+    /// it stays down, past the grace too): a machine screen's "lost its
+    /// connection 2 minutes ago". `None` while up, or before it ever was.
+    pub fn down_since(&self) -> Option<Instant> {
+        self.down_since
+    }
+
     /// Whether it reached Connected since this hold began. A machine that
     /// never did stops being held as soon as no window is on it.
     pub fn was_up(&self) -> bool {
@@ -888,11 +895,16 @@ mod tests {
         assert!(life.retries_on_its_own());
         assert_eq!(life.turns_red_at(), None);
         assert!(!life.tick(clock.now()), "once");
+        // When it went down is kept past the grace (the machine screen's
+        // "lost its connection a minute ago").
+        let down = life.down_since().expect("down since the first look");
+        assert_eq!(clock.now() - down, RECONNECT_GRACE);
 
         // It comes back: green, and the back-off starts over.
         let a = life.begin_connect(clock.now()).unwrap();
         assert!(life.connected(a, clock.now()));
         assert_eq!(life.dot(), Dot::Green);
+        assert_eq!(life.down_since(), None, "up again");
         assert!(life.lost(clock.now()));
         assert_eq!(life.turns_red_at(), Some(clock.now() + RECONNECT_GRACE), "a fresh grace");
     }

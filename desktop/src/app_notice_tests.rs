@@ -1,4 +1,4 @@
-//! Where the notices draw: the window's relaunch and remote bars along its
+//! Where the notices draw: the window's relaunch bar along its
 //! foot, under the sidebar and the main area, with the project tabs the top
 //! row; the main area's own notices (the banner here) along the main area's
 //! foot, under its screen; and the banner still dismisses from there.
@@ -8,7 +8,6 @@
 use gpui::TestAppContext;
 
 use super::smoke::Harness;
-use super::*;
 use crate::platform::RelaunchNotice;
 
 #[gpui::test]
@@ -21,7 +20,6 @@ fn the_notices_sit_along_the_foot_and_the_tabs_stay_on_top(cx: &mut TestAppConte
             daemon_version: Some("0.9.2".into()),
             reason: "The daemon was upgraded.".into(),
         }));
-        w.set_remote_bar(Some(RemoteError::DaemonStopped { host: "devbox".into() }), cx);
         w.banner = Some("Couldn't save the workflow.".into());
         cx.notify();
     });
@@ -33,19 +31,15 @@ fn the_notices_sit_along_the_foot_and_the_tabs_stay_on_top(cx: &mut TestAppConte
     let tabs = bounds(&mut h, "tab-bar");
     let sidebar = bounds(&mut h, "sidebar");
     let relaunch = bounds(&mut h, "relaunch-bar");
-    let remote = bounds(&mut h, "remote-stopped-bar");
     let banner = bounds(&mut h, "banner");
 
     // The tabs are the window's top row.
     assert_eq!(tabs.top(), gpui::px(0.0), "the tab bar is the top row: {tabs:?}");
-    // The window's bars span its width along the foot, under the sidebar.
-    for (what, bar) in [("relaunch", relaunch), ("remote", remote)] {
-        assert_eq!(bar.left(), gpui::px(0.0), "{what}: full width");
-        assert_eq!(bar.size.width, window.width, "{what}: full width");
-        assert!(bar.top() >= sidebar.bottom(), "{what} is under the sidebar: {bar:?} / {sidebar:?}");
-    }
-    assert_eq!(relaunch.bottom(), remote.top(), "the remote bar follows the relaunch bar");
-    assert_eq!(remote.bottom(), window.height, "the bars end at the window's foot");
+    // The window's bar spans its width along the foot, under the sidebar.
+    assert_eq!(relaunch.left(), gpui::px(0.0), "full width");
+    assert_eq!(relaunch.size.width, window.width, "full width");
+    assert!(relaunch.top() >= sidebar.bottom(), "under the sidebar: {relaunch:?} / {sidebar:?}");
+    assert_eq!(relaunch.bottom(), window.height, "the bar ends at the window's foot");
     // The banner sits at the main area's foot, just over the window's bars.
     assert!(banner.left() >= sidebar.right(), "the banner is in the main area: {banner:?}");
     assert!(banner.top() > tabs.bottom());

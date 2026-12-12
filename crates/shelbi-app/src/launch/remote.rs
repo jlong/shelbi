@@ -261,6 +261,13 @@ impl FakeRemote {
         self.lock_hosts().insert(host.to_string(), Ok((user.to_string(), sessions)));
     }
 
+    /// [`Self::with_failing_host`] on a fake already in use: reaching `host`
+    /// (its listing, a search) fails with `error` until [`Self::add_host`]
+    /// lists it again.
+    pub fn fail_host(&self, host: &str, error: RemoteError) {
+        self.lock_hosts().insert(host.to_string(), Err(error));
+    }
+
     /// [`Self::with_stopped_daemon`] on a fake already in use: `host`'s
     /// daemon stopped (`true`) or runs again (`false`) while a window had it
     /// open.
@@ -420,6 +427,11 @@ mod tests {
         assert_eq!(fake.listing("mac2").unwrap().projects[0].name, "api");
 
         let devbox = session("devbox", "jlong", "far");
+        fake.fail_host("mac2", RemoteError::NoShelbi { host: "mac2".into() });
+        assert!(matches!(fake.listing("mac2"), Err(RemoteError::NoShelbi { .. })));
+        fake.add_host("mac2", "jlong", &[("api", "~/api")]);
+        assert!(fake.listing("mac2").is_ok(), "listed again");
+
         fake.set_stopped("devbox", true);
         assert!(matches!(fake.connect(&devbox), Err(RemoteError::DaemonStopped { .. })));
         fake.set_stopped("devbox", false);

@@ -444,10 +444,10 @@ fn a_removed_far_project_closes_its_tab_or_says_so(cx: &mut TestAppContext) {
     refresh(cx);
     draw(cx, a);
     assert_eq!(tabs_of(cx, a), [FAR]);
-    assert_eq!(
-        read(cx, a, |w, cx| w.machine_screen(cx)),
-        Some(boot_view::MachineScreen::ProjectGone { host: HOST.into(), project: PROJECT.into() })
-    );
+    let screen = read(cx, a, |w, cx| w.machine_screen(cx)).expect("the machine screen");
+    assert_eq!((screen.kind, screen.host.as_str()), (boot_view::MachineScreenKind::ProjectGone, HOST));
+    assert_eq!(screen.title, format!("{PROJECT} was removed from {HOST}"));
+    assert_eq!(screen.action, Some(boot_view::MachineAction::CloseTab));
     assert!(read(cx, a, |w, _| w.shows(FAR) && w.chat.is_none() && w.workspace.is_none()));
     assert!(bounds_in(cx, a, "machine-screen-action").is_some(), "Close Tab");
     assert!(bounds_in(cx, a, "machine-screen-local").is_some(), "Switch to This Mac");

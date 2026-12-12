@@ -404,10 +404,9 @@ fn a_restored_window_on_an_unreachable_remote_keeps_its_tabs(cx: &mut TestAppCon
     assert_eq!(tabs_of(cx, a), [FAR]);
     assert!(read(cx, a, |w, _| w.on_pending_tab() && w.shows(FAR)));
     let screen = read(cx, a, |w, cx| w.machine_screen(cx));
-    assert!(
-        matches!(&screen, Some(boot_view::MachineScreen::Unreachable { host, retry: true, .. }) if host == HOST),
-        "{screen:?}"
-    );
+    let screen = screen.expect("the machine screen");
+    assert_eq!((screen.kind, screen.host.as_str()), (boot_view::MachineScreenKind::Unreachable, HOST));
+    assert_eq!(screen.action, Some(boot_view::MachineAction::TryAgain));
     let mut v = vcx(cx, a);
     assert!(v.debug_bounds("machine-screen").is_some());
     assert!(v.debug_bounds("machine-screen-action").is_some(), "Try Again");
