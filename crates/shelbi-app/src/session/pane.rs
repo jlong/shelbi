@@ -361,6 +361,35 @@ impl PaneEnded {
     pub fn ended_by_quit(&self) -> bool {
         self.kill_reason.is_some()
     }
+
+    /// How it ended, for its card's second line: "ended when the project was
+    /// quit", "exited with status 1", "killed by signal 9", "not found".
+    pub fn how(&self) -> String {
+        if let Some(reason) = &self.kill_reason {
+            return match reason.as_str() {
+                "quit" => "ended when the project was quit".to_string(),
+                other => format!("ended ({other})"),
+            };
+        }
+        if let Some(exit) = &self.exit {
+            if let Some(reason) = exit.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                return reason.to_string();
+            }
+            if let Some(code) = exit.code {
+                return format!("exited with status {code}");
+            }
+            if let Some(signal) = exit.signal {
+                return format!("killed by signal {signal}");
+            }
+            return "session exited".to_string();
+        }
+        if self.found {
+            // Its host was killed before it could write how.
+            "ended without saying how".to_string()
+        } else {
+            "not found".to_string()
+        }
+    }
 }
 
 /// The attach-only look at `name`'s session under `root` (the Shelbi
@@ -539,6 +568,36 @@ mod tests {
         let PaneProbe::Gone(ended) = probe_pane(root.path(), name) else { panic!("not gone") };
         assert!(!ended.exited_cleanly());
         assert!(ended.ended_by_quit());
+    }
+
+    #[test]
+    fn an_ended_pane_says_how_it_ended() {
+        let exit = |code: Option<i32>, signal: Option<i32>, reason: Option<&str>| ExitRecord {
+            code,
+            signal,
+            exited_at: "2026-12-12T00:00:00Z".into(),
+            reason: reason.map(str::to_string),
+            sender_pid: None,
+            sender: None,
+        };
+        let ended = |exit: Option<ExitRecord>, kill: Option<&str>, found: bool| PaneEnded {
+            exit,
+            kill_reason: kill.map(str::to_string),
+            found,
+            ..PaneEnded::default()
+        };
+        let cases = [
+            (ended(Some(exit(Some(0), None, None)), Some("quit"), true), "ended when the project was quit"),
+            (ended(Some(exit(Some(1), None, None)), None, true), "exited with status 1"),
+            (ended(Some(exit(None, Some(9), None)), None, true), "killed by signal 9"),
+            (ended(Some(exit(Some(1), None, Some(" out of memory "))), None, true), "out of memory"),
+            (ended(None, None, true), "ended without saying how"),
+            (ended(None, None, false), "not found"),
+            (ended(None, Some("reap"), true), "ended (reap)"),
+        ];
+        for (ended, how) in cases {
+            assert_eq!(ended.how(), how, "{ended:?}");
+        }
     }
 
     #[test]

@@ -518,6 +518,9 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
     // never flashes the banner on frame one. `kitty` drives only that notice, so
     // the placeholder doesn't affect the first frame's rendering.
     let mut state = ShellState::new(project, connector, Caps { kitty: true, ..caps });
+    // The project's split panes as the last run left them: the layout reads
+    // now, and each pane's session is looked for off the UI thread.
+    state.panes.open();
     // Start the daemon + dashboard off the UI thread, and show a status note
     // while it runs. The first frame draws immediately (below), before any of
     // this completes.
@@ -601,6 +604,8 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
     );
     let probe = caps::probe_terminal(caps::KITTY_PROBE_TIMEOUT, ask_graphics);
     state.set_caps(Caps { kitty: probe.keyboard, ..caps });
+    // Inside tmux: does its root table take any pane keys?
+    state.spawn_tmux_keys_check();
     if probe.graphics {
         state.images.enable(crate::kitty::Graphics::query());
         state.dirty = true;
@@ -813,6 +818,9 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
         if state.poll_job() {
             state.dirty = true;
         }
+        if state.poll_tmux_keys() {
+            state.dirty = true;
+        }
         // An open job sheet's load and live terminal.
         if state.jobs.pump() {
             state.dirty = true;
@@ -873,6 +881,9 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
 
     // Stop the background client-count poller (its thread exits on the next tick).
     count_stop.store(true, Ordering::SeqCst);
+    // The panes' layout, as the TUI leaves it (their sessions keep running;
+    // a quit about to run ends them, and the layout offers Relaunch All).
+    state.panes.flush();
     // Anything retrying past here prints to the restored terminal as usual.
     stray_output::uninstall_retry_notices();
 
@@ -1655,6 +1666,11 @@ struct ShellState {
     /// The one-time keyboard-protocol notice: shown from startup until its
     /// deadline, then cleared and never re-armed (see [`ShellState::notice_text`]).
     notice: Option<Notice>,
+    /// One-time notices waiting for the one showing to go: the tmux
+    /// root-table check's (`Plans/split-panes.md` 3.4).
+    queued_notices: std::collections::VecDeque<String>,
+    /// The tmux root-table read, off the UI thread, when nested in tmux.
+    tmux_keys_rx: Option<Receiver<Option<String>>>,
     /// The open in-process overlay (removing-tmux Phase 4d), if any. Only one is
     /// open at a time; while open it captures input and draws over the main area.
     overlay: Option<ActiveOverlay>,
@@ -1817,9 +1833,10 @@ struct ShellState {
     dirty: bool,
 }
 
-/// The startup keyboard-protocol notice and the instant it auto-hides at.
+/// A one-time notice (the keyboard protocol's, the tmux check's) and the
+/// instant it auto-hides at.
 struct Notice {
-    text: &'static str,
+    text: String,
     until: Instant,
 }
 
@@ -1842,7 +1859,7 @@ impl ShellState {
         bootstrap: Arc<dyn Bootstrap>,
     ) -> Self {
         let notice = caps.keyboard_notice().map(|text| Notice {
-            text,
+            text: text.to_string(),
             until: Instant::now() + Duration::from_secs(NOTICE_SECS),
         });
         // Load the keymaps once: the palette's bindings and opener chord come
@@ -2050,6 +2067,8 @@ impl ShellState {
             other_clients: Arc::new(AtomicUsize::new(0)),
             detach_signal: Arc::new(DetachSignal::default()),
             notice,
+            queued_notices: std::collections::VecDeque::new(),
+            tmux_keys_rx: None,
             overlay: None,
             palette_chord,
             acknowledgements: None,
@@ -2119,15 +2138,74 @@ impl ShellState {
     /// The keyboard-protocol notice text to paint at `now`, or `None`. The
     /// notice shows from startup until its deadline; once the deadline passes it
     /// is cleared and this returns `None` forever after, so the banner is
-    /// emitted exactly once per run and never re-armed.
-    fn notice_text(&mut self, now: Instant) -> Option<&'static str> {
-        match &self.notice {
-            Some(n) if now < n.until => Some(n.text),
-            Some(_) => {
-                self.notice = None;
-                None
+    /// emitted exactly once per run and never re-armed. A queued notice
+    /// takes over when the one showing goes.
+    fn notice_text(&mut self, now: Instant) -> Option<String> {
+        loop {
+            match &self.notice {
+                Some(n) if now < n.until => return Some(n.text.clone()),
+                Some(_) => self.notice = None,
+                None => {}
             }
-            None => None,
+            let text = self.queued_notices.pop_front()?;
+            self.notice = Some(Notice { text, until: now + Duration::from_secs(NOTICE_SECS) });
+        }
+    }
+
+    /// Show `text` once, for [`NOTICE_SECS`], after any notice showing now.
+    fn arm_notice(&mut self, text: String) {
+        if self.notice.is_some() {
+            self.queued_notices.push_back(text);
+        } else {
+            self.notice = Some(Notice { text, until: Instant::now() + Duration::from_secs(NOTICE_SECS) });
+        }
+        self.dirty = true;
+    }
+
+    /// Inside tmux, read its root table off the UI thread: tmux takes those
+    /// keys before Shelbi sees them, so a pane chord bound there never
+    /// arrives (`Plans/split-panes.md` 3.4). [`Self::poll_tmux_keys`] says so.
+    fn spawn_tmux_keys_check(&mut self) {
+        if self.caps.nested != Some(caps::Nesting::Tmux) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("shelbi-tmux-keys".into())
+            .spawn(move || {
+                let _ = tx.send(caps::read_tmux_root_table(caps::TMUX_KEYS_DEADLINE));
+            });
+        if spawned.is_ok() {
+            self.tmux_keys_rx = Some(rx);
+        }
+    }
+
+    /// Fold in the tmux root-table read when it lands.
+    fn poll_tmux_keys(&mut self) -> bool {
+        let Some(rx) = &self.tmux_keys_rx else { return false };
+        match rx.try_recv() {
+            Ok(table) => {
+                self.tmux_keys_rx = None;
+                table.is_some_and(|t| self.tmux_root_table_read(&t))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.tmux_keys_rx = None;
+                false
+            }
+        }
+    }
+
+    /// tmux's root table (`list-keys -T root`'s output) was read: name the
+    /// pane chords in effect it takes, once. Whether it took any.
+    fn tmux_root_table_read(&mut self, table: &str) -> bool {
+        let hidden = caps::hidden_pane_chords(&caps::tmux_root_keys(table), &self.keymaps.pane);
+        match caps::pane_keys_notice(&hidden, self.display_style) {
+            Some(text) => {
+                self.arm_notice(text);
+                true
+            }
+            None => false,
         }
     }
 
@@ -5078,7 +5156,7 @@ impl ShellState {
         self.caps = caps;
         self.settings.keys_mut().set_kitty(caps.kitty);
         self.notice = caps.keyboard_notice().map(|text| Notice {
-            text,
+            text: text.to_string(),
             until: Instant::now() + Duration::from_secs(NOTICE_SECS),
         });
         self.dirty = true;
@@ -7591,7 +7669,8 @@ where
     // lays out again from its own frame when the two differ.
     let size = term.size()?;
     let pane_layout = state.panes.layout().clone();
-    let planned = ShellLayout::with_panes(Rect::new(0, 0, size.width, size.height), has_banner, sidebar_width, &pane_layout);
+    let pane_band = state.panes.wants_band();
+    let planned = ShellLayout::with_panes(Rect::new(0, 0, size.width, size.height), has_banner, sidebar_width, &pane_layout, pane_band);
     planned.apply(state);
     let divider_active = state.sidebar_dragging || state.divider_hover;
 
@@ -7701,7 +7780,7 @@ where
         // One size per frame: the frame's own. A resize since the layout above
         // lays the frame out again at the size it draws into.
         if frame.area() != planned.full {
-            drawn = ShellLayout::with_panes(frame.area(), has_banner, sidebar_width, &pane_layout);
+            drawn = ShellLayout::with_panes(frame.area(), has_banner, sidebar_width, &pane_layout, pane_band);
         }
         let ShellLayout {
             banner: banner_rect,
@@ -7843,7 +7922,7 @@ where
             }
 
             // One-time keyboard-protocol notice.
-            if let Some(text) = notice {
+            if let Some(text) = &notice {
                 render_notice(buf, area, text);
             }
         }
@@ -7884,7 +7963,7 @@ where
                 cursor = cur;
             }
             if let Some(band) = laid_panes.band {
-                let text = [panes.marker(laid_panes), status.clone()].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+                let text = panes.band_text(laid_panes, status.clone());
                 render_status(frame.buffer_mut(), band, &text);
             }
         }
@@ -8092,7 +8171,7 @@ impl ShellLayout {
     /// [`Self::with_panes`] with the split area unsplit: the main pane alone.
     #[cfg(test)]
     fn new(full: Rect, banner: bool, saved_sidebar_width: u16) -> Self {
-        Self::with_panes(full, banner, saved_sidebar_width, &shelbi_app::panes::Layout::project())
+        Self::with_panes(full, banner, saved_sidebar_width, &shelbi_app::panes::Layout::project(), false)
     }
 
     /// Lay the shell out in `full`, the banner's row off the top when there
@@ -8100,8 +8179,15 @@ impl ShellLayout {
     /// the window for display only (at least 24, at most half the window):
     /// a narrow window shrinks the sidebar on screen without touching the
     /// saved value, so widening restores the user's choice. `layout`'s panes
-    /// share what's right of the sidebar.
-    fn with_panes(full: Rect, banner: bool, saved_sidebar_width: u16, panes_layout: &shelbi_app::panes::Layout) -> Self {
+    /// share what's right of the sidebar, keeping a band row at its bottom
+    /// for `pane_band` (Relaunch All, [`panes::PaneHost::wants_band`]).
+    fn with_panes(
+        full: Rect,
+        banner: bool,
+        saved_sidebar_width: u16,
+        panes_layout: &shelbi_app::panes::Layout,
+        pane_band: bool,
+    ) -> Self {
         let (banner, area) = if banner && full.height > 1 {
             let (top, rest) = (Rect { height: 1, ..full }, Rect { y: full.y + 1, height: full.height - 1, ..full });
             (Some(top), rest)
@@ -8111,7 +8197,7 @@ impl ShellLayout {
         let display_width = shelbi_app::nav::clamp_sidebar_width(saved_sidebar_width, area.width);
         let (sidebar, split) = layout(area, display_width);
         let content = Rect { width: sidebar.width.saturating_sub(1), ..sidebar };
-        let panes = panes::PaneLayout::of(panes_layout, split);
+        let panes = panes::PaneLayout::of(panes_layout, split, pane_band);
         let main = panes.main.unwrap_or(split);
         Self { full, banner, area, sidebar, split, main, content, panes }
     }
