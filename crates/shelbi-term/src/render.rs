@@ -16,6 +16,8 @@
 //! - [`Rgb`] and [`xterm_256`]: the xterm-256 palette's fixed half (the color
 //!   cube and grayscale ramp), which a viewer without a terminal palette of its
 //!   own (a window) resolves indexed colors against.
+//! - [`display_char`]: the character a viewer paints for a cell, with the
+//!   control characters a cell can hold (a tab, NUL) turned into a blank.
 
 use alacritty_terminal::term::cell::Flags;
 
@@ -223,9 +225,36 @@ impl CellAttrs {
     }
 }
 
+/// The character to paint for a cell whose text is `c`.
+///
+/// A cell can hold a control character: the emulator stores a literal `'\t'`
+/// in the cell where a tab starts, and a never-written cell holds `'\0'`.
+/// Neither is printable. Handed to ratatui, a control character trips its
+/// width check (a panic in debug builds) or reaches the real terminal and
+/// shifts the rest of the row; shaped as text, it can throw a run's columns
+/// off. Every control character is a one-column blank on screen, so the
+/// columns after it stay where the session put them.
+pub fn display_char(c: char) -> char {
+    if c.is_control() {
+        ' '
+    } else {
+        c
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_char_blanks_control_characters_only() {
+        for c in ['\0', '\t', '\n', '\r', '\x07', '\x08', '\x1b', '\x7f', '\u{85}', '\u{9b}'] {
+            assert_eq!(display_char(c), ' ', "{c:?}");
+        }
+        for c in ['a', ' ', '─', '漢', '\u{200b}'] {
+            assert_eq!(display_char(c), c, "{c:?}");
+        }
+    }
 
     #[test]
     fn xterm_256_leaves_the_ansi_sixteen_to_the_theme() {

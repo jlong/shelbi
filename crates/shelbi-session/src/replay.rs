@@ -179,7 +179,11 @@ fn emit_row(out: &mut Vec<u8>, row: &Row<Cell>, cols: usize) {
             pen = want;
         }
 
-        let c = if cell.c == '\0' { ' ' } else { cell.c };
+        // A control character in a cell (the `'\t'` a tab leaves in its first
+        // cell, a never-written `'\0'`) is a blank on screen. Written raw it
+        // would act on the client's emulator instead (a tab jumps the cursor
+        // to the next stop), throwing every cell after it out of its column.
+        let c = if cell.c.is_control() { ' ' } else { cell.c };
         let mut buf = [0u8; 4];
         out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
         // Zero-width combining marks live in the same cell, after the base char.

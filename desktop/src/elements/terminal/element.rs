@@ -37,7 +37,7 @@ use gpui::{
     ScrollWheelEvent, ShapedLine, StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle,
     Window,
 };
-use shelbi_term::render::{CursorShape, Rgb as TermRgb, Underline};
+use shelbi_term::render::{display_char, CursorShape, Rgb as TermRgb, Underline};
 use shelbi_term::Size;
 
 use super::{boxdraw, highlights};
@@ -327,7 +327,7 @@ impl Element for TerminalElement {
                         // its run's weight and slant.
                         let grid = emu.grid();
                         let cell = &grid[Line(c.row as i32 - offset)][Column(c.col as usize)];
-                        if matches!(cell.c, ' ' | '\0')
+                        if display_char(cell.c) == ' '
                             || cell.flags.contains(Flags::WIDE_CHAR_SPACER)
                         {
                             return None;

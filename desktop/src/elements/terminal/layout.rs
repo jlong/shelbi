@@ -24,7 +24,7 @@ use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::vte::ansi::{Color as VtColor, NamedColor};
 use gpui::Hsla;
 use shelbi_term::emulator::TermEmulator;
-use shelbi_term::render::{xterm_256, CellAttrs, Damage, Underline};
+use shelbi_term::render::{display_char, xterm_256, CellAttrs, Damage, Underline};
 
 use super::boxdraw::{self, BoxGlyph};
 use crate::theme::{rgb_hsla, TerminalPalette};
@@ -243,7 +243,10 @@ pub fn layout_row(emu: &TermEmulator, row: u16, cols: u16, palette: &Palette) ->
         }
 
         let decorated = a.underline != Underline::None || a.strikethrough;
-        let blank = matches!(cell.c, ' ' | '\0');
+        // A control character (a tab's `'\t'`, a never-written `'\0'`) is a
+        // blank: shaped as text it would throw its run's columns off.
+        let ch = display_char(cell.c);
+        let blank = ch == ' ';
         if a.hidden || a.spacer || (blank && !decorated) {
             continue;
         }
@@ -254,7 +257,6 @@ pub fn layout_row(emu: &TermEmulator, row: u16, cols: u16, palette: &Palette) ->
             underline: a.underline,
             strikethrough: a.strikethrough,
         };
-        let ch = if blank { ' ' } else { cell.c };
         let marks = cell.zerowidth();
 
         // Box drawing: lines, not glyphs (unless decorated or carrying marks).
@@ -391,6 +393,17 @@ mod tests {
         assert_eq!(row.glyphs[1].text, "world");
         assert_eq!(row.glyphs[1].col, 6);
         assert_eq!(row.glyphs[0].style.color, p.foreground());
+    }
+
+    /// A tab leaves a literal `'\t'` in the cell where it starts. It is a
+    /// blank like any other, never text in a run, so the cell after it keeps
+    /// its column.
+    #[test]
+    fn a_tab_is_a_blank_and_the_cell_after_it_keeps_its_column() {
+        let e = emu(b"a\tb");
+        let row = layout_row(&e, 0, 20, &palette(&e));
+        let runs: Vec<(u16, &str)> = row.glyphs.iter().map(|g| (g.col, g.text.as_str())).collect();
+        assert_eq!(runs, vec![(0, "a"), (8, "b")]);
     }
 
     #[test]

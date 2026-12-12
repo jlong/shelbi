@@ -560,7 +560,9 @@ fn render_grid(
             out.set_symbol("");
             continue;
         }
-        out.set_char(if cell.c == '\0' { ' ' } else { cell.c });
+        // A control character (the `'\t'` a tab leaves) never reaches the
+        // buffer: it paints as a blank so the row keeps its columns.
+        out.set_char(shelbi_term::render::display_char(cell.c));
         out.set_style(cell_style(cell));
     }
 
@@ -843,6 +845,24 @@ mod tests {
         assert_eq!(buf.cell((5, 0)).unwrap().symbol(), "F");
         // Column 6+ does not exist in this viewer (clipped).
         assert!(buf.cell((6, 0)).is_none());
+    }
+
+    /// A tab leaves a literal `'\t'` in its first cell; it paints as a blank
+    /// (ratatui's flush panics a debug build on a control character) and the
+    /// cell after it keeps its column.
+    #[test]
+    fn a_tab_paints_as_a_blank_and_keeps_the_row_aligned() {
+        let session = Size::new(12, 1);
+        let mut view = TerminalView::new(session);
+        view.feed(b"a\tb");
+        let area = Rect::new(0, 0, session.cols, session.rows);
+        let mut buf = Buffer::empty(area);
+        let placement = view.placement(session, session);
+        render_grid(&mut buf, area, &view, &placement);
+        let row = (0..session.cols).map(|x| buf.cell((x, 0)).unwrap().symbol().to_string()).collect::<String>();
+        assert_eq!(row, "a       b   ");
+        // The flush measures every cell: a control character would panic here.
+        let _ = Buffer::empty(area).diff(&buf);
     }
 
     /// A shorter viewer than a full session shows the session's bottom rows
