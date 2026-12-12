@@ -572,8 +572,23 @@ fn render_row<H: OverlayHost>(
     cx: &mut Context<H>,
 ) -> AnyElement {
     let (icon, icon_color) = icon_for(entry, theme);
+    let glyph = heroicon(icon).text_color(icon_color);
+    // A smaller drawing (a machine row's dot) centers in the icon's slot, so
+    // its name lines up with the rows above and below it.
+    let glyph = if icon.size() < crate::assets::ICON_SIZE {
+        div()
+            .flex_none()
+            .size(crate::assets::ICON_SIZE)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(glyph)
+            .into_any_element()
+    } else {
+        glyph.into_any_element()
+    };
     row_frame(index, format!("palette-row-{}", entry.id), selected, theme, cx)
-        .child(heroicon(icon).text_color(icon_color))
+        .child(glyph)
         .child(name(&entry.label, selected, theme).w(px(NAME_W)).flex_none())
         .child(
             div()
@@ -669,6 +684,35 @@ mod tests {
             shelbi_state::ThemePreference::Dark,
             gpui::WindowAppearance::Dark,
         )
+    }
+
+    #[test]
+    fn machine_rows_draw_their_dot_in_its_color() {
+        use shelbi_app::launch::machine_palette::{entries, PaletteMachine};
+        use shelbi_app::launch::machines::{MachineError, MachineId, MachineStatus};
+        let theme = theme();
+        let machine = |host: &str, status| PaletteMachine {
+            id: MachineId::Host(host.into()),
+            name: host.into(),
+            status,
+            current: false,
+        };
+        let rows = entries(&[
+            machine("mac2", MachineStatus::Connected),
+            machine("build1", MachineStatus::Connecting),
+            machine("devbox", MachineStatus::Error(MachineError::HostKey)),
+            machine("win1", MachineStatus::Recent),
+        ]);
+        let drawn: Vec<(Icon, Hsla)> = rows.iter().take(4).map(|e| icon_for(e, &theme)).collect();
+        assert_eq!(drawn[0], (icons::CIRCLE_SOLID_MENU, theme.icon_green));
+        assert_eq!(drawn[1], (icons::CIRCLE_SOLID_MENU, theme.icon_yellow));
+        assert_eq!(drawn[2], (icons::CIRCLE_SOLID_MENU, theme.icon_red));
+        assert_eq!(drawn[3], (icons::CIRCLE_MENU, theme.gray));
+        // Disconnect (the held ones) is the detach slash; Switch Machine… the
+        // switcher's chevron.
+        let disconnect = rows.iter().find(|e| e.id == "machine:disconnect:mac2").unwrap();
+        assert_eq!(icon_for(disconnect, &theme), (icons::SIGNAL_SLASH, theme.icon));
+        assert_eq!(icon_for(&entry("action:switch-machine", None), &theme).0, icons::CHEVRON_UP_DOWN);
     }
 
     #[test]

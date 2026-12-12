@@ -77,8 +77,48 @@ while the switcher shows, so a Mac with no remote is as it was.
 - **Gated on the switcher showing** (plan 3.4, app-wide), not on any remote
   being known: with only recents the switcher is hidden, and so are the
   command, its menu item and the rows. The New tab still lists recents.
+- **A dot row's smaller drawing centers in the palette's icon slot**
+  (`views/palette.rs` `render_row`), so its name lines up with the rows
+  around it; rows with a full-size icon are drawn as before.
 
 ### Verified
+
+- Scenario `switch_machine_opens_the_switcher_only_on_the_desktop`
+  (`crates/shelbi-app/tests/command_scenarios.rs`), the full-fixture id list
+  in `every_command_kind_has_a_scenario`, and the registry unit test
+  `switch_machine_is_offered_only_while_machines_are_switchable`. The TUI
+  path (`command_model_from`) never sets the field.
+- `launch/machine_palette.rs` unit tests: ids round-trip and never parse as
+  registry ids (a host named `local` included); every machine but the
+  window's own is a Switch to, held ones a Disconnect, each with its dot and
+  line.
+- `app_switcher_tests.rs` `the_palette_switches_and_disconnects_machines`:
+  with no remote nothing is listed and ⇧⌘M goes on; with devbox held the
+  palette lists the command and the rows (not the window's own machine,
+  no Disconnect for a recent), View ▸ Switch Machine… is live, Switch
+  Machine… and ⇧⌘M open the menu (⇧⌘M again closes it), Switch to devbox
+  moves the window with no new connect, Switch to This Mac brings it back,
+  and Disconnect from a window on devbox sends it home, devbox hollow, the
+  switcher, command, rows and menu item gone.
+- `menus::tree` `view_switch_machine_is_there_only_while_the_switcher_shows`
+  and the View titles list (⇧⌘M on the item); `commands::tests` (dispatch,
+  and it runs while a relaunch is pending); `views::palette`
+  `machine_rows_draw_their_dot_in_its_color`.
+- Both smoke tests at 41 (the harness holds a staged remote); the TUI's
+  `every_registry_command_runs_from_the_palette`.
+- Desktop: `cargo build`, `cargo clippy --all-targets -- -D warnings`, and
+  `cargo test` (1785 pass, 1 ignored). Root: `cargo test -p shelbi-app`,
+  clippy on `shelbi-app` and `shelbi-tui`, `cargo check --workspace
+  --locked`; neither lockfile moved.
+- Visual check (`SHELBI_VISUAL_ONLY=sidebar --visual-figma`), saved under
+  `~/.shelbi/projects/shelbi/scratch/machine-switcher/ms-command/after/`:
+  `state-switcher-palette-{dark,light}` (query `switch`: Switch Machine…,
+  then each machine with its dot, devbox red, win1 hollow) and
+  `state-switcher-palette-disconnect-{dark,light}`. Of the 66 frames
+  `ms-switcher-ui` also saved, 52 are pixel-identical; the 14 that differ are
+  the New tab and the red machine screen, changed by `ms-new-tab-machines`
+  and `ms-machine-screens` (checked side by side), not by this change. The
+  menu bar item is native and isn't in the offscreen frames.
 
 ## `ms-switcher-ui`: the switcher and its menu
 
