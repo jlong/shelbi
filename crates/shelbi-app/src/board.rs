@@ -876,16 +876,22 @@ pub struct ClosedPage {
 }
 
 /// Read the first page of terminal history, on its own refresher. Served from
-/// the ten-minute done-history cache (so at most one live fetch per TTL), and
-/// skipped for a cold board. `None` when the store can't be built or the read
-/// fails; the caller keeps its last-known lanes.
-pub fn read_closed_page(project: &str) -> Option<ClosedPage> {
-    let store = shelbi_state::issue_store_for(project).ok()?;
-    match shelbi_state::read_board_report(project) {
-        Ok(report) if report.state.is_cold() => None,
-        Ok(_) => store.closed_page(None).ok().map(|page| closed_page(project, page)),
-        Err(_) => None,
-    }
+/// the ten-minute done-history cache, so at most one live fetch per TTL.
+///
+/// Read whatever state the open board is in: a board whose index stays cold
+/// (a tracker project the daemon isn't refreshing, an index from an older
+/// schema) would otherwise never fill its done column. A store with no
+/// history answers an empty page, which lands like any other.
+///
+/// `Err` says why there's no page (the store can't be built, or the read
+/// failed): [`BoardInput::apply_closed`] shows it until a page lands, and
+/// keeps the last-known lanes after one has.
+pub fn read_closed_page(project: &str) -> Result<ClosedPage, String> {
+    let store = shelbi_state::issue_store_for(project).map_err(|e| format!("history read failed: {e}"))?;
+    store
+        .closed_page(None)
+        .map(|page| closed_page(project, page))
+        .map_err(|e| format!("history read failed: {e}"))
 }
 
 /// Fetch the page after `cursor`: the done column's explicit "load more". A
@@ -965,12 +971,40 @@ pub struct ClosedHistory {
     depth: Depth,
     run: u64,
     fetching: bool,
+    /// Why page 1 hasn't landed: the last read failed before any page did.
+    failure: Option<String>,
 }
 
 impl ClosedHistory {
     /// Whether a closed page has landed yet.
     pub fn landed(&self) -> bool {
         self.depth != Depth::Unread
+    }
+
+    /// Why the history couldn't be read, while no page has landed: the done
+    /// column shows it (with a retry) in place of "Loading history…". `None`
+    /// once a page lands, and a failure after that keeps the last-known lanes
+    /// and shows nothing.
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+
+    /// Whether the done column is still waiting on its first page: nothing
+    /// has landed and no read has failed yet.
+    pub fn filling(&self) -> bool {
+        !self.landed() && self.failure.is_none()
+    }
+
+    /// Note a failed read of page 1. Before any page landed it becomes
+    /// [`failure`](Self::failure); after one landed it changes nothing (a
+    /// transient failure keeps the last-known lanes). True when the failure
+    /// is new, or says something new: worth a log line.
+    pub fn fail_first(&mut self, message: String) -> bool {
+        if self.landed() || self.failure.as_deref() == Some(message.as_str()) {
+            return false;
+        }
+        self.failure = Some(message);
+        true
     }
 
     /// Page 1 as last read.
@@ -1000,6 +1034,7 @@ impl ClosedHistory {
     /// Fold a read of page 1. See the type's docs for what happens to the
     /// pages beyond it.
     pub fn apply_first(&mut self, page: ClosedPage) {
+        self.failure = None;
         if !same_cards(&self.first, &page.issues) {
             self.more.clear();
             self.fetching = false;
@@ -1220,11 +1255,23 @@ impl BoardInput {
         self.estimates.iter().find(|e| e.task_id == id).map(Into::into)
     }
 
-    /// Fold a closed-page read. `None` (a transient failure) keeps the
-    /// last-known lanes rather than blanking the done column.
-    pub fn apply_closed(&mut self, closed: Option<ClosedPage>) {
-        if let Some(page) = closed {
-            self.closed.apply_first(page);
+    /// Fold a closed-page read. A failure before any page landed is what the
+    /// done column shows ([`ClosedHistory::failure`]) until a read succeeds;
+    /// one after a page landed keeps the last-known lanes rather than
+    /// blanking the done column.
+    pub fn apply_closed(&mut self, closed: Result<ClosedPage, String>) {
+        match closed {
+            Ok(page) => {
+                if self.closed.failure().is_some() {
+                    tracing::info!(project = ?self.display_name, "done history loaded");
+                }
+                self.closed.apply_first(page);
+            }
+            Err(message) => {
+                if self.closed.fail_first(message.clone()) {
+                    tracing::warn!(project = ?self.display_name, "couldn't load done history: {message}");
+                }
+            }
         }
     }
 
@@ -1559,14 +1606,16 @@ mod tests {
             open: vec![issue("o", "todo")],
             ..BoardInput::default()
         };
-        input.apply_closed(Some(ClosedPage {
+        input.apply_closed(Ok(ClosedPage {
             issues: vec![issue("d", "done")],
             next_cursor: Some("c1".into()),
         }));
         assert!(input.closed.landed());
         assert_eq!(input.tasks().len(), 2);
-        input.apply_closed(None);
+        input.apply_closed(Err("history read failed".into()));
         assert_eq!(input.tasks().len(), 2, "a failed closed read keeps the last lanes");
+        assert!(input.closed.landed());
+        assert_eq!(input.closed.failure(), None, "a failure after a page landed shows nothing");
         let request = input.closed.begin_more().expect("a next page");
         input
             .finish_more(
@@ -1605,14 +1654,14 @@ mod tests {
     fn refreshes_never_rewind_the_cursor_past_a_loaded_page() {
         let mut input = BoardInput::default();
         let first = || page(&["a"], Some("p2"));
-        input.apply_closed(Some(first()));
+        input.apply_closed(Ok(first()));
 
         assert_eq!(load_more(&mut input, page(&["b"], Some("p3"))), "p2");
-        input.apply_closed(Some(first()));
+        input.apply_closed(Ok(first()));
         assert_eq!(load_more(&mut input, page(&["c"], Some("p4"))), "p3");
-        input.apply_closed(Some(first()));
+        input.apply_closed(Ok(first()));
         assert_eq!(load_more(&mut input, page(&["d"], None)), "p4");
-        input.apply_closed(Some(first()));
+        input.apply_closed(Ok(first()));
 
         assert_eq!(history_ids(&input), ["a", "b", "c", "d"]);
         assert!(!input.closed.has_more(), "a refresh doesn't bring back the end");
@@ -1621,15 +1670,67 @@ mod tests {
     #[test]
     fn a_refresh_moves_the_cursor_while_only_page_one_is_loaded() {
         let mut input = BoardInput::default();
-        input.apply_closed(Some(page(&["a"], Some("p2"))));
-        input.apply_closed(Some(page(&["a"], Some("p2-again"))));
+        input.apply_closed(Ok(page(&["a"], Some("p2"))));
+        input.apply_closed(Ok(page(&["a"], Some("p2-again"))));
         assert_eq!(input.closed.next_cursor(), Some("p2-again"));
+    }
+
+    #[test]
+    fn a_failed_first_read_is_a_failure_not_a_column_still_filling() {
+        let mut input = BoardInput::default();
+        assert!(input.closed.filling(), "nothing read yet");
+        input.apply_closed(Err("history read failed: no token".into()));
+        assert!(!input.closed.landed());
+        assert!(!input.closed.filling(), "a failed read isn't loading forever");
+        assert_eq!(input.closed.failure(), Some("history read failed: no token"));
+        // The board keeps re-reading: a later failure replaces the reason.
+        input.apply_closed(Err("history read failed: timed out".into()));
+        assert_eq!(input.closed.failure(), Some("history read failed: timed out"));
+    }
+
+    #[test]
+    fn a_read_that_succeeds_after_failing_lands_its_cards() {
+        let mut input = BoardInput::default();
+        input.apply_closed(Err("history read failed".into()));
+        input.apply_closed(Ok(page(&["a", "b"], Some("p2"))));
+        assert!(input.closed.landed());
+        assert_eq!(input.closed.failure(), None);
+        assert_eq!(history_ids(&input), ["a", "b"]);
+        assert_eq!(input.closed.next_cursor(), Some("p2"));
+    }
+
+    #[test]
+    fn fail_first_reports_only_a_new_failure() {
+        let mut history = ClosedHistory::default();
+        assert!(history.fail_first("x".into()), "the first failure is news");
+        assert!(!history.fail_first("x".into()), "the same one again isn't");
+        assert!(history.fail_first("y".into()), "a new reason is");
+        history.apply_first(page(&[], None));
+        assert!(!history.fail_first("z".into()), "after a page landed, nothing is");
+        assert_eq!(history.failure(), None);
+    }
+
+    #[test]
+    fn read_closed_page_says_why_when_the_project_has_no_store() {
+        let _sandbox = crate::launch::test_support::Sandbox::new("closed-no-store");
+        let err = read_closed_page("nowhere").unwrap_err();
+        assert!(err.starts_with("history read failed: "), "{err}");
+        assert!(err.contains("nowhere"), "{err}");
+    }
+
+    #[test]
+    fn read_closed_page_lands_an_empty_page_for_a_store_with_no_history() {
+        let sandbox = crate::launch::test_support::Sandbox::new("closed-empty");
+        sandbox.register_project("fresh");
+        let page = read_closed_page("fresh").expect("a file-system board with no history reads fine");
+        assert!(page.issues.is_empty());
+        assert_eq!(page.next_cursor, None);
     }
 
     #[test]
     fn an_empty_first_page_still_counts_as_landed() {
         let mut input = BoardInput::default();
-        input.apply_closed(Some(page(&[], None)));
+        input.apply_closed(Ok(page(&[], None)));
         assert!(input.closed.landed());
     }
 
@@ -1637,21 +1738,21 @@ mod tests {
     fn a_page_of_only_known_cards_still_moves_the_cursor_for_good() {
         let mut input = BoardInput::default();
         let first = || page(&["a"], Some("p2"));
-        input.apply_closed(Some(first()));
+        input.apply_closed(Ok(first()));
         load_more(&mut input, page(&["a"], Some("p3")));
         assert!(input.closed.more().is_empty(), "nothing new on that page");
-        input.apply_closed(Some(first()));
+        input.apply_closed(Ok(first()));
         assert_eq!(input.closed.next_cursor(), Some("p3"), "and page 2 isn't fetched again");
     }
 
     #[test]
     fn a_refresh_that_changes_page_one_resets_the_pages_and_the_cursor_together() {
         let mut input = BoardInput::default();
-        input.apply_closed(Some(page(&["a", "b"], Some("p2"))));
+        input.apply_closed(Ok(page(&["a", "b"], Some("p2"))));
         load_more(&mut input, page(&["c"], Some("p3")));
 
         // A card closed: "b" fell off page 1, onto no loaded page.
-        input.apply_closed(Some(page(&["new", "a"], Some("p2-new"))));
+        input.apply_closed(Ok(page(&["new", "a"], Some("p2-new"))));
 
         assert!(input.closed.more().is_empty());
         assert_eq!(input.closed.next_cursor(), Some("p2-new"));
@@ -1662,13 +1763,13 @@ mod tests {
     #[test]
     fn page_one_changing_only_inside_keeps_the_loaded_pages() {
         let mut input = BoardInput::default();
-        input.apply_closed(Some(page(&["a", "b"], Some("p2"))));
+        input.apply_closed(Ok(page(&["a", "b"], Some("p2"))));
         load_more(&mut input, page(&["c"], Some("p3")));
 
         // The same cards, reordered (one was edited), with a new title.
         let mut edited = page(&["b", "a"], Some("p2-moved"));
         edited.issues[0].task.title = "edited".into();
-        input.apply_closed(Some(edited));
+        input.apply_closed(Ok(edited));
 
         assert_eq!(input.closed.more().len(), 1);
         assert_eq!(input.closed.next_cursor(), Some("p3"));
@@ -1678,7 +1779,7 @@ mod tests {
     #[test]
     fn one_fetch_runs_at_a_time_and_a_failure_keeps_the_cursor() {
         let mut input = BoardInput::default();
-        input.apply_closed(Some(page(&["a"], Some("p2"))));
+        input.apply_closed(Ok(page(&["a"], Some("p2"))));
         let request = input.closed.begin_more().expect("a next page");
         assert!(input.closed.fetching());
         assert!(input.closed.begin_more().is_none(), "one at a time");
@@ -1691,10 +1792,10 @@ mod tests {
     #[test]
     fn a_reset_abandons_the_fetch_in_flight() {
         let mut input = BoardInput::default();
-        input.apply_closed(Some(page(&["a"], Some("p2"))));
+        input.apply_closed(Ok(page(&["a"], Some("p2"))));
         let stale = input.closed.begin_more().expect("a next page");
 
-        input.apply_closed(Some(page(&["new"], Some("p2-new"))));
+        input.apply_closed(Ok(page(&["new"], Some("p2-new"))));
         assert!(!input.closed.fetching(), "the next press fetches from the new page 1");
         let current = input.closed.begin_more().expect("a next page");
         assert_eq!(current.cursor, "p2-new");
@@ -1713,9 +1814,9 @@ mod tests {
     #[test]
     fn a_refresh_of_the_same_cards_keeps_the_fetch_in_flight() {
         let mut input = BoardInput::default();
-        input.apply_closed(Some(page(&["a"], Some("p2"))));
+        input.apply_closed(Ok(page(&["a"], Some("p2"))));
         let request = input.closed.begin_more().expect("a next page");
-        input.apply_closed(Some(page(&["a"], Some("p2"))));
+        input.apply_closed(Ok(page(&["a"], Some("p2"))));
         assert!(input.closed.fetching());
         input.finish_more(&request, Ok(page(&["b"], Some("p3")))).unwrap();
         assert_eq!(input.closed.next_cursor(), Some("p3"));

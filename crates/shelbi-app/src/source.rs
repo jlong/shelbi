@@ -229,8 +229,9 @@ pub trait ProjectSource: Send + Sync {
 
     /// The open board (`shelbi_app::board::read_open_board`).
     fn open_board(&self) -> BoardRead;
-    /// The newest page of closed issues (`read_closed_page`).
-    fn closed_page(&self) -> Option<ClosedPage>;
+    /// The newest page of closed issues (`read_closed_page`); `Err` says why
+    /// there's none.
+    fn closed_page(&self) -> Result<ClosedPage, String>;
     /// The page of closed issues after `cursor` (the done column's "load
     /// more"): a live fetch from the tracker.
     fn more_closed(&self, cursor: &str) -> Result<ClosedPage, String>;
@@ -757,8 +758,8 @@ pub mod null {
                 estimates: None,
             }
         }
-        fn closed_page(&self) -> Option<ClosedPage> {
-            None
+        fn closed_page(&self) -> Result<ClosedPage, String> {
+            Err(NOTHING.into())
         }
         fn more_closed(&self, _cursor: &str) -> Result<ClosedPage, String> {
             Err(NOTHING.into())

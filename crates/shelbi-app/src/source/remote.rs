@@ -265,10 +265,13 @@ impl ProjectSource for RemoteSource {
         }
     }
 
-    fn closed_page(&self) -> Option<ClosedPage> {
+    fn closed_page(&self) -> Result<ClosedPage, String> {
+        // The answer stays an `Option` on the wire. This release answers a
+        // failure as an error, with its reason; an older far side answers
+        // `None`, with none.
         take!(self.ask(Query::ClosedPage { project: self.name() }), Answer::ClosedPage)
-            .ok()
-            .flatten()
+            .map_err(|e| self.text(e))?
+            .ok_or_else(|| "history read failed on the remote machine".to_string())
     }
 
     fn more_closed(&self, cursor: &str) -> Result<ClosedPage, String> {

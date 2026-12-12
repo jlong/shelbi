@@ -1317,7 +1317,7 @@ struct ProjectWorkers {
     /// done-history cache has aged out), so — like the activity refresher — it is
     /// split off the core snapshot: the open board, sidebar and machines paint
     /// from their fast local caches and the done column fills in when this lands.
-    closed_refresher: refresh::Refresher<Option<ClosedPageRead>>,
+    closed_refresher: refresh::Refresher<Result<ClosedPageRead, String>>,
     /// The changelog's own refresher: on each request it checks the
     /// changelog directory's stamp ([`shelbi_app::changelog::ChangelogWatch`])
     /// and reads the entries only when it moved, so an entry `shelbi
@@ -2780,8 +2780,8 @@ impl ShellState {
     /// queued from a just-replaced (old-project) refresher went out with that
     /// refresher's receiver, so this only ever yields the current project's data.
     /// The outer `Option` is "a read landed"; the inner is the read's own result
-    /// (`None` when the store couldn't be built or the fetch failed).
-    fn latest_closed(&self) -> Option<Option<ClosedPageRead>> {
+    /// (`Err` when the store couldn't be built or the fetch failed).
+    fn latest_closed(&self) -> Option<Result<ClosedPageRead, String>> {
         self.workers.as_ref().and_then(|w| w.closed_refresher.latest())
     }
 
@@ -8427,7 +8427,7 @@ mod tests {
             let activity_refresher =
                 refresh::spawn(move |_g| ActivityData::tagged_for_test(&proj));
             // The closed refresher touches no backend in tests — an empty page.
-            let closed_refresher = refresh::spawn(|_g| None);
+            let closed_refresher = refresh::spawn(|_g| Err("unread".to_string()));
             let (_ctx, change_rx) = std::sync::mpsc::channel();
             let (_ltx, layout_rx) = std::sync::mpsc::channel();
             ProjectWorkers {
@@ -11309,7 +11309,7 @@ mod tests {
             let proj_activity = project.to_string();
             let activity_refresher =
                 refresh::spawn(move |_g| ActivityData::tagged_for_test(&proj_activity));
-            let closed_refresher = refresh::spawn(|_g| None);
+            let closed_refresher = refresh::spawn(|_g| Err("unread".to_string()));
             let (_ctx, change_rx) = std::sync::mpsc::channel();
             let (_ltx, layout_rx) = std::sync::mpsc::channel();
             ProjectWorkers {
@@ -11577,7 +11577,7 @@ mod tests {
                 }),
                 closed_refresher: refresh::spawn(move |_g| {
                     w3();
-                    None
+                    Err("unread".to_string())
                 }),
                 changelog_refresher: refresh::spawn(|_g| None),
                 change_rx,
@@ -11991,7 +11991,7 @@ mod tests {
                 reminders: None,
             }),
             activity_refresher: refresh::spawn(|_g| ActivityData::tagged_for_test("proj")),
-            closed_refresher: refresh::spawn(|_g| None),
+            closed_refresher: refresh::spawn(|_g| Err("unread".to_string())),
             changelog_refresher: refresh::spawn(|_g| None),
             change_rx,
             connected,
@@ -15998,7 +15998,7 @@ workspaces:
                     reminders: None,
                 }),
                 activity_refresher: refresh::spawn(|_g| ActivityData::tagged_for_test("x")),
-                closed_refresher: refresh::spawn(|_g| None),
+                closed_refresher: refresh::spawn(|_g| Err("unread".to_string())),
                 // Inline: each request reads before it returns, so the test
                 // sets up exactly the queue it means to (no thread to wait on).
                 changelog_refresher: shelbi_app::refresh::inline_worker(move |_g| {

@@ -131,7 +131,7 @@ impl QueryAnswers {
             Query::ProjectSummary { .. } => Answer::ProjectSummary(source.project_summary().map_err(failed)?),
             Query::EditTargets { .. } => Answer::EditTargets(source.edit_targets()),
             Query::OpenBoard { .. } => Answer::OpenBoard(Box::new(source.open_board())),
-            Query::ClosedPage { .. } => Answer::ClosedPage(source.closed_page()),
+            Query::ClosedPage { .. } => Answer::ClosedPage(Some(source.closed_page().map_err(failed)?)),
             Query::MoreClosed { cursor, .. } => Answer::MoreClosed(source.more_closed(&cursor).map_err(failed)?),
             Query::Search { text, page, .. } => Answer::Search(source.search(&text, page)),
             Query::IssueState { id, .. } => Answer::IssueState(source.issue_state(&id)),
@@ -201,7 +201,7 @@ impl ProjectSource for LocalSource {
         board::read_open_board(self.name())
     }
 
-    fn closed_page(&self) -> Option<ClosedPage> {
+    fn closed_page(&self) -> Result<ClosedPage, String> {
         board::read_closed_page(self.name())
     }
 

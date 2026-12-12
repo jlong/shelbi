@@ -168,6 +168,11 @@ fn every_query_answers_over_the_relay_what_the_local_source_does() {
     same("sidebar (missing)", missing.sidebar(), channel_less.sidebar());
     same("project_exists (missing)", missing.project_exists(), channel_less.project_exists());
     same("machines (missing)", missing.machines(), channel_less.machines());
+    // Its history read fails, and the far side's reason crosses the relay
+    // (the done column shows the failure rather than loading forever).
+    let failed = missing.closed_page().unwrap_err();
+    assert!(failed.contains("not-registered"), "{failed}");
+    same("closed_page (missing)", missing.closed_page(), channel_less.closed_page());
 }
 
 /// A remote source for `project` over an in-process relay answering with
