@@ -492,3 +492,110 @@ fn a_narrow_window_drops_the_name_and_a_long_one_truncates(cx: &mut TestAppConte
     let wide = read(cx, a, |w, cx| w.switcher_props(1.0, None, false, 900.0, cx).narrow);
     assert!(!wide);
 }
+
+/// The palette's entry ids as the window lists them now.
+fn palette_ids(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> Vec<String> {
+    draw(cx, h);
+    read(cx, h, |w, cx| w.palette_entries(cx).into_iter().map(|e| e.id).collect())
+}
+
+/// Run the palette entry `id` as its Enter does.
+fn run_palette(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &str) {
+    let entry = read(cx, h, |w, cx| w.palette_entries(cx).into_iter().find(|e| e.id == id))
+        .unwrap_or_else(|| panic!("the palette lists {id}"));
+    update(cx, h, |w, window, cx| w.apply_overlay_event(OverlayEvent::RunEntry(entry), window, cx));
+    cx.run_until_parked();
+    draw(cx, h);
+}
+
+/// View ▸ Switch Machine…, when the menu bar has it: whether it's enabled.
+fn switch_machine_item(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> Option<bool> {
+    draw(cx, h);
+    read(cx, h, |w, _| {
+        let tree = menus::tree::build(&w.command_model(), &w.keymaps, w.window_facts());
+        let id = shelbi_app::command::SWITCH_MACHINE.to_string();
+        tree.items()
+            .into_iter()
+            .find(|i| i.action == menus::tree::MenuAction::Command(id.clone()))
+            .map(|i| i.enabled)
+    })
+}
+
+/// ⇧⌘M (Ctrl+Shift+M on Linux).
+const SWITCH_MACHINE_KEYS: &str = if crate::keys::MAC { "cmd-shift-m" } else { "ctrl-shift-m" };
+
+#[gpui::test]
+fn the_palette_switches_and_disconnects_machines(cx: &mut TestAppContext) {
+    let (_f, far, a) = local(cx, "sw-palette");
+    let _recents = recents(cx, &far, "palette", &[HOST, "win1"]);
+    // Commands run for real here (a test window only records them).
+    update(cx, a, |w, window, cx| {
+        w.tap = None;
+        w.focus_handle.focus(window, cx);
+    });
+
+    // No remote held: no switcher, so neither Switch Machine… nor a machine
+    // row, in the palette or the View menu, and ⇧⌘M goes on by.
+    let ids = palette_ids(cx, a);
+    assert!(!ids.iter().any(|id| id == "action:switch-machine" || id.starts_with("machine:")), "{ids:?}");
+    assert_eq!(switch_machine_item(cx, a), None, "not in the View menu");
+    keys(cx, a, SWITCH_MACHINE_KEYS);
+    assert!(!menu_open(cx, a));
+
+    // devbox held: Switch Machine…, Switch to each machine but this window's
+    // own, and Disconnect from the held one.
+    hold(cx, &far);
+    let ids = palette_ids(cx, a);
+    for id in ["action:switch-machine", "machine:switch:devbox", "machine:switch:win1", "machine:disconnect:devbox"] {
+        assert!(ids.iter().any(|i| i == id), "{id} in {ids:?}");
+    }
+    for id in ["machine:switch-local", "machine:disconnect:win1"] {
+        assert!(!ids.iter().any(|i| i == id), "{id} not in {ids:?}");
+    }
+    assert_eq!(switch_machine_item(cx, a), Some(true), "View ▸ Switch Machine…");
+    let win1 = read(cx, a, |w, cx| w.palette_entries(cx).into_iter().find(|e| e.id == "machine:switch:win1"))
+        .unwrap();
+    assert_eq!(win1.subtitle.as_deref(), Some("Not connected: connect and switch"));
+
+    // Switch Machine… opens the switcher's menu, This Mac lit; Esc closes it.
+    run_palette(cx, a, "action:switch-machine");
+    assert!(menu_open(cx, a));
+    assert_eq!(highlight(cx, a), Some(MenuItem::Machine(0)));
+    keys(cx, a, "escape");
+    assert!(!menu_open(cx, a));
+    // ⇧⌘M opens it, and closes it again.
+    keys(cx, a, SWITCH_MACHINE_KEYS);
+    assert!(menu_open(cx, a), "⇧⌘M opens the menu");
+    keys(cx, a, SWITCH_MACHINE_KEYS);
+    assert!(!menu_open(cx, a), "⇧⌘M closes it");
+
+    // Switch to devbox: the window goes there, on its project, connecting
+    // nothing new (it's held).
+    let connects = reg(cx, |r| r.connects(HOST));
+    run_palette(cx, a, "machine:switch:devbox");
+    assert_eq!(machine_of(cx, a), devbox());
+    assert!(read(cx, a, |w, _| w.shows_key(&far_key())), "lands on the far project");
+    assert_eq!(reg(cx, |r| r.connects(HOST)), connects, "no new connect");
+    // On devbox: Switch to This Mac, not to devbox; Switch Machine… still
+    // runs (it's the way home).
+    let ids = palette_ids(cx, a);
+    assert!(ids.iter().any(|i| i == "machine:switch-local"), "{ids:?}");
+    assert!(!ids.iter().any(|i| i == "machine:switch:devbox"), "{ids:?}");
+    run_palette(cx, a, "action:switch-machine");
+    assert!(menu_open(cx, a));
+    keys(cx, a, "escape");
+    run_palette(cx, a, "machine:switch-local");
+    assert_eq!(machine_of(cx, a), MachineId::Local);
+
+    // Disconnect from devbox, from a window on it: it goes home, devbox is
+    // let go (hollow), the switcher hides and the commands go with it.
+    run_palette(cx, a, "machine:switch:devbox");
+    assert_eq!(machine_of(cx, a), devbox());
+    run_palette(cx, a, "machine:disconnect:devbox");
+    assert_eq!(machine_of(cx, a), MachineId::Local, "the window went home");
+    assert_eq!(status_of(cx, &far), MachineStatus::Recent);
+    assert!(!drawn(cx, a, "machine-switcher"));
+    let ids = palette_ids(cx, a);
+    assert!(!ids.iter().any(|id| id == "action:switch-machine" || id.starts_with("machine:")), "{ids:?}");
+    assert_eq!(switch_machine_item(cx, a), None);
+}

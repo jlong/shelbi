@@ -375,7 +375,7 @@ fn the_palette_and_the_menu_switch_the_shown_worker_session(cx: &mut TestAppCont
         model.switch_session,
         Some(shelbi_app::command::SessionSwitchItem { workspace: "alpha-1".into(), agent: "developer".into() })
     );
-    let entries = h.window.read_with(&h.cx, |w, _| w.palette_entries());
+    let entries = h.window.read_with(&h.cx, |w, cx| w.palette_entries(cx));
     let entry = entries.iter().find(|e| e.id == "action:switch-session:alpha-1").expect("listed");
     assert_eq!(entry.label, "Switch Provider · alpha-1 (Developer)");
     let facts = h.window.read_with(&h.cx, |w, _| w.window_facts());
@@ -410,7 +410,7 @@ fn the_palette_lists_only_the_orchestrators_switch_over_its_view(cx: &mut TestAp
     let (h, _sent) = open(cx, Ok(()));
     let model = h.window.read_with(&h.cx, |w, _| w.command_model());
     assert_eq!(model.switch_session, None);
-    let entries = h.window.read_with(&h.cx, |w, _| w.palette_entries());
+    let entries = h.window.read_with(&h.cx, |w, cx| w.palette_entries(cx));
     let switches: Vec<&str> = entries.iter().filter(|e| e.label.contains("Provider")).map(|e| e.label.as_str()).collect();
     assert_eq!(switches, ["Switch Orchestrator Provider"]);
     // View ▸ Switch Provider… is the orchestrator's here.

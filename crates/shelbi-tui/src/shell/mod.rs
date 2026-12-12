@@ -5241,6 +5241,16 @@ impl ShellState {
                     "New Window is a desktop command: run shelbi in another terminal".to_string(),
                 )
             }
+            // The registry lists Switch Machine… only for a client that
+            // switches a window between machines
+            // (`CommandModel::switch_machine`, the desktop's): this terminal
+            // is on one machine, so say how to reach another.
+            Effect::SwitchMachine => {
+                self.status = Some(
+                    "The terminal client runs on one machine; connect to another with `shelbi remote connect`."
+                        .to_string(),
+                )
+            }
             // The registry lists Open in Terminal View only in a native
             // remote window (`CommandModel::remote_host`, the desktop's): this
             // client is already the project's terminal view, and a remote

@@ -1132,6 +1132,7 @@ pub enum HostCall {
     IssueCommand(CommandKind),
     SwitchProject(String),
     NewWindow,
+    SwitchMachine,
     OpenNewTab,
     Detach,
     DetachOthers,
@@ -1238,6 +1239,9 @@ impl CommandHost for Vec<HostCall> {
     }
     fn new_window(&mut self) {
         self.push(HostCall::NewWindow);
+    }
+    fn switch_machine(&mut self) {
+        self.push(HostCall::SwitchMachine);
     }
     fn detach(&mut self) {
         self.push(HostCall::Detach);
@@ -1709,6 +1713,11 @@ pub struct ShelbiWindow {
     switcher: machine_switcher::MachineSwitcher,
     /// The switcher button's keyboard focus.
     switcher_focus: FocusHandle,
+    /// Whether the app wanted the switcher in this window's bar as of the
+    /// last frame ([`Self::switcher_wanted`]): what lists Switch Machine…
+    /// and the palette's machine rows ([`Self::command_model`], which has
+    /// no `cx`). A change resyncs the menus.
+    switcher_shown: bool,
     /// A Changelog image's context menu (a right-click on it, in the column
     /// or the lightbox).
     pub(crate) image_menu: Option<crate::views::image_menu::ImageMenu>,
@@ -2409,6 +2418,20 @@ impl ShelbiWindow {
                 .into_iter()
                 .filter_map(|h| h.read(cx).ok())
                 .any(|w| !w.machine.is_local())
+    }
+
+    /// Record whether the switcher is wanted ([`Self::switcher_shown`]); on
+    /// a change, rebuild the menus after this frame, so View ▸ Switch
+    /// Machine… comes and goes with the switcher.
+    fn note_switcher_shown(&mut self, wants: bool, cx: &mut Context<Self>) {
+        if self.switcher_shown == wants {
+            return;
+        }
+        self.switcher_shown = wants;
+        let this = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            this.update(cx, |w, cx| w.sync_menus(cx)).ok();
+        });
     }
 
     /// The machines the switcher's menu lists now ([`machine_switcher::rows`]).
@@ -3343,6 +3366,7 @@ impl ShelbiWindow {
             tab_menu: tab_bar::TabMenu::default(),
             switcher: machine_switcher::MachineSwitcher::new(),
             switcher_focus: cx.focus_handle().tab_stop(true),
+            switcher_shown: false,
             image_menu: None,
             save_panel: crate::views::image_menu::system_save_panel(),
             plus_morph: tab_bar::PlusMorph::default(),
@@ -3508,6 +3532,8 @@ impl ShelbiWindow {
         model.shell_workspace = self.shell_workspace().map(str::to_string);
         // The worker session shown: its own Switch Provider.
         model.switch_session = self.shown_switch.worker.clone();
+        // Switch Machine…, while the machine switcher shows (plan 3.4).
+        model.switch_machine = self.switcher_shown;
         // The other tabs: what Close All Other Projects closes.
         let projects = self.tabs.projects();
         let shown = self.shown_id();
@@ -3619,7 +3645,7 @@ impl ShelbiWindow {
                     return;
                 }
                 this.palette_inputs = inputs;
-                let entries = this.palette_entries();
+                let entries = this.palette_entries(cx);
                 let projects = this.palette_inputs.projects.clone();
                 if let Some(ActiveOverlay::Palette { palette, .. }) = &mut this.overlay {
                     palette.set_entries(entries);
@@ -3750,7 +3776,7 @@ impl ShelbiWindow {
                     self.apply_notices(changes, cx);
                     self.apply_pending_rows();
                     // An open palette follows the live state, query kept.
-                    let entries = self.palette_entries();
+                    let entries = self.palette_entries(cx);
                     if let Some(ActiveOverlay::Palette { palette, .. }) = &mut self.overlay {
                         palette.set_entries(entries);
                     }
@@ -5268,6 +5294,15 @@ impl ShelbiWindow {
                     open_new_tab_window(&machine, cx);
                 })
             }
+            // View ▸ Switch Machine… (⇧⌘M): the switcher's menu, lit on the
+            // window's machine as Space on the button lights it. Listed only
+            // while the switcher shows; a stale pick (it hid meanwhile)
+            // does nothing.
+            HostCall::SwitchMachine => {
+                if self.switcher_wanted(cx) {
+                    self.open_machine_menu(true, window, cx);
+                }
+            }
             // Switch Project… with no project named: the New tab's launch
             // screen lists them (the chooser already does).
             HostCall::OpenNewTab => self.new_tab(window, cx),
@@ -5632,7 +5667,7 @@ impl ShelbiWindow {
     /// and the Go menu's chords follow.
     fn nav_changed(&mut self, views: &[shelbi_core::NavView], cx: &mut Context<Self>) {
         self.model.nav = shelbi_app::view::nav_items(views);
-        let entries = self.palette_entries();
+        let entries = self.palette_entries(cx);
         if let Some(ActiveOverlay::Palette { palette, .. }) = &mut self.overlay {
             palette.set_entries(entries);
         }
@@ -7871,9 +7906,15 @@ impl ShelbiWindow {
     /// The palette's entries for the current state: the registry over the
     /// live sidebar model and the last [`PaletteInputs`], in the desktop's
     /// copy and order.
-    pub(crate) fn palette_entries(&self) -> Vec<shelbi_palette::Entry> {
+    pub(crate) fn palette_entries(&self, cx: &App) -> Vec<shelbi_palette::Entry> {
         let model = self.command_model();
-        let mut entries = crate::views::palette::present(CommandRegistry::new().entries(&model));
+        let mut registry = CommandRegistry::new().entries(&model);
+        // The machines, beside Switch Machine… while the switcher shows
+        // (plan 6.1): Switch to each, Disconnect from each held one.
+        if model.switch_machine {
+            registry.extend(self.machine_palette_entries(cx));
+        }
+        let mut entries = crate::views::palette::present(registry);
         // A remote window's refused commands keep their reason as the line
         // under them, over the frame's copy.
         for entry in &mut entries {
@@ -7889,6 +7930,46 @@ impl ShelbiWindow {
             entries.extend(self.client_palette_entries(&model));
         }
         entries
+    }
+
+    /// The palette's machine rows ([`shelbi_app::launch::machine_palette`]):
+    /// the switcher's machines, each with its status.
+    fn machine_palette_entries(&self, cx: &App) -> Vec<shelbi_palette::Entry> {
+        use shelbi_app::launch::machine_palette::{entries, PaletteMachine};
+        let registry = self.registry.read(cx);
+        let machines: Vec<PaletteMachine> = self
+            .machine_rows(cx)
+            .into_iter()
+            .map(|row| PaletteMachine {
+                status: match row.id.host() {
+                    Some(host) => registry.status(host),
+                    None => MachineStatus::Connected,
+                },
+                id: row.id,
+                name: row.name,
+                current: row.current,
+            })
+            .collect();
+        entries(&machines)
+    }
+
+    /// Run one of the palette's machine rows: Switch to goes as a pick in
+    /// the switcher does (a recent machine connects first, a red one is
+    /// tried again); Disconnect as the row menu's does (every window on it
+    /// goes home).
+    fn run_machine_command(
+        &mut self,
+        command: shelbi_app::launch::machine_palette::MachineCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use shelbi_app::launch::machine_palette::MachineCommand;
+        tracing::info!(?command, "a machine command from the palette");
+        match command {
+            MachineCommand::SwitchTo(machine) => self.pick_from_switcher(machine, window, cx),
+            MachineCommand::Disconnect(host) => self.registry.update(cx, |r, cx| r.disconnect(&host, cx)),
+        }
+        cx.notify();
     }
 
     /// The menu tree's client actions as palette entries
@@ -7946,7 +8027,7 @@ impl ShelbiWindow {
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let entries = self.palette_entries();
+        let entries = self.palette_entries(cx);
         let projects = self.palette_inputs.projects.clone();
         // Typing searches the board and the Changelog too: what this window
         // has read, and (for a page it hasn't opened yet) the board index
@@ -8122,6 +8203,10 @@ impl ShelbiWindow {
                 self.close_overlay(window, cx);
                 if let Some(command) = menus::tree::AppCommand::from_id(&entry.id) {
                     self.run_client_entry(command, window, cx);
+                    return;
+                }
+                if let Some(command) = shelbi_app::launch::machine_palette::MachineCommand::from_id(&entry.id) {
+                    self.run_machine_command(command, window, cx);
                     return;
                 }
                 match CommandKind::from_id(&entry.id) {
@@ -8853,6 +8938,18 @@ impl ShelbiWindow {
             self.new_tab(window, cx);
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+        // View ▸ Switch Machine… (⇧⌘M, Ctrl+Shift+M on Linux), while the
+        // switcher shows: it opens the menu, and closes it again (focus back
+        // where it was) while open. Without the switcher the key goes on.
+        if crate::keys::is_switch_machine(&chord) && self.switcher_shown {
+            if self.switcher.is_open() {
+                self.close_machine_menu(true, window, cx);
+            } else {
+                self.run(CommandKind::SwitchMachine, window, cx);
+            }
+            cx.stop_propagation();
             return;
         }
         // The New tab's launch screen took its own keys (↑↓, Return) before
@@ -9688,6 +9785,7 @@ impl ShelbiWindow {
         };
         let switcher_phase = {
             let wants = self.switcher_wanted(cx);
+            self.note_switcher_shown(wants, cx);
             self.switcher.slide(wants, now, reduce_motion)
         };
         if self.switcher.sliding(now, reduce_motion) || self.switcher.animating(now, reduce_motion) {

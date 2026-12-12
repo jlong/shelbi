@@ -191,6 +191,20 @@ impl Harness {
         self.draw();
     }
 
+    /// Have the app hold a remote, `devbox`, connected (with no link: the
+    /// registry's staged state), so the machine switcher shows and Switch
+    /// Machine… is offered.
+    pub(super) fn hold_a_remote(&mut self) {
+        self.cx.update(|_, cx| {
+            crate::machine_registry::registry(cx).update(cx, |r, cx| {
+                r.stage("devbox", shelbi_app::launch::machines::Dot::Green, cx)
+            })
+        });
+        // The frame notes the switcher shows, then the menus follow.
+        self.draw();
+        self.draw();
+    }
+
     pub(super) fn take_calls(&self) -> Vec<HostCall> {
         std::mem::take(&mut *self.tap.borrow_mut())
     }
@@ -217,8 +231,8 @@ impl Harness {
     /// The palette's name for the command `id` (the desktop's copy, which
     /// renames some registry titles).
     fn palette_label(&self, id: &str) -> String {
-        self.window.read_with(&self.cx, |w, _| {
-            w.palette_entries()
+        self.window.read_with(&self.cx, |w, cx| {
+            w.palette_entries(cx)
                 .into_iter()
                 .find(|e| e.id == id)
                 .unwrap_or_else(|| panic!("the palette offers {id}"))
@@ -276,11 +290,12 @@ fn keystrokes_for(text: &str) -> String {
 fn every_registry_command_runs_from_the_palette(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx);
     h.second_tab();
+    h.hold_a_remote();
     let commands = h.commands();
-    // 40 with Open shell and Open shell in current project (no workspace is
-    // selected, so not the workspace's), and Documentation, off the nav but
-    // in the palette.
-    assert_eq!(commands.len(), 40, "the fixture offers every kind of command");
+    // 41 with Open shell and Open shell in current project (no workspace is
+    // selected, so not the workspace's), Documentation, off the nav but in
+    // the palette, and Switch Machine… (a remote is held).
+    assert_eq!(commands.len(), 41, "the fixture offers every kind of command");
     for command in &commands {
         h.focus_window();
         h.key("ctrl-space");
@@ -311,6 +326,7 @@ fn every_registry_command_runs_from_the_palette(cx: &mut TestAppContext) {
 fn every_registry_command_runs_from_its_menu_item(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx);
     h.second_tab();
+    h.hold_a_remote();
     let commands = h.commands();
     let tree = h.window.read_with(&h.cx, |w, _| {
         menus::tree::build(&w.command_model(), &w.keymaps, WindowFacts::default())

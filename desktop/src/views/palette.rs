@@ -24,6 +24,8 @@
 //! the query line, and the results are grouped by kind under All, a muted
 //! heading over each group and a "Show all" row closing a capped one.
 
+use shelbi_app::launch::machine_palette;
+use shelbi_app::launch::machines::Dot;
 use gpui::{div, prelude::*, px, AnyElement, BoxShadow, Context, Hsla, Pixels, ScrollHandle, Size};
 use shelbi_app::overlay::palette::{Palette, PaletteFocus};
 use shelbi_app::overlay::palette_search::{FilterChip, ResultItem, ResultKind, ResultRow, SearchFilter};
@@ -147,6 +149,14 @@ pub fn icon_for(entry: &Entry, theme: &Theme) -> (Icon, Hsla) {
         "action:quit-shelbi" => icons::FLAG_FINISH,
         "action:detach-others" => icons::SIGNAL_SLASH,
         "action:add-project" | "action:new-window" => icons::PLUS,
+        // The switcher's own chevron; the machine rows draw their dot (a
+        // ring for one not connected) and Disconnect the detach slash.
+        "action:switch-machine" => icons::CHEVRON_UP_DOWN,
+        _ if id.starts_with("machine:disconnect:") => icons::SIGNAL_SLASH,
+        _ if id.starts_with("machine:switch") => match machine_palette::entry_dot(entry) {
+            Some(Dot::Hollow) => icons::CIRCLE_MENU,
+            _ => icons::CIRCLE_SOLID_MENU,
+        },
         _ if id.starts_with("action:switch-project") => icons::ARROWS_RIGHT_LEFT,
         _ if id.starts_with("action:approve-review:") => icons::CHECK,
         _ if id.starts_with("action:reject-review:") => icons::X_MARK,
@@ -156,6 +166,12 @@ pub fn icon_for(entry: &Entry, theme: &Theme) -> (Icon, Hsla) {
         _ if id.starts_with("view:") => icons::CHAT_BUBBLE_OVAL_LEFT_ELLIPSIS,
         _ => icons::BOLT,
     };
+    // A machine's Switch to in its dot's color, as the switcher draws it.
+    if id.starts_with("machine:switch") {
+        if let Some(dot) = machine_palette::entry_dot(entry) {
+            return (icon, crate::views::machine_switcher::dot_drawing(dot, theme).1);
+        }
+    }
     let tinted = id.starts_with("workspace:") || id.starts_with("review:");
     let color = match entry.decoration.as_ref().map(|d| d.color) {
         Some(c) if tinted && c != DecorationColor::Default => theme.decoration(c),

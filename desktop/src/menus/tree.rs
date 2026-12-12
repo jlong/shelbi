@@ -537,6 +537,8 @@ pub fn place(kind: &CommandKind) -> Placement {
         CommandKind::ConnectRemote => Placement::App,
         CommandKind::ShowLaunchScreen => Placement::File,
         CommandKind::NewWindow => Placement::File,
+        // View ▸ Switch Machine…, live while the machine switcher shows.
+        CommandKind::SwitchMachine => Placement::View,
         CommandKind::OpenEditor { .. } => Placement::File,
         CommandKind::Detach => Placement::App,
         CommandKind::DetachOtherClients => Placement::App,
@@ -810,7 +812,18 @@ fn view_menu(
             // A native remote window's project in the far TUI (`ssh -t`);
             // gray in a window on this machine.
             slot("action:open-terminal-view", "Open in Terminal View", None),
-        ],
+        ]
+        .into_iter()
+        // The machine switcher's menu (⇧⌘M): in the menu only while the
+        // switcher shows (plan 6.2), so a Mac with no remote sees no change.
+        .chain(model.switch_machine.then(|| {
+            slot(
+                shelbi_app::command::SWITCH_MACHINE,
+                "Switch Machine\u{2026}",
+                shortcut(&crate::keys::switch_machine_chord()),
+            )
+        }))
+        .collect(),
     }
 }
 
@@ -1034,7 +1047,7 @@ impl MenuTree {
 mod tests {
     use super::*;
     use shelbi_app::command::{
-        EditItem, ProjectItem, ReviewItem, SessionSwitchItem, ViewItem, WorkspaceItem,
+        EditItem, SWITCH_MACHINE, ProjectItem, ReviewItem, SessionSwitchItem, ViewItem, WorkspaceItem,
     };
     use shelbi_app::{EditTarget, View};
 
@@ -1103,6 +1116,8 @@ mod tests {
                 workspace: "alpha".into(),
                 agent: "developer".into(),
             }),
+            // A remote is held: the machine switcher shows.
+            switch_machine: true,
         }
     }
 
@@ -1282,6 +1297,30 @@ mod tests {
     }
 
     #[test]
+    fn view_switch_machine_is_there_only_while_the_switcher_shows() {
+        // A remote held: View ▸ Switch Machine…, live, with ⇧⌘M, last in View,
+        // and in a window on the remote too (the way home).
+        let tree = build(&fixture(), &defaults(), WindowFacts::default());
+        let item = find(&tree, "Switch Machine\u{2026}");
+        assert!(item.enabled);
+        assert_eq!(item.action, MenuAction::Command(SWITCH_MACHINE.into()));
+        assert_eq!(item.shortcut, shortcut(&crate::keys::switch_machine_chord()));
+        assert!(item.shortcut.is_some());
+        let view = tree.menus.iter().find(|m| m.title == "View").unwrap();
+        assert!(matches!(view.items.last(), Some(MenuEntry::Item(i)) if i.title == "Switch Machine\u{2026}"));
+        let mut remote = fixture();
+        remote.remote_host = Some("devbox".into());
+        let tree = build(&remote, &defaults(), WindowFacts::default());
+        assert!(find(&tree, "Switch Machine\u{2026}").enabled);
+        // No remote: not in the menu at all, so the bar is as it was.
+        let mut local = fixture();
+        local.switch_machine = false;
+        let tree = build(&local, &defaults(), WindowFacts::default());
+        assert!(tree.items().iter().all(|i| i.title != "Switch Machine\u{2026}"));
+        assert_eq!(place(&CommandKind::SwitchMachine), Placement::View);
+    }
+
+    #[test]
     fn file_lists_the_shells_whose_folders_are_here() {
         let shells = |model: &CommandModel| -> Vec<(String, String)> {
             let tree = build(model, &defaults(), WindowFacts::default());
@@ -1427,7 +1466,13 @@ mod tests {
                 "Switch Orchestrator Provider…",
                 "-",
                 "Open in Terminal View",
+                // A remote is held in the fixture: the switcher shows.
+                "Switch Machine…",
             ]
+        );
+        assert_eq!(
+            find(&tree, "Switch Machine…").shortcut.as_ref().map(|s| (s.keystroke.as_str(), s.display.as_str())),
+            Some(("shift-cmd-m", "⇧⌘M"))
         );
         for (title, command, keystroke, display) in [
             ("Bigger", AppCommand::FontBigger, "cmd-+", "⌘+"),

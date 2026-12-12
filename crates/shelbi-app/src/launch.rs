@@ -25,6 +25,7 @@
 
 pub mod connect;
 pub mod link;
+pub mod machine_palette;
 pub mod machine_rows;
 pub mod machines;
 pub mod recent;
