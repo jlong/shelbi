@@ -229,6 +229,13 @@ impl FakeRemote {
         self
     }
 
+    /// [`Self::with_failing_host`] on a fake already in use: `host` stops
+    /// answering (its listing and search fail with `error`) until
+    /// [`Self::add_host`] gives it projects again.
+    pub fn set_failing(&self, host: &str, error: RemoteError) {
+        self.lock_hosts().insert(host.to_string(), Err(error));
+    }
+
     /// `host`'s daemon isn't running: connecting there fails with
     /// [`RemoteError::DaemonStopped`] until [`RemoteConnector::start_daemon`].
     pub fn with_stopped_daemon(self, host: &str) -> FakeRemote {
@@ -420,6 +427,13 @@ mod tests {
         fake.set_stopped("devbox", true);
         fake.start_daemon("devbox").unwrap();
         assert!(fake.connect(&devbox).is_ok(), "started");
+
+        // It stops answering, then answers again with its projects.
+        let down = RemoteError::Unreachable { host: "mac2".into(), reason: "timed out".into() };
+        fake.set_failing("mac2", down.clone());
+        assert_eq!(fake.listing("mac2").unwrap_err(), down);
+        fake.add_host("mac2", "jlong", &[("web", "~/web")]);
+        assert_eq!(fake.listing("mac2").unwrap().projects[0].name, "web");
     }
 
     fn session(host: &str, user: &str, project: &str) -> RemoteSession {

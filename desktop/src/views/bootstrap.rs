@@ -472,17 +472,24 @@ pub enum MachineScreen {
     /// It couldn't be reached (or was let go): `line` says why. `retry`:
     /// whether Try Again has something to connect for (a tab).
     Unreachable { host: String, line: String, retry: bool },
+    /// The selected tab's project is no longer on the machine (its listing
+    /// dropped it, `ms-machine-scope`, plan 6.6): its action is Close Tab.
+    ProjectGone { host: String, project: String },
 }
+
+/// The label of the Project gone screen's action.
+pub const CLOSE_TAB_LABEL: &str = "Close Tab";
 
 /// What a window on a remote machine that isn't up shows in place of its
 /// shell, under its tab bar (the tabs stay a click away): connecting, or why
-/// it couldn't (Try Again), and always Switch to This Mac
-/// ([`switch_home_label`]), so the user can leave. Selectors:
-/// `machine-screen`, `machine-screen-action`, `machine-screen-local`.
+/// it couldn't (Try Again), or that the tab's project is gone (Close Tab),
+/// and always Switch to This Mac ([`switch_home_label`]), so the user can
+/// leave. `on_action` runs the screen's action. Selectors: `machine-screen`,
+/// `machine-screen-action`, `machine-screen-local`.
 pub fn render_machine_screen(
     screen: &MachineScreen,
     theme: &Theme,
-    on_retry: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
+    on_action: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
     on_local: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let home = style::button(
@@ -552,12 +559,47 @@ pub fn render_machine_screen(
                                     ButtonSize::Base,
                                     theme,
                                 )
-                                .on_click(move |_, window, cx| on_retry(window, cx)),
+                                .on_click(move |_, window, cx| on_action(window, cx)),
                             )
                         })
                         .child(home),
                 )
         }
+        MachineScreen::ProjectGone { host, project } => div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .w(px(COLUMN_WIDTH))
+            .max_w_full()
+            .child(
+                div()
+                    .type_style(Type::Heading)
+                    .text_color(theme.text_loud)
+                    .child(format!("{project} was removed from {host}")),
+            )
+            .child(
+                div()
+                    .text_color(theme.foreground)
+                    .child(format!("Shelbi on {host} no longer has this project.")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(
+                        style::icon_label_button(
+                            "machine-screen-action",
+                            icons::X_MARK,
+                            CLOSE_TAB_LABEL,
+                            ButtonKind::Secondary,
+                            ButtonSize::Base,
+                            theme,
+                        )
+                        .on_click(move |_, window, cx| on_action(window, cx)),
+                    )
+                    .child(home),
+            ),
     };
     centered(theme)
         .debug_selector(|| "machine-screen".into())

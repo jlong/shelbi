@@ -398,13 +398,15 @@ pub fn open_new_window(project: &str, cx: &mut App) -> Option<WindowHandle<Shelb
 }
 
 /// File ▸ New Window (⌘N): another window whose only tab is a New tab on the
-/// launch screen, cascaded off the frontmost one ([`cascade_off_frontmost`]),
-/// whatever that one shows. A pick there lands as one on any New tab does
-/// ([`new_tab_chose`]). It opens on the app's [`Ready`] that [`Shell`] keeps,
-/// as every later window does: no second bootstrap. `None` when the window
-/// couldn't open (logged).
-pub fn open_new_tab_window(cx: &mut App) -> Option<WindowHandle<ShelbiWindow>> {
-    let (slot, state, bounds) = cascade_off_frontmost(cx);
+/// launch screen, on `machine` (the window it was asked from: plan 5.1, a
+/// remote window's New Window is on that remote), cascaded off the
+/// frontmost one ([`cascade_off_frontmost`]), whatever that one shows. A
+/// pick there lands as one on any New tab does ([`new_tab_chose`]). It opens
+/// on the app's [`Ready`] that [`Shell`] keeps, as every later window does:
+/// no second bootstrap. `None` when the window couldn't open (logged).
+pub fn open_new_tab_window(machine: &MachineId, cx: &mut App) -> Option<WindowHandle<ShelbiWindow>> {
+    let (slot, mut state, bounds) = cascade_off_frontmost(cx);
+    state.machine = machine.host().map(str::to_string);
     let handle = open_window_as(Opening::Blank, slot, state, bounds, cx)?;
     let _ = handle.update(cx, |w, window, cx| {
         w.open_new_tab(window, cx);
@@ -482,40 +484,69 @@ pub fn open_added_project(slug: &str, from: Option<WindowHandle<ShelbiWindow>>, 
         .map_err(|e| e.to_string())
 }
 
-/// A clicked notification: the window already showing its project comes up
-/// as it is and opens the item. No window shows it: the frontmost local one
-/// switches to it (or a new one opens).
+/// A clicked notification (`ms-machine-scope`, plan 6.3). A remote
+/// project's notices name it as `host:project`, a tab id; it goes, in turn:
+///
+/// 1. to a window showing its project, which comes up as it is and opens
+///    the item;
+/// 2. else to a window on its machine with its tab, which switches to it;
+/// 3. else to a window with its tab waiting in its away set: that window
+///    switches to the project's machine, then to the tab;
+/// 4. else, for a project here, to the frontmost window on this Mac (the
+///    frontmost window of all switching home when none is on it); for one
+///    on another machine, to a new window on that machine (over the
+///    registry's held link, else connecting). A window on that machine
+///    without the tab is left as it is.
 pub fn open_notice_tag(tag: &str, cx: &mut App) {
     let Some((id, target)) = notify::parse_tag(tag) else {
         return;
     };
-    let showing = shelbi_windows(cx)
-        .into_iter()
-        .find(|h| h.read(cx).is_ok_and(|w| w.shows_id(&id)));
-    if let Some(handle) = showing {
-        let _ = handle.update(cx, |this, window, cx| {
-            window.activate_window();
-            this.open_notice(target, window, cx);
-        });
+    let Some(handle) = notice_window(&id, cx) else {
         return;
-    }
-    // A remote project's notices name it as `host:project`, a tab id: a
-    // window with its tab switches to it. No window has it: nothing opens
-    // (its host isn't open here).
-    let key = tab_key(&id);
-    let handle = match window_with_tab(&key, cx) {
-        Some(handle) => handle,
-        None if !key.is_local() => return,
-        None => match frontmost(cx).or_else(|| open_new_window(&id, cx)) {
-            Some(handle) => handle,
-            None => return,
-        },
     };
+    let key = tab_key(&id);
     let _ = handle.update(cx, |this, window, cx| {
         window.activate_window();
-        this.switch_to_key(&key, window, cx);
+        // Shown already, or its tab opening (a new window on a host still
+        // connecting): nothing to switch.
+        if !this.shows(&id) {
+            this.switch_to_key(&key, window, cx);
+        }
         this.open_notice(target, window, cx);
     });
+}
+
+/// The window a notice for project `id` (a tab id) goes to, opening one when
+/// no window fits ([`open_notice_tag`]'s order). `None` when none could open.
+fn notice_window(id: &str, cx: &mut App) -> Option<WindowHandle<ShelbiWindow>> {
+    let key = tab_key(id);
+    let machine = MachineId::from_host(key.host());
+    let on_it = |h: &WindowHandle<ShelbiWindow>, cx: &App, f: &dyn Fn(&ShelbiWindow) -> bool| {
+        h.read(cx).is_ok_and(|w| w.machine == machine && f(w))
+    };
+    let windows = shelbi_windows(cx);
+    if let Some(showing) = windows.iter().find(|h| on_it(h, cx, &|w| w.shows_id(id))) {
+        return Some(*showing);
+    }
+    if let Some(tabbed) = windows.iter().find(|h| on_it(h, cx, &|w| w.tabs.contains(id))) {
+        return Some(*tabbed);
+    }
+    let parked = windows
+        .iter()
+        .find(|h| h.read(cx).is_ok_and(|w| w.away.get(&machine).is_some_and(|set| set.tabs.contains(id))));
+    if let Some(parked) = parked {
+        return Some(*parked);
+    }
+    if machine.is_local() {
+        if let Some(front) = window_on(&machine, cx).or_else(|| frontmost(cx)) {
+            return Some(front);
+        }
+    }
+    let (slot, state, bounds) = cascade_off_frontmost(cx);
+    let host = key
+        .host()
+        .and_then(|host| crate::machine_registry::try_registry(cx)?.remote(host).cloned());
+    open_window_on(&key, host, slot, state, bounds, cx)
 }
 
 /// Open a window on `key`'s project in `slot` ([`open_window`]'s placement).
@@ -1546,6 +1577,11 @@ pub struct ShelbiWindow {
     /// project ([`Self::chooser`] is set), only that tab's opening or why it
     /// couldn't open.
     pending: Option<ProjectKey>,
+    /// The pending tab's project is no longer on its machine (its listing
+    /// dropped it, `ms-machine-scope`, plan 6.6): the tab shows the machine
+    /// screen's Project gone, with Close Tab. Only while it is still
+    /// [`Self::pending`] ([`Self::gone_tab`]).
+    gone: Option<ProjectKey>,
     /// The app's machine registry: the hosts' links, watches and state
     /// ([`crate::machine_registry`]), observed (a redraw) and followed (a
     /// link back up, a host let go).
@@ -2115,6 +2151,12 @@ impl ShelbiWindow {
             None if to.is_local() => self.show_chooser(window, cx),
             None => self.show_machine_screen(window, cx),
         }
+        // Its projects may have come or gone since the window was last here
+        // (plan 2.2: a switch refreshes the listing; a host not held yet
+        // reads one as it connects).
+        if let Some(host) = to.host() {
+            self.registry.update(cx, |r, cx| r.refresh_listing(host, cx));
+        }
     }
 
     /// The set `machine` shows on this window's first visit: this Mac's is
@@ -2131,6 +2173,24 @@ impl ShelbiWindow {
         let me = self.handle.map(|h| h.window_id());
         let elsewhere = tabbed_on(machine, me, cx);
         Some(machine_tabs::first_visit(machine, &listing, &elsewhere))
+    }
+
+    /// Take project tab `id` out of the set its machine has waiting here
+    /// while the window is on another (its project was quit). A set left with
+    /// no tab holds a New tab, selected, so coming back to that machine lands
+    /// on it (plan 6.4) rather than on a first visit. Whether a set changed.
+    fn drop_from_away(&mut self, id: &str) -> bool {
+        let Some(set) = crate::project_tabs::machine_of(id).and_then(|m| self.away.get_mut(&m)) else {
+            return false;
+        };
+        if !set.tabs.remove(id) {
+            return false;
+        }
+        if set.tabs.is_empty() {
+            set.tabs.insert(NEW_TAB);
+            set.selected = Some(NEW_TAB.to_string());
+        }
+        true
     }
 
     /// The window is on a remote machine with no tab yet, waiting for its
@@ -2241,6 +2301,118 @@ impl ShelbiWindow {
                 }
             }
             MachineEvent::Released(host) => self.host_released(host, window, cx),
+            MachineEvent::Listed(host) => self.listing_refreshed(host, window, cx),
+        }
+    }
+
+    /// A fresh listing of `host` came in (`ms-machine-scope`, plan 6.6). In
+    /// a window on that machine, a tab whose project it no longer lists goes:
+    /// one not selected is dropped, a flash saying so; the selected one
+    /// shows the machine screen's Project gone, with Close Tab. A gone tab
+    /// whose project is listed again opens again. The window's own copy of
+    /// the host takes the listing (the palette lists its projects from it).
+    /// A listing that failed to load never gets here: it drops nothing.
+    fn listing_refreshed(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.machine.host() != Some(host) {
+            return;
+        }
+        let Some(listing) = self.registry.read(cx).remote(host).map(|r| r.listing.clone()) else {
+            return;
+        };
+        if let Some(open) = self.hosts.get_mut(host).and_then(|h| h.remote.as_mut()) {
+            open.listing = listing.clone();
+        }
+        let listed = |id: &str| listing.projects.iter().any(|p| p.name == tab_key(id).name);
+        if let Some(back) = self.gone_tab().filter(|key| listed(&tab_id(key))).cloned() {
+            tracing::info!(host, project = %back.name, "a gone project is listed again: its tab opens");
+            self.gone = None;
+            self.pending = None;
+            self.switch_to_key(&back, window, cx);
+        }
+        let selected = self.selected_tab();
+        let mut dropped = Vec::new();
+        for id in self.tabs.projects() {
+            if listed(&id) {
+                continue;
+            }
+            if selected.as_deref() == Some(id.as_str()) {
+                if self.gone_tab().is_none() {
+                    self.show_gone(tab_key(&id), window, cx);
+                }
+            } else if self.tabs.remove(&id) {
+                dropped.push(tab_key(&id).name);
+            }
+        }
+        if dropped.is_empty() {
+            return;
+        }
+        tracing::info!(host, ?dropped, "projects no longer on the machine: their tabs went");
+        self.tabs_changed(cx);
+        let host = shelbi_app::remote_window::bare_host(host);
+        let line = match dropped.as_slice() {
+            [one] => format!("{one} is no longer on {host}."),
+            [rest @ .., last] => format!("{} and {last} are no longer on {host}.", rest.join(", ")),
+            [] => unreachable!(),
+        };
+        self.flash(line, cx);
+    }
+
+    /// The pending tab whose project is gone from its machine, while it is
+    /// selected ([`Self::gone`]).
+    fn gone_tab(&self) -> Option<&ProjectKey> {
+        self.gone.as_ref().filter(|key| self.on_pending_tab() && self.pending.as_ref() == Some(*key))
+    }
+
+    /// The selected tab's project `key` is gone from its machine: its panes
+    /// close (nothing is left to attach), and the tab shows Project gone.
+    fn show_gone(&mut self, key: ProjectKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.tab_menu.close((self.clock)());
+        if !self.chooser {
+            self.teardown_project(window, cx);
+        }
+        self.chooser = true;
+        self.new_tab = None;
+        self.shell = None;
+        if !matches!(self.route, Route::View) {
+            self.set_route(Route::View);
+        }
+        self.model = SidebarModel::skeleton("");
+        self.palette_inputs = PaletteInputs::default();
+        window.set_window_title(&format!(
+            "{} · {}",
+            shelbi_app::remote_window::bare_host(key.host().unwrap_or_default()),
+            key.name
+        ));
+        self.pending = Some(key.clone());
+        self.gone = Some(key);
+        self.record_slot(cx);
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    /// The machine screen's action: Close Tab on a gone project's tab, else
+    /// Try Again.
+    fn machine_screen_action(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.gone_tab().cloned() {
+            Some(key) => self.close_gone_tab(&key, window, cx),
+            None => self.retry_pending(window, cx),
+        }
+    }
+
+    /// Close Tab on the Project gone screen: the tab goes (there is nothing
+    /// to quit) and the window moves to its neighbor, else a New tab on the
+    /// machine.
+    fn close_gone_tab(&mut self, key: &ProjectKey, window: &mut Window, cx: &mut Context<Self>) {
+        let id = tab_id(key);
+        let neighbor = self.tabs.neighbor(&id).map(str::to_string);
+        self.gone = None;
+        self.pending = None;
+        if self.tabs.remove(&id) {
+            self.tabs_changed(cx);
+        }
+        match neighbor {
+            Some(next) => self.switch_to(&next, window, cx),
+            None => self.open_new_tab(window, cx),
         }
     }
 
@@ -2444,6 +2616,8 @@ impl ShelbiWindow {
         if self.tabs.insert(&id) {
             self.tabs_changed(cx);
         }
+        // Opening it again: whatever it was gone from, it isn't now.
+        self.gone = None;
         self.pending = Some(key.clone());
         self.forget_idle_hosts(cx);
         self.model = SidebarModel::skeleton("");
@@ -2546,6 +2720,12 @@ impl ShelbiWindow {
     /// ([`Self::awaiting_machine`]).
     fn machine_screen(&self, cx: &App) -> Option<boot_view::MachineScreen> {
         use boot_view::MachineScreen;
+        if let Some(key) = self.gone_tab() {
+            return Some(MachineScreen::ProjectGone {
+                host: shelbi_app::remote_window::bare_host(key.host().unwrap_or_default()).to_string(),
+                project: key.name.clone(),
+            });
+        }
         if let Some(key) = self.pending.as_ref().filter(|_| self.chooser) {
             let host = shelbi_app::remote_window::bare_host(key.host().unwrap_or_default()).to_string();
             let opening = key.host().and_then(|h| self.hosts.get(h)).map(|h| h.opening.clone());
@@ -2683,6 +2863,7 @@ impl ShelbiWindow {
             away,
             hosts: BTreeMap::new(),
             pending: None,
+            gone: None,
             _registry: [
                 cx.observe_in(&registry, window, |this, _, window, cx| this.registry_changed(window, cx)),
                 cx.subscribe_in(&registry, window, |this, _, event, window, cx| {
@@ -4145,7 +4326,10 @@ impl ShelbiWindow {
         let id = tab_id(&quit);
         let neighbor = self.tabs.neighbor(&id).map(str::to_string);
         let pending = self.on_pending_tab() && self.pending.as_ref() == Some(&quit);
-        if self.tabs.remove(&id) {
+        // Its machine's set waiting while the window is on another loses it
+        // too (`ms-machine-scope`).
+        let parked = self.drop_from_away(&id);
+        if self.tabs.remove(&id) || parked {
             self.tabs_changed(cx);
         }
         if !self.shows_key(&quit) && !pending {
@@ -4592,12 +4776,15 @@ impl ShelbiWindow {
             }
             // In place: this window becomes the target's.
             HostCall::SwitchProject(project) => self.switch_to(&project, window, cx),
-            // A window on a New tab, whatever this one shows (a project
-            // here or on another machine, a New tab, the chooser). After this
+            // A window on a New tab on this window's machine, whatever this
+            // one shows (a project, a New tab, the chooser). After this
             // update, so the new window's first frame isn't nested in ours.
-            HostCall::NewWindow => cx.defer(|cx| {
-                open_new_tab_window(cx);
-            }),
+            HostCall::NewWindow => {
+                let machine = self.machine.clone();
+                cx.defer(move |cx| {
+                    open_new_tab_window(&machine, cx);
+                })
+            }
             // Switch Project… with no project named: the New tab's launch
             // screen lists them (the chooser already does).
             HostCall::OpenNewTab => self.new_tab(window, cx),
@@ -6206,16 +6393,13 @@ impl ShelbiWindow {
         } else {
             (!self.chooser).then(|| self.shown_id())
         };
-        // The other windows' tabs: a project one of them has a tab for (one
-        // torn off into its own window, or a project opened there) gets none
-        // here.
+        // The other windows' tabs on this machine: a project one of them has
+        // a tab for (one torn off into its own window, or a project opened
+        // there) gets none here. That counts a window away on another
+        // machine, whose set here waits (`ms-machine-scope`): a tab added
+        // here would be a second one when it comes back.
         let me = self.handle.map(|h| h.window_id());
-        let elsewhere: Vec<String> = shelbi_windows(cx)
-            .into_iter()
-            .filter(|h| Some(h.window_id()) != me)
-            .filter_map(|h| h.read(cx).ok())
-            .flat_map(|w| w.tabs.order().to_vec())
-            .collect();
+        let elsewhere = tabbed_on(&self.machine, me, cx);
         let held: Vec<String> = self.held_tabs.iter().cloned().collect();
         if self.tabs.reconcile_holding(open.as_deref(), current.as_deref(), &held, &elsewhere) {
             self.tabs_changed(cx);
@@ -6439,14 +6623,18 @@ impl ShelbiWindow {
     }
 
     /// Where the tab menu's Move to Window can take its tab: every other
-    /// Shelbi window (by its title), then a new window while the tab isn't
-    /// this window's only one.
+    /// Shelbi window on this window's machine (by its title: a window shows
+    /// one machine's tabs, `ms-machine-scope`), then a new window while the
+    /// tab isn't this window's only one.
     fn move_targets(&self, window: &Window, cx: &App) -> Vec<tab_bar::MoveTarget> {
         let me = window.window_handle().window_id();
         let (windows, titles): (Vec<_>, Vec<String>) = shelbi_windows(cx)
             .into_iter()
             .filter(|h| h.window_id() != me)
-            .filter_map(|h| Some((h.window_id(), h.read(cx).ok()?.window_title())))
+            .filter_map(|h| {
+                let w = h.read(cx).ok()?;
+                (w.machine == self.machine).then(|| (h.window_id(), w.window_title()))
+            })
             .unzip();
         let mut targets: Vec<tab_bar::MoveTarget> = windows
             .into_iter()
@@ -9080,7 +9268,7 @@ impl ShelbiWindow {
                 &screen,
                 &theme,
                 move |window, cx| {
-                    let _ = retry.update(cx, |this, cx| this.retry_pending(window, cx));
+                    let _ = retry.update(cx, |this, cx| this.machine_screen_action(window, cx));
                 },
                 move |window, cx| {
                     let _ = home.update(cx, |this, cx| this.switch_home(window, cx));
@@ -9615,6 +9803,9 @@ mod window_machine_tests;
 #[cfg(test)]
 #[path = "app_machine_tests.rs"]
 mod machine_tests;
+#[cfg(test)]
+#[path = "app_machine_scope_tests.rs"]
+mod machine_scope_tests;
 
 #[cfg(test)]
 #[path = "app_lightbox_tests.rs"]

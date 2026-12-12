@@ -1010,7 +1010,7 @@ fn floats(cx: &mut TestAppContext) -> Vec<WindowHandle<FloatingGhost>> {
     })
 }
 
-fn over(cx: &mut TestAppContext) -> Option<Option<WindowId>> {
+pub(super) fn over(cx: &mut TestAppContext) -> Option<Option<WindowId>> {
     cx.update(|cx| tab_tearoff::session(cx).map(|s| s.over))
 }
 
@@ -1336,7 +1336,7 @@ fn a_bar_left_hosting_by_a_missed_move_closes_its_gap_on_its_next_frame(cx: &mut
 }
 
 /// Right-click `selector` in `handle`: a tab's context menu opens.
-fn right_click_in(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>, selector: &'static str) {
+pub(super) fn right_click_in(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>, selector: &'static str) {
     let at = bounds_in(cx, handle, selector).unwrap_or_else(|| panic!("{selector} is drawn")).center();
     let mut v = vcx(cx, handle);
     v.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
@@ -1345,7 +1345,7 @@ fn right_click_in(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>, s
     draw(cx, handle);
 }
 
-fn click_in(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>, selector: &'static str) {
+pub(super) fn click_in(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>, selector: &'static str) {
     let at = bounds_in(cx, handle, selector).unwrap_or_else(|| panic!("{selector} is drawn")).center();
     vcx(cx, handle).simulate_click(at, Modifiers::none());
     cx.run_until_parked();

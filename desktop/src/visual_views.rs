@@ -40,7 +40,7 @@
 //! `about-retro-racing-s.png`), the bootstrap
 //! screens (`bootstrap-progress.png`, `bootstrap-failure.png`), the machine
 //! screen (`machine-screen-connecting.png`, `machine-screen-unreachable.png`,
-//! `machine-screen-waiting.png`) and the
+//! `machine-screen-waiting.png`, `machine-screen-project-gone.png`) and the
 //! notices where the window draws them, along the main area's foot and the
 //! window's (`notice-bars.png` dark, `notice-bars-light.png`,
 //! `notice-bars-glass.png` dark at 84% over a bright desktop), the
@@ -492,6 +492,14 @@ pub fn run(out: PathBuf) -> ! {
                     host: "devbox".into(),
                     line: "Shelbi isn’t connected to devbox.".into(),
                     retry: false,
+                },
+            ),
+            // `ms-machine-scope`: the selected tab's project left its host.
+            (
+                "machine-screen-project-gone.png",
+                MachineScreen::ProjectGone {
+                    host: "devbox".into(),
+                    project: "api".into(),
                 },
             ),
         ];

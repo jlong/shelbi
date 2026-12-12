@@ -12,12 +12,139 @@ catalog, is `Plans/desktop-machine-switcher.md` in the project docs
 | `ms-listing-open` | Landed (below) |
 | `ms-registry` | Landed (below) |
 | `ms-window-machine` | Landed (below) |
-| `ms-machine-scope` | |
+| `ms-machine-scope` | Landed (below) |
 | `ms-switcher-ui` | |
 | `ms-machine-screens` | |
 | `ms-new-tab-machines` | |
 | `ms-command` | |
 | `ms-qa` | |
+
+## `ms-machine-scope`: everything else follows the machine
+
+What a window does beyond its own tab bar now goes by its machine: the
+open-set reconcile, a quit, Close Others, notices, dragging and tearing off
+tabs, Move to Window and New Window. A far project removed from its host
+takes its tab with it.
+
+### What landed
+
+- **`sync_tabs`** (`app.rs`): a project tabbed in another window on this
+  machine gets no tab here, and that now counts a window away on another
+  machine whose set for this one holds it (`tabbed_on`). Without it, a
+  second window took the away window's tabs and they were doubled on its
+  way back.
+- **`after_quit_project`** also takes the quit project out of the set
+  waiting for its machine (`drop_from_away`). A set left with no tab holds
+  a New tab, selected, so coming back lands there (plan 6.4) instead of on
+  a first visit.
+- **Close Others** already closed `self.tabs` only, the window's machine:
+  now pinned by a test.
+- **Notices** (`open_notice_tag` / `notice_window`, plan 6.3), in turn: a
+  window on the project's machine showing it; else one on that machine with
+  its tab; else a window with its tab waiting in an away set, which switches
+  to the machine; else, for a project here, the frontmost window on this Mac
+  (the frontmost window of all going home when none is on it); for a remote
+  one, a new window on that machine (over the registry's held link, else
+  connecting). A window on that machine without the tab is left as it is.
+  Before, a remote notice no window had a tab for did nothing.
+- **Drag**: `TabReorder::host` opens no gap for a tab of another machine
+  (`ProjectTabs::belongs`), and the drag session's gap over such a bar is
+  `None`. The drop there was already refused (`move_tab`), so the tab stays
+  where it was. A drop outside every bar still tears off.
+- **Move to Window** lists only windows on the window's machine, plus New
+  Window.
+- **Tear-off**: the new window is on the tab's machine
+  (`WindowState.machine`, also for one opening its host itself), and
+  `host_of_tab` falls back to the registry's held `RemoteWindow` when the
+  source has none open, so a torn-off remote tab never connects again.
+- **New Window (⌘N)** opens on the asking window's machine
+  (`open_new_tab_window(machine)`), on a New tab, connecting nothing.
+- **A far project removed while its tab is open** (plan 6.6):
+  - `MachineRegistry::refresh_listing(host)` reads the held host's listing
+    off the UI thread (one read at a time per host) and, when it loads,
+    replaces the held listing and emits `MachineEvent::Listed(host)`. A
+    failed read logs and changes nothing. A successful connect emits
+    `Listed` too.
+  - Refreshes run on a reconnect (a probe that brought the link back), on
+    a window switching to the machine, and from a connect (plan 2.2's list,
+    less the New tab's, which is `ms-new-tab-machines`').
+  - A window on that machine (`listing_refreshed`) drops each unselected
+    tab whose project is no longer listed, with one flash ("api is no
+    longer on devbox."). The selected one shows the machine screen's new
+    **Project gone** (`MachineScreen::ProjectGone`, "api was removed from
+    devbox", Close Tab and Switch to This Mac), its panes closed. Close Tab
+    moves to the neighbor, else a New tab on the machine; nothing is quit.
+    A gone project listed again opens again. The window's own copy of the
+    host takes the new listing (the palette lists from it).
+- **`FakeRemote::set_failing`** (shelbi-app, test-support): a host in use
+  stops answering until `add_host` gives it projects again.
+
+### Decisions
+
+- **Notice routing follows plan 6.3's numbered steps literally.** Its
+  closing line ("a window is never switched off its machine for a notice
+  about another unless it holds that project's tab in its away set")
+  disagrees with step 4 ("switching the frontmost window to local when none
+  is on it"). Step 4 names the case, and `ms-window-machine` already
+  implemented it (`a_local_notice_brings_a_remote_window_home`), so it
+  wins: with no window on this Mac, a local notice brings the frontmost
+  window home. Its devbox set waits in its away set. A remote notice never
+  moves a window: it opens a new one on its machine.
+- **Project gone is the pending tab state with a marker** (`gone`,
+  checked by `gone_tab()` against `pending`), not a new selection kind:
+  the tab bar, `selected_tab`, `shows` and saving treat it as the
+  selected tab with no project shown. `show_pending` clears the marker.
+- **Only the current machine's set is judged** on a listing refresh.
+  Away sets are judged when the window comes back (the switch reads the
+  listing again).
+- **A listing refresh only follows a fresh read** (connect, reconnect,
+  switch, an explicit refresh), never a listing a window adopted from
+  another (a dragged tab's), which may be older than the tabs.
+- **The Project gone screen's action is Close Tab** with `x-mark`,
+  Secondary, on the same `machine-screen-action` selector the other
+  variants use; `render_machine_screen`'s first callback is now the
+  screen's action (`on_action`), which the window routes
+  (`machine_screen_action`: Close Tab on a gone tab, else Try Again).
+- **A tab of no machine** (a shell's) tears off onto the source window's
+  machine.
+
+### Verified
+
+- `desktop/src/app_machine_scope_tests.rs` (15 tests):
+  - Catalog row 13 (`a_removed_far_project_closes_its_tab_or_says_so`:
+    a failed listing drops nothing, an unselected tab goes with a flash,
+    the selected one shows Project gone, comes back when listed again, and
+    Close Tab leaves a New tab) and
+    `a_switch_to_a_machine_reads_its_listing_again`.
+  - Row 19 (`a_tab_never_drops_into_a_window_on_another_machine`, real
+    pointer drag: no gap, gamma doesn't move, the drop changes nothing) and
+    `the_existing_drag_between_windows_still_works_on_one_machine`.
+  - Row 20 (`a_quit_project_leaves_away_sets_too`) and
+    `a_far_project_quit_leaves_the_set_waiting_for_its_machine`.
+  - Row 21 (`a_notice_brings_its_window_back_to_its_machine`),
+    `a_notice_goes_to_a_window_on_its_machine_before_moving_one` and
+    `a_remote_notice_goes_to_a_window_on_its_machine` (shown, away,
+    and nowhere: a new window over the held link, no connect).
+    `app_remote_tests.rs`' `a_clicked_notice_opens_in_its_remote_window_and_keeps_the_project`
+    now expects a far project no window has a tab for to open a window of
+    its own on devbox (it did nothing before).
+  - `close_others_leaves_other_machines_sets`,
+    `new_window_opens_on_the_same_machine`,
+    `a_torn_off_remote_tab_reuses_the_registry_link`,
+    `a_tab_torn_off_with_its_host_unopened_still_takes_the_registry_link`,
+    `move_to_window_lists_only_windows_on_the_tabs_machine` and
+    `a_project_tabbed_in_a_window_away_on_a_remote_gets_no_second_tab`.
+  - The reconcile, quit, notice and tear-off tests also check that no
+    project has a tab in two windows (away sets counted). Reverting the
+    `sync_tabs`, quit and drag fixes fails four of the tests.
+- `views/tab_drag.rs`: `a_bar_on_another_machine_opens_no_gap_and_takes_no_drop`.
+- shelbi-app `launch::remote`: the fake's `set_failing` in
+  `a_fake_in_use_takes_a_second_host_and_stops_and_starts_its_daemon`.
+- The existing tear-off, drag, Move to Window and notice tests
+  (`app_window_tests.rs`) pass unchanged.
+- Captures: `machine-screen-project-gone-{dark,light}.png` in
+  `~/.shelbi/projects/shelbi/scratch/machine-switcher/ms-machine-scope/`
+  (a new screen: there is no before).
 
 ## `ms-window-machine`: a window is on one machine
 
