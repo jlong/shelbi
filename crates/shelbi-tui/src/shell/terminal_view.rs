@@ -27,7 +27,7 @@ use ratatui::style::{Color as RatColor, Modifier, Style};
 use shelbi_client::SessionEvent;
 use shelbi_term::gesture::MouseGesture;
 use shelbi_term::input::{self, Key, Modifiers};
-use shelbi_term::render::{CellAttrs, Underline};
+use shelbi_term::render::{display_char, CellAttrs, Underline};
 use shelbi_term::selection;
 use shelbi_term::view::TerminalView;
 use shelbi_term::Size;
@@ -272,7 +272,10 @@ fn render_grid(
             out.set_symbol("");
             continue;
         }
-        out.set_char(if cell.c == '\0' { ' ' } else { cell.c });
+        // A control character (the `'\t'` a tab leaves in its first cell)
+        // panics ratatui's width check in debug builds and shifts the row on
+        // the real terminal; it paints as a blank.
+        out.set_char(display_char(cell.c));
         let mut style = cell_style(cell, truecolor, theme.as_ref());
         if selection
             .is_some_and(|s| s.contains(indexed.point.line.0, indexed.point.column.0 as u16))
@@ -605,6 +608,44 @@ mod tests {
         assert_eq!(buf[(0, 0)].bg, rgb(term.background), "the theme's background");
         crate::theme::uninstall_for_test();
         assert!(crate::theme::installed().frame().is_none(), "Roadster leaves the session to the terminal");
+    }
+
+    /// A tab leaves a literal `'\t'` in the cell where it starts. Copied into the ratatui
+    /// buffer unfiltered, the flush panicked a debug build ("control character
+    /// passed to cell_width without filtering") and, in a release build,
+    /// reached the real terminal and shifted the rest of the row.
+    #[test]
+    fn control_characters_in_the_screen_paint_as_blanks_and_keep_the_row_aligned() {
+        use alacritty_terminal::index::{Column, Line};
+        use ratatui::{backend::TestBackend, Terminal};
+
+        let size = Size::new(24, 3);
+        let mut pane = TerminalPane::new(size);
+        // A tab from column 0, two tabs after text, and BEL, BS and a UTF-8
+        // C1 control (U+0085) between letters.
+        pane.view.feed(b"a\tb\r\nname\tsize\tx\r\nq\x07r\x08s\xc2\x85t");
+        let grid = pane.view.emulator().grid();
+        assert_eq!(grid[Line(0)][Column(1)].c, '\t', "precondition: the cell holds the tab");
+
+        // The real flush path: `draw` diffs the buffer and measures every
+        // cell, which is where a control character panicked.
+        let mut term = Terminal::new(TestBackend::new(size.cols, size.rows)).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            pane.render(f.buffer_mut(), area, true);
+        })
+        .unwrap();
+        let buf = term.backend().buffer();
+        let row = |y: u16| (0..size.cols).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
+        assert_eq!(row(0).trim_end(), "a       b", "the cell after the tab lands on column 8");
+        assert_eq!(row(1).trim_end(), "name    size    x", "tabs after text stop at 8 and 16");
+        assert_eq!(row(2).trim_end(), "qst", "BEL and BS act on the cursor; the C1 control leaves no cell");
+        for y in 0..size.rows {
+            for x in 0..size.cols {
+                let sym = buf[(x, y)].symbol();
+                assert!(!sym.chars().any(char::is_control), "control character at ({x},{y}): {sym:?}");
+            }
+        }
     }
 
     #[test]

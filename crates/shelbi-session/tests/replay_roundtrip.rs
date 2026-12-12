@@ -114,7 +114,9 @@ fn snap_grid(grid: &Grid<Cell>) -> Vec<CellSnap> {
         for col in 0..cols {
             let cell = &row[Column(col)];
             cells.push(CellSnap {
-                c: if cell.c == '\0' { ' ' } else { cell.c },
+                // What a renderer paints: a control character in a cell (a
+                // tab's `'\t'`, a never-written `'\0'`) is a blank.
+                c: if cell.c.is_control() { ' ' } else { cell.c },
                 fg: cell.fg,
                 bg: cell.bg,
                 attrs: (cell.flags & TRACKED).bits(),
@@ -346,6 +348,34 @@ fn scroll_region_tabs_and_charsets_roundtrip() {
     assert_eq!(a.term.active_charset(), b.term.active_charset());
     if let Some(d) = diff(a.term.grid(), b.term.grid()) {
         panic!("line-drawing glyphs diverged: {d}");
+    }
+    assert_eq!(cursor(&a), cursor(&b));
+}
+
+// ---------------------------------------------------------------------------
+// A tab leaves a literal '\t' in the cell where it starts. Replay paints that
+// cell as a blank: written raw, the tab would jump the client's cursor to the
+// next stop and push every cell after it out of its column.
+// ---------------------------------------------------------------------------
+#[test]
+fn a_tab_in_the_screen_replays_as_a_blank_and_keeps_the_row_aligned() {
+    let a = feed(b"a\tb\r\n\t\tc\r\nname\tsize\tx");
+    assert_eq!(
+        a.term.grid()[Line(0)][Column(1)].c,
+        '\t',
+        "precondition: the session's emulator keeps the tab in its cell"
+    );
+
+    let b = replay_into_fresh(&a);
+    let row = |line: i32, col: usize| b.term.grid()[Line(line)][Column(col)].c;
+    assert_eq!(row(0, 8), 'b', "the cell after the tab keeps its column");
+    assert_eq!(row(1, 16), 'c', "two tabs from column 0 land on column 16");
+    assert_eq!((row(2, 8), row(2, 16)), ('s', 'x'), "a tab after text stops at the next stop");
+    for (line, col) in [(0, 1), (1, 0), (1, 8), (2, 4), (2, 12)] {
+        assert!(!row(line, col).is_control(), "replay wrote no control character at ({line},{col})");
+    }
+    if let Some(d) = diff(a.term.grid(), b.term.grid()) {
+        panic!("a screen holding tabs diverged after replay: {d}");
     }
     assert_eq!(cursor(&a), cursor(&b));
 }
