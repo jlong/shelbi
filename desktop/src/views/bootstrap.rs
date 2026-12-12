@@ -456,43 +456,113 @@ pub fn render_remote_changed(
     render_screen(&screen, ("remote-reopen", icons::ARROW_PATH, REOPEN_LABEL), theme, on_reopen)
 }
 
-/// What a remote project's tab shows while its host is being opened (a tab
-/// restored at launch, or dragged in from a window that hadn't opened it):
-/// that tab's alone, so the window and its other tabs go on meanwhile
-/// (`mixed-host-tabs`).
-pub fn render_remote_opening(host: &str, project: &str, theme: &Theme) -> AnyElement {
-    centered(theme)
-        .debug_selector(|| "remote-opening".into())
-        .child(
+/// The label of a machine screen's way home: "Switch to This Mac" ("This
+/// computer" off macOS).
+pub fn switch_home_label() -> String {
+    format!("Switch to {}", shelbi_app::settings::workspaces::LOCAL_LABEL)
+}
+
+/// Where a remote machine a window is on stands, as its machine screen
+/// says it (`ms-window-machine`'s first version: `ms-machine-screens` gives
+/// every error its own screen).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachineScreen {
+    /// Its connect is in flight. `project`: the tab waiting on it, if any.
+    Connecting { host: String, project: Option<String> },
+    /// It couldn't be reached (or was let go): `line` says why. `retry`:
+    /// whether Try Again has something to connect for (a tab).
+    Unreachable { host: String, line: String, retry: bool },
+}
+
+/// What a window on a remote machine that isn't up shows in place of its
+/// shell, under its tab bar (the tabs stay a click away): connecting, or why
+/// it couldn't (Try Again), and always Switch to This Mac
+/// ([`switch_home_label`]), so the user can leave. Selectors:
+/// `machine-screen`, `machine-screen-action`, `machine-screen-local`.
+pub fn render_machine_screen(
+    screen: &MachineScreen,
+    theme: &Theme,
+    on_retry: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
+    on_local: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let home = style::button(
+        "machine-screen-local",
+        switch_home_label(),
+        ButtonKind::Secondary,
+        ButtonSize::Base,
+        false,
+        theme,
+    )
+    .on_click(move |_, window, cx| on_local(window, cx));
+    let column = match screen {
+        MachineScreen::Connecting { host, project } => div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_4()
+            .child(
+                div()
+                    .type_style(Type::Heading)
+                    .text_color(theme.text_loud)
+                    .child(format!("Connecting to {host}…")),
+            )
+            .when_some(project.clone(), |col, project| {
+                col.child(
+                    div()
+                        .text_color(theme.muted)
+                        .child(format!("{project} opens here once Shelbi reaches {host}.")),
+                )
+            })
+            .child(div().flex().flex_row().child(home)),
+        MachineScreen::Unreachable { host, line, retry } => {
+            let action = ScreenAction::Retry;
             div()
                 .flex()
                 .flex_col()
-                .items_center()
-                .gap_2()
-                .child(div().type_style(Type::Heading).text_color(theme.accent).child("Shelbi"))
-                .child(div().text_color(theme.foreground).child(format!("Opening {project} on {host}…"))),
-        )
-        .into_any_element()
-}
-
-/// A remote project's tab whose host couldn't be opened: `line` says why,
-/// and Try Again opens it again. Only that tab shows it.
-pub fn render_remote_unopened(
-    host: &str,
-    project: &str,
-    line: &str,
-    theme: &Theme,
-    on_retry: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    let screen = Screen {
-        title: format!("Couldn’t open {project} on {host}"),
-        body: vec![line.to_string()],
-        fix: Vec::new(),
-        details: None,
-        action: ScreenAction::Retry,
+                .gap_4()
+                .w(px(COLUMN_WIDTH))
+                .max_w_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(heroicon(icons::EXCLAMATION_TRIANGLE).text_color(theme.warning))
+                        .child(
+                            div()
+                                .type_style(Type::Heading)
+                                .text_color(theme.text_loud)
+                                .child(format!("Can’t reach {host}")),
+                        ),
+                )
+                .child(div().text_color(theme.foreground).child(line.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap_2()
+                        .when(*retry, |row| {
+                            row.child(
+                                style::icon_label_button(
+                                    "machine-screen-action",
+                                    action.icon(),
+                                    action.label(),
+                                    ButtonKind::Success,
+                                    ButtonSize::Base,
+                                    theme,
+                                )
+                                .on_click(move |_, window, cx| on_retry(window, cx)),
+                            )
+                        })
+                        .child(home),
+                )
+        }
     };
-    let action = ScreenAction::Retry;
-    render_screen(&screen, ("remote-retry", action.icon(), action.label()), theme, on_retry)
+    centered(theme)
+        .debug_selector(|| "machine-screen".into())
+        .child(column)
+        .into_any_element()
 }
 
 /// A full-window screen: `screen`'s title, body, fix and details, and one
@@ -862,3 +932,4 @@ mod tests {
         assert!(relaunch_message(&reload).starts_with("Shelbi was updated."));
     }
 }
+

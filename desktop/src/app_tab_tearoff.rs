@@ -341,6 +341,12 @@ fn move_tab(landing: Landing, from: WindowId, to: WindowId, cx: &mut App) {
     let (Some(source), Some(target)) = (find_window(from, cx), find_window(to, cx)) else {
         return;
     };
+    // A window shows one machine's tabs (`ms-window-machine`): a tab
+    // dropped on a window on another machine stays where it was.
+    let machine = crate::project_tabs::machine_of(&project);
+    if machine.is_some_and(|m| target.read(cx).is_ok_and(|w| w.machine() != &m)) {
+        return;
+    }
     let host = source
         .update(cx, |w, _, cx| {
             if w.shows(&project) {
@@ -466,6 +472,11 @@ pub(super) fn move_tab_to(project: String, from: WindowId, to: Option<WindowId>,
     let (Some(source), Some(target)) = (find_window(from, cx), find_window(to, cx)) else {
         return;
     };
+    // Only into a window on the tab's machine (`ms-window-machine`).
+    let machine = crate::project_tabs::machine_of(&project);
+    if machine.is_some_and(|m| target.read(cx).is_ok_and(|w| w.machine() != &m)) {
+        return;
+    }
     let host = source
         .update(cx, |w, _, cx| {
             if w.shows(&project) {
