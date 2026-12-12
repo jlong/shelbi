@@ -123,6 +123,7 @@ pub mod machines;
 pub mod machines_state;
 pub mod machine_form;
 pub mod machine_form_state;
+pub mod machine_switcher;
 pub mod markdown;
 pub mod onboarding;
 pub mod prereqs;

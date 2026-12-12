@@ -247,6 +247,19 @@ pub fn is_new_tab(chord: &KeyChord) -> bool {
     new_tab_chord().canonical() == chord.canonical()
 }
 
+/// View ▸ Switch Machine… as this platform binds it: ⇧⌘M on macOS,
+/// Ctrl+Shift+M on Linux (free there: Minimize, ⌘M's, isn't offered). The
+/// window takes it before a focused terminal can, and the menu shows it on
+/// the item. It opens the machine switcher only while that shows.
+pub fn switch_machine_chord() -> KeyChord {
+    app_chord("super-shift-m")
+}
+
+/// Whether `chord` is [`switch_machine_chord`].
+pub fn is_switch_machine(chord: &KeyChord) -> bool {
+    switch_machine_chord().canonical() == chord.canonical()
+}
+
 /// The terminal font zoom chords (View ▸ Bigger / Smaller / Actual Size), as
 /// this platform binds them: ⌘+ ⌘- ⌘0 on macOS, Ctrl+Shift+= Ctrl+Shift+-
 /// Ctrl+Shift+0 on Linux (Kitty's). The window takes them before a focused
@@ -306,6 +319,7 @@ pub fn app_shortcuts() -> Vec<AppShortcut> {
     push("Settings", fixed_chord(AppCommand::Settings));
     push("New tab", Some(new_tab_chord()));
     push("New window", Some(new_window_chord()));
+    push("Switch machine", Some(switch_machine_chord()));
     push("Close window", fixed_chord(AppCommand::CloseWindow));
     push("Quit Shelbi (agents keep running)", fixed_chord(AppCommand::QuitClient));
     push("Hide Shelbi", fixed_chord(AppCommand::Hide));

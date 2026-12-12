@@ -166,6 +166,8 @@ pub fn command_model_from(
         shell_workspace: None,
         // Each client names the worker session its main area shows.
         switch_session: None,
+        // The desktop turns this on while its machine switcher shows.
+        switch_machine: false,
     }
 }
 

@@ -31,6 +31,9 @@ pub trait CommandHost {
     fn switch_project(&mut self, project: &str);
     /// Open another window, on a New tab.
     fn new_window(&mut self);
+    /// Open the machine switcher's menu, the keyboard on the window's
+    /// machine.
+    fn switch_machine(&mut self);
     /// Show the project switcher.
     fn open_project_switcher(&mut self);
     /// Leave: close the app, leaving every session and agent running.
@@ -165,6 +168,9 @@ pub fn dispatch_command(kind: &CommandKind, host: &mut impl CommandHost) {
         // File ▸ New Window (⌘⇧N): another window, on this project, that
         // switches on its own.
         CommandKind::NewWindow => host.new_window(),
+        // View ▸ Switch Machine… (⇧⌘M): the switcher's menu at the tab
+        // bar's left (`CommandModel::switch_machine`, while it shows).
+        CommandKind::SwitchMachine => host.switch_machine(),
         CommandKind::Detach => host.detach(),
         CommandKind::DetachOtherClients => host.detach_other_clients(),
         CommandKind::QuitProject => host.quit_project(),
@@ -245,6 +251,8 @@ pub fn sends_to_daemon(kind: &CommandKind) -> bool {
         CommandKind::Detach => false,
         // Another window on a project already open.
         CommandKind::NewWindow => false,
+        // Opens a menu; a pick connects over SSH, not to this daemon.
+        CommandKind::SwitchMachine => false,
         // A dialog whose searches and connection go over SSH, not to this
         // daemon.
         CommandKind::ConnectRemote => false,
@@ -335,6 +343,9 @@ mod tests {
         }
         fn new_window(&mut self) {
             self.0.push("new-window".into());
+        }
+        fn switch_machine(&mut self) {
+            self.0.push("switch-machine".into());
         }
         fn detach(&mut self) {
             self.0.push("detach".into());
@@ -490,6 +501,7 @@ mod tests {
                 "open-shell:Workspace(\"alpha\")",
             ),
             (CommandKind::NewWindow, "new-window"),
+            (CommandKind::SwitchMachine, "switch-machine"),
             (CommandKind::Detach, "detach"),
             (CommandKind::DetachOtherClients, "detach-others"),
             (CommandKind::QuitProject, "quit-project"),
@@ -629,6 +641,7 @@ mod tests {
                 "open-shell:Project",
                 "open-shell:Workspace(\"alpha\")",
                 "new-window",
+                "switch-machine",
                 "detach",
                 "editor:edit:project",
                 "editor:edit:agent:dev",
