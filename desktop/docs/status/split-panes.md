@@ -423,3 +423,109 @@ desktop's remote panes arrive with `sp-desktop-restore`.
   lockfile is unchanged.
 - `desktop/`: `cargo build`, `cargo clippy --all-targets -- -D warnings`
   and `cargo test` (1684 passed).
+
+## sp-palette-menus: palette submenus and the load menu
+
+Plan sections 4.1 and 9. The palette can show a menu in place of the
+commands, with submenus, and `panes::menu::load_menu` builds the load menu a
+split opens. Both clients draw it and walk it by keys and mouse. Nothing opens
+it yet: the pane hosts (`sp-tui-split`, `sp-desktop-panes`) do.
+
+### What landed
+
+- **Shared menu** (`shelbi-app/src/overlay/palette_menu.rs`): `Menu` (title,
+  context, rows, `on_cancel`), `MenuRow` (label, detail, `disabled` reason,
+  `MenuTarget::Action(MenuAction)` or `Submenu(Menu)`), and `MenuStack`, the
+  open levels with a query and selection each. `MenuView` is what the
+  clients draw: crumbs, context, query, filtered rows, selection, a notice
+  and footer hints (`HintKey`, spelled by each client).
+- **Palette** (`overlay/palette.rs`): `Palette::open_menu`, `for_menu`,
+  `menu_view`, `menu_depth`, `cancel` (a click outside), `click_menu_row`,
+  `hover_menu_row`, `click_crumb`, and `PaletteStep::Pick(MenuAction)`. While
+  a menu is open it has the keys, and `searching()` and `shows_projects()`
+  are false, so the commands' search and Projects column step aside. With no
+  menu open nothing changes: every existing palette test passes unchanged.
+- **Keys**: ↑/↓ move; Return picks; → or Tab open a submenu; ← or Backspace
+  on an empty query go back; typing filters this level only (fuzzy on the
+  label, best first); Esc goes back one level, and at the top runs
+  `on_cancel` (the load menu's Shell). A click outside, or the palette's own
+  chord, runs `on_cancel` from any depth. Picking a dimmed row shows its
+  reason in the footer's place until the next key, and the menu stays.
+- **Load menu** (`shelbi-app/src/panes/menu.rs`): `load_menu(facts, dir,
+  home)` turns `sp-relay-panes`' `MenuFacts` (read locally by `menu_facts`,
+  or answered by a far relay) into "New pane · ~/dir": Shell (zsh), Editor
+  (Neovim / Vim (default) / Vim (Zed opens in its own window)), Runner ›,
+  Agent › (shipped agents first). Local and remote tabs build the same rows.
+  `MenuFacts` gained an optional `shell` (the Shell row's detail), skipped
+  when absent, so an older far Shelbi still answers.
+- **TUI** (`shelbi-tui/src/overlay/palette_menu.rs`): the breadcrumb and the
+  directory in the panel's top border (a click on a crumb goes back), "Type
+  to filter" in the query line, rows at the commands' bleed pitch with the
+  detail and `›` at the right and a dimmed row muted, and the hints
+  (`enter open · → submenu · esc shell`) or the reason, wrapped, in yellow.
+  The panel grows to fit the reason.
+- **Desktop** (`desktop/src/views/palette.rs`, `views/overlay/mod.rs`): the
+  same panel at 520pt, the query line, the breadcrumb under it where the
+  filter row goes (earlier crumbs in the link color, clickable; the
+  directory muted at the right), 32pt rows with the detail and a chevron, a
+  dimmed row's name muted, and the footer's hints or the reason in
+  `theme.warning`. The backdrop and ⌘K run the menu's cancel.
+
+### Decisions
+
+- **No Figma frame for the submenu yet** (9.3 item 2). John's answer (q-001):
+  build it from the Command palette frames (2171:628 / 2236:24244) and the
+  9.1 wireframes. **It awaits a Figma pass.**
+- **A pick closes the palette in both clients, for now.** `app.rs` is off
+  limits while the machine-switcher batch reshapes it, and the TUI's shell
+  has no pane host to hand a pick to either. So each client maps
+  `PaletteStep::Pick` to its overlay's Close (`palette_event` in both).
+  `sp-tui-split` and `sp-desktop-panes` add an overlay event that carries the
+  `MenuAction` to the pane host. Nothing opens a menu until then.
+- **Esc and the palette chord are one binding** (`PaletteAction::Close`), so
+  both go back a level in a submenu. A click outside (and on the desktop,
+  ⌘K, matched before the keymap) dismisses the whole menu into its cancel.
+- **The Editor row is never dimmed**: a missing editor is the pane's to
+  report, offering a shell (catalog row 16).
+- **A dimmed row's reason quotes the prerequisites screen's install command**
+  where Shelbi has one (Claude Code, Codex, OpenCode), else names the CLI.
+- **The Agent menu orders the shipped agents** (developer, review, qa,
+  security, adversarial) **before the project's own**, which keep
+  `list_agents`' alphabetical order. The ordering is the menu's, not the
+  facts'.
+- **One set of facts.** This branch first gathered its own `LoadMenuFacts`;
+  `sp-relay-panes` landed `MenuFacts` for the wire meanwhile, so on rebase
+  the menu was rebuilt on it and `LoadMenuFacts` dropped.
+- **The desktop menu panel is 520pt**, narrower than the commands' 788pt,
+  as the 9.1 wireframe draws it.
+
+### Verified
+
+- Shared (`shelbi-app`): `overlay::palette::menu_tests` (catalog row 19's app
+  layer: `esc_in_the_load_menu_opens_a_shell`,
+  `esc_in_a_submenu_goes_back_one_level`; plus the breadcrumb and hints,
+  dimmed rows, the mouse, arrows and Tab) and `panes::menu::tests`
+  (`the_load_menu_names_the_resolved_editor`,
+  `typing_filters_within_a_submenu`, the runner and agent menus, a
+  projectless tab, the agent order, install reasons, and facts from a far
+  Shelbi without `shell`).
+- TUI: `overlay::palette_menu::tests` (row 19's TUI layer, the drawing, the
+  notice wrapping, the mouse and crumbs, filtering). All 50 TUI palette
+  tests pass.
+- Desktop: `views::overlay` unit tests (row 19's desktop layer) and render
+  tests in the overlay fixture (`the_load_menu_draws_its_breadcrumb_rows_and_hints`,
+  `the_mouse_walks_the_load_menu`, `the_backdrop_runs_the_menus_cancel`).
+- Captures in `~/.shelbi/projects/shelbi/scratch/split-panes/sp-palette-menus/`:
+  `palette-menu{,-runner,-agent,-notice,-filter}-{dark,light}.png` from
+  `SHELBI_VISUAL_ONLY=palette-menu --visual-figma` (a new scene that draws
+  the overlay layer over the canvas, since no window opens a menu yet), and
+  the TUI's `tui-before-palette.txt` and `tui-after-*.txt` text renders.
+- Root `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test`
+  for `shelbi-app`, `shelbi-tui` and `shelbi-palette` (all pass). `desktop/`
+  `cargo build`, `cargo clippy --all-targets -- -D warnings` and `cargo test`
+  (1689 pass), all again after the rebase onto `sp-relay-panes`. `cargo
+  check --features visual-check` builds the new scene; under that feature
+  clippy reports `views/settings.rs`' unused `navigation`, which predates
+  this branch. Neither `Cargo.lock` moved. One root run timed out
+  `diff_fixture::the_large_diff_opens_in_under_a_second` at a load average
+  near 440; it passes alone.

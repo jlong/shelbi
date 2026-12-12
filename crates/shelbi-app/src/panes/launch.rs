@@ -566,4 +566,4 @@ impl LaunchKind {
 
 #[cfg(test)]
 #[path = "launch_tests.rs"]
-mod tests;
+pub(super) mod tests;

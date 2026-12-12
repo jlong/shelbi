@@ -23,9 +23,20 @@
 //! All, Issues, Changelog Entries, Commands, each with its count) sits under
 //! the query line, and the results are grouped by kind under All, a muted
 //! heading over each group and a "Show all" row closing a capped one.
+//!
+//! The palette can show a menu instead ([`render_menu`]): the load menu a
+//! split opens (`Plans/split-panes.md` 4.1 and the 9.1 wireframes). It is
+//! the same panel, narrower: the query line filters the level, the
+//! breadcrumb ("New pane › Runner", earlier crumbs clickable) and the
+//! directory sit under it where the filter row goes, the rows carry a
+//! detail and a chevron for a submenu (a dimmed row's name is muted), and
+//! the footer names the keys, or a dimmed row's reason once it is picked.
+//! There is no Figma frame for it yet (9.3 item 2); it is built from the
+//! Command palette frame's pieces.
 
 use gpui::{div, prelude::*, px, AnyElement, BoxShadow, Context, Hsla, Pixels, ScrollHandle, Size};
 use shelbi_app::overlay::palette::{Palette, PaletteFocus};
+use shelbi_app::overlay::palette_menu::{HintKey, MenuHint, MenuRowView, MenuView};
 use shelbi_app::overlay::palette_search::{FilterChip, ResultItem, ResultKind, ResultRow, SearchFilter};
 use shelbi_palette::{DecorationColor, Entry};
 use shelbi_state::keymap::Keymaps;
@@ -59,6 +70,11 @@ const ROW_RADIUS: f32 = 6.0;
 pub const PLACEHOLDER: &str = "Type a command or search";
 /// The query line's prompt glyph.
 const PROMPT: &str = "❯";
+/// A menu's panel width: the load menu's few short rows don't need the
+/// commands' two columns.
+const MENU_WIDTH: f32 = 520.0;
+/// A menu's query placeholder.
+pub const MENU_PLACEHOLDER: &str = "Type to filter";
 
 /// The commands the frame lists on an empty query, in its order, with the
 /// desktop's name (`None` keeps the registry's, as the Zen toggle's flips
@@ -214,6 +230,9 @@ pub fn render<H: OverlayHost>(
     theme: &Theme,
     cx: &mut gpui::Context<H>,
 ) -> AnyElement {
+    if let Some(menu) = palette.menu_view() {
+        return render_menu(&menu, scroll, size, theme, cx);
+    }
     let width = panel_width(size.width.as_f32());
     let top = palette_top(size.height.as_f32());
     let max_h = (size.height.as_f32() - top - 40.0).max(120.0);
@@ -306,6 +325,10 @@ pub fn render<H: OverlayHost>(
 /// The query line: the `❯` prompt, then the query (or the muted
 /// placeholder) with the caret in `text/cyan`. No box, no rule.
 fn query_line(query: &str, theme: &Theme) -> gpui::Div {
+    query_line_with(query, PLACEHOLDER, theme)
+}
+
+fn query_line_with(query: &str, placeholder: &'static str, theme: &Theme) -> gpui::Div {
     let cursor = || {
         div()
             .debug_selector(|| "palette-cursor".into())
@@ -317,7 +340,7 @@ fn query_line(query: &str, theme: &Theme) -> gpui::Div {
     let text = div().flex().flex_row().items_center().min_w_0();
     let text = if query.is_empty() {
         text.child(cursor())
-            .child(div().text_color(theme.muted).child(PLACEHOLDER))
+            .child(div().text_color(theme.muted).child(placeholder))
     } else {
         text.child(
             div()
@@ -567,6 +590,234 @@ fn render_row<H: OverlayHost>(
                 .text_color(if selected { theme.foreground } else { theme.muted })
                 .child(entry.subtitle.clone().unwrap_or_default()),
         )
+        .into_any_element()
+}
+
+/// A menu's panel width in a window `window_w` wide: [`MENU_WIDTH`], a
+/// narrower window keeping 16pt either side.
+pub fn menu_width(window_w: f32) -> f32 {
+    (window_w - 32.0).clamp(0.0, MENU_WIDTH)
+}
+
+/// The footer's hints as the desktop spells its keys (`↵ open · → submenu
+/// · esc shell`).
+pub fn menu_hints(hints: &[MenuHint]) -> String {
+    hints
+        .iter()
+        .map(|h| {
+            let key = match h.key {
+                HintKey::Enter => "\u{21b5}",
+                HintKey::Right => "\u{2192}",
+                HintKey::Left => "\u{2190}",
+                HintKey::Esc => "esc",
+            };
+            format!("{key} {}", h.label)
+        })
+        .collect::<Vec<_>>()
+        .join(" \u{b7} ")
+}
+
+/// The palette showing a menu: the query line, the breadcrumb with the
+/// directory, the level's rows, and the footer.
+pub fn render_menu<H: OverlayHost>(
+    menu: &MenuView,
+    scroll: &ScrollHandle,
+    size: Size<Pixels>,
+    theme: &Theme,
+    cx: &mut Context<H>,
+) -> AnyElement {
+    let width = menu_width(size.width.as_f32());
+    let top = palette_top(size.height.as_f32());
+    let max_h = (size.height.as_f32() - top - 40.0).max(120.0);
+
+    let rows = if menu.rows.is_empty() {
+        div().id("palette-results").child(
+            div()
+                .debug_selector(|| "palette-no-match".into())
+                .h(px(ROW_H))
+                .px(px(ROW_RADIUS))
+                .flex()
+                .items_center()
+                .type_style(Type::Base)
+                .text_color(theme.muted)
+                .child(menu.empty_label()),
+        )
+    } else {
+        div()
+            .id("palette-results")
+            .debug_selector(|| "palette-menu-rows".into())
+            .flex()
+            .flex_col()
+            .overflow_y_scroll()
+            .track_scroll(scroll)
+            .children(
+                menu.rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| menu_row(i, row, menu.selected == Some(i), theme, cx)),
+            )
+    };
+
+    let footer = match &menu.notice {
+        Some(notice) => div()
+            .debug_selector(|| "palette-menu-notice".into())
+            .text_color(theme.warning)
+            .child(notice.clone()),
+        None => div().text_color(theme.muted).child(menu_hints(&menu.hints)),
+    };
+
+    div()
+        .id("palette")
+        .debug_selector(|| "palette-menu".into())
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .w(px(width))
+        .max_h(px(max_h))
+        .bg(theme.raised)
+        .rounded_lg()
+        .shadow(shadow(theme))
+        .text_color(theme.foreground)
+        .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(query_line_with(&menu.query, MENU_PLACEHOLDER, theme))
+        .child(breadcrumb(menu, theme, cx))
+        .child(div().flex_1().min_h_0().flex().flex_col().px_4().child(rows.flex_1().min_h_0()))
+        .child(
+            div()
+                .debug_selector(|| "palette-footer".into())
+                .px_4()
+                .pt_2()
+                .pb_3()
+                .type_style(Type::XSmall)
+                .child(footer),
+        )
+        .into_any_element()
+}
+
+/// The breadcrumb, where the commands' filter row goes: every level's
+/// title joined by `›`, the earlier ones in the link color (a click goes
+/// back to that level), the current one loud; the directory muted at the
+/// right.
+fn breadcrumb<H: OverlayHost>(menu: &MenuView, theme: &Theme, cx: &mut Context<H>) -> AnyElement {
+    let last = menu.crumbs.len().saturating_sub(1);
+    let mut crumbs = div().flex().flex_row().items_center().gap(px(6.0)).min_w_0();
+    for (i, crumb) in menu.crumbs.iter().enumerate() {
+        if i > 0 {
+            crumbs = crumbs.child(div().flex_none().text_color(theme.muted).child("\u{203a}"));
+        }
+        let label = div()
+            .id(("palette-crumb", i))
+            .debug_selector(move || format!("palette-crumb-{i}"))
+            .flex_none()
+            .whitespace_nowrap()
+            .child(crumb.clone());
+        crumbs = crumbs.child(if i == last {
+            label.type_style(Type::SmallMedium).text_color(theme.text_loud).into_any_element()
+        } else {
+            label
+                .type_style(Type::Small)
+                .text_color(theme.link)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this: &mut H, _, window, cx| {
+                    with_overlay(this, window, cx, |o| match o {
+                        ActiveOverlay::Palette { palette, .. } => palette_event(palette.click_crumb(i)),
+                        _ => OverlayEvent::Stay,
+                    })
+                }))
+                .into_any_element()
+        });
+    }
+    div()
+        .debug_selector(|| "palette-breadcrumb".into())
+        .flex()
+        .flex_row()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .gap_4()
+        .px_4()
+        .pb_2()
+        .child(crumbs)
+        .when_some(menu.context.clone(), |row, context| {
+            row.child(
+                div()
+                    .debug_selector(|| "palette-menu-context".into())
+                    .min_w_0()
+                    .truncate()
+                    .type_style(Type::Small)
+                    .text_color(theme.muted)
+                    .child(context),
+            )
+        })
+        .into_any_element()
+}
+
+/// One menu row: the name (muted when dimmed), the detail at the right,
+/// and a chevron closing a submenu row. The pointer selects it; a click
+/// picks it, as Return does.
+fn menu_row<H: OverlayHost>(
+    index: usize,
+    row: &MenuRowView,
+    selected: bool,
+    theme: &Theme,
+    cx: &mut Context<H>,
+) -> AnyElement {
+    let name = if row.disabled {
+        div()
+            .truncate()
+            .type_style(Type::BaseMedium)
+            .text_color(theme.muted)
+            .when(selected, |l| l.debug_selector(|| "palette-selected".into()))
+            .child(row.label.clone())
+    } else {
+        name(&row.label, selected, theme)
+    };
+    div()
+        .id(("palette-row", index))
+        .debug_selector({
+            let key = format!("palette-menu-row-{}", row.label);
+            move || key.clone()
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_none()
+        .gap(px(6.0))
+        .h(px(ROW_H))
+        .px(px(6.0))
+        .rounded(px(ROW_RADIUS))
+        .cursor_pointer()
+        .type_style(Type::Base)
+        .when(selected, |r| r.bg(theme.background))
+        .on_hover(cx.listener(move |this: &mut H, hovered: &bool, _, cx| {
+            if *hovered {
+                hover(this, cx, |palette| palette.hover_menu_row(index));
+            }
+        }))
+        .on_click(cx.listener(move |this: &mut H, _, window, cx| {
+            with_overlay(this, window, cx, |o| match o {
+                ActiveOverlay::Palette { palette, .. } => palette_event(palette.click_menu_row(index)),
+                _ => OverlayEvent::Stay,
+            })
+        }))
+        .child(name.flex_1().min_w_0())
+        .when_some(row.detail.clone(), |r, detail| {
+            r.child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_color(if selected && !row.disabled { theme.foreground } else { theme.muted })
+                    .child(detail),
+            )
+        })
+        .when(row.submenu, |r| {
+            r.child(
+                div()
+                    .debug_selector(|| "palette-menu-chevron".into())
+                    .flex_none()
+                    .child(heroicon(icons::CHEVRON_RIGHT).text_color(theme.icon)),
+            )
+        })
         .into_any_element()
 }
 

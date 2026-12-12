@@ -25,6 +25,7 @@ use gpui::{div, prelude::*, px, AnyElement, Context, Hsla, MouseButton, ScrollHa
 use shelbi_app::nav;
 use shelbi_app::overlay::error_log::{ErrorLogOutcome, Viewer};
 use shelbi_app::overlay::palette::{Palette, PaletteStep, ProjectEntry};
+use shelbi_app::overlay::palette_menu::MenuAction;
 use shelbi_app::overlay::palette_search::PaletteSearch;
 use shelbi_app::overlay::review_confirm::{self as confirm, Dialog, Slot};
 use shelbi_app::overlay::review_reject::{self as reject, RejectPrompt};
@@ -188,13 +189,18 @@ impl ActiveOverlay {
     pub fn handle_key(&mut self, chord: KeyChord, keymaps: &Keymaps) -> OverlayEvent {
         match self {
             ActiveOverlay::Palette { palette, scroll } => {
-                // The chord that opened the palette closes it again.
+                // The chord that opened the palette closes it again (a
+                // menu runs its cancel, as a click outside does).
                 if crate::keys::opens_palette(keymaps, &chord) {
-                    return OverlayEvent::Close;
+                    return palette_event(palette.cancel());
                 }
                 let action = keymaps.palette.dispatch(chord);
                 let step = palette.handle_key(chord, action);
-                if let Some(row) = palette.selected_row() {
+                let selected = match palette.menu_view() {
+                    Some(menu) => menu.selected,
+                    None => palette.selected_row(),
+                };
+                if let Some(row) = selected {
                     scroll.scroll_to_item(row);
                 }
                 palette_event(step)
@@ -280,6 +286,11 @@ pub(crate) fn palette_event(step: PaletteStep) -> OverlayEvent {
         PaletteStep::Close => OverlayEvent::Close,
         PaletteStep::FocusSidebar => OverlayEvent::FocusSidebar,
         PaletteStep::Activate(entry) => OverlayEvent::RunEntry(entry),
+        // Only a pane host opens a menu (the load menu after a split), and
+        // the window has none yet: `sp-desktop-panes` adds it, with the
+        // event that hands it the pick. Until then nothing opens one, and a
+        // pick just closes the palette.
+        PaletteStep::Pick(MenuAction::LoadPane(_)) => OverlayEvent::Close,
     }
 }
 
@@ -435,7 +446,11 @@ pub fn render_layer<H: OverlayHost>(
             MouseButton::Left,
             cx.listener(move |this: &mut H, _, window, cx| {
                 if closes {
-                    with_overlay(this, window, cx, |_| OverlayEvent::Close);
+                    // A menu runs its cancel (the load menu's Shell).
+                    with_overlay(this, window, cx, |o| match o {
+                        ActiveOverlay::Palette { palette, .. } => palette_event(palette.cancel()),
+                        _ => OverlayEvent::Close,
+                    });
                 }
             }),
         )
@@ -536,6 +551,87 @@ mod tests {
             decoration: None,
             hidden_until_query: false,
         }
+    }
+
+    /// The load menu's shape, with fixed rows.
+    pub(super) fn load_menu() -> shelbi_app::overlay::palette_menu::Menu {
+        use shelbi_app::overlay::palette_menu::{Menu, MenuCancel, MenuRow};
+        use shelbi_app::panes::{LaunchKind, RunnerKey};
+        let load = MenuAction::LoadPane;
+        let sub = |title: &str, rows| Menu { title: title.into(), context: None, rows, on_cancel: None };
+        let runner = |kind| load(LaunchKind::Runner(RunnerKey::Cli(kind)));
+        Menu {
+            title: "New pane".into(),
+            context: Some("~/src/shelbi".into()),
+            rows: vec![
+                MenuRow::action("Shell", load(LaunchKind::Shell)).with_detail("zsh"),
+                MenuRow::action("Editor", load(LaunchKind::Editor)).with_detail("Neovim"),
+                MenuRow::submenu(
+                    "Runner",
+                    sub(
+                        "Runner",
+                        vec![
+                            MenuRow::action("Claude Code", runner(shelbi_core::RunnerKind::Claude)),
+                            MenuRow::action("Grok", runner(shelbi_core::RunnerKind::Grok))
+                                .with_detail("not installed")
+                                .disabled("`grok` isn't installed. Install Grok, then split again."),
+                        ],
+                    ),
+                ),
+                MenuRow::submenu("Agent", sub("Agent", Vec::new())),
+            ],
+            on_cancel: Some(MenuCancel { label: "shell".into(), action: load(LaunchKind::Shell) }),
+        }
+    }
+
+    pub(super) fn menu_overlay() -> ActiveOverlay {
+        ActiveOverlay::Palette { palette: Palette::for_menu(load_menu()), scroll: ScrollHandle::new() }
+    }
+
+    fn depth(o: &ActiveOverlay) -> usize {
+        match o {
+            ActiveOverlay::Palette { palette, .. } => palette.menu_depth(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn esc_in_the_load_menu_opens_a_shell() {
+        // The pick closes the palette; the pane host it goes to is
+        // `sp-desktop-panes`'.
+        let mut o = menu_overlay();
+        let ActiveOverlay::Palette { palette, .. } = &mut o else { unreachable!() };
+        let esc = chord("esc");
+        assert_eq!(
+            palette.clone().handle_key(esc, keymaps().palette.dispatch(esc)),
+            PaletteStep::Pick(MenuAction::LoadPane(shelbi_app::panes::LaunchKind::Shell))
+        );
+        assert_eq!(o.handle_key(esc, &keymaps()), OverlayEvent::Close);
+        // The palette's own chord runs the cancel too, from any depth.
+        let mut o = menu_overlay();
+        o.handle_key(chord("down"), &keymaps());
+        o.handle_key(chord("down"), &keymaps());
+        o.handle_key(chord("right"), &keymaps());
+        assert_eq!(depth(&o), 2);
+        let ActiveOverlay::Palette { palette, .. } = &mut o else { unreachable!() };
+        assert_eq!(palette.cancel(), PaletteStep::Pick(MenuAction::LoadPane(shelbi_app::panes::LaunchKind::Shell)));
+        assert_eq!(o.handle_key(crate::keys::palette_chord(), &keymaps()), OverlayEvent::Close);
+    }
+
+    #[test]
+    fn esc_in_a_submenu_goes_back_one_level() {
+        let mut o = menu_overlay();
+        o.handle_key(chord("down"), &keymaps());
+        o.handle_key(chord("down"), &keymaps());
+        assert_eq!(o.handle_key(chord("enter"), &keymaps()), OverlayEvent::Stay);
+        assert_eq!(depth(&o), 2);
+        assert_eq!(o.handle_key(chord("esc"), &keymaps()), OverlayEvent::Stay);
+        assert_eq!(depth(&o), 1);
+        // Typing filters the level; Tab opens a submenu rather than
+        // leaving for the sidebar.
+        typed(&mut o, "ag");
+        assert_eq!(o.handle_key(chord("tab"), &keymaps()), OverlayEvent::Stay);
+        assert_eq!(depth(&o), 2);
     }
 
     #[test]
@@ -881,6 +977,73 @@ mod render_tests {
             panic!("one run, got {events:?}");
         };
         assert_eq!(entry.id, "action:toggle-zen");
+    }
+
+    fn menu_depth(root: &gpui::Entity<Fixture>, cx: &VisualTestContext) -> usize {
+        root.read_with(cx, |f, _| match &f.overlay {
+            Some(ActiveOverlay::Palette { palette, .. }) => palette.menu_depth(),
+            _ => 0,
+        })
+    }
+
+    #[gpui::test]
+    fn the_load_menu_draws_its_breadcrumb_rows_and_hints(cx: &mut TestAppContext) {
+        let (_, mut cx) = open(cx, super::tests::menu_overlay());
+        let panel = cx.debug_bounds("palette-menu").expect("the menu's panel");
+        assert_eq!(panel.size.width, px(520.0), "narrower than the commands' 788pt");
+        let query = cx.debug_bounds("palette-query").unwrap();
+        let crumbs = cx.debug_bounds("palette-breadcrumb").unwrap();
+        assert!(crumbs.top() >= query.bottom(), "the breadcrumb sits under the query line");
+        assert!(cx.debug_bounds("palette-crumb-0").is_some());
+        let context = cx.debug_bounds("palette-menu-context").unwrap();
+        assert!(context.right() > cx.debug_bounds("palette-crumb-0").unwrap().right());
+        let mut last = crumbs.bottom();
+        for label in ["Shell", "Editor", "Runner", "Agent"] {
+            let selector: &'static str = Box::leak(format!("palette-menu-row-{label}").into_boxed_str());
+            let row = cx.debug_bounds(selector).unwrap_or_else(|| panic!("{label} is drawn"));
+            assert!(row.top() >= last, "{label} is below the row before it");
+            last = row.top();
+        }
+        let shell = cx.debug_bounds("palette-menu-row-Shell").unwrap();
+        assert!(shell.contains(&cx.debug_bounds("palette-selected").unwrap().center()));
+        // Runner and Agent end in a chevron; Shell doesn't.
+        let chevron = cx.debug_bounds("palette-menu-chevron").unwrap();
+        assert!(chevron.top() >= cx.debug_bounds("palette-menu-row-Runner").unwrap().top());
+        assert!(cx.debug_bounds("palette-footer").is_some());
+        assert!(cx.debug_bounds("palette-projects").is_none());
+    }
+
+    #[gpui::test]
+    fn the_mouse_walks_the_load_menu(cx: &mut TestAppContext) {
+        let (root, mut cx) = open(cx, super::tests::menu_overlay());
+        // A click on Runner opens it.
+        let runner = cx.debug_bounds("palette-menu-row-Runner").unwrap();
+        cx.simulate_click(runner.center(), Modifiers::none());
+        assert_eq!(menu_depth(&root, &cx), 2);
+        assert!(root.read_with(&cx, |f, _| f.events.is_empty()));
+        // A dimmed row says why and the menu stays.
+        let grok = cx.debug_bounds("palette-menu-row-Grok").unwrap();
+        cx.simulate_click(grok.center(), Modifiers::none());
+        assert!(cx.debug_bounds("palette-menu-notice").is_some());
+        assert_eq!(menu_depth(&root, &cx), 2);
+        // The first crumb goes back to the top.
+        let crumb = cx.debug_bounds("palette-crumb-0").unwrap();
+        cx.simulate_click(crumb.center(), Modifiers::none());
+        assert_eq!(menu_depth(&root, &cx), 1);
+        assert!(cx.debug_bounds("palette-menu-row-Shell").is_some());
+        // A click on an action row picks it, which closes the palette.
+        let editor = cx.debug_bounds("palette-menu-row-Editor").unwrap();
+        cx.simulate_click(editor.center(), Modifiers::none());
+        assert_eq!(root.read_with(&cx, |f, _| f.events.clone()), [OverlayEvent::Close]);
+    }
+
+    #[gpui::test]
+    fn the_backdrop_runs_the_menus_cancel(cx: &mut TestAppContext) {
+        let (root, mut vcx) = open(cx, super::tests::menu_overlay());
+        let runner = vcx.debug_bounds("palette-menu-row-Runner").unwrap();
+        vcx.simulate_click(runner.center(), Modifiers::none());
+        vcx.simulate_click(gpui::point(px(5.0), px(790.0)), Modifiers::none());
+        assert_eq!(root.read_with(&vcx, |f, _| f.events.clone()), [OverlayEvent::Close]);
     }
 
     #[gpui::test]

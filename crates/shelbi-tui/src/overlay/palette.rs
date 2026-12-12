@@ -55,6 +55,7 @@ use shelbi_state::keymap::PaletteAction;
 pub use shelbi_app::overlay::palette::{
     project_indicator, PaletteFocus as Focus, PaletteStep, ProjectEntry, ProjectIndicator,
 };
+pub use shelbi_app::overlay::palette_menu::{Menu, MenuAction};
 use shelbi_app::overlay::palette as shared;
 pub use shelbi_app::overlay::palette_search::{
     FilterChip, PaletteSearch, ResultItem, ResultKind, ResultRow, SearchCorpus, SearchFilter,
@@ -391,11 +392,15 @@ pub fn palette_rect(area: Rect, result_count: usize, project_count: Option<usize
 /// The search line: a `❯` prompt, then a green block cursor and the dim
 /// placeholder (empty query) or the typed query followed by the block cursor.
 fn search_line(query: &str) -> Line<'static> {
+    search_line_with(query, "Type a command or search")
+}
+
+/// [`search_line`] with its own placeholder (a menu's "Type to filter").
+pub(super) fn search_line_with(query: &str, placeholder: &str) -> Line<'static> {
     let prompt = Span::styled("❯ ", Style::default().fg(palette().foreground));
     let cursor = Style::default().bg(palette().green).fg(palette().on_color);
     if query.is_empty() {
-        const PLACEHOLDER: &str = "Type a command or search";
-        let mut chars = PLACEHOLDER.chars();
+        let mut chars = placeholder.chars();
         let first: String = chars.by_ref().take(1).collect();
         let rest: String = chars.collect();
         Line::from(vec![
@@ -754,6 +759,21 @@ impl Palette {
         }
     }
 
+    /// Open the palette on `menu` (the load menu after a split) and
+    /// nothing else.
+    pub fn for_menu(menu: Menu) -> Self {
+        let mut palette = Self::new(Vec::new(), Vec::new());
+        palette.open_menu(menu);
+        palette
+    }
+
+    /// Show `menu` in place of the commands ([`shared::Palette::open_menu`]).
+    pub fn open_menu(&mut self, menu: Menu) {
+        self.inner.open_menu(menu);
+        self.scroll.set(0);
+        self.follow.set(true);
+    }
+
     /// Search issues and Changelog entries with `search` too.
     pub fn with_search(mut self, search: PaletteSearch) -> Self {
         self.inner = self.inner.with_search(search);
@@ -808,7 +828,16 @@ impl Palette {
     /// [`palette_rect`]. Recomputed every frame so the panel resizes as the
     /// query filters the list.
     pub fn overlay_rect(&self, area: Rect) -> Rect {
-        let row_count = self.inner.rows().len();
+        if let Some(menu) = self.inner.menu_view() {
+            let rect = palette_rect(area, menu.rows.len(), None, false);
+            // A dimmed row's reason wraps under the rows; the panel grows
+            // to show all of it.
+            let width = super::dialog_content(rect).width as usize;
+            let extra = super::palette_menu::footer_lines(&menu, width).len().saturating_sub(1) as u16;
+            let height = (rect.height + extra).min(area.height.saturating_sub(rect.y - area.y));
+            return Rect { height, ..rect };
+        }
+        let row_count = self.band_len();
         let projects = self.inner.projects().len();
         let project_count = (self.inner.shows_projects()).then_some(projects);
         palette_rect(area, row_count, project_count, self.inner.searching())
@@ -845,7 +874,9 @@ impl Palette {
                 if contains(rect, col, row) {
                     self.handle_click(rect, col, row)
                 } else {
-                    PaletteStep::Close
+                    // Escape's job, except that a menu runs its cancel
+                    // (the load menu's Shell) from any depth.
+                    self.inner.cancel()
                 }
             }
             MouseEventKind::Moved => {
@@ -858,7 +889,7 @@ impl Palette {
                 };
                 if contains(band, col, row) {
                     // One result (its two-row pitch) per wheel step.
-                    let max = max_scroll(self.inner.rows().len(), band.height as usize);
+                    let max = max_scroll(self.band_len(), band.height as usize);
                     let at = self.scroll.get().min(max);
                     let to = if m.kind == MouseEventKind::ScrollDown {
                         (at + 2).min(max)
@@ -876,6 +907,9 @@ impl Palette {
 
     /// Where the results list sits within the panel `rect`.
     fn commands_area(&self, rect: Rect) -> Option<Rect> {
+        if let Some(menu) = self.inner.menu_view() {
+            return super::palette_menu::menu_frame(rect, &menu, 0).map(|at| at.band);
+        }
         let panel = panel_rows(rect, self.inner.searching())?;
         Some(split_results(panel.band, self.inner.shows_projects()).0)
     }
@@ -885,7 +919,7 @@ impl Palette {
     /// owns a two-row band (its bleed-above and its label row), so the
     /// line's half resolves it; the trailing bleed row is the last one's.
     fn row_at(&self, band: Rect, row: u16) -> Option<usize> {
-        let n = self.inner.rows().len();
+        let n = self.band_len();
         if n == 0 || row < band.y || row >= band.y.saturating_add(band.height) {
             return None;
         }
@@ -915,6 +949,9 @@ impl Palette {
         if let Some(band) = self.commands_area(rect) {
             if col >= band.x && col < band.x.saturating_add(band.width) {
                 if let Some(i) = self.row_at(band, row) {
+                    if self.inner.menu_open() {
+                        return self.inner.hover_menu_row(i);
+                    }
                     return self.inner.hover_row(i);
                 }
                 return false;
@@ -937,6 +974,9 @@ impl Palette {
     ///
     /// [`overlay_rect`]: Palette::overlay_rect
     pub fn handle_click(&mut self, rect: Rect, col: u16, row: u16) -> PaletteStep {
+        if self.inner.menu_open() {
+            return self.menu_click(rect, col, row);
+        }
         let Some(panel) = panel_rows(rect, self.inner.searching()) else {
             return PaletteStep::Continue;
         };
@@ -981,14 +1021,18 @@ impl Palette {
     /// The results band's scroll for this draw: the last one's, moved just
     /// enough to show the selection after a key moved it.
     fn scroll_for(&self, rect: Rect) -> usize {
-        let n = self.inner.rows().len();
+        let n = self.band_len();
         let Some(band) = self.commands_area(rect) else {
             return 0;
         };
         let band_h = band.height as usize;
         let mut scroll = self.scroll.get().min(max_scroll(n, band_h));
         if self.follow.replace(false) {
-            if let Some(sel) = self.inner.selected_row() {
+            let selected = match self.inner.menu_view() {
+                Some(menu) => menu.selected,
+                None => self.inner.selected_row(),
+            };
+            if let Some(sel) = selected {
                 scroll = scroll_into_view(scroll, sel, n, band_h);
             }
         }
@@ -1015,8 +1059,59 @@ impl Palette {
         })
     }
 
+    /// How many rows the results band holds: the open menu's, else the
+    /// results'.
+    fn band_len(&self) -> usize {
+        match self.inner.menu_view() {
+            Some(menu) => menu.rows.len(),
+            None => self.inner.rows().len(),
+        }
+    }
+
+    /// A left-click at (`col`, `row`) over the panel `rect` while a menu is
+    /// open: a crumb in the top border goes back to its level, a row is
+    /// picked as Return picks it, anything else in the panel does nothing.
+    fn menu_click(&mut self, rect: Rect, col: u16, row: u16) -> PaletteStep {
+        let Some(view) = self.inner.menu_view() else {
+            return PaletteStep::Continue;
+        };
+        if row == rect.y {
+            let hit = super::palette_menu::crumb_hits(rect, &view.crumbs)
+                .into_iter()
+                .position(|(x, w)| col >= x && col < x.saturating_add(w));
+            return match hit {
+                Some(level) => {
+                    self.follow.set(true);
+                    self.inner.click_crumb(level)
+                }
+                None => PaletteStep::Continue,
+            };
+        }
+        let Some(band) = self.commands_area(rect) else {
+            return PaletteStep::Continue;
+        };
+        if col < band.x || col >= band.x.saturating_add(band.width) {
+            return PaletteStep::Continue;
+        }
+        match self.row_at(band, row) {
+            Some(i) => {
+                let step = self.inner.click_menu_row(i);
+                // A submenu opens from its top.
+                self.follow.set(true);
+                step
+            }
+            None => PaletteStep::Continue,
+        }
+    }
+
     /// Paint the overlay into `area`.
     pub fn render(&self, f: &mut Frame, area: Rect) {
+        if let Some(view) = self.inner.menu_view() {
+            if let Some(at) = super::palette_menu::menu_frame(area, &view, self.scroll_for(area)) {
+                super::palette_menu::render(f, &at, &view);
+            }
+            return;
+        }
         let rows = self.inner.rows();
         let chips = self.inner.chips();
         let footer = self.inner.footer("Ctrl+P");

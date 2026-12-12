@@ -23,6 +23,11 @@ use super::RunnerKey;
 pub struct MenuFacts {
     /// Whether the tab has a project (Agent › is dimmed in a shell tab).
     pub has_project: bool,
+    /// The login shell's name (`zsh`): the Shell row's detail. Optional on
+    /// the wire, so a far Shelbi that predates it still answers (its Shell
+    /// row then has no detail).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
     pub editor: EditorFact,
     /// Runner ›: the CLIs Shelbi drives, then the project's generic runners.
     pub runners: Vec<RunnerFact>,
@@ -118,7 +123,8 @@ pub fn menu_facts(env: &LaunchEnv) -> MenuFacts {
             .collect(),
     };
 
-    MenuFacts { has_project: env.project.is_some(), editor, runners, agents }
+    let shell = env.shell.file_name().map(|n| n.to_string_lossy().into_owned());
+    MenuFacts { has_project: env.project.is_some(), shell, editor, runners, agents }
 }
 
 #[cfg(test)]
