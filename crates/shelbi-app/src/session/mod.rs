@@ -133,10 +133,9 @@ impl SessionRef {
                 workspace: workspace.clone(),
                 role: role.clone(),
             },
-            // The relay has no pane target yet (`sp-relay-panes` adds it), so
-            // a far side refuses this one with an `OpenError` rather than
-            // attaching to something else.
-            SessionRef::Pane(_) => SessionTarget::Unknown,
+            // Relay protocol v3: a client checks the relay's hello before
+            // naming one, so an older relay is never asked.
+            SessionRef::Pane(id) => SessionTarget::Pane { id: id.to_string() },
         }
     }
 
@@ -155,6 +154,9 @@ impl SessionRef {
                 workspace: workspace.clone(),
                 role: role.clone(),
             },
+            // An id that doesn't parse names no pane: refused, never mapped
+            // onto some other session.
+            SessionTarget::Pane { id } => SessionRef::Pane(PaneId::parse(id)?),
             SessionTarget::Unknown => return None,
         })
     }

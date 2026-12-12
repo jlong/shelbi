@@ -51,7 +51,18 @@
 //! upgraded while the channel was down, and a host that no longer opens
 //! natively refuses ([`RemoteError::NoLongerNative`], kept as the refusal
 //! for the window to offer Reopen) rather than have commands sent to it.
+//!
+//! **Split panes** ([`RemotePaneConnector`]). A pane in a remote tab runs on
+//! the far machine. Its session is spawned there by the far relay's `pane`
+//! service ([`crate::panes::remote`]: resolved with the far config, named
+//! `<project>/pane/<id>` there) and attached through the `session` service
+//! with the pane target. The same service probes a far pane for its ended
+//! card ([`probe_pane_over`]) and reads the far load menu
+//! ([`pane_menu_over`]). A far Shelbi older than relay protocol v3 can't do
+//! any of it, and is refused with [`RemotePaneError::Unsupported`] before
+//! anything is sent.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -63,6 +74,10 @@ use super::{
     GridSize, IdleInfo, SessionRef,
 };
 use crate::launch::link::{sign_in_refused, HostLink};
+use crate::panes::facts::MenuFacts;
+use crate::panes::launch::LaunchRefused;
+use crate::panes::remote::{FarProbe, PaneReply, PaneRequest};
+use crate::panes::{PaneId, PaneLaunch};
 use crate::launch::remote::{RemoteConnector, RemoteError, RemoteSession};
 use crate::source::remote::RelayLink;
 
@@ -355,4 +370,307 @@ pub fn local_orchestrator_title(project: &str) -> Option<String> {
     )
     .ok()?;
     conn.info().ok()?.title
+}
+
+// ---------------------------------------------------------------------------
+// Split panes on the far machine
+// ---------------------------------------------------------------------------
+
+/// Why a far pane request didn't go through.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemotePaneError {
+    /// The far Shelbi is too old to open panes (its relay is older than
+    /// protocol v3, or has no `pane` service). The split is refused with
+    /// this, and nothing was asked of it (catalog row 31).
+    Unsupported { host: String },
+    /// The far side won't launch it: [`LaunchRefused`] there (not
+    /// installed on that machine, ...).
+    Refused(LaunchRefused),
+    /// An older session under the name is still exiting there: try again.
+    Starting(String),
+    /// The channel is down: keep reconnecting.
+    Unreachable(String),
+    /// Anything else, as the far side or the relay said it.
+    Failed(String),
+}
+
+impl std::fmt::Display for RemotePaneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RemotePaneError::Unsupported { host } => write!(f, "Shelbi on {host} is older and can't open panes"),
+            RemotePaneError::Refused(refused) => write!(f, "{refused}"),
+            RemotePaneError::Starting(m) | RemotePaneError::Unreachable(m) | RemotePaneError::Failed(m) => {
+                f.write_str(m)
+            }
+        }
+    }
+}
+
+impl RemotePaneError {
+    /// As a pane's connect outcome: an unreachable machine keeps
+    /// reconnecting, an exiting session is retried, the rest is said.
+    pub fn into_connect_failure(self) -> ConnectFailure {
+        match self {
+            RemotePaneError::Unreachable(m) => ConnectFailure::Unreachable(m),
+            RemotePaneError::Starting(m) => ConnectFailure::Starting(m),
+            other => ConnectFailure::Message(other.to_string()),
+        }
+    }
+}
+
+/// `error` opening a pane stream (or the pane target) as a
+/// [`RemotePaneError`]. A relay that refuses to open the `pane` service at
+/// all has none: it is as unsupported as one too old to be asked.
+fn pane_open_error(host: &str, error: ClientError) -> RemotePaneError {
+    match error {
+        ClientError::RelayPanesUnsupported { .. } | ClientError::RelayServicesUnsupported { .. } => {
+            RemotePaneError::Unsupported { host: host.to_string() }
+        }
+        ClientError::RelayUnreachable => RemotePaneError::Unreachable(CONNECTION_LOST.to_string()),
+        other => RemotePaneError::Failed(format!("{host}: {other}")),
+    }
+}
+
+/// Ask `link`'s far `pane` service one `request` for `project`. Blocking.
+fn pane_call(link: &dyn RelayLink, project: &str, request: &PaneRequest) -> Result<PaneReply, RemotePaneError> {
+    let host = link.host();
+    let stream = link
+        .open_service(shelbi_proto::RelayService::Pane {
+            project: project.to_string(),
+        })
+        .map_err(|e| match e {
+            ClientError::Relay(_) => RemotePaneError::Unsupported { host: host.to_string() },
+            other => pane_open_error(host, other),
+        })?;
+    let mut stream = shelbi_client::QueryStream::new(stream).map_err(|e| pane_open_error(host, e))?;
+    let payload = serde_json::to_vec(request).map_err(|e| RemotePaneError::Failed(e.to_string()))?;
+    let answer = stream.call(&payload).map_err(|e| match e {
+        ClientError::UnexpectedEof => RemotePaneError::Unreachable(CONNECTION_LOST.to_string()),
+        other => pane_open_error(host, other),
+    })?;
+    serde_json::from_slice(&answer).map_err(|e| RemotePaneError::Failed(format!("{host} answered a pane request oddly: {e}")))
+}
+
+/// A far reply that isn't the one asked for, as an error.
+fn pane_reply_error(host: &str, reply: PaneReply) -> RemotePaneError {
+    match reply {
+        PaneReply::Refused { refused } => RemotePaneError::Refused(refused),
+        PaneReply::Starting { message } => RemotePaneError::Starting(message),
+        PaneReply::Failed { message } => RemotePaneError::Failed(message),
+        other => RemotePaneError::Failed(format!("{host} answered a pane request oddly: {other:?}")),
+    }
+}
+
+/// Make sure pane `id` of `project` runs on `link`'s machine, spawning
+/// `launch` there at `size` (resolved with the far config) when it doesn't.
+/// `Ok(true)` when this call spawned it. Blocking.
+pub fn ensure_pane_over(
+    link: &dyn RelayLink,
+    project: &str,
+    id: &PaneId,
+    launch: &PaneLaunch,
+    size: GridSize,
+) -> Result<bool, RemotePaneError> {
+    let request = PaneRequest::Ensure {
+        id: id.clone(),
+        launch: launch.clone(),
+        cols: size.cols,
+        rows: size.rows,
+    };
+    match pane_call(link, project, &request)? {
+        PaneReply::Ensured { spawned, .. } => Ok(spawned),
+        other => Err(pane_reply_error(link.host(), other)),
+    }
+}
+
+/// The attach-only look at pane `id` of `project` on `link`'s machine:
+/// live, on its way out, or gone and how ([`FarProbe`]). Blocking.
+pub fn probe_pane_over(link: &dyn RelayLink, project: &str, id: &PaneId) -> Result<FarProbe, RemotePaneError> {
+    match pane_call(link, project, &PaneRequest::Probe { id: id.clone() })? {
+        PaneReply::Probed { probe } => Ok(probe),
+        other => Err(pane_reply_error(link.host(), other)),
+    }
+}
+
+/// The load menu's facts on `link`'s machine, for `project` there (its
+/// editor, runners and agents, and what is installed there). Blocking.
+pub fn pane_menu_over(link: &dyn RelayLink, project: &str) -> Result<MenuFacts, RemotePaneError> {
+    match pane_call(link, project, &PaneRequest::Menu)? {
+        PaneReply::Menu { menu } => Ok(menu),
+        other => Err(pane_reply_error(link.host(), other)),
+    }
+}
+
+/// Attach to pane `id` of `project` on `link`'s machine with a full replay,
+/// through the relay's `session` service. A pane's session never comes back
+/// by itself, so one that isn't there is a message (its pane offers
+/// Relaunch), unless `fresh` (just spawned, not registered yet): then it is
+/// starting. Blocking.
+pub fn attach_pane_over(
+    link: &dyn RelayLink,
+    project: &str,
+    id: &PaneId,
+    fresh: bool,
+) -> Result<Connected, ConnectFailure> {
+    let host = link.host();
+    let target = SessionRef::Pane(id.clone());
+    let want = discovery_name(project, &target);
+    let stream = open_pane_session(link, project, &target, &want, fresh)?;
+    connect_stream(stream, host, &want)
+}
+
+/// A stream to pane session `target` (named `want`) through the `session`
+/// service, classified as [`attach_pane_over`] says.
+fn open_pane_session(
+    link: &dyn RelayLink,
+    project: &str,
+    target: &SessionRef,
+    want: &str,
+    fresh: bool,
+) -> Result<shelbi_client::RelayStream, ConnectFailure> {
+    use shelbi_proto::{RelayService, SessionOpenError};
+    let host = link.host();
+    let service = RelayService::Session {
+        project: project.to_string(),
+        target: target.to_target(),
+    };
+    match link.open_service(service) {
+        Ok(stream) => Ok(stream),
+        Err(ClientError::Relay(error)) => Err(match SessionOpenError::from_wire(&error) {
+            SessionOpenError::Unreachable { message } => ConnectFailure::Unreachable(message),
+            SessionOpenError::NoSession { exited: false } if fresh => ConnectFailure::Starting(starting_error(want)),
+            SessionOpenError::NoSession { .. } => ConnectFailure::Message(no_live_session_error(want, None)),
+            SessionOpenError::Failed { message } => {
+                ConnectFailure::Message(format!("attaching to `{want}` on `{host}`: {message}"))
+            }
+        }),
+        Err(other) => Err(pane_open_error(host, other).into_connect_failure()),
+    }
+}
+
+/// End pane `id` of `project` on `link`'s machine (its pane closed): its
+/// session gets a hangup, sent over the session stream as a local pane's
+/// is. A session already gone is fine. Blocking.
+pub fn end_pane_over(link: &dyn RelayLink, project: &str, id: &PaneId) -> Result<(), RemotePaneError> {
+    let target = SessionRef::Pane(id.clone());
+    let want = discovery_name(project, &target);
+    let stream = match open_pane_session(link, project, &target, &want, false) {
+        Ok(stream) => stream,
+        // Nothing to end.
+        Err(ConnectFailure::Message(_)) => return Ok(()),
+        Err(ConnectFailure::Unreachable(m)) => return Err(RemotePaneError::Unreachable(m)),
+        Err(other) => return Err(RemotePaneError::Failed(format!("{other:?}"))),
+    };
+    let (conn, _events) = Connection::connect(Box::new(stream), None, capability::ALL)
+        .map_err(|e| pane_open_error(link.host(), e))?;
+    conn.kill(Some(super::pane::HANGUP))
+        .map_err(|e| RemotePaneError::Failed(format!("ending `{want}` on `{}`: {e}", link.host())))
+}
+
+/// A split pane in a remote tab: its session runs on the tab's machine.
+/// Attach-or-spawn by name, as [`super::PaneConnector`] is locally, with
+/// the spawn done by the far relay ([`ensure_pane_over`]) and the attach
+/// through it ([`attach_pane_over`]). It rides the window's
+/// [`RemoteSessionConnector`] for its channel, so it reconnects exactly as
+/// the window's other panes do.
+pub struct RemotePaneConnector {
+    sessions: Arc<RemoteSessionConnector>,
+    id: PaneId,
+    /// What to spawn when the far name has no live session; `None` only
+    /// attaches (a restore).
+    launch: Option<PaneLaunch>,
+    size: GridSize,
+    /// Held while a connect decides whether to spawn; `true` once it asked
+    /// the far side to (a pane that then ends stays ended until a
+    /// relaunch, which is a fresh connector).
+    spawned: Mutex<bool>,
+    ended: AtomicBool,
+}
+
+impl RemotePaneConnector {
+    /// Attach to pane `id`'s far session, or have the far side spawn
+    /// `launch` under its name at `size` when there is none.
+    pub fn attach_or_spawn(
+        sessions: Arc<RemoteSessionConnector>,
+        id: PaneId,
+        launch: PaneLaunch,
+        size: GridSize,
+    ) -> Self {
+        RemotePaneConnector {
+            sessions,
+            id,
+            launch: Some(launch),
+            size,
+            spawned: Mutex::new(false),
+            ended: AtomicBool::new(false),
+        }
+    }
+
+    /// Only attach to pane `id`'s far session (a restore: a gone session
+    /// shows its ended card).
+    pub fn attach_only(sessions: Arc<RemoteSessionConnector>, id: PaneId) -> Self {
+        RemotePaneConnector {
+            sessions,
+            id,
+            launch: None,
+            size: GridSize::new(80, 24),
+            spawned: Mutex::new(false),
+            ended: AtomicBool::new(false),
+        }
+    }
+
+    /// The pane this connects.
+    pub fn id(&self) -> &PaneId {
+        &self.id
+    }
+
+    /// The far load menu, over the same channel. Blocking.
+    pub fn menu(&self, project: &str) -> Result<MenuFacts, RemotePaneError> {
+        let link = self.channel()?;
+        pane_menu_over(&*link, project)
+    }
+
+    /// The attach-only look at the far session (for the ended card).
+    /// Blocking.
+    pub fn probe(&self, project: &str) -> Result<FarProbe, RemotePaneError> {
+        let link = self.channel()?;
+        probe_pane_over(&*link, project, &self.id)
+    }
+
+    /// End the far session (its pane closed): a hangup, and no later
+    /// connect spawns another. Blocking.
+    pub fn end(&self, project: &str) -> Result<(), RemotePaneError> {
+        self.ended.store(true, Ordering::SeqCst);
+        let link = self.channel()?;
+        end_pane_over(&*link, project, &self.id)
+    }
+
+    fn channel(&self) -> Result<Arc<dyn RelayLink>, RemotePaneError> {
+        self.sessions.channel().map_err(|failure| match failure {
+            ConnectFailure::Unreachable(m) => RemotePaneError::Unreachable(m),
+            ConnectFailure::Message(m)
+            | ConnectFailure::Starting(m)
+            | ConnectFailure::Awaiting(m) => RemotePaneError::Failed(m),
+            ConnectFailure::Idle(info) => RemotePaneError::Failed(info.name),
+        })
+    }
+}
+
+impl Connector for RemotePaneConnector {
+    fn connect(&self, project: &str, _target: &SessionRef) -> Result<Connected, ConnectFailure> {
+        if self.ended.load(Ordering::SeqCst) {
+            return Err(ConnectFailure::Message("The pane was closed.".to_string()));
+        }
+        let link = self.sessions.channel()?;
+        let mut fresh = false;
+        if let Some(launch) = &self.launch {
+            let mut spawned = self.spawned.lock().unwrap_or_else(|p| p.into_inner());
+            if !*spawned {
+                fresh = ensure_pane_over(&*link, project, &self.id, launch, self.size)
+                    .map_err(RemotePaneError::into_connect_failure)?;
+                *spawned = true;
+            }
+        }
+        attach_pane_over(&*link, project, &self.id, fresh)
+    }
 }

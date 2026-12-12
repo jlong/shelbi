@@ -214,6 +214,32 @@ impl PaneConnector {
         }
     }
 
+    /// Make sure a session runs under the name, spawning one when there is
+    /// none, without attaching to it: the far side of a remote pane does
+    /// this for a client that attaches over the relay
+    /// ([`crate::panes::remote`]). `Ok(true)` when this call spawned it, and
+    /// then only once the session is found by its name with its socket
+    /// accepting (within the bind deadline), so the client's attach finds
+    /// it at once. Failures are [`Self::connect`]'s. Blocking.
+    pub fn ensure(&self) -> Result<bool, ConnectFailure> {
+        let (sock, spawned) = self.socket()?;
+        if !spawned {
+            return Ok(false);
+        }
+        let root = self.root()?;
+        let deadline = Instant::now() + BIND_DEADLINE;
+        loop {
+            let found = matches!(probe_pane(&root, &self.name), PaneProbe::Live(_));
+            if found && std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Err(ConnectFailure::Starting(super::starting_error(&self.name)));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// End the session (its pane closed): it gets a hangup, and no later
     /// connect spawns another. Blocking, briefly (a scan of the sessions
     /// directory and one local socket).
@@ -305,7 +331,8 @@ pub enum PaneProbe {
 
 /// How a pane's session ended, for its ended card (`Plans/split-panes.md`
 /// section 2.5): from the newest session that ran under its name.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// It rides the relay's `pane` service for a pane on another machine.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PaneEnded {
     /// Its `exit.json`. `None` when no session ran under the name here, or
     /// its host was killed before writing one.

@@ -23,6 +23,10 @@
 //! here, on this side), so a window with no route to that machine still shows
 //! the workspace: the second hop.
 //!
+//! A split pane's session (`SessionTarget::Pane`, relay protocol v3) is
+//! always on this machine: the relay's `pane` service spawned it here, under
+//! `<project>/pane/<id>`, so it takes the local path, never a hop.
+//!
 //! A remote workspace's **agent** is not registered under the client's
 //! discovery name (`<project>/ws/<ws>`): dispatch spawns it at
 //! [`crate::workspace::workspace_target`] (`shelbi-w-<ws>`, slot `agent`),
@@ -220,6 +224,24 @@ mod tests {
             remote_session_name(&p, delta, &SessionRef::workspace_shell("delta")).as_deref(),
             Some("demo/ws/delta/shell")
         );
+    }
+
+    /// A pane target whose id isn't a pane id names nothing: the relay
+    /// refuses it rather than resolving a name built from it.
+    #[test]
+    fn a_pane_target_with_a_bad_id_is_refused() {
+        let opener = relay_opener();
+        let refused = opener("demo", &SessionTarget::Pane { id: "../../orch".into() });
+        assert!(
+            matches!(refused, Err(SessionOpenError::Failed { ref message }) if message == "unknown session target"),
+            "{:?}",
+            refused.err()
+        );
+        // A good one maps onto the pane's own ref, and back.
+        let id = shelbi_app::panes::PaneId::parse("k3v7q2xa").unwrap();
+        let target = SessionRef::Pane(id.clone()).to_target();
+        assert_eq!(target, SessionTarget::Pane { id: "k3v7q2xa".into() });
+        assert_eq!(SessionRef::from_target(&target), Some(SessionRef::Pane(id)));
     }
 
     fn classify(target: &SessionRef, outcome: RemoteAttachError) -> ConnectFailure {

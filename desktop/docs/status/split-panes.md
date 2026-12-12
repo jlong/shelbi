@@ -289,3 +289,137 @@ client splits a tab until `sp-tui-split` and `sp-desktop-panes`.
   out under a load average of 673, and passed when re-run.
 - `desktop/`: `cargo build`, `cargo clippy --all-targets -- -D warnings`
   and `cargo test` (1684 passed).
+
+## sp-relay-panes: panes on a remote machine
+
+Plan section 7.1. A pane in a remote tab runs on that tab's machine,
+resolved there with the far config. Nothing a user sees changes yet: the
+desktop's remote panes arrive with `sp-desktop-restore`.
+
+### What landed
+
+- **Relay protocol v3** (`shelbi-proto/src/relay.rs`, module notes
+  "Panes (v3)"). `RELAY_PROTOCOL_VERSION` is 3 and `RELAY_PANES_VERSION`
+  is new. No frame is added:
+  - `RelayService::Pane { project }`: request/response, framed like
+    `query`.
+  - `SessionTarget::Pane { id }` on the `session` service.
+  - `RelayService::min_version()` says which relay version a service
+    needs.
+- **Client** (`shelbi-client`):
+  - `RelayChannel::open_service` refuses a pane service or pane target
+    on a relay older than v3 with `ClientError::RelayPanesUnsupported`.
+    The relay is sent nothing.
+  - `RelayServices.pane: Option<PaneHandler>` serves the far side, on a
+    per-stream worker, as `query` does. The request loop is now shared
+    (`serve_requests`).
+  - `RelayChannel::open_pane(project)` opens a pane stream.
+- **Wire and far side** (`shelbi-app/src/panes/remote.rs`):
+  - `PaneRequest::{Ensure { id, launch, cols, rows }, Probe { id }, Menu}`,
+    answered by `PaneReply::{Ensured, Refused(LaunchRefused), Starting,
+    Probed(FarProbe), Menu(MenuFacts), Failed}`. An unknown op decodes and
+    gets `Failed`.
+  - `FarPanes::live()` (this binary, the home's sessions,
+    `LaunchEnv::live`) answers them. Ensure leaves a live session alone.
+    Otherwise it runs `resolve`, writes the launch's files, and calls
+    `PaneConnector::ensure()`.
+  - `PaneConnector::ensure()` is new. It spawns without attaching, and
+    returns once the session is found by name with its socket accepting.
+  - `shelbi relay` injects `FarPanes::live().handler()`.
+- **Load-menu facts** (`shelbi-app/src/panes/facts.rs`): `menu_facts(env)
+  -> MenuFacts { has_project, editor, runners, agents }`, each row with an
+  `Availability`.
+  - Runners: the CLIs in picker order, then the project's generic
+    runners.
+  - Agents: the orchestrator is left out; each row carries its runner's
+    label.
+  - The far `Menu` returns these, and a local menu reads the same function
+    over `LaunchEnv::live`.
+  - `AgentSource::names()` is new, with a default of none. `ProjectAgents`
+    reads `list_agents`.
+- **Near side** (`shelbi-app/src/session/remote.rs`):
+  - `ensure_pane_over`, `probe_pane_over`, `pane_menu_over`,
+    `attach_pane_over` (the session service's pane target, with a replay)
+    and `end_pane_over` (a hangup sent over the session stream).
+  - `RemotePaneError::{Unsupported, Refused, Starting, Unreachable,
+    Failed}`, with `into_connect_failure()`.
+  - `RemotePaneConnector::{attach_or_spawn, attach_only}` is a
+    `Connector` that rides a `RemoteSessionConnector` for its channel, so
+    it reconnects as the window's other panes do. It also has `menu`,
+    `probe` and `end`.
+- **`SessionRef::Pane` ⇄ `SessionTarget::Pane`.** A far id that doesn't
+  parse as a `PaneId` is refused ("unknown session target"). The relay's
+  `session_connect::open_transport` takes the local path for it: a pane is
+  always on the relay's own machine.
+- `LaunchRefused`, `Availability` and `PaneEnded` are now
+  `Serialize`/`Deserialize`, because they ride the wire.
+
+### Decisions
+
+- **Bumped the relay protocol to v3**, rather than relying on a v2 relay's
+  `OpenError`. With the bump, the client refuses from the hello alone with a
+  typed reason (row 31), and never asks a relay something it would refuse.
+  The native remote window already needs equal relay versions
+  (`window_decision`), so a v2/v3 pair opens in the terminal view as
+  before.
+- **A relay that answers `OpenError` to the `pane` service is treated as
+  unsupported too** (a v3 relay built without it). The message is the
+  plan's: "Shelbi on devbox is older and can't open panes".
+- **Added a `Probe` request** beside the plan's `Ensure` and `Menu`. A
+  remote pane needs the same ended card as a local one (exit record,
+  last lines, quit reason), and only the far side can read its
+  `exit.json`. Ending a far pane needs no request: the hangup rides the
+  session stream as `kill`.
+- **The menu facts live in `panes/facts.rs`**, not in the palette. They
+  are the facts behind the rows (labels, details, availability), so
+  `sp-palette-menus` builds rows from them for both local and far menus.
+- **A remote pane asks for its spawn at most once per connector**, even
+  when the first Ensure found a live session. After a link drop it
+  reattaches and never respawns (row 30's "no respawn"). A relaunch is a
+  fresh connector, as locally.
+- **Ensure resolves only when it must spawn.** A live session is left
+  alone even if its program has since been uninstalled there.
+- **The desktop's `FarHost` fixture serves no `pane` service yet.** A far
+  spawn needs a real `shelbi` binary, and the fixture runs in the desktop
+  test binary. `sp-desktop-restore` wires it in.
+
+### Verified
+
+- The acceptance test, `crates/shelbi-cli/tests/relay_panes.rs`,
+  `a_far_pane_spawns_on_the_far_machine_with_far_config`, uses two
+  isolated `/tmp` roots. It runs a real `shelbi relay` with
+  `SHELBI_HOME=<far>` and no hub sockets, piped to a `RelayChannel`. The
+  near root has another `editor:` and no project. The test checks that:
+  - the far menu shows the far editor (`Far-edit`) and the far project's
+    agents, without the orchestrator;
+  - Ensure spawns an Editor pane, then reports a second Ensure as not
+    spawned;
+  - `ListSessions` shows it alive in the far checkout, running the far
+    editor, with its `meta.json` under the far root and nothing in the
+    near root;
+  - an attach through `SessionTarget::Pane` replays its output at the
+    spawn size (`FAR-EDITOR in <far work> for demo`);
+  - the probe reads `Live`;
+  - `end_pane_over` makes the program record `HUP`, after which the probe
+    reads `Gone` and an attach-only finds nothing;
+  - a far refusal comes back typed ("The orchestrator can't run in a
+    pane.").
+- Row 31, `crates/shelbi-app/tests/relay_panes.rs`,
+  `a_far_shelbi_without_panes_refuses_the_split`:
+  - A fake v2 relay refuses Ensure, Menu, Probe and the attach with "Shelbi
+    on devbox is older and can't open panes". It records no `OpenService`,
+    and the channel stays up.
+  - A v3 relay without the service refuses the same way.
+- Unit tests: the wire shapes and an unknown or garbled request
+  (`panes::remote`), the menu facts (`panes::facts`),
+  `session_connect::a_pane_target_with_a_bad_id_is_refused`, and the proto's
+  `panes_need_a_v3_relay_and_nothing_else_does` with the pinned service and
+  target shapes.
+- `cargo test` for `shelbi-proto`, `shelbi-client` and `shelbi-app` (all
+  pass). From `shelbi-orchestrator`: the `session_connect` unit tests and
+  the `remote_sessions` and `remote_source` suites. From `shelbi`:
+  `relay_panes`, `pane_sessions` and `remote_session_e2e`.
+- Root `cargo clippy --workspace --all-targets -- -D warnings`. The
+  lockfile is unchanged.
+- `desktop/`: `cargo build`, `cargo clippy --all-targets -- -D warnings`
+  and `cargo test` (1684 passed).

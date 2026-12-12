@@ -27,6 +27,13 @@
 //!   remote window streams it with no route of its own there (the second
 //!   hop). That relay's SSH, and its `-R` forward, are this machine's.
 //!
+//! - `pane` (relay protocol v3): split panes of a project here. A remote
+//!   window's split is resolved on this machine, with this machine's config
+//!   (`editor:`, the project's agents and runners, the login `PATH`), and its
+//!   session spawned here by this binary
+//!   (`shelbi_app::panes::remote::FarPanes::live`). The window then attaches
+//!   to it through `session` with the pane target.
+//!
 //! It never starts the daemon: `control` and `changes` fail to open while it
 //! is stopped. Not intended for direct use by hand.
 
@@ -63,6 +70,7 @@ fn services() -> RelayServices {
         hub_socket: shelbi_state::hub_socket_path().ok(),
         put_dir: put_dir(),
         session: Some(shelbi_orchestrator::session_connect::relay_opener()),
+        pane: Some(shelbi_app::panes::remote::FarPanes::live().handler()),
     }
 }
 
