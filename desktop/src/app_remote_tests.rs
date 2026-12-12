@@ -472,8 +472,8 @@ fn what_a_remote_window_cant_do_yet_is_refused_with_the_reason(cx: &mut TestAppC
     assert_eq!(cx.update(|cx| shelbi_windows(cx)).len(), 1);
 
     // The palette lists them with the reason; the menus draw them disabled.
-    let entry = read(cx, handle, |w, _| {
-        w.palette_entries()
+    let entry = read(cx, handle, |w, app| {
+        w.palette_entries(app)
             .into_iter()
             .find(|e| e.id == "action:quit-shelbi")
             .unwrap()
@@ -493,8 +493,8 @@ fn open_in_terminal_view_opens_the_far_tui_beside_the_native_window(cx: &mut Tes
     let handle = open(cx, &far);
 
     // The palette lists it in a remote window, as available.
-    let entry = read(cx, handle, |w, _| {
-        w.palette_entries()
+    let entry = read(cx, handle, |w, app| {
+        w.palette_entries(app)
             .into_iter()
             .find(|e| e.id == "action:open-terminal-view")
     });

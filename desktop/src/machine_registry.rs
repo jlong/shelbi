@@ -985,7 +985,7 @@ impl MachineRegistry {
     /// switcher (`--visual-figma`: nothing there reaches a host). Green is
     /// connected, yellow connecting, red can't connect (a hollow machine is
     /// a recent one, never held).
-    #[cfg(feature = "visual-check")]
+    #[cfg(any(test, feature = "visual-check"))]
     pub fn stage(&mut self, host: &str, dot: shelbi_app::launch::machines::Dot, cx: &mut Context<Self>) {
         use shelbi_app::launch::machines::Dot;
         let now = self.clock.now();

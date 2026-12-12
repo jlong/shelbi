@@ -16,8 +16,109 @@ catalog, is `Plans/desktop-machine-switcher.md` in the project docs
 | `ms-switcher-ui` | Landed (below) |
 | `ms-machine-screens` | Landed (below) |
 | `ms-new-tab-machines` | Landed (below) |
-| `ms-command` | |
+| `ms-command` | Landed (below) |
 | `ms-qa` | |
+
+## `ms-command`: Switch Machine… in the registry, menus, palette and keys
+
+The switcher opens from the keyboard and the menus too: View ▸ Switch
+Machine…, ⇧⌘M (Ctrl+Shift+M on Linux) and the palette, which also lists
+Switch to <machine> and Disconnect from <machine>. All of it is there only
+while the switcher shows, so a Mac with no remote is as it was.
+
+### What landed
+
+- **The registry** (`crates/shelbi-app/src/command.rs`):
+  `CommandKind::SwitchMachine` (`action:switch-machine`, "Switch Machine…",
+  hidden until a query) with `Effect::SwitchMachine`, listed only while
+  `CommandModel::switch_machine` is set. No project needed (a window on a
+  machine still connecting has none). `remote_window::command_unavailable`
+  lets it run in a window on a remote: it is the way home.
+- **The TUI** (`shell/mod.rs` `dispatch_effect`): its model never sets the
+  field, so it never lists the command; the arm says the terminal client
+  runs on one machine and names `shelbi remote connect`.
+- **The palette's machine rows**
+  (`crates/shelbi-app/src/launch/machine_palette.rs`, toolkit-free):
+  `machine:switch-local`, `machine:switch:<host>` for every machine the
+  switcher lists but the window's own, then `machine:disconnect:<host>` for
+  each held remote, each with its dot (`entry_dot`) and a line saying where
+  it is ("Not connected: connect and switch", "Can't connect: switch and try
+  again"). The desktop adds them beside the registry's entries while the
+  switcher shows and runs them ahead of the registry's ids: Switch to is
+  `pick_from_switcher` (a recent machine connects first, a red one is tried
+  again), Disconnect is the row menu's.
+- **The desktop** (`app.rs`): `HostCall::SwitchMachine` opens the
+  switcher's menu with the window's machine lit (`open_machine_menu(true)`);
+  `switcher_shown`, noted each frame from `switcher_wanted`, sets the model
+  field (`command_model` has no `cx`) and resyncs the menus when it flips.
+  View ▸ Switch Machine… (`menus/tree.rs`, `Placement::View`) is in the
+  menu only while the switcher shows. The chord is the window's
+  (`keys::switch_machine_chord`): it opens the menu, closes it again while
+  open, and goes on to the focused view while the switcher is hidden. It is
+  listed in Settings ▸ Keybindings' app shortcuts and the `keys.yaml` stub.
+- `desktop/docs/parity.md`: the command walk's row, a Platform differences
+  bullet, and the Windows bullet's notice routing brought up to
+  `ms-machine-scope`'s.
+
+### Decisions
+
+- **Switch to and Disconnect are palette rows, not registry commands.**
+  They come and go with the app's machines, which only the desktop has;
+  making them `CommandKind`s would need a menu item per machine (both smoke
+  tests require one for every listed command) and TUI arms for commands it
+  never lists. The menu bar reaches them through the switcher (View ▸ Switch
+  Machine…). This keeps the plan's smoke count, 40 → 41. Their ids carry the
+  `machine:` prefix, no registry prefix, and a host named `local` can't
+  collide with This Mac's (`machine:switch-local` is no host suffix).
+- **The chord is the window's, not a `keys.yaml` default.** A new
+  `GlobalAction` would change a shipped default (and need a config-upgrade
+  sniffer) for a desktop-only command. ⇧⌘M is free on macOS; on Linux
+  Ctrl+Shift+M is free because Minimize (⌘M) isn't offered there.
+- **Gated on the switcher showing** (plan 3.4, app-wide), not on any remote
+  being known: with only recents the switcher is hidden, and so are the
+  command, its menu item and the rows. The New tab still lists recents.
+- **A dot row's smaller drawing centers in the palette's icon slot**
+  (`views/palette.rs` `render_row`), so its name lines up with the rows
+  around it; rows with a full-size icon are drawn as before.
+
+### Verified
+
+- Scenario `switch_machine_opens_the_switcher_only_on_the_desktop`
+  (`crates/shelbi-app/tests/command_scenarios.rs`), the full-fixture id list
+  in `every_command_kind_has_a_scenario`, and the registry unit test
+  `switch_machine_is_offered_only_while_machines_are_switchable`. The TUI
+  path (`command_model_from`) never sets the field.
+- `launch/machine_palette.rs` unit tests: ids round-trip and never parse as
+  registry ids (a host named `local` included); every machine but the
+  window's own is a Switch to, held ones a Disconnect, each with its dot and
+  line.
+- `app_switcher_tests.rs` `the_palette_switches_and_disconnects_machines`:
+  with no remote nothing is listed and ⇧⌘M goes on; with devbox held the
+  palette lists the command and the rows (not the window's own machine,
+  no Disconnect for a recent), View ▸ Switch Machine… is live, Switch
+  Machine… and ⇧⌘M open the menu (⇧⌘M again closes it), Switch to devbox
+  moves the window with no new connect, Switch to This Mac brings it back,
+  and Disconnect from a window on devbox sends it home, devbox hollow, the
+  switcher, command, rows and menu item gone.
+- `menus::tree` `view_switch_machine_is_there_only_while_the_switcher_shows`
+  and the View titles list (⇧⌘M on the item); `commands::tests` (dispatch,
+  and it runs while a relaunch is pending); `views::palette`
+  `machine_rows_draw_their_dot_in_its_color`.
+- Both smoke tests at 41 (the harness holds a staged remote); the TUI's
+  `every_registry_command_runs_from_the_palette`.
+- Desktop: `cargo build`, `cargo clippy --all-targets -- -D warnings`, and
+  `cargo test` (1785 pass, 1 ignored). Root: `cargo test -p shelbi-app`,
+  clippy on `shelbi-app` and `shelbi-tui`, `cargo check --workspace
+  --locked`; neither lockfile moved.
+- Visual check (`SHELBI_VISUAL_ONLY=sidebar --visual-figma`), saved under
+  `~/.shelbi/projects/shelbi/scratch/machine-switcher/ms-command/after/`:
+  `state-switcher-palette-{dark,light}` (query `switch`: Switch Machine…,
+  then each machine with its dot, devbox red, win1 hollow) and
+  `state-switcher-palette-disconnect-{dark,light}`. Of the 66 frames
+  `ms-switcher-ui` also saved, 52 are pixel-identical; the 14 that differ are
+  the New tab and the red machine screen, changed by `ms-new-tab-machines`
+  and `ms-machine-screens` (checked side by side), not by this change. The
+  menu bar item is native and isn't in the offscreen frames.
 
 ## `ms-switcher-ui`: the switcher and its menu
 

@@ -6145,7 +6145,8 @@ impl Run {
     /// (`state-switcher-rest`), its menu open (`state-switcher-open`; devbox
     /// red in `state-switcher-open-red`, as the component sheet has it; win1
     /// a recent, hollow), and the window on devbox for each dot the button
-    /// shows (`state-switcher-dot-<green|yellow|red>`). Nothing reaches a
+    /// shows (`state-switcher-dot-<green|yellow|red>`); the palette's machine
+    /// rows (`state-switcher-palette`, `-palette-disconnect`). Nothing reaches a
     /// host: the registry holds each machine as staged. The registry is let
     /// go after, so the frames that follow have no switcher.
     fn switcher_states(&mut self, orch: &View) {
@@ -6193,6 +6194,22 @@ impl Run {
                     w.sidebar_event(crate::views::sidebar::SidebarEvent::ToggleMachineMenu, window, cx);
                 })
                 .unwrap();
+            self.save(handle, &format!("state-switcher-{name}"));
+        }
+
+        // The palette's machine rows (`ms-command`): `switch` finds Switch
+        // Machine… and Switch to each other machine, each with its dot (win1
+        // a recent, hollow); `disc` the Disconnect rows of the held ones.
+        for (keys, name) in [("s w i t c h", "palette"), ("d i s c", "palette-disconnect")] {
+            stage(self, Dot::Red);
+            let handle = self.open();
+            self.click(handle, orch.clone());
+            handle.update(&mut self.cx, |w, _, cx| w.offscreen_sync_tabs(cx)).unwrap();
+            // A frame notes the switcher shows, so the palette lists them.
+            self.settle(handle);
+            handle.update(&mut self.cx, |w, window, cx| w.offscreen_open_overlay(None, window, cx)).unwrap();
+            self.settle(handle);
+            self.cx.simulate_keystrokes(handle.into(), keys);
             self.save(handle, &format!("state-switcher-{name}"));
         }
 
