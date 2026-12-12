@@ -1,7 +1,8 @@
 //! The launch window and the Connect to Remote Session dialog over it: both
 //! states, the keys, opening a project (the daemon started first, through a
-//! fake), Add project, reconnecting, and the dialog's two screens with their
-//! inline errors. Every test sets its own [`LaunchServices`] (the
+//! fake), Add project, the machine rows (`ms-new-tab-machines`: by recency,
+//! a click anywhere on one, ⌥-click, its context menu, the empty line), and
+//! the dialog's two screens with their inline errors. Every test sets its own [`LaunchServices`] (the
 //! foundation's `FakeRemote`, a throwaway recent list) and [`TestDeps`], so
 //! nothing starts a daemon, runs `ssh` or touches the real Shelbi home.
 
@@ -85,6 +86,19 @@ struct Rig {
     daemon: Arc<FakeDaemon>,
     opened: Rc<RefCell<Vec<String>>>,
     added: Rc<RefCell<usize>>,
+    /// The machines picked, in order.
+    picks: Rc<RefCell<Vec<MachinePick>>>,
+}
+
+/// Recorders for a view's machine picks and far opens.
+pub(crate) fn recorders() -> (Rc<FarFn>, Rc<MachineFn>, Rc<RefCell<Vec<MachinePick>>>) {
+    let picks = Rc::new(RefCell::new(Vec::new()));
+    let far: Rc<FarFn> = Rc::new(|key, _| panic!("no far project on this Mac's screen: {key:?}"));
+    let machine: Rc<MachineFn> = Rc::new({
+        let picks = picks.clone();
+        move |pick, _| picks.borrow_mut().push(pick)
+    });
+    (far, machine, picks)
 }
 
 /// A launch window over `model` (the recent sessions come from `recents`,
@@ -95,10 +109,12 @@ fn rig(cx: &mut TestAppContext, projects: Vec<LocalProject>, remote: FakeRemote,
     let daemon = Arc::new(daemon);
     let opened = Rc::new(RefCell::new(Vec::new()));
     let added = Rc::new(RefCell::new(0));
+    let (far, machine, picks) = recorders();
     let deps = Deps {
         load: Arc::new(move |recents| LaunchModel {
             projects: projects.clone(),
             remotes: recents.load(),
+            machines: recents.machines(),
         }),
         daemon: Rc::new({
             let daemon = daemon.clone();
@@ -113,6 +129,8 @@ fn rig(cx: &mut TestAppContext, projects: Vec<LocalProject>, remote: FakeRemote,
             move |_| *added.borrow_mut() += 1
         }),
         remote: Rc::new(crate::views::remote_session::open_remote_session),
+        far,
+        machine,
     };
     cx.update(|cx| {
         cx.set_global(test_services(remote, recents));
@@ -128,6 +146,7 @@ fn rig(cx: &mut TestAppContext, projects: Vec<LocalProject>, remote: FakeRemote,
         daemon,
         opened,
         added,
+        picks,
     }
 }
 
@@ -142,12 +161,36 @@ impl Rig {
     }
 
     fn click(&mut self, selector: &'static str) {
+        self.click_with(selector, gpui::Modifiers::none());
+    }
+
+    fn click_with(&mut self, selector: &'static str, mods: gpui::Modifiers) {
         let bounds = self
             .cx
             .debug_bounds(selector)
             .unwrap_or_else(|| panic!("{selector} isn't drawn"));
-        self.cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        self.cx.simulate_click(bounds.center(), mods);
         self.cx.run_until_parked();
+    }
+
+    fn right_click(&mut self, selector: &'static str) {
+        let at = self
+            .cx
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} isn't drawn"))
+            .center();
+        self.cx.simulate_mouse_down(at, gpui::MouseButton::Right, gpui::Modifiers::none());
+        self.cx.simulate_mouse_up(at, gpui::MouseButton::Right, gpui::Modifiers::none());
+        self.cx.run_until_parked();
+    }
+
+    fn machines(&mut self) -> Vec<MachineRow> {
+        let view = self.view.clone();
+        self.cx.update(|_, cx| view.read(cx).machine_rows(cx))
+    }
+
+    fn picks(&self) -> Vec<MachinePick> {
+        self.picks.borrow().clone()
     }
 
     fn drawn(&mut self, selector: &'static str) -> bool {
@@ -177,20 +220,38 @@ fn remembered(recents: &RecentRemotes, project: &str) {
         .unwrap();
 }
 
+/// `host` remembered as a machine connected to on day `day` of December.
+fn machine_at(recents: &RecentRemotes, host: &str, day: u32) {
+    recents
+        .remember_machine(host, Utc.with_ymd_and_hms(2026, 12, day, 9, 0, 0).unwrap())
+        .unwrap();
+}
+
+fn host(h: &str) -> MachineId {
+    MachineId::Host(h.into())
+}
+
 #[gpui::test]
 fn the_projects_state_lists_both_sections_with_the_first_row_selected(cx: &mut TestAppContext) {
     let home = Home::new("lists", &[]);
     let recents = home.recents();
     remembered(&recents, "shelbi");
     let mut r = rig(cx, vec![project("shelbi"), project("web")], FakeRemote::new(), recents, FakeDaemon::new());
-    assert_eq!(r.read(|v| v.model().state()), LaunchState::Projects);
+    assert_eq!(r.cx.update(|_, cx| r.view.read(cx).state(cx)), LaunchState::Projects);
     assert!(r.drawn("launch-projects"));
-    assert!(r.drawn("launch-remotes"));
-    assert!(r.drawn("launch-remote-0-connect"));
+    assert!(r.drawn("launch-machines"));
+    assert!(r.drawn("launch-machine-0-connect"), "the session's machine, not connected");
+    assert!(!r.drawn("launch-remotes"), "the sessions are machines now");
     assert!(!r.drawn("launch-empty"));
     assert_eq!(r.read(|v| v.selected()), 0, "the first row starts selected, as the frame draws it");
+    let heading = format!("Projects on {}", launch::machines::local_name());
+    assert_eq!(
+        r.cx.update(|_, cx| r.view.read(cx).rows(cx).len()),
+        3,
+        "{heading}: shelbi, web; then devbox"
+    );
 
-    // ↓ walks from the projects into the remote sessions and stops there.
+    // ↓ walks from the projects into the machines and stops there.
     r.keys("down down down");
     assert_eq!(r.read(|v| v.selected()), 2);
     r.keys("up");
@@ -198,10 +259,99 @@ fn the_projects_state_lists_both_sections_with_the_first_row_selected(cx: &mut T
 }
 
 #[gpui::test]
+fn the_new_tab_lists_machines_by_recency(cx: &mut TestAppContext) {
+    let home = Home::new("by-recency", &[]);
+    let recents = home.recents();
+    // Connected on the 2nd, the 11th and the 5th; a session's host counts.
+    machine_at(&recents, "mac2", 2);
+    machine_at(&recents, "win1", 11);
+    recents
+        .remember(session("shelbi"), Utc.with_ymd_and_hms(2026, 12, 5, 9, 0, 0).unwrap())
+        .unwrap();
+    let (mut vcx, view, _) = tab_rig_with(cx, vec![project("web")], recents);
+    let rows = vcx.update(|_, cx| view.read(cx).machine_rows(cx));
+    let ids: Vec<_> = rows.iter().map(|m| m.id.clone()).collect();
+    assert_eq!(ids, [host("win1"), host("devbox"), host("mac2")], "newest first");
+    assert!(rows.iter().all(|m| m.dot == Dot::Hollow && m.trailing == Trailing::Connect));
+    assert_eq!(rows[1].subtitle.split(" · ").next(), Some("jlong@devbox"), "its session's user");
+    for selector in ["launch-machine-0", "launch-machine-1", "launch-machine-2", "launch-machine-2-dot"] {
+        assert!(vcx.debug_bounds(selector).is_some(), "{selector}");
+    }
+    assert!(vcx.debug_bounds("launch-machine-local").is_none(), "This Mac's window lists no This Mac");
+    // Top to bottom as listed.
+    let y = |vcx: &mut VisualTestContext, s: &'static str| vcx.debug_bounds(s).unwrap().origin.y;
+    assert!(y(&mut vcx, "launch-machine-0") < y(&mut vcx, "launch-machine-1"));
+    assert!(y(&mut vcx, "launch-machine-1") < y(&mut vcx, "launch-machine-2"));
+    assert!(y(&mut vcx, "launch-projects") < y(&mut vcx, "launch-machine-0"), "under the projects");
+}
+
+#[gpui::test]
+fn no_machine_yet_says_where_they_show(cx: &mut TestAppContext) {
+    let _home = Home::new("no-machines", &[]);
+    let mut r = rig(cx, vec![project("web")], FakeRemote::new(), RecentRemotes::none(), FakeDaemon::new());
+    assert!(r.drawn("launch-machines"), "the heading stays");
+    assert!(r.drawn("launch-machines-empty"));
+    assert!(r.machines().is_empty());
+    assert!(!r.drawn("launch-machine-0"));
+}
+
+#[gpui::test]
+fn a_machine_row_picks_its_machine_anywhere_on_it(cx: &mut TestAppContext) {
+    let home = Home::new("machine-pick", &[]);
+    let recents = home.recents();
+    machine_at(&recents, "win1", 11);
+    let mut r = rig(cx, Vec::new(), FakeRemote::new(), recents, FakeDaemon::new());
+    assert_eq!(r.cx.update(|_, cx| r.view.read(cx).state(cx)), LaunchState::Projects, "a machine is something to list");
+    let pick = |new_window| MachinePick { machine: host("win1"), new_window };
+
+    // The row, its Connect button, Return on it: each picks the machine.
+    r.click("launch-machine-0");
+    r.click("launch-machine-0-connect");
+    r.keys("enter");
+    assert_eq!(r.picks(), [pick(false), pick(false), pick(false)]);
+    // ⌥-click: a new window on it.
+    r.click_with("launch-machine-0", gpui::Modifiers::alt());
+    assert_eq!(r.picks().last(), Some(&pick(true)));
+    assert_eq!(r.daemon.starts(), 0, "a machine starts no local daemon");
+}
+
+#[gpui::test]
+fn a_machine_rows_context_menu_opens_a_window_or_forgets_it(cx: &mut TestAppContext) {
+    let home = Home::new("machine-menu", &[]);
+    let recents = home.recents();
+    machine_at(&recents, "win1", 11);
+    remembered(&recents, "shelbi");
+    let mut r = rig(cx, vec![project("web")], FakeRemote::new(), recents.clone(), FakeDaemon::new());
+    let ids = |r: &mut Rig| r.machines().into_iter().map(|m| m.id).collect::<Vec<_>>();
+    assert_eq!(ids(&mut r), [host("win1"), host("devbox")]);
+
+    r.right_click("launch-machine-1");
+    assert!(r.read(|v| v.menu_open()));
+    assert!(r.drawn("launch-machine-menu-new-window"));
+    assert!(r.drawn("launch-machine-menu-remove"), "not held: Remove from Recents");
+    assert!(!r.drawn("launch-machine-menu-disconnect"));
+    assert!(r.picks().is_empty(), "a right-click picks nothing");
+    r.keys("escape");
+    assert!(!r.read(|v| v.menu_open()));
+
+    r.right_click("launch-machine-0");
+    r.click("launch-machine-menu-new-window");
+    assert_eq!(r.picks(), [MachinePick { machine: host("win1"), new_window: true }]);
+    assert!(!r.read(|v| v.menu_open()));
+
+    // Remove from Recents: devbox and its session go, and stay gone.
+    r.right_click("launch-machine-1");
+    r.click("launch-machine-menu-remove");
+    assert_eq!(ids(&mut r), [host("win1")]);
+    assert!(recents.load().is_empty(), "its session went with it");
+    assert_eq!(recents.machines().len(), 1);
+}
+
+#[gpui::test]
 fn no_projects_shows_the_empty_state_and_return_adds_one(cx: &mut TestAppContext) {
     let _home = Home::new("empty", &[]);
     let mut r = rig(cx, Vec::new(), FakeRemote::new(), RecentRemotes::none(), FakeDaemon::new());
-    assert_eq!(r.read(|v| v.model().state()), LaunchState::NoProjects);
+    assert_eq!(r.cx.update(|_, cx| r.view.read(cx).state(cx)), LaunchState::NoProjects);
     assert!(r.drawn("launch-empty"));
     assert!(!r.drawn("launch-projects"));
     r.keys("enter");
@@ -250,39 +400,6 @@ fn a_project_gone_since_the_list_was_read_starts_no_daemon(cx: &mut TestAppConte
         Some("There's no project named gone on this machine.")
     );
     assert!(r.opened.borrow().is_empty());
-}
-
-#[gpui::test]
-fn a_recent_sessions_connect_reconnects_and_moves_it_to_the_top(cx: &mut TestAppContext) {
-    let home = Home::new("reconnect", &[]);
-    let recents = home.recents();
-    recents.remember(session("shelbi"), Utc.with_ymd_and_hms(2026, 10, 1, 9, 0, 0).unwrap()).unwrap();
-    recents.remember(session("web"), Utc.with_ymd_and_hms(2026, 10, 2, 9, 0, 0).unwrap()).unwrap();
-    let remote = FakeRemote::new();
-    let mut r = rig(cx, Vec::new(), remote, recents.clone(), FakeDaemon::new());
-    let order = |r: &mut Rig| r.read(|v| v.model().remotes.iter().map(|x| x.session.project.clone()).collect::<Vec<_>>());
-    assert_eq!(order(&mut r), ["web", "shelbi"]);
-    r.click("launch-remote-1-connect");
-    assert_eq!(order(&mut r), ["shelbi", "web"], "connected, so first");
-    assert_eq!(recents.load()[0].session, session("shelbi"));
-    assert_eq!(r.daemon.starts(), 0, "a remote session starts no local daemon");
-}
-
-#[gpui::test]
-fn a_refused_reconnect_shows_the_error(cx: &mut TestAppContext) {
-    let home = Home::new("refused", &[]);
-    let recents = home.recents();
-    remembered(&recents, "shelbi");
-    let remote = FakeRemote::new().failing_connect(RemoteError::Unreachable {
-        host: "devbox".into(),
-        reason: "Connection refused".into(),
-    });
-    let mut r = rig(cx, Vec::new(), remote, recents, FakeDaemon::new());
-    r.keys("enter");
-    assert_eq!(
-        r.read(|v| v.error().map(str::to_string)).as_deref(),
-        Some("Couldn't connect to devbox: Connection refused")
-    );
 }
 
 #[gpui::test]
@@ -417,14 +534,23 @@ fn its_menu_bar_offers_connect_with_no_project(cx: &mut TestAppContext) {
 /// A New tab's launch screen over `projects`, in a window of its own (the
 /// window it sits in doesn't matter here), with whether it asked for a shell.
 fn tab_rig(cx: &mut TestAppContext, projects: Vec<LocalProject>) -> (VisualTestContext, Entity<LaunchView>, Rc<RefCell<usize>>) {
-    let r = rig(cx, projects, FakeRemote::new(), RecentRemotes::none(), FakeDaemon::new());
+    tab_rig_with(cx, projects, RecentRemotes::none())
+}
+
+/// [`tab_rig`], its recent list `recents`.
+fn tab_rig_with(
+    cx: &mut TestAppContext,
+    projects: Vec<LocalProject>,
+    recents: RecentRemotes,
+) -> (VisualTestContext, Entity<LaunchView>, Rc<RefCell<usize>>) {
+    let r = rig(cx, projects, FakeRemote::new(), recents, FakeDaemon::new());
     drop(r);
     let shells = Rc::new(RefCell::new(0));
     let handle = cx
         .update(|cx| {
             cx.open_window(Default::default(), |window, cx| {
                 let deps = deps(cx);
-                cx.new(|cx| LaunchView::in_tab(deps, window, cx))
+                cx.new(|cx| LaunchView::in_tab(deps, Place::default(), window, cx))
             })
         })
         .unwrap();
@@ -442,17 +568,18 @@ fn tab_rig(cx: &mut TestAppContext, projects: Vec<LocalProject>) -> (VisualTestC
 fn the_launch_window_never_offers_a_shell(cx: &mut TestAppContext) {
     let _home = Home::new("no-shell", &[]);
     let mut r = rig(cx, vec![project("web")], FakeRemote::new(), RecentRemotes::none(), FakeDaemon::new());
-    assert_eq!(r.read(|v| (v.model().state(), v.host())), (LaunchState::Projects, Host::Window));
+    assert_eq!(r.read(|v| v.host()), Host::Window);
+    assert_eq!(r.cx.update(|_, cx| r.view.read(cx).state(cx)), LaunchState::Projects);
     assert!(r.drawn("launch-connect-remote"));
     assert!(!r.drawn("launch-open-shell"));
-    assert!(!r.read(|v| v.offers_shell()));
+    assert!(!r.cx.update(|_, cx| r.view.read(cx).offers_shell(cx)));
 }
 
 #[gpui::test]
 fn the_first_runs_launch_window_offers_no_shell(cx: &mut TestAppContext) {
     let _home = Home::new("no-shell-empty", &[]);
     let mut r = rig(cx, Vec::new(), FakeRemote::new(), RecentRemotes::none(), FakeDaemon::new());
-    assert_eq!(r.read(|v| v.model().state()), LaunchState::NoProjects);
+    assert_eq!(r.cx.update(|_, cx| r.view.read(cx).state(cx)), LaunchState::NoProjects);
     assert!(r.drawn("launch-add-project"));
     assert!(!r.drawn("launch-open-shell"));
 }
@@ -461,7 +588,7 @@ fn the_first_runs_launch_window_offers_no_shell(cx: &mut TestAppContext) {
 fn a_new_tab_offers_a_shell_under_connect_to_remote(cx: &mut TestAppContext) {
     let _home = Home::new("tab-shell", &[]);
     let (mut vcx, view, asked) = tab_rig(cx, vec![project("web")]);
-    assert!(view.read_with(&vcx, |v, _| v.offers_shell()));
+    assert!(vcx.update(|_, cx| view.read(cx).offers_shell(cx)));
     let connect = vcx.debug_bounds("launch-connect-remote").expect("Connect to remote is drawn");
     let shell = vcx.debug_bounds("launch-open-shell").expect("Open Shell is drawn");
     assert!(shell.origin.y > connect.origin.y, "below Connect to remote");
@@ -475,7 +602,7 @@ fn a_new_tab_offers_a_shell_under_connect_to_remote(cx: &mut TestAppContext) {
 fn a_first_run_new_tab_offers_no_shell(cx: &mut TestAppContext) {
     let _home = Home::new("tab-no-shell", &[]);
     let (mut vcx, view, asked) = tab_rig(cx, Vec::new());
-    assert_eq!(view.read_with(&vcx, |v, _| v.model().state()), LaunchState::NoProjects);
+    assert_eq!(vcx.update(|_, cx| view.read(cx).state(cx)), LaunchState::NoProjects);
     assert!(vcx.debug_bounds("launch-open-shell").is_none());
     // Nor does the action run behind its back.
     view.update_in(&mut vcx, |v, window, cx| v.perform(LaunchAction::OpenShell, window, cx));

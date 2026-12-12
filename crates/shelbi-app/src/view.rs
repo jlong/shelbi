@@ -165,6 +165,10 @@ pub struct ReviewRow {
     /// open Review panel's PR current.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pr: Option<IssuePr>,
+    /// The task's review entry point (`/about`), checked, as of the latest
+    /// board read: what keeps an open Review panel's Open Browser current.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_path: Option<String>,
 }
 
 /// Per-workspace state glyph shown in the sidebar's badge column. The plain
@@ -819,6 +823,7 @@ impl SidebarModel {
                 state: ReviewState::Pending,
                 number: None,
                 pr: None,
+                review_path: f.task.review_path(),
             })
             .collect();
 
@@ -1445,7 +1450,8 @@ pub struct ReviewSlot {
     /// [`ReviewState::Loading`].
     pub state: ReviewState,
     /// The review URL (the workflow's `review:` template with `$PORT`/`$SLOT`
-    /// substituted), when the workflow declares one.
+    /// substituted, and the task's review path joined on), when the workflow
+    /// declares one.
     pub url: Option<String>,
 }
 
@@ -2236,6 +2242,7 @@ mod tests {
             state,
             number: None,
             pr: None,
+            review_path: None,
         }
     }
 

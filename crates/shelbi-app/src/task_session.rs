@@ -125,6 +125,7 @@ mod tests {
             state,
             number: None,
             pr: None,
+            review_path: None,
         }
     }
 

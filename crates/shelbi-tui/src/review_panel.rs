@@ -63,6 +63,9 @@ pub struct ReviewPanel {
     pub apps: shelbi_state::AppTools,
     /// Whether the workflow declares a review URL — gates the Browser entry.
     pub has_review_url: bool,
+    /// The task's review entry point (`/about`), shown after the Browser
+    /// entry's label: where Open Browser lands on the review server.
+    pub review_path: Option<String>,
     /// The reviewed task's title — shown bold white in the task-info block.
     pub title: String,
     /// The reviewed task's markdown body.
@@ -106,6 +109,7 @@ impl ReviewPanel {
             editor_name: editor_name.into(),
             apps: shelbi_state::AppTools::default(),
             has_review_url,
+            review_path: None,
             title: title.into(),
             description: description.into(),
             active_view: ActiveView::Chat,
@@ -503,7 +507,7 @@ fn switch_entry(app: &ReviewPanel, item: SwitchItem) -> NavEntry {
     };
     NavEntry {
         glyph,
-        label: item.label(&app.editor_name),
+        label: item.label_at(&app.editor_name, app.review_path.as_deref()),
         active,
     }
 }
@@ -908,6 +912,17 @@ mod tests {
         let out = render(&mut app, 30, 24);
         assert!(!out.contains("Open Browser"), "no browser action when no url: {out}");
         assert!(out.contains("Reviewer") && out.contains("Approve"));
+    }
+
+    #[test]
+    fn browser_entry_shows_the_task_review_path() {
+        let mut app = panel(true);
+        app.review_path = Some("/about".into());
+        let out = render(&mut app, 40, 24);
+        assert!(out.contains("Open Browser · /about"), "the entry point beside the action: {out}");
+        app.review_path = None;
+        let out = render(&mut app, 40, 24);
+        assert!(out.contains("Open Browser") && !out.contains("/about"), "{out}");
     }
 
     #[test]

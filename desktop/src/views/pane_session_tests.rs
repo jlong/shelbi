@@ -356,6 +356,7 @@ fn a_loaded_review_shows_its_reviewer_and_opens_the_review(cx: &mut TestAppConte
         state: ReviewState::Serving,
         number: None,
         pr: None,
+        review_path: None,
     };
     p.view.update(&mut p.cx, |v, cx| v.set_task_rows(vec![ws("alpha", Some("A"))], vec![review], cx));
     p.open_task("B");

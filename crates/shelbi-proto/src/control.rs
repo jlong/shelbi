@@ -164,6 +164,11 @@ pub struct AddSpec {
     /// so an older client's request still parses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The page the review browser opens on (`/about`), stored as the issue's
+    /// `review_path:` param. Checked on the daemon. Defaulted so an older
+    /// client's request still parses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review_path: Option<String>,
 }
 
 /// A non-interactive edit. The `$EDITOR` path and reading piped stdin / a

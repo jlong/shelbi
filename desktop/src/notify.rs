@@ -357,6 +357,7 @@ mod tests {
             state: ReviewState::Pending,
             number: None,
             pr: None,
+            review_path: None,
         }
     }
 

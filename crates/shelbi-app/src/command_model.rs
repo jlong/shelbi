@@ -168,6 +168,8 @@ pub fn command_model_from(
         switch_session: None,
         // A client with split panes fills this from the tab's layout.
         panes: None,
+        // The desktop turns this on while its machine switcher shows.
+        switch_machine: false,
     }
 }
 
@@ -368,6 +370,7 @@ mod tests {
             state: ReviewState::Pending,
             number: None,
             pr: None,
+            review_path: None,
         }];
         s.board_loading = false;
         s.zen_mode = shelbi_state::ZenModeState::On;

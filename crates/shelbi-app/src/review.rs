@@ -50,9 +50,12 @@ pub struct ReviewInfo {
     pub editor_name: String,
     /// Which of Edit and View Diff open an app instead of a pane.
     pub apps: AppTools,
-    /// The review URL (the workflow's `review:` template with `$PORT` /
-    /// `$SLOT` substituted), when the workflow declares one.
+    /// The review server's base URL (the workflow's `review:` template with
+    /// `$PORT` / `$SLOT` substituted), when the workflow declares one.
     pub review_url: Option<String>,
+    /// The task's review entry point (`/about`) as of opening, checked. The
+    /// task's sidebar row, when there is one, is fresher and wins.
+    pub review_path: Option<String>,
     /// Whether the workflow declares a `ready:` health check for the server.
     pub has_health_check: bool,
     /// The machine the slot runs on when it is remote (reached over SSH).
@@ -145,6 +148,31 @@ impl ReviewSwitch {
             ReviewSwitch::Browser => "Open Browser".to_string(),
         }
     }
+
+    /// [`label`](Self::label), with the task's review entry point after Open
+    /// Browser (`Open Browser · /about`) so the reviewer sees where it opens.
+    pub fn label_at(self, editor_name: &str, review_path: Option<&str>) -> String {
+        match (self, review_path) {
+            (ReviewSwitch::Browser, Some(path)) => with_review_path(&self.label(editor_name), path),
+            _ => self.label(editor_name),
+        }
+    }
+}
+
+/// The longest review path a browser row's label spells out; a longer one is
+/// cut with `…` (the tooltip and the URL keep all of it).
+pub const BROWSER_LABEL_PATH_MAX: usize = 32;
+
+/// A browser row's `label` with the task's review entry point after it
+/// (`Open Browser · /about`), the path cut at [`BROWSER_LABEL_PATH_MAX`].
+pub fn with_review_path(label: &str, review_path: &str) -> String {
+    let shown = if review_path.chars().count() > BROWSER_LABEL_PATH_MAX {
+        let cut: String = review_path.chars().take(BROWSER_LABEL_PATH_MAX - 1).collect();
+        format!("{cut}…")
+    } else {
+        review_path.to_string()
+    };
+    format!("{label} · {shown}")
 }
 
 /// The review interface's panel for one ready-for-review task: its durable
@@ -163,7 +191,13 @@ pub struct ReviewPanelModel {
     pub editor_name: String,
     /// Which of Edit and View Diff open an app instead of a pane.
     pub apps: AppTools,
+    /// What Open Browser opens: the server's base URL with the task's review
+    /// entry point joined on.
     pub review_url: Option<String>,
+    /// The task's review entry point (`/about`), shown on the Open Browser
+    /// row; the sidebar row's when there is one (it keeps up with the board),
+    /// else the one read at opening.
+    pub review_path: Option<String>,
     pub remote_machine: Option<String>,
     /// The task's pull request, when it has one.
     pub pr: Option<IssuePr>,
@@ -196,6 +230,17 @@ impl ReviewPanelModel {
             switch_items.push(ReviewSwitch::Browser);
         }
         let state = row.map(|r| r.state).unwrap_or(ReviewState::Loading);
+        // The row keeps up with the board, so a path recorded after opening
+        // (the review agent's marker, `issue edit --review-path`) takes effect
+        // on the next Open Browser.
+        let review_path = match row {
+            Some(r) => r.review_path.clone(),
+            None => info.review_path.clone(),
+        };
+        let review_url = info.review_url.as_deref().map(|base| match &review_path {
+            Some(path) => shelbi_core::join_review_url(base, path),
+            None => base.to_string(),
+        });
         ReviewPanelModel {
             task_id: info.task_id.clone(),
             slot: info.slot.clone(),
@@ -206,7 +251,8 @@ impl ReviewPanelModel {
             status_label: READY_FOR_REVIEW.to_string(),
             editor_name: info.editor_name.clone(),
             apps: info.apps,
-            review_url: info.review_url.clone(),
+            review_url,
+            review_path,
             remote_machine: info.remote_machine.clone(),
             // The row keeps up with the board while the panel stays open.
             pr: row.and_then(|r| r.pr.clone()).or_else(|| info.pr.clone()),
@@ -1030,6 +1076,7 @@ mod tests {
             editor_name: "Vim".into(),
             apps: AppTools::default(),
             review_url: url.then(|| "http://localhost:4101".to_string()),
+            review_path: None,
             has_health_check: true,
             remote_machine: remote.then(|| "gpu".to_string()),
             pr: None,
@@ -1047,6 +1094,7 @@ mod tests {
             state,
             number: None,
             pr: None,
+            review_path: None,
         }
     }
 
@@ -1091,6 +1139,42 @@ mod tests {
             Some(&row(ReviewState::Serving)),
         );
         assert_eq!(undeclared.server.health, HealthCheck::NotDeclared);
+    }
+
+    #[test]
+    fn open_browser_opens_the_task_review_path_on_the_server() {
+        let opened = ReviewInfo { review_path: Some("/about".into()), ..info(false, true) };
+        // Before the sidebar has a row, the path read at opening applies.
+        let m = ReviewPanelModel::build(&opened, None);
+        assert_eq!(m.review_url.as_deref(), Some("http://localhost:4101/about"));
+        assert_eq!(m.review_path.as_deref(), Some("/about"));
+        assert_eq!(
+            ReviewSwitch::Browser.label_at(&m.editor_name, m.review_path.as_deref()),
+            "Open Browser · /about"
+        );
+        assert_eq!(ReviewSwitch::Chat.label_at("Vim", Some("/about")), "Reviewer");
+
+        // The row is fresher: a path recorded after opening wins, and a
+        // cleared one falls back to the base URL.
+        let later = ReviewRow { review_path: Some("/settings?tab=billing".into()), ..row(ReviewState::Serving) };
+        let m = ReviewPanelModel::build(&opened, Some(&later));
+        assert_eq!(m.review_url.as_deref(), Some("http://localhost:4101/settings?tab=billing"));
+        let cleared = ReviewPanelModel::build(&opened, Some(&row(ReviewState::Serving)));
+        assert_eq!(cleared.review_url.as_deref(), Some("http://localhost:4101"));
+        assert_eq!(cleared.review_path, None);
+
+        // No server URL, nothing to open, path or not.
+        let no_url = ReviewPanelModel::build(&ReviewInfo { review_path: Some("/about".into()), ..info(false, false) }, None);
+        assert_eq!(no_url.review_url, None);
+    }
+
+    #[test]
+    fn browser_row_label_cuts_a_long_path() {
+        let long = format!("/{}", "a".repeat(60));
+        let label = with_review_path("Open Browser", &long);
+        assert!(label.starts_with("Open Browser · /aaa"), "{label}");
+        assert!(label.ends_with('…'), "{label}");
+        assert_eq!(label.chars().count(), "Open Browser · ".chars().count() + BROWSER_LABEL_PATH_MAX);
     }
 
     #[test]

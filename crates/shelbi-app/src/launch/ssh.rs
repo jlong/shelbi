@@ -171,6 +171,14 @@ pub struct RemoteProject {
     pub label: Option<String>,
     /// Its folder, with the host's home shown as `~`.
     pub path: String,
+    /// Whether the project is open on its machine (recorded open: running
+    /// in some window or terminal there), read from the same open set the
+    /// desktop's tabs follow ([`shelbi_state::list_open_projects`]). A
+    /// window switched to the machine for the first time starts on these.
+    /// Always written; `false` in a listing from a host that predates it.
+    /// Additive, so [`REMOTE_PROTOCOL`] is unchanged.
+    #[serde(default)]
+    pub open: bool,
 }
 
 /// The protocols a host's Shelbi speaks for a native remote window (one that
@@ -224,11 +232,19 @@ impl RemoteListing {
     /// This machine's listing, read from the Shelbi home. Starts nothing.
     pub fn local() -> shelbi_core::Result<RemoteListing> {
         let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        // The open set fails soft, as the clients' own read of it does
+        // (`ProjectLiveness::read`): an unreadable one lists every project
+        // closed rather than refusing the listing.
+        let open: std::collections::HashSet<String> = shelbi_state::list_open_projects()
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         let projects = shelbi_state::list_projects()?
             .into_iter()
             .map(|p| RemoteProject {
                 path: super::display_path(&p.repo_path, home.as_deref()),
                 label: p.display_name,
+                open: open.contains(&p.name),
                 name: p.name,
             })
             .collect();
@@ -479,7 +495,7 @@ pub fn terminal_command(session: &RemoteSession) -> Vec<String> {
 /// helper and say to use it, and carry nothing secret.
 pub fn terminal_command_with(session: &RemoteSession, auth: &SshAuth, control_path: Option<&str>) -> Vec<String> {
     let script = format!(
-        "{FIND_SHELBI}if [ -z \"$P\" ]; then echo 'Shelbi isn'\\''t installed on this machine.' >&2; exit 127; fi
+        "{FIND_SHELBI}if [ -z \"$P\" ]; then echo 'Shelbi isn'\\''t installed on this machine.' >&2; exit {NO_SHELBI_EXIT}; fi
 exec \"$P\" --project {}
 ",
         shelbi_core::shell_escape(&session.project)
@@ -529,7 +545,7 @@ exec \"$P\" --project {}
 /// [`super::link::RemoteLink::spawn_asking`].
 pub fn relay_command(host: &str, auth: &SshAuth, control_path: Option<&str>) -> Vec<String> {
     let script = format!(
-        "{FIND_SHELBI}if [ -z \"$P\" ]; then echo 'Shelbi isn'\\''t installed on this machine.' >&2; exit 127; fi
+        "{FIND_SHELBI}if [ -z \"$P\" ]; then echo 'Shelbi isn'\\''t installed on this machine.' >&2; exit {NO_SHELBI_EXIT}; fi
 exec \"$P\" relay
 "
     );
@@ -627,7 +643,9 @@ impl RemoteConnector for SshRemote {
 
     fn connect(&self, session: &RemoteSession) -> Result<(), RemoteError> {
         let found = self.probe(&session.host)?;
-        if !found.listing.projects.iter().any(|p| p.name == session.project) {
+        // An empty project is the machine itself (a switcher pick on a host
+        // with no projects yet): only its daemon is checked.
+        if !session.project.is_empty() && !found.listing.projects.iter().any(|p| p.name == session.project) {
             return Err(RemoteError::Failed(format!(
                 "{} has no Shelbi project named {}.",
                 found.host, session.project
@@ -721,6 +739,34 @@ pub fn parse_probe(host: &str, out: &SshOutput, local_version: &str) -> Result<R
         binary: binary.to_string(),
         listing,
     })
+}
+
+/// The exit status of the scripts that look for `shelbi` on a host
+/// ([`relay_command`], [`terminal_command_with`]) when they find none: the
+/// shell's own "command not found".
+pub const NO_SHELBI_EXIT: i32 = 127;
+
+/// The line those scripts print on stderr before [`NO_SHELBI_EXIT`].
+const NO_SHELBI_LINE: &str = "shelbi isn't installed on this machine";
+
+/// Why a [`super::link::RemoteLink`]'s `ssh … shelbi relay` ended before the
+/// relay said hello: a host with no Shelbi ([`NO_SHELBI_EXIT`], or the
+/// script's line when the exit status was lost to a signal) is
+/// [`RemoteError::NoShelbi`], whatever else ssh said; otherwise `ssh`'s own
+/// failures ([`classify_ssh_failure`]). `None` when neither explains it.
+pub fn classify_relay_failure(host: &str, out: &SshOutput) -> Option<RemoteError> {
+    let no_shelbi = || RemoteError::NoShelbi { host: host.to_string() };
+    // ssh exits 255 on its own failures, so 127 is the far shell's.
+    if out.code == Some(NO_SHELBI_EXIT) {
+        return Some(no_shelbi());
+    }
+    if let Some(error) = classify_ssh_failure(host, out) {
+        return Some(error);
+    }
+    if out.stderr.to_ascii_lowercase().contains(NO_SHELBI_LINE) {
+        return Some(no_shelbi());
+    }
+    None
 }
 
 /// `ssh`'s own failures: the connection, the sign-in, or the host key. `None`
@@ -872,11 +918,13 @@ mod tests {
                     name: "shelbi".into(),
                     label: Some("Shelbi".into()),
                     path: "~/Workspaces/shelbi".into(),
+                    open: true,
                 },
                 RemoteProject {
                     name: "web".into(),
                     label: None,
                     path: "/srv/web".into(),
+                    open: false,
                 },
             ],
             native: None,
@@ -1073,6 +1121,30 @@ mod tests {
     }
 
     #[test]
+    fn connecting_to_a_machine_with_no_projects_checks_only_its_daemon() {
+        // A machine picked in the switcher names no project (`ms-qa`: a
+        // real devbox with none read "has no Shelbi project named .").
+        let empty = |running| {
+            let mut l = listing("0.42.0", running);
+            l.projects.clear();
+            answered("shelbi 0.42.0", &serde_json::to_string_pretty(&l).unwrap(), 0)
+        };
+        let (remote, _) = remote(FakeSsh::default().answer("bare", empty(true)).answer("idle", empty(false)));
+        let machine = |host: &str| RemoteSession {
+            host: host.into(),
+            user: String::new(),
+            project: String::new(),
+            label: None,
+            path: String::new(),
+        };
+        remote.connect(&machine("bare")).unwrap();
+        assert_eq!(
+            remote.connect(&machine("idle")),
+            Err(RemoteError::DaemonStopped { host: "idle".into() })
+        );
+    }
+
+    #[test]
     fn starting_the_daemon_runs_the_hosts_own_start() {
         let (remote, fake) = remote(
             FakeSsh::default()
@@ -1175,6 +1247,44 @@ mod tests {
         out.asked = false;
         let err = classify_ssh_failure("devbox", &out).unwrap().to_string();
         assert!(err.contains("ssh-add"), "without a dialog it says what to do: {err}");
+    }
+
+    #[test]
+    fn classify_relay_exit_127_as_no_shelbi() {
+        // The relay script's own exit when it finds no `shelbi` (catalog row 5).
+        let out = failed(NO_SHELBI_EXIT, "Shelbi isn't installed on this machine.");
+        assert_eq!(
+            classify_relay_failure("devbox", &out),
+            Some(RemoteError::NoShelbi { host: "devbox".into() })
+        );
+        // The status lost to a signal: the line still says it.
+        let mut signalled = out.clone();
+        signalled.code = None;
+        assert_eq!(
+            classify_relay_failure("devbox", &signalled),
+            Some(RemoteError::NoShelbi { host: "devbox".into() })
+        );
+        // A plain ssh check doesn't read the relay's exit (the probe has its
+        // own marker), so the relay needs its own classifier.
+        assert_eq!(classify_ssh_failure("devbox", &out), None);
+        // Both scripts that look for `shelbi` exit with it.
+        let relay = relay_command("devbox", &SshAuth::Batch, None).join(" ");
+        assert!(relay.contains(&format!("exit {NO_SHELBI_EXIT}")), "{relay}");
+    }
+
+    #[test]
+    fn a_relay_failing_in_ssh_keeps_ssh_s_reason() {
+        let refused = failed(255, "ssh: connect to host devbox port 22: Connection refused");
+        assert!(matches!(
+            classify_relay_failure("devbox", &refused),
+            Some(RemoteError::Unreachable { .. })
+        ));
+        let key = failed(255, "Host key verification failed.");
+        assert_eq!(
+            classify_relay_failure("devbox", &key),
+            Some(RemoteError::HostKey { host: "devbox".into() })
+        );
+        assert_eq!(classify_relay_failure("devbox", &failed(3, "")), None);
     }
 
     #[test]
@@ -1332,6 +1442,82 @@ mod tests {
         let text = serde_json::to_string(&new).unwrap();
         assert!(!text.contains("native"), "{text}");
         assert_eq!(serde_json::from_str::<ListingV1>(&text).unwrap(), old);
+    }
+
+    /// A project as a Shelbi from before `open` wrote and read it.
+    #[derive(Debug, Serialize, Deserialize, PartialEq)]
+    struct ProjectV1 {
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+        path: String,
+    }
+
+    /// The listing as a Shelbi from before `open` wrote and read it.
+    #[derive(Debug, Serialize, Deserialize, PartialEq)]
+    struct ListingV2 {
+        protocol: u32,
+        version: String,
+        user: String,
+        daemon_running: bool,
+        projects: Vec<ProjectV1>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native: Option<NativeCapability>,
+    }
+
+    #[test]
+    fn a_listing_says_which_projects_are_open_and_round_trips() {
+        let new = listing("0.42.0", true);
+        let text = serde_json::to_string(&new).unwrap();
+        // Written for open and closed projects alike.
+        assert!(text.contains("\"name\":\"shelbi\""), "{text}");
+        assert_eq!(text.matches("\"open\":true").count(), 1, "{text}");
+        assert_eq!(text.matches("\"open\":false").count(), 1, "{text}");
+        let back: RemoteListing = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, new);
+        let open: Vec<(&str, bool)> = back.projects.iter().map(|p| (p.name.as_str(), p.open)).collect();
+        assert_eq!(open, [("shelbi", true), ("web", false)]);
+        // An older client ignores the field, and the protocol is unchanged.
+        let old: ListingV2 = serde_json::from_str(&text).unwrap();
+        assert_eq!(old.protocol, REMOTE_PROTOCOL);
+        let names: Vec<&str> = old.projects.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["shelbi", "web"]);
+    }
+
+    #[test]
+    fn a_listing_without_open_reads_every_project_closed() {
+        // An old host's listing: projects with no `open`.
+        let old = ListingV2 {
+            protocol: REMOTE_PROTOCOL,
+            version: "0.41.0".into(),
+            user: "jlong".into(),
+            daemon_running: true,
+            projects: vec![
+                ProjectV1 {
+                    name: "shelbi".into(),
+                    label: Some("Shelbi".into()),
+                    path: "~/Workspaces/shelbi".into(),
+                },
+                ProjectV1 {
+                    name: "web".into(),
+                    label: None,
+                    path: "/srv/web".into(),
+                },
+            ],
+            native: Some(NativeCapability::current()),
+        };
+        let text = serde_json::to_string(&old).unwrap();
+        assert!(!text.contains("open"), "{text}");
+        let new: RemoteListing = serde_json::from_str(&text).unwrap();
+        assert_eq!(new.projects.len(), 2);
+        assert!(new.projects.iter().all(|p| !p.open), "{:?}", new.projects);
+        // Everything else reads as before.
+        assert_eq!(new.projects[0].label.as_deref(), Some("Shelbi"));
+        assert_eq!(new.projects[1].path, "/srv/web");
+        assert_eq!(new.native, Some(NativeCapability::current()));
+        // A project object written by hand, with `open` alone missing.
+        let one: RemoteProject = serde_json::from_str(r#"{"name":"api","path":"~/api"}"#).unwrap();
+        assert!(!one.open);
     }
 
     fn native_listing(version: &str, native: Option<NativeCapability>) -> RemoteListing {

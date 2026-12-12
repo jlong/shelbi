@@ -96,8 +96,25 @@ impl ConnectFlow {
         }
     }
 
+    /// The Host step with `host` in the field and `error` under it: a
+    /// machine screen's Change Host… (the address that failed, and why), so
+    /// the user can fix it or type another. Editing the field clears the
+    /// line, as for any refusal.
+    pub fn with_host(host: &str, error: Option<String>) -> ConnectFlow {
+        let mut flow = ConnectFlow::new();
+        flow.host = host.to_string();
+        flow.set_error(error);
+        flow
+    }
+
     pub fn stage(&self) -> Stage {
         self.stage
+    }
+
+    /// Show `error` under the field (Host) or the list (Choose), or clear
+    /// it (`None`). Nothing else changes: a call in flight keeps running.
+    pub fn set_error(&mut self, error: Option<String>) {
+        self.error = error.filter(|line| !line.trim().is_empty());
     }
 
     /// The host field's text.
@@ -413,6 +430,30 @@ mod tests {
         assert_eq!(flow.connect(Some(0)), Some(session("shelbi")));
         assert_eq!(flow.selected(), 0);
         assert!(flow.connected(Ok(session("shelbi"))));
+    }
+
+    #[test]
+    fn with_host_prefills_the_field_and_the_error_until_an_edit() {
+        let mut flow = ConnectFlow::with_host("devbox", Some("devbox's host key isn't trusted.".into()));
+        assert_eq!(flow.stage(), Stage::Host);
+        assert_eq!(flow.host(), "devbox");
+        assert_eq!(flow.error(), Some("devbox's host key isn't trusted."));
+        assert_eq!(flow.busy(), None);
+        // The same text again keeps it; an edit clears it, as any refusal.
+        flow.set_host("devbox");
+        assert!(flow.error().is_some());
+        flow.set_host("devbox2");
+        assert!(flow.error().is_none());
+        // Find Sessions searches the prefilled (or edited) host.
+        assert_eq!(flow.find().as_deref(), Some("devbox2"));
+
+        // A blank line is no error; set_error clears one.
+        let mut flow = ConnectFlow::with_host("devbox", Some("  ".into()));
+        assert!(flow.error().is_none());
+        flow.set_error(Some("Shelbi isn't installed on devbox.".into()));
+        assert_eq!(flow.error(), Some("Shelbi isn't installed on devbox."));
+        flow.set_error(None);
+        assert!(flow.error().is_none());
     }
 
     #[test]

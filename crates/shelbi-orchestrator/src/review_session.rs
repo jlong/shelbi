@@ -160,6 +160,7 @@ fn review_open_info_for_slot(
         wf.review_url_for_status(tf.task.column.as_str())
             .map(|template| substitute_slot_url(template, ws))
     });
+    let review_path = task.as_ref().and_then(|tf| checked_review_path(&tf.task));
     let has_health_check = workflow
         .as_ref()
         .is_some_and(crate::workspace::workflow_declares_health_check);
@@ -171,6 +172,7 @@ fn review_open_info_for_slot(
         apps,
         has_review_url: review_url.is_some(),
         review_url,
+        review_path,
         has_health_check,
         remote_machine,
         task: task.map(Box::new),
@@ -178,9 +180,10 @@ fn review_open_info_for_slot(
 }
 
 /// The review URL to open for `task_id` (the workflow's `review:` template,
-/// with the `$PORT` / `$SLOT` of the slot it is assigned to substituted), or
-/// `None` when none is configured. Read fresh at click time by the TUI's Open
-/// Browser.
+/// with the `$PORT` / `$SLOT` of the slot it is assigned to substituted, and
+/// the task's `review_path:` entry point joined on), or `None` when none is
+/// configured. Read fresh at click time by the TUI's Open Browser, so a path
+/// recorded after the server came up is used on the next click.
 pub fn review_url(project_name: &str, task_id: &str) -> Option<String> {
     let project = shelbi_state::load_project(project_name).ok()?;
     let store = shelbi_state::issue_store_for_project(&project).ok()?;
@@ -194,7 +197,25 @@ pub fn review_url(project_name: &str, task_id: &str) -> Option<String> {
         .and_then(|ws| project.workspace(ws))
         .and_then(|ws| ws.slot)
         .and_then(|s| u16::try_from(s).ok());
-    Some(shelbi_core::substitute_review_url(template, port))
+    let base = shelbi_core::substitute_review_url(template, port);
+    Some(match checked_review_path(&tf.task) {
+        Some(path) => shelbi_core::join_review_url(&base, &path),
+        None => base,
+    })
+}
+
+/// `task`'s review entry point, checked. A stored value that names a scheme or
+/// another host is ignored (the browser opens the server's base URL) with a
+/// warning in the log, never followed.
+pub(crate) fn checked_review_path(task: &shelbi_core::Issue) -> Option<String> {
+    if let Some(problem) = task.review_path_problem() {
+        tracing::warn!(
+            task = %task.id,
+            review_path = task.review_path_raw().unwrap_or_default(),
+            "ignoring the task's review path: {problem}",
+        );
+    }
+    task.review_path()
 }
 
 /// `template` with `ws`'s slot port substituted.

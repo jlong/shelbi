@@ -104,6 +104,44 @@ colliding. When a workflow declares **no** `review:` block, the Review agent
 does a **diff-only** review: it does not auto-detect a framework or boot a
 default-port server.
 
+### The review entry point
+
+A task can name the page the review browser opens on with a `review_path:`
+field, a path on the review server such as `/about`, `/settings?tab=billing`
+or `/docs#install`. **Open Browser** then opens the review `url` with the path
+joined on:
+
+```text
+review_path: /about
+url:         http://localhost:$PORT
+opens:       http://localhost:4101/about
+```
+
+The base URL's own path is kept (`http://localhost:$PORT/app` with `/about`
+opens `/app/about`). The path is only ever an entry point on the review
+server: a value with a scheme or a host (`https://example.com/`, `//host/x`)
+is refused when it is set and ignored if it is written into the file by hand.
+A value without a leading `/` gets one. Without a path, Open Browser opens the
+`url` as before.
+
+Three ways to set it:
+
+- **The Review agent**, while it brings the branch up. It picks the route the
+  task and the diff change most directly and writes it to
+  `.shelbi/review-path` in its worktree. The hub records it on the task and
+  removes the file.
+- **The developer agent**, at handoff, through the same file. Its value only
+  fills an empty one: the Review agent's choice wins.
+- **You or the orchestrator**, with
+  [`shelbi issue edit <id> --review-path /about`](/docs/cli/issue#edit)
+  (`--review-path ''` clears it), or `--review-path` when filing with
+  `shelbi issue add`.
+
+The path shows beside the browser action in the review interface
+(`Open Browser · /about`) and in `shelbi issue show`. A path recorded while
+the server is already up applies the next time you use the browser action;
+nothing restarts.
+
 ### `$SLOT` (transition env) vs `$PORT` (review template)
 
 Both spellings exist, and they are not the same mechanism:
@@ -303,8 +341,9 @@ panel is where you drive the review:
   - **✍️ Edit in `<editor>`**: open the worktree in your configured editor
     (see below).
   - **🌐 Open Browser**: open the resolved review `url` in your system
-    browser. This entry renders **only** when the workflow declares a review
-    URL.
+    browser, on the issue's [review entry point](#the-review-entry-point)
+    when it has one (the label then names it: `Open Browser · /about`). This
+    entry renders **only** when the workflow declares a review URL.
 
   On a remote review slot only **Reviewer**, **View Diff** and **Open Browser**
   are offered (and no worktree folder is shown). View Diff is there only for
@@ -340,9 +379,11 @@ panel is where you drive the review:
     [Project config](/docs/configuration/project)).
   - **Edit in `<editor>`**: the worktree in your configured editor, inside
     the app (see below).
-  - **Web Browser**: open the resolved review `url` in your browser. It reads
-    "loading…" until the server is serving, and appears **only** when the
-    workflow declares a review URL.
+  - **Web Browser**: open the resolved review `url` in your browser, on the
+    issue's [review entry point](#the-review-entry-point) when it has one (the
+    label then names it: `Web Browser · /about`). It reads "loading…" until
+    the server is serving, and appears **only** when the workflow declares a
+    review URL.
   - **Shell**: a shell in the review worktree, beside the content.
 
   On a remote review slot, Edit is not offered, and View Diff is offered only

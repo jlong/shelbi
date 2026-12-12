@@ -233,6 +233,8 @@ pub fn command_unavailable(kind: &CommandKind, host: &str) -> Option<String> {
         | CommandKind::ShowLaunchScreen
         // A window on a New tab: nothing of the remote project's.
         | CommandKind::NewWindow
+        // The switcher is how a window on a remote gets home.
+        | CommandKind::SwitchMachine
         | CommandKind::OpenTerminalView
         // A shell on this machine; the registry offers a remote window only
         // the home folder's.
@@ -402,6 +404,8 @@ mod tests {
             },
             // A window on a New tab, nothing of the far project's.
             CommandKind::NewWindow,
+            // The way home: a window on devbox opens the switcher.
+            CommandKind::SwitchMachine,
         ] {
             assert_eq!(command_unavailable(&kind, "devbox"), None, "{kind:?}");
         }

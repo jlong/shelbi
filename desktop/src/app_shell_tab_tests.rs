@@ -406,3 +406,26 @@ fn the_project_and_workspace_shells_are_listed_only_where_they_are(cx: &mut Test
     assert!(read(cx, h, |w, _| w.on_shell_tab()));
     assert_eq!(shell_commands(cx, h), ["action:open-shell"]);
 }
+
+/// Catalog row 22 (`ms-window-machine`): a shell tab is this Mac's, but
+/// the window moving to a remote doesn't end it: it waits with this Mac's
+/// tabs, attached, and is there on the way back.
+#[gpui::test]
+fn a_shell_tab_keeps_running_while_the_window_is_on_a_remote(cx: &mut TestAppContext) {
+    let (f, shells) = setup(cx);
+    let (h, id) = with_shell(cx, &f);
+    let far = crate::remote_fixture::FarHost::new("wm-shell");
+    super::remote_tests::reach(cx, &far);
+    super::machine_tests::open_far_in(cx, &far, h);
+    assert!(read(cx, h, |w, _| w.shows_key(&super::machine_tests::far_key()) && w.is_remote()));
+    assert!(!tabs_of(cx, h).contains(&id), "not among devbox's tabs");
+    assert_eq!(shells.ended(), 0, "never ended");
+    assert_eq!(phase(cx, h, &id), SessionPhase::Live, "still attached");
+
+    update(cx, h, |w, window, cx| w.switch_machine(shelbi_app::launch::machines::MachineId::Local, window, cx));
+    draw(cx, h);
+    assert_eq!(tabs_of(cx, h), ["alpha", "beta", id.as_str()]);
+    assert!(read(cx, h, |w, _| w.on_shell_tab() && w.shows(&id)), "back on the shell, where it was left");
+    assert_eq!(phase(cx, h, &id), SessionPhase::Live);
+    assert_eq!(shells.connects(), 1, "the same session, never reconnected");
+}

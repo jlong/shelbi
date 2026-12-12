@@ -147,6 +147,7 @@ impl ShelbiWindow {
             return;
         };
         let tearable = state.tearable;
+        let project = state.project.clone();
         let now = (self.clock)();
         let frame = screen::content_frame(window);
         let local = window.mouse_position();
@@ -170,17 +171,21 @@ impl ShelbiWindow {
                 })
                 .flatten(),
             // Another window's bar: over its `+`, the gap at the end (where
-            // a drop there lands).
+            // a drop there lands). None in a window on another machine: the
+            // drop there is refused (`ms-machine-scope`).
             Some(other) => find_window(other, cx).and_then(|h| {
                 h.read_with(cx, |w, _| {
                     let order = w.tabs.strip();
-                    w.tab_reorder
-                        .layout
-                        .borrow()
-                        .gap_at(order, over_x, layout_tail(&w.tab_reorder))
-                        .unwrap_or(order.len())
+                    w.tabs.belongs(&project).then(|| {
+                        w.tab_reorder
+                            .layout
+                            .borrow()
+                            .gap_at(order, over_x, layout_tail(&w.tab_reorder))
+                            .unwrap_or(order.len())
+                    })
                 })
                 .ok()
+                .flatten()
             }),
             None => None,
         };
@@ -271,10 +276,16 @@ impl ShelbiWindow {
         true
     }
 
-    /// Tab `id`'s host, open here, for a remote tab moving to another window
-    /// (`None` for a project here, or a host not open yet).
-    fn host_of_tab(&self, id: &str) -> Option<RemoteWindow> {
-        self.host_remote(tab_key(id).host()?).cloned()
+    /// Tab `id`'s host for a remote tab moving to another window: open
+    /// here, else held by the app's registry (the same link either way: no
+    /// new connection). `None` for a project here, or a host not connected
+    /// yet.
+    pub(super) fn host_of_tab(&self, id: &str, cx: &App) -> Option<RemoteWindow> {
+        let key = tab_key(id);
+        let host = key.host()?;
+        self.host_remote(host)
+            .cloned()
+            .or_else(|| self.registry.read(cx).remote(host).cloned())
     }
 
     /// `project`'s tab went to another window: it goes here, and a window
@@ -341,12 +352,18 @@ fn move_tab(landing: Landing, from: WindowId, to: WindowId, cx: &mut App) {
     let (Some(source), Some(target)) = (find_window(from, cx), find_window(to, cx)) else {
         return;
     };
+    // A window shows one machine's tabs (`ms-window-machine`): a tab
+    // dropped on a window on another machine stays where it was.
+    let machine = crate::project_tabs::machine_of(&project);
+    if machine.is_some_and(|m| target.read(cx).is_ok_and(|w| w.machine() != &m)) {
+        return;
+    }
     let host = source
         .update(cx, |w, _, cx| {
             if w.shows(&project) {
                 w.remember_view_state(cx);
             }
-            w.host_of_tab(&project)
+            w.host_of_tab(&project, cx)
         })
         .ok()
         .flatten();
@@ -389,14 +406,19 @@ fn tear_off(t: TearOff, cx: &mut App) {
         if w.shows(&t.project) {
             w.remember_view_state(cx);
         }
+        // On the tab's machine (`ms-machine-scope`): its project's, and for
+        // a tab of no machine (a shell's), the window's.
+        let key = tab_key(&t.project);
+        let machine = crate::project_tabs::machine_of(&t.project).unwrap_or_else(|| w.machine().clone());
         let state = WindowState {
             sidebar_width: w.window_state.sidebar_width,
             sidebar_collapsed: w.window_state.sidebar_collapsed,
             task_pane_width: w.window_state.task_pane_width,
-            tabs: vec![tab_key(&t.project)],
+            tabs: vec![key],
+            machine: machine.host().map(str::to_string),
             ..WindowState::default()
         };
-        let host = w.host_of_tab(&t.project);
+        let host = w.host_of_tab(&t.project, cx);
         (state, window.window_bounds().get_bounds().size, window_display(window, cx), host)
     }) else {
         return;
@@ -466,12 +488,17 @@ pub(super) fn move_tab_to(project: String, from: WindowId, to: Option<WindowId>,
     let (Some(source), Some(target)) = (find_window(from, cx), find_window(to, cx)) else {
         return;
     };
+    // Only into a window on the tab's machine (`ms-window-machine`).
+    let machine = crate::project_tabs::machine_of(&project);
+    if machine.is_some_and(|m| target.read(cx).is_ok_and(|w| w.machine() != &m)) {
+        return;
+    }
     let host = source
         .update(cx, |w, _, cx| {
             if w.shows(&project) {
                 w.remember_view_state(cx);
             }
-            w.host_of_tab(&project)
+            w.host_of_tab(&project, cx)
         })
         .ok()
         .flatten();

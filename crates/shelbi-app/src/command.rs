@@ -36,6 +36,9 @@ const OPEN_SHELL_WORKSPACE: &str = "action:open-shell-workspace:";
 /// session's workspace follows it.
 const SWITCH_SESSION: &str = "action:switch-session:";
 
+/// The id of Switch Machine…, which opens the machine switcher.
+pub const SWITCH_MACHINE: &str = "action:switch-machine";
+
 /// What a command does, with its typed arguments inline. The project a
 /// command acts on is contextual (the client's current project) and is
 /// supplied to [`Command::effect`] rather than stored per command, except
@@ -82,6 +85,12 @@ pub enum CommandKind {
     /// tab). Offered only by a client that has windows to open
     /// ([`CommandModel::multi_window`]), with or without a project.
     NewWindow,
+    /// Open the window's machine switcher, the menu of machines at the tab
+    /// bar's left (the desktop's View ▸ Switch Machine…, ⇧⌘M). Offered only
+    /// while the client switches a window between machines
+    /// ([`CommandModel::switch_machine`]): the TUI is one machine per
+    /// terminal, so it never lists it.
+    SwitchMachine,
     /// Open this remote window's project in its terminal view: the far
     /// machine's TUI over `ssh -t`, the window a host on another version
     /// opens. Offered only in a native remote window
@@ -274,6 +283,7 @@ impl CommandKind {
             CommandKind::ConnectRemote => Effect::ConnectRemote,
             CommandKind::ShowLaunchScreen => Effect::ShowLaunchScreen,
             CommandKind::NewWindow => Effect::NewWindow { project: p() },
+            CommandKind::SwitchMachine => Effect::SwitchMachine,
             CommandKind::OpenTerminalView => Effect::OpenTerminalView { project: p() },
             CommandKind::OpenShell { place } => Effect::OpenShell {
                 project: p(),
@@ -510,6 +520,10 @@ pub struct CommandModel {
     /// `None` for the New tab, the chooser or a machine screen, and until a
     /// client has split panes.
     pub panes: Option<crate::panes::PaneModel>,
+    /// Whether this client's window can switch machines now: the desktop's
+    /// machine switcher shows (a remote is held, or a window is on one).
+    /// Gates "Switch Machine…"; the TUI never sets it.
+    pub switch_machine: bool,
 }
 
 /// The worker session a Switch Provider command is for.
@@ -932,6 +946,22 @@ impl CommandRegistry {
             });
         }
 
+        // The machine switcher (hidden until query), only while the client
+        // shows one. No project needed: a window on a machine still
+        // connecting has none.
+        if model.switch_machine {
+            out.push(Command {
+                id: SWITCH_MACHINE.to_string(),
+                title: "Switch Machine\u{2026}".to_string(),
+                kind: CommandKind::SwitchMachine,
+                entry_kind: EntryKind::Action,
+                decoration: None,
+                subtitle: Some("Move this window to another machine".to_string()),
+                shortcut: None,
+                hidden_until_query: true,
+            });
+        }
+
         // A login shell in a tab of its own (hidden until query), only for a
         // client with shell tabs. The shell runs on this machine, so the
         // project's root and a workspace's worktree are offered only when
@@ -1199,6 +1229,7 @@ impl CommandKind {
             "action:connect-remote" => Some(CommandKind::ConnectRemote),
             "action:launch-screen" => Some(CommandKind::ShowLaunchScreen),
             "action:new-window" => Some(CommandKind::NewWindow),
+            SWITCH_MACHINE => Some(CommandKind::SwitchMachine),
             "action:open-terminal-view" => Some(CommandKind::OpenTerminalView),
             "action:open-shell" => Some(CommandKind::OpenShell {
                 place: ShellPlace::Home,
@@ -1313,6 +1344,7 @@ mod tests {
             shell_workspace: Some("alpha-1".into()),
             switch_session: None,
             panes: None,
+            switch_machine: false,
         }
     }
 
@@ -1419,6 +1451,27 @@ mod tests {
         // The TUI is one terminal: it has no window to open.
         m.multi_window = false;
         assert!(reg.resolve("action:new-window", &m).is_none());
+    }
+
+    #[test]
+    fn switch_machine_is_offered_only_while_machines_are_switchable() {
+        let reg = CommandRegistry::new();
+        let mut m = model();
+        assert!(reg.resolve(SWITCH_MACHINE, &m).is_none(), "off by default (the TUI)");
+        m.switch_machine = true;
+        let cmd = reg.resolve(SWITCH_MACHINE, &m).expect("offered");
+        assert_eq!(cmd.kind(), &CommandKind::SwitchMachine);
+        assert_eq!(cmd.title(), "Switch Machine\u{2026}");
+        assert!(cmd.hidden_until_query());
+        assert_eq!(cmd.effect("alpha"), Effect::SwitchMachine);
+        assert_eq!(CommandKind::from_id(SWITCH_MACHINE), Some(CommandKind::SwitchMachine));
+        // No project needed: a window on a machine still connecting has none.
+        m.project = None;
+        assert!(reg.resolve(SWITCH_MACHINE, &m).is_some());
+        // A window on a remote keeps it: it is the way home.
+        m.remote_host = Some("jlong@devbox".into());
+        let cmd = reg.resolve(SWITCH_MACHINE, &m).unwrap();
+        assert_eq!(m.unavailable(cmd.kind()), None);
     }
 
     #[test]

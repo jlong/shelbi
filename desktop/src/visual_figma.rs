@@ -118,7 +118,10 @@
 //! `SHELBI_VISUAL_ONLY=panels` renders just the Review and Workspace
 //! screens and those states; `=settings` just Settings, its state and the
 //! components; `=issues` just the board, its states and the task pane;
-//! `=sidebar` just the sidebar's and the tab bar's states. `jobs` and
+//! `=sidebar` just the sidebar's and the tab bar's states, the machine
+//! switcher's among them (`state-switcher-rest`, `-open`, `-open-red`,
+//! `-dot-<green|yellow|red>`, against 2952:13153, 2952:33504 and
+//! 2952:26308). `jobs` and
 //! `jobs-empty` are the Jobs screen with four running and four finished jobs
 //! (two today, two the day before),
 //! and with none, and `jobs-sheet` the running bundle job's sheet floating
@@ -1677,6 +1680,7 @@ fn review_info() -> ReviewInfo {
         editor_name: "Vi".into(),
         apps: Default::default(),
         review_url: Some("http://localhost:4101".into()),
+        review_path: None,
         has_health_check: true,
         remote_machine: None,
         // State=Review's PR row: `PR #1234` and a green dot.
@@ -1702,6 +1706,7 @@ fn review_row(id: &str, title: &str, branch: &str, state: ReviewState) -> Review
         // The mockups number every review #401.
         number: Some(401),
         pr: None,
+        review_path: None,
     }
 }
 
@@ -4503,6 +4508,15 @@ impl Run {
                 project("32pixels", "32pixels"),
             ],
             remotes: vec![remote("Shelbi", "shelbi"), remote("ContextStore", "ContextStore")],
+            // The machine rows (`ms-new-tab-machines`): none held here, so
+            // each is hollow with Connect.
+            machines: [("devbox", 0), ("build-server", 1), ("win1", 3)]
+                .into_iter()
+                .map(|(host, days)| shelbi_app::launch::RecentMachine {
+                    host: host.into(),
+                    last_connected: chrono::Utc::now() - chrono::Duration::days(days) - chrono::Duration::hours(2),
+                })
+                .collect(),
         };
         let fake = FakeRemote::new()
             .with_host("build-server", "jlong", &[("Shelbi", "~/Workspaces/shelbi"), ("ContextStore", "~/Workspaces/ContextStore")])
@@ -4529,6 +4543,8 @@ impl Run {
                 open: Rc::new(|_, _| {}),
                 add: Rc::new(|_| {}),
                 remote: Rc::new(|_, _| {}),
+                far: Rc::new(|_, _| {}),
+                machine: Rc::new(|_, _| {}),
             };
             let handle = self
                 .cx
@@ -6238,6 +6254,102 @@ impl Run {
     /// (`state-sidebar-<name>-<theme>.png`; no reference, checked by eye):
     /// the review sections collapsed, every section collapsed, Zen off, and
     /// the sidebar hidden.
+    /// The machine switcher in the real shell (`ms-switcher-ui`), against
+    /// 2952:33504 and 2952:26308: at rest on This Mac (`mac1`, as the
+    /// mockups name it) with mac2 and devbox held
+    /// (`state-switcher-rest`), its menu open (`state-switcher-open`; devbox
+    /// red in `state-switcher-open-red`, as the component sheet has it; win1
+    /// a recent, hollow), and the window on devbox for each dot the button
+    /// shows (`state-switcher-dot-<green|yellow|red>`); the palette's machine
+    /// rows (`state-switcher-palette`, `-palette-disconnect`). Nothing reaches a
+    /// host: the registry holds each machine as staged. The registry is let
+    /// go after, so the frames that follow have no switcher.
+    fn switcher_states(&mut self, orch: &View) {
+        use crate::views::sidebar::SidebarHost;
+        use shelbi_app::launch::machines::{Dot, MachineId};
+        use shelbi_app::launch::RecentRemotes;
+        let _ = crate::app::THIS_MAC.set("mac1".into());
+        let file = std::env::temp_dir().join(format!("shelbi-visual-switcher-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let store = RecentRemotes::at(&file);
+        for (ix, host) in ["win1", "devbox", "mac2"].into_iter().enumerate() {
+            let at = chrono::Utc::now() - chrono::Duration::minutes(10 - ix as i64);
+            let _ = store.remember_machine(host, at);
+        }
+        let services = self.cx.update(|cx| crate::platform::launch::services(cx));
+        self.cx.update(|cx| {
+            cx.set_global(crate::platform::launch::LaunchServices {
+                remote: services.remote.clone(),
+                recents: RecentRemotes::at(&file),
+            })
+        });
+        let stage = |this: &mut Self, devbox: Dot| {
+            this.cx.update(|cx| {
+                let registry = crate::machine_registry::registry(cx);
+                registry.update(cx, |r, cx| {
+                    r.stage("mac2", Dot::Green, cx);
+                    r.stage("devbox", devbox, cx);
+                })
+            });
+        };
+
+        stage(self, Dot::Green);
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        handle.update(&mut self.cx, |w, _, cx| w.offscreen_sync_tabs(cx)).unwrap();
+        self.save(handle, "state-switcher-rest");
+
+        for (name, devbox) in [("open", Dot::Green), ("open-red", Dot::Red)] {
+            stage(self, devbox);
+            let handle = self.open();
+            self.click(handle, orch.clone());
+            handle
+                .update(&mut self.cx, |w, window, cx| {
+                    w.offscreen_sync_tabs(cx);
+                    w.sidebar_event(crate::views::sidebar::SidebarEvent::ToggleMachineMenu, window, cx);
+                })
+                .unwrap();
+            self.save(handle, &format!("state-switcher-{name}"));
+        }
+
+        // The palette's machine rows (`ms-command`): `switch` finds Switch
+        // Machine… and Switch to each other machine, each with its dot (win1
+        // a recent, hollow); `disc` the Disconnect rows of the held ones.
+        for (keys, name) in [("s w i t c h", "palette"), ("d i s c", "palette-disconnect")] {
+            stage(self, Dot::Red);
+            let handle = self.open();
+            self.click(handle, orch.clone());
+            handle.update(&mut self.cx, |w, _, cx| w.offscreen_sync_tabs(cx)).unwrap();
+            // A frame notes the switcher shows, so the palette lists them.
+            self.settle(handle);
+            handle.update(&mut self.cx, |w, window, cx| w.offscreen_open_overlay(None, window, cx)).unwrap();
+            self.settle(handle);
+            self.cx.simulate_keystrokes(handle.into(), keys);
+            self.save(handle, &format!("state-switcher-{name}"));
+        }
+
+        for (name, dot) in [("green", Dot::Green), ("yellow", Dot::Yellow), ("red", Dot::Red)] {
+            stage(self, dot);
+            let handle = self.open();
+            handle
+                .update(&mut self.cx, |w, window, cx| {
+                    w.switch_machine(MachineId::Host("devbox".into()), window, cx);
+                })
+                .unwrap();
+            self.save(handle, &format!("state-switcher-dot-{name}"));
+        }
+
+        self.cx.update(|cx| {
+            let registry = crate::machine_registry::registry(cx);
+            registry.update(cx, |r, cx| {
+                r.stage("mac2", Dot::Hollow, cx);
+                r.stage("devbox", Dot::Hollow, cx);
+            });
+            cx.set_global(services);
+        });
+        let _ = std::fs::remove_file(&file);
+    }
+
     fn sidebar_states(&mut self, orch: &View) {
         use crate::views::sidebar::Section;
 
@@ -6357,6 +6469,7 @@ impl Run {
             })
             .unwrap();
         self.save(handle, "state-tabbar-closing");
+        self.switcher_states(orch);
         self.cx.update(crate::theme::motion::sync_reduce_motion);
         if let Some(catalog) = &catalog {
             catalog.set_working(&[]);

@@ -366,6 +366,7 @@ fn split_reviews(project_name: &str, mut queue: Vec<IssueFile>) -> Vec<ReviewRow
                     state: ReviewState::Pending,
                     number: None,
                     pr: shelbi_app::board::task_pr(&tf.task),
+                    review_path: tf.task.review_path(),
                 })
                 .collect();
         }
@@ -392,6 +393,7 @@ fn split_reviews(project_name: &str, mut queue: Vec<IssueFile>) -> Vec<ReviewRow
             state,
             number: None,
             pr: shelbi_app::board::task_pr(task),
+            review_path: task.review_path(),
         }
     };
 

@@ -260,6 +260,11 @@ pub struct AddArgs {
     /// even when its workflow keeps issues local. Ignored with no tracker.
     #[arg(long, conflicts_with = "local")]
     pub tracked: bool,
+    /// The page the review browser opens on, a path on the review server
+    /// (`/about`, `/settings?tab=billing`, `/docs#install`). Joined onto the
+    /// server's URL; a URL with a scheme or host is refused.
+    #[arg(long = "review-path", value_name = "PATH")]
+    pub review_path: Option<String>,
 }
 
 #[derive(Debug, ClapArgs)]
@@ -339,6 +344,12 @@ pub struct EditArgs {
     /// Clear a workflow param. Repeatable.
     #[arg(long = "no-param", value_name = "KEY")]
     pub no_param: Vec<String>,
+    /// Set the page the review browser opens on, a path on the review server
+    /// (`/about`, `/settings?tab=billing`, `/docs#install`); `''` clears it.
+    /// Joined onto the server's URL; a URL with a scheme or host is refused,
+    /// and a missing leading `/` is added.
+    #[arg(long = "review-path", value_name = "PATH")]
+    pub review_path: Option<String>,
     /// Literal in-place substitution in the body: replace every occurrence of
     /// OLD with NEW. Repeatable; multiple `--sub`/`--sub-regex` apply in
     /// command-line order, each on the previous result. Two values (not
@@ -622,6 +633,7 @@ fn add(project: &str, args: AddArgs) -> Result<()> {
             _ => None,
         },
         reason: None,
+        review_path: args.review_path,
     };
     mutate_client::run_mutation(project, "", MutationKind::Add(Box::new(spec)))
 }
@@ -1011,6 +1023,17 @@ fn show(project: &str, id: &str) -> Result<()> {
         );
     }
 
+    // Footer: the review entry point, with the URL the review browser opens
+    // when the issue's workflow declares a review server.
+    if let Some(line) = review_path_line(&tf.task, || {
+        shelbi_orchestrator::review_session::review_url(project, id)
+    }) {
+        if !text.ends_with('\n') {
+            println!();
+        }
+        println!("→ {line}");
+    }
+
     // Footer: resolved depends_on. Done lazily after the frontmatter dump so
     // scripts grepping for frontmatter still get clean output above the line.
     if !tf.task.depends_on.is_empty() {
@@ -1042,6 +1065,22 @@ fn show(project: &str, id: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `issue show`'s review-path footer: the path and the URL it opens
+/// (`review path: /about (opens http://localhost:4101/about)`), or why a stored
+/// value is ignored. `None` when the issue has no review path. `review_url` is
+/// only asked when the path is usable.
+fn review_path_line(issue: &Issue, review_url: impl FnOnce() -> Option<String>) -> Option<String> {
+    let raw = issue.review_path_raw()?;
+    if let Some(problem) = issue.review_path_problem() {
+        return Some(format!("review path: {raw} (ignored: {problem})"));
+    }
+    let path = issue.review_path()?;
+    Some(match review_url() {
+        Some(url) => format!("review path: {path} (opens {url})"),
+        None => format!("review path: {path}"),
+    })
 }
 
 fn depends(project: &str, args: DependsArgs) -> Result<()> {
@@ -1552,6 +1591,7 @@ fn edit_has_non_body_flags(args: &EditArgs) -> bool {
         || args.no_prefers_machine
         || !args.param.is_empty()
         || !args.no_param.is_empty()
+        || args.review_path.is_some()
         || !args.sub.is_empty()
         || !args.sub_regex.is_empty()
 }
@@ -1705,7 +1745,17 @@ fn edit(project: &str, args: EditArgs) -> Result<()> {
     if args.prefers_machine.is_some() && args.no_prefers_machine {
         bail!("--prefers-machine and --no-prefers-machine are mutually exclusive");
     }
-    let frontmatter = super::issue_editor::param_changes(&args.param, &args.no_param)?;
+    let mut frontmatter = super::issue_editor::param_changes(&args.param, &args.no_param)?;
+    if let Some(raw) = args.review_path.as_deref() {
+        let key = shelbi_core::ISSUE_REVIEW_PATH_KEY;
+        if frontmatter.contains_key(key) {
+            bail!("--review-path and --param/--no-param {key} both set it; pass one");
+        }
+        // Checked here for a quick, local error; the daemon checks again.
+        let path = shelbi_core::normalize_review_path(raw)
+            .map_err(|e| anyhow!("invalid --review-path `{}`: {e}", raw.trim()))?;
+        frontmatter.insert(key.to_string(), path.map(serde_json::Value::String));
+    }
     // Recover the exact command-line order of `--sub`/`--sub-regex` (clap can't).
     let subs = ordered_substitutions(
         std::env::args_os().map(|s| s.to_string_lossy().into_owned()),
@@ -1843,6 +1893,7 @@ mod tests {
             top: false,
             local: false,
             tracked: false,
+            review_path: None,
         }
     }
 
@@ -2353,6 +2404,7 @@ statuses:
             no_prefers_machine: false,
             param: Vec::new(),
             no_param: Vec::new(),
+            review_path: None,
             sub: Vec::new(),
             sub_regex: Vec::new(),
             allow_no_match: false,
@@ -2392,12 +2444,31 @@ statuses:
     }
 
     #[test]
+    fn show_prints_the_review_path_and_where_it_opens() {
+        let mut issue = task_in(Column::review(), "about-page");
+        assert_eq!(review_path_line(&issue, || panic!("no path, no lookup")), None);
+
+        issue.params.insert(shelbi_core::ISSUE_REVIEW_PATH_KEY.into(), "/about".into());
+        assert_eq!(
+            review_path_line(&issue, || Some("http://localhost:4101/about".into())).as_deref(),
+            Some("review path: /about (opens http://localhost:4101/about)")
+        );
+        assert_eq!(review_path_line(&issue, || None).as_deref(), Some("review path: /about"));
+
+        issue
+            .params
+            .insert(shelbi_core::ISSUE_REVIEW_PATH_KEY.into(), "https://evil.example/".into());
+        let line = review_path_line(&issue, || panic!("a refused path is never opened")).unwrap();
+        assert!(line.starts_with("review path: https://evil.example/ (ignored: "), "{line}");
+    }
+
+    #[test]
     fn edit_stdin_gate_skips_stdin_for_field_flag_edits() {
         // The hang from an agent's shell: `issue edit x --param k=v` with stdin
         // an open pipe blocked in `read_to_string` forever. A field-flag edit
         // has no body to read, so it must never touch stdin.
         type SetFlag = fn(&mut EditArgs);
-        let cases: [(&str, SetFlag); 9] = [
+        let cases: [(&str, SetFlag); 10] = [
             ("--title", |a| a.title = Some("T".into())),
             ("--workflow", |a| a.workflow = Some("w".into())),
             ("--branch", |a| a.branch = Some("b".into())),
@@ -2405,6 +2476,7 @@ statuses:
             ("--no-prefers-machine", |a| a.no_prefers_machine = true),
             ("--param", |a| a.param = vec!["task=x".into()]),
             ("--no-param", |a| a.no_param = vec!["task".into()]),
+            ("--review-path", |a| a.review_path = Some(String::new())),
             ("--sub", |a| a.sub = vec!["a".into(), "b".into()]),
             ("--sub-regex", |a| a.sub_regex = vec!["a".into(), "b".into()]),
         ];

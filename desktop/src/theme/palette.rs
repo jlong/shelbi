@@ -115,6 +115,15 @@ pub mod figma {
     pub const ICON_GREEN: Pair = pair(0x31d924ff, 0x5ac351ff);
     pub const ICON_YELLOW: Pair = pair(0xffdd64ff, 0xffca0dff);
     pub const ICON_PURPLE: Pair = pair(0xe374ffff, 0xb247e7ff);
+    /// `icon/red`: `Pink/400` in Dark, `Pink/500` in Light. A machine that
+    /// can't be reached (the machine switcher's red dot).
+    pub const ICON_RED: Pair = pair(0xff66abff, 0xf21478ff);
+    /// `surface/depth-20`: `Slate/400` at 20% in both modes, the machine
+    /// switcher's pill while it is pressed or its menu is open. The same
+    /// value as `stroke/medium` (`divider_strong`), but a fill: the contrast
+    /// setting strengthens strokes, which would darken the pill under its
+    /// name as the setting rises.
+    pub const SURFACE_DEPTH_20: Pair = pair(0xacb4cf33, 0xacb4cf33);
     /// `button/default/icon`: the Default button's icon, `Slate/400` in
     /// Dark, `Slate/500` in Light, both opaque. Its own token, louder than
     /// `icon/primary` (90%) and `icon/secondary` (60%).
@@ -306,6 +315,9 @@ palette! {
     /// The overlay fill pressed, or a control while its menu is open
     /// (`button/default/background-active`).
     background_active,
+    /// The machine switcher's pill, pressed or while its menu is open
+    /// (`surface/depth-20`).
+    surface_depth_20,
     /// A set filter's chip: the Button's Select style at rest
     /// (`button/select/background`).
     select_fill,
@@ -377,6 +389,9 @@ palette! {
     icon_yellow,
     /// A review status glyph (`icon/purple`).
     icon_purple,
+    /// A machine that can't be reached: the machine switcher's red dot
+    /// (`icon/red`).
+    icon_red,
     /// A running step's spinner, fading out along its tail
     /// (`progress/default`).
     progress,
@@ -570,6 +585,7 @@ impl Palette {
             background,
             background_hover: pick(BACKGROUND_HOVER),
             background_active: pick(BACKGROUND_ACTIVE),
+            surface_depth_20: pick(SURFACE_DEPTH_20),
             select_fill: pick(SELECT_FILL),
             select_fill_hover: pick(SELECT_FILL_HOVER),
             select_fill_active: pick(SELECT_FILL_ACTIVE),
@@ -598,6 +614,7 @@ impl Palette {
             icon_green: pick(ICON_GREEN),
             icon_yellow: pick(ICON_YELLOW),
             icon_purple: pick(ICON_PURPLE),
+            icon_red: pick(ICON_RED),
             progress: pick(PROGRESS),
 
             divider: pick(DIVIDER),
@@ -699,6 +716,7 @@ pub const CONTRAST_EXCEPTIONS: &[(&str, &str)] = &[
     ("dark", "gray on row_selected"),
     ("dark", "magenta on"),
     ("dark", "cyan on"),
+    ("dark", "icon_red on pressed switcher"),
     ("dark", "red on red_tint"),
     ("dark", "text_loud on selection"),
     ("dark", "theme_green on selection"),
@@ -856,6 +874,17 @@ pub(in crate::theme) fn pairing_list(p: &Palette) -> Vec<Pairing> {
     check("table_text on canvas".into(), p.table_text, p.canvas, AA);
     // A copyable command's text on its own fill.
     check("code_fg on code_bg".into(), p.code_fg, p.code_bg, AA);
+    // The machine switcher (`ms-switcher-ui`): its name on the tab bar at
+    // rest and pressed (`surface_depth_20`), and its red dot there and in
+    // its menu (on the canvas). Its green and yellow dots are the app's own
+    // `icon_green` / `icon_yellow`, checked where the rest of the app draws
+    // them; checking them here too would move every Omarchy theme's dots.
+    let bar = flatten(p.background, p.canvas);
+    for (state, fill) in [("rest", bar), ("pressed", flatten(p.surface_depth_20, bar))] {
+        check(format!("foreground on {state} switcher"), p.foreground, fill, AA);
+        check(format!("icon_red on {state} switcher"), p.icon_red, fill, NON_TEXT);
+    }
+    check("icon_red on switcher menu".into(), p.icon_red, p.canvas, NON_TEXT);
     // The Machines states and reachability: drawn on the canvas only.
     for (name, fg) in [("theme_green", p.theme_green), ("theme_cyan", p.theme_cyan)] {
         check(format!("{name} on canvas"), fg, p.canvas, AA);

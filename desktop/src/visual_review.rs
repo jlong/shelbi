@@ -143,6 +143,7 @@ fn info() -> ReviewInfo {
         editor_name: "Vim".into(),
         apps: Default::default(),
         review_url: Some("http://localhost:4101".into()),
+        review_path: Some("/about".into()),
         has_health_check: true,
         remote_machine: None,
         pr: Some(shelbi_core::IssuePr {
@@ -164,6 +165,7 @@ fn row(state: ReviewState) -> ReviewRow {
         state,
         number: None,
         pr: None,
+        review_path: Some("/about".into()),
     }
 }
 

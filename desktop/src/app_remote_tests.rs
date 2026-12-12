@@ -163,10 +163,13 @@ fn the_remote_window_names_its_host_and_switches_among_its_projects(cx: &mut Tes
     assert_eq!(title, format!("{USER}@{HOST} · {PROJECT}"));
     assert!(remote);
     assert_eq!(key, ProjectKey::remote(HOST, PROJECT));
-    // The sidebar names who and where, with the link's dot.
+    // The machine switcher names the machine, its tooltip who and where
+    // (the sidebar's old `user@host` badge is gone: plan open question 10).
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
-    assert!(vcx.debug_bounds("sidebar-remote-host").is_some());
-    assert!(vcx.debug_bounds("sidebar-remote-dot").is_some());
+    assert!(vcx.debug_bounds("machine-switcher").is_some());
+    assert!(vcx.debug_bounds("sidebar-remote-host").is_none());
+    let address = read(cx, handle, |w, cx| w.switcher_props(1.0, None, false, 900.0, cx).address);
+    assert_eq!(address.as_deref(), Some(format!("{USER}@{HOST}").as_str()));
 
     // A local project of the same name is another key: a local open doesn't
     // find this window.
@@ -215,16 +218,22 @@ fn a_clicked_notice_opens_in_its_remote_window_and_keeps_the_project(cx: &mut Te
         "and the item opens there"
     );
 
-    // Another far project no window shows has nowhere to go: nothing moves.
+    // Another far project no window has a tab for: a new window on devbox
+    // takes it (`ms-machine-scope`, plan 6.3), this one doesn't move.
     cx.update(|cx| open_notice_tag(&format!("shelbi/{HOST}:elsewhere/orch"), cx));
     cx.run_until_parked();
     assert_eq!(shows(cx), (PROJECT.to_string(), key.clone(), PROJECT.to_string()));
+    let others: Vec<_> = cx.update(|cx| shelbi_windows(cx)).into_iter().filter(|h| *h != handle).collect();
+    assert_eq!(others.len(), 1, "a window of its own");
+    assert!(read(cx, others[0], |w, _| w.machine == shelbi_app::launch::machines::MachineId::Host(HOST.into())));
+    assert!(read(cx, others[0], |w, _| w.tabs.contains(&format!("{HOST}:elsewhere"))));
 }
 
 #[gpui::test]
-fn a_local_notice_opens_as_a_tab_beside_the_remote_one(cx: &mut TestAppContext) {
-    // A window mixes machines (`mixed-host-tabs`): the frontmost one takes a
-    // local project's notice, as a tab of its own, keeping the far tab.
+fn a_local_notice_brings_a_remote_window_home(cx: &mut TestAppContext) {
+    // A window is on one machine (`ms-window-machine`): the frontmost one
+    // takes a local project's notice by moving to this Mac, its far tab
+    // waiting in its away set, the host still held by the app.
     setup(cx);
     let far = FarHost::new("localnotice");
     let handle = open(cx, &far);
@@ -234,9 +243,18 @@ fn a_local_notice_opens_as_a_tab_beside_the_remote_one(cx: &mut TestAppContext) 
     cx.run_until_parked();
 
     assert_eq!(read(cx, handle, |w, _| w.project_handle.key().clone()), ProjectKey::local("gamma"));
-    assert_eq!(read(cx, handle, |w, _| w.tabs.order().to_vec()), [format!("{HOST}:{PROJECT}"), "gamma".to_string()]);
+    assert!(read(cx, handle, |w, _| w.machine.is_local()));
+    assert!(read(cx, handle, |w, _| w.tabs.contains("gamma") && !w.tabs.contains(&format!("{HOST}:{PROJECT}"))));
+    let far_id = format!("{HOST}:{PROJECT}");
+    let away = read(cx, handle, |w, _| {
+        w.away
+            .get(&shelbi_app::launch::machines::MachineId::Host(HOST.into()))
+            .map(|s| s.tabs.order().to_vec())
+    });
+    assert_eq!(away, Some(vec![far_id]), "the far tab waits");
     assert_eq!(cx.update(|cx| shelbi_windows(cx)).len(), 1, "no other window");
-    assert!(read(cx, handle, |w, _| w.hosts.contains_key(HOST)), "the far tab's host stays open");
+    let held = cx.update(|cx| crate::machine_registry::registry(cx).read(cx).remote(HOST).is_some());
+    assert!(held, "the host stays held");
 }
 
 #[gpui::test]
@@ -457,8 +475,8 @@ fn what_a_remote_window_cant_do_yet_is_refused_with_the_reason(cx: &mut TestAppC
     assert_eq!(cx.update(|cx| shelbi_windows(cx)).len(), 1);
 
     // The palette lists them with the reason; the menus draw them disabled.
-    let entry = read(cx, handle, |w, _| {
-        w.palette_entries()
+    let entry = read(cx, handle, |w, app| {
+        w.palette_entries(app)
             .into_iter()
             .find(|e| e.id == "action:quit-shelbi")
             .unwrap()
@@ -478,8 +496,8 @@ fn open_in_terminal_view_opens_the_far_tui_beside_the_native_window(cx: &mut Tes
     let handle = open(cx, &far);
 
     // The palette lists it in a remote window, as available.
-    let entry = read(cx, handle, |w, _| {
-        w.palette_entries()
+    let entry = read(cx, handle, |w, app| {
+        w.palette_entries(app)
             .into_iter()
             .find(|e| e.id == "action:open-terminal-view")
     });
@@ -491,7 +509,7 @@ fn open_in_terminal_view_opens_the_far_tui_beside_the_native_window(cx: &mut Tes
     let opened = TERMINAL_OPENED.with(|o| o.borrow().clone());
     assert_eq!(opened, vec![far.session()], "the far TUI opens for this window's project");
     // The native window stays, as it was.
-    assert!(read(cx, handle, |w, _| w.remote_changed().is_none() && w.is_remote()));
+    assert!(read(cx, handle, |w, cx| w.remote_changed(cx).is_none() && w.is_remote()));
     assert_eq!(cx.update(|cx| shelbi_windows(cx)).len(), 1);
 }
 
@@ -520,33 +538,43 @@ fn a_host_that_changed_closes_the_panes_and_reopen_decides_again(cx: &mut TestAp
     // stays), and its panes and views close.
     update(cx, handle, |w, _, cx| w.host_changed(HOST, message.clone(), cx));
     draw(cx, handle);
-    let (changed, open) = read(cx, handle, |w, _| {
+    let (changed, open) = read(cx, handle, |w, cx| {
         (
-            w.remote_changed(),
+            w.remote_changed(cx),
             w.chat.is_some() || w.issues.is_some() || w.workspace.is_some() || w.review.is_some(),
         )
     });
     assert_eq!(changed.as_deref(), Some(message.as_str()));
     assert!(!open, "the panes are closed");
+    let screen = read(cx, handle, |w, cx| w.machine_screen(cx)).expect("the machine screen");
+    assert_eq!(screen.kind, boot_view::MachineScreenKind::Changed);
+    assert_eq!(screen.action, Some(boot_view::MachineAction::Reopen));
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
-    assert!(vcx.debug_bounds("remote-reopen").is_some());
+    assert!(vcx.debug_bounds("machine-screen-action").is_some(), "Reopen");
     // `tab-devbox:far`: the tab's selector is its id.
     assert!(vcx.debug_bounds("tab-devbox:far").is_some(), "the tabs stay");
 
     // Reopen decides afresh, in the tab: still another version, it says so
-    // there, with Try Again.
-    update(cx, handle, |w, window, cx| w.reopen_remote(window, cx));
+    // there (the version line and the host's projects, each for the terminal
+    // view), with Try Again.
+    update(cx, handle, |w, window, cx| {
+        w.machine_click(boot_view::MachineClick::Action(boot_view::MachineAction::Reopen), window, cx)
+    });
     draw(cx, handle);
     assert!(read(cx, handle, |w, _| w.on_pending_tab() && w.shows(&format!("{HOST}:{PROJECT}"))));
+    let screen = read(cx, handle, |w, cx| w.machine_screen(cx)).expect("the machine screen");
+    assert_eq!(screen.kind, boot_view::MachineScreenKind::NotNative);
+    assert_eq!(screen.projects.len(), 1, "{screen:?}");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
-    assert!(vcx.debug_bounds("remote-retry").is_some(), "Try Again");
+    assert!(vcx.debug_bounds("machine-screen-action").is_some(), "Try Again");
+    assert!(vcx.debug_bounds("machine-screen-terminal-0").is_some(), "Open in Terminal View");
     assert_eq!(cx.update(|cx| shelbi_windows(cx)).len(), 1, "no window opened");
 
     // The same Shelbi again: Try Again shows the project natively.
     far.remote.set_far_version(HOST, &current, Some(shelbi_app::launch::NativeCapability::current()));
     update(cx, handle, |w, window, cx| w.retry_pending(window, cx));
     let key = ProjectKey::remote(HOST, PROJECT);
-    assert!(read(cx, handle, |w, _| w.shows_key(&key) && w.is_remote() && w.remote_changed().is_none()));
+    assert!(read(cx, handle, |w, cx| w.shows_key(&key) && w.is_remote() && w.remote_changed(cx).is_none()));
 }
 
 #[gpui::test]
@@ -579,30 +607,40 @@ fn a_refused_sign_in_stops_asking_and_the_bar_signs_in_again(cx: &mut TestAppCon
     assert_eq!(answered.err(), Some(refused.clone()));
     assert_eq!(asks.load(Ordering::SeqCst), 0, "the held answer runs no check, so no dialog");
 
-    // The window shows it with Sign In, in plain words.
-    update(cx, handle, |w, _, cx| {
-        w.set_remote_bar(Some(RemoteBar::of(&refused)));
-        cx.notify();
-    });
+    // The window shows it with Sign In, in plain words, in place of the
+    // project (its machine screen).
+    update(cx, handle, |w, _, cx| w.set_machine_error(refused.clone(), cx));
     draw(cx, handle);
-    let bar = read(cx, handle, |w, _| w.remote_bar()).expect("the bar");
-    assert_eq!(bar.label(), shelbi_app::launch::remote::SIGN_IN_LABEL);
-    assert!(bar.line().contains(&format!("ssh-copy-id {HOST}")), "{}", bar.line());
+    let screen = read(cx, handle, |w, cx| w.machine_screen(cx)).expect("the machine screen");
+    assert_eq!(screen.kind, boot_view::MachineScreenKind::SignIn);
+    assert_eq!(screen.action, Some(boot_view::MachineAction::SignIn));
+    assert_eq!(screen.action.unwrap().label(), shelbi_app::launch::remote::SIGN_IN_LABEL);
+    assert!(screen.body.iter().any(|l| l.contains(&format!("ssh-copy-id {HOST}"))), "{:?}", screen.body);
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
-    assert!(vcx.debug_bounds("remote-sign-in").is_some());
-    assert!(vcx.debug_bounds("remote-stopped").is_none());
+    assert!(vcx.debug_bounds("machine-screen-action").is_some());
+    assert!(vcx.debug_bounds("machine-screen-local").is_some());
 
-    // Sign In: the link comes up, and the bar goes.
-    update(cx, handle, |w, _, cx| w.remote_bar_action(cx));
-    settle(cx, "the bar to clear", |cx| read(cx, handle, |w, _| w.remote_bar().is_none()));
+    // Sign In: the link comes up, and the screen goes.
+    update(cx, handle, |w, window, cx| {
+        w.machine_click(boot_view::MachineClick::Action(boot_view::MachineAction::SignIn), window, cx)
+    });
+    settle(cx, "the screen to clear", |cx| read(cx, handle, |w, cx| w.machine_screen(cx).is_none()));
 }
 
 #[test]
-fn a_stopped_far_daemon_keeps_its_start_bar() {
-    let bar = RemoteBar::of(&RemoteError::DaemonStopped { host: "devbox".into() });
-    assert_eq!(bar.id(), "remote-stopped");
-    assert_eq!(bar.label(), shelbi_app::launch::remote::START_DAEMON_LABEL);
-    assert_eq!(bar.line().as_ref(), "Shelbi isn't running on devbox.");
+fn a_stopped_far_daemon_offers_start_shelbi() {
+    use shelbi_app::launch::machines::{MachineError, MachineStatus};
+    let stopped = RemoteError::DaemonStopped { host: "devbox".into() };
+    let status = MachineStatus::Error(MachineError::DaemonStopped);
+    let screen = boot_view::MachineScreen::of(&boot_view::MachineFacts {
+        host: "devbox",
+        status: Some(&status),
+        cause: Some(&stopped),
+        ..Default::default()
+    });
+    assert_eq!(screen.kind, boot_view::MachineScreenKind::Stopped);
+    assert_eq!(screen.title, "Shelbi isn’t running on devbox");
+    assert_eq!(screen.action.map(|a| a.label()), Some(shelbi_app::launch::remote::START_DAEMON_LABEL));
     // An unreachable host, or a refusal nobody was asked for, just keeps trying.
     assert!(RemoteWindow::refusal(RemoteError::Unreachable { host: "devbox".into(), reason: "x".into() }).is_none());
     let unasked = RemoteError::AuthFailed { host: "devbox".into(), reason: "x".into(), asked: false };

@@ -122,6 +122,8 @@ fn fixture() -> CommandModel {
             agent: "developer".into(),
         }),
         panes: None,
+        // The desktop's machine switcher shows (a remote is held).
+        switch_machine: true,
     }
 }
 
@@ -285,6 +287,8 @@ impl Executor for Scenario {
             | Effect::CloseOtherProjects { .. }
             | Effect::QuitShelbi
             | Effect::NewWindow { .. }
+            // The machine switcher, over the tab bar's left.
+            | Effect::SwitchMachine
             // The terminal window over `ssh -t`, beside this one.
             | Effect::OpenTerminalView { .. }
             // A shell tab beside this project's.
@@ -326,6 +330,7 @@ fn scenario_for(kind: &CommandKind) -> &'static str {
         CommandKind::SwitchProject { .. } => "switch_project_moves_the_client_or_opens_the_switcher",
         CommandKind::AddProject => "add_project_collects_the_form_then_mutates",
         CommandKind::NewWindow => "new_window_reaches_the_host_on_a_multi_window_client",
+        CommandKind::SwitchMachine => "switch_machine_opens_the_switcher_only_on_the_desktop",
         CommandKind::OpenTerminalView => "open_in_terminal_view_reaches_the_host_only_in_a_remote_window",
         CommandKind::OpenShell { .. } => "open_shell_reaches_the_host_with_its_place",
         CommandKind::ConnectRemote | CommandKind::ShowLaunchScreen => {
@@ -396,6 +401,7 @@ fn every_command_kind_has_a_scenario() {
             "action:connect-remote",
             "action:launch-screen",
             "action:new-window",
+            "action:switch-machine",
             "action:open-shell",
             "action:open-shell-project",
             "action:open-shell-workspace:alpha-1",
@@ -459,6 +465,7 @@ fn review_info() -> ReviewInfo {
         editor_name: "Vim".into(),
         apps: Default::default(),
         review_url: None,
+        review_path: None,
         has_health_check: false,
         remote_machine: None,
         pr: None,
@@ -987,6 +994,43 @@ fn new_window_reaches_the_host_on_a_multi_window_client() {
     let mut m = fixture();
     m.multi_window = false;
     assert!(CommandRegistry::new().resolve("action:new-window", &m).is_none());
+}
+
+#[test]
+fn switch_machine_opens_the_switcher_only_on_the_desktop() {
+    // Switch Machine… opens the window's machine switcher: the host's own
+    // menu over its tab bar. Nothing reaches a daemon and this client's
+    // project, view and overlays stay.
+    let mut s = Scenario::new();
+    s.client.set_view(View::Issues);
+    assert_eq!(s.invoke("action:switch-machine"), Effect::SwitchMachine);
+    assert_eq!(s.last(), &Performed::Host(Effect::SwitchMachine));
+    assert_eq!(s.client.project(), Some(PROJECT));
+    assert_eq!(s.client.view(), &View::Issues);
+    assert_eq!(s.client.overlay(), None);
+    let reg = CommandRegistry::new();
+    // A window with no project yet (a machine still connecting) has it.
+    let mut m = fixture();
+    m.project = None;
+    assert!(reg.resolve("action:switch-machine", &m).is_some());
+    // A window on a remote runs it: it is the way back to this machine.
+    m.remote_host = Some("jlong@devbox".into());
+    let command = reg.resolve("action:switch-machine", &m).unwrap();
+    assert_eq!(m.unavailable(command.kind()), None);
+    // The desktop lists it only while its switcher shows, and the TUI (one
+    // machine per terminal) never sets the field, so never lists it.
+    let mut m = fixture();
+    m.switch_machine = false;
+    assert!(reg.resolve("action:switch-machine", &m).is_none());
+    let tui = shelbi_app::command_model::command_model_from(
+        PROJECT,
+        &shelbi_app::view::SidebarModel::skeleton(PROJECT),
+        false,
+        Vec::new(),
+        Vec::new(),
+    );
+    assert!(!tui.switch_machine);
+    assert!(reg.resolve("action:switch-machine", &tui).is_none());
 }
 
 #[test]

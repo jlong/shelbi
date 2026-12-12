@@ -18,13 +18,15 @@
 //! window ([`ProjectTabs::insert_at`] there); the order is saved the same
 //! way, so ⌘1 to ⌘9 and the next launch follow it.
 //!
-//! A window mixes projects from this machine and from other machines it has
-//! a remote session with (`mixed-host-tabs`). A tab is named by its project's
-//! [`ProjectKey`] as a string ([`tab_id`]): the bare name for a project here
-//! (`web`), `host:name` for one on another machine (`devbox:web`), so a local
-//! `api` and `devbox:api` are two tabs. A project id is lowercase
-//! `[a-z0-9_-]`, never a `:`, so [`tab_key`] reads either back exactly. The
-//! open set is this machine's: it never drops another machine's tab.
+//! A tab set is one machine's (`ms-window-machine`): a window is on one
+//! machine at a time and keeps a set per machine (`crate::machine_tabs`). A
+//! tab is named by its project's [`ProjectKey`] as a string ([`tab_id`]): the
+//! bare name for a project here (`web`), `host:name` for one on another
+//! machine (`devbox:web`), so a local `api` and `devbox:api` are two tabs. A
+//! project id is lowercase `[a-z0-9_-]`, never a `:`, so [`tab_key`] reads
+//! either back exactly. A set refuses a project tab of another machine
+//! ([`ProjectTabs::belongs`]), so no window ever shows two machines' tabs.
+//! The open set is this machine's: only this Mac's set follows it.
 //!
 //! A window may also hold one New tab ([`NEW_TAB`], `new-tab-launch`): the
 //! `+` becomes it (`new-tab-plus-morph`), and it shows the launch screen
@@ -42,6 +44,7 @@
 //! strip like a project's tab. It lives in its window, so it is never dropped
 //! into another ([`ProjectTabs::insert_at`]).
 
+use shelbi_app::launch::machines::MachineId;
 use shelbi_app::source::ProjectKey;
 
 /// The New tab's id among the projects': a `/` never appears in a project
@@ -84,25 +87,79 @@ pub fn tab_key(id: &str) -> ProjectKey {
 }
 
 /// Whether tab `id` is a project on another machine.
+#[cfg(test)]
 pub fn is_remote_id(id: &str) -> bool {
     !tab_key(id).is_local()
 }
 
-/// The tabs, in order, by tab id ([`tab_id`]: a project here, or on another
-/// machine).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// The machine project tab `id` is on (`None` for the New tab or a shell's,
+/// which belong to whichever set holds them).
+pub fn machine_of(id: &str) -> Option<MachineId> {
+    is_project_tab(id).then(|| MachineId::from_host(tab_key(id).host()))
+}
+
+/// One machine's tabs, in order, by tab id ([`tab_id`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectTabs {
+    /// The machine the set is on: its every project tab is this machine's.
+    machine: MachineId,
     order: Vec<String>,
 }
 
+impl Default for ProjectTabs {
+    /// This Mac's set, empty.
+    fn default() -> Self {
+        ProjectTabs::empty_on(MachineId::Local)
+    }
+}
+
 impl ProjectTabs {
-    /// Tabs in a saved `order` (duplicates and empty names dropped).
+    /// This Mac's tabs in a saved `order` (duplicates, empty names and other
+    /// machines' projects dropped).
+    #[cfg(test)]
     pub fn new(order: impl IntoIterator<Item = String>) -> ProjectTabs {
-        let mut tabs = ProjectTabs::default();
+        ProjectTabs::on(MachineId::Local, order)
+    }
+
+    /// `machine`'s tabs in a saved `order` (duplicates, empty names and other
+    /// machines' projects dropped).
+    pub fn on(machine: MachineId, order: impl IntoIterator<Item = String>) -> ProjectTabs {
+        let mut tabs = ProjectTabs::empty_on(machine);
         for name in order {
             tabs.insert(&name);
         }
         tabs
+    }
+
+    /// `machine`'s set, with no tab.
+    pub fn empty_on(machine: MachineId) -> ProjectTabs {
+        ProjectTabs {
+            machine,
+            order: Vec::new(),
+        }
+    }
+
+    /// The machine the set is on.
+    pub fn machine(&self) -> &MachineId {
+        &self.machine
+    }
+
+    /// Whether tab `id` may be in this set: the New tab and a shell's always
+    /// (they belong to the set they were opened in), a project's only when
+    /// it is on the set's machine.
+    pub fn belongs(&self, id: &str) -> bool {
+        machine_of(id).is_none_or(|m| m == self.machine)
+    }
+
+    /// Whether every project tab is on the set's machine (the invariant
+    /// [`Self::insert`] and its kin keep).
+    pub fn is_one_machine(&self) -> bool {
+        self.order.iter().all(|id| self.belongs(id))
+    }
+
+    /// Whether the set has no tab at all.
+    pub fn is_empty(&self) -> bool {
+        self.order.is_empty()
     }
 
     /// The tabs' projects, in order.
@@ -140,9 +197,10 @@ impl ProjectTabs {
         self.order.iter().filter(|p| is_project_tab(p)).map(|p| tab_key(p)).collect()
     }
 
-    /// Tabs for saved `keys`, in order.
-    pub fn from_keys<'a>(keys: impl IntoIterator<Item = &'a ProjectKey>) -> ProjectTabs {
-        ProjectTabs::new(keys.into_iter().map(tab_id))
+    /// `machine`'s tabs for saved `keys`, in order (another machine's
+    /// dropped).
+    pub fn from_keys<'a>(machine: MachineId, keys: impl IntoIterator<Item = &'a ProjectKey>) -> ProjectTabs {
+        ProjectTabs::on(machine, keys.into_iter().map(tab_id))
     }
 
     /// Whether any tab is a project on `host`.
@@ -155,9 +213,10 @@ impl ProjectTabs {
     }
 
     /// Give `project` a tab, at the end (before the New tab, which stays
-    /// last), unless it has one. Whether the tabs changed.
+    /// last), unless it has one or is another machine's. Whether the tabs
+    /// changed.
     pub fn insert(&mut self, project: &str) -> bool {
-        if project.is_empty() || self.contains(project) {
+        if project.is_empty() || self.contains(project) || !self.belongs(project) {
             return false;
         }
         if project == NEW_TAB {
@@ -170,10 +229,10 @@ impl ProjectTabs {
 
     /// Give `project` a tab at `index` (past the end means last, before the
     /// New tab), unless it has one: a tab dropped in from another window
-    /// (never the New tab or a shell's, which stay in theirs). Whether the
-    /// tabs changed.
+    /// (never the New tab or a shell's, which stay in theirs, nor another
+    /// machine's project). Whether the tabs changed.
     pub fn insert_at(&mut self, project: &str, index: usize) -> bool {
-        if project.is_empty() || !is_project_tab(project) || self.contains(project) {
+        if project.is_empty() || !is_project_tab(project) || self.contains(project) || !self.belongs(project) {
             return false;
         }
         self.order.insert(index.min(self.strip_len()), project.to_string());
@@ -189,9 +248,12 @@ impl ProjectTabs {
 
     /// `old`'s tab becomes `new`'s, in its place: the New tab a project was
     /// opened from (so the project's tab is the last, and the `+` comes back
-    /// after it). When `new` has a tab already, `old`'s just goes. Whether
-    /// the tabs changed.
+    /// after it). When `new` has a tab already, `old`'s just goes. Another
+    /// machine's `new` changes nothing. Whether the tabs changed.
     pub fn replace(&mut self, old: &str, new: &str) -> bool {
+        if !self.belongs(new) {
+            return false;
+        }
         let Some(at) = self.order.iter().position(|p| p == old) else {
             return self.insert(new);
         };
@@ -248,9 +310,8 @@ impl ProjectTabs {
     /// own window, or moved to another, stays where it went), and
     /// `current` (the window's own project, `None` on the chooser) keeps or
     /// gets one either way. The New tab and a shell's are no projects: they
-    /// stay. `open` is
-    /// this machine's open set, so another machine's tab stays too (its
-    /// host's listing doesn't say what is open there). With `open` unknown
+    /// stay. `open` is this Mac's open set: another machine's set doesn't
+    /// follow it (only `current` is added there). With `open` unknown
     /// (`None`: a catalog not yet read) nothing goes, and only `current` is
     /// added. Whether the tabs changed. (The window holds tabs too:
     /// [`Self::reconcile_holding`].)
@@ -270,11 +331,10 @@ impl ProjectTabs {
         elsewhere: &[String],
     ) -> bool {
         let before = self.order.clone();
-        if let Some(open) = open {
+        if let Some(open) = open.filter(|_| self.machine.is_local()) {
             self.order.retain(|p| {
                 !is_project_tab(p)
                     || current == Some(p.as_str())
-                    || is_remote_id(p)
                     || held.contains(p)
                     || open.iter().any(|o| o == p)
             });
@@ -523,26 +583,52 @@ mod tests {
         assert!(!is_remote_id("api"));
     }
 
-    #[test]
-    fn a_local_and_a_remote_project_of_one_name_are_two_tabs() {
-        let mut t = tabs(&["api"]);
-        assert!(t.insert("devbox:api"));
-        assert_eq!(t.order(), ["api", "devbox:api"]);
-        assert_eq!(t.keys(), [ProjectKey::local("api"), ProjectKey::remote("devbox", "api")]);
-        assert!(t.has_host("devbox"));
-        assert!(!t.has_host("studio"));
-        assert_eq!(ProjectTabs::from_keys(&t.keys()), t);
+    fn devbox() -> MachineId {
+        MachineId::Host("devbox".into())
     }
 
     #[test]
-    fn the_open_set_never_drops_another_machines_tab() {
-        // The open set is this machine's: `devbox:api` isn't in it, and stays.
-        let mut t = tabs(&["web", "devbox:api", "docs"]);
-        assert!(t.reconcile(Some(&open(&["web"])), Some("web"), &[]));
-        assert_eq!(t.order(), ["web", "devbox:api"]);
-        // Selected, a remote tab is `current`; the local ones still follow.
-        assert!(t.reconcile(Some(&open(&["web", "api"])), Some("devbox:api"), &[]));
-        assert_eq!(t.order(), ["web", "devbox:api", "api"]);
+    fn a_set_holds_one_machines_projects_only() {
+        // This Mac's set refuses devbox's `api` (a project of one name on
+        // two machines is two projects, in two sets).
+        let mut here = tabs(&["api"]);
+        assert!(!here.insert("devbox:api"));
+        assert!(!here.insert_at("devbox:api", 0));
+        assert!(!here.replace("api", "devbox:api"));
+        assert_eq!(here.order(), ["api"]);
+        assert!(here.is_one_machine());
+        // Devbox's set refuses this Mac's, and keeps the New tab and a shell.
+        let mut far = ProjectTabs::on(devbox(), ["devbox:api", "api", "studio:web"].map(String::from));
+        assert_eq!(far.order(), ["devbox:api"], "another machine's projects dropped on load");
+        assert!(far.insert(NEW_TAB));
+        assert!(far.insert(&shell_tab_id(4)));
+        assert!(!far.insert("web"));
+        assert!(far.insert("devbox:web"));
+        assert_eq!(far.order(), ["devbox:api", &shell_tab_id(4), "devbox:web", NEW_TAB]);
+        assert_eq!(far.keys(), [ProjectKey::remote("devbox", "api"), ProjectKey::remote("devbox", "web")]);
+        assert!(far.has_host("devbox"));
+        assert!(!far.has_host("studio"));
+        assert_eq!(ProjectTabs::from_keys(devbox(), &far.keys()).order(), ["devbox:api", "devbox:web"]);
+        assert_eq!(far.machine(), &devbox());
+    }
+
+    #[test]
+    fn a_tab_names_its_machine() {
+        assert_eq!(machine_of("api"), Some(MachineId::Local));
+        assert_eq!(machine_of("devbox:api"), Some(devbox()));
+        assert_eq!(machine_of(NEW_TAB), None);
+        assert_eq!(machine_of(&shell_tab_id(1)), None);
+    }
+
+    #[test]
+    fn only_this_macs_set_follows_the_open_set() {
+        // Devbox's set: this Mac's open set doesn't apply; only `current`
+        // is added.
+        let mut t = ProjectTabs::on(devbox(), ["devbox:web", "devbox:docs"].map(String::from));
+        assert!(!t.reconcile(Some(&open(&["web", "api"])), Some("devbox:web"), &[]));
+        assert_eq!(t.order(), ["devbox:web", "devbox:docs"]);
+        assert!(t.reconcile(Some(&open(&["web"])), Some("devbox:api"), &[]));
+        assert_eq!(t.order(), ["devbox:web", "devbox:docs", "devbox:api"]);
     }
 
     #[test]

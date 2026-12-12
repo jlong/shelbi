@@ -14,6 +14,7 @@ pub mod process_group;
 pub mod placeholders;
 pub mod pool;
 pub mod releases;
+pub mod review_path;
 pub mod docs;
 pub mod scaffold;
 pub mod session_health;
@@ -79,6 +80,10 @@ pub use placeholders::{extract_placeholders, substitute_placeholders};
 pub use session_health::{
     classify as classify_session, HealthTransition, RealSessionProbe, SessionHealthTracker,
     SessionProbe, SessionReading, TickVerdict, DEFAULT_LOST_THRESHOLD,
+};
+pub use review_path::{
+    join_review_url, normalize_review_path, review_url_for_issue, ReviewPathError,
+    ISSUE_REVIEW_PATH_KEY,
 };
 pub use shell::shell_escape;
 pub use statuses::{default_project_statuses, ProjectStatus, ProjectStatuses, TrackerName};

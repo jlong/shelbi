@@ -56,6 +56,12 @@ fn drawn(h: &mut Harness, selector: &'static str) -> bool {
     h.cx.debug_bounds(selector).is_some()
 }
 
+/// Where the strip's first tab starts, as the bar measured it (`first_x`:
+/// past the lead, the toggle and the machine switcher, whichever show).
+fn first_x(h: &Harness) -> Pixels {
+    px(h.window.read_with(&h.cx, |w, _| w.tab_reorder.layout.borrow().first_x))
+}
+
 fn order(h: &Harness) -> Vec<String> {
     h.window.read_with(&h.cx, |w, _| w.tabs.order().to_vec())
 }
@@ -72,7 +78,8 @@ fn the_tab_bar_spans_the_window_over_the_sidebar(cx: &mut TestAppContext) {
     // tab's 1pt rule, and run the bar's height.
     assert!(!drawn(&mut h, "tab-bar-sidebar"), "no toggle while the sidebar shows");
     let alpha = bounds(&mut h, "tab-alpha");
-    assert_eq!(alpha.left(), px(tab_bar::LEAD_X + 1.0));
+    assert_eq!(alpha.left(), first_x(&h));
+    assert_eq!(first_x(&h), px(tab_bar::LEAD_X + 1.0), "no remote: no switcher before it");
     assert_eq!((alpha.top(), alpha.size.height), (px(0.0), px(52.0)));
 
     // Nothing at the bar's right end: Search is the sidebar header's.
@@ -735,7 +742,7 @@ fn the_bars_empty_space_moves_the_window_and_a_tab_never_does(cx: &mut TestAppCo
     let lead = bounds(&mut h, "tab-bar-drag-lead");
     assert_eq!((lead.left(), lead.right()), (px(0.0), px(tab_bar::LEAD_X)));
     assert_eq!(lead.size.height, px(52.0), "the bar's full height");
-    assert_eq!(bounds(&mut h, "tab-alpha").left(), px(tab_bar::LEAD_X + 1.0), "the tabs stay put");
+    assert_eq!(bounds(&mut h, "tab-alpha").left(), first_x(&h), "the tabs stay put");
     // The traffic lights are native buttons over it; press past them.
     let beside = point(px(sidebar::TRAFFIC_LIGHTS_RIGHT + 4.0), lead.center().y);
     assert_eq!(test_log::drag_from(&mut h.cx, beside), [Call::Move]);

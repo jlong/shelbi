@@ -106,6 +106,7 @@ fn add(title: &str, status: Column, workflow: Option<&str>, tracked: Option<bool
             top: false,
             tracked,
             reason: None,
+            review_path: None,
         })),
     );
     let after = ids(&store().list().unwrap());

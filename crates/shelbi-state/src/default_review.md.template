@@ -61,7 +61,7 @@ recipe, already resolved.
 
 Run the recipe's setup command (in its working directory). It is one-shot
 and must exit 0 before you bring the branch up. If setup fails, stop and
-report the failure in your summary (step 4) rather than trying to patch the
+report the failure in your summary (step 5) rather than trying to patch the
 project — a broken build is a finding the human needs to see, not something
 you silently work around.
 
@@ -104,7 +104,26 @@ server it tracked (the whole process tree, via the `shelbi __review-serve`
 wrapper above) on every teardown path, so nothing is left holding the port.
 Your job is only to get it up and keep it up while the task is in review.
 
-### 4. Wait for ready, then summarize
+### 4. Name the page to open
+
+When a recipe brought up something with a URL, pick the page the human
+should land on: the route the task and the diff change most directly (a
+task that updates the about page opens on `/about`; a new billing tab on
+`/settings?tab=billing`). Write that path, and only the path, to
+`.shelbi/review-path` at the top of your worktree:
+
+```sh
+printf '%s\n' /about > "$(git rev-parse --show-toplevel)/.shelbi/review-path"
+```
+
+Shelbi records it on the task, and the human's Web browser action then
+opens the review URL with that path on the end (`http://<host>:<port>/about`)
+instead of the root. It is always a path on the review server: a full URL
+or another host is refused. Skip it when no recipe ran, when the change has
+no page of its own, or when the root is the right place to start. Writing it
+again (after a tweak moves the focus) replaces it.
+
+### 5. Wait for ready, then summarize
 
 When a recipe ran, poll its **ready** probe until it exits 0 (e.g.
 `until curl -sf http://localhost:<port> >/dev/null; do sleep 1; done`); for a
@@ -113,8 +132,9 @@ it's up (or, when no recipe ran, immediately), post a concise **ready
 summary** to the human containing:
 
 - how to view it — for a recipe that declared a URL,
-  `http://<machine-host>:<port>` (use the reachable host for the machine,
-  not bare `localhost`, when the workspace is remote); for one that brings
+  `http://<machine-host>:<port>` plus the page you named in step 4 (use the
+  reachable host for the machine, not bare `localhost`, when the workspace
+  is remote); for one that brings
   up something else (a desktop window, a simulator), how to reach that.
   Omit this line entirely when no recipe ran;
 - what changed — the branch name and a one-line task summary;
@@ -128,7 +148,7 @@ Emit a machine-readable signal for the orchestrator/board in the same
 breath (see **Signalling** below): a `review_ready` / `review_loaded`
 event carrying the workspace, URL, and serving state.
 
-### 5. Stop and hand to the human
+### 6. Stop and hand to the human
 
 Once the summary is posted and the signal is out, **stop.** Do not
 auto-merge, do not move the task on the board, do not keep editing, do not

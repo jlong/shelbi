@@ -559,6 +559,17 @@ fn set_fields_edits_linear_fields_and_the_attachment() {
     assert_eq!(tf.task.depends_on, ["z"]);
     assert_eq!(tf.task.params["k"], yaml_serde::Value::from(1));
 
+    // The review entry point rides the same params, so it round-trips too.
+    let mut params = BTreeMap::new();
+    params.insert(
+        shelbi_core::ISSUE_REVIEW_PATH_KEY.to_string(),
+        Some(yaml_serde::Value::from("/about")),
+    );
+    store.set_fields("eng-1", IssueFields { params, ..Default::default() }).unwrap();
+    let tf = env.eng().get("eng-1").unwrap().unwrap();
+    assert_eq!(tf.task.review_path().as_deref(), Some("/about"));
+    assert_eq!(tf.task.params["k"], yaml_serde::Value::from(1), "other params are kept");
+
     // Unchanged values write nothing.
     let writes = env.sim.calls("IssueUpdate").len() + env.sim.calls("AttachmentCreate").len();
     store
