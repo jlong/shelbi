@@ -237,6 +237,33 @@ impl FakeRemote {
         self
     }
 
+    /// [`Self::with_host`] on a fake already in use (a second far host).
+    pub fn add_host(&self, host: &str, user: &str, projects: &[(&str, &str)]) {
+        let sessions = projects
+            .iter()
+            .map(|(project, path)| RemoteSession {
+                host: host.to_string(),
+                user: user.to_string(),
+                project: project.to_string(),
+                label: None,
+                path: path.to_string(),
+            })
+            .collect();
+        self.lock_hosts().insert(host.to_string(), Ok((user.to_string(), sessions)));
+    }
+
+    /// [`Self::with_stopped_daemon`] on a fake already in use: `host`'s
+    /// daemon stopped (`true`) or runs again (`false`) while a window had it
+    /// open.
+    pub fn set_stopped(&self, host: &str, stopped: bool) {
+        let mut set = self.stopped.lock().unwrap_or_else(|p| p.into_inner());
+        if stopped {
+            set.insert(host.to_string());
+        } else {
+            set.remove(host);
+        }
+    }
+
     /// Every connect fails with `error`.
     pub fn failing_connect(self, error: RemoteError) -> FakeRemote {
         *self.connect_error.lock().unwrap_or_else(|p| p.into_inner()) = Some(error);
@@ -361,6 +388,23 @@ impl RemoteConnector for FakeRemote {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fake_in_use_takes_a_second_host_and_stops_and_starts_its_daemon() {
+        let fake = FakeRemote::new().with_host("devbox", "jlong", &[("far", "~/far")]);
+        fake.add_host("mac2", "jlong", &[("api", "~/api")]);
+        assert_eq!(fake.find_sessions("mac2").unwrap().1[0].project, "api");
+        assert_eq!(fake.listing("mac2").unwrap().projects[0].name, "api");
+
+        let devbox = session("devbox", "jlong", "far");
+        fake.set_stopped("devbox", true);
+        assert!(matches!(fake.connect(&devbox), Err(RemoteError::DaemonStopped { .. })));
+        fake.set_stopped("devbox", false);
+        assert!(fake.connect(&devbox).is_ok());
+        fake.set_stopped("devbox", true);
+        fake.start_daemon("devbox").unwrap();
+        assert!(fake.connect(&devbox).is_ok(), "started");
+    }
 
     fn session(host: &str, user: &str, project: &str) -> RemoteSession {
         RemoteSession {

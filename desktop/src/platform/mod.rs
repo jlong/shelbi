@@ -52,6 +52,7 @@ pub mod screen;
 pub mod scrollers;
 pub mod update;
 pub mod version;
+pub mod wake;
 
 #[cfg(test)]
 mod integration_tests;

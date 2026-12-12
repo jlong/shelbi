@@ -10,7 +10,7 @@ catalog, is `Plans/desktop-machine-switcher.md` in the project docs
 |---|---|
 | `ms-model` | Landed (below) |
 | `ms-listing-open` | |
-| `ms-registry` | |
+| `ms-registry` | Landed (below) |
 | `ms-window-machine` | |
 | `ms-machine-scope` | |
 | `ms-switcher-ui` | |
@@ -18,6 +18,127 @@ catalog, is `Plans/desktop-machine-switcher.md` in the project docs
 | `ms-new-tab-machines` | |
 | `ms-command` | |
 | `ms-qa` | |
+
+## `ms-registry`: one app-wide registry per machine
+
+The app keeps one registry of remote machines; windows read it. What the user
+sees doesn't change yet (windows still mix tabs; no switcher).
+
+### What landed
+
+- **`desktop/src/machine_registry.rs`** (new): `MachineRegistry`, a gpui
+  entity set as the `Machines` global (`registry(cx)` makes it on first use;
+  `main` installs the live one with its wake hook). Per host it keeps a
+  `MachineLife` (ms-model's state machine), the hold (`RemoteWindow`: session,
+  listing, the strong `Arc<HostLink>`, the connector), the panes' connectors
+  (weak), the one flight in the air (a connect or a probe), its waiters, and
+  the one watch task.
+  - **Single-flight connect** (`connect(session, waiter)`): the listing
+    decides and the link opens off the UI thread (`remote_session::reach_with`
+    over the `HostLinks` seam); a second ask joins the one in flight, and a
+    connect asked during a probe starts when the probe lands. Every waiter
+    gets the result (`None` if the machine was let go meanwhile). A connect
+    that gets through holds the machine, starts its watch and calls
+    `remember_machine` (off-thread). Both entry points use it: a window's
+    pending tab (`open_host`, so restore and Reopen) and
+    `open_remote_session_in` (New tab, Connect dialog, launch window).
+  - **One watch per machine** (moved from `ShelbiWindow::watch_host` /
+    `host_kept` / `host_changed`): every `REMOTE_WATCH` (3s) a look notices a
+    wake, lets the grace run out (`tick`) and probes when due. A probe is
+    `RemoteWindow::probe` (today's `keep_up` with the whole error); a link
+    found down turns the machine yellow at once (`lost`). A pane's refused
+    reconnect (far daemon stopped) is read from the registered pane
+    connectors. A link back up emits `MachineEvent::Reconnected`, and the
+    window showing that host refreshes, as before.
+  - **The bar and the changed screen** (moved from `HostTabs`) are read from
+    the status: `bar(host)` is Start Shelbi for `Error(DaemonStopped)` and
+    Sign In for `Error(SignIn { asked: true })`; `changed(host)` is the
+    notice of `Error(Changed)`. `RemoteBar` moved here (re-exported in
+    `app`). `HostTabs` keeps only `remote` and `opening`.
+  - **Start Shelbi and Sign In** are registry actions (`start_daemon`,
+    `sign_in`); the window that clicked still flashes the result or shows a
+    banner for an error the registry doesn't show itself.
+  - **Disconnect** (`disconnect(host)`, no UI yet): releases the life (stale
+    attempts go stale), drops the hold, the watch and the panes, tells
+    waiters `None`, and emits `MachineEvent::Released`. Each window drops its
+    hold on the link; a window showing the host closes its panes and shows
+    the tab's opening screen with "Shelbi disconnected from devbox" and Try
+    Again (`show_pending_as(.., open: false)`).
+  - **Never-connected machines are let go** once no window has a tab on them
+    (`sweep`, deferred after a window's hosts change, and after a first
+    connect fails), unless their first connect is still in the air.
+  - **Wake**: the watch's `WakeWatch` (clock jump, every platform) and, on
+    macOS, `NSWorkspaceDidWakeNotification` (`platform/wake.rs`) call
+    `woke()`, which probes every held link at once with a fresh grace.
+- **`app.rs`**: windows hold `registry` and observe it (redraw) and
+  subscribe to its events; `adopt_host` / `become_remote` hand the host to
+  the registry (`adopt`, which keeps a held machine's state when the link is
+  the same one); `remote_bar(cx)` / `remote_changed(cx)` read it.
+- **`remote_session.rs`**: `Reached` (Native, NotNative, Failed with the
+  `RemoteError`) and `reach_with`, so the registry's state knows why a
+  connect failed; `decide_with` is now `reach_with(..).decided()` (tests).
+- **`remote_fixture.rs`**: `FarHost::on(tag, host, project)` and
+  `far.another(tag, host, project)` (a second host sharing the temp home and
+  connector); each link reopens a fresh in-process relay, and
+  `drop_link` / `restore_link` take the host off the network and back.
+  `FakeRemote::add_host` and `set_stopped` (shelbi-app, test-support) work on
+  a fake already in use.
+
+### Decisions
+
+- **A connected machine stays held when its last tab closes** (plan 1.8 and
+  2.2), so the ssh relay now lives until quit: Disconnect has no UI until
+  `ms-switcher-ui` / `ms-command`. Before, the link closed with the last tab.
+- **A stopped far daemon and a refused sign-in keep being probed every 3s**,
+  as before the registry: the probe never starts the daemon (the check is
+  `reconnect_check`) and never asks (a refused sign-in is answered from the
+  link's memory), so the bar still goes when it's fixed elsewhere. Other
+  errors that need the user (host key, no Shelbi, not native, changed) are
+  not probed; ms-model's back-off applies to the ones that retry on their
+  own (3s doubling to 30s, instead of today's flat 3s).
+- **One probe or connect at a time per machine.** A far action landing while
+  a probe is in the air sets a recheck (probe again after it lands) rather
+  than racing it, and still emits `Reconnected` on success.
+- **The registry's held session names the project last adopted**: its
+  reconnect check asks the host for that project, as the window's watch did
+  for its shown project.
+- **On Disconnect, a window showing the host keeps its project handle** (and
+  so its Arc on the link) until it moves to another tab; the registry and
+  every other window let go. `ms-window-machine` moves such windows home.
+- **Watching is off in tests** unless a test turns it on
+  (`set_watching`), as test windows never watched before; tests drive the
+  grace with a `ManualClock` (`set_clock`).
+- **Catalog row 18's name** (`disconnect_moves_every_window_home_and_hides_the_switcher`)
+  belongs to the window half; the registry half here is
+  `disconnect_lets_the_machine_go_in_every_window`.
+
+### Verified
+
+- New tests (`desktop/src/app_machine_tests.rs`, 12):
+  `one_watch_per_machine_across_windows`,
+  `two_windows_switching_to_one_host_share_one_connect` (row 12),
+  `a_changed_host_shows_reopen_in_every_window_on_it` (row 7),
+  `a_stopped_far_daemon_is_red_and_starts_only_on_click` (row 8),
+  `a_dropped_link_is_yellow_then_red_after_the_grace` (row 9),
+  `a_clock_jump_probes_every_held_link` (row 14, clock jump and the wake
+  notice), `disconnect_lets_the_machine_go_in_every_window` (row 18, registry
+  half), `a_connect_landing_after_disconnect_holds_nothing`,
+  `a_machine_that_never_connected_is_let_go_with_its_last_tab`,
+  `a_first_connect_left_mid_flight_still_lands_green_and_never_pulls_the_window_back`
+  (row 11's registry half), `a_connected_machine_stays_held_with_no_tab_on_it`,
+  `a_successful_connect_remembers_the_machine`. Plus
+  `a_fake_in_use_takes_a_second_host_and_stops_and_starts_its_daemon`
+  (shelbi-app).
+- Existing suites unchanged except the per-window bar reads (`remote_bar(cx)`,
+  `remote_changed(cx)`, `set_remote_bar` taking the error):
+  `app_remote_tests.rs` (19), `app_mixed_tabs_tests.rs` (10),
+  `app_notice_tests.rs`, `app_new_tab_tests.rs`, `app_connect_tests.rs`,
+  `remote_session` tests.
+- Desktop `cargo build`, `cargo clippy --all-targets -- -D warnings`,
+  `cargo test`; root `cargo clippy -p shelbi-app --all-targets -- -D
+  warnings`, `cargo test -p shelbi-app`, `cargo check --workspace --locked`
+  (lockfile unchanged).
+- No UI change, so no captures.
 
 ## `ms-model`: machine status model, recent machines, error classification
 
