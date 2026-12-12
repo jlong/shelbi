@@ -114,9 +114,26 @@ impl ConnectDialog {
         dialog
     }
 
+    /// The Host screen with `host` in the field and `error` under it: a
+    /// machine screen's Change Host… (the address that failed, and why), so
+    /// the user can fix the address or type another. Editing it clears the
+    /// line.
+    pub fn with_host(host: &str, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut dialog = ConnectDialog::new(window, cx);
+        dialog.host_input.update(cx, |s, cx| s.set_value(host.to_string(), window, cx));
+        dialog.flow = ConnectFlow::with_host(host, error);
+        dialog
+    }
+
     #[cfg(test)]
     pub fn flow(&self) -> &ConnectFlow {
         &self.flow
+    }
+
+    /// What the host field shows (tests).
+    #[cfg(test)]
+    pub fn host_text(&self, cx: &App) -> String {
+        self.host_input.read(cx).value().to_string()
     }
 
     /// Put `host` in the field (tests, `--visual-figma`).

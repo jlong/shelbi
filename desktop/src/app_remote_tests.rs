@@ -543,18 +543,28 @@ fn a_host_that_changed_closes_the_panes_and_reopen_decides_again(cx: &mut TestAp
     });
     assert_eq!(changed.as_deref(), Some(message.as_str()));
     assert!(!open, "the panes are closed");
+    let screen = read(cx, handle, |w, cx| w.machine_screen(cx)).expect("the machine screen");
+    assert_eq!(screen.kind, boot_view::MachineScreenKind::Changed);
+    assert_eq!(screen.action, Some(boot_view::MachineAction::Reopen));
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
-    assert!(vcx.debug_bounds("remote-reopen").is_some());
+    assert!(vcx.debug_bounds("machine-screen-action").is_some(), "Reopen");
     // `tab-devbox:far`: the tab's selector is its id.
     assert!(vcx.debug_bounds("tab-devbox:far").is_some(), "the tabs stay");
 
     // Reopen decides afresh, in the tab: still another version, it says so
-    // there, with Try Again.
-    update(cx, handle, |w, window, cx| w.reopen_remote(window, cx));
+    // there (the version line and the host's projects, each for the terminal
+    // view), with Try Again.
+    update(cx, handle, |w, window, cx| {
+        w.machine_click(boot_view::MachineClick::Action(boot_view::MachineAction::Reopen), window, cx)
+    });
     draw(cx, handle);
     assert!(read(cx, handle, |w, _| w.on_pending_tab() && w.shows(&format!("{HOST}:{PROJECT}"))));
+    let screen = read(cx, handle, |w, cx| w.machine_screen(cx)).expect("the machine screen");
+    assert_eq!(screen.kind, boot_view::MachineScreenKind::NotNative);
+    assert_eq!(screen.projects.len(), 1, "{screen:?}");
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
     assert!(vcx.debug_bounds("machine-screen-action").is_some(), "Try Again");
+    assert!(vcx.debug_bounds("machine-screen-terminal-0").is_some(), "Open in Terminal View");
     assert_eq!(cx.update(|cx| shelbi_windows(cx)).len(), 1, "no window opened");
 
     // The same Shelbi again: Try Again shows the project natively.
@@ -594,29 +604,40 @@ fn a_refused_sign_in_stops_asking_and_the_bar_signs_in_again(cx: &mut TestAppCon
     assert_eq!(answered.err(), Some(refused.clone()));
     assert_eq!(asks.load(Ordering::SeqCst), 0, "the held answer runs no check, so no dialog");
 
-    // The window shows it with Sign In, in plain words.
-    update(cx, handle, |w, _, cx| {
-        w.set_remote_bar(Some(refused.clone()), cx);
-    });
+    // The window shows it with Sign In, in plain words, in place of the
+    // project (its machine screen).
+    update(cx, handle, |w, _, cx| w.set_machine_error(refused.clone(), cx));
     draw(cx, handle);
-    let bar = read(cx, handle, |w, cx| w.remote_bar(cx)).expect("the bar");
-    assert_eq!(bar.label(), shelbi_app::launch::remote::SIGN_IN_LABEL);
-    assert!(bar.line().contains(&format!("ssh-copy-id {HOST}")), "{}", bar.line());
+    let screen = read(cx, handle, |w, cx| w.machine_screen(cx)).expect("the machine screen");
+    assert_eq!(screen.kind, boot_view::MachineScreenKind::SignIn);
+    assert_eq!(screen.action, Some(boot_view::MachineAction::SignIn));
+    assert_eq!(screen.action.unwrap().label(), shelbi_app::launch::remote::SIGN_IN_LABEL);
+    assert!(screen.body.iter().any(|l| l.contains(&format!("ssh-copy-id {HOST}"))), "{:?}", screen.body);
     let mut vcx = VisualTestContext::from_window(handle.into(), cx);
-    assert!(vcx.debug_bounds("remote-sign-in").is_some());
-    assert!(vcx.debug_bounds("remote-stopped").is_none());
+    assert!(vcx.debug_bounds("machine-screen-action").is_some());
+    assert!(vcx.debug_bounds("machine-screen-local").is_some());
 
-    // Sign In: the link comes up, and the bar goes.
-    update(cx, handle, |w, _, cx| w.remote_bar_action(cx));
-    settle(cx, "the bar to clear", |cx| read(cx, handle, |w, cx| w.remote_bar(cx).is_none()));
+    // Sign In: the link comes up, and the screen goes.
+    update(cx, handle, |w, window, cx| {
+        w.machine_click(boot_view::MachineClick::Action(boot_view::MachineAction::SignIn), window, cx)
+    });
+    settle(cx, "the screen to clear", |cx| read(cx, handle, |w, cx| w.machine_screen(cx).is_none()));
 }
 
 #[test]
-fn a_stopped_far_daemon_keeps_its_start_bar() {
-    let bar = RemoteBar::of(&RemoteError::DaemonStopped { host: "devbox".into() });
-    assert_eq!(bar.id(), "remote-stopped");
-    assert_eq!(bar.label(), shelbi_app::launch::remote::START_DAEMON_LABEL);
-    assert_eq!(bar.line().as_ref(), "Shelbi isn't running on devbox.");
+fn a_stopped_far_daemon_offers_start_shelbi() {
+    use shelbi_app::launch::machines::{MachineError, MachineStatus};
+    let stopped = RemoteError::DaemonStopped { host: "devbox".into() };
+    let status = MachineStatus::Error(MachineError::DaemonStopped);
+    let screen = boot_view::MachineScreen::of(&boot_view::MachineFacts {
+        host: "devbox",
+        status: Some(&status),
+        cause: Some(&stopped),
+        ..Default::default()
+    });
+    assert_eq!(screen.kind, boot_view::MachineScreenKind::Stopped);
+    assert_eq!(screen.title, "Shelbi isn’t running on devbox");
+    assert_eq!(screen.action.map(|a| a.label()), Some(shelbi_app::launch::remote::START_DAEMON_LABEL));
     // An unreachable host, or a refusal nobody was asked for, just keeps trying.
     assert!(RemoteWindow::refusal(RemoteError::Unreachable { host: "devbox".into(), reason: "x".into() }).is_none());
     let unasked = RemoteError::AuthFailed { host: "devbox".into(), reason: "x".into(), asked: false };

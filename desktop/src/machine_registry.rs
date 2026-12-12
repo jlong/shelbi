@@ -11,10 +11,10 @@
 //!   [`RemoteWindow`] (the same link) for their tabs.
 //! - **its state** ([`MachineLife`], toolkit-free in
 //!   `shelbi_app::launch::machines`): connecting, connected, reconnecting
-//!   within the grace, or the error that's red. The window's remote bar
-//!   (Start Shelbi, Sign In) and the changed-host screen (Reopen) are read
-//!   from it ([`MachineRegistry::bar`], [`MachineRegistry::changed`]), so
-//!   every window on the host shows the same thing at the same time.
+//!   within the grace, or the error that's red. Each window's machine
+//!   screen (`views::bootstrap::MachineScreen`: Start Shelbi, Sign In,
+//!   Reopen, Try Now...) is read from it, so every window on the host shows
+//!   the same thing at the same time.
 //! - **one single-flight connect** ([`MachineRegistry::connect`]): a second
 //!   ask while one is in flight joins it, and every asker gets its result.
 //!   A successful one is remembered as a recent machine.
@@ -37,11 +37,11 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, SharedString, Task};
-use shelbi_app::launch::link::sign_in_refused;
 use shelbi_app::launch::machines::{
     Attempt, Clock, Dot, MachineError, MachineId, MachineLife, MachineStatus, SystemClock, WakeWatch,
 };
 use shelbi_app::launch::remote::{RemoteError, RemoteSession};
+use shelbi_app::launch::RemoteListing;
 use shelbi_app::session::remote::RemoteSessionConnector;
 
 use crate::app::RemoteWindow;
@@ -49,48 +49,6 @@ use crate::views::remote_session::Reached;
 
 /// How often the watch looks at a held machine's link.
 pub const REMOTE_WATCH: Duration = Duration::from_secs(3);
-
-/// The bar a window shows above its shell when the selected tab's host is
-/// waiting on the user, with the one thing they can do about it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RemoteBar {
-    /// The far daemon isn't running: Start Shelbi.
-    Stopped(SharedString),
-    /// The user refused a sign-in on reconnect, and the link won't ask again
-    /// unprompted: Sign In.
-    SignIn(SharedString),
-}
-
-impl RemoteBar {
-    /// The bar for `error`, one of [`RemoteWindow::refusal`]'s.
-    pub fn of(error: &RemoteError) -> RemoteBar {
-        if sign_in_refused(error) {
-            RemoteBar::SignIn(shelbi_app::remote_window::sign_in_notice(error).into())
-        } else {
-            RemoteBar::Stopped(error.to_string().into())
-        }
-    }
-
-    pub fn id(&self) -> &'static str {
-        match self {
-            RemoteBar::Stopped(_) => "remote-stopped",
-            RemoteBar::SignIn(_) => "remote-sign-in",
-        }
-    }
-
-    pub fn line(&self) -> SharedString {
-        match self {
-            RemoteBar::Stopped(line) | RemoteBar::SignIn(line) => line.clone(),
-        }
-    }
-
-    pub fn label(&self) -> &'static str {
-        match self {
-            RemoteBar::Stopped(_) => shelbi_app::launch::remote::START_DAEMON_LABEL,
-            RemoteBar::SignIn(_) => shelbi_app::launch::remote::SIGN_IN_LABEL,
-        }
-    }
-}
 
 /// What the registry tells the windows, beyond a redraw.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +107,11 @@ struct Machine {
     watch: Option<Task<()>>,
     /// A listing refresh is in the air ([`MachineRegistry::refresh_listing`]).
     listing_read: bool,
+    /// The listing its last connect read, when it doesn't open natively
+    /// here: its machine screen lists the projects for the terminal view.
+    not_native: Option<RemoteListing>,
+    /// Far actions (Start Shelbi, Sign In) in the air.
+    acting: u32,
 }
 
 impl Machine {
@@ -164,6 +127,8 @@ impl Machine {
             next_probe: None,
             watch: None,
             listing_read: false,
+            not_native: None,
+            acting: 0,
         }
     }
 
@@ -186,7 +151,7 @@ impl Machine {
                 // Reopen decides again: nothing more is sent to it.
                 MachineError::Changed { .. } => false,
                 // As before the registry: checked every few seconds, which
-                // never starts the daemon or asks for a sign-in, so the bar
+                // never starts the daemon or asks for a sign-in, so its screen
                 // goes when it's fixed elsewhere.
                 MachineError::DaemonStopped | MachineError::SignIn { asked: true } => true,
                 _ => self.life.retries_on_its_own(),
@@ -306,7 +271,6 @@ impl MachineRegistry {
 
     /// `host`'s status: [`MachineStatus::Recent`] for one the registry
     /// doesn't hold.
-    #[cfg_attr(not(test), allow(dead_code))] // The switcher and machine screens' (`ms-switcher-ui`, `ms-machine-screens`).
     pub fn status(&self, host: &str) -> MachineStatus {
         self.machines
             .get(host)
@@ -341,29 +305,44 @@ impl MachineRegistry {
 
     /// `host`'s connection, while held and connected once: what a window
     /// opening a tab there adopts (the same link).
-    #[cfg_attr(not(test), allow(dead_code))] // The switcher and machine screens' (`ms-switcher-ui`, `ms-machine-screens`).
     pub fn remote(&self, host: &str) -> Option<&RemoteWindow> {
         self.machines.get(host)?.remote.as_ref()
     }
 
     /// The failure behind `host`'s error (ssh's reason), while it's red.
-    #[cfg_attr(not(test), allow(dead_code))] // The switcher and machine screens' (`ms-switcher-ui`, `ms-machine-screens`).
     pub fn cause(&self, host: &str) -> Option<&RemoteError> {
         self.machines.get(host)?.life.cause()
     }
 
-    /// The bar `host`'s tabs show: its far daemon stopped (Start Shelbi), or
-    /// a sign-in the user refused (Sign In).
-    pub fn bar(&self, host: &str) -> Option<RemoteBar> {
+    /// Whether a connect, probe or far action for `host` is in the air (a
+    /// machine screen's button waits).
+    pub fn busy(&self, host: &str) -> bool {
+        self.machines
+            .get(host)
+            .is_some_and(|m| m.flight.is_some() || m.life.connecting() || m.acting > 0)
+    }
+
+    /// How long `host`'s first connect has been running, while it's
+    /// [`MachineStatus::Connecting`].
+    pub fn connecting_for(&self, host: &str) -> Option<Duration> {
         let machine = self.machines.get(host)?;
-        match machine.life.status() {
-            MachineStatus::Error(MachineError::DaemonStopped) => Some(match machine.life.cause() {
-                Some(cause) => RemoteBar::of(cause),
-                None => RemoteBar::of(&RemoteError::DaemonStopped { host: host.to_string() }),
-            }),
-            MachineStatus::Error(MachineError::SignIn { asked: true }) => machine.life.cause().map(RemoteBar::of),
-            _ => None,
-        }
+        (*machine.life.status() == MachineStatus::Connecting)
+            .then(|| self.clock.now().saturating_duration_since(machine.life.since()))
+    }
+
+    /// How long ago `host`'s link went down, while it's down.
+    pub fn down_for(&self, host: &str) -> Option<Duration> {
+        let down = self.machines.get(host)?.life.down_since()?;
+        Some(self.clock.now().saturating_duration_since(down))
+    }
+
+    /// The listing `host` gave when it didn't open natively, while it's
+    /// [`MachineError::NotNative`].
+    pub fn not_native_listing(&self, host: &str) -> Option<&RemoteListing> {
+        let machine = self.machines.get(host)?;
+        matches!(machine.life.status(), MachineStatus::Error(MachineError::NotNative { .. }))
+            .then_some(machine.not_native.as_ref())
+            .flatten()
     }
 
     /// The line `host`'s tabs show in place of the shell when it no longer
@@ -481,6 +460,7 @@ impl MachineRegistry {
             Reached::Native { listing, link } => {
                 let landed = machine.life.connected(attempt, now);
                 if landed {
+                    machine.not_native = None;
                     let session = RemoteWindow::session_from(session, listing);
                     machine.remote = Some(RemoteWindow::new(session, listing.clone(), link.clone(), connector));
                     machine.next_probe = None;
@@ -488,7 +468,8 @@ impl MachineRegistry {
                 }
                 landed
             }
-            Reached::NotNative { notice } => {
+            Reached::NotNative { notice, listing } => {
+                machine.not_native = Some(listing.clone());
                 let notice = notice.clone().unwrap_or_else(|| {
                     format!(
                         "Shelbi on {} doesn't open in the full window here.",
@@ -521,7 +502,7 @@ impl MachineRegistry {
     /// A window took `remote` in without connecting through here (a tab
     /// dragged in or torn off, a test's window): the registry holds it too,
     /// so the host has its one watch. A host already held over the same link
-    /// keeps its state (its bar, a change) and takes the newer listing; one
+    /// keeps its state (a stopped daemon, a change) and takes the newer listing; one
     /// over another link, or not held, starts over connected.
     pub fn adopt(&mut self, remote: &RemoteWindow, cx: &mut Context<Self>) {
         let now = self.clock.now();
@@ -777,7 +758,6 @@ impl MachineRegistry {
     }
 
     /// Probe `host` now (Try Now), when it's held.
-    #[cfg_attr(not(test), allow(dead_code))] // The switcher and machine screens' (`ms-switcher-ui`, `ms-machine-screens`).
     pub fn probe_now(&mut self, host: &str, cx: &mut Context<Self>) {
         if let Some(machine) = self.machines.get_mut(host) {
             machine.next_probe = None;
@@ -787,10 +767,33 @@ impl MachineRegistry {
 
     // ----- the user's actions -----
 
-    /// Start Shelbi on `host` (only ever on the user's say-so: the bar's
-    /// button), then bring its link back up. `None` when it isn't held.
+    /// Start Shelbi on `host` (only ever on the user's say-so: the machine
+    /// screen's button), then bring its link back up. A machine whose first
+    /// connect found the daemon stopped (nothing held yet) only has it
+    /// started: the window that asked connects again once it's up. `None`
+    /// for a host the registry doesn't know.
     pub fn start_daemon(&mut self, host: &str, cx: &mut Context<Self>) -> Option<Task<Result<(), RemoteError>>> {
-        let remote = self.remote(host)?.clone();
+        let Some(remote) = self.remote(host).cloned() else {
+            let connector = crate::platform::launch::services(cx).remote;
+            let machine = self.machines.get_mut(host)?;
+            machine.acting += 1;
+            cx.notify();
+            let host = host.to_string();
+            let work = cx.background_executor().spawn({
+                let host = host.clone();
+                async move { connector.start_daemon(&host) }
+            });
+            return Some(cx.spawn(async move |this, cx| {
+                let result = work.await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(machine) = this.machines.get_mut(&host) {
+                        machine.acting = machine.acting.saturating_sub(1);
+                    }
+                    cx.notify();
+                });
+                result
+            }));
+        };
         let work = cx.background_executor().spawn(async move {
             remote.remote.start_daemon(&remote.session.host)?;
             remote
@@ -824,10 +827,20 @@ impl MachineRegistry {
         work: Task<Result<(), RemoteError>>,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), RemoteError>> {
+        if let Some(machine) = self.machines.get_mut(host) {
+            machine.acting += 1;
+        }
+        cx.notify();
         let host = host.to_string();
         cx.spawn(async move |this, cx| {
             let result = work.await;
-            let _ = this.update(cx, |this, cx| this.action_landed(&host, &result, cx));
+            let _ = this.update(cx, |this, cx| {
+                if let Some(machine) = this.machines.get_mut(&host) {
+                    machine.acting = machine.acting.saturating_sub(1);
+                }
+                this.action_landed(&host, &result, cx);
+                cx.notify();
+            });
             result
         })
     }
@@ -888,6 +901,7 @@ impl MachineRegistry {
         machine.recheck = false;
         machine.next_probe = None;
         machine.watch = None;
+        machine.not_native = None;
         for waiter in std::mem::take(&mut machine.waiters) {
             cx.defer(move |cx| waiter(None, cx));
         }

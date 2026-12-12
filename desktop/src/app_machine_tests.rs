@@ -262,7 +262,12 @@ fn a_changed_host_shows_reopen_in_every_window_on_it(cx: &mut TestAppContext) {
         draw(cx, w);
         draw(cx, w);
         assert_eq!(read(cx, w, |w, cx| w.remote_changed(cx)).as_deref(), Some(notice.as_str()));
-        assert!(vcx(cx, w).debug_bounds("remote-reopen").is_some());
+        let screen = read(cx, w, |w, cx| w.machine_screen(cx)).expect("the machine screen");
+        assert_eq!(screen.kind, boot_view::MachineScreenKind::Changed);
+        assert_eq!(screen.action, Some(boot_view::MachineAction::Reopen));
+        assert!(screen.body.contains(&notice));
+        assert!(vcx(cx, w).debug_bounds("machine-screen-action").is_some());
+        assert!(vcx(cx, w).debug_bounds("machine-screen-local").is_some());
         assert!(read(cx, w, |w, _| w.chat.is_none() && w.workspace.is_none()), "the panes are closed");
         assert!(vcx(cx, w).debug_bounds("tab-devbox:far").is_some(), "the tabs stay");
     }
@@ -294,10 +299,13 @@ fn a_stopped_far_daemon_is_red_and_starts_only_on_click(cx: &mut TestAppContext)
     assert_eq!(dot_of(cx, &far), Dot::Red);
     assert!(reg(cx, |r| matches!(r.cause(HOST), Some(RemoteError::DaemonStopped { .. }))));
     for w in [a, b] {
-        let bar = read(cx, w, |w, cx| w.remote_bar(cx)).expect("the Start bar");
-        assert_eq!(bar.label(), shelbi_app::launch::remote::START_DAEMON_LABEL);
+        let screen = read(cx, w, |w, cx| w.machine_screen(cx)).expect("the machine screen");
+        assert_eq!(screen.kind, boot_view::MachineScreenKind::Stopped);
+        assert_eq!(screen.action, Some(boot_view::MachineAction::StartShelbi));
         draw(cx, w);
-        assert!(vcx(cx, w).debug_bounds("remote-stopped").is_some());
+        assert!(vcx(cx, w).debug_bounds("machine-screen-action").is_some(), "Start Shelbi");
+        assert!(vcx(cx, w).debug_bounds("machine-screen-local").is_some());
+        assert!(vcx(cx, w).debug_bounds("tab-devbox:far").is_some(), "the tabs stay");
     }
 
     // It's never started on its own, however long the watch looks.
@@ -308,13 +316,15 @@ fn a_stopped_far_daemon_is_red_and_starts_only_on_click(cx: &mut TestAppContext)
     // Start Shelbi, from one window: started there, green, the bar gone in
     // both, and the window showing the host reads it again.
     let refreshes = read(cx, a, |w, _| w.reconnect_refreshes);
-    update(cx, a, |w, _, cx| w.remote_bar_action(cx));
+    update(cx, a, |w, window, cx| {
+        w.machine_click(boot_view::MachineClick::Action(boot_view::MachineAction::StartShelbi), window, cx)
+    });
     cx.run_until_parked();
     assert_eq!(far.remote.started(), [HOST]);
     assert_eq!(status_of(cx, &far), MachineStatus::Connected);
     assert_eq!(dot_of(cx, &far), Dot::Green);
     for w in [a, b] {
-        assert!(read(cx, w, |w, cx| w.remote_bar(cx)).is_none());
+        assert!(read(cx, w, |w, cx| w.machine_screen(cx)).is_none(), "the project is back");
     }
     assert!(read(cx, a, |w, _| w.reconnect_refreshes) > refreshes, "the tab reloads");
     assert!(far.link.is_up());

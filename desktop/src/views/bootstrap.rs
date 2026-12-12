@@ -19,7 +19,9 @@ use crate::platform::{BootstrapState, Failure, RelaunchNotice};
 use crate::theme::style::{self, ButtonKind, ButtonSize};
 use crate::theme::Theme;
 use crate::theme::style::{Type, Typography};
-use shelbi_app::launch::remote::REOPEN_LABEL;
+use shelbi_app::launch::machines::{MachineError, MachineStatus};
+use shelbi_app::launch::remote::{RemoteError, RemoteSession, REOPEN_LABEL};
+use shelbi_app::launch::RemoteListing;
 
 /// The CLI's install and upgrade commands and the app's own upgrade
 /// command: this OS's package manager's (Homebrew on macOS, yay on Linux).
@@ -435,172 +437,549 @@ pub fn render_failure(
     )
 }
 
-/// The screen a native remote window shows in place of its shell once its
-/// host no longer opens natively (`line`,
-/// [`shelbi_app::remote_window::changed_notice`]): its panes are closed,
-/// nothing more is sent, and Reopen ([`REOPEN_LABEL`]) decides again.
-pub fn render_remote_changed(
-    host: &str,
-    line: &str,
-    theme: &Theme,
-    on_reopen: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
-) -> AnyElement {
-    let screen = Screen {
-        title: format!("Shelbi on {host} changed"),
-        body: vec![line.to_string()],
-        fix: Vec::new(),
-        details: None,
-        // The button below is Reopen's.
-        action: ScreenAction::Retry,
-    };
-    render_screen(&screen, ("remote-reopen", icons::ARROW_PATH, REOPEN_LABEL), theme, on_reopen)
-}
-
 /// The label of a machine screen's way home: "Switch to This Mac" ("This
 /// computer" off macOS).
 pub fn switch_home_label() -> String {
     format!("Switch to {}", shelbi_app::settings::workspaces::LOCAL_LABEL)
 }
 
-/// Where a remote machine a window is on stands, as its machine screen
-/// says it (`ms-window-machine`'s first version: `ms-machine-screens` gives
-/// every error its own screen).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MachineScreen {
-    /// Its connect is in flight. `project`: the tab waiting on it, if any.
-    Connecting { host: String, project: Option<String> },
-    /// It couldn't be reached (or was let go): `line` says why. `retry`:
-    /// whether Try Again has something to connect for (a tab).
-    Unreachable { host: String, line: String, retry: bool },
-    /// The selected tab's project is no longer on the machine (its listing
-    /// dropped it, `ms-machine-scope`, plan 6.6): its action is Close Tab.
-    ProjectGone { host: String, project: String },
-}
-
+/// Where the install instructions for a host without Shelbi are (the site's
+/// install page: every platform's way, since the far host's OS isn't known).
+pub const INSTALL_URL: &str = "https://shelbi.dev/install";
+/// The machine screen's link to [`INSTALL_URL`].
+pub const INSTALL_LINK_LABEL: &str = "Install Instructions";
+/// The machine screen's way to the Connect dialog, prefilled with the host
+/// and its error.
+pub const CHANGE_HOST_LABEL: &str = "Change Host…";
 /// The label of the Project gone screen's action.
 pub const CLOSE_TAB_LABEL: &str = "Close Tab";
+/// Each project's button on a machine that doesn't open natively here.
+pub const TERMINAL_VIEW_LABEL: &str = "Open in Terminal View";
+
+/// How long a connect runs before the screen counts the seconds.
+pub const CONNECTING_COUNT_FROM: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What a machine screen is about: one per machine state of plan section
+/// 3.1 (a test reads it; the screen's words come with it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineScreenKind {
+    /// The first connect of a hold is in flight.
+    Connecting,
+    /// It was up and is trying again (within the grace).
+    Reconnecting,
+    /// It can't be reached: its first connect failed, or it went down past
+    /// the grace and Shelbi is still trying.
+    Unreachable,
+    /// A sign-in was asked for and refused: Sign In asks again.
+    SignIn,
+    /// It wants a password or passphrase Shelbi couldn't ask for: a key.
+    NeedsKey,
+    /// SSH doesn't trust its host key.
+    HostKey,
+    /// It has no Shelbi.
+    NoShelbi,
+    /// Its Shelbi doesn't open in the full window here.
+    NotNative,
+    /// Its Shelbi changed while open natively: Reopen.
+    Changed,
+    /// Its Shelbi's daemon isn't running: Start Shelbi.
+    Stopped,
+    /// Any other failure, worded already.
+    Failed,
+    /// Not connected (let go, or nothing asked yet), with the window's line.
+    NotConnected,
+    /// The selected tab's project is no longer on the machine (its listing
+    /// dropped it, `ms-machine-scope`, plan 6.6): Close Tab.
+    ProjectGone,
+}
+
+/// A machine screen's main button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MachineAction {
+    /// Connect again (a first connect that failed, or after a fix).
+    TryAgain,
+    /// Probe the dropped link now rather than at its next retry.
+    TryNow,
+    /// Let the link ask for a sign-in again, and connect.
+    SignIn,
+    /// Start Shelbi's daemon there (only ever on this click), and connect.
+    StartShelbi,
+    /// Decide again how the changed host opens.
+    Reopen,
+    /// Close the tab whose project left the machine.
+    CloseTab,
+}
+
+impl MachineAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            MachineAction::TryAgain => "Try Again",
+            MachineAction::TryNow => "Try Now",
+            MachineAction::SignIn => shelbi_app::launch::remote::SIGN_IN_LABEL,
+            MachineAction::StartShelbi => shelbi_app::launch::remote::START_DAEMON_LABEL,
+            MachineAction::Reopen => REOPEN_LABEL,
+            MachineAction::CloseTab => CLOSE_TAB_LABEL,
+        }
+    }
+
+    /// The button's label while its connect (or start) runs.
+    pub fn busy_label(self) -> &'static str {
+        match self {
+            MachineAction::TryAgain | MachineAction::TryNow | MachineAction::Reopen => "Trying…",
+            MachineAction::SignIn => "Signing In…",
+            MachineAction::StartShelbi => shelbi_app::launch::connect::STARTING_LABEL,
+            MachineAction::CloseTab => CLOSE_TAB_LABEL,
+        }
+    }
+
+    fn icon(self) -> Icon {
+        match self {
+            MachineAction::TryAgain | MachineAction::TryNow | MachineAction::Reopen => icons::ARROW_PATH,
+            MachineAction::SignIn => icons::LOCK_CLOSED,
+            MachineAction::StartShelbi => icons::BOLT,
+            MachineAction::CloseTab => icons::X_MARK,
+        }
+    }
+
+    /// The button's style: Close Tab is a way out, the rest a fix.
+    fn kind(self) -> ButtonKind {
+        match self {
+            MachineAction::CloseTab => ButtonKind::Secondary,
+            _ => ButtonKind::Success,
+        }
+    }
+}
+
+/// A click on a machine screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachineClick {
+    /// The main button.
+    Action(MachineAction),
+    /// Switch to This Mac.
+    Home,
+    /// Change Host…: the Connect dialog, prefilled.
+    ChangeHost,
+    /// Open this project in its terminal view (a machine that doesn't open
+    /// natively here).
+    TerminalView(RemoteSession),
+    /// The install instructions ([`INSTALL_URL`]).
+    Install,
+}
 
 /// What a window on a remote machine that isn't up shows in place of its
-/// shell, under its tab bar (the tabs stay a click away): connecting, or why
-/// it couldn't (Try Again), or that the tab's project is gone (Close Tab),
-/// and always Switch to This Mac ([`switch_home_label`]), so the user can
-/// leave. `on_action` runs the screen's action. Selectors: `machine-screen`,
-/// `machine-screen-action`, `machine-screen-local`.
+/// shell (plan section 4.3): built from the machine's state by
+/// [`MachineScreen::of`], drawn by [`render_machine_screen`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MachineScreen {
+    pub kind: MachineScreenKind,
+    /// The machine's name (the bare host).
+    pub host: String,
+    pub title: String,
+    /// What happened and what to do, a paragraph each.
+    pub body: Vec<String>,
+    /// A command to run in a terminal, with a copy button (the host key's
+    /// `ssh devbox`).
+    pub command: Option<String>,
+    /// The main button, if there is one to press.
+    pub action: Option<MachineAction>,
+    /// Its connect (or start) is running: the button waits.
+    pub busy: bool,
+    /// Change Host… shows (only where another address might be the fix).
+    pub change_host: bool,
+    /// The install instructions link shows.
+    pub install: bool,
+    /// The host's projects, each with Open in Terminal View.
+    pub projects: Vec<RemoteSession>,
+}
+
+/// Everything about a machine its screen reads (the registry's state and
+/// the window's).
+#[derive(Debug, Clone, Default)]
+pub struct MachineFacts<'a> {
+    /// The host as the window keys it (`jlong@devbox` stays whole for
+    /// commands; the screen names it bare).
+    pub host: &'a str,
+    pub status: Option<&'a MachineStatus>,
+    /// The failure behind an error (ssh's reason, the sign-in line).
+    pub cause: Option<&'a RemoteError>,
+    /// The tab waiting on it, if any.
+    pub project: Option<&'a str>,
+    /// Whether a connect could be asked for (a tab to connect for, or a
+    /// hold to probe): Try Again shows only then.
+    pub can_connect: bool,
+    /// A connect, probe or start is running.
+    pub busy: bool,
+    /// How long it has been connecting.
+    pub connecting_for: Option<std::time::Duration>,
+    /// How long ago its link went down.
+    pub down_for: Option<std::time::Duration>,
+    /// The listing it gave, when it doesn't open natively.
+    pub listing: Option<&'a RemoteListing>,
+    /// The window's own line when the machine has no error of its own
+    /// (let go, or a connect it asked for came back empty).
+    pub line: Option<&'a str>,
+    /// The selected tab's project, gone from the machine's listing: that
+    /// says so whatever the machine's state.
+    pub gone: Option<&'a str>,
+}
+
+impl MachineScreen {
+    fn new(kind: MachineScreenKind, host: &str, title: String) -> MachineScreen {
+        MachineScreen {
+            kind,
+            host: host.to_string(),
+            title,
+            body: Vec::new(),
+            command: None,
+            action: None,
+            busy: false,
+            change_host: false,
+            install: false,
+            projects: Vec::new(),
+        }
+    }
+
+    fn say(mut self, line: impl Into<String>) -> Self {
+        let line = line.into();
+        if !line.trim().is_empty() {
+            self.body.push(line);
+        }
+        self
+    }
+
+    fn act(mut self, action: MachineAction) -> Self {
+        self.action = Some(action);
+        self
+    }
+
+    /// Whether it's the progress layout (no warning, no button but the
+    /// way home).
+    pub fn in_progress(&self) -> bool {
+        matches!(self.kind, MachineScreenKind::Connecting | MachineScreenKind::Reconnecting)
+    }
+
+    /// The screen for a machine in `facts`' state (plan section 3.1). A
+    /// connected machine has none unless the window still waits on it
+    /// (`project` or its listing): then it reads as connecting.
+    pub fn of(facts: &MachineFacts) -> MachineScreen {
+        use MachineScreenKind as K;
+        let full = facts.host;
+        let host = shelbi_app::remote_window::bare_host(full).to_string();
+        let cause = facts.cause.map(|c| c.to_string());
+        let try_again = |s: MachineScreen| if facts.can_connect { s.act(MachineAction::TryAgain) } else { s };
+        if let Some(project) = facts.gone {
+            return MachineScreen::new(K::ProjectGone, &host, format!("{project} was removed from {host}"))
+                .say(format!("Shelbi on {host} no longer has this project."))
+                .act(MachineAction::CloseTab);
+        }
+        let mut screen = match facts.status {
+            None | Some(MachineStatus::Recent) => match facts.line {
+                Some(line) if !facts.busy => try_again(
+                    MachineScreen::new(K::NotConnected, &host, format!("Not connected to {host}")).say(line),
+                ),
+                _ => connecting(&host, facts),
+            },
+            Some(MachineStatus::Connecting) | Some(MachineStatus::Connected) => connecting(&host, facts),
+            Some(MachineStatus::Reconnecting) => MachineScreen::new(K::Reconnecting, &host, format!("Reconnecting to {host}…"))
+                .say(format!("Shelbi lost its connection to {host} and is trying again.")),
+            Some(MachineStatus::Error(error)) => match error {
+                MachineError::Unreachable { retrying: true } => {
+                    let when = facts.down_for.map(ago).unwrap_or_else(|| "a while ago".into());
+                    MachineScreen::new(K::Unreachable, &host, format!("Can’t reach {host}"))
+                        .say(format!(
+                            "Shelbi lost its connection to {host} {when} and is still trying. \
+                             Check that it’s on and answers over SSH."
+                        ))
+                        .act(MachineAction::TryNow)
+                }
+                MachineError::Unreachable { retrying: false } => try_again(
+                    MachineScreen::new(K::Unreachable, &host, format!("Can’t reach {host}"))
+                        .say(cause.unwrap_or_else(|| format!("Shelbi couldn’t connect to {host}.")))
+                        .say("Check that it’s on and answers over SSH, then try again."),
+                ),
+                MachineError::SignIn { asked: true } => {
+                    let line = facts
+                        .cause
+                        .map(shelbi_app::remote_window::sign_in_notice)
+                        .unwrap_or_else(|| format!("Shelbi couldn’t sign in to {host}."));
+                    MachineScreen::new(K::SignIn, &host, format!("Sign in to {host}"))
+                        .say(line)
+                        .say("Shelbi won’t ask again until you sign in.")
+                        .act(MachineAction::SignIn)
+                }
+                MachineError::SignIn { asked: false } => {
+                    let mut s = try_again(
+                        MachineScreen::new(K::NeedsKey, &host, format!("{host} needs an SSH key"))
+                            .say(cause.unwrap_or_else(|| format!("Shelbi couldn’t sign in to {host}."))),
+                    );
+                    s.change_host = true;
+                    s
+                }
+                MachineError::HostKey => {
+                    let mut s = try_again(
+                        MachineScreen::new(K::HostKey, &host, format!("{host}’s host key isn’t trusted"))
+                            .say(format!(
+                                "SSH doesn’t trust the key {host} answered with: it’s new to this Mac, or it \
+                                 changed. Shelbi never accepts a host key for you."
+                            ))
+                            .say(format!(
+                                "Connect once in a terminal to check the key, accept it if it’s {host}’s, \
+                                 then try again:"
+                            )),
+                    );
+                    s.command = Some(format!("ssh {full}"));
+                    s.change_host = true;
+                    s
+                }
+                MachineError::NoShelbi => {
+                    let mut s = try_again(
+                        MachineScreen::new(K::NoShelbi, &host, format!("Shelbi isn’t installed on {host}"))
+                            .say(format!("{host} answered, but it has no Shelbi to connect to."))
+                            .say(format!("Install Shelbi on {host}, then try again.")),
+                    );
+                    s.install = true;
+                    s.change_host = true;
+                    s
+                }
+                MachineError::NotNative { notice } => {
+                    let mut s = try_again(
+                        MachineScreen::new(K::NotNative, &host, format!("{host} opens in its terminal view"))
+                            .say(not_native_line(&host, notice, facts.listing))
+                            .say(format!(
+                                "Its projects open in the terminal view until both run the same version. Try \
+                                 again once {host} is updated."
+                            )),
+                    );
+                    s.projects = facts
+                        .listing
+                        .map(|listing| listing_sessions(full, listing))
+                        .unwrap_or_default();
+                    s
+                }
+                MachineError::Changed { notice } => MachineScreen::new(K::Changed, &host, format!("Shelbi on {host} changed"))
+                    .say(notice.clone())
+                    .act(MachineAction::Reopen),
+                MachineError::DaemonStopped => MachineScreen::new(K::Stopped, &host, format!("Shelbi isn’t running on {host}"))
+                    .say(format!(
+                        "Shelbi is installed on {host}, but its daemon isn’t running. Shelbi starts it \
+                         only when you ask."
+                    ))
+                    .act(MachineAction::StartShelbi),
+                MachineError::Failed(message) => {
+                    let mut s = try_again(
+                        MachineScreen::new(K::Failed, &host, format!("Can’t connect to {host}")).say(message.clone()),
+                    );
+                    s.change_host = true;
+                    s
+                }
+            },
+        };
+        screen.busy = facts.busy && screen.action.is_some();
+        screen
+    }
+}
+
+/// "Connecting to devbox…", the waiting tab, and the seconds once it's slow.
+fn connecting(host: &str, facts: &MachineFacts) -> MachineScreen {
+    let mut s = MachineScreen::new(MachineScreenKind::Connecting, host, format!("Connecting to {host}…"));
+    if let Some(project) = facts.project {
+        s = s.say(format!("{project} opens here once Shelbi reaches {host}."));
+    }
+    if let Some(for_) = facts.connecting_for.filter(|d| *d >= CONNECTING_COUNT_FROM) {
+        let secs = for_.as_secs();
+        s = s.say(format!("{secs} seconds so far."));
+    }
+    s
+}
+
+/// The version line of a machine that doesn't open natively: both
+/// versions when they differ ("Shelbi on devbox is 0.12.1 and this Mac has
+/// 0.13.0."), else the decision's own line.
+fn not_native_line(host: &str, notice: &str, listing: Option<&RemoteListing>) -> String {
+    use shelbi_app::launch::WindowDecision;
+    let here = shelbi_app::settings::workspaces::LOCAL_PHRASE;
+    match listing.map(RemoteListing::window_decision) {
+        Some(WindowDecision::Fallback { local, remote, .. }) if local != remote => {
+            format!("Shelbi on {host} is {remote} and {here} has {local}.")
+        }
+        _ => notice.to_string(),
+    }
+}
+
+/// The sessions a host's listing offers, one per project.
+fn listing_sessions(host: &str, listing: &RemoteListing) -> Vec<RemoteSession> {
+    listing
+        .projects
+        .iter()
+        .map(|p| RemoteSession {
+            host: host.to_string(),
+            user: listing.user.clone(),
+            project: p.name.clone(),
+            label: p.label.clone(),
+            path: p.path.clone(),
+        })
+        .collect()
+}
+
+/// "2 minutes ago": how long ago a link went down (never under a minute: a
+/// machine is red only past the grace).
+fn ago(d: std::time::Duration) -> String {
+    let minutes = (d.as_secs() / 60).max(1);
+    match minutes {
+        1 => "a minute ago".into(),
+        m if m < 60 => format!("{m} minutes ago"),
+        m if m < 120 => "an hour ago".into(),
+        m => format!("{} hours ago", m / 60),
+    }
+}
+
+/// What a window on a remote machine that isn't up shows in place of its
+/// shell, under its tab bar (the tabs stay a click away): its state, the
+/// one button that fits it, and always Switch to This Mac
+/// ([`switch_home_label`]), so the user can leave. Selectors:
+/// `machine-screen`, `machine-screen-action`, `machine-screen-local`,
+/// `machine-screen-change-host`, `machine-screen-install`,
+/// `machine-screen-terminal-<n>` (each project's Open in Terminal View).
 pub fn render_machine_screen(
     screen: &MachineScreen,
     theme: &Theme,
-    on_action: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
-    on_local: impl Fn(&mut gpui::Window, &mut gpui::App) + 'static,
+    on_click: impl Fn(MachineClick, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
-    let home = style::button(
-        "machine-screen-local",
-        switch_home_label(),
-        ButtonKind::Secondary,
-        ButtonSize::Base,
-        false,
-        theme,
-    )
-    .on_click(move |_, window, cx| on_local(window, cx));
-    let column = match screen {
-        MachineScreen::Connecting { host, project } => div()
-            .flex()
-            .flex_col()
-            .items_center()
-            .gap_4()
-            .child(
-                div()
-                    .type_style(Type::Heading)
-                    .text_color(theme.text_loud)
-                    .child(format!("Connecting to {host}…")),
-            )
-            .when_some(project.clone(), |col, project| {
-                col.child(
-                    div()
-                        .text_color(theme.muted)
-                        .child(format!("{project} opens here once Shelbi reaches {host}.")),
+    let on_click = std::rc::Rc::new(on_click);
+    let click = |what: MachineClick| {
+        let on_click = on_click.clone();
+        move |_: &gpui::ClickEvent, window: &mut gpui::Window, cx: &mut gpui::App| on_click(what.clone(), window, cx)
+    };
+    let heading = div()
+        .type_style(Type::Heading)
+        .text_color(theme.text_loud)
+        .child(screen.title.clone());
+    let mut column = div().flex().flex_col().gap_4().w(px(COLUMN_WIDTH)).max_w_full();
+    column = if screen.in_progress() {
+        column.items_center().child(heading)
+    } else {
+        column.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(heroicon(icons::EXCLAMATION_TRIANGLE).text_color(theme.warning))
+                .child(heading),
+        )
+    };
+    let body_color = if screen.in_progress() { theme.muted } else { theme.foreground };
+    for paragraph in &screen.body {
+        column = column.child(div().text_color(body_color).child(paragraph.clone()));
+    }
+    if let Some(command) = &screen.command {
+        column = column.child(command_box(0, command, theme));
+    }
+    if screen.install {
+        column = column.child(
+            div().flex().flex_row().child(
+                style::icon_label_button(
+                    "machine-screen-install",
+                    icons::ARROW_TOP_RIGHT_ON_SQUARE,
+                    INSTALL_LINK_LABEL,
+                    ButtonKind::Secondary,
+                    ButtonSize::Base,
+                    theme,
                 )
-            })
-            .child(div().flex().flex_row().child(home)),
-        MachineScreen::Unreachable { host, line, retry } => {
-            let action = ScreenAction::Retry;
+                .on_click(click(MachineClick::Install)),
+            ),
+        );
+    }
+    if !screen.projects.is_empty() {
+        let rows = screen.projects.iter().enumerate().map(|(ix, session)| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .when(ix > 0, |row| row.border_t_1().border_color(theme.divider))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(div().text_color(theme.text_loud).child(session.display_label().to_string()))
+                        .child(div().type_style(Type::XSmall).text_color(theme.muted).child(session.path.clone())),
+                )
+                .child(
+                    style::icon_label_button(
+                        SharedString::from(format!("machine-screen-terminal-{ix}")),
+                        icons::COMMAND_LINE,
+                        TERMINAL_VIEW_LABEL,
+                        ButtonKind::Secondary,
+                        ButtonSize::Small,
+                        theme,
+                    )
+                    .on_click(click(MachineClick::TerminalView(session.clone()))),
+                )
+        });
+        column = column.child(
             div()
                 .flex()
                 .flex_col()
-                .gap_4()
-                .w(px(COLUMN_WIDTH))
-                .max_w_full()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(heroicon(icons::EXCLAMATION_TRIANGLE).text_color(theme.warning))
-                        .child(
-                            div()
-                                .type_style(Type::Heading)
-                                .text_color(theme.text_loud)
-                                .child(format!("Can’t reach {host}")),
-                        ),
-                )
-                .child(div().text_color(theme.foreground).child(line.clone()))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap_2()
-                        .when(*retry, |row| {
-                            row.child(
-                                style::icon_label_button(
-                                    "machine-screen-action",
-                                    action.icon(),
-                                    action.label(),
-                                    ButtonKind::Success,
-                                    ButtonSize::Base,
-                                    theme,
-                                )
-                                .on_click(move |_, window, cx| on_action(window, cx)),
-                            )
-                        })
-                        .child(home),
-                )
-        }
-        MachineScreen::ProjectGone { host, project } => div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .w(px(COLUMN_WIDTH))
-            .max_w_full()
-            .child(
-                div()
-                    .type_style(Type::Heading)
-                    .text_color(theme.text_loud)
-                    .child(format!("{project} was removed from {host}")),
+                .rounded_lg()
+                .bg(theme.well)
+                .border_1()
+                .border_color(theme.divider)
+                .children(rows),
+        );
+    }
+    let mut buttons = div().flex().flex_row().flex_wrap().gap_2();
+    if let Some(action) = screen.action {
+        buttons = buttons.child(if screen.busy {
+            style::pending_button(
+                "machine-screen-action",
+                action.busy_label(),
+                crate::elements::spinner::spinner_sized("machine-screen-busy", theme.foreground, 16.0),
+                action.kind(),
+                ButtonSize::Base,
+                theme,
             )
-            .child(
-                div()
-                    .text_color(theme.foreground)
-                    .child(format!("Shelbi on {host} no longer has this project.")),
+        } else {
+            style::icon_label_button(
+                "machine-screen-action",
+                action.icon(),
+                action.label(),
+                action.kind(),
+                ButtonSize::Base,
+                theme,
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap_2()
-                    .child(
-                        style::icon_label_button(
-                            "machine-screen-action",
-                            icons::X_MARK,
-                            CLOSE_TAB_LABEL,
-                            ButtonKind::Secondary,
-                            ButtonSize::Base,
-                            theme,
-                        )
-                        .on_click(move |_, window, cx| on_action(window, cx)),
-                    )
-                    .child(home),
-            ),
-    };
+            .on_click(click(MachineClick::Action(action)))
+        });
+    }
+    if screen.change_host {
+        buttons = buttons.child(
+            style::button(
+                "machine-screen-change-host",
+                CHANGE_HOST_LABEL,
+                ButtonKind::Secondary,
+                ButtonSize::Base,
+                false,
+                theme,
+            )
+            .on_click(click(MachineClick::ChangeHost)),
+        );
+    }
+    buttons = buttons.child(
+        style::button(
+            "machine-screen-local",
+            switch_home_label(),
+            ButtonKind::Secondary,
+            ButtonSize::Base,
+            false,
+            theme,
+        )
+        .on_click(click(MachineClick::Home)),
+    );
+    column = column.child(buttons);
     centered(theme)
         .debug_selector(|| "machine-screen".into())
         .child(column)
@@ -973,5 +1352,229 @@ mod tests {
         };
         assert!(relaunch_message(&reload).starts_with("Shelbi was updated."));
     }
-}
 
+    mod machine_screens {
+        use super::super::*;
+        use shelbi_app::launch::machines::{MachineError, MachineStatus};
+        use std::time::Duration;
+
+        fn of(status: MachineStatus, cause: Option<RemoteError>) -> MachineScreen {
+            MachineScreen::of(&MachineFacts {
+                host: "jlong@devbox",
+                status: Some(&status),
+                cause: cause.as_ref(),
+                project: Some("web"),
+                can_connect: true,
+                ..MachineFacts::default()
+            })
+        }
+
+        fn every_error() -> Vec<(MachineError, Option<RemoteError>)> {
+            let host = "jlong@devbox".to_string();
+            vec![
+                (MachineError::Unreachable { retrying: false }, Some(RemoteError::Unreachable { host: host.clone(), reason: "timed out".into() })),
+                (MachineError::Unreachable { retrying: true }, None),
+                (MachineError::SignIn { asked: true }, Some(RemoteError::AuthFailed { host: host.clone(), reason: "denied".into(), asked: true })),
+                (MachineError::SignIn { asked: false }, Some(RemoteError::AuthFailed { host: host.clone(), reason: "denied".into(), asked: false })),
+                (MachineError::HostKey, Some(RemoteError::HostKey { host: host.clone() })),
+                (MachineError::NoShelbi, Some(RemoteError::NoShelbi { host: host.clone() })),
+                (MachineError::NotNative { notice: "Shelbi on devbox can't open a full window here.".into() }, None),
+                (MachineError::Changed { notice: "Shelbi on devbox changed.".into() }, None),
+                (MachineError::DaemonStopped, Some(RemoteError::DaemonStopped { host: host.clone() })),
+                (MachineError::Failed("Shelbi couldn't read devbox's listing.".into()), None),
+            ]
+        }
+
+        #[test]
+        fn every_error_has_its_screen_and_one_action() {
+            use MachineAction as A;
+            use MachineScreenKind as K;
+            let expect = [
+                (K::Unreachable, A::TryAgain, false),
+                (K::Unreachable, A::TryNow, false),
+                (K::SignIn, A::SignIn, false),
+                (K::NeedsKey, A::TryAgain, true),
+                (K::HostKey, A::TryAgain, true),
+                (K::NoShelbi, A::TryAgain, true),
+                (K::NotNative, A::TryAgain, false),
+                (K::Changed, A::Reopen, false),
+                (K::Stopped, A::StartShelbi, false),
+                (K::Failed, A::TryAgain, true),
+            ];
+            for ((error, cause), (kind, action, change_host)) in every_error().into_iter().zip(expect) {
+                let s = of(MachineStatus::Error(error.clone()), cause);
+                assert_eq!((s.kind, s.action, s.change_host), (kind, Some(action), change_host), "{error:?}");
+                assert_eq!(s.host, "devbox", "named bare");
+                assert!(!s.title.is_empty() && !s.body.is_empty(), "{error:?}: {s:?}");
+                assert!(!s.in_progress());
+            }
+        }
+
+        #[test]
+        fn the_copy_has_no_em_dash() {
+            let mut screens: Vec<MachineScreen> = every_error()
+                .into_iter()
+                .map(|(e, c)| of(MachineStatus::Error(e), c))
+                .collect();
+            screens.push(of(MachineStatus::Connecting, None));
+            screens.push(of(MachineStatus::Reconnecting, None));
+            for s in screens {
+                for line in std::iter::once(&s.title).chain(&s.body) {
+                    assert!(!line.contains('\u{2014}'), "em dash in {line:?}");
+                }
+            }
+            for label in [INSTALL_LINK_LABEL, CHANGE_HOST_LABEL, TERMINAL_VIEW_LABEL] {
+                assert!(!label.contains('\u{2014}'));
+            }
+        }
+
+        #[test]
+        fn only_a_connect_that_could_run_offers_try_again() {
+            // No tab and nothing held: nothing to connect for.
+            let status = MachineStatus::Error(MachineError::Unreachable { retrying: false });
+            let s = MachineScreen::of(&MachineFacts { host: "devbox", status: Some(&status), ..MachineFacts::default() });
+            assert_eq!(s.action, None);
+            // Its own button stays where it needs no connect of the window's.
+            let status = MachineStatus::Error(MachineError::DaemonStopped);
+            let s = MachineScreen::of(&MachineFacts { host: "devbox", status: Some(&status), ..MachineFacts::default() });
+            assert_eq!(s.action, Some(MachineAction::StartShelbi));
+        }
+
+        #[test]
+        fn a_busy_machine_waits_on_its_button() {
+            let status = MachineStatus::Error(MachineError::HostKey);
+            let s = MachineScreen::of(&MachineFacts {
+                host: "devbox",
+                status: Some(&status),
+                can_connect: true,
+                busy: true,
+                ..MachineFacts::default()
+            });
+            assert!(s.busy);
+            assert_eq!(s.action.map(MachineAction::busy_label), Some("Trying…"));
+            // Busy with no button to wait on is just the screen.
+            let s = MachineScreen::of(&MachineFacts {
+                host: "devbox",
+                status: Some(&MachineStatus::Connecting),
+                busy: true,
+                ..MachineFacts::default()
+            });
+            assert!(!s.busy);
+        }
+
+        #[test]
+        fn a_slow_connect_counts_its_seconds_from_three() {
+            let at = |secs| {
+                MachineScreen::of(&MachineFacts {
+                    host: "devbox",
+                    status: Some(&MachineStatus::Connecting),
+                    project: Some("web"),
+                    connecting_for: Some(Duration::from_secs(secs)),
+                    ..MachineFacts::default()
+                })
+            };
+            assert_eq!(at(2).body, ["web opens here once Shelbi reaches devbox."]);
+            assert_eq!(at(3).body.last().map(String::as_str), Some("3 seconds so far."));
+            assert_eq!(at(3).kind, MachineScreenKind::Connecting);
+            assert!(at(3).in_progress());
+        }
+
+        #[test]
+        fn a_link_down_says_how_long_ago() {
+            assert_eq!(ago(Duration::from_secs(61)), "a minute ago");
+            assert_eq!(ago(Duration::from_secs(150)), "2 minutes ago");
+            assert_eq!(ago(Duration::from_secs(3700)), "an hour ago");
+            assert_eq!(ago(Duration::from_secs(3 * 3600)), "3 hours ago");
+            let status = MachineStatus::Error(MachineError::Unreachable { retrying: true });
+            let s = MachineScreen::of(&MachineFacts {
+                host: "devbox",
+                status: Some(&status),
+                down_for: Some(Duration::from_secs(130)),
+                ..MachineFacts::default()
+            });
+            assert_eq!(s.action, Some(MachineAction::TryNow), "Try Now needs no tab: it probes the held link");
+            assert!(s.body[0].contains("devbox 2 minutes ago and is still trying"), "{:?}", s.body);
+        }
+
+        #[test]
+        fn a_host_key_screen_names_the_whole_destination_to_check() {
+            let s = of(MachineStatus::Error(MachineError::HostKey), None);
+            assert_eq!(s.title, "devbox’s host key isn’t trusted");
+            assert_eq!(s.command.as_deref(), Some("ssh jlong@devbox"), "the address as connected");
+        }
+
+        #[test]
+        fn a_machine_on_another_version_lists_its_projects() {
+            let listing = RemoteListing {
+                protocol: shelbi_app::launch::ssh::REMOTE_PROTOCOL,
+                version: "0.0.1".into(),
+                user: "jlong".into(),
+                daemon_running: true,
+                projects: vec![shelbi_app::launch::ssh::RemoteProject {
+                    name: "web".into(),
+                    label: Some("Web".into()),
+                    path: "~/web".into(),
+                    open: true,
+                }],
+                native: Some(shelbi_app::launch::NativeCapability::current()),
+            };
+            let status = MachineStatus::Error(MachineError::NotNative { notice: "fallback".into() });
+            let s = MachineScreen::of(&MachineFacts {
+                host: "jlong@devbox",
+                status: Some(&status),
+                listing: Some(&listing),
+                ..MachineFacts::default()
+            });
+            let here = shelbi_app::settings::workspaces::LOCAL_PHRASE;
+            assert_eq!(s.body[0], format!("Shelbi on devbox is 0.0.1 and {here} has {}.", env!("CARGO_PKG_VERSION")));
+            assert_eq!(s.projects.len(), 1);
+            let p = &s.projects[0];
+            assert_eq!((p.host.as_str(), p.user.as_str(), p.project.as_str(), p.display_label()), ("jlong@devbox", "jlong", "web", "Web"));
+            // Same version, other protocols: the decision's own line.
+            let same = RemoteListing { version: env!("CARGO_PKG_VERSION").into(), native: None, ..listing };
+            let s = MachineScreen::of(&MachineFacts {
+                host: "devbox",
+                status: Some(&status),
+                listing: Some(&same),
+                ..MachineFacts::default()
+            });
+            assert_eq!(s.body[0], "fallback");
+        }
+
+        #[test]
+        fn a_gone_project_says_so_whatever_the_machine() {
+            let s = MachineScreen::of(&MachineFacts {
+                host: "devbox",
+                status: Some(&MachineStatus::Connected),
+                gone: Some("api"),
+                ..MachineFacts::default()
+            });
+            assert_eq!(s.kind, MachineScreenKind::ProjectGone);
+            assert_eq!(s.title, "api was removed from devbox");
+            assert_eq!(s.action, Some(MachineAction::CloseTab));
+            assert_eq!(s.action.unwrap().label(), CLOSE_TAB_LABEL);
+        }
+
+        #[test]
+        fn a_machine_let_go_says_so_with_the_windows_line() {
+            let s = MachineScreen::of(&MachineFacts {
+                host: "devbox",
+                status: None,
+                line: Some("Shelbi disconnected from devbox. Try again to connect."),
+                can_connect: true,
+                ..MachineFacts::default()
+            });
+            assert_eq!(s.kind, MachineScreenKind::NotConnected);
+            assert_eq!(s.action, Some(MachineAction::TryAgain));
+            // While its connect runs, it's connecting.
+            let s = MachineScreen::of(&MachineFacts {
+                host: "devbox",
+                status: Some(&MachineStatus::Recent),
+                line: Some("x"),
+                busy: true,
+                ..MachineFacts::default()
+            });
+            assert_eq!(s.kind, MachineScreenKind::Connecting);
+        }
+    }
+}
