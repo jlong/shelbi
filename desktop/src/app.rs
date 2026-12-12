@@ -722,7 +722,7 @@ pub(crate) fn open_machine_window(
             });
             handle
         }
-        None if machine.is_local() && then.is_none() => open_new_tab_window(cx)?,
+        None if machine.is_local() && then.is_none() => open_new_tab_window(&MachineId::Local, cx)?,
         None => {
             let (slot, state, bounds) = cascade_off_frontmost(cx);
             let handle = open_window_as(Opening::Blank, slot, state, bounds, cx)?;
@@ -3960,6 +3960,12 @@ impl ShelbiWindow {
         let deps = self.new_tab_deps(window, cx);
         let place = self.new_tab_place();
         let launch = cx.new(|cx| LaunchView::in_tab(deps, place, window, cx));
+        // A remote's projects may have come or gone (plan 2.2: opening a
+        // New tab on it reads its listing again; the view follows the
+        // registry).
+        if let Some(host) = self.machine.host() {
+            self.registry.update(cx, |r, cx| r.refresh_listing(host, cx));
+        }
         self._new_tab_shell = Some(cx.subscribe_in(&launch, window, |this, _, _: &OpenShell, window, cx| {
             this.open_shell(window, cx)
         }));

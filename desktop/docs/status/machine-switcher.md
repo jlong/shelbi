@@ -61,7 +61,8 @@ the TUI launch screen still lists sessions and is unchanged.
   - Open Shell is hidden on a remote's New tab, and the action is refused
     there too.
   - The shared `card` gained `card_led` (a lead element in the folder's
-    place) and `machine_dot`.
+    place) and `machine_dot` (its slot as wide as the folder, so machine and
+    project titles line up).
   - Selectors: `launch-machines` (`-heading`, `-empty`),
     `launch-machine-<i>`, `-dot`, `-connect`, `-status`,
     `launch-machine-local`, `launch-machine-menu-{new-window,disconnect,remove}`,
@@ -107,9 +108,9 @@ the TUI launch screen still lists sessions and is unchanged.
   result from the registry it observes, not from a waiter.
 - **Red is `theme.error` for now**: `icon_red` arrives with
   `ms-switcher-ui`. `machine_dot` is the one place to switch it.
-- **No listing refresh on opening a remote New tab**: it reads the
-  registry's last listing. A refresh on open (plan 2.2) belongs with the
-  registry's refresh, `ms-machine-scope`'s.
+- **Opening a remote's New tab reads its listing again** (plan 2.2), through
+  `ms-machine-scope`'s `MachineRegistry::refresh_listing`. The view shows
+  the registry's listing meanwhile and follows it when the read lands.
 
 ### Verified
 

@@ -152,17 +152,13 @@ fn a_remote_new_tab_lists_that_machines_projects(cx: &mut TestAppContext) {
 fn a_remote_new_tab_with_no_project_says_so(cx: &mut TestAppContext) {
     let (_f, far, _recents, a) = setup(cx, "ntm-far-none");
     open_far_in(cx, &far, a);
-    // The far side lists nothing any more (the registry's listing is
-    // replaced as a reconnect would).
-    let machines = super::machine_tests::machines(cx);
-    cx.update(|cx| {
-        machines.update(cx, |r, cx| {
-            let mut remote = r.remote(HOST).unwrap().clone();
-            remote.listing.projects.clear();
-            r.adopt(&remote, cx);
-        })
-    });
-    new_tab(cx, a);
+    // The far side lists nothing any more: opening the New tab reads its
+    // listing again.
+    let listings = reg(cx, |r| r.listings(HOST));
+    far.remote.add_host(HOST, crate::remote_fixture::USER, &[]);
+    let view = new_tab(cx, a);
+    assert_eq!(reg(cx, |r| r.listings(HOST)), listings + 1, "read again on opening");
+    assert!(rows(cx, &view).iter().all(|r| matches!(r, Row::Machine(_))), "no far project left");
     assert!(drawn(cx, a, "launch-projects-empty"), "No projects on devbox yet.");
     assert!(!drawn(cx, a, "launch-empty"), "This Mac is still listed: never the first-run screen");
 }
