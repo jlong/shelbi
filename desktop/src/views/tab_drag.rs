@@ -255,7 +255,14 @@ impl TabReorder {
     /// Another window's drag of `project`'s tab (its slot `slot_w` wide,
     /// pressed `grab_x` into it) came over this bar, over no gap yet. When
     /// this bar has a tab for the project too, that tab is the one lifted.
+    /// A project on another machine than this bar's opens no gap here: a
+    /// window shows one machine's tabs (`ms-machine-scope`), so the drop
+    /// would be refused.
     pub fn host(&mut self, tabs: &ProjectTabs, project: &str, slot_w: f32, grab_x: f32) {
+        if !tabs.belongs(project) {
+            self.unhost();
+            return;
+        }
         self.start(project);
         self.hosting = true;
         if !tabs.contains(project) {
@@ -518,6 +525,7 @@ fn retarget(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shelbi_app::launch::machines::MachineId;
 
     const PLUS: f32 = 53.0;
 
@@ -773,6 +781,32 @@ mod tests {
         r.follow(&t, host("ops", Some(3)));
         assert!(r.accept(&mut t, 0.0));
         assert_eq!(t.order(), ["web", "api", "docs", "ops"]);
+    }
+
+    #[test]
+    fn a_bar_on_another_machine_opens_no_gap_and_takes_no_drop() {
+        // This Mac's bar, a devbox project's tab over it (catalog row 19).
+        let (mut r, mut t) = reorder();
+        let t0 = Instant::now();
+        assert!(!r.follow(&t, host("devbox:ops", Some(1))), "nothing changes");
+        assert!(!r.hosting());
+        assert!(!r.gap_open());
+        assert_eq!(offsets(&r.frame(&t, true, t0, true)), [0.0; 3], "no tab steps aside");
+        assert!(!r.accept(&mut t, 0.0), "a drop takes nothing");
+        assert_eq!(t.order(), ["web", "api", "docs"]);
+        // A gap one of this machine's opened closes when the tab over it is
+        // another machine's (one session, one tab, but the bar never mixes).
+        r.follow(&t, host("ops", Some(1)));
+        assert!(r.hosting());
+        r.follow(&t, host("devbox:ops", Some(1)));
+        assert!(!r.hosting());
+        assert!(!r.gap_open());
+        // devbox's bar takes devbox's tab.
+        let mut far = ProjectTabs::on(MachineId::Host("devbox".into()), ["devbox:web".to_string()]);
+        let mut r = TabReorder::default();
+        assert!(r.follow(&far, host("devbox:ops", Some(1))));
+        assert!(r.accept(&mut far, 0.0));
+        assert_eq!(far.order(), ["devbox:web", "devbox:ops"]);
     }
 
     #[test]

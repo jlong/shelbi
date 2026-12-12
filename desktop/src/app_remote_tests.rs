@@ -215,10 +215,15 @@ fn a_clicked_notice_opens_in_its_remote_window_and_keeps_the_project(cx: &mut Te
         "and the item opens there"
     );
 
-    // Another far project no window shows has nowhere to go: nothing moves.
+    // Another far project no window has a tab for: a new window on devbox
+    // takes it (`ms-machine-scope`, plan 6.3), this one doesn't move.
     cx.update(|cx| open_notice_tag(&format!("shelbi/{HOST}:elsewhere/orch"), cx));
     cx.run_until_parked();
     assert_eq!(shows(cx), (PROJECT.to_string(), key.clone(), PROJECT.to_string()));
+    let others: Vec<_> = cx.update(|cx| shelbi_windows(cx)).into_iter().filter(|h| *h != handle).collect();
+    assert_eq!(others.len(), 1, "a window of its own");
+    assert!(read(cx, others[0], |w, _| w.machine == shelbi_app::launch::machines::MachineId::Host(HOST.into())));
+    assert!(read(cx, others[0], |w, _| w.tabs.contains(&format!("{HOST}:elsewhere"))));
 }
 
 #[gpui::test]

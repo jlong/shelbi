@@ -98,6 +98,11 @@ pub enum MachineEvent {
     /// The host's link was down and is up again: a window showing one of its
     /// projects reads it again (its reads and change stream came back).
     Reconnected(String),
+    /// A fresh listing of the host came in (a connect, a reconnect, a window
+    /// switching to it): a window on the machine drops the tabs of projects
+    /// no longer there (`ms-machine-scope`, plan 6.6). A listing that fails
+    /// to load sends nothing, so it drops nothing.
+    Listed(String),
     /// The host was let go (Disconnect, or a connect that never got through
     /// and that no window is on any more): windows drop their hold on its
     /// link, and a tab showing it goes back to its opening screen.
@@ -142,6 +147,8 @@ struct Machine {
     next_probe: Option<Instant>,
     /// The one watch of this machine's link ([`MachineRegistry::watch_step`]).
     watch: Option<Task<()>>,
+    /// A listing refresh is in the air ([`MachineRegistry::refresh_listing`]).
+    listing_read: bool,
 }
 
 impl Machine {
@@ -156,6 +163,7 @@ impl Machine {
             recheck: false,
             next_probe: None,
             watch: None,
+            listing_read: false,
         }
     }
 
@@ -202,6 +210,9 @@ pub struct MachineRegistry {
     /// How many connects each host flew (the single-flight pin).
     #[cfg(test)]
     connects: BTreeMap<String, usize>,
+    /// How many listing refreshes each host started.
+    #[cfg(test)]
+    listings: BTreeMap<String, usize>,
 }
 
 impl EventEmitter<MachineEvent> for MachineRegistry {}
@@ -259,6 +270,8 @@ impl MachineRegistry {
             probes: BTreeMap::new(),
             #[cfg(test)]
             connects: BTreeMap::new(),
+            #[cfg(test)]
+            listings: BTreeMap::new(),
         }
     }
 
@@ -386,6 +399,12 @@ impl MachineRegistry {
         self.connects.get(host).copied().unwrap_or(0)
     }
 
+    /// How many listing refreshes `host` started.
+    #[cfg(test)]
+    pub fn listings(&self, host: &str) -> usize {
+        self.listings.get(host).copied().unwrap_or(0)
+    }
+
     // ----- connecting -----
 
     /// Connect to `session`'s host (a pick on the New tab or the Connect
@@ -486,6 +505,9 @@ impl MachineRegistry {
         for waiter in waiters {
             let told = told.clone();
             cx.defer(move |cx| waiter(told, cx));
+        }
+        if held {
+            cx.emit(MachineEvent::Listed(host.clone()));
         }
         if machine.remote.is_some() {
             self.ensure_watch(&host, cx);
@@ -634,6 +656,7 @@ impl MachineRegistry {
         }
         machine.flight = None;
         let before = machine.life.status().clone();
+        let mut relist = false;
         match probed {
             Ok(reconnected) => {
                 let refused = if reconnected { None } else { machine.pane_refusal() };
@@ -645,6 +668,8 @@ impl MachineRegistry {
                     tracing::info!(host, "a held link is back up");
                     cx.emit(MachineEvent::Reconnected(host.to_string()));
                 }
+                // Projects may have come or gone while it was down.
+                relist = reconnected;
             }
             Err(error) => {
                 machine.life.failed(attempt, &error, now);
@@ -662,7 +687,70 @@ impl MachineRegistry {
         } else if std::mem::take(&mut machine.recheck) {
             self.start_probe(host, cx);
         }
+        if relist {
+            self.refresh_listing(host, cx);
+        }
         cx.notify();
+    }
+
+    /// Read `host`'s listing again (off the UI thread: `ssh`), when it's
+    /// held: its projects may have come or gone. One that loads replaces the
+    /// held listing and tells the windows ([`MachineEvent::Listed`]); one
+    /// that fails changes nothing (a window drops no tab for it). One read
+    /// at a time per host; a later ask while one is in the air is the same
+    /// read.
+    pub fn refresh_listing(&mut self, host: &str, cx: &mut Context<Self>) {
+        let Some(machine) = self.machines.get_mut(host) else {
+            return;
+        };
+        let Some(remote) = machine.remote.clone() else {
+            return;
+        };
+        if machine.listing_read {
+            return;
+        }
+        machine.listing_read = true;
+        #[cfg(test)]
+        {
+            *self.listings.entry(host.to_string()).or_default() += 1;
+        }
+        let read = cx.background_executor().spawn({
+            let (connector, host) = (remote.remote.clone(), host.to_string());
+            async move { connector.listing(&host) }
+        });
+        let host = host.to_string();
+        cx.spawn(async move |this, cx| {
+            let listing = read.await;
+            this.update(cx, |this, cx| this.listing_landed(&host, &remote.link, listing, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// A listing read for `host` over `link` came back.
+    fn listing_landed(
+        &mut self,
+        host: &str,
+        link: &Arc<shelbi_app::launch::link::HostLink>,
+        listing: Result<shelbi_app::launch::RemoteListing, RemoteError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(machine) = self.machines.get_mut(host) else {
+            return;
+        };
+        machine.listing_read = false;
+        // Let go (or held over another link) meanwhile: not this hold's.
+        let Some(held) = machine.remote.as_mut().filter(|held| Arc::ptr_eq(&held.link, link)) else {
+            return;
+        };
+        match listing {
+            Ok(listing) => {
+                held.listing = listing;
+                cx.emit(MachineEvent::Listed(host.to_string()));
+                cx.notify();
+            }
+            Err(error) => tracing::info!(host, %error, "a listing refresh failed: the tabs stay as they are"),
+        }
     }
 
     /// The machine woke from sleep (a clock jump, or the OS said so): every
