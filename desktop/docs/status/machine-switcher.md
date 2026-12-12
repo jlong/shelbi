@@ -135,7 +135,7 @@ its ssh masters closed with the test homes.
 ### Verified
 
 - Desktop: `cargo build`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test` (VERIFY_COUNT).
+  `cargo test` (1790 pass, 3 ignored: the two real-host tests and one from before).
 - Root: `cargo test -p shelbi-app`, `cargo clippy -p shelbi-app -p
   shelbi-tui --all-targets -- -D warnings`, `cargo check --workspace
   --locked`. Neither lockfile moved.
