@@ -110,6 +110,8 @@ fn exercise_frozen_core(rel: &Release) {
     // the live output stream and a screen snapshot. It never exits on its own,
     // so the harness controls termination with an explicit kill.
     let spec = SpawnSpec {
+        env: Vec::new(),
+        pane: None,
         name: format!("compat/{label}/ws"),
         cwd: cwd.path().to_path_buf(),
         cols: 80,

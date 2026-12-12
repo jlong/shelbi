@@ -9936,6 +9936,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
         let dir = shelbi_state::sessions_dir().unwrap().join(id);
         std::fs::create_dir_all(&dir).unwrap();
         let meta = shelbi_session::Meta {
+            pane: None,
             id: id.into(),
             name: name.into(),
             argv: vec!["cat".into()],
@@ -10445,6 +10446,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
         let dir = shelbi_state::sessions_dir().unwrap().join(&id);
         std::fs::create_dir_all(&dir).unwrap();
         let meta = shelbi_session::Meta {
+            pane: None,
             id,
             name,
             argv: vec!["claude".into()],
@@ -15005,6 +15007,8 @@ transitions:
             // production `$SHELL -lc`, so no login profile runs in a test.
             let line = spec.child_argv.last().cloned().unwrap_or_default();
             let args = shelbi_session::RunArgs {
+                env: Vec::new(),
+                pane: None,
                 id,
                 name: spec.name.clone(),
                 cwd: std::env::temp_dir(),
@@ -15191,6 +15195,8 @@ transitions:
             &fx.host,
             "shelbi",
             &shelbi_session::SpawnSpec {
+                env: Vec::new(),
+                pane: None,
                 name: name.clone(),
                 cwd: std::env::temp_dir(),
                 cols,

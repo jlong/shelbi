@@ -6233,6 +6233,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "shelbi-agent",
  "shelbi-client",
  "shelbi-core",
  "shelbi-palette",

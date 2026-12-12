@@ -17,10 +17,16 @@
 //!   squeezed fallback for a window too small for its layout.
 //! - [`store`]: [`SavedLayout`] and the per-project `panes.json` that keeps a
 //!   section per client.
+//! - [`launch`]: what a session pane runs ([`launch::resolve`]): the load
+//!   menu's Shell, Editor, Runner or Agent turned into a command, directory
+//!   and environment, with the installed checks the menu dims rows by.
 //!
-//! Nothing here spawns a session or draws: the pane sessions, the load menu
-//! and the two clients' pane hosts are later subtasks that build on it.
+//! Nothing here spawns a session or draws. A pane's session is
+//! [`crate::session::PaneConnector`]'s (`<project>/pane/<id>`, spawned by
+//! the client); the load menu and the two clients' pane hosts are later
+//! subtasks that build on both.
 
+pub mod launch;
 pub mod layout;
 pub mod solve;
 pub mod store;

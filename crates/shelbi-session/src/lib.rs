@@ -64,6 +64,8 @@ pub mod transport;
 mod vt;
 
 pub use layout::{SessionPaths, MAX_SOCKET_PATH};
-pub use meta::{ExitRecord, Meta};
+pub use meta::{ExitRecord, Meta, PaneMeta};
 pub use session::{run, RunArgs};
-pub use spawn::{spawn_detached, spawn_detached_with_exe, SpawnSpec, SpawnedSession};
+pub use spawn::{
+    parse_env_arg, spawn_detached, spawn_detached_with_exe, valid_env_key, SpawnSpec, SpawnedSession,
+};

@@ -871,6 +871,7 @@ mod tests {
         let dir = sessions.join(id);
         std::fs::create_dir_all(&dir).unwrap();
         let meta = shelbi_session::Meta {
+            pane: None,
             id: id.into(),
             name: name.into(),
             argv: vec!["cat".into()],
@@ -942,6 +943,7 @@ claude --resume a7b448d4-e35d-4246-9870-953e5ab7a895
         let dir = sessions.join(id);
         std::fs::create_dir_all(&dir).unwrap();
         let meta = shelbi_session::Meta {
+            pane: None,
             id: id.into(),
             name: name.into(),
             argv: vec!["claude".into()],
@@ -969,6 +971,7 @@ claude --resume a7b448d4-e35d-4246-9870-953e5ab7a895
         let dir = sessions.join(id);
         std::fs::create_dir_all(&dir).unwrap();
         let meta = shelbi_session::Meta {
+            pane: None,
             id: id.into(),
             name: name.into(),
             argv: vec!["claude".into()],
@@ -1398,6 +1401,7 @@ claude --resume a7b448d4-e35d-4246-9870-953e5ab7a895
         let wedged_dir = sessions.join("ffffffffffffffff");
         std::fs::create_dir_all(&wedged_dir).unwrap();
         let wmeta = shelbi_session::Meta {
+            pane: None,
             id: "ffffffffffffffff".into(),
             name: "demo/ws/alpha".into(),
             argv: vec!["cat".into()],
@@ -1470,6 +1474,8 @@ claude --resume a7b448d4-e35d-4246-9870-953e5ab7a895
         let id = shelbi_session::layout::derive_id_now(name);
         let paths = shelbi_session::SessionPaths::new(&home.join("sessions"), &id);
         let args = shelbi_session::RunArgs {
+            env: Vec::new(),
+            pane: None,
             id: id.clone(),
             name: name.to_string(),
             cwd: std::env::temp_dir(),

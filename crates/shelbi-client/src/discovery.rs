@@ -208,6 +208,16 @@ impl DiscoveredSession {
         self.dir.join("exiting").exists() || self.dir.join("exit.json").exists()
     }
 
+    /// Whether the session's process still holds its lifetime lock, whatever
+    /// else it is doing: unlike [`alive`](Self::alive) this stays true for a
+    /// session that has written its `exit.json` but not yet exited. Read
+    /// fresh from disk. A client that spawns under a fixed name waits for
+    /// this to drop before spawning again, so one name never has two
+    /// processes behind it.
+    pub fn lock_held(&self) -> bool {
+        is_held(&self.dir.join("lock"))
+    }
+
     /// The record the session wrote on its way out, if it got that far and the
     /// record parses. Absent for a live session and for one whose host was
     /// SIGKILLed.
@@ -636,6 +646,7 @@ mod tests {
             dir: dir.to_path_buf(),
             sock,
             meta: Meta {
+                pane: None,
                 id: "test".into(),
                 name: name.into(),
                 argv: vec!["cat".into()],
@@ -950,6 +961,7 @@ mod tests {
         let dir = root.join(short_id);
         std::fs::create_dir_all(&dir).unwrap();
         let meta = Meta {
+            pane: None,
             id: short_id.into(),
             name: name.into(),
             argv: vec!["cat".into()],
@@ -995,6 +1007,7 @@ mod tests {
         let live_dir = root.join("live");
         std::fs::create_dir_all(&live_dir).unwrap();
         let meta = Meta {
+            pane: None,
             id: "live".into(),
             name: "demo/ws/alpha".into(),
             argv: vec!["cat".into()],

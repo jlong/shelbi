@@ -879,6 +879,8 @@ pub fn spawn_command_job(
             .unwrap_or_else(|| PathBuf::from("/"));
         let (cols, rows) = SessionProcessBackend::default_size();
         SessionProcessBackend.spawn_session(shelbi_session::SpawnSpec {
+            env: Vec::new(),
+            pane: None,
             name: job_session_name(project, &job.id),
             cwd,
             cols,

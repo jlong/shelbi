@@ -145,3 +145,147 @@ session has to say where its program is now, not only where it was spawned.
 - Root clippy (`-D warnings`), `cargo check --workspace --locked` with the
   lockfile unchanged, and the desktop build, clippy and tests (the
   `CommandModel` field touches `desktop/src/menus/tree.rs`'s fixture).
+
+## sp-pane-sessions: pane sessions, spawn, launch and quit
+
+Plan sections 2.2, 2.6 and 4.2 to 4.5. Nothing a user sees changes yet: no
+client splits a tab until `sp-tui-split` and `sp-desktop-panes`.
+
+### What landed
+
+- **Spawn and identity.**
+  - `SpawnSpec.env` / `RunArgs.env` (`Vec<(String, String)>`) reach the
+    child on top of the scrubbed login environment, applied last. They
+    travel as `--env KEY=VALUE` on `__session` and on `shelbi session new`.
+    A key that is empty or holds `=` is refused before spawning.
+  - `SpawnSpec.pane` / `Meta.pane: Option<PaneMeta { kind, dir }>`
+    (`serde(default)`, left out when `None`), passed as `--pane-kind` and
+    `--pane-dir`. `kind` is the token `LaunchKind::token()` gives: `shell`,
+    `editor`, `runner:<kind or name>`, `agent:<name>`.
+  - `SessionRef::Pane(PaneId)`, whose `discovery_name` is
+    `pane_session_name(project, id)`: `<project>/pane/<id>`, or
+    `/pane/<id>` with an empty project (a shell tab). There are also
+    `parse_pane_session`, `is_pane_session` and `is_shell_tab_session`.
+- **`PaneConnector`** (`shelbi-app/src/session/pane.rs`):
+  - `attach_or_spawn(name, PaneSpawn, exe, size)` looks the name up and
+    attaches to its live session, or spawns one.
+  - `attach_only(name)` never spawns.
+  - `end()` sends SIGHUP to the session found by name, and to the one this
+    connector spawned (in case `meta.json` isn't written yet).
+  - `probe_pane(root, name)` is the attach-only look for a restore. It
+    returns `Live`, `Exiting`, or `Gone(PaneEnded { exit, last_lines,
+    kill_reason, pane, found })`, with `exited_cleanly()` and
+    `ended_by_quit()`.
+  - `ShownSessions` keeps one session in one pane per client (row 25,
+    connector half).
+  - `DiscoveredSession::lock_held()` is new in `shelbi-client`.
+  - `ShellConnector` is now a `PaneConnector` with the `shell` noun and no
+    env or pane meta. Its names (`/shell/<pid>-<n>`) and behaviour are
+    unchanged.
+- **`panes::launch`** (`shelbi-app/src/panes/launch.rs`):
+  - `resolve(env, pane, launch)` returns a `ResolvedLaunch { spawn:
+    PaneSpawn, files }` or a `LaunchRefused`.
+  - `LaunchEnv::live(project)` gathers the facts: shell, home, `editor:`,
+    `$EDITOR`, the login PATH, the project config and its checkout, and
+    agents through `AgentSource`.
+  - Helpers for the load menu: `editor_plan` (with `detail()` for the
+    row), `existing_dir`, `runner_spec`, `agent_runner`,
+    `runner_availability`, `agent_availability`, `pane_agents`, and
+    `describe` (the ended card's "Shell in ~/src/api").
+  - `PANE_ADDENDUM` is composed in code, so no config-upgrade sniffer is
+    needed.
+- **`tools.rs`**: `KnownCli.opens_directory` and
+  `editor_opens_directory(command)`.
+- **Quit**: `quit::quit_signal(name)` sends SIGHUP for a workspace's user
+  shell, a split pane (`is_pane_session`) and a desktop shell tab
+  (`/shell/…`), and the default SIGTERM for everything else.
+- **`shelbi session ls`** has a `KIND` column (`pane:<kind>`, or `-`). The
+  site's CLI page documents it and `--env`.
+
+### Decisions
+
+- **Spawn at most once per connector.** After its session ends, a connector
+  reports the end and doesn't respawn, even with a `PaneSpawn`. A relaunch
+  is a fresh connector under the same name (plan 2.5: nothing relaunches by
+  itself).
+- **A session found by name is never spawned over.** If its socket refuses
+  or isn't bound yet, the connect returns `Starting`. Only a session this
+  connector just spawned gets the 5s bind wait inside `connect`. Beyond
+  that, the client's `retry_connect` does the riding out (row 9).
+- **An exiting session is waited for** (`EXIT_WAIT`, 2s) before a spawn
+  takes the name. Past the wait the connect returns `Starting("… still
+  exiting")`, which `retry_connect` retries (row 10).
+- **Every non-shell launch runs through `/bin/sh -c <line>`**, like a
+  dispatched worker's line. This keeps the quoting in a configured editor
+  command working, and OpenCode's leading `OPENCODE_CONFIG_CONTENT=`. The
+  deleted-directory notice wraps any argv as `sh -c 'printf …; exec "$@"'`.
+- **Agent instructions**: Claude gets `--append-system-prompt <composed +
+  addendum>`. Other runners use their prompt injection: a positional
+  argument, a `--prompt`-style flag, or a file for aider (written to
+  `<project>/panes/<pane id>.md` through `ResolvedLaunch::files`). A stdin
+  or paste runner has no launch-time route a pane's terminal leaves free,
+  so it starts without them and its first line says so.
+- **Agent launches apply the resolved model and effort, not the permission
+  mode or the no-edit posture.** That is what the plan lists, and the user
+  is at the pane. Runner panes use the project's runner command and flags
+  as configured.
+- **Kakoune doesn't get `.`**, unlike the plan's list: `kak .` is an error.
+  `vi` keeps it, as the plan says.
+- **Deleted directory**: "nearest existing ancestor" stops short of `/`.
+  Otherwise the checkout and `$HOME` fallbacks could never apply.
+- **Remote panes**: `SessionRef::Pane::to_target()` is
+  `SessionTarget::Unknown` until `sp-relay-panes` adds `SessionTarget::Pane`,
+  so a far side refuses rather than attaching elsewhere. The relaunchers and
+  the TUI's supervision log treat panes as nobody's to restart.
+- **New dependency edge**: `shelbi-app` now depends on `shelbi-agent`
+  (`serde_json` plus `shelbi-core`, both already in the tree), for the
+  runner adapters dispatch uses. Each lockfile gains one line and no
+  crates.
+- **The `--env` / `--pane-*` arguments need a current `__session`.** A
+  launcher that spawns an older installed `shelbi` with them fails to start
+  that session. Shell tabs pass neither, so they keep working against any
+  binary.
+
+### Verified
+
+- Unit (`cargo test -p shelbi-app`), `panes::launch`:
+  - row 11 `a_split_from_a_deleted_directory_opens_in_its_nearest_parent`
+  - row 14 `no_editor_setting_runs_vim_and_says_so`
+  - row 15 `an_editor_app_falls_back_in_the_load_menu`
+  - row 16 resolve half: `a_missing_editor_offers_a_shell_instead`
+  - row 17 unit half: `a_runner_not_on_path_is_dimmed_in_the_load_menu`
+  - row 18 unit half: `an_agent_whose_runner_is_missing_is_dimmed`
+  - `an_agent_pane_gets_its_instructions_and_the_addendum`
+  - the shell launch, the aider and stdin routes, and `describe`.
+- Unit, `session::pane`: row 25 connector half
+  (`a_session_is_shown_in_one_pane_at_most`), the probe's exit record and
+  last lines, attach-only never spawning, and an ended connector.
+- `cargo test -p shelbi-session`: `pane_env_reaches_the_child` (real PTY,
+  in process), plus the arg round trips.
+- `cargo test -p shelbi-orchestrator quit::`: row 7, quit half
+  (`quit_project_ends_pane_sessions_with_sighup`, with the signal per name).
+- Real binary, `crates/shelbi-cli/tests/pane_sessions.rs`, each test in its
+  own `/tmp` `SHELBI_HOME` with no hub socket inherited:
+  - The acceptance test,
+    `a_pane_session_is_found_by_name_and_ended_by_quit_project_with_sighup`.
+    A pane is spawned through `PaneConnector`, listed by a second process
+    (`shelbi session ls`, `live`, `pane:shell`), and attached by name. Then
+    `quit_project_with(BackendSessions)` ends it, and its program records
+    `HUP`, not `TERM`. Afterwards the probe reads it as ended by the quit.
+  - Row 9: `a_wedged_pane_session_is_never_duplicated`.
+  - Row 10: `relaunch_waits_for_the_old_session_to_exit`.
+  - Row 4: `pane_sessions_stay_attached_across_a_daemon_restart`. The
+    sandbox daemon idles out and is started again, and the same
+    connection still echoes.
+- Root `cargo clippy --workspace --all-targets -- -D warnings`.
+- `cargo check --workspace --all-targets`.
+- `cargo +1.88 check --workspace --all-targets --locked`.
+- `cargo test` for `shelbi-session`, `shelbi-client`, `shelbi-app`,
+  `shelbi-state`, `shelbi-orchestrator`, `shelbi` and `shelbi-tui`. One
+  test fails on any Mac, whatever the change: `daemon_root_isolation`'s
+  `a_signalled_session_records_the_signal_and_its_sender`. macOS's
+  `/bin/sh` hands off to `/bin/bash`, so the sender is recorded as
+  `/bin/bash`. `control_socket` and one `shelbi-state` launcher test timed
+  out under a load average of 673, and passed when re-run.
+- `desktop/`: `cargo build`, `cargo clippy --all-targets -- -D warnings`
+  and `cargo test` (1684 passed).
