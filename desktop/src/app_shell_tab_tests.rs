@@ -2,53 +2,43 @@
 //! into a login shell, its tab marked with the terminal icon where a
 //! project's has its dot. Its session stays attached while another tab
 //! shows, its exit closes the tab, and so does ⌘W or its `×` (ending the
-//! session). It is never saved, has no context menu and never drags.
+//! session). It has no context menu and never drags.
 //!
 //! The palette's Open shell commands (`desktop-palette-open-shell`) open one
 //! in a new tab after the others: in the home folder, the project's root,
 //! or the selected workspace's worktree, listed only where that folder is
 //! on this machine.
 //!
-//! Windows are the window tests' inert ones; the shell is a fake session
-//! ([`TestShells`]) and where it opens a fake config ([`TestShellPlaces`]),
-//! so nothing spawns a process or reaches the Shelbi home.
+//! Since `sp-desktop-restore` a shell tab is a tab of panes: its exit rules
+//! are a pane's (a clean exit after the quick-exit window closes it), ⌘W
+//! closes its focused pane (the tab with its last), and it comes back after
+//! ⌘Q, saved with the window.
+//!
+//! Windows are the window tests' inert ones; the shell's panes are the pane
+//! fakes ([`super::pane_tests::FakePanes`]) and where it opens a fake config
+//! ([`TestShellPlaces`]), so nothing spawns a process or reaches the Shelbi
+//! home.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use futures::channel::mpsc::{unbounded, UnboundedSender};
 use gpui::{Modifiers, TestAppContext};
-use shelbi_app::session::{ConnectFailure, RetryPolicy, SessionRef};
-use shelbi_client::SessionEvent;
-use shelbi_term::Size;
+use shelbi_app::panes::PaneId;
 
 use super::new_tab_tests::{click, launch_deps, with_new_tab};
 use super::window_tests::{bounds_in, draw, fixture, open, read, shown, tabs_of, update, vcx, windows, Fixture};
 use super::*;
-use crate::elements::terminal::session::{Connected, SessionIo};
+use super::pane_tests::{FakePanes, State as PaneState};
+use crate::panes::TestPanes;
 use crate::project_tabs::is_shell_tab;
-use crate::views::session_view::{SessionConnector, SessionPhase};
-use crate::views::shell_tab::{ShellDeps, TestShellPlaces, TestShells};
+use crate::views::session_view::SessionPhase;
+use crate::views::shell_tab::TestShellPlaces;
 use shelbi_app::command::CommandRegistry;
 use shelbi_app::launch::shell::{ShellPlace, ShellSpec};
 
-struct NoIo;
-
-impl SessionIo for NoIo {
-    fn input(&self, _: Vec<u8>) {}
-    fn paste(&self, _: String, _: bool) {}
-    fn resize(&self, _: Size) {}
-}
-
-/// The shells' sessions: each connect's stream (to push an exit through),
-/// and how many were ended.
-#[derive(Default)]
+/// The shells' panes: the pane fakes ([`super::pane_tests::FakePanes`]).
 struct FakeShells {
-    streams: Mutex<Vec<UnboundedSender<SessionEvent>>>,
-    ended: AtomicUsize,
-    /// What each shell opened runs, in order.
-    specs: Mutex<Vec<ShellSpec>>,
+    panes: Arc<PaneState>,
     /// Each place looked up, with the project it was looked up in.
     places: Mutex<Vec<(Option<String>, ShellPlace)>>,
 }
@@ -58,51 +48,40 @@ impl FakeShells {
         self.places.lock().unwrap()
     }
 
-    fn last_spec(&self) -> ShellSpec {
-        self.specs.lock().unwrap().last().cloned().expect("a shell opened")
+    /// The folder the last shell opened started in.
+    fn last_dir(&self) -> std::path::PathBuf {
+        self.panes.linked().last().map(|(_, launch)| launch.dir.clone()).expect("a shell opened")
     }
 
+    /// The last pane linked.
+    fn last_pane(&self) -> PaneId {
+        self.panes.linked().last().map(|(id, _)| id.clone()).expect("a shell opened")
+    }
+
+    /// Every connect any shell's pane made.
     fn connects(&self) -> usize {
-        self.streams.lock().unwrap().len()
+        let ids: std::collections::HashSet<PaneId> = self.panes.linked().into_iter().map(|(id, _)| id).collect();
+        ids.iter().map(|id| self.panes.connects(id)).sum()
     }
 
     fn ended(&self) -> usize {
-        self.ended.load(Ordering::SeqCst)
+        self.panes.ended().len()
     }
 
     /// The last shell exits (`exit` typed in it).
     fn exit(&self) {
-        let exited = shelbi_proto::Exited {
-            code: Some(0),
-            signal: None,
-            reason: None,
-        };
-        let streams = self.streams.lock().unwrap();
-        streams.last().unwrap().unbounded_send(SessionEvent::Exited(exited)).unwrap();
-    }
-}
-
-struct FakeShell(Arc<FakeShells>);
-
-impl SessionConnector for FakeShell {
-    fn connect(&self, _: &str, _: &SessionRef, _: RetryPolicy) -> Result<Connected, ConnectFailure> {
-        let (tx, rx) = unbounded();
-        self.0.streams.lock().unwrap().push(tx);
-        Ok(Connected {
-            link: Box::new(NoIo),
-            events: rx,
-            size: Size::new(80, 24),
-            name: "/shell/test".into(),
-            cwd: None,
-        })
+        self.panes.exit(&self.last_pane(), Some(0), None);
     }
 }
 
 fn setup(cx: &mut TestAppContext) -> (Fixture, Arc<FakeShells>) {
     let f = fixture(cx);
     launch_deps(cx);
-    let shells = Arc::new(FakeShells::default());
-    let fake = shells.clone();
+    let panes = Arc::new(PaneState::default());
+    let shells = Arc::new(FakeShells {
+        panes: panes.clone(),
+        places: Mutex::new(Vec::new()),
+    });
     let places = shells.clone();
     cx.update(|cx| {
         // The project's checkout is /repo/<project>; a workspace named
@@ -118,25 +97,19 @@ fn setup(cx: &mut TestAppContext) -> (Fixture, Arc<FakeShells>) {
                 ShellPlace::Workspace(ws) => Ok(login.in_dir(format!("{root}/.shelbi/wt/{ws}").into(), ws.clone())),
             }
         })));
-        cx.set_global(TestShells(Rc::new(move |spec| {
-            let ender = fake.clone();
-            fake.specs.lock().unwrap().push(spec.clone());
-            ShellDeps {
-                label: ShellSpec {
-                    shell: "/bin/zsh".into(),
-                    ..spec.clone()
-                }
-                .label(),
-                target: SessionRef::Workspace("zsh".into()),
-                connector: Arc::new(FakeShell(fake.clone())),
-                end: Arc::new(move || {
-                    ender.ended.fetch_add(1, Ordering::SeqCst);
-                }),
-                end_in_background: false,
-            }
-        })))
+        cx.set_global(TestPanes(Arc::new(FakePanes(panes))));
     });
     (f, shells)
+}
+
+/// Let shell tab `id`'s programs have run past the quick-exit window (a
+/// clean exit then closes the pane, not a card).
+fn age(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &str) {
+    update(cx, h, |w, _, _| {
+        for s in w.panes.get_mut(id).unwrap().sessions.values_mut() {
+            s.started = Instant::now() - std::time::Duration::from_secs(10);
+        }
+    });
 }
 
 /// alpha, beta, then a shell opened from the New tab after them.
@@ -155,8 +128,9 @@ fn drawn(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, selector: Strin
     bounds_in(cx, h, leak(selector)).is_some()
 }
 
+/// Shell tab `id`'s (first) pane's session phase.
 fn phase(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &str) -> SessionPhase {
-    read(cx, h, |w, cx| w.shells[id].0.view().read(cx).phase())
+    read(cx, h, |w, cx| w.panes[id].sessions.values().next().expect("a pane").view.read(cx).phase())
 }
 
 #[gpui::test]
@@ -164,7 +138,7 @@ fn open_shell_turns_the_new_tab_into_a_shell(cx: &mut TestAppContext) {
     let (f, shells) = setup(cx);
     let (h, id) = with_shell(cx, &f);
     assert_eq!(tabs_of(cx, h), ["alpha", "beta", id.as_str()], "in the New tab's place");
-    assert_eq!(shells.last_spec(), ShellSpec::login(), "the login shell, in $HOME");
+    assert_eq!(shells.last_dir(), ShellSpec::login().cwd, "the login shell, in $HOME");
     assert!(shells.lock_places().is_empty(), "no project read for it");
     assert!(read(cx, h, |w, _| w.on_shell_tab() && w.shows(&id) && !w.on_new_tab()));
     assert_eq!(phase(cx, h, &id), SessionPhase::Live, "its terminal is attached");
@@ -182,9 +156,12 @@ fn open_shell_turns_the_new_tab_into_a_shell(cx: &mut TestAppContext) {
     assert!(!drawn(cx, h, "tab-shell-alpha".into()));
     assert!(read(cx, h, |w, cx| w.tab_props(cx).iter().filter(|t| t.shell).count() == 1));
 
-    // Never saved with the window.
+    // Not a project tab of the window's: saved as a shell tab, at its place.
     let saved = read(cx, h, |w, _| w.window_state.tabs.clone());
     assert_eq!(saved, [ProjectKey::local("alpha"), ProjectKey::local("beta")]);
+    let shells_saved = read(cx, h, |w, _| w.window_state.shell_tabs.clone());
+    assert_eq!(shells_saved.len(), 1);
+    assert_eq!((shells_saved[0].index, shells_saved[0].label.as_str()), (2, "zsh"));
 }
 
 #[gpui::test]
@@ -209,6 +186,7 @@ fn the_shell_keeps_running_while_another_tab_shows(cx: &mut TestAppContext) {
 fn exiting_the_shell_closes_its_tab(cx: &mut TestAppContext) {
     let (f, shells) = setup(cx);
     let (h, id) = with_shell(cx, &f);
+    age(cx, h, &id);
     shells.exit();
     cx.run_until_parked();
     draw(cx, h);
@@ -221,7 +199,8 @@ fn exiting_the_shell_closes_its_tab(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_shell_exiting_behind_another_tab_closes_it_too(cx: &mut TestAppContext) {
     let (f, shells) = setup(cx);
-    let (h, _) = with_shell(cx, &f);
+    let (h, id) = with_shell(cx, &f);
+    age(cx, h, &id);
     update(cx, h, |w, window, cx| w.switch_to("alpha", window, cx));
     shells.exit();
     cx.run_until_parked();
@@ -327,7 +306,7 @@ fn the_palettes_open_shell_opens_one_in_home_after_the_tabs(cx: &mut TestAppCont
     assert_eq!(tabs_of(cx, h), ["alpha", "beta", id.as_str()], "a tab of its own, replacing none");
     assert!(read(cx, h, |w, _| w.on_shell_tab() && w.shows(&id)));
     assert_eq!(phase(cx, h, &id), SessionPhase::Live);
-    assert_eq!(shells.last_spec(), ShellSpec::login(), "the login shell, in $HOME");
+    assert_eq!(shells.last_dir(), ShellSpec::login().cwd, "the login shell, in $HOME");
     assert!(shells.lock_places().is_empty(), "no project read for it");
     let tab = read(cx, h, |w, cx| w.tab_props(cx).into_iter().find(|t| t.name == id).unwrap());
     assert_eq!(tab.label.as_ref(), "zsh");
@@ -350,7 +329,7 @@ fn open_shell_in_the_project_or_workspace_opens_in_its_folder(cx: &mut TestAppCo
     let id = shell_tab(cx, h);
     assert_eq!(tabs_of(cx, h), ["alpha", id.as_str()]);
     assert_eq!(shells.lock_places().last().cloned(), Some((Some("alpha".into()), ShellPlace::Project)));
-    assert_eq!(shells.last_spec().cwd, std::path::PathBuf::from("/repo/alpha"));
+    assert_eq!(shells.last_dir(), std::path::PathBuf::from("/repo/alpha"));
     let label = read(cx, h, |w, cx| w.tab_props(cx).into_iter().find(|t| t.name == id).unwrap().label);
     assert_eq!(label.as_ref(), "zsh · Alpha", "it says where on its tab");
 
@@ -365,7 +344,7 @@ fn open_shell_in_the_project_or_workspace_opens_in_its_folder(cx: &mut TestAppCo
         shells.lock_places().last().cloned(),
         Some((Some("alpha".into()), ShellPlace::Workspace("alpha-1".into())))
     );
-    assert_eq!(shells.last_spec().cwd, std::path::PathBuf::from("/repo/alpha/.shelbi/wt/alpha-1"));
+    assert_eq!(shells.last_dir(), std::path::PathBuf::from("/repo/alpha/.shelbi/wt/alpha-1"));
     assert!(read(cx, h, |w, _| w.shows(&ws)));
 }
 
@@ -428,4 +407,104 @@ fn a_shell_tab_keeps_running_while_the_window_is_on_a_remote(cx: &mut TestAppCon
     assert!(read(cx, h, |w, _| w.on_shell_tab() && w.shows(&id)), "back on the shell, where it was left");
     assert_eq!(phase(cx, h, &id), SessionPhase::Live);
     assert_eq!(shells.connects(), 1, "the same session, never reconnected");
+}
+
+// ----- a tab of panes (sp-desktop-restore) ------------------------------------------------------
+
+/// Split the shown shell tab with pane chord `cmd`, and load a Shell in it:
+/// the new pane.
+fn split_shell(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> PaneId {
+    vcx(cx, h).simulate_resize(gpui::size(px(1600.0), px(1000.0)));
+    draw(cx, h);
+    vcx(cx, h).simulate_keystrokes(&crate::keys::test_keys::pane_spec(crate::keys::PaneChord::SplitRight));
+    cx.run_until_parked();
+    draw(cx, h);
+    draw(cx, h);
+    let id = read(cx, h, |w, _| w.shown_panes().map(|s| s.layout().focused().clone())).expect("a set");
+    update(cx, h, |w, window, cx| {
+        w.apply_overlay_event(crate::views::overlay::OverlayEvent::LoadPane(shelbi_app::panes::LaunchKind::Shell), window, cx)
+    });
+    draw(cx, h);
+    id
+}
+
+#[gpui::test]
+fn a_shell_tab_splits_and_its_last_pane_closes_it(cx: &mut TestAppContext) {
+    let (f, shells) = setup(cx);
+    let (h, id) = with_shell(cx, &f);
+    let first = shells.last_pane();
+    let second = split_shell(cx, h);
+    assert_ne!(first, second);
+    assert_eq!(read(cx, h, |w, _| w.panes[&id].layout().len()), 2);
+    assert!(read(cx, h, |w, _| w.panes[&id].layout().main_pane().is_none()), "no main pane");
+    assert_eq!(shells.panes.connects(&second), 1);
+    // ⌘W closes the focused pane, then the tab with its last.
+    vcx(cx, h).dispatch_action(CloseWindow);
+    cx.run_until_parked();
+    assert_eq!(tabs_of(cx, h), ["alpha", "beta", id.as_str()], "one pane left: the tab stays");
+    assert_eq!(shells.panes.ended(), [second]);
+    vcx(cx, h).dispatch_action(CloseWindow);
+    cx.run_until_parked();
+    assert_eq!(tabs_of(cx, h), ["alpha", "beta"]);
+    assert_eq!(shells.ended(), 2);
+    assert!(read(cx, h, |w, _| !w.panes.contains_key(&id)), "its set went with it");
+}
+
+#[gpui::test]
+fn a_shell_tab_comes_back_after_quit(cx: &mut TestAppContext) {
+    let (f, shells) = setup(cx);
+    let (h, id) = with_shell(cx, &f);
+    let first = shells.last_pane();
+    let second = split_shell(cx, h);
+    let before = read(cx, h, |w, _| w.panes[&id].layout().save());
+    // ⌘Q: the layouts are written with the window, nothing ends.
+    update(cx, h, |w, _, cx| w.flush_pane_saves(cx));
+    let mut state = read(cx, h, |w, _| w.window_state.clone());
+    assert_eq!(state.shell_tabs.len(), 1);
+    assert_eq!(state.shell_tabs[0].layout, before);
+    assert_eq!(shells.ended(), 0, "its panes keep running");
+    update(cx, h, |_, window, _| window.remove_window());
+
+    // The next launch: the window as it was saved.
+    state.tabs = vec![ProjectKey::local("alpha"), ProjectKey::local("beta")];
+    let h = cx.update(|cx| {
+        open_window("alpha", 0, state, None, cx);
+        cx.global::<Shell>().windows.last().unwrap().handle
+    });
+    draw(cx, h);
+    draw(cx, h);
+    let tabs = tabs_of(cx, h);
+    assert_eq!(tabs.len(), 3);
+    let back = tabs[2].clone();
+    assert!(is_shell_tab(&back), "at its place: {tabs:?}");
+    let tab = read(cx, h, |w, cx| w.tab_props(cx).into_iter().find(|t| t.name == back).unwrap());
+    assert_eq!((tab.label.as_ref(), tab.shell), ("zsh", true));
+    assert_eq!(read(cx, h, |w, _| w.panes[&back].layout().save()), before, "its panes, as they were");
+    for pane in [&first, &second] {
+        assert_eq!(shells.panes.spawned(pane), [true, false], "reattached, never started again");
+        assert_eq!(shells.panes.connects(pane), 2);
+    }
+    // It shows as it did.
+    click(cx, h, leak(format!("tab-{back}")));
+    assert!(read(cx, h, |w, _| w.on_shell_tab() && w.shows(&back)));
+    assert!(bounds_in(cx, h, "shell-tab").is_some());
+}
+
+#[gpui::test]
+fn closing_a_window_ends_its_shell_tabs_unless_its_the_last(cx: &mut TestAppContext) {
+    let (f, shells) = setup(cx);
+    cx.update(|cx| cx.on_window_closed(|cx, id| window_closed(id, cx)).detach());
+    let (h, _) = with_shell(cx, &f);
+    let other = open(cx, &f, "gamma", 1);
+    draw(cx, other);
+    // Another window stays: this one's slot won't come back, nor its shells.
+    update(cx, h, |_, window, _| window.remove_window());
+    cx.run_until_parked();
+    assert_eq!(shells.ended(), 1);
+
+    // The last window closing is the app quitting: they keep running.
+    update(cx, other, |w, window, cx| w.open_shell_tab(ShellSpec::login(), ShellTabAt::End, window, cx));
+    update(cx, other, |_, window, _| window.remove_window());
+    cx.run_until_parked();
+    assert_eq!(shells.ended(), 1);
 }

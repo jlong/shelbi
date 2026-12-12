@@ -17,7 +17,12 @@
 //!   right; a click on it un-zooms.
 //! - An unfocused pane whose program rang the bell flashes its edge in
 //!   `pane_bell`.
-//! - A tab of one pane is its main view, untouched.
+//! - A tab of one pane is its main view, untouched. A shell tab's lone
+//!   pane is drawn as a pane, at the main area's insets.
+//! - A restored pane says "Reattaching…" while its session is looked for;
+//!   one whose session is gone shows its ended card, and one it couldn't
+//!   attach to says so, with Try Again (`sp-desktop-restore`). When a quit
+//!   ended several, a band over the split area offers Relaunch All.
 
 use std::time::Instant;
 
@@ -29,7 +34,7 @@ use shelbi_app::panes::launch::describe;
 use shelbi_app::panes::{Axis, PaneContent, PaneId, Rect};
 
 use super::set::PaneSet;
-use super::CHOOSING_TEXT;
+use super::{CANT_ATTACH_TEXT, CHOOSING_TEXT, REATTACHING_TEXT};
 use crate::app::ShelbiWindow;
 use crate::elements::terminal::metrics::PRIMARY_FAMILY;
 use crate::theme::style::{self, ButtonKind, ButtonSize};
@@ -52,6 +57,56 @@ pub fn render(
     if !set.measures() {
         return main;
     }
+    let band = set.wants_relaunch_all().then(|| relaunch_all_band(set, tab, theme, cx));
+    let panes = render_panes(set, tab, main, theme, now, cx);
+    match band {
+        // The band sits over the split area, which is measured under it.
+        Some(band) => div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(band)
+            .child(div().flex().flex_col().flex_1().min_h_0().min_w_0().child(panes))
+            .into_any_element(),
+        None => panes,
+    }
+}
+
+/// The Relaunch All band (plan 9.1): how many panes a quit ended, and the
+/// button that relaunches them all, each under its own name.
+fn relaunch_all_band(set: &PaneSet, tab: &str, theme: &Theme, cx: &mut Context<ShelbiWindow>) -> AnyElement {
+    let n = set.quit_ended().len();
+    let text = if set.is_shell_tab() {
+        format!("{n} panes ended when Shelbi quit.")
+    } else {
+        format!("{n} panes ended when the project was quit.")
+    };
+    let tab: SharedString = tab.to_string().into();
+    let button = style::button("pane-relaunch-all", "Relaunch All", ButtonKind::Primary, ButtonSize::Small, false, theme)
+        .on_click(cx.listener(move |w, _, window, cx| w.pane_relaunch_all(&tab, window, cx)));
+    style::notice_band(theme.opaque().hue(Hue::Yellow).1, theme)
+        .debug_selector(|| "pane-relaunch-all-band".into())
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(div().min_w_0().child(text))
+        .child(button)
+        .into_any_element()
+}
+
+/// The split area: each pane at its solved rect, and the dividers.
+fn render_panes(
+    set: &PaneSet,
+    tab: &str,
+    main: AnyElement,
+    theme: &Theme,
+    now: Instant,
+    cx: &mut Context<ShelbiWindow>,
+) -> AnyElement {
     let tab: SharedString = tab.to_string().into();
     let measure = {
         let tab = tab.clone();
@@ -75,7 +130,7 @@ pub fn render(
         .min_h_0()
         .min_w_0()
         .overflow_hidden();
-    let area = set.area_rect().filter(|_| set.is_split());
+    let area = set.area_rect().filter(|_| set.is_split() || set.is_shell_tab());
     let Some(area) = area else {
         // A split on its way: the area is measured now, the panes laid out
         // in it once the split is made.
@@ -243,7 +298,14 @@ fn pane_element(
         }
         Some(PaneContent::Session(launch)) => {
             let Some(session) = set.sessions.get(id) else {
-                return frame("pane").bg(theme.canvas).into_any_element();
+                // A restored pane whose session is being looked for.
+                let looking = set.restoring.contains(id);
+                return frame("pane")
+                    .bg(theme.canvas)
+                    .items_center()
+                    .justify_center()
+                    .when(looking, |d| d.child(div().text_color(theme.muted).child(REATTACHING_TEXT)))
+                    .into_any_element();
             };
             let body = match &session.ended {
                 Some(ended) => {
@@ -266,7 +328,20 @@ fn pane_element(
                 None => session.view.clone().into_any_element(),
             };
             let bell = session.bell_until.is_some_and(|until| until > now) && !focused;
-            let scrim = (!focused).then(|| {
+            // An ended card has no program to keep a click from: it is
+            // dimmed alike, but its buttons take the click (a press on it
+            // focuses the pane too, below).
+            let card = session.ended.is_some();
+            let card_focus = (card && !focused).then(|| {
+                let (tab, id) = (tab.clone(), id.clone());
+                move |w: &mut ShelbiWindow, _: &MouseDownEvent, window: &mut gpui::Window, cx: &mut Context<ShelbiWindow>| {
+                    w.pane_clicked(&tab, &id, window, cx)
+                }
+            });
+            let scrim = (!focused && set.layout.len() > 1 && card).then(|| {
+                div().absolute().inset_0().bg(theme.pane_inactive_scrim).into_any_element()
+            });
+            let scrim = scrim.or_else(|| (!focused && set.layout.len() > 1).then(|| {
                 let (tab, id) = (tab.clone(), id.clone());
                 let selector = format!("pane-scrim-{key}");
                 div()
@@ -286,7 +361,8 @@ fn pane_element(
                             cx.stop_propagation();
                         }),
                     )
-            });
+                    .into_any_element()
+            }));
             let edge = bell.then(|| {
                 div()
                     .debug_selector(|| "pane-bell".into())
@@ -295,12 +371,11 @@ fn pane_element(
                     .border_1()
                     .border_color(theme.pane_bell)
             });
-            frame("pane")
-                .bg(theme.canvas)
-                .child(body)
-                .children(scrim)
-                .children(edge)
-                .into_any_element()
+            let mut pane = frame("pane").bg(theme.canvas);
+            if let Some(focus) = card_focus {
+                pane = pane.on_mouse_down(MouseButton::Left, cx.listener(focus));
+            }
+            pane.child(body).children(scrim).children(edge).into_any_element()
         }
         None => div().into_any_element(),
     }
@@ -308,6 +383,7 @@ fn pane_element(
 
 /// A session pane whose program ended and kept its pane (plan 2.5, 9.1):
 /// what it was, how it ended, its last lines, and Relaunch and Close Pane.
+/// One whose session couldn't be attached to says so, with Try Again first.
 fn ended_card(
     tab: &SharedString,
     id: &PaneId,
@@ -319,11 +395,35 @@ fn ended_card(
     let key = id.to_string();
     let (relaunch_tab, relaunch_id) = (tab.clone(), id.clone());
     let (close_tab, close_id) = (tab.clone(), id.clone());
-    let relaunch = style::button(format!("pane-relaunch-{key}"), "Relaunch", ButtonKind::Primary, ButtonSize::Small, false, theme)
-        .on_click(cx.listener(move |w, _, window, cx| w.pane_relaunch(&relaunch_tab, &relaunch_id, window, cx)));
+    let (again_tab, again_id) = (tab.clone(), id.clone());
+    let primary = |first: bool| if first { ButtonKind::Primary } else { ButtonKind::Secondary };
+    let try_again = ended.cant_attach.then(|| {
+        style::button(format!("pane-try-again-{key}"), "Try Again", ButtonKind::Primary, ButtonSize::Small, false, theme)
+            .on_click(cx.listener(move |w, _, window, cx| w.pane_try_again(&again_tab, &again_id, window, cx)))
+    });
+    let relaunch = style::button(
+        format!("pane-relaunch-{key}"),
+        "Relaunch",
+        primary(!ended.cant_attach),
+        ButtonSize::Small,
+        false,
+        theme,
+    )
+    .on_click(cx.listener(move |w, _, window, cx| w.pane_relaunch(&relaunch_tab, &relaunch_id, window, cx)));
     let close = style::button(format!("pane-close-{key}"), "Close Pane", ButtonKind::Secondary, ButtonSize::Small, false, theme)
         .on_click(cx.listener(move |w, _, window, cx| w.pane_close(&close_tab, &close_id, window, cx)));
-    let selector = format!("pane-ended-{key}");
+    // A card it couldn't attach to leads with that, then what it was and
+    // why; an ended one with what it was, then how it ended.
+    let (title, detail) = if ended.cant_attach {
+        (CANT_ATTACH_TEXT.to_string(), format!("{what}: {}", ended.how))
+    } else {
+        (what.to_string(), ended.how.clone())
+    };
+    let selector = if ended.cant_attach {
+        format!("pane-cant-attach-{key}")
+    } else {
+        format!("pane-ended-{key}")
+    };
     div()
         .debug_selector(move || selector)
         .flex()
@@ -333,8 +433,8 @@ fn ended_card(
         .justify_center()
         .gap_2()
         .p_4()
-        .child(div().text_color(theme.text_loud).font_weight(FontWeight::SEMIBOLD).child(what.to_string()))
-        .child(div().text_color(theme.muted).child(ended.how.clone()))
+        .child(div().text_color(theme.text_loud).font_weight(FontWeight::SEMIBOLD).child(title))
+        .child(div().text_color(theme.muted).child(detail))
         .when(!ended.lines.is_empty(), |d| {
             d.child(
                 div()
@@ -348,7 +448,7 @@ fn ended_card(
                     .children(ended.lines.iter().map(|l| div().whitespace_nowrap().child(l.clone()))),
             )
         })
-        .child(div().flex().flex_row().gap_2().pt_2().child(relaunch).child(close))
+        .child(div().flex().flex_row().gap_2().pt_2().children(try_again).child(relaunch).child(close))
         .into_any_element()
 }
 

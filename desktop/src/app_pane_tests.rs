@@ -1,8 +1,11 @@
 //! Split panes in a project tab (`sp-desktop-panes`): the chords, the load
 //! menu, focus, close, the ended card, the squeeze and the dividers' drag.
+//! And keeping them (`sp-desktop-restore`): the saved layout, reattaching,
+//! the ended and can't-attach cards, Relaunch All, a tear-off, remote panes.
 //!
 //! Windows are the window tests' inert ones. The panes' facts and sessions
-//! are fakes ([`TestPanes`]): nothing spawns a process or reads a config.
+//! are fakes ([`TestPanes`]): nothing spawns a process or reads a config;
+//! layouts are saved in a temporary folder of each test's own.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -17,18 +20,19 @@ use shelbi_app::session::{ConnectFailure, GridSize, RetryPolicy, SessionRef};
 use shelbi_client::SessionEvent;
 use shelbi_term::Size;
 
-use super::window_tests::{bounds_in, draw, fixture, open, read, release_at, update, vcx, Fixture};
+use super::window_tests::{bounds_in, draw, fixture, open, read, release_at, shown, update, vcx, Fixture};
 use super::*;
 use crate::elements::terminal::session::{Connected, SessionIo};
 use crate::keys::test_keys::pane_spec;
 use crate::keys::PaneChord;
+use crate::panes::store::Found;
 use crate::panes::{PaneEnv, PaneFacts, PaneLink, TestPanes};
 use crate::views::overlay::{ActiveOverlay, OverlayEvent};
 use crate::views::session_view::SessionConnector;
 
 /// What the fake panes saw.
 #[derive(Default)]
-struct State {
+pub(super) struct State {
     /// Each connect: the pane, and its stream (to push output or an exit).
     streams: Mutex<Vec<(PaneId, UnboundedSender<SessionEvent>)>>,
     /// Each link made: the pane and what it runs.
@@ -41,19 +45,43 @@ struct State {
     cwd: Mutex<Option<PathBuf>>,
     /// How many times the facts were read.
     facts_read: Mutex<usize>,
+    /// Each link's spawn flag: whether it may start a session (`false`:
+    /// attach only, a restore).
+    spawns: Mutex<Vec<(PaneId, bool)>>,
+    /// What a look under a pane's name finds (none listed: a live session).
+    found: Mutex<std::collections::HashMap<PaneId, Result<Found, String>>>,
+    /// Where the layouts are saved (`None`: nowhere).
+    layouts: Mutex<Option<PathBuf>>,
+    /// The panes whose sessions can't be attached to.
+    refuse: Mutex<std::collections::HashSet<PaneId>>,
 }
 
 impl State {
-    fn stream(&self, id: &PaneId) -> UnboundedSender<SessionEvent> {
+    /// The links made for pane `id`, each with whether it could spawn.
+    pub(super) fn spawned(&self, id: &PaneId) -> Vec<bool> {
+        self.spawns.lock().unwrap().iter().filter(|(p, _)| p == id).map(|(_, s)| *s).collect()
+    }
+
+    /// Every pane linked so far, in order.
+    pub(super) fn linked(&self) -> Vec<(PaneId, PaneLaunch)> {
+        self.links.lock().unwrap().clone()
+    }
+
+    /// A look under pane `id`'s name finds `found`.
+    pub(super) fn finds(&self, id: &PaneId, found: Result<Found, String>) {
+        self.found.lock().unwrap().insert(id.clone(), found);
+    }
+
+    pub(super) fn stream(&self, id: &PaneId) -> UnboundedSender<SessionEvent> {
         let streams = self.streams.lock().unwrap();
         streams.iter().rev().find(|(p, _)| p == id).map(|(_, s)| s.clone()).expect("a connect")
     }
 
-    fn connects(&self, id: &PaneId) -> usize {
+    pub(super) fn connects(&self, id: &PaneId) -> usize {
         self.streams.lock().unwrap().iter().filter(|(p, _)| p == id).count()
     }
 
-    fn ended(&self) -> Vec<PaneId> {
+    pub(super) fn ended(&self) -> Vec<PaneId> {
         self.ended.lock().unwrap().clone()
     }
 
@@ -66,7 +94,7 @@ impl State {
         self.stream(id).unbounded_send(SessionEvent::Output { seq: 0, data }).unwrap();
     }
 
-    fn exit(&self, id: &PaneId, code: Option<i32>, reason: Option<&str>) {
+    pub(super) fn exit(&self, id: &PaneId, code: Option<i32>, reason: Option<&str>) {
         let exited = shelbi_proto::Exited {
             code,
             signal: None,
@@ -76,7 +104,7 @@ impl State {
     }
 }
 
-struct FakePanes(Arc<State>);
+pub(super) struct FakePanes(pub(super) Arc<State>);
 
 impl PaneEnv for FakePanes {
     fn facts(&self, project: &str) -> Result<PaneFacts, String> {
@@ -101,14 +129,25 @@ impl PaneEnv for FakePanes {
         Some(format!("/repo/{project}/.shelbi/wt/{ws}").into())
     }
 
-    fn link(&self, _: &str, id: &PaneId, launch: &PaneLaunch, _: GridSize) -> PaneLink {
+    fn link(&self, _: &str, id: &PaneId, launch: &PaneLaunch, _: GridSize, spawn: bool) -> PaneLink {
         self.0.links.lock().unwrap().push((id.clone(), launch.clone()));
+        self.0.spawns.lock().unwrap().push((id.clone(), spawn));
         let (state, ender, pane) = (self.0.clone(), self.0.clone(), id.clone());
         PaneLink {
             connector: Arc::new(FakePane { state, id: id.clone() }),
             end: Arc::new(move || ender.ended.lock().unwrap().push(pane.clone())),
             end_in_background: false,
         }
+    }
+
+    fn probe(&self, _: &str, id: &PaneId) -> Result<Found, String> {
+        self.0.found.lock().unwrap().get(id).cloned().unwrap_or(Ok(Found::Live))
+    }
+
+    fn layout_path(&self, key: &ProjectKey) -> Option<PathBuf> {
+        let dir = self.0.layouts.lock().unwrap().clone()?;
+        let host = key.host().unwrap_or("local");
+        Some(dir.join(host).join(&key.name).join("panes.json"))
     }
 }
 
@@ -119,6 +158,9 @@ struct FakePane {
 
 impl SessionConnector for FakePane {
     fn connect(&self, _: &str, _: &SessionRef, _: RetryPolicy) -> Result<Connected, ConnectFailure> {
+        if self.state.refuse.lock().unwrap().contains(&self.id) {
+            return Err(ConnectFailure::Message("its socket refused the connection".into()));
+        }
         let (tx, rx) = unbounded();
         self.state.streams.lock().unwrap().push((self.id.clone(), tx));
         Ok(Connected {
@@ -634,4 +676,408 @@ fn an_unfocused_pane_flashes_for_its_bell(cx: &mut TestAppContext) {
     state.stream(&shell).unbounded_send(SessionEvent::Bell).unwrap();
     cx.run_until_parked();
     assert!(bounds_in(cx, h, "pane-bell").is_some(), "its edge flashes");
+}
+
+// ----- keeping them (sp-desktop-restore; catalog rows 5 to 8, 24, 33, 34) -------------------------
+
+/// A folder of the test's own for the layouts, gone with it.
+pub(super) struct Scratch(pub(super) PathBuf);
+
+impl Scratch {
+    pub(super) fn new() -> Scratch {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("shelbi-pane-tests-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Scratch(dir)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// [`setup`], its layouts kept in a folder of the test's own.
+fn setup_kept(cx: &mut TestAppContext) -> (Fixture, WindowHandle<ShelbiWindow>, Arc<State>, Scratch) {
+    let scratch = Scratch::new();
+    let f = fixture(cx);
+    let state = Arc::new(State::default());
+    *state.layouts.lock().unwrap() = Some(scratch.0.clone());
+    cx.update(|cx| cx.set_global(TestPanes(Arc::new(FakePanes(state.clone())))));
+    let h = open(cx, &f, "alpha", 0);
+    vcx(cx, h).simulate_resize(size(px(1600.0), px(1000.0)));
+    draw(cx, h);
+    (f, h, state, scratch)
+}
+
+/// Where alpha's layout is kept.
+fn alpha_layout(scratch: &Scratch) -> PathBuf {
+    scratch.0.join("local").join("alpha").join("panes.json")
+}
+
+/// Quit with `h` open and launch again: its layouts are written (as ⌘Q
+/// does), it closes, and a new window opens on alpha, its panes looked for
+/// and settled.
+fn relaunch(cx: &mut TestAppContext, f: &Fixture, h: WindowHandle<ShelbiWindow>) -> WindowHandle<ShelbiWindow> {
+    update(cx, h, |w, window, cx| {
+        w.flush_pane_saves(cx);
+        window.remove_window();
+    });
+    let h = open(cx, f, "alpha", 0);
+    vcx(cx, h).simulate_resize(size(px(1600.0), px(1000.0)));
+    draw(cx, h);
+    draw(cx, h);
+    h
+}
+
+/// The shown set's pane `id`'s card, if it has one.
+fn card(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &PaneId) -> Option<crate::panes::set::Ended> {
+    read(cx, h, |w, _| w.shown_panes().and_then(|s| s.sessions.get(id)).and_then(|s| s.ended.clone()))
+}
+
+/// How a pane's last session ended: with `code`, or by a quit.
+fn gone(code: Option<i32>, kill: Option<&str>) -> Result<Found, String> {
+    let exit = serde_json::json!({ "code": code, "exited_at": "2026-12-12T10:00:00Z" });
+    Ok(Found::Gone(shelbi_app::session::PaneEnded {
+        exit: code.map(|_| serde_json::from_value(exit).unwrap()),
+        last_lines: vec!["$ make".into(), "error: it broke".into()],
+        kill_reason: kill.map(str::to_string),
+        pane: None,
+        found: true,
+    }))
+}
+
+fn click_on(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, selector: String) {
+    let at = bounds_in(cx, h, leak(selector.clone())).unwrap_or_else(|| panic!("{selector} drawn")).center();
+    vcx(cx, h).simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    draw(cx, h);
+}
+
+#[gpui::test]
+fn a_restored_layout_reattaches_every_live_pane(cx: &mut TestAppContext) {
+    let (f, h, state, scratch) = setup_kept(cx);
+    let shell = shell_pane(cx, h);
+    let editor = split_with(cx, h, PaneChord::SplitDown, LaunchKind::Editor);
+    let before = layout(cx, h);
+    let h = relaunch(cx, &f, h);
+    assert!(alpha_layout(&scratch).exists(), "the desktop section of panes.json");
+
+    let after = layout(cx, h);
+    assert_eq!(after.save(), before.save(), "the same layout, focus and all");
+    for id in [&shell, &editor] {
+        assert_eq!(state.spawned(id), [true, false], "attached only: nothing started over it");
+        assert_eq!(state.connects(id), 2);
+        assert!(card(cx, h, id).is_none());
+    }
+    assert!(drawn(cx, h, "pane-main".into()), "the main pane shows the project as before");
+    assert_eq!(focused(cx, h), editor);
+    assert!(state.ended().is_empty(), "quitting ended nothing");
+}
+
+#[gpui::test]
+fn an_unsplit_tab_reads_its_layout_once_and_stays_one_pane(cx: &mut TestAppContext) {
+    let (f, h, state, scratch) = setup_kept(cx);
+    assert!(read(cx, h, |w, _| w.shown_panes().is_none()));
+    // A split closed again writes one pane: the next launch has no set.
+    let shell = shell_pane(cx, h);
+    update(cx, h, |w, _, cx| w.flush_pane_saves(cx));
+    assert!(alpha_layout(&scratch).exists());
+    age(cx, h, &shell);
+    state.exit(&shell, Some(0), None);
+    cx.run_until_parked();
+    let h = relaunch(cx, &f, h);
+    assert!(read(cx, h, |w, _| w.shown_panes().is_none()), "no set for one pane");
+    assert!(bounds_in(cx, h, "panes").is_none());
+}
+
+#[gpui::test]
+fn a_pane_whose_session_is_gone_offers_relaunch(cx: &mut TestAppContext) {
+    let (f, h, state, _scratch) = setup_kept(cx);
+    let shell = shell_pane(cx, h);
+    let wedged = split_with(cx, h, PaneChord::SplitDown, LaunchKind::Shell);
+    state.finds(&shell, gone(Some(1), None));
+    state.finds(&wedged, Err("its session directory can't be read".into()));
+    let h = relaunch(cx, &f, h);
+
+    // Gone: its card says how it ended, nothing attached or started.
+    let ended = card(cx, h, &shell).expect("its card");
+    assert_eq!(ended.how, "exited with status 1");
+    assert_eq!(ended.lines, ["$ make", "error: it broke"]);
+    assert!(!ended.cant_attach && !ended.by_quit);
+    assert!(drawn(cx, h, format!("pane-ended-{shell}")));
+    assert_eq!((state.spawned(&shell), state.connects(&shell)), (vec![true, false], 1));
+
+    // A look that failed: can't attach, with Try Again.
+    let wedged_card = card(cx, h, &wedged).expect("its card");
+    assert!(wedged_card.cant_attach);
+    assert!(drawn(cx, h, format!("pane-cant-attach-{wedged}")));
+    assert!(drawn(cx, h, format!("pane-try-again-{wedged}")));
+    // Try Again attaches only (a restored pane never starts its session).
+    click_on(cx, h, format!("pane-try-again-{wedged}"));
+    assert_eq!(state.spawned(&wedged), [true, false, false]);
+    assert!(card(cx, h, &wedged).is_none());
+
+    // Relaunch: a fresh session under the same name.
+    // (an unfocused pane's card takes the click: it has no program to
+    // keep it from).
+    assert_ne!(focused(cx, h), shell);
+    click_on(cx, h, format!("pane-relaunch-{shell}"));
+    assert_eq!(state.spawned(&shell), [true, false, true]);
+    assert_eq!(state.connects(&shell), 2);
+    assert!(card(cx, h, &shell).is_none());
+    assert!(!drawn(cx, h, format!("pane-ended-{shell}")));
+}
+
+#[gpui::test]
+fn a_pane_that_wont_take_the_attach_says_it_cant(cx: &mut TestAppContext) {
+    let (f, h, state, _scratch) = setup_kept(cx);
+    let shell = shell_pane(cx, h);
+    state.refuse.lock().unwrap().insert(shell.clone());
+    let h = relaunch(cx, &f, h);
+    let ended = card(cx, h, &shell).expect("its card");
+    assert!(ended.cant_attach, "running, but it refused");
+    assert!(ended.how.contains("refused"), "says why: {}", ended.how);
+    state.refuse.lock().unwrap().clear();
+    click_on(cx, h, format!("pane-try-again-{shell}"));
+    assert!(card(cx, h, &shell).is_none());
+    assert_eq!(state.spawned(&shell).last(), Some(&false));
+}
+
+#[gpui::test]
+fn reopening_after_quit_project_offers_relaunch_all(cx: &mut TestAppContext) {
+    let (f, h, state, _scratch) = setup_kept(cx);
+    let a = shell_pane(cx, h);
+    let b = split_with(cx, h, PaneChord::SplitDown, LaunchKind::Editor);
+    state.finds(&a, gone(None, Some("quit")));
+    state.finds(&b, gone(None, Some("quit")));
+    let h = relaunch(cx, &f, h);
+    for id in [&a, &b] {
+        let ended = card(cx, h, id).expect("its card");
+        assert!(ended.by_quit);
+        assert_eq!(ended.how, "ended when the project was quit");
+    }
+    assert!(drawn(cx, h, "pane-relaunch-all-band".into()), "two or more ended by the quit");
+    click_on(cx, h, "pane-relaunch-all".into());
+    for id in [&a, &b] {
+        assert_eq!(state.spawned(id), [true, false, true], "each under its own name");
+        assert!(card(cx, h, id).is_none());
+    }
+    assert!(!drawn(cx, h, "pane-relaunch-all-band".into()));
+}
+
+#[gpui::test]
+fn one_pane_ended_by_a_quit_has_no_band(cx: &mut TestAppContext) {
+    let (f, h, state, _scratch) = setup_kept(cx);
+    let a = shell_pane(cx, h);
+    state.finds(&a, gone(None, Some("quit")));
+    let h = relaunch(cx, &f, h);
+    assert!(card(cx, h, &a).is_some_and(|c| c.by_quit));
+    assert!(!drawn(cx, h, "pane-relaunch-all-band".into()));
+}
+
+#[gpui::test]
+fn a_pane_that_exited_while_hidden_closes_or_says_so(cx: &mut TestAppContext) {
+    let (f, h, state, _scratch) = setup_kept(cx);
+    let shell = shell_pane(cx, h);
+    let editor = split_with(cx, h, PaneChord::SplitDown, LaunchKind::Editor);
+    // Both exited cleanly while the app was closed.
+    state.finds(&shell, gone(Some(0), None));
+    state.finds(&editor, gone(Some(0), None));
+    let h = relaunch(cx, &f, h);
+    let l = layout(cx, h);
+    assert!(l.pane(&shell).is_none(), "the shell's clean exit closed its pane");
+    assert_eq!(l.len(), 2);
+    let ended = card(cx, h, &editor).expect("an editor never vanishes unseen");
+    assert_eq!(ended.how, "exited with status 0");
+
+    // Behind another tab: the attach on the way back finds it gone.
+    let other = split_with(cx, h, PaneChord::SplitRight, LaunchKind::Shell);
+    update(cx, h, |w, window, cx| w.switch_to("beta", window, cx));
+    draw(cx, h);
+    state.refuse.lock().unwrap().insert(other.clone());
+    state.finds(&other, gone(Some(0), None));
+    update(cx, h, |w, window, cx| w.switch_to("alpha", window, cx));
+    draw(cx, h);
+    cx.run_until_parked();
+    draw(cx, h);
+    assert!(layout(cx, h).pane(&other).is_none(), "closed, not a can't-attach card");
+}
+
+#[gpui::test]
+fn a_corrupt_layout_file_falls_back_to_one_pane(cx: &mut TestAppContext) {
+    let scratch = Scratch::new();
+    let path = alpha_layout(&scratch);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, "{ not a layout").unwrap();
+    let f = fixture(cx);
+    let state = Arc::new(State::default());
+    *state.layouts.lock().unwrap() = Some(scratch.0.clone());
+    cx.update(|cx| cx.set_global(TestPanes(Arc::new(FakePanes(state.clone())))));
+    let h = open(cx, &f, "alpha", 0);
+    draw(cx, h);
+    draw(cx, h);
+    assert!(read(cx, h, |w, _| w.shown_panes().is_none()), "one pane: the main view");
+    assert!(bounds_in(cx, h, "panes").is_none());
+    assert!(path.with_file_name("panes.json.bad").exists(), "the bad file is kept aside");
+    assert!(state.linked().is_empty());
+    // A split still works, and saves over it.
+    vcx(cx, h).simulate_resize(size(px(1600.0), px(1000.0)));
+    draw(cx, h);
+    shell_pane(cx, h);
+    update(cx, h, |w, _, cx| w.flush_pane_saves(cx));
+    let saved = shelbi_app::panes::store::load(&path, shelbi_app::panes::store::Client::Desktop);
+    assert!(saved.problem.is_none());
+    assert_eq!(saved.layout.len(), 2);
+}
+
+#[gpui::test]
+fn a_torn_off_tab_keeps_its_panes(cx: &mut TestAppContext) {
+    let scratch = Scratch::new();
+    let f = super::window_tests::tearoff_fixture(cx, &["alpha", "beta"]);
+    let state = Arc::new(State::default());
+    *state.layouts.lock().unwrap() = Some(scratch.0.clone());
+    cx.update(|cx| cx.set_global(TestPanes(Arc::new(FakePanes(state.clone())))));
+    let h = super::window_tests::open_at(cx, &f, "alpha", 0, super::window_tests::frame(0.0, 0.0), &["alpha", "beta"]);
+    vcx(cx, h).simulate_resize(size(px(1600.0), px(1000.0)));
+    draw(cx, h);
+    let shell = shell_pane(cx, h);
+    let before = layout(cx, h).save();
+    let from = h.window_id();
+    cx.update(|cx| tab_tearoff_host::move_tab_to("alpha".into(), from, None, cx));
+    cx.run_until_parked();
+    let torn = cx.update(|cx| cx.global::<Shell>().windows.last().unwrap().handle);
+    assert_ne!(torn.window_id(), from);
+    draw(cx, torn);
+    draw(cx, torn);
+    assert!(read(cx, h, |w, _| !w.panes.contains_key("alpha")), "the source let its set go");
+    assert_eq!(read(cx, torn, |w, _| w.shown_id()), "alpha");
+    assert_eq!(layout(cx, torn).save(), before, "its layout came along");
+    assert_eq!(state.spawned(&shell), [true, false], "reattached, never started again");
+    assert_eq!(state.connects(&shell), 2);
+    assert!(state.ended().is_empty(), "its session kept running through the move");
+}
+
+// ----- remote tabs (catalog rows 30, 31) ---------------------------------------------------------
+
+/// Step the clock and let the relay's threads answer until `done` holds.
+fn settle(cx: &mut TestAppContext, what: &str, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+    for _ in 0..1000 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// A window on alpha that opened `far`'s project in a tab, shown, at
+/// 1600 × 1000. A remote tab's panes ride its link, so the pane fakes only
+/// keep its layout (in `scratch`).
+fn far_window(
+    cx: &mut TestAppContext,
+    f: &Fixture,
+    far: &crate::remote_fixture::FarHost,
+    scratch: &Scratch,
+) -> WindowHandle<ShelbiWindow> {
+    let state = Arc::new(State::default());
+    *state.layouts.lock().unwrap() = Some(scratch.0.clone());
+    cx.update(|cx| cx.set_global(TestPanes(Arc::new(FakePanes(state)))));
+    super::remote_tests::reach(cx, far);
+    let h = open(cx, f, "alpha", 0);
+    vcx(cx, h).simulate_resize(size(px(1600.0), px(1000.0)));
+    draw(cx, h);
+    super::machine_tests::open_far_in(cx, far, h);
+    assert!(read(cx, h, |w, _| w.shows_key(&super::machine_tests::far_key()) && w.is_remote()));
+    h
+}
+
+fn pane_phase(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &PaneId) -> Option<crate::views::session_view::SessionPhase> {
+    read(cx, h, |w, cx| w.shown_panes().and_then(|s| s.sessions.get(id)).map(|s| s.view.read(cx).phase()))
+}
+
+#[gpui::test]
+fn remote_panes_reconnect_with_their_machine(cx: &mut TestAppContext) {
+    use crate::views::session_view::SessionPhase;
+    let f = fixture(cx);
+    // The far panes are real sessions: their threads wake the window's tasks.
+    cx.executor().allow_parking();
+    let far = crate::remote_fixture::FarHost::new("sp-rp");
+    let scratch = Scratch::new();
+    let h = far_window(cx, &f, &far, &scratch);
+
+    // A split asks the far side for its menu; a Shell starts there.
+    vcx(cx, h).simulate_keystrokes(&pane_spec(PaneChord::SplitRight));
+    settle(cx, "the far menu", |cx| {
+        draw(cx, h);
+        menu_open(cx, h)
+    });
+    let shell = focused(cx, h);
+    update(cx, h, |w, window, cx| w.apply_overlay_event(OverlayEvent::LoadPane(LaunchKind::Shell), window, cx));
+    settle(cx, "the far shell", |cx| pane_phase(cx, h, &shell) == Some(SessionPhase::Live));
+    let name = format!("{}/pane/{shell}", crate::remote_fixture::PROJECT);
+    let far_panes = far.panes.clone().unwrap();
+    assert_eq!(far_panes.names(), std::slice::from_ref(&name), "spawned there, under the far project's name");
+
+    // The link drops: the pane waits for its machine, and reattaches.
+    far.cut_link();
+    settle(cx, "the drop", |cx| pane_phase(cx, h, &shell) != Some(SessionPhase::Live));
+    far.restore_link();
+    settle(cx, "the reconnect", |cx| pane_phase(cx, h, &shell) == Some(SessionPhase::Live));
+    assert_eq!(far_panes.names(), std::slice::from_ref(&name), "the same session: never started again");
+    assert!(card(cx, h, &shell).is_none());
+
+    // Quit and launch: the tab's layout comes back, the pane attached.
+    update(cx, h, |w, window, cx| {
+        w.flush_pane_saves(cx);
+        window.remove_window();
+    });
+    let h = super::machine_tests::restored_on(cx, &f, &super::machine_tests::far_key(), 1);
+    vcx(cx, h).simulate_resize(size(px(1600.0), px(1000.0)));
+    settle(cx, "the restored far pane", |cx| {
+        draw(cx, h);
+        pane_phase(cx, h, &shell) == Some(SessionPhase::Live)
+    });
+    assert_eq!(layout(cx, h).len(), 2);
+    assert!(scratch.0.join("devbox").join("far").join("panes.json").exists(), "kept for the host's project");
+    assert_eq!(far_panes.names(), [name], "reattached, never started again");
+}
+
+#[gpui::test]
+fn a_far_shelbi_without_panes_refuses_the_split(cx: &mut TestAppContext) {
+    let f = fixture(cx);
+    let far = crate::remote_fixture::FarHost::older("sp-old");
+    let scratch = Scratch::new();
+    let h = far_window(cx, &f, &far, &scratch);
+    vcx(cx, h).simulate_keystrokes(&pane_spec(PaneChord::SplitRight));
+    settle(cx, "the refusal", |cx| read(cx, h, |w, _| w.toast_showing().is_some()));
+    let toast = read(cx, h, |w, _| w.toast_showing().map(|t| t.text)).unwrap();
+    assert_eq!(toast, "Couldn't split: Shelbi on devbox is older and can't open panes");
+    assert!(read(cx, h, |w, _| w.shown_panes().is_none()), "the tab stays one pane");
+    assert!(!menu_open(cx, h));
+}
+
+#[gpui::test]
+fn a_machine_switch_parks_the_panes_and_brings_them_back(cx: &mut TestAppContext) {
+    let (_f, h, state, _scratch) = setup_kept(cx);
+    let shell = shell_pane(cx, h);
+    let far = crate::remote_fixture::FarHost::new("sp-ms");
+    super::remote_tests::reach(cx, &far);
+    super::machine_tests::open_far_in(cx, &far, h);
+    assert!(read(cx, h, |w, _| w.is_remote()), "the window is on devbox");
+    assert!(read(cx, h, |w, _| w.panes.contains_key("alpha")), "alpha's panes wait with this Mac's tabs");
+    assert!(state.ended().is_empty());
+    update(cx, h, |w, window, cx| w.switch_machine(shelbi_app::launch::machines::MachineId::Local, window, cx));
+    draw(cx, h);
+    draw(cx, h);
+    assert_eq!(shown(cx, h), "alpha");
+    assert_eq!(layout(cx, h).len(), 2);
+    assert_eq!(state.connects(&shell), 2, "attached again on the way back");
+    assert_eq!(state.spawned(&shell), [true], "the same link: nothing started");
+    assert!(state.ended().is_empty());
 }

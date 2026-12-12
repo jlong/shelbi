@@ -1,0 +1,240 @@
+//! Keeping a tab's layout and bringing its panes back (`Plans/split-panes.md`
+//! 2.4 and 2.5, `sp-desktop-restore`).
+//!
+//! - **Where**: a project tab's layout is the `desktop` section of the
+//!   project's `panes.json` (`shelbi_app::panes::store`), here or under
+//!   `remote/<host>/` for a remote project. A shell tab has no project: its
+//!   layout is saved with the window (`WindowState::shell_tabs`).
+//! - **When**: [`SAVE_DELAY`](shelbi_app::panes::store::SAVE_DELAY) after
+//!   the last change (a burst of resizes is one write), before the tab moves
+//!   to another window or the window to another machine, and on quit.
+//! - **Restore**: each session pane's name is looked up first, off the UI
+//!   thread ([`look_for_session`]). A live session attaches with its replay;
+//!   a shell that exited cleanly while nobody watched closes; anything else
+//!   keeps a card saying how it ended, with Relaunch ([`outcome`]). Nothing
+//!   relaunches by itself.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use shelbi_app::panes::store::{self as layouts, Client, SavedLayout};
+use shelbi_app::panes::{LaunchKind, Layout, PaneLaunch};
+use shelbi_app::session::pane::EXIT_WAIT;
+use shelbi_app::session::{PaneEnded, PaneProbe};
+
+use super::set::{Ended, PaneSet};
+
+/// What a look under a pane's name found.
+#[derive(Debug, Clone)]
+pub enum Found {
+    /// A live session.
+    Live,
+    /// One on its way out: in a moment it is gone.
+    Exiting,
+    /// Its machine can't be reached now (a remote tab's link is down): the
+    /// pane attaches and waits for it, as the tab's other sessions do.
+    Unreachable,
+    /// None runs under the name, and this is how the last one ended.
+    Gone(PaneEnded),
+}
+
+impl From<PaneProbe> for Found {
+    fn from(probe: PaneProbe) -> Found {
+        match probe {
+            PaneProbe::Live(_) => Found::Live,
+            PaneProbe::Exiting => Found::Exiting,
+            PaneProbe::Gone(ended) => Found::Gone(ended),
+        }
+    }
+}
+
+/// What a restored session pane found under its name, after waiting out
+/// one on its way out.
+#[derive(Debug, Clone)]
+pub enum Restored {
+    /// A live session (or an unreachable machine): attach.
+    Live,
+    /// No session runs under the name, and this is how the last one ended.
+    Gone(PaneEnded),
+    /// The look itself failed, or the last session never let go.
+    Failed(String),
+}
+
+/// Pane `id`'s session as a restore finds it with `probe`: waiting out one
+/// that is on its way out (up to [`EXIT_WAIT`] and a little), so a quit's
+/// last moments aren't mistaken for a live session. Blocking.
+pub fn look_for_session(probe: &dyn Fn() -> Result<Found, String>) -> Restored {
+    let deadline = Instant::now() + EXIT_WAIT + Duration::from_millis(500);
+    loop {
+        match probe() {
+            Ok(Found::Live | Found::Unreachable) => return Restored::Live,
+            Ok(Found::Gone(ended)) => return Restored::Gone(ended),
+            Ok(Found::Exiting) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            Ok(Found::Exiting) => return Restored::Failed("its last session is still exiting".into()),
+            Err(error) => return Restored::Failed(error),
+        }
+    }
+}
+
+/// What a restored session pane does (plan 2.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Attach to its session, with replay.
+    Attach,
+    /// Close quietly: a shell exited cleanly while nobody watched (row 8).
+    Close,
+    /// Keep the pane, with this card (rows 6 and 7).
+    Card(Ended),
+}
+
+/// What pane running `launch` does with what its restore found. Only a
+/// Shell's clean exit closes it: an editor or anything else that ended
+/// while nobody watched keeps its card, so a pane never disappears without
+/// anyone having seen it go.
+pub fn outcome(launch: &PaneLaunch, restored: Restored) -> Outcome {
+    match restored {
+        Restored::Live => Outcome::Attach,
+        Restored::Gone(ended) if launch.kind == LaunchKind::Shell && ended.exited_cleanly() => Outcome::Close,
+        Restored::Gone(ended) => Outcome::Card(Ended {
+            how: ended.how(),
+            lines: ended.last_lines.clone(),
+            by_quit: ended.ended_by_quit(),
+            cant_attach: false,
+        }),
+        Restored::Failed(why) => Outcome::Card(Ended::cant_attach(why)),
+    }
+}
+
+impl Ended {
+    /// The card a pane shows when its session couldn't be attached to
+    /// (plan 2.5's last row): why, with Try Again beside Relaunch.
+    pub fn cant_attach(why: impl Into<String>) -> Ended {
+        Ended {
+            how: why.into(),
+            lines: Vec::new(),
+            by_quit: false,
+            cant_attach: true,
+        }
+    }
+}
+
+/// `client`'s saved layout of the project whose layout file is `path`: one
+/// main pane for none or a bad one (kept as `panes.json.bad`, logged).
+pub fn load(path: &std::path::Path) -> Layout {
+    let loaded = layouts::load(path, Client::Desktop);
+    if let Some(problem) = &loaded.problem {
+        tracing::warn!(%problem, "the panes' saved layout was set aside");
+    }
+    loaded.layout
+}
+
+impl PaneSet {
+    /// Keep the layout in `path` from now on, taking what's there as saved.
+    pub(crate) fn keep_in(&mut self, path: Option<PathBuf>) {
+        self.path = path;
+        self.saved = Some(self.layout.save());
+        self.seen = self.saved.clone();
+    }
+
+    /// Note a change in the layout since the last look: its write is pushed
+    /// back [`SAVE_DELAY`](layouts::SAVE_DELAY). When a write is pending.
+    pub(crate) fn note_changes(&mut self, now: Instant) -> Option<Instant> {
+        let current = self.layout.save();
+        if self.seen.as_ref() != Some(&current) {
+            self.seen = Some(current);
+            self.save_due.changed(now);
+        }
+        self.save_due.deadline()
+    }
+
+    /// Whether the pending write is due now (true once).
+    pub(crate) fn save_is_due(&mut self, now: Instant) -> bool {
+        self.save_due.take_due(now)
+    }
+
+    /// The layout as it is saved, when it changed since the last save:
+    /// marked saved (a write that fails is tried once per change, so a
+    /// `panes.json` from a newer Shelbi isn't retried every tick).
+    pub(crate) fn take_unsaved(&mut self) -> Option<SavedLayout> {
+        let current = self.layout.save();
+        if self.saved.as_ref() == Some(&current) {
+            return None;
+        }
+        self.saved = Some(current.clone());
+        self.seen = Some(current.clone());
+        self.save_due = Default::default();
+        Some(current)
+    }
+
+    /// Write a project tab's layout to its `panes.json` now, if it changed.
+    pub(crate) fn write(&mut self) {
+        let Some(path) = self.path.clone() else {
+            return;
+        };
+        if self.take_unsaved().is_none() {
+            return;
+        }
+        if let Err(error) = layouts::save(&path, Client::Desktop, &self.layout) {
+            tracing::warn!(%error, "couldn't save the panes' layout");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shell() -> PaneLaunch {
+        PaneLaunch {
+            kind: LaunchKind::Shell,
+            dir: "/src".into(),
+        }
+    }
+
+    fn gone(code: Option<i32>, kill: Option<&str>) -> Restored {
+        let exit = serde_json::json!({ "code": code, "exited_at": "2026-12-12T10:00:00Z" });
+        Restored::Gone(PaneEnded {
+            exit: Some(serde_json::from_value(exit).unwrap()),
+            last_lines: vec!["$ make".into()],
+            kill_reason: kill.map(str::to_string),
+            pane: None,
+            found: true,
+        })
+    }
+
+    #[test]
+    fn a_restored_pane_attaches_closes_or_keeps_its_card() {
+        assert_eq!(outcome(&shell(), Restored::Live), Outcome::Attach);
+        assert_eq!(outcome(&shell(), gone(Some(0), None)), Outcome::Close);
+        let editor = PaneLaunch {
+            kind: LaunchKind::Editor,
+            ..shell()
+        };
+        let Outcome::Card(card) = outcome(&editor, gone(Some(0), None)) else {
+            panic!("an editor that ended unwatched keeps its card");
+        };
+        assert!(!card.by_quit && !card.cant_attach);
+        let Outcome::Card(card) = outcome(&shell(), gone(None, Some("quit"))) else {
+            panic!("a quit's shell keeps its card");
+        };
+        assert_eq!(card.how, "ended when the project was quit");
+        assert!(card.by_quit);
+        assert_eq!(card.lines, ["$ make"]);
+        let Outcome::Card(card) = outcome(&shell(), Restored::Failed("wedged".into())) else {
+            panic!("a failed look keeps a card");
+        };
+        assert!(card.cant_attach);
+    }
+
+    #[test]
+    fn a_session_on_its_way_out_is_waited_for() {
+        let n = std::cell::Cell::new(0);
+        let restored = look_for_session(&|| {
+            n.set(n.get() + 1);
+            Ok(if n.get() < 3 { Found::Exiting } else { Found::Gone(PaneEnded::default()) })
+        });
+        assert!(matches!(restored, Restored::Gone(_)));
+        assert_eq!(n.get(), 3);
+        assert!(matches!(look_for_session(&|| Ok(Found::Unreachable)), Restored::Live));
+    }
+}

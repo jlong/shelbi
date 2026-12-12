@@ -142,6 +142,28 @@ pub struct WindowState {
     /// window.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub away: Vec<SavedMachineTabs>,
+    /// The window's shell tabs (`sp-desktop-restore`): each one's place
+    /// among the tabs and its panes' layout. Their sessions (`/pane/<id>`)
+    /// outlive ⌘Q, so a relaunch brings each tab back and its panes
+    /// reattach. An older build ignores it (and never saved a shell tab).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shell_tabs: Vec<SavedShellTab>,
+}
+
+/// One shell tab, as a window saves it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SavedShellTab {
+    /// Its place among its set's tabs.
+    pub index: usize,
+    /// What its tab says (`zsh`, `zsh · alpha`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    /// The machine whose tab set it is in (it belongs to the set it was
+    /// opened in; its sessions are on this Mac whatever the set): `None`
+    /// is this Mac's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set: Option<String>,
+    pub layout: shelbi_app::panes::SavedLayout,
 }
 
 /// One machine's tab set, saved for a window that isn't on it.
@@ -230,6 +252,7 @@ impl Default for WindowState {
             tabs: Vec::new(),
             machine: None,
             away: Vec::new(),
+            shell_tabs: Vec::new(),
         }
     }
 }
@@ -543,6 +566,18 @@ mod tests {
                 tabs: vec![ProjectKey::remote("devbox", "api")],
                 selected: Some(ProjectKey::remote("devbox", "api")),
             }],
+            shell_tabs: vec![SavedShellTab {
+                index: 1,
+                label: "zsh · api".into(),
+                set: None,
+                layout: shelbi_app::panes::Layout::shell_tab(shelbi_app::panes::PaneContent::Session(
+                    shelbi_app::panes::PaneLaunch {
+                        kind: shelbi_app::panes::LaunchKind::Shell,
+                        dir: "/src/api".into(),
+                    },
+                ))
+                .save(),
+            }],
         };
         state.save_to(&path).unwrap();
         assert_eq!(WindowState::load_from(&path), state);
@@ -662,6 +697,7 @@ mod tests {
             tabs: Vec::new(),
             machine: None,
             away: Vec::new(),
+            shell_tabs: Vec::new(),
         }
     }
 

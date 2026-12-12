@@ -6303,6 +6303,7 @@ dependencies = [
  "shelbi-orchestrator",
  "shelbi-palette",
  "shelbi-proto",
+ "shelbi-session",
  "shelbi-ssh",
  "shelbi-state",
  "shelbi-term",
