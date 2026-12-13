@@ -904,3 +904,130 @@ the pane's session in the split's directory.
   `~/.shelbi/projects/shelbi/scratch/split-panes/sp-desktop-panes/`.
 - No root crate changed, so the root suite was not rerun and the root
   `Cargo.lock` is untouched.
+
+## sp-desktop-restore: the desktop's layouts persist and reattach
+
+Plan `Plans/split-panes.md` 2.4 to 2.6, 7.1 and section 11's
+`sp-desktop-restore`. Builds on `sp-desktop-panes` (the window's
+`PaneSet`s), `sp-tui-restore` (the same rules, in the TUI) and
+`sp-relay-panes` (`RemotePaneConnector`).
+
+### What landed
+
+- **Project tabs** keep their layout in the `desktop` section of the
+  project's `panes.json` (`panes/store.rs`, over `shelbi_app::panes::store`):
+  under `~/.shelbi/remote/<host>/<p>/` for a remote one. It is read the
+  first time the tab shows in a window (launch, a tab switch, a tear-off
+  into it); a layout of more than one pane makes the tab's set, and a tab
+  that never split still has none. Saved 500ms after the last change
+  (`SaveDebounce`, polled from render with one timer), as the tab hides,
+  leaves the window or the window changes machine, and on quit.
+- **Restore** (`app_pane_restore.rs`): each session pane's name is looked
+  up off the UI thread (`store::look_for_session`, waiting out an exiting
+  session up to `EXIT_WAIT`), then `store::outcome` decides: a live session
+  attaches with replay and nothing may spawn under the name (`spawn: false`,
+  `PaneConnector::attach_only`); a Shell that exited cleanly closes; anything
+  else keeps its ended card ("ended when the project was quit", "exited
+  with status 1", ...). The pane says "Reattaching…" while it looks.
+- **Can't attach** (row 9's desktop half): a look that failed, or an attach
+  that failed after its retries (`SessionViewEvent::PaneFailed`, new, for
+  `OnDeath::Pane`), shows "Can't attach to this pane's session" with **Try
+  Again** (the same link: a restored pane still only attaches), Relaunch and
+  Close Pane. A failed attach looks under the name first, so a pane that
+  exited while its tab was hidden closes or shows how it ended instead
+  (row 8).
+- **Relaunch All**: a band over the split area when two or more panes were
+  ended by a quit ("2 panes ended when the project was quit."), relaunching
+  each under its own name.
+- **Shell tabs are tabs of panes** (`views/shell_tab.rs` is now just the
+  tab's label): a `PaneSet` with `TabKind::Shell`, no main pane, each pane a
+  `/pane/<id>` session. They split like project tabs (the pane chords and
+  ⌘W reach them); a lone pane draws at the main area's insets, a split at
+  the tighter ones. Their panes stay attached while another tab shows (an
+  exit behind another tab still closes it). The last pane closing closes
+  the tab; closing the tab ends its panes.
+- **⌘Q keeps every pane running**: `on_app_quit` no longer ends shell
+  sessions; it writes every layout and the window's slot. Shell tabs are
+  saved in `WindowState::shell_tabs` (`SavedShellTab { index, label, set,
+  layout }`) and come back at their place, in their machine's tab set,
+  reattached (row 34). Closing a window while others stay open ends its
+  shell tabs' panes (that slot is never reopened); the last window closing
+  is the app quitting, and keeps them.
+- **Remote tabs** (`panes/remote.rs`): `RemotePanes` rides the tab's
+  `RemoteSessionConnector`. The far load menu's facts come over the relay's
+  `pane` service; a pane spawns there (`attach_or_spawn`) or only attaches
+  (`attach_only`) and connects through the `session` service. Its connector
+  names its machine, so a dropped link is a reconnect, never a death or a
+  respawn (row 30). A far Shelbi without the service refuses the split:
+  "Couldn't split: Shelbi on devbox is older and can't open panes" (row 31).
+- **Tear-off and Move to Window** write the tab's layout and let the source
+  window's views go (their sessions run on); the target reads it like any
+  first show (row 33). A machine switch parks the sets with their tab sets
+  (they detach) and reattaches them on the way back.
+- `remote_fixture.rs`: `FarHost` serves a fake far `pane` service whose
+  ensure runs a real in-process session host (`cat`, `shelbi-session` as a
+  dev-dependency, already in the lockfile), ended when the fixture drops;
+  `FarHost::older` has none; `FarHost::cut_link` breaks the open streams as
+  a dropped connection does.
+
+### Decisions
+
+- **No Figma frames yet** for the Reattaching placeholder, the can't-attach
+  card or the Relaunch All band (plan 9.3 item 3). Per the reply to q-001
+  on `sp-desktop-panes` they are built from the 9.1 wireframes and existing
+  tokens: the band is a Yellow `notice_band` with a Primary Small button,
+  the can't-attach card is the ended card with Try Again first (Primary)
+  and Relaunch Secondary. **Awaiting Figma.**
+- **An unfocused pane's card takes the click**: it has no program to keep a
+  click from, so its buttons work at once (a press still focuses it). The
+  scrim over a live terminal is unchanged.
+- **A clean exit while nobody watched closes only a Shell** (as the TUI):
+  an Editor that exited unseen keeps its card, so a pane never disappears
+  without having been seen to go. A live clean exit still closes Shell and
+  Editor panes (open question 13).
+- **`SavedShellTab` carries its label and machine** beyond the plan's
+  `{ index, layout }`: the label is what the tab said (its folder), and
+  `set` puts a tab that waited with another machine's tabs back there.
+- **Shell tabs still never move between windows** (open question 11).
+- **A failed look counts the machine as up**: a remote probe that can't
+  reach the host attaches and waits for the link, as the tab's other
+  sessions do, rather than showing a card.
+- The band on a shell tab reads "ended when Shelbi quit" (a quit there is
+  Shelbi's, not a project's).
+
+### Verified
+
+- `desktop/`: `cargo build`, `cargo clippy --all-targets -- -D warnings`
+  and `cargo test` pass (1837 tests). `cargo clippy --features
+  visual-check` still fails only on the base's own `settings.rs` and
+  `visual_views.rs` lints (not CI-checked, untouched here).
+- Catalog rows, desktop halves (`app_pane_tests.rs`, over the fake
+  `PaneEnv` with layouts in a test folder; rows 30 and 31 over `FarHost`):
+  5 `a_restored_layout_reattaches_every_live_pane`, 6
+  `a_pane_whose_session_is_gone_offers_relaunch` (with the can't-attach
+  card and Try Again), 7 `reopening_after_quit_project_offers_relaunch_all`,
+  8 `a_pane_that_exited_while_hidden_closes_or_says_so`, 24
+  `a_corrupt_layout_file_falls_back_to_one_pane`, 30
+  `remote_panes_reconnect_with_their_machine` (a real far session through
+  the relay: spawned once, Reconnecting on a cut link, reattached on its
+  return and after a relaunch), 31
+  `a_far_shelbi_without_panes_refuses_the_split`, 33
+  `a_torn_off_tab_keeps_its_panes`, and 34
+  `a_shell_tab_comes_back_after_quit` (`app_shell_tab_tests.rs`). Also
+  `a_pane_that_wont_take_the_attach_says_it_cant`,
+  `one_pane_ended_by_a_quit_has_no_band`,
+  `an_unsplit_tab_reads_its_layout_once_and_stays_one_pane`,
+  `a_machine_switch_parks_the_panes_and_brings_them_back`,
+  `a_shell_tab_splits_and_its_last_pane_closes_it`,
+  `closing_a_window_ends_its_shell_tabs_unless_its_the_last`, the
+  `panes::store` unit tests and the `WindowState` round trip with a shell
+  tab. The earlier shell-tab tests run unchanged in intent on the pane
+  fakes.
+- Visual check (`SHELBI_VISUAL_ONLY=panes`, both themes, 0 checks failed;
+  one pane is still byte-identical to a tab that never split). Captures
+  under `~/.shelbi/projects/shelbi/scratch/split-panes/sp-desktop-restore/`:
+  `before/` is the base commit's panes set (`sp-desktop-panes`' after),
+  `after/` adds `panes-reattaching`, `panes-restore-quit`,
+  `panes-cant-attach`, `shell-tab` and `shell-tab-split`.
+- No root crate changed; the root `Cargo.lock` is untouched (the desktop
+  lock only records `shelbi-session` as a dev-dependency).

@@ -1636,12 +1636,25 @@ impl crate::panes::PaneEnv for VisualPanes {
         id: &shelbi_app::panes::PaneId,
         _launch: &shelbi_app::panes::PaneLaunch,
         _size: shelbi_app::session::GridSize,
+        _spawn: bool,
     ) -> crate::panes::PaneLink {
         crate::panes::PaneLink {
             connector: Arc::new(ShellPane(app_session::pane_session_name(project, id))),
             end: Arc::new(|| {}),
             end_in_background: false,
         }
+    }
+
+    fn probe(
+        &self,
+        _project: &str,
+        _id: &shelbi_app::panes::PaneId,
+    ) -> Result<crate::panes::store::Found, String> {
+        Err("the visual check restores no panes".into())
+    }
+
+    fn layout_path(&self, _key: &shelbi_app::source::ProjectKey) -> Option<PathBuf> {
+        None
     }
 }
 
@@ -2383,6 +2396,93 @@ impl Run {
         self.expect("panes: three panes, a shell focused", count == 3 && on_shell);
         chord(self, handle, PaneChord::Zoom);
         self.save(handle, "panes-zoomed");
+        self.restored_panes(orch);
+    }
+
+    /// Bringing panes back (`sp-desktop-restore`; no Figma frame draws them
+    /// yet, so checked by eye against the plan's wireframes, 9.1): a tab of
+    /// the chat and two shells, as a restore can leave it.
+    ///
+    /// - `panes-reattaching`: the second shell still being looked for;
+    /// - `panes-restore-quit`: both shells ended by Quit Project, their
+    ///   cards under the Relaunch All band;
+    /// - `panes-cant-attach`: one shell's session wouldn't take the attach
+    ///   (Try Again, Relaunch, Close Pane), the other ended with status 1;
+    /// - `shell-tab`: a shell tab, its one pane at the main area's insets;
+    /// - `shell-tab-split`: that tab split, a second shell beside it.
+    fn restored_panes(&mut self, orch: &View) {
+        use crate::keys::PaneChord;
+        use crate::panes::set::Ended;
+        use shelbi_app::panes::LaunchKind;
+        let settle = |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
+            run.settle(handle);
+            handle
+                .update(&mut run.cx, |w, _, cx| w.offscreen_flush_pane_resizes(cx))
+                .unwrap();
+            run.settle(handle);
+        };
+        let split = move |run: &mut Self, handle: WindowHandle<ShelbiWindow>, cmd: PaneChord| {
+            handle
+                .update(&mut run.cx, |w, window, cx| w.run_pane_chord(cmd, window, cx))
+                .unwrap();
+            settle(run, handle);
+            handle
+                .update(&mut run.cx, |w, window, cx| w.load_pane(LaunchKind::Shell, window, cx))
+                .unwrap();
+            settle(run, handle);
+        };
+        let three = |run: &mut Self| {
+            let handle = run.open();
+            run.click(handle, orch.clone());
+            run.settle(handle);
+            split(run, handle, PaneChord::SplitRight);
+            split(run, handle, PaneChord::SplitDown);
+            handle
+        };
+        let quit = || Ended {
+            how: "ended when the project was quit".into(),
+            lines: vec!["~/Workspaces/shelbi ❯ cargo watch -x test".into(), "[Running 'cargo test']".into()],
+            by_quit: true,
+            cant_attach: false,
+        };
+
+        let handle = three(self);
+        handle
+            .update(&mut self.cx, |w, _, cx| w.offscreen_restored_panes(Vec::new(), 1, cx))
+            .unwrap();
+        self.capture(handle, "panes-reattaching");
+
+        let handle = three(self);
+        handle
+            .update(&mut self.cx, |w, _, cx| w.offscreen_restored_panes(vec![Some(quit()), Some(quit())], 0, cx))
+            .unwrap();
+        self.capture(handle, "panes-restore-quit");
+
+        let handle = three(self);
+        let cards = vec![
+            Some(Ended {
+                how: "exited with status 1".into(),
+                lines: vec!["error[E0433]: failed to resolve".into(), "error: could not compile `shelbi-app`".into()],
+                by_quit: false,
+                cant_attach: false,
+            }),
+            Some(Ended::cant_attach("its socket refused the connection")),
+        ];
+        handle
+            .update(&mut self.cx, |w, _, cx| w.offscreen_restored_panes(cards, 0, cx))
+            .unwrap();
+        self.capture(handle, "panes-cant-attach");
+
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.settle(handle);
+        handle
+            .update(&mut self.cx, |w, window, cx| w.open_shell(window, cx))
+            .unwrap();
+        settle(self, handle);
+        self.capture(handle, "shell-tab");
+        split(self, handle, PaneChord::SplitRight);
+        self.capture(handle, "shell-tab-split");
     }
 
     /// The palette's search (no Figma frame draws it; checked by eye): `zen`

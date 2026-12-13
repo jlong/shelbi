@@ -309,6 +309,8 @@ impl ShelbiWindow {
     /// A tab dropped here from another window: it takes the gap the drag
     /// showed here (`landing.role`'s), and the window comes forward on it.
     fn take_tab(&mut self, landing: &Landing, window: &mut Window, cx: &mut Context<Self>) {
+        // Its layout is read afresh: the window it came from just wrote it.
+        self.panes_checked.remove(&landing.project);
         self.tab_reorder.follow(&self.tabs, landing.role.clone());
         if self.tab_reorder.accept(&mut self.tabs, landing.x) {
             self.tabs_changed(cx);
@@ -363,6 +365,9 @@ fn move_tab(landing: Landing, from: WindowId, to: WindowId, cx: &mut App) {
             if w.shows(&project) {
                 w.remember_view_state(cx);
             }
+            // Its split panes' layout goes with it (`panes.json`, read by
+            // the window it lands in); their views here let go.
+            w.release_tab_panes(&project, cx);
             w.host_of_tab(&project, cx)
         })
         .ok()
@@ -406,6 +411,7 @@ fn tear_off(t: TearOff, cx: &mut App) {
         if w.shows(&t.project) {
             w.remember_view_state(cx);
         }
+        w.release_tab_panes(&t.project, cx);
         // On the tab's machine (`ms-machine-scope`): its project's, and for
         // a tab of no machine (a shell's), the window's.
         let key = tab_key(&t.project);
@@ -498,6 +504,9 @@ pub(super) fn move_tab_to(project: String, from: WindowId, to: Option<WindowId>,
             if w.shows(&project) {
                 w.remember_view_state(cx);
             }
+            // Its split panes' layout goes with it (`panes.json`, read by
+            // the window it lands in); their views here let go.
+            w.release_tab_panes(&project, cx);
             w.host_of_tab(&project, cx)
         })
         .ok()
@@ -507,6 +516,7 @@ pub(super) fn move_tab_to(project: String, from: WindowId, to: Option<WindowId>,
             if let Some(host) = host {
                 w.adopt_host(host, cx);
             }
+            w.panes_checked.remove(&project);
             if w.tabs.insert(&project) {
                 w.tabs_changed(cx);
             }

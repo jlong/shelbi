@@ -232,6 +232,9 @@ pub enum SessionViewEvent {
     /// An [`OnDeath::Pane`] pane's session ended, like this; the view is
     /// empty and hidden.
     PaneEnded(PaneExit),
+    /// An [`OnDeath::Pane`] pane's first connect gave up, saying why (its
+    /// retries spent): the host shows its can't-attach card.
+    PaneFailed(String),
     /// The program rang the bell.
     Bell,
 }
@@ -465,6 +468,11 @@ impl SessionView {
     pub fn set_inset_y(&mut self, top: f32, bottom: f32) {
         self.inset_top = top;
         self.inset_bottom = bottom;
+    }
+
+    /// The grid's insets: leading and trailing, top, bottom.
+    pub fn insets(&self) -> (f32, f32, f32) {
+        (self.inset_x, self.inset_top, self.inset_bottom)
     }
 
     /// The daemon supervisor's orchestrator failure, from the sidebar model.
@@ -824,6 +832,8 @@ impl SessionView {
                 self.slot = Slot::Failed(error.clone());
                 if was_reconnecting {
                     self.died(error, cx);
+                } else if self.on_death == OnDeath::Pane {
+                    cx.emit(SessionViewEvent::PaneFailed(error));
                 } else {
                     // A failed restart attempt is another death; a first-open
                     // failure is left showing (the controller says `Leave`).

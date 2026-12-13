@@ -6,22 +6,45 @@
 //! keyboard focus) is the window's (`app_panes.rs`); this is the state it
 //! keeps and the questions it answers without a context.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{App, Bounds, Entity, FocusHandle, Pixels, Subscription, Window};
+use shelbi_app::panes::store::{SaveDebounce, SavedLayout};
 use shelbi_app::panes::{self, Axis, DividerPath, Layout, Metrics, PaneContent, PaneId, PaneLaunch, Size, MAX_PANES};
 use shelbi_app::session::ShownSessions;
 
+use super::remote::RemotePanes;
 use super::PaneFacts;
 use crate::views::session_view::SessionView;
 
+/// Where a tab's pane sessions run.
+#[derive(Clone)]
+pub enum PaneMachine {
+    /// This Mac: spawned and attached by the window ([`super::PaneEnv`]).
+    Local,
+    /// The remote tab's machine, through its relay ([`RemotePanes`]).
+    Remote(RemotePanes),
+}
+
 /// One tab's panes. See the module docs.
 pub struct PaneSet {
-    /// The project the panes' sessions are named after.
+    /// The project the panes' sessions are named after (empty for a shell
+    /// tab's: `/pane/<id>`).
     pub(crate) project: String,
+    /// Where its sessions run.
+    pub(crate) machine: PaneMachine,
+    /// Its `panes.json` (a project tab's): `None` keeps nothing there (a
+    /// shell tab's layout is saved with the window).
+    pub(crate) path: Option<PathBuf>,
+    /// The layout as last saved, and as last looked at (`store.rs`).
+    pub(crate) saved: Option<SavedLayout>,
+    pub(crate) seen: Option<SavedLayout>,
+    pub(crate) save_due: SaveDebounce,
+    /// The restored session panes whose sessions are being looked for.
+    pub(crate) restoring: HashSet<PaneId>,
     pub(crate) layout: Layout,
     /// Each session pane's runtime.
     pub(crate) sessions: HashMap<PaneId, PaneSession>,
@@ -59,6 +82,9 @@ pub struct PaneSet {
 pub struct PaneSession {
     pub(crate) view: Entity<SessionView>,
     pub(crate) launch: PaneLaunch,
+    /// Whether its link may start the session (a new or relaunched pane),
+    /// or only attaches (a restored one): Try Again keeps it.
+    pub(crate) spawn: bool,
     /// When its program started (a quick exit keeps the card).
     pub(crate) started: Instant,
     /// Its program ended and the pane stays: the ended card.
@@ -92,6 +118,11 @@ pub struct Ended {
     pub how: String,
     /// Its last lines on screen.
     pub lines: Vec<String>,
+    /// A Quit Project or Quit Shelbi ended it: Relaunch All counts it.
+    pub by_quit: bool,
+    /// Its session couldn't be attached to: the card says so, and offers
+    /// Try Again.
+    pub cant_attach: bool,
 }
 
 /// A divider the mouse holds.
@@ -102,12 +133,18 @@ pub struct DividerDrag {
 }
 
 impl PaneSet {
-    /// A project tab's panes: the main pane alone, as every tab was before
-    /// panes existed.
-    pub fn new(project: &str) -> Self {
+    /// A tab's panes laid out as `layout` (a restored one, or a shell tab's),
+    /// their sessions on `machine`. Nothing is attached yet.
+    pub fn with_layout(project: &str, machine: PaneMachine, layout: Layout) -> Self {
         PaneSet {
             project: project.to_string(),
-            layout: Layout::project(),
+            machine,
+            path: None,
+            saved: None,
+            seen: None,
+            save_due: SaveDebounce::default(),
+            restoring: HashSet::new(),
+            layout,
             sessions: HashMap::new(),
             choosing: HashMap::new(),
             shown: ShownSessions::default(),
@@ -133,6 +170,30 @@ impl PaneSet {
     /// Whether the tab has more than its main pane.
     pub fn is_split(&self) -> bool {
         self.layout.len() > 1
+    }
+
+    /// Whether this is a shell tab's (no main pane).
+    pub fn is_shell_tab(&self) -> bool {
+        self.layout.tab() == panes::TabKind::Shell
+    }
+
+    /// The panes a quit ended that still show their card, in id order
+    /// (Relaunch All's).
+    pub fn quit_ended(&self) -> Vec<PaneId> {
+        let mut ids: Vec<PaneId> = self
+            .sessions
+            .iter()
+            .filter(|(_, s)| s.ended.as_ref().is_some_and(|e| e.by_quit))
+            .map(|(id, _)| id.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Whether the Relaunch All band shows: a quit ended several panes that
+    /// still show their cards (plan 2.5).
+    pub fn wants_relaunch_all(&self) -> bool {
+        self.quit_ended().len() >= 2
     }
 
     /// Whether another pane fits under [`MAX_PANES`].
@@ -193,9 +254,10 @@ impl PaneSet {
     }
 
     /// Whether the split area is being measured: the tab is split, or a
-    /// split is on its way.
+    /// split is on its way. A shell tab's always is: its one pane is drawn
+    /// as a pane.
     pub fn measures(&self) -> bool {
-        self.is_split() || self.splitting || self.split_waiting.is_some()
+        self.is_split() || self.is_shell_tab() || self.splitting || self.split_waiting.is_some()
     }
 
     /// Whether the tab's layout has a divider being dragged.
