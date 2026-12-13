@@ -1311,6 +1311,25 @@ Then nothing under `~/.shelbi-spqa` was running, and the folder was deleted
       split tab, with a terminal focused and with the chat focused; none is
       taken by Hyprland.
 
+### Verified
+
+- Root: `cargo clippy --workspace --all-targets -- -D warnings`, `cargo
+  check --workspace --locked` (the root `Cargo.lock` didn't move), and the
+  catalog's crates as listed above: `shelbi-app` 1519 passed, `shelbi-tui`
+  panes, resize, caps and palette menu 56, `pane_sessions` 4,
+  `shelbi-orchestrator` `quit::` 17, `protocol_e2e` 18.
+- `desktop/`: `cargo build`, `cargo clippy --all-targets -- -D warnings`
+  and `cargo test` (1839 passed).
+- desktop-linux-ci, dispatched on `jlong/sp-qa`. Its first run
+  (49047977767) passed the Linux pane chords but failed three tests from the
+  earlier desktop subtasks that had never run on Linux, each a test's
+  macOS assumption: Window ▸ Panes at index 3 (Linux has no Minimize),
+  "⌘← is the line's start" (Ctrl+← is a word move on Linux; the test uses
+  Home there), and the pane palette helper's Ctrl+Space (a focused
+  terminal keeps it on Linux; it uses the app's ⌘K / Ctrl+Shift+K now).
+  The second run (49049570609) passed: 1834 tests.
+- `cd site && npm run lint && npm run build`: `/docs/concepts/panes` built.
+
 ### Decisions
 
 - **The exit rule moved into `shelbi-app`** rather than only adding a
