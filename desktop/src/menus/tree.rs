@@ -1555,7 +1555,10 @@ mod tests {
                 "Swap Pane Left", "Swap Pane Right", "Swap Pane Up", "Swap Pane Down",
             ]
         );
-        assert_eq!(titles(&tree.menu("Window").unwrap().items)[3], "Panes ▸");
+        // After Minimize (macOS only: Hyprland owns it on Linux) and Zoom.
+        let window = titles(&tree.menu("Window").unwrap().items);
+        let zoom = window.iter().position(|t| t == "Zoom").expect("Window ▸ Zoom");
+        assert_eq!(window[zoom + 2], "Panes ▸", "{window:?}");
         for command in PaneCommand::all() {
             let item = items(&panes).into_iter().find(|i| i.action == MenuAction::Command(command.id())).unwrap();
             assert!(item.enabled, "{}", item.title);

@@ -797,10 +797,15 @@ fn the_doc_editor_keeps_its_bracket_chords(cx: &mut TestAppContext) {
     assert_eq!(t.text(), "- a\n  - b\n", "⌘] nests the item");
     t.chord("super-[");
     assert_eq!(t.text(), "- a\n- b\n", "⌘[ brings it back");
-    // ⌘← is still the line's start.
+    // ⌘← is still the line's start (Home on Linux, where ⌘← is spelled
+    // Ctrl+Shift+←, a word move).
     t.fresh("one two\n");
     t.caret_at(true);
-    t.chord("super-left");
+    if crate::keys::MAC {
+        t.chord("super-left");
+    } else {
+        t.keys("home");
+    }
     t.type_keys("x");
     assert_eq!(t.text(), "xone two\n");
     let mut window_chords = vec!["alt-super-left", "alt-super-up", "shift-alt-super-left"];

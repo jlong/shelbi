@@ -290,9 +290,10 @@ fn menu_pick(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, id: &str) {
 }
 
 /// Run palette row `id` as a user does: the palette chord, `title` typed,
-/// the arrows onto the row, Return.
+/// the arrows onto the row, Return. The app's own chord (⌘K, Ctrl+Shift+K
+/// on Linux): a focused terminal pane keeps Ctrl+Space on Linux.
 fn palette_run(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, title: &str, id: &str) {
-    keys(cx, h, "ctrl-space");
+    keys(cx, h, &crate::keys::test_keys::app_spec("super-k"));
     let typed: Vec<String> = title
         .chars()
         .map(|c| match c {
