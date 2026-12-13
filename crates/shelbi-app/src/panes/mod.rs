@@ -22,12 +22,15 @@
 //!   and environment, with the installed checks the menu dims rows by.
 //! - [`menu`]: the load menu a split opens the palette on ([`menu::load_menu`]):
 //!   Shell, Editor, Runner › and Agent ›.
+//! - [`command`]: [`PaneCommand`], the registry's pane commands (Split Right,
+//!   Close Pane, Focus Pane Left ...) with their ids, titles and gating.
 //!
 //! Nothing here spawns a session or draws. A pane's session is
 //! [`crate::session::PaneConnector`]'s (`<project>/pane/<id>`, spawned by
 //! the client); the two clients' pane hosts are later subtasks that build on
 //! both.
 
+pub mod command;
 pub mod facts;
 pub mod launch;
 pub mod layout;
@@ -42,8 +45,9 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use shelbi_core::RunnerKind;
 
+pub use command::PaneCommand;
 pub use layout::{
-    Axis, Child, CloseRefused, Closed, Direction, Layout, LayoutError, LoadRefused, Node,
+    Arranged, Axis, Child, CloseRefused, Closed, Direction, Layout, LayoutError, LoadRefused, Node,
     SplitDir, SplitRefused, Step, TabKind,
 };
 pub use solve::{Divider, DividerPath, Metrics, Rect, Size, Solved, Unit};

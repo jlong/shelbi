@@ -2320,7 +2320,7 @@ impl Run {
     ///
     /// `SHELBI_VISUAL_ONLY=panes` renders just these.
     fn split_panes(&mut self, orch: &View) {
-        use crate::keys::PaneChord;
+        use shelbi_app::panes::PaneCommand;
         use shelbi_app::panes::LaunchKind;
         // Each step settles, then reports the panes' terminals' new sizes
         // (debounced, and gpui timers don't fire offscreen) and settles
@@ -2332,9 +2332,9 @@ impl Run {
                 .unwrap();
             run.settle(handle);
         };
-        let chord = move |run: &mut Self, handle: WindowHandle<ShelbiWindow>, cmd: PaneChord| {
+        let chord = move |run: &mut Self, handle: WindowHandle<ShelbiWindow>, cmd: PaneCommand| {
             handle
-                .update(&mut run.cx, |w, window, cx| w.run_pane_chord(cmd, window, cx))
+                .update(&mut run.cx, |w, window, cx| w.run_pane_command(cmd, window, cx))
                 .unwrap();
             settle(run, handle);
         };
@@ -2355,9 +2355,9 @@ impl Run {
         let handle = self.open();
         self.click(handle, orch.clone());
         self.settle(handle);
-        chord(self, handle, PaneChord::SplitRight);
+        chord(self, handle, PaneCommand::SplitRight);
         load(self, handle);
-        chord(self, handle, PaneChord::Close);
+        chord(self, handle, PaneCommand::Close);
         self.save(handle, "panes-one");
         let same = |run: &Self| -> std::io::Result<bool> {
             let read = |screen: &str| std::fs::read(run.out.join(format!("{screen}-{}.png", run.theme)));
@@ -2369,7 +2369,7 @@ impl Run {
         let handle = self.open();
         self.click(handle, orch.clone());
         self.settle(handle);
-        chord(self, handle, PaneChord::SplitRight);
+        chord(self, handle, PaneCommand::SplitRight);
         self.capture(handle, "panes-load-menu");
         handle
             .update(&mut self.cx, |w, window, cx| w.offscreen_close_overlay(window, cx))
@@ -2384,7 +2384,7 @@ impl Run {
             .unwrap();
         load(self, handle);
         self.capture(handle, "panes-two");
-        chord(self, handle, PaneChord::SplitDown);
+        chord(self, handle, PaneCommand::SplitDown);
         load(self, handle);
         self.capture(handle, "panes-three");
         let (count, on_shell) = handle
@@ -2394,7 +2394,7 @@ impl Run {
             })
             .unwrap();
         self.expect("panes: three panes, a shell focused", count == 3 && on_shell);
-        chord(self, handle, PaneChord::Zoom);
+        chord(self, handle, PaneCommand::Zoom);
         self.save(handle, "panes-zoomed");
         self.restored_panes(orch);
     }
@@ -2411,7 +2411,7 @@ impl Run {
     /// - `shell-tab`: a shell tab, its one pane at the main area's insets;
     /// - `shell-tab-split`: that tab split, a second shell beside it.
     fn restored_panes(&mut self, orch: &View) {
-        use crate::keys::PaneChord;
+        use shelbi_app::panes::PaneCommand;
         use crate::panes::set::Ended;
         use shelbi_app::panes::LaunchKind;
         let settle = |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
@@ -2421,9 +2421,9 @@ impl Run {
                 .unwrap();
             run.settle(handle);
         };
-        let split = move |run: &mut Self, handle: WindowHandle<ShelbiWindow>, cmd: PaneChord| {
+        let split = move |run: &mut Self, handle: WindowHandle<ShelbiWindow>, cmd: PaneCommand| {
             handle
-                .update(&mut run.cx, |w, window, cx| w.run_pane_chord(cmd, window, cx))
+                .update(&mut run.cx, |w, window, cx| w.run_pane_command(cmd, window, cx))
                 .unwrap();
             settle(run, handle);
             handle
@@ -2435,8 +2435,8 @@ impl Run {
             let handle = run.open();
             run.click(handle, orch.clone());
             run.settle(handle);
-            split(run, handle, PaneChord::SplitRight);
-            split(run, handle, PaneChord::SplitDown);
+            split(run, handle, PaneCommand::SplitRight);
+            split(run, handle, PaneCommand::SplitDown);
             handle
         };
         let quit = || Ended {
@@ -2481,7 +2481,7 @@ impl Run {
             .unwrap();
         settle(self, handle);
         self.capture(handle, "shell-tab");
-        split(self, handle, PaneChord::SplitRight);
+        split(self, handle, PaneCommand::SplitRight);
         self.capture(handle, "shell-tab-split");
     }
 

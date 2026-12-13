@@ -41,8 +41,8 @@ use shelbi_app::panes::facts::MenuFacts;
 use shelbi_app::panes::launch::{describe, LaunchEnv};
 use shelbi_app::panes::store::{self, Client, SaveDebounce, SavedLayout};
 use shelbi_app::panes::{
-    self, Axis, Direction, DividerPath, Layout, LaunchKind, Metrics, PaneContent, PaneId,
-    PaneLaunch, Solved, SplitDir, Step,
+    self, Arranged, Axis, DividerPath, Layout, LaunchKind, Metrics, PaneCommand,
+    PaneContent, PaneId, PaneLaunch, Solved, SplitDir, Step,
 };
 use shelbi_app::session::pane::EXIT_WAIT;
 use shelbi_app::session::{
@@ -50,7 +50,6 @@ use shelbi_app::session::{
     PaneConnector, PaneEnded, PaneProbe, SessionRef, Shown, ShownSessions,
 };
 use shelbi_app::source::ProjectKey;
-use shelbi_state::keymap::PaneAction;
 use shelbi_term::Size;
 
 use super::session::{MainState, SessionManager};
@@ -518,6 +517,13 @@ impl PaneHost {
     }
 
     /// The pane the load menu in the palette was opened for.
+    /// The layout itself, for a fixture that arranges panes without their
+    /// sessions (a session pane with none shows "Starting").
+    #[cfg(test)]
+    pub fn layout_mut(&mut self) -> &mut Layout {
+        &mut self.layout
+    }
+
     #[cfg(test)]
     pub fn menu_for(&self) -> Option<&PaneId> {
         self.menu_for.as_ref()
@@ -853,70 +859,17 @@ impl PaneHost {
         self.focus_pane(&main)
     }
 
-    /// Carry out a pane key that arranges or moves focus (every
-    /// [`PaneAction`] but the split and close, which need the shell). The
-    /// panes focus moved between, when it moved.
-    pub fn arrange(&mut self, action: PaneAction) -> Option<(PaneId, PaneId)> {
-        let from = self.layout.focused().clone();
+    /// Carry out a pane command ([`Layout::arrange`]): focus moves, resize
+    /// (2 cells), swap, zoom and equalize happen here; a split or Close Pane
+    /// comes back for the shell to run. A focus move drops a Close Pane
+    /// waiting for its second press.
+    pub fn arrange(&mut self, command: PaneCommand) -> Arranged {
         let area = cells(self.laid.area);
-        let metrics = Metrics::cells();
-        let step = Step::By(2);
-        match action {
-            PaneAction::FocusLeft => {
-                self.layout.focus(Direction::Left);
-            }
-            PaneAction::FocusRight => {
-                self.layout.focus(Direction::Right);
-            }
-            PaneAction::FocusUp => {
-                self.layout.focus(Direction::Up);
-            }
-            PaneAction::FocusDown => {
-                self.layout.focus(Direction::Down);
-            }
-            PaneAction::FocusNext => {
-                self.layout.focus_next();
-            }
-            PaneAction::FocusPrevious => {
-                self.layout.focus_previous();
-            }
-            PaneAction::ResizeLeft => {
-                self.layout.resize(Direction::Left, step, area, &metrics);
-            }
-            PaneAction::ResizeRight => {
-                self.layout.resize(Direction::Right, step, area, &metrics);
-            }
-            PaneAction::ResizeUp => {
-                self.layout.resize(Direction::Up, step, area, &metrics);
-            }
-            PaneAction::ResizeDown => {
-                self.layout.resize(Direction::Down, step, area, &metrics);
-            }
-            PaneAction::SwapLeft => {
-                self.layout.swap(Direction::Left);
-            }
-            PaneAction::SwapRight => {
-                self.layout.swap(Direction::Right);
-            }
-            PaneAction::SwapUp => {
-                self.layout.swap(Direction::Up);
-            }
-            PaneAction::SwapDown => {
-                self.layout.swap(Direction::Down);
-            }
-            PaneAction::Zoom => {
-                self.layout.zoom();
-            }
-            PaneAction::Equalize => self.layout.equalize(),
-            PaneAction::SplitRight | PaneAction::SplitDown | PaneAction::Close => {}
-        }
-        let to = self.layout.focused().clone();
-        if to != from {
+        let arranged = self.layout.arrange(command, Step::By(2), Some(area), &Metrics::cells());
+        if matches!(arranged, Arranged::Focused { .. }) {
             self.confirm_close = None;
-            Some((from, to))
-        } else {
-            None
         }
+        arranged
     }
 
     // ----- the session panes' I/O ---------------------------------------------
