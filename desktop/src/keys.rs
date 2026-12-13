@@ -404,64 +404,51 @@ pub fn nav_view_chord(view: &View) -> Option<KeyChord> {
         .map(platform_chord)
 }
 
-/// A split-pane command a chord runs (`Plans/split-panes.md` 3.2).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PaneChord {
-    SplitRight,
-    SplitDown,
-    /// Close Pane. Its chord is ⌘W, which the window's Close runs: a split
-    /// tab with a session pane focused closes that pane first
-    /// (`ShelbiWindow::close_window`). Listed here for its label only.
-    Close,
-    Focus(shelbi_app::panes::Direction),
-    FocusNext,
-    FocusPrevious,
-    Resize(shelbi_app::panes::Direction),
-    Swap(shelbi_app::panes::Direction),
-    Zoom,
-    Equalize,
-}
+pub use shelbi_app::panes::PaneCommand;
 
 /// The split-pane chords, each with its macOS and its Linux binding, as
-/// `keys.yaml` spells chords (plan 3.2). Linux has a column of its own:
+/// `keys.yaml` spells chords (plan 3.2). Close Pane's is ⌘W, which the
+/// window's Close runs: a split tab with a session pane focused closes that
+/// pane first (`ShelbiWindow::close_window`); it is listed here for its
+/// label in the menu. Linux has a column of its own:
 /// the ⌘ to Ctrl+Shift rule would fold ⌘\ and ⇧⌘\ into one chord and put
 /// ⇧⌘↵ on a dialog's submit, so these avoid `LINUX_RESERVED` and every
 /// Super chord (Hyprland's) instead. Fixed in v1, like the nav chords
 /// (open question 9). The window takes every one from a focused terminal
 /// ([`pane_chord`] in `takes_from_terminal`); a focused text editor claims
 /// its own first (the doc editor's ⌘[ and ⌘]).
-pub const PANE_CHORDS: &[(PaneChord, &str, &str)] = {
+pub const PANE_CHORDS: &[(PaneCommand, &str, &str)] = {
     use shelbi_app::panes::Direction::{Down, Left, Right, Up};
     &[
-        (PaneChord::SplitRight, "super-\\", "ctrl-shift-\\"),
-        (PaneChord::SplitDown, "super-shift-\\", "ctrl-shift-alt-\\"),
-        (PaneChord::Close, "super-w", "ctrl-shift-w"),
-        (PaneChord::Focus(Left), "super-alt-left", "ctrl-alt-left"),
-        (PaneChord::Focus(Down), "super-alt-down", "ctrl-alt-down"),
-        (PaneChord::Focus(Up), "super-alt-up", "ctrl-alt-up"),
-        (PaneChord::Focus(Right), "super-alt-right", "ctrl-alt-right"),
-        (PaneChord::FocusNext, "super-]", "ctrl-shift-]"),
-        (PaneChord::FocusPrevious, "super-[", "ctrl-shift-["),
-        (PaneChord::Resize(Left), "super-ctrl-left", "ctrl-shift-alt-left"),
-        (PaneChord::Resize(Down), "super-ctrl-down", "ctrl-shift-alt-down"),
-        (PaneChord::Resize(Up), "super-ctrl-up", "ctrl-shift-alt-up"),
-        (PaneChord::Resize(Right), "super-ctrl-right", "ctrl-shift-alt-right"),
-        (PaneChord::Swap(Left), "super-shift-alt-left", "shift-alt-left"),
-        (PaneChord::Swap(Down), "super-shift-alt-down", "shift-alt-down"),
-        (PaneChord::Swap(Up), "super-shift-alt-up", "shift-alt-up"),
-        (PaneChord::Swap(Right), "super-shift-alt-right", "shift-alt-right"),
-        (PaneChord::Zoom, "super-shift-enter", "ctrl-alt-enter"),
-        (PaneChord::Equalize, "super-ctrl-=", "ctrl-alt-="),
+        (PaneCommand::SplitRight, "super-\\", "ctrl-shift-\\"),
+        (PaneCommand::SplitDown, "super-shift-\\", "ctrl-shift-alt-\\"),
+        (PaneCommand::Close, "super-w", "ctrl-shift-w"),
+        (PaneCommand::Focus(Left), "super-alt-left", "ctrl-alt-left"),
+        (PaneCommand::Focus(Down), "super-alt-down", "ctrl-alt-down"),
+        (PaneCommand::Focus(Up), "super-alt-up", "ctrl-alt-up"),
+        (PaneCommand::Focus(Right), "super-alt-right", "ctrl-alt-right"),
+        (PaneCommand::FocusNext, "super-]", "ctrl-shift-]"),
+        (PaneCommand::FocusPrevious, "super-[", "ctrl-shift-["),
+        (PaneCommand::Resize(Left), "super-ctrl-left", "ctrl-shift-alt-left"),
+        (PaneCommand::Resize(Down), "super-ctrl-down", "ctrl-shift-alt-down"),
+        (PaneCommand::Resize(Up), "super-ctrl-up", "ctrl-shift-alt-up"),
+        (PaneCommand::Resize(Right), "super-ctrl-right", "ctrl-shift-alt-right"),
+        (PaneCommand::Swap(Left), "super-shift-alt-left", "shift-alt-left"),
+        (PaneCommand::Swap(Down), "super-shift-alt-down", "shift-alt-down"),
+        (PaneCommand::Swap(Up), "super-shift-alt-up", "shift-alt-up"),
+        (PaneCommand::Swap(Right), "super-shift-alt-right", "shift-alt-right"),
+        (PaneCommand::Zoom, "super-shift-enter", "ctrl-alt-enter"),
+        (PaneCommand::Equalize, "super-ctrl-=", "ctrl-alt-="),
     ]
 };
 
-/// `command`'s chord on this platform ([`PANE_CHORDS`]'s column for it).
-#[cfg(test)]
-pub fn pane_chord_for(command: PaneChord) -> KeyChord {
+/// `command`'s chord on this platform ([`PANE_CHORDS`]'s column for it):
+/// what the Window ▸ Panes items and the palette's pane rows show.
+pub fn pane_chord_for(command: PaneCommand) -> KeyChord {
     pane_chord_for_in(command, MAC)
 }
 
-fn pane_chord_for_in(command: PaneChord, mac: bool) -> KeyChord {
+fn pane_chord_for_in(command: PaneCommand, mac: bool) -> KeyChord {
     let (_, m, l) = PANE_CHORDS
         .iter()
         .find(|(c, _, _)| *c == command)
@@ -472,16 +459,16 @@ fn pane_chord_for_in(command: PaneChord, mac: bool) -> KeyChord {
 
 /// The split-pane command `chord` runs, if it is one of [`PANE_CHORDS`].
 /// Close Pane isn't: ⌘W reaches the window as its Close.
-pub fn pane_chord(chord: &KeyChord) -> Option<PaneChord> {
+pub fn pane_chord(chord: &KeyChord) -> Option<PaneCommand> {
     pane_chord_in(chord, MAC)
 }
 
-fn pane_chord_in(chord: &KeyChord, mac: bool) -> Option<PaneChord> {
+fn pane_chord_in(chord: &KeyChord, mac: bool) -> Option<PaneCommand> {
     let canonical = chord.canonical();
     PANE_CHORDS
         .iter()
         .map(|(c, _, _)| *c)
-        .filter(|c| *c != PaneChord::Close)
+        .filter(|c| *c != PaneCommand::Close)
         .find(|c| pane_chord_for_in(*c, mac).canonical() == canonical)
 }
 
@@ -747,7 +734,7 @@ pub(crate) mod test_keys {
     }
 
     /// Pane chord `cmd` as this platform's gpui keystroke.
-    pub fn pane_spec(cmd: PaneChord) -> String {
+    pub fn pane_spec(cmd: PaneCommand) -> String {
         let chord = pane_chord_for(cmd);
         crate::menus::tree::keystroke(&chord).unwrap_or_else(|| panic!("{cmd:?}: no keystroke"))
     }
@@ -794,7 +781,7 @@ mod tests {
             }
             for (cmd, _, _) in PANE_CHORDS {
                 let chord = pane_chord_for_in(*cmd, mac);
-                if *cmd == PaneChord::Close {
+                if *cmd == PaneCommand::Close {
                     assert_eq!(pane_chord_in(&chord, mac), None, "⌘W reaches the window as its Close");
                     continue;
                 }
@@ -806,7 +793,7 @@ mod tests {
             }
         }
         // macOS: ⌘\ and ⇧⌘\ are two chords; Linux keeps clear of Super.
-        assert_ne!(pane_chord_for_in(PaneChord::SplitRight, true), pane_chord_for_in(PaneChord::SplitDown, true));
+        assert_ne!(pane_chord_for_in(PaneCommand::SplitRight, true), pane_chord_for_in(PaneCommand::SplitDown, true));
         for (cmd, _, _) in PANE_CHORDS {
             assert!(!pane_chord_for_in(*cmd, false).mods.contains(Mods::SUPER), "{cmd:?}");
         }

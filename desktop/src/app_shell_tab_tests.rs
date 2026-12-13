@@ -416,7 +416,7 @@ fn a_shell_tab_keeps_running_while_the_window_is_on_a_remote(cx: &mut TestAppCon
 fn split_shell(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> PaneId {
     vcx(cx, h).simulate_resize(gpui::size(px(1600.0), px(1000.0)));
     draw(cx, h);
-    vcx(cx, h).simulate_keystrokes(&crate::keys::test_keys::pane_spec(crate::keys::PaneChord::SplitRight));
+    vcx(cx, h).simulate_keystrokes(&crate::keys::test_keys::pane_spec(shelbi_app::panes::PaneCommand::SplitRight));
     cx.run_until_parked();
     draw(cx, h);
     draw(cx, h);

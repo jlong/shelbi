@@ -101,6 +101,11 @@ pub enum Effect {
         project: String,
         place: crate::launch::shell::ShellPlace,
     },
+    /// Run a split-pane command on the client's shown tab (its pane host
+    /// calls the shared [`crate::panes::Layout`] operation). Client-local: a
+    /// new pane's session is spawned by the client, or on a remote tab's
+    /// machine by its relay, never by this daemon.
+    Pane(crate::panes::PaneCommand),
     /// Detach this client: stop rendering and drop its connections, leaving
     /// every session and agent running (the palette's "Detach"; the same
     /// client-local stop `q` performs).

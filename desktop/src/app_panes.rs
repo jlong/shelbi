@@ -19,12 +19,12 @@
 use std::time::Instant;
 
 use gpui::{Bounds, Context, Pixels, Point, Window};
-use shelbi_app::panes::{Axis, DividerPath, LaunchKind, PaneContent, PaneId, PaneLaunch, SplitDir, Step};
+use shelbi_app::panes::{Arranged, Axis, DividerPath, LaunchKind, PaneContent, PaneId, PaneLaunch, SplitDir, Step};
 use shelbi_app::session::{GridSize, NoopRelauncher, ReconnectPolicy, RetryPolicy, SessionRef, Shown};
 use shelbi_app::toast::Toast;
 
 use super::*;
-use crate::keys::PaneChord;
+use shelbi_app::panes::PaneCommand;
 use crate::panes::set::{DividerDrag, Ended, PaneMachine, PaneSession};
 use crate::panes::{self, PaneSet, BELL_FLASH, CLOSE_CONFIRM, QUICK_EXIT, RESIZE_SHARE, SPLIT_INSET_X, SPLIT_INSET_Y};
 use crate::views::session_view::{OnDeath, PaneExit, SessionDeps};
@@ -59,6 +59,23 @@ impl ShelbiWindow {
     /// split layout saved), a shell tab's always.
     pub(crate) fn shown_panes(&self) -> Option<&PaneSet> {
         self.panes.get(&self.pane_tab()?)
+    }
+
+    /// What the registry lists the pane commands by
+    /// (`CommandModel::panes`): the shown tab's layout, a project tab that
+    /// never split being one main pane. `None` for what can't split: the New
+    /// tab, the chooser, and a remote tab whose machine isn't up (its
+    /// machine screen).
+    pub(crate) fn pane_model(&self) -> Option<shelbi_app::panes::PaneModel> {
+        let tab = self.pane_tab()?;
+        if let Some(set) = self.panes.get(&tab) {
+            return Some(set.layout.pane_model());
+        }
+        if self.chooser {
+            return None;
+        }
+        self.pane_machine()?;
+        Some(shelbi_app::panes::Layout::project().pane_model())
     }
 
     fn shown_panes_mut(&mut self) -> Option<&mut PaneSet> {
@@ -125,55 +142,40 @@ impl ShelbiWindow {
 
     // ----- keys ------------------------------------------------------------------
 
-    /// Run a pane chord in the shown tab. Close isn't one: ⌘W reaches the
-    /// window as its Close ([`Self::close_focused_pane`]).
-    pub(crate) fn run_pane_chord(&mut self, cmd: PaneChord, window: &mut Window, cx: &mut Context<Self>) {
-        match cmd {
-            PaneChord::SplitRight => return self.split_pane(SplitDir::Right, window, cx),
-            PaneChord::SplitDown => return self.split_pane(SplitDir::Down, window, cx),
-            PaneChord::Close => {
+    /// Run a pane command in the shown tab: a pane chord, the palette's pane
+    /// rows or a Window ▸ Panes item (the registry's `Effect::Pane`). The
+    /// shared arrange moves focus, resizes (5% a step), swaps, zooms and
+    /// equalizes; a split and Close Pane are this window's own. ⌘W reaches
+    /// Close Pane through the window's Close ([`Self::close_focused_pane`]).
+    pub(crate) fn run_pane_command(&mut self, cmd: PaneCommand, window: &mut Window, cx: &mut Context<Self>) {
+        let arranged = match cmd {
+            PaneCommand::SplitRight => Arranged::Split(SplitDir::Right),
+            PaneCommand::SplitDown => Arranged::Split(SplitDir::Down),
+            PaneCommand::Close => Arranged::Close,
+            _ => {
+                let Some(set) = self.shown_panes_mut() else {
+                    return;
+                };
+                if !set.is_split() {
+                    return;
+                }
+                set.close_confirm = None;
+                let area = set.area_rect();
+                let metrics = set.metrics;
+                set.layout.arrange(cmd, Step::Share(RESIZE_SHARE), area, &metrics)
+            }
+        };
+        match arranged {
+            Arranged::Split(how) => return self.split_pane(how, window, cx),
+            Arranged::Close => {
                 self.close_focused_pane(window, cx);
                 return;
             }
-            _ => {}
-        }
-        let Some(set) = self.shown_panes_mut() else {
-            return;
-        };
-        if !set.is_split() {
-            return;
-        }
-        set.close_confirm = None;
-        let area = set.area_rect();
-        let metrics = set.metrics;
-        let layout = &mut set.layout;
-        let refocus = match cmd {
-            PaneChord::Focus(dir) => layout.focus(dir).is_some(),
-            PaneChord::FocusNext => layout.focus_next().is_some(),
-            PaneChord::FocusPrevious => layout.focus_previous().is_some(),
-            PaneChord::Resize(dir) => {
-                if let Some(area) = area {
-                    layout.resize(dir, Step::Share(RESIZE_SHARE), area, &metrics);
-                }
-                false
+            Arranged::Focused { .. } => {
+                self.client.focus_main();
+                self.focus_main_view(window, cx);
             }
-            PaneChord::Swap(dir) => {
-                layout.swap(dir);
-                false
-            }
-            PaneChord::Zoom => {
-                layout.zoom();
-                false
-            }
-            PaneChord::Equalize => {
-                layout.equalize();
-                false
-            }
-            PaneChord::SplitRight | PaneChord::SplitDown | PaneChord::Close => false,
-        };
-        if refocus {
-            self.client.focus_main();
-            self.focus_main_view(window, cx);
+            Arranged::InPlace => {}
         }
         cx.notify();
     }

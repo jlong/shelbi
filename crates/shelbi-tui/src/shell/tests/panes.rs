@@ -410,6 +410,31 @@ impl Rig {
         id
     }
 
+    /// Run the palette row `id` as a user does: open the palette, type
+    /// `title`, walk the selection down to it, and press Return.
+    fn palette_run(&mut self, title: &str, id: &str) {
+        self.key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+        assert!(self.palette_open(), "the palette opens");
+        for c in title.chars() {
+            let mods = if c.is_uppercase() { KeyModifiers::SHIFT } else { KeyModifiers::NONE };
+            self.key(KeyEvent::new(KeyCode::Char(c), mods));
+        }
+        loop {
+            let Some(ActiveOverlay::Palette(p)) = &self.st.overlay else { panic!("the palette stays open") };
+            let at = p
+                .results()
+                .iter()
+                .position(|(e, _)| e.id == id)
+                .unwrap_or_else(|| panic!("typing {title:?} finds {id}\n{}", self.screen()));
+            if p.selected() == at {
+                break;
+            }
+            assert!(p.selected() < at);
+            self.key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        self.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    }
+
     /// Type `text` into the focused pane.
     fn type_text(&mut self, text: &str) {
         for c in text.chars() {
@@ -536,6 +561,44 @@ fn a_split_load_focus_resize_close_round_trip_by_keys() {
     assert_eq!(r.focused(), main);
     r.until("the session's end", |r| r.env.ends() == 1);
     assert_eq!(r.st.main_rect, r.st.split_rect);
+}
+
+/// The palette's pane rows (`sp-commands`) run through the same pane host as
+/// the pane keys: Split Right splits and opens the load menu, and Focus Pane
+/// Left, Zoom Pane, Unzoom Pane and Close Pane each act on the layout. The
+/// TUI's half of `split_right_reaches_both_clients_pane_hosts`.
+#[test]
+fn split_right_from_the_palette_reaches_the_pane_host() {
+    let mut r = Rig::new(160, 40);
+    let main = r.focused();
+    // One pane: only the splits are listed.
+    r.palette_run("Split Right", "pane:split-right");
+    assert_eq!(r.st.panes.layout().len(), 2, "the split happened\n{}", r.screen());
+    let shell = r.focused();
+    assert_ne!(shell, main);
+    r.until("the load menu", |r| r.palette_open());
+    assert_eq!(r.st.panes.menu_for(), Some(&shell));
+    r.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    r.until("the pane to go live", |r| r.view(&shell) == Some(PaneView::Live));
+    // The row shows the pane key that does the same.
+    r.key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::CONTROL));
+    let Some(ActiveOverlay::Palette(p)) = &r.st.overlay else { panic!("the palette opens") };
+    let split = p.results().into_iter().map(|(e, _)| e).find(|e| e.id == "pane:split-right").unwrap();
+    assert!(split.shortcut.as_deref().is_some_and(|s| s.contains('\\')), "{split:?}");
+    r.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    // Two panes: focus, zoom and close are listed and reach the host.
+    r.palette_run("Focus Pane Left", "pane:focus-left");
+    assert_eq!(r.focused(), main);
+    r.palette_run("Focus Next Pane", "pane:focus-next");
+    assert_eq!(r.focused(), shell);
+    r.palette_run("Zoom Pane", "pane:zoom");
+    assert_eq!(r.st.panes.layout().zoomed(), Some(&shell));
+    r.palette_run("Unzoom Pane", "pane:zoom");
+    assert_eq!(r.st.panes.layout().zoomed(), None);
+    r.palette_run("Close Pane", "pane:close");
+    assert_eq!(r.st.panes.layout().len(), 1);
+    assert_eq!(r.focused(), main);
+    r.until("the session's end", |r| r.env.ends() == 1);
 }
 
 /// The same round trip by the mouse: a click focuses, a divider drag

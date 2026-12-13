@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use super::solve::{Metrics, Rect, Unit};
-use super::{PaneContent, PaneId, PaneLaunch, PaneModel, MAX_PANES};
+use super::{PaneCommand, PaneContent, PaneId, PaneLaunch, PaneModel, MAX_PANES};
 
 /// Which way a split lays its children out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -52,6 +52,21 @@ impl SplitDir {
             SplitDir::Down => Axis::Column,
         }
     }
+}
+
+/// What [`Layout::arrange`] did with a [`PaneCommand`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Arranged {
+    /// Split Right or Split Down: the host splits, where the new pane
+    /// starts and its load menu being the client's.
+    Split(SplitDir),
+    /// Close Pane: the host closes the focused pane, asking first for a busy
+    /// one and ending its session.
+    Close,
+    /// Focus moved from one pane to another: the host moves the keyboard.
+    Focused { from: PaneId, to: PaneId },
+    /// The layout changed in place, or nothing applied; focus stayed.
+    InPlace,
 }
 
 /// A direction to move focus, resize or swap in.
@@ -685,6 +700,52 @@ impl Layout {
         self.debug_check();
     }
 
+    /// Run a [`PaneCommand`] that arranges the tab or moves focus: focus,
+    /// resize (by `step`, within `area`; nothing moves without one), swap,
+    /// zoom and equalize. A split and Close Pane need the client (the load
+    /// menu, the session to end), so they come back for the host to run.
+    /// What each client's pane host runs from the registry and its keys.
+    pub fn arrange<U: Unit>(
+        &mut self,
+        command: PaneCommand,
+        step: Step<U>,
+        area: Option<Rect<U>>,
+        metrics: &Metrics<U>,
+    ) -> Arranged {
+        let from = self.focused.clone();
+        match command {
+            PaneCommand::SplitRight => return Arranged::Split(SplitDir::Right),
+            PaneCommand::SplitDown => return Arranged::Split(SplitDir::Down),
+            PaneCommand::Close => return Arranged::Close,
+            PaneCommand::Focus(dir) => {
+                self.focus(dir);
+            }
+            PaneCommand::FocusNext => {
+                self.focus_next();
+            }
+            PaneCommand::FocusPrevious => {
+                self.focus_previous();
+            }
+            PaneCommand::Resize(dir) => {
+                if let Some(area) = area {
+                    self.resize(dir, step, area, metrics);
+                }
+            }
+            PaneCommand::Swap(dir) => {
+                self.swap(dir);
+            }
+            PaneCommand::Zoom => {
+                self.zoom();
+            }
+            PaneCommand::Equalize => self.equalize(),
+        }
+        if self.focused == from {
+            Arranged::InPlace
+        } else {
+            Arranged::Focused { from, to: self.focused.clone() }
+        }
+    }
+
     /// Set the weights of one split's children to 1 (a double-click on one
     /// of its dividers). False when `split` isn't a split.
     pub fn equalize_split(&mut self, split: &[usize]) -> bool {
@@ -1110,6 +1171,41 @@ pub(crate) mod tests {
         layout.close(&id).unwrap();
         assert_eq!(layout.zoomed(), None);
         assert!(!project().zoom(), "one pane doesn't zoom");
+    }
+
+    #[test]
+    fn arrange_runs_every_pane_command_but_the_hosts_own() {
+        let mut layout = four_panes();
+        let step = Step::By(2u16);
+        let metrics = Metrics::cells();
+        // A split and Close Pane are the host's to run.
+        for (command, back) in [
+            (PaneCommand::SplitRight, Arranged::Split(SplitDir::Right)),
+            (PaneCommand::SplitDown, Arranged::Split(SplitDir::Down)),
+            (PaneCommand::Close, Arranged::Close),
+        ] {
+            let before = layout.clone();
+            assert_eq!(layout.arrange(command, step, Some(roomy()), &metrics), back);
+            assert_eq!(layout, before, "{command:?} leaves the layout to the host");
+        }
+        // A focus move says where focus went.
+        let from = layout.focused().clone();
+        let Arranged::Focused { from: was, to } =
+            layout.arrange(PaneCommand::FocusNext, step, Some(roomy()), &metrics)
+        else {
+            panic!("focus moved");
+        };
+        assert_eq!((was, &to), (from, layout.focused()));
+        // The rest change the layout in place.
+        assert_eq!(layout.arrange(PaneCommand::Zoom, step, Some(roomy()), &metrics), Arranged::InPlace);
+        assert_eq!(layout.zoomed(), Some(&to));
+        assert_eq!(layout.arrange(PaneCommand::Zoom, step, None, &metrics), Arranged::InPlace);
+        assert_eq!(layout.zoomed(), None);
+        // A resize with no area to measure moves nothing.
+        let before = layout.clone();
+        layout.arrange(PaneCommand::Resize(Direction::Left), step, None, &metrics);
+        assert_eq!(layout, before);
+        layout.check().unwrap();
     }
 
     #[test]

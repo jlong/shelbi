@@ -30,6 +30,10 @@ use shelbi_app::command::{
 use shelbi_app::command_model::edit_target_path;
 use shelbi_app::launch::shell::ShellPlace;
 use shelbi_app::overlay::{add_project, review_reject};
+use shelbi_app::panes::{
+    Arranged, Axis, Direction, Layout, Metrics, Node, PaneCommand, PaneContent, PaneModel, Rect,
+    Step,
+};
 use shelbi_app::review::{LoadStep, ReviewInfo, ReviewLoader, ReviewTarget};
 use shelbi_app::settings::{PageSet, SettingsNav, SettingsPage};
 use shelbi_app::{
@@ -121,7 +125,13 @@ fn fixture() -> CommandModel {
             workspace: "alpha-1".into(),
             agent: "developer".into(),
         }),
-        panes: None,
+        // A split tab with a session pane focused: every pane command.
+        panes: Some(PaneModel {
+            can_split: true,
+            count: 2,
+            focused_is_session: true,
+            zoomed: false,
+        }),
         // The desktop's machine switcher shows (a remote is held).
         switch_machine: true,
     }
@@ -150,6 +160,10 @@ struct Scenario {
     settings_open: bool,
     effects: Vec<Effect>,
     performed: Vec<Performed>,
+    /// The reference pane host: the shown tab's layout, which a pane effect
+    /// runs on the way both clients' hosts run it ([`Layout::arrange`], then
+    /// a split or close of their own).
+    panes: Layout,
 }
 
 impl Scenario {
@@ -166,6 +180,7 @@ impl Scenario {
             settings_open: false,
             effects: Vec::new(),
             performed: Vec::new(),
+            panes: Layout::project(),
         }
     }
 
@@ -268,6 +283,26 @@ impl Executor for Scenario {
                 Performed::Nothing
             }
             Effect::Mutate(m) => Performed::Mutation(m.clone()),
+            // The tab's pane host runs it (the TUI's `PaneHost`, the
+            // desktop's `PaneSet`): the shared arrange, then a split or a
+            // close of its own. The client's view, focus and overlays stay.
+            Effect::Pane(command) => {
+                let area = Rect::new(0u16, 0, 200, 60);
+                let metrics = Metrics::cells();
+                match self.panes.arrange(*command, Step::By(2), Some(area), &metrics) {
+                    Arranged::Split(how) => {
+                        self.panes
+                            .split(how, PathBuf::from("/src/alpha"), area, &metrics)
+                            .expect("room to split");
+                    }
+                    Arranged::Close => {
+                        let focused = self.panes.focused().clone();
+                        let _ = self.panes.close(&focused);
+                    }
+                    Arranged::Focused { .. } | Arranged::InPlace => {}
+                }
+                Performed::Host(effect.clone())
+            }
             // Contact Us is the host's own dialog (the desktop's window modal;
             // the TUI's overlay): the view, focus and overlay stack stay put.
             Effect::LoadReview { .. }
@@ -333,6 +368,8 @@ fn scenario_for(kind: &CommandKind) -> &'static str {
         CommandKind::SwitchMachine => "switch_machine_opens_the_switcher_only_on_the_desktop",
         CommandKind::OpenTerminalView => "open_in_terminal_view_reaches_the_host_only_in_a_remote_window",
         CommandKind::OpenShell { .. } => "open_shell_reaches_the_host_with_its_place",
+        CommandKind::Pane(PaneCommand::SplitRight) => "split_right_reaches_both_clients_pane_hosts",
+        CommandKind::Pane(_) => "pane_commands_are_listed_only_when_they_apply",
         CommandKind::ConnectRemote | CommandKind::ShowLaunchScreen => {
             "launch_commands_reach_the_host_only_on_a_client_that_has_them"
         }
@@ -402,6 +439,25 @@ fn every_command_kind_has_a_scenario() {
             "action:launch-screen",
             "action:new-window",
             "action:switch-machine",
+            "pane:split-right",
+            "pane:split-down",
+            "pane:close",
+            "pane:zoom",
+            "pane:equalize",
+            "pane:focus-left",
+            "pane:focus-right",
+            "pane:focus-up",
+            "pane:focus-down",
+            "pane:focus-next",
+            "pane:focus-previous",
+            "pane:resize-left",
+            "pane:resize-right",
+            "pane:resize-up",
+            "pane:resize-down",
+            "pane:swap-left",
+            "pane:swap-right",
+            "pane:swap-up",
+            "pane:swap-down",
             "action:open-shell",
             "action:open-shell-project",
             "action:open-shell-workspace:alpha-1",
@@ -1031,6 +1087,134 @@ fn switch_machine_opens_the_switcher_only_on_the_desktop() {
     );
     assert!(!tui.switch_machine);
     assert!(reg.resolve("action:switch-machine", &tui).is_none());
+}
+
+#[test]
+fn split_right_reaches_both_clients_pane_hosts() {
+    // Split Right is one effect for both clients: each one's exhaustive arm
+    // hands it to its pane host, which splits the focused pane. Here the
+    // reference host does what both do: the new pane goes right of the main
+    // pane, choosing what to load, and takes focus. The client's project,
+    // view and overlays stay (the load menu is the host's palette).
+    let mut s = Scenario::new();
+    s.client.set_view(View::Issues);
+    let main = s.panes.focused().clone();
+    assert_eq!(s.invoke("pane:split-right"), Effect::Pane(PaneCommand::SplitRight));
+    assert_eq!(s.last(), &Performed::Host(Effect::Pane(PaneCommand::SplitRight)));
+    assert_eq!(s.panes.len(), 2);
+    let new = s.panes.focused().clone();
+    assert_ne!(new, main);
+    assert!(matches!(s.panes.focused_content(), PaneContent::Choosing { .. }));
+    match s.panes.root() {
+        Node::Split { axis, children } => {
+            assert_eq!(*axis, Axis::Row, "Split Right puts the pane beside");
+            assert_eq!(children.len(), 2);
+        }
+        Node::Leaf(_) => panic!("the tab split"),
+    }
+    assert_eq!(s.panes.leaves(), vec![main.clone(), new.clone()], "the new pane is on the right");
+    assert_eq!(s.client.project(), Some(PROJECT));
+    assert_eq!(s.client.view(), &View::Issues);
+    assert_eq!(s.client.overlay(), None);
+    // The other ways in are the same command: the TUI's Alt+\ action, and
+    // the id the desktop's Window ▸ Panes item carries.
+    assert_eq!(
+        PaneCommand::from(shelbi_state::keymap::PaneAction::SplitRight),
+        PaneCommand::SplitRight
+    );
+    assert_eq!(CommandKind::from_id("pane:split-right"), Some(CommandKind::Pane(PaneCommand::SplitRight)));
+    // The host's layout feeds the registry back: two panes, the new one a
+    // pane still choosing (not a session), so Close Pane waits for a load.
+    s.model.panes = Some(s.panes.pane_model());
+    let reg = CommandRegistry::new();
+    assert!(reg.resolve("pane:focus-left", &s.model).is_some());
+    assert!(reg.resolve("pane:close", &s.model).is_none());
+    // Focus Pane Left reaches the host the same way and moves its focus.
+    assert_eq!(s.invoke("pane:focus-left"), Effect::Pane(PaneCommand::Focus(Direction::Left)));
+    assert_eq!(s.panes.focused(), &main);
+    // A remote window splits too: its panes run on its machine.
+    let mut remote = fixture();
+    remote.remote_host = Some("jlong@devbox".into());
+    let command = reg.resolve("pane:split-right", &remote).unwrap();
+    assert_eq!(remote.unavailable(command.kind()), None);
+}
+
+#[test]
+fn pane_commands_are_listed_only_when_they_apply() {
+    let reg = CommandRegistry::new();
+    let listed = |panes: Option<PaneModel>| -> Vec<String> {
+        let mut m = fixture();
+        m.panes = panes;
+        reg.commands(&m)
+            .iter()
+            .map(|c| c.id().to_string())
+            .filter(|id| id.starts_with("pane:"))
+            .collect()
+    };
+    // Something that can't split (the New tab, the chooser, a machine
+    // screen; a client before it has panes): none.
+    assert!(listed(None).is_empty());
+    let tui = shelbi_app::command_model::command_model_from(
+        PROJECT,
+        &shelbi_app::view::SidebarModel::skeleton(PROJECT),
+        false,
+        Vec::new(),
+        Vec::new(),
+    );
+    assert_eq!(tui.panes, None, "each client fills it from its tab");
+    // A tab of one pane: only the splits.
+    let one = PaneModel { can_split: true, count: 1, focused_is_session: false, zoomed: false };
+    assert_eq!(listed(Some(one)), ["pane:split-right", "pane:split-down"]);
+    // Two panes, the main one focused: everything but Close Pane.
+    let two = PaneModel { count: 2, ..one };
+    let ids = listed(Some(two));
+    assert!(!ids.iter().any(|id| id == "pane:close"), "the main pane never closes");
+    assert_eq!(ids.len(), PaneCommand::all().len() - 1);
+    // A session pane focused: Close Pane too.
+    let session = PaneModel { focused_is_session: true, ..two };
+    assert_eq!(listed(Some(session)).len(), PaneCommand::all().len());
+    // At the cap: no split.
+    let full = PaneModel { can_split: false, count: shelbi_app::panes::MAX_PANES, ..session };
+    let ids = listed(Some(full));
+    assert!(!ids.iter().any(|id| id.starts_with("pane:split-")));
+    assert!(ids.iter().any(|id| id == "pane:close"));
+    // Zoomed: the toggle says what it does now.
+    let mut m = fixture();
+    m.panes = Some(PaneModel { zoomed: true, ..session });
+    assert_eq!(reg.resolve("pane:zoom", &m).unwrap().title(), "Unzoom Pane");
+    m.panes = Some(session);
+    assert_eq!(reg.resolve("pane:zoom", &m).unwrap().title(), "Zoom Pane");
+    // Resize and swap wait for a query; the rest are in the default list.
+    for c in reg.commands(&m).iter().filter(|c| c.id().starts_with("pane:")) {
+        let typed = c.id().starts_with("pane:resize-") || c.id().starts_with("pane:swap-");
+        assert_eq!(c.hidden_until_query(), typed, "{}", c.id());
+    }
+    // Each runs through its host: a close after a load, the rest in place.
+    let mut s = Scenario::new();
+    s.invoke("pane:split-down");
+    let pane = s.panes.focused().clone();
+    s.panes
+        .load(&pane, shelbi_app::panes::PaneLaunch {
+            kind: shelbi_app::panes::LaunchKind::Shell,
+            dir: PathBuf::from("/src/alpha"),
+        })
+        .unwrap();
+    s.model.panes = Some(s.panes.pane_model());
+    for id in ["pane:zoom", "pane:zoom", "pane:equalize", "pane:resize-up", "pane:swap-up", "pane:focus-next"] {
+        assert!(matches!(s.invoke(id), Effect::Pane(_)), "{id}");
+        assert!(matches!(s.last(), Performed::Host(Effect::Pane(_))), "{id}");
+        s.panes.check().unwrap();
+        s.model.panes = Some(s.panes.pane_model());
+    }
+    if !s.panes.focused_content().is_session() {
+        s.invoke("pane:focus-next");
+        s.model.panes = Some(s.panes.pane_model());
+    }
+    s.invoke("pane:close");
+    assert_eq!(s.panes.len(), 1, "Close Pane closed the session pane");
+    s.model.panes = Some(s.panes.pane_model());
+    assert!(reg.resolve("pane:close", &s.model).is_none());
+    assert!(reg.resolve("pane:focus-next", &s.model).is_none());
 }
 
 #[test]

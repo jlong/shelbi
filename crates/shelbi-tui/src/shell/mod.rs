@@ -2388,7 +2388,28 @@ impl ShellState {
         );
         model.open_others = self.palette_inputs.open_others(project);
         model.switch_session = self.shown_worker_session();
-        CommandRegistry::new().entries(&with_launch(model, self.remote.is_some()))
+        // The split area's panes; not over Settings, where the pane keys
+        // don't reach them either.
+        model.panes = (!self.settings_open()).then(|| self.panes.layout().pane_model());
+        let mut entries = CommandRegistry::new().entries(&with_launch(model, self.remote.is_some()));
+        self.hint_pane_keys(&mut entries);
+        entries
+    }
+
+    /// Show each pane row's key (Alt+\, Alt+h ...) as its shortcut, from the
+    /// `pane` keymap in effect.
+    fn hint_pane_keys(&self, entries: &mut [shelbi_palette::Entry]) {
+        for entry in entries {
+            let Some(command) = shelbi_app::panes::PaneCommand::from_id(&entry.id) else {
+                continue;
+            };
+            let action = shelbi_state::keymap::PaneAction::from(command);
+            entry.shortcut = self
+                .keymaps
+                .pane
+                .first_chord_for(action)
+                .map(|chord| shelbi_state::keymap::format_chord(chord, self.display_style));
+        }
     }
 
     fn sidebar_view(&self) -> Option<SidebarView> {
@@ -3499,26 +3520,30 @@ impl ShellState {
         self.dirty = true;
     }
 
-    /// Carry out a pane key.
+    /// Carry out a pane key: the same command the palette's pane rows run.
     fn run_pane_action(&mut self, action: shelbi_state::keymap::PaneAction) {
-        use shelbi_app::panes::SplitDir;
-        use shelbi_state::keymap::PaneAction;
-        match action {
-            PaneAction::SplitRight => self.split_pane(SplitDir::Right),
-            PaneAction::SplitDown => self.split_pane(SplitDir::Down),
-            PaneAction::Close => match self.panes.close_focused(Instant::now()) {
+        self.run_pane_command(action.into());
+    }
+
+    /// Carry out a pane command (a pane key, or the palette's
+    /// [`Effect::Pane`]): the shared arrange, else a split or a close of
+    /// the pane host's own.
+    fn run_pane_command(&mut self, command: shelbi_app::panes::PaneCommand) {
+        use shelbi_app::panes::Arranged;
+        if !matches!(command, shelbi_app::panes::PaneCommand::Close) {
+            self.client.focus_main();
+        }
+        match self.panes.arrange(command) {
+            Arranged::Split(how) => self.split_pane(how),
+            Arranged::Close => match self.panes.close_focused(Instant::now()) {
                 panes::CloseStep::Closed { focus } => {
                     self.status = None;
                     self.pane_focus_landed(&focus);
                 }
                 panes::CloseStep::Confirm(text) | panes::CloseStep::Refused(text) => self.status = Some(text),
             },
-            other => {
-                self.client.focus_main();
-                if let Some((from, to)) = self.panes.arrange(other) {
-                    self.pane_focus_moved(&from, &to);
-                }
-            }
+            Arranged::Focused { from, to } => self.pane_focus_moved(&from, &to),
+            Arranged::InPlace => {}
         }
     }
 
@@ -5522,6 +5547,9 @@ impl ShellState {
                         .to_string(),
                 )
             }
+            // The palette's pane rows (Split Right, Focus Pane Left ...): the
+            // split area's pane host runs them, as it runs the pane keys.
+            Effect::Pane(command) => self.run_pane_command(command),
             // The registry lists Open in Terminal View only in a native
             // remote window (`CommandModel::remote_host`, the desktop's): this
             // client is already the project's terminal view, and a remote
@@ -12517,6 +12545,16 @@ mod tests {
             row.current_task = Some("t-1".into());
         }
         st.main_view = MainView::Workspace("alpha".into());
+        // A split area of two panes, a shell pane focused, so every pane row
+        // is listed (its session never starts: the pane says "Starting").
+        {
+            use shelbi_app::panes::{LaunchKind, Metrics, PaneLaunch, Rect, SplitDir};
+            let layout = st.panes.layout_mut();
+            let id = layout
+                .split(SplitDir::Right, PathBuf::from("/src/proj"), Rect::new(0u16, 0, 160, 48), &Metrics::cells())
+                .unwrap();
+            layout.load(&id, PaneLaunch { kind: LaunchKind::Shell, dir: PathBuf::from("/src/proj") }).unwrap();
+        }
         let mut model = shelbi_app::command_model::command_model_from(
             "proj",
             st.sidebar_model.as_ref().unwrap(),
@@ -12530,6 +12568,7 @@ mod tests {
             workspace: "alpha".into(),
             agent: "developer".into(),
         });
+        model.panes = Some(st.panes.layout().pane_model());
         let model = with_launch(model, true);
         let commands = CommandRegistry::new().commands(&model);
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(160, 48)).unwrap();
@@ -12604,6 +12643,25 @@ mod tests {
             "action:add-project",
             "action:connect-remote",
             "action:launch-screen",
+            "pane:split-right",
+            "pane:split-down",
+            "pane:close",
+            "pane:zoom",
+            "pane:equalize",
+            "pane:focus-left",
+            "pane:focus-right",
+            "pane:focus-up",
+            "pane:focus-down",
+            "pane:focus-next",
+            "pane:focus-previous",
+            "pane:resize-left",
+            "pane:resize-right",
+            "pane:resize-up",
+            "pane:resize-down",
+            "pane:swap-left",
+            "pane:swap-right",
+            "pane:swap-up",
+            "pane:swap-down",
             "edit:project",
             "edit:agent:developer",
             "edit:zenmode",

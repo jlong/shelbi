@@ -1150,6 +1150,7 @@ pub enum HostCall {
     SwitchProject(String),
     NewWindow,
     SwitchMachine,
+    Pane(shelbi_app::panes::PaneCommand),
     OpenNewTab,
     Detach,
     DetachOthers,
@@ -1259,6 +1260,9 @@ impl CommandHost for Vec<HostCall> {
     }
     fn switch_machine(&mut self) {
         self.push(HostCall::SwitchMachine);
+    }
+    fn pane(&mut self, command: shelbi_app::panes::PaneCommand) {
+        self.push(HostCall::Pane(command));
     }
     fn detach(&mut self) {
         self.push(HostCall::Detach);
@@ -3588,6 +3592,8 @@ impl ShelbiWindow {
         model.switch_session = self.shown_switch.worker.clone();
         // Switch Machine…, while the machine switcher shows (plan 3.4).
         model.switch_machine = self.switcher_shown;
+        // The shown tab's panes: what the pane commands are listed by.
+        model.panes = self.pane_model();
         // The other tabs: what Close All Other Projects closes.
         let projects = self.tabs.projects();
         let shown = self.shown_id();
@@ -5347,6 +5353,9 @@ impl ShelbiWindow {
                     self.open_machine_menu(true, window, cx);
                 }
             }
+            // Window ▸ Panes and the palette's pane rows: the shown tab's
+            // panes, as the pane chords run them.
+            HostCall::Pane(command) => self.run_pane_command(command, window, cx),
             // Switch Project… with no project named: the New tab's launch
             // screen lists them (the chooser already does).
             HostCall::OpenNewTab => self.new_tab(window, cx),
@@ -9044,7 +9053,7 @@ impl ShelbiWindow {
         // editor claims its own first (the doc editor's ⌘[ and ⌘]). A shell
         // tab splits too.
         if let Some(cmd) = crate::keys::pane_chord(&chord) {
-            self.run_pane_chord(cmd, window, cx);
+            self.run_pane_command(cmd, window, cx);
             cx.stop_propagation();
             return;
         }

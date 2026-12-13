@@ -1031,3 +1031,86 @@ Plan `Plans/split-panes.md` 2.4 to 2.6, 7.1 and section 11's
   `panes-cant-attach`, `shell-tab` and `shell-tab-split`.
 - No root crate changed; the root `Cargo.lock` is untouched (the desktop
   lock only records `shelbi-session` as a dev-dependency).
+
+## sp-commands: pane commands in the registry, palette, menus and parity
+
+Plan sections 3.1 and 3.3. Every pane command is a registry command now, so
+the palette lists it in both clients and the desktop's Window ▸ Panes
+submenu holds it, beside the keys `sp-tui-split` and `sp-desktop-panes`
+bound.
+
+### What landed
+
+- **`shelbi_app::panes::PaneCommand`** (`panes/command.rs`): Split Right,
+  Split Down, Close Pane, Focus (four directions), Focus Next / Previous,
+  Resize and Swap (four directions each), Zoom, Equalize: plan 3.1's 19,
+  each with its id (`pane:split-right`, `pane:focus-left` ...), its title
+  (Zoom Pane reads Unzoom Pane while zoomed), its palette line, and its
+  gating from `PaneModel` (`listed`): a split while another pane fits, Close
+  Pane while a session pane has focus, the rest with two panes or more.
+  Resize and swap wait for a query. `From` both ways with the TUI's keymap
+  `PaneAction`.
+- **Registry**: `CommandKind::Pane(PaneCommand)` and `Effect::Pane`, listed
+  from `CommandModel::panes`; `from_id` parses every `pane:` id. A remote
+  window runs them (`command_unavailable` is `None`: its panes run on its
+  machine through the relay).
+- **`Layout::arrange`** (`panes/layout.rs`): the focus, resize, swap, zoom
+  and equalize half of a command, which both clients' hosts had matched on
+  their own. It hands a split and Close Pane back as `Arranged::Split` /
+  `Arranged::Close` (the load menu and the session to end are the
+  client's), and says when focus moved (`Arranged::Focused`).
+- **TUI** (`shell/mod.rs`): `Effect::Pane` runs `run_pane_command`, the same
+  path as the pane keys (which now convert their `PaneAction` to a
+  `PaneCommand`); `PaneHost::arrange` is the shared one at 2 cells a step.
+  The palette's model carries the split area's `pane_model()` (none over
+  Settings, where the pane keys don't reach either), and each pane row shows
+  its key from the `pane` keymap (Alt+\, Alt+h ...).
+- **Desktop**: `keys::PaneChord` is gone; `PANE_CHORDS` names the shared
+  `PaneCommand`. `CommandHost::pane` and `HostCall::Pane` run
+  `run_pane_command`, which the chords run too, over the shared arrange at
+  5% a step. `ShelbiWindow::pane_model` fills the registry: the shown tab's
+  layout, one main pane for a project tab that never split, `None` for the
+  New tab, the chooser and a remote tab whose machine isn't up.
+  `sends_to_daemon` is false (a pane's session is the client's or the far
+  relay's).
+- **Window ▸ Panes** (`menus/tree.rs`, `Placement::Window`): after Minimize
+  and Zoom, a Panes submenu of fixed slots in plan 3.3's order (Split Right,
+  Split Down, Close Pane, Zoom Pane, Equalize Panes, then the focus, resize
+  and swap groups between separators), each labeled with its chord on this
+  platform; gray where the registry doesn't list it.
+- **Parity**: command walk rows and a Pane keys platform note in
+  `desktop/docs/parity.md`. No new `shelbi_app::view` field.
+
+### Decisions
+
+- **A split isn't listed at the 16-pane cap** (`can_split` false): "listed
+  only when it applies", and the Window ▸ Panes items go gray there. The
+  keys still say why when pressed.
+- **Close Pane is labeled ⌘W** in Window ▸ Panes, as File ▸ Close Window is:
+  ⌘W closes the focused pane first (`close_window`), so both labels are
+  true. The label's binding is in the menus' inert context and never fires.
+- **The desktop palette shows no pane chords**: its rows draw no key column
+  at all. The menu items carry them. The TUI's palette does draw keys, so
+  its pane rows show theirs.
+- **The TUI lists no pane command over Settings**, matching its keys, which
+  Settings holds.
+- The plan's `split_right_reaches_both_clients_pane_hosts` is in the shared
+  scenarios (a reference host over `Layout::arrange`); each client also has
+  a real-host test through its own UI:
+  `split_right_from_the_palette_reaches_the_pane_host` (TUI) and
+  `split_right_from_the_menu_and_palette_reaches_the_pane_host` (desktop).
+
+### Verified
+
+- `shelbi-app`: `command_scenarios.rs` (`split_right_reaches_both_clients_pane_hosts`,
+  `pane_commands_are_listed_only_when_they_apply`, the fixture listing all
+  19), `panes::command` unit tests (ids round-trip, every keymap action is
+  a command), `arrange_runs_every_pane_command_but_the_hosts_own`, and the
+  registry's round-trip tests with a split model.
+- TUI: `every_registry_command_runs_from_the_palette` over a two-pane split
+  (every `pane:` id walked), `split_right_from_the_palette_reaches_the_pane_host`,
+  and the existing pane key tests on the shared arrange.
+- Desktop: both smoke tests (60 commands, 19 of them pane commands, through
+  the palette and through their Window ▸ Panes items), the menu tree's
+  `window_panes_holds_every_pane_command_with_its_chord`, `commands.rs`'s
+  dispatch tables, and `split_right_from_the_menu_and_palette_reaches_the_pane_host`.

@@ -27,6 +27,7 @@ use shelbi_palette::{Decoration, DecorationColor, Entry, EntryKind};
 use crate::exec::{EditTarget, Effect, Mutation};
 use crate::launch::shell::ShellPlace;
 use crate::nav::View;
+use crate::panes::PaneCommand;
 
 /// The id prefix of Open shell in current workspace: the workspace's name
 /// follows it.
@@ -101,6 +102,11 @@ pub enum CommandKind {
     /// (`desktop-palette-open-shell`). Offered only by a client that draws
     /// shell tabs ([`CommandModel::shell_tabs`]).
     OpenShell { place: ShellPlace },
+    /// A split-pane command on the shown tab (Split Right, Close Pane,
+    /// Focus Pane Left ...; `Plans/split-panes.md` 3.1). Listed by the tab's
+    /// [`CommandModel::panes`], each by its own rule
+    /// ([`PaneCommand::listed`]).
+    Pane(PaneCommand),
     /// Detach this client (leave Shelbi running in the background).
     Detach,
     /// Detach every other client attached to this session.
@@ -289,6 +295,7 @@ impl CommandKind {
                 project: p(),
                 place: place.clone(),
             },
+            CommandKind::Pane(command) => Effect::Pane(*command),
             CommandKind::Detach => Effect::Detach,
             CommandKind::DetachOtherClients => Effect::DetachOtherClients,
             CommandKind::QuitProject => Effect::QuitProject { project: p() },
@@ -962,6 +969,24 @@ impl CommandRegistry {
             });
         }
 
+        // The split-pane commands, while the client shows a tab that can
+        // split: each listed by its own rule (a split while another pane
+        // fits, Close Pane over a session pane, the rest with two panes).
+        if let Some(panes) = &model.panes {
+            for pane in PaneCommand::all().into_iter().filter(|c| c.listed(panes)) {
+                out.push(Command {
+                    id: pane.id(),
+                    title: pane.title(panes.zoomed),
+                    kind: CommandKind::Pane(pane),
+                    entry_kind: EntryKind::Action,
+                    decoration: None,
+                    subtitle: Some(pane.subtitle(panes.zoomed)),
+                    shortcut: None,
+                    hidden_until_query: pane.hidden_until_query(),
+                });
+            }
+        }
+
         // A login shell in a tab of its own (hidden until query), only for a
         // client with shell tabs. The shell runs on this machine, so the
         // project's root and a workspace's worktree are offered only when
@@ -1206,6 +1231,9 @@ impl CommandKind {
                 place: ShellPlace::Workspace(ws.to_string()),
             });
         }
+        if let Some(pane) = PaneCommand::from_id(id) {
+            return Some(CommandKind::Pane(pane));
+        }
         if let Some(agent) = id.strip_prefix("edit:agent:") {
             return Some(CommandKind::OpenEditor {
                 target: EditTarget::Agent(agent.to_string()),
@@ -1343,7 +1371,13 @@ mod tests {
             shell_tabs: true,
             shell_workspace: Some("alpha-1".into()),
             switch_session: None,
-            panes: None,
+            // A split tab, a session pane focused: every pane command.
+            panes: Some(crate::panes::PaneModel {
+                can_split: true,
+                count: 2,
+                focused_is_session: true,
+                zoomed: false,
+            }),
             switch_machine: false,
         }
     }
@@ -1377,6 +1411,13 @@ mod tests {
             "action:open-shell",
             "action:open-shell-project",
             "action:open-shell-workspace:alpha-1",
+            "pane:split-right",
+            "pane:close",
+            "pane:focus-left",
+            "pane:resize-down",
+            "pane:swap-up",
+            "pane:zoom",
+            "pane:equalize",
             "edit:project",
             "edit:agent:developer",
             "action:detach",
