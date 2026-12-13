@@ -5,7 +5,7 @@
 //! `shelbi-client`, with no tmux and no orchestrator in the loop:
 //!
 //! - `ls` — enumerate sessions under `~/.shelbi/sessions` with name, short-id,
-//!   state (live/dead), size, task, and launch time.
+//!   state (live/dead), size, task, a split pane's kind, and launch time.
 //! - `new` — spawn a detached session running a command.
 //! - `kill` — signal a session's child process group.
 //! - `send` — deliver text (optionally with a trailing Enter) to a session's
@@ -33,7 +33,8 @@ use super::session_attach;
 /// Subcommands of `shelbi session`.
 #[derive(Debug, Subcommand)]
 pub enum SessionCmd {
-    /// List sessions: name, short-id, state, size, task, launch time.
+    /// List sessions: name, short-id, state, size, task, pane kind, launch
+    /// time.
     Ls,
     /// Spawn a detached session running a command (everything after `--`).
     New {
@@ -55,6 +56,10 @@ pub enum SessionCmd {
         /// Keep the full raw output log (off by default).
         #[arg(long = "raw-log")]
         raw_log: bool,
+        /// A variable the child gets on top of the login environment, as
+        /// `KEY=VALUE`. Repeatable.
+        #[arg(long = "env", value_parser = shelbi_session::parse_env_arg)]
+        env: Vec<(String, String)>,
         /// The child program and its arguments — everything after `--`.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         command: Vec<String>,
@@ -98,8 +103,9 @@ pub fn run(project: Option<String>, cmd: SessionCmd) -> Result<()> {
             rows,
             task,
             raw_log,
+            env,
             command,
-        } => new(name, cwd, cols, rows, task, raw_log, command),
+        } => new(NewSession { name, cwd, cols, rows, task, raw_log, env, command }),
         SessionCmd::Kill { session, signal } => kill(project.as_deref(), &session, signal),
         SessionCmd::Send {
             session,
@@ -140,12 +146,13 @@ fn ls() -> Result<()> {
     }
     sessions.sort_by(|a, b| a.meta.name.cmp(&b.meta.name).then(a.short_id.cmp(&b.short_id)));
 
-    let mut rows: Vec<[String; 6]> = vec![[
+    let mut rows: Vec<[String; 7]> = vec![[
         "NAME".into(),
         "ID".into(),
         "STATE".into(),
         "SIZE".into(),
         "TASK".into(),
+        "KIND".into(),
         "LAUNCHED".into(),
     ]];
     for s in &sessions {
@@ -166,11 +173,21 @@ fn ls() -> Result<()> {
             state,
             size,
             task,
+            pane_kind(&s.meta),
             short_time(&s.meta.launched_at),
         ]);
     }
     print!("{}", format_table(&rows));
     Ok(())
+}
+
+/// The `KIND` cell: a split pane's launch (`pane:shell`, `pane:agent:qa`),
+/// or `-` for every other session.
+fn pane_kind(meta: &shelbi_session::Meta) -> String {
+    match &meta.pane {
+        Some(pane) => format!("pane:{}", pane.kind),
+        None => "-".to_string(),
+    }
 }
 
 /// The `STATE` cell for a dead session, enriched with its exit record when one
@@ -212,8 +229,8 @@ fn short_time(rfc3339: &str) -> String {
 }
 
 /// Left-align every column to the widest cell in it, with a two-space gutter.
-fn format_table(rows: &[[String; 6]]) -> String {
-    let mut widths = [0usize; 6];
+fn format_table<const N: usize>(rows: &[[String; N]]) -> String {
+    let mut widths = [0usize; N];
     for row in rows {
         for (i, cell) in row.iter().enumerate() {
             widths[i] = widths[i].max(cell.chars().count());
@@ -237,20 +254,27 @@ fn format_table(rows: &[[String; 6]]) -> String {
 
 // --- new -------------------------------------------------------------------
 
-fn new(
+/// `shelbi session new`'s arguments.
+struct NewSession {
     name: String,
     cwd: Option<PathBuf>,
     cols: u16,
     rows: u16,
     task: Option<String>,
     raw_log: bool,
+    env: Vec<(String, String)>,
     command: Vec<String>,
-) -> Result<()> {
+}
+
+fn new(args: NewSession) -> Result<()> {
+    let NewSession { name, cwd, cols, rows, task, raw_log, env, command } = args;
     let cwd = match cwd {
         Some(c) => c,
         None => std::env::current_dir().map_err(|e| anyhow!("resolving cwd: {e}"))?,
     };
     let spec = SpawnSpec {
+        env,
+        pane: None,
         name: name.clone(),
         cwd,
         cols,
@@ -445,6 +469,7 @@ mod tests {
             dir: PathBuf::from(format!("/tmp/{short_id}")),
             sock: PathBuf::from(format!("/tmp/{short_id}/sock")),
             meta: Meta {
+                pane: None,
                 id: short_id.to_string(),
                 name: name.to_string(),
                 argv: vec!["/bin/sh".into()],
@@ -568,8 +593,8 @@ mod tests {
     #[test]
     fn table_aligns_columns_with_a_two_space_gutter() {
         let rows = vec![
-            ["NAME".into(), "ID".into(), "STATE".into(), "SIZE".into(), "TASK".into(), "LAUNCHED".into()],
-            ["demo/orch".into(), "aabb".into(), "live".into(), "80x24".into(), "-".into(), "10-04 12:00".into()],
+            ["NAME".into(), "ID".into(), "STATE".into(), "SIZE".into(), "TASK".into(), "KIND".into(), "LAUNCHED".into()],
+            ["demo/orch".into(), "aabb".into(), "live".into(), "80x24".into(), "-".into(), "-".into(), "10-04 12:00".into()],
         ];
         let out = format_table(&rows);
         let lines: Vec<&str> = out.lines().collect();
@@ -579,6 +604,17 @@ mod tests {
         assert!(lines[1].starts_with("demo/orch  aabb"), "{:?}", lines[1]);
         // The last column is not trailing-padded.
         assert!(lines[0].ends_with("LAUNCHED"));
+    }
+
+    #[test]
+    fn a_pane_session_lists_its_kind() {
+        let mut pane = session("aabbccdd", "demo/pane/k3v7q2xa", true);
+        pane.meta.pane = Some(shelbi_session::PaneMeta {
+            kind: "agent:developer".into(),
+            dir: PathBuf::from("/tmp"),
+        });
+        assert_eq!(pane_kind(&pane.meta), "pane:agent:developer");
+        assert_eq!(pane_kind(&session("11223344", "demo/orch", true).meta), "-");
     }
 
     #[test]

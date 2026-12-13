@@ -10,8 +10,8 @@ pub mod key;
 pub mod loader;
 
 pub use actions::{
-    Action, ActivityAction, DiffAction, GlobalAction, KanbanAction, PaletteAction, PopoverAction,
-    SidebarAction, MODE_NAMES,
+    Action, ActivityAction, DiffAction, GlobalAction, KanbanAction, PaletteAction, PaneAction,
+    PopoverAction, SidebarAction, MODE_NAMES,
 };
 pub use chord::{ChordParseError, KeyChord, Leader};
 pub use contexts::{context, KeymapContext, CONTEXTS};

@@ -71,4 +71,10 @@ pub enum ClientError {
     /// nothing it would choke on.
     #[error("the remote relay speaks protocol {version}, which has no services; update Shelbi there")]
     RelayServicesUnsupported { version: u16 },
+
+    /// The relay is older than relay protocol v3 and can't open split panes
+    /// (the `pane` service, or the `session` service's pane target). Its
+    /// hello said `version`; the client asked it nothing.
+    #[error("the remote relay speaks protocol {version}, which can't open panes; update Shelbi there")]
+    RelayPanesUnsupported { version: u16 },
 }

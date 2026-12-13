@@ -396,6 +396,7 @@ fn chords_for_action(km: &Keymaps, action: Action) -> Vec<KeyChord> {
         Action::Popover(a) => km.popover.by_action.get(&a).cloned().unwrap_or_default(),
         Action::Activity(a) => km.activity.by_action.get(&a).cloned().unwrap_or_default(),
         Action::Diff(a) => km.diff.by_action.get(&a).cloned().unwrap_or_default(),
+        Action::Pane(a) => km.pane.by_action.get(&a).cloned().unwrap_or_default(),
         Action::Palette(a) => km.palette.by_action.get(&a).cloned().unwrap_or_default(),
     }
 }

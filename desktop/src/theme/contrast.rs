@@ -107,7 +107,7 @@ pub fn class(role: &str) -> Option<Class> {
         "link" | "accent" | "icon_cyan" | "icon_green" | "icon_yellow" | "icon_purple" | "icon_red" | "progress"
         | "focus_ring" | "success_focus_ring" | "danger_focus_ring" | "select_label" | "primary_label"
         | "success_label" | "success" | "warning" | "info" | "error" | "theme_green" | "theme_cyan"
-        | "theme_red" | "green" | "yellow" | "blue" | "magenta" | "cyan" | "red" => Hue,
+        | "theme_red" | "green" | "yellow" | "blue" | "magenta" | "cyan" | "red" | "pane_bell" => Hue,
         "toolbar" | "background" | "background_hover" | "background_active" | "surface_depth_20" | "select_fill"
         | "select_fill_hover" | "select_fill_active" | "selection" | "search" | "button_keycap_edge"
         | "text_on_color" | "focus_glow" | "success_focus_glow" | "danger_focus_glow" | "check_fill"
@@ -115,7 +115,8 @@ pub fn class(role: &str) -> Option<Class> {
         | "red_tint" | "primary_fill" | "primary_fill_hover" | "primary_fill_active" | "success_fill"
         | "success_fill_hover" | "success_fill_active" | "danger_fill" | "danger_fill_hover"
         | "danger_fill_active" | "zen" | "notice" | "row_selected" | "text_selection" | "search_match"
-        | "search_current" | "shadow" | "shadow_ring" | "palette_shadow" | "pane_shadow" | "scrim" => Kept,
+        | "search_current" | "shadow" | "shadow_ring" | "palette_shadow" | "pane_shadow" | "scrim"
+        | "pane_inactive_scrim" => Kept,
         _ => return None,
     })
 }

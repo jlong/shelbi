@@ -221,28 +221,42 @@ pub struct KnownCli {
     pub program: &'static str,
     /// The command line saved for it and run in the pane.
     pub command: &'static str,
+    /// Whether it opens a directory given as its argument (`nvim .` shows
+    /// the folder): a split pane's Editor passes it `.`. The rest (nano,
+    /// micro) start empty in the directory instead.
+    pub opens_directory: bool,
 }
 
 /// The command-line editors Shelbi lists when installed, in the order shown.
 pub const EDITOR_CLIS: &[KnownCli] = &[
-    KnownCli { name: "Neovim", program: "nvim", command: "nvim" },
-    KnownCli { name: "Vim", program: "vim", command: "vim" },
-    KnownCli { name: "Vi", program: "vi", command: "vi" },
+    KnownCli { name: "Neovim", program: "nvim", command: "nvim", opens_directory: true },
+    KnownCli { name: "Vim", program: "vim", command: "vim", opens_directory: true },
+    KnownCli { name: "Vi", program: "vi", command: "vi", opens_directory: true },
     // `-nw` keeps an Emacs built with a GUI in the terminal pane.
-    KnownCli { name: "Emacs", program: "emacs", command: "emacs -nw" },
-    KnownCli { name: "Helix", program: "hx", command: "hx" },
-    KnownCli { name: "Nano", program: "nano", command: "nano" },
-    KnownCli { name: "Micro", program: "micro", command: "micro" },
-    KnownCli { name: "Kakoune", program: "kak", command: "kak" },
+    KnownCli { name: "Emacs", program: "emacs", command: "emacs -nw", opens_directory: true },
+    KnownCli { name: "Helix", program: "hx", command: "hx", opens_directory: true },
+    KnownCli { name: "Nano", program: "nano", command: "nano", opens_directory: false },
+    KnownCli { name: "Micro", program: "micro", command: "micro", opens_directory: false },
+    // Kakoune has no file browser: `kak .` is an error, so it starts empty.
+    KnownCli { name: "Kakoune", program: "kak", command: "kak", opens_directory: false },
 ];
+
+/// Whether the editor `command` opens a directory given as its argument
+/// ([`KnownCli::opens_directory`]): a known editor's flag, by its program's
+/// basename (`/opt/bin/nvim -u x` is Neovim). An editor Shelbi doesn't know
+/// gets no argument, so it can't be handed something it would refuse.
+pub fn editor_opens_directory(command: &str) -> bool {
+    let base = program_basename(command);
+    EDITOR_CLIS.iter().any(|t| t.program == base && t.opens_directory)
+}
 
 /// The command-line diff tools Shelbi lists when installed, in the order
 /// shown. "Git's configured difftool" is no setting at all (`diff_tool:`
 /// unset), so it isn't an entry here.
 pub const DIFF_CLIS: &[KnownCli] = &[
-    KnownCli { name: "Neovim", program: "nvim", command: "nvim -d" },
-    KnownCli { name: "Vim", program: "vimdiff", command: "vimdiff" },
-    KnownCli { name: "Difftastic", program: "difft", command: "difft" },
+    KnownCli { name: "Neovim", program: "nvim", command: "nvim -d", opens_directory: false },
+    KnownCli { name: "Vim", program: "vimdiff", command: "vimdiff", opens_directory: false },
+    KnownCli { name: "Difftastic", program: "difft", command: "difft", opens_directory: false },
 ];
 
 /// How an app diffs: its command-line helper and how git drives it.
@@ -1018,6 +1032,21 @@ mod diff_setting_tests {
         // External tools launch as they did.
         assert!(matches!(diff_launch(Some(&"difft".into()), &[]), Ok(DiffLaunch::Pager { .. })));
         assert!(matches!(diff_launch(Some(&"nvim -d".into()), &[]), Ok(DiffLaunch::Difftool { .. })));
+    }
+}
+
+#[cfg(test)]
+mod opens_directory_tests {
+    use super::*;
+
+    #[test]
+    fn editors_that_browse_a_folder_get_a_dot() {
+        for command in ["nvim", "vim", "vi", "emacs -nw", "hx", "/opt/homebrew/bin/nvim -u NONE"] {
+            assert!(editor_opens_directory(command), "{command}");
+        }
+        for command in ["nano", "micro", "kak", "code --wait", "my-editor", ""] {
+            assert!(!editor_opens_directory(command), "{command}");
+        }
     }
 }
 

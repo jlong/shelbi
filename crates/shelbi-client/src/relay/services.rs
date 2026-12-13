@@ -35,6 +35,13 @@
 //!   when either hop does. A failed open answers [`RelayFrame::OpenError`]
 //!   with a [`SessionOpenError`] ([`SessionOpenError::to_wire`]).
 //!
+//! - **`pane`** (relay protocol v3): split panes of a project on this
+//!   machine. Request/response, framed as `query`'s are, answered by a
+//!   [`PaneHandler`] the far CLI injects on the stream's worker thread: it
+//!   ensures a pane's session (resolving its launch with this machine's
+//!   config and spawning it here), probes one, or reads the load menu. The
+//!   payloads are opaque here (`shelbi_app::panes::remote`).
+//!
 //! None of them starts the far daemon: `control` and `changes` connect to its
 //! sockets and fail the open with [`RelayFrame::OpenError`] when it is not
 //! running.
@@ -68,6 +75,11 @@ pub type QueryHandler = Arc<dyn Fn(&[u8], &mut dyn FnMut(Vec<u8>)) + Send + Sync
 /// session's frames.
 pub type SessionOpener =
     Arc<dyn Fn(&str, &SessionTarget) -> Result<Box<dyn Transport>, SessionOpenError> + Send + Sync>;
+
+/// Answers one [`RelayService::Pane`] request payload for `project` (the
+/// stream's), as a [`QueryHandler`] answers a `query`. Runs on the stream's
+/// worker thread on the far machine; may spawn a session there.
+pub type PaneHandler = Arc<dyn Fn(&str, &[u8], &mut dyn FnMut(Vec<u8>)) + Send + Sync>;
 
 /// The largest file the `put` service takes.
 pub const MAX_PUT_LEN: usize = 64 * 1024 * 1024;
@@ -195,7 +207,7 @@ pub(crate) enum Link {
     /// The far `hub.sock` subscription. Held only to shut it down; the
     /// client's bytes are dropped.
     Changes(UnixStream),
-    /// The query worker's inbox.
+    /// The query (or pane) worker's inbox.
     Query(Sender<Vec<u8>>),
     /// The `put` worker's inbox.
     Put(Sender<Vec<u8>>),
@@ -297,6 +309,7 @@ pub(crate) fn open(
             open_session(stream, project, target, services, out, links);
             return;
         }
+        RelayService::Pane { project } => open_pane(stream, project, services, out, links),
         RelayService::Unknown => Err("unknown relay service".to_string()),
     };
     match opened {
@@ -515,6 +528,32 @@ fn open_query(
         .query
         .clone()
         .ok_or_else(|| "the query service isn't available on this relay".to_string())?;
+    serve_requests(stream, handler, out, links);
+    Ok(None)
+}
+
+/// Open a `pane` stream: its requests are answered for `project` by the
+/// injected [`PaneHandler`], as `query`'s are.
+fn open_pane(
+    stream: u32,
+    project: String,
+    services: &RelayServices,
+    out: &SharedOut,
+    links: &Links,
+) -> Result<Option<UnixStream>, String> {
+    let handler = services
+        .pane
+        .clone()
+        .ok_or_else(|| "the pane service isn't available on this relay".to_string())?;
+    let answer: QueryHandler = Arc::new(move |payload, reply| handler(&project, payload, reply));
+    serve_requests(stream, answer, out, links);
+    Ok(None)
+}
+
+/// Register `stream` as a request/response stream answered by `handler` on
+/// a worker thread of its own: each framed request in, its framed replies
+/// out, in order.
+fn serve_requests(stream: u32, handler: QueryHandler, out: &SharedOut, links: &Links) {
     let (inbox, requests) = channel::<Vec<u8>>();
     let out = out.clone();
     let worker_links = links.clone();
@@ -567,7 +606,6 @@ fn open_query(
         }
     });
     links.lock().unwrap().insert(stream, Link::Query(inbox));
-    Ok(None)
 }
 
 #[cfg(test)]

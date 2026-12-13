@@ -784,6 +784,43 @@ fn tab_and_brackets_nest_items_and_step_through_cells(cx: &mut TestAppContext) {
     }
 }
 
+/// The doc editor keeps ⌘[ and ⌘] and its ⌘ arrows, which the split panes'
+/// chords share (`sp-desktop-panes`); the pane chords on arrows (⌥⌘ to
+/// focus a pane, ⌃⌘ to resize one, ⇧⌥⌘ to swap) go on to the window and
+/// leave the caret where it was.
+#[gpui::test]
+fn the_doc_editor_keeps_its_bracket_chords(cx: &mut TestAppContext) {
+    let mut t = T::open(cx, FakeHub::sample());
+    t.fresh("- a\n- b\n");
+    t.caret_at(true);
+    t.chord("super-]");
+    assert_eq!(t.text(), "- a\n  - b\n", "⌘] nests the item");
+    t.chord("super-[");
+    assert_eq!(t.text(), "- a\n- b\n", "⌘[ brings it back");
+    // ⌘← is still the line's start (Home on Linux, where ⌘← is spelled
+    // Ctrl+Shift+←, a word move).
+    t.fresh("one two\n");
+    t.caret_at(true);
+    if crate::keys::MAC {
+        t.chord("super-left");
+    } else {
+        t.keys("home");
+    }
+    t.type_keys("x");
+    assert_eq!(t.text(), "xone two\n");
+    let mut window_chords = vec!["alt-super-left", "alt-super-up", "shift-alt-super-left"];
+    if crate::keys::MAC {
+        window_chords.push("ctrl-super-left");
+    }
+    for chord in window_chords {
+        t.fresh("one two\n");
+        t.caret_at(true);
+        t.chord(chord);
+        t.type_keys("x");
+        assert_eq!(t.text(), "one twox\n", "{chord} leaves the caret alone");
+    }
+}
+
 /// Return in a list makes the next item, in a task list the next task, and
 /// on an empty item ends the list; Backspace at a list's first item lifts
 /// it out.

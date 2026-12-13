@@ -460,6 +460,16 @@ impl DocEditor {
         if self.model.is_composing() || !self.focus.is_focused(window) {
             return;
         }
+        // The pane chords on arrows (focus, resize and swap a pane) are the
+        // window's: Linux's Ctrl+Alt arrows would otherwise move by word.
+        if matches!(ev.keystroke.key.as_str(), "left" | "right" | "up" | "down")
+            && crate::keys::chord_from_keystroke(&ev.keystroke)
+                .as_ref()
+                .and_then(crate::keys::pane_chord)
+                .is_some()
+        {
+            return;
+        }
         let k = &crate::keys::normalized(&ev.keystroke);
         let m = &k.modifiers;
         let (cmd, alt, ctrl, shift) = editing_mods(&k.key, m);
@@ -522,37 +532,40 @@ impl DocEditor {
                 self.edit(cx, |e| e.delete(alt));
                 true
             }
-            "left" if cmd => {
+            // ⌘ arrows (⇧ to select) by their exact modifiers: ⌥⌘ and ⌃⌘
+            // arrows are the window's (focus and resize a pane), so they go
+            // on to it.
+            "left" if cmd && !alt && !ctrl => {
                 let to = self.line_edge(false);
                 self.moved(cx, |e| e.move_to(to, shift));
                 true
             }
-            "right" if cmd => {
+            "right" if cmd && !alt && !ctrl => {
                 let to = self.line_edge(true);
                 self.moved(cx, |e| e.move_to(to, shift));
                 true
             }
-            "left" => {
+            "left" if !cmd => {
                 self.moved(cx, |e| e.move_left(alt, shift));
                 true
             }
-            "right" => {
+            "right" if !cmd => {
                 self.moved(cx, |e| e.move_right(alt, shift));
                 true
             }
-            "up" if cmd => {
+            "up" if cmd && !alt && !ctrl => {
                 self.moved(cx, |e| e.move_to_edge(false, shift));
                 true
             }
-            "down" if cmd => {
+            "down" if cmd && !alt && !ctrl => {
                 self.moved(cx, |e| e.move_to_edge(true, shift));
                 true
             }
-            "up" => {
+            "up" if !cmd => {
                 self.vertical(-1, shift, cx);
                 true
             }
-            "down" => {
+            "down" if !cmd => {
                 self.vertical(1, shift, cx);
                 true
             }

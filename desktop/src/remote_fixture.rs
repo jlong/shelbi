@@ -18,6 +18,14 @@
 //! `~/.shelbi`, the real hub or a network; both "sides" share the temp home,
 //! as one process.
 //!
+//! Split panes (`sp-desktop-restore`): the relay serves the `pane` service
+//! with a fake far side ([`FarPanes`]): its load menu is canned, and an
+//! ensure runs a real session host in-process (`cat`, under the shared
+//! home's sessions), which the desktop attaches to through the relay's
+//! `session` service as it would a far one. [`FarHost::older`] is a far
+//! Shelbi from before panes (no `pane` service). The sessions it started
+//! end with the fixture.
+//!
 //! More than one far host (the machine registry's tests): [`FarHost::another`]
 //! is a second host with its own relay, far daemon and hub, sharing the first
 //! one's temp home and connector. Each host's link opens a fresh in-process
@@ -86,6 +94,106 @@ pub struct FarHost {
     reachable: Arc<AtomicBool>,
     /// The channel the link has now (its liveness), for [`Self::drop_link`].
     current: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    /// The near end of the channel the link has now, for [`Self::cut_link`].
+    socket: Arc<Mutex<Option<UnixStream>>>,
+    /// The far panes (`None`: an older far Shelbi, with no `pane` service).
+    pub panes: Option<Arc<FarPanes>>,
+}
+
+/// The fake far side of the relay's `pane` service. See the module docs.
+#[derive(Default)]
+pub struct FarPanes {
+    /// Each session an ensure started: its name and socket.
+    pub started: Mutex<Vec<(String, PathBuf)>>,
+}
+
+impl FarPanes {
+    /// The relay's handler over these panes.
+    fn handler(self: &Arc<Self>) -> shelbi_client::PaneHandler {
+        use shelbi_app::panes::remote::{FarProbe, PaneReply, PaneRequest};
+        use shelbi_app::session::{pane_session_name, probe_pane, PaneProbe};
+        let me = self.clone();
+        Arc::new(move |project: &str, payload: &[u8], reply: &mut dyn FnMut(Vec<u8>)| {
+            let root = shelbi_state::sessions_dir().expect("the fixture's home");
+            let answer = match serde_json::from_slice::<PaneRequest>(payload) {
+                Ok(PaneRequest::Menu) => PaneReply::Menu { menu: far_menu() },
+                Ok(PaneRequest::Probe { id }) => PaneReply::Probed {
+                    probe: FarProbe::from(probe_pane(&root, &pane_session_name(project, &id))),
+                },
+                Ok(PaneRequest::Ensure { id, cols, rows, .. }) => {
+                    let name = pane_session_name(project, &id);
+                    if matches!(probe_pane(&root, &name), PaneProbe::Live(_)) {
+                        PaneReply::Ensured { name, spawned: false }
+                    } else {
+                        let sock = run_session(&root, &name, cols, rows);
+                        me.started.lock().unwrap().push((name.clone(), sock));
+                        PaneReply::Ensured { name, spawned: true }
+                    }
+                }
+                Ok(PaneRequest::Unknown) | Err(_) => PaneReply::Failed { message: "unknown".into() },
+            };
+            reply(serde_json::to_vec(&answer).unwrap());
+        })
+    }
+
+    /// The names of the sessions started, in order.
+    pub fn names(&self) -> Vec<String> {
+        self.started.lock().unwrap().iter().map(|(n, _)| n.clone()).collect()
+    }
+
+    /// End every session started (the fixture is done with them).
+    fn end_all(&self) {
+        for (_, sock) in self.started.lock().unwrap().drain(..) {
+            if let Ok((conn, _)) = shelbi_client::Connection::open(&sock, None, shelbi_proto::capability::ALL) {
+                let _ = conn.kill(None);
+            }
+        }
+    }
+}
+
+/// The far load menu: a shell, an editor, nothing else.
+fn far_menu() -> shelbi_app::panes::facts::MenuFacts {
+    use shelbi_app::panes::facts::{EditorFact, MenuFacts};
+    MenuFacts {
+        has_project: true,
+        shell: Some("bash".into()),
+        editor: EditorFact {
+            detail: "Vim".into(),
+            available: shelbi_app::panes::launch::Availability::Ready,
+        },
+        runners: Vec::new(),
+        agents: Vec::new(),
+    }
+}
+
+/// A session host for `name` in this process, running `cat`, under `root`:
+/// its socket, once it's bound.
+fn run_session(root: &Path, name: &str, cols: u16, rows: u16) -> PathBuf {
+    use shelbi_session::layout::SessionPaths;
+    let id = shelbi_session::layout::derive_id_now(name);
+    let paths = SessionPaths::new(root, &id);
+    let args = shelbi_session::RunArgs {
+        env: Vec::new(),
+        pane: None,
+        id,
+        name: name.to_string(),
+        cwd: std::env::temp_dir(),
+        cols: cols.max(1),
+        rows: rows.max(1),
+        task: None,
+        raw_output_log: false,
+        child_argv: vec!["/bin/cat".into()],
+        manage_daemon: false,
+    };
+    std::thread::spawn(move || shelbi_session::run(args));
+    let sock = paths.sock();
+    for _ in 0..3000 {
+        if sock.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    sock
 }
 
 /// An open issue on the far board.
@@ -126,6 +234,16 @@ impl FarHost {
 
     /// [`Self::new`] for `host` and its project `project`.
     pub fn on(tag: &str, host: &str, project: &str) -> FarHost {
+        FarHost::on_with(tag, host, project, true)
+    }
+
+    /// [`Self::new`] on a far Shelbi from before panes: its relay has no
+    /// `pane` service.
+    pub fn older(tag: &str) -> FarHost {
+        FarHost::on_with(tag, HOST, PROJECT, false)
+    }
+
+    fn on_with(tag: &str, host: &str, project: &str, panes: bool) -> FarHost {
         // The real hub's sockets stay out of it.
         for var in ["SHELBI_HUB_SOCK", "SHELBI_CONTROL_SOCK", "SHELBI_HUB_ADDR"] {
             std::env::remove_var(var);
@@ -144,7 +262,8 @@ impl FarHost {
         )
         .unwrap();
         let remote = Arc::new(FakeRemote::new().with_host(host, USER, &[(project, "~/Workspaces/far")]));
-        FarHost::serve(Rc::new(home), tag, host, project, remote)
+        let panes = panes.then(Arc::default);
+        FarHost::serve(Rc::new(home), tag, host, project, remote, panes)
     }
 
     /// A second far host, `host` with its project `project`: its own relay,
@@ -155,10 +274,17 @@ impl FarHost {
             self._home.add_project(project);
         }
         self.remote.add_host(host, USER, &[(project, "~/Workspaces/far")]);
-        FarHost::serve(self._home.clone(), tag, host, project, self.remote.clone())
+        FarHost::serve(self._home.clone(), tag, host, project, self.remote.clone(), Some(Arc::default()))
     }
 
-    fn serve(home: Rc<Home>, tag: &str, host: &str, project: &str, remote: Arc<FakeRemote>) -> FarHost {
+    fn serve(
+        home: Rc<Home>,
+        tag: &str,
+        host: &str,
+        project: &str,
+        remote: Arc<FakeRemote>,
+        panes: Option<Arc<FarPanes>>,
+    ) -> FarHost {
         // Short: sockets live here (macOS caps socket paths).
         let dir = std::env::temp_dir().join(format!("rwf-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -182,9 +308,12 @@ impl FarHost {
         // Every (re)open is a fresh in-process relay, while the host answers.
         let reachable = Arc::new(AtomicBool::new(true));
         let current: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::default();
+        let socket: Arc<Mutex<Option<UnixStream>>> = Arc::default();
         let link = Arc::new(
             HostLink::new(host, {
                 let (dir, reachable, current) = (dir.clone(), reachable.clone(), current.clone());
+                let socket = socket.clone();
+                let pane = panes.as_ref().map(|p| p.handler());
                 move |host: &str| -> Result<Arc<dyn RelayLink>, RemoteError> {
                     if !reachable.load(Ordering::SeqCst) {
                         return Err(RemoteError::Unreachable {
@@ -194,10 +323,9 @@ impl FarHost {
                     }
                     let alive = Arc::new(AtomicBool::new(true));
                     *current.lock().unwrap() = Some(alive.clone());
-                    Ok(Arc::new(Droppable {
-                        inner: relay(&dir, host),
-                        alive,
-                    }))
+                    let (inner, near) = relay(&dir, host, pane.clone());
+                    *socket.lock().unwrap() = Some(near);
+                    Ok(Arc::new(Droppable { inner, alive }))
                 }
             })
             .with_pause(std::time::Duration::ZERO),
@@ -216,6 +344,8 @@ impl FarHost {
             remote,
             reachable,
             current,
+            socket,
+            panes,
         }
     }
 
@@ -225,6 +355,15 @@ impl FarHost {
         self.reachable.store(false, Ordering::SeqCst);
         if let Some(alive) = self.current.lock().unwrap().as_ref() {
             alive.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// [`Self::drop_link`], and the channel itself breaks: every stream open
+    /// on it (an attached session's) ends, as a dropped connection's do.
+    pub fn cut_link(&self) {
+        self.drop_link();
+        if let Some(near) = self.socket.lock().unwrap().take() {
+            let _ = near.shutdown(std::net::Shutdown::Both);
         }
     }
 
@@ -258,12 +397,15 @@ impl FarHost {
 
 impl Drop for FarHost {
     fn drop(&mut self) {
+        if let Some(panes) = &self.panes {
+            panes.end_all();
+        }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
 
 /// A relay serving the far side: the query handler, and the far sockets.
-fn relay(dir: &Path, host: &str) -> ChannelLink {
+fn relay(dir: &Path, host: &str, pane: Option<shelbi_client::PaneHandler>) -> (ChannelLink, UnixStream) {
     let (near, far) = UnixStream::pair().unwrap();
     let far_read = far.try_clone().unwrap();
     let services = RelayServices {
@@ -273,13 +415,16 @@ fn relay(dir: &Path, host: &str) -> ChannelLink {
         put_dir: Some(dir.join("drops")),
         // The far side's real opener, as `shelbi relay` injects it.
         session: Some(shelbi_orchestrator::session_connect::relay_opener()),
+        // The fake far panes (none: an older far Shelbi).
+        pane,
     };
     let root = dir.join("sessions");
     std::thread::spawn(move || {
         let _ = shelbi_client::serve_relay_with(Box::new(far_read), Box::new(far), &root, services);
     });
     let near_read = near.try_clone().unwrap();
-    ChannelLink::new(host, RelayChannel::new(Box::new(near_read), Box::new(near)).unwrap())
+    let kept = near.try_clone().unwrap();
+    (ChannelLink::new(host, RelayChannel::new(Box::new(near_read), Box::new(near)).unwrap()), kept)
 }
 
 /// A relay channel the fixture can take off the network ([`FarHost::drop_link`]).

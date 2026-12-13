@@ -428,6 +428,69 @@ fn button_sheet_id(i: usize, j: usize) -> String {
     format!("sheet-button-{i}-{j}")
 }
 
+/// A window that draws only the overlay layer over the canvas: the
+/// palette's menus (`palette-menu-*`), which only a pane host opens and the
+/// shell has none yet.
+struct MenuSheet(Option<crate::views::overlay::ActiveOverlay>);
+
+impl crate::views::overlay::OverlayHost for MenuSheet {
+    fn overlay_mut(&mut self) -> Option<&mut crate::views::overlay::ActiveOverlay> {
+        self.0.as_mut()
+    }
+    fn overlay_event(&mut self, _: crate::views::overlay::OverlayEvent, _: &mut gpui::Window, _: &mut gpui::Context<Self>) {}
+}
+
+impl gpui::Render for MenuSheet {
+    fn render(&mut self, window: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+        use gpui::{div, ParentElement, Styled};
+        let theme = *cx.global::<crate::theme::Theme>();
+        let keymaps = shelbi_state::keymap::validate_keymaps_yaml("", None).0;
+        let size = window.viewport_size();
+        let layer = self
+            .0
+            .as_ref()
+            .map(|o| crate::views::overlay::render_layer(o, size, None, &keymaps, &theme, window, cx));
+        div().relative().size_full().bg(theme.canvas).font_family("Geist").children(layer)
+    }
+}
+
+/// The load menu as a split on this machine would show it: zsh, Neovim,
+/// Claude Code and Codex installed, Grok and Antigravity not; the shipped
+/// agents, `adversarial` on Grok.
+fn sample_load_menu() -> shelbi_app::overlay::palette_menu::Menu {
+    use shelbi_app::panes::facts::{AgentFact, EditorFact, MenuFacts, RunnerFact};
+    use shelbi_app::panes::launch::Availability;
+    use shelbi_app::panes::menu::load_menu;
+    use shelbi_app::panes::RunnerKey;
+    use shelbi_core::RunnerKind;
+    let missing = |p: &str| Availability::Missing { program: p.into() };
+    let cli = |kind, name: &str, available| RunnerFact { key: RunnerKey::Cli(kind), name: name.into(), available };
+    let agent = |name: &str, runner: &str, available| AgentFact { name: name.into(), runner: runner.into(), available };
+    let facts = MenuFacts {
+        has_project: true,
+        shell: Some("zsh".into()),
+        editor: EditorFact { detail: "Neovim".into(), available: Availability::Ready },
+        runners: vec![
+            cli(RunnerKind::Claude, "Claude Code", Availability::Ready),
+            cli(RunnerKind::Codex, "Codex", Availability::Ready),
+            cli(RunnerKind::OpenCode, "OpenCode", Availability::Ready),
+            cli(RunnerKind::Grok, "Grok", missing("grok")),
+            cli(RunnerKind::Antigravity, "Antigravity", missing("agy")),
+            cli(RunnerKind::Pi, "Pi", Availability::Ready),
+            RunnerFact { key: RunnerKey::Generic("aider".into()), name: "aider".into(), available: Availability::Ready },
+        ],
+        agents: vec![
+            agent("adversarial", "Grok", missing("grok")),
+            agent("developer", "Claude Code", Availability::Ready),
+            agent("qa", "Codex", Availability::Ready),
+            agent("review", "Claude Code", Availability::Ready),
+            agent("security", "Claude Code", Availability::Ready),
+        ],
+    };
+    let home = std::path::Path::new("/Users/me");
+    load_menu(&facts, std::path::Path::new("/Users/me/src/shelbi"), Some(home))
+}
+
 /// One component sheet, by name.
 struct Sheet(&'static str);
 
@@ -1511,6 +1574,14 @@ impl SessionConnector for Sessions {
         let screen = over
             .or_else(|| self.screens.iter().find(|(n, _)| *n == name).map(|(_, s)| s.clone()))
             .unwrap_or_else(|| Arc::new(|_, _| String::new()));
+        Ok(attach(name, screen))
+    }
+}
+
+/// A fake session attached: `screen` drawn at its size, redrawn at each
+/// size the pane asks for.
+fn attach(name: String, screen: Screen) -> Connected {
+    {
         let size = Size::new(120, 40);
         let (tx, rx) = unbounded();
         tx.unbounded_send(SessionEvent::Resync {
@@ -1518,7 +1589,7 @@ impl SessionConnector for Sessions {
             replay: redraw(&screen, size.cols, size.rows),
         })
         .unwrap();
-        Ok(Connected {
+        Connected {
             link: Box::new(ScreenIo {
                 tx,
                 screen,
@@ -1528,8 +1599,83 @@ impl SessionConnector for Sessions {
             size,
             name,
             cwd: None,
+        }
+    }
+}
+
+/// The split panes' facts and sessions: each pane a shell at its prompt
+/// after a test run (`sp-desktop-panes`).
+struct VisualPanes;
+
+impl crate::panes::PaneEnv for VisualPanes {
+    fn facts(&self, _project: &str) -> Result<crate::panes::PaneFacts, String> {
+        use shelbi_app::panes::facts::{EditorFact, MenuFacts};
+        Ok(crate::panes::PaneFacts {
+            menu: MenuFacts {
+                has_project: true,
+                shell: Some("zsh".into()),
+                editor: EditorFact {
+                    detail: "Neovim".into(),
+                    available: shelbi_app::panes::launch::Availability::Ready,
+                },
+                runners: Vec::new(),
+                agents: Vec::new(),
+            },
+            home: "/Users/john".into(),
+            checkout: Some("/Users/john/Workspaces/shelbi".into()),
         })
     }
+
+    fn workspace_dir(&self, _project: &str, ws: &str) -> Option<PathBuf> {
+        Some(worktree(ws).into())
+    }
+
+    fn link(
+        &self,
+        project: &str,
+        id: &shelbi_app::panes::PaneId,
+        _launch: &shelbi_app::panes::PaneLaunch,
+        _size: shelbi_app::session::GridSize,
+        _spawn: bool,
+    ) -> crate::panes::PaneLink {
+        crate::panes::PaneLink {
+            connector: Arc::new(ShellPane(app_session::pane_session_name(project, id))),
+            end: Arc::new(|| {}),
+            end_in_background: false,
+        }
+    }
+
+    fn probe(
+        &self,
+        _project: &str,
+        _id: &shelbi_app::panes::PaneId,
+    ) -> Result<crate::panes::store::Found, String> {
+        Err("the visual check restores no panes".into())
+    }
+
+    fn layout_path(&self, _key: &shelbi_app::source::ProjectKey) -> Option<PathBuf> {
+        None
+    }
+}
+
+struct ShellPane(String);
+
+impl SessionConnector for ShellPane {
+    fn connect(&self, _project: &str, _target: &SessionRef, _retry: RetryPolicy) -> Result<Connected, ConnectFailure> {
+        Ok(attach(self.0.clone(), Arc::new(shell_pane_screen)))
+    }
+}
+
+/// A shell pane: a test run finished, back at the prompt.
+fn shell_pane_screen(_cols: u16, _rows: u16) -> String {
+    lines(&[
+        format!("{} cargo test -p shelbi-app panes", paint(GREEN, "~/Workspaces/shelbi ❯")),
+        paint(DIM, "    Finished `test` profile in 4.21s"),
+        "running 48 tests".into(),
+        format!("test result: {}. 48 passed; 0 failed", paint(GREEN, "ok")),
+        String::new(),
+        paint(GREEN, "~/Workspaces/shelbi ❯"),
+    ])
 }
 
 impl Relauncher for Sessions {
@@ -1929,6 +2075,7 @@ pub fn run(out: PathBuf, theme: &'static str, native: bool) -> ! {
         crate::visual_theme::install_theme(cx);
         crate::assets::load_fonts(cx);
         crate::elements::terminal::TerminalSettings::init(cx);
+        cx.set_global(crate::panes::TestPanes(Arc::new(VisualPanes)));
         let entry = |name: &str, label: &str| crate::projects::ProjectEntry {
             name: name.into(),
             label: label.into(),
@@ -2157,6 +2304,187 @@ impl Run {
         }
     }
 
+    /// Split panes (`sp-desktop-panes`; no Figma frame draws them yet, so
+    /// checked by eye against the plan's wireframes, 9.1):
+    ///
+    /// - `panes-one`: the chat in a tab that split and closed back to one
+    ///   pane, which must be `panes-unsplit`'s pixels exactly (checked; the
+    ///   chat in a tab that never split, as `orchestrator` draws it);
+    /// - `panes-load-menu`: just split, the load menu over the new pane;
+    /// - `panes-choosing`: the menu gone, the pane's placeholder;
+    /// - `panes-two`: a shell beside the chat, focused (the chat clear, as
+    ///   the main pane always is);
+    /// - `panes-three`: a second shell below it, focused, the first under
+    ///   the inactive scrim;
+    /// - `panes-zoomed`: that shell zoomed, its chip at its top right.
+    ///
+    /// `SHELBI_VISUAL_ONLY=panes` renders just these.
+    fn split_panes(&mut self, orch: &View) {
+        use shelbi_app::panes::PaneCommand;
+        use shelbi_app::panes::LaunchKind;
+        // Each step settles, then reports the panes' terminals' new sizes
+        // (debounced, and gpui timers don't fire offscreen) and settles
+        // again, so each frame shows its terminals at their own size.
+        let settle = |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
+            run.settle(handle);
+            handle
+                .update(&mut run.cx, |w, _, cx| w.offscreen_flush_pane_resizes(cx))
+                .unwrap();
+            run.settle(handle);
+        };
+        let chord = move |run: &mut Self, handle: WindowHandle<ShelbiWindow>, cmd: PaneCommand| {
+            handle
+                .update(&mut run.cx, |w, window, cx| w.run_pane_command(cmd, window, cx))
+                .unwrap();
+            settle(run, handle);
+        };
+        let load = move |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
+            handle
+                .update(&mut run.cx, |w, window, cx| w.load_pane(LaunchKind::Shell, window, cx))
+                .unwrap();
+            settle(run, handle);
+        };
+
+        // One pane: unchanged, pixel for pixel. `panes-unsplit` is the chat
+        // as `orchestrator` draws it, rendered here so this scene checks
+        // itself when run alone.
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.settle(handle);
+        self.save(handle, "panes-unsplit");
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.settle(handle);
+        chord(self, handle, PaneCommand::SplitRight);
+        load(self, handle);
+        chord(self, handle, PaneCommand::Close);
+        self.save(handle, "panes-one");
+        let same = |run: &Self| -> std::io::Result<bool> {
+            let read = |screen: &str| std::fs::read(run.out.join(format!("{screen}-{}.png", run.theme)));
+            Ok(read("panes-one")? == read("panes-unsplit")?)
+        };
+        let ok = matches!(same(self), Ok(true));
+        self.expect("panes: a tab back to one pane draws as one that never split", ok);
+
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.settle(handle);
+        chord(self, handle, PaneCommand::SplitRight);
+        self.capture(handle, "panes-load-menu");
+        handle
+            .update(&mut self.cx, |w, window, cx| w.offscreen_close_overlay(window, cx))
+            .unwrap();
+        self.capture(handle, "panes-choosing");
+        handle
+            .update(&mut self.cx, |w, window, cx| {
+                let tab = w.offscreen_shown_id();
+                let id = w.shown_panes().map(|s| s.layout().focused().clone()).unwrap();
+                w.pane_open_menu(&tab, &id, window, cx);
+            })
+            .unwrap();
+        load(self, handle);
+        self.capture(handle, "panes-two");
+        chord(self, handle, PaneCommand::SplitDown);
+        load(self, handle);
+        self.capture(handle, "panes-three");
+        let (count, on_shell) = handle
+            .update(&mut self.cx, |w, _, _| {
+                let set = w.shown_panes().unwrap();
+                (set.layout().len(), set.layout().focused_content().is_session())
+            })
+            .unwrap();
+        self.expect("panes: three panes, a shell focused", count == 3 && on_shell);
+        chord(self, handle, PaneCommand::Zoom);
+        self.save(handle, "panes-zoomed");
+        self.restored_panes(orch);
+    }
+
+    /// Bringing panes back (`sp-desktop-restore`; no Figma frame draws them
+    /// yet, so checked by eye against the plan's wireframes, 9.1): a tab of
+    /// the chat and two shells, as a restore can leave it.
+    ///
+    /// - `panes-reattaching`: the second shell still being looked for;
+    /// - `panes-restore-quit`: both shells ended by Quit Project, their
+    ///   cards under the Relaunch All band;
+    /// - `panes-cant-attach`: one shell's session wouldn't take the attach
+    ///   (Try Again, Relaunch, Close Pane), the other ended with status 1;
+    /// - `shell-tab`: a shell tab, its one pane at the main area's insets;
+    /// - `shell-tab-split`: that tab split, a second shell beside it.
+    fn restored_panes(&mut self, orch: &View) {
+        use shelbi_app::panes::PaneCommand;
+        use crate::panes::set::Ended;
+        use shelbi_app::panes::LaunchKind;
+        let settle = |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
+            run.settle(handle);
+            handle
+                .update(&mut run.cx, |w, _, cx| w.offscreen_flush_pane_resizes(cx))
+                .unwrap();
+            run.settle(handle);
+        };
+        let split = move |run: &mut Self, handle: WindowHandle<ShelbiWindow>, cmd: PaneCommand| {
+            handle
+                .update(&mut run.cx, |w, window, cx| w.run_pane_command(cmd, window, cx))
+                .unwrap();
+            settle(run, handle);
+            handle
+                .update(&mut run.cx, |w, window, cx| w.load_pane(LaunchKind::Shell, window, cx))
+                .unwrap();
+            settle(run, handle);
+        };
+        let three = |run: &mut Self| {
+            let handle = run.open();
+            run.click(handle, orch.clone());
+            run.settle(handle);
+            split(run, handle, PaneCommand::SplitRight);
+            split(run, handle, PaneCommand::SplitDown);
+            handle
+        };
+        let quit = || Ended {
+            how: "ended when the project was quit".into(),
+            lines: vec!["~/Workspaces/shelbi ❯ cargo watch -x test".into(), "[Running 'cargo test']".into()],
+            by_quit: true,
+            cant_attach: false,
+        };
+
+        let handle = three(self);
+        handle
+            .update(&mut self.cx, |w, _, cx| w.offscreen_restored_panes(Vec::new(), 1, cx))
+            .unwrap();
+        self.capture(handle, "panes-reattaching");
+
+        let handle = three(self);
+        handle
+            .update(&mut self.cx, |w, _, cx| w.offscreen_restored_panes(vec![Some(quit()), Some(quit())], 0, cx))
+            .unwrap();
+        self.capture(handle, "panes-restore-quit");
+
+        let handle = three(self);
+        let cards = vec![
+            Some(Ended {
+                how: "exited with status 1".into(),
+                lines: vec!["error[E0433]: failed to resolve".into(), "error: could not compile `shelbi-app`".into()],
+                by_quit: false,
+                cant_attach: false,
+            }),
+            Some(Ended::cant_attach("its socket refused the connection")),
+        ];
+        handle
+            .update(&mut self.cx, |w, _, cx| w.offscreen_restored_panes(cards, 0, cx))
+            .unwrap();
+        self.capture(handle, "panes-cant-attach");
+
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.settle(handle);
+        handle
+            .update(&mut self.cx, |w, window, cx| w.open_shell(window, cx))
+            .unwrap();
+        settle(self, handle);
+        self.capture(handle, "shell-tab");
+        split(self, handle, PaneCommand::SplitRight);
+        self.capture(handle, "shell-tab-split");
+    }
+
     /// The palette's search (no Figma frame draws it; checked by eye): `zen`
     /// typed under each filter, Tab stepping along the filter row, as
     /// `palette-search-<filter>`. `SHELBI_VISUAL_ONLY=palette-search` renders
@@ -2182,6 +2510,51 @@ impl Run {
             let keys = std::iter::once("z e n").chain(std::iter::repeat_n("tab", tabs)).collect::<Vec<_>>().join(" ");
             self.cx.simulate_keystrokes(handle.into(), &keys);
             self.save(handle, screen);
+        }
+    }
+
+    /// The palette's load menu (`sp-palette-menus`; no Figma frame draws it
+    /// yet, checked by eye against the plan's 9.1 wireframes), over the
+    /// canvas, after the keys of each state: `palette-menu` (as it opens),
+    /// `palette-menu-runner`, `palette-menu-agent`, `palette-menu-notice` (a
+    /// dimmed row picked) and `palette-menu-filter`.
+    /// `SHELBI_VISUAL_ONLY=palette-menu` renders just these.
+    fn palette_menu(&mut self) {
+        use crate::views::overlay::ActiveOverlay;
+        for (keys, screen) in [
+            ("", "palette-menu"),
+            ("down down right", "palette-menu-runner"),
+            ("down down down right", "palette-menu-agent"),
+            ("down down right down down down enter", "palette-menu-notice"),
+            ("down down right c o", "palette-menu-filter"),
+        ] {
+            let handle = self
+                .cx
+                .open_offscreen_window(size(px(WIDTH as f32), px(self.height as f32)), |_, cx| {
+                    cx.new(|_| {
+                        MenuSheet(Some(ActiveOverlay::Palette {
+                            palette: shelbi_app::overlay::palette::Palette::for_menu(sample_load_menu()),
+                            scroll: gpui::ScrollHandle::new(),
+                        }))
+                    })
+                })
+                .expect("open the offscreen window");
+            self.settle_sheet(handle.into());
+            for key in keys.split_whitespace() {
+                let chord = shelbi_state::keymap::KeyChord::parse(key).expect("a chord");
+                let keymaps = shelbi_state::keymap::validate_keymaps_yaml("", None).0;
+                handle
+                    .update(&mut self.cx, |sheet, _, cx| {
+                        if let Some(o) = sheet.0.as_mut() {
+                            o.handle_key(chord, &keymaps);
+                        }
+                        cx.notify();
+                    })
+                    .unwrap();
+            }
+            self.settle_sheet(handle.into());
+            self.write_sized(handle.into(), screen, WIDTH);
+            let _ = self.cx.update_window(handle.into(), |_, window, _| window.remove_window());
         }
     }
 
@@ -5818,6 +6191,11 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "palette-menu") {
+            self.palette_menu();
+            return;
+        }
+
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "palette-search") {
             self.palette_search();
             return;
@@ -5856,6 +6234,11 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "panes") {
+            self.split_panes(&orch);
+            return;
+        }
+
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "orchestrator-switch") {
             self.orchestrator_switch_running(&orch);
             return;
@@ -5873,6 +6256,7 @@ impl Run {
         self.settle(handle);
         self.save(handle, "orchestrator");
         self.terminal_states(&orch);
+        self.split_panes(&orch);
         self.orchestrator_onboarding(&orch);
 
         self.issues();

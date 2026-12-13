@@ -558,6 +558,11 @@ fn handle_frame(frame: AnyFrame, shared: &Arc<Shared>, ch: &Arc<ClientChannel>) 
                 ch.enqueue_priority(&bytes);
             }
         }
+        AnyFrame::Ext(ExtFrame::Cwd(_)) => {
+            if let Ok(bytes) = ExtFrame::CwdData(shared.cwd_data()).encode() {
+                ch.enqueue_priority(&bytes);
+            }
+        }
         AnyFrame::Ext(ExtFrame::Paste(p)) => {
             shared.on_input(ch.id);
             shared.paste(&p.text);

@@ -191,6 +191,8 @@ fn spawn_editor(name: &str, cwd: &Path, argv: Vec<String>) -> Result<(), String>
     let (cols, rows) = crate::session_process_backend::SessionProcessBackend::default_size();
     crate::session_process_backend::SessionProcessBackend
         .spawn_session(shelbi_session::SpawnSpec {
+            env: Vec::new(),
+            pane: None,
             name: name.to_string(),
             cwd: cwd.to_path_buf(),
             cols,

@@ -43,6 +43,8 @@ fn detached_session_outlives_its_launcher_and_keeps_serving() {
     let cwd = tempfile::tempdir().unwrap();
 
     let spec = SpawnSpec {
+        env: Vec::new(),
+        pane: None,
         name: "demo/ws/survive".into(),
         cwd: cwd.path().to_path_buf(),
         cols: 80,

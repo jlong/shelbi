@@ -79,6 +79,8 @@ pub enum OverlayEvent {
     CloseOthersConfirmed(Vec<String>),
     /// Switch orchestrator provider landed: close the dialog and say this.
     OrchestratorSwitched(String),
+    /// The load menu's pick, for the pane it was opened for.
+    LoadPane(shelbi_app::panes::LaunchKind),
 }
 
 /// The overlay currently drawn over the main area, with its runtime state.
@@ -317,12 +319,7 @@ impl ActiveOverlay {
             ActiveOverlay::Palette(p) => {
                 let action = crate::keymap::chord_from_event(ev)
                     .and_then(|c| keymaps.palette.dispatch(c));
-                match p.handle_key(ev, action) {
-                    overlay::palette::PaletteStep::Continue => OverlayEvent::Stay,
-                    overlay::palette::PaletteStep::Close => OverlayEvent::Close,
-                    overlay::palette::PaletteStep::FocusSidebar => OverlayEvent::FocusSidebar,
-                    overlay::palette::PaletteStep::Activate(e) => OverlayEvent::RunEntry(e),
-                }
+                palette_event(p.handle_key(ev, action))
             }
             ActiveOverlay::ReviewConfirm { task_id, dialog } => {
                 match dialog.handle_key(ev.code) {
@@ -425,12 +422,7 @@ impl ActiveOverlay {
         match self {
             // Clicks run results (or close it from outside the panel), the
             // pointer hovers them, the wheel scrolls them.
-            ActiveOverlay::Palette(p) => match p.handle_mouse(rect, m) {
-                overlay::palette::PaletteStep::Continue => OverlayEvent::Stay,
-                overlay::palette::PaletteStep::Close => OverlayEvent::Close,
-                overlay::palette::PaletteStep::FocusSidebar => OverlayEvent::FocusSidebar,
-                overlay::palette::PaletteStep::Activate(e) => OverlayEvent::RunEntry(e),
-            },
+            ActiveOverlay::Palette(p) => palette_event(p.handle_mouse(rect, m)),
             ActiveOverlay::ReviewConfirm { task_id, dialog } => {
                 if m.kind == MouseEventKind::Down(MouseButton::Left) {
                     match dialog.handle_click(rect, m.column, m.row) {
@@ -700,6 +692,19 @@ fn feedback_event(step: overlay::feedback::Step) -> OverlayEvent {
     }
 }
 
+
+/// What a palette step asks of the shell.
+fn palette_event(step: overlay::palette::PaletteStep) -> OverlayEvent {
+    use overlay::palette::{MenuAction, PaletteStep};
+    match step {
+        PaletteStep::Continue => OverlayEvent::Stay,
+        PaletteStep::Close => OverlayEvent::Close,
+        PaletteStep::FocusSidebar => OverlayEvent::FocusSidebar,
+        PaletteStep::Activate(e) => OverlayEvent::RunEntry(e),
+        // The load menu a split opened: the pane host loads the pick.
+        PaletteStep::Pick(MenuAction::LoadPane(kind)) => OverlayEvent::LoadPane(kind),
+    }
+}
 fn confirm_event(task_id: &str, outcome: overlay::review_confirm::Outcome) -> OverlayEvent {
     match outcome {
         overlay::review_confirm::Outcome::Load(slot) => OverlayEvent::ReviewConfirmed {

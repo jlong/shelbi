@@ -14,6 +14,7 @@
 
 
 use shelbi_app::launch::shell::ShellPlace;
+use shelbi_app::panes::PaneCommand;
 use shelbi_app::{CommandKind, EditTarget, Mutation, View};
 
 /// What dispatch needs from its caller. The window implements it; tests
@@ -34,6 +35,10 @@ pub trait CommandHost {
     /// Open the machine switcher's menu, the keyboard on the window's
     /// machine.
     fn switch_machine(&mut self);
+    /// Run a split-pane command in the shown tab, as its chord does (the
+    /// tab's `PaneSet`: a split and its load menu, Close Pane, the shared
+    /// arrange).
+    fn pane(&mut self, command: PaneCommand);
     /// Show the project switcher.
     fn open_project_switcher(&mut self);
     /// Leave: close the app, leaving every session and agent running.
@@ -171,6 +176,10 @@ pub fn dispatch_command(kind: &CommandKind, host: &mut impl CommandHost) {
         // View ▸ Switch Machine… (⇧⌘M): the switcher's menu at the tab
         // bar's left (`CommandModel::switch_machine`, while it shows).
         CommandKind::SwitchMachine => host.switch_machine(),
+        // Window ▸ Panes and the palette's pane rows (Split Right, Close
+        // Pane, Focus Pane Left ...): the shown tab's pane host, as the
+        // pane chords reach it.
+        CommandKind::Pane(command) => host.pane(*command),
         CommandKind::Detach => host.detach(),
         CommandKind::DetachOtherClients => host.detach_other_clients(),
         CommandKind::QuitProject => host.quit_project(),
@@ -253,6 +262,10 @@ pub fn sends_to_daemon(kind: &CommandKind) -> bool {
         CommandKind::NewWindow => false,
         // Opens a menu; a pick connects over SSH, not to this daemon.
         CommandKind::SwitchMachine => false,
+        // The window's own panes: a new pane's session is spawned by this
+        // client (or on a remote tab's machine by its relay), never by the
+        // daemon.
+        CommandKind::Pane(_) => false,
         // A dialog whose searches and connection go over SSH, not to this
         // daemon.
         CommandKind::ConnectRemote => false,
@@ -346,6 +359,9 @@ mod tests {
         }
         fn switch_machine(&mut self) {
             self.0.push("switch-machine".into());
+        }
+        fn pane(&mut self, command: PaneCommand) {
+            self.0.push(command.id());
         }
         fn detach(&mut self) {
             self.0.push("detach".into());
@@ -502,6 +518,12 @@ mod tests {
             ),
             (CommandKind::NewWindow, "new-window"),
             (CommandKind::SwitchMachine, "switch-machine"),
+            (CommandKind::Pane(PaneCommand::SplitRight), "pane:split-right"),
+            (CommandKind::Pane(PaneCommand::Close), "pane:close"),
+            (
+                CommandKind::Pane(PaneCommand::Swap(shelbi_app::panes::Direction::Up)),
+                "pane:swap-up",
+            ),
             (CommandKind::Detach, "detach"),
             (CommandKind::DetachOtherClients, "detach-others"),
             (CommandKind::QuitProject, "quit-project"),
@@ -642,6 +664,9 @@ mod tests {
                 "open-shell:Workspace(\"alpha\")",
                 "new-window",
                 "switch-machine",
+                "pane:split-right",
+                "pane:close",
+                "pane:swap-up",
                 "detach",
                 "editor:edit:project",
                 "editor:edit:agent:dev",

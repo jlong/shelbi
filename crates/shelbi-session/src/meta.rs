@@ -37,6 +37,23 @@ pub struct Meta {
     /// discovery but cannot signal (`rt-re-entering-a-review-fails-to-attach`).
     #[serde(default)]
     pub pid: u32,
+    /// What a split pane's session launched, and where (`<project>/pane/<id>`
+    /// sessions only): enough for a relaunch and for `shelbi session ls` to
+    /// name it. Absent for every other session, and in an older build's
+    /// `meta.json`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<PaneMeta>,
+}
+
+/// What a pane session launched ([`Meta::pane`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaneMeta {
+    /// The launch kind as a token: `shell`, `editor`, `runner:<runner>` or
+    /// `agent:<agent>` (the client's load-menu choice).
+    pub kind: String,
+    /// The directory the pane was opened in (before any fallback for a
+    /// directory that no longer exists).
+    pub dir: PathBuf,
 }
 
 impl Meta {
@@ -96,6 +113,10 @@ mod tests {
             launched_at: "2026-10-03T12:00:00Z".into(),
             protocol_version: shelbi_proto::PROTOCOL_VERSION,
             pid: 4242,
+            pane: Some(PaneMeta {
+                kind: "agent:developer".into(),
+                dir: PathBuf::from("/tmp/wt/alpha"),
+            }),
         };
         let json = meta.to_json().unwrap();
         assert_eq!(Meta::from_json(&json).unwrap(), meta);
@@ -115,6 +136,7 @@ mod tests {
         }"#;
         let meta = Meta::from_json(json).unwrap();
         assert_eq!(meta.pid, 0);
+        assert_eq!(meta.pane, None, "an older build's meta has no pane");
     }
 
     #[test]
@@ -128,9 +150,11 @@ mod tests {
             launched_at: "2026-10-03T12:00:00Z".into(),
             protocol_version: 1,
             pid: 0,
+            pane: None,
         };
         let json = meta.to_json().unwrap();
         assert!(!json.contains("task"), "task should be elided when None");
+        assert!(!json.contains("pane"), "pane should be elided when None");
         assert_eq!(Meta::from_json(&json).unwrap(), meta);
     }
 

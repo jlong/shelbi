@@ -1,4 +1,5 @@
-//! Best-effort lookup of another process's command, for forensics.
+//! Best-effort lookups of other processes: a command, for forensics, and a
+//! working directory, for the session's live `cwd` answer.
 //!
 //! A session host records who signalled it in `exit.json` (see
 //! [`crate::session`]). The kernel hands the handler only a pid; this resolves
@@ -54,6 +55,77 @@ fn lookup(_pid: i32) -> Option<String> {
     None
 }
 
+/// The foreground process group of the terminal behind `fd` (a PTY master):
+/// `tcgetpgrp`. `None` when the call fails (no controlling session yet, or the
+/// PTY closed).
+pub fn foreground_pgrp(fd: std::os::unix::io::RawFd) -> Option<i32> {
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `tcgetpgrp` only reads the terminal's state; an invalid or
+    // non-terminal fd makes it return -1, which is handled.
+    let pgrp = unsafe { libc::tcgetpgrp(fd) };
+    (pgrp > 0).then_some(pgrp)
+}
+
+/// The current working directory of process `pid`: `/proc/<pid>/cwd` on
+/// Linux, `proc_pidinfo(PROC_PIDVNODEPATHINFO)` on macOS. `None` when the
+/// process is gone, unreadable, or the platform has no lookup.
+pub fn process_cwd(pid: i32) -> Option<std::path::PathBuf> {
+    if pid <= 0 {
+        return None;
+    }
+    let dir = cwd_lookup(pid)?;
+    dir.is_absolute().then_some(dir)
+}
+
+#[cfg(target_os = "linux")]
+fn cwd_lookup(pid: i32) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn cwd_lookup(pid: i32) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    // SAFETY: `proc_pidinfo` writes at most `size` bytes into the zeroed buffer
+    // we own and returns how many it wrote; anything short of a whole struct is
+    // treated as failure before the buffer is read.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    if n != size {
+        return None;
+    }
+    // SAFETY: fully written above (and zeroed before that).
+    let info = unsafe { info.assume_init() };
+    // `vip_path` is a NUL-terminated MAXPATHLEN buffer, declared by libc as
+    // nested arrays; read it as one flat run of bytes.
+    let raw = &info.pvi_cdir.vip_path;
+    // SAFETY: `[[c_char; 32]; 32]` is 1024 contiguous `c_char`s.
+    let bytes: &[u8] = unsafe {
+        std::slice::from_raw_parts(raw.as_ptr().cast::<u8>(), std::mem::size_of_val(raw))
+    };
+    let len = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+    if len == 0 {
+        return None;
+    }
+    Some(std::ffi::OsStr::from_bytes(&bytes[..len]).into())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn cwd_lookup(_pid: i32) -> Option<std::path::PathBuf> {
+    None
+}
+
 /// Cut `s` to at most `max` bytes on a char boundary, marking the cut.
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
@@ -80,6 +152,26 @@ mod tests {
     fn unknown_and_sentinel_pids_resolve_to_none() {
         assert_eq!(process_command(0), None);
         assert_eq!(process_command(-1), None);
+    }
+
+    #[test]
+    fn resolves_our_own_cwd() {
+        let ours = std::env::current_dir().unwrap();
+        let found = process_cwd(std::process::id() as i32).expect("own cwd");
+        assert_eq!(
+            found.canonicalize().unwrap(),
+            ours.canonicalize().unwrap()
+        );
+        assert_eq!(process_cwd(0), None);
+        assert_eq!(process_cwd(-1), None);
+    }
+
+    #[test]
+    fn a_descriptor_that_is_not_a_terminal_has_no_foreground_group() {
+        let file = tempfile::tempfile().unwrap();
+        use std::os::unix::io::AsRawFd;
+        assert_eq!(foreground_pgrp(file.as_raw_fd()), None);
+        assert_eq!(foreground_pgrp(-1), None);
     }
 
     #[test]

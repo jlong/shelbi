@@ -120,6 +120,10 @@ pub struct SessionManager {
     /// restarted. Reset when a different target is shown; re-armed when the
     /// user re-opens a given-up pane.
     restart: RestartController,
+    /// Whether an exit restarts the session. A split pane's session is the
+    /// user's own: its exit closes the pane or leaves its ended card, and
+    /// nothing restarts it by itself.
+    supervise: bool,
 }
 
 /// What the main area should draw right now.
@@ -149,7 +153,16 @@ impl SessionManager {
             last_size: None,
             relauncher: Arc::new(NoopRelauncher),
             restart: RestartController::default(),
+            supervise: true,
         }
+    }
+
+    /// Never restart this manager's session when it exits (a split pane's):
+    /// the slot stays [`MainState::Live`] with the exit recorded, and a
+    /// failed connect stays [`MainState::Failed`].
+    pub fn without_supervision(mut self) -> Self {
+        self.supervise = false;
+        self
     }
 
     /// Install the relauncher that brings this manager's panes back
@@ -244,6 +257,9 @@ impl SessionManager {
     /// the restart backoff without sleeping.
     fn poll_at(&mut self, now: Instant) -> bool {
         let mut changed = self.poll_connect();
+        if !self.supervise {
+            return changed;
+        }
         changed |= self.drive_supervision(now);
         changed
     }
@@ -318,7 +334,8 @@ impl SessionManager {
         let label = match target {
             SessionRef::Review { slot, role } => format!("{slot}/{role}"),
             SessionRef::WorkspaceContent { workspace, role } => format!("{workspace}/{role}"),
-            SessionRef::Orchestrator | SessionRef::Workspace(_) => return,
+            // A split pane's session is the user's own: nothing restarts it.
+            SessionRef::Orchestrator | SessionRef::Workspace(_) | SessionRef::Pane(_) => return,
         };
         let _ = shelbi_state::append_supervision_event(&self.project, Some(&label), action, reason);
     }
@@ -443,12 +460,28 @@ impl SessionManager {
     /// `true` if the screen changed (so the caller redraws), and rings the
     /// terminal bell if the session asked for one.
     pub fn pump_output(&mut self, ring_bell: &mut bool) -> bool {
+        self.pump_output_at_most(ring_bell, usize::MAX, None)
+    }
+
+    /// [`pump_output`](Self::pump_output), applying at most `budget` events
+    /// and stopping at `until` (after at least one): the rest wait for the
+    /// next tick, so many busy split panes share the frame instead of one
+    /// starving the others (catalog row 32).
+    pub fn pump_output_at_most(&mut self, ring_bell: &mut bool, budget: usize, until: Option<Instant>) -> bool {
         let Slot::Live(live) = &mut self.slot else {
             return false;
         };
         let mut changed = false;
-        while let Some(ev) = live.events.try_recv() {
+        let mut left = budget;
+        while left > 0 {
+            let Some(ev) = live.events.try_recv() else {
+                break;
+            };
             changed |= live.pane.apply_event(ev);
+            left -= 1;
+            if until.is_some_and(|t| Instant::now() >= t) {
+                break;
+            }
         }
         if live.pane.bell {
             *ring_bell = true;
@@ -507,6 +540,24 @@ impl SessionManager {
     pub fn live_pane_mut(&mut self) -> Option<&mut TerminalPane> {
         match &mut self.slot {
             Slot::Live(live) => Some(&mut live.pane),
+            _ => None,
+        }
+    }
+
+    /// The live pane, read-only.
+    pub fn live_pane(&self) -> Option<&TerminalPane> {
+        match &self.slot {
+            Slot::Live(live) => Some(&live.pane),
+            _ => None,
+        }
+    }
+
+    /// The directory the live session's program is in now: its reported
+    /// cwd, else its spawn directory. `None` with no live session, or one
+    /// that answers neither. Blocking: one request on the session's socket.
+    pub fn live_dir(&self) -> Option<std::path::PathBuf> {
+        match &self.slot {
+            Slot::Live(live) if live.pane.exited.is_none() => live.conn.dir(),
             _ => None,
         }
     }
@@ -857,6 +908,8 @@ pub(crate) mod tests {
         let id = shelbi_session::layout::derive_id_now(name);
         let paths = SessionPaths::new(&home.join("sessions"), &id);
         let args = RunArgs {
+            env: Vec::new(),
+            pane: None,
             id,
             name: name.to_string(),
             cwd: std::env::temp_dir(),
@@ -1247,6 +1300,7 @@ pub(crate) mod tests {
         let zdir = home.path().join("sessions").join(&zid);
         std::fs::create_dir_all(&zdir).unwrap();
         let zmeta = shelbi_session::Meta {
+            pane: None,
             id: zid.clone(),
             name: "ztest/ws/review".into(),
             argv: vec!["cat".into()],
@@ -1362,6 +1416,8 @@ pub(crate) mod tests {
         let id = shelbi_session::layout::derive_id_now(name);
         let paths = SessionPaths::new(&home.join("sessions"), &id);
         let args = RunArgs {
+            env: Vec::new(),
+            pane: None,
             id,
             name: name.to_string(),
             cwd: std::env::temp_dir(),

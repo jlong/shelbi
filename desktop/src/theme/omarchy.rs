@@ -209,6 +209,11 @@ pub fn derive(c: &ThemeColors) -> Palette {
         palette_shadow: builtin.palette_shadow,
         pane_shadow: r.edge,
         scrim: r.scrim,
+        // Split panes: the built-in scrim (a 6% wash of the canvas's
+        // opposite) reads over any theme's canvas; the bell is the
+        // theme's yellow.
+        pane_inactive_scrim: builtin.pane_inactive_scrim,
+        pane_bell: r.yellow,
     }
 }
 
