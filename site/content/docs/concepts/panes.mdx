@@ -1,0 +1,206 @@
+---
+title: Split panes
+order: 13.7
+summary: "Split a tab into panes in the desktop app and the TUI, the way tmux, iTerm and Ghostty split a window. Each new pane runs a shell, your editor, a coding CLI or one of the project's agents, and every pane comes back attached after Shelbi quits and reopens."
+---
+
+A tab can be split into panes, in both the desktop app and the TUI. **Split
+Right** puts a new pane beside the focused one and **Split Down** puts it
+below. Splits nest, so you can build any arrangement of rows and columns, up
+to 16 panes in a tab.
+
+A project tab keeps its own view (the orchestrator chat, the board, a
+workspace, a review, the docs or Settings) in one pane, the **main pane**.
+Navigation works there exactly as it does in a tab that isn't split. Every
+other pane runs its own session on the [daemon](/docs/cli/daemon), so it
+keeps running while Shelbi is closed and reattaches when it opens again. In
+the desktop app a shell tab is a tab of panes too, with no main pane.
+
+## Splitting and the load menu
+
+After a split, the command palette opens on the new pane's **load menu**,
+titled with the directory the pane will start in:
+
+```
+New pane · ~/src/api
+  Shell            zsh
+  Editor           Neovim
+  Runner           ›
+  Agent            ›
+```
+
+| Choice | What runs |
+| --- | --- |
+| **Shell** | Your login shell. |
+| **Editor** | Your [`editor`](/docs/configuration/global#editor-and-diff-tool) setting, then `$EDITOR`, then `vim`. The row names it, and says "(default)" when nothing is set. An editor that is an app opens in its own window, so the pane runs `$EDITOR` or `vim` instead, and the row names both. |
+| **Runner ›** | A coding CLI (Claude Code, Codex, OpenCode and the rest, plus any generic runner the project configures), run interactively with none of Shelbi's task flags. |
+| **Agent ›** | One of the project's [agents](/docs/concepts/agents), on its configured runner, with its instructions. |
+
+Whatever you pick starts in the focused pane's current directory: where its
+shell is now, not where it started. When the focused pane is the main pane,
+the new pane starts in the workspace's worktree (a workspace view, or the slot
+a review is loaded on), else the project's checkout. If that directory no
+longer exists, the pane starts in its nearest existing parent and its first
+line says so.
+
+In the menu, ↑ and ↓ move, Return picks, → or Tab opens a submenu, and ← or
+Backspace goes back. Typing filters the current level. **Esc** at the top
+level opens a Shell, so a split is as quick as in tmux; in a submenu it goes
+back one level. A runner whose program isn't installed is dimmed, and so is an
+agent whose runner is missing. Picking one says why, and the menu stays open.
+
+If the menu closes some other way (a tab switch, say), the pane waits with
+"Open a shell, editor, runner or agent". Click it or press Return to open the
+menu again.
+
+## Keys
+
+Every pane command is also in the command palette and, in the desktop app,
+under **Window ▸ Panes**.
+
+| Command | Desktop, macOS | Desktop, Linux | TUI |
+| --- | --- | --- | --- |
+| Split Right | `⌘\` | `Ctrl+Shift+\` | `Alt+\` |
+| Split Down | `⇧⌘\` | `Ctrl+Shift+Alt+\` | `Alt+-` |
+| Close Pane | `⌘W` | `Ctrl+Shift+W` | `Alt+w` |
+| Focus Pane Left, Down, Up, Right | `⌥⌘` arrows | `Ctrl+Alt+` arrows | `Alt+h`, `Alt+j`, `Alt+k`, `Alt+l` |
+| Focus Next Pane, Previous Pane | `⌘]`, `⌘[` | `Ctrl+Shift+]`, `Ctrl+Shift+[` | `Alt+o`, `Alt+Shift+O` |
+| Resize Pane | `⌃⌘` arrows | `Ctrl+Shift+Alt+` arrows | `Alt+Shift+` arrows |
+| Swap Pane | `⇧⌥⌘` arrows | `Alt+Shift+` arrows | `Alt+Shift+H`, `J`, `K`, `L` |
+| Zoom Pane, Unzoom Pane | `⇧⌘↵` | `Ctrl+Alt+Enter` | `Alt+m` |
+| Equalize Panes | `⌃⌘=` | `Ctrl+Alt+=` | `Alt+=` |
+
+A few notes on these:
+
+- **`⌘W` closes the innermost thing first.** In a split tab with a session
+  pane focused, it closes that pane. With the main pane focused it keeps its
+  usual meaning.
+- **The doc editor keeps `⌘[` and `⌘]`** (outdent and indent) while it has
+  the keyboard.
+- **In the TUI, focus uses `Alt+h/j/k/l`, not `Alt+` arrows**, because a Mac
+  terminal sends Option+← and Option+→ as `Alt+` arrows, and most shells move
+  by word on them.
+- **The TUI's pane keys reach Shelbi before the program in the pane**, so
+  readline's and emacs's `M-\`, `M--`, `M-=`, `M-o`, `M-w` and `M-m` no longer
+  reach a TUI pane. Rebind any of them in Settings ▸ Keybindings, under
+  **Panes**, or in [`keys.yaml`](/docs/configuration/global#keysyaml) under
+  the `pane` mode:
+
+```yaml
+# ~/.shelbi/keys.yaml
+defaults:
+  pane:
+    focus_left: alt-left
+    zoom: alt-f
+```
+
+`shelbi config list-actions` lists every pane action's name. The desktop
+app's pane chords are fixed for now, like its other app chords.
+
+## The mouse
+
+- Click a pane to focus it. In the desktop app the click focuses the pane and
+  stops there, so focusing a pane running vim doesn't move its cursor. The
+  wheel scrolls whichever pane is under the pointer.
+- Drag a divider to resize the panes on either side of it. Double-click a
+  divider to give that split's panes equal shares. In the desktop app the
+  terminals take their new size once, when you let go.
+- A text selection stays inside its pane.
+
+Unfocused panes are dimmed slightly in the desktop app; in the TUI, the
+focused pane's edges are drawn in the accent color. A pane that rings the bell
+while unfocused flashes its edge.
+
+## Zoom and small windows
+
+**Zoom Pane** fills the tab with the focused pane and hides the others. In the
+desktop app a chip at the pane's top right says "Zoomed · 3 panes"; click it,
+or zoom again, to put the layout back. The TUI marks a zoomed tab with `[Z 3]`
+on its bottom row.
+
+A pane can't be split below a minimum size. Splitting further is refused with
+the reason, and the layout stays as it was. If the window shrinks below what
+the layout needs, the tab shows only the focused pane, with a band saying the
+window is too small, and the layout returns as soon as there is room.
+
+## When a pane's program ends
+
+| What ended | What the pane does |
+| --- | --- |
+| A shell or editor exits cleanly (`exit`, `:q`) | The pane closes and focus goes to the pane you used before it. |
+| A program fails, is killed, or exits within 2 seconds of starting | The pane keeps an **ended card**: what ran, how it ended, its last lines, and **Relaunch** and **Close Pane**. |
+| A runner or agent exits, however it ends | The pane keeps its card, so you can see how the conversation ended. |
+
+Close Pane asks first when the pane runs an editor, a runner or an agent, or a
+shell that is running a full-screen program. Press the close key again within
+3 seconds to close it. A shell at its prompt closes at once. The main pane
+can't be closed: zoom another pane to hide it.
+
+## Quitting and reopening
+
+Each project keeps its layout in `panes.json` in its state directory, with a
+section for the desktop app and one for the TUI, so the two clients each keep
+their own arrangement. The layout is saved shortly after every change and
+when Shelbi quits.
+
+- **Quit Shelbi and reopen** (⌘Q in the desktop app, or leaving the TUI):
+  every pane's session kept running, so the layout, sizes, focus and zoom come
+  back, and each pane reattaches with its recent output replayed. In the
+  desktop app, shell tabs come back too.
+- **A pane's session is gone** when you reopen: a shell that exited cleanly
+  while you were away closes; any other pane shows its ended card. Nothing
+  relaunches on its own.
+- **Quit Project** ends the project's pane sessions, sending each a hangup
+  (SIGHUP) as closing a terminal window does. Reopening shows each pane's card,
+  "ended when the project was quit", and a **Relaunch All** band when there are
+  two or more.
+- **A pane that can't be reattached** keeps trying for a few seconds, then
+  says so, with **Try Again**, **Relaunch** and **Close Pane**. Shelbi never
+  starts a second session for a pane while the first still holds its name.
+- **A pane that ended while its tab was hidden** closes or shows its card when
+  the tab shows again, by the same rules.
+- If `panes.json` can't be read, the project opens with one pane, and the bad
+  file is kept beside it as `panes.json.bad`.
+
+Restarting the daemon doesn't disturb the panes: they stay attached.
+
+## Remote tabs
+
+A tab on another machine (see [remote sessions](/docs/concepts/remote-sessions))
+splits the same way. Its panes run on that machine, the load menu lists that
+machine's agents and installed runners, and each pane starts in that
+machine's directory. When the connection drops, the panes say they are
+reconnecting and reattach when it returns; nothing is relaunched. If the other
+machine runs an older Shelbi that can't open panes, the split is refused and
+says so.
+
+A pane is always on its tab's machine. To work on a third machine from a pane,
+run `ssh` in a shell pane.
+
+## The TUI inside tmux
+
+Shelbi never uses a prefix key, so it can't clash with tmux's. tmux's **root
+table** can still take keys before Shelbi sees them: many configs bind
+`M-h`, `M-l` or `M-\` there with no prefix. When the TUI starts inside tmux it
+checks `tmux list-keys -T root` once, and if your tmux takes any pane keys it
+says which, once:
+
+```
+⚠ Your tmux takes Alt+H and Alt+L. Rebind Shelbi's pane keys in Settings ▸ Keybindings, or use the palette
+```
+
+The palette always works, whatever tmux takes. `Alt` keys through tmux also
+need a low `escape-time` (tmux 3.5's default of 10ms is fine).
+
+## Screen readers
+
+In the desktop app, VoiceOver reads each pane in a split
+tab by what it runs, where, and its state: "Shell, ~/src/api, focused",
+"developer agent, ~/src/api, ended", "Project view, zoomed".
+
+## See also
+
+- [Workspaces](/docs/concepts/workspaces)
+- [Remote sessions](/docs/concepts/remote-sessions)
+- [`keys.yaml`](/docs/configuration/global#keysyaml)
+- [`shelbi session`](/docs/cli/session)

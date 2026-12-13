@@ -37,6 +37,7 @@ mod machine_registry;
 mod machine_tabs;
 mod menus;
 mod notify;
+mod panes;
 mod platform;
 mod project_tabs;
 mod projects;

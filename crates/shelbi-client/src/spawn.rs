@@ -8,7 +8,7 @@
 //! re-exports them so a client has one entry point for discover + spawn +
 //! connect. See the plan's "One process per session".
 
-pub use shelbi_session::{SpawnSpec, SpawnedSession};
+pub use shelbi_session::{ExitRecord, Meta, PaneMeta, SpawnSpec, SpawnedSession};
 
 use crate::error::ClientError;
 

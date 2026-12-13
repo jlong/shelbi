@@ -391,6 +391,9 @@ impl ReviewView {
                 this.shell_starting = false;
                 cx.notify();
             }
+            // Only a split pane's view reports these (`OnDeath::Pane`), and a
+            // bell isn't the shell's to show.
+            SessionViewEvent::PaneEnded(_) | SessionViewEvent::PaneFailed(_) | SessionViewEvent::Bell => {}
         });
         Self {
             project: project.to_string(),

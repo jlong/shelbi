@@ -42,6 +42,12 @@ pub trait SessionIo: 'static {
     /// size without a key being sent (the pane took focus). A no-op for
     /// fakes that don't care.
     fn claim(&self) {}
+    /// Ask the session where its program is now (its `cwd` capability):
+    /// the answer arrives on the receiver, `None` when the session can't
+    /// say. `None` here when this link can't ask at all (a fake).
+    fn cwd(&self) -> Option<mpsc::Receiver<Option<std::path::PathBuf>>> {
+        None
+    }
 }
 
 enum Request {
@@ -49,6 +55,7 @@ enum Request {
     Paste(String, bool),
     Resize(Size),
     Claim,
+    Cwd(mpsc::Sender<Option<std::path::PathBuf>>),
 }
 
 /// The real [`SessionIo`]: requests queued to a writer thread that owns the
@@ -72,6 +79,12 @@ impl SessionIo for SessionLink {
 
     fn claim(&self) {
         let _ = self.tx.send(Request::Claim);
+    }
+
+    fn cwd(&self) -> Option<mpsc::Receiver<Option<std::path::PathBuf>>> {
+        let (tx, rx) = mpsc::channel();
+        self.tx.send(Request::Cwd(tx)).ok()?;
+        Some(rx)
     }
 }
 
@@ -275,6 +288,10 @@ pub fn wire(
                     }
                     Request::Resize(size) => conn.resize(size.cols.max(1), size.rows.max(1)),
                     Request::Claim => conn.claim_size(),
+                    Request::Cwd(answer) => {
+                        let _ = answer.send(conn.cwd());
+                        Ok(())
+                    }
                 };
                 if sent.is_err() {
                     break;

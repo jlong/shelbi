@@ -54,6 +54,13 @@ pub struct SpawnSpec {
     pub raw_output_log: bool,
     /// The child program and its arguments.
     pub child_argv: Vec<String>,
+    /// Variables the child gets on top of the scrubbed login environment,
+    /// passed as `--env K=V`. A split pane's session sets `SHELBI_PANE` here
+    /// (and `SHELBI_PROJECT`, and an agent pane's `SHELBI_AGENT`).
+    pub env: Vec<(String, String)>,
+    /// What a split pane launched, recorded in `meta.json`
+    /// ([`crate::Meta::pane`]); `None` for every other session.
+    pub pane: Option<crate::meta::PaneMeta>,
 }
 
 /// A spawned, detached session: enough to find and talk to it.
@@ -103,6 +110,9 @@ pub fn spawn_detached_with_exe(
     if spec.child_argv.is_empty() {
         anyhow::bail!("cannot spawn a session with an empty child command");
     }
+    if let Some((key, _)) = spec.env.iter().find(|(k, _)| !valid_env_key(k)) {
+        anyhow::bail!("cannot spawn a session with the environment variable {key:?}");
+    }
     let id = derive_id_now(&spec.name);
     let paths = SessionPaths::resolve(&id)?;
     paths.check_socket_fits()?;
@@ -132,6 +142,21 @@ pub fn spawn_detached_with_exe(
     Ok(SpawnedSession::from(&paths, child.id()))
 }
 
+/// Whether `key` can name an environment variable passed as `--env K=V`:
+/// non-empty, with no `=` (the separator) and no NUL.
+pub fn valid_env_key(key: &str) -> bool {
+    !key.is_empty() && !key.contains(['=', '\0'])
+}
+
+/// Split a `--env K=V` argument at its first `=`. The value may hold `=`s
+/// of its own; the key may not be empty.
+pub fn parse_env_arg(arg: &str) -> Result<(String, String), String> {
+    match arg.split_once('=') {
+        Some((key, value)) if valid_env_key(key) => Ok((key.to_string(), value.to_string())),
+        _ => Err(format!("{arg:?} isn't KEY=VALUE")),
+    }
+}
+
 /// The argv for the `shelbi __session` invocation (everything after the
 /// executable path).
 fn build_session_args(id: &str, spec: &SpawnSpec) -> Vec<String> {
@@ -154,6 +179,16 @@ fn build_session_args(id: &str, spec: &SpawnSpec) -> Vec<String> {
     }
     if spec.raw_output_log {
         args.push("--raw-log".to_string());
+    }
+    for (key, value) in &spec.env {
+        args.push("--env".to_string());
+        args.push(format!("{key}={value}"));
+    }
+    if let Some(pane) = &spec.pane {
+        args.push("--pane-kind".to_string());
+        args.push(pane.kind.clone());
+        args.push("--pane-dir".to_string());
+        args.push(pane.dir.to_string_lossy().into_owned());
     }
     args.push("--".to_string());
     args.extend(spec.child_argv.iter().cloned());
@@ -340,6 +375,8 @@ mod tests {
     #[test]
     fn session_args_carry_every_field() {
         let spec = SpawnSpec {
+            env: Vec::new(),
+            pane: None,
             name: "demo/ws/alpha".into(),
             cwd: PathBuf::from("/tmp/wt"),
             cols: 100,
@@ -362,8 +399,58 @@ mod tests {
     }
 
     #[test]
+    fn env_and_pane_ride_the_session_args() {
+        let spec = SpawnSpec {
+            name: "demo/pane/k3v7q2xa".into(),
+            cwd: PathBuf::from("/tmp"),
+            cols: 80,
+            rows: 24,
+            task: None,
+            raw_output_log: false,
+            child_argv: vec!["/bin/zsh".into(), "-l".into()],
+            env: vec![("SHELBI_PANE".into(), "k3v7q2xa".into()), ("X".into(), "a=b".into())],
+            pane: Some(crate::meta::PaneMeta { kind: "shell".into(), dir: PathBuf::from("/tmp") }),
+        };
+        let args = build_session_args("id", &spec);
+        assert!(args.windows(2).any(|w| w == ["--env", "SHELBI_PANE=k3v7q2xa"]));
+        assert!(args.windows(2).any(|w| w == ["--env", "X=a=b"]));
+        assert!(args.windows(2).any(|w| w == ["--pane-kind", "shell"]));
+        assert!(args.windows(2).any(|w| w == ["--pane-dir", "/tmp"]));
+        // Every flag comes before the child's own argv.
+        let sep = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(&args[sep + 1..], &["/bin/zsh", "-l"]);
+    }
+
+    #[test]
+    fn env_args_split_at_the_first_equals() {
+        assert_eq!(parse_env_arg("A=b=c"), Ok(("A".into(), "b=c".into())));
+        assert_eq!(parse_env_arg("A="), Ok(("A".into(), String::new())));
+        assert!(parse_env_arg("=x").is_err());
+        assert!(parse_env_arg("novalue").is_err());
+    }
+
+    #[test]
+    fn a_bad_env_key_is_refused_before_spawning() {
+        let spec = SpawnSpec {
+            name: "x".into(),
+            cwd: PathBuf::from("/"),
+            cols: 80,
+            rows: 24,
+            task: None,
+            raw_output_log: false,
+            child_argv: vec!["/bin/sh".into()],
+            env: vec![("".into(), "x".into())],
+            pane: None,
+        };
+        let err = spawn_detached(&spec).unwrap_err().to_string();
+        assert!(err.contains("environment variable"), "{err}");
+    }
+
+    #[test]
     fn raw_log_flag_absent_by_default() {
         let spec = SpawnSpec {
+            env: Vec::new(),
+            pane: None,
             name: "demo/shell/alpha".into(),
             cwd: PathBuf::from("/tmp"),
             cols: 80,
@@ -390,6 +477,8 @@ mod tests {
     #[test]
     fn empty_child_argv_is_rejected() {
         let spec = SpawnSpec {
+            env: Vec::new(),
+            pane: None,
             name: "x".into(),
             cwd: PathBuf::from("/"),
             cols: 80,

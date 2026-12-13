@@ -39,6 +39,17 @@
 //! A v1 relay ends the channel on a frame type it does not know, so a client
 //! reads the relay's [`RelayFrame::Hello`] first and sends `OpenService` only
 //! when its version is at least [`RELAY_SERVICES_VERSION`].
+//!
+//! ## Panes (v3)
+//!
+//! Version 3 adds no frame. It adds the [`RelayService::Pane`] service, which
+//! spawns a split pane's session on the far machine (resolved there, with the
+//! far config), probes one, and reads the far load menu, and the
+//! [`SessionTarget::Pane`] target, which attaches to one through the
+//! `session` service. A v2 relay would answer both with an
+//! [`RelayFrame::OpenError`] (it decodes them as `Unknown`), but a client
+//! checks the hello first and refuses with a typed reason without asking
+//! ([`RELAY_PANES_VERSION`]).
 
 use serde::{Deserialize, Serialize};
 
@@ -53,12 +64,18 @@ const LEN_PREFIX: usize = 4;
 /// Not a frozen core.
 ///
 /// v2 adds [`RelayFrame::OpenService`] and the [`RelayService`]s behind it.
-pub const RELAY_PROTOCOL_VERSION: u16 = 2;
+/// v3 adds the [`RelayService::Pane`] service and [`SessionTarget::Pane`].
+pub const RELAY_PROTOCOL_VERSION: u16 = 3;
 
 /// The first relay protocol version that understands
 /// [`RelayFrame::OpenService`]. A relay announcing less ends the channel on
 /// that frame, so a client must never send it one.
 pub const RELAY_SERVICES_VERSION: u16 = 2;
+
+/// The first relay protocol version with the [`RelayService::Pane`] service
+/// and the [`SessionTarget::Pane`] target. A client never asks an older relay
+/// for either: it refuses the split with the far Shelbi named as too old.
+pub const RELAY_PANES_VERSION: u16 = 3;
 
 /// The one-byte type tag leading each relay frame's payload. Its own space,
 /// unrelated to [`crate::FrameType`].
@@ -163,6 +180,14 @@ pub struct RelaySession {
 ///   [`Open`](RelayFrame::Open)ed one, so the client speaks the session
 ///   protocol end to end. A failed open answers [`RelayFrame::OpenError`]
 ///   whose `error` is a [`SessionOpenError`] ([`SessionOpenError::to_wire`]).
+/// - [`Pane`](RelayService::Pane) (protocol v3): split panes of `project`
+///   on the far machine. Request/response like `query` (each message framed
+///   `[len: u32 BE][json]`), answered by a handler the far CLI injects:
+///   ensure a pane's session (resolve its launch with the far config and
+///   spawn it there), probe one, or read the far load menu. The messages are
+///   `shelbi_app::panes::remote`'s; the relay doesn't look inside them. The
+///   session itself is then attached through
+///   [`Session`](RelayService::Session) with [`SessionTarget::Pane`].
 ///
 /// On the wire it is `{"name": "<service>", ...}`. A name this build does not
 /// know decodes as [`Unknown`](RelayService::Unknown), which the relay answers
@@ -196,6 +221,12 @@ pub enum RelayService {
         /// Which of the project's sessions.
         target: SessionTarget,
     },
+    /// Split panes of `project` on the far machine (protocol v3).
+    Pane {
+        /// The project the panes belong to (`""` for a projectless shell
+        /// tab's).
+        project: String,
+    },
     /// A service this build does not know (a newer client's).
     #[serde(other)]
     Unknown,
@@ -210,6 +241,7 @@ impl RelayService {
             RelayService::Changes { .. } => "changes",
             RelayService::Put { .. } => "put",
             RelayService::Session { .. } => "session",
+            RelayService::Pane { .. } => "pane",
             RelayService::Unknown => "unknown",
         }
     }
@@ -246,9 +278,32 @@ pub enum SessionTarget {
         /// The content role.
         role: String,
     },
+    /// A split pane's session, `<project>/pane/<id>` (protocol v3). `id` is
+    /// the pane's id as `shelbi_app::panes::PaneId` spells it; the far side
+    /// refuses one that doesn't parse.
+    Pane {
+        /// The pane's id.
+        id: String,
+    },
     /// A kind this build does not know (a newer client's).
     #[serde(other)]
     Unknown,
+}
+
+impl RelayService {
+    /// The relay protocol version a relay must speak to be asked for this
+    /// service: [`RELAY_PANES_VERSION`] for anything about panes,
+    /// [`RELAY_SERVICES_VERSION`] for the rest.
+    pub fn min_version(&self) -> u16 {
+        match self {
+            RelayService::Pane { .. }
+            | RelayService::Session {
+                target: SessionTarget::Pane { .. },
+                ..
+            } => RELAY_PANES_VERSION,
+            _ => RELAY_SERVICES_VERSION,
+        }
+    }
 }
 
 /// Why a [`RelayService::Session`] stream did not open. It rides the
@@ -658,10 +713,19 @@ mod tests {
             serde_json::to_string(&SessionTarget::Orchestrator).unwrap(),
             r#"{"kind":"orchestrator"}"#
         );
+        assert_eq!(
+            json(&RelayService::Pane { project: "p".into() }),
+            r#"{"name":"pane","project":"p"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&SessionTarget::Pane { id: "k3v7q2xa".into() }).unwrap(),
+            r#"{"kind":"pane","id":"k3v7q2xa"}"#
+        );
         for s in [
             RelayService::Query,
             RelayService::Control { project: "p".into() },
             RelayService::Changes { project: "p".into() },
+            RelayService::Pane { project: "p".into() },
         ] {
             assert!(json(&s).contains(s.name()));
         }
@@ -693,6 +757,30 @@ mod tests {
         // An unknown target kind still decodes, so the relay can refuse it.
         let target: SessionTarget = serde_json::from_str(r#"{"kind":"hologram","x":1}"#).unwrap();
         assert_eq!(target, SessionTarget::Unknown);
+    }
+
+    #[test]
+    fn panes_need_a_v3_relay_and_nothing_else_does() {
+        let pane = SessionTarget::Pane { id: "k3v7q2xa".into() };
+        assert_eq!(RelayService::Pane { project: "p".into() }.min_version(), RELAY_PANES_VERSION);
+        assert_eq!(
+            RelayService::Session { project: "p".into(), target: pane }.min_version(),
+            RELAY_PANES_VERSION
+        );
+        assert_eq!(
+            RelayService::Session {
+                project: "p".into(),
+                target: SessionTarget::Orchestrator
+            }
+            .min_version(),
+            RELAY_SERVICES_VERSION
+        );
+        assert_eq!(RelayService::Query.min_version(), RELAY_SERVICES_VERSION);
+        const { assert!(RELAY_PROTOCOL_VERSION >= RELAY_PANES_VERSION) };
+        // A v2 relay reads both as unknown and refuses rather than
+        // attaching to something else.
+        let v2_target: SessionTarget = serde_json::from_str(r#"{"kind":"pane","id":"k3v7q2xa"}"#).unwrap();
+        assert_eq!(v2_target, SessionTarget::Pane { id: "k3v7q2xa".into() });
     }
 
     #[test]

@@ -34,6 +34,12 @@
 //! relay's hello and refuses, without sending anything, when the relay is
 //! older ([`ClientError::RelayServicesUnsupported`]).
 //!
+//! **Panes (relay protocol v3).** The `pane` service, and the `session`
+//! service's pane target, need a v3 relay. A v2 relay would refuse them with
+//! an `OpenError` (it reads both as unknown), but [`RelayChannel::open_service`]
+//! doesn't ask it: it answers [`ClientError::RelayPanesUnsupported`], so the
+//! client can say the far Shelbi is too old to open panes.
+//!
 //! **Backpressure.** The shared channel must never let one session's slow
 //! consumer stall another's. Each hub-side stream has a bounded inbound queue
 //! of whole frames; when it overflows the demux **drops the queue and asks the
@@ -59,7 +65,7 @@ use shelbi_proto::{
 
 pub mod services;
 
-pub use services::{control_refusal, QueryHandler, SessionOpener};
+pub use services::{control_refusal, PaneHandler, QueryHandler, SessionOpener};
 
 use crate::error::ClientError;
 use crate::transport::{Transport, TransportHalves};
@@ -338,11 +344,16 @@ impl RelayChannel {
     /// Reads the relay's hello first: a relay older than
     /// [`RELAY_SERVICES_VERSION`] would end the whole channel on the
     /// `OpenService` frame, so it is never sent one and this returns
-    /// [`ClientError::RelayServicesUnsupported`] instead.
+    /// [`ClientError::RelayServicesUnsupported`] instead. A pane service or
+    /// target on a relay older than [`shelbi_proto::RELAY_PANES_VERSION`] is
+    /// [`ClientError::RelayPanesUnsupported`], also without asking.
     pub fn open_service(&self, service: RelayService) -> Result<RelayStream, ClientError> {
         let version = self.peer_version(PEER_HELLO_DEADLINE)?;
         if version < RELAY_SERVICES_VERSION {
             return Err(ClientError::RelayServicesUnsupported { version });
+        }
+        if version < service.min_version() {
+            return Err(ClientError::RelayPanesUnsupported { version });
         }
         // A `session` stream carries session frames, so an overflow drops to a
         // replay like an `Open`ed one; any other service has no replay.
@@ -360,6 +371,14 @@ impl RelayChannel {
     /// request/response use.
     pub fn open_query(&self) -> Result<QueryStream, ClientError> {
         QueryStream::new(self.open_service(RelayService::Query)?)
+    }
+
+    /// Open a [`pane`](RelayService::Pane) stream for `project` and wrap it
+    /// for request/response use (relay protocol v3).
+    pub fn open_pane(&self, project: &str) -> Result<QueryStream, ClientError> {
+        QueryStream::new(self.open_service(RelayService::Pane {
+            project: project.to_string(),
+        })?)
     }
 
     /// Allocate a stream id, register it, send the `open` frame `frame`
@@ -813,6 +832,10 @@ pub struct RelayServices {
     /// session, wherever the far project runs it. The far CLI injects one
     /// backed by `shelbi_orchestrator::session_connect`. `None`: no `session`.
     pub session: Option<SessionOpener>,
+    /// Answers the `pane` service (relay protocol v3): ensures, probes and
+    /// reads the load menu of split panes on this machine. The far CLI
+    /// injects one backed by `shelbi_app::panes::remote`. `None`: no `pane`.
+    pub pane: Option<PaneHandler>,
 }
 
 impl std::fmt::Debug for RelayServices {
@@ -823,6 +846,7 @@ impl std::fmt::Debug for RelayServices {
             .field("hub_socket", &self.hub_socket)
             .field("put_dir", &self.put_dir)
             .field("session", &self.session.is_some())
+            .field("pane", &self.pane.is_some())
             .finish()
     }
 }

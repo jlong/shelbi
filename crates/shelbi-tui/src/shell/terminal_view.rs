@@ -82,6 +82,28 @@ impl TerminalPane {
         self.session_size
     }
 
+    /// The last `n` non-empty lines on screen, oldest first: what a split
+    /// pane's ended card shows of a program that exited while watched.
+    pub fn last_lines(&self, n: usize) -> Vec<String> {
+        let mut rows: Vec<String> = self
+            .view
+            .screen_text()
+            .rows
+            .into_iter()
+            .map(|r| r.trim_end().to_string())
+            .filter(|r| !r.trim().is_empty())
+            .collect();
+        let skip = rows.len().saturating_sub(n);
+        rows.drain(..skip);
+        rows
+    }
+
+    /// Whether the program is on the alternate screen (an editor, a pager, a
+    /// full-screen tool): a split pane's shell is busy then.
+    pub fn on_alt_screen(&self) -> bool {
+        self.view.emulator().on_alt_screen()
+    }
+
     /// Whether the session has put anything on the terminal yet.
     pub fn has_drawn(&self) -> bool {
         self.view.emulator().has_content()

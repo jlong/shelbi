@@ -227,6 +227,17 @@ impl ProjectTabs {
         true
     }
 
+    /// Give restored shell tab `id` its saved place, `index` (past the end
+    /// means last, before the New tab), unless it has one. Whether the tabs
+    /// changed.
+    pub fn insert_shell_at(&mut self, id: &str, index: usize) -> bool {
+        if !is_shell_tab(id) || self.contains(id) {
+            return false;
+        }
+        self.order.insert(index.min(self.strip_len()), id.to_string());
+        true
+    }
+
     /// Give `project` a tab at `index` (past the end means last, before the
     /// New tab), unless it has one: a tab dropped in from another window
     /// (never the New tab or a shell's, which stay in theirs, nor another

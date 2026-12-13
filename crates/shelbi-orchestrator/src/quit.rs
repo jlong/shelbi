@@ -660,6 +660,17 @@ fn quit_shelbi_inner(
     }
 }
 
+/// What a quit ends session `name` with: a hangup for a session that is the
+/// user's own terminal (a workspace's user shell, a split pane, a desktop
+/// shell tab), since an interactive shell ignores the default SIGTERM;
+/// `None` (the session's default, SIGTERM) for everything else.
+pub fn quit_signal(name: &str) -> Option<i32> {
+    let terminal = crate::workspace_session::is_user_shell_session(name)
+        || shelbi_app::session::is_pane_session(name)
+        || shelbi_app::session::is_shell_tab_session(name);
+    terminal.then_some(crate::workspace_session::SIGHUP)
+}
+
 /// The production [`Sessions`]: enumerates and kills session processes through
 /// the session backend.
 pub struct BackendSessions;
@@ -682,9 +693,7 @@ impl Sessions for BackendSessions {
         // A reopen resumes these slots; the reason tells any supervisor pass that
         // still gets a tick before the poller stops that this is not a crash.
         backend().record_kill_reason(host, name, KillReason::Quit);
-        // An interactive shell ignores the default SIGTERM; everything else ends on it.
-        let signal = crate::workspace_session::is_user_shell_session(name)
-            .then_some(crate::workspace_session::SIGHUP);
+        let signal = quit_signal(name);
         if let Err(e) = SessionProcessBackend.signal_by_name(host, name, signal) {
             tracing::warn!(?host, session = name, error = %e, "quit couldn't end this session");
         }
@@ -854,6 +863,36 @@ mod tests {
         assert!(!shelbi_state::is_project_open("alpha").unwrap());
         assert!(shelbi_state::is_project_open("beta").unwrap());
         drop(home);
+    }
+
+    #[test]
+    fn quit_project_ends_pane_sessions_with_sighup() {
+        let _home = Home::new("quit-panes", &["alpha"]);
+        shelbi_state::set_project_open("alpha", true).unwrap();
+        let sessions = Arc::new(FakeSessions::new(&[
+            "alpha/orch",
+            "alpha/pane/k3v7q2xa",
+            "/pane/aaaaaaaa",
+            "/shell/123-1",
+            "beta/pane/bbbbbbbb",
+        ]));
+        let out = quit_project_with("alpha", sessions.clone());
+        // The project's pane is its session, and ends with it; a shell tab's
+        // pane and another project's are not alpha's.
+        assert_eq!(out.ended, vec!["alpha/orch".to_string(), "alpha/pane/k3v7q2xa".to_string()]);
+        assert_eq!(sessions.killed(), vec!["alpha/orch", "alpha/pane/k3v7q2xa"]);
+
+        // A pane's shell, a shell tab's and a workspace's user shell hang up;
+        // agents and the orchestrator take the default SIGTERM.
+        let hup = Some(crate::workspace_session::SIGHUP);
+        assert_eq!(quit_signal("alpha/pane/k3v7q2xa"), hup);
+        assert_eq!(quit_signal("/pane/aaaaaaaa"), hup);
+        assert_eq!(quit_signal("/shell/123-1"), hup);
+        assert_eq!(quit_signal("alpha/ws/bravo/shell"), hup);
+        assert_eq!(quit_signal("alpha/orch"), None);
+        assert_eq!(quit_signal("alpha/ws/pane"), None, "a workspace called pane");
+        assert_eq!(quit_signal("alpha/ws/bravo"), None);
+        assert_eq!(quit_signal("alpha/pane/not-an-id"), None);
     }
 
     #[test]

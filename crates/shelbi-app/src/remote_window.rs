@@ -239,6 +239,9 @@ pub fn command_unavailable(kind: &CommandKind, host: &str) -> Option<String> {
         // A shell on this machine; the registry offers a remote window only
         // the home folder's.
         | CommandKind::OpenShell { .. }
+        // A remote tab's panes run on its machine, through the relay's
+        // pane service.
+        | CommandKind::Pane(_)
         | CommandKind::Detach
         | CommandKind::QuitProject
         | CommandKind::CloseOtherProjects
@@ -406,6 +409,8 @@ mod tests {
             CommandKind::NewWindow,
             // The way home: a window on devbox opens the switcher.
             CommandKind::SwitchMachine,
+            // Panes on devbox, spawned there by its relay.
+            CommandKind::Pane(crate::panes::PaneCommand::SplitRight),
         ] {
             assert_eq!(command_unavailable(&kind, "devbox"), None, "{kind:?}");
         }

@@ -674,7 +674,7 @@ mod tests {
         let titles: Vec<&str> = groups.iter().map(|g| g.context.title).collect();
         assert_eq!(
             titles,
-            ["Global", "Sidebar", "Issues board", "Issue details", "Activity", "Diff view", "Command palette"]
+            ["Global", "Sidebar", "Issues board", "Issue details", "Activity", "Diff view", "Panes", "Command palette"]
         );
         let rows: usize = groups.iter().map(|g| g.rows.len()).sum();
         assert_eq!(rows, Action::all().count());

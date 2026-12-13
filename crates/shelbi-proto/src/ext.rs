@@ -54,6 +54,10 @@ pub enum ExtType {
     Ping = 0x8a,
     /// `pong` — keepalive reply (no payload).
     Pong = 0x8b,
+    /// [`Cwd`] request — the session's live working directory.
+    Cwd = 0x8c,
+    /// [`CwdData`] reply.
+    CwdData = 0x8d,
 }
 
 impl ExtType {
@@ -72,6 +76,8 @@ impl ExtType {
             0x89 => Self::Resync,
             0x8a => Self::Ping,
             0x8b => Self::Pong,
+            0x8c => Self::Cwd,
+            0x8d => Self::CwdData,
             _ => return None,
         })
     }
@@ -186,6 +192,37 @@ pub struct Resync {
     pub replay: Vec<u8>,
 }
 
+/// Request the session's live working directory. The reply is [`CwdData`].
+/// Reserved for future fields; empty today.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cwd {}
+
+/// Where a [`CwdData`] answer came from, freshest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CwdSource {
+    /// The last OSC 7 (`file://host/path`) the program printed, naming this
+    /// machine.
+    Osc7,
+    /// The cwd of the PTY's foreground process group (tmux's
+    /// `pane_current_path` rule).
+    Process,
+    /// The directory the session was spawned in: nothing fresher was known.
+    Spawn,
+    /// A source added by a newer session than this client.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Reply to [`Cwd`]: the session's best answer for where its program is now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CwdData {
+    /// The absolute directory.
+    pub path: String,
+    /// Which rule produced it.
+    pub source: CwdSource,
+}
+
 /// A decoded additive-capability frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtFrame {
@@ -213,6 +250,10 @@ pub enum ExtFrame {
     Ping,
     /// Keepalive reply (no payload).
     Pong,
+    /// `cwd` request.
+    Cwd(Cwd),
+    /// `cwd` reply.
+    CwdData(CwdData),
 }
 
 impl ExtFrame {
@@ -231,6 +272,8 @@ impl ExtFrame {
             ExtFrame::Resync(_) => ExtType::Resync,
             ExtFrame::Ping => ExtType::Ping,
             ExtFrame::Pong => ExtType::Pong,
+            ExtFrame::Cwd(_) => ExtType::Cwd,
+            ExtFrame::CwdData(_) => ExtType::CwdData,
         }
     }
 
@@ -243,6 +286,8 @@ impl ExtFrame {
             ExtFrame::Resized(m) => serde_json::to_vec(m)?,
             ExtFrame::EventTitle(m) => serde_json::to_vec(m)?,
             ExtFrame::EventResized(m) => serde_json::to_vec(m)?,
+            ExtFrame::Cwd(m) => serde_json::to_vec(m)?,
+            ExtFrame::CwdData(m) => serde_json::to_vec(m)?,
             // Binary, not JSON: `[seq: u64 BE][replay bytes]` (see [`Resync`]).
             ExtFrame::Resync(m) => {
                 let mut buf = Vec::with_capacity(8 + m.replay.len());
@@ -318,6 +363,8 @@ impl ExtFrame {
             }
             ExtType::Ping => ExtFrame::Ping,
             ExtType::Pong => ExtFrame::Pong,
+            ExtType::Cwd => ExtFrame::Cwd(serde_json::from_slice(payload)?),
+            ExtType::CwdData => ExtFrame::CwdData(serde_json::from_slice(payload)?),
         };
         Ok((frame, total))
     }
@@ -426,6 +473,27 @@ mod tests {
         }));
         roundtrip(ExtFrame::Ping);
         roundtrip(ExtFrame::Pong);
+        roundtrip(ExtFrame::Cwd(Cwd::default()));
+        for source in [CwdSource::Osc7, CwdSource::Process, CwdSource::Spawn] {
+            roundtrip(ExtFrame::CwdData(CwdData {
+                path: "/tmp/wt/src".into(),
+                source,
+            }));
+        }
+    }
+
+    /// A newer session may answer with a source this client has never heard
+    /// of: the path still reads, the source as [`CwdSource::Unknown`].
+    #[test]
+    fn a_cwd_source_from_a_newer_session_still_decodes() {
+        let data: CwdData =
+            serde_json::from_str(r#"{"path":"/srv","source":"shell-integration"}"#).unwrap();
+        assert_eq!(data.path, "/srv");
+        assert_eq!(data.source, CwdSource::Unknown);
+        assert_eq!(
+            serde_json::to_string(&CwdSource::Osc7).unwrap(),
+            r#""osc7""#
+        );
     }
 
     #[test]
@@ -456,11 +524,12 @@ mod tests {
 
     #[test]
     fn ext_type_bytes_are_all_in_the_capability_range() {
-        for b in 0x80u8..=0x8b {
+        for b in 0x80u8..=0x8d {
             let ty = ExtType::from_u8(b).unwrap();
+            assert_eq!(ty as u8, b);
             assert!(ty as u8 >= FrameType::CAPABILITY_BASE);
         }
-        assert!(ExtType::from_u8(0x8c).is_none());
+        assert!(ExtType::from_u8(0x8e).is_none());
     }
 
     #[test]

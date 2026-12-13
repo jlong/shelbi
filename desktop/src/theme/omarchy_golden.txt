@@ -100,6 +100,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #0e0e148c
 scrim #0e0e1459
+pane_inactive_scrim #ffffff0f
+pane_bell #e0af68
 terminal TerminalPalette { foreground: Rgb { r: 169, g: 177, b: 214 }, bold_foreground: Rgb { r: 192, g: 202, b: 245 }, dim_foreground: Rgb { r: 157, g: 163, b: 186 }, background: Rgb { r: 26, g: 27, b: 38 }, cursor: Rgb { r: 192, g: 202, b: 245 }, cursor_text: Rgb { r: 26, g: 27, b: 38 }, selection: Rgb { r: 41, g: 46, b: 66 }, search_match: Rgb { r: 52, g: 54, b: 73 }, search_current: Rgb { r: 105, g: 86, b: 64 }, ansi: [Rgb { r: 26, g: 27, b: 38 }, Rgb { r: 247, g: 118, b: 142 }, Rgb { r: 158, g: 206, b: 106 }, Rgb { r: 224, g: 175, b: 104 }, Rgb { r: 122, g: 162, b: 247 }, Rgb { r: 173, g: 142, b: 230 }, Rgb { r: 68, g: 157, b: 171 }, Rgb { r: 169, g: 177, b: 214 }, Rgb { r: 65, g: 72, b: 104 }, Rgb { r: 255, g: 122, b: 147 }, Rgb { r: 185, g: 242, b: 124 }, Rgb { r: 255, g: 158, b: 100 }, Rgb { r: 125, g: 166, b: 255 }, Rgb { r: 187, g: 154, b: 247 }, Rgb { r: 13, g: 185, b: 215 }, Rgb { r: 192, g: 202, b: 245 }] }
 
 [catppuccin]
@@ -202,6 +204,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #1010198c
 scrim #10101959
+pane_inactive_scrim #ffffff0f
+pane_bell #f9e2af
 terminal TerminalPalette { foreground: Rgb { r: 205, g: 214, b: 244 }, bold_foreground: Rgb { r: 205, g: 214, b: 244 }, dim_foreground: Rgb { r: 181, g: 182, b: 193 }, background: Rgb { r: 30, g: 30, b: 46 }, cursor: Rgb { r: 205, g: 214, b: 244 }, cursor_text: Rgb { r: 30, g: 30, b: 46 }, selection: Rgb { r: 69, g: 71, b: 90 }, search_match: Rgb { r: 62, g: 63, b: 82 }, search_current: Rgb { r: 118, g: 108, b: 98 }, ansi: [Rgb { r: 30, g: 30, b: 46 }, Rgb { r: 243, g: 139, b: 168 }, Rgb { r: 166, g: 227, b: 161 }, Rgb { r: 249, g: 226, b: 175 }, Rgb { r: 137, g: 180, b: 250 }, Rgb { r: 245, g: 194, b: 231 }, Rgb { r: 148, g: 226, b: 213 }, Rgb { r: 205, g: 214, b: 244 }, Rgb { r: 88, g: 91, b: 112 }, Rgb { r: 243, g: 139, b: 168 }, Rgb { r: 166, g: 227, b: 161 }, Rgb { r: 249, g: 226, b: 175 }, Rgb { r: 137, g: 180, b: 250 }, Rgb { r: 245, g: 194, b: 231 }, Rgb { r: 148, g: 226, b: 213 }, Rgb { r: 205, g: 214, b: 244 }] }
 
 [catppuccin-latte]
@@ -304,6 +308,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #9ca0b099
 scrim #4c4f6966
+pane_inactive_scrim #0000000f
+pane_bell #b47317
 terminal TerminalPalette { foreground: Rgb { r: 76, g: 79, b: 105 }, bold_foreground: Rgb { r: 76, g: 79, b: 105 }, dim_foreground: Rgb { r: 81, g: 81, b: 91 }, background: Rgb { r: 239, g: 241, b: 245 }, cursor: Rgb { r: 76, g: 79, b: 105 }, cursor_text: Rgb { r: 239, g: 241, b: 245 }, selection: Rgb { r: 204, g: 208, b: 218 }, search_match: Rgb { r: 219, g: 222, b: 228 }, search_current: Rgb { r: 233, g: 201, b: 159 }, ansi: [Rgb { r: 239, g: 241, b: 245 }, Rgb { r: 210, g: 15, b: 57 }, Rgb { r: 64, g: 160, b: 43 }, Rgb { r: 223, g: 142, b: 29 }, Rgb { r: 30, g: 102, b: 245 }, Rgb { r: 234, g: 118, b: 203 }, Rgb { r: 23, g: 146, b: 153 }, Rgb { r: 76, g: 79, b: 105 }, Rgb { r: 172, g: 176, b: 190 }, Rgb { r: 210, g: 15, b: 57 }, Rgb { r: 64, g: 160, b: 43 }, Rgb { r: 223, g: 142, b: 29 }, Rgb { r: 30, g: 102, b: 245 }, Rgb { r: 234, g: 118, b: 203 }, Rgb { r: 23, g: 146, b: 153 }, Rgb { r: 76, g: 79, b: 105 }] }
 
 [everforest]
@@ -406,6 +412,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #181d208c
 scrim #181d2059
+pane_inactive_scrim #ffffff0f
+pane_bell #dbbc7f
 terminal TerminalPalette { foreground: Rgb { r: 211, g: 198, b: 170 }, bold_foreground: Rgb { r: 211, g: 198, b: 170 }, dim_foreground: Rgb { r: 185, g: 188, b: 191 }, background: Rgb { r: 45, g: 53, b: 59 }, cursor: Rgb { r: 211, g: 198, b: 170 }, cursor_text: Rgb { r: 45, g: 53, b: 59 }, selection: Rgb { r: 61, g: 72, b: 77 }, search_match: Rgb { r: 70, g: 76, b: 77 }, search_current: Rgb { r: 115, g: 107, b: 86 }, ansi: [Rgb { r: 45, g: 53, b: 59 }, Rgb { r: 230, g: 126, b: 128 }, Rgb { r: 167, g: 192, b: 128 }, Rgb { r: 219, g: 188, b: 127 }, Rgb { r: 127, g: 187, b: 179 }, Rgb { r: 214, g: 153, b: 182 }, Rgb { r: 131, g: 192, b: 146 }, Rgb { r: 211, g: 198, b: 170 }, Rgb { r: 71, g: 82, b: 88 }, Rgb { r: 230, g: 126, b: 128 }, Rgb { r: 167, g: 192, b: 128 }, Rgb { r: 219, g: 188, b: 127 }, Rgb { r: 127, g: 187, b: 179 }, Rgb { r: 214, g: 153, b: 182 }, Rgb { r: 131, g: 192, b: 146 }, Rgb { r: 211, g: 198, b: 170 }] }
 
 [gruvbox]
@@ -508,6 +516,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #1616168c
 scrim #16161659
+pane_inactive_scrim #ffffff0f
+pane_bell #d8a657
 terminal TerminalPalette { foreground: Rgb { r: 212, g: 190, b: 152 }, bold_foreground: Rgb { r: 212, g: 190, b: 152 }, dim_foreground: Rgb { r: 192, g: 185, b: 181 }, background: Rgb { r: 40, g: 40, b: 40 }, cursor: Rgb { r: 212, g: 190, b: 152 }, cursor_text: Rgb { r: 40, g: 40, b: 40 }, selection: Rgb { r: 80, g: 73, b: 69 }, search_match: Rgb { r: 72, g: 68, b: 62 }, search_current: Rgb { r: 110, g: 90, b: 59 }, ansi: [Rgb { r: 40, g: 40, b: 40 }, Rgb { r: 234, g: 105, b: 98 }, Rgb { r: 169, g: 182, b: 101 }, Rgb { r: 216, g: 166, b: 87 }, Rgb { r: 125, g: 174, b: 163 }, Rgb { r: 211, g: 134, b: 155 }, Rgb { r: 137, g: 180, b: 130 }, Rgb { r: 212, g: 190, b: 152 }, Rgb { r: 102, g: 92, b: 84 }, Rgb { r: 234, g: 105, b: 98 }, Rgb { r: 169, g: 182, b: 101 }, Rgb { r: 216, g: 166, b: 87 }, Rgb { r: 125, g: 174, b: 163 }, Rgb { r: 211, g: 134, b: 155 }, Rgb { r: 137, g: 180, b: 130 }, Rgb { r: 212, g: 190, b: 152 }] }
 
 [kanagawa]
@@ -610,6 +620,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #1111168c
 scrim #11111659
+pane_inactive_scrim #ffffff0f
+pane_bell #c0a36e
 terminal TerminalPalette { foreground: Rgb { r: 220, g: 215, b: 186 }, bold_foreground: Rgb { r: 220, g: 215, b: 186 }, dim_foreground: Rgb { r: 181, g: 180, b: 175 }, background: Rgb { r: 31, g: 31, b: 40 }, cursor: Rgb { r: 220, g: 215, b: 186 }, cursor_text: Rgb { r: 31, g: 31, b: 40 }, selection: Rgb { r: 54, g: 54, b: 70 }, search_match: Rgb { r: 65, g: 64, b: 67 }, search_current: Rgb { r: 95, g: 84, b: 68 }, ansi: [Rgb { r: 31, g: 31, b: 40 }, Rgb { r: 195, g: 64, b: 67 }, Rgb { r: 118, g: 148, b: 106 }, Rgb { r: 192, g: 163, b: 110 }, Rgb { r: 126, g: 156, b: 216 }, Rgb { r: 149, g: 127, b: 184 }, Rgb { r: 106, g: 149, b: 137 }, Rgb { r: 220, g: 215, b: 186 }, Rgb { r: 84, g: 84, b: 109 }, Rgb { r: 232, g: 36, b: 36 }, Rgb { r: 152, g: 187, b: 108 }, Rgb { r: 230, g: 195, b: 132 }, Rgb { r: 127, g: 180, b: 202 }, Rgb { r: 147, g: 138, b: 169 }, Rgb { r: 122, g: 168, b: 159 }, Rgb { r: 220, g: 215, b: 186 }] }
 
 [nord]
@@ -712,6 +724,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #191c238c
 scrim #191c2359
+pane_inactive_scrim #ffffff0f
+pane_bell #ebcb8b
 terminal TerminalPalette { foreground: Rgb { r: 216, g: 222, b: 233 }, bold_foreground: Rgb { r: 216, g: 222, b: 233 }, dim_foreground: Rgb { r: 196, g: 201, b: 207 }, background: Rgb { r: 46, g: 52, b: 64 }, cursor: Rgb { r: 216, g: 222, b: 233 }, cursor_text: Rgb { r: 46, g: 52, b: 64 }, selection: Rgb { r: 67, g: 76, b: 94 }, search_match: Rgb { r: 74, g: 81, b: 93 }, search_current: Rgb { r: 122, g: 112, b: 94 }, ansi: [Rgb { r: 46, g: 52, b: 64 }, Rgb { r: 191, g: 97, b: 106 }, Rgb { r: 163, g: 190, b: 140 }, Rgb { r: 235, g: 203, b: 139 }, Rgb { r: 129, g: 161, b: 193 }, Rgb { r: 180, g: 142, b: 173 }, Rgb { r: 136, g: 192, b: 208 }, Rgb { r: 216, g: 222, b: 233 }, Rgb { r: 76, g: 86, b: 106 }, Rgb { r: 191, g: 97, b: 106 }, Rgb { r: 163, g: 190, b: 140 }, Rgb { r: 235, g: 203, b: 139 }, Rgb { r: 129, g: 161, b: 193 }, Rgb { r: 180, g: 142, b: 173 }, Rgb { r: 143, g: 188, b: 187 }, Rgb { r: 216, g: 222, b: 233 }] }
 
 [rose-pine]
@@ -814,6 +828,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #9893a599
 scrim #57527966
+pane_inactive_scrim #0000000f
+pane_bell #b47827
 terminal TerminalPalette { foreground: Rgb { r: 87, g: 82, b: 121 }, bold_foreground: Rgb { r: 87, g: 82, b: 121 }, dim_foreground: Rgb { r: 90, g: 86, b: 98 }, background: Rgb { r: 250, g: 244, b: 237 }, cursor: Rgb { r: 87, g: 82, b: 121 }, cursor_text: Rgb { r: 250, g: 244, b: 237 }, selection: Rgb { r: 223, g: 218, b: 217 }, search_match: Rgb { r: 229, g: 223, b: 222 }, search_current: Rgb { r: 244, g: 209, b: 163 }, ansi: [Rgb { r: 250, g: 244, b: 237 }, Rgb { r: 180, g: 99, b: 122 }, Rgb { r: 40, g: 105, b: 131 }, Rgb { r: 234, g: 157, b: 52 }, Rgb { r: 86, g: 148, b: 159 }, Rgb { r: 144, g: 122, b: 169 }, Rgb { r: 215, g: 130, b: 126 }, Rgb { r: 87, g: 82, b: 121 }, Rgb { r: 206, g: 202, b: 205 }, Rgb { r: 180, g: 99, b: 122 }, Rgb { r: 40, g: 105, b: 131 }, Rgb { r: 234, g: 157, b: 52 }, Rgb { r: 86, g: 148, b: 159 }, Rgb { r: 144, g: 122, b: 169 }, Rgb { r: 215, g: 130, b: 126 }, Rgb { r: 87, g: 82, b: 121 }] }
 
 [flexoki-light]
@@ -916,6 +932,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #87858099
 scrim #100f0f66
+pane_inactive_scrim #0000000f
+pane_bell #aa8411
 terminal TerminalPalette { foreground: Rgb { r: 16, g: 15, b: 15 }, bold_foreground: Rgb { r: 16, g: 15, b: 15 }, dim_foreground: Rgb { r: 81, g: 79, b: 77 }, background: Rgb { r: 255, g: 252, b: 240 }, cursor: Rgb { r: 16, g: 15, b: 15 }, cursor_text: Rgb { r: 255, g: 252, b: 240 }, selection: Rgb { r: 206, g: 205, b: 195 }, search_match: Rgb { r: 226, g: 223, b: 213 }, search_current: Rgb { r: 236, g: 216, b: 152 }, ansi: [Rgb { r: 255, g: 252, b: 240 }, Rgb { r: 209, g: 77, b: 65 }, Rgb { r: 135, g: 154, b: 57 }, Rgb { r: 208, g: 162, b: 21 }, Rgb { r: 32, g: 94, b: 166 }, Rgb { r: 206, g: 93, b: 151 }, Rgb { r: 58, g: 169, b: 159 }, Rgb { r: 16, g: 15, b: 15 }, Rgb { r: 183, g: 181, b: 172 }, Rgb { r: 209, g: 77, b: 65 }, Rgb { r: 135, g: 154, b: 57 }, Rgb { r: 208, g: 162, b: 21 }, Rgb { r: 67, g: 133, b: 190 }, Rgb { r: 206, g: 93, b: 151 }, Rgb { r: 58, g: 169, b: 159 }, Rgb { r: 16, g: 15, b: 15 }] }
 
 [matte-black]
@@ -1018,6 +1036,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #0909098c
 scrim #09090959
+pane_inactive_scrim #ffffff0f
+pane_bell #c03636
 terminal TerminalPalette { foreground: Rgb { r: 190, g: 190, b: 190 }, bold_foreground: Rgb { r: 190, g: 190, b: 190 }, dim_foreground: Rgb { r: 153, g: 153, b: 153 }, background: Rgb { r: 18, g: 18, b: 18 }, cursor: Rgb { r: 190, g: 190, b: 190 }, cursor_text: Rgb { r: 18, g: 18, b: 18 }, selection: Rgb { r: 42, g: 42, b: 42 }, search_match: Rgb { r: 48, g: 48, b: 48 }, search_current: Rgb { r: 85, g: 22, b: 22 }, ansi: [Rgb { r: 18, g: 18, b: 18 }, Rgb { r: 211, g: 95, b: 95 }, Rgb { r: 255, g: 193, b: 7 }, Rgb { r: 185, g: 28, b: 28 }, Rgb { r: 230, g: 142, b: 13 }, Rgb { r: 211, g: 95, b: 95 }, Rgb { r: 190, g: 190, b: 190 }, Rgb { r: 190, g: 190, b: 190 }, Rgb { r: 51, g: 51, b: 51 }, Rgb { r: 185, g: 28, b: 28 }, Rgb { r: 255, g: 193, b: 7 }, Rgb { r: 185, g: 10, b: 10 }, Rgb { r: 245, g: 158, b: 11 }, Rgb { r: 185, g: 28, b: 28 }, Rgb { r: 234, g: 234, b: 234 }, Rgb { r: 190, g: 190, b: 190 }] }
 
 [ethereal]
@@ -1120,6 +1140,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #0306108c
 scrim #03061059
+pane_inactive_scrim #ffffff0f
+pane_bell #e9bb4f
 terminal TerminalPalette { foreground: Rgb { r: 255, g: 206, b: 173 }, bold_foreground: Rgb { r: 255, g: 206, b: 173 }, dim_foreground: Rgb { r: 143, g: 156, b: 200 }, background: Rgb { r: 6, g: 11, b: 30 }, cursor: Rgb { r: 255, g: 206, b: 173 }, cursor_text: Rgb { r: 6, g: 11, b: 30 }, selection: Rgb { r: 37, g: 46, b: 86 }, search_match: Rgb { r: 50, g: 50, b: 67 }, search_current: Rgb { r: 97, g: 81, b: 50 }, ansi: [Rgb { r: 6, g: 11, b: 30 }, Rgb { r: 237, g: 91, b: 90 }, Rgb { r: 146, g: 165, b: 147 }, Rgb { r: 233, g: 187, b: 79 }, Rgb { r: 125, g: 130, b: 217 }, Rgb { r: 200, g: 157, b: 193 }, Rgb { r: 163, g: 191, b: 209 }, Rgb { r: 255, g: 206, b: 173 }, Rgb { r: 109, g: 125, b: 182 }, Rgb { r: 250, g: 170, b: 169 }, Rgb { r: 196, g: 207, b: 196 }, Rgb { r: 247, g: 220, b: 156 }, Rgb { r: 194, g: 196, b: 240 }, Rgb { r: 234, g: 215, b: 231 }, Rgb { r: 223, g: 234, b: 240 }, Rgb { r: 255, g: 206, b: 173 }] }
 
 [hackerman]
@@ -1222,6 +1244,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #06060c8c
 scrim #06060c59
+pane_inactive_scrim #ffffff0f
+pane_bell #50f7d4
 terminal TerminalPalette { foreground: Rgb { r: 221, g: 247, b: 255 }, bold_foreground: Rgb { r: 221, g: 247, b: 255 }, dim_foreground: Rgb { r: 152, g: 155, b: 181 }, background: Rgb { r: 11, g: 12, b: 22 }, cursor: Rgb { r: 221, g: 247, b: 255 }, cursor_text: Rgb { r: 11, g: 12, b: 22 }, selection: Rgb { r: 31, g: 37, b: 58 }, search_match: Rgb { r: 49, g: 54, b: 67 }, search_current: Rgb { r: 39, g: 106, b: 98 }, ansi: [Rgb { r: 11, g: 12, b: 22 }, Rgb { r: 80, g: 248, b: 114 }, Rgb { r: 79, g: 232, b: 143 }, Rgb { r: 80, g: 247, b: 212 }, Rgb { r: 130, g: 157, b: 212 }, Rgb { r: 134, g: 167, b: 223 }, Rgb { r: 124, g: 248, b: 247 }, Rgb { r: 221, g: 247, b: 255 }, Rgb { r: 45, g: 52, b: 80 }, Rgb { r: 133, g: 255, b: 157 }, Rgb { r: 156, g: 247, b: 194 }, Rgb { r: 164, g: 255, b: 236 }, Rgb { r: 196, g: 210, b: 237 }, Rgb { r: 205, g: 219, b: 244 }, Rgb { r: 209, g: 255, b: 254 }, Rgb { r: 221, g: 247, b: 255 }] }
 
 [white]
@@ -1324,6 +1348,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #c0c0c099
 scrim #00000066
+pane_inactive_scrim #0000000f
+pane_bell #4a4a4a
 terminal TerminalPalette { foreground: Rgb { r: 0, g: 0, b: 0 }, bold_foreground: Rgb { r: 0, g: 0, b: 0 }, dim_foreground: Rgb { r: 73, g: 73, b: 73 }, background: Rgb { r: 255, g: 255, b: 255 }, cursor: Rgb { r: 0, g: 0, b: 0 }, cursor_text: Rgb { r: 255, g: 255, b: 255 }, selection: Rgb { r: 192, g: 192, b: 192 }, search_match: Rgb { r: 229, g: 229, b: 229 }, search_current: Rgb { r: 183, g: 183, b: 183 }, ansi: [Rgb { r: 255, g: 255, b: 255 }, Rgb { r: 42, g: 42, b: 42 }, Rgb { r: 58, g: 58, b: 58 }, Rgb { r: 74, g: 74, b: 74 }, Rgb { r: 26, g: 26, b: 26 }, Rgb { r: 46, g: 46, b: 46 }, Rgb { r: 62, g: 62, b: 62 }, Rgb { r: 0, g: 0, b: 0 }, Rgb { r: 128, g: 128, b: 128 }, Rgb { r: 42, g: 42, b: 42 }, Rgb { r: 58, g: 58, b: 58 }, Rgb { r: 74, g: 74, b: 74 }, Rgb { r: 26, g: 26, b: 26 }, Rgb { r: 46, g: 46, b: 46 }, Rgb { r: 62, g: 62, b: 62 }, Rgb { r: 0, g: 0, b: 0 }] }
 
 [lupine]
@@ -1426,6 +1452,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #75757599
 scrim #21212166
+pane_inactive_scrim #0000000f
+pane_bell #026fde
 terminal TerminalPalette { foreground: Rgb { r: 33, g: 33, b: 33 }, bold_foreground: Rgb { r: 0, g: 0, b: 0 }, dim_foreground: Rgb { r: 81, g: 81, b: 81 }, background: Rgb { r: 250, g: 250, b: 250 }, cursor: Rgb { r: 0, g: 0, b: 0 }, cursor_text: Rgb { r: 250, g: 250, b: 250 }, selection: Rgb { r: 208, g: 208, b: 208 }, search_match: Rgb { r: 222, g: 222, b: 222 }, search_current: Rgb { r: 151, g: 194, b: 239 }, ansi: [Rgb { r: 250, g: 250, b: 250 }, Rgb { r: 201, g: 0, b: 196 }, Rgb { r: 74, g: 47, b: 208 }, Rgb { r: 2, g: 111, b: 222 }, Rgb { r: 50, g: 100, b: 235 }, Rgb { r: 138, g: 74, b: 215 }, Rgb { r: 12, g: 103, b: 222 }, Rgb { r: 33, g: 33, b: 33 }, Rgb { r: 158, g: 158, b: 158 }, Rgb { r: 249, g: 48, b: 251 }, Rgb { r: 159, g: 133, b: 224 }, Rgb { r: 53, g: 143, b: 255 }, Rgb { r: 84, g: 130, b: 255 }, Rgb { r: 179, g: 99, b: 255 }, Rgb { r: 57, g: 134, b: 255 }, Rgb { r: 0, g: 0, b: 0 }] }
 
 [miasma]
@@ -1528,6 +1556,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #1212128c
 scrim #12121259
+pane_inactive_scrim #ffffff0f
+pane_bell #b36d43
 terminal TerminalPalette { foreground: Rgb { r: 194, g: 194, b: 176 }, bold_foreground: Rgb { r: 194, g: 194, b: 176 }, dim_foreground: Rgb { r: 168, g: 168, b: 168 }, background: Rgb { r: 34, g: 34, b: 34 }, cursor: Rgb { r: 194, g: 194, b: 176 }, cursor_text: Rgb { r: 34, g: 34, b: 34 }, selection: Rgb { r: 56, g: 56, b: 56 }, search_match: Rgb { r: 61, g: 61, b: 58 }, search_current: Rgb { r: 92, g: 64, b: 47 }, ansi: [Rgb { r: 34, g: 34, b: 34 }, Rgb { r: 104, g: 87, b: 66 }, Rgb { r: 95, g: 135, b: 95 }, Rgb { r: 179, g: 109, b: 67 }, Rgb { r: 120, g: 130, b: 75 }, Rgb { r: 187, g: 119, b: 68 }, Rgb { r: 201, g: 165, b: 84 }, Rgb { r: 194, g: 194, b: 176 }, Rgb { r: 102, g: 102, b: 102 }, Rgb { r: 104, g: 87, b: 66 }, Rgb { r: 95, g: 135, b: 95 }, Rgb { r: 179, g: 109, b: 67 }, Rgb { r: 120, g: 130, b: 75 }, Rgb { r: 187, g: 119, b: 68 }, Rgb { r: 201, g: 165, b: 84 }, Rgb { r: 194, g: 194, b: 176 }] }
 
 [retro-82]
@@ -1630,6 +1660,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #020c178c
 scrim #020c1759
+pane_inactive_scrim #ffffff0f
+pane_bell #e97b3c
 terminal TerminalPalette { foreground: Rgb { r: 246, g: 220, b: 172 }, bold_foreground: Rgb { r: 246, g: 220, b: 172 }, dim_foreground: Rgb { r: 143, g: 191, b: 187 }, background: Rgb { r: 5, g: 24, b: 46 }, cursor: Rgb { r: 246, g: 220, b: 172 }, cursor_text: Rgb { r: 5, g: 24, b: 46 }, selection: Rgb { r: 19, g: 78, b: 90 }, search_match: Rgb { r: 43, g: 64, b: 73 }, search_current: Rgb { r: 96, g: 64, b: 52 }, ansi: [Rgb { r: 5, g: 24, b: 46 }, Rgb { r: 248, g: 85, b: 37 }, Rgb { r: 2, g: 131, b: 145 }, Rgb { r: 233, g: 123, b: 60 }, Rgb { r: 63, g: 143, b: 138 }, Rgb { r: 63, g: 143, b: 138 }, Rgb { r: 140, g: 191, b: 184 }, Rgb { r: 246, g: 220, b: 172 }, Rgb { r: 42, g: 107, b: 120 }, Rgb { r: 248, g: 85, b: 37 }, Rgb { r: 2, g: 131, b: 145 }, Rgb { r: 233, g: 123, b: 60 }, Rgb { r: 250, g: 169, b: 104 }, Rgb { r: 63, g: 143, b: 138 }, Rgb { r: 140, g: 191, b: 184 }, Rgb { r: 246, g: 220, b: 172 }] }
 
 [last-horizon]
@@ -1732,6 +1764,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #0606068c
 scrim #06060659
+pane_inactive_scrim #ffffff0f
+pane_bell #6b5e73
 terminal TerminalPalette { foreground: Rgb { r: 250, g: 252, b: 251 }, bold_foreground: Rgb { r: 226, g: 221, b: 220 }, dim_foreground: Rgb { r: 197, g: 194, b: 195 }, background: Rgb { r: 12, g: 11, b: 12 }, cursor: Rgb { r: 226, g: 221, b: 220 }, cursor_text: Rgb { r: 12, g: 11, b: 12 }, selection: Rgb { r: 88, g: 78, b: 81 }, search_match: Rgb { r: 51, g: 50, b: 51 }, search_current: Rgb { r: 50, g: 44, b: 53 }, ansi: [Rgb { r: 12, g: 11, b: 12 }, Rgb { r: 195, g: 139, b: 123 }, Rgb { r: 135, g: 169, b: 176 }, Rgb { r: 107, g: 94, b: 115 }, Rgb { r: 181, g: 151, b: 144 }, Rgb { r: 196, g: 216, b: 226 }, Rgb { r: 165, g: 160, b: 182 }, Rgb { r: 250, g: 252, b: 251 }, Rgb { r: 88, g: 78, b: 81 }, Rgb { r: 195, g: 139, b: 123 }, Rgb { r: 135, g: 169, b: 176 }, Rgb { r: 107, g: 94, b: 115 }, Rgb { r: 181, g: 151, b: 144 }, Rgb { r: 196, g: 216, b: 226 }, Rgb { r: 165, g: 160, b: 182 }, Rgb { r: 226, g: 221, b: 220 }] }
 
 [solitude]
@@ -1834,6 +1868,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #080a0b8c
 scrim #080a0b59
+pane_inactive_scrim #ffffff0f
+pane_bell #d9dbdc
 terminal TerminalPalette { foreground: Rgb { r: 202, g: 204, b: 204 }, bold_foreground: Rgb { r: 165, g: 174, b: 180 }, dim_foreground: Rgb { r: 165, g: 165, b: 169 }, background: Rgb { r: 16, g: 19, b: 21 }, cursor: Rgb { r: 165, g: 174, b: 180 }, cursor_text: Rgb { r: 16, g: 19, b: 21 }, selection: Rgb { r: 52, g: 61, b: 65 }, search_match: Rgb { r: 47, g: 50, b: 52 }, search_current: Rgb { r: 96, g: 99, b: 101 }, ansi: [Rgb { r: 16, g: 19, b: 21 }, Rgb { r: 86, g: 93, b: 96 }, Rgb { r: 159, g: 165, b: 169 }, Rgb { r: 217, g: 219, b: 220 }, Rgb { r: 121, g: 129, b: 134 }, Rgb { r: 174, g: 174, b: 174 }, Rgb { r: 112, g: 112, b: 112 }, Rgb { r: 202, g: 204, b: 204 }, Rgb { r: 75, g: 78, b: 85 }, Rgb { r: 222, g: 97, b: 69 }, Rgb { r: 52, g: 61, b: 65 }, Rgb { r: 201, g: 194, b: 180 }, Rgb { r: 93, g: 99, b: 103 }, Rgb { r: 154, g: 154, b: 154 }, Rgb { r: 112, g: 112, b: 112 }, Rgb { r: 165, g: 174, b: 180 }] }
 
 [jade-horse]
@@ -1936,6 +1972,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #0a17138c
 scrim #0a171359
+pane_inactive_scrim #ffffff0f
+pane_bell #c5cc91
 terminal TerminalPalette { foreground: Rgb { r: 223, g: 237, b: 229 }, bold_foreground: Rgb { r: 240, g: 250, b: 244 }, dim_foreground: Rgb { r: 178, g: 198, b: 188 }, background: Rgb { r: 20, g: 38, b: 32 }, cursor: Rgb { r: 240, g: 250, b: 244 }, cursor_text: Rgb { r: 20, g: 38, b: 32 }, selection: Rgb { r: 43, g: 81, b: 71 }, search_match: Rgb { r: 61, g: 80, b: 73 }, search_current: Rgb { r: 91, g: 104, b: 77 }, ansi: [Rgb { r: 20, g: 38, b: 32 }, Rgb { r: 216, g: 141, b: 145 }, Rgb { r: 139, g: 203, b: 177 }, Rgb { r: 197, g: 204, b: 145 }, Rgb { r: 150, g: 183, b: 208 }, Rgb { r: 183, g: 161, b: 200 }, Rgb { r: 134, g: 199, b: 197 }, Rgb { r: 223, g: 237, b: 229 }, Rgb { r: 100, g: 136, b: 123 }, Rgb { r: 230, g: 166, b: 170 }, Rgb { r: 167, g: 223, b: 197 }, Rgb { r: 220, g: 225, b: 172 }, Rgb { r: 176, g: 205, b: 227 }, Rgb { r: 207, g: 188, b: 224 }, Rgb { r: 162, g: 220, b: 218 }, Rgb { r: 240, g: 250, b: 244 }] }
 
 [starship]
@@ -2038,6 +2076,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #0e0e108c
 scrim #0e0e1059
+pane_inactive_scrim #ffffff0f
+pane_bell #ffc27a
 terminal TerminalPalette { foreground: Rgb { r: 245, g: 245, b: 247 }, bold_foreground: Rgb { r: 255, g: 255, b: 255 }, dim_foreground: Rgb { r: 183, g: 183, b: 186 }, background: Rgb { r: 28, g: 28, b: 30 }, cursor: Rgb { r: 255, g: 255, b: 255 }, cursor_text: Rgb { r: 28, g: 28, b: 30 }, selection: Rgb { r: 58, g: 58, b: 60 }, search_match: Rgb { r: 71, g: 71, b: 73 }, search_current: Rgb { r: 119, g: 94, b: 67 }, ansi: [Rgb { r: 28, g: 28, b: 30 }, Rgb { r: 255, g: 95, b: 74 }, Rgb { r: 255, g: 159, b: 10 }, Rgb { r: 255, g: 194, b: 122 }, Rgb { r: 143, g: 184, b: 222 }, Rgb { r: 255, g: 143, b: 163 }, Rgb { r: 166, g: 220, b: 239 }, Rgb { r: 245, g: 245, b: 247 }, Rgb { r: 142, g: 142, b: 147 }, Rgb { r: 255, g: 131, b: 115 }, Rgb { r: 255, g: 179, b: 64 }, Rgb { r: 255, g: 216, b: 168 }, Rgb { r: 181, g: 208, b: 234 }, Rgb { r: 255, g: 179, b: 193 }, Rgb { r: 205, g: 238, b: 250 }, Rgb { r: 255, g: 255, b: 255 }] }
 
 [vantablack]
@@ -2140,6 +2180,8 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #0707078c
 scrim #07070759
+pane_inactive_scrim #ffffff0f
+pane_bell #cecece
 terminal TerminalPalette { foreground: Rgb { r: 255, g: 255, b: 255 }, bold_foreground: Rgb { r: 255, g: 255, b: 255 }, dim_foreground: Rgb { r: 156, g: 156, b: 156 }, background: Rgb { r: 0, g: 0, b: 0 }, cursor: Rgb { r: 255, g: 255, b: 255 }, cursor_text: Rgb { r: 0, g: 0, b: 0 }, selection: Rgb { r: 26, g: 26, b: 26 }, search_match: Rgb { r: 42, g: 42, b: 42 }, search_current: Rgb { r: 82, g: 82, b: 82 }, ansi: [Rgb { r: 0, g: 0, b: 0 }, Rgb { r: 164, g: 164, b: 164 }, Rgb { r: 182, g: 182, b: 182 }, Rgb { r: 206, g: 206, b: 206 }, Rgb { r: 141, g: 141, b: 141 }, Rgb { r: 155, g: 155, b: 155 }, Rgb { r: 176, g: 176, b: 176 }, Rgb { r: 255, g: 255, b: 255 }, Rgb { r: 122, g: 122, b: 122 }, Rgb { r: 164, g: 164, b: 164 }, Rgb { r: 182, g: 182, b: 182 }, Rgb { r: 206, g: 206, b: 206 }, Rgb { r: 141, g: 141, b: 141 }, Rgb { r: 155, g: 155, b: 155 }, Rgb { r: 176, g: 176, b: 176 }, Rgb { r: 255, g: 255, b: 255 }] }
 
 [lumon]
@@ -2242,4 +2284,6 @@ shadow_ring #0a1e5108
 palette_shadow #00000040
 pane_shadow #0b12168c
 scrim #0b121659
+pane_inactive_scrim #ffffff0f
+pane_bell #6fa4c9
 terminal TerminalPalette { foreground: Rgb { r: 214, g: 226, b: 238 }, bold_foreground: Rgb { r: 242, g: 252, b: 255 }, dim_foreground: Rgb { r: 144, g: 180, b: 207 }, background: Rgb { r: 22, g: 36, b: 45 }, cursor: Rgb { r: 242, g: 252, b: 255 }, cursor_text: Rgb { r: 22, g: 36, b: 45 }, selection: Rgb { r: 36, g: 61, b: 86 }, search_match: Rgb { r: 53, g: 72, b: 86 }, search_current: Rgb { r: 58, g: 87, b: 107 }, ansi: [Rgb { r: 22, g: 36, b: 45 }, Rgb { r: 77, g: 134, b: 176 }, Rgb { r: 94, g: 149, b: 188 }, Rgb { r: 111, g: 164, b: 201 }, Rgb { r: 111, g: 184, b: 227 }, Rgb { r: 139, g: 201, b: 235 }, Rgb { r: 180, g: 228, b: 246 }, Rgb { r: 214, g: 226, b: 238 }, Rgb { r: 48, g: 72, b: 96 }, Rgb { r: 115, g: 166, b: 203 }, Rgb { r: 134, g: 183, b: 216 }, Rgb { r: 157, g: 202, b: 229 }, Rgb { r: 242, g: 252, b: 255 }, Rgb { r: 177, g: 216, b: 238 }, Rgb { r: 209, g: 238, b: 248 }, Rgb { r: 242, g: 252, b: 255 }] }
