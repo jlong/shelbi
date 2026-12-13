@@ -36,6 +36,17 @@ pub struct Args {
     /// Keep the full raw output log (the project's opt-in). Off unless passed.
     #[arg(long = "raw-log")]
     raw_log: bool,
+    /// A variable the child gets on top of the login environment, as
+    /// `KEY=VALUE`. Repeatable.
+    #[arg(long = "env", value_parser = shelbi_session::parse_env_arg)]
+    env: Vec<(String, String)>,
+    /// A split pane's launch kind (`shell`, `editor`, `runner:<r>`,
+    /// `agent:<a>`), recorded in `meta.json`. Needs `--pane-dir`.
+    #[arg(long = "pane-kind", requires = "pane_dir")]
+    pane_kind: Option<String>,
+    /// The directory the split pane was opened in. Needs `--pane-kind`.
+    #[arg(long = "pane-dir", requires = "pane_kind")]
+    pane_dir: Option<PathBuf>,
     /// The child program and its arguments — everything after `--`.
     #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
     child_argv: Vec<String>,
@@ -44,6 +55,11 @@ pub struct Args {
 /// Dispatch `shelbi __session`.
 pub fn run(args: Args) -> Result<()> {
     shelbi_session::run(shelbi_session::RunArgs {
+        env: args.env,
+        pane: args
+            .pane_kind
+            .zip(args.pane_dir)
+            .map(|(kind, dir)| shelbi_session::PaneMeta { kind, dir }),
         id: args.id,
         name: args.name,
         cwd: args.cwd,

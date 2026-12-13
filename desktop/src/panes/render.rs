@@ -1,0 +1,488 @@
+//! A split tab's main area (`Plans/split-panes.md` 5, 6 and 9.1): the
+//! generalization of `workspace_layout::render_split` to the layout tree.
+//!
+//! The split area is measured each frame (a canvas reports its bounds to the
+//! window) and the shared solver places every pane and divider in it, in
+//! points: each pane is drawn at its rect, each divider as a 1pt line in its
+//! 5pt grab area. Solving the tree with the same solver the split and
+//! resize checks use keeps what is drawn and what is allowed in step, and
+//! a window too small for the layout shows the focused pane alone with a
+//! band saying so (the squeeze) instead of slivers.
+//!
+//! - Unfocused session panes carry the `pane_inactive_scrim`; a press on one
+//!   focuses it without reaching its program (iTerm's rule), the wheel
+//!   still scrolls it. The focused pane is clear, and its cursor is solid
+//!   while the others' are hollow, as today. No ring.
+//! - A zoomed pane carries a small "Zoomed · 3 panes" chip at its top
+//!   right; a click on it un-zooms.
+//! - An unfocused pane whose program rang the bell flashes its edge in
+//!   `pane_bell`.
+//! - A tab of one pane is its main view, untouched. A shell tab's lone
+//!   pane is drawn as a pane, at the main area's insets.
+//! - A restored pane says "Reattaching…" while its session is looked for;
+//!   one whose session is gone shows its ended card, and one it couldn't
+//!   attach to says so, with Try Again (`sp-desktop-restore`). When a quit
+//!   ended several, a band over the split area offers Relaunch All.
+
+use std::time::Instant;
+
+use gpui::{
+    canvas, div, prelude::*, px, AnyElement, Context, CursorStyle, Div, FontWeight, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Role, SharedString,
+};
+use shelbi_app::panes::launch::{describe, spoken, SpokenState};
+use shelbi_app::panes::{Axis, PaneContent, PaneId, Rect};
+
+use super::set::PaneSet;
+use super::{CANT_ATTACH_TEXT, CHOOSING_TEXT, REATTACHING_TEXT};
+use crate::app::ShelbiWindow;
+use crate::elements::terminal::metrics::PRIMARY_FAMILY;
+use crate::theme::style::{self, ButtonKind, ButtonSize};
+use crate::theme::{Hue, Theme};
+
+/// The inset of the zoom chip from its pane's top and right edges.
+const CHIP_INSET: f32 = 8.0;
+
+/// `main` and the tab's other panes, laid out. `main` is the main pane's
+/// view (the body the main area always drew); a tab of one pane returns it
+/// as it is.
+pub fn render(
+    set: &PaneSet,
+    tab: &str,
+    main: AnyElement,
+    theme: &Theme,
+    now: Instant,
+    cx: &mut Context<ShelbiWindow>,
+) -> AnyElement {
+    if !set.measures() {
+        return main;
+    }
+    let band = set.wants_relaunch_all().then(|| relaunch_all_band(set, tab, theme, cx));
+    let panes = render_panes(set, tab, main, theme, now, cx);
+    match band {
+        // The band sits over the split area, which is measured under it.
+        Some(band) => div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(band)
+            .child(div().flex().flex_col().flex_1().min_h_0().min_w_0().child(panes))
+            .into_any_element(),
+        None => panes,
+    }
+}
+
+/// The Relaunch All band (plan 9.1): how many panes a quit ended, and the
+/// button that relaunches them all, each under its own name.
+fn relaunch_all_band(set: &PaneSet, tab: &str, theme: &Theme, cx: &mut Context<ShelbiWindow>) -> AnyElement {
+    let n = set.quit_ended().len();
+    let text = if set.is_shell_tab() {
+        format!("{n} panes ended when Shelbi quit.")
+    } else {
+        format!("{n} panes ended when the project was quit.")
+    };
+    let tab: SharedString = tab.to_string().into();
+    let button = style::button("pane-relaunch-all", "Relaunch All", ButtonKind::Primary, ButtonSize::Small, false, theme)
+        .on_click(cx.listener(move |w, _, window, cx| w.pane_relaunch_all(&tab, window, cx)));
+    style::notice_band(theme.opaque().hue(Hue::Yellow).1, theme)
+        .debug_selector(|| "pane-relaunch-all-band".into())
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap_2()
+        .child(div().min_w_0().child(text))
+        .child(button)
+        .into_any_element()
+}
+
+/// The split area: each pane at its solved rect, and the dividers.
+fn render_panes(
+    set: &PaneSet,
+    tab: &str,
+    main: AnyElement,
+    theme: &Theme,
+    now: Instant,
+    cx: &mut Context<ShelbiWindow>,
+) -> AnyElement {
+    let tab: SharedString = tab.to_string().into();
+    let measure = {
+        let tab = tab.clone();
+        let this = cx.entity().downgrade();
+        canvas(
+            move |bounds, window, cx| {
+                let _ = this.update(cx, |w, cx| w.pane_area_laid_out(&tab, bounds, window, cx));
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full()
+    };
+    let container = div()
+        .id("panes")
+        .debug_selector(|| "panes".into())
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_h_0()
+        .min_w_0()
+        .overflow_hidden();
+    let area = set.area_rect().filter(|_| set.is_split() || set.is_shell_tab());
+    let Some(area) = area else {
+        // A split on its way: the area is measured now, the panes laid out
+        // in it once the split is made.
+        return container.child(div().flex().flex_1().min_h_0().min_w_0().child(main)).child(measure).into_any_element();
+    };
+    let solved = set.layout.solve(area, &set.metrics);
+    let mut main = Some(main);
+    let count = set.layout.len();
+
+    if solved.squeezed {
+        // Too small for the layout: the focused pane alone, and the band.
+        let focused = set.layout.focused().clone();
+        let pane = pane_element(set, &tab, &focused, &mut main, true, theme, now, cx);
+        let band = style::notice_band(theme.opaque().hue(Hue::Yellow).1, theme)
+            .debug_selector(|| "pane-squeezed".into())
+            .child(div().min_w_0().child(format!("Window too small for {count} panes")));
+        return container
+            .child(div().relative().flex().flex_1().min_h_0().min_w_0().child(pane))
+            .child(band)
+            .child(measure)
+            .into_any_element();
+    }
+
+    let focused = set.layout.focused().clone();
+    let zoomed = set.layout.zoomed().cloned();
+    let mut children: Vec<AnyElement> = Vec::new();
+    for (id, rect) in &solved.panes {
+        let pane = pane_element(set, &tab, id, &mut main, *id == focused, theme, now, cx);
+        let chip = (zoomed.as_ref() == Some(id)).then(|| zoom_chip(&tab, count, theme, cx));
+        children.push(at(*rect).child(pane).children(chip).into_any_element());
+    }
+    let dragging = set.drag.as_ref().map(|d| d.path.clone());
+    for (i, d) in solved.dividers.iter().enumerate() {
+        let lit = dragging.as_ref() == Some(&d.path);
+        let color = if lit { theme.icon } else { theme.divider };
+        let line = match d.axis {
+            // A row's dividers stand between side-by-side panes.
+            Axis::Row => div().w(px(1.0)).h_full(),
+            Axis::Column => div().h(px(1.0)).w_full(),
+        }
+        .bg(color);
+        children.push(
+            at(d.rect)
+                .debug_selector(move || format!("pane-divider-{i}"))
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(theme.canvas)
+                .child(line)
+                .into_any_element(),
+        );
+        let path = d.path.clone();
+        let axis = d.axis;
+        let tab = tab.clone();
+        children.push(
+            at(d.grab)
+                .id(SharedString::from(format!("pane-grab-{i}")))
+                .debug_selector(move || format!("pane-grab-{i}"))
+                .cursor(match d.axis {
+                    Axis::Row => CursorStyle::ResizeLeftRight,
+                    Axis::Column => CursorStyle::ResizeUpDown,
+                })
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |w, ev: &MouseDownEvent, _, cx| {
+                        w.pane_divider_pressed(&tab, path.clone(), axis, ev.click_count, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .into_any_element(),
+        );
+    }
+    let moved = tab.clone();
+    let released = tab.clone();
+    let released_out = tab.clone();
+    container
+        .on_mouse_move(cx.listener(move |w, ev: &MouseMoveEvent, _, cx| {
+            w.pane_divider_moved(&moved, ev.position, cx);
+        }))
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(move |w, _, _, cx| w.pane_divider_released(&released, cx)),
+        )
+        .on_mouse_up_out(
+            MouseButton::Left,
+            cx.listener(move |w, _, _, cx| w.pane_divider_released(&released_out, cx)),
+        )
+        .children(children)
+        .child(measure)
+        .into_any_element()
+}
+
+/// A div placed at `r` in the split area.
+fn at(r: Rect<f32>) -> Div {
+    div().absolute().left(px(r.x)).top(px(r.y)).w(px(r.w)).h(px(r.h))
+}
+
+/// Pane `id`: the main pane's view (taken from `main`, drawn once), a
+/// choosing pane's placeholder, or a session pane's terminal or ended card.
+#[allow(clippy::too_many_arguments)]
+fn pane_element(
+    set: &PaneSet,
+    tab: &SharedString,
+    id: &PaneId,
+    main: &mut Option<AnyElement>,
+    focused: bool,
+    theme: &Theme,
+    now: Instant,
+    cx: &mut Context<ShelbiWindow>,
+) -> AnyElement {
+    let key = id.to_string();
+    // What VoiceOver says on reaching the pane: "Shell, ~/src/api, focused".
+    let home = set.facts.as_ref().map(|f| f.home.clone()).unwrap_or_default();
+    let state = SpokenState {
+        focused,
+        zoomed: set.layout.zoomed() == Some(id),
+        ended: set.sessions.get(id).is_some_and(|s| s.ended.is_some()),
+    };
+    let label = SharedString::from(set.layout.pane(id).map(|c| spoken(c, &home, state)).unwrap_or_default());
+    let frame = |name: &str| {
+        let selector = format!("{name}-{key}");
+        div()
+            .id(SharedString::from(selector.clone()))
+            .debug_selector(move || selector)
+            .role(Role::Group)
+            .aria_label(label.clone())
+            .relative()
+            .flex()
+            .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+    };
+    match set.layout.pane(id) {
+        Some(PaneContent::Main) => {
+            // A press anywhere in the main pane focuses it, and reaches the
+            // view as it always did.
+            let tab = tab.clone();
+            div()
+                .id("pane-main")
+                .debug_selector(|| "pane-main".into())
+                .role(Role::Group)
+                .aria_label(label.clone())
+                .relative()
+                .flex()
+                .size_full()
+                .min_w_0()
+                .min_h_0()
+                .overflow_hidden()
+                .capture_any_mouse_down(cx.listener(move |w, _: &MouseDownEvent, _, cx| w.pane_main_pressed(&tab, cx)))
+                .children(main.take())
+                .into_any_element()
+        }
+        Some(PaneContent::Choosing { .. }) => {
+            let handle = set.choosing.get(id).cloned();
+            let (click, enter) = (id.clone(), id.clone());
+            let (click_tab, enter_tab) = (tab.clone(), tab.clone());
+            frame("pane-choosing")
+                .when_some(handle, |d, h| d.track_focus(&h))
+                .items_center()
+                .justify_center()
+                .bg(theme.canvas)
+                .cursor(CursorStyle::PointingHand)
+                .on_click(cx.listener(move |w, _, window, cx| w.pane_open_menu(&click_tab, &click, window, cx)))
+                .on_key_down(cx.listener(move |w, ev: &gpui::KeyDownEvent, window, cx| {
+                    if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.modified() {
+                        w.pane_open_menu(&enter_tab, &enter, window, cx);
+                        cx.stop_propagation();
+                    }
+                }))
+                .child(
+                    div()
+                        .text_color(theme.muted)
+                        .child(format!("{CHOOSING_TEXT}  ·  ↵")),
+                )
+                .into_any_element()
+        }
+        Some(PaneContent::Session(launch)) => {
+            let Some(session) = set.sessions.get(id) else {
+                // A restored pane whose session is being looked for.
+                let looking = set.restoring.contains(id);
+                return frame("pane")
+                    .bg(theme.canvas)
+                    .items_center()
+                    .justify_center()
+                    .when(looking, |d| d.child(div().text_color(theme.muted).child(REATTACHING_TEXT)))
+                    .into_any_element();
+            };
+            let body = match &session.ended {
+                Some(ended) => {
+                    let card = ended_card(tab, id, &describe(launch, &home), ended, theme, cx);
+                    // Return on the focused card relaunches.
+                    let (tab, id) = (tab.clone(), id.clone());
+                    div()
+                        .track_focus(&session.card_focus)
+                        .size_full()
+                        .on_key_down(cx.listener(move |w, ev: &gpui::KeyDownEvent, window, cx| {
+                            if ev.keystroke.key == "enter" && !ev.keystroke.modifiers.modified() {
+                                w.pane_relaunch(&tab, &id, window, cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .child(card)
+                        .into_any_element()
+                }
+                None => session.view.clone().into_any_element(),
+            };
+            let bell = session.bell_until.is_some_and(|until| until > now) && !focused;
+            // An ended card has no program to keep a click from: it is
+            // dimmed alike, but its buttons take the click (a press on it
+            // focuses the pane too, below).
+            let card = session.ended.is_some();
+            let card_focus = (card && !focused).then(|| {
+                let (tab, id) = (tab.clone(), id.clone());
+                move |w: &mut ShelbiWindow, _: &MouseDownEvent, window: &mut gpui::Window, cx: &mut Context<ShelbiWindow>| {
+                    w.pane_clicked(&tab, &id, window, cx)
+                }
+            });
+            let scrim = (!focused && set.layout.len() > 1 && card).then(|| {
+                div().absolute().inset_0().bg(theme.pane_inactive_scrim).into_any_element()
+            });
+            let scrim = scrim.or_else(|| (!focused && set.layout.len() > 1).then(|| {
+                let (tab, id) = (tab.clone(), id.clone());
+                let selector = format!("pane-scrim-{key}");
+                div()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector)
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.pane_inactive_scrim)
+                    // A press focuses the pane and stops here, so a click
+                    // to focus doesn't move vim's cursor; the wheel still
+                    // scrolls it.
+                    .block_mouse_except_scroll()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |w, _, window, cx| {
+                            w.pane_clicked(&tab, &id, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .into_any_element()
+            }));
+            let edge = bell.then(|| {
+                div()
+                    .debug_selector(|| "pane-bell".into())
+                    .absolute()
+                    .inset_0()
+                    .border_1()
+                    .border_color(theme.pane_bell)
+            });
+            let mut pane = frame("pane").bg(theme.canvas);
+            if let Some(focus) = card_focus {
+                pane = pane.on_mouse_down(MouseButton::Left, cx.listener(focus));
+            }
+            pane.child(body).children(scrim).children(edge).into_any_element()
+        }
+        None => div().into_any_element(),
+    }
+}
+
+/// A session pane whose program ended and kept its pane (plan 2.5, 9.1):
+/// what it was, how it ended, its last lines, and Relaunch and Close Pane.
+/// One whose session couldn't be attached to says so, with Try Again first.
+fn ended_card(
+    tab: &SharedString,
+    id: &PaneId,
+    what: &str,
+    ended: &Ended,
+    theme: &Theme,
+    cx: &mut Context<ShelbiWindow>,
+) -> AnyElement {
+    let key = id.to_string();
+    let (relaunch_tab, relaunch_id) = (tab.clone(), id.clone());
+    let (close_tab, close_id) = (tab.clone(), id.clone());
+    let (again_tab, again_id) = (tab.clone(), id.clone());
+    let primary = |first: bool| if first { ButtonKind::Primary } else { ButtonKind::Secondary };
+    let try_again = ended.cant_attach.then(|| {
+        style::button(format!("pane-try-again-{key}"), "Try Again", ButtonKind::Primary, ButtonSize::Small, false, theme)
+            .on_click(cx.listener(move |w, _, window, cx| w.pane_try_again(&again_tab, &again_id, window, cx)))
+    });
+    let relaunch = style::button(
+        format!("pane-relaunch-{key}"),
+        "Relaunch",
+        primary(!ended.cant_attach),
+        ButtonSize::Small,
+        false,
+        theme,
+    )
+    .on_click(cx.listener(move |w, _, window, cx| w.pane_relaunch(&relaunch_tab, &relaunch_id, window, cx)));
+    let close = style::button(format!("pane-close-{key}"), "Close Pane", ButtonKind::Secondary, ButtonSize::Small, false, theme)
+        .on_click(cx.listener(move |w, _, window, cx| w.pane_close(&close_tab, &close_id, window, cx)));
+    // A card it couldn't attach to leads with that, then what it was and
+    // why; an ended one with what it was, then how it ended.
+    let (title, detail) = if ended.cant_attach {
+        (CANT_ATTACH_TEXT.to_string(), format!("{what}: {}", ended.how))
+    } else {
+        (what.to_string(), ended.how.clone())
+    };
+    let selector = if ended.cant_attach {
+        format!("pane-cant-attach-{key}")
+    } else {
+        format!("pane-ended-{key}")
+    };
+    div()
+        .debug_selector(move || selector)
+        .flex()
+        .flex_col()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .p_4()
+        .child(div().text_color(theme.text_loud).font_weight(FontWeight::SEMIBOLD).child(title))
+        .child(div().text_color(theme.muted).child(detail))
+        .when(!ended.lines.is_empty(), |d| {
+            d.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .max_w_full()
+                    .overflow_hidden()
+                    .font_family(PRIMARY_FAMILY)
+                    .text_xs()
+                    .text_color(theme.gray)
+                    .children(ended.lines.iter().map(|l| div().whitespace_nowrap().child(l.clone()))),
+            )
+        })
+        .child(div().flex().flex_row().gap_2().pt_2().children(try_again).child(relaunch).child(close))
+        .into_any_element()
+}
+
+/// The zoomed pane's chip: "Zoomed · 3 panes". A click un-zooms.
+fn zoom_chip(tab: &SharedString, count: usize, theme: &Theme, cx: &mut Context<ShelbiWindow>) -> AnyElement {
+    let tab = tab.clone();
+    // The tab bar's selected-tab chip (awaiting the Figma pass).
+    style::nav_chip(div(), theme)
+        .id("pane-zoom-chip")
+        .debug_selector(|| "pane-zoom-chip".into())
+        .absolute()
+        .top(px(CHIP_INSET))
+        .right(px(CHIP_INSET))
+        .px_2()
+        .py_0p5()
+        .rounded_md()
+        .text_xs()
+        .text_color(theme.foreground)
+        .cursor(CursorStyle::PointingHand)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(cx.listener(move |w, _, window, cx| w.pane_unzoom(&tab, window, cx)))
+        .child(format!("Zoomed · {count} panes"))
+        .into_any_element()
+}
+
+use super::set::Ended;

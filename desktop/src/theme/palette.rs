@@ -198,6 +198,11 @@ pub mod figma {
     /// `surface/overlay`: the backdrop behind the palette and dialogs,
     /// `Black/950` at 35% in Dark, `Slate/600` at 65% in Light.
     pub const SCRIM: Pair = pair(0x02030359, 0x444c65a6);
+    /// No Figma variable yet (`Plans/split-panes.md` 9.3, awaiting a Figma
+    /// pass): about 6% of the canvas's opposite, white over the dark
+    /// canvas and black over the light one, laid over a split tab's
+    /// unfocused terminal panes so the focused one reads as the clear one.
+    pub const PANE_INACTIVE_SCRIM: Pair = pair(0xffffff0f, 0x0000000f);
     /// `shadow/raised card`'s colors (an effect style): the three drops,
     /// and the 1px ring.
     pub const SHADOW: Pair = pair(0x0a1e5105, 0x0a1e5105);
@@ -544,6 +549,14 @@ palette! {
     pane_shadow,
     /// The backdrop behind a modal overlay (`surface/overlay`).
     scrim,
+
+    // ---- Split panes --------------------------------------------------------
+    /// Laid over a split tab's unfocused terminal panes (no Figma variable
+    /// yet).
+    pane_inactive_scrim,
+    /// An unfocused pane's edge flashing for its program's bell
+    /// (`text/ansi_yellow`, as `warning`).
+    pane_bell,
 }
 
 impl Palette {
@@ -688,6 +701,9 @@ impl Palette {
             palette_shadow: pick(PALETTE_SHADOW),
             pane_shadow: pick(SEARCH_DETAIL),
             scrim: pick(SCRIM),
+
+            pane_inactive_scrim: pick(PANE_INACTIVE_SCRIM),
+            pane_bell: yellow,
         }
     }
 
@@ -949,9 +965,15 @@ pub(in crate::theme) fn pairing_list(p: &Palette) -> Vec<Pairing> {
             NON_TEXT,
         );
         check(format!("focus_ring on {sname}"), p.focus_ring, s, NON_TEXT);
+        check(format!("pane_bell on {sname}"), p.pane_bell, s, NON_TEXT);
         check(format!("success_focus_ring on {sname}"), p.success_focus_ring, s, NON_TEXT);
         check(format!("danger_focus_ring on {sname}"), p.danger_focus_ring, s, NON_TEXT);
         check(format!("input_border on {sname}"), p.input_border, s, NON_TEXT);
+    }
+    // A split tab's unfocused terminal: its text under the inactive scrim.
+    let receded = flatten(p.pane_inactive_scrim, p.canvas);
+    for (name, fg) in [("text_loud", p.text_loud), ("foreground", p.foreground), ("gray", p.gray)] {
+        check(format!("{name} on pane_inactive_scrim over canvas"), fg, receded, AA);
     }
     // The board toolbar: `Filter:` and the search's placeholder on its
     // band, a chip's label and icon on each fill over it.

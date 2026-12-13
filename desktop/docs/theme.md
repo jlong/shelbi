@@ -828,6 +828,16 @@ the rule the Button component's Success and Danger styles follow.
 | `pane_shadow` | `#0203038c` | `#acb4cf99` | `shadow/hard`: the task pane's drop (`0 8 32`) over the board |
 | `scrim` | `#02030359` | `#444c65a6` | `surface/overlay`: the backdrop behind the palette and dialogs |
 
+### Split panes
+
+No Figma frame yet (`Plans/split-panes.md` 9.3 items 1 and 4); built from
+the plan's 9.1 wireframes and awaiting a Figma pass.
+
+| Role | Dark | Light | Source, used for |
+|---|---|---|---|
+| `pane_inactive_scrim` | `#ffffff0f` | `#0000000f` | About 6% of the canvas's opposite: laid over a split tab's unfocused terminal panes, so the focused one reads as the clear one. Text under it is checked against AA |
+| `pane_bell` | `#dbc300` | `#8a5f04` | `text/ansi_yellow` (as `warning`): an unfocused pane's 1pt edge for 300ms after its program rings the bell |
+
 ## Contrast
 
 `src/theme/palette.rs` checks every pairing the desktop draws, in both

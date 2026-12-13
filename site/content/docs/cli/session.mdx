@@ -19,7 +19,7 @@ These subcommands are for inspecting and poking a session directly.
 
 | Subcommand | Description |
 | --- | --- |
-| `ls` | List sessions: name, short-id, state, size, task, launch time. |
+| `ls` | List sessions: name, short-id, state, size, task, kind, launch time. |
 | `new` | Spawn a detached session running a command (everything after `--`). |
 | `kill` | Kill a session by signalling its child's process group. |
 | `send` | Send text to a session's PTY, delivered as a bracketed paste. |
@@ -44,21 +44,24 @@ Lists every session on this machine, across all projects, sorted by name then
 id:
 
 ```text
-NAME             ID                STATE           SIZE    TASK        LAUNCHED
-myapp/orch       a563d23f83372c93  live            156x54  -           10-29 14:24
-myapp/ws/alpha   b307bef5303a3402  live            120x40  add-auth    10-29 22:02
-myapp/ws/alpha   b8a9ec12b4b02918  dead(code=143)  -       fix-login   10-29 21:50
+NAME                 ID                STATE           SIZE    TASK       KIND        LAUNCHED
+myapp/orch           a563d23f83372c93  live            156x54  -          -           10-29 14:24
+myapp/pane/k3v7q2xa  9c41d0e2a7f3b615  live            100x30  -          pane:shell  10-29 22:10
+myapp/ws/alpha       b307bef5303a3402  live            120x40  add-auth   -           10-29 22:02
+myapp/ws/alpha       b8a9ec12b4b02918  dead(code=143)  -       fix-login  -           10-29 21:50
 ```
 
 `STATE` is `live`, `dead`, `dead(code=N)`, or `dead(sig=N)`. `SIZE` is
-`<cols>x<rows>` for a live session and `-` for a dead one. Dead sessions stay
+`<cols>x<rows>` for a live session and `-` for a dead one. `KIND` names what a
+split pane's session runs (`pane:shell`, `pane:editor`, `pane:runner:codex`,
+`pane:agent:developer`) and is `-` for every other session. Dead sessions stay
 listed until pruned, so a relaunch leaves its predecessors behind. With no
 sessions it prints `no sessions`.
 
 ### `new`
 
 ```text
-shelbi session new --name <NAME> [--cwd <CWD>] [--cols <COLS>] [--rows <ROWS>] [--task <TASK>] [--raw-log] -- <COMMAND>...
+shelbi session new --name <NAME> [--cwd <CWD>] [--cols <COLS>] [--rows <ROWS>] [--task <TASK>] [--raw-log] [--env <KEY=VALUE>]... -- <COMMAND>...
 ```
 
 | Option | Type | Default | Description |
@@ -69,6 +72,7 @@ shelbi session new --name <NAME> [--cwd <CWD>] [--cols <COLS>] [--rows <ROWS>] [
 | `--rows <ROWS>` | number | `24` | Initial screen height in rows. |
 | `--task <TASK>` | string | — | Task id this session serves, if any. |
 | `--raw-log` | flag | off | Keep the full raw output log. |
+| `--env <KEY=VALUE>` | string | — | A variable the child gets on top of its login environment. Repeat it for more than one. |
 | `<COMMAND>...` | string | — | The child program and its arguments, everything after `--`. |
 
 Prints `started session <id> (<name>)` and the session's socket path. Session

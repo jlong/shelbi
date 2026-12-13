@@ -230,6 +230,8 @@ impl Sandbox {
 
     fn spawn(&self, name: &str, size: Size, child_argv: Vec<String>) -> PathBuf {
         let spec = SpawnSpec {
+            env: Vec::new(),
+            pane: None,
             name: name.to_string(),
             cwd: self.root.clone(),
             cols: size.cols,

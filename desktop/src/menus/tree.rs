@@ -497,6 +497,8 @@ pub enum Placement {
     App,
     /// Help: Send Feedback…, Acknowledgements.
     Help,
+    /// Window ▸ Panes: the split-pane commands.
+    Window,
     /// Board-only mutations the registry never lists (they act on a card).
     Board,
     /// The palette's search results (an issue, a Changelog entry), which the
@@ -539,6 +541,8 @@ pub fn place(kind: &CommandKind) -> Placement {
         CommandKind::NewWindow => Placement::File,
         // View ▸ Switch Machine…, live while the machine switcher shows.
         CommandKind::SwitchMachine => Placement::View,
+        // Window ▸ Panes, where iTerm's and Ghostty's split commands are.
+        CommandKind::Pane(_) => Placement::Window,
         CommandKind::OpenEditor { .. } => Placement::File,
         CommandKind::Detach => Placement::App,
         CommandKind::DetachOtherClients => Placement::App,
@@ -608,7 +612,7 @@ pub fn build(model: &CommandModel, keymaps: &Keymaps, facts: WindowFacts) -> Men
             edit_menu(),
             view_menu(model, keymaps, facts, &slot),
             go_menu(model, &by_place),
-            window_menu(),
+            window_menu(model, &slot),
             help_menu(&slot),
         ],
     }
@@ -907,7 +911,7 @@ fn go_menu<'a, I: Iterator<Item = &'a Command>>(
     }
 }
 
-fn window_menu() -> MenuSpec {
+fn window_menu(model: &CommandModel, slot: &impl Fn(&str, &str, Option<Shortcut>) -> MenuEntry) -> MenuSpec {
     // AppKit appends the open windows itself (this is the app's Windows
     // menu), each titled with the project it shows now (the title follows a
     // switch), the key one checked.
@@ -917,11 +921,39 @@ fn window_menu() -> MenuSpec {
             AppCommand::Minimize.offered().then(|| app("Minimize", AppCommand::Minimize)),
             Some(app("Zoom", AppCommand::Zoom)),
             Some(MenuEntry::Separator),
+            Some(MenuEntry::Submenu { title: "Panes".into(), items: panes_menu(model, slot) }),
+            Some(MenuEntry::Separator),
         ]
         .into_iter()
         .flatten()
         .collect(),
     }
+}
+
+/// Window ▸ Panes (plan 3.3): Split Right, Split Down, Close Pane, Zoom Pane
+/// and Equalize Panes, then the focus, resize and swap groups, each with its
+/// pane chord ([`crate::keys::PANE_CHORDS`]). Each is a fixed slot, gray
+/// where the registry doesn't list it (no split for the New tab, Close Pane
+/// over the main pane, the rest in a tab of one pane). The window takes the
+/// chords itself; here they label the items.
+fn panes_menu(model: &CommandModel, slot: &impl Fn(&str, &str, Option<Shortcut>) -> MenuEntry) -> Vec<MenuEntry> {
+    use shelbi_app::panes::PaneCommand;
+    let zoomed = model.panes.is_some_and(|p| p.zoomed);
+    let mut items = Vec::new();
+    for command in PaneCommand::all() {
+        // A group starts at the first focus, resize and swap command.
+        if matches!(
+            command,
+            PaneCommand::Focus(shelbi_app::panes::Direction::Left)
+                | PaneCommand::Resize(shelbi_app::panes::Direction::Left)
+                | PaneCommand::Swap(shelbi_app::panes::Direction::Left)
+        ) {
+            items.push(MenuEntry::Separator);
+        }
+        let chord = crate::keys::pane_chord_for(command);
+        items.push(slot(&command.id(), &command.title(zoomed), shortcut(&chord)));
+    }
+    items
 }
 
 fn help_menu(slot: &impl Fn(&str, &str, Option<Shortcut>) -> MenuEntry) -> MenuSpec {
@@ -1116,6 +1148,7 @@ mod tests {
                 workspace: "alpha".into(),
                 agent: "developer".into(),
             }),
+            panes: None,
             // A remote is held: the machine switcher shows.
             switch_machine: true,
         }
@@ -1491,6 +1524,67 @@ mod tests {
         // Window ▸ Zoom stays the window zoom.
         assert_eq!(find(&tree, "Zoom").action, MenuAction::App(AppCommand::Zoom));
         assert_eq!(titles(&tree.menu("Window").unwrap().items)[..2], ["Minimize", "Zoom"]);
+    }
+
+    #[test]
+    fn window_panes_holds_every_pane_command_with_its_chord() {
+        use shelbi_app::panes::{PaneCommand, PaneModel};
+        let panes_of = |tree: &MenuTree| -> Vec<MenuEntry> {
+            let window = tree.menu("Window").unwrap();
+            window
+                .items
+                .iter()
+                .find_map(|e| match e {
+                    MenuEntry::Submenu { title, items } if title == "Panes" => Some(items.clone()),
+                    _ => None,
+                })
+                .expect("Window ▸ Panes")
+        };
+        // A split tab, a session pane focused: every item live, grouped.
+        let mut model = fixture();
+        model.panes = Some(PaneModel { can_split: true, count: 2, focused_is_session: true, zoomed: false });
+        let tree = build(&model, &defaults(), WindowFacts::default());
+        let panes = panes_of(&tree);
+        assert_eq!(
+            titles(&panes),
+            [
+                "Split Right", "Split Down", "Close Pane", "Zoom Pane", "Equalize Panes", "-",
+                "Focus Pane Left", "Focus Pane Right", "Focus Pane Up", "Focus Pane Down",
+                "Focus Next Pane", "Focus Previous Pane", "-",
+                "Resize Pane Left", "Resize Pane Right", "Resize Pane Up", "Resize Pane Down", "-",
+                "Swap Pane Left", "Swap Pane Right", "Swap Pane Up", "Swap Pane Down",
+            ]
+        );
+        // After Minimize (macOS only: Hyprland owns it on Linux) and Zoom.
+        let window = titles(&tree.menu("Window").unwrap().items);
+        let zoom = window.iter().position(|t| t == "Zoom").expect("Window ▸ Zoom");
+        assert_eq!(window[zoom + 2], "Panes ▸", "{window:?}");
+        for command in PaneCommand::all() {
+            let item = items(&panes).into_iter().find(|i| i.action == MenuAction::Command(command.id())).unwrap();
+            assert!(item.enabled, "{}", item.title);
+            assert_eq!(item.shortcut, shortcut(&crate::keys::pane_chord_for(command)), "{}", item.title);
+            assert!(item.shortcut.is_some(), "{}", item.title);
+            assert_eq!(place(&CommandKind::Pane(command)), Placement::Window);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let split = find(&tree, "Split Right").shortcut.clone().unwrap();
+            assert_eq!((split.keystroke.as_str(), split.display.as_str()), ("cmd-\\", "⌘\\"));
+            assert_eq!(find(&tree, "Close Pane").shortcut.as_ref().map(|s| s.display.as_str()), Some("⌘W"));
+        }
+        // Zoomed: the toggle says what it does now.
+        model.panes = Some(PaneModel { zoomed: true, ..model.panes.unwrap() });
+        let tree = build(&model, &defaults(), WindowFacts::default());
+        assert!(find(&tree, "Unzoom Pane").enabled);
+        // A tab of one pane: only the splits; the main pane focused: no Close
+        // Pane. Nothing to split (the New tab): every item gray, no chord.
+        model.panes = Some(PaneModel { can_split: true, count: 1, focused_is_session: false, zoomed: false });
+        let tree = build(&model, &defaults(), WindowFacts::default());
+        let live: Vec<String> = items(&panes_of(&tree)).into_iter().filter(|i| i.enabled).map(|i| i.title.clone()).collect();
+        assert_eq!(live, ["Split Right", "Split Down"]);
+        model.panes = None;
+        let tree = build(&model, &defaults(), WindowFacts::default());
+        assert!(items(&panes_of(&tree)).iter().all(|i| !i.enabled && i.shortcut.is_none()));
     }
 
     #[test]

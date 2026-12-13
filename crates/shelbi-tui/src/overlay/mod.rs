@@ -29,6 +29,7 @@ pub mod feedback;
 pub mod new_task;
 pub mod orchestrator_switch;
 pub mod palette;
+pub mod palette_menu;
 pub mod review_confirm;
 pub mod review_reject;
 pub mod zen_intro;

@@ -220,6 +220,10 @@ pub struct Shell {
     /// Whether the session and view states are saved to disk (the app's
     /// shell; a test's default one saves nothing).
     persist: bool,
+    /// What ends each window's shell-tab panes, for a window closed while
+    /// others stay open (its slot isn't reopened, so its shell tabs never
+    /// come back): `sp-desktop-restore`.
+    shell_ends: HashMap<WindowId, Vec<panes_restore::PaneEnder>>,
     /// Test seam: windows open inert (no bootstrap, feed or disk reads).
     #[cfg(test)]
     inert_windows: bool,
@@ -244,6 +248,7 @@ impl Shell {
             session,
             session_generation: 0,
             persist: true,
+            shell_ends: HashMap::new(),
             #[cfg(test)]
             inert_windows: false,
         }
@@ -1069,9 +1074,21 @@ pub fn window_closed(id: WindowId, cx: &mut App) {
         return;
     };
     let closed = shell.windows.remove(at);
+    let ends = shell.shell_ends.remove(&id).unwrap_or_default();
     if !shell.windows.is_empty() {
         shell.session.close(closed.slot);
         save_session(cx);
+        // Its shell tabs won't come back: their panes' sessions end. (The
+        // last window closing quits the app, which keeps them.)
+        if !ends.is_empty() {
+            cx.background_executor()
+                .spawn(async move {
+                    for end in ends {
+                        end();
+                    }
+                })
+                .detach();
+        }
     }
 }
 
@@ -1133,6 +1150,7 @@ pub enum HostCall {
     SwitchProject(String),
     NewWindow,
     SwitchMachine,
+    Pane(shelbi_app::panes::PaneCommand),
     OpenNewTab,
     Detach,
     DetachOthers,
@@ -1242,6 +1260,9 @@ impl CommandHost for Vec<HostCall> {
     }
     fn switch_machine(&mut self) {
         self.push(HostCall::SwitchMachine);
+    }
+    fn pane(&mut self, command: shelbi_app::panes::PaneCommand) {
+        self.push(HostCall::Pane(command));
     }
     fn detach(&mut self) {
         self.push(HostCall::Detach);
@@ -1704,8 +1725,17 @@ pub struct ShelbiWindow {
     /// The shell tab selected (`desktop-open-shell`), by tab id: its
     /// terminal shows, no project ([`Self::chooser`] is set too).
     shell: Option<String>,
-    /// The window's shell tabs, by tab id, each attached while it is open.
-    shells: HashMap<String, (ShellTab, Subscription)>,
+    /// The window's shell tabs, by tab id: what each one's tab says. Their
+    /// panes are in [`Self::panes`], attached while the tab is open.
+    shells: HashMap<String, ShellTab>,
+    /// Each tab's split panes, by tab id: a project tab's from its first
+    /// split (or its saved layout) for as long as it is open, shown or not
+    /// (`sp-desktop-panes`); a shell tab's always (`sp-desktop-restore`).
+    panes: HashMap<String, crate::panes::PaneSet>,
+    /// The project tabs whose saved layout this window has read.
+    panes_checked: HashSet<String>,
+    /// When the window wakes to write a pane layout whose save is pending.
+    pane_save_wake: Option<std::time::Instant>,
     /// A tab's context menu (a right-click on it).
     tab_menu: tab_bar::TabMenu,
     /// The machine switcher at the bar's left and its menu
@@ -1864,6 +1894,9 @@ pub struct ShelbiWindow {
     quiet_review: Option<String>,
     /// The switch's first frame is still to come or to finish.
     switch_hold: Option<SwitchHold>,
+    /// A tab switch is showing the tab's view: its panes keep the focus
+    /// they had, where a pick in the sidebar would focus the main pane.
+    switch_showing: bool,
     pending_rows: Option<PendingRows>,
     /// Test seam: the blocking review work (resolve, load, the content
     /// sessions) in place of the live one over [`Self::project_handle`]
@@ -2044,11 +2077,17 @@ impl ShelbiWindow {
                     tracing::warn!(error = %e, "could not save the project's view state");
                 }
             }
-            // The shells end with the app (their sessions would outlive it).
-            let enders: Vec<_> = this.shells.values().map(|(tab, _)| tab.ender()).collect();
+            // Every pane keeps running (`sp-desktop-restore`): the layouts
+            // are written now, the shell tabs' with the window's slot, so the
+            // next launch brings them back attached.
+            this.flush_pane_saves(cx);
+            this.record_slot(cx);
+            let session = cx.try_global::<Shell>().filter(|s| s.persist).map(|s| s.session.clone());
             cx.background_executor().spawn(async move {
-                for end in enders {
-                    end();
+                if let Some(session) = session {
+                    if let Err(e) = session.save() {
+                        tracing::warn!(error = %e, "could not save the window slots");
+                    }
                 }
             })
         }));
@@ -3308,6 +3347,12 @@ impl ShelbiWindow {
         let away = machine_tabs::from_saved(&window_state.away, &machine);
         window_state.tabs = tabs.keys();
         window_state.away = machine_tabs::to_saved(&away);
+        // Its shell tabs come back once the window is up, their panes
+        // reattaching (`sp-desktop-restore`).
+        let saved_shells = std::mem::take(&mut window_state.shell_tabs);
+        if !saved_shells.is_empty() {
+            cx.defer_in(window, move |this, window, cx| this.restore_shell_tabs(saved_shells, window, cx));
+        }
         // Land on the orchestrator chat, focused, as the TUI does.
         client.set_view(View::Session("orch".into()));
         client.focus_main();
@@ -3372,6 +3417,9 @@ impl ShelbiWindow {
             _new_tab_shell: None,
             shell: None,
             shells: HashMap::new(),
+            panes: HashMap::new(),
+            panes_checked: HashSet::new(),
+            pane_save_wake: None,
             tab_menu: tab_bar::TabMenu::default(),
             switcher: machine_switcher::MachineSwitcher::new(),
             switcher_focus: cx.focus_handle().tab_stop(true),
@@ -3435,6 +3483,7 @@ impl ShelbiWindow {
             review_loader: ReviewLoader::default(),
             quiet_review: None,
             switch_hold: None,
+            switch_showing: false,
             pending_rows: None,
             review_ops: None,
             decisions: ReviewDecisions::default(),
@@ -3543,6 +3592,8 @@ impl ShelbiWindow {
         model.switch_session = self.shown_switch.worker.clone();
         // Switch Machine…, while the machine switcher shows (plan 3.4).
         model.switch_machine = self.switcher_shown;
+        // The shown tab's panes: what the pane commands are listed by.
+        model.panes = self.pane_model();
         // The other tabs: what Close All Other Projects closes.
         let projects = self.tabs.projects();
         let shown = self.shown_id();
@@ -4321,18 +4372,6 @@ impl ShelbiWindow {
         }
     }
 
-    /// A shell's tab shows with nothing over it: the keyboard is its
-    /// terminal's, as the New tab's is its launch screen's
-    /// ([`Self::keep_new_tab_keys`]).
-    fn keep_shell_keys(&self, view: &Entity<SessionView>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.overlay.is_some() || self.tab_menu.is_open() || self.modal_open() {
-            return;
-        }
-        if window.focused(cx).is_none_or(|f| f == self.focus_handle) {
-            view.read(cx).focus_target(cx).focus(window, cx);
-        }
-    }
-
     /// Close the New tab (its `×`, ⌘W on it): nothing to confirm, nothing
     /// stops, and its `×` turns back into the `+`. Selected, the window moves
     /// to its neighbor tab, else to the chooser; `or_close` closes the window
@@ -4396,16 +4435,6 @@ impl ShelbiWindow {
     /// others, and show it.
     fn open_shell_tab(&mut self, spec: ShellSpec, at: ShellTabAt, window: &mut Window, cx: &mut Context<Self>) {
         let id = crate::views::shell_tab::next_id();
-        let tab = ShellTab::open(spec, window.window_handle(), cx);
-        let ended = cx.subscribe_in(tab.view(), window, {
-            let id = id.clone();
-            move |this, _, event: &SessionViewEvent, window, cx| {
-                if *event == SessionViewEvent::Ended {
-                    this.close_shell_tab(&id, window, cx);
-                }
-            }
-        });
-        self.shells.insert(id.clone(), (tab, ended));
         let changed = match at {
             ShellTabAt::NewTab => self.tabs.replace(NEW_TAB, &id),
             ShellTabAt::End => self.tabs.insert(&id),
@@ -4413,13 +4442,9 @@ impl ShelbiWindow {
         if changed {
             self.tabs_changed(cx);
         }
+        // Its first pane, a Shell in the spec's folder (`/pane/<id>`).
+        self.add_shell_tab(&id, &spec, window, cx);
         self.show_shell(&id, window, cx);
-    }
-
-    /// The shell tab shown, if any.
-    fn shown_shell(&self) -> Option<&ShellTab> {
-        let id = self.shell.as_ref().filter(|_| self.chooser)?;
-        self.shells.get(id).map(|(tab, _)| tab)
     }
 
     /// Select shell tab `id`: the project shown goes as a switch takes it,
@@ -4427,11 +4452,7 @@ impl ShelbiWindow {
     /// session stays attached whichever tab shows.
     fn show_shell(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.tab_menu.close((self.clock)());
-        let Some((label, focus)) = self
-            .shells
-            .get(id)
-            .map(|(tab, _)| (tab.label().to_string(), tab.view().read(cx).focus_target(cx)))
-        else {
+        let Some(label) = self.shells.get(id).map(|tab| tab.label().to_string()) else {
             return;
         };
         if !self.chooser {
@@ -4448,7 +4469,9 @@ impl ShelbiWindow {
         }
         self.model = SidebarModel::skeleton("");
         self.palette_inputs = PaletteInputs::default();
-        focus.focus(window, cx);
+        // The keyboard goes to its focused pane.
+        self.client.focus_main();
+        self.focus_main_view(window, cx);
         window.set_window_title(&label);
         self.record_slot(cx);
         self.sync_menus(cx);
@@ -4470,8 +4493,8 @@ impl ShelbiWindow {
         for set in self.away.values_mut() {
             set.tabs.remove(id);
         }
-        // Its session ends as it goes.
-        self.shells.remove(id);
+        // Its panes' sessions end as it goes.
+        self.end_shell_tab_panes(id, window, cx);
         if !shown {
             return;
         }
@@ -4540,6 +4563,9 @@ impl ShelbiWindow {
     /// its views and their sessions and subscriptions, the review flow, the
     /// panel in the column, the feed subscription, its notes.
     fn teardown_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The tab's split panes detach (their sessions keep running); the
+        // set stays the tab's, for when it shows again.
+        self.hide_panes(cx);
         // Whatever the review flow still has running opens nothing.
         if let Some(task) = self.review_loader.pending().map(str::to_string) {
             self.review_loader.cancel(&task);
@@ -4759,7 +4785,11 @@ impl ShelbiWindow {
         // Settings, reopened by a switch from its project section, stays in
         // front: the view is built behind it, for Back.
         let settings = matches!(self.route, Route::Settings(_)).then(|| std::mem::replace(&mut self.route, Route::View));
+        // The tab's panes attach again, the one it left focused focused.
+        self.show_panes(cx);
+        self.switch_showing = true;
         self.perform(HostCall::ShowView(view), window, cx);
+        self.switch_showing = false;
         if let Some(route) = settings {
             self.set_route(route);
             self.focus_main_view(window, cx);
@@ -4808,10 +4838,16 @@ impl ShelbiWindow {
     /// is written here, not off the thread: closing the last window quits the
     /// app, which wouldn't wait for it.
     ///
-    /// On the New tab, or a shell's, ⌘W closes that tab instead.
+    /// On the New tab, or a shell's, ⌘W closes that tab instead; in a split
+    /// tab, the focused pane unless it is the main pane.
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.on_new_tab() {
             self.close_new_tab(false, window, cx);
+            return;
+        }
+        // A split tab's focused session pane closes ahead of the window (a
+        // shell tab's last pane closes its tab).
+        if self.close_focused_pane(window, cx) {
             return;
         }
         if let Some(shell) = self.shell.clone().filter(|_| self.chooser) {
@@ -5286,6 +5322,11 @@ impl ShelbiWindow {
                     });
                 }
                 self.sync_chat(window, cx);
+                // What the sidebar (or a chord) picked shows in the main
+                // pane, which takes focus; a tab switch keeps its pane's.
+                if !self.switch_showing {
+                    self.focus_main_pane();
+                }
                 self.focus_main_view(window, cx);
             }
             HostCall::IssueCommand(kind) => {
@@ -5312,6 +5353,9 @@ impl ShelbiWindow {
                     self.open_machine_menu(true, window, cx);
                 }
             }
+            // Window ▸ Panes and the palette's pane rows: the shown tab's
+            // panes, as the pane chords run them.
+            HostCall::Pane(command) => self.run_pane_command(command, window, cx),
             // Switch Project… with no project named: the New tab's launch
             // screen lists them (the chooser already does).
             HostCall::OpenNewTab => self.new_tab(window, cx),
@@ -5821,8 +5865,8 @@ impl ShelbiWindow {
                 cx.notify();
             }
             // Only a close-on-exit pane (the user shell) ends; the chat
-            // restarts instead.
-            ChatEvent::Ended => {}
+            // restarts instead. A split pane's end and bell are its own.
+            ChatEvent::Ended | ChatEvent::PaneEnded(_) | ChatEvent::PaneFailed(_) | ChatEvent::Bell => {}
         });
         self._view_subscriptions.push(sub);
         self.chat = Some(chat.clone());
@@ -6157,6 +6201,7 @@ impl ShelbiWindow {
         self.sync_review_decision(&task, cx);
         self.client.focus_main();
         self.sync_chat(window, cx);
+        self.focus_main_pane();
         self.focus_main_view(window, cx);
         cx.notify();
     }
@@ -6180,6 +6225,7 @@ impl ShelbiWindow {
         });
         self.client.focus_main();
         self.sync_chat(window, cx);
+        self.focus_main_pane();
         self.focus_main_view(window, cx);
         cx.notify();
     }
@@ -6600,7 +6646,7 @@ impl ShelbiWindow {
                 .issues
                 .as_ref()
                 .is_some_and(|v| v.read(cx).session_focused(window, cx))
-            || self.shown_shell().is_some_and(|tab| tab.view().read(cx).contains_focus(window, cx))
+            || self.shown_panes().is_some_and(|set| set.terminal_focused(window, cx))
     }
 
     /// Start the Activity feed's reader for the window's project, so its
@@ -6848,7 +6894,14 @@ impl ShelbiWindow {
     /// Hand keyboard focus to what the main area shows: a native view, the
     /// chat or the Workspace view takes it (their own keys), anything else
     /// leaves it on the window.
+    ///
+    /// In a split tab it is the focused pane's: a session pane's terminal,
+    /// or the main pane's view as above.
     fn focus_main_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(target) = self.focused_pane_target(cx) {
+            window.focus(&target, cx);
+            return;
+        }
         if matches!(self.route, Route::Review) {
             match &self.review {
                 Some(review) => {
@@ -6960,6 +7013,8 @@ impl ShelbiWindow {
         self.window_state.tabs = self.tabs.keys();
         self.window_state.machine = self.machine.host().map(str::to_string);
         self.window_state.away = machine_tabs::to_saved(&self.away);
+        // The shell tabs' places moved with them.
+        self.window_state.shell_tabs = self.saved_shell_tabs();
         self.forget_idle_hosts(cx);
         if self.hovered_tab.as_ref().is_some_and(|h| !self.tabs.contains(h)) {
             self.hovered_tab = None;
@@ -7025,7 +7080,7 @@ impl ShelbiWindow {
             .iter()
             .map(|id| {
                 let key = tab_key(id);
-                let shell = self.shells.get(id).map(|(tab, _)| tab.label().to_string());
+                let shell = self.shells.get(id).map(|tab| tab.label().to_string());
                 let label = if id == NEW_TAB {
                     tab_bar::NEW_TAB_LABEL.to_string()
                 } else if let Some(shell) = &shell {
@@ -7669,6 +7724,7 @@ impl ShelbiWindow {
         self.sync_chat(window, cx);
         self.banner = None;
         self.client.focus_main();
+        self.focus_main_pane();
         self.focus_main_view(window, cx);
         cx.notify();
     }
@@ -8274,6 +8330,7 @@ impl ShelbiWindow {
                 overlay::error_log::copy(text, cx);
                 self.flash("Copied the error log.", cx);
             }
+            OverlayEvent::LoadPane(kind) => self.load_pane(kind, window, cx),
         }
         cx.notify();
     }
@@ -8988,6 +9045,18 @@ impl ShelbiWindow {
             cx.notify();
             return;
         }
+        if self.chooser && !self.on_shell_tab() {
+            return;
+        }
+        // The pane chords (⌘\ to split, ⌥⌘ arrows to move ...), from a
+        // terminal too (the capture phase hands them here). A focused text
+        // editor claims its own first (the doc editor's ⌘[ and ⌘]). A shell
+        // tab splits too.
+        if let Some(cmd) = crate::keys::pane_chord(&chord) {
+            self.run_pane_command(cmd, window, cx);
+            cx.stop_propagation();
+            return;
+        }
         if self.chooser {
             return;
         }
@@ -9138,6 +9207,12 @@ impl ShelbiWindow {
                     .children(content)
                     .into_any_element()
             }
+        };
+        // A split tab lays the main pane's view out among its others; a tab
+        // of one pane is the view as it always was.
+        let body = match self.shown_panes() {
+            Some(set) => crate::panes::render::render(set, &self.shown_id(), body, theme, std::time::Instant::now(), cx),
+            None => body,
         };
         // A band along the foot of the main area, tinted by what it says.
         let notice = |text: SharedString, hue: Hue| {
@@ -9303,6 +9378,7 @@ fn takes_from_terminal(keymaps: &Keymaps, chord: shelbi_state::keymap::KeyChord)
         || is_new_tab(&chord)
         || font_zoom(&chord).is_some()
         || window_chord(keymaps, &chord).is_some()
+        || crate::keys::pane_chord(&chord).is_some()
 }
 
 /// [`nav_chord`], except that a row chord (⌃1 to ⌃9) a user's `keys.yaml`
@@ -9594,7 +9670,9 @@ impl ShelbiWindow {
         if reveal.animating {
             window.request_animation_frame();
         }
-        ResizeHold::set(window.window_handle().window_id(), reveal.animating, cx);
+        // A pane divider's drag holds them too, until it's let go.
+        let held = reveal.animating || self.panes_dragging();
+        ResizeHold::set(window.window_handle().window_id(), held, cx);
         let column_px = |collapsed: bool| {
             column_swap::column(&frame, collapsed, self.client.sidebar_width(), self.collapsed_panel_cols)
                 .map(|c| sidebar::width_px(c.width_cols, window_width))
@@ -9873,6 +9951,8 @@ impl ShelbiWindow {
             // Under the column and the main area, which paint the window's
             // two surfaces: translucent, it paints nothing.
             .bg(theme.nested(theme.canvas));
+        // Pane layouts whose save is due are written.
+        self.poll_pane_saves(cx);
         let shell = if let Some(launch) = self.new_tab.clone().filter(|_| self.chooser) {
             self.keep_new_tab_keys(&launch, window, cx);
             // The New tab: the launch screen fills the window under the bar,
@@ -9886,9 +9966,15 @@ impl ShelbiWindow {
                     .h_full()
                     .child(launch),
             )
-        } else if let Some(view) = self.shown_shell().map(|tab| tab.view().clone()) {
-            self.keep_shell_keys(&view, window, cx);
-            // A shell's tab: its terminal fills the window under the bar.
+        } else if let Some(tab) = self.shell.clone().filter(|id| self.chooser && self.panes.contains_key(id)) {
+            // A shell's tab: its panes fill the window under the bar.
+            self.run_waiting_split(window, cx);
+            self.sync_pane_insets(cx);
+            self.keep_pane_keys(window, cx);
+            let panes = self
+                .panes
+                .get(&tab)
+                .map(|set| crate::panes::render::render(set, &tab, div().into_any_element(), &theme, std::time::Instant::now(), cx));
             shell.child(
                 div()
                     .debug_selector(|| "shell-tab".into())
@@ -9897,7 +9983,7 @@ impl ShelbiWindow {
                     .min_w_0()
                     .h_full()
                     .bg(theme.canvas)
-                    .child(view),
+                    .children(panes),
             )
         } else if let Some(screen) = self.machine_screen(cx) {
             // The window's remote machine isn't up for it (its selected
@@ -9929,6 +10015,13 @@ impl ShelbiWindow {
             shell.child(chooser)
         } else {
             self.sync_worker_switch(window, cx);
+            self.prune_panes(cx);
+            if !self.panes_checked.contains(&self.shown_id()) {
+                cx.defer_in(window, |this, window, cx| this.restore_shown_panes(window, cx));
+            }
+            self.run_waiting_split(window, cx);
+            self.sync_pane_insets(cx);
+            self.keep_pane_keys(window, cx);
             let main = self.render_main(&theme, cx);
             shell.children(column).children(handle).child(main)
         };
@@ -10255,6 +10348,59 @@ impl ShelbiWindow {
         w
     }
 
+    /// The shown tab's id (the split panes' scenes).
+    pub(crate) fn offscreen_shown_id(&self) -> String {
+        self.shown_id()
+    }
+
+    /// The shown set's session panes, in layout order, as a restore left
+    /// them (the restore scenes): each `Some` card replaces the pane's
+    /// terminal; `restoring` panes are still being looked for.
+    pub(crate) fn offscreen_restored_panes(
+        &mut self,
+        cards: Vec<Option<crate::panes::set::Ended>>,
+        restoring: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let tab = self.shown_id();
+        let Some(set) = self.panes.get_mut(&tab) else {
+            return;
+        };
+        let ids: Vec<_> = set
+            .layout()
+            .leaves()
+            .into_iter()
+            .filter(|id| set.sessions.contains_key(id))
+            .collect();
+        for (id, card) in ids.iter().zip(cards) {
+            let Some(card) = card else {
+                continue;
+            };
+            let session = set.sessions.get_mut(id).unwrap();
+            session.view.update(cx, |v, cx| v.hide(cx));
+            session.ended = Some(card);
+        }
+        for id in ids.iter().rev().take(restoring) {
+            if let Some(session) = set.sessions.remove(id) {
+                session.view.update(cx, |v, cx| v.hide(cx));
+            }
+            set.restoring.insert(id.clone());
+        }
+        cx.notify();
+    }
+
+    /// Report the shown tab's pane terminals' debounced resizes now (gpui
+    /// timers don't fire offscreen), so a frame shows each at its size.
+    pub(crate) fn offscreen_flush_pane_resizes(&self, cx: &mut App) {
+        let panes: Vec<_> = self
+            .shown_panes()
+            .map(|set| set.sessions.values().filter_map(|s| s.view.read(cx).pane().cloned()).collect())
+            .unwrap_or_default();
+        for pane in panes {
+            pane.update(cx, |p, _| p.offscreen_flush_resize());
+        }
+    }
+
     /// Move the sidebar's selection to the row that opens `target`, as a
     /// click on it would (a no-op when no row does).
     pub(crate) fn offscreen_select_target(&mut self, target: &SidebarTarget, cx: &mut Context<Self>) {
@@ -10338,6 +10484,16 @@ impl ShelbiWindow {
 
 #[path = "app_tab_tearoff.rs"]
 mod tab_tearoff_host;
+
+#[path = "app_panes.rs"]
+mod panes_host;
+
+#[path = "app_pane_restore.rs"]
+mod panes_restore;
+
+#[cfg(test)]
+#[path = "app_pane_tests.rs"]
+mod pane_tests;
 
 #[cfg(test)]
 #[path = "app_smoke.rs"]

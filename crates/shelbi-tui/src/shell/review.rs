@@ -150,6 +150,11 @@ pub struct ReviewInterface {
 }
 
 impl ReviewInterface {
+    /// The worktree this interface shows: where a split from it starts.
+    pub fn worktree(&self) -> &str {
+        &self.panel.worktree
+    }
+
     /// Build the interface and start connecting the Chat (agent) content view.
     #[allow(clippy::too_many_arguments)]
     pub fn new(

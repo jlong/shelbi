@@ -21,6 +21,7 @@ mod acknowledgements;
 mod changelog;
 mod diff_view;
 mod overlays;
+pub(crate) mod panes;
 mod provider_chip;
 mod refresh;
 pub mod remote_session;
@@ -517,6 +518,9 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
     // never flashes the banner on frame one. `kitty` drives only that notice, so
     // the placeholder doesn't affect the first frame's rendering.
     let mut state = ShellState::new(project, connector, Caps { kitty: true, ..caps });
+    // The project's split panes as the last run left them: the layout reads
+    // now, and each pane's session is looked for off the UI thread.
+    state.panes.open();
     // Start the daemon + dashboard off the UI thread, and show a status note
     // while it runs. The first frame draws immediately (below), before any of
     // this completes.
@@ -600,6 +604,8 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
     );
     let probe = caps::probe_terminal(caps::KITTY_PROBE_TIMEOUT, ask_graphics);
     state.set_caps(Caps { kitty: probe.keyboard, ..caps });
+    // Inside tmux: does its root table take any pane keys?
+    state.spawn_tmux_keys_check();
     if probe.graphics {
         state.images.enable(crate::kitty::Graphics::query());
         state.dirty = true;
@@ -805,7 +811,14 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
         if state.poll_workspace() {
             state.dirty = true;
         }
+        // The split panes' sessions.
+        if state.poll_panes(&mut ring) {
+            state.dirty = true;
+        }
         if state.poll_job() {
+            state.dirty = true;
+        }
+        if state.poll_tmux_keys() {
             state.dirty = true;
         }
         // An open job sheet's load and live terminal.
@@ -868,6 +881,9 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
 
     // Stop the background client-count poller (its thread exits on the next tick).
     count_stop.store(true, Ordering::SeqCst);
+    // The panes' layout, as the TUI leaves it (their sessions keep running;
+    // a quit about to run ends them, and the layout offers Relaunch All).
+    state.panes.flush();
     // Anything retrying past here prints to the restored terminal as usual.
     stray_output::uninstall_retry_notices();
 
@@ -1624,6 +1640,12 @@ struct ShellState {
     overlay_lit: Option<Rect>,
     /// The main-area size last reported to the live session.
     reported_main: Option<Size>,
+    /// The split panes right of the left column (`sp-tui-split`): the main
+    /// pane shows everything above, and every other pane its own session.
+    panes: panes::PaneHost,
+    /// The split area (everything right of the left column), from the last
+    /// layout: the status band and an overlay's dimming span it.
+    split_rect: Rect,
     /// When `Some`, the user is typing a scrollback search query.
     search_input: Option<String>,
     /// Set when the shell should re-exec itself on exit (the daemon told it it
@@ -1644,6 +1666,11 @@ struct ShellState {
     /// The one-time keyboard-protocol notice: shown from startup until its
     /// deadline, then cleared and never re-armed (see [`ShellState::notice_text`]).
     notice: Option<Notice>,
+    /// One-time notices waiting for the one showing to go: the tmux
+    /// root-table check's (`Plans/split-panes.md` 3.4).
+    queued_notices: std::collections::VecDeque<String>,
+    /// The tmux root-table read, off the UI thread, when nested in tmux.
+    tmux_keys_rx: Option<Receiver<Option<String>>>,
     /// The open in-process overlay (removing-tmux Phase 4d), if any. Only one is
     /// open at a time; while open it captures input and draws over the main area.
     overlay: Option<ActiveOverlay>,
@@ -1806,9 +1833,10 @@ struct ShellState {
     dirty: bool,
 }
 
-/// The startup keyboard-protocol notice and the instant it auto-hides at.
+/// A one-time notice (the keyboard protocol's, the tmux check's) and the
+/// instant it auto-hides at.
 struct Notice {
-    text: &'static str,
+    text: String,
     until: Instant,
 }
 
@@ -1831,7 +1859,7 @@ impl ShellState {
         bootstrap: Arc<dyn Bootstrap>,
     ) -> Self {
         let notice = caps.keyboard_notice().map(|text| Notice {
-            text,
+            text: text.to_string(),
             until: Instant::now() + Duration::from_secs(NOTICE_SECS),
         });
         // Load the keymaps once: the palette's bindings and opener chord come
@@ -2031,12 +2059,16 @@ impl ShellState {
             overlay_buttons: Vec::new(),
             overlay_lit: None,
             reported_main: None,
+            panes: panes::PaneHost::new(project, Arc::new(panes::LivePaneEnv)),
+            split_rect: Rect::default(),
             search_input: None,
             should_reexec: false,
             client_id: shelbi_client::fresh_client_id(),
             other_clients: Arc::new(AtomicUsize::new(0)),
             detach_signal: Arc::new(DetachSignal::default()),
             notice,
+            queued_notices: std::collections::VecDeque::new(),
+            tmux_keys_rx: None,
             overlay: None,
             palette_chord,
             acknowledgements: None,
@@ -2106,15 +2138,74 @@ impl ShellState {
     /// The keyboard-protocol notice text to paint at `now`, or `None`. The
     /// notice shows from startup until its deadline; once the deadline passes it
     /// is cleared and this returns `None` forever after, so the banner is
-    /// emitted exactly once per run and never re-armed.
-    fn notice_text(&mut self, now: Instant) -> Option<&'static str> {
-        match &self.notice {
-            Some(n) if now < n.until => Some(n.text),
-            Some(_) => {
-                self.notice = None;
-                None
+    /// emitted exactly once per run and never re-armed. A queued notice
+    /// takes over when the one showing goes.
+    fn notice_text(&mut self, now: Instant) -> Option<String> {
+        loop {
+            match &self.notice {
+                Some(n) if now < n.until => return Some(n.text.clone()),
+                Some(_) => self.notice = None,
+                None => {}
             }
-            None => None,
+            let text = self.queued_notices.pop_front()?;
+            self.notice = Some(Notice { text, until: now + Duration::from_secs(NOTICE_SECS) });
+        }
+    }
+
+    /// Show `text` once, for [`NOTICE_SECS`], after any notice showing now.
+    fn arm_notice(&mut self, text: String) {
+        if self.notice.is_some() {
+            self.queued_notices.push_back(text);
+        } else {
+            self.notice = Some(Notice { text, until: Instant::now() + Duration::from_secs(NOTICE_SECS) });
+        }
+        self.dirty = true;
+    }
+
+    /// Inside tmux, read its root table off the UI thread: tmux takes those
+    /// keys before Shelbi sees them, so a pane chord bound there never
+    /// arrives (`Plans/split-panes.md` 3.4). [`Self::poll_tmux_keys`] says so.
+    fn spawn_tmux_keys_check(&mut self) {
+        if self.caps.nested != Some(caps::Nesting::Tmux) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("shelbi-tmux-keys".into())
+            .spawn(move || {
+                let _ = tx.send(caps::read_tmux_root_table(caps::TMUX_KEYS_DEADLINE));
+            });
+        if spawned.is_ok() {
+            self.tmux_keys_rx = Some(rx);
+        }
+    }
+
+    /// Fold in the tmux root-table read when it lands.
+    fn poll_tmux_keys(&mut self) -> bool {
+        let Some(rx) = &self.tmux_keys_rx else { return false };
+        match rx.try_recv() {
+            Ok(table) => {
+                self.tmux_keys_rx = None;
+                table.is_some_and(|t| self.tmux_root_table_read(&t))
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.tmux_keys_rx = None;
+                false
+            }
+        }
+    }
+
+    /// tmux's root table (`list-keys -T root`'s output) was read: name the
+    /// pane chords in effect it takes, once. Whether it took any.
+    fn tmux_root_table_read(&mut self, table: &str) -> bool {
+        let hidden = caps::hidden_pane_chords(&caps::tmux_root_keys(table), &self.keymaps.pane);
+        match caps::pane_keys_notice(&hidden, self.display_style) {
+            Some(text) => {
+                self.arm_notice(text);
+                true
+            }
+            None => false,
         }
     }
 
@@ -2297,7 +2388,28 @@ impl ShellState {
         );
         model.open_others = self.palette_inputs.open_others(project);
         model.switch_session = self.shown_worker_session();
-        CommandRegistry::new().entries(&with_launch(model, self.remote.is_some()))
+        // The split area's panes; not over Settings, where the pane keys
+        // don't reach them either.
+        model.panes = (!self.settings_open()).then(|| self.panes.layout().pane_model());
+        let mut entries = CommandRegistry::new().entries(&with_launch(model, self.remote.is_some()));
+        self.hint_pane_keys(&mut entries);
+        entries
+    }
+
+    /// Show each pane row's key (Alt+\, Alt+h ...) as its shortcut, from the
+    /// `pane` keymap in effect.
+    fn hint_pane_keys(&self, entries: &mut [shelbi_palette::Entry]) {
+        for entry in entries {
+            let Some(command) = shelbi_app::panes::PaneCommand::from_id(&entry.id) else {
+                continue;
+            };
+            let action = shelbi_state::keymap::PaneAction::from(command);
+            entry.shortcut = self
+                .keymaps
+                .pane
+                .first_chord_for(action)
+                .map(|chord| shelbi_state::keymap::format_chord(chord, self.display_style));
+        }
     }
 
     fn sidebar_view(&self) -> Option<SidebarView> {
@@ -2480,6 +2592,9 @@ impl ShellState {
                     SessionRef::WorkspaceContent { workspace, role } => {
                         View::Session(format!("ws/{workspace}/{role}"))
                     }
+                    // A split pane's session lives in its pane, never the
+                    // main area.
+                    SessionRef::Pane(id) => View::Session(format!("pane/{id}")),
                 };
                 self.client.set_view(view);
                 self.sessions.show(r);
@@ -2882,6 +2997,9 @@ impl ShellState {
         self.workspace_rx = None;
         self.workspace_opening = None;
         retire((old_sessions, old_apps, old_interfaces));
+        // The panes are the project's: the old project's detach (their
+        // sessions keep running) and the new one's come back.
+        self.panes.switch_project(project);
         // Paint the target project's sidebar chrome at once, from memory only
         // (cached model, else prefetched config skeleton, else bare skeleton).
         // Either way the previous project's rows are gone this frame, and the
@@ -3138,6 +3256,14 @@ impl ShellState {
             }
             return;
         }
+        // A split pane with the focus takes it (a drop, too: it targets the
+        // pane the user is in).
+        if !self.panes.main_focused() {
+            self.client.focus_main();
+            self.panes.paste(text);
+            self.dirty = true;
+            return;
+        }
         match self.main_view {
             MainView::Session if self.onboarding_shown() => {
                 self.client.focus_main();
@@ -3326,7 +3452,7 @@ impl ShellState {
         // Shelbi's own diff, with the keyboard, takes the chords it binds ahead
         // of the shell's (`Ctrl-p` is its file palette; Ctrl+Space stays
         // Shelbi's palette) and every key while it's taking text.
-        if !self.settings_open() && self.focus_is_main() && self.diff_claims(&k) {
+        if !self.settings_open() && self.focus_is_main() && self.panes.main_focused() && self.diff_claims(&k) {
             self.handle_main_key(k);
             self.dirty = true;
             return;
@@ -3367,11 +3493,159 @@ impl ShellState {
             self.apply_settings_action(action);
             return;
         }
-        if self.focus_is_main() {
+        // The pane keys (Alt chords by default) work from anywhere, ahead of
+        // the view's and the session's own keys (`Plans/split-panes.md` 3.2).
+        if let Some(action) = crate::keymap::chord_from_event(k).and_then(|c| self.keymaps.pane.dispatch(c)) {
+            self.run_pane_action(action);
+            self.dirty = true;
+            return;
+        }
+        // Any other key drops a Close Pane that was waiting for its second
+        // press.
+        self.panes.forget_close();
+        if self.focus_is_main() && !self.panes.main_focused() {
+            self.handle_pane_key(k);
+        } else if self.focus_is_main() {
             self.handle_main_key(k);
         } else {
             self.handle_sidebar_key(k);
         }
+    }
+
+    /// A key for the focused pane when it isn't the main one.
+    fn handle_pane_key(&mut self, k: KeyEvent) {
+        if let panes::KeyStep::OpenMenu(id) = self.panes.key(k) {
+            self.open_load_menu(id);
+        }
+        self.dirty = true;
+    }
+
+    /// Carry out a pane key: the same command the palette's pane rows run.
+    fn run_pane_action(&mut self, action: shelbi_state::keymap::PaneAction) {
+        self.run_pane_command(action.into());
+    }
+
+    /// Carry out a pane command (a pane key, or the palette's
+    /// [`Effect::Pane`]): the shared arrange, else a split or a close of
+    /// the pane host's own.
+    fn run_pane_command(&mut self, command: shelbi_app::panes::PaneCommand) {
+        use shelbi_app::panes::Arranged;
+        if !matches!(command, shelbi_app::panes::PaneCommand::Close) {
+            self.client.focus_main();
+        }
+        match self.panes.arrange(command) {
+            Arranged::Split(how) => self.split_pane(how),
+            Arranged::Close => match self.panes.close_focused(Instant::now()) {
+                panes::CloseStep::Closed { focus } => {
+                    self.status = None;
+                    self.pane_focus_landed(&focus);
+                }
+                panes::CloseStep::Confirm(text) | panes::CloseStep::Refused(text) => self.status = Some(text),
+            },
+            Arranged::Focused { from, to } => self.pane_focus_moved(&from, &to),
+            Arranged::InPlace => {}
+        }
+    }
+
+    /// Split the focused pane, and open the load menu for the new one.
+    fn split_pane(&mut self, how: shelbi_app::panes::SplitDir) {
+        let from = self.panes.focused().clone();
+        let dir = self.split_dir();
+        match self.panes.split(how, dir) {
+            Ok(id) => {
+                self.client.focus_main();
+                self.pane_focus_moved(&from, &id);
+                self.open_load_menu(id);
+            }
+            Err(reason) => self.status = Some(reason),
+        }
+    }
+
+    /// Where a split from the focused pane starts (plan 4.2): a session
+    /// pane's live directory; from the main pane, the workspace's or the
+    /// review's worktree, else the project's checkout.
+    fn split_dir(&self) -> PathBuf {
+        if let Some(dir) = self.panes.focused_dir() {
+            return dir;
+        }
+        let worktree = match self.main_view {
+            MainView::Review(_) => self.review.as_ref().map(|r| r.worktree()),
+            MainView::Workspace(_) => self.workspace.as_ref().map(|w| w.worktree()),
+            _ => None,
+        };
+        panes::main_dir(worktree, self.panes.facts())
+    }
+
+    /// Open the palette on pane `id`'s load menu, now or once its facts land.
+    fn open_load_menu(&mut self, id: shelbi_app::panes::PaneId) {
+        if let Some(menu) = self.panes.menu(&id) {
+            self.show_load_menu(id, menu);
+        }
+    }
+
+    fn show_load_menu(&mut self, id: shelbi_app::panes::PaneId, menu: shelbi_app::overlay::palette_menu::Menu) {
+        self.overlay = Some(ActiveOverlay::Palette(crate::overlay::palette::Palette::for_menu(menu)));
+        self.panes.menu_opened(id);
+        self.dirty = true;
+    }
+
+    /// Focus moved between panes `from` and `to`: the session panes hear it
+    /// (focus events, and `to` takes its session's size), as does the main
+    /// pane's session.
+    fn pane_focus_moved(&mut self, from: &shelbi_app::panes::PaneId, to: &shelbi_app::panes::PaneId) {
+        if from == to {
+            return;
+        }
+        let main = self.panes.main_id();
+        if *from == main {
+            self.main_focus_event(false);
+        }
+        if *to == main {
+            self.main_focus_event(true);
+        }
+        self.panes.focus_moved(from, to);
+    }
+
+    /// Focus landed on `to` after its pane closed.
+    fn pane_focus_landed(&mut self, to: &shelbi_app::panes::PaneId) {
+        if *to == self.panes.main_id() {
+            self.main_focus_event(true);
+        } else {
+            self.panes.focus_moved(to, to);
+        }
+    }
+
+    /// The main pane's session gained or lost the keyboard.
+    fn main_focus_event(&mut self, focused: bool) {
+        if !matches!(self.main_view, MainView::Session) {
+            return;
+        }
+        if focused {
+            self.sessions.claim_size();
+        }
+        if let Some(p) = self.sessions.live_pane_mut() {
+            if let Some(bytes) = p.encode_focus(focused) {
+                self.sessions.send_input(&bytes);
+            }
+        }
+    }
+
+    /// Advance the split panes: their output, connects and exits, and the
+    /// load menu once its facts land.
+    fn poll_panes(&mut self, ring: &mut bool) -> bool {
+        let now = Instant::now();
+        let mut dirty = self.panes.pump(ring, now);
+        let polled = self.panes.poll(now);
+        dirty |= polled.dirty;
+        if let Some(focus) = polled.closed {
+            self.pane_focus_landed(&focus);
+        }
+        if let Some((id, menu)) = polled.menu {
+            if self.overlay.is_none() {
+                self.show_load_menu(id, menu);
+            }
+        }
+        dirty
     }
 
     /// Whether the diff view on show takes `k` ahead of the shell's own keys.
@@ -3419,6 +3693,16 @@ impl ShellState {
                 _ => {}
             }
             return;
+        }
+        // While a review or workspace interface is open its panel is the left
+        // column: moving left from a split pane goes to the panel, through
+        // the main pane that holds its interface.
+        if matches!(self.main_view, MainView::Review(_) | MainView::Workspace(_))
+            && action == GlobalAction::FocusSidebar
+        {
+            if let Some((from, to)) = self.panes.focus_main() {
+                self.pane_focus_moved(&from, &to);
+            }
         }
         if matches!(self.main_view, MainView::Review(_)) {
             // The review always owns the main area while open (opening it
@@ -4538,8 +4822,20 @@ impl ShellState {
 
     /// Act on what the active overlay yielded.
     fn apply_overlay_event(&mut self, event: OverlayEvent) {
+        // A load menu that closes without a pick leaves its pane choosing:
+        // the pane's placeholder offers the menu again.
+        if !matches!(event, OverlayEvent::Stay | OverlayEvent::LoadPane(_)) {
+            self.panes.menu_dismissed();
+        }
         match event {
             OverlayEvent::Stay => {}
+            OverlayEvent::LoadPane(kind) => {
+                self.overlay = None;
+                self.client.focus_main();
+                if let Some(id) = self.panes.pick(kind) {
+                    self.panes.focus_pane(&id);
+                }
+            }
             OverlayEvent::Close => {
                 self.overlay = None;
                 self.client.focus_main();
@@ -4885,7 +5181,7 @@ impl ShellState {
         self.caps = caps;
         self.settings.keys_mut().set_kitty(caps.kitty);
         self.notice = caps.keyboard_notice().map(|text| Notice {
-            text,
+            text: text.to_string(),
             until: Instant::now() + Duration::from_secs(NOTICE_SECS),
         });
         self.dirty = true;
@@ -5251,6 +5547,9 @@ impl ShellState {
                         .to_string(),
                 )
             }
+            // The palette's pane rows (Split Right, Focus Pane Left ...): the
+            // split area's pane host runs them, as it runs the pane keys.
+            Effect::Pane(command) => self.run_pane_command(command),
             // The registry lists Open in Terminal View only in a native
             // remote window (`CommandModel::remote_host`, the desktop's): this
             // client is already the project's terminal view, and a remote
@@ -6865,6 +7164,38 @@ impl ShellState {
             self.apply_settings_action(action);
             return;
         }
+        // The split panes: a divider, a pane that isn't the main one, and
+        // every event of a press they hold (a drag, a selection) are theirs.
+        // A press that moves focus to the main pane reaches the main view too,
+        // unless it shows a terminal (that click only focuses, as in iTerm).
+        match self.panes.mouse(m, Instant::now()) {
+            panes::MouseStep::NotMine => {}
+            panes::MouseStep::Handled { focus } => {
+                if matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
+                    self.client.focus_main();
+                }
+                if let Some((from, to)) = focus {
+                    self.pane_focus_moved(&from, &to);
+                }
+                self.dirty = true;
+                return;
+            }
+            panes::MouseStep::OpenMenu(id) => {
+                self.client.focus_main();
+                self.open_load_menu(id);
+                self.dirty = true;
+                return;
+            }
+            panes::MouseStep::MainFocused { from } => {
+                self.client.focus_main();
+                let main = self.panes.main_id();
+                self.pane_focus_moved(&from, &main);
+                self.dirty = true;
+                if matches!(self.main_view, MainView::Session) {
+                    return;
+                }
+            }
+        }
         // While a review is open the panel occupies the sidebar column and the
         // content view the main area, so the review interface owns clicks in
         // both rects — except the divider press-drag-release handled above
@@ -7192,6 +7523,11 @@ impl ShellState {
     }
 
     fn forward_focus(&mut self, focused: bool) {
+        // A split pane with the focus hears it instead of the main session.
+        if !self.panes.main_focused() {
+            self.panes.terminal_focus(focused);
+            return;
+        }
         // Taking focus takes the session's size, as the desktop pane does: a
         // taller client that typed last stops sizing what we're looking at.
         if focused {
@@ -7360,18 +7696,34 @@ where
     // burst) would leave this layout painting past a smaller buffer: the draw
     // lays out again from its own frame when the two differ.
     let size = term.size()?;
-    let planned = ShellLayout::new(Rect::new(0, 0, size.width, size.height), has_banner, sidebar_width);
+    let pane_layout = state.panes.layout().clone();
+    let pane_band = state.panes.wants_band();
+    let planned = ShellLayout::with_panes(Rect::new(0, 0, size.width, size.height), has_banner, sidebar_width, &pane_layout, pane_band);
     planned.apply(state);
     let divider_active = state.sidebar_dragging || state.divider_hover;
 
     let truecolor = state.caps.truecolor;
     let focus_main = state.focus_is_main();
+    // The main pane has the keyboard (the split area does, and the main
+    // pane is its focused pane): its view shows the cursor.
+    let main_focus = focus_main && state.panes.main_focused();
+    let pane_count = state.panes.layout().len();
+    let close_chord = state
+        .keymaps
+        .pane
+        .first_chord_for(shelbi_state::keymap::PaneAction::Close)
+        .map(|c| shelbi_state::keymap::format_chord(c, state.display_style))
+        .unwrap_or_else(|| "close pane".to_string());
+    let now = Instant::now();
     let selection = state.selection();
     // The one-time keyboard-protocol notice: shown until its deadline, then
     // cleared for good (so it is emitted exactly once per run).
     let notice = state.notice_text(Instant::now());
     let searching = state.search_input.clone();
-    let status = state.status_text();
+    // A split area says how many panes it has in the status band.
+    let status = state
+        .status_text()
+        .map(|s| if pane_count > 1 { format!("{s} · {pane_count} panes") } else { s });
     // The floating toast (`Launching Zed…`), painted over the main area.
     let toast = state.toast.current(Instant::now()).cloned();
     // Take the overlay out so the draw closure can render it with a mutable
@@ -7440,6 +7792,7 @@ where
     let docs = &mut state.docs;
     let onboarding = &mut state.onboarding;
     let sessions = &state.sessions;
+    let panes = &state.panes;
     // Images draw inline where the terminal speaks kitty graphics; the pages
     // hand back where their pictures went.
     let graphics = state.images.graphics();
@@ -7450,21 +7803,23 @@ where
     let mut placements: Vec<crate::kitty::Placement> = Vec::new();
 
     let mut cursor: Option<(u16, u16)> = None;
-    let mut drawn = planned;
+    let mut drawn = planned.clone();
     let res = term.draw(|frame| {
         // One size per frame: the frame's own. A resize since the layout above
         // lays the frame out again at the size it draws into.
         if frame.area() != planned.full {
-            drawn = ShellLayout::new(frame.area(), has_banner, sidebar_width);
+            drawn = ShellLayout::with_panes(frame.area(), has_banner, sidebar_width, &pane_layout, pane_band);
         }
         let ShellLayout {
             banner: banner_rect,
             area,
             sidebar: sidebar_rect,
+            split: split_rect,
             main: main_rect,
             content: content_rect,
             ..
-        } = drawn;
+        } = drawn.clone();
+        let laid_panes = &drawn.panes;
         // Native views render through the `Frame` (their own `render_full`), so
         // they must run before the shared buffer is taken below.
         match &main_view {
@@ -7548,7 +7903,7 @@ where
                     }
                     MainState::Live(pane) => {
                         let cur = pane.render(buf, main_rect, truecolor);
-                        if focus_main {
+                        if main_focus {
                             cursor = cur;
                         }
                     }
@@ -7556,7 +7911,7 @@ where
                 MainView::Native(View::Changelog) => {
                     let cur = changelog.render(buf, main_rect);
                     placements = changelog.take_placements();
-                    if focus_main {
+                    if main_focus {
                         cursor = cur;
                     }
                 }
@@ -7588,14 +7943,10 @@ where
             if !is_panel && !is_settings && !is_ack {
                 if let Some(q) = &searching {
                     render_search_prompt(buf, main_rect, q);
-                } else if let Some(s) = &status {
-                    render_status(buf, main_rect, s);
+                } else if let Some(s) = status.as_ref().filter(|_| laid_panes.band.is_none()) {
+                    // The status band spans the bottom of the split area.
+                    render_status(buf, split_rect, s);
                 }
-            }
-
-            // One-time keyboard-protocol notice.
-            if let Some(text) = notice {
-                render_notice(buf, area, text);
             }
         }
 
@@ -7603,7 +7954,7 @@ where
         // into the sidebar's column (`sidebar_rect`), the content terminal view
         // into the main area (`main_rect`) — two columns, panel and content.
         if let Some(r) = review.as_mut().filter(|_| !is_settings && !is_ack) {
-            let cur = r.render(frame, content_rect, main_rect, truecolor, focus_main);
+            let cur = r.render(frame, content_rect, main_rect, truecolor, main_focus);
             if overlay.is_none() {
                 cursor = cur;
             }
@@ -7619,9 +7970,24 @@ where
         // The workspace interface renders the same way — panel into the sidebar
         // column, content terminal view into the main area.
         if let Some(w) = workspace.as_mut().filter(|_| !is_settings && !is_ack) {
-            let cur = w.render(frame, content_rect, main_rect, truecolor, focus_main);
+            let cur = w.render(frame, content_rect, main_rect, truecolor, main_focus);
             if overlay.is_none() {
                 cursor = cur;
+            }
+        }
+
+        // The other panes, the dividers between them, and a zoomed or
+        // squeezed layout's band, over the split area (the main pane's view
+        // drew into its own rect above). The focused session pane owns the
+        // cursor while the split area has the keyboard.
+        if pane_count > 1 && !is_settings && !is_ack {
+            let cur = panes.render(laid_panes, frame.buffer_mut(), focus_main, truecolor, &close_chord, now);
+            if !main_focus && overlay.is_none() {
+                cursor = cur;
+            }
+            if let Some(band) = laid_panes.band {
+                let text = panes.band_text(laid_panes, status.clone());
+                render_status(frame.buffer_mut(), band, &text);
             }
         }
 
@@ -7645,6 +8011,13 @@ where
             render_divider(frame.buffer_mut(), sidebar_rect, divider_active);
         }
 
+        // The one-time notices (the keyboard protocol, a tmux that takes pane
+        // keys) span the top row, sidebar and main area alike: after the
+        // divider, so its line doesn't cut through their text.
+        if let Some(text) = &notice {
+            render_notice(frame.buffer_mut(), area, text);
+        }
+
         // Acknowledgements over all of it (the lost-session banner aside),
         // owning the cursor (its search's caret).
         if let Some((view, _)) = acknowledgements.as_mut() {
@@ -7666,13 +8039,13 @@ where
         // The toast floats over the main area's top-right corner, under any
         // overlay. It's only painted: it never takes focus or input.
         if let Some(t) = toast.as_ref().filter(|_| !is_ack) {
-            render_toast(frame.buffer_mut(), main_rect, t);
+            render_toast(frame.buffer_mut(), split_rect, t);
         }
 
-        // Dim the main area under an open overlay so the modal reads as on top
-        // (the overlay's own `Clear` un-dims the cells it occupies).
+        // Dim the split area under an open overlay so the modal reads as on
+        // top (the overlay's own `Clear` un-dims the cells it occupies).
         if overlay.is_some() {
-            dim_area(frame.buffer_mut(), main_rect);
+            dim_area(frame.buffer_mut(), split_rect);
         }
 
         // An open overlay draws over the dimmed main area and owns the cursor.
@@ -7801,26 +8174,50 @@ fn render_session_lost_banner(buf: &mut ratatui::buffer::Buffer, area: Rect, msg
 }
 
 /// The shell's rects for one frame, all derived from one size: the window
-/// (`full`), the lost-login banner's row, the area below it, and its sidebar
-/// and main columns.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// (`full`), the lost-login banner's row, the area below it, its sidebar
+/// column, the split area right of it, and the panes in that (`sp-tui-split`).
+/// The one layout pass (#2738): every pane's rect and every divider comes
+/// from here, never from a second read of the size.
+#[derive(Clone, Debug, PartialEq)]
 struct ShellLayout {
     full: Rect,
     banner: Option<Rect>,
     area: Rect,
     sidebar: Rect,
+    /// Everything right of the left column: where the panes go.
+    split: Rect,
+    /// The main pane: the whole split area when it isn't split. While another
+    /// pane is zoomed (or the window is too small for the layout) the main
+    /// pane doesn't show, and this is the split area, drawn over by the pane
+    /// that does.
     main: Rect,
     /// The sidebar less its right column, which carries the drag handle.
     content: Rect,
+    /// Each pane's rect and the dividers, in the split area.
+    panes: panes::PaneLayout,
 }
 
 impl ShellLayout {
+    /// [`Self::with_panes`] with the split area unsplit: the main pane alone.
+    #[cfg(test)]
+    fn new(full: Rect, banner: bool, saved_sidebar_width: u16) -> Self {
+        Self::with_panes(full, banner, saved_sidebar_width, &shelbi_app::panes::Layout::project(), false)
+    }
+
     /// Lay the shell out in `full`, the banner's row off the top when there
     /// is one (and room for it), the sidebar at the saved width clamped to
     /// the window for display only (at least 24, at most half the window):
     /// a narrow window shrinks the sidebar on screen without touching the
-    /// saved value, so widening restores the user's choice.
-    fn new(full: Rect, banner: bool, saved_sidebar_width: u16) -> Self {
+    /// saved value, so widening restores the user's choice. `layout`'s panes
+    /// share what's right of the sidebar, keeping a band row at its bottom
+    /// for `pane_band` (Relaunch All, [`panes::PaneHost::wants_band`]).
+    fn with_panes(
+        full: Rect,
+        banner: bool,
+        saved_sidebar_width: u16,
+        panes_layout: &shelbi_app::panes::Layout,
+        pane_band: bool,
+    ) -> Self {
         let (banner, area) = if banner && full.height > 1 {
             let (top, rest) = (Rect { height: 1, ..full }, Rect { y: full.y + 1, height: full.height - 1, ..full });
             (Some(top), rest)
@@ -7828,18 +8225,23 @@ impl ShellLayout {
             (None, full)
         };
         let display_width = shelbi_app::nav::clamp_sidebar_width(saved_sidebar_width, area.width);
-        let (sidebar, main) = layout(area, display_width);
+        let (sidebar, split) = layout(area, display_width);
         let content = Rect { width: sidebar.width.saturating_sub(1), ..sidebar };
-        Self { full, banner, area, sidebar, main, content }
+        let panes = panes::PaneLayout::of(panes_layout, split, pane_band);
+        let main = panes.main.unwrap_or(split);
+        Self { full, banner, area, sidebar, split, main, content, panes }
     }
 
-    /// Record the columns for input, and report the main area so the session
-    /// reflows to fill it when we are the most-recently-active client.
+    /// Record the columns for input, and report each pane's size to its
+    /// session so it reflows to fill it when we are the most-recently-active
+    /// client. The main pane's sessions hear only while it shows.
     fn apply(&self, state: &mut ShellState) {
         state.sidebar_rect = self.sidebar;
         state.main_rect = self.main;
+        state.split_rect = self.split;
+        state.panes.apply(&self.panes);
         let main_size = Size::new(self.main.width, self.main.height);
-        if state.reported_main != Some(main_size) {
+        if self.panes.main.is_some() && state.reported_main != Some(main_size) {
             state.sessions.resize(main_size.cols, main_size.rows);
             // The review content view fills the whole main area (the panel
             // sits in the sidebar column), so it reflows to the same rect.
@@ -7880,6 +8282,8 @@ fn row_target_to_view(target: &RowTarget) -> Option<View> {
         RowTarget::Session(SessionRef::Review { .. })
         | RowTarget::Session(SessionRef::WorkspaceContent { .. })
         | RowTarget::Review(_) => None,
+        // A split pane's session is laid out by its pane, not a saved view.
+        RowTarget::Session(SessionRef::Pane(_)) => None,
         // A machine group header toggles collapse; it is not a view.
         RowTarget::Machine(_) => None,
     }
@@ -8343,6 +8747,9 @@ mod tests {
     mod docs;
     // A resize between layout and draw never panics (`tests/resize.rs`).
     mod resize;
+    // Split panes: keys, mouse, sessions and the catalog rows
+    // (`tests/panes.rs`).
+    mod panes;
     // A full repaint never asks where the cursor is (`tests/cursor_query.rs`).
     mod cursor_query;
 
@@ -12140,6 +12547,16 @@ mod tests {
             row.current_task = Some("t-1".into());
         }
         st.main_view = MainView::Workspace("alpha".into());
+        // A split area of two panes, a shell pane focused, so every pane row
+        // is listed (its session never starts: the pane says "Starting").
+        {
+            use shelbi_app::panes::{LaunchKind, Metrics, PaneLaunch, Rect, SplitDir};
+            let layout = st.panes.layout_mut();
+            let id = layout
+                .split(SplitDir::Right, PathBuf::from("/src/proj"), Rect::new(0u16, 0, 160, 48), &Metrics::cells())
+                .unwrap();
+            layout.load(&id, PaneLaunch { kind: LaunchKind::Shell, dir: PathBuf::from("/src/proj") }).unwrap();
+        }
         let mut model = shelbi_app::command_model::command_model_from(
             "proj",
             st.sidebar_model.as_ref().unwrap(),
@@ -12153,6 +12570,7 @@ mod tests {
             workspace: "alpha".into(),
             agent: "developer".into(),
         });
+        model.panes = Some(st.panes.layout().pane_model());
         let model = with_launch(model, true);
         let commands = CommandRegistry::new().commands(&model);
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(160, 48)).unwrap();
@@ -12227,6 +12645,25 @@ mod tests {
             "action:add-project",
             "action:connect-remote",
             "action:launch-screen",
+            "pane:split-right",
+            "pane:split-down",
+            "pane:close",
+            "pane:zoom",
+            "pane:equalize",
+            "pane:focus-left",
+            "pane:focus-right",
+            "pane:focus-up",
+            "pane:focus-down",
+            "pane:focus-next",
+            "pane:focus-previous",
+            "pane:resize-left",
+            "pane:resize-right",
+            "pane:resize-up",
+            "pane:resize-down",
+            "pane:swap-left",
+            "pane:swap-right",
+            "pane:swap-up",
+            "pane:swap-down",
             "edit:project",
             "edit:agent:developer",
             "edit:zenmode",

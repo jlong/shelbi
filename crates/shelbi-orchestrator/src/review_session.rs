@@ -340,6 +340,8 @@ pub fn ensure_content_session_with(
     };
     let (cols, rows) = SessionProcessBackend::default_size();
     let spec = shelbi_session::SpawnSpec {
+        env: Vec::new(),
+        pane: None,
         name,
         cwd: worktree,
         cols,

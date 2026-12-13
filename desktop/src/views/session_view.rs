@@ -204,6 +204,20 @@ pub enum OnDeath {
     /// Close the pane and tell the owner ([`SessionViewEvent::Ended`]): the
     /// user shell, which the user ends by exiting it.
     Close,
+    /// Close the pane and tell the owner how its program ended
+    /// ([`SessionViewEvent::PaneEnded`]): a split pane, whose host decides
+    /// between closing it and keeping its ended card.
+    Pane,
+}
+
+/// How a split pane's program ended ([`OnDeath::Pane`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneExit {
+    /// Its exit, or `None` when the connection ended without one (the
+    /// session went away).
+    pub exited: Option<shelbi_proto::Exited>,
+    /// The last non-empty lines on its screen, oldest first.
+    pub lines: Vec<String>,
 }
 
 /// What the view tells its owner.
@@ -215,6 +229,14 @@ pub enum SessionViewEvent {
     /// An [`OnDeath::Close`] pane's session ended; the view is empty and
     /// hidden.
     Ended,
+    /// An [`OnDeath::Pane`] pane's session ended, like this; the view is
+    /// empty and hidden.
+    PaneEnded(PaneExit),
+    /// An [`OnDeath::Pane`] pane's first connect gave up, saying why (its
+    /// retries spent): the host shows its can't-attach card.
+    PaneFailed(String),
+    /// The program rang the bell.
+    Bell,
 }
 
 /// The view's binding to its session.
@@ -316,6 +338,9 @@ pub struct SessionView {
     /// ended, so the pane that replaces it after a restart takes focus too (the
     /// old pane goes away with its handle).
     dead_pane_focus: Option<FocusHandle>,
+    /// How the live pane's program just ended, for [`OnDeath::Pane`]'s
+    /// report: taken while its screen is still there.
+    pane_exit: Option<PaneExit>,
     focus_handle: FocusHandle,
     _connect: Option<Task<()>>,
     _tick: Option<Task<()>>,
@@ -363,6 +388,7 @@ impl SessionView {
             generation: 0,
             sink,
             dead_pane_focus: None,
+            pane_exit: None,
             focus_handle: cx.focus_handle(),
             _connect: None,
             _tick: None,
@@ -442,6 +468,11 @@ impl SessionView {
     pub fn set_inset_y(&mut self, top: f32, bottom: f32) {
         self.inset_top = top;
         self.inset_bottom = bottom;
+    }
+
+    /// The grid's insets: leading and trailing, top, bottom.
+    pub fn insets(&self) -> (f32, f32, f32) {
+        (self.inset_x, self.inset_top, self.inset_bottom)
     }
 
     /// The daemon supervisor's orchestrator failure, from the sidebar model.
@@ -801,6 +832,8 @@ impl SessionView {
                 self.slot = Slot::Failed(error.clone());
                 if was_reconnecting {
                     self.died(error, cx);
+                } else if self.on_death == OnDeath::Pane {
+                    cx.emit(SessionViewEvent::PaneFailed(error));
                 } else {
                     // A failed restart attempt is another death; a first-open
                     // failure is left showing (the controller says `Leave`).
@@ -828,14 +861,49 @@ impl SessionView {
             }
             PaneEvent::Exited(exited) => {
                 self.forward(shelbi_client::SessionEvent::Exited(exited.clone()));
+                self.note_pane_exit(Some(exited.clone()), cx);
                 self.live_pane_died(app_session::exit_line(Some(exited)), cx);
             }
             // A remote session's stream ending with no exit is the relay going
             // away under it (an SSH drop): reconnect.
             PaneEvent::Closed if self.machine().is_some() => self.link_lost(cx),
-            PaneEvent::Closed => self.live_pane_died(app_session::exit_line(None), cx),
+            PaneEvent::Closed => {
+                self.note_pane_exit(None, cx);
+                self.live_pane_died(app_session::exit_line(None), cx)
+            }
             PaneEvent::Note(note) => self.note(note.clone(), cx),
+            PaneEvent::Bell => cx.emit(SessionViewEvent::Bell),
         }
+    }
+
+    /// A split pane's program ended ([`OnDeath::Pane`]): keep how, and its
+    /// last lines while the screen is still there, for the report.
+    fn note_pane_exit(&mut self, exited: Option<shelbi_proto::Exited>, cx: &gpui::App) {
+        if self.on_death != OnDeath::Pane {
+            return;
+        }
+        let lines = match &self.slot {
+            Slot::Live(pane) => pane.read(cx).last_lines(shelbi_app::session::pane::ENDED_LINES),
+            _ => Vec::new(),
+        };
+        if self.pane_exit.is_none() {
+            self.pane_exit = Some(PaneExit { exited, lines });
+        }
+    }
+
+    /// Ask the live session where its program is now: the answer comes on
+    /// the receiver. `None` while nothing is live.
+    pub fn ask_cwd(&self, cx: &gpui::App) -> Option<std::sync::mpsc::Receiver<Option<std::path::PathBuf>>> {
+        match &self.slot {
+            Slot::Live(pane) => pane.read(cx).ask_cwd(),
+            _ => None,
+        }
+    }
+
+    /// Whether the live program is on the alternate screen (vim, less):
+    /// a split pane asks before closing one.
+    pub fn on_alt_screen(&self, cx: &gpui::App) -> bool {
+        matches!(&self.slot, Slot::Live(pane) if pane.read(cx).on_alt_screen())
     }
 
     /// Show a pane's note (why a drop wasn't pasted, why a far file didn't
@@ -897,6 +965,18 @@ impl SessionView {
     /// A pane that was up is gone: close it (the user shell) or ask the
     /// restart controller.
     fn died(&mut self, last_line: String, cx: &mut Context<Self>) {
+        if self.on_death == OnDeath::Pane {
+            let exit = self.pane_exit.take().unwrap_or(PaneExit {
+                exited: None,
+                lines: Vec::new(),
+            });
+            self.shown = false;
+            self.reopen_on_show = false;
+            self.dead_pane_focus = None;
+            self.clear(cx);
+            cx.emit(SessionViewEvent::PaneEnded(exit));
+            return;
+        }
         if self.on_death == OnDeath::Close {
             self.shown = false;
             self.reopen_on_show = false;

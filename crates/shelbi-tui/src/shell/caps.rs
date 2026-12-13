@@ -337,6 +337,182 @@ pub(crate) fn detect_nesting(tmux: Option<&str>, sty: Option<&str>) -> Option<Ne
     }
 }
 
+// ----- the user's tmux and the pane keys (`Plans/split-panes.md` 3.4) -------
+
+/// How long the tmux root-table read may take before it's given up.
+pub(crate) const TMUX_KEYS_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The keys in tmux's root table, from `tmux list-keys -T root`'s output,
+/// as Shelbi chords. tmux takes these before the TUI sees them, prefix or
+/// no prefix. Keys Shelbi has no chord for (the mouse, `C-` chords on
+/// punctuation tmux spells its own way) are left out.
+pub(crate) fn tmux_root_keys(output: &str) -> Vec<shelbi_state::keymap::KeyChord> {
+    output.lines().filter_map(root_key_of_line).collect()
+}
+
+/// One `list-keys` line's key, when the line binds one in the root table:
+/// `bind-key [-r] [-N note] -T root <key> <command…>` (`-n` is `-T root`).
+fn root_key_of_line(line: &str) -> Option<shelbi_state::keymap::KeyChord> {
+    let mut words = line.split_whitespace();
+    if !matches!(words.next()?, "bind-key" | "bind") {
+        return None;
+    }
+    let mut table = None;
+    let key = loop {
+        match words.next()? {
+            "-n" => table = Some("root".to_string()),
+            "-T" => table = Some(words.next()?.to_string()),
+            "-N" => {
+                words.next()?;
+            }
+            flag if flag.starts_with('-') && flag.len() > 1 => {}
+            key => break key,
+        }
+    };
+    if table.as_deref().is_some_and(|t| t != "root") {
+        return None;
+    }
+    tmux_key(key)
+}
+
+/// A tmux key name (`M-h`, `M-S-Left`, `M-\\`, `C-M-l`, `M-H`) as a chord.
+pub(crate) fn tmux_key(name: &str) -> Option<shelbi_state::keymap::KeyChord> {
+    use shelbi_state::keymap::{Key, KeyChord, Mods};
+    // A quoted name (`"M-\""`, `'M-#'`) loses its quotes.
+    let name = name
+        .strip_prefix('"')
+        .and_then(|n| n.strip_suffix('"'))
+        .or_else(|| name.strip_prefix('\'').and_then(|n| n.strip_suffix('\'')))
+        .unwrap_or(name);
+    let mut mods = Mods::NONE;
+    let mut rest = name;
+    loop {
+        // A bare `-` (`M--`) is the key, not a modifier.
+        let (m, after) = match rest.get(..2) {
+            Some("C-") if rest.len() > 2 => (Mods::CONTROL, &rest[2..]),
+            Some("M-") if rest.len() > 2 => (Mods::ALT, &rest[2..]),
+            Some("S-") if rest.len() > 2 => (Mods::SHIFT, &rest[2..]),
+            _ => break,
+        };
+        mods |= m;
+        rest = after;
+    }
+    // `list-keys` escapes some characters with a backslash (`\\`, `\;`).
+    let rest = match rest.strip_prefix('\\') {
+        Some(escaped) if escaped.chars().count() == 1 => escaped,
+        _ => rest,
+    };
+    let mut chars = rest.chars();
+    let code = match (chars.next()?, chars.next()) {
+        (c, None) if c.is_ascii_uppercase() => {
+            mods |= Mods::SHIFT;
+            Key::Char(c.to_ascii_lowercase())
+        }
+        (c, None) => Key::Char(c),
+        _ => match rest {
+            "Left" => Key::Left,
+            "Right" => Key::Right,
+            "Up" => Key::Up,
+            "Down" => Key::Down,
+            "Enter" => Key::Enter,
+            "Escape" => Key::Esc,
+            "Tab" => Key::Tab,
+            "BTab" => Key::BackTab,
+            "Space" => Key::Char(' '),
+            "BSpace" => Key::Backspace,
+            "Home" => Key::Home,
+            "End" => Key::End,
+            "IC" => Key::Insert,
+            "DC" => Key::Delete,
+            "PageUp" | "PgUp" | "PPage" => Key::PageUp,
+            "PageDown" | "PgDn" | "NPage" => Key::PageDown,
+            f if f.starts_with('F') => Key::F(f[1..].parse().ok().filter(|n| (1..=12).contains(n))?),
+            _ => return None,
+        },
+    };
+    Some(KeyChord::new(code, mods))
+}
+
+/// The pane chords in effect that tmux's root table takes, in the keymap's
+/// action order.
+pub(crate) fn hidden_pane_chords(
+    root: &[shelbi_state::keymap::KeyChord],
+    pane: &shelbi_state::keymap::ModeKeymap<shelbi_state::keymap::PaneAction>,
+) -> Vec<shelbi_state::keymap::KeyChord> {
+    use shelbi_state::keymap::Action;
+    let mut hidden = Vec::new();
+    for action in Action::all() {
+        let Action::Pane(action) = action else { continue };
+        for chord in pane.chords_for(action) {
+            if root.contains(chord) && !hidden.contains(chord) {
+                hidden.push(*chord);
+            }
+        }
+    }
+    hidden
+}
+
+/// The one-time notice for pane chords tmux takes, or `None` when it takes
+/// none: "Your tmux takes Alt+h and Alt+l. Rebind Shelbi's pane keys in
+/// Settings ▸ Keybindings, or use the palette."
+pub(crate) fn pane_keys_notice(
+    hidden: &[shelbi_state::keymap::KeyChord],
+    style: shelbi_state::keymap::DisplayStyle,
+) -> Option<String> {
+    const NAMED: usize = 4;
+    let names: Vec<String> = hidden
+        .iter()
+        .take(NAMED)
+        .map(|c| shelbi_state::keymap::format_chord(c, style))
+        .collect();
+    let more = hidden.len().saturating_sub(NAMED);
+    let list = match (names.as_slice(), more) {
+        ([], _) => return None,
+        ([one], 0) => one.clone(),
+        (names, 0) => format!("{} and {}", names[..names.len() - 1].join(", "), names[names.len() - 1]),
+        (names, more) => format!("{} and {more} more", names.join(", ")),
+    };
+    Some(format!(
+        "⚠ Your tmux takes {list}. Rebind Shelbi's pane keys in Settings ▸ Keybindings, or use the palette"
+    ))
+}
+
+/// Run `tmux list-keys -T root` (the tmux in `$TMUX`), giving up after
+/// `deadline`. `None` when tmux isn't there, fails, or is too slow.
+/// Blocking: call it off the UI thread.
+pub(crate) fn read_tmux_root_table(deadline: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+    let mut child = Command::new("tmux")
+        .args(["list-keys", "-T", "root"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut out = String::new();
+        let _ = stdout.read_to_string(&mut out);
+        out
+    });
+    let until = Instant::now() + deadline;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let out = reader.join().ok()?;
+    status.filter(|s| s.success()).map(|_| out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -465,5 +641,66 @@ mod tests {
         let msg = screen.keyboard_notice().expect("notice warranted without kitty");
         assert!(msg.contains("Screen"), "screen notice mentions Screen: {msg}");
         assert!(!msg.contains("extended-keys"), "screen notice omits the tmux-only fix: {msg}");
+    }
+
+    /// The key names `tmux list-keys` prints, as Shelbi chords.
+    #[test]
+    fn tmux_key_names_read_as_chords() {
+        use shelbi_state::keymap::KeyChord;
+        let chord = |s: &str| KeyChord::parse(s).unwrap();
+        let cases = [
+            ("M-h", Some(chord("alt-h"))),
+            ("M-H", Some(chord("alt-shift-h"))),
+            ("M-S-Left", Some(chord("alt-shift-left"))),
+            ("M-\\\\", Some(chord("alt-\\"))),
+            ("M--", Some(chord("alt--"))),
+            ("M-=", Some(chord("alt-="))),
+            ("C-M-l", Some(chord("ctrl-alt-l"))),
+            ("\"M-\\\"\"", Some(chord("alt-\""))),
+            ("M-Enter", Some(chord("alt-enter"))),
+            ("F5", Some(chord("f5"))),
+            ("MouseDown1Pane", None),
+            ("WheelUpStatus", None),
+        ];
+        for (name, want) in cases {
+            assert_eq!(super::tmux_key(name), want, "{name}");
+        }
+    }
+
+    /// Catalog row 29: a tmux root table that takes pane chords is read from
+    /// `list-keys` output, and the notice names what it takes. The prefix
+    /// table and keys Shelbi doesn't bind don't count.
+    #[test]
+    fn tmux_root_bindings_that_hide_pane_keys_are_reported() {
+        use shelbi_state::keymap::{DisplayStyle, KeyChord};
+        let output = "\
+bind-key    -T root   MouseDown1Pane       select-pane -t = \\; send-keys -M
+bind-key    -T root   M-h                  select-pane -L
+bind-key    -T root   M-l                  select-pane -R
+bind-key -r -T root   M-Left               select-pane -L
+bind-key    -T root   M-\\\\                 split-window -h
+bind-key    -T root   M-H                  resize-pane -L 5
+bind-key    -T root   C-l                  send-keys C-l
+bind-key    -T prefix M-o                  rotate-window -D
+bind-key -n M-m resize-pane -Z
+bind-key    -T root   M--                  split-window -v
+";
+        let root = super::tmux_root_keys(output);
+        assert!(!root.contains(&KeyChord::parse("alt-o").unwrap()), "the prefix table isn't the root");
+        assert!(root.contains(&KeyChord::parse("alt-m").unwrap()), "-n is the root table");
+        let (keymaps, _) = shelbi_state::keymap::load_keymaps(None);
+        let hidden = super::hidden_pane_chords(&root, &keymaps.pane);
+        let names: Vec<String> = hidden.iter().map(|c| c.canonical()).collect();
+        assert_eq!(names, ["alt-\\", "alt--", "alt-h", "alt-l", "alt-shift-h", "alt-m"]);
+        let notice = super::pane_keys_notice(&hidden, DisplayStyle::Linux).expect("a notice");
+        assert!(notice.starts_with("⚠ Your tmux takes Alt+\\, Alt+-, Alt+H, Alt+L and 2 more."), "{notice}");
+        assert!(notice.contains("Settings ▸ Keybindings, or use the palette"), "{notice}");
+        // Two read as a pair; none says nothing.
+        let two = super::pane_keys_notice(&hidden[2..4], DisplayStyle::Linux).unwrap();
+        assert!(two.starts_with("⚠ Your tmux takes Alt+H and Alt+L."), "{two}");
+        assert_eq!(super::pane_keys_notice(&[], DisplayStyle::Linux), None);
+        // A rebinding moves the check with it: a pane key tmux doesn't take
+        // isn't reported.
+        assert!(super::hidden_pane_chords(&super::tmux_root_keys("bind-key -T root C-q kill-server"), &keymaps.pane).is_empty());
     }
 }

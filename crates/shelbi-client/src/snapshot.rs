@@ -84,6 +84,7 @@ mod tests {
             dir: dir.to_path_buf(),
             sock: dir.join("sock"),
             meta: Meta {
+                pane: None,
                 id: "deadbeefdeadbeef".into(),
                 name: "demo/ws/alice".into(),
                 argv: vec!["claude".into()],

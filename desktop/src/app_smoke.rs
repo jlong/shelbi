@@ -206,6 +206,24 @@ impl Harness {
         self.draw();
     }
 
+    /// Split the shown tab: the main pane and a shell pane right of it,
+    /// focused, so every pane command is offered (its session never
+    /// starts: the pane draws as one being looked for).
+    pub(super) fn split_tab(&mut self) {
+        use shelbi_app::panes::{Layout, LaunchKind, Metrics, PaneLaunch, Rect, Size, SplitDir};
+        self.window.update(&mut self.cx, |w, _| {
+            let mut layout = Layout::project();
+            let area = Rect::new(0.0, 0.0, 1600.0, 900.0);
+            let id = layout
+                .split(SplitDir::Right, "/src/alpha".into(), area, &Metrics::points(Size::new(200.0, 100.0)))
+                .unwrap();
+            layout.load(&id, PaneLaunch { kind: LaunchKind::Shell, dir: "/src/alpha".into() }).unwrap();
+            let tab = w.pane_tab().expect("a project tab");
+            w.panes.insert(tab, crate::panes::PaneSet::with_layout("alpha", crate::panes::set::PaneMachine::Local, layout));
+        });
+        self.draw();
+    }
+
     pub(super) fn take_calls(&self) -> Vec<HostCall> {
         std::mem::take(&mut *self.tap.borrow_mut())
     }
@@ -292,11 +310,14 @@ fn every_registry_command_runs_from_the_palette(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx);
     h.second_tab();
     h.hold_a_remote();
+    h.split_tab();
     let commands = h.commands();
-    // 41 with Open shell and Open shell in current project (no workspace is
+    // 60 with Open shell and Open shell in current project (no workspace is
     // selected, so not the workspace's), Documentation, off the nav but in
-    // the palette, and Switch Machine… (a remote is held).
-    assert_eq!(commands.len(), 41, "the fixture offers every kind of command");
+    // the palette, Switch Machine… (a remote is held), and the 19 pane
+    // commands (a split tab, a shell pane focused).
+    assert_eq!(commands.len(), 60, "the fixture offers every kind of command");
+    assert_eq!(commands.iter().filter(|c| c.id().starts_with("pane:")).count(), 19);
     for command in &commands {
         h.focus_window();
         h.key("ctrl-space");
@@ -328,7 +349,9 @@ fn every_registry_command_runs_from_its_menu_item(cx: &mut TestAppContext) {
     let mut h = Harness::open(cx);
     h.second_tab();
     h.hold_a_remote();
+    h.split_tab();
     let commands = h.commands();
+    assert_eq!(commands.iter().filter(|c| c.id().starts_with("pane:")).count(), 19, "every pane command");
     let tree = h.window.read_with(&h.cx, |w, _| {
         menus::tree::build(&w.command_model(), &w.keymaps, WindowFacts::default())
     });

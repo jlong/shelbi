@@ -106,7 +106,19 @@ impl RunningSession {
     /// Start `run()` on a thread with the given child argv and size, and wait for
     /// the socket to appear.
     fn start(name: &str, cwd: &Path, cols: u16, rows: u16, child_argv: Vec<String>) -> Self {
-        Self::start_inner(name, cwd, cols, rows, child_argv, false)
+        Self::start_inner(name, cwd, cols, rows, child_argv, false, Vec::new(), None)
+    }
+
+    /// [`Self::start`] for a split pane's session: its extra variables and
+    /// what it launched.
+    fn start_pane(
+        name: &str,
+        cwd: &Path,
+        child_argv: Vec<String>,
+        env: Vec<(String, String)>,
+        pane: shelbi_session::PaneMeta,
+    ) -> Self {
+        Self::start_inner(name, cwd, 80, 24, child_argv, false, env, Some(pane))
     }
 
     fn start_with_raw_log(
@@ -114,9 +126,10 @@ impl RunningSession {
         cwd: &Path,
         child_argv: Vec<String>,
     ) -> Self {
-        Self::start_inner(name, cwd, 80, 24, child_argv, true)
+        Self::start_inner(name, cwd, 80, 24, child_argv, true, Vec::new(), None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_inner(
         name: &str,
         cwd: &Path,
@@ -124,11 +137,15 @@ impl RunningSession {
         rows: u16,
         child_argv: Vec<String>,
         raw_output_log: bool,
+        env: Vec<(String, String)>,
+        pane: Option<shelbi_session::PaneMeta>,
     ) -> Self {
         let home = set_home();
         let id = shelbi_session::layout::derive_id_now(name);
         let paths = SessionPaths::new(&home.path().join("sessions"), &id);
         let args = RunArgs {
+            env,
+            pane,
             id: id.clone(),
             name: name.to_string(),
             cwd: cwd.to_path_buf(),
@@ -341,6 +358,43 @@ fn child_gets_scrubbed_login_environment_with_shelbi_term_vars() {
     assert!(body.contains("C=truecolor"), "COLORTERM set: {body}");
     assert!(body.contains("P=shelbi"), "TERM_PROGRAM set: {body}");
     assert!(body.contains("M=none"), "TMUX scrubbed: {body}");
+
+    sess.kill_and_join().unwrap();
+}
+
+#[test]
+fn pane_env_reaches_the_child() {
+    let _g = serial();
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("env.txt");
+    let script = format!(
+        "echo \"PANE=$SHELBI_PANE PROJECT=$SHELBI_PROJECT T=$TERM_PROGRAM\" > {}; exec sleep 10",
+        out.display()
+    );
+    let mut sess = RunningSession::start_pane(
+        "demo/pane/k3v7q2xa",
+        dir.path(),
+        vec!["/bin/sh".into(), "-c".into(), script],
+        vec![
+            ("SHELBI_PANE".into(), "k3v7q2xa".into()),
+            ("SHELBI_PROJECT".into(), "demo".into()),
+            // A spawner's variable wins over the login environment's.
+            ("TERM_PROGRAM".into(), "pane-test".into()),
+        ],
+        shelbi_session::PaneMeta { kind: "shell".into(), dir: dir.path().to_path_buf() },
+    );
+
+    let body = wait_for(SETTLE, || {
+        std::fs::read_to_string(&out).ok().filter(|s| !s.is_empty())
+    })
+    .expect("child should write its environment");
+    assert!(body.contains("PANE=k3v7q2xa"), "{body}");
+    assert!(body.contains("PROJECT=demo"), "{body}");
+    assert!(body.contains("T=pane-test"), "{body}");
+
+    // `meta.json` records what the pane launched.
+    let meta = shelbi_session::Meta::from_json(&std::fs::read_to_string(sess.paths.meta()).unwrap()).unwrap();
+    assert_eq!(meta.pane.map(|p| p.kind), Some("shell".to_string()));
 
     sess.kill_and_join().unwrap();
 }
