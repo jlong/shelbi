@@ -42,7 +42,7 @@ impl Root {
     fn new(tag: &str) -> Root {
         let path = PathBuf::from(format!("/tmp/shb-rp{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(path.join("projects")).unwrap();
+        std::fs::create_dir_all(shelbi_state::projects_dir_in(&path)).unwrap();
         Root { path }
     }
 
@@ -104,8 +104,9 @@ fn far_shelbi(far: &Root) -> (PathBuf, PathBuf) {
         ),
     );
     std::fs::write(far.path.join("config.yaml"), format!("editor: {}\n", editor.display())).unwrap();
+    let projects = shelbi_state::projects_dir_in(&far.path);
     std::fs::write(
-        far.path.join("projects/demo.yaml"),
+        projects.join("demo.yaml"),
         format!(
             "name: demo\nrepo: {work}\ndefault_branch: main\n\
              orchestrator:\n  runner: claude\n\
@@ -115,7 +116,7 @@ fn far_shelbi(far: &Root) -> (PathBuf, PathBuf) {
         ),
     )
     .unwrap();
-    let project = far.path.join("projects/demo");
+    let project = projects.join("demo");
     std::fs::create_dir_all(project.join("tasks")).unwrap();
     for agent in ["far-only", "orchestrator"] {
         let dir = project.join("agents").join(agent);

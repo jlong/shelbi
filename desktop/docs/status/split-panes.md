@@ -1342,3 +1342,32 @@ Then nothing under `~/.shelbi-spqa` was running, and the folder was deleted
 - **The far walk is a test, not a GUI session**, for the reason above. It
   uses exactly the calls `RemotePanes` makes, over a real ssh link.
 - No disagreement with the plan's earlier sections was found.
+
+## sp-paths-fix: the pane tests build project paths through shelbi-state
+
+The umbrella PR's arch-ci failed one guard,
+`shelbi-state`'s `project_paths::scan::no_new_callsite_hand_builds_a_per_project_shelbi_path`,
+on two test call sites that wrote `.join("projects")` by hand.
+
+### What landed
+
+- `crates/shelbi-tui/src/shell/tests/panes.rs`: the fake env's
+  `layout_path` returns `store::path_for(&ProjectKey::local(project))`, the
+  same helper the TUI's real `PaneEnv` uses, so the test reads and writes
+  the file production does. The rig's `layout_file()` asks the env for it
+  rather than building `projects/proj/panes.json` itself.
+- `crates/shelbi-cli/tests/relay_panes.rs`: the far root's project
+  directory and its `demo.yaml` / `demo/` fixtures go through
+  `shelbi_state::projects_dir_in(&root)`. That test hands its root to a
+  child `shelbi` rather than setting `SHELBI_HOME` in-process, which is the
+  case `projects_dir_in` exists for.
+
+### Decisions
+
+- No allowlist entry: both sites route through the helpers. The two
+  `.join("projects/…")` siblings the guard's pattern doesn't match (the
+  rig's `layout_file()` and the relay fixture's `demo.yaml` / `demo`) moved
+  too, so neither file hand-builds the layout.
+- `store::path_for` resolves `SHELBI_HOME` at call time. The rig sets it to
+  its own throwaway home and holds the env lock for its whole life, so the
+  path is the rig's home, as before.

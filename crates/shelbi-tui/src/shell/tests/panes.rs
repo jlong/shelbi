@@ -16,8 +16,10 @@ use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::backend::TestBackend;
 use shelbi_app::panes::facts::{EditorFact, MenuFacts};
 use shelbi_app::panes::launch::Availability;
+use shelbi_app::panes::store;
 use shelbi_app::panes::{LaunchKind, PaneContent, PaneId, PaneLaunch, SplitDir};
 use shelbi_app::session::{probe_pane, GridSize, PaneProbe};
+use shelbi_app::source::ProjectKey;
 use shelbi_client::Connection;
 use shelbi_proto::capability;
 use std::collections::HashMap;
@@ -123,7 +125,8 @@ impl PaneEnv for FakeEnv {
     }
 
     fn layout_path(&self, project: &str) -> Option<PathBuf> {
-        Some(self.0.home.join("projects").join(project).join("panes.json"))
+        // The pane store's own path, under the rig's `SHELBI_HOME`.
+        Some(store::path_for(&ProjectKey::local(project)).expect("the rig's home resolves"))
     }
 }
 
@@ -358,7 +361,7 @@ impl Rig {
     }
 
     fn layout_file(&self) -> PathBuf {
-        self.env.0.home.join("projects/proj/panes.json")
+        self.env.layout_path("proj").expect("the rig's home resolves")
     }
 
     /// Every pane live, as the poll sees it.
