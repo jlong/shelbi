@@ -64,11 +64,6 @@ pub const SPLIT_INSET_X: f32 = 8.0;
 /// (12 with one pane).
 pub const SPLIT_INSET_Y: f32 = 6.0;
 
-/// A program that exits this soon after starting keeps its pane, whatever
-/// its status, so a bad flag or a missing login shows its error instead of a
-/// pane that blinks away (plan 4.5, open question 13).
-pub const QUICK_EXIT: Duration = Duration::from_secs(2);
-
 /// How long a Close Pane that asked first waits for the second ⌘W.
 pub const CLOSE_CONFIRM: Duration = Duration::from_secs(3);
 

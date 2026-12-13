@@ -7948,11 +7948,6 @@ where
                     render_status(buf, split_rect, s);
                 }
             }
-
-            // One-time keyboard-protocol notice.
-            if let Some(text) = &notice {
-                render_notice(buf, area, text);
-            }
         }
 
         // The review interface renders with a mutable frame borrow: the panel
@@ -8014,6 +8009,13 @@ where
         // content one column narrower above.
         if !(is_settings && settings_covers) && !is_ack {
             render_divider(frame.buffer_mut(), sidebar_rect, divider_active);
+        }
+
+        // The one-time notices (the keyboard protocol, a tmux that takes pane
+        // keys) span the top row, sidebar and main area alike: after the
+        // divider, so its line doesn't cut through their text.
+        if let Some(text) = &notice {
+            render_notice(frame.buffer_mut(), area, text);
         }
 
         // Acknowledgements over all of it (the lost-session banner aside),

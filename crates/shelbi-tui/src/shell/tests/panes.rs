@@ -1291,6 +1291,19 @@ fn a_tmux_that_takes_pane_keys_says_so_once() {
     assert!(!st.tmux_root_table_read("bind-key -T root C-q kill-server\n"));
 }
 
+/// The notice spans the top row, sidebar included, and nothing drawn after
+/// it (the sidebar's divider line, painted last) cuts through its text.
+#[test]
+fn the_tmux_notice_reads_whole_across_the_sidebar() {
+    let mut r = Rig::new(160, 40);
+    let table = "bind-key -T root M-h select-pane -L\nbind-key -T root M-l select-pane -R\n";
+    assert!(r.st.tmux_root_table_read(table));
+    let text = r.st.notice_text(Instant::now()).expect("the notice shows");
+    r.draw();
+    let top = r.row(0);
+    assert!(top.contains(text.as_str()), "the notice was cut: {top:?}");
+}
+
 /// Frames of a restore, as text and with their colors: before the quit
 /// (three panes live), and after reopening (one killed pane's card, then a
 /// quit's cards with the Relaunch All band). Run by hand for the status doc.

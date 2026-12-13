@@ -26,7 +26,7 @@ use shelbi_app::toast::Toast;
 use super::*;
 use shelbi_app::panes::PaneCommand;
 use crate::panes::set::{DividerDrag, Ended, PaneMachine, PaneSession};
-use crate::panes::{self, PaneSet, BELL_FLASH, CLOSE_CONFIRM, QUICK_EXIT, RESIZE_SHARE, SPLIT_INSET_X, SPLIT_INSET_Y};
+use crate::panes::{self, PaneSet, BELL_FLASH, CLOSE_CONFIRM, RESIZE_SHARE, SPLIT_INSET_X, SPLIT_INSET_Y};
 use crate::views::session_view::{OnDeath, PaneExit, SessionDeps};
 
 /// Two presses on a divider this close together are a double-click
@@ -516,8 +516,9 @@ impl ShelbiWindow {
     }
 
     /// Pane `id`'s program ended. A shell or editor that exits cleanly,
-    /// after its first [`QUICK_EXIT`], closes its pane (catalog row 1);
-    /// anything else keeps it, with an ended card (rows 2 and 3).
+    /// after its first [`shelbi_app::panes::QUICK_EXIT`], closes its pane
+    /// (catalog row 1); anything else keeps it, with an ended card (rows 2
+    /// and 3). The rule is [`shelbi_app::panes::ExitRule`]'s.
     fn pane_ended(&mut self, tab: &str, id: &PaneId, exit: PaneExit, window: &mut Window, cx: &mut Context<Self>) {
         let shown = self.pane_tab_shown(tab);
         let Some(set) = self.panes.get_mut(tab) else {
@@ -526,10 +527,11 @@ impl ShelbiWindow {
         let Some(session) = set.sessions.get_mut(id) else {
             return;
         };
-        let clean = exit.exited.as_ref().is_some_and(|e| e.code == Some(0) && e.signal.is_none());
-        let closes = clean
-            && matches!(session.launch.kind, LaunchKind::Shell | LaunchKind::Editor)
-            && session.started.elapsed() >= QUICK_EXIT;
+        let closes = shelbi_app::panes::ExitRule::default().closes(
+            &session.launch.kind,
+            exit.exited.as_ref(),
+            session.started.elapsed(),
+        );
         if closes {
             self.pane_close(tab, id, window, cx);
             return;

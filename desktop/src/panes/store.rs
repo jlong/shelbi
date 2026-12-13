@@ -18,7 +18,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use shelbi_app::panes::store::{self as layouts, Client, SavedLayout};
-use shelbi_app::panes::{LaunchKind, Layout, PaneLaunch};
+use shelbi_app::panes::{self, Layout, PaneLaunch};
 use shelbi_app::session::pane::EXIT_WAIT;
 use shelbi_app::session::{PaneEnded, PaneProbe};
 
@@ -94,7 +94,7 @@ pub enum Outcome {
 pub fn outcome(launch: &PaneLaunch, restored: Restored) -> Outcome {
     match restored {
         Restored::Live => Outcome::Attach,
-        Restored::Gone(ended) if launch.kind == LaunchKind::Shell && ended.exited_cleanly() => Outcome::Close,
+        Restored::Gone(ended) if panes::closes_when_found_ended(&launch.kind, &ended) => Outcome::Close,
         Restored::Gone(ended) => Outcome::Card(Ended {
             how: ended.how(),
             lines: ended.last_lines.clone(),
@@ -183,6 +183,7 @@ impl PaneSet {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shelbi_app::panes::LaunchKind;
 
     fn shell() -> PaneLaunch {
         PaneLaunch {

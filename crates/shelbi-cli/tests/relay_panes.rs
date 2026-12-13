@@ -264,3 +264,114 @@ fn a_far_pane_spawns_on_the_far_machine_with_far_config() {
 
     std::env::remove_var("SHELBI_HOME");
 }
+
+/// The same far pane path over a real machine (`sp-qa`'s devbox walk): `ssh
+/// <host> shelbi relay` into an isolated far root, as the desktop's remote
+/// tabs ride it ([`ensure_pane_over`], [`attach_pane_over`]). Ignored: it
+/// reaches the network and needs a far Shelbi with the `pane` service.
+///
+/// ```sh
+/// SHELBI_REAL_RELAY_HOST=devbox \
+/// SHELBI_REAL_RELAY_ROOT=/home/me/.shelbi-spqa \
+/// SHELBI_REAL_RELAY_PROJECT=spqa \
+///   cargo test -p shelbi --test relay_panes real_far -- --ignored --nocapture
+/// ```
+///
+/// The far root holds the binary at `bin/shelbi` and a project whose
+/// checkout is `work`. Every pane the test starts it ends with a hangup.
+#[test]
+#[ignore = "reaches a real machine over ssh"]
+fn a_real_far_pane_reconnects_without_a_respawn() {
+    let (Ok(host), Ok(root), Ok(project)) = (
+        std::env::var("SHELBI_REAL_RELAY_HOST"),
+        std::env::var("SHELBI_REAL_RELAY_ROOT"),
+        std::env::var("SHELBI_REAL_RELAY_PROJECT"),
+    ) else {
+        eprintln!("set SHELBI_REAL_RELAY_HOST, _ROOT and _PROJECT");
+        return;
+    };
+    let near = Root::new("rn");
+    std::env::set_var("SHELBI_HOME", &near.path);
+    for var in ["SHELBI_ROOT", "SHELBI_HUB_SOCK", "SHELBI_HUB_ADDR", "SHELBI_CONTROL_SOCK"] {
+        std::env::remove_var(var);
+    }
+    let connect = || {
+        let far = format!(
+            "env -u SHELBI_HUB_SOCK -u SHELBI_HUB_ADDR -u SHELBI_CONTROL_SOCK SHELBI_ROOT={root} {root}/bin/shelbi relay"
+        );
+        let mut child = Command::new("ssh")
+            .args(["-o", "BatchMode=yes", "-T", &host, &far])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("ssh");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let channel = RelayChannel::new(Box::new(stdout), Box::new(stdin)).expect("the relay channel");
+        (ChannelLink::new(&host, channel), Relay(child))
+    };
+    let work = PathBuf::from(format!("{root}/work"));
+    let started = Instant::now();
+    let (link, relay) = connect();
+    assert!(link.channel().supports_services().unwrap(), "the far relay serves the pane service");
+    eprintln!("linked to {host} in {:?}", started.elapsed());
+
+    // The far load menu, from the far config.
+    let menu = pane_menu_over(&link, &project).expect("the far menu");
+    eprintln!("far menu: editor {:?}, agents {:?}, runners {:?}", menu.editor.detail,
+        menu.agents.iter().map(|a| (&a.name, &a.available)).collect::<Vec<_>>(),
+        menu.runners.iter().map(|r| (&r.name, &r.available)).collect::<Vec<_>>());
+    assert!(menu.has_project, "{menu:?}");
+
+    // Two shell panes, the second split from the first's live directory.
+    let (a, b) = (PaneId::parse("k3v7q2xa").unwrap(), PaneId::parse("b4v7q2xa").unwrap());
+    let shell = PaneLaunch { kind: LaunchKind::Shell, dir: work.clone() };
+    assert!(ensure_pane_over(&link, &project, &a, &shell, GridSize::new(100, 30)).expect("ensure a"));
+    let first = attach_pane_over(&link, &project, &a, true).expect("attach a");
+    first.conn.input(b"mkdir -p sub && cd sub && echo FAR-$(uname -s)-A\r").unwrap();
+    if let Err(seen) = read_until(&first, "FAR-Linux-A", Duration::from_secs(15)) {
+        panic!("never saw FAR-Linux-A; saw {seen:?}");
+    }
+    let live = wait_for(Duration::from_secs(5), || first.conn.cwd().filter(|d| d.ends_with("sub")));
+    let live = live.expect("the far shell's live directory follows its cd");
+    eprintln!("pane a's live directory: {}", live.display());
+    let split = PaneLaunch { kind: LaunchKind::Shell, dir: live.clone() };
+    assert!(ensure_pane_over(&link, &project, &b, &split, GridSize::new(100, 30)).expect("ensure b"));
+    let listed = link.list_sessions().expect("list");
+    for id in [&a, &b] {
+        let name = format!("{project}/pane/{id}");
+        let s = listed.iter().find(|s| s.name == name).unwrap_or_else(|| panic!("{name} not listed"));
+        assert!(s.alive, "{name}");
+    }
+
+    // The link drops (the ssh goes): nothing far ends. A new link finds both
+    // live, attaches only (no respawn), and replays the screen.
+    drop(first);
+    drop(link);
+    drop(relay);
+    let (link, _relay) = connect();
+    for id in [&a, &b] {
+        assert_eq!(probe_pane_over(&link, &project, id).expect("probe"), FarProbe::Live, "{id} survived the drop");
+        assert!(!ensure_pane_over(&link, &project, id, &shell, GridSize::new(100, 30)).expect("ensure"), "{id}: no respawn");
+    }
+    let again = attach_pane_over(&link, &project, &a, false).expect("reattach a");
+    if let Err(seen) = read_until(&again, "FAR-Linux-A", Duration::from_secs(15)) {
+        panic!("the replay lacks FAR-Linux-A; saw {seen:?}");
+    }
+    eprintln!("reattached with replay in {:?} since start", started.elapsed());
+
+    // Quit Project's hangup ends both; the far probe then says so.
+    drop(again);
+    for id in [&a, &b] {
+        end_pane_over(&link, &project, id).expect("end");
+        let ended = wait_for(Duration::from_secs(10), || match probe_pane_over(&link, &project, id) {
+            Ok(FarProbe::Gone { ended }) => Some(ended),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("{id} never ended"));
+        eprintln!("{id}: {}", ended.how());
+        assert!(ended.found);
+    }
+    std::env::remove_var("SHELBI_HOME");
+}

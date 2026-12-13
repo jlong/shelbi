@@ -28,9 +28,9 @@ use std::time::Instant;
 
 use gpui::{
     canvas, div, prelude::*, px, AnyElement, Context, CursorStyle, Div, FontWeight, MouseButton, MouseDownEvent,
-    MouseMoveEvent, SharedString,
+    MouseMoveEvent, Role, SharedString,
 };
-use shelbi_app::panes::launch::describe;
+use shelbi_app::panes::launch::{describe, spoken, SpokenState};
 use shelbi_app::panes::{Axis, PaneContent, PaneId, Rect};
 
 use super::set::PaneSet;
@@ -242,11 +242,21 @@ fn pane_element(
     cx: &mut Context<ShelbiWindow>,
 ) -> AnyElement {
     let key = id.to_string();
+    // What VoiceOver says on reaching the pane: "Shell, ~/src/api, focused".
+    let home = set.facts.as_ref().map(|f| f.home.clone()).unwrap_or_default();
+    let state = SpokenState {
+        focused,
+        zoomed: set.layout.zoomed() == Some(id),
+        ended: set.sessions.get(id).is_some_and(|s| s.ended.is_some()),
+    };
+    let label = SharedString::from(set.layout.pane(id).map(|c| spoken(c, &home, state)).unwrap_or_default());
     let frame = |name: &str| {
         let selector = format!("{name}-{key}");
         div()
             .id(SharedString::from(selector.clone()))
             .debug_selector(move || selector)
+            .role(Role::Group)
+            .aria_label(label.clone())
             .relative()
             .flex()
             .size_full()
@@ -262,6 +272,8 @@ fn pane_element(
             div()
                 .id("pane-main")
                 .debug_selector(|| "pane-main".into())
+                .role(Role::Group)
+                .aria_label(label.clone())
                 .relative()
                 .flex()
                 .size_full()
@@ -309,7 +321,6 @@ fn pane_element(
             };
             let body = match &session.ended {
                 Some(ended) => {
-                    let home = set.facts.as_ref().map(|f| f.home.clone()).unwrap_or_default();
                     let card = ended_card(tab, id, &describe(launch, &home), ended, theme, cx);
                     // Return on the focused card relaunches.
                     let (tab, id) = (tab.clone(), id.clone());

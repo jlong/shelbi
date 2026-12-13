@@ -22,6 +22,8 @@
 //!   and environment, with the installed checks the menu dims rows by.
 //! - [`menu`]: the load menu a split opens the palette on ([`menu::load_menu`]):
 //!   Shell, Editor, Runner › and Agent ›.
+//! - [`exit`]: what a pane does when its program ends ([`ExitRule`]): close,
+//!   or keep its ended card.
 //! - [`command`]: [`PaneCommand`], the registry's pane commands (Split Right,
 //!   Close Pane, Focus Pane Left ...) with their ids, titles and gating.
 //!
@@ -31,6 +33,7 @@
 //! both.
 
 pub mod command;
+pub mod exit;
 pub mod facts;
 pub mod launch;
 pub mod layout;
@@ -46,6 +49,7 @@ use serde::{Deserialize, Serialize};
 use shelbi_core::RunnerKind;
 
 pub use command::PaneCommand;
+pub use exit::{closes_when_found_ended, ExitRule, QUICK_EXIT};
 pub use layout::{
     Arranged, Axis, Child, CloseRefused, Closed, Direction, Layout, LayoutError, LoadRefused, Node,
     SplitDir, SplitRefused, Step, TabKind,

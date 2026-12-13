@@ -1114,3 +1114,212 @@ bound.
   the palette and through their Window ▸ Panes items), the menu tree's
   `window_panes_holds_every_pane_command_with_its_chord`, `commands.rs`'s
   dispatch tables, and `split_right_from_the_menu_and_palette_reaches_the_pane_host`.
+
+## sp-qa: docs, the catalog end to end, a real check
+
+Plan section 11's last subtask: every failure-catalog row run, real walks,
+VoiceOver labels, this file, and the site's page on panes. What the walks
+found was fixed here.
+
+### What landed
+
+- **The exit rule is shared** (`shelbi_app::panes::exit`): `ExitRule`
+  (`QUICK_EXIT`, 2s, which a TUI test shortens) and
+  `closes_when_found_ended`. Both clients carried their own copy of open
+  question 13's rule (a clean Shell or Editor exit after 2s closes; a Runner
+  or Agent keeps its card; on restore only a clean Shell closes), and the
+  catalog's row 1 names a shared-model test that didn't exist. The TUI's
+  `PaneHost::poll` and `restored`, and the desktop's `pane_ended` and
+  `panes::store::outcome`, now ask it. No behaviour changed.
+- **VoiceOver labels**: `panes::launch::spoken` says a pane by what it runs,
+  where, and its state ("Shell, ~/src/api, focused", "developer agent,
+  ~/src/api, ended", "Project view, zoomed", "New pane, choose what to
+  run"). The desktop's split renderer gives each pane's frame
+  `Role::Group` and that label. A tab of one pane is its main view,
+  untouched, as before. The TUI has no accessibility tree; its terminal
+  speaks for it.
+- **Fix: the tmux notice was cut by the sidebar's divider.** The walk below
+  showed "Your tmux takes ⌥H and ⌥▏": the one-time notices span the top
+  row, and the divider line is painted last on purpose, so column 27 of
+  every notice (this one and the keyboard-protocol one) was the divider.
+  The notice is now drawn right after the divider, still under the
+  acknowledgements, the toast and overlays.
+  `the_tmux_notice_reads_whole_across_the_sidebar` fails without the fix
+  with exactly the walk's text. Captures: `tmux-notice-before.txt` and
+  `tmux-notice-after.txt` under
+  `~/.shelbi/projects/shelbi/scratch/split-panes/sp-qa/`.
+- **The Linux pane chords** are checked against what the desktop reserves:
+  `pane_chords_are_distinct_and_free` now also asserts, on the platform it
+  runs on, that no pane chord is `menus::tree::reserved_by` (on Linux:
+  every Super chord, the fixed app chords, `LINUX_RESERVED`) or a dialog's
+  submit. On a Mac it checks the macOS column; desktop-linux-ci checks the
+  Linux one.
+- **A real-machine test** of the far pane path, ignored by default:
+  `a_real_far_pane_reconnects_without_a_respawn`
+  (`crates/shelbi-cli/tests/relay_panes.rs`). It runs `ssh <host> shelbi
+  relay` into an isolated far root and drives the same calls the
+  desktop's remote tabs use. The devbox walk below is its run.
+- **Site**: `site/content/docs/concepts/panes.mdx` ("Split panes", after
+  the diff view): splitting and the load menu, the keys table (desktop
+  macOS and Linux, TUI), the mouse, zoom and small windows, what a pane
+  does when its program ends, quitting and reopening (Relaunch, Relaunch
+  All, can't attach, `panes.json.bad`), remote tabs, the TUI inside tmux,
+  and screen readers.
+
+### The failure catalog
+
+Every row has its named test, and every one passed on this branch. Root
+crates under a throwaway home with the hub's sockets unset (`cargo test -p
+shelbi-app`, `-p shelbi-tui -- panes resize caps palette_menu`, `-p shelbi
+--test pane_sessions`, `-p shelbi-orchestrator quit::`, `-p shelbi-client
+--test protocol_e2e`); the desktop halves in the desktop's `cargo test`.
+
+| # | Test (where) |
+|---|---|
+| 1 | `a_shell_pane_that_exits_cleanly_closes` (app, `panes/exit.rs`, new here); `exiting_a_shell_closes_its_pane` (TUI, desktop) |
+| 2 | `a_failed_pane_keeps_its_last_lines_and_offers_relaunch` (TUI, desktop); `a_failed_or_killed_pane_keeps_its_card` (app, new) |
+| 3 | `an_agent_that_exits_at_once_keeps_its_pane_with_the_reason` (TUI, desktop); `a_runner_or_agent_keeps_its_card_on_every_exit` (app, new) |
+| 4 | `pane_sessions_stay_attached_across_a_daemon_restart` (`shelbi-cli/tests/pane_sessions.rs`) |
+| 5 | `a_restored_layout_reattaches_every_live_pane` (TUI, desktop) |
+| 6 | `a_pane_whose_session_is_gone_offers_relaunch` (TUI, desktop) |
+| 7 | `quit_project_ends_pane_sessions_with_sighup` (`quit.rs`); `reopening_after_quit_project_offers_relaunch_all` (TUI, desktop) |
+| 8 | `a_pane_that_exited_while_hidden_closes_or_says_so` (TUI, desktop); `only_a_shell_found_ended_cleanly_closes_on_restore` (app, new) |
+| 9 | `a_wedged_pane_session_is_never_duplicated` (`pane_sessions.rs`) |
+| 10 | `relaunch_waits_for_the_old_session_to_exit` (`pane_sessions.rs`) |
+| 11 | `a_split_from_a_deleted_directory_opens_in_its_nearest_parent` (`panes/launch_tests.rs`) |
+| 12 | `an_old_session_without_cwd_falls_back_to_its_spawn_dir` (`shelbi-client/tests/protocol_e2e.rs`) |
+| 13 | `osc7_from_another_host_is_ignored` (`protocol_e2e.rs`) |
+| 14 | `no_editor_setting_runs_vim_and_says_so` (`launch_tests.rs`) |
+| 15 | `an_editor_app_falls_back_in_the_load_menu` (`launch_tests.rs`) |
+| 16 | `a_missing_editor_offers_a_shell_instead` (`launch_tests.rs`) |
+| 17 | `a_runner_not_on_path_is_dimmed_in_the_load_menu` (`launch_tests.rs`) |
+| 18 | `an_agent_whose_runner_is_missing_is_dimmed` (`launch_tests.rs`) |
+| 19 | `esc_in_the_load_menu_opens_a_shell`, `esc_in_a_submenu_goes_back_one_level` (app palette, TUI, desktop) |
+| 20 | `a_pane_left_choosing_offers_its_menu_again` (TUI, desktop) |
+| 21 | `splitting_past_the_minimum_size_is_refused`, `the_seventeenth_pane_is_refused` (app `layout.rs`, TUI, desktop) |
+| 22 | `a_window_too_small_for_its_layout_shows_the_focused_pane_only` (app `solve.rs`, TUI, desktop) |
+| 23 | `solve_never_overlaps_or_overflows` (app), `resizing_every_frame_with_four_panes_never_panics` (TUI `resize.rs`), `dragging_a_divider_holds_pty_resizes_until_release` (desktop) |
+| 24 | `a_corrupt_layout_file_falls_back_to_one_pane` (app `store.rs`, TUI, desktop) |
+| 25 | `a_session_is_shown_in_one_pane_at_most` (app `session/pane.rs`, TUI, desktop) |
+| 26 | `closing_a_busy_pane_asks_first` (TUI, desktop) |
+| 27 | `the_main_pane_is_never_closed` (app `layout.rs`, TUI, desktop) |
+| 28 | `pane_ids_never_reuse_a_live_name` (app `panes/mod.rs`) |
+| 29 | `tmux_root_bindings_that_hide_pane_keys_are_reported` (TUI `caps.rs`); `a_tmux_that_takes_pane_keys_says_so_once`, `the_tmux_notice_reads_whole_across_the_sidebar` (new) (TUI) |
+| 30 | `remote_panes_reconnect_with_their_machine` (desktop, `FarHost`); `a_real_far_pane_reconnects_without_a_respawn` (ignored, real host, new) |
+| 31 | `a_far_shelbi_without_panes_refuses_the_split` (`shelbi-app/tests/relay_panes.rs`, desktop) |
+| 32 | `sixteen_busy_panes_keep_the_ui_responsive` (TUI) |
+| 33 | `a_torn_off_tab_keeps_its_panes` (desktop) |
+| 34 | `a_shell_tab_comes_back_after_quit` (desktop `app_shell_tab_tests.rs`) |
+
+### The walks
+
+**The TUI on macOS, nested in tmux** (2026-12-12). A sandbox: its own
+`SHELBI_ROOT` under `/tmp`, the hub's socket variables unset, project `pa`
+(`shelbi init -y`), a fake `claude` that prints a line and waits, and a
+private tmux server (`tmux -L`, 3.8, `escape-time 10`, `extended-keys on`)
+whose root table binds `M-h` and `M-l` to `select-pane`, as many configs
+do. Keys went in with `send-keys`; the root-table check went in with
+`send-keys -K` from an attached client, since plain `send-keys` skips tmux's
+key tables. Captures are in `tui-walk/` under the scratch folder above.
+
+1. Launch inside tmux: "⚠ Your tmux takes ⌥H and ⌥L. Rebind Shelbi's pane
+   keys in Settings ▸ Keybindings, or use the palette". The text was cut by
+   the divider (fixed above).
+2. Alt+\ opened the load menu, "New pane · /private/tmp/spqa-tui/work/pa":
+   Shell (zsh), Editor (Vim (default)), Runner ›, Agent › (the five shipped
+   agents on Claude Code). → opened Agent ›, Esc went back one level, Esc
+   again opened a Shell (row 19).
+3. In that shell `cd /tmp`; Alt+- split it, Esc gave a shell, and `pwd`
+   said `/private/tmp`: the split followed the live directory. Alt+- again
+   and Down, Return gave the Editor, vim on the directory. Four panes: the
+   main pane | a column of three (`1-four-panes-before-detach.txt`).
+   `panes.json` held that tree, focus on the editor.
+4. Detach (the palette's **Detach**), then `shelbi` again: every pane back
+   in place, each shell's history and vim's netrw listing replayed, nothing
+   spawned (`2-reattached-after-reopen.txt`; row 5).
+5. **Quit Project**: the orchestrator's handoff timed out (the fake never
+   answers), then "stopped 4 sessions". Each pane's session recorded
+   `kill-reason quit`. Reopening showed three cards, "Shell in …, ended
+   when the project was quit", with their last lines, and the band "3 panes
+   ended when the project was quit. [ Relaunch All ]"
+   (`3-after-quit-project-relaunch-all.txt`; row 7). `a` on a card brought
+   all three back under their own names (`4-after-relaunch-all.txt`).
+6. `:q` in vim closed the editor's pane after more than 2s (row 1), focus
+   back on the pane used before it.
+7. Alt+o, Alt+j moved focus as expected. Through tmux's key tables
+   (`send-keys -K`), Alt+h never reached Shelbi (tmux took it, as the
+   notice said) while Alt+o did.
+8. The attached client was 80×23: the TUI showed the focused pane alone
+   with "[squeezed 3] Window too small for 3 panes" (row 22,
+   `5-squeezed-80x23.txt`).
+9. The sandbox's own **Quit Shelbi** stopped its 3 sessions and its daemon
+   (pid from its pid file, checked to run the sandbox binary and hold only
+   sandbox files). Nothing of it was left running; the folder is deleted.
+
+**A remote tab's panes on devbox** (Ubuntu, x86_64). devbox has the
+released 0.17.0, which has no `pane` service, and too little disk to build
+there, so this branch's `shelbi` was cross-built on the Mac
+(`x86_64-unknown-linux-gnu`, linked with `zig cc` against glibc 2.31) and
+copied to `~/.shelbi-spqa/bin` on devbox, with a project `spqa` in that
+root. As John set out (q-002): only that root, its own sockets, the hub's
+socket variables unset, the hub's devbox relays and workspaces untouched,
+no `pkill`. No daemon was needed: the relay spawns the pane sessions
+itself. `a_real_far_pane_reconnects_without_a_respawn` against it:
+
+- linked over ssh in 0.2s; the far load menu came from devbox's config
+  (Vim; agent `far-dev`; Claude Code and Codex installed, OpenCode, Grok,
+  Antigravity and Pi dimmed as missing);
+- a Shell pane spawned in the far checkout; `cd sub` there, and the
+  session's live directory said `~/.shelbi-spqa/work/sub`; a second pane
+  split from it started there;
+- the ssh link was dropped with both panes open: a new link found both
+  live, `ensure` spawned nothing, and an attach-only reattach replayed the
+  first pane's screen (2.6s from the start);
+- both ended with a hangup and the far probe read them gone.
+
+Then nothing under `~/.shelbi-spqa` was running, and the folder was deleted
+(2026-12-12).
+
+**Not walked by hand here** (manual checks for John, below):
+
+- **The desktop app on macOS, by hand.** A worker pane can't drive the
+  screen, and a desktop remote tab finds the far `shelbi` through devbox's
+  login-shell `PATH`, which the hub's own devbox relays also use, so it
+  wasn't pointed at the isolated build. The desktop's halves of the same
+  flows run in its tests over real in-process sessions (rows 5 to 8, 30,
+  33 and 34).
+- **Omarchy.** No Omarchy machine is reachable from a worker (devbox is
+  Ubuntu without Hyprland). John's call (q-001): the Linux chords are
+  covered by tests and desktop-linux-ci, and the hands-on walk is his.
+- **VoiceOver.** The labels are tested as text (`spoken`); the gpui test
+  window has no accessibility tree (`ms-qa`), so what VoiceOver reads
+  needs a person.
+
+### Manual checks for John
+
+- [ ] macOS desktop: split a project tab into four panes (⌘\, ⇧⌘\, the
+      load menu's Shell, Editor, Runner ›, Agent ›), resize by dragging a
+      divider, zoom (⇧⌘↵), ⌘Q and relaunch: every pane reattaches.
+- [ ] macOS desktop: Quit Project, reopen: cards and **Relaunch All**.
+- [ ] macOS desktop: a split remote tab on devbox once devbox has a Shelbi
+      with the pane service; drop Wi-Fi briefly: Reconnecting, then back.
+- [ ] VoiceOver (⌘F5) in a split tab: each pane reads "Shell, ~/…,
+      focused" and so on as focus moves.
+- [ ] Omarchy: the Linux chords (Ctrl+Shift+\, Ctrl+Shift+Alt+\,
+      Ctrl+Alt+arrows, Ctrl+Shift+]/[, Ctrl+Shift+Alt+arrows,
+      Alt+Shift+arrows, Ctrl+Alt+Enter, Ctrl+Alt+=, Ctrl+Shift+W) in a
+      split tab, with a terminal focused and with the chat focused; none is
+      taken by Hyprland.
+
+### Decisions
+
+- **The exit rule moved into `shelbi-app`** rather than only adding a
+  test for the clients' copies: CLAUDE.md asks that toolkit-free logic
+  found in one client move into `shelbi-app`, and the plan's row 1 test is
+  an app test.
+- **`spoken` reads the pane's spawn directory**, not its live one: the
+  live one is a session round trip, and a label is built every frame. The
+  main pane is "Project view" (its own view labels what is in it).
+- **The far walk is a test, not a GUI session**, for the reason above. It
+  uses exactly the calls `RemotePanes` makes, over a real ssh link.
+- No disagreement with the plan's earlier sections was found.

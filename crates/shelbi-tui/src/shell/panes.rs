@@ -65,11 +65,6 @@ pub(crate) const PUMP_BUDGET: usize = 256;
 /// between them.
 pub(crate) const PUMP_TIME: Duration = Duration::from_millis(12);
 
-/// A program that exits this soon after starting keeps its pane, whatever
-/// its status, so a bad flag or a missing login shows its error instead of
-/// a pane that blinks away (plan 4.5, open question 13).
-pub(crate) const QUICK_EXIT: Duration = Duration::from_secs(2);
-
 /// How long a Close Pane that asked first waits for the second press.
 pub(crate) const CLOSE_CONFIRM: Duration = Duration::from_secs(3);
 
@@ -416,8 +411,9 @@ pub(crate) struct PaneHost {
     /// the looks report.
     restoring: HashSet<PaneId>,
     restore_rx: Option<Receiver<(PaneId, Restored)>>,
-    /// [`QUICK_EXIT`], which a test shortens.
-    quick_exit: Duration,
+    /// When an exit closes its pane: [`panes::ExitRule`], whose quick-exit
+    /// window a test shortens.
+    exit_rule: panes::ExitRule,
     /// Which pane pumps first this tick.
     pump_turn: usize,
 }
@@ -445,7 +441,7 @@ impl PaneHost {
             save_due: SaveDebounce::default(),
             restoring: HashSet::new(),
             restore_rx: None,
-            quick_exit: QUICK_EXIT,
+            exit_rule: panes::ExitRule::default(),
             pump_turn: 0,
         }
     }
@@ -544,7 +540,7 @@ impl PaneHost {
     /// Shorten how soon an exit counts as quick.
     #[cfg(test)]
     pub fn set_quick_exit(&mut self, quick: Duration) {
-        self.quick_exit = quick;
+        self.exit_rule = panes::ExitRule { quick };
     }
 
     // ----- layout and size -------------------------------------------------
@@ -909,9 +905,9 @@ impl PaneHost {
     }
 
     /// Advance connects, the facts read and exits. A shell or editor that
-    /// exits with status 0, after [`QUICK_EXIT`], closes its pane (catalog
-    /// row 1); any other exit keeps the pane with its ended card (rows 2,
-    /// 3).
+    /// exits with status 0, after [`panes::QUICK_EXIT`], closes its pane
+    /// (catalog row 1); any other exit keeps the pane with its ended card
+    /// (rows 2, 3). The rule is [`panes::ExitRule`]'s.
     pub fn poll(&mut self, now: Instant) -> Polled {
         let mut out = Polled::default();
         for s in self.sessions.values_mut() {
@@ -922,7 +918,7 @@ impl PaneHost {
             }
         }
         // Exits.
-        let quick_exit = self.quick_exit;
+        let rule = self.exit_rule;
         let mut close = Vec::new();
         for (id, s) in &mut self.sessions {
             if s.ended.is_some() {
@@ -930,10 +926,7 @@ impl PaneHost {
             }
             let Some(pane) = s.manager.live_pane() else { continue };
             let Some(exited) = pane.exited.as_ref() else { continue };
-            let clean = exited.code == Some(0) && exited.signal.is_none();
-            let quick = now.duration_since(s.started) < quick_exit;
-            let closes = matches!(s.launch.kind, LaunchKind::Shell | LaunchKind::Editor);
-            if clean && closes && !quick {
+            if rule.closes(&s.launch.kind, Some(exited), now.duration_since(s.started)) {
                 close.push(id.clone());
             } else {
                 s.ended = Some(Ended { how: exit_line(Some(exited)), lines: pane.last_lines(CARD_LINES), by_quit: false });
@@ -1514,7 +1507,7 @@ impl PaneHost {
                 self.start(&id, launch, false);
                 return;
             }
-            Restored::Gone(ended) if launch.kind == LaunchKind::Shell && ended.exited_cleanly() => {
+            Restored::Gone(ended) if panes::closes_when_found_ended(&launch.kind, &ended) => {
                 let focused = self.layout.focused() == &id;
                 if let Ok(focus) = self.close(&id) {
                     if focused {

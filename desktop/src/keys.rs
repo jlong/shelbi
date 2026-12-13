@@ -789,6 +789,13 @@ mod tests {
                 if mac == MAC {
                     assert!(nav_chord(&chord).is_none(), "{chord:?} is a nav chord");
                     assert!(!is_new_window(&chord) && !opens_palette(&keymaps, &chord), "{chord:?}");
+                    // Linux (run by desktop-linux-ci): never a Super chord
+                    // Hyprland takes, a fixed app chord, or LINUX_RESERVED;
+                    // and never a dialog's submit (⇧⌘↵ can't map to
+                    // Ctrl+Shift+↵ there).
+                    let reserved = crate::menus::tree::reserved_by(&chord);
+                    assert_eq!(reserved, None, "{cmd:?}'s {chord:?} is reserved");
+                    assert!(!is_submit(&chord), "{cmd:?}'s {chord:?} is a dialog's submit");
                 }
             }
         }

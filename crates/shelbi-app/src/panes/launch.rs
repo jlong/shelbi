@@ -34,7 +34,7 @@ use shelbi_client::PaneMeta;
 use shelbi_core::{AgentManifest, AgentRunnerSpec, Project, PromptInjectionKind, RunnerKind};
 use shelbi_state::{EditorSource, ToolChoice};
 
-use super::{LaunchKind, PaneId, PaneLaunch, RunnerKey};
+use super::{LaunchKind, PaneContent, PaneId, PaneLaunch, RunnerKey};
 use crate::session::PaneSpawn;
 
 /// What an agent opened in a pane is told after its own instructions: it
@@ -502,6 +502,46 @@ pub fn describe(launch: &PaneLaunch, home: &Path) -> String {
         LaunchKind::Runner(key) => format!("{} in {dir}", runner_name(key)),
         LaunchKind::Agent(agent) => format!("{agent} agent"),
     }
+}
+
+/// How a pane is announced to a screen reader (VoiceOver on macOS, Orca on
+/// Linux): what it runs, where, and its state, comma-separated, as in
+/// "Shell, ~/src/api, focused" or "developer agent, ~/src/api, ended".
+pub fn spoken(content: &PaneContent, home: &Path, state: SpokenState) -> String {
+    let mut parts = match content {
+        PaneContent::Main => vec!["Project view".to_string()],
+        PaneContent::Choosing { .. } => vec!["New pane, choose what to run".to_string()],
+        PaneContent::Session(launch) => {
+            let what = match &launch.kind {
+                LaunchKind::Shell => "Shell".to_string(),
+                LaunchKind::Editor => "Editor".to_string(),
+                LaunchKind::Runner(key) => runner_name(key),
+                LaunchKind::Agent(agent) => format!("{agent} agent"),
+            };
+            vec![what, crate::add_project_wizard::tilde(&launch.dir, Some(home))]
+        }
+    };
+    if state.ended {
+        parts.push("ended".to_string());
+    }
+    if state.zoomed {
+        parts.push("zoomed".to_string());
+    }
+    if state.focused {
+        parts.push("focused".to_string());
+    }
+    parts.join(", ")
+}
+
+/// A pane's state, for [`spoken`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SpokenState {
+    /// It has the keyboard.
+    pub focused: bool,
+    /// It fills the tab while the others are hidden.
+    pub zoomed: bool,
+    /// Its program ended and it shows its ended card.
+    pub ended: bool,
 }
 
 /// Whether a Runner row can launch: its program is on the login `PATH`
