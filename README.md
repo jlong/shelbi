@@ -62,7 +62,9 @@ sudo apt install shelbi
 ```
 
 To build and install the desktop app from a checkout (macOS, or Linux with a
-launcher entry), run `scripts/install/desktop.sh`.
+launcher entry), run `scripts/install/desktop.sh`. On Omarchy it also adds a
+Hyprland window rule to `~/.config/hypr/hyprland.lua` so Super+C / Super+V
+copy and paste in Shelbi.
 
 For build-from-source, manual artifact verification, and the full walkthrough,
 see the [install guide](https://shelbi.dev/docs/guides/getting-started/install).

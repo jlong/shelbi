@@ -29,6 +29,12 @@
 # is often not on the launcher's PATH. Then it refreshes the desktop and icon
 # caches when update-desktop-database / gtk-update-icon-cache are present, so
 # Shelbi shows up in the app launcher (Walker, the Omarchy menu).
+# On Omarchy only (a ~/.config/hypr/hyprland.lua, and /usr/share/omarchy or
+# `omarchy` on PATH), it then appends a Hyprland window rule tagging Shelbi a
+# terminal, so Super+C / Super+V send it Ctrl+Shift+C / Ctrl+Shift+V, the keys
+# Shelbi copies and pastes with on Linux. It backs the file up first, skips it
+# when the file already names dev.shelbi.Desktop, and runs `hyprctl reload`
+# when Hyprland is running. Other Linux systems' config is left alone.
 #
 # Re-running it rebuilds and overwrites the previous install.
 
@@ -41,7 +47,7 @@ no_notarize=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -h|--help) sed -n '2,33p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,39p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --notary-profile)
       [[ $# -ge 2 && -n "$2" ]] || { echo "error: --notary-profile needs a profile name" >&2; exit 2; }
       notary_flag="$2"; shift 2 ;;
@@ -278,7 +284,49 @@ install_linux() {
       warn "gtk-update-icon-cache failed; the icon may not show until the cache refreshes"
   fi
 
+  omarchy_terminal_tag
+
   echo "==> installed; Shelbi is in your app launcher"
+}
+
+# Omarchy's universal Super+C / Super+V send Ctrl+Shift+C / Ctrl+Shift+V to a
+# window tagged `terminal` and plain Ctrl+C / Ctrl+V to everything else.
+# Shelbi copies and pastes with Ctrl+Shift on Linux (terminal panes and text
+# fields alike), so on Omarchy add a Hyprland window rule tagging it a
+# terminal. Only the user's own hyprland.lua is touched, never
+# /usr/share/omarchy, and nothing at all on another Linux system.
+omarchy_terminal_tag() {
+  local conf="${XDG_CONFIG_HOME:-$HOME/.config}/hypr/hyprland.lua"
+  local backup errors
+
+  [[ -f "$conf" ]] || return 0
+  [[ -d /usr/share/omarchy ]] || command -v omarchy >/dev/null 2>&1 || return 0
+
+  # Already there, added by an earlier run or by hand (the rule spells the
+  # class as a Lua pattern, dev\\.shelbi\\.Desktop).
+  if grep -Eq 'dev[\\.]+shelbi[\\.]+Desktop' "$conf"; then
+    return 0
+  fi
+
+  backup="$conf.shelbi-backup-$(date +%Y%m%d%H%M%S)"
+  cp -p "$conf" "$backup" || fail "couldn't back up $conf to $backup"
+  {
+    # Start on a fresh line even if the file doesn't end with one.
+    [[ -n "$(tail -c1 "$conf")" ]] && echo
+    echo
+    echo '-- Added by Shelbi: Super+C / Super+V send Ctrl+Shift+C / Ctrl+Shift+V to Shelbi.'
+    printf '%s\n' 'o.window("dev\\.shelbi\\.Desktop", { tag = "+terminal" })'
+  } >> "$conf"
+  echo "==> tagged Shelbi a terminal in $conf, so Omarchy's Super+C / Super+V copy and paste in it (backup: $backup)"
+
+  if command -v hyprctl >/dev/null 2>&1 && [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]]; then
+    hyprctl reload >/dev/null 2>&1 || warn "hyprctl reload failed; the rule applies on Hyprland's next start"
+    errors="$(hyprctl configerrors 2>/dev/null || true)"
+    if [[ -n "${errors//[[:space:]]/}" ]]; then
+      warn "Hyprland reports config errors after the reload:"
+      printf '%s\n' "$errors" >&2
+    fi
+  fi
 }
 
 case "$os" in

@@ -278,9 +278,12 @@ stub the app writes lists it as comments. Making it rebindable in
   paste.
 - **Omarchy's Super+C / Super+V** send plain Ctrl+C / Ctrl+V to a window
   that isn't tagged a terminal, and Ctrl+C in a terminal pane interrupts
-  its agent. Tag Shelbi a terminal so they send Ctrl+Shift+C / V instead,
-  in `~/.config/hypr/bindings.lua` (or any file Hyprland loads; the
-  window's class is `dev.shelbi.Desktop`):
+  its agent. Shelbi copies and pastes with Ctrl+Shift+C / V on Linux, so
+  it needs to be tagged a terminal for them to send those instead.
+  `scripts/install/desktop.sh` adds the rule to `~/.config/hypr/hyprland.lua`
+  on Omarchy (once, after backing the file up) and reloads Hyprland. With
+  another install (the AUR package), add it yourself to any file Hyprland
+  loads; the window's class is `dev.shelbi.Desktop`:
 
   ```lua
   o.window("dev\\.shelbi\\.Desktop", { tag = "+terminal" })
