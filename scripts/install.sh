@@ -9,11 +9,29 @@
 #   `cp` modifies the file enough to invalidate it, and on subsequent exec
 #   the kernel SIGKILLs the process ("Killed: 9") with no useful error.
 #   Re-signing ad-hoc after the copy restores it. Linux/Windows unaffected.
+#
+# Windows (run from Git Bash): installs %USERPROFILE%\bin\shelbi.exe and adds
+# %USERPROFILE%\bin to your user PATH, so PowerShell, cmd and new terminals
+# find `shelbi` (open a new terminal after the first install). A running copy
+# of the old shelbi.exe can't be overwritten there, so it is moved aside and
+# removed on a later run once nothing has it open.
 
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*) windows=1 ;;
+  *) windows=0 ;;
+esac
+
 INSTALL_PATH="${SHELBI_INSTALL_PATH:-$HOME/bin/shelbi}"
+if [[ $windows -eq 1 ]]; then
+  # Native Windows paths (C:\Users\me\bin) as well as Git Bash ones.
+  INSTALL_PATH="$(cygpath -u "$INSTALL_PATH")"
+  # Windows runs a program by its extension.
+  [[ "$INSTALL_PATH" == *.exe ]] || INSTALL_PATH="$INSTALL_PATH.exe"
+fi
 
 # Parse flags. --no-daemon leaves the daemon untouched; by default we restart
 # an already-running daemon onto the freshly built binary (useful in CI,
@@ -27,7 +45,8 @@ for arg in "$@"; do
 Usage: scripts/install.sh [--no-daemon]
 
 Builds shelbi in release mode and installs it to $SHELBI_INSTALL_PATH
-(default: $HOME/bin/shelbi).
+(default: $HOME/bin/shelbi). On Windows (Git Bash) it installs shelbi.exe
+there and adds its folder to your user PATH.
 
 The hub daemon is started on demand (the first time you open a project) and
 exits when no project is open, so there is no service to register. If a daemon
@@ -85,6 +104,10 @@ case "$shelbi_root" in
   "~")        shelbi_root="$HOME" ;;
   "~/"*)      shelbi_root="$HOME/${shelbi_root#~/}" ;;
 esac
+# On Windows, accept C:\... as well, and check it in Git Bash's /c/... form.
+if [[ $windows -eq 1 ]]; then
+  shelbi_root="$(cygpath -u "$shelbi_root")"
+fi
 
 # Validate: absolute path with a writable parent. We don't require the path
 # itself to exist — shelbi creates it on first use via `ensure_root_subdirs`.
@@ -102,6 +125,10 @@ if [[ ! -w "$parent_dir" ]]; then
   exit 1
 fi
 
+if [[ $windows -eq 1 ]]; then
+  # The binary is a Windows program: bake C:/Users/me/.shelbi, not /c/...
+  shelbi_root="$(cygpath -m "$shelbi_root")"
+fi
 echo "==> baking shelbi root: $shelbi_root"
 export SHELBI_DEFAULT_ROOT="$shelbi_root"
 
@@ -116,7 +143,19 @@ cargo build --release
 
 echo "==> installing to $INSTALL_PATH"
 mkdir -p "$(dirname "$INSTALL_PATH")"
-cp target/release/shelbi "$INSTALL_PATH"
+if [[ $windows -eq 1 ]]; then
+  # Windows won't overwrite an .exe that is running (the hub daemon, a
+  # session), but it will rename one. Move the old binary aside; the copies
+  # left by earlier runs go once nothing has them open.
+  rm -f "$INSTALL_PATH".old-* 2>/dev/null || true
+  if [[ -e "$INSTALL_PATH" ]]; then
+    mv "$INSTALL_PATH" "$INSTALL_PATH.old-$$"
+    rm -f "$INSTALL_PATH.old-$$" 2>/dev/null || true
+  fi
+  cp target/release/shelbi.exe "$INSTALL_PATH"
+else
+  cp target/release/shelbi "$INSTALL_PATH"
+fi
 
 INSTALL_PREFIX="$(dirname "$(dirname "$INSTALL_PATH")")"
 PLUGIN_PARENT="$INSTALL_PREFIX/share/shelbi/plugins"
@@ -153,6 +192,42 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
 fi
 
 echo "==> $("$INSTALL_PATH" --version)"
+
+# ----------------------------------------------------------------------------
+# Windows: put the install folder on the user PATH (HKCU\Environment), where
+# PowerShell, cmd, Explorer and the desktop app's launch look. Git Bash puts
+# ~/bin on its own PATH, but nothing else sees that. The value is read and
+# written unexpanded, so entries like %USERPROFILE%\... keep working.
+if [[ $windows -eq 1 ]]; then
+  bin_dir="$(cygpath -w "$(dirname "$INSTALL_PATH")")"
+  # shellcheck disable=SC2016 # PowerShell's $-variables, not bash's.
+  path_script='
+    $dir = $env:SHELBI_BIN_DIR
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey("Environment")
+    $raw = [string]$key.GetValue("Path", "", "DoNotExpandEnvironmentNames")
+    $parts = @($raw -split ";" | Where-Object { $_ -ne "" })
+    $norm = { param($p) [Environment]::ExpandEnvironmentVariables($p).TrimEnd("\").ToLowerInvariant() }
+    if ($parts | Where-Object { (& $norm $_) -eq (& $norm $dir) }) { "present"; exit 0 }
+    $key.SetValue("Path", (($parts + $dir) -join ";"), "ExpandString")
+    # Setting any user variable broadcasts WM_SETTINGCHANGE, so Explorer and
+    # terminals opened from now on see the new PATH.
+    [Environment]::SetEnvironmentVariable("SHELBI_PATH_REFRESH", "1", "User")
+    [Environment]::SetEnvironmentVariable("SHELBI_PATH_REFRESH", $null, "User")
+    "added"
+  '
+  if path_state="$(SHELBI_BIN_DIR="$bin_dir" powershell.exe -NoProfile -NonInteractive \
+      -ExecutionPolicy Bypass -Command "$path_script" | tr -d '\r')"; then
+    if [[ "$path_state" == added ]]; then
+      echo "==> added $bin_dir to your user PATH; open a new terminal to use \`shelbi\`"
+    else
+      echo "==> $bin_dir is already on your user PATH"
+    fi
+  else
+    echo "warning: couldn't add $bin_dir to your user PATH; add it yourself" >&2
+    echo "         (Settings > System > About > Advanced system settings >" >&2
+    echo "         Environment Variables) so Windows finds \`shelbi\`." >&2
+  fi
+fi
 
 # ----------------------------------------------------------------------------
 # The hub daemon is started on demand and has no installed service. The only

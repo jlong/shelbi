@@ -86,7 +86,9 @@ required; it also runs fine inside tmux or Screen if you prefer one.
 The CLI and TUI run on Windows 10 version 1803 or later, for local workspaces
 only for now: SSH remotes from a Windows hub aren't supported yet. There are no
 prebuilt Windows packages yet, so build from source (see
-[Contributing](#contributing)).
+[Contributing](#contributing)). From Git Bash, `scripts/install.sh` builds and
+installs `shelbi.exe` to `%USERPROFILE%\bin` and adds that folder to your user
+`PATH`; open a new terminal afterwards.
 
 - [Git for Windows](https://gitforwindows.org) is required. Shelbi runs agent
   launch lines, workflow actions and hooks with its `sh.exe`; set `SHELBI_SH`

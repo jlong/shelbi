@@ -19,7 +19,7 @@
 #   fails; without any of them the app is installed signed but not notarized.
 #   Notarizing uploads the app to Apple and can take a few minutes.
 #     --no-notarize           skip notarization even when credentials exist
-#   Both flags are macOS only; Linux ignores them.
+#   Both flags are macOS only; Linux and Windows ignore them.
 #
 # Linux: builds desktop/ with `cargo build --release --locked` and installs
 #   ~/.local/bin/shelbi-desktop
@@ -36,6 +36,15 @@
 # when the file already names dev.shelbi.Desktop, and runs `hyprctl reload`
 # when Hyprland is running. Other Linux systems' config is left alone.
 #
+# Windows (run from Git Bash): builds desktop/ with `cargo build --release
+#   --locked` and installs, for the current user (no administrator rights)
+#   %LOCALAPPDATA%\Programs\Shelbi\shelbi-desktop.exe
+#   %LOCALAPPDATA%\Programs\Shelbi\Shelbi.ico (from the same hicolor PNGs)
+#   %APPDATA%\Microsoft\Windows\Start Menu\Programs\Shelbi.lnk
+# so Shelbi is in the Start menu and Windows search. A running copy of the
+# app is moved aside rather than overwritten (Windows won't replace a running
+# .exe) and removed by a later run.
+#
 # Re-running it rebuilds and overwrites the previous install.
 
 set -euo pipefail
@@ -47,7 +56,7 @@ no_notarize=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -h|--help) sed -n '2,39p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,48p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --notary-profile)
       [[ $# -ge 2 && -n "$2" ]] || { echo "error: --notary-profile needs a profile name" >&2; exit 2; }
       notary_flag="$2"; shift 2 ;;
@@ -75,7 +84,8 @@ fail() { printf 'error: %s\n' "$*" >&2; exit 1; }
 os="$(uname -s)"
 case "$os" in
   Darwin|Linux) ;;
-  *) fail "scripts/install/desktop.sh supports macOS and Linux, not $os" ;;
+  MINGW*|MSYS*|CYGWIN*) os=Windows ;;
+  *) fail "scripts/install/desktop.sh supports macOS, Linux and Windows, not $os" ;;
 esac
 
 if ! command -v shelbi >/dev/null 2>&1; then
@@ -329,7 +339,80 @@ omarchy_terminal_tag() {
   fi
 }
 
+# PowerShell for install_windows: writes $env:SHELBI_ICO from the PNGs in
+# $env:SHELBI_ICON_DIR (an .ico can hold PNG images whole, one per size, up to
+# 256px), then the Start menu shortcut $env:SHELBI_LNK to $env:SHELBI_EXE.
+# shellcheck disable=SC2016 # PowerShell's $-variables, not bash's.
+windows_shortcut_script='
+$ErrorActionPreference = "Stop"
+$sizes = 16, 24, 32, 48, 64, 128, 256
+$images = foreach ($s in $sizes) {
+  ,[IO.File]::ReadAllBytes((Join-Path $env:SHELBI_ICON_DIR "${s}x${s}\apps\dev.shelbi.Desktop.png"))
+}
+$out = New-Object IO.MemoryStream
+$w = New-Object IO.BinaryWriter($out)
+$w.Write([UInt16]0); $w.Write([UInt16]1); $w.Write([UInt16]$sizes.Count)
+$offset = 6 + 16 * $sizes.Count
+for ($i = 0; $i -lt $sizes.Count; $i++) {
+  $px = if ($sizes[$i] -ge 256) { 0 } else { $sizes[$i] }  # 0 means 256
+  $w.Write([byte]$px); $w.Write([byte]$px); $w.Write([byte]0); $w.Write([byte]0)
+  $w.Write([UInt16]1); $w.Write([UInt16]32)
+  $w.Write([UInt32]$images[$i].Length); $w.Write([UInt32]$offset)
+  $offset += $images[$i].Length
+}
+foreach ($img in $images) { $w.Write($img) }
+$w.Flush()
+[IO.File]::WriteAllBytes($env:SHELBI_ICO, $out.ToArray())
+
+New-Item -ItemType Directory -Force -Path (Split-Path $env:SHELBI_LNK) | Out-Null
+$shell = New-Object -ComObject WScript.Shell
+$lnk = $shell.CreateShortcut($env:SHELBI_LNK)
+$lnk.TargetPath = $env:SHELBI_EXE
+$lnk.WorkingDirectory = $env:USERPROFILE
+$lnk.IconLocation = "$env:SHELBI_ICO,0"
+$lnk.Description = "Talk to one orchestrator agent that runs coding agents in parallel"
+$lnk.Save()
+'
+
+install_windows() {
+  local linux="$desktop/packaging/linux"
+  local local_app_data app_data dir exe lnk
+
+  local_app_data="$(cygpath -u "${LOCALAPPDATA:-$USERPROFILE\\AppData\\Local}")"
+  app_data="$(cygpath -u "${APPDATA:-$USERPROFILE\\AppData\\Roaming}")"
+  dir="$local_app_data/Programs/Shelbi"
+  exe="$dir/shelbi-desktop.exe"
+  lnk="$app_data/Microsoft/Windows/Start Menu/Programs/Shelbi.lnk"
+
+  echo "==> building desktop app"
+  (cd "$desktop" && cargo build --release --locked) ||
+    fail "the desktop build failed (see desktop/README.md)"
+
+  echo "==> installing shelbi-desktop.exe to $(cygpath -w "$exe")"
+  mkdir -p "$dir"
+  # Windows won't overwrite a running .exe but will rename it: move the old
+  # one aside, and sweep the copies earlier runs left once they're not open.
+  rm -f "$exe".old-* 2>/dev/null || true
+  if [[ -e "$exe" ]]; then
+    mv "$exe" "$exe.old-$$"
+    rm -f "$exe.old-$$" 2>/dev/null || true
+  fi
+  cp "$desktop/target/release/shelbi-desktop.exe" "$exe"
+
+  echo "==> adding Shelbi to the Start menu ($(cygpath -w "$lnk"))"
+  SHELBI_ICON_DIR="$(cygpath -w "$linux/icons/hicolor")" \
+  SHELBI_ICO="$(cygpath -w "$dir/Shelbi.ico")" \
+  SHELBI_EXE="$(cygpath -w "$exe")" \
+  SHELBI_LNK="$(cygpath -w "$lnk")" \
+    powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass \
+      -Command "$windows_shortcut_script" ||
+    fail "couldn't create the Start menu shortcut"
+
+  echo "==> installed; Shelbi is in your Start menu"
+}
+
 case "$os" in
   Darwin) install_macos ;;
   Linux) install_linux ;;
+  Windows) install_windows ;;
 esac
