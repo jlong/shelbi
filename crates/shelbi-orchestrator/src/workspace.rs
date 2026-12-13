@@ -12074,7 +12074,7 @@ statuses:
     /// Run `line` under `sh -c` with exactly `env`, returning the `KEY=VALUE`
     /// lines the launched `env` printed.
     fn run_launch_line(line: &str, env: &std::collections::BTreeMap<String, String>) -> String {
-        let out = std::process::Command::new("/bin/sh")
+        let out = std::process::Command::new(shelbi_core::platform::posix_shell())
             .arg("-c")
             .arg(line)
             .env_clear()

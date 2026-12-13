@@ -8149,6 +8149,8 @@ Intro prose.
     /// clears the moment the pane works again, though the old limit lines
     /// stay in its scrollback.
     #[test]
+    // Reads the system tz database (/usr/share/zoneinfo), which Windows lacks.
+    #[cfg(unix)]
     fn poll_one_pauses_a_weekly_limit_and_clears_on_resume() {
         use crate::session_backend::Liveness;
 

@@ -52,8 +52,9 @@ fn check_host(host: &Host) -> std::io::Result<()> {
 /// on `PATH`. So on Windows `sh` becomes
 /// [`posix_shell`](shelbi_core::platform::posix_shell), and any other bare
 /// name `PATH` can't find (or finds only under `%SystemRoot%`, where `find`,
-/// `sort` and `timeout` are unrelated Windows tools) is looked up beside it.
-/// On Unix, and for anything with a path, the head is used as given.
+/// `sort` and `timeout` are unrelated Windows tools) is looked up beside it;
+/// one `PATH` finds elsewhere runs by that full path. On Unix, and for
+/// anything with a path, the head is used as given.
 fn local_program(head: &OsStr) -> std::ffi::OsString {
     #[cfg(windows)]
     if let Some(found) = windows_local_program(head) {
@@ -105,9 +106,13 @@ fn windows_local_program(head: &OsStr) -> Option<std::ffi::OsString> {
 #[cfg(windows)]
 fn resolve_windows_program(name: &str, sh: &std::path::Path, path: &OsStr) -> Option<std::ffi::OsString> {
     let path_dirs: Vec<_> = std::env::split_paths(path).collect();
+    // Found outside `%SystemRoot%`: run that file by its full path. A bare
+    // name would not do, since `Command` on Windows searches System32 before
+    // `PATH` (so `find` would still be Windows' `find.exe` under Git Bash,
+    // whose `PATH` has Git's `usr\bin`).
     let on_path = shelbi_state::tools::find_on_path(name, &path_dirs);
-    if on_path.as_deref().is_some_and(|p| !is_windows_system_path(p)) {
-        return None;
+    if let Some(found) = on_path.filter(|p| !is_windows_system_path(p)) {
+        return Some(found.into_os_string());
     }
     // `sh.exe` sits in `<git>\bin` or `<git>\usr\bin`; the coreutils in
     // `<git>\usr\bin`.

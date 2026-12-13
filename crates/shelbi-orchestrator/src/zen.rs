@@ -15642,8 +15642,12 @@ printf 'target:%s\\n' \"$CARGO_TARGET_DIR\"";
             "shelbi/task1"
         );
         assert_eq!(head_sha(&attached_worktree), proposed);
+        // The tree is pinned by `head_sha` above; line endings in the checkout
+        // follow the machine's `core.autocrlf` (true by default on Windows).
         assert_eq!(
-            std::fs::read_to_string(attached_worktree.join("probed-only.txt")).unwrap(),
+            std::fs::read_to_string(attached_worktree.join("probed-only.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "exact probed tree\n"
         );
         assert_eq!(

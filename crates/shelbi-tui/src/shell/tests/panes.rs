@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::shell::panes::{
-    CloseStep, PaneEnv, PaneFacts, PaneHost, PaneLink, PaneView, CHOOSING_TEXT, PUMP_BUDGET,
+    PaneEnv, PaneFacts, PaneHost, PaneLink, PaneView, CHOOSING_TEXT, PUMP_BUDGET,
 };
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::backend::TestBackend;
@@ -50,7 +50,7 @@ fn cat_with(text: &str) -> Vec<String> {
 }
 
 fn sh(script: &str) -> Vec<String> {
-    vec!["/bin/sh".into(), "-c".into(), script.into()]
+    vec![shelbi_core::platform::posix_shell().to_string_lossy().into_owned(), "-c".into(), script.into()]
 }
 
 struct Shared {
@@ -791,18 +791,23 @@ fn closing_a_busy_pane_asks_first() {
     // The second press closes it.
     r.alt('w');
     assert!(r.st.panes.layout().pane(&editor).is_none());
-    // A shell with a full-screen program in front asks too.
-    r.env.runs("shell", sh("stty raw -echo 2>/dev/null; printf '\\033[?1049hfullscreen'; exec cat"));
-    let busy = r.split_and_load(SplitDir::Right, LaunchKind::Shell);
-    r.until("the alt screen", |r| r.st.panes.terminal_mut(&busy).is_some_and(|p| p.on_alt_screen()));
-    let now = Instant::now();
-    assert!(matches!(r.st.panes.close_focused(now), CloseStep::Confirm(_)));
-    // Any other key forgets the first press.
-    r.type_text("q");
-    r.alt('w');
-    assert!(r.st.panes.layout().pane(&busy).is_some(), "the first press was forgotten");
-    r.alt('w');
-    assert!(r.st.panes.layout().pane(&busy).is_none());
+    // A shell with a full-screen program in front asks too. (Unix only: a
+    // ConPTY keeps the alternate screen inside conhost and never passes
+    // `ESC[?1049h` through, so the pane can't see it.)
+    #[cfg(unix)]
+    {
+        r.env.runs("shell", sh("stty raw -echo 2>/dev/null; printf '\\033[?1049hfullscreen'; exec cat"));
+        let busy = r.split_and_load(SplitDir::Right, LaunchKind::Shell);
+        r.until("the alt screen", |r| r.st.panes.terminal_mut(&busy).is_some_and(|p| p.on_alt_screen()));
+        let now = Instant::now();
+        assert!(matches!(r.st.panes.close_focused(now), crate::shell::panes::CloseStep::Confirm(_)));
+        // Any other key forgets the first press.
+        r.type_text("q");
+        r.alt('w');
+        assert!(r.st.panes.layout().pane(&busy).is_some(), "the first press was forgotten");
+        r.alt('w');
+        assert!(r.st.panes.layout().pane(&busy).is_none());
+    }
     // A shell at its prompt closes at once.
     r.env.runs("shell", cat_with("$ "));
     let idle = r.split_and_load(SplitDir::Right, LaunchKind::Shell);
@@ -1118,6 +1123,9 @@ fn a_pane_whose_session_is_gone_offers_relaunch() {
     let a = r.split_and_load(SplitDir::Right, LaunchKind::Shell);
     r.env.runs("shell", cat_with("second-pane"));
     let b = r.split_and_load(SplitDir::Down, LaunchKind::Shell);
+    // Its output is on screen before it dies, so its card can show it (a
+    // live session can still be starting its shell: slow on Windows).
+    r.until("b's output", |r| r.pane_text(&b).contains("second-pane"));
     r.quit();
     // While the TUI is away, b's program is killed.
     let live = r.session_of(&b).expect("b's session runs");

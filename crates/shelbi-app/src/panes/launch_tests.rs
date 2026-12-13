@@ -133,7 +133,7 @@ fn a_split_from_a_deleted_directory_opens_in_its_nearest_parent() {
         .unwrap()
         .spawn;
     assert_eq!(spawn.cwd, api);
-    assert_eq!(&spawn.argv[..2], ["/bin/sh", "-c"]);
+    assert_eq!(&spawn.argv[..2], [sh().as_str(), "-c"]);
     assert!(spawn.argv[4].contains("was deleted"), "{:?}", spawn.argv);
     assert_eq!(&spawn.argv[5..], ["/bin/zsh", "-l"]);
     // The pane remembers the directory it asked for, for a relaunch.
@@ -154,7 +154,7 @@ fn no_editor_setting_runs_vim_and_says_so() {
     // Vim browses the folder it's given.
     let (env, _bin) = env_with(&["vim"], true);
     let spawn = resolve(&env, &pane(), &launch(LaunchKind::Editor)).unwrap().spawn;
-    assert_eq!(spawn.argv, ["/bin/sh", "-c", "vim ."]);
+    assert_eq!(spawn.argv, [sh().as_str(), "-c", "vim ."]);
     assert_eq!(spawn.pane.unwrap().kind, "editor");
 }
 
@@ -174,7 +174,7 @@ fn an_editor_app_falls_back_in_the_load_menu() {
     let (mut env, _bin) = env_with(&["nano"], true);
     env.editor_setting = Some(nano);
     let spawn = resolve(&env, &pane(), &launch(LaunchKind::Editor)).unwrap().spawn;
-    assert_eq!(spawn.argv, ["/bin/sh", "-c", "nano"]);
+    assert_eq!(spawn.argv, [sh().as_str(), "-c", "nano"]);
 }
 
 #[test]
@@ -206,7 +206,7 @@ fn a_runner_not_on_path_is_dimmed_in_the_load_menu() {
     // What runs is the CLI as the project configures it, with no task
     // flags and no prompt.
     let spawn = resolve(&env, &pane(), &launch(LaunchKind::Runner(claude))).unwrap().spawn;
-    assert_eq!(spawn.argv, ["/bin/sh", "-c", "claude --verbose"]);
+    assert_eq!(spawn.argv, [sh().as_str(), "-c", "claude --verbose"]);
     assert_eq!(spawn.pane.as_ref().unwrap().kind, "runner:claude");
     assert_eq!(var(&spawn, "SHELBI_MANAGED_CONTEXT"), None);
 
@@ -214,7 +214,7 @@ fn a_runner_not_on_path_is_dimmed_in_the_load_menu() {
     let (env, _bin) = env_with(&["aider"], true);
     let aider = RunnerKey::Generic("aider".into());
     let spawn = resolve(&env, &pane(), &launch(LaunchKind::Runner(aider))).unwrap().spawn;
-    assert_eq!(spawn.argv, ["/bin/sh", "-c", "aider --no-auto-commits"]);
+    assert_eq!(spawn.argv, [sh().as_str(), "-c", "aider --no-auto-commits"]);
     let gone = RunnerKey::Generic("gone".into());
     assert_eq!(runner_availability(&env, &gone), Availability::Missing { program: "gone".into() });
 }
@@ -320,4 +320,9 @@ fn a_pane_is_announced_by_what_it_runs_where_and_its_state() {
     assert_eq!(spoken(&PaneContent::Main, home, all), "Project view, zoomed, focused");
     let choosing = PaneContent::Choosing { dir: PathBuf::from("/tmp") };
     assert_eq!(spoken(&choosing, home, focused), "New pane, choose what to run, focused");
+}
+
+/// The POSIX shell launch lines run under: `/bin/sh`, Git's `sh.exe` on Windows.
+fn sh() -> String {
+    shelbi_core::platform::posix_shell().to_string_lossy().into_owned()
 }

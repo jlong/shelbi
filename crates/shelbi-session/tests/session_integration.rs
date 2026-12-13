@@ -389,13 +389,13 @@ fn pane_env_reaches_the_child() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("env.txt");
     let script = format!(
-        "echo \"PANE=$SHELBI_PANE PROJECT=$SHELBI_PROJECT T=$TERM_PROGRAM\" > {}; exec sleep 10",
+        "echo \"PANE=$SHELBI_PANE PROJECT=$SHELBI_PROJECT T=$TERM_PROGRAM\" > '{}'; exec sleep 10",
         out.display()
     );
     let mut sess = RunningSession::start_pane(
         "demo/pane/k3v7q2xa",
         dir.path(),
-        vec!["/bin/sh".into(), "-c".into(), script],
+        vec![sh(), "-c".into(), script],
         vec![
             ("SHELBI_PANE".into(), "k3v7q2xa".into()),
             ("SHELBI_PROJECT".into(), "demo".into()),
