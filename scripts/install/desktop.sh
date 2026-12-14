@@ -41,9 +41,11 @@
 #   %LOCALAPPDATA%\Programs\Shelbi\shelbi-desktop.exe
 #   %LOCALAPPDATA%\Programs\Shelbi\Shelbi.ico (from the same hicolor PNGs)
 #   %APPDATA%\Microsoft\Windows\Start Menu\Programs\Shelbi.lnk
-# so Shelbi is in the Start menu and Windows search. A running copy of the
-# app is moved aside rather than overwritten (Windows won't replace a running
-# .exe) and removed by a later run.
+# so Shelbi is in the Start menu and Windows search. The shortcut carries the
+# app's AppUserModelID (dev.shelbi.Desktop), without which Windows drops an
+# unpackaged app's notifications. A running copy of the app is moved aside
+# rather than overwritten (Windows won't replace a running .exe) and removed
+# by a later run.
 #
 # Re-running it rebuilds and overwrites the previous install.
 
@@ -56,7 +58,7 @@ no_notarize=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    -h|--help) sed -n '2,48p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,50p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --notary-profile)
       [[ $# -ge 2 && -n "$2" ]] || { echo "error: --notary-profile needs a profile name" >&2; exit 2; }
       notary_flag="$2"; shift 2 ;;
@@ -372,6 +374,57 @@ $lnk.WorkingDirectory = $env:USERPROFILE
 $lnk.IconLocation = "$env:SHELBI_ICO,0"
 $lnk.Description = "Talk to one orchestrator agent that runs coding agents in parallel"
 $lnk.Save()
+
+# The app sends notifications as AppUserModelID dev.shelbi.Desktop. Windows
+# shows an unpackaged app'"'"'s toasts (and groups its taskbar button) only when a
+# Start menu shortcut carries that ID, which WScript.Shell can'"'"'t set: write it
+# through the shortcut'"'"'s property store (System.AppUserModel.ID).
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+[StructLayout(LayoutKind.Sequential, Pack = 4)]
+public struct PropertyKey { public Guid fmtid; public uint pid; }
+[StructLayout(LayoutKind.Explicit, Size = 16)]
+public struct PropVariant { [FieldOffset(0)] public ushort vt; [FieldOffset(8)] public IntPtr p; }
+[ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IPropertyStore {
+  void GetCount(out uint count);
+  void GetAt(uint index, out PropertyKey key);
+  void GetValue(ref PropertyKey key, out PropVariant value);
+  void SetValue(ref PropertyKey key, ref PropVariant value);
+  void Commit();
+}
+[ComImport, Guid("0000010b-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IPersistFile {
+  void GetClassID(out Guid id);
+  [PreserveSig] int IsDirty();
+  void Load([MarshalAs(UnmanagedType.LPWStr)] string file, uint mode);
+  void Save([MarshalAs(UnmanagedType.LPWStr)] string file, bool remember);
+  void SaveCompleted([MarshalAs(UnmanagedType.LPWStr)] string file);
+  void GetCurFile(out IntPtr file);
+}
+[ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+class ShellLink {}
+public static class ShelbiAumid {
+  public static void Set(string lnk, string id) {
+    var file = (IPersistFile)new ShellLink();
+    file.Load(lnk, 2);  // STGM_READWRITE
+    var key = new PropertyKey { fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"), pid = 5 };
+    var value = new PropVariant { vt = 31, p = Marshal.StringToCoTaskMemUni(id) };  // VT_LPWSTR
+    try {
+      ((IPropertyStore)file).SetValue(ref key, ref value);
+      ((IPropertyStore)file).Commit();
+    } finally { Marshal.FreeCoTaskMem(value.p); }
+    file.Save(lnk, true);
+  }
+}
+"@
+[ShelbiAumid]::Set($env:SHELBI_LNK, "dev.shelbi.Desktop")
+# Read it back the way Windows does.
+$item = (New-Object -ComObject Shell.Application).NameSpace((Split-Path $env:SHELBI_LNK)).ParseName((Split-Path -Leaf $env:SHELBI_LNK))
+if ($item.ExtendedProperty("System.AppUserModel.ID") -ne "dev.shelbi.Desktop") {
+  throw "the shortcut did not keep its AppUserModelID"
+}
 '
 
 install_windows() {

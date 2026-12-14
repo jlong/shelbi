@@ -466,6 +466,8 @@ thread_local! {
 /// Make this thread's [`Backend::snapshot`] read `screen` (`None` restores
 /// the real session). Test-only.
 #[cfg(test)]
+// Its one user reads the tz database, so it runs on Unix only.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn set_test_snapshot(screen: Option<&str>) {
     TEST_SNAPSHOT.with(|c| *c.borrow_mut() = screen.map(str::to_string));
 }

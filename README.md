@@ -61,8 +61,9 @@ sudo apt update
 sudo apt install shelbi
 ```
 
-To build and install the desktop app from a checkout (macOS, or Linux with a
-launcher entry), run `scripts/install/desktop.sh`. On Omarchy it also adds a
+To build and install the desktop app from a checkout (macOS, Linux with a
+launcher entry, or Windows with a Start menu shortcut), run
+`scripts/install/desktop.sh`. On Omarchy it also adds a
 Hyprland window rule to `~/.config/hypr/hyprland.lua` so Super+C / Super+V
 copy and paste in Shelbi.
 
@@ -108,7 +109,8 @@ The docs at [shelbi.dev](https://shelbi.dev) are the source of truth.
 ## Contributing
 
 Shelbi is a Cargo workspace under `crates/`, a separate Cargo workspace for
-the macOS desktop app under `desktop/`, and a Next.js site under `site/`.
+the desktop app (macOS, Linux and Windows) under `desktop/`, and a Next.js
+site under `site/`.
 
 ```bash
 cargo build --workspace
@@ -130,7 +132,8 @@ cargo test
 
 On Windows, build with the MSVC Rust toolchain (`x86_64-pc-windows-msvc`, the
 rustup default there, plus the Visual Studio C++ build tools) and Git for
-Windows installed. The same root commands apply; the desktop app is macOS only.
+Windows installed. The same root commands apply, and the desktop app builds
+there too (see [desktop/README.md](desktop/README.md#on-windows)).
 
 See [AGENTS.md](AGENTS.md) for the crate layout and contributor conventions,
 and [desktop/README.md](desktop/README.md) for the desktop app.
