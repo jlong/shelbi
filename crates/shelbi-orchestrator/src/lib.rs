@@ -2007,6 +2007,14 @@ mod supervise_restart_orchestrator_tests {
         fn send_enter(&self, _h: &Host, _t: &SessionTarget) -> Result<()> {
             unreachable!()
         }
+        fn send_key(
+            &self,
+            _h: &Host,
+            _t: &SessionTarget,
+            _k: crate::session_backend::Key,
+        ) -> Result<()> {
+            unreachable!()
+        }
         fn send_line(&self, _h: &Host, _t: &SessionTarget, _x: &str) -> Result<()> {
             unreachable!()
         }

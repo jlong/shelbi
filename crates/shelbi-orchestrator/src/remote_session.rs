@@ -490,12 +490,21 @@ pub fn send_text(host: &Host, name: &str, text: &str) -> Result<()> {
 
 /// Send a bare Enter keypress to the remote session.
 pub fn send_enter(host: &Host, name: &str) -> Result<()> {
+    send_input_as(host, name, b"\r", "send-enter")
+}
+
+/// Send raw keypress bytes (an arrow key, ...) to the remote session's input.
+pub fn send_input(host: &Host, name: &str, bytes: &[u8]) -> Result<()> {
+    send_input_as(host, name, bytes, "send-input")
+}
+
+fn send_input_as(host: &Host, name: &str, bytes: &[u8], op: &str) -> Result<()> {
     let bin = relay_bin_for_host(host);
     with_channel(host, &bin, |ch| {
         let conn = open_connection(ch, name)?;
-        conn.input(b"\r")
+        conn.input(bytes)
     })
-    .map_err(|e| to_err("send-enter", host, name, e))
+    .map_err(|e| to_err(op, host, name, e))
 }
 
 /// Snapshot the remote session's screen (`history_lines` of scrollback, `0` for

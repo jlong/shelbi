@@ -108,6 +108,38 @@ Do you trust the files in this folder?
 }
 
 #[test]
+fn trust_cursor_survives_the_emulator() {
+    // Claude Code 2.1.286: unnumbered, cursor on "No, exit".
+    let fixture = "\
+ Accessing workspace:
+ /work/app/.shelbi/wt/herald
+ Quick safety check: Is this a project you created or one you trust?
+ Claude Code'll be able to read, edit, and execute files here.
+ Security guide
+ ❯ No, exit
+   Yes, I trust this folder
+ Enter to confirm · Esc to cancel";
+    assert_detector("is_trust_dialog", fixture, ready::is_trust_dialog, true);
+    assert_detector(
+        "trust_dialog_cursor",
+        fixture,
+        ready::trust_dialog_cursor,
+        ready::TrustCursor::OnNo { yes_below: true },
+    );
+    let old = "\
+ Do you trust the files in this folder?
+ ❯ 1. Yes, I trust this folder
+   2. No, exit
+ Enter to confirm · Esc to cancel";
+    assert_detector(
+        "trust_dialog_cursor",
+        old,
+        ready::trust_dialog_cursor,
+        ready::TrustCursor::OnYes,
+    );
+}
+
+#[test]
 fn resume_summary_dialog_survives_the_emulator() {
     let fixture = "\
 This session is 2h 49m old and 239.8k tokens.

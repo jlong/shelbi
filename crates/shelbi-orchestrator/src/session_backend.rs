@@ -31,6 +31,27 @@ use std::time::Duration;
 use shelbi_core::{Error, Host, Result};
 use shelbi_session::SpawnSpec;
 
+/// A single keypress Shelbi sends to answer a modal menu in an agent's
+/// terminal. Sent as the raw bytes a terminal produces for the key (normal
+/// cursor mode for the arrows, which Claude Code's input parser reads).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Key {
+    Enter,
+    Up,
+    Down,
+}
+
+impl Key {
+    /// The input bytes for this key.
+    pub fn bytes(self) -> &'static [u8] {
+        match self {
+            Key::Enter => b"\r",
+            Key::Up => b"\x1b[A",
+            Key::Down => b"\x1b[B",
+        }
+    }
+}
+
 /// A backend-neutral handle to a worker's session, or a sub-target within one.
 ///
 /// Callers address every session operation through this type. The
@@ -341,6 +362,10 @@ pub trait SessionBackend {
     /// Send a bare Enter keypress (no text) — used to dismiss modal prompts.
     fn send_enter(&self, host: &Host, target: &SessionTarget) -> Result<()>;
 
+    /// Send one menu-navigation keypress ([`Key`]) as raw input, no text and
+    /// no bracketed paste: how a modal menu's cursor is moved before Enter.
+    fn send_key(&self, host: &Host, target: &SessionTarget, key: Key) -> Result<()>;
+
     /// Send text followed by Enter.
     fn send_line(&self, host: &Host, target: &SessionTarget, text: &str) -> Result<()>;
 
@@ -584,6 +609,9 @@ impl SessionBackend for Backend {
     }
     fn send_enter(&self, host: &Host, target: &SessionTarget) -> Result<()> {
         self.0.send_enter(host, target)
+    }
+    fn send_key(&self, host: &Host, target: &SessionTarget, key: Key) -> Result<()> {
+        self.0.send_key(host, target, key)
     }
     fn send_line(&self, host: &Host, target: &SessionTarget, text: &str) -> Result<()> {
         self.0.send_line(host, target, text)
