@@ -1066,6 +1066,7 @@ fn frame_bounds(f: Frame) -> Bounds<gpui::Pixels> {
 /// the app with its slot still open, so the next launch brings it back.
 pub fn window_closed(id: WindowId, cx: &mut App) {
     theme::window::forget(id);
+    places::forget_window(id, cx);
     if !cx.has_global::<Shell>() {
         return;
     }
@@ -2047,6 +2048,7 @@ impl ShelbiWindow {
     /// Follow the window: its frame and display (saved), its activation,
     /// and the app quitting.
     fn observe_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.observe_places(window, cx);
         let this = self;
         // The frame is relative to the window's display, so the two are saved
         // together. gpui reads a window's bounds from its current screen but
@@ -2330,6 +2332,7 @@ impl ShelbiWindow {
             self.sync_tabs(cx);
         }
         tracing::info!(?from, ?to, "the window switched machine");
+        self.note_place(window.is_window_active(), cx);
         if !from.is_local() {
             // A machine that never connected is let go once no window is on
             // it (hollow again), whether or not the window had a tab there.
@@ -3304,6 +3307,7 @@ impl ShelbiWindow {
         // A native view with no entity yet: nothing attaches or reads.
         w.client.set_view(View::Machines);
         window.set_window_title(&w.model.project_label);
+        w.observe_places(window, cx);
         w
     }
 
@@ -7124,6 +7128,7 @@ impl ShelbiWindow {
     /// The tab chords' badges show while the app modifier is held (⌘, or
     /// Ctrl+Shift on Linux).
     fn modifiers_changed(&mut self, modifiers: gpui::Modifiers, cx: &mut Context<Self>) {
+        self.place_modifiers(&modifiers, cx);
         let held = crate::keys::is_app(&modifiers);
         if held != self.command_held {
             self.command_held = held;
@@ -8784,6 +8789,12 @@ impl ShelbiWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // ⌘` and ⇧⌘`: back through the windows and machines (`places`),
+        // ahead of every view, a focused terminal or an open menu included.
+        if self.place_key(event, cx) {
+            cx.stop_propagation();
+            return;
+        }
         // Esc ends a tab drag where it began, wherever the keyboard is.
         if event.keystroke.key == "escape" && self.cancel_tab_drag(window, cx) {
             cx.stop_propagation();
@@ -10585,6 +10596,11 @@ mod window_machine_tests;
 #[cfg(test)]
 #[path = "app_switcher_tests.rs"]
 mod switcher_tests;
+#[path = "app_places.rs"]
+pub(crate) mod places;
+#[cfg(test)]
+#[path = "app_places_tests.rs"]
+mod places_tests;
 #[cfg(test)]
 #[path = "app_machine_tests.rs"]
 mod machine_tests;

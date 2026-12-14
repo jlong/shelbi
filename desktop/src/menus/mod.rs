@@ -234,6 +234,10 @@ pub fn run_app_command(command: AppCommand, cx: &mut App) -> bool {
         AppCommand::FontActualSize => {
             TerminalSettings::zoom(FontZoom::ActualSize, cx);
         }
+        // From the front window, whichever it is: after this event, as the
+        // front window may be the one running the item.
+        AppCommand::PreviousPlace => cx.defer(|cx| crate::app::places::step_from_menu(false, cx)),
+        AppCommand::NextPlace => cx.defer(|cx| crate::app::places::step_from_menu(true, cx)),
         AppCommand::Settings
         | AppCommand::NewTab
         | AppCommand::CloseWindow

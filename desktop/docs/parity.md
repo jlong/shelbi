@@ -105,6 +105,18 @@ paths on every `cargo test`.
   and the palette's Switch to and Disconnect rows. The TUI is one machine per
   terminal: a remote project opens there over `ssh -t` (`shelbi remote
   connect`), so its registry model never offers Switch Machine….
+- **Previous place, ⌘`** (`cmd-backtick-machines`): desktop only. The app
+  keeps a most-recently-used list of places, a place being a window on a
+  machine. ⌘` goes back to the last one (another window comes forward, or the
+  same window switches machine as a switcher pick does); held, each ` walks
+  further back and letting go of ⌘ commits; ⇧⌘` walks the other way; a quick
+  double tap (300 ms) goes back to where the walk began and opens the machine
+  switcher's menu there. Closed windows and red or disconnected remotes are
+  skipped; with no remote in use it is most-recent window switching. Window ▸
+  Previous Place and Next Place carry the chords; the window takes them ahead
+  of a focused terminal. On Linux the chords are Ctrl+Shift+` and
+  Ctrl+Shift+Alt+` (the ⌘ to Ctrl+Shift rule would fold ⇧⌘` into the first).
+  The TUI has one machine and one window per terminal, so it has no places.
 - **Pane keys** (`Plans/split-panes.md` 3.2): both clients run the same pane
   commands (`shelbi_app::panes::PaneCommand`) from the palette, and the
   desktop from Window ▸ Panes too (the TUI has no menu bar). The keys differ

@@ -95,6 +95,11 @@ pub enum AppCommand {
     CloseWindow,
     Minimize,
     Zoom,
+    /// Window ▸ Previous Place (⌘`): back to the window and machine the
+    /// user was on last (`crate::places`).
+    PreviousPlace,
+    /// Window ▸ Next Place (⇧⌘`): the walk the other way.
+    NextPlace,
     ToggleSidebar,
     CommandPalette,
     FocusSidebar,
@@ -124,7 +129,7 @@ pub struct Shortcut {
 
 impl AppCommand {
     /// Every client action, in menu order.
-    pub const ALL: [AppCommand; 22] = [
+    pub const ALL: [AppCommand; 24] = [
         AppCommand::Settings,
         AppCommand::Hide,
         AppCommand::HideOthers,
@@ -134,6 +139,8 @@ impl AppCommand {
         AppCommand::CloseWindow,
         AppCommand::Minimize,
         AppCommand::Zoom,
+        AppCommand::PreviousPlace,
+        AppCommand::NextPlace,
         AppCommand::ToggleSidebar,
         AppCommand::CommandPalette,
         AppCommand::FocusSidebar,
@@ -162,6 +169,8 @@ impl AppCommand {
             AppCommand::CloseWindow => "menu:close-window",
             AppCommand::Minimize => "menu:minimize",
             AppCommand::Zoom => "menu:zoom",
+            AppCommand::PreviousPlace => "menu:previous-place",
+            AppCommand::NextPlace => "menu:next-place",
             AppCommand::ToggleSidebar => "menu:toggle-sidebar",
             AppCommand::CommandPalette => "menu:command-palette",
             AppCommand::FocusSidebar => "menu:focus-sidebar",
@@ -273,6 +282,7 @@ const RESERVED: &[(&str, &str)] = &[
     ("super-tab", "the app switcher"),
     ("super-space", "Spotlight"),
     ("super-`", "cycling windows"),
+    ("shift-super-`", "cycling windows"),
     ("alt-super-esc", "Force Quit"),
     ("shift-super-3", "screenshots"),
     ("shift-super-4", "screenshots"),
@@ -392,6 +402,17 @@ pub fn font_zoom_shortcut(command: AppCommand) -> Option<Shortcut> {
         _ => return None,
     };
     shortcut(&crate::keys::font_zoom_chord(step))
+}
+
+/// Window ▸ Previous Place's and Next Place's shortcuts (⌘` and ⇧⌘`;
+/// Ctrl+Shift+` and Ctrl+Shift+Alt+` on Linux). The window takes the chords
+/// itself (`crate::keys::place_step`); here they label the items.
+pub fn place_shortcut(command: AppCommand) -> Option<Shortcut> {
+    match command {
+        AppCommand::PreviousPlace => shortcut(&crate::keys::previous_place_chord()),
+        AppCommand::NextPlace => shortcut(&crate::keys::next_place_chord()),
+        _ => None,
+    }
 }
 
 /// File ▸ New Tab's shortcut (⌘T, Ctrl+Shift+T on Linux). The window takes
@@ -923,6 +944,12 @@ fn window_menu(model: &CommandModel, slot: &impl Fn(&str, &str, Option<Shortcut>
             Some(MenuEntry::Separator),
             Some(MenuEntry::Submenu { title: "Panes".into(), items: panes_menu(model, slot) }),
             Some(MenuEntry::Separator),
+            // ⌘` and ⇧⌘`: the windows and, with a remote in use, the
+            // machines, most recent first (with no remote, the most recent
+            // window: what AppKit's ⌘` cycling became), over the window list.
+            Some(app("Previous Place", AppCommand::PreviousPlace)),
+            Some(app("Next Place", AppCommand::NextPlace)),
+            Some(MenuEntry::Separator),
         ]
         .into_iter()
         .flatten()
@@ -983,7 +1010,8 @@ fn app_item(title: &str, command: AppCommand) -> MenuItemSpec {
         checked: false,
         shortcut: fixed_shortcut(command)
             .or_else(|| font_zoom_shortcut(command))
-            .or_else(|| new_tab_shortcut(command)),
+            .or_else(|| new_tab_shortcut(command))
+            .or_else(|| place_shortcut(command)),
     }
 }
 
@@ -1524,6 +1552,32 @@ mod tests {
         // Window ▸ Zoom stays the window zoom.
         assert_eq!(find(&tree, "Zoom").action, MenuAction::App(AppCommand::Zoom));
         assert_eq!(titles(&tree.menu("Window").unwrap().items)[..2], ["Minimize", "Zoom"]);
+    }
+
+    #[test]
+    fn window_menu_holds_previous_and_next_place_over_the_window_list() {
+        let tree = build(&fixture(), &defaults(), WindowFacts::default());
+        let window = titles(&tree.menu("Window").unwrap().items);
+        let previous = window.iter().position(|t| t == "Previous Place").expect("Window ▸ Previous Place");
+        assert_eq!(window[previous + 1], "Next Place");
+        assert_eq!(window.last().map(String::as_str), Some("-"), "AppKit's window list follows");
+        for (title, command, chord) in [
+            ("Previous Place", AppCommand::PreviousPlace, crate::keys::previous_place_chord()),
+            ("Next Place", AppCommand::NextPlace, crate::keys::next_place_chord()),
+        ] {
+            let item = find(&tree, title);
+            assert_eq!(item.action, MenuAction::App(command));
+            assert!(item.enabled);
+            assert_eq!(item.shortcut, shortcut(&chord), "{title}");
+            assert_eq!(AppCommand::from_id(command.id()), Some(command));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let previous = find(&tree, "Previous Place").shortcut.clone().unwrap();
+            assert_eq!((previous.keystroke.as_str(), previous.display.as_str()), ("cmd-`", "⌘`"));
+            let next = find(&tree, "Next Place").shortcut.clone().unwrap();
+            assert_eq!(next.display, "⇧⌘`");
+        }
     }
 
     #[test]
