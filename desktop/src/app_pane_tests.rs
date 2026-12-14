@@ -497,6 +497,28 @@ fn focus_moves_between_panes_and_a_click_focuses_without_reaching_the_program(cx
     assert!(pane_has_keys(cx, h, &shell));
 }
 
+/// ⌘` (`cmd-backtick-machines`) is the window's, not the focused
+/// terminal's: from a shell pane with the keys it brings the last window
+/// forward.
+#[gpui::test]
+fn previous_place_works_from_a_focused_terminal(cx: &mut TestAppContext) {
+    let (f, a, _) = setup(cx);
+    let b = open(cx, &f, "alpha", 1);
+    for h in [b, a] {
+        update(cx, h, |_, window, _| window.activate_window());
+    }
+    let shell = shell_pane(cx, a);
+    assert!(pane_has_keys(cx, a, &shell), "the shell's terminal has the keys");
+    let front = |cx: &mut TestAppContext| cx.update(|cx| cx.active_window().and_then(|w| w.downcast::<ShelbiWindow>()));
+    assert_eq!(front(cx), Some(a));
+    let tap = crate::menus::tree::keystroke(&crate::keys::previous_place_chord()).unwrap();
+    keys(cx, a, &tap);
+    assert_eq!(front(cx), Some(b), "the window took ⌘` from the terminal");
+    vcx(cx, b).simulate_modifiers_change(Modifiers::none());
+    cx.run_until_parked();
+    assert!(!cx.update(|cx| super::places::walking(cx)), "⌘ up: committed");
+}
+
 #[gpui::test]
 fn focus_returns_to_the_last_focused_pane_after_the_palette(cx: &mut TestAppContext) {
     let (_f, h, _) = setup(cx);

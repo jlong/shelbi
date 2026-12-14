@@ -38,6 +38,7 @@ mod machine_tabs;
 mod menus;
 mod notify;
 mod panes;
+mod places;
 mod platform;
 mod project_tabs;
 mod projects;

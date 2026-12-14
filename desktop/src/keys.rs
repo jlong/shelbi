@@ -260,6 +260,59 @@ pub fn is_switch_machine(chord: &KeyChord) -> bool {
     switch_machine_chord().canonical() == chord.canonical()
 }
 
+/// Window ▸ Previous Place as this platform binds it: ⌘` on macOS (taken
+/// over from AppKit's window cycling), Ctrl+Shift+` on Linux. Held and
+/// tapped again it walks further back; a quick double tap opens the machine
+/// switcher's menu (`crate::places`). The window takes it ahead of every
+/// view, a focused terminal included.
+pub fn previous_place_chord() -> KeyChord {
+    app_chord("super-`")
+}
+
+/// Window ▸ Next Place, the walk the other way: ⇧⌘` on macOS. On Linux the
+/// ⌘ to Ctrl+Shift rule would fold it into [`previous_place_chord`], so it
+/// is Ctrl+Shift+Alt+` there (free: `LINUX_RESERVED` and Hyprland's binds
+/// hold no Ctrl+Shift+Alt chord).
+pub fn next_place_chord() -> KeyChord {
+    next_place_chord_in(MAC)
+}
+
+fn next_place_chord_in(mac: bool) -> KeyChord {
+    let spec = if mac { "super-shift-`" } else { "ctrl-shift-alt-`" };
+    KeyChord::parse(spec).unwrap_or_else(|e| panic!("next place chord {spec}: {e}"))
+}
+
+/// Which way `chord` walks the places: `Some(false)` for
+/// [`previous_place_chord`], `Some(true)` for [`next_place_chord`]. macOS
+/// may report ⇧⌘` as ⌘~ (the shifted key, Shift dropped) or keep the Shift
+/// on either, as with ⌘+; all three read as Next Place.
+pub fn place_step(chord: &KeyChord) -> Option<bool> {
+    place_step_in(chord, MAC)
+}
+
+fn place_step_in(chord: &KeyChord, mac: bool) -> Option<bool> {
+    let app = if mac { Mods::SUPER } else { Mods::CONTROL | Mods::SHIFT };
+    let next = next_place_chord_in(mac);
+    match chord.code {
+        Key::Char('`') if chord.mods == app => Some(false),
+        Key::Char('`' | '~') if chord.mods == next.mods => Some(true),
+        Key::Char('~') if mac && chord.mods == app => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether `m` still holds the modifier a place walk is held by: ⌘ on
+/// macOS, Ctrl on Linux (Shift or Alt may come and go). Letting it go ends
+/// the walk. Not Ctrl+Shift on Linux: gpui reports Ctrl+Shift+` as `ctrl-~`
+/// there, Shift dropped, so a second tap's own key would read as a release.
+pub fn holds_app_mods(m: &Modifiers) -> bool {
+    if MAC {
+        m.platform
+    } else {
+        m.control
+    }
+}
+
 /// The terminal font zoom chords (View ▸ Bigger / Smaller / Actual Size), as
 /// this platform binds them: ⌘+ ⌘- ⌘0 on macOS, Ctrl+Shift+= Ctrl+Shift+-
 /// Ctrl+Shift+0 on Linux (Kitty's). The window takes them before a focused
@@ -320,6 +373,11 @@ pub fn app_shortcuts() -> Vec<AppShortcut> {
     push("New tab", Some(new_tab_chord()));
     push("New window", Some(new_window_chord()));
     push("Switch machine", Some(switch_machine_chord()));
+    push(
+        "Previous window or machine (double tap: machine menu)",
+        Some(previous_place_chord()),
+    );
+    push("Next window or machine", Some(next_place_chord()));
     push("Close window", fixed_chord(AppCommand::CloseWindow));
     push("Quit Shelbi (agents keep running)", fixed_chord(AppCommand::QuitClient));
     push("Hide Shelbi", fixed_chord(AppCommand::Hide));
@@ -803,6 +861,69 @@ mod tests {
         assert_ne!(pane_chord_for_in(PaneCommand::SplitRight, true), pane_chord_for_in(PaneCommand::SplitDown, true));
         for (cmd, _, _) in PANE_CHORDS {
             assert!(!pane_chord_for_in(*cmd, false).mods.contains(Mods::SUPER), "{cmd:?}");
+        }
+    }
+
+    /// ⌘` and ⇧⌘` (Ctrl+Shift+` and Ctrl+Shift+Alt+` on Linux) walk the
+    /// places, from the keystrokes gpui reports for them, and the Linux pair
+    /// stays two chords, clear of the desktop's.
+    #[test]
+    fn the_place_chords_walk_both_ways_on_both_platforms() {
+        let step = |spec: &str, mac: bool| place_step_in(&KeyChord::parse(spec).unwrap(), mac);
+        // macOS: ⌘`, and ⇧⌘` however the layout reports it.
+        assert_eq!(step("super-`", true), Some(false));
+        assert_eq!(step("super-shift-`", true), Some(true));
+        assert_eq!(step("super-~", true), Some(true));
+        assert_eq!(step("super-shift-~", true), Some(true));
+        assert_eq!(step("ctrl-`", true), None);
+        assert_eq!(step("`", true), None);
+        assert_eq!(step("super-alt-`", true), None);
+        // Linux: Ctrl+Shift+` and Ctrl+Shift+Alt+`.
+        assert_eq!(step("ctrl-shift-`", false), Some(false));
+        assert_eq!(step("ctrl-shift-alt-`", false), Some(true));
+        assert_eq!(step("ctrl-`", false), None, "plain Ctrl is the terminal's");
+        assert_eq!(step("super-`", false), None, "Super is Hyprland's");
+        assert_ne!(next_place_chord_in(false).canonical(), app_chord("super-`").canonical());
+        // From the keystrokes gpui's Linux keyboard reports (the shifted
+        // symbol, Shift dropped).
+        let linux = |spec: &str| {
+            let ks = normalized_in(&Keystroke::parse(spec).unwrap(), false);
+            let mods = &ks.modifiers;
+            let mut m = Mods::NONE;
+            for (on, bit) in [(mods.control, Mods::CONTROL), (mods.alt, Mods::ALT), (mods.shift, Mods::SHIFT)] {
+                if on {
+                    m |= bit;
+                }
+            }
+            place_step_in(&KeyChord::new(Key::Char(ks.key.chars().next().unwrap()), m), false)
+        };
+        assert_eq!(linux("ctrl-~"), Some(false));
+        assert_eq!(linux("ctrl-alt-~"), Some(true));
+        if MAC {
+            for chord in [previous_place_chord(), next_place_chord()] {
+                assert_eq!(crate::menus::tree::reserved_by(&chord), Some("cycling windows"), "macOS's own, taken over");
+            }
+        } else {
+            for chord in [previous_place_chord(), next_place_chord()] {
+                assert_eq!(crate::menus::tree::reserved_by(&chord), None, "{chord:?}");
+                assert!(!is_submit(&chord) && pane_chord(&chord).is_none() && nav_chord(&chord).is_none());
+            }
+        }
+        // A walk is held by ⌘ alone, Ctrl on Linux: there the keystroke of
+        // the next tap carries Ctrl without its Shift (`ctrl-~`), and must
+        // not read as letting go.
+        let held = |m: Modifiers| holds_app_mods(&m);
+        if MAC {
+            assert!(held(Modifiers::command()));
+            assert!(held(Modifiers { platform: true, shift: true, ..Modifiers::default() }));
+            assert!(!held(Modifiers::shift()));
+        } else {
+            assert!(held(Modifiers { control: true, shift: true, alt: true, ..Modifiers::default() }));
+            let chord = KeyChord::parse("ctrl-shift-`").unwrap();
+            let tap = Keystroke::parse(&crate::menus::tree::keystroke_in(&chord, false).unwrap()).unwrap();
+            assert!(held(tap.modifiers), "{tap:?}");
+            assert!(!held(Modifiers::shift()));
+            assert!(!held(Modifiers::none()));
         }
     }
 
