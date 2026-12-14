@@ -9,12 +9,13 @@
 //! where the first Enter just confirms trust and the prompt is lost.
 //!
 //! So instead of sleeping we poll the pane until it shows the input box,
-//! auto-confirming the trust dialog along the way. Extracted here so the
+//! accepting the trust dialog along the way (on "Yes", wherever its cursor
+//! starts: [`TrustAnswerer`]). Extracted here so the
 //! review flow reuses exactly the same detection the dispatch flow uses.
 
 use shelbi_core::{Host, Result};
 
-use crate::session_backend::{backend, SessionBackend, SessionTarget};
+use crate::session_backend::{backend, Key, SessionBackend, SessionTarget};
 
 /// How long to wait for claude's input box to appear before giving up and
 /// sending the prompt anyway.
@@ -60,9 +61,14 @@ pub const RESUME_COMPACTION_GRACE: std::time::Duration = std::time::Duration::fr
 ///     types the task body straight into that dialog, where the first Enter
 ///     just confirms trust and the prompt is lost.
 ///
-/// So we (a) auto-confirm the trust dialog (shelbi owns these worktrees, so
+/// So we (a) accept the trust dialog (shelbi owns these worktrees, so
 /// trusting them is implied by the assignment) and (b) key readiness on
 /// signals unique to the *input box*, never present in a modal menu.
+///
+/// Accepting is not a bare Enter: from Claude Code 2.1.286 the prompt's cursor
+/// starts on "No, exit", so Enter quit Claude and the dispatch went `stuck`.
+/// [`TrustAnswerer`] reads the cursor off the screen, moves it to "Yes" if it
+/// has to, and sends Enter only once the screen shows it there.
 ///
 /// ## The resume-from-summary dialog
 ///
@@ -102,37 +108,40 @@ pub fn wait_for_claude_ready(
         // polling rather than aborting the whole task start.
         || backend().snapshot(host, &target).unwrap_or_default(),
         || backend().probe(host, &target, None).is_alive(),
-        || backend().send_enter(host, &target),
+        |key| backend().send_key(host, &target, key),
     )
 }
 
 /// The polling core of [`wait_for_claude_ready`], with the pane reads and the
-/// Enter key injected so the readiness rules are unit-testable without a live
+/// keypresses injected so the readiness rules are unit-testable without a live
 /// session.
 pub(crate) fn wait_for_ready_with(
     timeout: std::time::Duration,
     poll: std::time::Duration,
     mut snapshot: impl FnMut() -> String,
     mut is_live: impl FnMut() -> bool,
-    mut send_enter: impl FnMut() -> Result<()>,
+    mut send_key: impl FnMut(Key) -> Result<()>,
 ) -> Result<bool> {
     let mut deadline = std::time::Instant::now() + timeout;
-    let mut trust_dismissed = false;
+    let mut trust = TrustAnswerer::default();
     let mut resume_summary_answered = false;
     while std::time::Instant::now() < deadline {
         let screen = snapshot();
         if is_input_ready(&screen) && is_live() {
             return Ok(true);
         }
-        if !trust_dismissed && is_trust_dialog(&screen) {
-            send_enter()?;
-            trust_dismissed = true;
+        // Accept the folder-trust prompt by reading where its cursor is: Enter
+        // only with the cursor on "Yes", one arrow key first when it starts on
+        // "No, exit". An unreadable prompt is left alone; the poller reports it
+        // as `dialog:trust` and this wait times out.
+        if let Some(key) = trust.step(&screen) {
+            send_key(key)?;
         }
         // Answer the resume-from-summary dialog once, then extend the deadline
         // to cover the compaction it kicks off. Latched so a capture taken
         // before Claude has consumed the Enter can't double-answer.
         if !resume_summary_answered && is_resume_summary_dialog(&screen) {
-            send_enter()?;
+            send_key(Key::Enter)?;
             resume_summary_answered = true;
             deadline = std::time::Instant::now() + RESUME_COMPACTION_GRACE;
         }
@@ -407,6 +416,133 @@ pub(crate) fn is_input_box_rule(line: &str) -> bool {
 pub fn is_trust_dialog(screen: &str) -> bool {
     let s = screen.to_ascii_lowercase();
     s.contains("trust this folder") || s.contains("do you trust")
+}
+
+/// Where the cursor of Claude's folder-trust menu sits, read off the screen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustCursor {
+    /// On the accept option ("Yes, I trust this folder" / "Yes, proceed"):
+    /// Enter accepts.
+    OnYes,
+    /// On "No, exit". `yes_below` says which way the accept option lies.
+    OnNo { yes_below: bool },
+    /// The menu can't be read with certainty: no single accept option, no
+    /// single decline option, no single `❯` cursor, or a cursor on anything
+    /// else. Nothing may be sent.
+    Unreadable,
+}
+
+/// Read the folder-trust menu's cursor off `screen`.
+///
+/// Claude Code has drawn the menu three ways, and the default has moved:
+///
+/// ```text
+///  ❯ 1. Yes, proceed            ❯ 1. Yes, I trust this folder      Security guide
+///    2. No, exit                  2. No, exit                      ❯ No, exit
+///                                                                    Yes, I trust this folder
+/// ```
+///
+/// From 2.1.286 the cursor starts on "No, exit" and the options carry no
+/// numbers, so a bare Enter declines and Claude quits. The option rows are the
+/// lines whose label (after the cursor and any `N.` number) starts with "Yes" or
+/// "No"; the cursor row is the one line led by `❯`.
+pub fn trust_dialog_cursor(screen: &str) -> TrustCursor {
+    #[derive(PartialEq)]
+    enum Choice {
+        Yes,
+        No,
+    }
+    let mut yes = Vec::new();
+    let mut no = Vec::new();
+    let mut cursor = Vec::new();
+    for (row, line) in screen.lines().enumerate() {
+        let trimmed = line.trim();
+        let (selected, rest) = match trimmed.strip_prefix('❯') {
+            Some(rest) => (true, rest.trim_start()),
+            None => (false, trimmed),
+        };
+        let label = strip_option_number(rest).to_ascii_lowercase();
+        let choice = if label.starts_with("yes,") || label.starts_with("yes ") || label == "yes" {
+            Some(Choice::Yes)
+        } else if label.starts_with("no,") || label.starts_with("no ") || label == "no" {
+            Some(Choice::No)
+        } else {
+            None
+        };
+        match choice {
+            Some(Choice::Yes) => yes.push(row),
+            Some(Choice::No) => no.push(row),
+            None => {}
+        }
+        if selected {
+            cursor.push((row, choice));
+        }
+    }
+    match (yes.as_slice(), no.as_slice(), cursor.as_slice()) {
+        ([_], [_], [(_, Some(Choice::Yes))]) => TrustCursor::OnYes,
+        ([yes], [no], [(_, Some(Choice::No))]) => TrustCursor::OnNo {
+            yes_below: yes > no,
+        },
+        _ => TrustCursor::Unreadable,
+    }
+}
+
+/// `label` without a leading menu number (`1. `, `2) `).
+fn strip_option_number(label: &str) -> &str {
+    let digits = label.chars().take_while(char::is_ascii_digit).count();
+    if digits == 0 {
+        return label;
+    }
+    match label[digits..].strip_prefix(['.', ')']) {
+        Some(rest) => rest.trim_start(),
+        None => label,
+    }
+}
+
+/// Answers Claude's folder-trust prompt one screen at a time, choosing "Yes"
+/// whichever option the cursor starts on (Shelbi owns its worktrees, so
+/// trusting them is implied by the assignment).
+///
+/// Feed it every capture with [`TrustAnswerer::step`]; it returns the key to
+/// send, if any. The rules that keep it from ever declining:
+///
+/// - Enter only while the screen shows the cursor on "Yes", and only once.
+/// - At most one arrow key toward "Yes" per prompt. A second one could still be
+///   in flight when a later capture shows the cursor on "Yes", and the Enter
+///   sent then would land after it, on "No". If the one arrow doesn't move the
+///   cursor, the prompt is left for the poller to report as blocking.
+/// - An [`TrustCursor::Unreadable`] menu gets nothing, and neither does a
+///   screen with Claude's live input box or busy footer on it: that is a
+///   running session whose text merely mentions the prompt (a task body that
+///   quotes it), not the modal.
+#[derive(Debug, Default)]
+pub(crate) struct TrustAnswerer {
+    confirmed: bool,
+    moved: bool,
+}
+
+impl TrustAnswerer {
+    /// The key to send for this capture, if any.
+    pub(crate) fn step(&mut self, screen: &str) -> Option<Key> {
+        if self.confirmed
+            || !is_trust_dialog(screen)
+            || is_input_ready(screen)
+            || is_claude_busy(screen)
+        {
+            return None;
+        }
+        match trust_dialog_cursor(screen) {
+            TrustCursor::OnYes => {
+                self.confirmed = true;
+                Some(Key::Enter)
+            }
+            TrustCursor::OnNo { yes_below } if !self.moved => {
+                self.moved = true;
+                Some(if yes_below { Key::Down } else { Key::Up })
+            }
+            TrustCursor::OnNo { .. } | TrustCursor::Unreadable => None,
+        }
+    }
 }
 
 /// True when the captured pane shows claude's resume-from-summary dialog — the
@@ -1106,7 +1242,7 @@ fn resolve_local(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::cell::Cell;
 
@@ -1251,7 +1387,7 @@ mod tests {
             std::time::Duration::from_millis(1),
             || IDLE_FRAME.to_string(),
             || false,
-            || {
+            |_| {
                 enters.set(enters.get() + 1);
                 Ok(())
             },
@@ -1272,7 +1408,7 @@ mod tests {
                 probes.set(probes.get() + 1);
                 probes.get() >= 3
             },
-            || Ok(()),
+            |_| Ok(()),
         )
         .unwrap();
         assert!(ready);
@@ -1290,7 +1426,7 @@ mod tests {
                 probes.set(probes.get() + 1);
                 true
             },
-            || Ok(()),
+            |_| Ok(()),
         )
         .unwrap();
         assert!(!ready);
@@ -2394,5 +2530,296 @@ Auto mode works better when it knows your environment. Takes about a minute.
             Some("codex-approve")
         );
         assert!(detect_blocking_dialog("nothing to see here", &sigs).is_none());
+    }
+
+    // ---- folder-trust prompt: cursor-aware accept --------------------------
+
+    /// Claude Code 2.1.286's trust prompt, as captured on mac2 (2026-12-14):
+    /// unnumbered options, cursor on "No, exit".
+    const TRUST_DIALOG_SCREEN_NO_DEFAULT: &str = "\
+ Accessing workspace:
+ /Users/jlong/Workspaces/32pixels/CrownAndKeep/.shelbi/wt/herald
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source project, or work from your team). If not, take a moment to review what's in this folder first.
+ Claude Code'll be able to read, edit, and execute files here.
+ Security guide
+ ❯ No, exit
+   Yes, I trust this folder
+ Enter to confirm · Esc to cancel";
+
+    #[test]
+    fn new_trust_prompt_is_detected() {
+        assert!(is_trust_dialog(TRUST_DIALOG_SCREEN_NO_DEFAULT));
+        assert!(!is_input_ready(TRUST_DIALOG_SCREEN_NO_DEFAULT));
+    }
+
+    #[test]
+    fn trust_cursor_reads_every_layout() {
+        assert_eq!(trust_dialog_cursor(TRUST_DIALOG_SCREEN), TrustCursor::OnYes);
+        assert_eq!(
+            trust_dialog_cursor(
+                "Do you trust the files in this folder?\n❯ 1. Yes, proceed\n  2. No, exit"
+            ),
+            TrustCursor::OnYes
+        );
+        assert_eq!(
+            trust_dialog_cursor(TRUST_DIALOG_SCREEN_NO_DEFAULT),
+            TrustCursor::OnNo { yes_below: true }
+        );
+        assert_eq!(
+            trust_dialog_cursor(" ❯ 1. No, exit\n   2. Yes, I trust this folder"),
+            TrustCursor::OnNo { yes_below: true }
+        );
+        assert_eq!(
+            trust_dialog_cursor("   Yes, I trust this folder\n ❯ No, exit"),
+            TrustCursor::OnNo { yes_below: false }
+        );
+        assert_eq!(
+            trust_dialog_cursor("   No, exit\n ❯ Yes, I trust this folder"),
+            TrustCursor::OnYes
+        );
+    }
+
+    #[test]
+    fn trust_cursor_is_unreadable_unless_certain() {
+        for screen in [
+            // No cursor drawn (a capture mid-repaint).
+            " Do you trust the files in this folder?\n   No, exit\n   Yes, I trust this folder",
+            // The accept option missing.
+            " trust this folder?\n ❯ No, exit",
+            // The decline option missing.
+            " ❯ Yes, I trust this folder",
+            // Two cursors.
+            " ❯ No, exit\n ❯ Yes, I trust this folder",
+            // The cursor on a third option.
+            " ❯ Review the folder first\n   No, exit\n   Yes, I trust this folder",
+            // Two accept options.
+            " ❯ Yes, I trust this folder\n   Yes, always\n   No, exit",
+        ] {
+            assert_eq!(
+                trust_dialog_cursor(screen),
+                TrustCursor::Unreadable,
+                "{screen}"
+            );
+        }
+    }
+
+    /// A trust prompt in a fake pane: keys arrive after `lag` captures, the
+    /// arrows move the cursor (clamped, or not at all when `arrows_work` is
+    /// off), and Enter ends the prompt on whichever option the cursor is on.
+    pub(crate) struct FakeTrustPane {
+        /// `(label, is_yes)` per option, top to bottom.
+        options: Vec<(&'static str, bool)>,
+        cursor: Cell<usize>,
+        lag: u32,
+        arrows_work: bool,
+        in_flight: std::cell::RefCell<Vec<(u32, Key)>>,
+        pub(crate) keys: std::cell::RefCell<Vec<Key>>,
+        /// `Some(true)` once trust was accepted, `Some(false)` once declined.
+        pub(crate) answered: Cell<Option<bool>>,
+        /// What the pane shows after trust is accepted.
+        after_accept: &'static str,
+    }
+
+    impl FakeTrustPane {
+        /// Claude Code 2.1.286: unnumbered, cursor on "No, exit".
+        pub(crate) fn new_layout(after_accept: &'static str) -> Self {
+            Self::with(
+                vec![("No, exit", false), ("Yes, I trust this folder", true)],
+                0,
+                after_accept,
+            )
+        }
+
+        /// The older numbered layout, cursor on "Yes".
+        pub(crate) fn old_layout(after_accept: &'static str) -> Self {
+            Self::with(
+                vec![
+                    ("1. Yes, I trust this folder", true),
+                    ("2. No, exit", false),
+                ],
+                0,
+                after_accept,
+            )
+        }
+
+        fn with(
+            options: Vec<(&'static str, bool)>,
+            cursor: usize,
+            after_accept: &'static str,
+        ) -> Self {
+            FakeTrustPane {
+                options,
+                cursor: Cell::new(cursor),
+                lag: 0,
+                arrows_work: true,
+                in_flight: Default::default(),
+                keys: Default::default(),
+                answered: Cell::new(None),
+                after_accept,
+            }
+        }
+
+        pub(crate) fn lagging(mut self, captures: u32) -> Self {
+            self.lag = captures;
+            self
+        }
+
+        fn dead_arrows(mut self) -> Self {
+            self.arrows_work = false;
+            self
+        }
+
+        pub(crate) fn press(&self, key: Key) -> Result<()> {
+            self.keys.borrow_mut().push(key);
+            self.in_flight.borrow_mut().push((self.lag, key));
+            Ok(())
+        }
+
+        /// One capture: deliver the keys that are due, in order, then draw.
+        pub(crate) fn screen(&self) -> String {
+            let due: Vec<Key> = {
+                let mut in_flight = self.in_flight.borrow_mut();
+                for (wait, _) in in_flight.iter_mut() {
+                    *wait = wait.saturating_sub(1);
+                }
+                // Keys land in send order: stop at the first still in flight.
+                let ready = in_flight.iter().take_while(|(wait, _)| *wait == 0).count();
+                in_flight.drain(..ready).map(|(_, k)| k).collect()
+            };
+            for key in due {
+                if self.answered.get().is_some() {
+                    break;
+                }
+                let at = self.cursor.get();
+                match key {
+                    Key::Down if self.arrows_work => {
+                        self.cursor.set((at + 1).min(self.options.len() - 1))
+                    }
+                    Key::Up if self.arrows_work => self.cursor.set(at.saturating_sub(1)),
+                    Key::Up | Key::Down => {}
+                    Key::Enter => self.answered.set(Some(self.options[at].1)),
+                }
+            }
+            match self.answered.get() {
+                Some(true) => self.after_accept.to_string(),
+                Some(false) => "$ ".to_string(),
+                None => {
+                    let mut out = String::from(
+                        " Accessing workspace:\n /work/app/.shelbi/wt/herald\n \
+                         Quick safety check: Is this a project you created or one you trust?\n \
+                         Security guide\n",
+                    );
+                    for (row, (label, _)) in self.options.iter().enumerate() {
+                        let mark = if row == self.cursor.get() { "❯" } else { " " };
+                        out.push_str(&format!(" {mark} {label}\n"));
+                    }
+                    out.push_str(" Enter to confirm · Esc to cancel");
+                    out
+                }
+            }
+        }
+    }
+
+    fn wait_on(pane: &FakeTrustPane, timeout_ms: u64) -> bool {
+        wait_for_ready_with(
+            std::time::Duration::from_millis(timeout_ms),
+            std::time::Duration::from_millis(1),
+            || pane.screen(),
+            || true,
+            |key| pane.press(key),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn wait_for_ready_moves_off_no_before_accepting_the_new_trust_prompt() {
+        let pane = FakeTrustPane::new_layout(INPUT_BOX_SCREEN);
+        assert!(wait_on(&pane, 5_000));
+        assert_eq!(pane.answered.get(), Some(true), "Claude never exits");
+        assert_eq!(*pane.keys.borrow(), vec![Key::Down, Key::Enter]);
+    }
+
+    #[test]
+    fn wait_for_ready_accepts_the_old_trust_prompt_with_one_enter() {
+        let pane = FakeTrustPane::old_layout(INPUT_BOX_SCREEN);
+        assert!(wait_on(&pane, 5_000));
+        assert_eq!(pane.answered.get(), Some(true));
+        assert_eq!(*pane.keys.borrow(), vec![Key::Enter]);
+    }
+
+    #[test]
+    fn wait_for_ready_moves_up_when_yes_is_above_the_cursor() {
+        let pane = FakeTrustPane::with(
+            vec![("Yes, I trust this folder", true), ("No, exit", false)],
+            1,
+            INPUT_BOX_SCREEN,
+        );
+        assert!(wait_on(&pane, 5_000));
+        assert_eq!(pane.answered.get(), Some(true));
+        assert_eq!(*pane.keys.borrow(), vec![Key::Up, Key::Enter]);
+    }
+
+    #[test]
+    fn a_slow_pane_gets_one_arrow_and_enter_only_after_the_cursor_shows_on_yes() {
+        // Keys land five captures after they're sent: the screen keeps showing
+        // the cursor on "No" meanwhile, which must not draw a second arrow (it
+        // would land after the first and could carry the cursor back) nor an
+        // Enter.
+        let pane = FakeTrustPane::new_layout(INPUT_BOX_SCREEN).lagging(5);
+        assert!(wait_on(&pane, 5_000));
+        assert_eq!(pane.answered.get(), Some(true));
+        assert_eq!(*pane.keys.borrow(), vec![Key::Down, Key::Enter]);
+    }
+
+    #[test]
+    fn an_arrow_that_does_not_move_the_cursor_leaves_the_prompt_blocking() {
+        let pane = FakeTrustPane::new_layout(INPUT_BOX_SCREEN).dead_arrows();
+        assert!(
+            !wait_on(&pane, 50),
+            "times out; the poller reports dialog:trust"
+        );
+        assert_eq!(pane.answered.get(), None, "never Enter on No");
+        assert_eq!(*pane.keys.borrow(), vec![Key::Down]);
+    }
+
+    #[test]
+    fn an_unreadable_trust_prompt_gets_no_keys() {
+        let screen = " Quick safety check: do you trust this folder?\n   No, exit\n   Yes, I trust this folder";
+        let keys = std::cell::RefCell::new(Vec::new());
+        let ready = wait_for_ready_with(
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(1),
+            || screen.to_string(),
+            || true,
+            |key| {
+                keys.borrow_mut().push(key);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!ready);
+        assert!(keys.borrow().is_empty());
+    }
+
+    #[test]
+    fn trust_text_on_a_live_session_is_not_the_prompt() {
+        // A worker whose task body quotes the prompt: the options are on screen
+        // but so is the live input box, so nothing may be sent.
+        let screen = format!("{TRUST_DIALOG_SCREEN_NO_DEFAULT}\n{INPUT_BOX_SCREEN}");
+        let mut answerer = TrustAnswerer::default();
+        assert_eq!(answerer.step(&screen), None);
+        let busy = format!("{TRUST_DIALOG_SCREEN_NO_DEFAULT}\n  esc to interrupt");
+        assert_eq!(answerer.step(&busy), None);
+    }
+
+    #[test]
+    fn the_trust_answerer_enters_once() {
+        let mut answerer = TrustAnswerer::default();
+        assert_eq!(answerer.step(TRUST_DIALOG_SCREEN), Some(Key::Enter));
+        assert_eq!(
+            answerer.step(TRUST_DIALOG_SCREEN),
+            None,
+            "a lagging capture is not re-answered"
+        );
     }
 }

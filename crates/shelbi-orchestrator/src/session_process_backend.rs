@@ -49,7 +49,7 @@ use shelbi_session::SpawnSpec;
 use crate::remote_session;
 use crate::session_backend::{
     KillReason, SlotDeath,
-    injection_guard, InjectionGuard, Liveness, RespawnOutcome, SessionBackend, SessionTarget,
+    injection_guard, InjectionGuard, Key, Liveness, RespawnOutcome, SessionBackend, SessionTarget,
     SlotInfo, TargetParts,
 };
 
@@ -289,6 +289,19 @@ impl SessionBackend for SessionProcessBackend {
         let conn = self.connect(&session)?;
         conn.input(b"\r")
             .map_err(|e| Error::Other(format!("sending Enter to session `{name}`: {e}")))
+    }
+
+    fn send_key(&self, host: &Host, target: &SessionTarget, key: Key) -> Result<()> {
+        let name = session_name(target);
+        if host.is_ssh() {
+            return remote_session::send_input(host, &name, key.bytes());
+        }
+        let session = self
+            .find_live(&name)
+            .ok_or_else(|| Error::Other(format!("no live session `{name}` to send {key:?} to")))?;
+        let conn = self.connect(&session)?;
+        conn.input(key.bytes())
+            .map_err(|e| Error::Other(format!("sending {key:?} to session `{name}`: {e}")))
     }
 
     fn send_line(&self, host: &Host, target: &SessionTarget, text: &str) -> Result<()> {

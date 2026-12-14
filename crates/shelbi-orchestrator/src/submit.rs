@@ -42,7 +42,7 @@
 use shelbi_core::{AgentRunnerSpec, Error, Host, Result};
 use shelbi_state::PaneMarker;
 
-use crate::session_backend::{backend, SessionBackend, SessionTarget};
+use crate::session_backend::{backend, Key, SessionBackend, SessionTarget};
 
 /// Verification capability for the runner receiving a pane injection.
 ///
@@ -527,11 +527,52 @@ fn verify_submitted_with(
 ///
 /// On `false` the caller falls back to a typed paste of the same prompt, whose
 /// cleared-box signal *is* trustworthy because it types the text into the box.
+///
+/// ## The folder-trust prompt
+///
+/// Claude holds a seeded prompt behind its folder-trust prompt on a folder it
+/// hasn't trusted yet (a new workspace, machine or worktree path), so the seed
+/// can't go busy until the prompt is answered. This loop answers it the same
+/// way [`crate::ready::wait_for_claude_ready`] does ([`crate::ready::TrustAnswerer`]:
+/// Enter only with the cursor on "Yes"), so the seed runs inside this window.
+/// Left unanswered, the paste fallback would accept trust only after this
+/// window ran out, Claude would then run the seed, and the fallback would type
+/// the same prompt in a second time.
 pub fn verify_seeded(
     host: &Host,
     addr: &SessionTarget,
     baseline: &PaneBaseline,
     timeout: std::time::Duration,
+) -> bool {
+    let target = addr.clone();
+    verify_seeded_with(
+        baseline,
+        timeout,
+        PROMPT_SUBMIT_POLL,
+        || backend().title(host, &target).unwrap_or_default(),
+        || {
+            backend()
+                .history(host, &target, PROMPT_SUBMIT_SCROLLBACK)
+                .unwrap_or_default()
+        },
+        || backend().snapshot(host, &target).unwrap_or_default(),
+        |key| backend().send_key(host, &target, key),
+    )
+}
+
+/// The polling core of [`verify_seeded`], with the pane reads and keypresses
+/// injected so it is unit-testable without a live session. `history` is the
+/// screen plus scrollback the busy probe reads; `snapshot` is the visible
+/// screen alone, which the trust prompt is read from (a prompt already answered
+/// can linger in the scrollback). A failed keypress ends the wait unverified.
+pub(crate) fn verify_seeded_with(
+    baseline: &PaneBaseline,
+    timeout: std::time::Duration,
+    poll: std::time::Duration,
+    mut title: impl FnMut() -> String,
+    mut history: impl FnMut() -> String,
+    mut snapshot: impl FnMut() -> String,
+    mut send_key: impl FnMut(Key) -> Result<()>,
 ) -> bool {
     // Delivery-only runners expose no pane chrome to read; there is nothing to
     // verify here. The caller records that capability gap explicitly (an
@@ -540,24 +581,32 @@ pub fn verify_seeded(
     if !baseline.profile.has_ui_verifier() {
         return false;
     }
-    let target = addr.clone();
+    let claude = baseline.profile == SubmitProfile::ClaudeUi;
+    let mut trust = crate::ready::TrustAnswerer::default();
     let start = std::time::Instant::now();
     loop {
-        let title = if baseline.profile == SubmitProfile::ClaudeUi && !baseline.title_working {
-            backend().title(host, &target).unwrap_or_default()
+        let title = if claude && !baseline.title_working {
+            title()
         } else {
             String::new()
         };
-        let screen = backend()
-            .history(host, &target, PROMPT_SUBMIT_SCROLLBACK)
-            .unwrap_or_default();
+        let screen = history();
         if seed_busy_signal(&title, &screen, baseline) {
             return true;
+        }
+        // The cheap scrollback read gates the extra visible-screen capture.
+        if claude && crate::ready::is_trust_dialog(&screen) {
+            if let Some(key) = trust.step(&snapshot()) {
+                if let Err(e) = send_key(key) {
+                    tracing::warn!(error = %e, ?key, "answering the trust prompt failed");
+                    return false;
+                }
+            }
         }
         if start.elapsed() >= timeout {
             return false;
         }
-        std::thread::sleep(PROMPT_SUBMIT_POLL);
+        std::thread::sleep(poll);
     }
 }
 
@@ -1246,6 +1295,83 @@ mod tests {
             &baseline,
             std::time::Duration::from_millis(0)
         ));
+    }
+
+    fn seed_verify_on(pane: &crate::ready::tests::FakeTrustPane, timeout_ms: u64) -> bool {
+        verify_seeded_with(
+            &PaneBaseline::fresh(SubmitProfile::ClaudeUi),
+            std::time::Duration::from_millis(timeout_ms),
+            std::time::Duration::from_millis(1),
+            String::new,
+            || pane.screen(),
+            || pane.screen(),
+            |key| pane.press(key),
+        )
+    }
+
+    #[test]
+    fn seed_verify_accepts_the_new_trust_prompt_so_the_seed_runs() {
+        // Claude 2.1.286 holds the seeded prompt behind a trust prompt whose
+        // cursor starts on "No, exit". The seed window answers it (Down, then
+        // Enter on "Yes") and the seed goes busy inside the window.
+        let pane = crate::ready::tests::FakeTrustPane::new_layout(BUSY_SCREEN_ESC_FOOTER);
+        assert!(seed_verify_on(&pane, 5_000));
+        assert_eq!(pane.answered.get(), Some(true), "Claude never exits");
+        assert_eq!(*pane.keys.borrow(), vec![Key::Down, Key::Enter]);
+    }
+
+    #[test]
+    fn seed_verify_accepts_the_old_trust_prompt() {
+        let pane = crate::ready::tests::FakeTrustPane::old_layout(BUSY_SCREEN_ESC_FOOTER);
+        assert!(seed_verify_on(&pane, 5_000));
+        assert_eq!(pane.answered.get(), Some(true));
+        assert_eq!(*pane.keys.borrow(), vec![Key::Enter]);
+    }
+
+    #[test]
+    fn seed_verify_on_a_slow_pane_never_enters_on_no() {
+        let pane =
+            crate::ready::tests::FakeTrustPane::new_layout(BUSY_SCREEN_ESC_FOOTER).lagging(5);
+        assert!(seed_verify_on(&pane, 5_000));
+        assert_eq!(pane.answered.get(), Some(true));
+        assert_eq!(*pane.keys.borrow(), vec![Key::Down, Key::Enter]);
+    }
+
+    #[test]
+    fn seed_verify_leaves_an_unreadable_trust_prompt_alone() {
+        let screen = " do you trust this folder?\n   No, exit\n   Yes, I trust this folder";
+        let keys = std::cell::RefCell::new(Vec::new());
+        let busy = verify_seeded_with(
+            &PaneBaseline::fresh(SubmitProfile::ClaudeUi),
+            std::time::Duration::from_millis(30),
+            std::time::Duration::from_millis(1),
+            String::new,
+            || screen.to_string(),
+            || screen.to_string(),
+            |key| {
+                keys.borrow_mut().push(key);
+                Ok(())
+            },
+        );
+        assert!(!busy);
+        assert!(keys.borrow().is_empty());
+    }
+
+    #[test]
+    fn seed_verify_answers_no_trust_prompt_for_codex() {
+        // The reader is Claude's; a Codex pane is never sent menu keys by it.
+        let pane = crate::ready::tests::FakeTrustPane::old_layout(BUSY_SCREEN_ESC_FOOTER);
+        let busy = verify_seeded_with(
+            &PaneBaseline::fresh(SubmitProfile::CodexUi),
+            std::time::Duration::from_millis(20),
+            std::time::Duration::from_millis(1),
+            String::new,
+            || pane.screen(),
+            || pane.screen(),
+            |key| pane.press(key),
+        );
+        assert!(!busy);
+        assert!(pane.keys.borrow().is_empty());
     }
 
     fn visible_short_message(text: &str) -> String {
