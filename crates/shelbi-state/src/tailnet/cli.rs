@@ -2,7 +2,8 @@
 //!
 //! Finding checks for files and runs nothing. Running closes stdin, and kills
 //! the CLI (its whole process group) at a deadline or an output cap, so a hung
-//! or runaway one can't hold up the caller.
+//! or runaway one can't hold up the caller ([`output`], which `ssh -G` runs
+//! through too).
 //!
 //! **No test runs the real `tailscale`.** A test binary, and a debug build of
 //! Shelbi whose home is in the temp directory (what a test spawns), sees only
@@ -57,7 +58,7 @@ pub(super) fn find_in(
 
 /// The home whose files are the only `tailscale` this process may run, or
 /// `None` in a real install.
-fn confined_to() -> Option<PathBuf> {
+pub(super) fn confined_to() -> Option<PathBuf> {
     if !cfg!(debug_assertions) {
         return None;
     }
@@ -142,8 +143,9 @@ pub(super) fn port_answers(link: &Path) -> bool {
     })
 }
 
-/// Why a run gave no output to read. Every one means "no Tailscale right now";
-/// the difference is only for the debug log.
+/// Why a command gave no output to read. From `tailscale`, every one means "no
+/// Tailscale right now". The difference is only for the debug log, which puts
+/// the command's name in front.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunError {
     /// A test tried to run a `tailscale` outside its own home.
@@ -161,15 +163,15 @@ impl std::fmt::Display for RunError {
         match self {
             RunError::NotInATest(p) => write!(
                 f,
-                "refusing to run {} in a test: point `tools.tailscale` at a script in the test's own home",
+                "may not run {} in a test: point `tools.tailscale` at a script in the test's own home",
                 p.display()
             ),
-            RunError::DidNotStart(e) => write!(f, "tailscale didn't start: {e}"),
-            RunError::TimedOut(d) => write!(f, "tailscale didn't finish within {d:?}"),
-            RunError::TooMuchOutput(cap) => write!(f, "tailscale printed more than {cap} bytes"),
+            RunError::DidNotStart(e) => write!(f, "didn't start: {e}"),
+            RunError::TimedOut(d) => write!(f, "didn't finish within {d:?}"),
+            RunError::TooMuchOutput(cap) => write!(f, "printed more than {cap} bytes"),
             RunError::Failed(code, line) => match code {
-                Some(code) => write!(f, "tailscale exited {code}: {line}"),
-                None => write!(f, "tailscale was killed: {line}"),
+                Some(code) => write!(f, "exited {code}: {line}"),
+                None => write!(f, "was killed: {line}"),
             },
         }
     }
@@ -182,17 +184,23 @@ pub fn status_json(cli: &Path) -> Result<Vec<u8>, RunError> {
 
 /// Run `cli` and return its stdout.
 pub(super) fn run(cli: &Path, args: &[&str], deadline: Duration, cap: usize) -> Result<Vec<u8>, RunError> {
-    use std::os::unix::process::CommandExt;
-
     if confined_to().is_some_and(|home| !is_inside(cli, &home)) {
         return Err(RunError::NotInATest(cli.to_path_buf()));
     }
+    let mut command = Command::new(cli);
+    // The macOS app's binary is the CLI only when told so. `cli` may be a link
+    // to it, and every other build ignores this, so always say it.
+    command.args(args).env("TAILSCALE_BE_CLI", "1");
+    output(command, deadline, cap)
+}
+
+/// Run `command` with stdin closed and return its stdout. At the deadline or
+/// past `cap` bytes it's killed, with everything it started.
+pub(super) fn output(mut command: Command, deadline: Duration, cap: usize) -> Result<Vec<u8>, RunError> {
+    use std::os::unix::process::CommandExt;
+
     let until = Instant::now() + deadline;
-    let mut child = Command::new(cli)
-        .args(args)
-        // The macOS app's binary is the CLI only when told so. `cli` may be a
-        // link to it, and every other build ignores this, so always say it.
-        .env("TAILSCALE_BE_CLI", "1")
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -204,8 +212,8 @@ pub(super) fn run(cli: &Path, args: &[&str], deadline: Duration, cap: usize) -> 
     let stdout = read_capped(child.stdout.take().expect("stdout is piped"), cap);
     let stderr = read_capped(child.stderr.take().expect("stderr is piped"), cap);
 
-    // The output ends when the CLI and everything holding its pipe is gone, or
-    // at the cap. Then the CLI itself must exit by the same deadline.
+    // The output ends when the command and everything holding its pipe is gone,
+    // or at the cap. Then the command itself must exit by the same deadline.
     let left = |until: Instant| until.saturating_duration_since(Instant::now());
     let out = stdout.recv_timeout(left(until));
     let status = match &out {

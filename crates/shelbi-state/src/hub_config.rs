@@ -89,21 +89,18 @@ impl ProjectSummary {
     }
 }
 
-/// Scan the registered projects, decorate each with the hub config's
-/// last-launched timestamp, and return them sorted most-recently-launched
-/// first (alphabetical for never-launched projects). Both registration
-/// shapes count: the flat global `~/.shelbi/projects/<id>.yaml`, and the
-/// in-repo split's `~/.shelbi/projects/<id>/local.yaml` (read with the
-/// committed half, without migrating anything). The split wins over a stale
-/// flat file for the same id, as in [`crate::load_project`]. Files that fail
-/// to parse are skipped silently — the picker shouldn't refuse to open just
-/// because one YAML is malformed.
-pub fn list_projects() -> Result<Vec<ProjectSummary>> {
+/// Every project registered on this machine, by id, read without migrating
+/// anything. Both registration shapes count: the flat global
+/// `~/.shelbi/projects/<id>.yaml`, and the in-repo split's
+/// `~/.shelbi/projects/<id>/local.yaml` (read with the committed half). The
+/// split wins over a stale flat file for the same id, as in
+/// [`crate::load_project`]. Files that fail to parse are skipped silently: one
+/// malformed YAML shouldn't hide the rest.
+pub(crate) fn registered_projects() -> Result<BTreeMap<String, Project>> {
     let dir = projects_dir()?;
     if !dir.exists() {
-        return Ok(Vec::new());
+        return Ok(BTreeMap::new());
     }
-    let cfg = load_hub_config().unwrap_or_default();
     let mut found: BTreeMap<String, Project> = BTreeMap::new();
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
@@ -143,8 +140,16 @@ pub fn list_projects() -> Result<Vec<ProjectSummary>> {
         };
         found.insert(id, project);
     }
+    Ok(found)
+}
+
+/// [`registered_projects`], each decorated with the hub config's last-launched
+/// timestamp, sorted most-recently-launched first (alphabetical for
+/// never-launched projects).
+pub fn list_projects() -> Result<Vec<ProjectSummary>> {
+    let cfg = load_hub_config().unwrap_or_default();
     let mut out = Vec::new();
-    for (id, project) in found {
+    for (id, project) in registered_projects()? {
         let last_launched = cfg.projects.get(&id).and_then(|m| m.last_launched);
         out.push(ProjectSummary {
             name: id,

@@ -206,3 +206,56 @@ the messages still call it "Install CLI", today's label: change the wording in
   itself to another machine are covered by tests only. They are for `tn-qa`.
 - Before and after captures of the install failure and a missing checkout:
   `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-setup-core/`.
+
+## tn-map: hosts, evidence and words
+
+Plan sections 2 and 4. Still nothing a user sees: `tn-daemon` polls, and the
+`words` and `switcher` subtasks show it.
+
+### What landed
+
+- **Mapping** (`tailnet/hosts.rs`). A refresh works out which tailnet machine
+  each host in use is, and fills `hosts` in `tailnet.json`. The hosts are the SSH
+  machines of every registered project plus `recent-remotes.json`
+  (`hosts_in_use`).
+  - `ssh -G` runs for a new host, every hour, and when the SSH config (or a file
+    it includes) or the tailnet changes. A name is looked up every 10 minutes.
+  - `refresh_after_wake` reads the status at once and redoes the mapping.
+- **Evidence.** `note_answer(host)` stamps `last_ssh_ok`. Call it on every
+  answer: it writes at most every 20 seconds, and does nothing without Tailscale
+  or for a host that isn't a tailnet machine.
+- **The verdict** (`tailnet/state.rs`). `machine_state(file, host, failure, now)`
+  gives `Reachable`, `Offline`, `Unreachable` or `Unknown`. `Offline` and
+  `Unreachable` carry their sentences, and `ago` is the shared age wording.
+
+### Decisions
+
+- **What `ssh -G` and the resolver said is kept in the file** (`routes`), not in
+  a process's memory, so `Match exec` doesn't run again for every process that
+  refreshes.
+- **Nothing is asked while Tailscale is stopped or this machine is off the
+  tailnet.** A wake in that state is made up for once it's back.
+- **A failed `ssh -G` or lookup waits 10 minutes** and keeps the last answer. A
+  new SSH config or another tailnet's answer never falls back to the old one.
+- **An answer newer than Tailscale's "last seen" is always written,** even within
+  the 20 seconds. Otherwise a machine that just answered would read as offline.
+- **Rule 1 comes before the caller's own failure, as the plan says.** For up to a
+  minute after a machine dies, `machine_state` can say `Reachable` to a caller
+  whose attempt just failed. That caller shows its own error.
+- **The rename line shows only when SSH didn't connect,** and gives the new name
+  in the form the old one had, short or full.
+- **`Failure` is this module's own type.** `shelbi-state` can't see
+  `shelbi_ssh::failure`, so whoever has both converts one to the other.
+- **In a test, `ssh -G` reads `ssh_config` in the test's own home,** never the
+  user's config.
+
+### Verified
+
+- Failure catalog rows 4, 5, 10 to 14, 21 and 42, under the plan's test names.
+  For row 4 that covers the shared function; `tn-switcher` adds the app's link.
+- `hosts_map_as_in_the_plan` is section 2's table. The `Match exec` tests run a
+  real `ssh -G`.
+- By hand on mac1, in a throwaway home: `devbox`, `jlong@devbox` and `mac2` read
+  online, `ohmacky` offline, and `github.com`, a LAN address and an unknown name
+  weren't mapped. The first refresh took 4.1 seconds, mostly the login shell that
+  finds the CLI, and the next 0.14.
