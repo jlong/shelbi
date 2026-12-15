@@ -100,20 +100,27 @@ When nothing is found, look again every 5 minutes while there are remotes, and w
 
 ### Gate: does reading the status launch a stopped Mac app?
 
-If John quits Tailscale, a poll must not bring it back. Tailscale's source can't settle this, because on a Mac the CLI is the app's own binary and that part is closed. So **`tn-probe` tests it before any polling is merged**, and the answer goes in this section:
+**Result (2026-12-15, `tn-probe`): the standalone app fails the plain read, and passes with the port check below.** The check is built in.
 
-| Case | How | Passes when |
+If John quits Tailscale, a poll must not bring it back. Tailscale's source can't settle this, because on a Mac the CLI is the app's own binary and that part is closed. So it was tested before any polling is merged:
+
+| Case | What was done | Result |
 |---|---|---|
-| Standalone app, quit | Quit it, run the status read 10 times over 5 minutes | No Tailscale process appears, and the VPN stays off |
-| App Store app, quit | Same | Same |
-| Linux hub, `tailscaled` stopped | `systemctl stop tailscaled`, same reads | The service stays stopped |
+| Standalone app 1.106.4, quit (mac2) | 20 plain status reads over 5 minutes, half through `/usr/local/bin/tailscale` and half through the app's binary | **Fails.** The app doesn't reopen, but the first read turns the VPN connection back on within a second. Tailscale itself stays `Stopped`, so no traffic moves, but macOS shows the VPN as connected. |
+| Same, with nothing run | 1 minute after quitting | The VPN stays off. |
+| Same, with the port check | 10 checks over 5 minutes | **Passes.** The VPN stays off and no Tailscale process appears. One plain read right after turned it on again, so the read is the cause. |
+| App Store app, quit | Not tested (decided 2026-12-15: skip it for now) | Shelbi doesn't use Tailscale with this build. |
+| Linux hub, `tailscaled` stopped | Not tested live | Expected to pass: the Linux CLI only connects to the service's socket and exits 1 without it. `tn-qa` can confirm it. |
 
-If either Mac app launches, Shelbi first checks that Tailscale is running, without its CLI, and runs the CLI only when it is:
+In the run with the port check, the app ignored the request to quit, so its process was stopped and its VPN disconnected by hand. That left the same state as the first run's normal quit: no app, VPN off, port refused.
 
-- **Standalone:** `/Library/Tailscale/ipnport` is a link, readable by anyone, that names the app's local port. Connect to that port and close. Refused or missing means not running.
-- **App Store:** look for its network extension, `io.tailscale.ipn.macos.network-extension`, in the process list.
+So Shelbi checks that Tailscale is running, without its CLI, and runs the CLI only when it is:
 
-If neither check proves reliable for a build, Shelbi doesn't use Tailscale on that build.
+- **Standalone:** `/Library/Tailscale/ipnport` is a link, readable by anyone, that names the app's local port. Connect to that port and close. Refused or missing means not running. The link stays behind when the app quits, so the port has to answer.
+- **App Store:** recognized by its `_MASReceipt`, and read as "no Tailscale" until it's tested. The check to try is its network extension, `io.tailscale.ipn.macos.network-extension`, in the process list.
+- **Every other CLI** (Linux, or the open-source one on a Mac) is run directly.
+
+"Not running" is the same as stopped: one check a minute, and every machine unknown.
 
 ### Running it
 
@@ -136,6 +143,15 @@ If neither check proves reliable for a build, Shelbi doesn't use Tailscale on th
 | `Self.CapMap`, `Self.Tags` | Whether the tailnet allows Tailscale SSH, and which rule to suggest. |
 
 Node keys, user profiles, endpoints and traffic counters are never stored or logged. The SSH host keys are public, and go only into the known-hosts file (section 10).
+
+**As built in `tn-probe`**, where it differs from the plan or the data surprised us:
+
+- **`LastSeen` is rounded up to the next 10 minutes, so it can be in the future.** mac2 dropped at 16:15 and read 16:20. Taken as is, "answered after `LastSeen`" (section 4, rule 1) would call a machine that still answers offline for up to 10 minutes. So the file's `last_seen` is never later than the first check that found the machine offline, and stays put while it's offline.
+- **In the file, each peer has `tailscale` (online, offline, unknown) and `last_seen`,** not `online: true`. A yes or no can't say unknown.
+- **The file also has `tailnet` and `failures`,** for noticing a switch and for slowing down after three failures. A tailnet with no `StableID` is stored as a hash of its name, because that name can be an email address.
+- **Two locks.** `tailnet.lock` is held only for a write. The run of `tailscale`, up to 5 seconds, is under `tailnet-refresh.lock`, so noting that a machine answered never waits for it.
+- **`tools.tailscale`'s folder doesn't join the `PATH`,** unlike the other tools. It can be the Mac app's own.
+- **A `config.yaml` that doesn't read counts as off.** It might say off.
 
 ## 2. Mapping a host to a peer
 
