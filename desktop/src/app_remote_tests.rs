@@ -857,6 +857,7 @@ fn a_remote_windows_machine_form_checks_and_saves_on_the_far_hub(cx: &mut TestAp
     let request = ReadinessRequest {
         run: 1,
         intent: ReadinessIntent::Test,
+        restart: false,
         target: ReadinessTarget {
             project: PROJECT.into(),
             machine: None,

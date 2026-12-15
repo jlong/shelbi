@@ -34,6 +34,10 @@
 //!   every Shelbi process shares, and tells each machine whether it's offline.
 //!   One that came back is tried at once. With no daemon to do it, the app also
 //!   asks Tailscale. Without Tailscale all of it finds nothing.
+//! - **its setup** (`tn-setup-ui`): Install Shelbi or Update Shelbi pressed on
+//!   its machine screen ([`MachineRegistry::begin_setup`]), kept here so every
+//!   window on the host shows the one checklist. Once it's done the host is
+//!   connected again.
 //!
 //! Windows observe the registry (to redraw) and subscribe to its
 //! [`MachineEvent`]s (a link back up refreshes the shown tab; a released
@@ -50,6 +54,7 @@ use shelbi_app::launch::machines::{
     Attempt, Clock, Dot, MachineError, MachineId, MachineLife, MachineStatus, SystemClock, WakeWatch,
 };
 use shelbi_app::launch::remote::{RemoteError, RemoteSession};
+use shelbi_app::launch::setup::{HostSetup, Phase, SetupFlow, SetupKind, SetupPress};
 use shelbi_app::launch::RemoteListing;
 use shelbi_app::session::remote::RemoteSessionConnector;
 use shelbi_app::source::remote::RelayLink;
@@ -80,6 +85,9 @@ pub enum MachineEvent {
     /// and that no window is on any more): windows drop their hold on its
     /// link, and a tab showing it goes back to its opening screen.
     Released(String),
+    /// Shelbi was installed or updated on the host, which is being connected
+    /// again: a window's tab waiting on it opens.
+    SetUp(String),
 }
 
 /// Who asked for a connect, told its result once it lands: `None` when the
@@ -136,6 +144,8 @@ struct Machine {
     not_native: Option<RemoteListing>,
     /// Far actions (Start Shelbi, Sign In) in the air.
     acting: u32,
+    /// The setup its machine screen shows, and the task that follows it.
+    setup: Option<(HostSetup, Task<()>)>,
 }
 
 impl Machine {
@@ -153,6 +163,7 @@ impl Machine {
             listing_read: false,
             not_native: None,
             acting: 0,
+            setup: None,
         }
     }
 
@@ -622,6 +633,7 @@ impl MachineRegistry {
                 let session = session.expect("a native reach names its session");
                 let landed = machine.life.connected(attempt, now);
                 if landed {
+                    machine.setup = None;
                     machine.not_native = None;
                     let session = RemoteWindow::session_from(session, listing);
                     machine.remote = Some(RemoteWindow::new(session, listing.clone(), link.clone(), connector));
@@ -1097,6 +1109,75 @@ impl MachineRegistry {
 
     // ----- the user's actions -----
 
+    /// What Install Shelbi or Update Shelbi would do on `host`, when its error
+    /// is one of those fixes.
+    fn setup_kind(&self, host: &str) -> Option<SetupKind> {
+        self.cause(host)
+            .and_then(RemoteError::setup)
+            .or_else(|| self.not_native_listing(host).and_then(RemoteListing::setup))
+    }
+
+    /// Install Shelbi or Update Shelbi on `host`: only ever for a press of
+    /// that button on its machine screen. One at a time.
+    pub fn begin_setup(&mut self, host: &str, cx: &mut Context<Self>) {
+        let Some(kind) = self.setup_kind(host) else {
+            return;
+        };
+        let Some(machine) = self.machines.get_mut(host).filter(|m| m.setup.is_none()) else {
+            return;
+        };
+        let (setup, changed) = crate::views::host_setup::begin(host, kind, cx);
+        let host = host.to_string();
+        let follow = cx.spawn(async move |this, cx| loop {
+            crate::views::host_setup::turn(&changed, cx.background_executor()).await;
+            if !this.update(cx, |this, cx| this.setup_moved(&host, cx)).unwrap_or(false) {
+                return;
+            }
+        });
+        machine.setup = Some((setup, follow));
+        cx.notify();
+    }
+
+    /// `host`'s setup changed, or its clock ran. Once it's done the host is
+    /// connected again. Returns whether there's still one to follow.
+    fn setup_moved(&mut self, host: &str, cx: &mut Context<Self>) -> bool {
+        let Some(machine) = self.machines.get_mut(host) else {
+            return false;
+        };
+        let Some((setup, _)) = &machine.setup else {
+            return false;
+        };
+        setup.tick(Instant::now());
+        cx.notify();
+        if *setup.flow().phase() != Phase::Done {
+            return true;
+        }
+        if let Some((_, follow)) = machine.setup.take() {
+            // This is that task: it ends by itself.
+            follow.detach();
+        }
+        self.retry(host, cx);
+        cx.emit(MachineEvent::SetUp(host.to_string()));
+        false
+    }
+
+    /// `host`'s setup as its machine screen shows it.
+    pub fn setup(&self, host: &str) -> Option<SetupFlow> {
+        Some(self.machines.get(host)?.setup.as_ref()?.0.flow())
+    }
+
+    /// The setup's clock, with its last look long ago.
+    #[cfg(test)]
+    pub fn setup_look_now(&self, host: &str) {
+        let setup = self.machines.get(host).and_then(|m| m.setup.as_ref()).expect("a setup");
+        setup.0.tick(Instant::now() + shelbi_app::launch::setup::IDLE_POLL);
+    }
+
+    /// A button of `host`'s checklist. Returns what Copy Details copies.
+    pub fn press_setup(&mut self, host: &str, press: SetupPress) -> Option<String> {
+        self.machines.get(host)?.setup.as_ref()?.0.press(press)
+    }
+
     /// Start Shelbi on `host` (only ever on the user's say-so: the machine
     /// screen's button), then bring its link back up. A machine whose first
     /// connect found the daemon stopped (nothing held yet) only has it
@@ -1239,6 +1320,9 @@ impl MachineRegistry {
         machine.next_probe = None;
         machine.watch = None;
         machine.not_native = None;
+        if let Some((setup, _)) = machine.setup.take() {
+            setup.cancel();
+        }
         for waiter in std::mem::take(&mut machine.waiters) {
             cx.defer(move |cx| waiter(None, cx));
         }
@@ -1260,6 +1344,8 @@ impl MachineRegistry {
                     && !m.life.was_up()
                     && m.remote.is_none()
                     && m.flight.is_none()
+                    // An install runs to its end, and says how it went.
+                    && !m.setup.as_ref().is_some_and(|(s, _)| s.flow().running())
                     && !in_use.contains(*host)
             })
             .map(|(host, _)| host.clone())

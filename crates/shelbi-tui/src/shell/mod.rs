@@ -1735,7 +1735,7 @@ struct ShellState {
     pool_service: PoolService,
     /// Runs the machine form's saves (the shared service; scripted in tests).
     machine_service: shelbi_app::settings::machine_form::MachineService,
-    /// Runs the machine form's readiness checks and Install CLI, and records
+    /// Runs the machine form's readiness checks and setup, and records
     /// what they verify (`machine_readiness`'s in production; scripted in
     /// tests).
     readiness_service: shelbi_app::settings::machine_check::ReadinessService,
@@ -3843,6 +3843,12 @@ impl ShellState {
                 self.overlay = Some(ActiveOverlay::add_project(&cwd));
             }
             LaunchStep::ConnectDialog => self.open_connect_remote(),
+            LaunchStep::OfferSetup(host, error) => {
+                self.open_connect_remote();
+                if let Some(ActiveOverlay::ConnectRemote(dialog)) = self.overlay.take() {
+                    self.overlay = Some(ActiveOverlay::ConnectRemote(Box::new(dialog.for_failure(&host, &error))));
+                }
+            }
             LaunchStep::Connected(session) => self.remote_connected(&session),
         }
     }
@@ -4293,11 +4299,11 @@ impl ShellState {
         }
     }
 
-    /// Run a machine form's readiness request (a check, or Install CLI then a
+    /// Run a machine form's readiness request (a check, or an install then a
     /// check) off the UI thread through the shared service, which records
     /// what it verified of a machine the project has; the outcome comes back
     /// for the form that asked. A check stops when its flag trips (the form
-    /// closed, or moved off it); an install runs to its end.
+    /// closed, or moved off it); an install only for Cancel.
     fn run_check(&mut self, job: settings::workspaces::CheckJob) {
         let service = self.readiness_service.clone();
         let tx = self.settings_tx.clone();
@@ -4747,6 +4753,8 @@ impl ShellState {
             if self.settings.begin_tailscale(Instant::now()) {
                 self.look_for_tailscale();
             }
+            let look = self.settings.poll_machine(Instant::now());
+            self.apply_settings_action(look);
         }
         // A theme config.yaml now holds (read on entering Settings or after
         // an outside edit, or just saved): every surface paints in it from
@@ -15928,7 +15936,7 @@ workspaces:
         add_machine_from_the_keyboard(true);
     }
 
-    /// The machine form's readiness check and Install CLI from real key
+    /// The machine form's readiness check and setup from real key
     /// events: the work runs on its own thread (the loop keeps taking keys,
     /// which stay in the form), nothing is written to the project's config
     /// until Add machine, and the binary the check verified is recorded once
@@ -15990,7 +15998,7 @@ workspaces:
         assert_eq!(form_now.panel().title, "Shelbi CLI needed");
         assert!(form_now.offers_install());
 
-        // Install CLI, then the check again.
+        // Set Up, already checked: the install, then the check again.
         let after = Remote {
             path_bin: None,
             home_bin: Some(("/home/me/.shelbi/bin/shelbi", "shelbi 0.9.0")),
@@ -15998,7 +16006,7 @@ workspaces:
         };
         script.push(vec![missing.reply(), Ok(out(0, &installed("0.9.0"), "")), after.reply()]);
         press(&mut st, KeyCode::Tab); // Test
-        press(&mut st, KeyCode::Tab); // Install CLI
+        press(&mut st, KeyCode::Tab); // Set Up
         press(&mut st, KeyCode::Enter);
         assert!(
             wait_until(Duration::from_secs(5), || {

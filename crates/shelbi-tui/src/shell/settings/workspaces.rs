@@ -139,6 +139,16 @@ pub(crate) struct Landed {
     pub record: Option<mcheck::Record>,
 }
 
+/// What a finished readiness request leaves the shell to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Checked {
+    Done,
+    /// Say this on the status line: the page can't.
+    Say(String),
+    /// Run the install Set Up goes on to.
+    Next(Box<CheckJob>),
+}
+
 /// An open Add machine / Configure machine form.
 #[derive(Debug, Clone)]
 pub(crate) struct MachineLayer {
@@ -151,6 +161,15 @@ pub(crate) struct MachineLayer {
     started: Option<Instant>,
     /// What an install whose answer the form dropped did on the machine.
     aside: Option<String>,
+}
+
+impl MachineLayer {
+    /// The job for `request`, its clock and stop flag started.
+    fn begin(&mut self, request: ReadinessRequest) -> Box<CheckJob> {
+        self.started = Some(Instant::now());
+        let cancel = self.stop.start(&request);
+        Box::new(CheckJob { form: self.id, request, cancel })
+    }
 }
 
 /// The modal layer over the page.
@@ -413,7 +432,7 @@ impl WorkspacesPage {
         let host = m.form.check_key().host;
         if m.form.installing() {
             return Some(format!(
-                "Nothing was saved. The Shelbi CLI install on {host} keeps running; this page says what it \
+                "Nothing was saved. Shelbi’s install on {host} keeps running; this page says what it \
                  did when it finishes."
             ));
         }
@@ -731,6 +750,9 @@ impl WorkspacesPage {
         let Some(Layer::Machine(m)) = self.layer.as_mut() else {
             return Ask::Stay;
         };
+        if action == mcheck::Action::StopSetup {
+            m.stop.cancel();
+        }
         m.stop.stop_unless(m.form.running());
         if m.form.running().is_none() {
             m.started = None;
@@ -750,18 +772,16 @@ impl WorkspacesPage {
                 Ask::RunMachine(ticket, Box::new(mform::Job { project, run, request }))
             }
             mcheck::Action::Check(request) => {
-                m.started = Some(Instant::now());
                 m.aside = None;
-                let cancel = m.stop.start(request.run);
-                Ask::RunCheck(Box::new(CheckJob {
-                    form: m.id,
-                    request,
-                    cancel,
-                }))
+                Ask::RunCheck(m.begin(request))
+            }
+            mcheck::Action::Copy(text) => {
+                crate::shell::copy_to_clipboard(&text);
+                Ask::Stay
             }
             // The TUI has no folder chooser (the directory is typed): the
             // form never offers it.
-            mcheck::Action::Stay | mcheck::Action::Browse => Ask::Stay,
+            mcheck::Action::Stay | mcheck::Action::StopSetup | mcheck::Action::Browse => Ask::Stay,
         }
     }
 
@@ -770,31 +790,44 @@ impl WorkspacesPage {
     /// says what it did to the machine: on the form, when the draft has moved
     /// on, else on the page (nothing about the machine was saved). Returns
     /// what to say on the shell's status line when the page can't (the
-    /// project switched).
-    pub(crate) fn check_finished(&mut self, form: u64, request: &ReadinessRequest, outcome: CheckOutcome) -> Option<String> {
+    /// project switched), or the install a Set Up goes on to.
+    pub(crate) fn check_finished(&mut self, form: u64, request: &ReadinessRequest, outcome: CheckOutcome) -> Checked {
         let effect = outcome.side_effect(&request.target.host);
         if let Some(Layer::Machine(m)) = self.layer.as_mut() {
             if m.id == form {
                 m.stop.finish(request.run);
-                if m.form.finish_check(request.run, outcome) {
-                    m.started = None;
-                    m.form.settle_focus();
-                    return None;
+                match m.form.finish_check(request.run, outcome) {
+                    mcheck::Landed::Next(install) => return Checked::Next(m.begin(install)),
+                    mcheck::Landed::Shown => {
+                        m.started = None;
+                        m.form.settle_focus();
+                    }
+                    mcheck::Landed::Dropped if effect.is_some() => m.aside = effect,
+                    mcheck::Landed::Dropped => {}
                 }
-                if effect.is_some() {
-                    m.aside = effect;
-                }
-                return None;
+                return Checked::Done;
             }
         }
-        let effect = effect?;
+        let Some(effect) = effect else {
+            return Checked::Done;
+        };
         match &self.state {
             Some(s) if s.project() == request.target.project => {
                 self.note(effect);
-                None
+                Checked::Done
             }
-            _ => Some(format!("{}: {effect}", request.target.project)),
+            _ => Checked::Say(format!("{}: {effect}", request.target.project)),
         }
+    }
+
+    /// The quiet look at a machine waiting to restart Shelbi, when one is due.
+    pub(crate) fn poll_machine(&mut self, now: Instant) -> Option<Box<CheckJob>> {
+        let Some(Layer::Machine(m)) = self.layer.as_mut() else {
+            return None;
+        };
+        let request = m.form.poll(now)?;
+        let cancel = m.stop.start(&request);
+        Some(Box::new(CheckJob { form: m.id, request, cancel }))
     }
 
     /// A machine save finished. A current one answers its form (closing it
@@ -2583,7 +2616,7 @@ mod tests {
 
     /// Run `job` through `service` as the shell's thread would, and hand the
     /// outcome back.
-    fn answer(page: &mut WorkspacesPage, job: &CheckJob, service: &ReadinessService) -> Option<String> {
+    fn answer(page: &mut WorkspacesPage, job: &CheckJob, service: &ReadinessService) -> Checked {
         let outcome = service.run(&job.request, job.cancel.clone());
         page.check_finished(job.form, &job.request, outcome)
     }
@@ -2630,7 +2663,7 @@ mod tests {
 
         let script = Arc::new(Script::new(vec![Remote::default().reply()]));
         let (service, records) = readiness(&script, fake::Fetch::none());
-        assert_eq!(answer(&mut page, &job, &service), None);
+        assert_eq!(answer(&mut page, &job, &service), Checked::Done);
         assert!(!page.checking());
         let done = prose(&screen(&mut page, 100, 50));
         for want in [
@@ -2684,11 +2717,7 @@ mod tests {
             let shown = prose(&screen(&mut page, 100, 50));
             assert!(shown.contains(title), "{title}: {shown}");
             assert!(!shown.contains("Connection successful"), "{shown}");
-            let offered = page.hits.iter().any(|(_, h)| *h == Hit::Machine(mform::Focus::InstallCli));
-            assert_eq!(offered, install, "{title}: {shown}");
-            if !install {
-                assert!(!shown.contains("Install CLI"), "nothing points at a button that isn't there: {shown}");
-            }
+            assert!(shown.contains("Set Up") && !shown.contains("Install CLI"), "{title}: {shown}");
         }
     }
 
@@ -2699,18 +2728,18 @@ mod tests {
         let (service, _) = readiness(&script, fake::Fetch::none());
         let job = run_check(page.layer_key(key(KeyCode::Enter)));
         answer(&mut page, &job, &service);
-        tab_to_machine(&mut page, mform::Focus::InstallCli);
+        tab_to_machine(&mut page, mform::Focus::Setup);
 
         // The first install can't write ~/.shelbi/bin.
         script.push(vec![missing_cli().reply(), Ok(out(10, "", "mkdir: /home/me/.shelbi: Read-only file system"))]);
         let job = run_check(page.layer_key(key(KeyCode::Enter)));
         assert_eq!(job.request.intent, ReadinessIntent::InstallCli);
         let shown = prose(&screen(&mut page, 100, 50));
-        assert!(shown.contains("Installing the Shelbi CLI…") && shown.contains("Installing on gpu.lan"), "{shown}");
-        assert!(!shown.contains("Stop check"), "an install runs to its end: {shown}");
+        assert!(shown.contains("Installing Shelbi…") && shown.contains("Installing on gpu.lan"), "{shown}");
+        assert!(!shown.contains("Stop check"), "Cancel stops it: {shown}");
         answer(&mut page, &job, &service);
         let form = page.machine_form().unwrap();
-        assert_eq!(form.panel().title, "Couldn’t install the CLI");
+        assert_eq!(form.panel().title, "Shelbi didn’t install");
         assert!(form.panel().detail.contains("~/.shelbi/bin"));
         assert!(form.offers_install(), "it can be tried again");
 
@@ -2727,7 +2756,7 @@ mod tests {
             after.reply(),
         ]));
         let (service, _) = readiness(&script, fake::Fetch::serving(b"tarball".to_vec()));
-        tab_to_machine(&mut page, mform::Focus::InstallCli);
+        tab_to_machine(&mut page, mform::Focus::Setup);
         let job = run_check(page.layer_key(key(KeyCode::Enter)));
         answer(&mut page, &job, &service);
         let form = page.machine_form().unwrap();
@@ -2736,7 +2765,7 @@ mod tests {
         assert!(shown.contains("Connection successful"), "{shown}");
         assert!(shown.contains("Installed Shelbi 0.9.0 at ~/.shelbi/bin/shelbi (copied from"), "{shown}");
         assert_eq!(script.stdin.lock().unwrap()[0], b"tarball");
-        assert_eq!(page.machine_form().unwrap().focus(), mform::Focus::Test, "Install CLI went; focus stays in the form");
+        assert_eq!(page.machine_form().unwrap().focus(), mform::Focus::Test, "the setup button went; focus stays in the form");
     }
 
     #[test]
@@ -2772,7 +2801,7 @@ mod tests {
         let job = run_check(page.layer_key(key(KeyCode::Enter)));
         page.layer_key(key(KeyCode::Esc));
         assert!(!page.modal() && job.cancel.load(Ordering::Acquire));
-        assert_eq!(page.check_finished(job.form, &job.request, mcheck::CheckOutcome::Checked(mcheck::samples::ready())), None);
+        assert_eq!(page.check_finished(job.form, &job.request, mcheck::CheckOutcome::Checked(mcheck::samples::ready())), Checked::Done);
         assert_eq!(page.state().unwrap().notice(), None, "a closed form's check says nothing");
         page.page_key(key(KeyCode::Char('m')));
         assert_eq!(page.machine_form().unwrap().check(), &mcheck::Check::NotChecked, "a new form isn't answered");
@@ -2794,7 +2823,7 @@ mod tests {
             tab_to_machine(page, mform::Focus::Test);
             let job = run_check(page.layer_key(key(KeyCode::Enter)));
             answer(page, &job, &service);
-            tab_to_machine(page, mform::Focus::InstallCli);
+            tab_to_machine(page, mform::Focus::Setup);
             run_check(page.layer_key(key(KeyCode::Enter)))
         };
 
@@ -2804,9 +2833,9 @@ mod tests {
         page.layer_key(key(KeyCode::Esc));
         assert!(!job.cancel.load(Ordering::Acquire) || page.machine_form().is_none());
         let notice = page.state().unwrap().notice().unwrap().to_string();
-        assert!(notice.starts_with("Nothing was saved. The Shelbi CLI install on gpu.lan keeps running"), "{notice}");
+        assert!(notice.starts_with("Nothing was saved. Shelbi’s install on gpu.lan keeps running"), "{notice}");
         let (service, _) = readiness(&installed_ready(), fake::Fetch::none());
-        assert_eq!(answer(&mut page, &job, &service), None);
+        assert_eq!(answer(&mut page, &job, &service), Checked::Done);
         let notice = page.state().unwrap().notice().unwrap().to_string();
         assert!(notice.starts_with("On gpu.lan: Installed Shelbi 0.9.0"), "{notice}");
 
@@ -2821,8 +2850,7 @@ mod tests {
         // The draft moved on while installing: the form says what it did.
         let mut page = gpu_draft();
         let job = needs_cli(&mut page);
-        page.layer_key(key(KeyCode::BackTab));
-        page.layer_key(key(KeyCode::BackTab));
+        tab_to_machine(&mut page, mform::Focus::Field(mform::Field::WorkDir));
         type_text(&mut page, "x"); // the directory changes
         answer(&mut page, &job, &service_for(installed_ready()));
         let (_, aside) = page.machine_layer().unwrap();
@@ -2834,7 +2862,7 @@ mod tests {
         let mut page = gpu_draft();
         let job = needs_cli(&mut page);
         page.project_changed();
-        let status = answer(&mut page, &job, &service_for(installed_ready())).expect("said on the status line");
+        let Checked::Say(status) = answer(&mut page, &job, &service_for(installed_ready())) else { panic!("said on the status line") };
         assert!(status.starts_with(&format!("{PROJECT}: On gpu.lan: Installed")), "{status}");
     }
 
@@ -2887,10 +2915,105 @@ mod tests {
         answer(&mut page, &job, &service_for(script));
         let shown = screen(&mut page, 36, 60);
         let read = prose(&shown);
-        for want in ["Shelbi CLI needed", "Install CLI", "Test again"] {
+        for want in ["Shelbi CLI needed", "Set Up", "Test again"] {
             assert!(read.contains(want), "{want:?}:\n{shown}");
         }
         // Every control is still reachable by click.
-        assert!(page.hits.iter().any(|(_, h)| *h == Hit::Machine(mform::Focus::InstallCli)));
+        assert!(page.hits.iter().any(|(_, h)| *h == Hit::Machine(mform::Focus::Setup)));
+    }
+
+    fn next(checked: Checked) -> CheckJob {
+        match checked {
+            Checked::Next(job) => *job,
+            other => panic!("Set Up goes on: {other:?}"),
+        }
+    }
+
+    /// The typed host's whole Set Up: one press checks, installs and checks
+    /// again, as one checklist.
+    #[test]
+    fn set_up_on_a_typed_host_runs_to_a_ready_machine() {
+        let mut page = gpu_draft();
+        let offered = prose(&screen(&mut page, 100, 50));
+        assert!(offered.contains("Set Up") && offered.contains("installs Shelbi in ~/.shelbi/bin"), "{offered}");
+        tab_to_machine(&mut page, mform::Focus::Setup);
+        let script = Arc::new(Script::new(vec![missing_cli().reply()]));
+        let (service, _) = readiness(&script, fake::Fetch::none());
+        let check = run_check(page.layer_key(key(KeyCode::Enter)));
+        assert_eq!(check.request.intent, ReadinessIntent::Test);
+        let running = prose(&screen(&mut page, 100, 50));
+        assert!(!running.contains("Stop check"), "one way to stop it: {running}");
+        let install = next(answer(&mut page, &check, &service));
+        assert_eq!(install.request.intent, ReadinessIntent::InstallCli);
+        let shown = prose(&screen(&mut page, 100, 50));
+        for want in ["Installing Shelbi…", "✓ SSH Connected", "✓ Platform Linux x86_64", "Installing on gpu.lan"] {
+            assert!(shown.contains(want), "{want:?}: {shown}");
+        }
+        let after = Remote {
+            path_bin: None,
+            home_bin: Some(("/home/me/.shelbi/bin/shelbi", "shelbi 0.9.0")),
+            ..Remote::default()
+        };
+        script.push(vec![missing_cli().reply(), Ok(out(0, &installed("0.9.0"), "")), after.reply()]);
+        assert_eq!(answer(&mut page, &install, &service), Checked::Done);
+        let done = prose(&screen(&mut page, 100, 50));
+        assert!(done.contains("Connection successful") && !done.contains("Set Up "), "{done}");
+    }
+
+    #[test]
+    fn cancel_stops_a_running_set_up_and_a_dropped_connection_can_be_tried_again() {
+        let mut page = gpu_draft();
+        tab_to_machine(&mut page, mform::Focus::Setup);
+        let script = Arc::new(Script::new(vec![missing_cli().reply()]));
+        let (service, _) = readiness(&script, fake::Fetch::none());
+        let check = run_check(page.layer_key(key(KeyCode::Enter)));
+        let install = next(answer(&mut page, &check, &service));
+        assert_eq!(page.layer_key(key(KeyCode::Enter)), Ask::Stay, "Enter on Cancel");
+        assert!(install.cancel.load(Ordering::Acquire), "the install is told to stop");
+        let shown = prose(&screen(&mut page, 100, 50));
+        assert!(shown.contains("Setup stopped") && shown.contains("Try Again"), "{shown}");
+        assert_eq!(answer(&mut page, &install, &service), Checked::Done);
+
+        // Try Again, and the connection drops half way.
+        script.push(vec![missing_cli().reply()]);
+        let check = run_check(page.layer_key(key(KeyCode::Enter)));
+        let install = next(answer(&mut page, &check, &service));
+        script.push(vec![missing_cli().reply(), Ok(out(255, "", "Connection to gpu.lan closed by remote host."))]);
+        answer(&mut page, &install, &service);
+        let shown = prose(&screen(&mut page, 100, 50));
+        for want in ["Shelbi didn’t install", "The connection dropped", "Try again, it’s safe to repeat.", "Copy Details"] {
+            assert!(shown.contains(want), "{want:?}: {shown}");
+        }
+        assert_eq!(run_check(page.layer_key(key(KeyCode::Enter))).request.intent, ReadinessIntent::InstallCli);
+    }
+
+    #[test]
+    fn restart_shelbi_is_off_until_the_machine_is_idle() {
+        let managed = |daemon| Remote {
+            path_bin: None,
+            home_bin: Some(("/home/me/.shelbi/bin/shelbi", "shelbi 0.9.0")),
+            daemon,
+            ..Remote::default()
+        };
+        let mut page = gpu_draft();
+        let script = Arc::new(Script::new(vec![managed(r#"{"daemon":"stale","running":["fix-login (delta)"]}"#).reply()]));
+        let (service, _) = readiness(&script, fake::Fetch::none());
+        let job = run_check(page.layer_key(key(KeyCode::Enter)));
+        answer(&mut page, &job, &service);
+        let shown = prose(&screen(&mut page, 100, 50));
+        for want in ["Restart Shelbi on gpu.lan to finish updating", "fix-login (delta)", "Restart Shelbi"] {
+            assert!(shown.contains(want), "{want:?}: {shown}");
+        }
+        tab_to_machine(&mut page, mform::Focus::Setup);
+        assert_eq!(page.layer_key(key(KeyCode::Enter)), Ask::Stay, "off");
+
+        let t = Instant::now();
+        assert_eq!(page.poll_machine(t), None);
+        let look = page.poll_machine(t + shelbi_app::launch::setup::IDLE_POLL).expect("a look");
+        assert!(!page.checking(), "it's quiet");
+        script.push(vec![managed(r#"{"daemon":"stale","running":[]}"#).reply()]);
+        answer(&mut page, &look, &service);
+        let restart = run_check(page.layer_key(key(KeyCode::Enter)));
+        assert!(restart.request.restart);
     }
 }

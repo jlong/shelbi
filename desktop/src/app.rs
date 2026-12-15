@@ -2786,7 +2786,9 @@ impl ShelbiWindow {
             }
             MachineEvent::Released(host) => self.host_released(host, window, cx),
             MachineEvent::Listed(host) => self.listing_refreshed(host, window, cx),
-            MachineEvent::CameBack(host) => {
+            // Its tab waiting on the host opens it (the registry is already
+            // connecting: this joins).
+            MachineEvent::CameBack(host) | MachineEvent::SetUp(host) => {
                 if self.pending.as_ref().is_some_and(|key| key.host() == Some(host.as_str())) {
                     self.retry_pending(window, cx);
                 }
@@ -3057,7 +3059,7 @@ impl ShelbiWindow {
         match click {
             MachineClick::Home => self.switch_home(window, cx),
             MachineClick::ChangeHost => {
-                let error = self.registry.read(cx).cause(&host).map(|c| c.to_string());
+                let error = self.registry.read(cx).cause(&host).cloned();
                 self.open_connect_with(Some((host, error)), window, cx);
             }
             MachineClick::TerminalView(session) => {
@@ -3065,6 +3067,11 @@ impl ShelbiWindow {
                 cx.defer(move |cx| crate::views::remote_session::open_terminal_view(session, connector, cx));
             }
             MachineClick::Install => cx.open_url(boot_view::INSTALL_URL),
+            MachineClick::Setup(press) => {
+                if let Some(text) = self.registry.update(cx, |r, _| r.press_setup(&host, press)) {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                }
+            }
             MachineClick::Action(action) => match action {
                 MachineAction::CloseTab => {
                     if let Some(key) = self.gone_tab().cloned() {
@@ -3073,6 +3080,9 @@ impl ShelbiWindow {
                 }
                 MachineAction::StartShelbi => self.start_far_daemon(host, window, cx),
                 MachineAction::SignIn => self.sign_in_to_far_host(host, window, cx),
+                MachineAction::InstallShelbi | MachineAction::UpdateShelbi => {
+                    self.registry.update(cx, |r, cx| r.begin_setup(&host, cx))
+                }
                 MachineAction::TryAgain | MachineAction::Reopen if pending => self.retry_pending(window, cx),
                 // An offline machine this tab was never connected to: the tab
                 // waits on the connect.
@@ -3264,6 +3274,7 @@ impl ShelbiWindow {
             listing: registry.not_native_listing(full),
             tailnet: registry.unreachable(full),
             now: registry.wall(),
+            setup: registry.setup(full),
             ..MachineFacts::default()
         };
         if let Some(key) = pending {
@@ -5651,7 +5662,7 @@ impl ShelbiWindow {
     /// under it with that host's error (a machine screen's Change Host…).
     fn open_connect_with(
         &mut self,
-        prefill: Option<(String, Option<String>)>,
+        prefill: Option<(String, Option<RemoteError>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5664,7 +5675,7 @@ impl ShelbiWindow {
         }
         let restore = window.focused(cx);
         let dialog = cx.new(|cx| match prefill {
-            Some((host, error)) => ConnectDialog::with_host(&host, error, window, cx),
+            Some((host, error)) => ConnectDialog::with_host(&host, error.as_ref(), window, cx),
             None => ConnectDialog::new(window, cx),
         });
         let sub = cx.subscribe_in(&dialog, window, |this, _, event: &ConnectEvent, window, cx| match event {

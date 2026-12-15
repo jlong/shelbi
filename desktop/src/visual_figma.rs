@@ -4908,8 +4908,13 @@ impl Run {
                     reason: "ssh: Could not resolve hostname devbox".into(),
                 },
             )
+            .with_failing_host("gpu-box", RemoteError::NoShelbi { host: "gpu-box".into() })
             .failing_connect(RemoteError::Failed("Shelbi on build-server isn't running.".into()));
         self.cx.update(|cx| {
+            cx.set_global(crate::platform::launch::HostInstall(Arc::new(
+                shelbi_app::launch::setup::FakeInstaller::default()
+                    .fails("The connection dropped. Try again, it’s safe to repeat."),
+            )));
             cx.set_global(LaunchServices {
                 remote: Arc::new(fake),
                 recents: RecentRemotes::none(),
@@ -4990,6 +4995,10 @@ impl Run {
             ("connect-host-error", "devbox", 372.0, Then::Find),
             ("connect-choose", "build-server", 456.0, Then::Find),
             ("connect-choose-error", "build-server", 486.0, Then::FindThenConnect),
+            // No frame draws these (`tn-setup-ui`): Install Shelbi offered,
+            // and its checklist after a failure.
+            ("state-connect-install-offered", "gpu-box", 372.0, Then::Find),
+            ("state-connect-install-failed", "gpu-box", 372.0, Then::FindThenConnect),
         ];
         for (screen, host, height, then) in states {
             let handle = self

@@ -22,6 +22,7 @@ use crate::theme::Theme;
 use crate::theme::style::{Type, Typography};
 use shelbi_app::launch::machines::{MachineError, MachineStatus};
 use shelbi_app::launch::remote::{RemoteError, RemoteSession, REOPEN_LABEL};
+use shelbi_app::launch::setup::{SetupFlow, SetupKind, SetupPress};
 use shelbi_app::launch::RemoteListing;
 use shelbi_state::tailnet::Unreachable;
 
@@ -480,8 +481,11 @@ pub enum MachineScreenKind {
     NeedsKey,
     /// SSH doesn't trust its host key.
     HostKey,
-    /// It has no Shelbi.
+    /// It has no Shelbi: Install Shelbi.
     NoShelbi,
+    /// Shelbi is being installed or updated there, or that stopped part way:
+    /// the checklist.
+    SettingUp,
     /// Its Shelbi doesn't open in the full window here.
     NotNative,
     /// Its Shelbi changed while open natively: Reopen.
@@ -508,6 +512,11 @@ pub enum MachineAction {
     SignIn,
     /// Start Shelbi's daemon there (only ever on this click), and connect.
     StartShelbi,
+    /// Install Shelbi there (only ever on this click), then connect.
+    InstallShelbi,
+    /// Update the copy Shelbi manages there (only ever on this click), then
+    /// connect.
+    UpdateShelbi,
     /// Decide again how the changed host opens.
     Reopen,
     /// Close the tab whose project left the machine.
@@ -521,6 +530,8 @@ impl MachineAction {
             MachineAction::TryNow => "Try Now",
             MachineAction::SignIn => shelbi_app::launch::remote::SIGN_IN_LABEL,
             MachineAction::StartShelbi => shelbi_app::launch::remote::START_DAEMON_LABEL,
+            MachineAction::InstallShelbi => shelbi_app::launch::setup::INSTALL_LABEL,
+            MachineAction::UpdateShelbi => shelbi_app::launch::setup::UPDATE_LABEL,
             MachineAction::Reopen => REOPEN_LABEL,
             MachineAction::CloseTab => CLOSE_TAB_LABEL,
         }
@@ -529,7 +540,13 @@ impl MachineAction {
     /// The button's label while its connect (or start) runs.
     pub fn busy_label(self) -> &'static str {
         match self {
-            MachineAction::TryAgain | MachineAction::TryNow | MachineAction::Reopen => "Trying…",
+            // Its own checklist shows what an install does; this waits on a
+            // connect.
+            MachineAction::TryAgain
+            | MachineAction::TryNow
+            | MachineAction::Reopen
+            | MachineAction::InstallShelbi
+            | MachineAction::UpdateShelbi => "Trying…",
             MachineAction::SignIn => "Signing In…",
             MachineAction::StartShelbi => shelbi_app::launch::connect::STARTING_LABEL,
             MachineAction::CloseTab => CLOSE_TAB_LABEL,
@@ -541,6 +558,7 @@ impl MachineAction {
             MachineAction::TryAgain | MachineAction::TryNow | MachineAction::Reopen => icons::ARROW_PATH,
             MachineAction::SignIn => icons::LOCK_CLOSED,
             MachineAction::StartShelbi => icons::BOLT,
+            MachineAction::InstallShelbi | MachineAction::UpdateShelbi => icons::ARROW_DOWN_CIRCLE,
             MachineAction::CloseTab => icons::X_MARK,
         }
     }
@@ -568,6 +586,8 @@ pub enum MachineClick {
     TerminalView(RemoteSession),
     /// The install instructions ([`INSTALL_URL`]).
     Install,
+    /// A button of the setup's checklist.
+    Setup(SetupPress),
 }
 
 /// What a window on a remote machine that isn't up shows in place of its
@@ -594,6 +614,8 @@ pub struct MachineScreen {
     pub install: bool,
     /// The host's projects, each with Open in Terminal View.
     pub projects: Vec<RemoteSession>,
+    /// The setup's checklist and buttons.
+    pub setup: Option<SetupFlow>,
 }
 
 /// Everything about a machine its screen reads (the registry's state and
@@ -629,6 +651,8 @@ pub struct MachineFacts<'a> {
     /// The selected tab's project, gone from the machine's listing: that
     /// says so whatever the machine's state.
     pub gone: Option<&'a str>,
+    /// Shelbi being installed or updated there.
+    pub setup: Option<SetupFlow>,
 }
 
 impl MachineScreen {
@@ -644,6 +668,7 @@ impl MachineScreen {
             change_host: false,
             install: false,
             projects: Vec::new(),
+            setup: None,
         }
     }
 
@@ -679,6 +704,17 @@ impl MachineScreen {
             return MachineScreen::new(K::ProjectGone, &host, format!("{project} was removed from {host}"))
                 .say(format!("Shelbi on {host} no longer has this project."))
                 .act(MachineAction::CloseTab);
+        }
+        if let Some(setup) = facts.setup.clone() {
+            let mut s = MachineScreen::new(K::SettingUp, &host, setup.title());
+            // Stopped part way: the other ways on are there too.
+            if !setup.running() {
+                s.change_host = true;
+                s.install = setup.failed() && matches!(setup.kind(), SetupKind::Install);
+                s.projects = facts.listing.map(|listing| listing_sessions(full, listing)).unwrap_or_default();
+            }
+            s.setup = Some(setup);
+            return s;
         }
         let mut screen = match facts.status {
             None | Some(MachineStatus::Recent) => match facts.line {
@@ -760,24 +796,32 @@ impl MachineScreen {
                     s
                 }
                 MachineError::NoShelbi => {
-                    let mut s = try_again(
-                        MachineScreen::new(K::NoShelbi, &host, format!("Shelbi isn’t installed on {host}"))
-                            .say(format!("{host} answered, but it has no Shelbi to connect to."))
-                            .say(format!("Install Shelbi on {host}, then try again.")),
-                    );
+                    let mut s = MachineScreen::new(K::NoShelbi, &host, format!("Shelbi isn’t installed on {host}"))
+                        .say(format!("{host} answered, but it has no Shelbi to connect to."))
+                        .say(SetupKind::Install.note(full))
+                        .act(MachineAction::InstallShelbi);
                     s.install = true;
                     s.change_host = true;
                     s
                 }
                 MachineError::NotNative { notice } => {
-                    let mut s = try_again(
-                        MachineScreen::new(K::NotNative, &host, format!("{host} opens in its terminal view"))
-                            .say(not_native_line(&host, notice, facts.listing))
-                            .say(format!(
-                                "Its projects open in the terminal view until both run the same version. Try \
-                                 again once {host} is updated."
-                            )),
-                    );
+                    let s = MachineScreen::new(K::NotNative, &host, format!("{host} opens in its terminal view"))
+                        .say(not_native_line(&host, notice, facts.listing));
+                    // Only the copy Shelbi manages there is Shelbi's to update.
+                    let update = facts
+                        .listing
+                        .and_then(RemoteListing::setup)
+                        .or_else(|| facts.cause.and_then(RemoteError::setup));
+                    let mut s = match update {
+                        Some(update) => s
+                            .say("Its projects open in the terminal view until both run the same version.")
+                            .say(update.note(full))
+                            .act(MachineAction::UpdateShelbi),
+                        None => try_again(s.say(format!(
+                            "Its projects open in the terminal view until both run the same version. Try \
+                             again once {host} is updated."
+                        ))),
+                    };
                     s.projects = facts
                         .listing
                         .map(|listing| listing_sessions(full, listing))
@@ -894,8 +938,12 @@ pub fn render_machine_screen(
         .text_color(theme.text_loud)
         .child(screen.title.clone());
     let mut column = div().flex().flex_col().gap_4().w(px(COLUMN_WIDTH)).max_w_full();
+    let going = screen.setup.as_ref().is_some_and(|s| !s.failed());
     column = if screen.in_progress() {
         column.items_center().child(heading)
+    } else if going {
+        // The checklist's marks say how it stands.
+        column.child(heading)
     } else {
         column.child(
             div()
@@ -907,6 +955,9 @@ pub fn render_machine_screen(
                 .child(heading),
         )
     };
+    if let Some(setup) = &screen.setup {
+        column = column.child(super::host_setup::checklist(setup, theme));
+    }
     let body_color = if screen.in_progress() { theme.muted } else { theme.foreground };
     for paragraph in &screen.body {
         column = column.child(div().text_color(body_color).child(paragraph.clone()));
@@ -972,6 +1023,14 @@ pub fn render_machine_screen(
         );
     }
     let mut buttons = div().flex().flex_row().flex_wrap().gap_2();
+    if let Some(setup) = &screen.setup {
+        let on_click = on_click.clone();
+        let press = super::host_setup::buttons(setup, theme, move |press, window, cx| {
+            on_click(MachineClick::Setup(press), window, cx)
+        });
+        // The main button first, as this screen's others.
+        buttons = buttons.children(press.into_iter().rev());
+    }
     if let Some(action) = screen.action {
         buttons = buttons.child(if screen.busy {
             style::pending_button(
@@ -1447,7 +1506,7 @@ mod tests {
                 (K::SignIn, A::SignIn, false),
                 (K::NeedsKey, A::TryAgain, true),
                 (K::HostKey, A::TryAgain, true),
-                (K::NoShelbi, A::TryAgain, true),
+                (K::NoShelbi, A::InstallShelbi, true),
                 (K::NotNative, A::TryAgain, false),
                 (K::Changed, A::Reopen, false),
                 (K::Stopped, A::StartShelbi, false),
@@ -1625,6 +1684,7 @@ mod tests {
                     open: true,
                 }],
                 native: Some(shelbi_app::launch::NativeCapability::current()),
+                binary: None,
             };
             let status = MachineStatus::Error(MachineError::NotNative { notice: "fallback".into() });
             let s = MachineScreen::of(&MachineFacts {

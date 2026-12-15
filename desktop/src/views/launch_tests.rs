@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use chrono::{TimeZone, Utc};
 use gpui::{TestAppContext, VisualTestContext};
 use shelbi_app::launch::connect::Stage;
+use shelbi_app::launch::setup::{DaemonRefresh, FakeInstaller};
 use shelbi_app::launch::{FakeDaemon, FakeRemote, LocalProject, RemoteError};
 
 use super::*;
@@ -104,7 +105,7 @@ pub(crate) fn recorders() -> (Rc<FarFn>, Rc<MachineFn>, Rc<RefCell<Vec<MachinePi
 /// A launch window over `model` (the recent sessions come from `recents`,
 /// as the real load reads them), the dialog and reconnects run against
 /// `remote`.
-fn rig(cx: &mut TestAppContext, projects: Vec<LocalProject>, remote: FakeRemote, recents: RecentRemotes, daemon: FakeDaemon) -> Rig {
+fn rig(cx: &mut TestAppContext, projects: Vec<LocalProject>, remote: impl Into<Arc<FakeRemote>>, recents: RecentRemotes, daemon: FakeDaemon) -> Rig {
     super::super::about::tests::init(cx);
     let daemon = Arc::new(daemon);
     let opened = Rc::new(RefCell::new(Vec::new()));
@@ -483,6 +484,80 @@ fn ssh_errors_show_under_the_host_field(cx: &mut TestAppContext) {
     );
     r.type_host("down2");
     assert!(!r.drawn("connect-error"), "editing the host clears the error");
+}
+
+fn install_with(cx: &mut TestAppContext, installer: FakeInstaller) -> Arc<FakeInstaller> {
+    let installer = Arc::new(installer);
+    let set = installer.clone();
+    cx.update(|cx| cx.set_global(crate::platform::launch::HostInstall(set)));
+    installer
+}
+
+#[gpui::test]
+fn a_typed_host_without_shelbi_installs_it_on_the_click_and_lists_its_sessions(cx: &mut TestAppContext) {
+    let _home = Home::new("dialog-install", &[]);
+    let remote = FakeRemote::new().with_failing_host("devbox", RemoteError::NoShelbi { host: "devbox".into() });
+    let remote = Arc::new(remote);
+    let dropped = "The connection dropped. Try again, it’s safe to repeat.";
+    let far = remote.clone();
+    let tries = std::sync::atomic::AtomicUsize::new(0);
+    let installer = install_with(
+        cx,
+        FakeInstaller::default().fails(dropped).installs(DaemonRefresh::Current).on_call(move |_| {
+            if tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                far.add_host("devbox", "jlong", &[("shelbi", "~/Workspaces/shelbi")]);
+            }
+        }),
+    );
+    let mut r = rig(cx, Vec::new(), remote, RecentRemotes::none(), FakeDaemon::new());
+    r.click("launch-connect-remote");
+    r.type_host("devbox");
+    r.click("connect-find");
+    let label = |r: &mut Rig| r.dialog().read_with(&r.cx, |d, _| d.flow().primary_label());
+    assert_eq!(label(&mut r), "Install Shelbi");
+    assert!(installer.calls().is_empty(), "nothing installs without the click");
+
+    r.click("connect-find");
+    assert_eq!(installer.calls(), ["install devbox"]);
+    assert_eq!(r.step(), Stage::Setup, "a failure keeps the checklist");
+    assert!(r.drawn("host-setup-message"));
+    let flow = r.dialog().read_with(&r.cx, |d, _| d.setup_flow()).unwrap();
+    assert_eq!(flow.message().as_deref(), Some(dropped));
+
+    r.click("host-setup-retry");
+    assert_eq!(installer.calls().len(), 2);
+    assert_eq!(r.step(), Stage::Choose, "installed, so it was searched again");
+    assert!(r.drawn("connect-session-0"));
+}
+
+#[gpui::test]
+fn esc_cancels_an_install_then_goes_back_to_the_host(cx: &mut TestAppContext) {
+    let _home = Home::new("dialog-install-esc", &[]);
+    let remote = FakeRemote::new().with_failing_host("devbox", RemoteError::NoShelbi { host: "devbox".into() });
+    let remote = Arc::new(remote);
+    install_with(cx, FakeInstaller::default().installs(DaemonRefresh::Current));
+    let mut r = rig(cx, Vec::new(), remote.clone(), RecentRemotes::none(), FakeDaemon::new());
+    r.click("launch-connect-remote");
+    r.type_host("devbox");
+    r.click("connect-find");
+    let searched = remote.searched().len();
+    let dialog = r.dialog();
+    // Pressed and cancelled before the install's work runs.
+    r.cx.update(|window, cx| {
+        dialog.update(cx, |d, cx| {
+            d.press_primary(window, cx);
+            assert!(d.setup_flow().unwrap().running());
+            d.escape(window, cx);
+        })
+    });
+    r.cx.run_until_parked();
+    let flow = dialog.read_with(&r.cx, |d, _| d.setup_flow()).unwrap();
+    assert!(flow.message().unwrap().starts_with("Stopped."), "{flow:?}");
+    assert_eq!(remote.searched().len(), searched, "its late answer searches nothing");
+    r.keys("escape");
+    assert_eq!(r.step(), Stage::Host);
+    r.keys("escape");
+    assert!(r.read(|v| v.dialog().is_none()));
 }
 
 #[gpui::test]

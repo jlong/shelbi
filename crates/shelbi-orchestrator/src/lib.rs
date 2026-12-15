@@ -32,6 +32,7 @@ mod danger_glob;
 mod git;
 pub mod githook;
 pub mod handoff;
+pub mod host_setup;
 pub mod lifecycle;
 pub mod load;
 pub mod machine;

@@ -39,9 +39,15 @@
 //! A host whose Shelbi isn't running says so under the list, and the
 //! primary button becomes Start Shelbi: it starts the host's daemon (only
 //! then), and connects once it's up.
+//!
+//! A host with no Shelbi, or an older copy Shelbi manages there, makes the
+//! primary button Install Shelbi or Update Shelbi. The panel then shows the
+//! setup's checklist and its buttons, and searches the host again once it's
+//! done. Esc stops a setup that's running, then goes back to the host.
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
+use std::time::Instant;
 
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
@@ -53,7 +59,9 @@ use ratatui::{
 };
 use shelbi_app::launch::connect::{ConnectFlow, Stage};
 use shelbi_app::launch::remote::{self, RemoteError};
+use shelbi_app::launch::setup::{self, HostInstaller, HostSetup, SetupPress};
 use shelbi_app::launch::{connect_remote, LaunchError, RecentRemotes, RemoteConnector, RemoteSession};
+use shelbi_app::settings::machine_check::StageState;
 use shelbi_app::text_area::TextArea;
 use shelbi_state::keymap::{Key, KeyChord, Mods};
 
@@ -78,6 +86,8 @@ pub enum Focus {
     Session(usize),
     Cancel,
     Primary,
+    /// One of the checklist's buttons.
+    Setup(SetupPress),
 }
 
 /// What a click lands on.
@@ -114,6 +124,9 @@ pub struct ConnectDialog {
     job: Option<Job>,
     remote: Arc<dyn RemoteConnector>,
     recents: RecentRemotes,
+    installer: Arc<dyn HostInstaller>,
+    /// The setup the checklist shows, and its revision as last drawn.
+    setup: Option<(HostSetup, u64)>,
     emoji: bool,
 }
 
@@ -129,8 +142,32 @@ impl ConnectDialog {
             job: None,
             remote,
             recents,
+            installer: super::host_installer(),
+            setup: None,
             emoji,
         }
+    }
+
+    /// The dialog for a connect to `host` that failed with `error`, its fix
+    /// offered (a recent session whose host has no Shelbi any more).
+    pub fn for_failure(mut self, host: &str, error: &RemoteError) -> Self {
+        self.flow = ConnectFlow::with_failure(host, error);
+        self.host.insert_str(host);
+        if self.flow.offers_setup().is_some() {
+            self.focus = Focus::Primary;
+        }
+        self
+    }
+
+    #[cfg(test)]
+    pub fn set_installer(&mut self, installer: Arc<dyn HostInstaller>) {
+        self.installer = installer;
+    }
+
+    /// The running setup, for a test to look at.
+    #[cfg(test)]
+    pub fn setup(&self) -> Option<&HostSetup> {
+        self.setup.as_ref().map(|(s, _)| s)
     }
 
     pub fn flow(&self) -> &ConnectFlow {
@@ -151,6 +188,12 @@ impl ConnectDialog {
                 out.extend([Focus::Cancel, Focus::Primary]);
                 out
             }
+            Stage::Setup => {
+                let flow = self.setup.as_ref().map(|(s, _)| s.flow());
+                let back = flow.as_ref().is_none_or(|f| !f.running()).then_some(Focus::ChangeHost);
+                let buttons = flow.map(|f| f.buttons()).unwrap_or_default();
+                back.into_iter().chain(buttons.iter().map(|b| Focus::Setup(b.press))).collect()
+            }
         }
     }
 
@@ -164,6 +207,9 @@ impl ConnectDialog {
     fn step_focus(&mut self, forward: bool) {
         let order = self.order();
         let n = order.len();
+        if n == 0 {
+            return;
+        }
         let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         self.set_focus(order[if forward { (at + 1) % n } else { (at + n - 1) % n }]);
     }
@@ -180,7 +226,14 @@ impl ConnectDialog {
         let bare = chord.mods.is_empty();
         let in_field = self.focus == Focus::Host && self.flow.busy().is_none();
         match chord.code {
-            Key::Esc if bare => ConnectStep::Close,
+            Key::Esc if bare => match &self.setup {
+                Some((setup, _)) if setup.flow().running() => {
+                    setup.cancel();
+                    ConnectStep::Stay
+                }
+                Some(_) => self.press(Focus::ChangeHost),
+                None => ConnectStep::Close,
+            },
             Key::Tab if bare => {
                 self.step_focus(true);
                 ConnectStep::Stay
@@ -226,6 +279,18 @@ impl ConnectDialog {
     fn press(&mut self, focus: Focus) -> ConnectStep {
         match focus {
             Focus::Cancel => return ConnectStep::Close,
+            Focus::Setup(press) => {
+                if let Some(text) = self.setup.as_ref().and_then(|(s, _)| s.press(press)) {
+                    crate::shell::copy_to_clipboard(&text);
+                }
+            }
+            Focus::ChangeHost if self.flow.stage() == Stage::Setup => {
+                // Dropped whatever it's doing: nothing runs once this shows.
+                self.setup = None;
+                self.flow.leave_setup();
+                self.focus = Focus::Host;
+            }
+            Focus::Primary if self.flow.offers_setup().is_some() => self.set_up(),
             Focus::ChangeHost => {
                 self.flow.change_host();
                 if self.flow.stage() == Stage::Host {
@@ -242,9 +307,48 @@ impl ConnectDialog {
     }
 
     fn find(&mut self) {
-        let Some(host) = self.flow.find() else {
+        if let Some(host) = self.flow.find() {
+            self.spawn_find(host);
+        }
+    }
+
+    /// Install Shelbi or Update Shelbi was pressed: the only way one starts.
+    fn set_up(&mut self) {
+        let Some((host, kind)) = self.flow.begin_setup() else {
             return;
         };
+        // The run loop polls: nothing to wake.
+        let changed: setup::Changed = Arc::new(|| {});
+        let run = HostSetup::start(self.installer.clone(), &host, kind, setup::spawn_thread(), changed);
+        self.setup = Some((run, 0));
+        self.focus = Focus::Setup(SetupPress::Cancel);
+    }
+
+    /// What the setup did since the last poll. Once it's done, the host is
+    /// searched again.
+    fn poll_setup(&mut self) -> Option<ConnectStep> {
+        let (setup, drawn) = self.setup.as_mut()?;
+        setup.tick(Instant::now());
+        let revision = setup.revision();
+        if revision == *drawn {
+            return None;
+        }
+        *drawn = revision;
+        let flow = setup.flow();
+        if *flow.phase() == setup::Phase::Done {
+            self.setup = None;
+            self.focus = Focus::Host;
+            if let Some(host) = self.flow.setup_done(flow.host()) {
+                self.spawn_find(host);
+            }
+        } else if !self.order().contains(&self.focus) {
+            // The buttons changed: the main one takes the keyboard.
+            self.focus = self.order().last().copied().unwrap_or(Focus::ChangeHost);
+        }
+        Some(ConnectStep::Stay)
+    }
+
+    fn spawn_find(&mut self, host: String) {
         let (tx, rx) = std::sync::mpsc::channel();
         let remote = self.remote.clone();
         let searched = host.clone();
@@ -300,6 +404,9 @@ impl ConnectDialog {
     /// A finished call's answer: `Some` when one came back (redraw), with
     /// [`ConnectStep::Connected`] when the connection was made.
     pub fn poll(&mut self) -> Option<ConnectStep> {
+        if self.setup.is_some() {
+            return self.poll_setup();
+        }
         let gone = || "stopped unexpectedly".to_string();
         match self.job.as_ref()? {
             Job::Find(host, rx) => {
@@ -313,6 +420,8 @@ impl ConnectDialog {
                 self.flow.found(&host, result);
                 if self.flow.stage() == Stage::Choose {
                     self.set_focus(Focus::Session(0));
+                } else if self.flow.offers_setup().is_some() {
+                    self.focus = Focus::Primary;
                 }
                 Some(ConnectStep::Stay)
             }
@@ -404,6 +513,13 @@ impl ConnectDialog {
         match self.flow.stage() {
             Stage::Host => self.host_step(&mut out),
             Stage::Choose => self.choose_step(&mut out),
+            Stage::Setup => {
+                self.setup_step(&mut out);
+                return out;
+            }
+        }
+        if let Some(kind) = self.flow.offers_setup() {
+            out.text(&kind.note(self.flow.host()), Style::default().fg(palette().muted));
         }
         out.footer();
         out.blank();
@@ -418,6 +534,56 @@ impl ConnectDialog {
             .enabled(!busy);
         out.buttons(&[(cancel, Hit::Control(Focus::Cancel)), (primary, Hit::Control(Focus::Primary))], Align::Right);
         out
+    }
+
+    /// The checklist, what it ended with, and its buttons.
+    fn setup_step(&self, out: &mut FormLines<Hit>) {
+        let Some((setup, _)) = &self.setup else {
+            return;
+        };
+        let p = palette();
+        let flow = setup.flow();
+        out.lines.push(Line::from(Span::styled(
+            flow.title(),
+            Style::default().fg(p.foreground).add_modifier(Modifier::BOLD),
+        )));
+        out.blank();
+        for row in flow.rows() {
+            let color = match row.state {
+                StageState::Passed => p.green,
+                StageState::Running | StageState::Attention => p.yellow,
+                StageState::Failed => p.red,
+                StageState::Waiting | StageState::Skipped => p.muted,
+            };
+            let text = if row.state == StageState::Waiting { p.muted } else { p.foreground };
+            out.lines.push(Line::from(vec![
+                Span::styled(format!("{} ", setup::mark(row.state)), Style::default().fg(color)),
+                Span::styled(panel::truncate_right(&row.text, out.width.saturating_sub(2)), Style::default().fg(text)),
+            ]));
+        }
+        if let Some(message) = flow.message() {
+            out.blank();
+            out.text(&message, Style::default().fg(if flow.failed() { p.red } else { p.muted }));
+        }
+        out.footer();
+        out.blank();
+        let lit = |focus: Focus| (self.focus == focus, self.hover == Some(Hit::Control(focus)));
+        let mut buttons = Vec::new();
+        if !flow.running() {
+            let (focused, hovered) = lit(Focus::ChangeHost);
+            let back = Button::secondary(remote::CHANGE_HOST_LABEL).focused(focused).hovered(hovered);
+            buttons.push((back, Hit::Control(Focus::ChangeHost)));
+        }
+        for b in flow.buttons() {
+            let focus = Focus::Setup(b.press);
+            let button = match b.press {
+                SetupPress::Cancel | SetupPress::CopyDetails => Button::secondary(b.label),
+                SetupPress::TryAgain | SetupPress::Restart => Button::primary(b.label),
+            };
+            let (focused, hovered) = lit(focus);
+            buttons.push((button.focused(focused).hovered(hovered).enabled(b.enabled), Hit::Control(focus)));
+        }
+        out.buttons(&buttons, Align::Right);
     }
 
     fn host_step(&self, out: &mut FormLines<Hit>) {

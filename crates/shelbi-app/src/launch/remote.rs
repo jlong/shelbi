@@ -114,6 +114,9 @@ pub enum RemoteError {
         host: String,
         local: String,
         remote: String,
+        /// Whether Update Shelbi fixes it: the host's is an older copy that
+        /// Shelbi manages there ([`super::setup::update_for`]).
+        update: bool,
     },
     /// Shelbi is installed on the host but its daemon isn't running. A
     /// client offers [`START_DAEMON_LABEL`] rather than starting it unasked.
@@ -128,6 +131,21 @@ pub enum RemoteError {
     /// Anything else, already worded for the dialog.
     #[error("{0}")]
     Failed(String),
+}
+
+impl RemoteError {
+    /// What a client offers to do about it on the host: Install Shelbi, or
+    /// Update Shelbi. `None` when neither would help.
+    pub fn setup(&self) -> Option<super::setup::SetupKind> {
+        use super::setup::SetupKind;
+        match self {
+            RemoteError::NoShelbi { .. } => Some(SetupKind::Install),
+            RemoteError::VersionMismatch { remote, update: true, .. } => {
+                Some(SetupKind::Update { from: remote.clone() })
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The button a native remote window offers once its host no longer opens
@@ -198,6 +216,8 @@ pub struct FakeRemote {
     versions: std::sync::Mutex<std::collections::HashMap<String, (String, Option<super::NativeCapability>)>>,
     /// `(host, project)` pairs whose listing marks the project open.
     open: std::sync::Mutex<std::collections::HashSet<(String, String)>>,
+    /// Hosts whose `shelbi` is the copy Shelbi manages there.
+    managed: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -306,6 +326,12 @@ impl FakeRemote {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(host.to_string(), (version.to_string(), native));
+    }
+
+    /// `host` runs the `shelbi` that Shelbi manages there, so an older one can
+    /// be updated ([`super::RemoteListing::setup`]). Unset, it's someone's own.
+    pub fn set_managed(&self, host: &str) {
+        self.managed.lock().unwrap_or_else(|p| p.into_inner()).insert(host.to_string());
     }
 
     /// `host`'s listing marks `project` open (`true`) or closed, as its
@@ -423,6 +449,12 @@ impl RemoteConnector for FakeRemote {
                 })
                 .collect(),
             native,
+            binary: self
+                .managed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&host)
+                .then(|| "/home/me/.shelbi/bin/shelbi".to_string()),
         })
     }
 }
@@ -563,7 +595,7 @@ mod tests {
                 "devbox's host key isn't trusted. Run `ssh devbox` in a terminal once to check and accept it.",
             ),
             (
-                RemoteError::VersionMismatch { host: "devbox".into(), local: "0.42.0".into(), remote: "0.39.1".into() },
+                RemoteError::VersionMismatch { host: "devbox".into(), local: "0.42.0".into(), remote: "0.39.1".into(), update: false },
                 "Shelbi on devbox is 0.39.1, and this machine has 0.42.0. Update them to the same version.",
             ),
             (RemoteError::DaemonStopped { host: "devbox".into() }, "Shelbi isn't running on devbox."),

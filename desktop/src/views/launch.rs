@@ -62,6 +62,7 @@ use shelbi_app::launch::machine_rows::{
     MACHINES_HEADING,
 };
 use shelbi_app::launch::machines::{Dot, MachineId, MachineStatus};
+use shelbi_app::launch::remote::RemoteError;
 use shelbi_app::launch::shell::{self, OPEN_SHELL_LABEL};
 use shelbi_app::launch::{
     self, LaunchAction, LaunchModel, LaunchState, RecentRemotes, RemoteSession, ADD_PROJECT_LABEL,
@@ -670,10 +671,18 @@ impl LaunchView {
 
     /// Open the Connect to Remote Session dialog over the window (once).
     pub fn open_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_connect_with(None, window, cx);
+    }
+
+    /// [`Self::open_connect`], on a host that failed and why.
+    fn open_connect_with(&mut self, failed: Option<(String, RemoteError)>, window: &mut Window, cx: &mut Context<Self>) {
         if self.dialog.is_some() {
             return;
         }
-        let dialog = cx.new(|cx| ConnectDialog::new(window, cx));
+        let dialog = cx.new(|cx| match failed {
+            Some((host, error)) => ConnectDialog::with_host(&host, Some(&error), window, cx),
+            None => ConnectDialog::new(window, cx),
+        });
         let sub = cx.subscribe_in(&dialog, window, |this, _, event: &ConnectEvent, window, cx| match event {
             ConnectEvent::Closed(session) => {
                 this.dialog = None;
@@ -702,7 +711,7 @@ impl LaunchView {
                 cx.defer(move |cx| add(cx));
             }
             LaunchAction::ConnectToRemote => self.open_connect(window, cx),
-            LaunchAction::Reconnect(session) => self.reconnect(session, cx),
+            LaunchAction::Reconnect(session) => self.reconnect(session, window, cx),
             LaunchAction::OpenShell => {
                 if self.offers_shell(cx) {
                     cx.emit(OpenShell);
@@ -821,19 +830,25 @@ impl LaunchView {
     }
 
     /// Reconnect to a recent remote session (off the UI thread).
-    fn reconnect(&mut self, session: RemoteSession, cx: &mut Context<Self>) {
+    fn reconnect(&mut self, session: RemoteSession, window: &mut Window, cx: &mut Context<Self>) {
         self.busy = None;
         self.error = None;
         let LaunchServices { remote, recents } = self.services.clone();
+        let host = session.host.clone();
         let work = cx
             .background_executor()
             .spawn(async move { launch::connect_remote(session, remote.as_ref(), &recents) });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let outcome = work.await;
-            let _ = this.update(cx, |this, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 this.busy = None;
                 match outcome {
                     Ok(session) => this.connected(session, cx),
+                    // It needs Shelbi installed or updated: the dialog says so
+                    // and offers it.
+                    Err(launch::LaunchError::Remote(e)) if e.setup().is_some() => {
+                        this.open_connect_with(Some((host, e)), window, cx)
+                    }
                     Err(e) => this.error = Some(e.to_string()),
                 }
                 cx.notify();

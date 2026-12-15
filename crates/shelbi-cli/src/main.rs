@@ -419,6 +419,16 @@ enum Cmd {
     #[command(hide = true)]
     #[command(name = "__ensure-daemon")]
     EnsureDaemon,
+    /// (internal) After Update Shelbi replaced this machine's binary: restart
+    /// its daemon if it still runs the old one and nothing is in progress here.
+    /// Prints what it did as JSON. Not for direct use.
+    #[command(hide = true)]
+    #[command(name = "__finish-update")]
+    FinishUpdate {
+        /// Only say what it would do.
+        #[arg(long)]
+        check: bool,
+    },
     /// (internal) Print the control-socket protocol this binary speaks, one
     /// number on stdout. The desktop app asks the CLI it found, when a
     /// daemon's hello reports another protocol, to tell a stale daemon from an
@@ -659,6 +669,7 @@ fn main() -> Result<()> {
         Some(Cmd::EnsureDaemon) => {
             shelbi_state::ensure_daemon_running().map_err(|e| anyhow::anyhow!(e.to_string()))
         }
+        Some(Cmd::FinishUpdate { check }) => commands::daemon::finish_update(check),
         Some(Cmd::ControlProtocol) => {
             println!("{}", shelbi_proto::control::CONTROL_PROTOCOL_VERSION);
             Ok(())

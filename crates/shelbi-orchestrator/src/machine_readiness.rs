@@ -31,8 +31,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
+use shelbi_app::launch::setup::DaemonRefresh;
 use shelbi_app::settings::machine_check::{
-    CheckOutcome, Reach, ReadinessIntent, ReadinessRequest, ReadinessService, Record, RecordFn, Report, Stage,
+    CheckOutcome, PendingRestart, Reach, ReadinessIntent, ReadinessRequest, ReadinessService, Record, RecordFn, Report, Stage,
     StageKind, StageState, VerifiedCli,
 };
 use shelbi_core::{shell_escape, Host};
@@ -108,6 +109,9 @@ pub struct RemoteReport {
     /// The agent CLIs on the login shell's PATH (`claude`, `codex`, ...).
     /// `None` when the login shell didn't say.
     pub agents: Option<Vec<String>>,
+    /// Set while the daemon of the managed copy in use still runs an older
+    /// version of it: what's in progress on the machine.
+    pub restart: Option<PendingRestart>,
 }
 
 /// The `shelbi` the machine would run.
@@ -443,7 +447,7 @@ impl CliStatus {
         let hub = m::hub_version();
         match self {
             CliStatus::Compatible { .. } => String::new(),
-            CliStatus::Missing => "The Shelbi CLI isn’t installed. Install CLI puts a compatible build in \
+            CliStatus::Missing => "The Shelbi CLI isn’t installed. Shelbi can put a compatible build in \
                  ~/.shelbi/bin."
                 .to_string(),
             CliStatus::Incompatible { managed: true, version: Some(v), compat: Some(Compat::TooNew), .. } => {
@@ -457,10 +461,10 @@ impl CliStatus {
                     (None, _) => format!("{path} didn’t report a Shelbi version"),
                 };
                 if *managed {
-                    format!("{what}. Install CLI replaces it with a compatible build.")
+                    format!("{what}. Shelbi can replace it with a compatible build.")
                 } else {
                     format!(
-                        "{what}. Install CLI adds a compatible build in ~/.shelbi/bin and leaves that one as it is."
+                        "{what}. Shelbi can add a compatible build in ~/.shelbi/bin and leave that one as it is."
                     )
                 }
             }
@@ -511,6 +515,7 @@ const M_SHELL: (&str, &str) = ("\u{1}SNB\u{1}", "\u{1}SNE\u{1}");
 const M_AGENTS: (&str, &str) = ("\u{1}AGB\u{1}", "\u{1}AGE\u{1}");
 const M_DIR: (&str, &str) = ("\u{1}DSB\u{1}", "\u{1}DSE\u{1}");
 const M_DIRINFO: (&str, &str) = ("\u{1}DIB\u{1}", "\u{1}DIE\u{1}");
+const M_DAEMON: (&str, &str) = ("\u{1}DMB\u{1}", "\u{1}DME\u{1}");
 
 /// macOS's stand-in for Git until the Command Line Tools are installed.
 const GIT_STUB: &str = "/usr/bin/git";
@@ -523,7 +528,9 @@ fn agent_clis() -> impl Iterator<Item = &'static str> {
 /// The check script: [`machine::probe_script`]'s platform and `shelbi`
 /// lookup, then Git (on a plain `sh`'s PATH, as Shelbi's worktree commands
 /// run it, else the login shell's), what the help text depends on (distro,
-/// shell, agent CLIs) and the directory, which is only read: `test`, `cd`,
+/// shell, agent CLIs), whether the daemon of the copy Shelbi manages there
+/// waits for a restart (asked of that copy, which only looks; one too old to
+/// know says nothing) and the directory, which is only read: `test`, `cd`,
 /// `git rev-parse`. On a Mac without the Command Line Tools `/usr/bin/git` is
 /// never run: the stub would open a dialog there. `work_dir` is shell-quoted.
 /// Pure text.
@@ -536,6 +543,8 @@ pub fn readiness_script(work_dir: &str) -> String {
     let (dnb, dne) = M_DISTRO;
     let (snb, sne) = M_SHELL;
     let (agb, age) = M_AGENTS;
+    let (dmb, dme) = M_DAEMON;
+    let look = crate::host_setup::finish_script(true);
     let dir = shell_escape(work_dir);
     // Run by the login shell, which may be fish: one plain line.
     let agents = agent_clis()
@@ -557,6 +566,9 @@ fi
 printf '{dnb}%s{dne}\n' "$(sed -n 's/^ID=//p;s/^ID_LIKE=//p' /etc/os-release 2>/dev/null | tr -d "\"'" | tr '\n' ' ')"
 printf '{snb}%s{sne}\n' "${{SH##*/}}"
 printf '{agb}%s{age}\n' "$("$SH" -l -i -c '{agents}; echo shelbi-asked' 2>/dev/null </dev/null)"
+if [ -x "$HOME/.shelbi/bin/shelbi" ]; then
+  printf '{dmb}%s{dme}\n' "$({look} 2>/dev/null </dev/null)"
+fi
 D={dir}
 I=
 if [ ! -e "$D" ]; then S=missing
@@ -605,6 +617,12 @@ pub fn parse_readiness_output(stdout: &str, hub: &Version) -> RemoteReport {
     let agents = field(M_AGENTS).filter(|a| a.contains("shelbi-asked")).map(|a| {
         a.lines().filter_map(|l| l.trim().strip_prefix("shelbi-has:")).map(str::to_string).collect()
     });
+    // Only for the copy in use: another one's daemon isn't this one's to restart.
+    let managed = matches!(&cli, CliStatus::Compatible { source, .. } if *source == machine_state::SOURCE_SHELBI_BIN);
+    let restart = match field(M_DAEMON).filter(|_| managed).and_then(|d| serde_json::from_str(d).ok()) {
+        Some(DaemonRefresh::Stale { running }) => Some(PendingRestart { running, error: None }),
+        _ => None,
+    };
     let info = field(M_DIRINFO).unwrap_or("").to_string();
     let dir = match field(M_DIR).unwrap_or("") {
         "ok" => DirStatus::Usable,
@@ -628,6 +646,7 @@ pub fn parse_readiness_output(stdout: &str, hub: &Version) -> RemoteReport {
         distro: field(M_DISTRO).unwrap_or("").to_string(),
         shell: field(M_SHELL).unwrap_or("").to_string(),
         agents,
+        restart,
     }
 }
 
@@ -657,32 +676,43 @@ pub fn check(exec: &dyn RemoteExec, hub: &Version, target: &ReadinessTarget) -> 
     }
 }
 
-/// What Install CLI did.
+/// What an install did.
 #[derive(Debug, Clone)]
 pub struct Installed {
     /// [`machine::setup`]'s answer: already compatible, or installed (and how).
     pub action: SetupAction,
+    /// What became of the machine's daemon, when it was asked to restart.
+    pub daemon: Option<Result<DaemonRefresh, String>>,
     /// The check run again afterwards.
     pub readiness: Readiness,
 }
 
-/// Install CLI: run the shared, idempotent [`machine::setup`] against the
+/// Install or update Shelbi: run the shared, idempotent [`machine::setup`] against the
 /// target's host (it reuses a compatible install, installs the matching release
 /// to `~/.shelbi/bin/shelbi` or updates the older copy there, never touches a
 /// `shelbi` on the PATH, and copies from the hub when the remote can't
 /// download), then check readiness again so the answer reflects what's really there.
+///
+/// An update (or `restart`: Restart Shelbi was pressed) also has the machine
+/// restart the daemon still running the old version, which it does only while
+/// nothing is in progress there, from any project or hub.
 pub fn install_cli(
     exec: &dyn RemoteExec,
     fetch: &dyn HubFetch,
     hub: &Version,
     target: &ReadinessTarget,
+    restart: bool,
 ) -> Result<Installed, SetupError> {
     if let Err(e) = validate_target(target) {
         return Err(SetupError::InstallFailed(e.message));
     }
     let action = m::setup(exec, fetch, hub)?;
+    let updated = matches!(&action, SetupAction::Installed { updated_from: Some(_), .. });
+    let daemon = (updated || restart)
+        .then(|| crate::host_setup::finish_update(target.host.trim(), &|script| exec.run_script(script), false));
     Ok(Installed {
         action,
+        daemon,
         readiness: check(exec, hub, target),
     })
 }
@@ -703,7 +733,7 @@ pub fn check_host(target: &ReadinessTarget, cancel: Arc<AtomicBool>) -> Readines
 pub fn install_cli_on_host(target: &ReadinessTarget) -> Result<Installed, SetupError> {
     let host = target.host.trim().to_string();
     let exec = m::SshExec::new(Host::Ssh { host: host.clone() }, host);
-    install_cli(&exec, &m::CurlHubFetch, &m::hub_version(), target)
+    install_cli(&exec, &m::CurlHubFetch, &m::hub_version(), target, false)
 }
 
 /// Record a verified machine's binary under `machine` (its name in the
@@ -723,7 +753,7 @@ pub fn save_verified_record(machine: &str, host: &str, readiness: &Readiness) ->
 
 /// What a check found, as the machine forms show it: how far SSH got, one
 /// stage per thing checked with a concise result, the actionable messages,
-/// whether Install CLI can help, and the verified binary. A connection
+/// whether an install can help, and the verified binary. A connection
 /// failure leaves every stage after SSH unchecked.
 pub fn report(readiness: &Readiness, target: &ReadinessTarget) -> Report {
     let host = target.host.trim();
@@ -818,7 +848,7 @@ fn reached_report(readiness: &Readiness, r: &RemoteReport, host: &str, work_dir:
         ],
         messages: {
             let issues = r.issues();
-            // Install CLI can't help on a platform without a release, so the
+            // An install can't help on a platform without a release, so the
             // CLI's message (which offers it) gives way to the platform's.
             let no_release = issues.iter().any(|i| matches!(i, Issue::UnsupportedPlatform(_)));
             issues
@@ -833,6 +863,7 @@ fn reached_report(readiness: &Readiness, r: &RemoteReport, host: &str, work_dir:
             Some(InstallKind::Update { from }) => Some(from.to_string()),
             _ => None,
         },
+        restart: r.restart.clone(),
         verified,
     }
 }
@@ -847,16 +878,26 @@ fn platform_words(e: &PlatformError) -> String {
     }
 }
 
-/// Install CLI's answer, from the shared setup's: what it did (and whether it
+/// An install's answer, from the shared setup's: what it did (and whether it
 /// changed the machine) with the check run again afterwards, or why it failed
 /// and whether installing again could help.
 pub fn install_outcome(result: Result<Installed, SetupError>, target: &ReadinessTarget) -> CheckOutcome {
     match result {
-        Ok(done) => CheckOutcome::Installed {
-            note: install_note(&done.action),
-            changed: matches!(done.action, SetupAction::Installed { .. }),
-            report: report(&done.readiness, target),
-        },
+        Ok(done) => {
+            let mut report = report(&done.readiness, target);
+            let mut note = install_note(&done.action);
+            match done.daemon {
+                // It stays to be pressed again, saying why.
+                Some(Err(error)) => report.restart.get_or_insert_default().error = Some(error),
+                Some(Ok(DaemonRefresh::Restarted)) => note.push_str(" Shelbi restarted there."),
+                Some(Ok(DaemonRefresh::Current | DaemonRefresh::Stale { .. })) | None => {}
+            }
+            CheckOutcome::Installed {
+                note,
+                changed: matches!(done.action, SetupAction::Installed { .. }),
+                report,
+            }
+        }
         Err(e) => CheckOutcome::InstallFailed {
             retry: e.retry_helps(),
             message: e.message(target.host.trim()),
@@ -917,24 +958,25 @@ pub fn record_verified(record: &Record) -> shelbi_core::Result<()> {
     )
 }
 
-/// Opens a [`RemoteExec`] to `host`: with the stop flag for a check (bounded
-/// by [`READINESS_DEADLINE`]), without for an install (install-sized, runs to
-/// its end).
-pub type Connect = dyn Fn(&str, Option<Arc<AtomicBool>>) -> Box<dyn RemoteExec> + Send + Sync;
+/// Opens a [`RemoteExec`] to `host` for a check (bounded by
+/// [`READINESS_DEADLINE`]) or an install (install-sized), stopped by the flag:
+/// an install's trips only when Cancel is pressed.
+pub type Connect = dyn Fn(&str, ReadinessIntent, Arc<AtomicBool>) -> Box<dyn RemoteExec> + Send + Sync;
 
 /// The live readiness service: checks and installs over the user's own `ssh`
 /// (their config, keys and the shared ControlMaster), the hub's `curl` for the
 /// no-network copy, and the machine record store.
 pub fn service() -> ReadinessService {
     service_with(
-        Arc::new(|host, cancel| -> Box<dyn RemoteExec> {
+        Arc::new(|host, intent, cancel| -> Box<dyn RemoteExec> {
             let ssh = Host::Ssh { host: host.to_string() };
-            match cancel {
-                Some(cancel) => Box::new(
-                    m::SshExec::with_deadline(ssh, host, READINESS_DEADLINE).with_cancel(cancel),
-                ),
-                None => Box::new(m::SshExec::new(ssh, host)),
-            }
+            let deadline = match intent {
+                ReadinessIntent::Test | ReadinessIntent::TestAgain => READINESS_DEADLINE,
+                // Long enough for the machine's daemon to finish its jobs and
+                // restart, too.
+                ReadinessIntent::InstallCli => m::ssh_deadline().max(crate::host_setup::restart_deadline()),
+            };
+            Box::new(m::SshExec::with_deadline(ssh, host, deadline).with_cancel(cancel))
         }),
         Arc::new(m::CurlHubFetch),
         Arc::new(|record| {
@@ -962,12 +1004,12 @@ pub fn service_with(
             };
             match request.intent {
                 ReadinessIntent::Test | ReadinessIntent::TestAgain => {
-                    let exec = connect(target.host.trim(), Some(cancel));
+                    let exec = connect(target.host.trim(), request.intent, cancel);
                     CheckOutcome::Checked(report(&check(&*exec, &hub, &target), &target))
                 }
                 ReadinessIntent::InstallCli => {
-                    let exec = connect(target.host.trim(), None);
-                    install_outcome(install_cli(&*exec, &*fetch, &hub, &target), &target)
+                    let exec = connect(target.host.trim(), request.intent, cancel);
+                    install_outcome(install_cli(&*exec, &*fetch, &hub, &target, request.restart), &target)
                 }
             }
         }),
@@ -984,7 +1026,7 @@ pub mod fake {
     use std::sync::{Arc, Mutex};
 
     use super::{
-        Connect, M_AGENTS, M_DIR, M_DIRINFO, M_DISTRO, M_GITLOGIN, M_GITPATH, M_GITTOOLS, M_GITVER, M_SHELL,
+        Connect, M_AGENTS, M_DAEMON, M_DIR, M_DIRINFO, M_DISTRO, M_GITLOGIN, M_GITPATH, M_GITTOOLS, M_GITVER, M_SHELL,
     };
     use crate::machine::{ExecOutput, HubFetch, HubFetchError, Platform, RemoteExec};
 
@@ -1022,6 +1064,8 @@ pub mod fake {
         /// The directory's state token (`ok`, `missing`, `notroot`, ...).
         pub dir: &'a str,
         pub info: &'a str,
+        /// The managed copy's `__finish-update --check` answer.
+        pub daemon: &'a str,
     }
 
     impl Default for Remote<'_> {
@@ -1038,6 +1082,7 @@ pub mod fake {
                 agents: &["claude"],
                 dir: "ok",
                 info: "",
+                daemon: "",
             }
         }
     }
@@ -1068,6 +1113,7 @@ pub mod fake {
             mark(&mut s, M_SHELL, self.shell);
             let found: String = self.agents.iter().map(|a| format!("shelbi-has:{a}\n")).collect();
             mark(&mut s, M_AGENTS, &format!("{found}shelbi-asked"));
+            mark(&mut s, M_DAEMON, self.daemon);
             mark(&mut s, M_DIR, self.dir);
             mark(&mut s, M_DIRINFO, self.info);
             s
@@ -1137,14 +1183,14 @@ pub mod fake {
     /// One connection to the scripted remote, with its stop flag.
     struct Conn {
         script: Arc<Script>,
-        cancel: Option<Arc<AtomicBool>>,
+        cancel: Arc<AtomicBool>,
     }
 
     impl Conn {
         /// As `SshExec`: a tripped flag refuses to start (and kills a held
         /// call).
         fn wait(&self) -> io::Result<()> {
-            let stopped = || self.cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire));
+            let stopped = || self.cancel.load(Ordering::Acquire);
             loop {
                 if stopped() {
                     return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
@@ -1173,7 +1219,7 @@ pub mod fake {
 
     /// A [`Connect`] onto `script`: every host reaches it.
     pub fn connector(script: Arc<Script>) -> Arc<Connect> {
-        Arc::new(move |host, cancel| -> Box<dyn RemoteExec> {
+        Arc::new(move |host, _, cancel| -> Box<dyn RemoteExec> {
             script.hosts.lock().unwrap().push(host.to_string());
             Box::new(Conn {
                 script: script.clone(),
@@ -1379,7 +1425,7 @@ mod tests {
             [Issue::Cli(CliStatus::Incompatible { compat: Some(Compat::TooOld), .. })]
         ));
         let msg = old.report().unwrap().message(&issues[0], "devbox", "/srv");
-        assert!(msg.contains("older") && msg.contains("leaves that one"), "{msg}");
+        assert!(msg.contains("older") && msg.contains("leave that one"), "{msg}");
 
         let mute = Remote {
             path_bin: Some(("/usr/bin/shelbi", "")),
@@ -1573,7 +1619,7 @@ mod tests {
         assert!(!off.connection_message("mac2", None).unwrap().contains("Remote Login"));
     }
 
-    // ---- Install CLI ------------------------------------------------------
+    // ---- Installing -------------------------------------------------------
 
     #[test]
     fn an_older_managed_copy_is_an_update_and_a_newer_one_is_this_hubs_problem() {
@@ -1642,7 +1688,7 @@ mod tests {
         let ready = Remote::default().stdout();
         // setup's probe (sees the compatible binary), then the re-check.
         let exec = Script::new(vec![Ok(out(0, &ready, "")), Ok(out(0, &ready, ""))]);
-        let done = install_cli(&exec, &no_fetch(), &hub(), &target()).unwrap();
+        let done = install_cli(&exec, &no_fetch(), &hub(), &target(), false).unwrap();
         assert!(matches!(done.action, SetupAction::AlreadyCompatible { .. }));
         assert!(done.readiness.is_ready());
         assert_eq!(exec.scripts.lock().unwrap().len(), 2, "no install script ran");
@@ -1664,7 +1710,7 @@ mod tests {
             Ok(out(0, &installed("0.9.0"), "")),
             Ok(out(0, &after.stdout(), "")),
         ]);
-        let done = install_cli(&exec, &no_fetch(), &hub(), &target()).unwrap();
+        let done = install_cli(&exec, &no_fetch(), &hub(), &target(), false).unwrap();
         match &done.action {
             SetupAction::Installed { alongside, from, .. } => {
                 assert_eq!(*from, InstallSource::Release);
@@ -1696,7 +1742,7 @@ mod tests {
             Ok(out(0, &after.stdout(), "")),
         ]);
         let fetch = Fetch::serving(b"tarball".to_vec());
-        let done = install_cli(&exec, &fetch, &hub(), &target()).unwrap();
+        let done = install_cli(&exec, &fetch, &hub(), &target(), false).unwrap();
         assert!(matches!(done.action, SetupAction::Installed { from: InstallSource::ReleaseViaHub, .. }));
         assert_eq!(exec.stdin.lock().unwrap()[0], b"tarball");
         assert!(done.readiness.is_ready());
@@ -1712,7 +1758,7 @@ mod tests {
             Ok(out(0, &before.stdout(), "")),
             Ok(out(10, "", "mkdir: /home/me/.shelbi: Read-only file system")),
         ]);
-        let err = install_cli(&exec, &no_fetch(), &hub(), &target()).unwrap_err();
+        let err = install_cli(&exec, &no_fetch(), &hub(), &target(), false).unwrap_err();
         assert!(matches!(err, SetupError::ReadOnlyHome(_)));
 
         let after = Remote {
@@ -1725,14 +1771,14 @@ mod tests {
             Ok(out(0, &installed("0.9.1"), "")),
             Ok(out(0, &after.stdout(), "")),
         ]);
-        assert!(install_cli(&exec, &no_fetch(), &hub(), &target()).unwrap().readiness.is_ready());
+        assert!(install_cli(&exec, &no_fetch(), &hub(), &target(), false).unwrap().readiness.is_ready());
     }
 
     #[test]
     fn install_on_an_unreachable_host_fails_as_unreachable() {
         let exec = Script::new(vec![Ok(out(255, "", "ssh: connect to host x: Operation timed out"))]);
         assert!(matches!(
-            install_cli(&exec, &no_fetch(), &hub(), &target()),
+            install_cli(&exec, &no_fetch(), &hub(), &target(), false),
             Err(SetupError::Unreachable(_))
         ));
     }
@@ -1755,7 +1801,7 @@ mod tests {
             Ok(out(0, &installed("0.9.0"), "")),
             Ok(out(0, &after.stdout(), "")),
         ]);
-        let done = install_cli(&exec, &no_fetch(), &hub(), &target()).unwrap();
+        let done = install_cli(&exec, &no_fetch(), &hub(), &target(), false).unwrap();
         assert!(!done.readiness.is_ready(), "the directory still needs attention");
         assert_eq!(done.readiness.report().unwrap().issues(), [Issue::Dir(DirStatus::Missing)]);
         // Nothing in any script creates or clones it.
@@ -1847,6 +1893,12 @@ mod tests {
             "#!/bin/sh\n[ \"$1\" = -m ] && echo arm64 || echo Darwin\n",
         );
         write_executable(root.path().join("claude"), "#!/bin/sh\n");
+        // The managed copy, asked only to look at its daemon.
+        std::fs::create_dir_all(root.path().join(".shelbi/bin")).unwrap();
+        write_executable(
+            root.path().join(".shelbi/bin/shelbi"),
+            format!("#!/bin/sh\n[ \"$*\" = '__finish-update --check' ] && echo '{BUSY}' || echo 'shelbi 0.9.0'\n"),
+        );
         let run = |tools: i32| {
             write_executable(root.path().join("xcode-select"), format!("#!/bin/sh\nexit {tools}\n"));
             let out = std::process::Command::new("/bin/sh")
@@ -1866,6 +1918,7 @@ mod tests {
         let (with, _) = run(0);
         assert!(matches!(with.git, GitStatus::Usable { ref path, .. } if path == GIT_STUB), "{with:?}");
         assert_eq!(with.shell, "sh");
+        assert!(stdout.contains(&format!("{}{BUSY}{}", M_DAEMON.0, M_DAEMON.1)), "{stdout}");
         assert!(with.agents.unwrap().contains(&"claude".to_string()));
     }
 
@@ -2017,6 +2070,7 @@ mod tests {
         ReadinessRequest {
             run: 1,
             intent,
+            restart: false,
             target: shelbi_app::settings::machine_check::ReadinessTarget {
                 project: "p".into(),
                 machine: record_as.map(str::to_string),
@@ -2135,6 +2189,7 @@ mod tests {
                     updated_from: None,
                     from: InstallSource::ReleaseViaHub,
                 },
+                daemon: None,
                 readiness: ready.clone(),
             }),
             &target(),
@@ -2152,6 +2207,7 @@ mod tests {
                     version: v,
                     source: "path",
                 },
+                daemon: None,
                 readiness: ready,
             }),
             &target(),
@@ -2167,5 +2223,87 @@ mod tests {
         assert!(home.offers_install());
         let CheckOutcome::InstallFailed { message, .. } = home else { panic!() };
         assert!(message.starts_with("Shelbi can’t write to ~/.shelbi/bin on build-server") && message.contains("try again"));
+    }
+
+    const BUSY: &str = r#"{"daemon":"stale","running":["fix-login (delta)"]}"#;
+
+    /// The managed copy at `version`, its daemon answering `daemon`.
+    fn managed<'a>(version: &'a str, daemon: &'a str) -> Remote<'a> {
+        Remote {
+            path_bin: None,
+            home_bin: Some(("/home/me/.shelbi/bin/shelbi", version)),
+            daemon,
+            ..Remote::default()
+        }
+    }
+
+    #[test]
+    fn a_check_says_when_the_managed_copys_daemon_waits_for_a_restart() {
+        let found = |r: Remote| report(&r.check(), &target()).restart;
+        let busy = found(managed("shelbi 0.9.2", BUSY)).expect("waiting");
+        assert_eq!((busy.running.as_slice(), busy.error), (["fix-login (delta)".to_string()].as_slice(), None));
+        assert_eq!(found(managed("shelbi 0.9.2", r#"{"daemon":"current"}"#)), None);
+        assert_eq!(found(managed("shelbi 0.9.2", "")), None, "a copy too old to say");
+        // The one on the PATH is the one in use: that daemon isn't asked about.
+        let path = Remote { path_bin: Some(("/usr/local/bin/shelbi", "shelbi 0.9.2")), ..managed("shelbi 0.9.2", BUSY) };
+        assert_eq!(found(path), None);
+        assert!(readiness_script("/srv/p").contains("__finish-update --check"), "a check only looks");
+    }
+
+    /// John's rule (q-001): the machine decides whether its daemon can
+    /// restart, and only an update or a press asks it to.
+    #[test]
+    fn an_update_asks_the_machine_to_restart_and_an_install_doesnt() {
+        let old = managed("shelbi 0.8.0", "");
+        let script = Arc::new(Script::new(vec![
+            old.reply(),
+            Ok(out(0, &installed("0.9.0"), "")),
+            Ok(out(0, BUSY, "")),
+            managed("shelbi 0.9.0", BUSY).reply(),
+        ]));
+        let (s, _) = service(&script, fake::Fetch::none());
+        let done = s.run(&request(ReadinessIntent::InstallCli, None), Arc::default());
+        assert!(done.is_ready(), "{done:?}");
+        assert_eq!(done.report().unwrap().restart.as_ref().unwrap().running, ["fix-login (delta)"]);
+        assert!(script.scripts.lock().unwrap()[2].ends_with("__finish-update"));
+
+        // Restart Shelbi, refused: the report keeps it, saying why.
+        let current = managed("shelbi 0.9.0", r#"{"daemon":"stale","running":[]}"#);
+        let restart = ReadinessRequest { restart: true, ..request(ReadinessIntent::InstallCli, None) };
+        script.push(vec![current.reply(), Ok(out(1, "", "Error: no pid file")), current.reply()]);
+        let refused = s.run(&restart, Arc::default());
+        let why = refused.report().unwrap().restart.clone().unwrap().error.unwrap();
+        assert!(why.contains("no pid file"), "{why}");
+        assert_eq!(refused.side_effect("build-server"), None);
+
+        // And when it goes through.
+        script.push(vec![
+            current.reply(),
+            Ok(out(0, r#"{"daemon":"restarted"}"#, "")),
+            managed("shelbi 0.9.0", r#"{"daemon":"current"}"#).reply(),
+        ]);
+        let CheckOutcome::Installed { note, report, .. } = s.run(&restart, Arc::default()) else { panic!() };
+        assert!(note.ends_with("Shelbi restarted there.") && report.restart.is_none(), "{note}");
+
+        // A first install, or finding it already there, asks nothing.
+        let missing = Remote { path_bin: None, ..Remote::default() };
+        script.push(vec![missing.reply(), Ok(out(0, &installed("0.9.0"), "")), current.reply()]);
+        s.run(&request(ReadinessIntent::InstallCli, None), Arc::default());
+        script.push(vec![current.reply(), current.reply()]);
+        s.run(&request(ReadinessIntent::InstallCli, None), Arc::default());
+        assert_eq!(script.pending(), 0);
+    }
+
+    #[test]
+    fn cancel_stops_an_install_before_its_next_step() {
+        let script = Arc::new(Script::new(vec![Remote { path_bin: None, ..Remote::default() }.reply()]));
+        script.hold.store(true, std::sync::atomic::Ordering::Release);
+        let (s, _) = service(&script, fake::Fetch::none());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let running = std::thread::spawn(move || s.run(&request(ReadinessIntent::InstallCli, None), flag));
+        cancel.store(true, std::sync::atomic::Ordering::Release);
+        assert!(matches!(running.join().unwrap(), CheckOutcome::InstallFailed { .. }));
+        assert_eq!(script.pending(), 1, "nothing ran there");
     }
 }

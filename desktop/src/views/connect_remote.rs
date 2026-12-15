@@ -19,8 +19,15 @@
 //!   launch window's, [`super::launch::card`]) each with its own Connect,
 //!   then Cancel and Connect (Primary) for the selected one.
 //!
+//! - **Setup** (`tn-setup-ui`): a host with no Shelbi, or an older copy Shelbi
+//!   manages there, makes the Host screen's button Install Shelbi or Update
+//!   Shelbi, with what that does beside it. A press shows the checklist
+//!   ([`super::host_setup`]) and its buttons, and once it's done the host is
+//!   searched again. Nothing is installed without the press.
+//!
 //! Keys, ahead of the host field: Return is the screen's primary action, Esc
-//! cancels, ↑ / ↓ move through the sessions. The pointer over a session
+//! cancels (a running setup first, then back to the host), ↑ / ↓ move
+//! through the sessions. The pointer over a session
 //! selects it.
 
 use gpui::{
@@ -30,9 +37,11 @@ use gpui::{
 use gpui_kit::component::input::{InputEvent, InputState};
 use shelbi_app::launch::connect::{Busy, ConnectFlow, Stage};
 use shelbi_app::launch::remote as copy;
-use shelbi_app::launch::{self, RemoteSession};
+use shelbi_app::launch::setup::{HostSetup, Phase, SetupFlow, SetupPress};
+use shelbi_app::launch::{self, RemoteError, RemoteSession};
 use shelbi_state::keymap::{Key as Code, KeyChord, Mods};
 
+use super::host_setup;
 use super::launch::card;
 use super::workflow_editor::dialog_text_field;
 use crate::assets::{heroicon, icons};
@@ -70,6 +79,8 @@ pub struct ConnectDialog {
     focus: FocusHandle,
     host_input: Entity<InputState>,
     services: LaunchServices,
+    /// The setup the checklist shows, and the task that follows it.
+    setup: Option<(HostSetup, gpui::Task<()>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -108,6 +119,7 @@ impl ConnectDialog {
             focus,
             host_input,
             services,
+            setup: None,
             _subscriptions: subscriptions,
         };
         dialog.sync_focus(window, cx);
@@ -115,13 +127,16 @@ impl ConnectDialog {
     }
 
     /// The Host screen with `host` in the field and `error` under it: a
-    /// machine screen's Change Host… (the address that failed, and why), so
-    /// the user can fix the address or type another. Editing it clears the
-    /// line.
-    pub fn with_host(host: &str, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// machine screen's Change Host… (the address that failed, and why), or a
+    /// recent session that wouldn't connect, so the user can fix the address or
+    /// type another, or install what it needs. Editing it clears the line.
+    pub fn with_host(host: &str, error: Option<&RemoteError>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut dialog = ConnectDialog::new(window, cx);
         dialog.host_input.update(cx, |s, cx| s.set_value(host.to_string(), window, cx));
-        dialog.flow = ConnectFlow::with_host(host, error);
+        dialog.flow = match error {
+            Some(error) => ConnectFlow::with_failure(host, error),
+            None => ConnectFlow::with_host(host, None),
+        };
         dialog
     }
 
@@ -153,8 +168,11 @@ impl ConnectDialog {
     }
 
     /// Close without connecting (Cancel, Esc, the window's ⌘W), dropping
-    /// whatever runs.
+    /// whatever runs. A setup is stopped.
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
+        if let Some((setup, _)) = self.setup.take() {
+            setup.cancel();
+        }
         cx.emit(ConnectEvent::Closed(None));
     }
 
@@ -166,7 +184,7 @@ impl ConnectDialog {
         let choose = self.flow.stage() == Stage::Choose;
         match chord.code {
             Code::Enter => self.primary(None, window, cx),
-            Code::Esc => self.dismiss(cx),
+            Code::Esc => self.escape(window, cx),
             Code::Up | Code::Down if choose => {
                 if self.flow.busy().is_none() {
                     let at = self.flow.selected();
@@ -184,6 +202,17 @@ impl ConnectDialog {
     /// `row`, else the selected one).
     fn primary(&mut self, row: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         match self.flow.stage() {
+            // A row's own Connect is still that.
+            Stage::Host | Stage::Choose if row.is_none() && self.flow.offers_setup().is_some() => {
+                self.set_up(window, cx)
+            }
+            // Return is the checklist's main button.
+            Stage::Setup => {
+                let main = self.setup.as_ref().and_then(|(s, _)| s.flow().buttons().pop());
+                if let Some(main) = main.filter(|b| b.enabled && b.press != SetupPress::Cancel) {
+                    self.press_setup(main.press, cx);
+                }
+            }
             Stage::Host => {
                 if let Some(host) = self.flow.find() {
                     self.search(host, window, cx);
@@ -206,6 +235,75 @@ impl ConnectDialog {
         cx.notify();
     }
 
+    /// Esc: stop a running setup, then back to the host, then close.
+    pub(super) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.setup {
+            Some((setup, _)) if setup.flow().running() => setup.cancel(),
+            Some(_) => self.change_host(window, cx),
+            None => self.dismiss(cx),
+        }
+        cx.notify();
+    }
+
+    /// The primary button (tests).
+    #[cfg(test)]
+    pub fn press_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.primary(None, window, cx);
+    }
+
+    /// Install Shelbi or Update Shelbi was pressed: the only way one starts.
+    fn set_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((host, kind)) = self.flow.begin_setup() else {
+            return;
+        };
+        let (setup, changed) = host_setup::begin(&host, kind, cx);
+        let follow = cx.spawn_in(window, async move |this, cx| loop {
+            host_setup::turn(&changed, cx.background_executor()).await;
+            let on = this.update_in(cx, |this, window, cx| this.setup_moved(window, cx));
+            if !on.unwrap_or(false) {
+                return;
+            }
+        });
+        self.setup = Some((setup, follow));
+    }
+
+    /// The setup changed, or its clock ran. Once it's done the host is
+    /// searched again. Returns whether there's still one to follow.
+    fn setup_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((setup, _)) = &self.setup else {
+            return false;
+        };
+        setup.tick(std::time::Instant::now());
+        let flow = setup.flow();
+        cx.notify();
+        if *flow.phase() != Phase::Done {
+            return true;
+        }
+        if let Some((_, follow)) = self.setup.take() {
+            // This is that task: it ends by itself.
+            follow.detach();
+        }
+        if let Some(host) = self.flow.setup_done(flow.host()) {
+            self.search(host, window, cx);
+        }
+        self.sync_focus(window, cx);
+        false
+    }
+
+    /// One of the checklist's buttons.
+    fn press_setup(&mut self, press: SetupPress, cx: &mut Context<Self>) {
+        if let Some(text) = self.setup.as_ref().and_then(|(s, _)| s.press(press)) {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
+        cx.notify();
+    }
+
+    /// The setup's checklist (tests).
+    #[cfg(test)]
+    pub fn setup_flow(&self) -> Option<SetupFlow> {
+        self.setup.as_ref().map(|(s, _)| s.flow())
+    }
+
     /// Start Shelbi on `host` off the UI thread, then connect.
     fn start(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
         let remote = self.services.remote.clone();
@@ -226,7 +324,11 @@ impl ConnectDialog {
 
     /// Change host: back to the field, its text kept.
     fn change_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.flow.change_host();
+        if self.setup.take().is_some() {
+            self.flow.leave_setup();
+        } else {
+            self.flow.change_host();
+        }
         self.sync_focus(window, cx);
         cx.notify();
     }
@@ -237,6 +339,7 @@ impl ConnectDialog {
             && match self.flow.stage() {
                 Stage::Host => !self.flow.host().trim().is_empty(),
                 Stage::Choose => !self.flow.sessions().is_empty(),
+                Stage::Setup => false,
             }
     }
 
@@ -288,7 +391,7 @@ impl ConnectDialog {
     fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = match self.flow.stage() {
             Stage::Host => self.host_input.read(cx).focus_handle(cx),
-            Stage::Choose => self.focus.clone(),
+            Stage::Choose | Stage::Setup => self.focus.clone(),
         };
         if !handle.is_focused(window) {
             window.focus(&handle, cx);
@@ -388,7 +491,8 @@ impl ConnectDialog {
                     .debug_selector(|| "connect-host-hint".into())
                     .type_style(Type::Small)
                     .text_color(theme.muted)
-                    .child(copy::HOST_HINT),
+                    // What Install Shelbi or Update Shelbi does, beside it.
+                    .child(flow.offers_setup().map_or_else(|| copy::HOST_HINT.to_string(), |kind| kind.note(flow.host()))),
             );
         let find = action(
             "connect-find",
@@ -496,10 +600,40 @@ impl ConnectDialog {
                     .gap(px(12.0))
                     .w_full()
                     .child(list)
-                    .children(flow.error().map(|e| error_line(e, theme))),
+                    .children(flow.error().map(|e| error_line(e, theme)))
+                    .children(flow.offers_setup().map(|kind| {
+                        div()
+                            .debug_selector(|| "connect-setup-note".into())
+                            .type_style(Type::Small)
+                            .text_color(theme.muted)
+                            .child(kind.note(flow.sessions().first().map_or("", |s| s.host.as_str())))
+                    })),
             )
             .child(div().flex_1().min_h(px(12.0)))
             .child(self.footer(connect, theme, cx))
+    }
+
+    /// The checklist of the setup running, and its buttons.
+    fn render_setup(&self, flow: &SetupFlow, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let me = cx.weak_entity();
+        let buttons = host_setup::buttons(flow, theme, move |press, _, cx| {
+            me.update(cx, |this, cx| this.press_setup(press, cx)).ok();
+        });
+        let back = (!flow.running()).then(|| {
+            style::button("connect-change-host", copy::CHANGE_HOST_LABEL, ButtonKind::Secondary, ButtonSize::Base, false, theme)
+                .role(Role::Button)
+                .aria_label(copy::CHANGE_HOST_LABEL)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.change_host(window, cx)))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(GAP))
+            .size_full()
+            .child(heading(flow.title(), theme))
+            .child(host_setup::checklist(flow, theme))
+            .child(div().flex_1().min_h(px(12.0)))
+            .child(div().flex().justify_end().gap(px(12.0)).w_full().children(back).children(buttons))
     }
 
     /// Cancel and the screen's primary button, at the right.
@@ -526,6 +660,10 @@ impl Render for ConnectDialog {
         let (content, min_h) = match self.flow.stage() {
             Stage::Host => (self.render_host(&theme, window, cx), HOST_H),
             Stage::Choose => (self.render_choose(&theme, cx), CHOOSE_H),
+            Stage::Setup => match self.setup.as_ref().map(|(s, _)| s.flow()) {
+                Some(flow) => (self.render_setup(&flow, &theme, cx), HOST_H),
+                None => (div(), HOST_H),
+            },
         };
         let panel = div()
             .id("connect-dialog")
@@ -572,9 +710,12 @@ impl Render for ConnectDialog {
 
 /// The [`LaunchServices`] a test runs the dialog against.
 #[cfg(test)]
-pub fn test_services(remote: shelbi_app::launch::FakeRemote, recents: shelbi_app::launch::RecentRemotes) -> LaunchServices {
+pub fn test_services(
+    remote: impl Into<std::sync::Arc<shelbi_app::launch::FakeRemote>>,
+    recents: shelbi_app::launch::RecentRemotes,
+) -> LaunchServices {
     LaunchServices {
-        remote: std::sync::Arc::new(remote),
+        remote: remote.into(),
         recents,
     }
 }
