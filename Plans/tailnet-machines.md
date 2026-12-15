@@ -155,8 +155,6 @@ Node keys, user profiles, endpoints and traffic counters are never stored or log
 
 ## 2. Mapping a host to a peer
 
-## 2. Mapping a host to a peer
-
 Input: the host string Shelbi gives to `ssh` (`mac2`, `devbox`, `jlong@devbox`, `100.94.14.119`, a MagicDNS name).
 
 1. **Ask ssh.** Run `ssh -G <host>` (about 4 ms, opens no connection) and read `hostname`, `proxyjump` and `proxycommand`. This resolves aliases, `Include` and `Match` exactly as the real connection will. **It also runs any `Match exec` command in the user's config**, as every `ssh` does, so it runs as rarely as the cache below allows, with a 2 second deadline and stdin closed.
