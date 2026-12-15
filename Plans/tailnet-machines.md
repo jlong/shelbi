@@ -155,6 +155,8 @@ Node keys, user profiles, endpoints and traffic counters are never stored or log
 
 ## 2. Mapping a host to a peer
 
+## 2. Mapping a host to a peer
+
 Input: the host string Shelbi gives to `ssh` (`mac2`, `devbox`, `jlong@devbox`, `100.94.14.119`, a MagicDNS name).
 
 1. **Ask ssh.** Run `ssh -G <host>` (about 4 ms, opens no connection) and read `hostname`, `proxyjump` and `proxycommand`. This resolves aliases, `Include` and `Match` exactly as the real connection will. **It also runs any `Match exec` command in the user's config**, as every `ssh` does, so it runs as rarely as the cache below allows, with a 2 second deadline and stdin closed.
@@ -185,6 +187,7 @@ Rule 3.3 compares addresses, not labels, on purpose. If `mac2` resolves to a LAN
 - **`ssh -G`** runs again when a host is new, when `~/.ssh/config` or a file it includes changes, when the tailnet changes, after a wake, and once an hour.
 - **The name lookup** (rule 3.3) runs again every 10 minutes.
 - If either fails or times out, the last good mapping is kept, so a DNS hiccup doesn't drop a machine's status.
+
 **As built in `tn-map`:**
 
 - **The answers are cached in `tailnet.json`,** under `routes`, so a second process doesn't run `Match exec` again. It holds where each host in use connects, tailnet or not.
