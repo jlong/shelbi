@@ -6,7 +6,12 @@
 //! however many processes ask together, and publish what it said. Everyone
 //! reads the file through a [`TailnetReader`], which parses it only when it
 //! changed and ignores it once it's old. The file holds facts, never a
-//! verdict on a machine.
+//! verdict on a machine: that is [`machine_state`]'s, which every surface asks.
+//!
+//! The facts about a host Shelbi connects to have two sources. A refresh works
+//! out which tailnet machine it is (`hosts`) and writes what Tailscale says
+//! about that one. Whoever gets an answer from it says so with
+//! [`note_answer`].
 //!
 //! **Tailscale is optional, and people without it must not notice this
 //! module.** With no CLI, or with `tailscale.enabled: false`, nothing runs and
@@ -25,6 +30,8 @@
 //! to note that a machine answered never waits for it.
 
 mod cli;
+mod hosts;
+mod state;
 mod status;
 #[cfg(test)]
 mod tests;
@@ -32,7 +39,7 @@ mod tests;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -42,6 +49,9 @@ use shelbi_core::Result;
 use crate::{acquire_file_lock, acquire_file_lock_deadline, atomic_write, shelbi_home};
 
 pub use cli::find as find_cli;
+pub use hosts::{hosts_in_use, RECENT_REMOTES_FILE};
+use hosts::Routes;
+pub use state::{ago, machine_state, FailedPart, Failure, MachineState, Offline, Unreachable};
 pub use status::{Node, Status};
 
 /// The file's format. A file with any other version is read as no file.
@@ -62,6 +72,11 @@ const READ_COST: u32 = 100;
 /// How far ahead of the truth a `LastSeen` can be: at first Tailscale
 /// gives it to the nearest ten minutes, and the exact time only later.
 const LAST_SEEN_ROUNDING: TimeDelta = TimeDelta::minutes(5);
+/// How far in the future a time may be and still be now: the clock was nudged,
+/// not set back.
+const CLOCK_NUDGE: TimeDelta = TimeDelta::seconds(5);
+/// How often [`note_answer`] writes for a host that keeps answering.
+const STAMP_EVERY: TimeDelta = TimeDelta::seconds(20);
 
 /// Tailscale's own state, as far as Shelbi tells them apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,7 +125,7 @@ pub struct TailnetFile {
     pub every_secs: u64,
     pub backend: Backend,
     /// Failed runs in a row.
-    #[serde(default, skip_serializing_if = "is_zero")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub failures: u32,
     /// What identifies the selected tailnet ([`Status::tailnet`]), or the last
     /// one while Tailscale doesn't say.
@@ -127,10 +142,13 @@ pub struct TailnetFile {
     /// string it gives `ssh`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hosts: BTreeMap<String, TailnetHost>,
+    /// How `ssh` reaches every host in use, kept for the next refresh.
+    #[serde(default, skip_serializing_if = "is_default")]
+    routes: Routes,
 }
 
-fn is_zero(n: &u32) -> bool {
-    *n == 0
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,12 +191,23 @@ pub struct TailnetHost {
     /// It's offline because its Tailscale key has expired.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub expired: bool,
+    /// The name that reaches it now, when the host's own name is one the
+    /// machine no longer has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_to: Option<String>,
     /// When it last answered any Shelbi process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ssh_ok: Option<DateTime<Utc>>,
     /// When the daemon next tries it for real while it's offline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_real_attempt: Option<DateTime<Utc>>,
+}
+
+impl TailnetHost {
+    /// It answered later than Tailscale last saw it.
+    fn answered_since_seen(&self) -> bool {
+        self.last_ssh_ok.is_some_and(|ok| self.last_seen.is_none_or(|seen| ok > seen))
+    }
 }
 
 impl TailnetFile {
@@ -196,15 +225,22 @@ impl TailnetFile {
     /// nudged by a few seconds isn't the future.
     fn age(&self, now: DateTime<Utc>) -> Option<Duration> {
         let age = now - self.checked_at;
-        if age < -TimeDelta::seconds(5) {
+        if age < -CLOCK_NUDGE {
             return None;
         }
         Some(age.to_std().unwrap_or_default())
     }
 
-    /// The file after a reading of `status` that took `took`: Tailscale's
-    /// fields replaced, and what Shelbi itself learned about a host kept.
-    fn after(prev: Option<&TailnetFile>, status: &Status, now: DateTime<Utc>, took: Duration) -> TailnetFile {
+    /// The file after a reading of `status` that took `took`, with the hosts
+    /// `routes` found on the tailnet: Tailscale's fields replaced, and what
+    /// Shelbi itself learned about a host kept while it's the same machine.
+    fn after(
+        prev: Option<&TailnetFile>,
+        status: &Status,
+        routes: Routes,
+        now: DateTime<Utc>,
+        took: Duration,
+    ) -> TailnetFile {
         let every = match status.backend {
             Backend::Running => (took * READ_COST).clamp(POLL, SLOWEST_POLL),
             _ => IDLE_POLL,
@@ -243,27 +279,33 @@ impl TailnetFile {
                     }
                 })
                 .collect(),
-            hosts: prev
-                .into_iter()
-                .flat_map(|f| &f.hosts)
-                .map(|(host, was)| {
-                    let node = status.peer(&was.peer);
+            hosts: routes
+                .hosts
+                .iter()
+                .filter_map(|(host, route)| {
+                    let peer = route.peer.clone()?;
+                    let was = prev.and_then(|f| f.hosts.get(host)).filter(|was| was.peer == peer);
+                    let node = status.peer(&peer);
                     let state = node.map(|n| status.state_of(n)).unwrap_or_default();
                     let host_now = TailnetHost {
                         tailscale: state,
                         last_seen: node.and_then(|n| last_seen(n, state)),
                         expired: state == PeerState::Offline && node.is_some_and(|n| n.expired),
-                        ..was.clone()
+                        renamed_to: node.and_then(|n| route.renamed_to(n)),
+                        last_ssh_ok: was.and_then(|h| h.last_ssh_ok),
+                        next_real_attempt: was.and_then(|h| h.next_real_attempt),
+                        peer,
                     };
-                    (host.clone(), host_now)
+                    Some((host.clone(), host_now))
                 })
                 .collect(),
+            routes,
         }
     }
 
     /// The file after a failed run: nothing known about any machine, and the
     /// hosts' mapping and Shelbi's own evidence kept.
-    fn after_failure(prev: Option<&TailnetFile>, now: DateTime<Utc>) -> TailnetFile {
+    fn after_failure(prev: Option<&TailnetFile>, routes: Routes, now: DateTime<Utc>) -> TailnetFile {
         let failures = prev.map_or(0, |f| f.failures).saturating_add(1);
         let every = if failures < FAILURES_BEFORE_IDLE { POLL } else { IDLE_POLL };
         let mut hosts = prev.map(|f| f.hosts.clone()).unwrap_or_default();
@@ -280,6 +322,7 @@ impl TailnetFile {
             me: None,
             peers: Vec::new(),
             hosts,
+            routes,
         }
     }
 
@@ -370,18 +413,62 @@ impl TailnetReader {
     }
 
     fn read_at(&mut self, now: DateTime<Utc>) -> Option<Arc<TailnetFile>> {
+        self.read_any_age().filter(|file| file.is_fresh(now))
+    }
+
+    fn read_any_age(&mut self) -> Option<Arc<TailnetFile>> {
         let on = *self.config.get(&crate::user_config_path().ok()?, |_| is_enabled());
         if !on {
             return None;
         }
-        let file = self.file.get(&file_path().ok()?, |path| load(path).map(Arc::new)).clone()?;
-        file.is_fresh(now).then_some(file)
+        self.file.get(&file_path().ok()?, |path| load(path).map(Arc::new)).clone()
     }
 }
 
 /// [`TailnetReader::read`] for a process that reads once.
 pub fn read() -> Option<Arc<TailnetFile>> {
     TailnetReader::default().read()
+}
+
+/// Note that `host`, the exact string given to `ssh`, just answered: a command
+/// ran there, or a relay replied (one that is merely open doesn't count). Every
+/// process then knows it's reachable, whatever Tailscale says.
+///
+/// Call it on every answer. Without Tailscale, or for a host that isn't a
+/// tailnet machine, it looks at two files' times and does nothing, and a host
+/// that keeps answering is written every 20 seconds at most.
+pub fn note_answer(host: &str) {
+    note_answer_at(host, Utc::now());
+}
+
+fn note_answer_at(host: &str, now: DateTime<Utc>) {
+    static READER: Mutex<Option<TailnetReader>> = Mutex::new(None);
+    let file = {
+        let mut reader = READER.lock().unwrap_or_else(|e| e.into_inner());
+        // Even an old file: whoever refreshes it next keeps the answer.
+        reader.get_or_insert_default().read_any_age()
+    };
+    let is_news = |file: &TailnetFile| file.hosts.get(host).is_some_and(|h| is_news(h, now));
+    if !file.is_some_and(|f| is_news(&f)) {
+        return;
+    }
+    let noted = rewrite(|file| {
+        // Another process may have noted it, or a refresh dropped the host.
+        let mut file = file.filter(|f| is_news(f))?.clone();
+        file.hosts.get_mut(host)?.last_ssh_ok = Some(now);
+        Some(file)
+    });
+    if let Err(e) = noted {
+        tracing::debug!("{host} answered, and that couldn't be saved: {e}");
+    }
+}
+
+/// Whether an answer at `now` is worth writing down. One that outdates
+/// Tailscale's "offline" always is, or the machine would read as offline until
+/// the next.
+fn is_news(host: &TailnetHost, now: DateTime<Utc>) -> bool {
+    let recent = host.last_ssh_ok.is_some_and(|ok| now - ok < STAMP_EVERY && ok - now <= CLOCK_NUDGE);
+    !(recent && host.answered_since_seen())
 }
 
 /// What a file parsed to, kept until the file changes. Writers replace the
@@ -392,13 +479,18 @@ struct Watched<T> {
     parses: u32,
 }
 
+/// A file's identity, size and time. A change shows in one of them.
 type Stamp = (u64, u64, Option<SystemTime>);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.ino(), m.len(), m.modified().ok()))
+}
 
 impl<T> Watched<T> {
     fn get(&mut self, path: &Path, parse: impl FnOnce(&Path) -> T) -> &T {
-        use std::os::unix::fs::MetadataExt;
         // Taken before the parse: a change during it is seen on the next call.
-        let stamp = std::fs::metadata(path).ok().map(|m| (m.ino(), m.len(), m.modified().ok()));
+        let stamp = stamp(path);
         if self.seen.as_ref().is_none_or(|(was, _)| *was != stamp) {
             self.parses += 1;
             self.seen = Some((stamp, parse(path)));
@@ -439,16 +531,23 @@ impl Refresh {
 }
 
 /// Read Tailscale's status if the file is older than its own interval: what a
-/// poller calls. Blocks for as long as `tailscale` runs, so never call it from
-/// a UI thread.
+/// poller calls. Blocks for as long as `tailscale` runs, and now and then for a
+/// few seconds of asking where `ssh` connects, so never call it from a UI
+/// thread.
 pub fn refresh_if_due() -> Result<Refresh> {
-    refresh(None, read_status)
+    refresh(None, false, read_status)
 }
 
 /// Read Tailscale's status if the file is `max_age` old: what opening a picker
-/// calls, or with zero, waking from sleep. Blocks like [`refresh_if_due`].
+/// calls. Blocks like [`refresh_if_due`].
 pub fn refresh_if_older_than(max_age: Duration) -> Result<Refresh> {
-    refresh(Some(max_age), read_status)
+    refresh(Some(max_age), false, read_status)
+}
+
+/// Read Tailscale's status now, and work out every host again: this machine
+/// was asleep, and may be on another network. Blocks like [`refresh_if_due`].
+pub fn refresh_after_wake() -> Result<Refresh> {
+    refresh(Some(Duration::ZERO), true, read_status)
 }
 
 /// Ask Tailscale, unless asking would start it.
@@ -456,11 +555,21 @@ fn read_status(cli: &Path) -> std::result::Result<Status, String> {
     if !cli::is_up(cli) {
         return Ok(Status::not_running());
     }
-    Status::parse(&cli::status_json(cli).map_err(|e| e.to_string())?)
+    Status::parse(&cli::status_json(cli).map_err(|e| format!("tailscale {e}"))?)
+}
+
+/// The hosts' routes on `status`'s tailnet. They stay as they are while
+/// Tailscale can't say who is on it, so nothing is asked for nothing.
+fn route_hosts(routes: Routes, status: &Status, now: DateTime<Utc>) -> Routes {
+    if !status.is_trusted() {
+        return routes;
+    }
+    routes.refreshed(hosts_in_use(), status, hosts::config_stamp(), now, &hosts::Ask::REAL)
 }
 
 fn refresh(
     max_age: Option<Duration>,
+    woke: bool,
     read_status: impl FnOnce(&Path) -> std::result::Result<Status, String>,
 ) -> Result<Refresh> {
     if !is_enabled() {
@@ -483,8 +592,9 @@ fn refresh(
     if let Some(file) = recent() {
         return Ok(Refresh::Recent(file));
     }
-    // Whoever has it is running `tailscale`, and is done by its deadline.
-    let patience = Instant::now() + cli::DEADLINE + Duration::from_secs(2);
+    // Whoever has it is asking Tailscale, then `ssh` and the resolver, each
+    // with a deadline.
+    let patience = Instant::now() + cli::DEADLINE + hosts::DEADLINE * 2 + Duration::from_secs(2);
     let lock = acquire_file_lock_deadline(&path.with_file_name("tailnet-refresh.lock"), Some(patience), &|| false)?;
     if let Some(file) = recent() {
         return Ok(Refresh::Recent(file));
@@ -495,19 +605,26 @@ fn refresh(
 
     let started = Instant::now();
     let status = read_status(&cli);
-    let took = started.elapsed();
+    let (took, now) = (started.elapsed(), Utc::now());
+    // Only a refresh writes the routes, and this is the only one running.
+    let mut routes = load(&path).map(|f| f.routes).unwrap_or_default();
+    if woke {
+        routes.expire();
+    }
+    if let Ok(status) = &status {
+        routes = route_hosts(routes, status, now);
+    }
     // It may have been turned off while that ran.
     if !is_enabled() {
         remove()?;
         return Ok(Refresh::Off);
     }
-    let now = Utc::now();
     let file = rewrite(|prev| {
         Some(match &status {
-            Ok(status) => TailnetFile::after(prev, status, now, took),
+            Ok(status) => TailnetFile::after(prev, status, routes, now, took),
             Err(why) => {
                 tracing::debug!("no Tailscale right now: {why}");
-                TailnetFile::after_failure(prev, now)
+                TailnetFile::after_failure(prev, routes, now)
             }
         })
     })?;

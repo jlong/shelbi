@@ -1,3 +1,6 @@
+mod hosts;
+mod state;
+
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::MutexGuard;
@@ -28,7 +31,16 @@ fn at(time: &str) -> DateTime<Utc> {
 
 /// The file a reading of `status` at `now` makes, with no file before it.
 fn file_of(status: &Status, now: DateTime<Utc>) -> TailnetFile {
-    TailnetFile::after(None, status, now, Duration::from_millis(40))
+    TailnetFile::after(None, status, Routes::default(), now, Duration::from_millis(40))
+}
+
+/// Routes that found each host to be the peer with this id.
+fn routes(found: &[(&str, &str)]) -> Routes {
+    let mut routes = Routes::default();
+    for (host, peer) in found {
+        routes.hosts.entry(host.to_string()).or_default().peer = Some(peer.to_string());
+    }
+    routes
 }
 
 /// A Shelbi home of its own, whose `tools.tailscale` is a script that counts
@@ -75,7 +87,18 @@ impl Home {
     }
 
     fn runs(&self) -> usize {
-        std::fs::read_to_string(self.dir.join("runs")).map_or(0, |s| s.lines().count())
+        self.lines("runs")
+    }
+
+    fn lines(&self, name: &str) -> usize {
+        std::fs::read_to_string(self.dir.join(name)).map_or(0, |s| s.lines().count())
+    }
+
+    /// `hosts` are recent machines.
+    fn uses(&self, hosts: &[&str]) {
+        let machines: Vec<_> = hosts.iter().map(|host| serde_json::json!({ "host": host })).collect();
+        let recent = serde_json::json!({ "machines": machines }).to_string();
+        std::fs::write(self.dir.join(RECENT_REMOTES_FILE), recent).unwrap();
     }
 
     fn has(&self, name: &str) -> bool {
@@ -161,9 +184,7 @@ fn an_offline_hub_trusts_no_peer() {
 fn an_expired_peer_is_offline() {
     let s = status("expired");
     assert_eq!(state(&s, "mac2"), PeerState::Offline, "though it still says online");
-    let mut before = file_of(&status("running"), at("15:00:00"));
-    before.hosts.insert("mac2".into(), TailnetHost { peer: "nMac2".into(), ..Default::default() });
-    let file = TailnetFile::after(Some(&before), &s, at("15:00:20"), Duration::ZERO);
+    let file = TailnetFile::after(None, &s, routes(&[("mac2", "nMac2")]), at("15:00:20"), Duration::ZERO);
     assert!(file.peers.iter().all(|p| p.name != "mac2"), "the picker leaves it out");
     let host = &file.hosts["mac2"];
     assert!(host.expired && host.tailscale == PeerState::Offline && host.last_seen.is_none());
@@ -301,17 +322,22 @@ fn a_refresh_keeps_what_shelbi_learned_about_a_host() {
         ..Default::default()
     };
     before.hosts.insert("jlong@devbox".into(), devbox.clone());
-    before.hosts.insert("gone".into(), TailnetHost { peer: "nGone".into(), ..Default::default() });
+    let found = routes(&[("jlong@devbox", "nDevbox"), ("gone", "nGone")]);
 
-    let after = TailnetFile::after(Some(&before), &status("running"), at("15:00:20"), Duration::ZERO);
+    let after = TailnetFile::after(Some(&before), &status("running"), found.clone(), at("15:00:20"), Duration::ZERO);
     assert_eq!(after.hosts["jlong@devbox"], TailnetHost { tailscale: PeerState::Online, ..devbox.clone() });
     assert_eq!(after.hosts["gone"].tailscale, PeerState::Unknown);
 
-    let failed = TailnetFile::after_failure(Some(&after), at("15:00:40"));
+    // The same spelling, and now another machine.
+    let moved = routes(&[("jlong@devbox", "nMac2")]);
+    let moved = TailnetFile::after(Some(&after), &status("running"), moved, at("15:00:40"), Duration::ZERO);
+    assert_eq!((moved.hosts["jlong@devbox"].last_ssh_ok, moved.hosts.len()), (None, 1));
+
+    let failed = TailnetFile::after_failure(Some(&after), found.clone(), at("15:00:40"));
     assert_eq!(failed.hosts["jlong@devbox"], devbox, "nothing from Tailscale, and the rest kept");
     assert_eq!(failed.tailnet.as_deref(), Some("tStable1"));
 
-    let elsewhere = TailnetFile::after(Some(&after), &status("other_tailnet"), at("15:00:40"), Duration::ZERO);
+    let elsewhere = TailnetFile::after(Some(&after), &status("other_tailnet"), found, at("15:00:40"), Duration::ZERO);
     assert_eq!(elsewhere.hosts["jlong@devbox"].tailscale, PeerState::Unknown, "another tailnet's machines");
     assert_eq!(elsewhere.tailnet.as_deref(), Some("tStable2"));
 }
@@ -326,12 +352,12 @@ fn a_last_seen_rounded_into_the_future_settles_on_when_it_was_noticed() {
     let mac2 = |f: &TailnetFile| f.peers.iter().find(|p| p.name == "mac2").unwrap().last_seen.unwrap();
     let mut file = file_of(&status("running"), at("16:15:50"));
     for now in ["16:16:10", "16:16:30", "16:25:00", "18:00:00"] {
-        file = TailnetFile::after(Some(&file), &s, at(now), Duration::ZERO);
+        file = TailnetFile::after(Some(&file), &s, Routes::default(), at(now), Duration::ZERO);
         assert_eq!(mac2(&file), at("16:16:10"), "at {now}");
     }
     // It came back and dropped again while nobody was looking.
     s.peers.iter_mut().for_each(|p| p.last_seen = p.last_seen.map(|_| at("20:00:00")));
-    file = TailnetFile::after(Some(&file), &s, at("20:30:00"), Duration::ZERO);
+    file = TailnetFile::after(Some(&file), &s, Routes::default(), at("20:30:00"), Duration::ZERO);
     assert_eq!(mac2(&file), at("20:00:00"));
 }
 
@@ -347,7 +373,9 @@ fn a_large_tailnet_backs_off() {
     }
     let large = Status::parse(json.to_string().as_bytes()).unwrap();
     assert_eq!(large.peers.len(), 1204);
-    let every = |took| TailnetFile::after(None, &large, at("15:00:00"), Duration::from_millis(took)).every();
+    let every = |took| {
+        TailnetFile::after(None, &large, Routes::default(), at("15:00:00"), Duration::from_millis(took)).every()
+    };
     assert_eq!(every(40), POLL);
     assert_eq!(every(600), Duration::from_secs(60), "100 times what the read took");
     assert_eq!(every(5000), SLOWEST_POLL);
@@ -366,7 +394,7 @@ fn a_refresh_publishes_what_tailscale_says() {
     assert_eq!(refresh_if_due().unwrap(), Refresh::Recent(file.clone()));
     assert_eq!(refresh_if_older_than(Duration::from_secs(5)).unwrap(), Refresh::Recent(file));
     assert_eq!(home.runs(), 1);
-    ran(refresh_if_older_than(Duration::ZERO).unwrap());
+    ran(refresh_after_wake().unwrap());
     assert_eq!(home.runs(), 2, "a wake asks at once");
 }
 
@@ -407,7 +435,7 @@ fn no_tailscale_changes_nothing() {
 #[test]
 fn turning_it_off_during_a_run_publishes_nothing() {
     let home = Home::with("running");
-    let outcome = refresh(None, |_| {
+    let outcome = refresh(None, false, |_| {
         home.config("tailscale:\n  enabled: false\n");
         Ok(status("running"))
     });
@@ -462,18 +490,13 @@ fn two_processes_refreshing_together_run_it_once() {
 #[test]
 fn a_writer_never_waits_for_a_run() {
     let home = Home::with("running");
+    home.uses(&["100.64.0.3"]);
     ran(refresh_if_due().unwrap());
-    let mid_run = refresh(Some(Duration::ZERO), |_| {
-        // What noting that a machine answered does, while `tailscale` runs.
-        let stamp = |file: &TailnetFile| {
-            let mut file = file.clone();
-            file.hosts.insert("devbox".into(), TailnetHost { peer: "nDevbox".into(), ..Default::default() });
-            Some(file)
-        };
-        rewrite(|file| stamp(file?)).unwrap();
+    let mid_run = refresh(Some(Duration::ZERO), false, |_| {
+        note_answer("100.64.0.3");
         Ok(status("running"))
     });
-    assert_eq!(ran(mid_run.unwrap()).hosts["devbox"].tailscale, PeerState::Online, "and the stamp is kept");
+    assert!(ran(mid_run.unwrap()).hosts["100.64.0.3"].last_ssh_ok.is_some(), "noted during the run, and kept");
     drop(home);
 }
 
