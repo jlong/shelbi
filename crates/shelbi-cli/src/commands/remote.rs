@@ -199,6 +199,7 @@ mod tests {
                 },
             ],
             native: None,
+            binary: None,
         };
         assert_eq!(
             human(&listing),

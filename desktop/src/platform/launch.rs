@@ -17,6 +17,7 @@
 use std::sync::{Arc, Mutex};
 
 use gpui::{App, Global};
+use shelbi_app::launch::setup::HostInstaller;
 use shelbi_app::launch::{DaemonStarter, RecentRemotes, RemoteConnector};
 
 use super::version::APP_VERSION;
@@ -46,6 +47,25 @@ pub fn services(cx: &App) -> LaunchServices {
         remote: Arc::new(shelbi_app::launch::SshRemote::new()),
         recents: RecentRemotes::live(),
     }
+}
+
+/// What Install Shelbi and Update Shelbi run on another machine, when a test
+/// sets its own.
+#[derive(Clone)]
+pub struct HostInstall(pub Arc<dyn HostInstaller>);
+
+impl Global for HostInstall {}
+
+/// The installer set for the app, else the live one over the user's own `ssh`
+/// (a test's default answers nothing, and reaches no machine).
+pub fn host_installer(cx: &App) -> Arc<dyn HostInstaller> {
+    if let Some(install) = cx.try_global::<HostInstall>() {
+        return install.0.clone();
+    }
+    #[cfg(test)]
+    return Arc::new(shelbi_app::launch::setup::FakeInstaller::default());
+    #[cfg(not(test))]
+    shelbi_orchestrator::host_setup::installer()
 }
 
 /// A finished bootstrap: its result, and its events (the daemon's relaunch

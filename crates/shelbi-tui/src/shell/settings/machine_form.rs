@@ -23,11 +23,13 @@
 //! (`shelbi_app::settings::machine_check`, the desktop's): Test connection /
 //! Test again checks the draft as typed (saved or not) and lists what it
 //! found per stage (SSH, Platform, Shelbi CLI, Git, Project directory) with
-//! what to do about anything that needs attention; Install CLI shows when the
-//! check found no compatible CLI on a platform with a release, runs the
-//! shared remote setup and checks again. While a check runs the region says
-//! so with a spinner and how long it's been, and Test becomes Stop check
-//! (an install can't be stopped: it runs to its end). On Configure, what the
+//! what to do about anything that needs attention. The setup button is beside
+//! it: Set Up on Add machine (check, install if needed, check again), Install
+//! Shelbi or Update Shelbi on Configure once a check finds it missing or old,
+//! Cancel while that runs, Try Again (and Copy Details) after a failure, and
+//! Restart Shelbi after an update the machine was too busy to finish. While a
+//! check runs the region says so with a spinner and how long it's been, and
+//! Test becomes Stop check. On Configure, what the
 //! page's reachability probe last saw of the saved host shows under it,
 //! labeled as the probe's (only SSH answering), and goes as soon as the host
 //! is edited.
@@ -41,6 +43,7 @@ use ratatui::{
 };
 use std::time::Duration;
 
+use shelbi_app::launch::setup::COPY_DETAILS_LABEL;
 use shelbi_app::settings::machine_check::{Action, Field, Focus, ReadinessForm, StageState, Tone};
 use shelbi_app::settings::machine_form as mform;
 use shelbi_app::settings::workspace_form::sentence;
@@ -59,16 +62,13 @@ use crate::theme::palette;
 pub(crate) const HOST_HELP: &str = "Use a hostname or an alias from your SSH config. Your existing SSH keys and \
                                     settings are observed. An empty SSH host uses the name.";
 
-/// What's said under the connection check, as the desktop says it.
-pub(crate) const CHECK_NOTE: &str = "Shelbi checks the remote CLI and offers to install a compatible version when needed.";
-
 /// The spinner's frames, a tenth of a second each.
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
-/// Whether pressing Test stops the check running now (an install can't be
-/// stopped).
+/// Whether pressing Test stops the check running now (a setup has its own
+/// Cancel).
 fn stops(form: &ReadinessForm, focus: Focus) -> bool {
-    focus == Focus::Test && form.running().is_some() && !form.installing()
+    focus == Focus::Test && form.running().is_some() && !form.setting_up() && !form.installing()
 }
 
 /// The form's key: the TUI's text editing (at the end of the text) and its
@@ -336,19 +336,28 @@ pub(super) fn render(
         if let Some(aside) = extra.aside {
             out.text(aside, gray);
         }
-        // Install CLI when it can help, then Test connection / Test again
-        // (Stop check while one runs), as the desktop's.
+        // The setup button, then Test connection / Test again (Stop check while
+        // one runs), then Copy Details, as the desktop's.
         let running = form.running().is_some();
         let mut buttons = Vec::new();
-        if form.offers_install() {
-            buttons.push((Button::primary("Install CLI").focused(form.focus() == Focus::InstallCli).enabled(!form.saving()), Focus::InstallCli));
+        if let Some(setup) = form.setup_button() {
+            // Cancel isn't what the form is for.
+            let button = if form.setting_up() { Button::secondary(setup.label) } else { Button::primary(setup.label) };
+            let on = setup.enabled && !form.saving();
+            buttons.push((button.focused(form.focus() == Focus::Setup).enabled(on), Focus::Setup));
         }
         let test = if stops(form, Focus::Test) { "Stop check" } else { form.test_label() };
         let test_on = !form.saving() && (!running || stops(form, Focus::Test));
         buttons.push((Button::secondary(test).focused(form.focus() == Focus::Test).enabled(test_on), Focus::Test));
+        if form.details().is_some() {
+            let copy = Button::secondary(COPY_DETAILS_LABEL).focused(form.focus() == Focus::Copy);
+            buttons.push((copy.enabled(!form.saving()), Focus::Copy));
+        }
         out.blank();
         out.buttons(&buttons, Align::Left);
-        out.text(CHECK_NOTE, muted);
+        if let Some(note) = form.setup_note() {
+            out.text(&note, muted);
+        }
         if let Some(note) = probe.and_then(|s| form.probe_note(s)) {
             let style = match probe {
                 Some(MachineStatus::Unreachable(_)) => red,
@@ -375,8 +384,10 @@ pub(super) fn render(
     );
     let hint = if form.saving() {
         "Saving… (nothing else runs until this lands)".to_string()
+    } else if form.setting_up() {
+        "Setting up… Cancel stops it · Esc closes the form · nothing is saved until you save".to_string()
     } else if form.installing() {
-        "Installing… it runs to its end · Esc closes the form".to_string()
+        "Restarting Shelbi… Esc closes the form".to_string()
     } else if form.running().is_some() {
         "Checking… Stop check or Esc stops it · nothing is saved until you save".to_string()
     } else {

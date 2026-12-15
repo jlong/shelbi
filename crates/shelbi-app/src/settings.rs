@@ -51,7 +51,7 @@
 //!   workspace forms, over the shared pool service.
 //! - [`machine_form`]: the Add machine / Configure machine forms' draft,
 //!   over the shared machine service, and [`machine_check`]: their
-//!   connection check (readiness stages, Install CLI) over the readiness
+//!   connection check (readiness stages, Set Up) over the readiness
 //!   service.
 //! - [`workflow_editor`]: one workflow's editor (its draft, the changes the
 //!   Form and the Builder make to it, Save, Discard and the leave prompt).

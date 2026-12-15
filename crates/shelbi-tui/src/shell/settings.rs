@@ -1748,9 +1748,15 @@ impl SettingsShell {
         outcome: shelbi_app::settings::machine_check::CheckOutcome,
     ) -> SettingsAction {
         match self.workspaces.check_finished(form, request, outcome) {
-            Some(status) => SettingsAction::Status(status),
-            None => SettingsAction::Stay,
+            workspaces::Checked::Say(status) => SettingsAction::Status(status),
+            workspaces::Checked::Next(job) => SettingsAction::RunCheck(job),
+            workspaces::Checked::Done => SettingsAction::Stay,
         }
+    }
+
+    /// The look at a machine waiting to restart Shelbi, when one is due.
+    pub(crate) fn poll_machine(&mut self, now: std::time::Instant) -> SettingsAction {
+        self.workspaces.poll_machine(now).map_or(SettingsAction::Stay, SettingsAction::RunCheck)
     }
 
     /// A change was committed to the pool: the Workspaces page reads again

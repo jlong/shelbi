@@ -12,6 +12,8 @@
 //! - [`remote`] is the Connect to Remote Session seam ([`RemoteConnector`]),
 //!   its session type, and the dialog's words.
 //! - [`connect`] is that dialog's two steps ([`ConnectFlow`]).
+//! - [`setup`] is Install Shelbi and Update on a host that needs it: the
+//!   checklist, and what runs it ([`setup::HostSetup`]).
 //! - [`ssh`] is the real connector ([`ssh::SshRemote`]): the host's own
 //!   `shelbi remote list --json` over the user's `ssh`, and the terminal
 //!   command that opens a remote session ([`ssh::terminal_command`]).
@@ -33,6 +35,7 @@ pub mod machines;
 pub mod recent;
 pub mod remote;
 pub mod route;
+pub mod setup;
 pub mod shell;
 pub mod ssh;
 pub mod tailnet_peers;

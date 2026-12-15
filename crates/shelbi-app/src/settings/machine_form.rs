@@ -28,7 +28,7 @@
 //! - **Saving** runs once at a time ([`MachineForm::begin_save`] refuses a
 //!   second); an answer for an older save is dropped.
 //!
-//! The connection check (Test connection, Install CLI) layers over this
+//! The connection check (Test connection, Set Up) layers over this
 //! draft ([`super::machine_check::ReadinessForm`], which both clients run):
 //! [`Controls::checks`] puts its buttons in the Tab order,
 //! [`MachineForm::check_key`] says what a result is for, and
@@ -82,9 +82,20 @@ pub enum Focus {
     Browse,
     /// Test connection / Test again.
     Test,
-    InstallCli,
+    /// The setup button: Set Up, Install Shelbi, Update Shelbi, Cancel, Try
+    /// Again or Restart Shelbi (`super::machine_check` says which).
+    Setup,
+    /// Copy Details, after a failure.
+    Copy,
     Cancel,
     Submit,
+}
+
+/// The connection check's buttons that come and go, as they are now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CheckButtons {
+    pub setup: bool,
+    pub copy: bool,
 }
 
 /// The controls a client offers beyond the fields and Cancel / Submit.
@@ -109,8 +120,10 @@ pub enum Action {
     Browse,
     /// Test connection / Test again was pressed.
     Test,
-    /// Install CLI was pressed.
-    InstallCli,
+    /// The setup button was pressed.
+    Setup,
+    /// Copy Details was pressed.
+    Copy,
 }
 
 /// The save the service runs.
@@ -470,9 +483,9 @@ impl MachineForm {
         }
     }
 
-    /// The controls Tab visits, in order. `install`: whether the client's
-    /// connection check offers Install CLI now.
-    pub fn focus_order(&self, install: bool) -> Vec<Focus> {
+    /// The controls Tab visits, in order. `check`: which of the
+    /// connection check's buttons show now.
+    pub fn focus_order(&self, check: CheckButtons) -> Vec<Focus> {
         let mut order = vec![Focus::Field(Field::Name)];
         if self.remote() {
             order.push(Focus::Field(Field::Host));
@@ -484,8 +497,11 @@ impl MachineForm {
         order.push(Focus::Field(Field::Tags));
         if self.remote() && self.controls.checks {
             order.push(Focus::Test);
-            if install {
-                order.push(Focus::InstallCli);
+            if check.setup {
+                order.push(Focus::Setup);
+            }
+            if check.copy {
+                order.push(Focus::Copy);
             }
         }
         order.extend([Focus::Cancel, Focus::Submit]);
@@ -497,16 +513,16 @@ impl MachineForm {
         self.focus = focus;
     }
 
-    /// Keep focus on a control the form shows (Install CLI comes and goes).
-    pub fn settle_focus(&mut self, install: bool) {
-        let order = self.focus_order(install);
+    /// Keep focus on a control the form shows (the check's come and go).
+    pub fn settle_focus(&mut self, check: CheckButtons) {
+        let order = self.focus_order(check);
         if !order.contains(&self.focus) {
             self.focus = if order.contains(&Focus::Test) { Focus::Test } else { Focus::Submit };
         }
     }
 
-    fn step_focus(&mut self, forward: bool, install: bool) {
-        let order = self.focus_order(install);
+    fn step_focus(&mut self, forward: bool, check: CheckButtons) {
+        let order = self.focus_order(check);
         let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         let next = if forward {
             (at + 1) % order.len()
@@ -524,7 +540,8 @@ impl MachineForm {
             Focus::Cancel => Action::Cancel,
             Focus::Browse => Action::Browse,
             Focus::Test => Action::Test,
-            Focus::InstallCli => Action::InstallCli,
+            Focus::Setup => Action::Setup,
+            Focus::Copy => Action::Copy,
         }
     }
 
@@ -534,15 +551,15 @@ impl MachineForm {
     }
 
     /// A key the form takes: Tab and ⇧Tab, Return and Esc anywhere, Space
-    /// on a button. `None` lets it through (to the field). `install` as for
+    /// on a button. `None` lets it through (to the field). `check` as for
     /// [`Self::focus_order`].
-    pub fn key(&mut self, chord: KeyChord, install: bool) -> Option<Action> {
+    pub fn key(&mut self, chord: KeyChord, check: CheckButtons) -> Option<Action> {
         let bare = chord.mods == Mods::NONE;
         let on_button = !matches!(self.focus, Focus::Field(_));
         match chord.code {
-            Key::Tab if bare => self.step_focus(true, install),
-            Key::Tab if chord.mods == Mods::SHIFT => self.step_focus(false, install),
-            Key::BackTab if bare || chord.mods == Mods::SHIFT => self.step_focus(false, install),
+            Key::Tab if bare => self.step_focus(true, check),
+            Key::Tab if chord.mods == Mods::SHIFT => self.step_focus(false, check),
+            Key::BackTab if bare || chord.mods == Mods::SHIFT => self.step_focus(false, check),
             Key::Esc if bare => return Some(Action::Cancel),
             Key::Enter if bare => return Some(self.press(self.focus)),
             Key::Char(' ') if bare && on_button => return Some(self.press(self.focus)),
@@ -583,6 +600,8 @@ pub fn notice(change: &MachineChange, added: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SETUP: CheckButtons = CheckButtons { setup: true, copy: false };
     use std::path::PathBuf;
 
     fn remote() -> Machine {
@@ -650,13 +669,13 @@ mod tests {
         assert_eq!(f.fields_shown(), [Field::Name, Field::WorkDir, Field::Tags]);
         assert_eq!(f.text(Field::WorkDir), "~/Projects/my-project");
         assert_eq!(
-            f.focus_order(false),
+            f.focus_order(CheckButtons::default()),
             [Focus::Field(Field::Name), Focus::Field(Field::WorkDir), Focus::Field(Field::Tags), Focus::Cancel, Focus::Submit],
             "no chooser unless the client offers one"
         );
         let browse = f.clone().with_controls(Controls { browse: true, checks: true });
         assert_eq!(
-            browse.focus_order(true),
+            browse.focus_order(SETUP),
             [
                 Focus::Field(Field::Name),
                 Focus::Field(Field::WorkDir),
@@ -787,43 +806,43 @@ mod tests {
     #[test]
     fn check_buttons_join_the_order_only_when_offered() {
         let f = MachineForm::configure("p", &remote(), 0, None);
-        assert!(!f.focus_order(true).contains(&Focus::Test), "no check controls by default");
+        assert!(!f.focus_order(SETUP).contains(&Focus::Test), "no check controls by default");
         let f = f.with_controls(Controls { browse: true, checks: true });
-        assert!(f.focus_order(false).contains(&Focus::Test));
-        assert!(!f.focus_order(false).contains(&Focus::InstallCli));
-        assert!(f.focus_order(true).contains(&Focus::InstallCli));
-        assert!(!f.focus_order(true).contains(&Focus::Browse), "no chooser for a remote");
+        assert!(f.focus_order(CheckButtons::default()).contains(&Focus::Test));
+        assert!(!f.focus_order(CheckButtons::default()).contains(&Focus::Setup));
+        assert!(f.focus_order(SETUP).contains(&Focus::Setup));
+        assert!(!f.focus_order(SETUP).contains(&Focus::Browse), "no chooser for a remote");
         let mut f = f;
-        f.set_focus(Focus::InstallCli);
-        f.settle_focus(false);
+        f.set_focus(Focus::Setup);
+        f.settle_focus(CheckButtons::default());
         assert_eq!(f.focus(), Focus::Test);
         let mut plain = MachineForm::add("p");
         plain.set_focus(Focus::Test);
-        plain.settle_focus(false);
+        plain.settle_focus(CheckButtons::default());
         assert_eq!(plain.focus(), Focus::Submit);
         assert_eq!(plain.press(Focus::Test), Action::Test);
-        assert_eq!(plain.press(Focus::InstallCli), Action::InstallCli);
+        assert_eq!(plain.press(Focus::Setup), Action::Setup);
     }
 
     #[test]
     fn keys_move_focus_submit_and_cancel() {
         let mut f = MachineForm::add("p");
-        assert_eq!(f.key(chord(Key::Tab, Mods::NONE), false), Some(Action::Stay));
+        assert_eq!(f.key(chord(Key::Tab, Mods::NONE), CheckButtons::default()), Some(Action::Stay));
         assert_eq!(f.focus(), Focus::Field(Field::Host));
-        f.key(chord(Key::Tab, Mods::SHIFT), false);
+        f.key(chord(Key::Tab, Mods::SHIFT), CheckButtons::default());
         assert_eq!(f.focus(), Focus::Field(Field::Name));
-        f.key(chord(Key::BackTab, Mods::SHIFT), false);
+        f.key(chord(Key::BackTab, Mods::SHIFT), CheckButtons::default());
         assert_eq!(f.focus(), Focus::Submit, "wraps");
-        f.key(chord(Key::Tab, Mods::NONE), false);
+        f.key(chord(Key::Tab, Mods::NONE), CheckButtons::default());
         assert_eq!(f.focus(), Focus::Field(Field::Name));
-        assert_eq!(f.key(chord(Key::Char(' '), Mods::NONE), false), None, "a field's space is typed");
-        assert_eq!(f.key(chord(Key::Char('a'), Mods::NONE), false), None);
-        assert_eq!(f.key(chord(Key::Esc, Mods::NONE), false), Some(Action::Cancel));
-        assert!(matches!(f.key(chord(Key::Enter, Mods::NONE), false), Some(Action::Save(..))));
+        assert_eq!(f.key(chord(Key::Char(' '), Mods::NONE), CheckButtons::default()), None, "a field's space is typed");
+        assert_eq!(f.key(chord(Key::Char('a'), Mods::NONE), CheckButtons::default()), None);
+        assert_eq!(f.key(chord(Key::Esc, Mods::NONE), CheckButtons::default()), Some(Action::Cancel));
+        assert!(matches!(f.key(chord(Key::Enter, Mods::NONE), CheckButtons::default()), Some(Action::Save(..))));
 
         let mut f = MachineForm::add("p");
         f.set_focus(Focus::Cancel);
-        assert_eq!(f.key(chord(Key::Char(' '), Mods::NONE), false), Some(Action::Cancel));
+        assert_eq!(f.key(chord(Key::Char(' '), Mods::NONE), CheckButtons::default()), Some(Action::Cancel));
     }
 
     #[test]

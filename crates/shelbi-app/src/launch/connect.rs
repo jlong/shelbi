@@ -17,10 +17,19 @@
 //! and [`ConnectFlow::started`] the session to connect to once it's up.
 //! Nothing starts the far daemon without that press.
 //!
+//! A host with no Shelbi, or an older copy Shelbi manages there, is said the
+//! same way, and the primary button becomes Install Shelbi or Update Shelbi
+//! ([`ConnectFlow::offers_setup`]). A press hands back what to run
+//! ([`ConnectFlow::begin_setup`], on a [`super::setup::HostSetup`]), the dialog
+//! shows its checklist ([`Stage::Setup`]), and when it's done the host is
+//! searched again ([`ConnectFlow::setup_done`]). Nothing is installed without
+//! that press.
+//!
 //! [`RemoteConnector::find_sessions`]: super::RemoteConnector::find_sessions
 //! [`RemoteConnector::start_daemon`]: super::RemoteConnector::start_daemon
 
 use super::remote::{validate_host, RemoteError, RemoteSession};
+use super::setup::SetupKind;
 use super::LaunchError;
 
 /// The Host step's primary button while the search runs.
@@ -35,7 +44,13 @@ pub fn no_sessions(host: &str) -> String {
     format!("There are no Shelbi sessions on {host}.")
 }
 
-/// Which of the two screens shows.
+/// What it says instead once Shelbi was just installed there: there was
+/// nothing to have sessions until now.
+pub fn installed_without_projects(host: &str) -> String {
+    format!("Shelbi is installed on {host}, with no projects yet. Add one there, then find its sessions.")
+}
+
+/// Which of the screens shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     /// The SSH host field, Cancel, Find Sessions.
@@ -43,6 +58,9 @@ pub enum Stage {
     /// "Connected as <user>", Change Host, the host's sessions, Cancel,
     /// Connect.
     Choose,
+    /// Install Shelbi or Update Shelbi running on the host: its checklist and
+    /// its buttons ([`super::setup::SetupFlow`]).
+    Setup,
 }
 
 /// The blocking call in flight.
@@ -74,6 +92,11 @@ pub struct ConnectFlow {
     /// The session a connect found the host's daemon stopped for: the
     /// primary button offers to start it.
     stopped: Option<RemoteSession>,
+    /// What would fix the error shown, and the host to do it on: the primary
+    /// button offers it.
+    setup: Option<(String, SetupKind)>,
+    /// Shelbi was set up there since the host was typed.
+    was_set_up: bool,
 }
 
 impl Default for ConnectFlow {
@@ -93,6 +116,8 @@ impl ConnectFlow {
             busy: None,
             error: None,
             stopped: None,
+            setup: None,
+            was_set_up: false,
         }
     }
 
@@ -104,6 +129,15 @@ impl ConnectFlow {
         let mut flow = ConnectFlow::new();
         flow.host = host.to_string();
         flow.set_error(error);
+        flow
+    }
+
+    /// [`Self::with_host`] for a connect to `host` that failed with `error`:
+    /// said under the field, with Install Shelbi or Update Shelbi offered when
+    /// that would fix it.
+    pub fn with_failure(host: &str, error: &RemoteError) -> ConnectFlow {
+        let mut flow = ConnectFlow::with_host(host, Some(error.to_string()));
+        flow.setup = error.setup().map(|kind| (host.to_string(), kind));
         flow
     }
 
@@ -127,6 +161,8 @@ impl ConnectFlow {
         if text != self.host {
             self.host = text.to_string();
             self.error = None;
+            self.setup = None;
+            self.was_set_up = false;
         }
     }
 
@@ -176,11 +212,16 @@ impl ConnectFlow {
     pub fn primary_label(&self) -> &'static str {
         match (self.stage, self.busy) {
             (Stage::Host, Some(Busy::Finding)) => FINDING_LABEL,
+            (Stage::Host | Stage::Choose, None) if self.setup.is_some() => {
+                self.setup.as_ref().map_or("", |(_, kind)| kind.label())
+            }
             (Stage::Host, _) => super::remote::FIND_SESSIONS_LABEL,
             (_, Some(Busy::Starting)) => STARTING_LABEL,
             (Stage::Choose, Some(Busy::Connecting)) => CONNECTING_LABEL,
             (Stage::Choose, _) if self.stopped.is_some() => super::remote::START_DAEMON_LABEL,
             (Stage::Choose, _) => super::remote::CONNECT_LABEL,
+            // The checklist has its own buttons.
+            (Stage::Setup, _) => "",
         }
     }
 
@@ -193,6 +234,7 @@ impl ConnectFlow {
         match validate_host(&self.host) {
             Ok(host) => {
                 self.error = None;
+                self.setup = None;
                 self.busy = Some(Busy::Finding);
                 Some(host)
             }
@@ -211,7 +253,9 @@ impl ConnectFlow {
         }
         self.busy = None;
         match result {
-            Ok((_, sessions)) if sessions.is_empty() => self.error = Some(no_sessions(host)),
+            Ok((_, sessions)) if sessions.is_empty() => {
+                self.error = Some(if self.was_set_up { installed_without_projects(host) } else { no_sessions(host) });
+            }
             Ok((user, sessions)) => {
                 self.found = Some(Found {
                     host: host.to_string(),
@@ -222,7 +266,49 @@ impl ConnectFlow {
                 self.selected = 0;
                 self.error = None;
             }
-            Err(e) => self.error = Some(e.to_string()),
+            Err(e) => self.refused(host, &e),
+        }
+    }
+
+    /// `error` on `host`, with what would fix it.
+    fn refused(&mut self, host: &str, error: &RemoteError) {
+        self.error = Some(error.to_string());
+        self.setup = error.setup().map(|kind| (host.to_string(), kind));
+    }
+
+    /// What the primary button does instead of finding or connecting: the
+    /// error shown says Shelbi is missing or old there.
+    pub fn offers_setup(&self) -> Option<&SetupKind> {
+        self.setup.as_ref().filter(|_| self.busy.is_none() && self.stage != Stage::Setup).map(|(_, kind)| kind)
+    }
+
+    /// Install Shelbi or Update Shelbi was pressed: the host to run it on, and
+    /// what to run. The checklist shows.
+    pub fn begin_setup(&mut self) -> Option<(String, SetupKind)> {
+        self.offers_setup()?;
+        self.error = None;
+        self.stage = Stage::Setup;
+        self.setup.take()
+    }
+
+    /// The setup went through: the host to search again (the flow is finding;
+    /// hand its answer to [`Self::found`]).
+    pub fn setup_done(&mut self, host: &str) -> Option<String> {
+        if self.stage != Stage::Setup {
+            return None;
+        }
+        self.leave_setup();
+        self.was_set_up = true;
+        self.busy = Some(Busy::Finding);
+        Some(host.to_string())
+    }
+
+    /// Back to the host field from the checklist.
+    pub fn leave_setup(&mut self) {
+        if self.stage == Stage::Setup {
+            self.stage = Stage::Host;
+            self.error = None;
+            self.stopped = None;
         }
     }
 
@@ -234,6 +320,7 @@ impl ConnectFlow {
         self.stage = Stage::Host;
         self.error = None;
         self.stopped = None;
+        self.setup = None;
     }
 
     /// Connect to session `index` (a row's Connect), or the selected one
@@ -247,6 +334,7 @@ impl ConnectFlow {
         let session = self.sessions().get(index)?.clone();
         self.selected = index;
         self.error = None;
+        self.setup = None;
         self.busy = Some(Busy::Connecting);
         Some(session)
     }
@@ -267,7 +355,13 @@ impl ConnectFlow {
                 if let LaunchError::Remote(RemoteError::DaemonStopped { .. }) = &e {
                     self.stopped = self.sessions().get(self.selected).cloned();
                 }
-                self.error = Some(e.to_string());
+                match &e {
+                    LaunchError::Remote(error) => {
+                        let host = self.found.as_ref().map(|f| f.host.clone()).unwrap_or_default();
+                        self.refused(&host, error);
+                    }
+                    e => self.error = Some(e.to_string()),
+                }
                 false
             }
         }
@@ -316,6 +410,55 @@ impl ConnectFlow {
 mod tests {
     use super::*;
     use crate::launch::remote::{choose_intro, HOST_INTRO, START_DAEMON_LABEL};
+
+    #[test]
+    fn a_host_without_shelbi_offers_to_install_it_then_searches_again() {
+        let mut flow = ConnectFlow::new();
+        assert_eq!(flow.begin_setup(), None, "nothing to install yet");
+        flow.set_host("devbox");
+        let host = flow.find().unwrap();
+        flow.found(&host, Err(RemoteError::NoShelbi { host: host.clone() }));
+        assert_eq!(flow.error(), Some("Shelbi isn't installed on devbox."));
+        assert_eq!(flow.primary_label(), "Install Shelbi");
+        // Another host is another question.
+        let mut other = flow.clone();
+        other.set_host("mac2");
+        assert_eq!((other.offers_setup(), other.primary_label()), (None, "Find Sessions"));
+
+        assert_eq!(flow.begin_setup(), Some(("devbox".into(), SetupKind::Install)));
+        assert_eq!(flow.stage(), Stage::Setup);
+        assert_eq!(flow.begin_setup(), None, "once");
+        assert_eq!(flow.setup_done("devbox").as_deref(), Some("devbox"));
+        assert_eq!((flow.stage(), flow.busy()), (Stage::Host, Some(Busy::Finding)));
+        flow.found("devbox", Ok(("jlong".into(), Vec::new())));
+        assert_eq!(flow.error(), Some(installed_without_projects("devbox").as_str()));
+        assert_eq!(flow.offers_setup(), None);
+    }
+
+    #[test]
+    fn an_old_shelbi_offers_an_update_only_where_shelbi_may() {
+        let mismatch = |update| RemoteError::VersionMismatch {
+            host: "devbox".into(),
+            local: "0.17.0".into(),
+            remote: "0.16.0".into(),
+            update,
+        };
+        let flow = ConnectFlow::with_failure("devbox", &mismatch(true));
+        assert_eq!(flow.primary_label(), "Update Shelbi");
+        assert_eq!(flow.host(), "devbox");
+        let mut theirs = ConnectFlow::with_failure("devbox", &mismatch(false));
+        assert_eq!(theirs.primary_label(), "Find Sessions");
+        assert_eq!(theirs.begin_setup(), None);
+
+        // Found out only when connecting: the same offer, under the list.
+        let mut flow = on_choose();
+        flow.connect(None).unwrap();
+        flow.connected(Err(LaunchError::Remote(mismatch(true))));
+        assert_eq!(flow.primary_label(), "Update Shelbi");
+        assert_eq!(flow.begin_setup().unwrap().0, "devbox");
+        flow.leave_setup();
+        assert_eq!(flow.stage(), Stage::Host);
+    }
 
     #[test]
     fn a_stopped_daemon_offers_to_start_it_then_connects() {

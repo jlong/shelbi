@@ -5281,7 +5281,7 @@ fn a_connection_check_writes_nothing_and_goes_stale_with_the_host(cx: &mut TestA
     s.click("machine-configure-Build server");
     let check = |s: &Settings| s.read(|_, cx| s.form().read(cx).state().check().clone());
     assert_eq!(check(&s), Check::NotChecked, "never the successful fixture");
-    assert!(!s.drawn("machine-install-cli"));
+    assert!(!s.drawn("machine-setup"));
     s.click("machine-test");
     s.saved();
     let requests = seen.lock().unwrap().clone();
@@ -5289,15 +5289,75 @@ fn a_connection_check_writes_nothing_and_goes_stale_with_the_host(cx: &mut TestA
     assert_eq!(requests[0].intent, ReadinessIntent::Test);
     assert_eq!(requests[0].target.host, "build-server");
     assert_eq!(requests[0].target.machine.as_deref(), Some("Build server"));
-    assert!(s.drawn("machine-install-cli"), "the check asks for the CLI");
-    s.click("machine-install-cli");
+    assert!(s.drawn("machine-setup"), "the check asks for the CLI");
+    s.click("machine-setup");
     s.saved();
     assert_eq!(seen.lock().unwrap()[1].intent, ReadinessIntent::InstallCli);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "checks never touch the config");
 
     s.type_in_form(MachineField::Host, "build-2");
     assert_eq!(check(&s), Check::NotChecked, "a new host isn't checked");
-    assert!(!s.drawn("machine-install-cli"));
+    assert!(!s.drawn("machine-setup"));
+}
+
+/// Set Up on a typed host: its check, the install it found was needed and
+/// the check after, from the one press (`tn-setup-ui`).
+#[gpui::test]
+fn set_up_checks_then_installs_from_one_press(cx: &mut TestAppContext) {
+    let _home = Home::with_project("mf-set-up", "alpha");
+    let file = write_pool("alpha", SMALL_POOL);
+    let before = std::fs::read_to_string(&file).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    cx.update(|cx| {
+        cx.set_global(MachineEngine {
+            save: save_with(QuietOps::default()),
+            readiness: std::sync::Arc::new(move |request: &_, _| {
+                let request: &shelbi_app::settings::machine_check::ReadinessRequest = request;
+                log.lock().unwrap().push((request.intent, request.target.host.clone()));
+                CheckOutcome::Checked(match request.intent {
+                    ReadinessIntent::InstallCli => samples::ready(),
+                    _ => samples::needs_cli(),
+                })
+            }),
+            record: recording_records().0,
+        })
+    });
+    let mut s = Settings::open_workspaces(cx);
+    s.click("machines-add");
+    s.type_in_form(MachineField::Name, "GPU box");
+    s.type_in_form(MachineField::Host, "gpu-alias");
+    s.type_in_form(MachineField::WorkDir, "/srv/p");
+    s.saved();
+    assert!(seen.lock().unwrap().is_empty(), "typing a host runs nothing");
+    assert!(!s.drawn("machine-stages"), "nor shows a checklist");
+
+    s.click("machine-setup");
+    s.saved();
+    let host = "gpu-alias".to_string();
+    assert_eq!(*seen.lock().unwrap(), [(ReadinessIntent::Test, host.clone()), (ReadinessIntent::InstallCli, host)]);
+    assert_eq!(s.check_title(), "Connection successful");
+    assert!(s.drawn("machine-stages"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "setting up adds no machine");
+}
+
+/// Cancel stops the install's own flag, and its answer is dropped.
+#[gpui::test]
+fn cancel_stops_a_set_up(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    let _home = Home::with_project("mf-set-up-cancel", "alpha");
+    write_pool("alpha", SMALL_POOL);
+    let (mut s, records) = Settings::open_checked(cx, CheckOutcome::Checked(samples::needs_cli()));
+    s.click("machine-configure-Build server");
+    s.click("machine-test");
+    s.saved();
+    let flag = s.press_unparked(MachineFocus::Setup);
+    let form = s.form();
+    s.h.cx.update(|window, cx| form.update(cx, |f, cx| f.press_button(MachineFocus::Setup, window, cx)));
+    s.saved();
+    assert!(flag.load(Ordering::Acquire), "Cancel reaches the install");
+    assert_eq!(s.check_title(), "Setup stopped");
+    assert!(records.lock().unwrap().is_empty());
 }
 
 impl Settings {

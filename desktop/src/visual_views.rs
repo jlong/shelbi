@@ -514,6 +514,7 @@ pub fn run(out: PathBuf) -> ! {
                 },
             ],
             native: Some(shelbi_app::launch::NativeCapability::current()),
+            binary: None,
         };
         let err = |e: MachineError| MachineStatus::Error(e);
         let now = chrono::Utc::now();
@@ -575,6 +576,54 @@ pub fn run(out: PathBuf) -> ! {
                 gone: (name == "project-gone").then_some("api"),
                 tailnet: name.starts_with("online-").then(|| online.clone()),
                 now,
+                setup: None,
+            });
+            let (_, window) = open(&mut cx, |cx| {
+                cx.new(|_| Screen(Box::new(move |theme, _| render_machine_screen(&screen, theme, |_, _, _| {}))))
+            });
+            save(&mut cx, window, &out, &format!("machine-screen-{name}.png"));
+        }
+        // `tn-setup-ui`: an older copy Shelbi manages there, and the
+        // checklist of an install or update as it goes and as it ends.
+        use shelbi_app::launch::setup::{DaemonRefresh, Installed, SetupFailure, SetupFlow, SetupKind, SetupStep};
+        let v = || env!("CARGO_PKG_VERSION").to_string();
+        let update = || SetupKind::Update { from: "0.12.1".into() };
+        let going = |kind: SetupKind| {
+            let mut flow = SetupFlow::new(host, kind);
+            for step in [SetupStep::Connected, SetupStep::Platform("Linux x86_64".into()), SetupStep::Installing(v())] {
+                flow.step(step);
+            }
+            flow
+        };
+        let ended = |kind, result| {
+            let mut flow = going(kind);
+            flow.finished(result);
+            flow
+        };
+        let waits = |running: &[&str]| {
+            let running = running.iter().map(|r| r.to_string()).collect();
+            Ok(Installed { version: v(), daemon: Ok(DaemonRefresh::Stale { running }) })
+        };
+        let dropped = || Err(SetupFailure { message: "The connection dropped. Try again, it’s safe to repeat.".into() });
+        let mut managed = listing.clone();
+        managed.binary = Some("~/.shelbi/bin/shelbi".into());
+        let no_shelbi = err(MachineError::NoShelbi);
+        let older = err(MachineError::NotNative { notice: String::new() });
+        for (name, status, setup) in [
+            ("update-offered", &older, None),
+            ("installing", &no_shelbi, Some(going(SetupKind::Install))),
+            ("install-failed", &no_shelbi, Some(ended(SetupKind::Install, dropped()))),
+            ("update-restart-busy", &older, Some(ended(update(), waits(&["fix-login (delta)"])))),
+            ("update-restart-idle", &older, Some(ended(update(), waits(&[])))),
+        ] {
+            let screen = MachineScreen::of(&MachineFacts {
+                host,
+                status: Some(status),
+                project: Some("shelbi"),
+                can_connect: true,
+                listing: (status == &older).then_some(&managed),
+                setup,
+                ..MachineFacts::default()
             });
             let (_, window) = open(&mut cx, |cx| {
                 cx.new(|_| Screen(Box::new(move |theme, _| render_machine_screen(&screen, theme, |_, _, _| {}))))

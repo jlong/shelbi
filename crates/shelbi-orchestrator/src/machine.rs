@@ -350,7 +350,7 @@ pub trait RemoteExec {
 /// hanging. Overridable via `$SHELBI_MACHINE_SSH_TIMEOUT_SECS`.
 const DEFAULT_SSH_DEADLINE: Duration = Duration::from_secs(120);
 
-fn ssh_deadline() -> Duration {
+pub(crate) fn ssh_deadline() -> Duration {
     std::env::var("SHELBI_MACHINE_SSH_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -434,25 +434,18 @@ impl RemoteExec for SshExec {
     }
 
     fn run_script_with_stdin(&self, script: &str, stdin: &[u8]) -> io::Result<ExecOutput> {
-        use std::io::Write;
-        use std::process::Stdio;
         // No wall-clock deadline here: the stdin payload is a release tarball
         // and a slow link must not look like an unreachable host. Transport
         // death still surfaces as a non-zero exit, which the caller classifies.
-        self.cancelled()?;
         let mut cmd = shelbi_ssh::build_command(&self.host, ["sh", "-c", script]);
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn()?;
-        // Capture the write error rather than `?`-ing it: a remote that exits
-        // early (refused auth, read-only home) closes the pipe, and we want its
-        // stderr, not a bare BrokenPipe.
-        {
-            let mut si = child.stdin.take().expect("stdin piped");
-            let _ = si.write_all(stdin);
-        }
-        let out = child.wait_with_output()?;
+        let never = AtomicBool::new(false);
+        let out = shelbi_ssh::askpass::run_until_fed(
+            &mut cmd,
+            None,
+            Duration::MAX,
+            Some(stdin),
+            Some(self.cancel.as_deref().unwrap_or(&never)),
+        )?;
         Ok(ExecOutput {
             code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -1100,6 +1093,9 @@ pub enum SetupError {
     WontRun { version: Version, detail: String, kept: bool },
     /// The managed copy is newer than the hub, so setup won't replace it.
     ManagedNewer { installed: Version, hub: Version },
+    /// The machine runs a `shelbi` someone installed another way, which Shelbi
+    /// never touches, and the hub needs exactly its own version there.
+    PathInstall { path: String, installed: Option<Version>, hub: Version },
     /// The connection dropped after the machine had answered.
     ConnectionLost(String),
     /// The install outlasted its deadline and was stopped.
@@ -1173,6 +1169,11 @@ impl SetupError {
                 if *kept { "The previous version was kept.".to_string() } else { unchanged }
             ),
             SetupError::ManagedNewer { installed, hub } => newer_managed_message(host, installed, hub),
+            SetupError::PathInstall { path, installed, hub } => format!(
+                "{host} runs {} at {path}, which Shelbi didn’t install. {unchanged} Update it there to {hub}, then \
+                 try again.",
+                installed.map_or("a shelbi with no version".to_string(), |v| format!("Shelbi {v}"))
+            ),
             SetupError::ConnectionLost(d) => {
                 format!("The connection dropped{}. Try again, it’s safe to repeat.", why(d))
             }
@@ -1202,11 +1203,12 @@ impl SetupError {
 /// since replacing that copy would be a downgrade.
 pub(crate) fn newer_managed_message(host: &str, installed: &Version, hub: &Version) -> String {
     let here = shelbi_app::settings::workspaces::LOCAL_PHRASE;
-    format!(
-        "{host} has Shelbi {} in ~/.shelbi/bin, newer than {here}’s {}. Update {here}.",
-        installed.line(),
-        hub.line()
-    )
+    let (theirs, ours) = if installed.line() == hub.line() {
+        (installed.to_string(), hub.to_string())
+    } else {
+        (installed.line(), hub.line())
+    };
+    format!("{host} has Shelbi {theirs} in ~/.shelbi/bin, newer than {here}’s {ours}. Update {here}.")
 }
 
 // Sentinel exit codes the install scripts use so failure classification is
@@ -1449,31 +1451,91 @@ pub fn setup(
     fetch: &dyn HubFetch,
     hub: &Version,
 ) -> Result<SetupAction, SetupError> {
+    setup_watched(exec, fetch, hub, Match::Line, &|_| {})
+}
+
+/// How close an installed `shelbi` must be for [`setup_watched`] to keep it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Match {
+    /// The same `major.minor`: enough for the hub to run workers through it.
+    Line,
+    /// Exactly the hub's version: what the desktop's full window needs. Judged
+    /// on the `shelbi` a connection finds first (the PATH's, then the managed
+    /// copy), since putting another beside that one changes nothing.
+    Exact,
+}
+
+/// What [`setup_watched`] got to, for a checklist.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SetupProgress {
+    /// SSH connected and the machine said what it is.
+    Probed(Result<Platform, PlatformError>),
+    /// About to put the hub's version there.
+    Installing,
+}
+
+/// [`setup`], keeping only a `shelbi` that matches as `wants` says, and calling
+/// `progress` as it goes.
+pub fn setup_watched(
+    exec: &dyn RemoteExec,
+    fetch: &dyn HubFetch,
+    hub: &Version,
+    wants: Match,
+    progress: &dyn Fn(SetupProgress),
+) -> Result<SetupAction, SetupError> {
     let reachable = match probe_machine(exec, hub) {
         MachineProbe::Unreachable { detail } => return Err(SetupError::Unreachable(detail)),
         MachineProbe::AuthDenied { detail } => return Err(SetupError::AuthDenied(detail)),
         MachineProbe::HostKey { detail } => return Err(SetupError::HostKey(detail)),
         MachineProbe::Reachable(r) => r,
     };
+    progress(SetupProgress::Probed(reachable.platform.clone()));
 
     // Idempotency: a usable binary is kept, whatever the platform publishes.
-    for (binary, source) in [
-        (&reachable.path_binary, SOURCE_PATH),
-        (&reachable.shelbi_bin, SOURCE_SHELBI_BIN),
-    ] {
-        if let Some(b) = binary {
-            if let (true, Some(version)) = (b.is_compatible(hub), b.version) {
+    match wants {
+        Match::Line => {
+            for (binary, source) in [
+                (&reachable.path_binary, SOURCE_PATH),
+                (&reachable.shelbi_bin, SOURCE_SHELBI_BIN),
+            ] {
+                if let Some(b) = binary {
+                    if let (true, Some(version)) = (b.is_compatible(hub), b.version) {
+                        return Ok(SetupAction::AlreadyCompatible {
+                            path: b.path.clone(),
+                            version,
+                            source,
+                        });
+                    }
+                }
+            }
+        }
+        Match::Exact => {
+            let managed = reachable.shelbi_bin.as_ref().map(|b| b.path.as_str());
+            let theirs = reachable.path_binary.as_ref().filter(|b| Some(b.path.as_str()) != managed);
+            let found = theirs.or(reachable.shelbi_bin.as_ref());
+            if let Some((b, version)) = found.and_then(|b| b.version.filter(|v| v == hub).map(|v| (b, v))) {
                 return Ok(SetupAction::AlreadyCompatible {
                     path: b.path.clone(),
                     version,
-                    source,
+                    source: if theirs.is_some() { SOURCE_PATH } else { SOURCE_SHELBI_BIN },
+                });
+            }
+            if let Some(theirs) = theirs {
+                return Err(SetupError::PathInstall {
+                    path: theirs.path.clone(),
+                    installed: theirs.version,
+                    hub: *hub,
                 });
             }
         }
     }
 
     let managed = reachable.shelbi_bin.as_ref().and_then(|b| b.version);
-    if let Some(installed) = managed.filter(|v| classify_compat(v, hub) == Compat::TooNew) {
+    let newer = |v: &Version| match wants {
+        Match::Line => classify_compat(v, hub) == Compat::TooNew,
+        Match::Exact => (v.major, v.minor, v.patch) > (hub.major, hub.minor, hub.patch),
+    };
+    if let Some(installed) = managed.filter(newer) {
         return Err(SetupError::ManagedNewer { installed, hub: *hub });
     }
 
@@ -1481,6 +1543,7 @@ pub fn setup(
     let platform = reachable.platform.map_err(SetupError::UnsupportedPlatform)?;
     let artifact = platform.artifact().map_err(SetupError::UnsupportedPlatform)?;
 
+    progress(SetupProgress::Installing);
     let base_url = release_base_url(hub);
     let out = exec
         .run_script(&install_script(&artifact, &base_url, hub))

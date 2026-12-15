@@ -42,11 +42,13 @@
 //! through a scripted fake and never reach a real host.
 
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use super::remote::{validate_host, RemoteConnector, RemoteError, RemoteSession};
+use super::setup::SetupKind;
 
 /// The `remote list --json` shape this Shelbi reads. A host speaking another
 /// is refused as a version mismatch.
@@ -226,6 +228,11 @@ pub struct RemoteListing {
     /// unchanged: an older client ignores the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<NativeCapability>,
+    /// Where the far `shelbi` is, as the probe that read this listing found
+    /// it (never in the listing itself): whether Shelbi may update it
+    /// ([`Self::setup`]).
+    #[serde(skip)]
+    pub binary: Option<String>,
 }
 
 impl RemoteListing {
@@ -255,7 +262,15 @@ impl RemoteListing {
             daemon_running: super::route::daemon_state() == super::DaemonState::Running,
             projects,
             native: Some(NativeCapability::current()),
+            binary: None,
         })
+    }
+
+    /// What Update Shelbi would do for this host: `Some` when its Shelbi is
+    /// the copy Shelbi manages there and older than this build's, so that
+    /// replacing it is what the full window needs.
+    pub fn setup(&self) -> Option<SetupKind> {
+        super::setup::update_for(self.binary.as_deref()?, &self.version, env!("CARGO_PKG_VERSION"))
     }
 
     /// The listing's projects as sessions on `host`.
@@ -390,6 +405,21 @@ pub trait SshTransport: Send + Sync {
     /// Run the `sh` script `script` on `host`, giving up after `deadline`.
     /// `Err` only when `ssh` couldn't be run or timed out.
     fn run(&self, host: &str, script: &str, deadline: Duration) -> std::io::Result<SshOutput>;
+
+    /// [`Self::run`] with `stdin` fed to the script, stopped when `cancel`
+    /// trips (`ErrorKind::Interrupted`). What Install Shelbi and Update run on
+    /// ([`super::setup`]). A transport that can't says so.
+    fn run_fed(
+        &self,
+        host: &str,
+        script: &str,
+        stdin: Option<&[u8]>,
+        deadline: Duration,
+        cancel: &AtomicBool,
+    ) -> std::io::Result<SshOutput> {
+        let _ = (host, script, stdin, deadline, cancel);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// The host's `ssh` with [`ssh_options`]: asking through the dialog where it
@@ -401,11 +431,22 @@ pub struct OpenSsh;
 
 impl SshTransport for OpenSsh {
     fn run(&self, host: &str, script: &str, deadline: Duration) -> std::io::Result<SshOutput> {
+        self.run_fed(host, script, None, deadline, &AtomicBool::new(false))
+    }
+
+    fn run_fed(
+        &self,
+        host: &str,
+        script: &str,
+        stdin: Option<&[u8]>,
+        deadline: Duration,
+        cancel: &AtomicBool,
+    ) -> std::io::Result<SshOutput> {
         let auth = SshAuth::detect().for_host(host);
         let argv = step_command(host, script, &auth, remote_control_path().as_deref());
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]);
-        let out = shelbi_ssh::askpass::run_until(&mut cmd, auth.askpass(), deadline)?;
+        let out = shelbi_ssh::askpass::run_until_fed(&mut cmd, auth.askpass(), deadline, stdin, Some(cancel))?;
         Ok(SshOutput {
             code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -709,6 +750,7 @@ pub fn parse_probe(host: &str, out: &SshOutput, local_version: &str) -> Result<R
         host: host.to_string(),
         local: local_version.to_string(),
         remote: remote_version.clone(),
+        update: super::setup::update_for(binary, &remote_version, local_version).is_some(),
     };
     let listing = between(&out.stdout, M_LISTING).unwrap_or("");
     let status = between(&out.stdout, M_STATUS).map(str::trim);
@@ -723,7 +765,7 @@ pub fn parse_probe(host: &str, out: &SshOutput, local_version: &str) -> Result<R
             last_line(listing).unwrap_or("it exited without saying why")
         )));
     }
-    let Some(listing) = json_object(listing).and_then(|j| serde_json::from_str::<RemoteListing>(j).ok())
+    let Some(mut listing) = json_object(listing).and_then(|j| serde_json::from_str::<RemoteListing>(j).ok())
     else {
         return Err(mismatch());
     };
@@ -731,9 +773,11 @@ pub fn parse_probe(host: &str, out: &SshOutput, local_version: &str) -> Result<R
         return Err(RemoteError::VersionMismatch {
             host: host.to_string(),
             local: local_version.to_string(),
+            update: super::setup::update_for(binary, &listing.version, local_version).is_some(),
             remote: listing.version,
         });
     }
+    listing.binary = Some(binary.to_string());
     Ok(RemoteHost {
         host: host.to_string(),
         binary: binary.to_string(),
@@ -928,6 +972,7 @@ mod tests {
                 },
             ],
             native: None,
+            binary: None,
         }
     }
 
@@ -1058,13 +1103,35 @@ mod tests {
             RemoteError::VersionMismatch {
                 host: "old".into(),
                 local: "0.42.0".into(),
-                remote: "0.41.9".into()
+                remote: "0.41.9".into(),
+                update: false,
             }
         );
         assert_eq!(
             err("newer").to_string(),
             "Shelbi on newer is 0.43.0, and this machine has 0.42.0. Update them to the same version."
         );
+    }
+
+    #[test]
+    fn an_older_managed_copy_can_be_updated_and_a_package_cant() {
+        let managed = |out: SshOutput| SshOutput {
+            stdout: format!("{}/home/jlong/.shelbi/bin/shelbi{}\n{}", M_BIN.0, M_BIN.1, out.stdout),
+            ..out
+        };
+        let update = Some(SetupKind::Update { from: "0.41.9".into() });
+        let too_old = || answered("shelbi 0.41.9", "error: unrecognized subcommand 'remote'", 2);
+        let error = |out| parse_probe("devbox", &out, "0.42.0").unwrap_err();
+        assert_eq!(error(managed(too_old())).setup(), update);
+        assert_eq!(error(managed(ok_host("0.41.9", true))).setup(), update);
+        assert_eq!(error(too_old()).setup(), None, "a package is its owner's to update");
+        assert_eq!(error(managed(ok_host("0.43.0", true))).setup(), None, "never a downgrade");
+
+        // A patch apart connects, and only the full window needs the update.
+        let mut found = parse_probe("devbox", &managed(ok_host("0.0.1", true)), "0.0.2").unwrap().listing;
+        assert_eq!(found.setup(), Some(SetupKind::Update { from: "0.0.1".into() }));
+        found.version = env!("CARGO_PKG_VERSION").into();
+        assert_eq!(found.setup(), None);
     }
 
     #[test]

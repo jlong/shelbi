@@ -12,6 +12,8 @@ section here: what landed, its decisions, and what was verified.
 | `tn-client-words` | Offline in both clients' Machines views and Settings, and the feed's machine rows | Landed |
 | `tn-switcher` | The desktop app says a machine is offline, and reconnects when it's back | Landed |
 | `tn-picker-model` | The machines a picker offers, and the host each one fills in | Landed |
+| `tn-setup-core` | The remote installer finished | Landed |
+| `tn-setup-ui` | Set Up, Install Shelbi and Update, in both clients | Landed |
 
 ## tn-relay-reason
 
@@ -186,9 +188,8 @@ nothing here knows about Tailscale. The buttons and the checklist are
 
 ### For `tn-setup-ui`
 
-`install_kind` / `updates_from` pick the button (Install Shelbi, or Update), and
-the messages still call it "Install CLI", today's label: change the wording in
-`CliStatus::message` with the button. A picked peer's OS goes to
+`install_kind` / `updates_from` pick the button (Install Shelbi, or Update). The
+messages name no button now (`tn-setup-ui`). A picked peer's OS goes to
 `Readiness::connection_message` as its hint; the forms' `report` passes none yet.
 
 ### Verified
@@ -521,3 +522,77 @@ Plan section 7. Still nothing a user sees: `tn-picker-desktop` and
 - Nothing was run against a real tailnet. Section 7 of the plan has no "as
   built" note yet: `shelbi docs` reports that the project has no docs, so the
   plan was read from `origin/docs/planning`.
+
+## tn-setup-ui: Set Up, Install Shelbi and Update
+
+One click installs or updates Shelbi on another machine, with a checklist that
+says what's done, what failed and what to do next. It starts from a typed host,
+so it doesn't wait for the pickers.
+
+### What landed
+
+- **One flow** (`shelbi_app::launch::setup`). `HostSetup` runs an install or
+  update on a host off the UI thread and holds its `SetupFlow`: the rows, the
+  closing message and the buttons (Cancel, Copy Details, Try Again, Restart
+  Shelbi). Both clients draw that and nothing else. The live installer is
+  `shelbi_orchestrator::host_setup`, over the same scripts as `shelbi machine
+  setup`.
+- **The Connect dialog, both clients.** A host with no Shelbi offers Install
+  Shelbi, and an older copy that Shelbi manages offers Update Shelbi, with a line
+  saying what that does. Once it's done the host is searched again. A recent
+  session that fails for either reason opens the dialog on that offer.
+- **The machine screen, desktop.** The same two buttons replace Try Again there.
+  The registry holds the setup, so every window on the host shows one checklist,
+  and it connects when it's done. The terminal view is still offered.
+- **The machine forms, both clients.** Add Machine has Set Up: check, install if
+  it's needed, check again. Configure offers Install Shelbi or Update Shelbi after
+  a check. The check shows stage by stage.
+- **`shelbi __finish-update [--check]`** (hidden) runs on the machine that was
+  updated, looks at every project there, and restarts its daemon only if it's
+  idle. It prints `DaemonRefresh` as JSON.
+
+### Decisions
+
+- **Update restarts the machine's daemon only when that machine is idle**
+  (John, q-001, 2026-12-15). Replacing the binary leaves the old daemon running,
+  so Update also restarts it, but only when no workspace on that machine has an
+  issue in progress, from any project or hub: remote agents and relays run through
+  that daemon. It's the same rule as switching Tailscale SSH. If something is
+  running there, the update finishes without a restart and Shelbi shows "Restart
+  Shelbi on devbox to finish updating", with a button that is enabled once the
+  machine is idle. It's never restarted silently.
+- **Nothing installs without a press.** Set Up's one press covers its check and
+  the install that check finds is needed. Typing, testing and connecting never
+  install.
+- **No new wire intent.** The forms chain the existing Test and Install requests;
+  `restart` on the request and the report has a serde default, so an older far hub
+  still works.
+- **Cancel stops it; closing a form doesn't.** An install outlives an edit or a
+  closed form. Cancel says the machine may still finish on its own, and that it's
+  safe to repeat.
+- **Two version rules.** The Connect dialog and the machine screen want this exact
+  version (a native window needs it). The forms accept the same release line.
+- **A waiting restart is looked at every 10 seconds** (`IDLE_POLL`), which only
+  reads. The forms find it again after closing; the other two keep it in memory.
+
+### Known gap
+
+A dispatch from another hub that starts between the idle check and the restart
+isn't locked out.
+
+### Verified
+
+- Root clippy and desktop build and clippy are clean. The full desktop suite
+  passes, and so do the tests of `shelbi-state`, `shelbi-app`,
+  `shelbi-orchestrator`, `shelbi-tui` and `shelbi`, but for
+  `a_signalled_session_records_the_signal_and_its_sender`, which fails on a Mac
+  whose `/bin/sh` is bash.
+- In both clients, from a typed host: nothing installs without the press, cancel,
+  a dropped connection and Try Again, and Restart Shelbi off until the machine is
+  idle.
+- `__finish-update` in an isolated home with a stand-in daemon: idle, busy and
+  nothing running.
+- **Not checked live:** no install or update ran on a real second machine, and no
+  real daemon was restarted. That is for `tn-qa`.
+- Before and after captures:
+  `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-setup-ui/`.

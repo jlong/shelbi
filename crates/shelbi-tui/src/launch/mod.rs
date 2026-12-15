@@ -76,6 +76,15 @@ pub fn remote_connector() -> Option<Arc<dyn RemoteConnector>> {
     Some(Arc::new(SshRemote::new()))
 }
 
+/// What Install Shelbi and Update Shelbi run on another machine. A test gets one
+/// that answers nothing, so none reaches a real machine.
+pub fn host_installer() -> Arc<dyn shelbi_app::launch::setup::HostInstaller> {
+    #[cfg(test)]
+    return Arc::new(shelbi_app::launch::setup::FakeInstaller::default());
+    #[cfg(not(test))]
+    shelbi_orchestrator::host_setup::installer()
+}
+
 /// Open `session`, connected to from the standalone launch screen (the
 /// terminal is back to normal by now): that machine's Shelbi for the project
 /// runs in this terminal until the user quits it, reconnecting when `ssh`
@@ -137,6 +146,14 @@ impl LaunchApp {
     }
 
     /// The Connect dialog, when it's open.
+    #[cfg(test)]
+    pub fn connect_dialog_mut(&mut self) -> Option<&mut ConnectDialog> {
+        match &mut self.layer {
+            Some(Layer::Connect(d)) => Some(d),
+            _ => None,
+        }
+    }
+
     pub fn connect_dialog(&self) -> Option<&ConnectDialog> {
         match &self.layer {
             Some(Layer::Connect(d)) => Some(d),
@@ -232,6 +249,13 @@ impl LaunchApp {
                 if let Some(remote) = self.remote.clone() {
                     let dialog = ConnectDialog::new(remote, self.recents.clone(), self.emoji);
                     self.layer = Some(Layer::Connect(Box::new(dialog)));
+                }
+                None
+            }
+            LaunchStep::OfferSetup(host, error) => {
+                if let Some(remote) = self.remote.clone() {
+                    let dialog = ConnectDialog::new(remote, self.recents.clone(), self.emoji);
+                    self.layer = Some(Layer::Connect(Box::new(dialog.for_failure(&host, &error))));
                 }
                 None
             }

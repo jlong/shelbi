@@ -26,6 +26,7 @@
 //! - [`lifecycle`] — `stop`, `restart`, and `status` without a supervisor, plus the
 //!   `retire_supervisor_units` upgrade step [`serve`] calls on startup.
 
+mod after_update;
 mod board;
 mod control;
 mod lifecycle;
@@ -61,6 +62,8 @@ pub enum DaemonCmd {
     /// path the version-mismatch flow uses.
     Restart,
 }
+
+pub use after_update::finish_update;
 
 pub fn run(cmd: Option<DaemonCmd>) -> Result<()> {
     match cmd {

@@ -844,7 +844,7 @@ mod tests {
             RemoteError::AuthFailed { host: h(), reason: "Permission denied".into(), asked: false },
             RemoteError::HostKey { host: h() },
             RemoteError::NoShelbi { host: h() },
-            RemoteError::VersionMismatch { host: h(), local: "0.13.0".into(), remote: "0.12.1".into() },
+            RemoteError::VersionMismatch { host: h(), local: "0.13.0".into(), remote: "0.12.1".into(), update: false },
             RemoteError::DaemonStopped { host: h() },
             RemoteError::NoLongerNative { host: h(), message: "Shelbi on devbox changed.".into() },
             RemoteError::Failed("devbox has no Shelbi project named web.".into()),
