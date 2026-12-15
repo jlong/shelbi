@@ -154,8 +154,8 @@ fn busy_workspaces() -> usize {
     };
     let mut busy = 0;
     for project in projects {
-        match super::status::workspace_idle_busy(&project.name) {
-            Ok((_idle, project_busy)) => busy += project_busy,
+        match super::status::workspace_counts(&project.name) {
+            Ok(counts) => busy += counts.busy,
             Err(_) => return busy.max(1),
         }
     }

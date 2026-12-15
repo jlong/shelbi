@@ -55,6 +55,9 @@ use crate::session_backend::{Liveness, SlotInfo};
 /// generous upper bound that only fires on a wedged connection.
 const LAUNCH_DEADLINE: Duration = Duration::from_secs(60);
 
+/// How long [`try_host`] may take.
+const TRY_DEADLINE: Duration = Duration::from_secs(10);
+
 /// How long a relay whose channel just went down has to exit, for its exit
 /// code. `ssh` closes the channel as it exits, so this only runs out on one
 /// that is still running (the far side went quiet).
@@ -171,6 +174,12 @@ pub trait RemoteSsh: Send + Sync {
     fn sign_in(&self, _host: &Host) -> std::result::Result<(), RemoteAttachError> {
         Ok(())
     }
+
+    /// Run one command that does nothing on `host` ([`try_host`]). A seam with
+    /// no machine to lose answers.
+    fn answers(&self, _host: &Host) -> std::result::Result<(), ConnectionFailure> {
+        Ok(())
+    }
 }
 
 /// Production [`RemoteSsh`] over the host's `ssh`, via [`shelbi_ssh`].
@@ -207,6 +216,17 @@ impl RemoteSsh for SshSeam {
 
     fn sign_in(&self, host: &Host) -> std::result::Result<(), RemoteAttachError> {
         sign_in_over_ssh(host)
+    }
+
+    fn answers(&self, host: &Host) -> std::result::Result<(), ConnectionFailure> {
+        let out = shelbi_ssh::run_with_deadline(host, ["true"], TRY_DEADLINE)
+            .map_err(|e| classify_failure(None, &e.to_string()))?;
+        let code = out.status.code();
+        match code {
+            // The far side's own exit code: it ran.
+            Some(code) if code != 255 => Ok(()),
+            _ => Err(classify_failure(code, &String::from_utf8_lossy(&out.stderr))),
+        }
     }
 }
 
@@ -502,6 +522,16 @@ pub fn resolve_remote_bin(machine: &str) -> Result<String> {
              run `shelbi machine setup {machine}` first",
         ))),
     }
+}
+
+/// One real SSH attempt at `host`, [`TRY_DEADLINE`] at most, whatever Tailscale
+/// says about it. An answer is noted, so every process then knows it's up.
+pub fn try_host(host: &Host) -> std::result::Result<(), ConnectionFailure> {
+    seam().answers(host)?;
+    if let Host::Ssh { host } = host {
+        shelbi_state::tailnet::note_answer(host);
+    }
+    Ok(())
 }
 
 /// Best-effort remote `shelbi` path for a host, for starting its relay.

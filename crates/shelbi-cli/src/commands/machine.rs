@@ -13,6 +13,7 @@ use clap::Subcommand;
 use shelbi_core::{Machine, MachineKind};
 use shelbi_orchestrator::machine as m;
 use shelbi_orchestrator::machine_readiness as r;
+use shelbi_state::tailnet::{self, MachineState};
 use shelbi_state::machine_state::{self, MachineRecord, SOURCE_PATH, SOURCE_SHELBI_BIN};
 
 use super::require_project;
@@ -253,12 +254,19 @@ fn status_row(machine: &Machine, hub: &m::Version) -> [String; 5] {
         return [name, "local".into(), path, hub.to_string(), "yes".into()];
     }
 
+    if let Some(offline) = offline_cell(machine) {
+        return unreachable_row(machine, &offline);
+    }
     let exec = m::SshExec::new(machine.host(), machine.name.clone());
     match m::probe_machine(&exec, hub) {
-        m::MachineProbe::Unreachable { .. } => unreachable_row(machine, "unreachable"),
+        // It may have dropped while that ran.
+        m::MachineProbe::Unreachable { .. } => {
+            unreachable_row(machine, offline_cell(machine).as_deref().unwrap_or("unreachable"))
+        }
         m::MachineProbe::AuthDenied { .. } => unreachable_row(machine, "auth-denied"),
         m::MachineProbe::HostKey { .. } => unreachable_row(machine, "host-key"),
         m::MachineProbe::Reachable(r) => {
+            tailnet::note_answer(&ssh_host(machine));
             let eff = r.effective(hub);
             // Refresh the durable record for a resolved, present binary.
             if let Some(rec) = m::record_for(&eff, &ssh_host(machine)) {
@@ -278,6 +286,16 @@ fn status_row(machine: &Machine, hub: &m::Version) -> [String; 5] {
             [name, "yes".into(), eff.path, version, compatible]
         }
     }
+}
+
+/// REACHABLE for a machine Tailscale says is offline, which isn't probed.
+fn offline_cell(machine: &Machine) -> Option<String> {
+    let Some(MachineState::Offline(it)) = tailnet::host_state(&machine.host(), None) else { return None };
+    Some(match it.last_seen {
+        _ if it.expired => "offline (Tailscale key expired)".into(),
+        Some(seen) => format!("offline ({})", tailnet::ago(seen, chrono::Utc::now())),
+        None => "offline".into(),
+    })
 }
 
 /// Row for an unreachable/auth-denied machine, falling back to the last

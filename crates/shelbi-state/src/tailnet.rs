@@ -469,6 +469,44 @@ pub fn peers_of(hosts: BTreeSet<String>) -> BTreeMap<String, String> {
     found
 }
 
+/// `project`'s machines that are offline ([`MachineState::Offline`]), by name.
+/// It runs nothing and opens no connection, so a tick can call it. Empty
+/// without Tailscale.
+pub fn offline_machines(project: &shelbi_core::Project) -> BTreeMap<String, Offline> {
+    let hosts = project.machines.iter().filter_map(|m| match m.host() {
+        shelbi_core::Host::Ssh { host } => Some((m.name.clone(), host)),
+        shelbi_core::Host::Local => None,
+    });
+    let hosts: Vec<(String, String)> = hosts.collect();
+    if hosts.is_empty() {
+        return BTreeMap::new();
+    }
+    let now = Utc::now();
+    let file = with_reader(|reader| reader.read_at(now));
+    let state = |host: &str| machine_state(file.as_deref(), host, None, now);
+    let offline = hosts.into_iter().filter_map(|(name, host)| match state(&host) {
+        MachineState::Offline(offline) => Some((name, offline)),
+        _ => None,
+    });
+    offline.collect()
+}
+
+/// [`machine_state`] of the machine `host` is, from the file as it is now.
+/// `None` for this computer.
+pub fn host_state(host: &shelbi_core::Host, failure: Option<Failure>) -> Option<MachineState> {
+    let shelbi_core::Host::Ssh { host } = host else { return None };
+    let now = Utc::now();
+    let file = with_reader(|reader| reader.read_at(now));
+    Some(machine_state(file.as_deref(), host, failure, now))
+}
+
+/// This process's own reader, so asking again costs two looks at a file's time.
+fn with_reader<T>(read: impl FnOnce(&mut TailnetReader) -> T) -> T {
+    static READER: Mutex<Option<TailnetReader>> = Mutex::new(None);
+    let mut reader = READER.lock().unwrap_or_else(|e| e.into_inner());
+    read(reader.get_or_insert_default())
+}
+
 /// Note that `host`, the exact string given to `ssh`, just answered: a command
 /// ran there, or a relay replied (one that is merely open doesn't count). Every
 /// process then knows it's reachable, whatever Tailscale says.
@@ -483,12 +521,8 @@ pub fn note_answer(host: &str) {
 /// [`note_answer`] for an answer that came at `now`: heard a moment ago, or
 /// by a caller that keeps its own clock.
 pub fn note_answer_at(host: &str, now: DateTime<Utc>) {
-    static READER: Mutex<Option<TailnetReader>> = Mutex::new(None);
-    let file = {
-        let mut reader = READER.lock().unwrap_or_else(|e| e.into_inner());
-        // Even an old file: whoever refreshes it next keeps the answer.
-        reader.get_or_insert_default().read_any_age()
-    };
+    // Even an old file: whoever refreshes it next keeps the answer.
+    let file = with_reader(TailnetReader::read_any_age);
     let is_news = |file: &TailnetFile| file.hosts.get(host).is_some_and(|h| is_news(h, now));
     if !file.is_some_and(|f| is_news(&f)) {
         return;

@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use shelbi_core::{default_workflow, Column, Issue, Owner, StatusCategory, Workflow, WorkflowStatus};
 
+use crate::offline::StartedBy;
 use crate::session_backend::SessionTarget;
 use super::{
     ensure_workspace_dispatchable, guard_review_slot, issue_store, load_issue, MutateError,
@@ -73,6 +74,16 @@ pub(crate) fn start(
                 .join(", ")
         ))
     })?;
+
+    // Before anything below reaches the machine or writes a line.
+    crate::offline::check_before_start(
+        &project_yaml,
+        workspace,
+        id,
+        StartedBy::from_reason(reason),
+        &mut |line| sink.out(line),
+    )
+    .map_err(MutateError::backend)?;
 
     guard_review_slot(&project_yaml, workspace, &workspace_name, id, force, sink)?;
 
@@ -250,6 +261,9 @@ pub(crate) fn start(
                 // `issue start`: a new session, even for an issue bounced
                 // back to this same workspace.
                 fresh_dispatch: true,
+                // Zen's too: whether the machine is offline was settled above,
+                // before the issue moved.
+                started_by: StartedBy::User,
             });
             let _ = tx.send(result);
         });
@@ -261,6 +275,10 @@ pub(crate) fn start(
     }) {
         LaunchWait::Completed(addr) => addr,
         LaunchWait::SpawnFailed(e) => {
+            let e = match crate::offline::explain_launch_failure(&project_yaml, workspace, id, &e.to_string()) {
+                Some(why) => shelbi_core::Error::Other(format!("{why}\n{e}")),
+                None => e,
+            };
             rollback_and_teardown(
                 project,
                 &project_yaml,
@@ -313,6 +331,9 @@ pub(crate) fn start(
             // acceptance criterion 1). A redispatch registers a fresh guard
             // after this bump, so it is unaffected.
             crate::cancel::bump_workspace(project, &workspace_name);
+            let why = crate::offline::explain_launch_failure(&project_yaml, workspace, id, "")
+                .map(|why| format!("{why}: "))
+                .unwrap_or_default();
             if let Err(le) = shelbi_state::append_dispatch_event(
                 project,
                 id,
@@ -333,7 +354,7 @@ pub(crate) fn start(
                 sink,
             );
             return Err(MutateError::Backend(format!(
-                "launching workspace `{workspace_name}` on `{id}` timed out after {}s with no \
+                "{why}launching workspace `{workspace_name}` on `{id}` timed out after {}s with no \
                  completion signal — dispatch aborted, the issue rolled back to `{prev_column}`, \
                  and the launched pane torn down. The launch likely blocked on git/ssh or a \
                  stale lock; check the workspace, then re-run the dispatch.",

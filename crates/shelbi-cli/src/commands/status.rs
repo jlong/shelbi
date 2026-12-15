@@ -26,6 +26,7 @@
 //! for backwards compatibility. It's disjoint from the flag-driven
 //! snapshot path.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -33,6 +34,7 @@ use anyhow::{anyhow, Result};
 use chrono::{DateTime, Duration, Utc};
 use clap::Subcommand;
 use shelbi_core::{IntegrationMode, MachineKind, StatusCategory};
+use shelbi_state::tailnet::Offline;
 use shelbi_state::{read_state, ZenModeState};
 
 use super::require_project;
@@ -133,12 +135,7 @@ fn print_summary(project: &str) -> Result<()> {
         counts.backlog, counts.ready, counts.active, counts.handoff, counts.done,
     );
 
-    let (idle, busy) = workspace_idle_busy(project)?;
-    if idle + busy == 0 {
-        println!("workspaces: (none declared)");
-    } else {
-        println!("workspaces: {idle} idle, {busy} busy");
-    }
+    println!("workspaces: {}", workspace_counts(project)?.summary_line());
 
     let zen = zen_snapshot(project)?;
     println!("zen: {}", zen.summary_line());
@@ -683,18 +680,55 @@ fn category_counts(project: &str) -> Result<CategoryCounts> {
     Ok(c)
 }
 
-/// Count declared workspaces bucketed into idle / busy
-/// ([`shelbi_state::SlotOccupancy::is_busy`]). Also used by the daemon version
-/// gate to decide whether an automatic daemon restart is safe.
-pub(crate) fn workspace_idle_busy(project: &str) -> Result<(usize, usize)> {
+/// The project's workspaces by what they can do now.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct WorkspaceCounts {
+    idle: usize,
+    /// [`shelbi_state::SlotOccupancy::is_busy`], wherever it is.
+    pub(crate) busy: usize,
+    /// Not busy, on a machine that is offline.
+    offline: usize,
+    /// Those machines.
+    machines: BTreeMap<String, Offline>,
+}
+
+impl WorkspaceCounts {
+    fn summary_line(&self) -> String {
+        let WorkspaceCounts { idle, busy, offline, machines } = self;
+        if idle + busy + offline == 0 {
+            return "(none declared)".into();
+        }
+        let mut line = format!("{idle} idle, {busy} busy");
+        if *offline > 0 {
+            let machines = machines.iter().map(|(name, it)| match it.detail(Utc::now()) {
+                Some(detail) => format!("{name}, {detail}"),
+                None => name.clone(),
+            });
+            let machines = machines.collect::<Vec<_>>().join("; ");
+            line.push_str(&format!(", {offline} offline ({machines})"));
+        }
+        line
+    }
+}
+
+/// Count `project`'s declared workspaces. Also used by the daemon version gate
+/// to decide whether an automatic daemon restart is safe.
+pub(crate) fn workspace_counts(project: &str) -> Result<WorkspaceCounts> {
     let p = shelbi_state::load_project(project).map_err(|e| anyhow!(e))?;
     let occupancy = shelbi_state::BoardOccupancy::read(&p).map_err(|e| anyhow!(e))?;
-    let busy = p
-        .workspaces
-        .iter()
-        .filter(|w| occupancy.of(&w.name).is_busy())
-        .count();
-    Ok((p.workspaces.len() - busy, busy))
+    let down = shelbi_state::tailnet::offline_machines(&p);
+    let mut counts = WorkspaceCounts::default();
+    for w in &p.workspaces {
+        if occupancy.of(&w.name).is_busy() {
+            counts.busy += 1;
+        } else if let Some(it) = down.get(&w.machine) {
+            counts.offline += 1;
+            counts.machines.insert(w.machine.clone(), *it);
+        } else {
+            counts.idle += 1;
+        }
+    }
+    Ok(counts)
 }
 
 #[derive(Debug)]
@@ -875,7 +909,8 @@ statuses:\n\
             .collect();
         assert_eq!(open_refuses, ["gate-slot", "review-1"]);
 
-        assert_eq!(workspace_idle_busy("occ").unwrap(), (3, open_refuses.len()));
+        let counts = WorkspaceCounts { idle: 3, busy: open_refuses.len(), ..Default::default() };
+        assert_eq!(workspace_counts("occ").unwrap(), counts);
 
         let model = shelbi_orchestrator::machines_model::read_machines_model("occ").unwrap();
         let machines_busy: Vec<String> = model
@@ -914,7 +949,7 @@ statuses:\n\
         ));
         std::fs::create_dir_all(&p).unwrap();
         // Register the `p` project these tests seed against, so the board reads
-        // (`category_counts`, `workspace_idle_busy`) can resolve an `IssueStore`.
+        // (`category_counts`, `workspace_counts`) can resolve an `IssueStore`.
         let projects = p.join("projects");
         std::fs::create_dir_all(&projects).unwrap();
         std::fs::write(

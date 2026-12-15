@@ -63,6 +63,29 @@ pub fn write_executable(path: impl AsRef<Path>, body: impl AsRef<[u8]>) {
         .unwrap_or_else(|e| panic!("rename stub {} -> {}: {e}", staged.display(), path.display()));
 }
 
+/// Write `home/tailnet.json` as a refresh `age_secs` ago would have left it,
+/// with one `hosts` entry: the machine `host` is, and what is known about it
+/// (`{"tailscale": "offline", "last_seen": "…"}`).
+pub fn write_tailnet_file(home: &Path, age_secs: i64, host: &str, known: serde_json::Value) {
+    let mut entry = serde_json::json!({ "peer": "nTest" });
+    entry.as_object_mut().unwrap().extend(known.as_object().expect("an object").clone());
+    let file = serde_json::json!({
+        "version": 1,
+        "checked_at": chrono::Utc::now() - chrono::TimeDelta::seconds(age_secs),
+        "every_secs": 20,
+        "backend": "running",
+        "hosts": { host: entry },
+    });
+    crate::atomic_write(&home.join("tailnet.json"), file.to_string().as_bytes()).unwrap();
+}
+
+/// What [`write_tailnet_file`] takes for a machine Tailscale says is offline,
+/// last seen `ago_mins` minutes ago.
+pub fn tailscale_offline(ago_mins: i64) -> serde_json::Value {
+    let seen = chrono::Utc::now() - chrono::TimeDelta::minutes(ago_mins);
+    serde_json::json!({ "tailscale": "offline", "last_seen": seen })
+}
+
 /// `cp` by absolute path: tests point `PATH` at stub-only directories, so a
 /// bare `cp` lookup isn't reliable while they run.
 fn cp_binary() -> PathBuf {
