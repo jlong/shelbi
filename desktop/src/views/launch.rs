@@ -27,6 +27,13 @@
 //!   window on it instead. The context menu also has Disconnect (held) or
 //!   Remove from Recents (not held).
 //!
+//! - Under those, "On your tailnet" (`tn-picker-desktop`,
+//!   `Plans/tailnet-machines.md` section 5): the tailnet's machines not listed
+//!   yet, five and then Show all. A row is a machine row: picking one connects
+//!   to it. They are read when the view opens and while it is up. With none,
+//!   which is everyone without Tailscale, there's no heading either, and they
+//!   never replace "No projects yet".
+//!
 //! - A project opens through [`launch::open_project`]: off the UI thread, the
 //!   app's bootstrap starts the daemon ([`LaunchDaemon`]), the project is
 //!   stamped as opened, and its window opens; the launch window closes as
@@ -53,33 +60,34 @@ use std::sync::Arc;
 
 use gpui::{
     deferred, div, prelude::*, px, AnyElement, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle,
-    Focusable, Global, KeyDownEvent, MouseButton, MouseDownEvent, Role, SharedString, Stateful, Subscription, Window,
+    Focusable, Global, KeyDownEvent, MouseButton, MouseDownEvent, Role, SharedString, Stateful, Subscription, Task, Window,
     WindowHandle,
 };
 use shelbi_app::add_project_wizard::Origin;
 use shelbi_app::launch::machine_rows::{
     self, MachineFacts, MachineList, MachineRow, RowMenuItem, Trailing, CONNECT_LABEL, MACHINES_EMPTY,
-    MACHINES_HEADING,
+    MACHINES_HEADING, SHOW_ALL_LABEL, TAILNET_HEADING, TAILNET_SHOWN,
 };
 use shelbi_app::launch::machines::{Dot, MachineId, MachineStatus};
 use shelbi_app::launch::remote::RemoteError;
 use shelbi_app::launch::shell::{self, OPEN_SHELL_LABEL};
 use shelbi_app::launch::{
     self, LaunchAction, LaunchModel, LaunchState, RecentRemotes, RemoteSession, ADD_PROJECT_LABEL,
-    CONNECT_REMOTE_LABEL, EMPTY_BODY, EMPTY_TITLE, WELCOME_INTRO, WELCOME_TITLE,
+    TailnetPeer, CONNECT_REMOTE_LABEL, EMPTY_BODY, EMPTY_TITLE, WELCOME_INTRO, WELCOME_TITLE,
 };
 use shelbi_app::source::ProjectKey;
 use shelbi_state::keymap::{Key as Code, KeyChord, Mods};
 use shelbi_state::tailnet::Offline;
 
 use super::connect_remote::{ConnectDialog, ConnectEvent};
+use super::tailnet_menu::watch_peers;
 use crate::app::CloseWindow;
 use crate::assets::{heroicon, icons};
 use crate::elements::placed::placed;
 use crate::elements::spinner;
 use crate::keys::chord_from_keystroke;
 use crate::machine_registry::MachineRegistry;
-use crate::platform::launch::{services, Booted, BootstrapDaemon, LaunchServices};
+use crate::platform::launch::{services, tailnet_peers, Booted, BootstrapDaemon, LaunchServices};
 use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::{self, Theme};
 
@@ -401,7 +409,7 @@ pub fn machine_dot(id: impl Into<SharedString>, dot: Dot, theme: &Theme) -> Stat
 }
 
 /// One row the keyboard moves through, in order: the projects on the view's
-/// machine, then the machines.
+/// machine, then the machines, then the tailnet's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
     /// A project on this Mac (a local view).
@@ -409,6 +417,8 @@ pub enum Row {
     /// A project on the view's remote machine, from its listing.
     Far { key: ProjectKey, label: String, path: String },
     Machine(MachineRow),
+    /// The rest of the tailnet's machines.
+    ShowAll,
 }
 
 /// What the app's registry and the window know about the machines.
@@ -456,6 +466,11 @@ pub struct LaunchView {
     /// This Mac's short host name ("Projects on mac1", This Mac's row).
     local_name: String,
     model: LaunchModel,
+    /// The tailnet's machines, as last read.
+    peers: Vec<TailnetPeer>,
+    /// Show all was picked.
+    all_peers: bool,
+    _reading_peers: Task<()>,
     /// The keyboard's row ([`Self::rows`]).
     selected: usize,
     /// The row being opened or reconnected.
@@ -513,6 +528,9 @@ impl LaunchView {
             place,
             local_name: launch::machines::local_name(),
             model: LaunchModel::default(),
+            peers: Vec::new(),
+            all_peers: false,
+            _reading_peers: watch_peers(tailnet_peers(cx), Self::set_peers, cx),
             selected: 0,
             busy: None,
             error: None,
@@ -622,12 +640,32 @@ impl LaunchView {
         .rows(&facts)
     }
 
-    /// Every row the keyboard moves through: the projects, then the
-    /// machines.
+    /// Every row the keyboard moves through: the projects, the machines, then
+    /// the tailnet's other machines, the first few until Show all.
     pub fn rows(&self, cx: &App) -> Vec<Row> {
         let mut rows = self.project_rows(cx);
-        rows.extend(self.machine_rows(cx).into_iter().map(Row::Machine));
+        let machines = self.machine_rows(cx);
+        if rows.is_empty() && machines.is_empty() {
+            // A first run: "No projects yet" stays up.
+            return rows;
+        }
+        let mut tailnet = machine_rows::tailnet_rows(&self.peers, &self.place.machine, &machines, chrono::Utc::now());
+        let has_more = !self.all_peers && tailnet.len() > TAILNET_SHOWN;
+        if has_more {
+            tailnet.truncate(TAILNET_SHOWN);
+        }
+        rows.extend(machines.into_iter().chain(tailnet).map(Row::Machine));
+        rows.extend(has_more.then_some(Row::ShowAll));
         rows
+    }
+
+    /// The tailnet's machines were read.
+    fn set_peers(&mut self, peers: Vec<TailnetPeer>, cx: &mut Context<Self>) {
+        if self.peers != peers {
+            self.peers = peers;
+            self.selected = self.selected.min(self.rows(cx).len().saturating_sub(1));
+            cx.notify();
+        }
     }
 
     /// Which right panel shows: the empty state only on this Mac with no
@@ -735,6 +773,11 @@ impl LaunchView {
                 cx.defer(move |cx| far(key, cx));
             }
             Row::Machine(machine) => self.pick_machine(machine.id, new_window, cx),
+            // The keyboard stays put, on the first of the rest.
+            Row::ShowAll => {
+                self.all_peers = true;
+                cx.notify();
+            }
         }
     }
 
@@ -1051,6 +1094,7 @@ impl LaunchView {
         let rows = self.rows(cx);
         let mut projects: Vec<Stateful<Div>> = Vec::new();
         let mut machines: Vec<Stateful<Div>> = Vec::new();
+        let mut tailnet: Vec<Stateful<Div>> = Vec::new();
         let registry = self.registry.read(cx);
         for (row, item) in rows.iter().enumerate() {
             let picked = item.clone();
@@ -1070,15 +1114,35 @@ impl LaunchView {
                         .on_hover(hover(row))
                         .on_click(click),
                 ),
+                Row::ShowAll => tailnet.push(
+                    div()
+                        .id("launch-tailnet-all")
+                        .debug_selector(|| "launch-tailnet-all".into())
+                        .role(Role::Button)
+                        .aria_label(SHOW_ALL_LABEL)
+                        .p(px(12.0))
+                        .rounded(px(CARD_RADIUS))
+                        .when(row == self.selected, |d| d.bg(theme.background))
+                        .type_style(Type::SmallMedium)
+                        .text_color(theme.foreground)
+                        .cursor_pointer()
+                        .on_hover(hover(row))
+                        .on_click(click)
+                        .child(SHOW_ALL_LABEL),
+                ),
                 Row::Machine(m) => {
-                    let i = machines.len();
+                    let (list, kind) = match m.from_tailnet {
+                        true => (&mut tailnet, "tailnet"),
+                        false => (&mut machines, "machine"),
+                    };
+                    let i = list.len();
                     let status = match &m.id {
                         MachineId::Local => MachineStatus::Connected,
                         MachineId::Host(host) => registry.status(host),
                     };
                     let id = match m.id {
                         MachineId::Local => "launch-machine-local".to_string(),
-                        MachineId::Host(_) => format!("launch-machine-{i}"),
+                        MachineId::Host(_) => format!("launch-{kind}-{i}"),
                     };
                     let trailing = match m.trailing {
                         // The whole row connects: the button is where the eye
@@ -1108,7 +1172,7 @@ impl LaunchView {
                     let lead = machine_dot(format!("{id}-dot"), m.dot, theme).into_any_element();
                     let spoken = m.spoken(&status, chrono::Utc::now());
                     let menu_row = m.clone();
-                    machines.push(
+                    list.push(
                         card_led(id, lead, m.title.clone(), m.subtitle.clone(), row == self.selected, Some(trailing), theme)
                             .aria_label(spoken)
                             .cursor_pointer()
@@ -1136,6 +1200,8 @@ impl LaunchView {
         };
         let machines_empty = machines.is_empty().then(|| MACHINES_EMPTY.to_string());
         let machines_section = section("launch-machines", MACHINES_HEADING.to_string(), machines, machines_empty);
+        let tailnet_section =
+            (!tailnet.is_empty()).then(|| section("launch-tailnet", TAILNET_HEADING.to_string(), tailnet, None));
         // Under the launch window's title bar it starts lower; under the tab
         // bar, at the panel's inset.
         let top = match self.host {
@@ -1153,6 +1219,7 @@ impl LaunchView {
             .px(px(INSET))
             .children(projects_section)
             .child(machines_section)
+            .children(tailnet_section)
             .children(self.error.as_ref().map(|e| {
                 div()
                     .debug_selector(|| "launch-error".into())

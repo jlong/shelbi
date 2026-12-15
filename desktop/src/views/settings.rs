@@ -908,6 +908,10 @@ impl SettingsView {
             machine_form::Engine::current(cx)
         };
         let view = cx.new(|cx| MachineFormView::new(form, engine, window, cx));
+        if matches!(intent, Intent::AddMachine) {
+            let peers = crate::platform::launch::project_peers(self.project.source.clone(), cx);
+            view.update(cx, |form, cx| form.offer_tailnet(peers, window, cx));
+        }
         let sub = cx.subscribe_in(&view, window, |this, _, event: &MachineFormEvent, window, cx| {
             let saved = matches!(event, MachineFormEvent::Saved(_));
             this.close_machine_form(saved, window, cx);

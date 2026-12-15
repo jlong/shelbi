@@ -25,10 +25,14 @@
 //!   ([`super::host_setup`]) and its buttons, and once it's done the host is
 //!   searched again. Nothing is installed without the press.
 //!
+//! - **Tailnet** (`tn-picker-desktop`): with machines on the user's tailnet,
+//!   the host field has a Tailnet button whose menu fills it in
+//!   ([`TailnetMenu`]). Without any, there's nothing about it.
+//!
 //! Keys, ahead of the host field: Return is the screen's primary action, Esc
 //! cancels (a running setup first, then back to the host), ↑ / ↓ move
-//! through the sessions. The pointer over a session
-//! selects it.
+//! through the sessions, and Tab goes between the host field and the Tailnet
+//! button. An open menu has them first. The pointer over a session selects it.
 
 use gpui::{
     div, prelude::*, px, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Role, Stateful,
@@ -38,16 +42,18 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use shelbi_app::launch::connect::{Busy, ConnectFlow, Stage};
 use shelbi_app::launch::remote as copy;
 use shelbi_app::launch::setup::{HostSetup, Phase, SetupFlow, SetupPress};
-use shelbi_app::launch::{self, RemoteError, RemoteSession};
+use shelbi_app::launch::tailnet_picker::PickerKey;
+use shelbi_app::launch::{self, RemoteError, RemoteSession, TailnetPeer};
 use shelbi_state::keymap::{Key as Code, KeyChord, Mods};
 
 use super::host_setup;
 use super::launch::card;
-use super::workflow_editor::dialog_text_field;
+use super::tailnet_menu::{TailnetEvent, TailnetMenu};
+use super::workflow_editor::dialog_text_field_with;
 use crate::assets::{heroicon, icons};
 use crate::elements::spinner;
 use crate::keys::chord_from_keystroke;
-use crate::platform::launch::{services, LaunchServices};
+use crate::platform::launch::{services, tailnet_peers, LaunchServices};
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
 
@@ -81,6 +87,9 @@ pub struct ConnectDialog {
     services: LaunchServices,
     /// The setup the checklist shows, and the task that follows it.
     setup: Option<(HostSetup, gpui::Task<()>)>,
+    tailnet: Entity<TailnetMenu>,
+    /// The Tailnet button has the keyboard, not the host field.
+    on_tailnet: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -90,6 +99,7 @@ impl ConnectDialog {
         let services = services(cx);
         let focus = cx.focus_handle();
         let host_input = cx.new(|cx| InputState::new(window, cx));
+        let tailnet = cx.new(|cx| TailnetMenu::new(tailnet_peers(cx), cx));
         let this_window = window.window_handle();
         let me = cx.weak_entity();
         let subscriptions = vec![
@@ -106,12 +116,32 @@ impl ConnectDialog {
                     cx.stop_propagation();
                 }
             }),
-            cx.subscribe_in(&host_input, window, |this, input, event: &InputEvent, _, cx| {
-                if let InputEvent::Change = event {
+            cx.subscribe_in(&host_input, window, |this, input, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
                     let text = input.read(cx).value().to_string();
                     this.flow.set_host(&text);
                     cx.notify();
                 }
+                InputEvent::Focus => {
+                    this.on_tailnet = false;
+                    cx.notify();
+                }
+                _ => {}
+            }),
+            cx.observe_in(&tailnet, window, |this, menu, window, cx| {
+                if this.on_tailnet && !menu.read(cx).picker().is_offered() {
+                    this.on_tailnet = false;
+                    this.sync_focus(window, cx);
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(&tailnet, window, |this, _, event: &TailnetEvent, window, cx| {
+                if let TailnetEvent::Picked(peer) = event {
+                    this.pick_peer(peer, window, cx);
+                }
+                this.on_tailnet = false;
+                this.sync_focus(window, cx);
+                cx.notify();
             }),
         ];
         let mut dialog = ConnectDialog {
@@ -120,6 +150,8 @@ impl ConnectDialog {
             host_input,
             services,
             setup: None,
+            tailnet,
+            on_tailnet: false,
             _subscriptions: subscriptions,
         };
         dialog.sync_focus(window, cx);
@@ -151,6 +183,21 @@ impl ConnectDialog {
         self.host_input.read(cx).value().to_string()
     }
 
+    /// Fill the host field from a picked machine. Nothing is searched until
+    /// the user asks.
+    fn pick_peer(&mut self, peer: &TailnetPeer, window: &mut Window, cx: &mut Context<Self>) {
+        self.host_input.update(cx, |s, cx| s.set_value(peer.host.clone(), window, cx));
+        self.flow.set_host(&peer.host);
+        self.on_tailnet = false;
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    /// Whether the host field has the Tailnet button now.
+    fn offers_tailnet(&self, cx: &App) -> bool {
+        self.flow.stage() == Stage::Host && self.tailnet.read(cx).picker().is_offered()
+    }
+
     /// Put `host` in the field (tests, `--visual-figma`).
     #[cfg(any(test, feature = "visual-check"))]
     pub fn type_host(&mut self, host: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -178,6 +225,27 @@ impl ConnectDialog {
 
     /// A key the dialog takes. `false` lets it through to the host field.
     pub(crate) fn key(&mut self, chord: KeyChord, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.offers_tailnet(cx) {
+            if let Some(key) = self.tailnet.update(cx, |menu, cx| menu.key(chord, cx)) {
+                if let PickerKey::Picked(peer) = key {
+                    self.pick_peer(&peer, window, cx);
+                }
+                return true;
+            }
+            match chord.code {
+                Code::Tab | Code::BackTab if chord.mods == Mods::NONE || chord.mods == Mods::SHIFT => {
+                    self.on_tailnet = !self.on_tailnet;
+                    self.sync_focus(window, cx);
+                    cx.notify();
+                    return true;
+                }
+                Code::Enter | Code::Char(' ') | Code::Down if self.on_tailnet && chord.mods == Mods::NONE => {
+                    self.tailnet.update(cx, |menu, cx| menu.toggle(cx));
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if chord.mods != Mods::NONE {
             return false;
         }
@@ -329,6 +397,7 @@ impl ConnectDialog {
         } else {
             self.flow.change_host();
         }
+        self.on_tailnet = false;
         self.sync_focus(window, cx);
         cx.notify();
     }
@@ -390,8 +459,8 @@ impl ConnectDialog {
     /// dialog.
     fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = match self.flow.stage() {
-            Stage::Host => self.host_input.read(cx).focus_handle(cx),
-            Stage::Choose | Stage::Setup => self.focus.clone(),
+            Stage::Host if !self.on_tailnet => self.host_input.read(cx).focus_handle(cx),
+            Stage::Host | Stage::Choose | Stage::Setup => self.focus.clone(),
         };
         if !handle.is_focused(window) {
             window.focus(&handle, cx);
@@ -465,7 +534,14 @@ fn action(id: &'static str, label: &'static str, enabled: bool, busy: bool, them
 impl ConnectDialog {
     fn render_host(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let flow = &self.flow;
-        let field = dialog_text_field(&self.host_input, "connect-host", None, flow.error().is_some(), window, cx).w_full();
+        let offered = self.offers_tailnet(cx);
+        let ring = self.on_tailnet;
+        let button = offered.then(|| self.tailnet.update(cx, |menu, cx| menu.button(ring, theme, cx)).into_any_element());
+        let field = dialog_text_field_with(&self.host_input, "connect-host", None, flow.error().is_some(), button, window, cx).w_full();
+        let field = match offered {
+            true => self.tailnet.update(cx, |menu, cx| menu.under(field, theme, cx)),
+            false => field,
+        };
         let details = div()
             .flex()
             .flex_col()

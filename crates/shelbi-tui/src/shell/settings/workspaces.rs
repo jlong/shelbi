@@ -843,8 +843,11 @@ impl WorkspacesPage {
                 Ask::Stay
             }
             // The TUI has no folder chooser (the directory is typed): the
-            // form never offers it.
-            mcheck::Action::Stay | mcheck::Action::StopSetup | mcheck::Action::Browse => Ask::Stay,
+            // form never offers it. Nor the Tailnet button.
+            mcheck::Action::Stay
+            | mcheck::Action::StopSetup
+            | mcheck::Action::Browse
+            | mcheck::Action::Tailnet => Ask::Stay,
         }
     }
 

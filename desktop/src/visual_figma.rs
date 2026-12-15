@@ -2094,6 +2094,8 @@ pub fn run(out: PathBuf, theme: &'static str, native: bool) -> ! {
         crate::assets::load_fonts(cx);
         crate::elements::terminal::TerminalSettings::init(cx);
         cx.set_global(crate::panes::TestPanes(Arc::new(VisualPanes)));
+        // No scene reads this machine's tailnet; the `*-tailnet*` ones stage it.
+        cx.set_global(crate::platform::launch::StagedPeers(Arc::new(Vec::new)));
         let entry = |name: &str, label: &str| crate::projects::ProjectEntry {
             name: name.into(),
             label: label.into(),
@@ -4245,6 +4247,8 @@ impl Run {
             ("settings-machine-add", Intent::AddMachine, typed, ready()),
             ("settings-machine-configure", gpu(), &[], ready()),
             ("state-machine-add-empty", Intent::AddMachine, &[], vec![]),
+            ("state-machine-add-tailnet", Intent::AddMachine, typed, vec![]),
+            ("state-machine-add-tailnet-menu", Intent::AddMachine, &[], vec![]),
             ("state-machine-configure-local", Intent::ConfigureMachine("hub".into()), &[], vec![]),
             ("state-machine-checking", gpu(), &[], test(None)),
             (
@@ -4288,6 +4292,8 @@ impl Run {
             ),
         ];
         for (screen, intent, typed, steps) in shots {
+            let offers = screen.contains("-tailnet");
+            self.stage_peers(if offers { tailnet_sample() } else { Vec::new() });
             let handle = self.open();
             handle
                 .update(&mut self.cx, |w, window, cx| {
@@ -4317,8 +4323,26 @@ impl Run {
                     });
                 })
                 .unwrap();
+            if offers {
+                let offered = self.wait(handle, Duration::from_secs(10), |cx| {
+                    let form = settings.read_with(cx, |v, _| v.machine_form()).expect("the machine form is open");
+                    let menu = form.read_with(cx, |f, _| f.tailnet().cloned()).expect("Add machine has the menu");
+                    menu.read_with(cx, |m, _| m.picker().is_offered())
+                });
+                self.expect(&format!("{screen}: the Tailnet button shows"), offered);
+            }
+            if screen.ends_with("-menu") {
+                handle
+                    .update(&mut self.cx, |_, _, cx| {
+                        let form = settings.read(cx).machine_form().expect("the machine form is open");
+                        let menu = form.read(cx).tailnet().cloned().expect("Add machine has the menu");
+                        menu.update(cx, |m, cx| m.toggle(cx));
+                    })
+                    .unwrap();
+            }
             self.save(handle, screen);
         }
+        self.stage_peers(Vec::new());
     }
 
     /// The agent details editor (the Agent Details frame, 2405:6965,
@@ -4929,7 +4953,11 @@ impl Run {
             // Tailscale says two of the machines are offline (`tn-switcher`):
             // devbox was tried and is red, win1 is only recent.
             ("launch-offline", listed.clone()),
+            // The tailnet's other machines (`tn-picker-desktop`), with more
+            // than show at first.
+            ("launch-tailnet", LaunchModel { projects: vec![project("Shelbi", "shelbi")], remotes: Vec::new(), ..listed.clone() }),
         ] {
+            self.stage_peers(if screen == "launch-tailnet" { tailnet_sample() } else { Vec::new() });
             let is_offline = screen == "launch-offline";
             self.cx.update(|cx| {
                 use shelbi_app::launch::machines::Dot;
@@ -4984,6 +5012,9 @@ impl Run {
         // The dialog alone, at each frame's size.
         enum Then {
             Nothing,
+            /// The Tailnet button, then its menu on the second machine.
+            Tailnet,
+            TailnetMenu,
             Finding,
             Find,
             FindThenConnect,
@@ -4999,8 +5030,12 @@ impl Run {
             // and its checklist after a failure.
             ("state-connect-install-offered", "gpu-box", 372.0, Then::Find),
             ("state-connect-install-failed", "gpu-box", 372.0, Then::FindThenConnect),
+            ("connect-host-tailnet", "devbox", 340.0, Then::Tailnet),
+            ("connect-host-tailnet-menu", "", 500.0, Then::TailnetMenu),
         ];
         for (screen, host, height, then) in states {
+            let offers = matches!(then, Then::Tailnet | Then::TailnetMenu);
+            self.stage_peers(if offers { tailnet_sample() } else { Vec::new() });
             let handle = self
                 .cx
                 .open_offscreen_window(size(px(DIALOG_W), px(height)), |window, cx| cx.new(|cx| ConnectDialog::new(window, cx)))
@@ -5021,7 +5056,19 @@ impl Run {
                 this.settle_sheet(window);
             };
             match then {
-                Then::Nothing => {}
+                Then::Nothing | Then::Tailnet => {}
+                Then::TailnetMenu => {
+                    self.settle_sheet(window);
+                    self.cx
+                        .update_window(window, |_, window, cx| {
+                            view.update(cx, |d, cx| {
+                                for key in ["tab", "down", "down"] {
+                                    d.key(shelbi_state::keymap::KeyChord::parse(key).expect("a chord"), window, cx);
+                                }
+                            })
+                        })
+                        .unwrap();
+                }
                 Then::Finding => {
                     self.cx
                         .update_window(window, |_, _, cx| view.update(cx, |d, cx| d.offscreen_finding(cx)))
@@ -5037,6 +5084,13 @@ impl Run {
             self.write_sized(window, screen, DIALOG_W as u32);
             let _ = self.cx.update_window(window, |_, window, _| window.remove_window());
         }
+        self.stage_peers(Vec::new());
+    }
+
+    /// What the pickers offer from here on.
+    fn stage_peers(&mut self, peers: Vec<shelbi_app::launch::TailnetPeer>) {
+        self.cx
+            .update(|cx| cx.set_global(crate::platform::launch::StagedPeers(Arc::new(move || peers.clone()))));
     }
 
     /// The Add Project wizard (`dt-add-project-wizard`) in an 800 × 580
@@ -7602,3 +7656,29 @@ const IMAGES_DOC: &str = "# Images\n\nThe review screen, as it shipped:\n\n![The
 
 /// `docs-headings`' document: every heading level, each over body text.
 const HEADING_LEVELS_DOC: &str = "# Heading levels\n\nEach level has its own size and weight, as ContextStore's editor sets them.\n\n## Section\n\nA section heading over a paragraph of body text.\n\n### Subsection\n\nBody text reads at the document's size, which the terminal font size sets.\n\n#### Detail\n\nA detail heading, a step above the body.\n\n##### Minor\n\nA minor heading, close to the body's size.\n\n###### Note\n\nThe smallest level, in the secondary text color.\n";
+
+/// A tailnet with everything a row can say: tagged machines first, an SSH
+/// alias, one the project has, one offline, and more than the New tab shows.
+fn tailnet_sample() -> Vec<shelbi_app::launch::TailnetPeer> {
+    use shelbi_app::launch::TailnetPeer;
+    use shelbi_state::tailnet::PeerState;
+    let peer = |name: &str, os: &str, host: &str| TailnetPeer {
+        name: name.into(),
+        os: os.into(),
+        host: host.into(),
+        state: PeerState::Online,
+        ..Default::default()
+    };
+    vec![
+        TailnetPeer { tagged: true, alias: true, ..peer("gpu-box", "linux", "jlong@gpu-box") },
+        TailnetPeer { tagged: true, added: true, ..peer("ci-runner", "linux", "ci-runner") },
+        TailnetPeer { alias: true, ..peer("mac2", "macOS", "mac2") },
+        TailnetPeer {
+            state: PeerState::Offline,
+            last_seen: Some(chrono::Utc::now() - chrono::Duration::hours(2)),
+            ..peer("ohmacky", "macOS", "ohmacky.tail0000.ts.net")
+        },
+        peer("pi", "linux", "pi.tail0000.ts.net"),
+        peer("studio", "macOS", "studio.tail0000.ts.net"),
+    ]
+}

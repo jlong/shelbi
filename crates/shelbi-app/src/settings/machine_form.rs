@@ -38,7 +38,8 @@
 //!
 //! Keys ([`MachineForm::key`]): Tab and ⇧Tab move through the fields and
 //! buttons, Return submits from a field (or activates the focused button),
-//! Space activates the focused button, Esc cancels.
+//! Space activates the focused button (↓ opens the Tailnet one too), Esc
+//! cancels.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -80,6 +81,8 @@ pub enum Focus {
     /// Choose… beside the local machine's directory (a native folder
     /// chooser, where the client has one).
     Browse,
+    /// The Tailnet button in the SSH host field.
+    Tailnet,
     /// Test connection / Test again.
     Test,
     /// The setup button: Set Up, Install Shelbi, Update Shelbi, Cancel, Try
@@ -118,6 +121,8 @@ pub enum Action {
     Save(u64, Box<SaveRequest>),
     /// Open the folder chooser for the local machine's directory.
     Browse,
+    /// Open the tailnet's machines.
+    Tailnet,
     /// Test connection / Test again was pressed.
     Test,
     /// The setup button was pressed.
@@ -189,6 +194,8 @@ pub struct MachineForm {
     runs: u64,
     focus: Focus,
     controls: Controls,
+    /// Whether the SSH host field has the Tailnet button now.
+    has_tailnet: bool,
     /// The name the last picked machine put in Name.
     filled_name: Option<String>,
 }
@@ -210,6 +217,7 @@ impl MachineForm {
             runs: 0,
             focus: Focus::Field(Field::Name),
             controls: Controls::default(),
+            has_tailnet: false,
             filled_name: None,
         }
     }
@@ -501,6 +509,9 @@ impl MachineForm {
         let mut order = vec![Focus::Field(Field::Name)];
         if self.remote() {
             order.push(Focus::Field(Field::Host));
+            if self.has_tailnet {
+                order.push(Focus::Tailnet);
+            }
         }
         order.push(Focus::Field(Field::WorkDir));
         if !self.remote() && self.controls.browse {
@@ -523,6 +534,15 @@ impl MachineForm {
     /// Give `focus` the keyboard (a click on a field or button).
     pub fn set_focus(&mut self, focus: Focus) {
         self.focus = focus;
+    }
+
+    /// The SSH host field has the Tailnet button, or no longer does: its focus
+    /// then goes to the field.
+    pub fn show_tailnet(&mut self, shown: bool) {
+        self.has_tailnet = shown;
+        if !shown && self.focus == Focus::Tailnet {
+            self.focus = Focus::Field(Field::Host);
+        }
     }
 
     /// Keep focus on a control the form shows (the check's come and go).
@@ -551,6 +571,7 @@ impl MachineForm {
             Focus::Field(_) | Focus::Submit => self.submit(),
             Focus::Cancel => Action::Cancel,
             Focus::Browse => Action::Browse,
+            Focus::Tailnet => Action::Tailnet,
             Focus::Test => Action::Test,
             Focus::Setup => Action::Setup,
             Focus::Copy => Action::Copy,
@@ -575,6 +596,7 @@ impl MachineForm {
             Key::Esc if bare => return Some(Action::Cancel),
             Key::Enter if bare => return Some(self.press(self.focus)),
             Key::Char(' ') if bare && on_button => return Some(self.press(self.focus)),
+            Key::Down if bare && self.focus == Focus::Tailnet => return Some(self.press(self.focus)),
             _ => return None,
         }
         Some(Action::Stay)
@@ -837,6 +859,26 @@ mod tests {
     }
 
     #[test]
+    fn the_tailnet_button_is_in_the_tab_order_while_there_is_one() {
+        let mut f = MachineForm::add("p");
+        assert!(!f.focus_order(CheckButtons::default()).contains(&Focus::Tailnet));
+        f.show_tailnet(true);
+        f.set_focus(Focus::Field(Field::Host));
+        f.key(chord(Key::Tab, Mods::NONE), CheckButtons::default());
+        assert_eq!(f.focus(), Focus::Tailnet);
+        for key in [Key::Char(' '), Key::Down, Key::Enter] {
+            assert_eq!(f.key(chord(key, Mods::NONE), CheckButtons::default()), Some(Action::Tailnet), "{key:?} opens it");
+        }
+        f.show_tailnet(false);
+        assert_eq!(f.focus(), Focus::Field(Field::Host));
+        assert_eq!(f.key(chord(Key::Down, Mods::NONE), CheckButtons::default()), None, "the field's");
+
+        let mut here = MachineForm::configure("p", &local(), 0, None);
+        here.show_tailnet(true);
+        assert!(!here.focus_order(CheckButtons::default()).contains(&Focus::Tailnet), "this machine has no SSH host");
+    }
+
+    #[test]
     fn a_pick_names_the_machine_until_the_user_does() {
         let mut f = MachineForm::add("p");
         f.fill_name("devbox");
@@ -845,6 +887,9 @@ mod tests {
         f.set(Field::Name, "Build box");
         f.fill_name("devbox");
         assert_eq!(f.text(Field::Name), "Build box");
+        f.set(Field::Name, " ");
+        f.fill_name("devbox");
+        assert_eq!(f.text(Field::Name), "devbox");
     }
 
     #[test]
