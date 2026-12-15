@@ -15113,14 +15113,18 @@ transitions:
             Ok(())
         }
 
-        fn open_relay(&self, _host: &Host, _bin: &str) -> shelbi_core::Result<crate::remote_session::RelayHandle> {
+        fn open_relay(
+            &self,
+            _host: &Host,
+            _bin: &str,
+        ) -> std::result::Result<crate::remote_session::RelayHandle, shelbi_ssh::failure::ConnectionFailure> {
             let root = shelbi_state::sessions_dir()?;
-            let (hub, relay) = std::os::unix::net::UnixStream::pair()?;
-            let relay_read = relay.try_clone()?;
+            let (hub, relay) = std::os::unix::net::UnixStream::pair().map_err(shelbi_core::Error::Io)?;
+            let relay_read = relay.try_clone().map_err(shelbi_core::Error::Io)?;
             let server = std::thread::spawn(move || {
                 let _ = shelbi_client::serve_relay(Box::new(relay_read), Box::new(relay), &root);
             });
-            let hub_read = hub.try_clone()?;
+            let hub_read = hub.try_clone().map_err(shelbi_core::Error::Io)?;
             let channel = shelbi_client::RelayChannel::new(Box::new(hub_read), Box::new(hub))
                 .map_err(|e| shelbi_core::Error::Other(format!("relay channel: {e}")))?;
             Ok(crate::remote_session::RelayHandle::new(channel, Box::new(server)))
