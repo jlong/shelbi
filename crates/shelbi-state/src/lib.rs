@@ -89,6 +89,7 @@ pub mod supervision_relaunch;
 pub mod supervision_status;
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub mod test_support;
+pub mod tailnet;
 pub mod tools;
 pub mod tool_paths;
 pub mod tracker_config;
@@ -236,8 +237,8 @@ pub use user_config::{
     editor_display_name, load_user_config, resolve_diff_tool, resolve_editor, resolve_editor_choice,
     resolve_editor_choice_from, resolve_editor_source, resolved_editor_name, save_user_config,
     scaffold_user_config_if_missing, update_user_config, user_config_path, AnsiPair, AppIcon, DesktopConfig,
-    DesktopNotifications, EditorSource, Keymap, OptionAsMeta, TerminalColors, TerminalScrollbar, ThemeClient, ThemePreference, ThemeSetting, ToolPaths, TuiConfig, UserConfig, ZenToggleChord,
-    DEFAULT_EDITOR,
+    DesktopNotifications, EditorSource, Keymap, OptionAsMeta, TerminalColors, TerminalScrollbar, ThemeClient, ThemePreference, ThemeSetting, ToolPaths, TailscaleConfig, TuiConfig, UserConfig, ZenToggleChord,
+    DEFAULT_EDITOR, DEFAULT_TAILSCALE_TAG,
 };
 pub use workflows::{
     list_workflows, load_project_statuses, load_task_workflow, load_workflow,

@@ -1,0 +1,260 @@
+//! Finding the `tailscale` CLI and running it.
+//!
+//! Finding checks for files and runs nothing. Running closes stdin, and kills
+//! the CLI (its whole process group) at a deadline or an output cap, so a hung
+//! or runaway one can't hold up the caller.
+//!
+//! **No test runs the real `tailscale`.** A test binary, and a debug build of
+//! Shelbi whose home is in the temp directory (what a test spawns), sees only
+//! a `tools.tailscale` inside its own home ([`confined_to`]): the finder finds
+//! nothing else, and the runner refuses anything else.
+
+use std::io::Read;
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use crate::tools::{find_on_path, is_executable_file, login_path_dirs};
+
+/// How long one `tailscale` run may take.
+pub const DEADLINE: Duration = Duration::from_secs(5);
+/// The most output one run may print.
+pub const OUTPUT_CAP: usize = 16 * 1024 * 1024;
+
+/// Where the CLI is looked for after the login shell's `PATH`, which a
+/// process started by the system may not have been able to read.
+const USUAL_DIRS: [&str; 4] = ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/run/current-system/sw/bin"];
+/// The macOS app's binary, which is both the app and the CLI.
+const MAC_APP: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+
+/// The `tailscale` CLI on this machine: `tools.tailscale`, then the login
+/// shell's `PATH`, then the usual directories, then the macOS app.
+pub fn find() -> Option<PathBuf> {
+    let set = crate::tool_paths::located().tailscale.map(|p| crate::expand_tilde_path(&p));
+    if let Some(home) = confined_to() {
+        return set.filter(|p| is_executable_file(p) && is_inside(p, &home));
+    }
+    let mac_app = cfg!(target_os = "macos").then(|| Path::new(MAC_APP));
+    find_in(set.as_deref(), login_path_dirs, &USUAL_DIRS.map(PathBuf::from), mac_app)
+}
+
+/// [`find`] over given places. The login `PATH` is asked for only when
+/// `tools.tailscale` doesn't settle it, since reading it can start a shell.
+pub(super) fn find_in(
+    set: Option<&Path>,
+    login_path: impl FnOnce() -> Vec<PathBuf>,
+    usual: &[PathBuf],
+    mac_app: Option<&Path>,
+) -> Option<PathBuf> {
+    set.filter(|p| is_executable_file(p))
+        .map(Path::to_path_buf)
+        .or_else(|| find_on_path("tailscale", &login_path()))
+        .or_else(|| find_on_path("tailscale", usual))
+        .or_else(|| mac_app.filter(|p| is_executable_file(p)).map(Path::to_path_buf))
+}
+
+/// The home whose files are the only `tailscale` this process may run, or
+/// `None` in a real install.
+fn confined_to() -> Option<PathBuf> {
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    let home = crate::shelbi_home().ok()?;
+    let in_temp = || [std::env::temp_dir(), PathBuf::from("/tmp")].iter().any(|t| is_inside(&home, t));
+    (crate::in_test_binary() || in_temp()).then_some(home)
+}
+
+/// `path` is under `dir`, through any symlinks.
+fn is_inside(path: &Path, dir: &Path) -> bool {
+    match (path.canonicalize(), dir.canonicalize()) {
+        (Ok(path), Ok(dir)) => path.starts_with(dir),
+        _ => false,
+    }
+}
+
+/// Where the standalone Mac app says which local port it listens on: a link
+/// whose target is the port number. It outlives the app.
+const MAC_APP_PORT: &str = "/Library/Tailscale/ipnport";
+
+/// Whether Tailscale is up, so that running `cli` can't start it.
+///
+/// On a Mac with the Tailscale app, the CLI is the app's own binary, and
+/// running it while the app is quit **turns the VPN back on** (measured on
+/// 1.106.4, `Plans/tailnet-machines.md` section 1). So for that build the
+/// app's local port has to answer first. Every other CLI only dials the
+/// service, and reports when it isn't there.
+pub(super) fn is_up(cli: &Path) -> bool {
+    match mac_build(cli) {
+        MacBuild::None => true,
+        MacBuild::Standalone => port_answers(Path::new(MAC_APP_PORT)),
+        MacBuild::AppStore => false,
+    }
+}
+
+/// Which Mac app a CLI belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MacBuild {
+    /// Not an app's: Linux, or the open-source CLI.
+    None,
+    Standalone,
+    /// The App Store's. Whether it can be read without starting it hasn't been
+    /// tested, so Shelbi doesn't use it.
+    AppStore,
+}
+
+pub(super) fn mac_build(cli: &Path) -> MacBuild {
+    let Some(app) = mac_app_of(cli) else {
+        return MacBuild::None;
+    };
+    match app.join("Contents/_MASReceipt").exists() {
+        true => MacBuild::AppStore,
+        false => MacBuild::Standalone,
+    }
+}
+
+/// The app bundle `cli` runs: it's the app's binary, a link to it, or the
+/// small script the app installs as `/usr/local/bin/tailscale`.
+fn mac_app_of(cli: &Path) -> Option<PathBuf> {
+    let real = cli.canonicalize().ok()?;
+    let bundle = |path: &Path| {
+        path.ancestors().find(|dir| dir.extension().is_some_and(|e| e.eq_ignore_ascii_case("app"))).map(Path::to_path_buf)
+    };
+    if let Some(app) = bundle(&real) {
+        return Some(app);
+    }
+    let mut start = Vec::new();
+    std::fs::File::open(&real).ok()?.take(4096).read_to_end(&mut start).ok()?;
+    let script = std::str::from_utf8(&start).ok().filter(|text| text.starts_with("#!"))?;
+    let end = script.find(".app/Contents/MacOS/")? + ".app".len();
+    let begin = script[..end].rfind(['"', '\'', '\n']).map_or(0, |i| i + 1);
+    let path = script[begin..end].trim_start();
+    bundle(Path::new(path.strip_prefix("exec ").unwrap_or(path).trim_start()))
+}
+
+/// Whether something listens on the port `link` names.
+pub(super) fn port_answers(link: &Path) -> bool {
+    let port = std::fs::read_link(link).ok().and_then(|t| t.to_str()?.parse::<u16>().ok());
+    port.is_some_and(|port| {
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_ok()
+    })
+}
+
+/// Why a run gave no output to read. Every one means "no Tailscale right now";
+/// the difference is only for the debug log.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunError {
+    /// A test tried to run a `tailscale` outside its own home.
+    NotInATest(PathBuf),
+    DidNotStart(String),
+    TimedOut(Duration),
+    TooMuchOutput(usize),
+    /// It exited with a failure: the code (none when a signal ended it), and
+    /// its last line.
+    Failed(Option<i32>, String),
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RunError::NotInATest(p) => write!(
+                f,
+                "refusing to run {} in a test: point `tools.tailscale` at a script in the test's own home",
+                p.display()
+            ),
+            RunError::DidNotStart(e) => write!(f, "tailscale didn't start: {e}"),
+            RunError::TimedOut(d) => write!(f, "tailscale didn't finish within {d:?}"),
+            RunError::TooMuchOutput(cap) => write!(f, "tailscale printed more than {cap} bytes"),
+            RunError::Failed(code, line) => match code {
+                Some(code) => write!(f, "tailscale exited {code}: {line}"),
+                None => write!(f, "tailscale was killed: {line}"),
+            },
+        }
+    }
+}
+
+/// `tailscale status --json`, as printed.
+pub fn status_json(cli: &Path) -> Result<Vec<u8>, RunError> {
+    run(cli, &["status", "--json"], DEADLINE, OUTPUT_CAP)
+}
+
+/// Run `cli` and return its stdout.
+pub(super) fn run(cli: &Path, args: &[&str], deadline: Duration, cap: usize) -> Result<Vec<u8>, RunError> {
+    use std::os::unix::process::CommandExt;
+
+    if confined_to().is_some_and(|home| !is_inside(cli, &home)) {
+        return Err(RunError::NotInATest(cli.to_path_buf()));
+    }
+    let until = Instant::now() + deadline;
+    let mut child = Command::new(cli)
+        .args(args)
+        // The macOS app's binary is the CLI only when told so. `cli` may be a
+        // link to it, and every other build ignores this, so always say it.
+        .env("TAILSCALE_BE_CLI", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // Its own group, so a kill reaches what it started too.
+        .process_group(0)
+        .spawn()
+        .map_err(|e| RunError::DidNotStart(e.to_string()))?;
+    let group = child.id() as libc::pid_t;
+    let stdout = read_capped(child.stdout.take().expect("stdout is piped"), cap);
+    let stderr = read_capped(child.stderr.take().expect("stderr is piped"), cap);
+
+    // The output ends when the CLI and everything holding its pipe is gone, or
+    // at the cap. Then the CLI itself must exit by the same deadline.
+    let left = |until: Instant| until.saturating_duration_since(Instant::now());
+    let out = stdout.recv_timeout(left(until));
+    let status = match &out {
+        Ok(Output::Whole(_)) => loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+                _ => break None,
+            }
+        },
+        _ => None,
+    };
+    if status.is_none() {
+        // SAFETY: signals the group led by our own unreaped child, so the id
+        // can't have been reused.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+        let _ = child.wait();
+    }
+    match (out, status) {
+        (Ok(Output::Whole(bytes)), Some(status)) if status.success() => Ok(bytes),
+        (Ok(Output::Whole(_)), Some(status)) => {
+            let line = match stderr.recv_timeout(left(until)) {
+                Ok(Output::Whole(bytes)) => last_line(&bytes),
+                _ => String::new(),
+            };
+            Err(RunError::Failed(status.code(), line))
+        }
+        (Ok(Output::OverCap), _) => Err(RunError::TooMuchOutput(cap)),
+        _ => Err(RunError::TimedOut(deadline)),
+    }
+}
+
+enum Output {
+    Whole(Vec<u8>),
+    OverCap,
+}
+
+/// Read `pipe` on its own thread, to its end or just past `cap`.
+fn read_capped(pipe: impl Read + Send + 'static, cap: usize) -> mpsc::Receiver<Output> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = pipe.take(cap as u64 + 1).read_to_end(&mut bytes);
+        let _ = tx.send(if bytes.len() > cap { Output::OverCap } else { Output::Whole(bytes) });
+    });
+    rx
+}
+
+fn last_line(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default().to_string()
+}

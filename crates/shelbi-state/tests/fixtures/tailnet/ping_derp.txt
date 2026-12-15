@@ -1,0 +1,4 @@
+pong from devbox (100.64.0.3) via DERP(iad) in 32ms
+pong from devbox (100.64.0.3) via DERP(iad) in 32ms
+pong from devbox (100.64.0.3) via DERP(iad) in 32ms
+2026/12/15 11:24:48 direct connection not established

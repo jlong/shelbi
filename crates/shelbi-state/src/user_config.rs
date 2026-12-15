@@ -77,6 +77,77 @@ pub struct UserConfig {
     /// read it. See [`ToolPaths`].
     #[serde(default, skip_serializing_if = "ToolPaths::is_empty")]
     pub tools: ToolPaths,
+
+    /// How Shelbi uses Tailscale (`tailscale:` block), on this machine for
+    /// every project. See [`TailscaleConfig`].
+    #[serde(default, skip_serializing_if = "TailscaleConfig::is_empty")]
+    pub tailscale: TailscaleConfig,
+}
+
+/// The tag [`TailscaleConfig::tag`] means when none is set.
+pub const DEFAULT_TAILSCALE_TAG: &str = "tag:shelbi";
+
+/// The `tailscale:` block. Each key is written only when it differs from its
+/// default, so a machine without Tailscale never has the block:
+///
+/// ```yaml
+/// tailscale:
+///   enabled: false       # only written when turned off
+///   ssh: true            # only written when turned on
+///   tag: tag:my-devices  # only written when changed
+/// ```
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TailscaleConfig {
+    /// "Use Tailscale for machine status". Unset is on (when Tailscale is
+    /// found). Off means Shelbi never runs `tailscale`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    /// "Connect with Tailscale SSH". Unset is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<bool>,
+    /// The tag whose machines the picker lists first. Unset is
+    /// [`DEFAULT_TAILSCALE_TAG`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+}
+
+impl TailscaleConfig {
+    /// Whether nothing is set (so the block isn't written).
+    pub fn is_empty(&self) -> bool {
+        *self == TailscaleConfig::default()
+    }
+
+    /// Whether Shelbi may run `tailscale`.
+    pub fn enabled(&self) -> bool {
+        self.enabled.unwrap_or(true)
+    }
+
+    pub fn set_enabled(&mut self, on: bool) {
+        self.enabled = (!on).then_some(false);
+    }
+
+    /// Whether to connect with Tailscale SSH where a machine offers it.
+    /// Turning Tailscale off turns this off with it.
+    pub fn ssh(&self) -> bool {
+        self.enabled() && self.ssh.unwrap_or(false)
+    }
+
+    pub fn set_ssh(&mut self, on: bool) {
+        self.ssh = on.then_some(true);
+    }
+
+    /// The Shelbi tag. A blank one is the default.
+    pub fn tag(&self) -> &str {
+        match self.tag.as_deref().map(str::trim) {
+            Some(tag) if !tag.is_empty() => tag,
+            _ => DEFAULT_TAILSCALE_TAG,
+        }
+    }
+
+    pub fn set_tag(&mut self, tag: &str) {
+        let tag = tag.trim();
+        self.tag = (!tag.is_empty() && tag != DEFAULT_TAILSCALE_TAG).then(|| tag.to_string());
+    }
 }
 
 /// The `tools:` block: a binary the user pointed Shelbi at, per tool, for a
@@ -89,7 +160,8 @@ pub struct UserConfig {
 ///
 /// A set path counts as the tool for the startup requirements check, and its
 /// directory joins the `PATH` Shelbi runs commands and agents under
-/// ([`crate::tool_paths`]).
+/// ([`crate::tool_paths`]). `tailscale` is the exception: Shelbi runs it by
+/// its path ([`crate::tailnet`]), and its directory stays off the `PATH`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPaths {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,16 +174,19 @@ pub struct ToolPaths {
     pub codex: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brew: Option<PathBuf>,
+    /// The `tailscale` CLI, or the macOS app's own binary. Set by hand only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailscale: Option<PathBuf>,
 }
 
 impl ToolPaths {
     /// Whether no tool is set (so the block isn't written).
     pub fn is_empty(&self) -> bool {
-        self.git.is_none() && self.gh.is_none() && self.claude.is_none() && self.codex.is_none() && self.brew.is_none()
+        *self == ToolPaths::default()
     }
 
     /// The path set for the binary named `name` (`git`, `gh`, `claude`,
-    /// `codex`, `brew`).
+    /// `codex`, `brew`, `tailscale`).
     pub fn get(&self, name: &str) -> Option<&PathBuf> {
         match name {
             "git" => self.git.as_ref(),
@@ -119,6 +194,7 @@ impl ToolPaths {
             "claude" => self.claude.as_ref(),
             "codex" => self.codex.as_ref(),
             "brew" => self.brew.as_ref(),
+            "tailscale" => self.tailscale.as_ref(),
             _ => None,
         }
     }
@@ -132,12 +208,15 @@ impl ToolPaths {
             "claude" => &mut self.claude,
             "codex" => &mut self.codex,
             "brew" => &mut self.brew,
+            "tailscale" => &mut self.tailscale,
             _ => return,
         };
         *slot = path;
     }
 
-    /// Every set path.
+    /// Every set path whose directory belongs on the `PATH`. Not
+    /// `tailscale`'s: it can be the macOS app's own binary, and an agent that
+    /// ran `tailscale` from there would start the app.
     pub fn paths(&self) -> impl Iterator<Item = &PathBuf> {
         [&self.git, &self.gh, &self.claude, &self.codex, &self.brew].into_iter().flatten()
     }
@@ -1159,6 +1238,54 @@ mod tests {
         assert!(!text.contains("review_ready"), "{text}");
         let back: UserConfig = yaml_serde::from_str(&text).unwrap();
         assert_eq!(back, cfg);
+    }
+
+    #[test]
+    fn the_tailscale_block_is_written_only_where_it_differs() {
+        let _g = LOCK.lock().unwrap();
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        let path = home.join("config.yaml");
+        let before = "# mine\neditor: hx\n";
+        std::fs::write(&path, before).unwrap();
+
+        let unset = load_user_config().unwrap().tailscale;
+        assert!(unset.enabled() && !unset.ssh() && unset.tag() == "tag:shelbi");
+        // Every default, said out loud, writes nothing.
+        update_user_config(|c| {
+            c.tailscale.set_enabled(true);
+            c.tailscale.set_ssh(false);
+            c.tailscale.set_tag(" tag:shelbi ");
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+
+        update_user_config(|c| {
+            c.tailscale.set_ssh(true);
+            c.tailscale.set_tag("tag:my-devices");
+            c.tools.set("tailscale", Some("/opt/ts/tailscale".into()));
+        })
+        .unwrap();
+        let cfg = load_user_config().unwrap();
+        assert!(cfg.tailscale.enabled() && cfg.tailscale.ssh() && cfg.tailscale.tag() == "tag:my-devices");
+        assert_eq!(cfg.tools.get("tailscale").unwrap(), std::path::Path::new("/opt/ts/tailscale"));
+        assert_eq!(cfg.tools.paths().count(), 0, "its directory stays off the PATH");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(before) && !text.contains("enabled"), "{text}");
+
+        update_user_config(|c| c.tailscale.set_enabled(false)).unwrap();
+        let off = load_user_config().unwrap().tailscale;
+        assert!(!off.enabled() && !off.ssh(), "off turns the rest off with it");
+        assert_eq!(off.ssh, Some(true), "and remembers it");
+
+        update_user_config(|c| {
+            c.tailscale = TailscaleConfig::default();
+            c.tools.set("tailscale", None);
+        })
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
