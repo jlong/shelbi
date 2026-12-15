@@ -18,6 +18,7 @@ section here: what landed, its decisions, and what was verified.
 | `tn-picker-tui` | Ctrl+T in the TUI's Add machine form and Connect dialog | Landed |
 | `tn-cli-words` | The CLI says offline, idle counts leave it out, and the dispatch rule | Landed |
 | `tn-picker-desktop` | The desktop app's Tailnet button and menu, and the New tab's "On your tailnet" | Landed |
+| `tn-relays` | Leave an offline machine alone, try it every 5 minutes, and pick it up when it returns | Landed |
 
 ## tn-relay-reason
 
@@ -869,3 +870,81 @@ it and adds what the desktop's button, pointer and New tab need:
   `state-machine-add-tailnet-menu`. They are in
   `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-picker-desktop/`.
 - **Not checked live:** a real tailnet. Every test and scene uses a made-up list.
+
+## tn-relays: offline machines, relays and the return
+
+Plan section 11 (relays, reverse forwards, the return), and the `LogLevel` change
+from section 8. An offline machine now says so at once instead of after an SSH
+timeout, and its workers are picked up again within a poll of its return. In the
+clients, all that changes is the reason a workspace on one gives while it
+reconnects.
+
+### What landed
+
+- **The fast answer** (`remote_session.rs`). `get_relay` uses a relay that is up,
+  as before. Before opening a new one it asks `machine_state`, and an offline
+  machine is refused at once with "devbox is offline · last seen 2h ago". It's
+  still `Liveness::Unreachable`, with a better reason. An attach asks before
+  signing in, so nobody is asked for a password to a machine that is off.
+- **Every answer over a relay is noted** (`note_answer`), "no such session"
+  included. A relay that is merely open isn't an answer.
+- **The poll loops** ask `machine_watch::look` first. An offline machine with no
+  relay isn't polled, and its forward isn't checked. Everything known about its
+  workers stays.
+- **The return**, once per machine and process: a relay that has been silent
+  since the machine went is dropped, the 2 minute wait before the next forward
+  check is cleared, and the first loop to notice checks the forward and polls.
+  The others go straight to polling. If SSH isn't up yet, the normal retry
+  applies.
+- **The 5 minute attempt.** After each reading, the daemon's tailnet thread claims
+  the offline machines that are due (`claim_real_attempts`, which writes
+  `next_real_attempt` first) and runs `try_host` for each on its own thread. No
+  other process claims one. An answer is noted, and the poll loops connect.
+- **The stored TCP choice** survives. Nothing checks the forward while the machine
+  is offline, and a starting daemon no longer forgets the choice of a machine
+  Tailscale last said was offline.
+- **`LogLevel=INFO`** on the relay and on a user's sign-in, for a machine that
+  offers Tailscale SSH. Its `tailscale:` line becomes the reason, whatever `ssh`
+  prints after it, and what INFO adds is dropped. Everyone else's arguments are
+  the same as before, and `SHELBI_SSH_LOG_LEVEL` still wins.
+
+### Decisions
+
+- **The first attempt is made when a machine goes offline,** not 5 minutes later.
+  A machine that only lost its route to Tailscale's servers is then back in use
+  before the second reading, so no event is logged for it.
+- **A relay that is up keeps being polled, whatever Tailscale says.** Each answer
+  keeps the machine reachable for every process. The forward isn't checked
+  meanwhile.
+- **Unknown is not a return.** When Tailscale stops, or this computer goes offline,
+  Shelbi behaves as it does without Tailscale, and the outage is remembered.
+- **The return is found by the poll loops, not from `Poll::tick`.** The daemon's
+  events wait for two readings, which would make the reconnect 20 seconds late.
+- **A machine without Shelbi can answer the attempt,** since it runs `true`.
+- **The attempt is `tn-cli-words`' `try_host`,** the one a user's start makes.
+
+### For the next subtasks
+
+- `tn-ssh-connect`: the refusal's text reaches the client. The sign-in link for a
+  "check" rule isn't handled yet.
+- The Machines views' own check still runs `ssh` at `ERROR`, so a Tailscale SSH
+  refusal there has no reason.
+
+### Verified
+
+- Failure catalog row 19, `an_offline_machine_never_loses_its_worker`: the real poll
+  loop with only SSH faked. The issue stays in progress, nothing is asked or
+  logged while the machine is gone, and the return makes one relay and one forward
+  check. A TCP choice comes through unchanged. The event itself is covered by
+  `tn-daemon`'s tests.
+- Row 31 across processes, `every_process_agrees_on_a_machine`: real daemons and
+  real commands in one home, with a stand-in `ssh` that logs who ran it. No command
+  ever makes the 5 minute attempt, and a restarted daemon doesn't repeat one.
+- Root clippy is clean, and the tests of `shelbi-ssh`, `shelbi-state`,
+  `shelbi-orchestrator`, `shelbi`, `shelbi-app` and `shelbi-tui` pass, but for
+  `a_signalled_session_records_the_signal_and_its_sender`, which fails on a Mac
+  whose `/bin/sh` is bash, and `sixteen_busy_panes_keep_the_ui_responsive`, which
+  comes and goes on a busy machine.
+- Desktop build, clippy and tests pass. Nothing under `desktop/src` changed.
+- **Not checked live:** no real machine was taken offline, and no real Tailscale
+  SSH refusal was read at INFO. That is `tn-qa`'s.

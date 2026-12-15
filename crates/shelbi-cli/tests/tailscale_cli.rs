@@ -315,3 +315,118 @@ fn with_the_setting_off_a_daemon_left_running_never_runs_tailscale() {
     assert!(published && on == 1, "on: {on} runs");
     assert!(deleted && after == on && !file.exists(), "off again: {after} runs");
 }
+
+/// The network, for the test below: `ssh` that says who ran it, and reaches
+/// `devbox` (this computer, under a root of its own) while `up` exists.
+const DEVBOX: &str = r#"#!/bin/sh
+printf '%s\n' "$SHELBI_TEST_CALLER $(printf '%s' "$*" | tr '\n' ' ')" >> "$HOME/ssh.log"
+case " $* " in *" -G "*) echo "hostname 100.64.0.3"; exit 0 ;; esac
+[ -e "$HOME/up" ] || { echo "ssh: connect to host devbox port 22: Operation timed out" >&2; exit 255; }
+case "$*" in
+  *" -- true") exit 0 ;;
+  *relay*) exec env -i HOME="$HOME/far" SHELBI_ROOT="$HOME/far" PATH="$PATH" USER="$USER" SHELL=/bin/sh "$HOME/bin/shelbi" relay ;;
+esac
+exit 255
+"#;
+
+/// Failure catalog row 31, across processes: a daemon and the commands run
+/// beside it go by one file, so they say the same of a machine. Only the daemon
+/// tries an offline one for real.
+#[test]
+fn every_process_agrees_on_a_machine() {
+    let root = Root::new("agree");
+    let home = &root.path;
+    CountingTailscale::install(home, true);
+    write_executable(home.join("bin/ssh"), DEVBOX);
+    std::os::unix::fs::symlink(BIN, home.join("bin/shelbi")).unwrap();
+    std::fs::create_dir_all(home.join("far")).unwrap();
+    let status = home.join("tailscale-status.json");
+    let mut says: serde_json::Value = serde_json::from_slice(&std::fs::read(&status).unwrap()).unwrap();
+    for peer in says["Peer"].as_object_mut().unwrap().values_mut().filter(|p| p["ID"] == "nDevbox") {
+        peer["Online"] = false.into();
+        peer["LastSeen"] = (chrono::Utc::now() - chrono::TimeDelta::minutes(150)).to_rfc3339().into();
+    }
+    std::fs::write(&status, says.to_string()).unwrap();
+    // Both were on TCP when the last daemon stopped.
+    let modes = home.join("forward-modes.json");
+    std::fs::write(&modes, r#"{"devbox":{"mode":"tcp","port":47100},"elsewhere":{"mode":"tcp","port":47101}}"#).unwrap();
+
+    let ssh = |who: &str, what: &str| {
+        let log = std::fs::read_to_string(home.join("ssh.log")).unwrap_or_default();
+        log.lines().filter(|l| l.starts_with(who) && l.contains(what) && !l.contains(" -G ")).count()
+    };
+    let command = |args: &[&str]| {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let out = root.cmd(&args).env("SHELBI_TEST_CALLER", "cli").output().unwrap();
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+    };
+    let commands_say_offline = |when: &str| {
+        let (machines, workspaces) = (command(&["tailscale"]), command(&["workspace", "list"]));
+        assert!(machines.contains("devbox  offline · last seen 2h ago"), "{when}: {machines}");
+        assert!(workspaces.contains("offline (devbox last seen 2h ago)"), "{when}: {workspaces}");
+        assert_eq!(ssh("cli", ""), 0, "{when}: a command asked devbox");
+    };
+    let daemon = || {
+        let args = ["daemon", "run"].map(String::from);
+        let mut cmd = root.cmd(&args);
+        let log = std::fs::File::options().create(true).append(true).open(home.join("daemon.log")).unwrap();
+        cmd.env("SHELBI_TEST_CALLER", "daemon").stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap()
+    };
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(40);
+        while !done() {
+            let said = |file| std::fs::read_to_string(home.join(file)).unwrap_or_default();
+            assert!(
+                Instant::now() < deadline,
+                "{what}: {}\n{}\n{}",
+                said("ssh.log"),
+                said("daemon.log"),
+                said("tailnet.json")
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    /// Stopped however the test ends.
+    struct Running(Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            stop(&mut self.0);
+        }
+    }
+
+    // An attempt is due, and commands leave it to the daemon.
+    commands_say_offline("due");
+
+    // It makes one, which fails.
+    let running = Running(daemon());
+    wait_for("the attempt", &|| ssh("daemon", " -- true") == 1);
+    std::thread::sleep(Duration::from_secs(7));
+    commands_say_offline("just failed");
+    assert_eq!((ssh("daemon", " -- true"), ssh("daemon", "relay")), (1, 0));
+
+    // The next daemon doesn't repeat it, and keeps how devbox is connected.
+    drop(running);
+    let running = Running(daemon());
+    std::thread::sleep(Duration::from_secs(8));
+    commands_say_offline("after a restart");
+    assert_eq!(ssh("daemon", "BatchMode"), 1, "one attempt, and nothing else");
+    let kept = std::fs::read_to_string(&modes).unwrap();
+    assert!(kept.contains("devbox") && !kept.contains("elsewhere"), "{kept}");
+
+    // It answers the next one: Tailscale is wrong, and everyone knows. (One
+    // more daemon, since one that found `tailscale` slow may not look for
+    // minutes.)
+    drop(running);
+    std::fs::write(home.join("up"), "").unwrap();
+    let file = home.join("tailnet.json");
+    let mut due: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    due["hosts"]["devbox"]["next_real_attempt"] = chrono::Utc::now().to_rfc3339().into();
+    std::fs::write(&file, due.to_string()).unwrap();
+    let _running = Running(daemon());
+    wait_for("its relay", &|| ssh("daemon", "relay") == 1);
+    let workspaces = command(&["workspace", "list"]);
+    assert!(!workspaces.contains("unreachable"), "{workspaces}");
+    let machines = command(&["tailscale"]);
+    assert!(machines.contains("devbox  reachable"), "{machines}");
+    assert_eq!(ssh("cli", " -- true"), 0);
+}

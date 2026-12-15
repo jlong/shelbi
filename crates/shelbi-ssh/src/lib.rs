@@ -378,6 +378,40 @@ where
     }
 }
 
+/// Goes ahead of the managed options, and wins: `ssh` keeps the first value it
+/// sees for each option.
+const AT_INFO: [&str; 2] = ["-o", "LogLevel=INFO"];
+
+/// Whether to open a connection to `host` at `LogLevel=INFO`. Its Tailscale SSH
+/// server says why it refuses someone in a login banner, which `ssh` hides at
+/// the usual `ERROR`: a refusal there is an exit 255 and not one word.
+///
+/// Only for a tailnet machine that offers Tailscale SSH, so everyone else's
+/// `ssh` runs as it always has, and not over a `SHELBI_SSH_LOG_LEVEL`. Whoever
+/// opens one this way reads its stderr through
+/// [`failure::without_chatter`].
+pub fn hears_tailscale(host: &Host) -> bool {
+    let Host::Ssh { host } = host else { return false };
+    let level_is_ours = std::env::var("SHELBI_SSH_LOG_LEVEL").map_or(true, |level| level.trim().is_empty());
+    level_is_ours && shelbi_state::tailnet::read().is_some_and(|file| file.offers_ssh(host))
+}
+
+/// [`build_command`] at `LogLevel=INFO`, for a host that
+/// [`hears_tailscale`].
+pub fn build_command_at_info<I, S>(host: &Host, argv: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let usual = build_command(host, argv);
+    if !host.is_ssh() {
+        return usual;
+    }
+    let mut cmd = Command::new(usual.get_program());
+    cmd.args(AT_INFO).args(usual.get_args());
+    cmd
+}
+
 /// Shell-escape a single argv element for the SSH wire. Non-UTF-8 bytes are
 /// carried through lossily — every argv shelbi builds is UTF-8 (tmux
 /// targets, git refs, paths), and the alternative (refusing the byte) would
@@ -463,9 +497,16 @@ pub fn sign_in(
     // The dialog names the host it is signing in to.
     let askpass = askpass.map(|a| a.clone().with_host(hostname.as_str()));
     let mut cmd = Command::new("ssh");
+    let at_info = hears_tailscale(host);
+    if at_info {
+        cmd.args(AT_INFO);
+    }
     cmd.args(sign_in_argv(hostname, build_ssh_control_opts(hostname), askpass.is_some()));
-    let out = askpass::run_until(&mut cmd, askpass.as_ref(), deadline)
+    let mut out = askpass::run_until(&mut cmd, askpass.as_ref(), deadline)
         .map_err(|e| SignInError::Unreachable(e.to_string()))?;
+    if at_info {
+        out.stderr = failure::without_chatter(&String::from_utf8_lossy(&out.stderr)).into_bytes();
+    }
     classify_sign_in(&out)
 }
 
@@ -514,6 +555,9 @@ fn classify_sign_in(out: &Output) -> Result<(), SignInError> {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
+    if let Some(refusal) = failure::tailscale_line(&stderr) {
+        return Err(SignInError::Auth(refusal));
+    }
     let lowered = stderr.to_ascii_lowercase();
     let reason = stderr
         .lines()
@@ -1451,6 +1495,15 @@ fn claim_forward_check(hostname: &str, interval: Duration) -> bool {
     }
 }
 
+/// Let the next [`recheck_reverse_forward`] of `host` run whatever its interval:
+/// the machine was gone and is back, so what the last one found means nothing.
+/// It may have restarted, and lost its landing socket with its `/tmp`.
+pub fn forget_forward_check(host: &Host) {
+    if let Host::Ssh { host } = host {
+        forward_check_stamps().lock().unwrap_or_else(|p| p.into_inner()).remove(host);
+    }
+}
+
 /// Outcome of the Unix-socket forward attempt, so the caller can tell a
 /// transient network failure (don't fall back) from the Tailscale-SSH wedge
 /// (do fall back to TCP loopback when allowed).
@@ -2205,6 +2258,10 @@ mod tests {
         assert_eq!(
             classify_sign_in(&out(255, "jlong@devbox: Permission denied (publickey,password).\n")),
             Err(SignInError::Auth("jlong@devbox: Permission denied (publickey,password).".into()))
+        );
+        assert_eq!(
+            classify_sign_in(&out(255, "tailscale: no rule\r\nConnection closed by 100.64.0.7 port 22\r\n")),
+            Err(SignInError::Auth("tailscale: no rule".into()))
         );
         assert!(matches!(
             classify_sign_in(&out(255, "Host key verification failed.")),

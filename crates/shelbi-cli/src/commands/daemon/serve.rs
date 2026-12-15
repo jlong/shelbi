@@ -837,8 +837,19 @@ fn prune_stale_control_masters() {
 /// as an occupied port on the next allocation sweep (the false-exhaustion bug).
 /// Runs once at startup, before any poller re-establishes forwards, so there is
 /// no race with an in-flight ensure. Best-effort: never fails the daemon start.
+///
+/// A machine Tailscale last said was offline keeps its decision. Its master is
+/// dead because the machine is gone, which says nothing about the forward that
+/// works there, and it has no workers to mislead until it's back and its
+/// forward is checked.
 fn reconcile_forward_modes() {
-    let released = shelbi_state::reconcile_forward_state(|host, _hf| shelbi_ssh::master_alive(host));
+    let tailnet = shelbi_state::tailnet::TailnetReader::default().read_any_age();
+    let was_offline = |host: &str| {
+        let known = tailnet.as_ref().and_then(|file| file.hosts.get(host));
+        known.is_some_and(|h| h.tailscale == shelbi_state::tailnet::PeerState::Offline)
+    };
+    let released =
+        shelbi_state::reconcile_forward_state(|host, _hf| was_offline(host) || shelbi_ssh::master_alive(host));
     if !released.is_empty() {
         eprintln!(
             "shelbi daemon: forward-mode reconciliation — released {} stale entr{} ({})",

@@ -228,3 +228,59 @@ fn ages_read_the_same_everywhere() {
         assert_eq!(ago(now - age, now), text);
     }
 }
+
+#[test]
+fn an_offline_machine_is_tried_for_real_every_five_minutes() {
+    let home = home_with_an_offline_devbox();
+    let claimed = |now: &str| {
+        let file = stored();
+        home.store(&TailnetFile { checked_at: at(now), ..file });
+        !claim_real_attempts(at(now)).is_empty()
+    };
+    // It just went offline: Tailscale is checked at once, then left alone, by
+    // a daemon that restarts too.
+    assert!(claimed("15:01:00"));
+    assert_eq!(stored().hosts["devbox"].next_real_attempt, Some(at("15:06:00")));
+    for soon in ["15:01:01", "15:03:00", "15:05:59"] {
+        assert!(!claimed(soon), "{soon}");
+    }
+    assert!(claimed("15:06:00"));
+    // It answered, so there's nothing to check.
+    note_answer_at("devbox", at("15:11:00"));
+    assert!(!claimed("15:11:30"));
+    assert!(claimed("15:12:30"));
+    // The clock was set back: the stored time means nothing now.
+    assert!(claimed("15:02:00"));
+    // A refresh keeps it.
+    let next = TailnetFile::after(Some(&stored()), &status("running"), routes(&[("devbox", "nDevbox")]), at("15:02:20"), Duration::ZERO);
+    assert_eq!(next.hosts["devbox"].next_real_attempt, Some(at("15:07:00")));
+}
+
+#[test]
+fn only_an_offline_machine_is_tried_for_real() {
+    for tailscale in [PeerState::Online, PeerState::Unknown] {
+        let home = Home::with("running");
+        home.store(&file_with(TailnetHost { tailscale, ..Default::default() }));
+        let before = stored();
+        assert_eq!(claim_real_attempts(at("15:00:10")), [""; 0]);
+        assert_eq!(stored(), before);
+    }
+    // An old file says nothing about now, and off means off.
+    let home = home_with_an_offline_devbox();
+    assert_eq!(claim_real_attempts(at("15:10:00")), [""; 0]);
+    home.config("tailscale:\n  enabled: false\n");
+    assert_eq!(claim_real_attempts(at("15:00:30")), [""; 0]);
+}
+
+#[test]
+fn a_host_offers_tailscale_ssh_when_its_machine_does() {
+    let file = TailnetFile::after(
+        None,
+        &status("offers_ssh"),
+        routes(&[("devbox", "nDevbox"), ("mac2", "nMac2")]),
+        at("15:00:00"),
+        Duration::ZERO,
+    );
+    let offering = |host| file.offers_ssh(host);
+    assert_eq!(["devbox", "mac2", "github.com"].map(offering), [true, false, false]);
+}

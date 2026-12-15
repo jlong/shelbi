@@ -13,6 +13,11 @@
 //! setting off, or with no remotes, nothing runs. Turning the setting off
 //! deletes the file.
 //!
+//! Tailscale can be wrong: a machine that lost only its route to Tailscale's
+//! servers reads as offline and still answers. So this thread, and nothing else
+//! in Shelbi, also tries each offline machine for real, when it goes offline
+//! and every five minutes after ([`try_anyway`]).
+//!
 //! An event needs two readings in a row to agree ([`Machines`]), so a flapping
 //! machine doesn't fill `events.log`. Its status isn't held back: that follows
 //! every reading.
@@ -26,6 +31,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use shelbi_app::launch::machines::{Clock, SystemClock, WakeWatch};
 use shelbi_core::{Host, Machine, Project};
+use shelbi_orchestrator::remote_session::try_host;
 use shelbi_state::tailnet::{self, MachineState, PeerState, Refresh, TailnetFile, TailnetReader};
 use shelbi_state::{BoardState, MachineEvent};
 
@@ -66,6 +72,9 @@ trait Tailnet {
     fn last_reading(&mut self) -> Option<Arc<TailnetFile>>;
     /// Read the status if it's due, or now when this machine just `woke`.
     fn refresh(&mut self, woke: bool) -> shelbi_core::Result<Refresh>;
+    /// Try the machines that are offline and due a real attempt. Doesn't wait
+    /// for them.
+    fn try_offline(&mut self);
 }
 
 #[derive(Default)]
@@ -90,6 +99,24 @@ impl Tailnet for Live {
         } else {
             tailnet::refresh_if_due()
         }
+    }
+
+    fn try_offline(&mut self) {
+        tailnet::claim_real_attempts(Utc::now()).into_iter().for_each(try_anyway);
+    }
+}
+
+/// Make one real SSH attempt on a machine Tailscale says is offline, on a
+/// thread of its own, since it can take ten seconds to fail. An answer is in
+/// the file before the next reading, so a machine that was never gone isn't
+/// reported, and its workspaces' poll loops connect to it again.
+fn try_anyway(host: String) {
+    let attempt = move || match try_host(&Host::Ssh { host: host.clone() }) {
+        Ok(()) => tracing::debug!("{host} answers, though Tailscale says it's offline"),
+        Err(why) => tracing::debug!("{host} is offline: {}", why.line.unwrap_or_default()),
+    };
+    if let Err(e) = thread::Builder::new().name("shelbi-try-offline".into()).spawn(attempt) {
+        tracing::debug!("an offline machine couldn't be tried: {e}");
     }
 }
 
@@ -160,7 +187,10 @@ impl<C: Clock, T: Tailnet> Poll<C, T> {
             Ok(refresh) => {
                 self.woke = false;
                 match refresh {
-                    Refresh::Recent(file) | Refresh::Ran(file) => self.machines.observe(&file),
+                    Refresh::Recent(file) | Refresh::Ran(file) => {
+                        self.tailnet.try_offline();
+                        self.machines.observe(&file)
+                    }
                     Refresh::Off | Refresh::NotFound => {
                         self.machines = Machines::default();
                         Vec::new()

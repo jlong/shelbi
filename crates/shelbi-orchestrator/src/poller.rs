@@ -78,6 +78,7 @@ use shelbi_core::{
 };
 use crate::offline::StartedBy;
 use crate::workspace::upsert_pushed_tip;
+use crate::machine_watch::{self, Reach};
 use crate::session_backend::{
     backend, KillReason, Liveness, SessionBackend, SessionTarget, SlotDeath,
 };
@@ -663,26 +664,16 @@ fn run_workspace_poll_loop(
         };
         let interval = Duration::from_secs(project.workspace_poll_interval_secs.max(1));
 
-        // Keep the reverse forward healthy before polling over it. Runs on
-        // its own slow cadence (independent of the poll interval) so the
-        // common case adds no per-poll cost. Failures are logged, not fatal
-        // — a wedged forward shouldn't stop us observing pane state.
-        if next_forward_check.is_none_or(|t| Instant::now() >= t) {
-            if let Some(machine) = project.machine(&workspace.machine) {
-                let host = machine.host();
-                if let Err(e) = shelbi_ssh::recheck_reverse_forward(
-                    &host,
-                    machine.forward,
-                    FORWARD_RECHECK_INTERVAL,
-                ) {
-                    tracing::warn!(
-                        workspace = %workspace_name,
-                        error = %e,
-                        "reverse-forward health check failed",
-                    );
-                }
-            }
-            next_forward_check = Some(Instant::now() + FORWARD_RECHECK_INTERVAL);
+        let machine = project.machine(&workspace.machine);
+        let reach = machine.map_or(Reach::AsUsual, |m| machine_watch::look(&m.host()));
+        if reach == Reach::Offline {
+            // Nothing below can learn anything: every latch stays as it is, as
+            // when the machine doesn't answer.
+            sleep_interruptible(interval, &shutdown, &job);
+            continue;
+        }
+        if let Some(machine) = machine {
+            keep_forward_healthy(&workspace_name, machine, reach, &mut next_forward_check);
         }
 
         poll_one(
@@ -705,6 +696,34 @@ fn run_workspace_poll_loop(
             &job,
         );
     }
+}
+
+/// Keep `machine`'s reverse forward healthy before polling over it. Runs on its
+/// own slow cadence (independent of the poll interval) so the common case adds
+/// no per-poll cost, and at once for a machine that is [`Reach::Back`]. Failures
+/// are logged, not fatal: a wedged forward shouldn't stop us observing pane
+/// state.
+///
+/// Never for a machine that may be offline. Every probe would time out, and the
+/// repair after a failed one can go on to try other ports.
+fn keep_forward_healthy(
+    workspace: &str,
+    machine: &shelbi_core::Machine,
+    reach: Reach,
+    next_check: &mut Option<Instant>,
+) {
+    match reach {
+        Reach::Offline | Reach::Doubtful => return,
+        Reach::Back => *next_check = None,
+        Reach::AsUsual => {}
+    }
+    if next_check.is_some_and(|t| Instant::now() < t) {
+        return;
+    }
+    if let Err(e) = shelbi_ssh::recheck_reverse_forward(&machine.host(), machine.forward, FORWARD_RECHECK_INTERVAL) {
+        tracing::warn!(workspace, error = %e, "reverse-forward health check failed");
+    }
+    *next_check = Some(Instant::now() + FORWARD_RECHECK_INTERVAL);
 }
 
 /// How often (in emitted Zen-on heartbeats) the one-line `zenmode.md`
@@ -15282,6 +15301,129 @@ transitions:
             assert!(Instant::now() < deadline, "{what} left the remote agent running");
             std::thread::sleep(Duration::from_millis(50));
         }
+    }
+
+    /// [`InProcessRemoteSeam`], for a machine that can go away.
+    #[derive(Default)]
+    struct SeamWithAnOffSwitch {
+        down: AtomicBool,
+        relays: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::remote_session::RemoteSsh for SeamWithAnOffSwitch {
+        fn launch(&self, host: &Host, bin: &str, spec: &shelbi_session::SpawnSpec) -> shelbi_core::Result<()> {
+            InProcessRemoteSeam.launch(host, bin, spec)
+        }
+        fn open_relay(
+            &self,
+            host: &Host,
+            bin: &str,
+        ) -> std::result::Result<crate::remote_session::RelayHandle, shelbi_ssh::failure::ConnectionFailure> {
+            self.relays.fetch_add(1, Ordering::SeqCst);
+            if self.down.load(Ordering::SeqCst) {
+                return Err(shelbi_core::Error::Other("Operation timed out".into()).into());
+            }
+            InProcessRemoteSeam.open_relay(host, bin)
+        }
+    }
+
+    /// Failure catalog row 19, with the poll loop itself and only SSH faked. A
+    /// machine goes offline under a worker and comes back: the issue stays in
+    /// progress, nothing is restarted or even asked, and the worker that was
+    /// running all along is picked up again. (The one event is the daemon's,
+    /// from its Tailscale readings: `unreachable_becomes_offline_when_the_peer_drops`.)
+    #[test]
+    fn an_offline_machine_never_loses_its_worker() {
+        let _g = crate::test_lock::acquire();
+        let mut fx = RemoteReapFixture::new("exec sleep 600");
+        let home = shelbi_state::shelbi_home().unwrap();
+        fx.project.workspace_poll_interval_secs = 1;
+        shelbi_state::save_project(&fx.project).unwrap();
+        shelbi_state::save_task("remote-reap", &in_progress_task("t-supplanted", "delta"), "body").unwrap();
+        let tcp = shelbi_state::HostForward { mode: shelbi_core::ForwardMode::Tcp, port: Some(47100) };
+        shelbi_state::save_host_forward("devbox", Some(tcp)).unwrap();
+
+        // Everything that isn't a relay: the forward's checks, which find it
+        // working, and the look for a ready marker, which finds none.
+        let log = home.join("ssh.log");
+        let stub = format!(
+            "#!/bin/sh\necho \"$*\" >> {}\ncase \" $* \" in *' -O check '*|*shelbi-forward-probe*) exit 0 ;; esac\nexit 1\n",
+            log.display()
+        );
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        shelbi_state::test_support::write_executable(bin.join("ssh"), stub);
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let with_stub = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))).unwrap();
+        std::env::set_var("PATH", with_stub);
+
+        let seam = std::sync::Arc::new(SeamWithAnOffSwitch::default());
+        crate::remote_session::set_test_seam(Some(seam.clone()));
+        let relays = || seam.relays.load(Ordering::SeqCst);
+        let ssh_runs = |what: &str| {
+            let log = std::fs::read_to_string(&log).unwrap_or_default();
+            log.lines().filter(|l| l.contains(what)).count()
+        };
+        let tailscale_says = |state: &str| {
+            let known = serde_json::json!({ "tailscale": state });
+            shelbi_state::test_support::write_tailnet_file(&home, 1, "devbox", known);
+        };
+        // A poll that reached the worker leaves its mark.
+        let polled = || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let answered = || shelbi_state::tailnet::read().is_some_and(|f| f.hosts["devbox"].last_ssh_ok.is_some());
+            while !answered() {
+                assert!(Instant::now() < deadline, "the worker wasn't polled");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let ticks = |n: u64| std::thread::sleep(Duration::from_millis(n * 1000 + 300));
+
+        tailscale_says("online");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let poller = {
+            let shutdown = shutdown.clone();
+            std::thread::spawn(move || run_workspace_poll_loop("remote-reap".into(), "delta".into(), shutdown))
+        };
+        polled();
+        assert_eq!((relays(), ssh_runs("shelbi-forward-probe")), (1, 1));
+
+        // Tailscale is wrong: the connection is up, so it's still in use.
+        tailscale_says("offline");
+        polled();
+        assert_eq!(relays(), 1);
+
+        // The machine is gone, and its connection with it.
+        seam.down.store(true, Ordering::SeqCst);
+        crate::remote_session::reset_relays();
+        ticks(0);
+        tailscale_says("offline");
+        ticks(0);
+        let events = || std::fs::read_to_string(home.join("events.log")).unwrap_or_default();
+        let before = (relays(), ssh_runs(""), events());
+        ticks(3);
+        assert_eq!((relays(), ssh_runs(""), events()), before, "nothing is asked, and nothing is reported");
+        let issue = shelbi_state::load_task("remote-reap", "t-supplanted").unwrap().task;
+        assert_eq!((issue.column, issue.assigned_to.as_deref()), (Column::in_progress(), Some("delta")));
+
+        // It's back: one check of its forward at once, and the same worker.
+        let probes = ssh_runs("shelbi-forward-probe");
+        seam.down.store(false, Ordering::SeqCst);
+        tailscale_says("online");
+        polled();
+        ticks(2);
+        assert_eq!((relays(), ssh_runs("shelbi-forward-probe")), (before.0 + 1, probes + 1));
+        assert!(backend().probe(&fx.host, &fx.addr, None).is_alive());
+        let issue = shelbi_state::load_task("remote-reap", "t-supplanted").unwrap().task;
+        assert_eq!((issue.column, issue.assigned_to.as_deref()), (Column::in_progress(), Some("delta")));
+        for restart in ["dispatch", "supervision", "state=dead"] {
+            assert_eq!(fx.event_lines(restart), 0, "{restart}: {}", events());
+        }
+        assert_eq!(shelbi_state::load_host_forward("devbox"), Some(tcp));
+
+        shutdown.store(true, Ordering::SeqCst);
+        poller.join().unwrap();
+        std::env::set_var("PATH", path);
     }
 
     /// The real path the fakes in `quit` can't cover: quitting a project reaches

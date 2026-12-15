@@ -43,6 +43,8 @@ struct Fake {
     runs: Vec<(Instant, bool)>,
     /// How long each run takes.
     takes: Duration,
+    /// How many times it was asked to try offline machines for real.
+    tries: usize,
 }
 
 impl Fake {
@@ -97,6 +99,10 @@ impl Tailnet for Fake {
         self.file = Some(Arc::new(file.clone()));
         Ok(Refresh::Ran(file))
     }
+
+    fn try_offline(&mut self) {
+        self.tries += 1;
+    }
 }
 
 type FakePoll = Poll<ByHand, Fake>;
@@ -114,6 +120,7 @@ fn watching(state: &'static str) -> FakePoll {
         file: None,
         runs: Vec::new(),
         takes: Duration::ZERO,
+        tries: 0,
     };
     Poll::new(clock, fake)
 }
@@ -177,6 +184,17 @@ fn it_polls_as_often_as_the_file_says() {
     slow.pass(60);
     let gaps: Vec<_> = slow.tailnet.runs.windows(2).map(|w| (w[1].0 - w[0].0).as_secs()).collect();
     assert!(gaps.len() >= 2 && gaps.iter().all(|gap| *gap == 25), "{gaps:?}");
+}
+
+#[test]
+fn each_reading_looks_for_an_offline_machine_to_try() {
+    let mut poll = watching("offline");
+    poll.pass(60);
+    assert_eq!((poll.runs(), poll.tailnet.tries), (3, 3));
+    // Nothing says a machine is offline, so there's nothing to try.
+    poll.tailnet.enabled = false;
+    poll.pass(60);
+    assert_eq!(poll.tailnet.tries, 3);
 }
 
 #[test]
