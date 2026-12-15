@@ -634,7 +634,10 @@ Found by this audit and not closed by it; each is a follow-up.
   Browser row stays inert with "loading…" until the slot serves, the
   sub-state, detail and health check in its tooltip, and the URL in its
   tooltip once serving. It also offers a user shell in the slot's worktree
-  (Shell ⌘5), which the TUI does not.
+  (Shell, ⌃5 when every view is listed), which the TUI does not: a view like
+  the others, filling the main area and keeping its session while another view
+  is up (`review-shell-main-area`). The workspace panel's Shell row still
+  splits the main area.
 - **Board details shown in one client only**: the desktop shows a card's
   excerpt, workflow badge (even on a one-workflow board) and dependencies on
   the card, "Loading history…" in the done
@@ -920,7 +923,7 @@ The desktop renders `ReviewPanelModel` directly (`views/review.rs` builds it wit
 | Field | TUI | Desktop | Omarchy |
 |---|---|---|---|
 | `task_id` | `id` row in the More popover header, from the `IssueFile` (`kanban.rs` `popover_header`, opened by `shell/overlays.rs` `task_description`); also keys approve/reject | title fallback when the title is empty (`views/review.rs` `render_panel`); also keys approve/reject | ✓ |
-| `slot` | not shown: binds the content sessions (`shell/review.rs` `show_chat` / `show_role`) | not shown: binds the content sessions and the user shell (`views/review.rs` `content_target`, `open_shell`) | not shown |
+| `slot` | not shown: binds the content sessions (`shell/review.rs` `show_chat` / `show_role`) | not shown: binds the content sessions and the user shell (`views/review.rs` `content_target`, `start_shell`) | not shown |
 | `title` | bold task-info title (`review_panel.rs` `render_full` via `panel.rs` `render_task_info`); More popover title (`kanban.rs` `render_task_popover_into`) | Base/Medium title (`views/review.rs` `render_panel` via `task_panel::summary`) | ✓ |
 | `body` | More popover markdown body (`kanban.rs` `render_task_popover_into`) | not shown as markdown: gates More via `has_body` (`views/review.rs` `render_panel`) | not shown |
 | `description` | 3-line preview, computed from the raw body with the same `description_text` (`panel.rs` `description_preview`) | clamped to five lines, More opening the task pane over the screen (`views/review.rs` `render_panel` via `task_panel::summary`; the window draws the board's pane, `app.rs` `open_task_over`) | ✓ |

@@ -4,8 +4,8 @@
 //! The panel takes the navigation sidebar's column while a review is open
 //! (`dt-review-replaces-sidebar`, as the TUI's panel replaces its sidebar):
 //! the view renders as the panel, at whatever width the window's column
-//! gives it, and the window puts [`ReviewView::render_main`] (the content,
-//! and the user shell beside it when open) in the main area beside it.
+//! gives it, and the window puts [`ReviewView::render_main`] (the view picked
+//! in the panel) in the main area beside it.
 //!
 //! It follows the TUI's review interface (`crates/shelbi-tui/src/shell/review.rs`,
 //! `review_panel.rs`):
@@ -24,12 +24,15 @@
 //!   the Web Browser row is inert and says "loading…" where its hint sits,
 //!   its tooltip carrying the sub-state and the health check; serving, the
 //!   tooltip is the URL.
-//! - **The user shell** (Shell) opens beside the content in the slot's
-//!   worktree, as the Workspace view's does (`WorkspaceSessionOp::EnsureShell`
-//!   on the slot, a workspace too; the split is
-//!   [`super::workspace_layout::render_split`]). Leaving the review closes it.
-//! - **The content** is one [`SessionView`]: Reviewer is the review agent's
-//!   session (`<project>/ws/<slot>`); View Diff and Edit in <editor> are the
+//! - **The user shell** (Shell) is a view like the others: it takes the whole
+//!   main area, a login shell in the slot's worktree
+//!   (`WorkspaceSessionOp::EnsureShell` on the slot, a workspace too). It has
+//!   its own [`SessionView`], which stays attached while another view is up,
+//!   so coming back finds the same shell as it was. Exiting it returns to the
+//!   view it was opened over, and leaving the review closes it. One that
+//!   couldn't start says why in the main area, with a Retry.
+//! - **The content** (every other view) is one [`SessionView`]: Reviewer is
+//!   the review agent's session (`<project>/ws/<slot>`); View Diff and Edit in <editor> are the
 //!   daemon's `<project>/review/<slot>/<role>` sessions, ensured through
 //!   `ReviewSessionOp::Ensure` and only attached here, so the daemon owns
 //!   their spawn and teardown (`rt-tui-review`). The attach is the shared
@@ -92,7 +95,6 @@ use super::session_view::{
 };
 use super::sidebar;
 use super::task_panel;
-use super::workspace_layout::{render_split, ShellSplit};
 use crate::assets::{icons, Icon};
 use crate::keys::chord_from_keystroke;
 use crate::refresh::SessionSink;
@@ -324,6 +326,19 @@ struct ShownDiff {
     _events: Subscription,
 }
 
+/// The review's user shell, from the Shell view's side.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShellState {
+    /// None running: the next look at Shell starts one.
+    Closed,
+    /// The daemon is starting it ("Starting a shell…").
+    Starting,
+    /// Up, shown or behind another view.
+    Open,
+    /// It couldn't start, and why.
+    Failed(String),
+}
+
 /// The Review view for one project window. It shows one review at a time;
 /// opening another retargets it.
 pub struct ReviewView {
@@ -345,13 +360,9 @@ pub struct ReviewView {
     review: Option<Shown>,
     shown: bool,
     focus: ReviewFocus,
-    /// The user shell beside the content (Shell), in the slot's worktree.
+    /// The user shell (the Shell view), in the slot's worktree.
     shell: Entity<SessionView>,
-    shell_open: bool,
-    /// The daemon is starting the shell (the pane shows "Starting a shell…").
-    shell_starting: bool,
-    /// The content | shell split, and its divider's drag.
-    split: ShellSplit,
+    shell_state: ShellState,
     _shell_events: Subscription,
     /// Bumped whenever the shown review changes; a background result for an
     /// older one is dropped.
@@ -378,6 +389,7 @@ impl ReviewView {
         let shell = cx.new(|cx| {
             let mut v = SessionView::new(project, SessionRef::workspace_shell(""), "", window, (deps.sessions)(""), None, cx);
             v.set_on_death(OnDeath::Close);
+            v.set_inset_x(REVIEW_TERMINAL_INSET_X);
             v
         });
         let shell_events = cx.subscribe(&shell, |this, _, ev: &SessionViewEvent, cx| match ev {
@@ -385,12 +397,7 @@ impl ReviewView {
                 this.focus = ReviewFocus::Content;
                 cx.emit(ReviewEvent::Focused);
             }
-            // The user exited the shell: close the split.
-            SessionViewEvent::Ended => {
-                this.shell_open = false;
-                this.shell_starting = false;
-                cx.notify();
-            }
+            SessionViewEvent::Ended => this.shell_ended(cx),
             // Only a split pane's view reports these (`OnDeath::Pane`), and a
             // bell isn't the shell's to show.
             SessionViewEvent::PaneEnded(_) | SessionViewEvent::PaneFailed(_) | SessionViewEvent::Bell => {}
@@ -404,9 +411,7 @@ impl ReviewView {
             refocus: false,
             content_wanted: false,
             shell,
-            shell_open: false,
-            shell_starting: false,
-            split: ShellSplit::default(),
+            shell_state: ShellState::Closed,
             _shell_events: shell_events,
             sink,
             review: None,
@@ -562,7 +567,7 @@ impl ReviewView {
 
     fn build(&self, info: ReviewInfo, row: Option<ReviewRow>, cx: &mut Context<Self>) -> Shown {
         let model = ReviewPanelModel::build(&info, row.as_ref());
-        // The desktop offers the user shell beside the content (Shell ⌃5).
+        // The desktop offers the user shell, after the other views.
         let panel = ReviewPanelState::with_shell(&model, true);
         let deps = (self.sessions)(&info.task_id);
         let clock = deps.clock.clone();
@@ -607,7 +612,6 @@ impl ReviewView {
         self.shown = false;
         self.held = None;
         self.content_wanted = false;
-        self.split.dragging = false;
         self.close_shell(cx);
         if let Some(r) = self.review.as_mut() {
             if let Some(load) = r.diff_load.as_mut() {
@@ -743,6 +747,7 @@ impl ReviewView {
             return diff.read(cx).focus_handle(cx);
         }
         match (&self.review, self.focus) {
+            (Some(_), ReviewFocus::Content) if self.shell_on_show() => self.shell.read(cx).focus_target(cx),
             (Some(r), ReviewFocus::Content) if r.content.read(cx).pane().is_some() => {
                 r.content.read(cx).focus_target(cx)
             }
@@ -750,19 +755,45 @@ impl ReviewView {
         }
     }
 
-    /// Where the keyboard goes when the diff went off screen holding it (a view
-    /// chord, a click on another view): the view that's up now, which takes it
-    /// from its own handle once its pane attaches. Left on a handle that isn't
-    /// drawn, no key would reach anything, the window's chords included.
-    fn focus_off_hidden_diff(&self, window: &Window, cx: &gpui::App) -> Option<FocusHandle> {
-        let r = self.review.as_ref()?;
-        let diff = r.diff.as_ref().filter(|d| d.view.read(cx).contains_focus(window))?;
-        if self.diff_on_show().is_some_and(|shown| shown == &diff.view) {
+    /// Where the keyboard goes when what held it went off screen (a view chord,
+    /// a click on another view, the shell exiting): the view that's up now,
+    /// which takes it from its own handle once its pane attaches. Left on a
+    /// handle that isn't drawn, no key would reach anything, the window's
+    /// chords included.
+    fn focus_off_hidden(&self, window: &Window, cx: &gpui::App) -> Option<FocusHandle> {
+        let r = self.review.as_ref().filter(|_| self.shown)?;
+        let diff_up = self.diff_on_show().is_some();
+        let on_diff = !diff_up && r.diff.as_ref().is_some_and(|d| d.view.read(cx).contains_focus(window));
+        let on_shell = !self.shell_on_show() && self.shell.read(cx).contains_focus(window, cx);
+        // A pane that was dropped (detached, or its program exited) took its
+        // handle with it: nothing has the keys.
+        let dropped = self.focus == ReviewFocus::Content && window.focused(cx).is_none();
+        if !on_diff && !on_shell && !dropped {
             return None;
         }
         Some(match self.focus {
-            ReviewFocus::Content => r.content.read(cx).focus_target(cx),
+            ReviewFocus::Content => self.content_keys(cx)?,
             ReviewFocus::Panel => self.focus_handle.clone(),
+        })
+    }
+
+    /// The handle that takes the keys for the view on show: the diff's or the
+    /// shell's, or the content terminal's when its pane is that view's.
+    /// Otherwise its session view's, which hands them on when the pane
+    /// attaches.
+    fn content_keys(&self, cx: &gpui::App) -> Option<FocusHandle> {
+        if let Some(diff) = self.diff_on_show() {
+            return Some(diff.read(cx).focus_handle(cx));
+        }
+        if self.shell_on_show() {
+            return Some(self.shell.read(cx).focus_target(cx));
+        }
+        let r = self.review.as_ref()?;
+        let content = r.content.read(cx);
+        let shown = self.content_target(r.panel.active());
+        Some(match content.pane() {
+            Some(pane) if shown.as_ref() == Some(content.target()) => pane.read(cx).focus_handle(cx),
+            _ => Focusable::focus_handle(content, cx),
         })
     }
 
@@ -795,9 +826,7 @@ impl ReviewView {
     /// Hand the keys to the content a click asked for. Waits while the review
     /// is a placeholder (its content is rebuilt when it resolves); gives up
     /// when the keys have left the view (a dialog, a field, the palette took
-    /// them) or a merge holds the review still. The terminal takes them when
-    /// its pane is the shown view's; otherwise its session view does, which
-    /// hands them on when the pane attaches.
+    /// them) or a merge holds the review still.
     fn land_wanted_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.content_wanted {
             return;
@@ -813,19 +842,11 @@ impl ReviewView {
             return;
         }
         self.content_wanted = false;
-        let Some(r) = self.review.as_ref().filter(|_| !merging) else {
+        if merging {
             return;
-        };
-        let target = match self.diff_on_show() {
-            Some(diff) => diff.read(cx).focus_handle(cx),
-            None => {
-                let content = r.content.read(cx);
-                let shown = self.content_target(r.panel.active());
-                match content.pane() {
-                    Some(pane) if shown.as_ref() == Some(content.target()) => pane.read(cx).focus_handle(cx),
-                    _ => Focusable::focus_handle(content, cx),
-                }
-            }
+        }
+        let Some(target) = self.content_keys(cx) else {
+            return;
         };
         self.focus = ReviewFocus::Content;
         window.focus(&target, cx);
@@ -849,6 +870,11 @@ impl ReviewView {
         (r.panel.active() == ActiveView::Diff).then_some(r.diff.as_ref()).flatten().map(|d| &d.view)
     }
 
+    /// Whether the user shell is what the main area shows.
+    fn shell_on_show(&self) -> bool {
+        self.panel().is_some_and(|p| p.active() == ActiveView::Shell)
+    }
+
     /// The built-in diff, while it has the keyboard.
     pub fn diff_with_focus(&self, window: &Window, cx: &gpui::App) -> Option<&Entity<DiffView>> {
         self.diff_on_show().filter(|d| d.read(cx).contains_focus(window))
@@ -863,19 +889,21 @@ impl ReviewView {
 
     fn content_target(&self, view: ActiveView) -> Option<SessionRef> {
         let slot = self.review.as_ref()?.info.slot.clone();
-        Some(match view.role() {
-            None => SessionRef::Workspace(slot),
-            Some(role) => SessionRef::Review {
+        Some(match (view, view.role()) {
+            (ActiveView::Shell, _) => SessionRef::workspace_shell(&slot),
+            (_, None) => SessionRef::Workspace(slot),
+            (_, Some(role)) => SessionRef::Review {
                 slot,
                 role: role.as_str().to_string(),
             },
         })
     }
 
-    /// Show the agent, the diff or the editor. The editor is ensured through
-    /// the daemon first, a failure falling back to the agent with the error on
+    /// Show the agent, the diff, the editor or the shell. The editor is ensured
+    /// through the daemon first, a failure falling back to the agent with the error on
     /// the status line, as the TUI does. The diff waits for itself in its own
-    /// view ([`Self::select_diff`]).
+    /// view ([`Self::select_diff`]), and the shell for itself in its own
+    /// ([`Self::show_shell`]).
     pub fn select_view(&mut self, view: ActiveView, cx: &mut Context<Self>) {
         let Some(target) = self.content_target(view) else {
             return;
@@ -896,6 +924,10 @@ impl ReviewView {
             }
             return;
         }
+        if view == ActiveView::Shell {
+            self.show_shell(cx);
+            return;
+        }
         let Some(role) = view.role() else {
             self.attach(target, cx);
             return;
@@ -910,7 +942,10 @@ impl ReviewView {
                     if let Some(r) = this.review.as_mut() {
                         r.panel.set_status(Some(format!("couldn't open view: {e}")));
                     }
-                    this.select_view(ActiveView::Chat, cx);
+                    // Another view picked meanwhile keeps the main area.
+                    if still {
+                        this.select_view(ActiveView::Chat, cx);
+                    }
                 }
             }
         });
@@ -1267,7 +1302,10 @@ impl ReviewView {
             }
             // More opens the task's detail over the screen.
             PanelEffect::ShowDescription => cx.emit(ReviewEvent::OpenTask(task)),
-            PanelEffect::ToggleShell => self.toggle_shell(cx),
+            PanelEffect::ShowShell => {
+                self.set_status(None, cx);
+                self.select_view(ActiveView::Shell, cx);
+            }
             PanelEffect::Approve => cx.emit(ReviewEvent::Command(CommandKind::ApproveReview { id: task })),
             PanelEffect::RejectPrompt => cx.emit(ReviewEvent::Command(CommandKind::RejectReview {
                 id: task,
@@ -1315,52 +1353,77 @@ impl ReviewView {
 
     // --- the user shell ----------------------------------------------------
 
-    /// Open or close the user shell beside the content.
-    pub fn toggle_shell(&mut self, cx: &mut Context<Self>) {
-        if self.shell_open {
-            self.close_shell(cx);
-        } else {
-            self.open_shell(cx);
+    /// Shell is the view: the shell running takes the main area as it was left,
+    /// or one starts. The pane behind it detaches; its session stays with the
+    /// daemon.
+    fn show_shell(&mut self, cx: &mut Context<Self>) {
+        // A pane waiting for the push no longer has anything to attach to.
+        self.held = None;
+        if let Some(r) = &self.review {
+            r.content.update(cx, |c, cx| c.hide(cx));
+        }
+        let up = match self.shell_state {
+            ShellState::Closed | ShellState::Failed(_) => false,
+            ShellState::Starting => true,
+            // Up, unless its attach gave up: asking again starts over.
+            ShellState::Open => !matches!(
+                self.shell.read(cx).phase(),
+                SessionPhase::Empty | SessionPhase::Idle | SessionPhase::Failed(_) | SessionPhase::GaveUp(_)
+            ),
+        };
+        if !up {
+            self.start_shell(cx);
         }
         cx.notify();
     }
 
-    #[cfg(test)]
-    pub fn shell_open(&self) -> bool {
-        self.shell_open
-    }
-
-    fn open_shell(&mut self, cx: &mut Context<Self>) {
-        let Some(slot) = self.review.as_ref().map(|r| r.info.slot.clone()).filter(|s| !s.is_empty()) else {
+    /// Ask the daemon for the shell, then attach to it.
+    fn start_shell(&mut self, cx: &mut Context<Self>) {
+        let (Some(target), Some(machine)) = (
+            self.content_target(ActiveView::Shell),
+            self.review.as_ref().map(|r| r.info.remote_machine.clone()),
+        ) else {
             return;
         };
-        self.shell_open = true;
-        self.shell_starting = true;
-        self.set_status(None, cx);
+        self.shell_state = ShellState::Starting;
+        self.shell.update(cx, |s, _| s.set_remote_machine(machine));
         self.shell_op(WorkspaceSessionOp::EnsureShell, cx, move |this, result, cx| {
-            if !this.shell_open {
+            // Closed since (the review was left).
+            if this.shell_state != ShellState::Starting {
                 return;
             }
-            this.shell_starting = false;
             match result {
                 Ok(()) => {
-                    let target = SessionRef::workspace_shell(&slot);
+                    this.shell_state = ShellState::Open;
                     this.shell.update(cx, |s, cx| s.show_target(target, cx));
                 }
-                Err(e) => {
-                    this.shell_open = false;
-                    this.set_status(Some(format!("couldn't open a shell: {e}")), cx);
-                }
+                Err(e) => this.shell_state = ShellState::Failed(e),
             }
         });
+        cx.notify();
     }
 
+    /// The user exited the shell: the view it was opened over comes back, if
+    /// the shell was still up. The next look at Shell starts a fresh one.
+    fn shell_ended(&mut self, cx: &mut Context<Self>) {
+        self.shell_state = ShellState::Closed;
+        let was_up = self.review.as_mut().is_some_and(|r| r.panel.shell_ended());
+        if was_up && self.shown {
+            self.show_active(cx);
+        }
+        cx.notify();
+    }
+
+    /// End the shell with the review (leaving it, or another review taking its
+    /// place). Coming back shows the view the shell was opened over.
     fn close_shell(&mut self, cx: &mut Context<Self>) {
-        if !self.shell_open {
+        if let Some(r) = self.review.as_mut() {
+            r.panel.shell_ended();
+        }
+        if self.shell_state == ShellState::Closed {
             return;
         }
-        self.shell_open = false;
-        self.shell_starting = false;
+        self.shell_state = ShellState::Closed;
         self.shell.update(cx, |s, cx| s.hide(cx));
         self.shell_op(WorkspaceSessionOp::CloseShell, cx, |_, result, _| {
             if let Err(e) = result {
@@ -1408,7 +1471,10 @@ impl ReviewView {
             return;
         };
         // A view picked with the mouse is ready for the keyboard.
-        let view = matches!(effect, PanelEffect::ShowChat | PanelEffect::ShowDiff | PanelEffect::ShowEditor);
+        let view = matches!(
+            effect,
+            PanelEffect::ShowChat | PanelEffect::ShowDiff | PanelEffect::ShowEditor | PanelEffect::ShowShell
+        );
         self.apply(effect, cx);
         if view && !self.is_pending() {
             self.want_content(cx);
@@ -1426,6 +1492,13 @@ impl ReviewView {
             if let Some(target) = self.diff_on_show().map(|d| d.read(cx).focus_handle(cx)) {
                 self.focus = ReviewFocus::Content;
                 window.focus(&target, cx);
+            } else if self.shell_on_show() {
+                let shell = self.shell.read(cx);
+                if shell.pane().is_some() && !self.panel().is_some_and(ReviewPanelState::is_merging) {
+                    let target = shell.focus_target(cx);
+                    self.focus = ReviewFocus::Content;
+                    window.focus(&target, cx);
+                }
             } else if let Some(r) = &self.review {
                 if r.content.read(cx).pane().is_some() && !r.panel.is_merging() {
                     self.focus = ReviewFocus::Content;
@@ -1588,31 +1661,21 @@ impl ReviewView {
                     );
                 }
                 PanelRow::Shell => {
-                    let open = self.shell_open;
+                    let id = SHELL_SWITCH;
+                    let current = panel.active() == ActiveView::Shell;
                     let painted = style::row_state_rounded(
-                        div().id("review-shell-toggle").debug_selector(|| "review-shell-toggle".into()),
-                        "review-shell-toggle",
-                        false,
-                        selected(row),
-                        true,
+                        div().id(id).debug_selector(move || id.into()),
+                        id,
+                        current,
+                        selected(row) && chip.is_none(),
+                        chip.is_none(),
                         px(NAV_RADIUS),
                         theme,
                     )
-                    // Open, the toggle holds the overlay fill and a loud label.
-                    .when(open, |d| d.bg(theme.background).text_color(theme.text_loud))
-                    .tooltip(style::tooltip(if open { "Close the shell" } else { "Open a shell in the worktree" }));
-                    let starting = self.shell_starting.then(|| {
-                        div()
-                            .debug_selector(|| "review-shell-state".into())
-                            .flex_none()
-                            .px(px(4.0))
-                            .type_style(Type::XSmall)
-                            .text_color(theme.muted)
-                            .child("starting…")
-                            .into_any_element()
-                    });
+                    .child(motion::probe(&self.switch_track, id))
+                    .tooltip(style::tooltip("A shell in the worktree"));
                     views.push(
-                        task_panel::view_row(painted, icons::COMMAND_LINE, "Shell", n, starting, false, theme)
+                        task_panel::view_row(painted, icons::COMMAND_LINE, "Shell", n, None, current, theme)
                             .on_click(listen(row))
                             .into_any_element(),
                     );
@@ -1743,8 +1806,8 @@ impl Focusable for ReviewView {
 }
 
 impl ReviewView {
-    /// The main area beside the panel: the content terminal, and the user
-    /// shell beside it when open. Empty when nothing was shown.
+    /// The main area beside the panel: the view on show (the content terminal,
+    /// Shelbi's own diff, or the user shell). Empty when nothing was shown.
     pub fn render_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let theme = *cx.global::<Theme>();
         let root = div()
@@ -1763,21 +1826,19 @@ impl ReviewView {
         // Not resolved yet, or waiting for the push to settle: an empty
         // canvas, not the content's "no session" notice.
         let waiting = !shown.resolved || self.held.is_some();
-        // The pane stays laid out under the wait, sized for when it shows.
-        let cover = self.diff_cover(cx);
-        let builtin = self.diff_on_show().cloned();
-        let content = match builtin {
-            Some(diff) => div()
-                .debug_selector(|| "review-content".into())
-                .relative()
-                .flex()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .h_full()
-                .child(diff)
-                .into_any_element(),
-            None => div()
+        if waiting {
+            return root.into_any_element();
+        }
+        // A pane stays laid out under its cover, sized for when it shows.
+        let (view, cover) = if let Some(diff) = self.diff_on_show() {
+            (diff.clone().into_any_element(), None)
+        } else if self.shell_on_show() {
+            (self.shell.clone().into_any_element(), self.render_shell_cover(&theme, cx))
+        } else {
+            let cover = self.diff_cover(cx).map(|view| self.render_diff_cover(view, &theme, cx));
+            (shown.content.clone().into_any_element(), cover)
+        };
+        let content = div()
             .debug_selector(|| "review-content".into())
             .relative()
             .flex()
@@ -1792,49 +1853,17 @@ impl ReviewView {
                     .min_w_0()
                     .min_h_0()
                     .when(cover.is_some(), |d| d.opacity(0.0))
-                    .child(shown.content.clone()),
+                    .child(view),
             )
-            .children(cover.map(|view| self.render_diff_cover(view, &theme, cx)))
-            .into_any_element(),
-        };
-        let shell = self.shell_open.then(|| {
-            if self.shell_starting {
-                div()
-                    .flex()
-                    .flex_1()
-                    .items_center()
-                    .justify_center()
-                    .text_color(theme.muted)
-                    .child("Starting a shell…")
-                    .into_any_element()
-            } else {
-                self.shell.clone().into_any_element()
-            }
-        });
-        let panes = (!waiting).then(|| {
-            render_split("review", &self.split, |this: &mut Self| &mut this.split, content, shell, &theme, cx)
-        });
-        root.children(panes).into_any_element()
+            .children(cover);
+        root.child(content).into_any_element()
     }
 }
 
 impl ReviewView {
     /// "Loading diff…", or why it couldn't, over the pane.
     fn render_diff_cover(&self, view: DiffLoadView, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let cover = div()
-            .id("review-diff-cover")
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .occlude()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .px_4()
-            .text_center();
+        let cover = main_cover("review-diff-cover");
         match view {
             DiffLoadView::Settling | DiffLoadView::Ready => cover.into_any_element(),
             DiffLoadView::Loading => cover
@@ -1843,30 +1872,87 @@ impl ReviewView {
                 .text_color(theme.muted)
                 .child(LOADING_DIFF)
                 .into_any_element(),
-            DiffLoadView::Failed { cause } => cover
-                .debug_selector(|| "review-diff-failed".into())
-                .child(
-                    div()
-                        .type_style(Type::BaseMedium)
-                        .text_color(theme.text_loud)
-                        .child(DIFF_FAILED_TITLE),
-                )
-                .child(
-                    div()
-                        .debug_selector(|| "review-diff-cause".into())
-                        .max_w(px(520.0))
-                        .type_style(Type::Base)
-                        .text_color(theme.muted)
-                        .child(cause),
-                )
-                .child(
-                    style::button("review-diff-retry", DIFF_RETRY_LABEL, ButtonKind::Secondary, ButtonSize::Base, false, theme)
-                        .debug_selector(|| "review-diff-retry".into())
-                        .on_click(cx.listener(|this, _, _, cx| this.retry_diff(cx))),
-                )
-                .into_any_element(),
+            DiffLoadView::Failed { cause } => failed_cover(
+                cover,
+                ["review-diff-failed", "review-diff-cause", "review-diff-retry"],
+                DIFF_FAILED_TITLE,
+                cause,
+                cx.listener(|this, _, _, cx| this.retry_diff(cx)),
+                theme,
+            ),
         }
     }
+
+    /// "Starting a shell…", or why it couldn't, over the shell's pane.
+    fn render_shell_cover(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let cover = main_cover("review-shell-cover");
+        match &self.shell_state {
+            ShellState::Closed | ShellState::Open => None,
+            ShellState::Starting => Some(
+                cover
+                    .debug_selector(|| "review-shell-starting".into())
+                    .type_style(Type::Base)
+                    .text_color(theme.muted)
+                    .child("Starting a shell…")
+                    .into_any_element(),
+            ),
+            ShellState::Failed(cause) => Some(failed_cover(
+                cover,
+                ["review-shell-failed", "review-shell-cause", "review-shell-retry"],
+                "Couldn't start a shell",
+                cause.clone(),
+                cx.listener(|this, _, _, cx| this.start_shell(cx)),
+                theme,
+            )),
+        }
+    }
+}
+
+/// What's drawn over a main-area pane that has nothing to show yet.
+fn main_cover(id: &'static str) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .occlude()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_3()
+        .px_4()
+        .text_center()
+}
+
+/// `cover` saying why its view couldn't show, with a Retry. `selectors` name
+/// the cover, the cause and the button.
+fn failed_cover(
+    cover: gpui::Stateful<gpui::Div>,
+    [failed, why, retry]: [&'static str; 3],
+    title: &'static str,
+    cause: String,
+    on_retry: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+    theme: &Theme,
+) -> AnyElement {
+    cover
+        .debug_selector(move || failed.into())
+        .child(div().type_style(Type::BaseMedium).text_color(theme.text_loud).child(title))
+        .child(
+            div()
+                .debug_selector(move || why.into())
+                .max_w(px(520.0))
+                .type_style(Type::Base)
+                .text_color(theme.muted)
+                .child(cause),
+        )
+        .child(
+            style::button(retry, DIFF_RETRY_LABEL, ButtonKind::Secondary, ButtonSize::Base, false, theme)
+                .debug_selector(move || retry.into())
+                .on_click(on_retry),
+        )
+        .into_any_element()
 }
 
 /// Whether `row` is one of the views (numbered ⌃1…⌃N): the view switch and
@@ -1874,6 +1960,9 @@ impl ReviewView {
 fn is_view_row(row: PanelRow) -> bool {
     matches!(row, PanelRow::Switch(_) | PanelRow::Shell)
 }
+
+/// The Shell row's element id.
+const SHELL_SWITCH: &str = "review-switch-shell";
 
 /// A view switch entry's element id and icon (Reviewer is the sidebar's
 /// chat bubble, as its Orchestrator row).
@@ -1904,12 +1993,13 @@ fn active_switch_id(panel: &ReviewPanelState) -> Option<&'static str> {
         ActiveView::Chat => "review-switch-chat",
         ActiveView::Diff => "review-switch-diff",
         ActiveView::Editor => "review-switch-editor",
+        ActiveView::Shell => SHELL_SWITCH,
     })
 }
 
 impl Render for ReviewView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(target) = self.focus_off_hidden_diff(window, cx) {
+        if let Some(target) = self.focus_off_hidden(window, cx) {
             window.focus(&target, cx);
         }
         if std::mem::take(&mut self.refocus) {
@@ -1991,6 +2081,14 @@ pub(crate) mod tests {
             tx.unbounded_send(SessionEvent::Output { seq: 0, data: data.to_vec() }).unwrap();
         }
 
+        /// The program behind the latest attach of `name` exits.
+        fn exit(&self, name: &str) {
+            let attaches = self.attaches.lock().unwrap();
+            let (_, tx) = attaches.iter().rev().find(|(n, _)| n == name).expect("attached");
+            let exited = shelbi_proto::Exited { code: Some(0), signal: None, reason: None };
+            tx.unbounded_send(SessionEvent::Exited(exited)).unwrap();
+        }
+
         pub(crate) fn attached(&self) -> Vec<String> {
             self.attaches.lock().unwrap().iter().map(|(n, _)| n.clone()).collect()
         }
@@ -2032,6 +2130,7 @@ pub(crate) mod tests {
         opened: Mutex<Vec<String>>,
         /// Every shell op: the slot and the op.
         shell_ops: Mutex<Vec<(String, WorkspaceSessionOp)>>,
+        fail_shell: Mutex<bool>,
         /// What a resolve answers instead of serving [`info`].
         pub(crate) resolve_with: Mutex<Option<Result<ReviewTarget, String>>>,
     }
@@ -2061,7 +2160,11 @@ pub(crate) mod tests {
         }
         fn shell_op(&self, _project: &str, slot: &str, op: WorkspaceSessionOp) -> Result<(), String> {
             self.shell_ops.lock().unwrap().push((slot.to_string(), op));
-            Ok(())
+            if *self.fail_shell.lock().unwrap() {
+                Err("the daemon said no".into())
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -2138,6 +2241,43 @@ pub(crate) mod tests {
 
         fn diff_ensures(&self) -> usize {
             self.ops().iter().filter(|op| **op == ReviewSessionOp::Ensure { role: ReviewRole::Diff }).count()
+        }
+
+        fn shell_ops(&self) -> Vec<WorkspaceSessionOp> {
+            self.ops.shell_ops.lock().unwrap().iter().map(|(_, op)| op.clone()).collect()
+        }
+
+        /// How many times the session `name` was attached.
+        fn attaches_of(&self, name: &str) -> usize {
+            self.sessions.attached().iter().filter(|n| *n == name).count()
+        }
+
+        /// The last lines on the shell's screen.
+        fn shell_lines(&mut self) -> Vec<String> {
+            self.cx.update(|_, cx| {
+                let shell = self.view.read(cx).shell.clone();
+                let pane = shell.read(cx).pane().expect("the shell is live").clone();
+                pane.read(cx).last_lines(10)
+            })
+        }
+
+        fn shell_has_keys(&mut self) -> bool {
+            self.draw();
+            self.cx.update(|window, cx| {
+                let shell = self.view.read(cx).shell.read(cx);
+                shell.pane().is_some_and(|p| p.read(cx).focus_handle(cx).is_focused(window))
+            })
+        }
+
+        fn content_keys(&mut self) -> bool {
+            self.draw();
+            self.cx.update(|window, cx| self.view.read(cx).content_has_keys(window, cx))
+        }
+
+        /// ⌃N, the window's view chord.
+        fn chord(&mut self, n: u8) {
+            self.cx.update(|window, cx| self.view.update(cx, |v, cx| v.view_shortcut(n, window, cx)));
+            self.cx.run_until_parked();
         }
 
         fn active(&self) -> ActiveView {
@@ -2327,7 +2467,7 @@ pub(crate) mod tests {
             "review-switch-diff",
             "review-switch-editor",
             "review-switch-browser",
-            "review-shell-toggle",
+            "review-switch-shell",
             "review-approve",
             "review-reject",
             "review-content",
@@ -2676,41 +2816,172 @@ pub(crate) mod tests {
         assert_eq!(*h.ops.opened.lock().unwrap(), vec!["http://localhost:4101"]);
     }
 
+    const SHELL_SESSION: &str = "demo/ws/review-1/shell";
+
     #[gpui::test]
-    fn the_shell_opens_beside_the_reviewer_in_the_slot(cx: &mut TestAppContext) {
+    fn the_shell_takes_the_main_area_and_keeps_its_session(cx: &mut TestAppContext) {
         let mut h = open(cx);
         h.update(|v, cx| v.show(info(), Some(row(ReviewState::Serving)), cx));
-        h.click("review-shell-toggle");
-        assert!(h.view.read_with(&h.cx, |v, _| v.shell_open()));
-        assert_eq!(
-            *h.ops.shell_ops.lock().unwrap(),
-            vec![("review-1".to_string(), WorkspaceSessionOp::EnsureShell)]
-        );
-        assert!(h.sessions.attached().contains(&"demo/ws/review-1/shell".to_string()));
         h.draw();
-        assert!(h.cx.debug_bounds("review-shell-pane").is_some());
-        assert!(h.cx.debug_bounds("review-split-divider").is_some());
-        assert_eq!(
-            h.view.read_with(&h.cx, |v, _| v.panel().unwrap().active()),
-            ActiveView::Chat,
-            "the reviewer stays in the content pane"
-        );
-        // ⌃5 is the shell: it closes.
-        h.cx.update(|window, cx| h.view.update(cx, |v, cx| v.view_shortcut(5, window, cx)));
-        h.cx.run_until_parked();
-        assert!(!h.view.read_with(&h.cx, |v, _| v.shell_open()));
-        assert_eq!(
-            h.ops.shell_ops.lock().unwrap().last(),
-            Some(&("review-1".to_string(), WorkspaceSessionOp::CloseShell))
-        );
-        // Leaving the review closes an open shell.
-        h.click("review-shell-toggle");
+        let full = h.cx.debug_bounds("review-content").unwrap();
+
+        h.click("review-switch-shell");
+        assert_eq!(h.active(), ActiveView::Shell, "the Shell row is the selected view");
+        assert_eq!(h.shell_ops(), vec![WorkspaceSessionOp::EnsureShell]);
+        assert_eq!(h.ops.shell_ops.lock().unwrap()[0].0, "review-1");
+        assert_eq!(h.attaches_of(SHELL_SESSION), 1);
+        assert!(h.drawn("review-content"));
+        assert_eq!(h.cx.debug_bounds("review-content").unwrap(), full, "the whole main area");
+        assert_eq!(h.cx.debug_bounds("session-view").unwrap(), full, "and no split");
+        assert!(!h.drawn("review-shell-starting"));
+        assert_eq!(h.content_phase(), SessionPhase::Empty, "the Reviewer's pane detached");
+        assert!(h.shell_has_keys(), "a click hands it the keyboard");
+
+        // The Reviewer again, then back: the same shell, nothing started or
+        // attached anew.
+        h.sessions.output(SHELL_SESSION, b"before\r\n");
+        h.click("review-switch-chat");
+        assert_eq!(h.active(), ActiveView::Chat);
+        assert_eq!(h.content_phase(), SessionPhase::Live);
+        assert!(h.content_keys());
+        h.sessions.output(SHELL_SESSION, b"meanwhile\r\n");
+        h.chord(5);
+        assert_eq!(h.active(), ActiveView::Shell, "⌃5 is Shell");
+        assert!(!h.drawn("review-shell-starting"));
+        assert_eq!(h.shell_ops(), vec![WorkspaceSessionOp::EnsureShell]);
+        assert_eq!(h.attaches_of(SHELL_SESSION), 1);
+        let lines = h.shell_lines();
+        assert!(lines.contains(&"before".to_string()) && lines.contains(&"meanwhile".to_string()), "{lines:?}");
+
+        // Selecting it again changes nothing: it's no toggle.
+        h.chord(5);
+        h.click("review-switch-shell");
+        assert_eq!(h.active(), ActiveView::Shell);
+        assert_eq!(h.shell_ops(), vec![WorkspaceSessionOp::EnsureShell]);
+
+        // Leaving the review ends it, and coming back shows the Reviewer.
         h.update(|v, cx| v.hide(cx));
-        assert_eq!(h.ops.shell_ops.lock().unwrap().len(), 4);
-        assert_eq!(
-            h.ops.shell_ops.lock().unwrap().last().map(|(_, op)| op.clone()),
-            Some(WorkspaceSessionOp::CloseShell)
-        );
+        assert_eq!(h.shell_ops(), vec![WorkspaceSessionOp::EnsureShell, WorkspaceSessionOp::CloseShell]);
+        h.update(|v, cx| v.show(info(), Some(row(ReviewState::Serving)), cx));
+        assert_eq!(h.active(), ActiveView::Chat);
+        assert_eq!(h.content_phase(), SessionPhase::Live);
+        assert_eq!(h.shell_ops().len(), 2, "no shell until it's asked for");
+    }
+
+    #[gpui::test]
+    fn a_shell_behind_another_view_ends_with_the_review(cx: &mut TestAppContext) {
+        let mut h = open(cx);
+        h.update(|v, cx| v.show(info(), Some(row(ReviewState::Serving)), cx));
+        h.click("review-switch-shell");
+        h.click("review-switch-chat");
+        h.focus_panel();
+        h.key("q");
+        assert_eq!(h.shell_ops(), vec![WorkspaceSessionOp::EnsureShell, WorkspaceSessionOp::CloseShell]);
+    }
+
+    #[gpui::test]
+    fn exiting_the_shell_returns_to_the_view_before_it(cx: &mut TestAppContext) {
+        let mut h = open(cx);
+        h.update(|v, cx| v.show(builtin_info(), None, cx));
+        h.click("review-switch-diff");
+        h.click("review-switch-shell");
+        assert!(h.shell_has_keys());
+        h.sessions.exit(SHELL_SESSION);
+        h.cx.run_until_parked();
+        h.draw();
+        assert_eq!(h.active(), ActiveView::Diff);
+        assert!(h.drawn("diff-view"));
+        let in_diff = h.cx.update(|window, cx| h.view.read(cx).diff_with_focus(window, cx).is_some());
+        assert!(in_diff, "the keys go with the view");
+        assert_eq!(h.shell_ops(), vec![WorkspaceSessionOp::EnsureShell], "nothing left to close");
+
+        // From the Reviewer too, and the next Shell is a fresh one.
+        h.click("review-switch-chat");
+        h.click("review-switch-shell");
+        assert_eq!(h.shell_ops(), vec![WorkspaceSessionOp::EnsureShell; 2]);
+        assert_eq!(h.attaches_of(SHELL_SESSION), 2);
+        h.sessions.exit(SHELL_SESSION);
+        h.cx.run_until_parked();
+        h.draw();
+        assert_eq!(h.active(), ActiveView::Chat);
+        assert_eq!(h.content_phase(), SessionPhase::Live);
+        assert!(h.content_keys());
+
+        // One that ends behind another view leaves that view alone.
+        h.click("review-switch-shell");
+        h.click("review-switch-chat");
+        h.sessions.exit(SHELL_SESSION);
+        h.cx.run_until_parked();
+        assert_eq!(h.active(), ActiveView::Chat);
+        h.click("review-switch-shell");
+        assert_eq!(h.shell_ops(), vec![WorkspaceSessionOp::EnsureShell; 4]);
+    }
+
+    #[gpui::test]
+    fn a_shell_ending_leaves_the_keys_where_they_are(cx: &mut TestAppContext) {
+        let mut h = open(cx);
+        h.update(|v, cx| v.show(info(), None, cx));
+        h.click("review-switch-shell");
+        h.cx.update(|window, cx| h.view.update(cx, |v, cx| v.focus_panel(window, cx)));
+        h.sessions.exit(SHELL_SESSION);
+        h.cx.run_until_parked();
+        h.draw();
+        assert_eq!(h.active(), ActiveView::Chat);
+        assert!(h.cx.update(|window, cx| h.view.read(cx).focus_handle.is_focused(window)));
+    }
+
+    #[gpui::test]
+    fn view_chords_carry_the_keys_between_the_shell_and_the_reviewer(cx: &mut TestAppContext) {
+        let mut h = open(cx);
+        h.update(|v, cx| v.show(info(), None, cx));
+        h.click("review-switch-chat");
+        assert!(h.content_keys());
+        h.chord(5);
+        h.draw();
+        assert!(h.shell_has_keys());
+        h.chord(1);
+        h.draw();
+        assert!(h.content_keys());
+        // From the panel they stay on the panel; Tab moves them in.
+        h.focus_panel();
+        h.cx.update(|window, cx| h.view.update(cx, |v, cx| v.focus_panel(window, cx)));
+        h.chord(5);
+        h.draw();
+        assert!(!h.shell_has_keys());
+        h.key("tab");
+        assert!(h.shell_has_keys());
+    }
+
+    #[gpui::test]
+    fn a_shell_that_cant_start_says_why_with_a_retry(cx: &mut TestAppContext) {
+        let mut h = open(cx);
+        h.update(|v, cx| v.show(info(), None, cx));
+        *h.ops.fail_shell.lock().unwrap() = true;
+        h.click("review-switch-shell");
+        assert_eq!(h.active(), ActiveView::Shell, "no fallback: the view says why");
+        assert!(h.drawn("review-shell-failed") && h.drawn("review-shell-cause"));
+        assert_eq!(h.status_line(), None);
+        assert_eq!(h.attaches_of(SHELL_SESSION), 0);
+
+        *h.ops.fail_shell.lock().unwrap() = false;
+        h.click("review-shell-retry");
+        assert!(!h.drawn("review-shell-failed"));
+        assert_eq!(h.attaches_of(SHELL_SESSION), 1);
+        assert_eq!(h.shell_ops(), vec![WorkspaceSessionOp::EnsureShell; 2]);
+    }
+
+    #[gpui::test]
+    fn a_shell_whose_attach_gave_up_starts_over_when_asked_again(cx: &mut TestAppContext) {
+        let mut h = open(cx);
+        h.update(|v, cx| v.show(info(), None, cx));
+        h.sessions.refusing.lock().unwrap().push(SHELL_SESSION.into());
+        h.click("review-switch-shell");
+        assert_eq!(h.active(), ActiveView::Shell);
+        assert!(h.drawn("session-notice"), "the main area says it couldn't attach");
+        h.sessions.refusing.lock().unwrap().clear();
+        h.click("review-switch-shell");
+        assert_eq!(h.attaches_of(SHELL_SESSION), 1);
+        assert_eq!(h.shell_ops(), vec![WorkspaceSessionOp::EnsureShell; 2]);
     }
 
     #[gpui::test]
@@ -2878,7 +3149,7 @@ pub(crate) mod tests {
         assert!(h.cx.debug_bounds("review-approve").is_none());
         h.click("review-switch-diff");
         h.click("review-switch-browser");
-        h.click("review-shell-toggle");
+        h.click("review-switch-shell");
         h.focus_panel();
         h.key("q");
         assert!(h.events().is_empty(), "no Close or decision: {:?}", h.events());

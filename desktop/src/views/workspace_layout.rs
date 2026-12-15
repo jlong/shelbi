@@ -1,6 +1,6 @@
-//! The agent | user-shell split the Workspace and Review views share: the
-//! pixel math ([`Split`], tested without a window) and the panes' row with its
-//! draggable divider ([`render_split`]).
+//! The Workspace view's agent | user-shell split: the pixel math ([`Split`],
+//! tested without a window) and the panes' row with its draggable divider
+//! ([`render_split`]).
 //!
 //! The split is kept as the agent's share of the room left after the divider,
 //! so it survives window resizes. Both panes keep a minimum width; a container
