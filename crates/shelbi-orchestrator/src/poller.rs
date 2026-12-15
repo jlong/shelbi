@@ -14206,7 +14206,7 @@ transitions:
     #[test]
     fn a_runner_with_no_awareness_delivery_keeps_the_periodic_heartbeat() {
         let _g = crate::test_lock::acquire();
-        let home = std::env::temp_dir().join(format!("shelbi-poller-grok-hb-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("shelbi-poller-pi-hb-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&home);
         std::fs::create_dir_all(&home).unwrap();
         std::env::set_var("SHELBI_HOME", &home);
@@ -14214,10 +14214,11 @@ transitions:
         std::fs::create_dir_all(&work_dir).unwrap();
         let mut project = local_project(&work_dir);
         project.heartbeat = shelbi_core::HeartbeatConfig::every(Duration::from_millis(1));
-        // The default (awareness), on a runner it can't reach.
+        // The default (awareness), on a runner it can't reach. Pi (like
+        // Antigravity) has no delivery path; Grok does, and is covered below.
         project.orchestrator.awareness = AwarenessMode::Awareness;
-        project.orchestrator.runner = "grok".into();
-        project.agent_runners.remove("grok");
+        project.orchestrator.runner = "pi".into();
+        project.agent_runners.remove("pi");
         assert_eq!(project.orchestrator_awareness(), AwarenessMode::Heartbeat);
 
         let mut hb = HeartbeatSchedule::default();
@@ -14227,6 +14228,43 @@ transitions:
         std::thread::sleep(Duration::from_millis(5));
         heartbeat_timer_tick(&project, &mut hb, &mut digest, || true);
         assert!(!heartbeat_lines().is_empty(), "the heartbeat keeps running");
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_grok_orchestrator_on_awareness_stands_the_heartbeat_down() {
+        let _g = crate::test_lock::acquire();
+        let home = std::env::temp_dir().join(format!("shelbi-poller-grok-aw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        std::env::set_var("SHELBI_HOME", &home);
+        let work_dir = home.join("repo");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let mut project = local_project(&work_dir);
+        project.heartbeat = shelbi_core::HeartbeatConfig::every(Duration::from_millis(1));
+        project.orchestrator.awareness = AwarenessMode::Awareness;
+        project.orchestrator.runner = "grok".into();
+        project.agent_runners.remove("grok");
+        assert_eq!(project.orchestrator_awareness(), AwarenessMode::Awareness);
+
+        let mut hb = HeartbeatSchedule::default();
+        let mut digest = AwarenessDigest::default();
+        for _ in 0..5 {
+            heartbeat_timer_tick(&project, &mut hb, &mut digest, || true);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(heartbeat_lines().is_empty(), "no periodic heartbeat on Grok awareness");
+        assert!(hb.next_attempt.is_none(), "the timer stands down");
+
+        // Configured heartbeat still polls, on the same runner.
+        project.orchestrator.awareness = AwarenessMode::Heartbeat;
+        assert_eq!(project.orchestrator_awareness(), AwarenessMode::Heartbeat);
+        heartbeat_timer_tick(&project, &mut hb, &mut digest, || true);
+        std::thread::sleep(Duration::from_millis(5));
+        heartbeat_timer_tick(&project, &mut hb, &mut digest, || true);
+        assert!(!heartbeat_lines().is_empty(), "heartbeat mode keeps the periodic line");
 
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&home);

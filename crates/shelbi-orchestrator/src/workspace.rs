@@ -5010,6 +5010,30 @@ pub const ORCHESTRATOR_SYSTEM_SKILLS_REL: &str =
 /// awareness` (see [`deploy_orchestrator_awareness_plugin`]).
 pub const ORCHESTRATOR_AWARENESS_PLUGIN_REL: &str =
     ".claude/shelbi-system-plugins/shelbi-awareness";
+/// Grok Stop hook staged in the orchestrator workdir (see
+/// [`deploy_orchestrator_grok_stop_hook`]). Not a git checkout, so it never
+/// lands on a workspace agent.
+pub const ORCHESTRATOR_GROK_STOP_HOOK_REL: &str = ".grok/hooks/shelbi-stop.json";
+/// The Stop hook body. No `UserPromptSubmit`: on Grok 1.0.106 that hook acks
+/// and then the text is discarded, so installing it would drop the batch.
+/// No `SessionStart`: Grok reads only a top-level `systemMessage` there, and
+/// `shelbi orchestrator hook session-start` prints `additionalContext`.
+pub(crate) const GROK_STOP_HOOK_BODY: &str = r#"{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "shelbi orchestrator hook stop || true",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
+"#;
 pub const WORKTREE_STARTUP_PROMPT_REL: &str = ".shelbi/startup-prompt.md";
 
 /// Relative path (from the worktree root) where the dispatched agent's
@@ -5602,6 +5626,24 @@ pub fn deploy_orchestrator_awareness_plugin(
         write_worktree_text(host, &root.join(rel), body, "awareness-plugin")?;
     }
     Ok(true)
+}
+
+/// Stage (or, when `enabled` is false, remove) the Grok orchestrator's Stop
+/// hook at [`ORCHESTRATOR_GROK_STOP_HOOK_REL`].
+///
+/// Only Stop. There is no prompt hook: on Grok 1.0.106 a `UserPromptSubmit`
+/// hook acks and then the text is discarded. The orchestrator workdir is
+/// `~/.shelbi/projects/<name>/`, which is not a git checkout, so the file
+/// does not land on workspace agents. Grok skips project hooks in that
+/// directory until the folder is trusted; the orchestrator launch passes
+/// `--trust`. It loads no project hooks from `$HOME` itself, and this cwd
+/// is under the home directory without being `$HOME`.
+pub fn deploy_orchestrator_grok_stop_hook(host: &Host, workdir: &Path, enabled: bool) -> Result<()> {
+    let dest = workdir.join(ORCHESTRATOR_GROK_STOP_HOOK_REL);
+    if !enabled {
+        return remove_worktree_entry(host, &dest);
+    }
+    write_worktree_text(host, &dest, GROK_STOP_HOOK_BODY, "grok-stop-hook")
 }
 
 /// Wrap `handoff` in a `<system-reminder>` block and append it to

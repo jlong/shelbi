@@ -821,6 +821,19 @@ fn spawn_orchestrator_locked(
                      the self-driven event drain",
                 ),
             }
+            // Grok has no plugin. Its Stop hook is the only one that runner
+            // can carry a batch through; stage it whenever this launch is on
+            // the awareness system, and remove it on the way back to the
+            // heartbeat (or onto another runner).
+            let grok_hook = awareness == shelbi_core::AwarenessMode::Awareness
+                && shelbi_agent::RunnerAdapter::for_spec(runner_spec).is_grok();
+            if let Err(e) = workspace::deploy_orchestrator_grok_stop_hook(host, &workdir, grok_hook) {
+                tracing::warn!(
+                    project = project_name,
+                    error = %e,
+                    "staging the Grok stop hook failed; urgent mid-turn events wait for the stream",
+                );
+            }
             if shelbi_agent::RunnerAdapter::for_spec(runner_spec).is_opencode() {
                 let delivery = if awareness_plugin.get() {
                     EventDelivery::AwarenessPlugin
@@ -852,6 +865,7 @@ fn spawn_orchestrator_locked(
                 runner_spec,
                 &workdir,
                 hub_work_dir,
+                awareness,
                 awareness_plugin.get(),
             )
         },
@@ -1085,6 +1099,34 @@ fn orch_bootstrap_prompt_awareness_codex() -> String {
         .to_string()
 }
 
+/// The awareness (v2) bootstrap for a Grok orchestrator. Grok has no plugin
+/// monitor, and an allowing prompt hook acks the batch and then discards the
+/// text, so this session has to run the stream itself. It does not reuse
+/// [`orch_bootstrap_prompt_awareness`]: that one says not to start a Monitor,
+/// and it promises that anything not yet shown is attached to the next user
+/// message, which Grok cannot do.
+fn orch_bootstrap_prompt_grok() -> String {
+    format!(
+        "Run the \"Bootstrap on session start\" sequence from your instructions now: snapshot \
+         `shelbi task list`, `shelbi workspace list`, and `shelbi zen status`; scan recent \
+         `~/.shelbi/events.log` for a `zen=off reason=crash-recovery` line. This project uses \
+         Shelbi's awareness event delivery on Grok. {GROK_MONITOR_INSTRUCTIONS}"
+    )
+}
+
+/// How a Grok orchestrator on the awareness system hears events. Shared by
+/// the bootstrap and the head of the launch prompt so the two cannot drift.
+const GROK_MONITOR_INSTRUCTIONS: &str = "Start exactly one persistent Monitor on \
+    `shelbi orchestrator events stream`. Each `shelbi <kind>:` line is already \
+    acknowledged. React through the normal rules. Do not start `shelbi events tail`, \
+    and do not run `shelbi orchestrator events next`, `drain`, or `ack`. If that \
+    Monitor process exits, start the same command again and still do not drain. \
+    A quiet board sends nothing, because the heartbeat timer stands down. Where the \
+    instructions say not to start a Monitor, or that anything not yet shown is \
+    attached to the user's next message, that describes Claude's plugin and Codex's \
+    bridge. It does not apply to this Grok session: the Monitor above is how events \
+    arrive, and a prompt hook cannot carry a batch.";
+
 /// How events reach the orchestrator a bootstrap prompt is written for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EventDelivery {
@@ -1098,6 +1140,9 @@ pub(crate) enum EventDelivery {
     AwarenessPlugin,
     /// Awareness (v2) for Codex: the native app-server bridge delivers.
     CodexBridge,
+    /// Awareness (v2) for Grok: the session runs one Monitor on
+    /// `shelbi orchestrator events stream`. No plugin, and no prompt hook.
+    GrokMonitor,
 }
 
 /// Compose the recurring orchestrator bootstrap with the optional one-shot
@@ -1106,9 +1151,9 @@ pub(crate) enum EventDelivery {
 /// reads and summarizes the evidence itself.
 ///
 /// `delivery` selects the bootstrap: the awareness (v2) one for a Claude or
-/// OpenCode orchestrator launched with its awareness plugin or a Codex one
-/// behind the bridge on v2; every other launch keeps the v1 prompt byte for
-/// byte.
+/// OpenCode orchestrator launched with its awareness plugin, a Codex one
+/// behind the bridge on v2, or a Grok one that arms its own Monitor; every
+/// other launch keeps the v1 prompt byte for byte.
 pub(crate) fn orchestrator_bootstrap_prompt(
     project_name: &str,
     repo_root: &std::path::Path,
@@ -1119,6 +1164,7 @@ pub(crate) fn orchestrator_bootstrap_prompt(
         EventDelivery::SelfDrain => orch_bootstrap_prompt_base(project_name),
         EventDelivery::AwarenessPlugin => orch_bootstrap_prompt_awareness(),
         EventDelivery::CodexBridge => orch_bootstrap_prompt_awareness_codex(),
+        EventDelivery::GrokMonitor => orch_bootstrap_prompt_grok(),
     };
     if !contextual_greeting {
         return base;
@@ -1166,54 +1212,74 @@ pub(crate) fn orchestrator_bootstrap_prompt(
 /// the exact Codex thread and attaches the visible TUI to it, so board events
 /// never need to be pasted into the pane. Claude, OpenCode and custom runners
 /// retain their standalone launch behavior; on awareness (v2) Claude and
-/// OpenCode take their events from the plugin staged for them.
+/// OpenCode take their events from the plugin staged for them. `delivery` is
+/// what [`orchestrator_event_delivery`] chose for this launch.
 fn orchestrator_launch_command(
     shelbi_bin: &str,
     spec: &shelbi_core::AgentRunnerSpec,
     project_name: &str,
     workdir: &std::path::Path,
     first_launch_repo: Option<&std::path::Path>,
-    awareness_plugin: bool,
+    delivery: EventDelivery,
     opencode_user_config: Option<&str>,
 ) -> String {
     if shelbi_agent::RunnerAdapter::for_spec(spec).is_codex() {
         codex_bridge_cmd(shelbi_bin, project_name, first_launch_repo.is_some())
     } else {
-        let awareness_plugin = awareness_plugin && orchestrator_plugin_runner(spec);
         let bootstrap_prompt = orchestrator_bootstrap_prompt(
             project_name,
             first_launch_repo.unwrap_or(workdir),
             first_launch_repo.is_some(),
-            if awareness_plugin {
-                EventDelivery::AwarenessPlugin
-            } else {
-                EventDelivery::SelfDrain
-            },
+            delivery,
         );
         launch_with_bootstrap(
             spec,
             project_name,
             workdir,
             &bootstrap_prompt,
-            awareness_plugin,
+            delivery,
             opencode_user_config,
         )
     }
 }
 
+/// Which delivery a non-Codex launch uses. Codex is decided by the caller
+/// (the bridge command, or the bridge's own bootstrap). Claude and OpenCode
+/// take [`EventDelivery::AwarenessPlugin`] only when this launch staged the
+/// plugin. Grok takes [`EventDelivery::GrokMonitor`] whenever the project is
+/// on the awareness system, with no plugin. Everyone else self-drains.
+fn orchestrator_event_delivery(
+    spec: &shelbi_core::AgentRunnerSpec,
+    awareness: shelbi_core::AwarenessMode,
+    plugin_staged: bool,
+) -> EventDelivery {
+    let adapter = shelbi_agent::RunnerAdapter::for_spec(spec);
+    if awareness == shelbi_core::AwarenessMode::Awareness && adapter.is_grok() {
+        return EventDelivery::GrokMonitor;
+    }
+    if plugin_staged && orchestrator_plugin_runner(spec) {
+        EventDelivery::AwarenessPlugin
+    } else {
+        EventDelivery::SelfDrain
+    }
+}
+
 /// Which event system the orchestrator's instructions teach for this launch:
 /// the awareness (v2) variant only when v2 events actually reach it — a Codex
-/// orchestrator through its app-server bridge, a Claude or OpenCode one
+/// orchestrator through its app-server bridge, a Grok one through the Monitor
+/// the launch tells it to run (no plugin required), a Claude or OpenCode one
 /// through the plugin this launch staged. A launch whose plugin failed to
-/// stage, and any custom runner, run the v1 self-driven drain (their
-/// bootstrap prompt says so), so they read the heartbeat (v1) variant to match.
+/// stage, and Antigravity, Pi, or any custom runner, run the v1 self-driven
+/// drain (their bootstrap prompt says so), so they read the heartbeat (v1)
+/// variant to match.
 fn instructions_awareness(
     awareness: shelbi_core::AwarenessMode,
     spec: &shelbi_core::AgentRunnerSpec,
     plugin_staged: bool,
 ) -> shelbi_core::AwarenessMode {
     use shelbi_core::AwarenessMode;
-    let delivered = shelbi_agent::RunnerAdapter::for_spec(spec).is_codex() || plugin_staged;
+    let adapter = shelbi_agent::RunnerAdapter::for_spec(spec);
+    let delivered = adapter.is_codex() || adapter.is_grok() || plugin_staged;
     if awareness == AwarenessMode::Awareness && delivered {
         AwarenessMode::Awareness
     } else {
@@ -1226,7 +1292,8 @@ fn instructions_awareness(
 /// `shelbi-awareness` plugin's monitor and hooks (`--plugin-dir`), and
 /// OpenCode, through Shelbi's plugin running the same `shelbi orchestrator
 /// events stream` and `shelbi orchestrator hook` commands. Codex has its own
-/// bridge, and custom runners keep the v1 delivery.
+/// bridge, Grok arms a Monitor itself ([`EventDelivery::GrokMonitor`]), and
+/// Antigravity, Pi, and custom runners keep the v1 delivery.
 fn orchestrator_plugin_runner(spec: &shelbi_core::AgentRunnerSpec) -> bool {
     let adapter = shelbi_agent::RunnerAdapter::for_spec(spec);
     adapter.is_claude() || adapter.is_opencode()
@@ -1278,9 +1345,10 @@ fn launch_with_bootstrap(
     project_name: &str,
     workdir: &std::path::Path,
     bootstrap_prompt: &str,
-    awareness_plugin: bool,
+    delivery: EventDelivery,
     opencode_user_config: Option<&str>,
 ) -> String {
+    let awareness_plugin = delivery == EventDelivery::AwarenessPlugin;
     let adapter = shelbi_agent::RunnerAdapter::for_spec(spec);
     if adapter.is_claude() {
         let mut resolved = adapter.with_orchestrator_plugin_dir(
@@ -1299,13 +1367,24 @@ fn launch_with_bootstrap(
             rel = shelbi_agent::shell_escape(ORCH_AGENT_INSTRUCTIONS_REL),
             prompt = shelbi_agent::shell_escape(bootstrap_prompt),
         )
-    } else if adapter.is_codex() || adapter.is_grok() || adapter.is_pi() {
-        codex_standalone_launch(spec, project_name, workdir, bootstrap_prompt)
+    } else if adapter.is_grok() {
+        // `--trust` is the orchestrator pane only. Grok skips project hooks
+        // until the folder is trusted, and it loads none from `$HOME` itself.
+        // The orchestrator cwd (`~/.shelbi/projects/<name>/`) is under the
+        // home directory and is not `$HOME`, so the Stop hook stays dark
+        // without this flag. Workspace agents never take this path.
+        let mut trusted = spec.clone();
+        if delivery == EventDelivery::GrokMonitor && !spec.flags.iter().any(|f| f == "--trust") {
+            trusted.flags.push("--trust".into());
+        }
+        codex_standalone_launch(&trusted, project_name, workdir, bootstrap_prompt, delivery)
+    } else if adapter.is_codex() || adapter.is_pi() {
+        codex_standalone_launch(spec, project_name, workdir, bootstrap_prompt, delivery)
     } else if adapter.is_antigravity() {
         let launch = shelbi_agent::launch_command(spec);
         format!(
             "{launch} --prompt-interactive {prompt}",
-            prompt = codex_orchestrator_prompt_arg(project_name, workdir, bootstrap_prompt),
+            prompt = codex_orchestrator_prompt_arg(project_name, workdir, bootstrap_prompt, delivery),
         )
     } else if adapter.is_opencode() {
         opencode_orchestrator_launch(
@@ -1406,6 +1485,12 @@ pub(crate) fn opencode_orchestrator_preamble(
              each through your normal reaction rules. Never run `shelbi orchestrator events \
              next`, `drain` or `ack` yourself.\n",
         ),
+        // OpenCode never takes the Grok path. The arm is here so a Grok
+        // contract can't be mistaken for the polling one if it is asked.
+        EventDelivery::GrokMonitor => {
+            out.push_str(GROK_MONITOR_INSTRUCTIONS);
+            out.push('\n');
+        }
         EventDelivery::SelfDrain | EventDelivery::CodexBridge => out.push_str(POLLING_CONTRACT),
     }
     out
@@ -1444,11 +1529,12 @@ pub(crate) fn codex_standalone_launch(
     project_name: &str,
     workdir: &std::path::Path,
     bootstrap_prompt: &str,
+    delivery: EventDelivery,
 ) -> String {
     let launch = shelbi_agent::launch_command(spec);
     format!(
         "{launch} {prompt}",
-        prompt = codex_orchestrator_prompt_arg(project_name, workdir, bootstrap_prompt),
+        prompt = codex_orchestrator_prompt_arg(project_name, workdir, bootstrap_prompt, delivery),
     )
 }
 
@@ -1456,14 +1542,24 @@ fn codex_orchestrator_prompt_arg(
     project_name: &str,
     workdir: &std::path::Path,
     bootstrap_prompt: &str,
+    delivery: EventDelivery,
 ) -> String {
+    // The polling head names the event tail. A Grok awareness launch names
+    // the one Monitor instead, so the head and the bootstrap agree.
+    let (watch, contract) = match delivery {
+        EventDelivery::GrokMonitor => (
+            "the one Monitor on `shelbi orchestrator events stream`",
+            format!("{GROK_MONITOR_INSTRUCTIONS}\n\n"),
+        ),
+        _ => ("event-tail responsibility", POLLING_CONTRACT.to_string()),
+    };
     let before = format!(
         "{identity}\
          Authoritative Shelbi orchestrator instructions follow. Treat them as your developer-agent contract. \
-         They include the project-local orchestrator role, bootstrap rules, event-tail responsibility, \
+         They include the project-local orchestrator role, bootstrap rules, {watch}, \
          Zen Mode rules, and any reload handoff context captured before this pane was restarted. \
          If a handoff `<system-reminder>` block is present there, use it as continuity context.\n\n\
-         {POLLING_CONTRACT}",
+         {contract}",
         identity = orchestrator_identity(project_name, workdir),
     );
     let between = "\n\nShelbi's reserved system configuration skill follows. \
@@ -1585,6 +1681,7 @@ fn ensure_orchestrator_session(
     runner_spec: &shelbi_core::AgentRunnerSpec,
     workdir: &std::path::Path,
     hub_work_dir: &std::path::Path,
+    awareness: shelbi_core::AwarenessMode,
     awareness_plugin: bool,
 ) -> Result<()> {
     // An OpenCode too old to drive is refused before anything starts, with the
@@ -1607,13 +1704,14 @@ fn ensure_orchestrator_session(
             shelbi_agent::opencode_user_config(|key| env.get(key).cloned())
         })
         .flatten();
+    let delivery = orchestrator_event_delivery(runner_spec, awareness, awareness_plugin);
     let launch = orchestrator_launch_command(
         &shelbi_bin,
         runner_spec,
         project_name,
         workdir,
         first_launch_repo,
-        awareness_plugin,
+        delivery,
         opencode_user_config.as_deref(),
     );
     let spec = orchestrator_session_spec(project_name, session, workdir, &launch);
@@ -1786,7 +1884,14 @@ mod instructions_awareness_tests {
 
     #[test]
     fn heartbeat_projects_always_read_the_heartbeat_variant() {
-        for (runner, staged) in [("claude", true), ("claude", false), ("codex", false), ("aider", false)] {
+        for (runner, staged) in [
+            ("claude", true),
+            ("claude", false),
+            ("codex", false),
+            ("aider", false),
+            ("grok", false),
+            ("grok", true),
+        ] {
             assert_eq!(instructions_awareness(Heartbeat, &spec(runner), staged), Heartbeat, "{runner}");
         }
     }
@@ -1804,8 +1909,12 @@ mod instructions_awareness_tests {
         // OpenCode, like Claude, only through the plugin this launch staged.
         assert_eq!(instructions_awareness(Awareness, &spec("opencode"), true), Awareness);
         assert_eq!(instructions_awareness(Awareness, &spec("opencode"), false), Heartbeat);
-        // Grok, Antigravity and Pi have no v2 delivery: the v1 feed.
-        for runner in ["grok", "agy", "pi"] {
+        // Grok hears v2 events with no plugin staged. The `_` is both values.
+        assert!(!orchestrator_plugin_runner(&spec("grok")));
+        assert_eq!(instructions_awareness(Awareness, &spec("grok"), false), Awareness);
+        assert_eq!(instructions_awareness(Awareness, &spec("grok"), true), Awareness);
+        // Antigravity and Pi have no v2 delivery: the v1 feed.
+        for runner in ["agy", "pi"] {
             assert!(!orchestrator_plugin_runner(&spec(runner)), "{runner}");
             assert_eq!(instructions_awareness(Awareness, &spec(runner), false), Heartbeat, "{runner}");
         }
@@ -1849,13 +1958,14 @@ mod instructions_awareness_tests {
     #[test]
     fn opencode_orchestrator_launches_with_instructions_and_its_plugin() {
         let workdir = std::path::Path::new("/tmp/myapp");
+        let opencode = spec("opencode");
         let launch = orchestrator_launch_command(
             "/usr/local/bin/shelbi",
-            &spec("opencode"),
+            &opencode,
             "myapp",
             workdir,
             None,
-            true,
+            orchestrator_event_delivery(&opencode, Awareness, true),
             None,
         );
         let id = shelbi_core::opencode_orchestrator_session_id("myapp");
@@ -1882,11 +1992,11 @@ mod instructions_awareness_tests {
         // bootstrap.
         let v1 = orchestrator_launch_command(
             "/usr/local/bin/shelbi",
-            &spec("opencode"),
+            &opencode,
             "myapp",
             workdir,
             None,
-            false,
+            orchestrator_event_delivery(&opencode, Heartbeat, false),
             None,
         );
         assert!(v1.contains(&format!("--session {id} ")), "{v1}");
@@ -1926,6 +2036,141 @@ mod instructions_awareness_tests {
         // The one-shot welcome still rides along.
         let welcome = orchestrator_bootstrap_prompt("demo", repo, true, EventDelivery::CodexBridge);
         assert!(welcome.starts_with(&codex) && welcome.contains("[SHELBI_FIRST_PROJECT_GREETING]"));
+    }
+
+    /// Grok on the awareness system arms one Monitor and passes `--trust` so
+    /// the Stop hook loads. Heartbeat Grok, and Antigravity and Pi on
+    /// awareness, stay on the polling contract. Claude, OpenCode, and Codex
+    /// keep the wording they already had.
+    #[test]
+    fn grok_awareness_arms_one_monitor_and_leaves_the_other_runners_alone() {
+        let repo = std::path::Path::new("/tmp/demo");
+        let workdir = std::path::Path::new("/tmp/myapp");
+        let grok = orchestrator_bootstrap_prompt("demo", repo, false, EventDelivery::GrokMonitor);
+        for phrase in [
+            "exactly one persistent Monitor",
+            "shelbi orchestrator events stream",
+            "already acknowledged",
+            "React through the normal rules",
+            "Do not start `shelbi events tail`",
+            "do not run `shelbi orchestrator events next`, `drain`, or `ack`",
+            "If that Monitor process exits, start the same command again",
+            "still do not drain",
+            "A quiet board sends nothing, because the heartbeat timer stands down",
+        ] {
+            assert!(grok.contains(phrase), "missing `{phrase}` in {grok}");
+        }
+        assert!(!grok.contains("do NOT start a Monitor"), "claude wording: {grok}");
+        assert!(!grok.contains("shelbi-awareness plugin"), "{grok}");
+        assert!(!grok.contains("[SHELBI_EVENT_BATCH]"), "{grok}");
+        assert!(!grok.contains("polling-only"), "{grok}");
+
+        let grok_spec = spec("grok");
+        let launch = orchestrator_launch_command(
+            "/usr/local/bin/shelbi",
+            &grok_spec,
+            "demo",
+            workdir,
+            None,
+            orchestrator_event_delivery(&grok_spec, Awareness, false),
+            None,
+        );
+        assert!(launch.starts_with("grok --trust "), "{launch}");
+        assert!(launch.contains("shelbi orchestrator events stream"), "{launch}");
+        assert!(launch.contains("exactly one persistent Monitor"), "{launch}");
+        assert!(launch.contains("If that Monitor process exits"), "{launch}");
+        assert!(!launch.contains("polling-only"), "{launch}");
+        assert!(!launch.contains("do NOT start a Monitor"), "{launch}");
+
+        // Heartbeat: the polling bootstrap, no trust flag, no stream monitor.
+        let v1 = orchestrator_launch_command(
+            "/usr/local/bin/shelbi",
+            &grok_spec,
+            "demo",
+            workdir,
+            None,
+            orchestrator_event_delivery(&grok_spec, Heartbeat, false),
+            None,
+        );
+        assert!(v1.contains("polling-only runner contract"), "{v1}");
+        assert!(v1.contains("shelbi events tail --follow --project demo"), "{v1}");
+        assert!(!v1.contains("--trust"), "{v1}");
+        assert!(!v1.contains("shelbi orchestrator events stream"), "{v1}");
+
+        // Antigravity and Pi stay on the polling contract even when awareness
+        // is what was configured. The launch receives the effective mode
+        // (heartbeat) and also stays on it if handed Awareness by mistake
+        // without a plugin.
+        for runner in ["agy", "pi"] {
+            let runner_spec = spec(runner);
+            let polling = orchestrator_launch_command(
+                "/usr/local/bin/shelbi",
+                &runner_spec,
+                "demo",
+                workdir,
+                None,
+                orchestrator_event_delivery(&runner_spec, Awareness, false),
+                None,
+            );
+            assert!(polling.contains("shelbi events tail --follow --project demo"), "{runner}: {polling}");
+            assert!(polling.contains("polling-only runner contract"), "{runner}: {polling}");
+            assert!(!polling.contains("--trust"), "{runner}: {polling}");
+            assert!(!polling.contains("shelbi orchestrator events stream"), "{runner}: {polling}");
+        }
+
+        // Claude, OpenCode, and Codex awareness wording is untouched.
+        let claude = orch_bootstrap_prompt_awareness();
+        assert!(claude.contains("do NOT start a Monitor"));
+        assert!(claude.contains("shelbi-awareness plugin"));
+        assert!(claude.contains("attached to the user's next message"));
+        assert_eq!(
+            orchestrator_bootstrap_prompt("demo", repo, false, EventDelivery::AwarenessPlugin),
+            claude,
+        );
+        let codex = orch_bootstrap_prompt_awareness_codex();
+        assert!(codex.contains("[SHELBI_EVENT_BATCH]"));
+        assert!(codex.contains("do NOT run"));
+        assert!(!codex.contains("exactly one persistent Monitor"));
+        let opencode = opencode_orchestrator_preamble("demo", workdir, EventDelivery::AwarenessPlugin);
+        assert!(opencode.contains("do NOT start") || opencode.contains("Never run `shelbi orchestrator events"));
+        assert!(opencode.contains("on their own"));
+        assert!(!opencode.contains("exactly one persistent Monitor"), "{opencode}");
+    }
+
+    /// The orchestrator workdir gets a Stop hook and nothing that would ack
+    /// a batch Grok then discards.
+    #[test]
+    fn grok_awareness_stages_only_the_stop_hook() {
+        let tmp = std::env::temp_dir().join(format!("shelbi-grok-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let host = Host::Local;
+        let hook = tmp.join(workspace::ORCHESTRATOR_GROK_STOP_HOOK_REL);
+
+        workspace::deploy_orchestrator_grok_stop_hook(&host, &tmp, true).unwrap();
+        let body = std::fs::read_to_string(&hook).unwrap();
+        assert_eq!(body, workspace::GROK_STOP_HOOK_BODY);
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let events = json["hooks"].as_object().unwrap();
+        assert_eq!(events.len(), 1, "only Stop: {events:?}");
+        assert!(events.get("UserPromptSubmit").is_none());
+        assert!(events.get("SessionStart").is_none());
+        let command = &json["hooks"]["Stop"][0]["hooks"][0];
+        assert_eq!(command["command"], "shelbi orchestrator hook stop || true");
+        assert_eq!(command["timeout"].as_u64(), Some(15));
+        assert!(!body.contains("UserPromptSubmit") && !body.contains("SessionStart"), "{body}");
+
+        // Nothing else was written under .grok.
+        let hooks_dir = tmp.join(".grok/hooks");
+        let names: Vec<_> = std::fs::read_dir(&hooks_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["shelbi-stop.json".to_string()]);
+
+        workspace::deploy_orchestrator_grok_stop_hook(&host, &tmp, false).unwrap();
+        assert!(!hook.exists(), "heartbeat removes the hook");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

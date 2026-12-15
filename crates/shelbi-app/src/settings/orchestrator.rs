@@ -77,9 +77,9 @@ pub fn mode_description(mode: AwarenessMode) -> &'static str {
     }
 }
 
-/// The note the Awareness option adds when the orchestrator's runner (Grok,
-/// Antigravity, Pi, a custom runner) can't hear the awareness system's
-/// events, so it runs the heartbeat whatever is saved.
+/// The note the Awareness option adds when the orchestrator's runner
+/// (Antigravity, Pi, a custom runner) can't hear the awareness system's
+/// events, so it runs the heartbeat whatever is saved. Grok hears them.
 pub const RUNNER_USES_HEARTBEAT: &str = "This orchestrator's runner can't receive Awareness events, so it uses Heartbeat.";
 
 /// Where the last save of the setting stands: the General page's status,
@@ -399,9 +399,11 @@ mod tests {
 
         let path = shelbi_state::projects_dir().unwrap().join("orch-grok.yaml");
         let yaml = std::fs::read_to_string(&path).unwrap();
-        let grok = yaml.replace("    command: claude\n", "    command: grok\n");
-        assert_ne!(grok, yaml);
-        std::fs::write(&path, grok).unwrap();
+        // Pi still has no delivery path. The saved value stays Awareness, and
+        // the runtime falls back to the heartbeat.
+        let pi = yaml.replace("    command: claude\n", "    command: pi\n");
+        assert_ne!(pi, yaml);
+        std::fs::write(&path, &pi).unwrap();
         form.load(store.workflows());
         assert!(!form.runner_delivers_awareness());
         assert_eq!(form.mode(), AwarenessMode::Awareness, "the saved value stays shown");
@@ -412,6 +414,18 @@ mod tests {
         assert_eq!(form.description(AwarenessMode::Heartbeat), "Checks in on a timer.", "no note on Heartbeat");
         let project = shelbi_state::load_project("orch-grok").unwrap();
         assert_eq!(project.orchestrator_awareness(), AwarenessMode::Heartbeat, "and the runtime agrees");
+
+        // Grok hears v2 events, so the note stays off and the runtime stays
+        // on the awareness system.
+        let grok = yaml.replace("    command: claude\n", "    command: grok\n");
+        std::fs::write(&path, grok).unwrap();
+        form.load(store.workflows());
+        assert!(form.runner_delivers_awareness());
+        assert_eq!(form.description(AwarenessMode::Awareness), mode_description(AwarenessMode::Awareness));
+        assert_eq!(
+            shelbi_state::load_project("orch-grok").unwrap().orchestrator_awareness(),
+            AwarenessMode::Awareness
+        );
         drop(home);
     }
 
