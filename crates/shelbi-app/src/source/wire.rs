@@ -26,9 +26,12 @@
 //! wraps it for `shelbi_client::RelayServices`); the near side asks with a
 //! [`Querier`]. The answer types are the read models made serializable in
 //! [`crate::wire`]; their decoding tolerates missing fields, so an additive
-//! field needs no protocol bump. Adding, removing or retyping a query or an
-//! answer bumps [`QUERY_PROTOCOL_VERSION`], which a host advertises in its
-//! `RemoteListing` (`crate::launch::ssh::NativeCapability`).
+//! field needs no protocol bump. Removing or retyping a query or an answer
+//! bumps [`QUERY_PROTOCOL_VERSION`], which a host advertises in its
+//! `RemoteListing` (`crate::launch::ssh::NativeCapability`). So does adding a
+//! query the near side can't do without. One whose absence it tolerates needs
+//! no bump: an older far side answers it [`QueryError::Unsupported`], and the
+//! near side reads that as nothing there (`tailnet_peers`).
 
 use std::sync::Arc;
 
@@ -46,6 +49,7 @@ use crate::board::{BoardRead, ClosedPage};
 use crate::board_search::{SearchFailure, SearchPage};
 use crate::changelog::ChangelogData;
 use crate::command::EditItem;
+use crate::launch::TailnetPeer;
 use crate::overlay::palette_search::SearchCorpus;
 use crate::settings::summary::ProjectSummary;
 use crate::settings::workflow_editor::ProjectGit;
@@ -109,6 +113,9 @@ pub enum Query {
     Machines { project: String },
     /// Whether `host` answers over SSH, probed from the far machine.
     MachineReachability { project: String, host: String },
+    /// The tailnet's machines the far machine could add to the project. A far
+    /// side from before this query answers it as unsupported.
+    TailnetPeers { project: String },
     /// The files the project's workflow config is built from.
     WorkflowConfig { project: String },
     /// The project's git settings the workflow editor shows.
@@ -146,6 +153,7 @@ impl Query {
             Query::ReviewSlots { .. } => "review_slots",
             Query::Machines { .. } => "machines",
             Query::MachineReachability { .. } => "machine_reachability",
+            Query::TailnetPeers { .. } => "tailnet_peers",
             Query::WorkflowConfig { .. } => "workflow_config",
             Query::ProjectGit { .. } => "project_git",
             Query::AgentsConfig { .. } => "agents_config",
@@ -177,6 +185,7 @@ impl Query {
             | Query::ReviewSlots { project }
             | Query::Machines { project }
             | Query::MachineReachability { project, .. }
+            | Query::TailnetPeers { project }
             | Query::WorkflowConfig { project }
             | Query::ProjectGit { project }
             | Query::AgentsConfig { project }
@@ -217,6 +226,7 @@ pub enum Answer {
     ReviewSlots(Vec<ReviewSlot>),
     Machines(MachinesModel),
     MachineReachability(Reachability),
+    TailnetPeers(Vec<TailnetPeer>),
     WorkflowConfig(Box<WorkflowFiles>),
     ProjectGit(ProjectGit),
     AgentsConfig(Box<AgentsFiles>),
@@ -250,6 +260,7 @@ impl Answer {
             Answer::ReviewSlots(_) => "review_slots",
             Answer::Machines(_) => "machines",
             Answer::MachineReachability(_) => "machine_reachability",
+            Answer::TailnetPeers(_) => "tailnet_peers",
             Answer::WorkflowConfig(_) => "workflow_config",
             Answer::ProjectGit(_) => "project_git",
             Answer::AgentsConfig(_) => "agents_config",
@@ -523,6 +534,7 @@ mod tests {
                 Query::MachineReachability { project: p(), host: s() },
                 Answer::MachineReachability(Reachability::Unknown),
             ),
+            (Query::TailnetPeers { project: p() }, Answer::TailnetPeers(vec![TailnetPeer::default()])),
             (Query::WorkflowConfig { project: p() }, Answer::WorkflowConfig(Box::default())),
             (Query::ProjectGit { project: p() }, Answer::ProjectGit(ProjectGit::default())),
             (Query::AgentsConfig { project: p() }, Answer::AgentsConfig(Box::default())),

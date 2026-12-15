@@ -16,6 +16,8 @@
 //!   `shelbi remote list --json` over the user's `ssh`, and the terminal
 //!   command that opens a remote session ([`ssh::terminal_command`]).
 //! - [`terminal`] runs that terminal and reconnects it when `ssh` drops.
+//! - [`mod@tailnet_peers`] is the list a machine picker offers, for people on a
+//!   tailnet.
 //! - [`shell`] is Open Shell, a New tab's plain login shell (the desktop
 //!   app's; [`shell::offers_shell`] says where it shows).
 //! - [`perform`] carries out a [`LaunchAction`]: opening a local project
@@ -33,6 +35,7 @@ pub mod remote;
 pub mod route;
 pub mod shell;
 pub mod ssh;
+pub mod tailnet_peers;
 pub mod terminal;
 
 use std::path::Path;
@@ -48,6 +51,7 @@ pub use remote::{validate_host, RemoteConnector, RemoteError, RemoteSession};
 pub use route::{decide, route, Client, DaemonState, LaunchRoute};
 pub use link::{HostLink, RemoteLink};
 pub use ssh::{FallbackReason, NativeCapability, RemoteListing, SshRemote, WindowDecision};
+pub use tailnet_peers::{tailnet_peers, TailnetPeer};
 
 #[cfg(any(test, feature = "test-support"))]
 pub use remote::FakeRemote;

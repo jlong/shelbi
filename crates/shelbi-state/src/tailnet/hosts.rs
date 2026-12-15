@@ -16,14 +16,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 
-use super::cli;
 use super::status::{Node, Status};
+use super::{cli, TailnetFile};
 use crate::expand_tilde_path;
 
 /// How long `ssh -G`, or one name lookup, may take.
@@ -33,6 +33,9 @@ pub(super) const DEADLINE: Duration = Duration::from_secs(2);
 const ASK_SSH_AGAIN: TimeDelta = TimeDelta::hours(1);
 /// How long a name lookup is kept, and the wait after either one failed.
 const LOOK_UP_AGAIN: TimeDelta = TimeDelta::minutes(10);
+/// How many questions of a kind are asked at once. The picker can have a few
+/// hundred, and each one to `ssh` is a process.
+const AT_ONCE: usize = 32;
 /// The recent remotes' file under the Shelbi home. `shelbi_app::launch` owns
 /// it. Only its hosts are read here.
 pub const RECENT_REMOTES_FILE: &str = "recent-remotes.json";
@@ -74,7 +77,7 @@ fn recent_hosts() -> Vec<String> {
 pub(super) struct Routes {
     /// The tailnet they were worked out on. On another one nothing is kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    tailnet: Option<String>,
+    pub(super) tailnet: Option<String>,
     /// What the user's SSH config looked like ([`config_stamp`]).
     #[serde(default)]
     ssh_config: String,
@@ -108,10 +111,45 @@ pub(super) struct Ask<'a> {
     /// Where `ssh` connects for a host. `None` when it goes through another.
     pub ssh: &'a (dyn Fn(&str) -> Result<Option<String>, String> + Sync),
     pub lookup: &'a (dyn Fn(&str) -> Result<Vec<IpAddr>, String> + Sync),
+    /// Whether a name has to resolve now to count, a machine's own full
+    /// MagicDNS name included. So it is for a host the picker would fill in.
+    /// One in use keeps its machine when the resolver doesn't answer.
+    pub must_resolve: bool,
 }
 
 impl Ask<'static> {
-    pub(super) const REAL: Ask<'static> = Ask { ssh: &ask_ssh, lookup: &look_up };
+    pub(super) const REAL: Ask<'static> = Ask { ssh: &ask_ssh, lookup: &look_up, must_resolve: false };
+    pub(super) const FOR_PICKER: Ask<'static> = Ask { must_resolve: true, ..Ask::REAL };
+}
+
+/// Which of `file`'s machines each of `hosts` is, by [`super::Peer::id`], and
+/// what was asked to know it. A host in use is already in the file, so only
+/// the others are asked about. Blocks like [`Routes::refreshed`].
+pub(super) fn peers_of(
+    file: &TailnetFile,
+    hosts: BTreeSet<String>,
+    ssh_config: String,
+    now: DateTime<Utc>,
+    ask: &Ask,
+) -> (BTreeMap<String, String>, Routes) {
+    let peers = file.peers.iter().map(|p| Node {
+        id: p.id.clone(),
+        dns_name: p.dns_name.clone(),
+        ips: p.ips.clone(),
+        ..Node::default()
+    });
+    let status = Status {
+        backend: file.backend,
+        tailnet: file.tailnet.clone(),
+        me: None,
+        allows_ssh: false,
+        peers: peers.collect(),
+    };
+    let (in_use, others): (BTreeSet<_>, _) = hosts.into_iter().partition(|h| file.routes.hosts.contains_key(h));
+    let asked = file.asked.clone().refreshed(others, &status, ssh_config, now, ask);
+    let in_use = in_use.into_iter().filter_map(|h| Some((file.hosts.get(&h)?.peer.clone(), h)));
+    let others = asked.hosts.iter().filter_map(|(h, r)| Some((r.peer.clone()?, h.clone())));
+    (in_use.chain(others).map(|(peer, host)| (host, peer)).collect(), asked)
 }
 
 impl Routes {
@@ -126,8 +164,8 @@ impl Routes {
     /// The routes of `hosts` on `status`'s tailnet. What these still know is
     /// kept, and the rest is asked: `ssh` about a host that is new or an hour
     /// old, or when the SSH config or the tailnet changed, and the resolver
-    /// about a name every ten minutes. Blocks for two [`DEADLINE`]s at most,
-    /// however many hosts there are.
+    /// about a name every ten minutes. Blocks for two [`DEADLINE`]s at most, or
+    /// four when there are more than [`AT_ONCE`] hosts.
     pub(super) fn refreshed(
         mut self,
         hosts: BTreeSet<String>,
@@ -166,7 +204,7 @@ impl Routes {
 
         let mut names = BTreeSet::new();
         for route in routes.values_mut() {
-            if !route.find_without_lookup(status) && is_due(route.look_up_at, now) {
+            if !route.find_without_lookup(status, ask.must_resolve) && is_due(route.look_up_at, now) {
                 names.extend(route.connects_to.clone());
             }
         }
@@ -182,7 +220,12 @@ impl Routes {
                     route.by_own_name = node.is_some_and(|n| still || own_name(n, name) == name);
                     route.peer = peer;
                 }
-                Some(Err(why)) => tracing::debug!("{name} doesn't resolve: {why}"),
+                Some(Err(why)) => {
+                    tracing::debug!("{name} doesn't resolve: {why}");
+                    if ask.must_resolve {
+                        route.peer = None;
+                    }
+                }
                 None => continue,
             }
             route.look_up_at = Some(now + LOOK_UP_AGAIN);
@@ -193,8 +236,9 @@ impl Routes {
 
 impl Route {
     /// Match what needs no lookup: an address, a machine's full MagicDNS name,
-    /// or nothing to match at all. `false` when the resolver has to say.
-    fn find_without_lookup(&mut self, status: &Status) -> bool {
+    /// or nothing to match at all. `false` when the resolver has to say, as it
+    /// does about every name that `must_resolve`.
+    fn find_without_lookup(&mut self, status: &Status, must_resolve: bool) -> bool {
         let Some(name) = &self.connects_to else {
             self.peer = None;
             return true;
@@ -202,7 +246,7 @@ impl Route {
         let address = name.parse::<IpAddr>().ok();
         let node = status.peers.iter().find(|p| match &address {
             Some(ip) => p.ips.contains(ip),
-            None => p.dns_name == *name,
+            None => !must_resolve && p.dns_name == *name,
         });
         if node.is_some() || address.is_some() {
             self.peer = node.map(|n| n.id.clone());
@@ -234,13 +278,30 @@ fn is_due(at: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
     at.is_none_or(|at| at <= now || at > now + ASK_SSH_AGAIN)
 }
 
-/// Ask about every item at once, so one that hangs doesn't hold up the rest.
-fn ask_each<T: Send>(items: BTreeSet<String>, ask: &(dyn Fn(&str) -> T + Sync)) -> BTreeMap<String, T> {
+/// Ask about the items, [`AT_ONCE`] at a time so one that hangs doesn't hold up
+/// the rest. What hasn't been asked after a [`DEADLINE`] isn't.
+fn ask_each<T: Send>(
+    items: BTreeSet<String>,
+    ask: &(dyn Fn(&str) -> Result<T, String> + Sync),
+) -> BTreeMap<String, Result<T, String>> {
+    let started = Instant::now();
+    let workers = items.len().min(AT_ONCE);
+    let (items, answers) = (Mutex::new(items.into_iter()), Mutex::new(BTreeMap::new()));
+    let work = || loop {
+        let next = items.lock().unwrap_or_else(|e| e.into_inner()).next();
+        let Some(item) = next else { return };
+        let answer = match started.elapsed() < DEADLINE {
+            true => ask(&item),
+            false => Err("too many others were slow to answer".into()),
+        };
+        answers.lock().unwrap_or_else(|e| e.into_inner()).insert(item, answer);
+    };
     std::thread::scope(|s| {
-        let asked: Vec<_> = items.iter().map(|item| s.spawn(move || ask(item))).collect();
-        let answers = asked.into_iter().map(|a| a.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
-        items.iter().cloned().zip(answers).collect()
-    })
+        for _ in 0..workers {
+            s.spawn(work);
+        }
+    });
+    answers.into_inner().unwrap_or_else(|e| e.into_inner())
 }
 
 // ---------------------------------------------------------------------------
@@ -271,6 +332,12 @@ pub(super) fn read_route(printed: &str) -> Option<Option<String>> {
 /// The system resolver's addresses for `name`. It can't be interrupted, so one
 /// that hangs is left behind on its own thread.
 fn look_up(name: &str) -> Result<Vec<IpAddr>, String> {
+    if let Some(home) = cli::confined_to() {
+        // A test's own names, one `name address` a line, and never the network's.
+        let names = std::fs::read_to_string(home.join("names")).unwrap_or_default();
+        let found = names.lines().filter_map(|l| l.split_once(' ')).find(|(n, _)| *n == name);
+        return found.and_then(|(_, ip)| Some(vec![ip.parse().ok()?])).ok_or_else(|| "no such name".into());
+    }
     let (tx, rx) = mpsc::channel();
     let asked = name.to_string();
     std::thread::spawn(move || {
@@ -296,47 +363,85 @@ fn config_path() -> Option<PathBuf> {
 /// when any of them does, and when an `Include` pattern starts or stops
 /// matching a file.
 pub(super) fn config_stamp() -> String {
-    let mut seen = BTreeMap::new();
-    if let Some(path) = config_path() {
-        stamp_config(path, &mut seen);
-    }
-    crate::gh_budget::token_key(&format!("{seen:?}"))
+    crate::gh_budget::token_key(&format!("{:?}", Config::read().files))
 }
 
-fn stamp_config(path: PathBuf, seen: &mut BTreeMap<PathBuf, Option<super::Stamp>>) {
-    if seen.contains_key(&path) {
-        return;
-    }
-    seen.insert(path.clone(), super::stamp(&path));
-    let text = std::fs::read(&path).unwrap_or_default();
-    for pattern in includes(&String::from_utf8_lossy(&text)) {
-        // Relative ones are under ~/.ssh, wherever the including file is.
-        let pattern = expand_tilde_path(Path::new(&pattern));
-        for file in matching(&expand_tilde_path(Path::new("~/.ssh")).join(pattern)) {
-            stamp_config(file, seen);
-        }
-    }
+/// The hosts the user's SSH config names, files it includes too, in its order:
+/// every name on a `Host` line that isn't a pattern.
+pub fn ssh_aliases() -> Vec<String> {
+    Config::read().aliases
 }
 
-/// The patterns on a config's `Include` lines.
-pub(super) fn includes(config: &str) -> Vec<String> {
-    let mut patterns = Vec::new();
-    for line in config.lines() {
-        let line = line.trim();
-        let end = line.find(|c: char| c.is_whitespace() || c == '=').unwrap_or(line.len());
-        if !line[..end].eq_ignore_ascii_case("include") {
-            continue;
+/// The user's SSH config, with every file it includes.
+#[derive(Default)]
+struct Config {
+    files: BTreeMap<PathBuf, Option<super::Stamp>>,
+    aliases: Vec<String>,
+}
+
+impl Config {
+    fn read() -> Config {
+        let mut config = Config::default();
+        if let Some(path) = config_path() {
+            config.add(path);
         }
-        let rest = line[end..].trim_start().trim_start_matches('=');
-        // Every other piece is inside double quotes.
-        for (i, piece) in rest.split('"').enumerate() {
-            match i % 2 {
-                0 => patterns.extend(piece.split_whitespace().map(str::to_string)),
-                _ => patterns.push(piece.to_string()),
+        config
+    }
+
+    fn add(&mut self, path: PathBuf) {
+        if self.files.contains_key(&path) {
+            return;
+        }
+        self.files.insert(path.clone(), super::stamp(&path));
+        let text = std::fs::read(&path).unwrap_or_default();
+        for (keyword, arguments) in directives(&String::from_utf8_lossy(&text)) {
+            match keyword.as_str() {
+                "include" => {
+                    for pattern in arguments {
+                        // Relative ones are under ~/.ssh, wherever the including file is.
+                        let pattern = expand_tilde_path(Path::new(&pattern));
+                        for file in matching(&expand_tilde_path(Path::new("~/.ssh")).join(pattern)) {
+                            self.add(file);
+                        }
+                    }
+                }
+                "host" => {
+                    for name in arguments {
+                        if !name.contains(['*', '?', '!']) && !self.aliases.contains(&name) {
+                            self.aliases.push(name);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
-    patterns
+}
+
+/// A config's lines, each as its keyword in lowercase and its arguments.
+pub(super) fn directives(config: &str) -> Vec<(String, Vec<String>)> {
+    let line = |line: &str| {
+        let line = line.trim();
+        let end = line.find(|c: char| c.is_whitespace() || c == '=').unwrap_or(line.len());
+        let rest = line[end..].trim_start().trim_start_matches('=');
+        let mut arguments = Vec::new();
+        // Every other piece is inside double quotes.
+        for (i, piece) in rest.split('"').enumerate() {
+            if i % 2 == 1 {
+                arguments.push(piece.to_string());
+                continue;
+            }
+            for word in piece.split_whitespace() {
+                // The rest of the line is a comment.
+                if word.starts_with('#') {
+                    return (line[..end].to_ascii_lowercase(), arguments);
+                }
+                arguments.push(word.to_string());
+            }
+        }
+        (line[..end].to_ascii_lowercase(), arguments)
+    };
+    config.lines().map(line).filter(|(keyword, _)| !keyword.is_empty() && !keyword.starts_with('#')).collect()
 }
 
 /// The files a shell pattern matches, as `ssh` expands one.
