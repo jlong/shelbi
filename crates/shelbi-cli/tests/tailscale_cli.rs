@@ -289,8 +289,29 @@ fn with_the_setting_off_a_daemon_left_running_never_runs_tailscale() {
     // Past the longest it would wait to look at the setting again, and a few
     // polls of the project's machines.
     std::thread::sleep(Duration::from_secs(12));
+    let off = tailscale.runs();
+
+    // The same daemon runs it once it's on, and stops when it's off again.
+    let file = root.path.join("tailnet.json");
+    let wait_for = |published: bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while file.exists() != published && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        file.exists() == published
+    };
+    tailscale.set(true);
+    let published = wait_for(true);
+    let on = tailscale.runs().len();
+    tailscale.set(false);
+    let deleted = wait_for(false);
+    std::thread::sleep(Duration::from_secs(3));
+    let after = tailscale.runs().len();
+
     let running = daemon.try_wait().unwrap().is_none();
     stop(&mut daemon);
     assert!(running, "the daemon stayed up");
-    assert_eq!(tailscale.runs(), [""; 0]);
+    assert_eq!(off, [""; 0]);
+    assert!(published && on == 1, "on: {on} runs");
+    assert!(deleted && after == on && !file.exists(), "off again: {after} runs");
 }

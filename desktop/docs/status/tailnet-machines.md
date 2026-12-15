@@ -14,6 +14,7 @@ section here: what landed, its decisions, and what was verified.
 | `tn-picker-model` | The machines a picker offers, and the host each one fills in | Landed |
 | `tn-setup-core` | The remote installer finished | Landed |
 | `tn-setup-ui` | Set Up, Install Shelbi and Update, in both clients | Landed |
+| `tn-daemon` | Poll it in the daemon, and record machines going offline and coming back | Landed |
 
 ## tn-relay-reason
 
@@ -596,3 +597,73 @@ isn't locked out.
   real daemon was restarted. That is for `tn-qa`.
 - Before and after captures:
   `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-setup-ui/`.
+
+## tn-daemon: the poll and the events
+
+Plan section 3 (who runs `tailscale`, and how often) and the events in section
+11. From here on a hub with Tailscale and a remote keeps `tailnet.json` current.
+What a user can see so far is two new kinds of line in `events.log`.
+
+### What landed
+
+- **The tailnet thread** (`shelbi-cli/src/commands/daemon/tailnet.rs`), one for
+  the hub. It calls `refresh_if_due` and waits for `Refresh::wait`: 20 seconds,
+  longer for a large tailnet, 60 while Tailscale is stopped or failing, and 5
+  minutes with no CLI. Once a second it looks whether something cuts that short:
+  a wake from sleep (`WakeWatch`, then `refresh_after_wake`), the setting
+  changing, or an app having found a CLI first.
+- **No remotes, no polling.** Before each poll it checks `hosts_in_use`, so the
+  first remote is noticed within 20 seconds.
+- **Turning the setting off** deletes the file within about a second, and
+  nothing runs until it's on again.
+- **Two events**, in the plan's format, through `append_machine_event`. They're
+  logged for each registered project that declares the machine, once two readings
+  in a row agree.
+- **One wake rule**, `shelbi_state::machine_event_wakes`: only an offline line
+  with `active` above zero. Every consumer asks it: the awareness plugin's
+  stream, the Codex bridge, and the older `events next`. The envelope's kind is
+  `machine`, and the drain's is `machine_state`.
+
+### Decisions
+
+- **"Online" means Tailscale says so.** A machine that Tailscale calls offline
+  but that still answers is no news either way. Otherwise each answer the
+  daemon's 5 minute attempt gets would log a return and, a minute later, a loss.
+- **A link that is up delays "offline"** by up to a minute after its last answer,
+  because the event asks `machine_state`, as every surface does.
+- **The first reading of a machine is never an event.** It's where the count
+  starts. A new daemon starts from the file the last one left, so a machine lost
+  in between is still reported.
+- **Quiet lines wait for company.** An orchestrator on Codex or on `events next`
+  gets a return, or the loss of an idle machine, with the next event that does
+  wake it. The awareness plugin drops them, as it does everything that needs no
+  reaction. So it isn't told that a machine it heard about is back.
+- **No board digest after a machine line,** since the digest is a notification
+  itself.
+- **An offline machine isn't urgent:** it doesn't interrupt a turn in progress.
+- **`active` counts from the last published board** when a fresh one can't be
+  read, and is left out when there is none. Then the line doesn't wake anyone.
+- **A name with spaces is quoted** (`machine="Build server"`), so the feed and the
+  orchestrator read it as the user wrote it.
+- **Every registered project gets the line, open or not,** as the plan says. A
+  closed project's orchestrator can find old ones waiting when it opens.
+
+### For the next subtasks
+
+- `tn-relays`: `Poll::tick` returns each change once, per host. Reconnecting and
+  the immediate forward recheck can hang off the same list.
+
+### Verified
+
+- Failure catalog rows 3, 9, 18 and 33, under the plan's test names, on a clock
+  moved by hand.
+- **Off means off, in a daemon.** The test `tn-setting` left now turns the
+  setting on in the same daemon, counts one run, then turns it off: the file goes
+  and nothing more runs.
+- The tests of `shelbi-state`, `shelbi-orchestrator` and `shelbi`, on Linux.
+- By hand, a debug daemon in a sandbox root with a stand-in `tailscale`: nothing
+  ran without a remote, then a run every 20 seconds. A machine lost and found
+  logged one line each, on the second reading. The real Tailscale was never run.
+- **Not run: the desktop's build, clippy and tests.** The Linux machine this was
+  written on has no `pkg-config` or fontconfig, which gpui needs. Nothing under
+  `desktop/` changed but this page, and the shared crates only gained items.

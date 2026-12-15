@@ -391,6 +391,9 @@ fn serve_foreground(lock_wait: Duration) -> Result<()> {
     // The per-project docs manager: each open project's docs service (its
     // single writer, watcher and sync clock).
     super::docs::spawn_docs_manager(stop.clone());
+    // Tailscale's status, for every process on this computer. Nothing runs
+    // without remotes, without Tailscale, or with the setting off.
+    super::tailnet::spawn_tailnet_watch(stop.clone());
     // Exit when no project is open (the on-demand lifecycle: nothing to serve,
     // and the next open restarts us). A short minimum-lifetime debounce keeps a
     // just-started daemon alive long enough for the opener to record its open

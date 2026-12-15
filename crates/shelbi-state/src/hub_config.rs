@@ -96,7 +96,7 @@ impl ProjectSummary {
 /// split wins over a stale flat file for the same id, as in
 /// [`crate::load_project`]. Files that fail to parse are skipped silently: one
 /// malformed YAML shouldn't hide the rest.
-pub(crate) fn registered_projects() -> Result<BTreeMap<String, Project>> {
+pub fn registered_projects() -> Result<BTreeMap<String, Project>> {
     let dir = projects_dir()?;
     if !dir.exists() {
         return Ok(BTreeMap::new());
