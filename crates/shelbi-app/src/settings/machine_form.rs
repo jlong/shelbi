@@ -189,6 +189,8 @@ pub struct MachineForm {
     runs: u64,
     focus: Focus,
     controls: Controls,
+    /// The name the last picked machine put in Name.
+    filled_name: Option<String>,
 }
 
 impl MachineForm {
@@ -208,6 +210,7 @@ impl MachineForm {
             runs: 0,
             focus: Focus::Field(Field::Name),
             controls: Controls::default(),
+            filled_name: None,
         }
     }
 
@@ -362,6 +365,15 @@ impl MachineForm {
         }
         self.error = None;
         true
+    }
+
+    /// Put a picked machine's `name` in Name, unless the user wrote one: it's
+    /// empty, or still what the last pick put there.
+    pub fn fill_name(&mut self, name: &str) {
+        if self.name.trim().is_empty() || self.filled_name.as_ref() == Some(&self.name) {
+            self.set(Field::Name, name);
+            self.filled_name = Some(name.to_string());
+        }
     }
 
     /// Mark `field` with `message` and give it the keyboard (a check's
@@ -822,6 +834,17 @@ mod tests {
         assert_eq!(plain.focus(), Focus::Submit);
         assert_eq!(plain.press(Focus::Test), Action::Test);
         assert_eq!(plain.press(Focus::Setup), Action::Setup);
+    }
+
+    #[test]
+    fn a_pick_names_the_machine_until_the_user_does() {
+        let mut f = MachineForm::add("p");
+        f.fill_name("devbox");
+        f.fill_name("mac2");
+        assert_eq!(f.text(Field::Name), "mac2", "the first pick's name isn't the user's");
+        f.set(Field::Name, "Build box");
+        f.fill_name("devbox");
+        assert_eq!(f.text(Field::Name), "Build box");
     }
 
     #[test]

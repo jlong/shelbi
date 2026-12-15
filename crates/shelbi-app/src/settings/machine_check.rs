@@ -56,6 +56,7 @@ use shelbi_state::keymap::KeyChord;
 use super::machine_form::{self as draft, CheckButtons, Controls};
 use crate::launch::setup::{self, SetupKind};
 use crate::remote_window::bare_host;
+use crate::launch::TailnetPeer;
 
 pub use super::machine_form::{CheckKey, Field, Focus, SaveRequest};
 
@@ -788,6 +789,15 @@ impl ReadinessForm {
         }
     }
 
+    /// A machine picked from the tailnet: its host goes in SSH host, as if
+    /// typed, and its name in Name unless the user wrote one. Nothing is
+    /// tested, installed or saved.
+    pub fn pick_peer(&mut self, peer: &TailnetPeer) {
+        self.set(Field::Host, &peer.host);
+        self.draft.fill_name(&peer.name);
+        self.draft.set_focus(Focus::Field(Field::Host));
+    }
+
     /// Save `run` answered. Returns the change when it took (the form
     /// closes); a refusal stays with the draft. An answer for another save
     /// is dropped.
@@ -1446,6 +1456,19 @@ mod tests {
 
     fn checked(r: Report) -> CheckOutcome {
         CheckOutcome::Checked(r)
+    }
+
+    #[test]
+    fn picking_a_tailnet_machine_fills_the_draft_and_drops_the_old_check() {
+        let mut f = ReadinessForm::add("p");
+        f.set(Field::WorkDir, "/srv/p");
+        f.set(Field::Host, "old");
+        assert!(matches!(f.press(Focus::Test), Action::Check(_)));
+        let peer = TailnetPeer { name: "devbox".into(), host: "me@devbox".into(), ..Default::default() };
+        f.pick_peer(&peer);
+        assert_eq!((f.text(Field::Name), f.text(Field::Host)), ("devbox", "me@devbox"));
+        assert_eq!(f.check(), &Check::NotChecked, "the one running was for another host");
+        assert_eq!(f.focus(), Focus::Field(Field::Host));
     }
 
     #[test]

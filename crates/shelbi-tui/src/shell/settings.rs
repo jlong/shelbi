@@ -731,6 +731,11 @@ impl SettingsShell {
     }
 
     #[cfg(test)]
+    pub(crate) fn workspaces_mut(&mut self) -> &mut WorkspacesPage {
+        &mut self.workspaces
+    }
+
+    #[cfg(test)]
     pub(crate) fn orchestrator(&self) -> &OrchestratorForm {
         &self.orchestrator
     }
@@ -1772,8 +1777,8 @@ impl SettingsShell {
             return (false, false);
         }
         // A machine form's running check animates its spinner and clock.
-        let animate = self.workspaces.checking();
-        (self.workspaces.take_probes() || animate, self.workspaces.reload_due(now))
+        let changed = self.workspaces.poll_tailnet(now) | self.workspaces.take_probes();
+        (changed || self.workspaces.checking(), self.workspaces.reload_due(now))
     }
 
     /// What the Workspaces page's [`Ask`] means to the shell.

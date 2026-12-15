@@ -15,6 +15,7 @@ section here: what landed, its decisions, and what was verified.
 | `tn-setup-core` | The remote installer finished | Landed |
 | `tn-setup-ui` | Set Up, Install Shelbi and Update, in both clients | Landed |
 | `tn-daemon` | Poll it in the daemon, and record machines going offline and coming back | Landed |
+| `tn-picker-tui` | Ctrl+T in the TUI's Add machine form and Connect dialog | Landed |
 
 ## tn-relay-reason
 
@@ -667,3 +668,57 @@ What a user can see so far is two new kinds of line in `events.log`.
 - **Not run: the desktop's build, clippy and tests.** The Linux machine this was
   written on has no `pkg-config` or fontconfig, which gpui needs. Nothing under
   `desktop/` changed but this page, and the shared crates only gained items.
+
+## tn-picker-tui: Ctrl+T in the TUI
+
+Plan sections 5 and 7.
+
+### What landed
+
+- **Ctrl+T in Add machine and in Connect to Remote Session** lists the tailnet's
+  machines under the SSH host field, from any control of the form. ↑↓ move past
+  the ones already added, ⏎ fills the host in, and Esc or Ctrl+T closes
+  only the list. Any other key or a paste closes it and goes to the field. The
+  hint and the rows take clicks.
+- **A pick fills in SSH host**, and Name too in Add machine. It tests, saves and
+  connects nothing.
+- **Without machines to offer** there is no hint and the chord does nothing.
+- **`shelbi_app::launch::TailnetPicker`** is the list without a toolkit (open,
+  move, pick), and `ReadinessForm::pick_peer` fills the draft in. They have the
+  names and behavior of the ones `tn-picker-desktop` was writing at the same
+  time, whose version does more: where the two meet, keep that one.
+- `shelbi-tui/src/tailnet_picker.rs` reads the machines off the UI thread when a
+  form opens and again (`look_again`) while it's up, and draws the list.
+
+### Decisions
+
+- **Name follows the pick until the user types one.** The plan fills it only when
+  it's empty, but picking devbox and then mac2 would leave mac2 named "devbox".
+- **Configure machine has no list.** The plan names only Add machine.
+- **The list is inside the form, under the help text,** so a small terminal
+  scrolls it like the rest. It shows 8 machines at a time, then "1–8 of 40".
+- **A narrow form gives up columns in turn:** "last seen", the OS, the host, then
+  the words. The names stay, and the dot still says which are offline.
+- **The desktop's `SSH` mark isn't shown,** as in the plan's TUI wireframe.
+- The TUI only opens projects on its own machine, so Add machine calls
+  `tailnet_peers(Some(project))` directly, which is what that project's source
+  does.
+
+### Verified
+
+- The plan's tests for this subtask: open, move, pick and Esc by key and by mouse
+  in both forms; no hint and a chord that does nothing without Tailscale; narrow
+  and short terminals. Ctrl+T is also sent through the real shell to both forms.
+- With no machines, the renders of the launch screen, the Connect dialog and Add
+  machine (34 of them) match the ones from before this change byte for byte. The
+  failed install's varied with the race below, on both sides of the change.
+- With the setting off, reading the list runs `tailscale` zero times (in the
+  palette smoke test).
+- Root: clippy on the workspace, `shelbi-app` (1585 lib tests) and `shelbi-tui`
+  (1390) pass. Desktop: clippy, build and tests (1899) pass.
+- Fixed a race in `tn-setup-ui`'s
+  `a_failed_install_says_why_and_try_again_runs_it_again`, which failed 15 of 25
+  runs on its own. It passed 40 of 40 after.
+- Before and after captures:
+  `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-picker-tui/`.
+- Not run against a real tailnet: the lists are fixtures.

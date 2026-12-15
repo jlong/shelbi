@@ -66,6 +66,7 @@ use crate::button::Button;
 use super::HoverKey;
 use crate::modal_form::{self, Field, FormLines};
 use crate::panel;
+use crate::tailnet_picker::{self, PeersReader, TailnetPicker, Took};
 use crate::table::{Cell, Column, Table, TableLine};
 use crate::textbox::Textbox;
 use crate::theme::palette;
@@ -150,7 +151,7 @@ pub(crate) enum Checked {
 }
 
 /// An open Add machine / Configure machine form.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct MachineLayer {
     /// Which form this is (a check's answer names it).
     id: u64,
@@ -161,6 +162,8 @@ pub(crate) struct MachineLayer {
     started: Option<Instant>,
     /// What an install whose answer the form dropped did on the machine.
     aside: Option<String>,
+    /// On Add machine, the tailnet's machines to pick the SSH host from.
+    tailnet: Option<TailnetPicker>,
 }
 
 impl MachineLayer {
@@ -173,7 +176,7 @@ impl MachineLayer {
 }
 
 /// The modal layer over the page.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum Layer {
     /// New / Edit workspace. `fresh` while a New form's suggested name
     /// hasn't been typed over: the first key replaces it.
@@ -193,6 +196,8 @@ enum Hit {
     ConfirmRemove,
     /// A control of the machine form.
     Machine(mform::Focus),
+    /// A line of its tailnet list.
+    Tailnet(tailnet_picker::Row),
 }
 
 /// The page's state. One per Settings: it outlives a visit.
@@ -226,6 +231,8 @@ pub(crate) struct WorkspacesPage {
     home: Option<PathBuf>,
     /// Whether this computer uses Tailscale.
     tailscale: bool,
+    /// Gives the reader of a project's tailnet machines, for Add machine.
+    peers: fn(&str) -> PeersReader,
     /// Results that landed after the page moved on (another project, a
     /// newer request).
     dropped: usize,
@@ -249,6 +256,7 @@ impl Default for WorkspacesPage {
             prober: None,
             home: std::env::var_os("HOME").map(PathBuf::from),
             tailscale: false,
+            peers: |project| tailnet_picker::live_peers(Some(project.to_string())),
             dropped: 0,
             hits: Vec::new(),
         }
@@ -320,6 +328,36 @@ impl WorkspacesPage {
     pub(crate) fn set_tailscale(&mut self, in_use: bool) {
         self.tailscale = in_use;
         self.cursor = self.cursor.min(self.items().len().saturating_sub(1));
+    }
+
+    /// Offer these machines in Add machine.
+    #[cfg(test)]
+    pub(crate) fn set_peers(&mut self, peers: fn(&str) -> PeersReader) {
+        self.peers = peers;
+    }
+
+    /// The run loop's tick, for Add machine's tailnet list. Returns whether to
+    /// redraw.
+    pub(crate) fn poll_tailnet(&mut self, now: Instant) -> bool {
+        match &mut self.layer {
+            Some(Layer::Machine(m)) => m.tailnet.as_mut().is_some_and(|t| t.poll(now)),
+            _ => false,
+        }
+    }
+
+    /// Carry out what Add machine's tailnet list did. `None` when it was the
+    /// form's.
+    fn tailnet_took(&mut self, took: Took) -> Option<Ask> {
+        let Some(Layer::Machine(m)) = self.layer.as_mut() else {
+            return None;
+        };
+        match took {
+            Took::Pass => return None,
+            Took::Moved => {}
+            Took::Picked(peer) => m.form.pick_peer(&peer),
+        }
+        m.form.set_focus(mform::Focus::Field(mform::Field::Host));
+        Some(self.act_machine(mcheck::Action::Stay))
     }
 
     /// Whether the form or the confirmation is up (it takes every key).
@@ -442,13 +480,14 @@ impl WorkspacesPage {
         }
     }
 
-    fn new_machine_layer(form: ReadinessForm, id: u64) -> Layer {
+    fn new_machine_layer(form: ReadinessForm, id: u64, tailnet: Option<TailnetPicker>) -> Layer {
         Layer::Machine(Box::new(MachineLayer {
             id,
             form,
             stop: CheckStop::default(),
             started: None,
             aside: None,
+            tailnet,
         }))
     }
 
@@ -593,8 +632,9 @@ impl WorkspacesPage {
             }
             Intent::AddMachine => {
                 if self.index().is_some() {
+                    let tailnet = TailnetPicker::new((self.peers)(&project));
                     self.forms += 1;
-                    self.layer = Some(Self::new_machine_layer(ReadinessForm::add(&project), self.forms));
+                    self.layer = Some(Self::new_machine_layer(ReadinessForm::add(&project), self.forms, Some(tailnet)));
                 }
                 Ask::Stay
             }
@@ -604,7 +644,7 @@ impl WorkspacesPage {
                     Some(row) => {
                         let form = ReadinessForm::configure(&project, &row.config, row.workspaces, self.home.as_deref());
                         self.forms += 1;
-                        self.layer = Some(Self::new_machine_layer(form, self.forms));
+                        self.layer = Some(Self::new_machine_layer(form, self.forms, None));
                     }
                     None => self.note(format!("{name} isn’t declared any more.")),
                 }
@@ -642,6 +682,14 @@ impl WorkspacesPage {
 
     /// A key while the layer is up: every key is the layer's.
     pub(crate) fn layer_key(&mut self, k: KeyEvent) -> Ask {
+        if let Some(Layer::Machine(m)) = self.layer.as_mut() {
+            if let Some(tailnet) = m.tailnet.as_mut().filter(|_| !m.form.saving()) {
+                let took = tailnet.key(k);
+                if let Some(ask) = self.tailnet_took(took) {
+                    return ask;
+                }
+            }
+        }
         let action = match self.layer.as_mut() {
             None => return Ask::Stay,
             Some(Layer::Machine(m)) => {
@@ -661,6 +709,9 @@ impl WorkspacesPage {
     /// focused text field, as one line. Returns whether a field took it.
     pub(crate) fn paste(&mut self, pasted: &str) -> bool {
         if let Some(Layer::Machine(m)) = self.layer.as_mut() {
+            if let Some(tailnet) = m.tailnet.as_mut() {
+                tailnet.close();
+            }
             let took = machine_form::paste(&mut m.form, pasted);
             m.stop.stop_unless(m.form.running());
             return took;
@@ -686,8 +737,20 @@ impl WorkspacesPage {
         if !matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
             return Ask::Stay;
         }
-        let Some(hit) = self.hits.iter().rev().find(|(r, _)| panel::in_rect(*r, m.column, m.row)).map(|(_, h)| *h)
-        else {
+        let hit = self.hits.iter().rev().find(|(r, _)| panel::in_rect(*r, m.column, m.row)).map(|(_, h)| *h);
+        if let Some(Layer::Machine(m)) = self.layer.as_mut() {
+            if let Some(tailnet) = m.tailnet.as_mut() {
+                if let Some(Hit::Tailnet(row)) = hit {
+                    let took = tailnet.click(row);
+                    return self.tailnet_took(took).unwrap_or(Ask::Stay);
+                }
+                if tailnet.is_open() {
+                    tailnet.close();
+                    return Ask::Stay;
+                }
+            }
+        }
+        let Some(hit) = hit else {
             return Ask::Stay;
         };
         if let (Some(Layer::Machine(m)), Hit::Machine(focus)) = (self.layer.as_mut(), hit) {
@@ -1082,10 +1145,15 @@ impl WorkspacesPage {
                 let extra = machine_form::Extra {
                     elapsed: m.started.map(|at| at.elapsed()),
                     aside: m.aside.as_deref(),
+                    tailnet: m.tailnet.as_ref(),
                 };
                 let mut hits = Vec::new();
                 machine_form::render(f, main, &m.form, probe.as_ref(), extra, &mut hits);
-                self.hits = hits.into_iter().map(|(r, focus)| (r, Hit::Machine(focus))).collect();
+                let hit = |spot| match spot {
+                    machine_form::Spot::Control(focus) => Hit::Machine(focus),
+                    machine_form::Spot::Tailnet(row) => Hit::Tailnet(row),
+                };
+                self.hits = hits.into_iter().map(|(r, spot)| (r, hit(spot))).collect();
             }
             Layer::Form { form, fresh } => {
                 let (form, fresh) = (form.clone(), *fresh);
@@ -3015,5 +3083,151 @@ mod tests {
         answer(&mut page, &look, &service);
         let restart = run_check(page.layer_key(key(KeyCode::Enter)));
         assert!(restart.request.restart);
+    }
+
+    // --- picking from the tailnet (tn-picker-tui) ------------------------------
+
+    use crate::tailnet_picker::tests::{plan_peers, reader};
+
+    /// Add machine over the plan's tailnet, its machines read.
+    fn add_from_tailnet() -> WorkspacesPage {
+        let mut page = loaded();
+        page.set_peers(|project| {
+            assert_eq!(project, PROJECT);
+            reader(plan_peers())
+        });
+        page.open(Intent::AddMachine);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !page.poll_tailnet(Instant::now()) {
+            assert!(Instant::now() < deadline, "the machines are read");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        page
+    }
+
+    fn ctrl_t(page: &mut WorkspacesPage) {
+        assert_eq!(page.layer_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)), Ask::Stay);
+    }
+
+    fn name_and_host(page: &WorkspacesPage) -> (&str, &str) {
+        let form = page.machine_form().expect("the form is up");
+        (form.text(mform::Field::Name), form.text(mform::Field::Host))
+    }
+
+    #[test]
+    fn ctrl_t_fills_add_machine_in_from_the_tailnet() {
+        let mut page = add_from_tailnet();
+        assert!(screen(&mut page, 100, 50).contains("Ctrl+T: pick from your tailnet"));
+        // From any control of the form.
+        tab_to_machine(&mut page, mform::Focus::Cancel);
+        ctrl_t(&mut page);
+        let shown = screen(&mut page, 100, 50);
+        for row in ["● devbox   Linux  devbox", "● mac2     macOS  mac2     Added", "○ ohmacky  Linux  ohmacky  offline · last seen 2h ago"] {
+            assert!(shown.contains(row), "{row:?}:\n{shown}");
+        }
+        // Esc closes the list, not the form.
+        page.layer_key(key(KeyCode::Esc));
+        assert!(page.modal() && !screen(&mut page, 100, 50).contains("● mac2"));
+        assert_eq!(name_and_host(&page), ("", ""));
+        assert_eq!(page.machine_form().unwrap().focus(), mform::Focus::Field(mform::Field::Host));
+
+        ctrl_t(&mut page);
+        assert_eq!(page.layer_key(key(KeyCode::Enter)), Ask::Stay, "nothing is tested or saved");
+        assert_eq!(name_and_host(&page), ("devbox", "devbox"));
+        assert!(page.machine_form().unwrap().running().is_none());
+
+        // A name that was typed is kept.
+        tab_to_machine(&mut page, mform::Focus::Field(mform::Field::Name));
+        type_text(&mut page, "-2");
+        ctrl_t(&mut page);
+        page.layer_key(key(KeyCode::Down));
+        page.layer_key(key(KeyCode::Enter));
+        assert_eq!(name_and_host(&page), ("devbox-2", "ohmacky"));
+        // Return is the form's again.
+        assert!(matches!(page.layer_key(key(KeyCode::Enter)), Ask::RunMachine(..)));
+        ctrl_t(&mut page);
+        assert!(!screen(&mut page, 100, 50).contains("Ctrl+T"), "not while it saves");
+    }
+
+    #[test]
+    fn typing_or_pasting_closes_the_tailnet_list_and_lands_in_the_field() {
+        let mut page = add_from_tailnet();
+        ctrl_t(&mut page);
+        page.layer_key(key(KeyCode::Char('g')));
+        ctrl_t(&mut page);
+        assert!(page.paste("pu.lan"));
+        assert_eq!(name_and_host(&page), ("", "gpu.lan"));
+        assert!(!screen(&mut page, 100, 50).contains("● mac2"));
+    }
+
+    #[test]
+    fn the_tailnet_list_takes_clicks() {
+        let mut page = add_from_tailnet();
+        let mut click = |hit: Hit| {
+            screen(&mut page, 100, 50);
+            let (r, _) = *page.hits.iter().find(|(_, h)| *h == hit).expect("drawn");
+            let kind = MouseEventKind::Down(MouseButton::Left);
+            page.layer_mouse(MouseEvent { kind, column: r.x, row: r.y, modifiers: KeyModifiers::NONE });
+            let picked = page.machine_form().expect("the form stays").text(mform::Field::Host).to_string();
+            (picked, screen(&mut page, 100, 50).contains("● mac2"))
+        };
+        let none = String::new;
+        assert_eq!(click(Hit::Tailnet(tailnet_picker::Row::Hint)), (none(), true));
+        assert_eq!(click(Hit::Tailnet(tailnet_picker::Row::Peer(1))), (none(), true), "already added");
+        assert_eq!(click(Hit::Machine(mform::Focus::Cancel)), (none(), false), "a click off the list only closes it");
+        click(Hit::Tailnet(tailnet_picker::Row::Hint));
+        assert_eq!(click(Hit::Tailnet(tailnet_picker::Row::Peer(2))), ("ohmacky".into(), false));
+    }
+
+    #[test]
+    fn the_selected_tailnet_machine_stays_in_view_in_a_small_terminal() {
+        let mut page = add_from_tailnet();
+        ctrl_t(&mut page);
+        let shown = screen(&mut page, 34, 24);
+        assert!(shown.contains("● devbox") && shown.contains("○ ohmacky"), "the others show too:\n{shown}");
+        page.layer_key(key(KeyCode::Down));
+        for (w, h) in [(120, 50), (60, 24), (34, 20), (20, 12)] {
+            let shown = screen(&mut page, w, h);
+            assert!(shown.contains("○ ohma") && shown.contains("● mac2"), "{w}x{h}:\n{shown}");
+        }
+    }
+
+    /// With no machines to offer, and for a machine the project already has.
+    #[test]
+    fn without_tailscale_or_on_configure_ctrl_t_does_nothing() {
+        let mut none = loaded();
+        none.open(Intent::AddMachine);
+        let mut configure = loaded();
+        configure.set_peers(|_| reader(plan_peers()));
+        configure.activate(item_at(&configure, Item::Machine(1)));
+        for mut page in [none, configure] {
+            let now = Instant::now();
+            for i in 0..20 {
+                assert!(!page.poll_tailnet(now + Duration::from_secs(i * 30)));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let before = screen(&mut page, 100, 50);
+            assert!(!before.contains("Ctrl+T") && !before.contains("tailnet"), "{before}");
+            ctrl_t(&mut page);
+            assert_eq!(screen(&mut page, 100, 50), before);
+        }
+    }
+
+    /// Writes the form to `$SHELBI_MACHINE_CAPTURE`, for checking it by eye.
+    #[test]
+    #[ignore = "writes captures for review; run with SHELBI_MACHINE_CAPTURE set"]
+    fn capture_add_machine() {
+        let Ok(dir) = std::env::var("SHELBI_MACHINE_CAPTURE") else { return };
+        let mut without = loaded();
+        without.open(Intent::AddMachine);
+        let mut open = add_from_tailnet();
+        ctrl_t(&mut open);
+        for (name, mut page) in [("add-machine", without), ("add-machine-tailnet-hint", add_from_tailnet()), ("add-machine-tailnet-open", open)] {
+            for (w, h) in [(120, 50), (60, 30), (34, 24)] {
+                let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+                term.draw(|f| page.render_layer(f, f.area())).unwrap();
+                crate::theme::dump_dark_html(std::path::Path::new(&dir), &format!("{name}-{w}x{h}"), term.backend().buffer());
+            }
+        }
     }
 }
