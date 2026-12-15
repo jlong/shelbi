@@ -728,11 +728,14 @@ pub fn classify_probe_failure(out: &ExecOutput) -> Option<MachineProbe> {
     None
 }
 
+/// Stands in for a failed command's own words when it said nothing.
+const NO_DIAGNOSTIC: &str = "(no diagnostic)";
+
 pub(crate) fn first_nonempty_line(s: &str) -> String {
     s.lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
-        .unwrap_or("(no diagnostic)")
+        .unwrap_or(NO_DIAGNOSTIC)
         .to_string()
 }
 
@@ -792,17 +795,12 @@ pub fn probe_reachability(exec: &dyn RemoteExec) -> Reachability {
             error: first_nonempty_line(&e.to_string()),
         },
         Ok(out) if out.success() => Reachability::Reachable,
-        Ok(out) => {
-            let error = match classify_probe_failure(&out) {
-                Some(MachineProbe::Unreachable { detail })
-                | Some(MachineProbe::AuthDenied { detail })
-                | Some(MachineProbe::HostKey { detail }) => detail,
-                // Ran but failed for some other reason — a bare `true` that
-                // doesn't exit 0 still means the host isn't usably answering.
-                _ => first_nonempty_line(&out.stderr),
-            };
-            Reachability::Unreachable { error }
-        }
+        // `ssh`'s last line, the same one a dead relay reports. Any failure
+        // counts, even a bare `true` that ran and didn't exit 0: the host
+        // isn't usably answering.
+        Ok(out) => Reachability::Unreachable {
+            error: shelbi_ssh::failure::last_line(&out.stderr).unwrap_or_else(|| NO_DIAGNOSTIC.to_string()),
+        },
     }
 }
 
@@ -1421,8 +1419,17 @@ mod tests {
             "ssh: connect to host gpu port 22: Connection refused",
         ))]);
         match probe_reachability(&down) {
-            Reachability::Unreachable { error } => assert!(error.contains("Connection refused")),
+            Reachability::Unreachable { error } => assert_eq!(error, "Connection refused"),
             other => panic!("expected Unreachable, got {other:?}"),
+        }
+
+        // The last line is the reason, as it is for a relay; silence says so.
+        for (stderr, said) in [
+            ("a warning first\nssh: connect to host gpu port 22: Operation timed out\r\n", "Operation timed out"),
+            ("", "(no diagnostic)"),
+        ] {
+            let exec = FakeExec::new(vec![Ok(out(255, "", stderr))]);
+            assert_eq!(probe_reachability(&exec), Reachability::Unreachable { error: said.into() });
         }
 
         // An auth refusal also reads as unreachable (the view only cares whether

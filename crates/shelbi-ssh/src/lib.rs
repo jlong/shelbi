@@ -16,6 +16,7 @@ use std::time::Duration;
 use shelbi_core::Host;
 
 pub mod askpass;
+pub mod failure;
 
 /// An ambient cancellation scope installed on a thread for the duration of a
 /// daemon job (`shelbi_orchestrator::cancel`). While it is set, the otherwise
@@ -491,6 +492,21 @@ fn allow_prompts(opts: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// What `ssh` says (lowercased) when it doesn't trust the host's key.
+pub(crate) const HOST_KEY_MARKERS: &[&str] = &[
+    "host key verification failed",
+    "remote host identification has changed",
+    "no matching host key",
+];
+
+/// What `ssh` says (lowercased) when the host refused the sign-in.
+pub(crate) const AUTH_MARKERS: &[&str] = &[
+    "permission denied",
+    "authentication failed",
+    "too many authentication failures",
+    "no supported authentication methods",
+];
+
 /// Read a sign-in's result. A remote `true` that ran is in, whatever the
 /// login shell said; only ssh's own failure (exit 255) is classified.
 fn classify_sign_in(out: &Output) -> Result<(), SignInError> {
@@ -506,20 +522,9 @@ fn classify_sign_in(out: &Output) -> Result<(), SignInError> {
         .unwrap_or("ssh exited without saying why")
         .trim_start_matches("ssh: ")
         .to_string();
-    const HOST_KEY: &[&str] = &[
-        "host key verification failed",
-        "remote host identification has changed",
-        "no matching host key",
-    ];
-    const AUTH: &[&str] = &[
-        "permission denied",
-        "authentication failed",
-        "too many authentication failures",
-        "no supported authentication methods",
-    ];
-    if HOST_KEY.iter().any(|m| lowered.contains(m)) {
+    if HOST_KEY_MARKERS.iter().any(|m| lowered.contains(m)) {
         Err(SignInError::HostKey(reason))
-    } else if AUTH.iter().any(|m| lowered.contains(m)) {
+    } else if AUTH_MARKERS.iter().any(|m| lowered.contains(m)) {
         Err(SignInError::Auth(reason))
     } else {
         Err(SignInError::Unreachable(reason))

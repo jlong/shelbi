@@ -815,8 +815,8 @@ mod tests {
             &self,
             _host: &Host,
             _bin: &str,
-        ) -> Result<remote_session::RelayHandle> {
-            Err(Error::Other("unreachable (test)".into()))
+        ) -> std::result::Result<remote_session::RelayHandle, shelbi_ssh::failure::ConnectionFailure> {
+            Err(Error::Other("unreachable (test)".into()).into())
         }
     }
 
