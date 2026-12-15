@@ -6,6 +6,9 @@
 //! the docs' single writer: nothing here touches the docs' files. Paths are
 //! relative to the docs' root.
 //!
+//! The hub is the one the session belongs to: a worker on another machine asks
+//! its own hub ([`hub`]), whatever project its machine has registered.
+//!
 //! Output is text by default, JSON with `--format json` or `--agent`. Exit
 //! codes follow `cstore`: 0 ok, 1 error, 2 not found, 3 invalid (bad
 //! arguments included; `main` maps clap's own errors for `shelbi docs` to
@@ -25,6 +28,8 @@ use shelbi_app::docs::{
     DocsReply, DocsRequest, DocsStatus,
 };
 use shelbi_core::{DocsConfig, DocsSource};
+
+pub mod hub;
 
 /// `shelbi docs --help`: the commands grouped as `cstore help` groups them.
 pub const HELP_TEMPLATE: &str = "\
@@ -513,7 +518,8 @@ pub struct ContentArg {
     content: Option<String>,
 }
 
-/// Where requests go: this machine's hub in production.
+/// Where requests go: this machine's hub, or the worker's on another
+/// ([`hub::FarHub`]).
 pub trait Hub {
     fn ask(&self, req: DocsRequest) -> DocsReply;
 
@@ -525,6 +531,11 @@ pub trait Hub {
     /// Write the project YAML's `docs:` block (`init`).
     fn write_docs_block(&self, _block: &DocsConfig) -> Result<(), Failure> {
         Err(Failure::failed("this hub can't write the project's settings"))
+    }
+
+    /// Start the desktop app on the hub's machine (`open`).
+    fn launch_desktop(&self) -> Result<(), Failure> {
+        Err(Failure::failed("this hub can't start the desktop app"))
     }
 }
 
@@ -552,6 +563,10 @@ impl Hub for LocalHub {
         next.save()
             .map(|_| ())
             .map_err(|e| Failure::failed(format!("writing the project's settings: {e}")))
+    }
+
+    fn launch_desktop(&self) -> Result<(), Failure> {
+        launch_desktop()
     }
 }
 
@@ -590,13 +605,7 @@ type Outcome = Result<String, Failure>;
 /// `shelbi docs …`: run the command and exit with its code.
 pub fn run(project: Option<String>, args: DocsArgs) -> anyhow::Result<()> {
     let json = args.agent || args.format == Format::Json;
-    let result = super::require_project(project)
-        .map_err(|e| Failure::invalid(e.to_string()))
-        .and_then(|project| {
-            let hub = LocalHub { project };
-            let input = StdinInput;
-            execute(&hub, &input, args.cmd, json)
-        });
+    let result = hub_for(project).and_then(|hub| execute(hub.as_ref(), &StdinInput, args.cmd, json));
     match result {
         Ok(out) => {
             print!("{out}");
@@ -617,6 +626,15 @@ pub fn run(project: Option<String>, args: DocsArgs) -> anyhow::Result<()> {
             std::process::exit(f.kind.exit_code());
         }
     }
+}
+
+/// The hub whose docs a command in this session means.
+fn hub_for(project: Option<String>) -> Result<Box<dyn Hub>, Failure> {
+    if let Some(far) = hub::FarHub::of_session(project.clone())? {
+        return Ok(Box::new(far));
+    }
+    let project = super::require_project(project).map_err(|e| Failure::invalid(e.to_string()))?;
+    Ok(Box::new(LocalHub { project }))
 }
 
 fn kind_word(kind: FailureKind) -> &'static str {
@@ -886,7 +904,7 @@ pub fn execute(hub: &dyn Hub, input: &dyn Input, cmd: DocsCmd, json: bool) -> Ou
             let path = clean_opt(path);
             expect_done(hub.ask(DocsRequest::Open { path: path.clone() }))?;
             if !no_launch {
-                launch_desktop()?;
+                hub.launch_desktop()?;
             }
             let shown = path.clone().unwrap_or_else(|| "the docs".into());
             Ok(done(json, &format!("Opened {shown} in the desktop app"), json!({ "opened": path })))

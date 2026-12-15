@@ -37,6 +37,20 @@ Every command goes through the hub, the docs' only writer, which starts on
 demand. Nothing touches the docs' files directly, and you never commit or push:
 the hub commits a few seconds after each change and syncs on its own.
 
+### On a remote machine
+
+A worker on a remote machine uses the same commands on the hub's docs. The hub
+makes each change, commits it and syncs it, as it does for a worker beside it.
+This holds whether or not a project of the same name is registered on the
+worker's machine, and nothing is kept there.
+
+- `edit` opens the document in the editor on the worker's machine.
+- `open` shows the docs in the desktop app on the hub's machine.
+- If the hub can't be reached, the command fails, says so with the hub's
+  address, and changes nothing.
+- Both machines need a `shelbi` that supports this. An older one on the hub
+  doesn't answer, and the command says so.
+
 ## Common flags
 
 | Flag | Meaning |

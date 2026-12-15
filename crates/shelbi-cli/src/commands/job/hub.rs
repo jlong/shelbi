@@ -7,9 +7,8 @@
 //! ([`shelbi_orchestrator::job_remote`]).
 //!
 //! Which machine's records a worker means is decided by its session's
-//! environment ([`Session::of_worker`]), never by whether a project of that name
-//! is registered here: a leftover registration would take the job in and nobody
-//! would hear of it.
+//! environment ([`HubSession`]), never by whether a project of that name is
+//! registered here.
 
 use std::io::Write;
 use std::path::Path;
@@ -23,6 +22,7 @@ use shelbi_orchestrator::job_route;
 use shelbi_state::awareness::{self, Job, JobKind, JobRemote, JobRecord, JobResult, NewJob};
 use shelbi_state::hub_link::HubAddr;
 
+use super::super::hub_session::HubSession;
 use super::{Found, JobCmd};
 
 /// How often `job log --follow` asks the hub for more.
@@ -43,11 +43,8 @@ pub(super) struct Session {
 impl Session {
     /// The session this process runs in, when it is such a worker's.
     pub(super) fn of_worker() -> Option<Self> {
-        let var = |key: &str| std::env::var(key).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        let workspace = var(shelbi_state::WORKSPACE_ENV)?;
-        let project = var("PROJECT").or_else(|| var("SHELBI_PROJECT"))?;
-        let (addr, sure) = HubAddr::elsewhere()?;
-        Some(Self { addr, sure, caller: Caller { project, workspace } })
+        let HubSession { addr, sure, caller } = HubSession::current()?;
+        Some(Self { addr, sure, caller: caller? })
     }
 
     /// The hub's answer, or `None` when this machine's records are the ones
