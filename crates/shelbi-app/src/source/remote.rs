@@ -45,7 +45,7 @@ use crate::board_search::{SearchFailure, SearchPage};
 use crate::changelog::ChangelogData;
 use crate::changes::{ChangeSubscription, ChangeWake};
 use crate::command::EditItem;
-use crate::launch::RemoteLink;
+use crate::launch::{RemoteLink, TailnetPeer};
 use crate::layout_sub::LayoutSubscription;
 use crate::settings::summary::ProjectSummary;
 use crate::settings::workflow_editor::ProjectGit;
@@ -405,6 +405,12 @@ impl ProjectSource for RemoteSource {
         };
         take!(self.ask(query), Answer::MachineReachability)
             .unwrap_or_else(|e| Reachability::unreachable(self.text(e)))
+    }
+
+    /// An older far Shelbi answers that it can't read the question, which is
+    /// no machines to offer, like any other failure.
+    fn tailnet_peers(&self) -> Vec<TailnetPeer> {
+        take!(self.ask(Query::TailnetPeers { project: self.name() }), Answer::TailnetPeers).unwrap_or_default()
     }
 
     fn workflow_config(&self) -> Result<WorkflowConfig, String> {

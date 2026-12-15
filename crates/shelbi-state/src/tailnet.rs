@@ -36,7 +36,7 @@ mod status;
 #[cfg(test)]
 mod tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -49,7 +49,7 @@ use shelbi_core::Result;
 use crate::{acquire_file_lock, acquire_file_lock_deadline, atomic_write, shelbi_home};
 
 pub use cli::find as find_cli;
-pub use hosts::{hosts_in_use, RECENT_REMOTES_FILE};
+pub use hosts::{hosts_in_use, ssh_aliases, RECENT_REMOTES_FILE};
 use hosts::Routes;
 pub use state::{ago, machine_state, FailedPart, Failure, MachineState, Offline, Unreachable};
 pub use status::{Node, Status};
@@ -145,6 +145,10 @@ pub struct TailnetFile {
     /// How `ssh` reaches every host in use, kept for the next refresh.
     #[serde(default, skip_serializing_if = "is_default")]
     routes: Routes,
+    /// How `ssh` reaches the other hosts the picker looked at, kept for the
+    /// next time it opens ([`peers_of`]).
+    #[serde(default, skip_serializing_if = "is_default")]
+    asked: Routes,
 }
 
 fn is_default<T: Default + PartialEq>(value: &T) -> bool {
@@ -300,6 +304,7 @@ impl TailnetFile {
                 })
                 .collect(),
             routes,
+            asked: prev.map(|f| f.asked.clone()).unwrap_or_default(),
         }
     }
 
@@ -323,6 +328,7 @@ impl TailnetFile {
             peers: Vec::new(),
             hosts,
             routes,
+            asked: prev.map(|f| f.asked.clone()).unwrap_or_default(),
         }
     }
 
@@ -429,6 +435,31 @@ impl TailnetReader {
 /// [`TailnetReader::read`] for a process that reads once.
 pub fn read() -> Option<Arc<TailnetFile>> {
     TailnetReader::default().read()
+}
+
+/// Which of the machines in [`TailnetFile::peers`] each of `hosts` is, by
+/// [`Peer::id`]: where `ssh` connects for it, as for a host in use, and only
+/// when that resolves now. The ones that aren't any of them are left out.
+///
+/// For the picker. It blocks for a few seconds at worst, asking `ssh` and the
+/// resolver what the last time didn't already settle.
+pub fn peers_of(hosts: BTreeSet<String>) -> BTreeMap<String, String> {
+    let Some(file) = read() else {
+        return BTreeMap::new();
+    };
+    let (found, asked) = hosts::peers_of(&file, hosts, hosts::config_stamp(), Utc::now(), &hosts::Ask::FOR_PICKER);
+    if asked != file.asked {
+        let kept = rewrite(|file| {
+            // Gone, or another tailnet's by now: there's nothing to keep it in.
+            let mut file = file.filter(|f| f.tailnet == asked.tailnet)?.clone();
+            file.asked = asked;
+            Some(file)
+        });
+        if let Err(e) = kept {
+            tracing::debug!("where ssh connects for the picker's hosts couldn't be saved: {e}");
+        }
+    }
+    found
 }
 
 /// Note that `host`, the exact string given to `ssh`, just answered: a command
@@ -596,8 +627,8 @@ fn refresh(
         return Ok(Refresh::Recent(file));
     }
     // Whoever has it is asking Tailscale, then `ssh` and the resolver, each
-    // with a deadline.
-    let patience = Instant::now() + cli::DEADLINE + hosts::DEADLINE * 2 + Duration::from_secs(2);
+    // with a deadline (two of them for many hosts).
+    let patience = Instant::now() + cli::DEADLINE + hosts::DEADLINE * 4 + Duration::from_secs(2);
     let lock = acquire_file_lock_deadline(&path.with_file_name("tailnet-refresh.lock"), Some(patience), &|| false)?;
     if let Some(file) = recent() {
         return Ok(Refresh::Recent(file));
@@ -629,6 +660,12 @@ fn refresh(
                 tracing::debug!("no Tailscale right now: {why}");
                 TailnetFile::after_failure(prev, routes, now)
             }
+        })
+        .map(|mut file| {
+            if woke {
+                file.asked.expire();
+            }
+            file
         })
     })?;
     Ok(Refresh::Ran(file.expect("a refresh always writes")))

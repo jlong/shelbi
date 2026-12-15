@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use super::super::hosts::{includes, read_route, Ask};
+use super::super::hosts::{self, directives, read_route, Ask};
 use super::*;
 
 /// What `ssh -G` and the resolver say, and every question they were asked.
@@ -43,6 +43,21 @@ impl World {
         now: DateTime<Utc>,
         config: &str,
     ) -> (Routes, Vec<String>) {
+        let hosts: BTreeSet<String> = hosts.iter().map(|h| h.to_string()).collect();
+        self.answering(false, |ask| before.clone().refreshed(hosts, status, config.into(), now, ask))
+    }
+
+    /// Which of `file`'s machines the picker finds `hosts` to be, and what was
+    /// asked. What it learned stays in `file`.
+    fn pick(&self, file: &mut TailnetFile, hosts: &[&str], now: DateTime<Utc>) -> (Vec<(String, String)>, Vec<String>) {
+        let hosts: BTreeSet<String> = hosts.iter().map(|h| h.to_string()).collect();
+        let ((found, kept), asked) = self.answering(true, |ask| hosts::peers_of(file, hosts, "config".into(), now, ask));
+        file.asked = kept;
+        (found.into_iter().collect(), asked)
+    }
+
+    /// Run `f` with this world to ask, and say what it asked.
+    fn answering<T>(&self, must_resolve: bool, f: impl FnOnce(&Ask) -> T) -> (T, Vec<String>) {
         let ssh = |host: &str| {
             self.asked.lock().unwrap().push(format!("ssh {host}"));
             if self.ssh_hangs {
@@ -56,12 +71,10 @@ impl World {
             let ip = self.names.get(name).ok_or("no such name")?;
             Ok(vec![ip.parse().unwrap()])
         };
-        let hosts: BTreeSet<String> = hosts.iter().map(|h| h.to_string()).collect();
-        let ask = Ask { ssh: &ssh, lookup: &lookup };
-        let routes = before.clone().refreshed(hosts, status, config.into(), now, &ask);
+        let answer = f(&Ask { ssh: &ssh, lookup: &lookup, must_resolve });
         let mut asked = std::mem::take(&mut *self.asked.lock().unwrap());
         asked.sort();
-        (routes, asked)
+        (answer, asked)
     }
 }
 
@@ -270,6 +283,73 @@ fn the_hosts_in_use_are_every_projects_and_the_recent_ones() {
     assert_eq!(Vec::from_iter(hosts_in_use()), ["devbox", "jlong@devbox", "mac2", "ohmacky"]);
 }
 
+// --- For the picker ---------------------------------------------------------
+
+fn pairs(found: &[(&str, &str)]) -> Vec<(String, String)> {
+    found.iter().map(|(host, peer)| (host.to_string(), peer.to_string())).collect()
+}
+
+#[test]
+fn the_picker_asks_only_about_hosts_not_in_use() {
+    let world = World::plan();
+    let running = status("running");
+    let (routes, _) = world.map(&Routes::default(), &["mac2", "github.com"], &running, at("15:00:00"));
+    let mut file = TailnetFile::after(None, &running, routes, at("15:00:00"), Duration::ZERO);
+
+    let hosts = ["mac2", "github.com", "devbox", "inside", "ohmacky"];
+    let (found, asked) = world.pick(&mut file, &hosts, at("15:00:01"));
+    assert_eq!(found, pairs(&[("devbox", "nDevbox"), ("mac2", "nMac2"), ("ohmacky", "nOhmacky")]));
+    assert_eq!(asked, ["dns ohmacky", "ssh devbox", "ssh inside", "ssh ohmacky"]);
+
+    // The daemon's refreshes keep what was learned, a failed one too.
+    let next = TailnetFile::after(Some(&file), &running, file.routes.clone(), at("15:00:20"), Duration::ZERO);
+    let mut next = TailnetFile::after_failure(Some(&next), next.routes.clone(), at("15:00:40"));
+    assert_eq!(next.asked, file.asked);
+    next = TailnetFile::after(Some(&next), &running, next.routes.clone(), at("15:01:00"), Duration::ZERO);
+    let (again, asked) = world.pick(&mut next, &hosts, at("15:01:01"));
+    assert_eq!((again, asked), (found, vec![]));
+
+    let other = status("other_tailnet");
+    let mut other = TailnetFile::after(Some(&next), &other, Routes::default(), at("15:01:20"), Duration::ZERO);
+    let (found, asked) = world.pick(&mut other, &["devbox"], at("15:01:21"));
+    assert_eq!((found, asked), (vec![], vec!["ssh devbox".to_string()]), "nothing is kept from another tailnet");
+}
+
+#[test]
+fn a_name_the_picker_fills_in_has_to_resolve() {
+    let mut world = World::plan();
+    let mut file = file_of(&status("running"), at("15:00:00"));
+    let hosts = ["mac2", "mac2.tail0000.ts.net", "100.64.0.2"];
+    // MagicDNS is off: a host in use would still be matched by its full name.
+    world.names.clear();
+    let (found, _) = world.pick(&mut file, &hosts, at("15:00:00"));
+    assert_eq!(found, pairs(&[("100.64.0.2", "nMac2")]));
+
+    world.names = BTreeMap::from([("mac2.tail0000.ts.net", "100.64.0.2")]);
+    let (found, _) = world.pick(&mut file, &hosts, at("15:10:00"));
+    assert_eq!(found, pairs(&[("100.64.0.2", "nMac2"), ("mac2.tail0000.ts.net", "nMac2")]));
+    world.names.clear();
+    let (found, _) = world.pick(&mut file, &hosts, at("15:20:00"));
+    assert_eq!(found, pairs(&[("100.64.0.2", "nMac2")]), "the last answer doesn't outlive the name");
+}
+
+#[test]
+fn many_hosts_are_asked_a_few_at_a_time() {
+    let (running, most) = (AtomicU32::new(0), AtomicU32::new(0));
+    let ssh = |_: &str| {
+        most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(5));
+        running.fetch_sub(1, Ordering::SeqCst);
+        Ok(Some("100.64.0.3".to_string()))
+    };
+    let ask = Ask { ssh: &ssh, lookup: &|_| Err("not asked".into()), must_resolve: true };
+    let hosts: BTreeSet<String> = (0..200).map(|i| format!("host{i}")).collect();
+    let routes = Routes::default().refreshed(hosts, &status("running"), String::new(), at("15:00:00"), &ask);
+    assert!(routes.hosts.values().all(|r| r.peer.as_deref() == Some("nDevbox")));
+    assert_eq!(routes.hosts.len(), 200);
+    assert!(most.into_inner() <= 32);
+}
+
 // --- With the real `ssh -G` -------------------------------------------------
 
 impl Home {
@@ -354,8 +434,51 @@ fn a_hung_match_exec_keeps_the_mapping() {
 }
 
 #[test]
-fn include_lines_are_read_as_ssh_reads_them() {
+fn config_lines_are_read_as_ssh_reads_them() {
     let config = "Include ~/.orbstack/ssh/config\n  include = a/* \"with space/b\" c\n\
-                  Host x\n\tINCLUDE\td\n# Include no\nIncluded e\n";
-    assert_eq!(includes(config), ["~/.orbstack/ssh/config", "a/*", "with space/b", "c", "d"]);
+                  Host x\n\tINCLUDE\td # and not e\n# Include no\n\nIncluded \"#f\"\n";
+    let read: Vec<_> = directives(config).into_iter().map(|(keyword, args)| format!("{keyword}: {}", args.join("|"))).collect();
+    let expected = ["include: ~/.orbstack/ssh/config", "include: a/*|with space/b|c", "host: x", "include: d", "included: #f"];
+    assert_eq!(read, expected);
+}
+
+#[test]
+fn aliases_are_the_configs_concrete_hosts() {
+    let home = Home::empty();
+    assert!(ssh_aliases().is_empty(), "there's no config");
+    let dir = home.dir.display();
+    std::fs::create_dir_all(home.dir.join("included")).unwrap();
+    let config = format!(
+        "Host first second # third\nInclude {dir}/included/*\nHost *.example.com !first web? *\n  User someone\n\
+         Match host other\nHost=last first\nInclude {dir}/ssh_config\nInclude {dir}/missing\n"
+    );
+    std::fs::write(home.dir.join("ssh_config"), config).unwrap();
+    std::fs::write(home.dir.join("included/a"), "Host in-a \"quoted\"\n").unwrap();
+    std::fs::write(home.dir.join("included/b"), "host in-b\n  HostName 100.64.0.3\n").unwrap();
+    assert_eq!(ssh_aliases(), ["first", "second", "in-a", "quoted", "in-b", "last"]);
+}
+
+#[test]
+fn the_picker_asks_the_real_ssh_once() {
+    let home = Home::with("running");
+    home.ssh_config("true");
+    home.uses(&["inside"]);
+    refreshed();
+    assert_eq!(home.execs(), 1);
+    let ask = || peers_of(["box", "inside", "ohmacky"].map(String::from).into());
+    assert_eq!(ask(), BTreeMap::from([("box".to_string(), "nDevbox".to_string())]), "`ohmacky` doesn't resolve here");
+    assert_eq!(home.execs(), 3, "`inside` is in use, so its answer is there");
+    refreshed();
+    ask();
+    assert_eq!(home.execs(), 3, "and another process has these too");
+
+    // After a wake it's all asked again.
+    std::fs::write(home.dir.join("names"), "ohmacky 100.64.0.4\n").unwrap();
+    ran(refresh_after_wake().unwrap());
+    assert_eq!(ask().len(), 2);
+    assert_eq!(home.execs(), 6);
+
+    home.config("tailscale:\n  enabled: false\n");
+    assert!(ask().is_empty());
+    assert_eq!(home.execs(), 6);
 }

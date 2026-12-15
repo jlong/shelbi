@@ -11,6 +11,7 @@ section here: what landed, its decisions, and what was verified.
 | `tn-setting` | The setting and the Shelbi tag, in both clients and the CLI | Landed |
 | `tn-client-words` | Offline in both clients' Machines views and Settings, and the feed's machine rows | Landed |
 | `tn-switcher` | The desktop app says a machine is offline, and reconnects when it's back | Landed |
+| `tn-picker-model` | The machines a picker offers, and the host each one fills in | Landed |
 
 ## tn-relay-reason
 
@@ -446,3 +447,77 @@ of the app sees when a machine is offline.
   `tailscale` runs.
 - **Not checked live:** a real machine going offline and coming back. Every test
   uses a stand-in host and status, so that is for `tn-qa`.
+
+## tn-picker-model: the list and the host to fill
+
+Plan section 7. Still nothing a user sees: `tn-picker-desktop` and
+`tn-picker-tui` draw it.
+
+### What landed
+
+- **`shelbi_app::launch::tailnet_peers(project)`** gives the machines to offer,
+  in order, each as a `TailnetPeer`: its name and OS, the `host` a pick fills in,
+  whether that is one of the user's SSH aliases (`alias`), whether the project
+  already has the machine (`added`), whether it has the Shelbi tag, and its
+  state. `others_start` says where the "Other machines" heading goes, and
+  `offline()` gives the shared wording.
+- **`ProjectSource::tailnet_peers()`**, answered by the project's own machine,
+  here or over the relay (the `tailnet_peers` query). An older far Shelbi answers
+  `Unsupported`, which is an empty list. `QUERY_PROTOCOL_VERSION` is still 1, and
+  the note in `wire.rs` now says when a new query needs no bump.
+- **In `shelbi_state::tailnet`:** `ssh_aliases()` reads the concrete `Host` names
+  from the SSH config and the files it includes, and `peers_of(hosts)` says which
+  tailnet machine each host is, by the same `ssh -G` and resolver rules as a host
+  in use.
+
+### For the two pickers
+
+- Connect dialog and New tab: `tailnet_peers(None)`. Add machine:
+  `source.tailnet_peers()`. An empty list means no button, hint or heading.
+- It refreshes the status itself when that is 20 seconds old, so call it on open
+  and every `tailnet::POLL` while open, off the UI thread. It can block for
+  several seconds.
+- The New tab leaves out the machines already above by comparing `host` with the
+  recents: a recent machine comes back under its own recent host.
+
+### Decisions
+
+- **After the project's machines and the recents come hosts other projects use.**
+  The plan names only the first two, but a second spelling would split those
+  machines in the switcher too.
+- **A name is filled in only if it resolves now.** For a host in use, a full
+  MagicDNS name matches without a lookup. Here that would fill in a name that
+  doesn't work when MagicDNS is off.
+- **What `ssh -G` said about aliases and names is kept in `tailnet.json`**
+  (`asked`), apart from the hosts in use, so `Match exec` doesn't run again each
+  time a picker opens, and the daemon never asks about them.
+- **Names are checked for the first 100 machines** that have no host yet, the same
+  cap as aliases. Past that, a machine gets its full MagicDNS name if any of those
+  resolved, else its address.
+- **At most 32 `ssh -G` runs or lookups at once**, for the daemon's refresh too.
+- **A machine nothing else reaches gets its address,** also when the SSH config
+  sends its name elsewhere.
+- **A machine that just answered Shelbi is listed as online,** even if Tailscale
+  says offline, as on every other surface.
+- **In a test, names resolve from a `names` file in the test's own home,** never
+  the network.
+
+### Verified
+
+- The plan's tests for this subtask, in `launch/tailnet_peers/tests.rs`:
+  devbox, mac2 and ohmacky fill `devbox`, `mac2` and `ohmacky`, and the iPhone
+  and this machine aren't offered. No tags at all, some tagged, and a custom tag.
+  MagicDNS off, and a short name that is another machine's. `Include`, patterns
+  and the 100 alias cap. 1,200 machines check only the first hundred names. An
+  empty list with Tailscale off, missing, stopped or logged out.
+- Over the relay (`remote_source.rs`): the far side's list is the local one,
+  and a far Shelbi that doesn't know the query gives an empty list while every
+  other query still answers.
+- Root clippy (`-D warnings`) clean. All the tests of `shelbi-state`,
+  `shelbi-app` and `shelbi-orchestrator` pass. In `desktop/`, build, clippy and
+  the full suite (1,878) passed before the rebase onto `tn-client-words` and
+  `tn-switcher`. After it, they are left to the hub: mac2 had no disk room to
+  build `desktop/` again.
+- Nothing was run against a real tailnet. Section 7 of the plan has no "as
+  built" note yet: `shelbi docs` reports that the project has no docs, so the
+  plan was read from `origin/docs/planning`.
