@@ -43,6 +43,8 @@ defaults in the tables below (appearance `auto`, contrast `0`, an opaque window)
 | `desktop` | [Desktop](#desktop) | no | — | Desktop app settings. Ignored by the CLI and the TUI (except `app_icon`, which the TUI's About draws and its Settings ▸ Appearance picks). |
 | `editor` | command \| `{ app: <path> }` | no | `$EDITOR`, else `vim` | Editor Shelbi opens for "Edit in `<editor>`" (in the [review interface](/docs/concepts/review-workspaces#the-review-editor) and the workspace panel) and for the desktop app's external edits (an issue body, a workflow's Edit YAML). Hub-wide, so it follows you across projects. A command (`hx`, `code --wait`) runs in a pane; an app opens in the app. See [Editor and diff tool](#editor-and-diff-tool). |
 | `diff_tool` | `builtin` \| `git` \| command \| `{ app: <path> }` | no | `builtin` | What View Diff shows over a branch's changes: Shelbi's own diff view, git's difftool, a command in a pane, or an app. A project's `review.diff_command` takes precedence. See [Editor and diff tool](#editor-and-diff-tool). |
+| `tailscale` | [Tailscale](#tailscale) | no | on when Tailscale is found | How Shelbi uses [Tailscale](https://tailscale.com) on this machine. Without Tailscale it does nothing. |
+| `tools` | map of tool to path | no | found on your login `PATH` | Where a program Shelbi runs is, when it isn't on your login `PATH`: `git`, `gh`, `claude`, `codex`, `brew`, `tailscale`. Each is an absolute path to the program. |
 
 ```yaml
 # ~/.shelbi/config.yaml
@@ -135,6 +137,50 @@ a program on disk), and Other command… (a command line with its flags, saved
 when you press Enter). A pick saves at once, and the page shows what Shelbi
 runs and where it comes from (this key, `$EDITOR`, or the `vim` default). In
 the TUI, Browse asks for a path, with Tab completion.
+
+### Tailscale
+
+If you use Tailscale, Shelbi can tell when a machine is offline and lists your
+tailnet's machines when you add one. It asks the `tailscale` program on this
+machine and nothing else: there is no account to connect.
+
+| Field | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `tailscale.enabled` | bool | no | `true` | Use Tailscale for machine status. When this is `false`, Shelbi never runs `tailscale`. |
+| `tailscale.tag` | string | no | `tag:shelbi` | The Shelbi tag. Machines with this Tailscale tag are listed first when you add one. |
+
+```yaml
+# ~/.shelbi/config.yaml
+tailscale:
+  enabled: false
+  tag: tag:my-devices
+```
+
+These settings apply to every project on this machine. Change them in
+**Settings ▸ General**, in the desktop app or the TUI, or with
+`shelbi tailscale`:
+
+```sh
+shelbi tailscale            # what was found, each setting, your tailnet's machines
+shelbi tailscale off        # or: on
+shelbi tailscale tag tag:my-devices
+```
+
+`shelbi tailscale` isn't listed in `shelbi --help`. With no Tailscale on the
+machine it says so, and machine status uses SSH.
+
+Shelbi looks for `tailscale` on your login `PATH`, then in the usual
+directories, then inside the macOS app. If yours is somewhere else, set its path
+by hand:
+
+```yaml
+tools:
+  tailscale: /opt/tailscale/bin/tailscale
+```
+
+On a Mac, Shelbi works with the app downloaded from Tailscale and with the
+open-source command-line version. It doesn't read the App Store version yet, and
+shows Tailscale as not running there.
 
 ### Theme
 

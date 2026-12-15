@@ -150,6 +150,24 @@ impl TailscaleConfig {
     }
 }
 
+/// A Shelbi tag as typed, in the form Tailscale writes it: `my-devices` is
+/// `tag:my-devices`, and blank is [`DEFAULT_TAILSCALE_TAG`]. `Err` says why
+/// Tailscale couldn't have such a tag.
+pub fn parse_tailscale_tag(text: &str) -> std::result::Result<String, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(DEFAULT_TAILSCALE_TAG.to_string());
+    }
+    let name = text.strip_prefix("tag:").unwrap_or(text);
+    if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
+        return Err(format!("A tag's name starts with a letter, like {DEFAULT_TAILSCALE_TAG}."));
+    }
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(format!("A tag's name has only letters, numbers and dashes, like {DEFAULT_TAILSCALE_TAG}."));
+    }
+    Ok(format!("tag:{name}"))
+}
+
 /// The `tools:` block: a binary the user pointed Shelbi at, per tool, for a
 /// tool installed outside the login shell's `PATH`:
 ///
@@ -1286,6 +1304,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_typed_tag_becomes_one_tailscale_could_have() {
+        for (typed, tag) in [
+            ("tag:my-devices", "tag:my-devices"),
+            (" my-devices ", "tag:my-devices"),
+            ("Lab2", "tag:Lab2"),
+            ("", DEFAULT_TAILSCALE_TAG),
+            ("  ", DEFAULT_TAILSCALE_TAG),
+        ] {
+            assert_eq!(parse_tailscale_tag(typed).as_deref(), Ok(tag), "{typed:?}");
+        }
+        for bad in ["tag:", "tag:2nd", "-x", "my devices", "a_b", "tag:tag:x", "caf\u{e9}"] {
+            assert!(parse_tailscale_tag(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -169,7 +169,7 @@ use crate::views::review::{ReviewDeps, ReviewEvent, ReviewOps, ReviewView};
 use crate::views::overlay::{self, ActiveOverlay, OverlayEvent, OverlayHost};
 use crate::views::workspace::{WorkspaceDeps, WorkspaceEvent, WorkspaceView};
 use crate::views::settings::{SettingsEvent, SettingsView};
-use crate::views::settings_nav::{self, PageLook, SettingsNav, SettingsPage};
+use crate::views::settings_nav::{self, PageLook, PageSet, SettingsNav, SettingsPage};
 use crate::views::sidebar::{self, SidebarEvent, SidebarHost, SidebarProps};
 use crate::window_state::{self, DisplayRef, Frame, LaunchWindow, ProjectViewState, WindowSession, WindowState};
 use crate::theme::style::{Type, Typography};
@@ -1802,6 +1802,9 @@ pub struct ShelbiWindow {
     /// Settings was opened over the Review view: leaving it reopens the
     /// review.
     settings_over_review: bool,
+    /// Settings was opened with no project shown, over this tab (`Some(None)`:
+    /// the empty chooser): see [`Self::settings_alone`].
+    settings_over_tab: Option<Option<String>>,
     /// The Issues board for this window's project, created the first time it
     /// is shown.
     issues: Option<Entity<IssuesView>>,
@@ -3448,6 +3451,7 @@ impl ShelbiWindow {
             settings_nav: SettingsNav::default(),
             settings_track: SlideTrack::shared(),
             settings_over_review: false,
+            settings_over_tab: None,
             issues: None,
             detail_over: None,
             pending_workflow_filter: None,
@@ -4313,6 +4317,8 @@ impl ShelbiWindow {
             self.tabs_changed(cx);
         }
         if let Some(launch) = self.new_tab.clone().filter(|_| self.chooser) {
+            // ⌘T and the `+` mean the launch screen, Settings over it or not.
+            self.leave_settings(window, cx);
             launch.update(cx, |l, cx| l.focus(window, cx));
             return;
         }
@@ -6397,6 +6403,10 @@ impl ShelbiWindow {
         if want != self.column.target() {
             let motion = if (self.reduce_motion)() { Motion::Fade } else { Motion::Slide };
             self.column.show(want, motion, now);
+            if self.chooser {
+                // No app sidebar shows for it to push.
+                self.column.finish();
+            }
         }
     }
 
@@ -7679,16 +7689,33 @@ impl ShelbiWindow {
         .detach();
     }
 
+    /// Whether Settings shows with no project: over the New tab, a shell's
+    /// tab, a machine's screen or the empty chooser, with this computer's own
+    /// pages only. It goes with the tab it was opened over.
+    fn settings_alone(&self) -> bool {
+        self.chooser
+            && matches!(self.route, Route::Settings(_))
+            && self.settings_over_tab.as_ref().is_some_and(|tab| *tab == self.selected_tab())
+    }
+
     /// Open Settings on `page`, or on the page last used. Its sidebar takes
-    /// the column (the push the task panels use) and the keys.
+    /// the column (the push the task panels use) and the keys. With no
+    /// project shown it has this computer's own pages ([`Self::settings_alone`]).
     fn open_settings(&mut self, page: Option<SettingsPage>, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_nav.offer(if self.chooser { PageSet::GLOBAL } else { PageSet::ALL });
         self.settings_nav.open(page);
         let page = self.settings_nav.page();
+        let over_tab = self.chooser.then(|| self.selected_tab());
         match &self.route {
-            Route::Settings(view) => view.update(cx, |v, cx| v.show_page(page, cx)),
+            Route::Settings(view) if self.settings_over_tab == over_tab => view.update(cx, |v, cx| v.show_page(page, cx)),
             route => {
                 self.settings_over_review = matches!(route, Route::Review) && self.review.is_some();
-                let project = self.project_handle.clone();
+                self.settings_over_tab = over_tab;
+                // The handle still names the project the window last showed.
+                let project = match self.chooser {
+                    true => shelbi_orchestrator::source::local_handle(""),
+                    false => self.project_handle.clone(),
+                };
                 let view = cx.new(|cx| {
                     let mut view = SettingsView::new(&project, window, cx);
                     view.show_page(page, cx);
@@ -7729,8 +7756,13 @@ impl ShelbiWindow {
         self.sync_chat(window, cx);
         self.banner = None;
         self.client.focus_main();
-        self.focus_main_pane();
-        self.focus_main_view(window, cx);
+        if self.chooser {
+            // Not to the shell or the launch screen it was opened over.
+            self.focus_handle.focus(window, cx);
+        } else {
+            self.focus_main_pane();
+            self.focus_main_view(window, cx);
+        }
         cx.notify();
     }
 
@@ -7750,7 +7782,10 @@ impl ShelbiWindow {
         if self.editing_workflow(cx) {
             return;
         }
-        self.settings_nav.show(page);
+        if !self.settings_nav.show(page) {
+            // A project's page, with no project shown.
+            return;
+        }
         if let Route::Settings(view) = &self.route {
             view.update(cx, |v, cx| v.show_page(page, cx));
         }
@@ -7799,6 +7834,18 @@ impl ShelbiWindow {
     /// review does. Opened over a review, the review reopens.
     fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.route, Route::Settings(_)) {
+            return;
+        }
+        if self.settings_alone() {
+            // What it was opened over shows again, with the keyboard.
+            self.settings_over_tab = None;
+            self.set_route(Route::View);
+            match &self.new_tab {
+                Some(launch) => launch.update(cx, |l, cx| l.focus(window, cx)),
+                None if self.on_shell_tab() => self.focus_main_view(window, cx),
+                None => self.focus_handle.focus(window, cx),
+            }
+            cx.notify();
             return;
         }
         let over_review = std::mem::take(&mut self.settings_over_review);
@@ -9032,7 +9079,8 @@ impl ShelbiWindow {
         // The New tab's launch screen took its own keys (↑↓, Return) before
         // they got here; the window's chords still work over it, and over a
         // remote tab still opening.
-        if self.chooser && !self.on_projectless_tab() {
+        let settings_alone = self.settings_alone();
+        if self.chooser && !self.on_projectless_tab() && !settings_alone {
             if self.chooser_key(chord.code, window, cx) {
                 cx.stop_propagation();
                 cx.notify();
@@ -9054,6 +9102,13 @@ impl ShelbiWindow {
         if self.tab_menu.is_open() && self.tab_menu_key(chord.code, window, cx) {
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+        if settings_alone {
+            if self.focus_handle.is_focused(window) && self.settings_key(chord, window, cx) {
+                cx.stop_propagation();
+                cx.notify();
+            }
             return;
         }
         if self.chooser && !self.on_shell_tab() {
@@ -9750,7 +9805,7 @@ impl ShelbiWindow {
                     self.settings_nav,
                     settings_chip.flatten(),
                     &self.settings_track,
-                    self.model.project_label.clone().into(),
+                    (!self.chooser).then(|| self.model.project_label.clone().into()),
                     &self.palette_chord,
                     &theme,
                     cx,
@@ -9885,7 +9940,7 @@ impl ShelbiWindow {
         let switcher_focused = self.switcher_focus.is_focused(window);
         // The empty chooser on this Mac has no bar, except while the switcher
         // is in it: a window sent home with no tab here can still go back.
-        let tab_bar = (!editing_workflow && (!self.chooser || self.on_projectless_tab() || switcher_phase > 0.0)).then(|| {
+        let tab_bar = (!editing_workflow && (!self.chooser || self.on_projectless_tab() || self.settings_alone() || switcher_phase > 0.0)).then(|| {
             let tabs = self.tab_props(cx);
             let switcher = (switcher_phase > 0.0).then(|| {
                 self.switcher_props(switcher_phase, switcher_menu_phase, switcher_focused, window_width, cx)
@@ -9964,7 +10019,11 @@ impl ShelbiWindow {
             .bg(theme.nested(theme.canvas));
         // Pane layouts whose save is due are written.
         self.poll_pane_saves(cx);
-        let shell = if let Some(launch) = self.new_tab.clone().filter(|_| self.chooser) {
+        let shell = if self.settings_alone() {
+            // Settings with no project, in place of what it was opened over.
+            let main = self.render_main(&theme, cx);
+            shell.children(column).children(handle).child(main)
+        } else if let Some(launch) = self.new_tab.clone().filter(|_| self.chooser) {
             self.keep_new_tab_keys(&launch, window, cx);
             // The New tab: the launch screen fills the window under the bar,
             // in place of the sidebar and the main area alike.
@@ -10585,6 +10644,10 @@ mod tabs_tests;
 #[cfg(test)]
 #[path = "app_new_tab_tests.rs"]
 mod new_tab_tests;
+
+#[cfg(test)]
+#[path = "app_tailscale_tests.rs"]
+mod tailscale_tests;
 
 #[cfg(test)]
 #[path = "app_shell_tab_tests.rs"]

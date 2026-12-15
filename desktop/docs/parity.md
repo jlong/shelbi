@@ -327,6 +327,12 @@ paths on every `cargo test`.
   in … / View Diff when a save lands. The TUI keeps its summary of where the
   settings live; the desktop's General also edits the CLI path,
   notifications and window effects, which are the desktop's own.
+  **Its Tailscale group** (`tn-setting`) is the same in both, over
+  `shelbi_app::settings::tailscale`: "Use Tailscale for machine status" and
+  the Shelbi tag, one line when Tailscale isn't found or isn't running, and a
+  line under Settings ▸ Workspaces' machines that leads to it. In a desktop
+  window with no project (the New tab, the chooser) Settings opens with the
+  Global pages alone; the TUI always has a project.
 - **Settings ▸ Terminal**: the desktop edits its own terminals' font, size,
   Option key, scrollbar and ANSI colors (`desktop:` in `config.yaml`) and
   previews them. In the TUI the host terminal owns all of that, so its

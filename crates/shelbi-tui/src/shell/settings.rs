@@ -89,9 +89,10 @@ use ratatui::{
     widgets::{Clear, Paragraph},
     Frame,
 };
-use shelbi_app::settings::general::{self, Change, GeneralForm, SaveStatus, ToolSetting};
+use shelbi_app::settings::general::{self, Change, GeneralForm, SaveStatus, ToolSetting, Typing};
 use shelbi_app::settings::keybindings::Change as KeysChange;
 use shelbi_app::settings::summary::{self, FileState, GeneralSummary, ProjectSummary};
+use shelbi_app::settings::tailscale::{self, Group, Reading, Watch};
 use shelbi_app::settings::terminal_preview;
 use shelbi_app::settings::{
     Header, Job, JobState, LeaveGuard, PageSet, SettingsNav, SettingsPage, Ticket,
@@ -422,6 +423,11 @@ enum Does {
     AppIcon,
     /// A tool's picker (Editor, Diff tool): Enter opens its list.
     Tool(ToolSetting),
+    /// "Use Tailscale for machine status" (Enter or Space flips it, ←/→ turn
+    /// it off and on).
+    Tailscale,
+    /// The Shelbi tag: Enter types it.
+    TailscaleTag,
     /// Open a file in the editor.
     EditFile(PathBuf),
     /// One of the Orchestrator page's event delivery radio options (Enter
@@ -532,6 +538,8 @@ pub(crate) struct SettingsShell {
     form: GeneralForm,
     /// The tool pickers' list or Browse prompt, over the General page.
     tools: ToolLayer,
+    /// When to look for Tailscale, for General's group and Workspaces' line.
+    tailscale: Watch,
     /// A theme loaded or saved that the shell hasn't applied yet.
     theme_out: Option<ClientTheme>,
     /// Theme's list over the General page, while it shows.
@@ -622,6 +630,7 @@ impl Default for SettingsShell {
             general: Job::default(),
             form: GeneralForm::default(),
             tools: ToolLayer::default(),
+            tailscale: Watch::default(),
             theme_out: None,
             themes: ThemeList::default(),
             themes_pending: false,
@@ -788,6 +797,7 @@ impl SettingsShell {
         self.save_error = None;
         self.form.cancel_edit();
         self.form.clear_status();
+        self.tailscale.ask();
         self.orchestrator.clear_status();
         self.navigation.clear_status();
         self.tools.close();
@@ -1203,7 +1213,11 @@ impl SettingsShell {
     /// handed to the shell to apply.
     pub(crate) fn config_written(&mut self, result: Result<UserConfig, String>) {
         let theme_save = matches!(self.form.pending(), Some(Change::Theme(_)));
-        match self.form.saved_result(result) {
+        if result.is_ok() && matches!(self.form.pending(), Some(Change::TailscaleEnabled(_))) {
+            self.tailscale.ask();
+        }
+        let written = self.keep_row(|s| s.form.saved_result(result));
+        match written {
             Some(theme) => self.theme_out = Some(theme),
             // A theme kept from the list was painted before its save: a
             // failed save puts back what the file holds.
@@ -1265,6 +1279,39 @@ impl SettingsShell {
     pub(crate) fn tools_detected(&mut self, detected: shelbi_state::tools::DetectedTools) {
         self.form.set_detected(detected);
         self.tools.detected(&self.form);
+    }
+
+    /// Whether to look for Tailscale now, for the shown page. The shell runs
+    /// the look off the UI thread and hands back what it found.
+    pub(crate) fn begin_tailscale(&mut self, now: std::time::Instant) -> bool {
+        matches!(self.nav.page(), SettingsPage::General | SettingsPage::Workspaces) && self.tailscale.begin(now)
+    }
+
+    /// A look for Tailscale ended (`None`: it couldn't look).
+    pub(crate) fn tailscale_read(&mut self, now: std::time::Instant, reading: Option<Reading>) {
+        self.tailscale.landed(now, reading.as_ref());
+        if let Some(reading) = reading {
+            self.keep_row(|s| s.form.set_found(reading.found));
+        }
+    }
+
+    /// Whether a look for Tailscale is in flight (the shell's tests).
+    #[cfg(test)]
+    pub(crate) fn looking_for_tailscale(&self) -> bool {
+        self.tailscale.is_looking()
+    }
+
+    /// Run `change`, which may add or remove page rows (the Tailscale group
+    /// comes and goes), and keep the focus on the row it was on.
+    fn keep_row<R>(&mut self, change: impl FnOnce(&mut Self) -> R) -> R {
+        let on = self.actions().into_iter().nth(self.action).map(|a| a.does);
+        let out = change(self);
+        let now = self.actions();
+        self.action = on
+            .and_then(|does| now.iter().position(|a| a.does == does))
+            .unwrap_or_else(|| self.action.min(now.len().saturating_sub(1)));
+        self.workspaces.set_tailscale(self.form.tailscale_in_use());
+        out
     }
 
     /// The tool pickers' layer (the shell's tests read it).
@@ -1724,13 +1771,14 @@ impl SettingsShell {
     }
 
     /// What the Workspaces page's [`Ask`] means to the shell.
-    fn ask(&self, ask: Ask) -> SettingsAction {
+    fn ask(&mut self, ask: Ask) -> SettingsAction {
         match ask {
             Ask::Stay => SettingsAction::Stay,
             Ask::Reload => SettingsAction::Reload,
             Ask::Run(ticket, job) => SettingsAction::RunPool(ticket, job),
             Ask::RunMachine(ticket, job) => SettingsAction::RunMachine(ticket, job),
             Ask::RunCheck(job) => SettingsAction::RunCheck(job),
+            Ask::ShowPage(page) => self.request(Leave::Page(page)),
         }
     }
 
@@ -1960,6 +2008,14 @@ impl SettingsShell {
                     out.push(PageAction { label: setting.label().into(), note: None, does: Does::Tool(setting) });
                 }
             }
+            // Without a `tailscale` to run, its line has nothing to act on.
+            let group = self.form.tailscale_group();
+            if group.is_some_and(|g| g != Group::NotFound) {
+                out.push(PageAction { label: tailscale::STATUS_LABEL.into(), note: None, does: Does::Tailscale });
+            }
+            if group == Some(Group::On) {
+                out.push(PageAction { label: tailscale::TAG_LABEL.into(), note: None, does: Does::TailscaleTag });
+            }
             out.push(PageAction {
                 label: "Edit config.yaml".into(),
                 note: Some("in your editor".into()),
@@ -2088,6 +2144,11 @@ impl SettingsShell {
                 self.tools.open(&self.form, setting);
                 SettingsAction::Stay
             }
+            Does::Tailscale => write(self.form.toggle_tailscale()),
+            Does::TailscaleTag => {
+                self.form.begin_edit_tag();
+                SettingsAction::Stay
+            }
             Does::EditFile(path) => SettingsAction::EditFile(path),
             Does::Awareness(mode) => {
                 let next = self.orchestrator.choose(mode);
@@ -2101,12 +2162,13 @@ impl SettingsShell {
         }
     }
 
-    /// Whether the editor command is being typed (it takes the page's keys).
+    /// Whether a command or the Shelbi tag is being typed (it takes the
+    /// page's keys).
     fn typing(&self) -> bool {
         self.region == Region::Page && self.nav.page() == SettingsPage::General && self.form.draft().is_some()
     }
 
-    /// A key while the editor command is typed: Enter saves it, Esc puts it
+    /// A key while the field is typed: Enter saves it, Esc puts it
     /// back, the rest edits the field. Nothing else on the page answers.
     fn field_key(&mut self, k: KeyEvent) -> SettingsAction {
         let Some(field) = self.form.draft_mut() else {
@@ -2358,6 +2420,8 @@ impl SettingsShell {
                     return write(self.form.step_mode(step, &crate::theme::environment()));
                 } else if sideways && on == Some(&Does::AppIcon) {
                     return write(self.form.step_app_icon(step));
+                } else if sideways && on == Some(&Does::Tailscale) {
+                    return write(self.form.set_tailscale_enabled(k.code == KeyCode::Right));
                 } else if sideways && matches!(on, Some(Does::Awareness(_))) {
                     let next = self.orchestrator.step(step);
                     let action = self.save_orchestrator(next);
@@ -3416,6 +3480,10 @@ fn general_rows(
                 }
             }
         }
+        if let Some(group) = form.tailscale_group() {
+            tailscale_rows(&mut rows, form, group, at(&Does::Tailscale), at(&Does::TailscaleTag), focus, width);
+            rows.push(Row::blank());
+        }
         heading(&mut rows, "This computer");
         let g = &summary.global;
         field(&mut rows, "Settings folder", &summary::display_path(&g.home), label_w, width, None);
@@ -3605,6 +3673,71 @@ fn orchestrator_rows(
     rows
 }
 
+/// A switch as drawn at its row's right; a `dim` one can't be changed.
+fn switch(on: bool, dim: bool) -> Span<'static> {
+    let color = match (dim, on) {
+        (true, _) => palette().muted,
+        (false, true) => palette().cyan,
+        (false, false) => palette().gray,
+    };
+    Span::styled(if on { "[■■ on ]" } else { "[ off  ]" }, Style::default().fg(color))
+}
+
+/// General's Tailscale group: the switch, and the tag while it's on and
+/// running. Without Tailscale, or with it stopped, one line and its switch.
+fn tailscale_rows(
+    rows: &mut Vec<Row>,
+    form: &GeneralForm,
+    group: Group,
+    toggle: Option<usize>,
+    tag: Option<usize>,
+    focus: Option<usize>,
+    width: usize,
+) {
+    let muted = Style::default().fg(palette().muted);
+    let dim = group == Group::NotFound;
+    if group.line().is_none() {
+        heading(rows, tailscale::TITLE);
+    }
+    let mut style = if dim { muted } else { Style::default().fg(palette().white) };
+    if toggle.is_some() && focus == toggle {
+        style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    }
+    let switch = switch(!dim && form.tailscale().enabled(), dim);
+    let label = group.line().unwrap_or(tailscale::STATUS_LABEL);
+    let mut push = |spans: Vec<Span<'static>>| rows.push(Row { action: toggle, ..Row::text(Line::from(spans)) });
+    if panel::display_width(label) + 2 + switch.width() <= width {
+        push(vec![Span::styled(label, style), Span::raw("  "), switch]);
+    } else {
+        for line in shelbi_app::overlay::error_log::wrap(label, width.max(1)) {
+            push(vec![Span::styled(line, style)]);
+        }
+        push(vec![switch]);
+    }
+    if group.line().is_some() {
+        return;
+    }
+    wrapped(rows, tailscale::STATUS_HELP, width, muted);
+    if let Some(i) = tag {
+        rows.push(Row::blank());
+        let draft = form.draft().filter(|_| form.typing() == Some(Typing::TailscaleTag));
+        let text = draft.map_or_else(|| form.tailscale().tag().to_string(), |d| d.text());
+        let field = Textbox::new(&text)
+            .caret(draft.map(|d| d.caret()))
+            .placeholder(shelbi_state::DEFAULT_TAILSCALE_TAG)
+            .focused(focus == Some(i))
+            .disabled(!form.editable())
+            .invalid(form.draft_error().is_some());
+        field_rows(rows, tailscale::TAG_LABEL, field, focus == Some(i), !form.editable(), Some(i), width);
+        match form.draft_error() {
+            Some(e) if draft.is_some() => wrapped(rows, e, width, Style::default().fg(palette().red)),
+            _ => wrapped(rows, tailscale::TAG_HELP, width, muted),
+        }
+    }
+    rows.push(Row::blank());
+    wrapped(rows, tailscale::SCOPE_NOTE, width, muted);
+}
+
 /// The Navigation page (the shared wireframe): a toggle per view, in the
 /// nav's order. The save's line shows under the title.
 fn navigation_rows(
@@ -3661,14 +3794,9 @@ fn navigation_rows(
             }
             let label = navpage::view_label(view);
             let gap = " ".repeat(pad.saturating_sub(label.chars().count()));
-            let toggle = if on {
-                Span::styled("[■■ on ]", Style::default().fg(palette().cyan))
-            } else {
-                Span::styled("[ off  ]", Style::default().fg(palette().gray))
-            };
             rows.push(Row {
                 action: Some(i),
-                ..Row::text(Line::from(vec![Span::styled(label, style), Span::raw(gap), toggle]))
+                ..Row::text(Line::from(vec![Span::styled(label, style), Span::raw(gap), switch(on, false)]))
             });
         }
     }
@@ -4492,6 +4620,7 @@ pub(crate) fn unavailable_machine_service() -> shelbi_app::settings::machine_for
 mod tests {
     use super::*;
     use ratatui::style::Color;
+    use shelbi_app::settings::tailscale::Tailscale;
     use shelbi_state::ThemePreference;
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -5070,6 +5199,141 @@ mod tests {
         for want in ["Saved to ~/.shelbi/config.yaml", " Zed ", "Shelbi runs      Zed (your setting)"] {
             assert!(text.contains(want), "{want:?}:\n{text}");
         }
+    }
+
+    /// General with this `tailscale.enabled`, after a look that found `found`.
+    fn with_tailscale(enabled: bool, found: Tailscale) -> SettingsShell {
+        let mut cfg = UserConfig::default();
+        cfg.tailscale.set_enabled(enabled);
+        let mut summary = fixture_summary(None);
+        summary.global.preferences = Ok(general::Preferences::from_config(&cfg));
+        let mut s = on_general(summary);
+        looked(&mut s, found);
+        s
+    }
+
+    fn looked(s: &mut SettingsShell, found: Tailscale) {
+        let now = std::time::Instant::now();
+        s.tailscale_read(now, Some(Reading { found, again: std::time::Duration::from_secs(20) }));
+    }
+
+    fn labels(s: &SettingsShell) -> Vec<String> {
+        s.actions().into_iter().map(|a| a.label).collect()
+    }
+
+    #[test]
+    fn general_shows_each_state_of_the_tailscale_group() {
+        let group = |enabled, found| {
+            let mut s = with_tailscale(enabled, found);
+            (labels(&s)[2..].to_vec(), screen(&mut s, 110, 60))
+        };
+        let line_with = |text: &str, want: &str| text.lines().any(|l| l.contains(want));
+
+        let (rows, text) = group(true, Tailscale::Running);
+        assert_eq!(rows[..3], ["Use Tailscale for machine status", "Shelbi tag", "Edit config.yaml"]);
+        for want in ["Use Tailscale for machine status  [■■ on ]", "tag:shelbi", tailscale::STATUS_HELP, tailscale::TAG_HELP, tailscale::SCOPE_NOTE] {
+            assert!(text.contains(want), "{want:?}:\n{text}");
+        }
+
+        let (rows, text) = group(false, Tailscale::Installed);
+        assert_eq!(rows[..2], ["Use Tailscale for machine status", "Edit config.yaml"]);
+        assert!(text.contains("Use Tailscale for machine status  [ off  ]") && !text.contains("tag:shelbi"), "{text}");
+
+        // Stopped: one line, which can still be turned off.
+        let (rows, text) = group(true, Tailscale::NotRunning);
+        assert_eq!(rows[..2], ["Use Tailscale for machine status", "Edit config.yaml"]);
+        assert!(line_with(&text, &format!("{}  [■■ on ]", tailscale::NOT_RUNNING)), "{text}");
+        assert!(!text.contains(tailscale::STATUS_HELP) && !text.contains(tailscale::SCOPE_NOTE), "{text}");
+
+        // No CLI: one line, and nothing on it acts.
+        let (rows, text) = group(true, Tailscale::NotFound);
+        assert_eq!(rows[0], "Edit config.yaml");
+        assert!(line_with(&text, &format!("{}  [ off  ]", tailscale::NOT_FOUND)), "{text}");
+        assert!(!text.contains(tailscale::STATUS_LABEL), "{text}");
+
+        // Before the first look: nothing.
+        let mut s = on_general(fixture_summary(None));
+        assert!(!screen(&mut s, 110, 60).contains("Tailscale"));
+    }
+
+    #[test]
+    fn the_tailscale_switch_flips_and_a_failed_write_puts_it_back() {
+        let mut s = with_tailscale(true, Tailscale::Running);
+        let km = keymaps();
+        s.handle_key(key(KeyCode::Down), &km);
+        s.handle_key(key(KeyCode::Down), &km);
+        assert_eq!(s.handle_key(key(KeyCode::Right), &km), SettingsAction::Stay, "already on");
+        assert_eq!(s.handle_key(key(KeyCode::Enter), &km), SettingsAction::Write(Change::TailscaleEnabled(false)));
+        assert!(screen(&mut s, 110, 60).contains("machine status  [ off  ]"), "shown at once");
+        s.config_written(Err("Couldn't save config.yaml: read-only".into()));
+        let text = screen(&mut s, 110, 60);
+        assert!(text.contains("machine status  [■■ on ]") && text.contains("read-only"), "{text}");
+        // A click works too, and once it's saved Settings looks again.
+        let now = std::time::Instant::now();
+        assert!(!s.begin_tailscale(now), "the last look is recent");
+        let (x, y) = find(&text, "[■■ on ]");
+        let (side, main) = (Rect::new(0, 0, 28, 60), Rect::new(28, 0, 82, 60));
+        assert_eq!(s.handle_mouse(click_at(x, y), side, main), SettingsAction::Write(Change::TailscaleEnabled(false)));
+        let mut cfg = UserConfig::default();
+        cfg.tailscale.set_enabled(false);
+        s.config_written(Ok(cfg));
+        assert!(s.begin_tailscale(now));
+        assert!(!screen(&mut s, 110, 60).contains("tag:shelbi"));
+    }
+
+    #[test]
+    fn the_shelbi_tag_is_typed_and_a_bad_one_says_why() {
+        let mut s = with_tailscale(true, Tailscale::Running);
+        let km = keymaps();
+        let tag = labels(&s).iter().position(|l| l == "Shelbi tag").unwrap();
+        for _ in 0..tag {
+            s.handle_key(key(KeyCode::Down), &km);
+        }
+        assert_eq!(s.handle_key(key(KeyCode::Enter), &km), SettingsAction::Stay);
+        assert!(s.typing());
+        s.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), &km);
+        s.paste("my devices");
+        assert_eq!(s.handle_key(key(KeyCode::Enter), &km), SettingsAction::Stay);
+        assert!(s.typing());
+        assert!(screen(&mut s, 110, 60).contains("only letters, numbers and dashes"));
+        s.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL), &km);
+        s.paste("lab");
+        assert_eq!(s.handle_key(key(KeyCode::Enter), &km), SettingsAction::Write(Change::TailscaleTag("tag:lab".into())));
+        assert!(screen(&mut s, 110, 60).contains("tag:lab"));
+    }
+
+    #[test]
+    fn the_focus_stays_on_its_row_as_the_group_comes_and_goes() {
+        let mut s = on_general(fixture_summary(None));
+        let km = keymaps();
+        s.handle_key(key(KeyCode::Down), &km);
+        s.handle_key(key(KeyCode::Down), &km);
+        let on = |s: &SettingsShell| labels(s)[s.action].clone();
+        assert_eq!(on(&s), "Edit config.yaml");
+        looked(&mut s, Tailscale::Running);
+        assert_eq!(on(&s), "Edit config.yaml");
+        looked(&mut s, Tailscale::NotFound);
+        assert_eq!(on(&s), "Edit config.yaml");
+    }
+
+    /// Settings ▸ Workspaces says where Tailscale's settings are, only while
+    /// this computer uses it.
+    #[test]
+    fn workspaces_points_at_general_while_tailscale_is_in_use() {
+        let mut s = SettingsShell::default();
+        s.open(Some(SettingsPage::Workspaces));
+        let t = s.workspaces.begin_load(Some("proj"), true).unwrap();
+        s.workspaces.loaded(&t, fixture_pool("proj"));
+        for found in [Tailscale::NotFound, Tailscale::Installed, Tailscale::NotRunning] {
+            looked(&mut s, found);
+            assert!(!screen(&mut s, 110, 80).contains("Tailscale"), "{found:?}");
+        }
+        looked(&mut s, Tailscale::Running);
+        let text = screen(&mut s, 110, 80);
+        let (x, y) = find(&text, tailscale::POINTER);
+        let (side, main) = (Rect::new(0, 0, 28, 80), Rect::new(28, 0, 82, 80));
+        assert_eq!(s.handle_mouse(click_at(x, y), side, main), SettingsAction::Load);
+        assert_eq!(s.page(), SettingsPage::General);
     }
 
     #[test]

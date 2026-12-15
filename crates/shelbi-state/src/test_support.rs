@@ -73,6 +73,51 @@ fn cp_binary() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("cp"))
 }
 
+/// A `tailscale` that counts its runs, in a test's own Shelbi home: what
+/// proves that with `tailscale.enabled` off, Shelbi never runs it.
+///
+/// Both files it needs are in `home`, because a test only runs a `tailscale`
+/// that is in its own home ([`crate::tailnet::find_cli`]). It says a small
+/// tailnet is running.
+pub struct CountingTailscale {
+    home: PathBuf,
+}
+
+impl CountingTailscale {
+    /// Put one in `home`, named by `tools.tailscale` in its `config.yaml`
+    /// (written over), with the setting on or off.
+    pub fn install(home: &Path, enabled: bool) -> CountingTailscale {
+        let it = CountingTailscale { home: home.to_path_buf() };
+        std::fs::create_dir_all(home).unwrap();
+        std::fs::write(home.join("tailscale-status.json"), include_bytes!("../tests/fixtures/tailnet/running.json"))
+            .unwrap();
+        let dir = home.display();
+        write_executable(
+            it.cli(),
+            format!("#!/bin/sh\necho \"$*\" >> '{dir}/tailscale-runs'\ncat '{dir}/tailscale-status.json'\n"),
+        );
+        it.set(enabled);
+        it
+    }
+
+    /// Write the config again, with the setting on or off.
+    pub fn set(&self, enabled: bool) {
+        let cli = self.cli();
+        let text = format!("tools:\n  tailscale: {}\ntailscale:\n  enabled: {enabled}\n", cli.display());
+        std::fs::write(self.home.join("config.yaml"), text).unwrap();
+    }
+
+    pub fn cli(&self) -> PathBuf {
+        self.home.join("tailscale")
+    }
+
+    /// What it was run with, a line a run.
+    pub fn runs(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(self.home.join("tailscale-runs")).unwrap_or_default();
+        text.lines().map(str::to_string).collect()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

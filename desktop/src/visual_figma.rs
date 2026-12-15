@@ -115,6 +115,10 @@
 //! `-option`, with `SHELBI_VISUAL_ONLY=settings-terminal`), and again in the
 //! narrowest window that keeps Terminal's two columns
 //! (`state-settings-tightest-terminal`, `-scrolled`, `-option`).
+//! `state-settings-tailscale{,-off,-not-running,-not-found}` are Settings ▸
+//! General's Tailscale group, `-workspaces` the line that leads to it, and
+//! `-no-project` Settings over the New tab
+//! (`SHELBI_VISUAL_ONLY=settings-tailscale`).
 //! `SHELBI_VISUAL_ONLY=panels` renders just the Review and Workspace
 //! screens and those states; `=settings` just Settings, its state and the
 //! components; `=issues` just the board, its states and the task pane;
@@ -3274,6 +3278,7 @@ impl Run {
             self.save(handle, screen);
         }
         self.settings_general_states();
+        self.settings_tailscale();
         // The Shelbi CLI field is read-only (`dt-cli-path-readonly`): there
         // is no focused state to draw.
         self.settings_project();
@@ -3354,6 +3359,54 @@ impl Run {
                         "state-settings-general-menu" => v.offscreen_open_general_menu(cx),
                         _ => v.begin_command(shelbi_app::settings::general::ToolSetting::Editor, window, cx),
                     });
+                })
+                .unwrap();
+            self.settle(handle);
+            self.settle(handle);
+            self.save(handle, screen);
+        }
+    }
+
+    /// `state-settings-tailscale-*`: General's Tailscale group (its end) for
+    /// each thing a look can find, Settings ▸ Workspaces' line, and Settings
+    /// with no project (over the New tab). Nothing here looks for the real
+    /// one.
+    fn settings_tailscale(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        use shelbi_app::settings::tailscale::{Reading, Tailscale};
+        for (screen, enabled, found, page) in [
+            ("state-settings-tailscale", true, Tailscale::Running, SettingsPage::General),
+            ("state-settings-tailscale-off", false, Tailscale::Installed, SettingsPage::General),
+            ("state-settings-tailscale-not-running", true, Tailscale::NotRunning, SettingsPage::General),
+            ("state-settings-tailscale-not-found", true, Tailscale::NotFound, SettingsPage::General),
+            ("state-settings-tailscale-workspaces", true, Tailscale::Running, SettingsPage::Workspaces),
+            ("state-settings-tailscale-no-project", true, Tailscale::Running, SettingsPage::General),
+        ] {
+            let handle = self.open();
+            if screen.ends_with("no-project") {
+                handle.update(&mut self.cx, |w, window, cx| w.offscreen_new_tab(window, cx)).unwrap();
+                self.settle(handle);
+            }
+            handle
+                .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(page, window, cx))
+                .unwrap();
+            self.settle(handle);
+            handle
+                .update(&mut self.cx, |w, window, cx| {
+                    let Some(v) = w.offscreen_settings() else { return };
+                    v.update(cx, |v, cx| {
+                        let mut cfg = shelbi_state::UserConfig::default();
+                        cfg.tailscale.set_enabled(enabled);
+                        v.load_config(cfg, window, cx);
+                        v.tailscale_read(Some(Reading { found, again: std::time::Duration::from_secs(20) }), cx);
+                    });
+                })
+                .unwrap();
+            self.settle(handle);
+            handle
+                .update(&mut self.cx, |w, _, cx| {
+                    let Some(v) = w.offscreen_settings() else { return };
+                    v.update(cx, |v, cx| v.offscreen_scroll_to_end(cx));
                 })
                 .unwrap();
             self.settle(handle);
@@ -6058,6 +6111,11 @@ impl Run {
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "workflows") {
             self.settings_workflows_with(false);
             self.settings_statuses_managed();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-tailscale") {
+            self.settings_tailscale();
             return;
         }
 
