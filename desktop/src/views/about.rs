@@ -22,6 +22,7 @@ use shelbi_app::about::{self, AboutLink};
 
 use crate::app::CloseWindow;
 use crate::app_icon::{self, AppIconSetting};
+use crate::elements::window_controls;
 use crate::platform::version::APP_VERSION;
 use crate::theme::style::{Type, Typography};
 use crate::theme::{self, Theme};
@@ -169,7 +170,7 @@ impl AboutView {
 }
 
 impl Render for AboutView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let identity = div()
             .flex()
@@ -214,7 +215,7 @@ impl Render for AboutView {
                     .child("·")
                     .child(url_link("about-sponsor", AboutLink::Sponsor, theme.muted, &theme)),
             );
-        div()
+        let content = div()
             .id("about")
             .track_focus(&self.focus)
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
@@ -243,7 +244,8 @@ impl Render for AboutView {
             )
             .child(links)
             .child(bundled)
-            .child(credits)
+            .child(credits);
+        window_controls::over(content, window_controls::Buttons::Close, &theme, window)
     }
 }
 
@@ -287,6 +289,7 @@ pub(crate) mod tests {
         for selector in ["about-website", "about-docs", "about-github", "about-license", "about-sponsor"] {
             click(cx, selector);
         }
+        crate::elements::window_controls::test_log::assert_clear(cx, &["about-icon", "about-website"]);
         let opened = OPENED.with(|o| o.borrow().clone());
         assert_eq!(
             opened,

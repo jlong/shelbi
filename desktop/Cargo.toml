@@ -179,6 +179,8 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # (`QueryThreadCycleTime`). The version the shared crates use (the root
 # workspace's `windows-sys`).
 [target.'cfg(windows)'.dependencies]
+# gpui's window as its `HWND` (`platform::os::pointer_over`).
+raw-window-handle = "0.6"
 windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",

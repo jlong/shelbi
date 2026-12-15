@@ -27,8 +27,9 @@ use crate::assets::icons;
 use crate::licenses::{self, entries, Browser, Entry};
 use crate::theme::style::{self, ButtonContent, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::{self, Theme};
+use crate::elements::{window_controls, window_drag};
 use crate::views::about::{heading_type, open_url};
-use crate::views::sidebar::{BESIDE_TRAFFIC_LIGHTS, TITLEBAR_H};
+use crate::views::sidebar::{BESIDE_TRAFFIC_LIGHTS, TITLEBAR_H, WINDOW_CONTROLS_W};
 
 /// The window's size (the frame's).
 pub const SIZE: (f32, f32) = (1000.0, 760.0);
@@ -165,14 +166,19 @@ impl BundledSoftwareView {
             .items_center()
             .h(px(TITLEBAR_H))
             .pl(px(BESIDE_TRAFFIC_LIGHTS))
-            .pr(px(12.0))
+            .pr(px(12.0 + WINDOW_CONTROLS_W))
             .bg(theme.toolbar)
             .child(
                 div()
+                    .flex()
                     .flex_1()
+                    .items_center()
                     .min_w_0()
+                    .h_full()
                     .type_style(Type::BaseSemibold)
                     .text_color(theme.text_loud)
+                    // The title's side of the row, up to Done.
+                    .children(window_drag::windows_region("bundled-drag").map(|r| r.absolute().inset_0()))
                     .child("Acknowledgements"),
             )
             .child(done)
@@ -417,7 +423,7 @@ impl Render for BundledSoftwareView {
         let theme = *cx.global::<Theme>();
         let list = self.render_list(&theme, window, cx);
         let detail = self.render_detail(&theme, cx);
-        div()
+        let content = div()
             .id("bundled")
             .track_focus(&self.focus)
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
@@ -437,7 +443,8 @@ impl Render for BundledSoftwareView {
                     .child(list)
                     .child(div().flex_none().w(px(1.0)).h_full().bg(theme.divider))
                     .child(detail),
-            )
+            );
+        window_controls::over(content, window_controls::Buttons::All, &theme, window)
     }
 }
 
@@ -478,6 +485,12 @@ mod tests {
         let row = cx.debug_bounds("bundled-row-4").unwrap();
         cx.simulate_click(row.center(), Modifiers::none());
         assert_eq!(view.read_with(cx, |v, _| v.browser().selected()), Some(4));
+    }
+
+    #[gpui::test]
+    fn done_sits_beside_windows_own_buttons(cx: &mut TestAppContext) {
+        let (_, cx) = open(cx);
+        crate::elements::window_controls::test_log::assert_clear(cx, &["bundled-done"]);
     }
 
     #[gpui::test]

@@ -126,6 +126,26 @@ pub fn set_identity(cx: &mut gpui::App) {
 /// registry at logon, so the launcher's is already the user's.
 pub fn adopt_login_shell() {}
 
+/// Whether the cursor is over `window` now, its frame included, with no
+/// other window between.
+#[cfg_attr(test, allow(dead_code))]
+pub fn pointer_over(window: &gpui::Window) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetCursorPos, WindowFromPoint};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    let RawWindowHandle::Win32(win32) = handle.as_raw() else {
+        return false;
+    };
+    let mut at = POINT { x: 0, y: 0 };
+    // SAFETY: `at` is a live POINT for the call to fill; WindowFromPoint
+    // takes any point and returns a handle that is only compared.
+    unsafe { GetCursorPos(&mut at) != 0 && WindowFromPoint(at) as isize == win32.hwnd.get() }
+}
+
 /// `SE_ERR_NOASSOC`: no app is associated with the file's type.
 const NO_ASSOCIATION: isize = 31;
 

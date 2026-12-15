@@ -326,6 +326,12 @@ differs sits behind `src/platform/os/windows.rs` and a few
   `%LOCALAPPDATA%\shelbi-desktop\drops`.
 - Keys are Linux's: every app chord is Ctrl+Shift+key (the table above),
   with no menu bar; the confirmations are the app's own dialog.
+- The app draws its own minimize, maximize and close buttons over the right
+  end of the top row (`src/elements/window_controls.rs`), since the
+  transparent title bar takes the system's away. They and the empty parts of
+  the row are marked for the system's hit test, so Windows itself moves,
+  snaps, maximizes and closes the window. Every top row keeps
+  `WINDOW_CONTROLS_W` clear for them.
 - The app is a console-subsystem program for now, so launched from
   Explorer it opens a console window beside its own. Switching to the GUI
   subsystem needs every child process the app and the shared crates start

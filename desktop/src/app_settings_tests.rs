@@ -5934,6 +5934,12 @@ fn assert_titlebar_drags(s: &mut Settings, prefix: &str) {
         assert_eq!(test_log::drag_from(&mut s.h.cx, point), [Call::Move], "{prefix} {part}");
     }
     assert!(at(s, "drag-left").size.width > px(0.0) && at(s, "drag-right").size.width > px(0.0));
+    let button = |part: &str| -> &'static str { Box::leak(format!("{prefix}-{part}").into_boxed_str()) };
+    crate::elements::window_controls::test_log::assert_clear(
+        &mut s.h.cx,
+        &[button("back"), button("save"), button("more")],
+    );
+    // Last: the press leaves the editor.
     assert_eq!(test_log::drag_from(&mut s.h.cx, back.center()), [], "{prefix}: Back is a button");
 }
 

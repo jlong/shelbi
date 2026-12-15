@@ -98,7 +98,7 @@ use super::workflow_editor::error_line;
 use crate::app::{CloseWindow, ShelbiWindow};
 use crate::commands;
 use crate::assets::{heroicon, icons};
-use crate::elements::{controls, spinner};
+use crate::elements::{controls, spinner, window_controls};
 use crate::keys::chord_from_keystroke;
 use crate::projects::Catalog;
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
@@ -1561,7 +1561,7 @@ impl Render for AddProjectView {
             .child(details)
             .child(self.footer(window, &theme, cx))
             .into_any_element();
-        root
+        window_controls::over(root, window_controls::Buttons::Close, &theme, window)
     }
 }
 

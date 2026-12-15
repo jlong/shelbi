@@ -25,6 +25,7 @@ use shelbi_term::Size;
 
 use crate::app::CloseWindow;
 use crate::elements::terminal::session::{self as pane_session, Connected};
+use crate::elements::{window_controls, window_drag};
 use crate::theme::style::{Type, Typography};
 use crate::theme::{self, Theme};
 use crate::views::session_view::{OnDeath, SessionConnector, SessionDeps, SessionView, SessionViewEvent};
@@ -177,19 +178,24 @@ impl FarEditorView {
 }
 
 impl Render for FarEditorView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
         let titlebar = div()
             .flex_none()
             .h(px(TITLEBAR_H))
-            .pl(px(sidebar::BESIDE_TRAFFIC_LIGHTS))
-            .pr(px(sidebar::BESIDE_TRAFFIC_LIGHTS))
+            // As much on the left as Windows' own buttons take on the right,
+            // so the label stays centered.
+            .pl(px(sidebar::BESIDE_TRAFFIC_LIGHTS + sidebar::WINDOW_CONTROLS_W))
+            .pr(px(sidebar::BESIDE_TRAFFIC_LIGHTS + sidebar::WINDOW_CONTROLS_W))
             .flex()
             .flex_row()
             .items_center()
             .justify_center()
             .border_b_1()
             .border_color(theme.divider)
+            .children(window_drag::windows_region("far-editor-drag").map(|r| {
+                r.absolute().top_0().left_0().right(px(sidebar::WINDOW_CONTROLS_W)).h_full()
+            }))
             .child(
                 div()
                     .debug_selector(|| "far-editor-label".into())
@@ -198,7 +204,7 @@ impl Render for FarEditorView {
                     .truncate()
                     .child(format!("Editing {} on {}", self.label, self.host)),
             );
-        div()
+        let content = div()
             .id("far-editor")
             .track_focus(&self.focus)
             .on_action(|_: &CloseWindow, window, _| window.remove_window())
@@ -208,7 +214,8 @@ impl Render for FarEditorView {
             .bg(theme.canvas)
             .font_family(crate::theme::style::UI_FAMILY)
             .child(titlebar)
-            .child(self.terminal.clone())
+            .child(self.terminal.clone());
+        window_controls::over(content, window_controls::Buttons::All, &theme, window)
     }
 }
 

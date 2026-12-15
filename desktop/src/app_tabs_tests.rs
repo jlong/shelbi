@@ -771,6 +771,51 @@ fn the_bars_empty_space_moves_the_window_and_a_tab_never_does(cx: &mut TestAppCo
     assert!(h.take_calls().contains(&HostCall::SwitchProject("beta".into())));
 }
 
+#[gpui::test]
+fn the_tabs_stay_clear_of_the_windows_own_buttons(cx: &mut TestAppContext) {
+    use crate::elements::window_controls::test_log;
+    use gpui::WindowControlArea;
+    let mut h = open(cx, &PROJECTS, &PROJECTS);
+    test_log::assert_clear(&mut h.cx, &["tab-alpha", "tab-beta", "tab-gamma", "tab-delta", "tab-plus"]);
+    // Down to a bar far too narrow for its tabs: they are cut off before the
+    // buttons, and there is still somewhere to drag the window by.
+    for width in [1400.0, 640.0, 360.0] {
+        resize(&mut h, px(width));
+        let strip = bounds(&mut h, "tab-bar-strip");
+        let areas = test_log::areas(&mut h.cx);
+        if !cfg!(windows) {
+            assert_eq!(areas, []);
+            assert_eq!(strip.right(), px(width), "the tabs have the whole bar");
+            assert!(!drawn(&mut h, "tab-bar-drag-room"));
+            continue;
+        }
+        let room = bounds(&mut h, "tab-bar-drag-room");
+        assert_eq!(strip.right(), room.left(), "{width}");
+        assert_eq!(room.right(), px(width - sidebar::WINDOW_CONTROLS_W), "{width}");
+        assert!(areas.contains(&(WindowControlArea::Drag, room)), "{width}: {areas:?}");
+        let min = areas.iter().find(|(a, _)| *a == WindowControlArea::Min).unwrap().1;
+        assert_eq!(min.left(), room.right(), "{width}: the buttons start where the bar ends");
+        assert_eq!(min.bottom(), px(tab_bar::TAB_BAR_H - 1.0), "the bar's rule runs on under them");
+    }
+}
+
+/// On Windows the press that resizes the window from its top edge reaches the
+/// app without its release: it must not pick up the tab under it.
+#[cfg(windows)]
+#[gpui::test]
+fn a_press_on_the_windows_top_edge_never_drags_the_tab_under_it(cx: &mut TestAppContext) {
+    let mut h = open(cx, &["alpha", "beta"], &["alpha", "beta"]);
+    h.take_calls();
+    let tab = bounds(&mut h, "tab-beta");
+    for (y, drags) in [(3.0, false), (26.0, true)] {
+        let at = point(tab.center().x, px(y));
+        h.cx.simulate_mouse_move(at, None, Modifiers::none());
+        h.cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        h.cx.simulate_mouse_move(at + point(px(30.0), px(0.0)), Some(MouseButton::Left), Modifiers::none());
+        assert_eq!(h.cx.update(|_, cx| cx.has_active_drag()), drags, "pressed {y} down");
+    }
+}
+
 /// The quits a confirmed close sends, held until a test answers each one
 /// ([`answer_quit`]), by project name.
 type HeldQuits = Rc<std::cell::RefCell<HashMap<String, futures::channel::oneshot::Sender<Result<(), String>>>>>;

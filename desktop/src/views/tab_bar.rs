@@ -88,6 +88,11 @@
 //! ([`window_drag::region`]): the traffic lights' room before the first
 //! item, and the space past the `+` slot. A double click there is the system's
 //! titlebar action.
+//!
+//! On Windows the window's own buttons sit over the bar's right end
+//! (`elements::window_controls`). The bar keeps their room clear, and a
+//! little more that always moves the window; the tabs, their gaps and the
+//! `+` are cut off before it however many there are.
 
 use std::f32::consts::FRAC_PI_4;
 use std::time::Instant;
@@ -100,7 +105,7 @@ use gpui::{
 use shelbi_app::overlay::palette::{project_indicator, ProjectIndicator};
 
 use super::project_menu;
-use super::sidebar::{self, SidebarEvent, SidebarHost, TOOLBAR_BUTTON, TRAFFIC_LIGHTS_RIGHT};
+use super::sidebar::{self, SidebarEvent, SidebarHost, TOOLBAR_BUTTON, TRAFFIC_LIGHTS_RIGHT, WINDOW_CONTROLS_W};
 use super::tab_drag::{SharedLayout, TabFrame};
 use super::tab_tearoff;
 pub use super::tab_drag::TabReorder;
@@ -129,6 +134,10 @@ pub const LEAD_X: f32 = TRAFFIC_LIGHTS_RIGHT + LIGHTS_GAP;
 /// The room the Toggle sidebar button takes while the sidebar is hidden:
 /// the button and the 16pt before the first tab's rule.
 pub const TOGGLE_ROOM: f32 = TOOLBAR_BUTTON + 16.0;
+
+/// On Windows, the empty space between the tabs and the window's buttons
+/// that stays to move the window by when the tabs fill the bar.
+const DRAG_ROOM: f32 = 24.0;
 
 /// A tab's padding: 16pt before its dot, 20pt after its name, 8pt between.
 const TAB_PAD_LEFT: f32 = 16.0;
@@ -765,9 +774,18 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
                 .flex_1()
                 .min_w_0()
                 .h(px(TAB_BAR_H))
+                .debug_selector(|| "tab-bar-strip".into())
+                .when(cfg!(windows), |d| d.overflow_hidden())
                 .child(strip_origin)
                 .children(strip),
         )
+        .children(window_drag::windows_region("tab-bar-drag-room").map(|r| {
+            r.debug_selector(|| "tab-bar-drag-room".into())
+                .flex_none()
+                .w(px(DRAG_ROOM))
+                .h(px(TAB_BAR_H))
+                .mr(px(WINDOW_CONTROLS_W))
+        }))
         .child(bar_probe)
         .child(follow)
         .children(tab_menu)

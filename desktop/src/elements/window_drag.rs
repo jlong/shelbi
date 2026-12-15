@@ -15,6 +15,13 @@
 //! action (zoom, minimize or nothing, per the user's setting). A press and
 //! release without moving does nothing.
 //!
+//! On Windows the system does all of that, and more (Aero Snap, dragging a
+//! maximized window back to its size), for a spot marked as its caption, so
+//! there a region is also a [`gpui::WindowControlArea::Drag`]. gpui's own
+//! window move and titlebar double click do nothing on Windows. The other
+//! windows, which AppKit moves by their titlebar strip, need regions there
+//! too: [`windows_region`].
+//!
 //! Regions sit beside interactive elements, never under them: gpui hovers
 //! every hitbox under the pointer, so a region under a tab would arm on the
 //! tab's press too.
@@ -33,7 +40,7 @@ thread_local! {
 /// it (a fixed width, or `flex_1` for the rest of the row) and gives it no
 /// children.
 pub fn region(id: impl Into<ElementId>) -> Stateful<Div> {
-    div()
+    let el = div()
         .id(id)
         // Capture phase: a press anywhere but here disarms it before the
         // pressed region (if any) arms itself.
@@ -66,7 +73,18 @@ pub fn region(id: impl Into<ElementId>) -> Stateful<Div> {
             )
             .absolute()
             .size_full(),
-        )
+        );
+    if cfg!(windows) {
+        super::window_controls::mark(el, gpui::WindowControlArea::Drag)
+    } else {
+        el
+    }
+}
+
+/// A [`region`] on Windows alone, for a window whose titlebar strip macOS
+/// moves by itself (one opened without `app_owns_titlebar_drag`).
+pub fn windows_region(id: impl Into<ElementId>) -> Option<Stateful<Div>> {
+    cfg!(windows).then(|| region(id))
 }
 
 /// Hand the press to the system's window move.

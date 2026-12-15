@@ -1908,7 +1908,7 @@ impl WorkflowEditor {
             .items_center()
             .gap(px(8.0))
             .pl(px(sidebar::BESIDE_TRAFFIC_LIGHTS))
-            .pr(px(12.0))
+            .pr(px(12.0 + sidebar::WINDOW_CONTROLS_W))
             .h(px(TITLEBAR_H))
             .bg(theme.toolbar)
             // The row's empty space moves the window (it owns its titlebar
