@@ -892,7 +892,7 @@ impl LaunchView {
                     Err(launch::LaunchError::Remote(e)) if e.setup().is_some() => {
                         this.open_connect_with(Some((host, e)), window, cx)
                     }
-                    Err(e) => this.error = Some(e.to_string()),
+                    Err(e) => this.error = Some(e.said()),
                 }
                 cx.notify();
             });

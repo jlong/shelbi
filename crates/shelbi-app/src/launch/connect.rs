@@ -272,7 +272,7 @@ impl ConnectFlow {
 
     /// `error` on `host`, with what would fix it.
     fn refused(&mut self, host: &str, error: &RemoteError) {
-        self.error = Some(error.to_string());
+        self.error = Some(error.said());
         self.setup = error.setup().map(|kind| (host.to_string(), kind));
     }
 

@@ -134,6 +134,18 @@ pub enum RemoteError {
 }
 
 impl RemoteError {
+    /// The line a client shows for it: the error, after what Tailscale says about
+    /// the host when that is that it's offline. It only looks at a file.
+    pub fn said(&self) -> String {
+        let offline = match self {
+            RemoteError::Unreachable { host, .. } => {
+                shelbi_state::tailnet::offline_line(host, crate::remote_window::bare_host(host))
+            }
+            _ => None,
+        };
+        offline.map_or_else(|| self.to_string(), |offline| format!("{offline} {self}"))
+    }
+
     /// What a client offers to do about it on the host: Install Shelbi, or
     /// Update Shelbi. `None` when neither would help.
     pub fn setup(&self) -> Option<super::setup::SetupKind> {

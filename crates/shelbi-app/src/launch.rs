@@ -299,6 +299,16 @@ pub enum LaunchError {
     Remote(#[from] RemoteError),
 }
 
+impl LaunchError {
+    /// The line a client shows for it ([`RemoteError::said`]).
+    pub fn said(&self) -> String {
+        match self {
+            LaunchError::Remote(error) => error.said(),
+            e => e.to_string(),
+        }
+    }
+}
+
 /// Carry out `action`. Opening a project and connecting block (a daemon
 /// start, an `ssh`), so a client calls this off its UI thread.
 pub fn perform(

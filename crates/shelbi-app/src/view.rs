@@ -1370,6 +1370,34 @@ pub struct MachineRow {
     pub workspaces: Vec<MachineWorkspace>,
 }
 
+impl MachineRow {
+    /// Whether `w` waits for this machine to come back: Tailscale says the
+    /// machine is offline and the workspace has no work on it.
+    fn waits_for_machine(&self, w: &MachineWorkspace) -> bool {
+        let is_offline = matches!(self.reachability, Reachability::Unreachable { offline: Some(_), .. });
+        is_offline && w.state.is_none() && w.assignment == SlotAssignment::Idle
+    }
+
+    /// The badge of `w`, a workspace on this machine: its observed state
+    /// ([`workspace_state_badge`]), or `offline` where that would be `idle` and
+    /// the machine is offline.
+    pub fn workspace_badge(&self, w: &MachineWorkspace) -> (&'static str, Tone) {
+        match self.waits_for_machine(w) {
+            true => (OFFLINE, Tone::DarkGray),
+            false => workspace_state_badge(w.state),
+        }
+    }
+
+    /// [`MachineWorkspace::task_cell`] of `w`, a workspace on this machine, or
+    /// `offline` as [`Self::workspace_badge`] says.
+    pub fn task_cell(&self, w: &MachineWorkspace) -> String {
+        if self.waits_for_machine(w) { OFFLINE.to_string() } else { w.task_cell() }
+    }
+}
+
+/// What a workspace with nothing to do is while its machine is offline.
+const OFFLINE: &str = "offline";
+
 /// A workspace under its machine.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -3049,6 +3077,24 @@ mod tests {
         assert_eq!(gpu.reachability, Reachability::Unknown, "checking until probed");
         assert_eq!(gpu.remote.as_ref().map(|r| r.version.as_str()), Some("0.10.0"));
         assert!(model.machines[2].remote.is_none(), "not set up yet");
+    }
+
+    #[test]
+    fn an_idle_workspace_on_an_offline_machine_is_offline() {
+        let mut gpu = MachinesModel::build(&machines_input()).machines.remove(1);
+        let mut slot = MachineWorkspace { name: "gpu-1".into(), ..MachineWorkspace::default() };
+        let says = |m: &MachineRow, w: &MachineWorkspace| (m.workspace_badge(w).0, m.task_cell(w));
+        for reachability in [Reachability::Reachable, Reachability::Unknown, Reachability::unreachable("timed out")] {
+            gpu.reachability = reachability;
+            assert_eq!(says(&gpu, &slot), ("idle", "idle".into()), "{:?}", gpu.reachability);
+        }
+        let offline = Some(shelbi_core::MachineOffline::default());
+        gpu.reachability = Reachability::Unreachable { error: "offline".into(), offline };
+        assert_eq!(says(&gpu, &slot), ("offline", "offline".into()));
+        // One with work on it keeps saying which.
+        slot.state = Some(WorkspaceState::Working);
+        slot.assignment = SlotAssignment::InProgress(vec!["t1".into()]);
+        assert_eq!(says(&gpu, &slot), ("working", "in_progress: t1".into()));
     }
 
     #[test]

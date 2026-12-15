@@ -99,7 +99,7 @@ fn setup(machine: &Machine) -> Result<()> {
             }
             Ok(())
         }
-        Err(e) => Err(anyhow!("{}: {}", machine.name, e.message(&machine.name))),
+        Err(e) => Err(anyhow!("{}: {}", machine.name, e.failure_message(&ssh_host(machine), &machine.name))),
     }
 }
 
@@ -193,7 +193,7 @@ fn check(machine: &Machine) -> Result<()> {
         work_dir: machine.work_dir.display().to_string(),
     };
     let readiness = r::check_host(&target, Default::default());
-    if let Some(message) = readiness.connection_message(&host, None) {
+    if let Some(message) = readiness.failure_message(&host, &machine.name) {
         let Some(failure) = readiness.unexplained() else {
             return Err(anyhow!("{}: {message}", machine.name));
         };

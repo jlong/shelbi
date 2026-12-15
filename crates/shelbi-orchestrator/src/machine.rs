@@ -1140,6 +1140,15 @@ impl PlatformError {
 }
 
 impl SetupError {
+    /// [`Self::message`] about the machine `name`, after what Tailscale says about
+    /// `host` when that is that it's offline.
+    pub fn failure_message(&self, host: &str, name: &str) -> String {
+        match self {
+            SetupError::Unreachable(_) => crate::machine_readiness::after_offline(host, name, self.message(name)),
+            _ => self.message(name),
+        }
+    }
+
     /// What failed on `host`, whether anything there changed, and what to do
     /// next: the one wording the CLI and the forms show.
     pub fn message(&self, host: &str) -> String {
