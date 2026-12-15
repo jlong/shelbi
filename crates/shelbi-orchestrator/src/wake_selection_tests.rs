@@ -459,6 +459,8 @@ reaches_the_orchestrator! {
         "2026-12-08T12:00:00Z project=demo task=a overdue estimate=45m elapsed=1h workspace=alpha";
     a_pane_death_reaches_the_orchestrator: "pane_death" =>
         "2026-12-08T12:00:00Z project=demo workspace=alpha pane_alive=false reason=exit:1";
+    a_machine_lost_with_work_on_it_reaches_the_orchestrator: "machine_state" =>
+        "2026-12-08T12:00:00Z project=demo machine=devbox state=offline source=tailscale last_seen=2026-12-08T11:59:00Z workspaces=3 active=1";
     a_supervision_give_up_reaches_the_orchestrator: "supervision" =>
         "2026-12-08T12:00:00Z project=demo workspace=alpha supervision=gave-up reason=crash-loop";
     a_zen_mode_change_reaches_the_orchestrator: "zen_mode" =>

@@ -199,7 +199,7 @@ pub use awareness_variants::{
     has_awareness_variants, select_awareness_variant, VariantGroup,
 };
 pub use hub_config::{
-    hub_config_path, list_projects, load_hub_config, save_hub_config, touch_project_launched,
+    hub_config_path, list_projects, load_hub_config, registered_projects, save_hub_config, touch_project_launched,
     HubConfig, ProjectMeta, ProjectSummary,
 };
 pub use daemon_lifecycle::{
@@ -250,7 +250,7 @@ pub use event_log::{
     append_board_unreachable_event,
     append_daemon_event,
     append_ci_event, append_clarification_event, append_job_event, append_reminder_event,
-    append_job_overdue_event, append_task_overdue_event, quote_event_text, split_event_words, unquote_event_value, JobEvent, append_dispatch_event, append_external_event,
+    append_job_overdue_event, append_machine_event, append_task_overdue_event, machine_event_wakes, MachineEvent, quote_event_text, split_event_words, unquote_event_value, JobEvent, append_dispatch_event, append_external_event,
     append_handoff_action_failed_event, append_handoff_refused_event,
     append_orphan_reap_failed_event,
     append_handoff_event, append_handoff_launch_event, append_orchestrator_switch_event, append_agent_switch_event, append_heartbeat_event, append_integration_event, append_issue_comment_event,

@@ -123,6 +123,7 @@ fn label(event: &NormalizedEvent) -> Option<&'static str> {
         "job_overdue" => "job overdue",
         "task_overdue" => "task overdue",
         "pane_death" => "pane death",
+        "machine_state" if shelbi_state::machine_event_wakes(&event.metadata) == Some(true) => "machine offline",
         "review_ready" => "review ready",
         "clarification" => "question",
         "zen_mode_transition" => "zen",
@@ -631,6 +632,24 @@ mod tests {
         // ...and stay acked, so they never resurface next to a real event.
         append_reminder_event("demo", "r-1", "ping").unwrap();
         assert_eq!(lines(collect("demo", Policy::All)).len(), 1);
+    }
+
+    #[test]
+    fn a_machine_event_is_delivered_only_when_work_was_lost() {
+        let (_g, _home) = setup_home();
+        let offline = |active| shelbi_state::MachineEvent::Offline { last_seen: None, workspaces: 3, active };
+        let append = |event| shelbi_state::append_machine_event("demo", "devbox", event).unwrap();
+        for event in [offline(Some(0)), offline(None), shelbi_state::MachineEvent::Online] {
+            append(event);
+            assert_eq!(collect("demo", Policy::All), Delivery::Quiet, "{event:?}");
+        }
+        append(offline(Some(1)));
+        // It can wait for the turn in progress to end.
+        assert_eq!(collect("demo", Policy::IfUrgent), Delivery::Quiet);
+        assert_eq!(
+            lines(collect("demo", Policy::All)),
+            ["shelbi machine offline: machine=devbox state=offline source=tailscale workspaces=3 active=1"]
+        );
     }
 
     #[test]

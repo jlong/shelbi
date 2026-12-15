@@ -423,12 +423,19 @@ impl TailnetReader {
         self.read_any_age().filter(|file| file.is_fresh(now))
     }
 
-    fn read_any_age(&mut self) -> Option<Arc<TailnetFile>> {
-        let on = *self.config.get(&crate::user_config_path().ok()?, |_| is_enabled());
-        if !on {
+    /// The last reading, however old, unless the setting is off. For what was
+    /// true then: [`read`](Self::read) says what is true now.
+    pub fn read_any_age(&mut self) -> Option<Arc<TailnetFile>> {
+        if !self.is_enabled() {
             return None;
         }
         self.file.get(&file_path().ok()?, |path| load(path).map(Arc::new)).clone()
+    }
+
+    /// Whether Shelbi may run `tailscale` ("Use Tailscale for machine
+    /// status"). Looks at the config's time only, until it changes.
+    pub fn is_enabled(&mut self) -> bool {
+        crate::user_config_path().is_ok_and(|path| *self.config.get(&path, |_| is_enabled()))
     }
 }
 

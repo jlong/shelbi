@@ -188,6 +188,20 @@ their [estimate](/docs/cli/issue#estimate). Free text is double-quoted. Every
 event system records them, but they matter most on the awareness system, where
 nothing else wakes the orchestrator on a schedule.
 
+### Machines going offline
+
+```
+<ts> project=<p> machine=<name> state=offline source=tailscale last_seen=<ts> workspaces=<n> active=<n>
+<ts> project=<p> machine=<name> state=online source=tailscale
+```
+
+When the hub uses Tailscale, it writes a line for each project that uses a
+machine when that machine drops off your tailnet, and another when it's back.
+Two checks in a row must agree first, so a flaky connection doesn't fill the
+log. `workspaces=` is how many of the project's workspaces are on the machine,
+and `active=` how many of those have an issue in progress. The orchestrator is
+woken only when `active` is above zero.
+
 ### Zen and CI lines
 
 ```
