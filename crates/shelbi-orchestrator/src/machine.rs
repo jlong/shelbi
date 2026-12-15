@@ -41,7 +41,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use chrono::Utc;
 use shelbi_core::Host;
+use shelbi_ssh::failure::{classify_failure, ConnectionFailure, FailedPart};
+use shelbi_state::tailnet::{self, MachineState};
 use shelbi_state::machine_state::{MachineRecord, SOURCE_PATH, SOURCE_SHELBI_BIN};
 
 // ===========================================================================
@@ -855,8 +858,8 @@ pub fn probe_machine(exec: &dyn RemoteExec, hub: &Version) -> MachineProbe {
 /// prober thread for the install-sized default `SshExec` deadline.
 pub const REACHABILITY_PROBE_DEADLINE: Duration = Duration::from_secs(10);
 
-/// The machines views' live probe of `host`: an SSH `true` with a
-/// [`REACHABILITY_PROBE_DEADLINE`], through [`probe_reachability`] and the
+/// The machines views' live probe of `host`: what Tailscale already says about
+/// it, else an SSH `true` with a [`REACHABILITY_PROBE_DEADLINE`], over the
 /// shared `shelbi_ssh` transport (the same ControlMaster and reverse forward
 /// the poller uses). Blocking: run it on a reachability prober's thread
 /// (`shelbi_app::reachability`), never a UI thread. Shared by the TUI and the
@@ -866,7 +869,54 @@ pub fn probe_host_reachability(host: &str) -> Reachability {
         host: host.to_string(),
     };
     let exec = SshExec::with_deadline(target, host.to_string(), REACHABILITY_PROBE_DEADLINE);
-    probe_reachability(&exec)
+    probe_tailnet_host(&exec, host)
+}
+
+/// [`probe_reachability`], for a host that may be a tailnet machine. One
+/// Tailscale says is offline isn't tried at all, and an answer is noted for
+/// every other process ([`tailnet::note_answer`]). For any other host, and
+/// without Tailscale, this is [`probe_reachability`].
+fn probe_tailnet_host(exec: &dyn RemoteExec, host: &str) -> Reachability {
+    let known = |failure| {
+        let now = Utc::now();
+        match tailnet::machine_state(tailnet::read().as_deref(), host, failure, now) {
+            MachineState::Offline(offline) => Some(Reachability::Unreachable {
+                // What a Shelbi that doesn't know `offline` shows.
+                error: offline.short(now),
+                offline: Some(offline.into()),
+            }),
+            // It was renamed: the new name is the whole answer.
+            MachineState::Unreachable(u)
+                if u.renamed_to.is_some() && u.failure.part == tailnet::FailedPart::Ssh =>
+            {
+                u.sentence(host).map(Reachability::unreachable)
+            }
+            _ => None,
+        }
+    };
+    if let Some(offline) = known(None) {
+        return offline;
+    }
+    match attempt(exec) {
+        Ok(()) => {
+            tailnet::note_answer(host);
+            Reachability::Reachable
+        }
+        // It may have gone offline while SSH was waiting for it.
+        Err(failure) => known(Some(tailnet_failure(&failure))).unwrap_or_else(|| unreachable_because(failure)),
+    }
+}
+
+/// An SSH failure as `shelbi_state::tailnet`, which can't see `shelbi_ssh`,
+/// takes it.
+fn tailnet_failure(failure: &ConnectionFailure) -> tailnet::Failure {
+    tailnet::Failure {
+        part: match failure.part {
+            FailedPart::Ssh | FailedPart::SignIn => tailnet::FailedPart::Ssh,
+            FailedPart::Shelbi => tailnet::FailedPart::Shelbi,
+        },
+        line: failure.line.clone(),
+    }
 }
 
 /// A lightweight "is this host answering right now" probe for the machines
@@ -882,20 +932,29 @@ pub fn probe_host_reachability(host: &str) -> Reachability {
 /// [`Reachability::Reachable`]. Pure over the seam, so it is testable with a
 /// fake and needs no real host.
 pub fn probe_reachability(exec: &dyn RemoteExec) -> Reachability {
+    attempt(exec).map_or_else(unreachable_because, |()| Reachability::Reachable)
+}
+
+fn unreachable_because(failure: ConnectionFailure) -> Reachability {
+    Reachability::unreachable(failure.line.unwrap_or_else(|| NO_DIAGNOSTIC.to_string()))
+}
+
+/// Run `true` over there, and say what failed when it doesn't exit 0.
+fn attempt(exec: &dyn RemoteExec) -> Result<(), ConnectionFailure> {
     match exec.run_script("true") {
         // The transport itself failed or timed out (an unreachable host, or a
         // Tailscale-SSH wedge the deadline killed): unreachable, IO error as the
         // reason.
-        Err(e) => Reachability::Unreachable {
-            error: first_nonempty_line(&e.to_string()),
-        },
-        Ok(out) if out.success() => Reachability::Reachable,
+        Err(e) => Err(ConnectionFailure {
+            part: FailedPart::Ssh,
+            code: None,
+            line: Some(first_nonempty_line(&e.to_string())),
+        }),
+        Ok(out) if out.success() => Ok(()),
         // `ssh`'s last line, the same one a dead relay reports. Any failure
         // counts, even a bare `true` that ran and didn't exit 0: the host
         // isn't usably answering.
-        Ok(out) => Reachability::Unreachable {
-            error: shelbi_ssh::failure::last_line(&out.stderr).unwrap_or_else(|| NO_DIAGNOSTIC.to_string()),
-        },
+        Ok(out) => Err(classify_failure(out.code, &out.stderr)),
     }
 }
 
@@ -1706,7 +1765,7 @@ mod tests {
             "ssh: connect to host gpu port 22: Connection refused",
         ))]);
         match probe_reachability(&down) {
-            Reachability::Unreachable { error } => assert_eq!(error, "Connection refused"),
+            Reachability::Unreachable { error, .. } => assert_eq!(error, "Connection refused"),
             other => panic!("expected Unreachable, got {other:?}"),
         }
 
@@ -1716,7 +1775,7 @@ mod tests {
             ("", "(no diagnostic)"),
         ] {
             let exec = FakeExec::new(vec![Ok(out(255, "", stderr))]);
-            assert_eq!(probe_reachability(&exec), Reachability::Unreachable { error: said.into() });
+            assert_eq!(probe_reachability(&exec), Reachability::unreachable(said));
         }
 
         // An auth refusal also reads as unreachable (the view only cares whether
@@ -1736,6 +1795,157 @@ mod tests {
             probe_reachability(&timeout),
             Reachability::Unreachable { .. }
         ));
+    }
+
+    /// `tailnet.json`, read `age_secs` ago, with `host`'s entry. Each host's
+    /// times are in seconds before now.
+    fn write_tailnet(age_secs: i64, backend: &str, host: serde_json::Value) {
+        let file = serde_json::json!({
+            "version": 1,
+            "checked_at": Utc::now() - chrono::TimeDelta::seconds(age_secs),
+            "every_secs": 20,
+            "backend": backend,
+            "hosts": { "devbox": host },
+        });
+        std::fs::write(shelbi_state::shelbi_home().unwrap().join("tailnet.json"), file.to_string()).unwrap();
+    }
+
+    fn offline_peer() -> serde_json::Value {
+        let last_seen = Utc::now() - chrono::TimeDelta::hours(2);
+        serde_json::json!({ "peer": "nA1", "tailscale": "offline", "last_seen": last_seen })
+    }
+
+    /// Replies for one attempt each, with what they read as without Tailscale.
+    fn outcomes() -> Vec<(io::Result<ExecOutput>, Reachability)> {
+        vec![
+            (Ok(out(0, "", "")), Reachability::Reachable),
+            (
+                Ok(out(255, "", "ssh: connect to host devbox port 22: Connection refused")),
+                Reachability::unreachable("Connection refused"),
+            ),
+            (Ok(out(255, "", "")), Reachability::unreachable("(no diagnostic)")),
+            (
+                Err(io::Error::new(io::ErrorKind::TimedOut, "command did not finish within 10s")),
+                Reachability::unreachable("command did not finish within 10s"),
+            ),
+        ]
+    }
+
+    #[test]
+    fn an_offline_machine_is_not_tried() {
+        let _home = crate::test_lock::isolated_home();
+        write_tailnet(5, "running", offline_peer());
+        let exec = FakeExec::new(vec![Err(io::Error::other("SSH must not run"))]);
+        let Reachability::Unreachable { error, offline: Some(offline) } = probe_tailnet_host(&exec, "devbox") else {
+            panic!("not offline");
+        };
+        assert_eq!(exec.replies.borrow().len(), 1, "no SSH");
+        assert!(offline.last_seen.is_some() && !offline.expired);
+        // What an older Shelbi shows after "unreachable: ".
+        assert_eq!(error, "offline · last seen 2h ago");
+    }
+
+    /// Row 1: nothing to go on from Tailscale, so the probe is exactly the
+    /// plain one, and nothing is written.
+    #[test]
+    fn no_tailscale_changes_nothing() {
+        type Setup = fn();
+        let setups: [(&str, Setup); 6] = [
+            ("no file", || {}),
+            ("setting off", || {
+                write_tailnet(5, "running", offline_peer());
+                let config = shelbi_state::user_config_path().unwrap();
+                std::fs::write(config, "tailscale:\n  enabled: false\n").unwrap();
+            }),
+            ("stopped", || write_tailnet(5, "stopped", serde_json::json!({ "peer": "nA1", "tailscale": "unknown" }))),
+            ("logged out", || write_tailnet(5, "needs-login", serde_json::json!({ "peer": "nA1" }))),
+            ("an old file", || write_tailnet(600, "running", offline_peer())),
+            ("another host", || {
+                let path = shelbi_state::shelbi_home().unwrap().join("tailnet.json");
+                write_tailnet(5, "running", offline_peer());
+                let text = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(&path, text.replace("devbox", "gpu")).unwrap();
+            }),
+        ];
+        for (what, setup) in setups {
+            for (reply, want) in outcomes() {
+                let _home = crate::test_lock::isolated_home();
+                setup();
+                let exec = FakeExec::new(vec![reply]);
+                assert_eq!(probe_tailnet_host(&exec, "devbox"), want, "{what}");
+                assert!(exec.replies.borrow().is_empty(), "{what}: SSH was tried");
+                if what == "no file" {
+                    let home = shelbi_state::shelbi_home().unwrap();
+                    assert_eq!(std::fs::read_dir(home).unwrap().count(), 0, "nothing is written");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_online_machine_fails_with_its_own_error() {
+        for (reply, want) in outcomes() {
+            let _home = crate::test_lock::isolated_home();
+            write_tailnet(5, "running", serde_json::json!({ "peer": "nA1", "tailscale": "online" }));
+            assert_eq!(probe_tailnet_host(&FakeExec::new(vec![reply]), "devbox"), want);
+        }
+    }
+
+    /// The answer is there for every other process, which then believes it
+    /// over Tailscale.
+    #[test]
+    fn an_answer_is_noted_for_everyone() {
+        let _home = crate::test_lock::isolated_home();
+        write_tailnet(5, "running", serde_json::json!({ "peer": "nA1", "tailscale": "online" }));
+        assert_eq!(probe_tailnet_host(&FakeExec::new(vec![]), "devbox"), Reachability::Reachable);
+        let state = tailnet::machine_state(tailnet::read().as_deref(), "devbox", None, Utc::now());
+        assert_eq!(state, MachineState::Reachable);
+    }
+
+    /// Tailscale says offline, but it answered seconds ago: it's tried, and a
+    /// failure is SSH's.
+    #[test]
+    fn a_recent_answer_beats_an_offline_peer() {
+        let _home = crate::test_lock::isolated_home();
+        let mut host = offline_peer();
+        host["last_ssh_ok"] = serde_json::json!(Utc::now() - chrono::TimeDelta::seconds(30));
+        write_tailnet(5, "running", host);
+        for (reply, want) in outcomes().into_iter().skip(1) {
+            assert_eq!(probe_tailnet_host(&FakeExec::new(vec![reply]), "devbox"), want);
+        }
+        assert_eq!(probe_tailnet_host(&FakeExec::new(vec![]), "devbox"), Reachability::Reachable);
+    }
+
+    #[test]
+    fn a_machine_that_went_offline_during_the_attempt_is_offline() {
+        struct GoesOffline;
+        impl RemoteExec for GoesOffline {
+            fn label(&self) -> &str {
+                "devbox"
+            }
+            fn run_script(&self, _: &str) -> io::Result<ExecOutput> {
+                write_tailnet(0, "running", offline_peer());
+                Err(io::Error::new(io::ErrorKind::TimedOut, "command did not finish within 10s"))
+            }
+            fn run_script_with_stdin(&self, _: &str, _: &[u8]) -> io::Result<ExecOutput> {
+                unreachable!()
+            }
+        }
+        let _home = crate::test_lock::isolated_home();
+        write_tailnet(5, "running", serde_json::json!({ "peer": "nA1", "tailscale": "online" }));
+        let got = probe_tailnet_host(&GoesOffline, "devbox");
+        assert!(matches!(got, Reachability::Unreachable { offline: Some(_), .. }), "{got:?}");
+    }
+
+    #[test]
+    fn a_renamed_machine_says_its_new_name() {
+        let _home = crate::test_lock::isolated_home();
+        write_tailnet(5, "running", serde_json::json!({ "peer": "nA1", "tailscale": "online", "renamed_to": "studio" }));
+        let exec = FakeExec::new(vec![Ok(out(255, "", "ssh: Could not resolve hostname devbox: nodename nor servname provided"))]);
+        assert_eq!(
+            probe_tailnet_host(&exec, "devbox"),
+            Reachability::unreachable("devbox is now called studio on your tailnet. Change its SSH host to studio.")
+        );
     }
 
     #[test]

@@ -994,12 +994,16 @@ impl WorkspacesPage {
                     let row = line.row;
                     let item = row.and_then(|i| at(Item::Machine(i)));
                     rows.push(PageRow::table(line, MACHINES_TABLE, item));
-                    // Why a machine is unreachable, under its row's last line.
+                    // Why a machine is down, under its row's last line.
                     if let (Some(i), true) = (row, ends_row) {
-                        if let MachineStatus::Unreachable(e) = &statuses[i] {
-                            for l in shelbi_app::overlay::error_log::wrap(&format!("SSH couldn’t reach it: {e}"), width.saturating_sub(2).max(1)) {
+                        let why = match &statuses[i] {
+                            MachineStatus::Unreachable(e) => Some((format!("SSH couldn’t reach it: {e}"), palette().red)),
+                            status => status.offline_detail(chrono::Utc::now()).map(|detail| (detail, palette().muted)),
+                        };
+                        if let Some((why, color)) = why {
+                            for l in shelbi_app::overlay::error_log::wrap(&why, width.saturating_sub(2).max(1)) {
                                 rows.push(PageRow::item(
-                                    Line::from(Span::styled(format!("  {l}"), Style::default().fg(palette().red))),
+                                    Line::from(Span::styled(format!("  {l}"), Style::default().fg(color))),
                                     item,
                                 ));
                             }
@@ -1125,7 +1129,7 @@ impl WorkspacesPage {
                 let pad = w.saturating_sub(panel::display_width(&text));
                 let style = if i == open {
                     Style::default().fg(palette().white).bg(palette().selection).add_modifier(Modifier::BOLD)
-                } else if matches!(m.status, MachineStatus::Unreachable(_)) {
+                } else if m.status.is_down() {
                     Style::default().fg(palette().red).bg(palette().input_well)
                 } else {
                     Style::default().fg(palette().gray).bg(palette().input_well)
@@ -1468,7 +1472,7 @@ fn machine_table(rows: &[MachineRow], statuses: &[MachineStatus]) -> Table {
             Some(host) => {
                 let color = match status {
                     MachineStatus::Reachable => palette().green,
-                    MachineStatus::Unreachable(_) => palette().red,
+                    MachineStatus::Unreachable(_) | MachineStatus::Offline(_) => palette().red,
                     MachineStatus::Local => palette().gray,
                     MachineStatus::Checking => palette().muted,
                 };
@@ -1681,9 +1685,7 @@ mod tests {
         let key = shelbi_app::settings::workspaces::probe_key("Build server", "build-server");
         page.state_mut().unwrap().set_reachability(HashMap::from([(
             key.clone(),
-            Reachability::Unreachable {
-                error: "Connection timed out".into(),
-            },
+            Reachability::unreachable("Connection timed out"),
         )]));
         let text = text(&page, 100);
         assert!(text.contains("Unreachable"), "{text}");
@@ -1691,6 +1693,16 @@ mod tests {
         let build = text.lines().find(|l| l.starts_with("  Build server ")).unwrap();
         assert!(build.contains("│ /home/me/my-project ") && build.contains("│ 2 "), "the configuration stays:\n{text}");
         assert!(text.contains("Reachable means SSH answered"), "{text}");
+        page.state_mut().unwrap().set_reachability(HashMap::from([(key.clone(), Reachability::Unreachable {
+            error: "offline · last seen 2h ago".into(),
+            offline: Some(shelbi_core::MachineOffline {
+                last_seen: Some(chrono::Utc::now() - chrono::TimeDelta::hours(2)),
+                expired: false,
+            }),
+        })]));
+        let text = self::text(&page, 100);
+        assert!(text.contains("│ Offline ") && text.contains("\n  Last seen 2h ago"), "{text}");
+        assert!(!text.contains("SSH couldn’t reach it"), "{text}");
         page.state_mut().unwrap().set_reachability(HashMap::from([(key, Reachability::Reachable)]));
         let text = self::text(&page, 100);
         let lines: Vec<&str> = text.lines().collect();

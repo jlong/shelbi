@@ -9,6 +9,7 @@ section here: what landed, its decisions, and what was verified.
 | `tn-relay-reason` | An unreachable machine says why, with or without Tailscale | Landed on `main` on its own (#2791) |
 | `tn-probe` | Find, run and read Tailscale's status | Landed |
 | `tn-setting` | The setting and the Shelbi tag, in both clients and the CLI | Landed |
+| `tn-client-words` | Offline in both clients' Machines views and Settings, and the feed's machine rows | Landed |
 
 ## tn-relay-reason
 
@@ -316,3 +317,64 @@ Plan sections 5 (wireframe) and 6. The first part of the feature a user sees.
   `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-setting/`. The "before"
   images are an earlier capture of the same page. The real Tailscale was never
   run.
+
+## tn-client-words: the Machines views and the activity feed
+
+Plan section 4's client rows and "On the wire", section 11's events as the feed
+shows them, and rows 1 and 43 of the failure catalog. Until `tn-daemon` polls,
+nothing writes `tailnet.json`, so nothing a user sees changes yet.
+
+### What landed
+
+- **`Reachability::Unreachable` has an optional `offline`** (`MachineOffline`:
+  when it was last seen, and whether its key expired). It's left off the wire when
+  it isn't set. An older Shelbi shows "unreachable: offline · last seen 2h ago".
+  `QUERY_PROTOCOL_VERSION` is still 1.
+- **The probe asks first** (`probe_host_reachability`). A machine Tailscale says
+  is offline is never tried over SSH. Otherwise SSH runs as before: an answer is
+  noted for every other process (`note_answer`), and after a failure the verdict is
+  asked again, in case the machine went offline meanwhile. A remote project's probe
+  runs on that hub, so it reads that hub's file.
+- **Machines view.** TUI: `● offline · last seen 2h ago`. Desktop: `● offline`,
+  with "Last seen 2h ago" on the line under it. Red in both.
+- **Settings ▸ Workspaces**, both clients: "Offline" with a red dot (red text in
+  the TUI), and "Last seen 2h ago" under it. The desktop's tooltip says "Tailscale
+  says it's offline." The machine form's status note and the workspace form's machine
+  picker follow.
+- **The feed** shows `[machine] devbox went offline · 1 issue in progress` and
+  `[machine] devbox is back`, from one row in `shelbi_app::activity`.
+
+### Decisions
+
+- **An offline machine is asked about every 30 seconds** and never backs off,
+  because asking costs no SSH. It's tried as soon as Tailscale says it's back. A
+  machine that only fails SSH still backs off to 5 minutes, so one that goes offline
+  late in that wait can read "unreachable" until the next check.
+- **A verdict of "reachable" doesn't skip SSH.** Only "offline" does. The probe is
+  what notices that a machine stopped answering.
+- **When SSH fails, the views show its error as before.** The "devbox is online,
+  but…" sentence isn't used here: the plan's table keeps "unreachable: \<reason\>".
+  The one exception is a renamed machine, whose new name replaces the error (row 11).
+- **The machine events are `SystemKind::Other`, not a new kind.** The kind is on the
+  wire, and an older Shelbi can't read one it doesn't know: its whole feed would fail.
+  It shows `[devbox] event went offline` instead.
+- **The feed uses the event's own machine name**, so a machine the project doesn't
+  declare reads the same.
+
+### Verified
+
+- Row 1: `no_tailscale_changes_nothing` (no file, setting off, stopped, logged out,
+  an old file, a host that isn't mapped: the same answer as the plain probe for each
+  outcome). Row 43: `an_older_hub_still_opens_natively`, with 0.17.0's type. The
+  offline answer also crosses a real relay in `remote_source.rs`.
+- The feed row in both clients, with a machine the project doesn't declare.
+- The TUI by hand in a sandbox root, 0.17.0 against this build, with a hand-written
+  `tailnet.json`, the two event lines and a fake `ssh` that times out: Machines,
+  Settings ▸ Workspaces and the feed. 0.17.0 folded the two events into an unrelated
+  "event migration (×4)" row.
+- The desktop offscreen, Light and Dark: `SHELBI_VISUAL_ONLY=machines`
+  (`machines-offline`, `activity-machine`) and `=workspaces`
+  (`state-workspaces-offline`). Captures are in
+  `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-client-words/`.
+- **Not checked live:** a real machine going offline, since nothing writes the file
+  until `tn-daemon`. That is for `tn-qa`.

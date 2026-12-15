@@ -52,8 +52,10 @@
 //! (`state-review-*`, `state-workspace-*`: More opening the task detail
 //! over the screen, each view's ⌘N, Approve
 //! and Reject hovered and pressed), and Machines' (`machines-unreachable`:
-//! the remote down, its row selected; `machines-idle-selected`,
-//! `machines-review-selected`), Settings' (`state-keybindings-*`: the bindings editor's capture,
+//! the remote down, its row selected; `machines-offline`: Tailscale says it's
+//! offline; `machines-idle-selected`, `machines-review-selected`, and
+//! `activity-machine`, a machine's rows in the feed;
+//! `SHELBI_VISUAL_ONLY=machines` renders just those), Settings' (`state-keybindings-*`: the bindings editor's capture,
 //! conflict, search, picker and customized states; `state-workflow-form-*`:
 //! the workflow editor edited, its leave prompt, and its form's foot;
 //! `state-settings-scaffold*`: the Settings redesign's scaffold, every
@@ -455,6 +457,17 @@ impl gpui::Render for MenuSheet {
             .as_ref()
             .map(|o| crate::views::overlay::render_layer(o, size, None, &keymaps, &theme, window, cx));
         div().relative().size_full().bg(theme.canvas).font_family("Geist").children(layer)
+    }
+}
+
+/// A machine Tailscale last saw two hours ago.
+fn offline_two_hours() -> shelbi_core::Reachability {
+    shelbi_core::Reachability::Unreachable {
+        error: "offline · last seen 2h ago".into(),
+        offline: Some(shelbi_core::MachineOffline {
+            last_seen: Some(chrono::Utc::now() - chrono::TimeDelta::hours(2)),
+            expired: false,
+        }),
     }
 }
 
@@ -2596,6 +2609,56 @@ impl Run {
         self.save(handle, screen);
     }
 
+    /// Every Machines screen, then the feed's rows for a machine going
+    /// offline and coming back (`activity-machine`, checked by eye).
+    /// `SHELBI_VISUAL_ONLY=machines` renders just these.
+    fn machines_screens(&mut self) {
+        // Machines, the remote reachable. Its frame titles the two
+        // in-progress tasks shorter than the Issues frame does: the mockups
+        // disagree, so retitle them for this screen only.
+        let titles: Vec<(&str, String)> = MACHINES_TITLES
+            .iter()
+            .map(|(id, title)| (*id, retitle(id, title)))
+            .collect();
+        self.machines("machines", shelbi_core::Reachability::Reachable, 0);
+        // States the frame doesn't draw: the remote down (its row selected),
+        // and an idle row and the review slot selected.
+        let down = shelbi_core::Reachability::unreachable("ssh: connect to host gpu.lan port 22: Operation timed out");
+        self.machines("machines-unreachable", down, 4);
+        self.machines("machines-offline", offline_two_hours(), 4);
+        self.machines("machines-idle-selected", shelbi_core::Reachability::Reachable, 2);
+        self.machines("machines-review-selected", shelbi_core::Reachability::Reachable, 3);
+        for (id, title) in &titles {
+            retitle(id, title);
+        }
+
+        let log = shelbi_state::shelbi_home().unwrap().join("events.log");
+        let events = std::fs::read_to_string(&log).unwrap();
+        // The feed's clock is pinned just after the fixture's last event.
+        let last = events.lines().last().and_then(|l| l.split(' ').next()).unwrap();
+        let last = chrono::DateTime::parse_from_rfc3339(last).unwrap();
+        let at = |secs: i64| (last + chrono::TimeDelta::seconds(secs)).to_rfc3339();
+        let machine = format!(
+            "{} project={PROJECT} machine=gpu state=offline source=tailscale workspaces=2 active=1\n\
+             {} project={PROJECT} machine=gpu state=online source=tailscale\n",
+            at(20),
+            at(60),
+        );
+        std::fs::write(&log, format!("{events}{machine}")).unwrap();
+        let handle = self.open();
+        self.click(handle, View::Activity);
+        let activity = self.views(handle).1.expect("the Activity view");
+        let loaded = self.wait(handle, Duration::from_secs(10), |cx| {
+            activity.read_with(cx, |v, _| {
+                let titles: Vec<String> = v.state().feed().rows().map(|r| v.state().line(r).title).collect();
+                titles.iter().take(2).eq(["gpu is back", "gpu went offline · 1 issue in progress"])
+            })
+        });
+        self.expect("activity-machine: the machine's two rows", loaded);
+        self.save(handle, "activity-machine");
+        std::fs::write(&log, events).unwrap();
+    }
+
     /// The Machines view with every remote answering `reachability` and
     /// workspace row `selected` selected, saved as `screen`.
     fn machines(&mut self, screen: &str, reachability: shelbi_core::Reachability, selected: usize) {
@@ -3987,13 +4050,12 @@ impl Run {
     fn settings_workspaces(&mut self) {
         use crate::views::settings_nav::SettingsPage;
         use shelbi_app::settings::workspaces::{Intent, MachineStatus};
-        let down = shelbi_core::Reachability::Unreachable {
-            error: "ssh: connect to host gpu.lan port 22: Operation timed out".into(),
-        };
+        let down = shelbi_core::Reachability::unreachable("ssh: connect to host gpu.lan port 22: Operation timed out");
         let up = || shelbi_core::Reachability::Reachable;
         for (screen, reachability, want, menu, dialog) in [
             ("settings-workspaces", up(), "Reachable", false, None),
             ("state-workspaces-unreachable", down, "Unreachable", false, None),
+            ("state-workspaces-offline", offline_two_hours(), "Offline", false, None),
             ("state-workspaces-menu", up(), "Reachable", true, None),
             ("settings-workspaces-new", up(), "Reachable", false, Some(Intent::NewWorkspace)),
             ("settings-workspaces-edit", up(), "Reachable", false, Some(Intent::EditWorkspace("alpha".into()))),
@@ -6092,6 +6154,11 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "machines") {
+            self.machines_screens();
+            return;
+        }
+
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "reminders") {
             self.reminders();
             return;
@@ -6367,25 +6434,7 @@ impl Run {
         self.save(handle, "workspace-idle");
         self.sidebar = sidebar_model();
 
-        // Machines, the remote reachable. Its frame titles the two
-        // in-progress tasks shorter than the Issues frame does: the mockups
-        // disagree, so retitle them for this screen only.
-        let titles: Vec<(&str, String)> = MACHINES_TITLES
-            .iter()
-            .map(|(id, title)| (*id, retitle(id, title)))
-            .collect();
-        self.machines("machines", shelbi_core::Reachability::Reachable, 0);
-        // States the frame doesn't draw: the remote down (its row selected),
-        // and an idle row and the review slot selected.
-        let down = shelbi_core::Reachability::Unreachable {
-            error: "ssh: connect to host gpu.lan port 22: Operation timed out".into(),
-        };
-        self.machines("machines-unreachable", down, 4);
-        self.machines("machines-idle-selected", shelbi_core::Reachability::Reachable, 2);
-        self.machines("machines-review-selected", shelbi_core::Reachability::Reachable, 3);
-        for (id, title) in &titles {
-            retitle(id, title);
-        }
+        self.machines_screens();
 
         self.jobs();
 

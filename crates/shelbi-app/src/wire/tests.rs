@@ -315,9 +315,7 @@ fn machines_model_round_trips() {
                 checked_at: ts("2026-11-02T09:00:00Z"),
                 host: None,
             }),
-            reachability: Reachability::Unreachable {
-                error: "ssh timed out".into(),
-            },
+            reachability: Reachability::unreachable("ssh timed out"),
             workspaces: vec![
                 MachineWorkspace {
                     name: "alpha".into(),
@@ -419,6 +417,58 @@ fn machines_model_round_trips() {
     let row: MachineRow = serde_json::from_str("{}").unwrap();
     assert_eq!(row.kind, MachineKind::Local);
     assert_eq!(row.reachability, Reachability::Unknown);
+}
+
+/// Row 43 of the tailnet plan: `offline` is optional both ways, so a window on
+/// a machine whose Shelbi is older or newer still opens natively.
+#[test]
+fn an_older_hub_still_opens_natively() {
+    use crate::source::wire::{Answer, QUERY_PROTOCOL_VERSION};
+
+    assert_eq!(QUERY_PROTOCOL_VERSION, 1, "a bump sends every mismatched window to the terminal view");
+
+    /// `Reachability` as 0.17.0 shipped it.
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Shipped {
+        Unknown,
+        Reachable,
+        Unreachable {
+            #[serde(default)]
+            error: String,
+        },
+    }
+    let error = "offline · last seen 2h ago";
+    let offline = Reachability::Unreachable {
+        error: error.into(),
+        offline: Some(shelbi_core::MachineOffline {
+            last_seen: Some(ts("2026-12-15T14:50:00Z")),
+            expired: true,
+        }),
+    };
+    assert_round_trip(
+        &offline,
+        json!({ "unreachable": {
+            "error": error,
+            "offline": { "last_seen": "2026-12-15T14:50:00Z", "expired": true }
+        } }),
+    );
+    let read = |r: &Reachability| serde_json::from_value::<Shipped>(serde_json::to_value(r).unwrap()).unwrap();
+    assert_eq!(read(&offline), Shipped::Unreachable { error: error.into() });
+    assert_eq!(read(&Reachability::Reachable), Shipped::Reachable);
+    assert_eq!(read(&Reachability::Unknown), Shipped::Unknown);
+
+    // Without the field: an older Shelbi's answer, and what this one sends
+    // when Tailscale says nothing.
+    let plain = json!({ "unreachable": { "error": "timed out" } });
+    assert_round_trip(&Reachability::unreachable("timed out"), plain);
+
+    // Inside the answer it travels in.
+    let sent = serde_json::to_string(&Answer::MachineReachability(offline.clone())).unwrap();
+    match serde_json::from_str(&sent).unwrap() {
+        Answer::MachineReachability(got) => assert_eq!(got, offline),
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]
