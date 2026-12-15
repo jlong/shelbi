@@ -216,10 +216,11 @@ fn gui_session() -> bool {
 /// whether ssh could ask the user (the dialog was available): then the
 /// reason is the whole story (a wrong password, a Cancel); otherwise the
 /// host most likely wanted a password or passphrase Shelbi had no way to
-/// ask for, and the fix is a key or an agent.
+/// ask for, and the fix is a key or an agent. Not for a refusal from Tailscale
+/// SSH, which has no use for either.
 pub fn auth_failed_message(host: &str, reason: &str, asked: bool) -> String {
     let reason = reason.trim().trim_end_matches('.');
-    if asked {
+    if asked || crate::failure::tailscale_line(reason).is_some() {
         format!("Couldn't sign in to {host}: {reason}.")
     } else {
         format!(
@@ -823,6 +824,11 @@ mod tests {
         assert_eq!(
             auth_failed_message("devbox", "Permission denied (publickey,password).", true),
             "Couldn't sign in to devbox: Permission denied (publickey,password)."
+        );
+        // A key wouldn't help with this one.
+        assert_eq!(
+            auth_failed_message("devbox", "tailscale: access denied", false),
+            "Couldn't sign in to devbox: tailscale: access denied."
         );
         let batch = auth_failed_message("devbox", "Permission denied (publickey,password).", false);
         assert!(batch

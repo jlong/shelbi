@@ -77,6 +77,9 @@ const LAST_SEEN_ROUNDING: TimeDelta = TimeDelta::minutes(5);
 const CLOCK_NUDGE: TimeDelta = TimeDelta::seconds(5);
 /// How often [`note_answer`] writes for a host that keeps answering.
 const STAMP_EVERY: TimeDelta = TimeDelta::seconds(20);
+/// How often the daemon tries a machine Tailscale says is offline anyway
+/// ([`claim_real_attempts`]).
+pub const REAL_ATTEMPT_EVERY: TimeDelta = TimeDelta::minutes(5);
 
 /// Tailscale's own state, as far as Shelbi tells them apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,6 +215,12 @@ impl TailnetHost {
     fn answered_since_seen(&self) -> bool {
         self.last_ssh_ok.is_some_and(|ok| self.last_seen.is_none_or(|seen| ok > seen))
     }
+
+    /// The daemon's next real attempt has come. A time further off than any
+    /// wait was set by another clock.
+    fn is_attempt_due(&self, now: DateTime<Utc>) -> bool {
+        self.next_real_attempt.is_none_or(|at| at <= now || at > now + REAL_ATTEMPT_EVERY)
+    }
 }
 
 impl TailnetFile {
@@ -223,6 +232,12 @@ impl TailnetFile {
     /// One from the future (the clock was set back) doesn't.
     pub fn is_fresh(&self, now: DateTime<Utc>) -> bool {
         self.age(now).is_some_and(|age| age < self.every() * 3)
+    }
+
+    /// The tailnet machine `host` is has its Tailscale SSH server on.
+    pub fn offers_ssh(&self, host: &str) -> bool {
+        let peer = self.hosts.get(host).map(|h| h.peer.as_str());
+        self.peers.iter().any(|p| p.offers_ssh && Some(p.id.as_str()) == peer)
     }
 
     /// How old it is, or `None` when its time is in the future. A clock being
@@ -544,6 +559,42 @@ pub fn note_answer_at(host: &str, now: DateTime<Utc>) {
 fn is_news(host: &TailnetHost, now: DateTime<Utc>) -> bool {
     let recent = host.last_ssh_ok.is_some_and(|ok| now - ok < STAMP_EVERY && ok - now <= CLOCK_NUDGE);
     !(recent && host.answered_since_seen())
+}
+
+/// The hosts that are offline and due one real SSH attempt at `now`, in case
+/// Tailscale is wrong about them: a machine that lost only its route to
+/// Tailscale's servers reads as offline and still answers.
+///
+/// **For the daemon only.** Each is put off for [`REAL_ATTEMPT_EVERY`] before
+/// this returns, so a daemon that restarts in the middle doesn't try again. A
+/// machine that just went offline is due at once. One that answers is the
+/// caller's to note ([`note_answer`]).
+pub fn claim_real_attempts(now: DateTime<Utc>) -> Vec<String> {
+    let due = |file: &TailnetFile| -> Vec<String> {
+        let offline = |host: &str| matches!(machine_state(Some(file), host, None, now), MachineState::Offline(_));
+        let hosts = file.hosts.iter().filter(|(host, is)| is.is_attempt_due(now) && offline(host));
+        hosts.map(|(host, _)| host.clone()).collect()
+    };
+    // Most of the time nothing is, and nothing has to be locked to know it.
+    if TailnetReader::default().read_at(now).is_none_or(|file| due(&file).is_empty()) {
+        return Vec::new();
+    }
+    let mut claimed = Vec::new();
+    let written = rewrite(|file| {
+        let mut file = file?.clone();
+        claimed = due(&file);
+        for host in &claimed {
+            file.hosts.get_mut(host)?.next_real_attempt = Some(now + REAL_ATTEMPT_EVERY);
+        }
+        (!claimed.is_empty()).then_some(file)
+    });
+    match written {
+        Ok(_) => claimed,
+        Err(e) => {
+            tracing::debug!("the next try of an offline machine couldn't be saved: {e}");
+            Vec::new()
+        }
+    }
 }
 
 /// What a file parsed to, kept until the file changes. Writers replace the
