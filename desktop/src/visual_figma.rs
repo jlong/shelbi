@@ -2638,6 +2638,7 @@ impl Run {
             estimate: None,
             next_alert_at: None,
             started_by: None,
+            remote: None,
         };
         let jobs = vec![
             job(

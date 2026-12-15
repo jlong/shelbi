@@ -456,6 +456,19 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         cmd: Vec<String>,
     },
+    /// (internal) The runner of a job this machine runs for a hub on another:
+    /// what a `shelbi job run` by a worker on a remote machine starts, as the
+    /// child of a session. Reports the job's output and result to the hub. Not
+    /// for direct use.
+    #[command(hide = true)]
+    #[command(name = "__job-remote")]
+    JobRemote { dir: std::path::PathBuf },
+    /// (internal) Tell the runner of a hub's job on this machine where the hub
+    /// is now. Run by the hub over SSH after its daemon restarted. Not for
+    /// direct use.
+    #[command(hide = true)]
+    #[command(name = "__job-hub")]
+    JobHub { job: String, hub: String },
     /// (internal) The per-session process (remove-tmux backend): own one PTY
     /// and one headless terminal emulator, answer terminal queries with no
     /// client attached, serve clients on a Unix socket, and on child exit write
@@ -571,6 +584,10 @@ fn main() -> Result<()> {
         Some(Cmd::Question { cmd }) => commands::question::run(cli.project, cmd),
         Some(Cmd::Remind { cmd }) => commands::remind::run(cli.project, cmd),
         Some(Cmd::Job { cmd }) => commands::job::run(cli.project, cmd),
+        Some(Cmd::JobRemote { dir }) => commands::job::exec_remote(&dir),
+        Some(Cmd::JobHub { job, hub }) => {
+            shelbi_orchestrator::job_remote::set_hub(&job, &hub).map_err(|e| anyhow::anyhow!(e))
+        }
         Some(Cmd::JobExec { id, cmd }) => commands::job::exec(cli.project, id, cmd),
         Some(Cmd::Open { name }) => commands::open::run(cli.project, name),
         Some(Cmd::Docs(args)) => commands::docs::run(cli.project, args),

@@ -27,6 +27,9 @@
 //!   event when the worker never confirms delivery.
 //! - `message-ack` (Phase 9) — emitted by the worker after it processes a
 //!   message; appends an `ack=worker` event and clears the pending entry.
+//! - `job`: `shelbi job` run by a worker on another machine, and its job's
+//!   runner there reporting output and result; answered with a line of JSON
+//!   (`commands::job::hub`).
 //! - `subscribe` (Phase 3, remove-tmux) — hands the connection to a streaming
 //!   loop that pushes change notifications (board and workspace changes) to the
 //!   client until it disconnects, so a UI need not poll. One-way: no ack, and
@@ -1204,6 +1207,13 @@ struct Message {
     /// A `diff-comment` reply's text. Newlines are escaped by the JSON.
     #[serde(default)]
     body: Option<String>,
+    /// `job`'s request ([`shelbi_orchestrator::job_remote::JobRequest`]),
+    /// parsed by its handler so the asker hears what is wrong with it.
+    #[serde(default)]
+    job: Option<serde_json::Value>,
+    /// The session a `job` request comes from.
+    #[serde(default)]
+    from: Option<serde_json::Value>,
     /// `runner-state`'s state: `working`, `idle`, `background`, `blocked`
     /// or `paused`.
     #[serde(default)]
@@ -1238,6 +1248,11 @@ fn dispatch(raw: &str, daemon: &Daemon) -> Result<Option<String>> {
             msg.thread.as_deref(),
             msg.author.as_deref(),
             msg.body.as_deref(),
+        ))),
+        "job" => Ok(Some(super::super::job::hub::answer_hub(
+            msg.project.as_deref(),
+            msg.from.as_ref(),
+            msg.job.as_ref(),
         ))),
         // Debug-escaped so a control-byte-laden verb can't smuggle ANSI
         // sequences into the daemon log.
