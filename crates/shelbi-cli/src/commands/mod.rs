@@ -11,6 +11,7 @@ pub mod detach;
 pub mod diff_comment;
 pub mod events;
 pub mod guard;
+mod hub_session;
 pub mod hub_version;
 pub mod init;
 pub mod issue;

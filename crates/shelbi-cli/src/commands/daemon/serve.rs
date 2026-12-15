@@ -30,6 +30,9 @@
 //! - `job`: `shelbi job` run by a worker on another machine, and its job's
 //!   runner there reporting output and result; answered with a line of JSON
 //!   (`commands::job::hub`).
+//! - `docs`: `shelbi docs` run by a worker on another machine. The only verb
+//!   with a body after its line (`bytes` long); answered with a line of JSON
+//!   (`commands::docs::hub`).
 //! - `subscribe` (Phase 3, remove-tmux) — hands the connection to a streaming
 //!   loop that pushes change notifications (board and workspace changes) to the
 //!   client until it disconnects, so a UI need not poll. One-way: no ack, and
@@ -109,6 +112,8 @@ use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
+
+use super::super::docs::hub as docs_hub;
 
 /// Environment variable that overrides the default unacked-message ack
 /// timeout. Value is parsed as whole seconds; any non-positive or
@@ -1071,6 +1076,22 @@ fn handle_client(stream: UnixStream, daemon: &Daemon) {
         if let Some(project_filter) = subscribe_project_filter(line) {
             stream_changes(&stream, &daemon.stop, project_filter.as_deref());
             return;
+        }
+        // `docs` is followed by its request, which can be a whole document.
+        if let Some(head) = docs_hub::Head::parse(line) {
+            if head.bytes > docs_hub::MAX_CALL_BYTES {
+                eprintln!("shelbi daemon: docs request of {} bytes; closing connection", head.bytes);
+                return;
+            }
+            let mut body = Vec::new();
+            match (&mut reader).take(head.bytes as u64).read_to_end(&mut body) {
+                Ok(n) if n == head.bytes => {}
+                // Cut off: half a request is none.
+                _ => return,
+            }
+            let _ = (&stream).write_all(docs_hub::answer_hub(&head, &body).as_bytes());
+            let _ = (&stream).write_all(b"\n");
+            continue;
         }
         match dispatch(line, daemon) {
             // A verb with a custom reply (e.g. `refresh-board` → the new

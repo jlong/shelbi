@@ -8,7 +8,7 @@
 //! reading this machine's store, which may belong to another project of the
 //! same name, or not exist.
 
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -81,24 +81,44 @@ impl HubAddr {
         }
     }
 
+    /// Whether anything accepts connections there.
+    pub fn accepts(&self) -> bool {
+        match self.0.strip_prefix("tcp:") {
+            Some(hostport) => TcpStream::connect(hostport).is_ok(),
+            None => UnixStream::connect(self.0.strip_prefix("unix:").unwrap_or(&self.0)).is_ok(),
+        }
+    }
+
     /// Send `message` as one line and return the hub's JSON answer (the line
     /// carrying an `ok` field), waiting up to `wait` for it.
     pub fn ask(&self, message: &Value, wait: Duration) -> Result<Value, AskError> {
-        let mut line = message.to_string();
-        line.push('\n');
+        self.ask_with_body(message, &[], wait)
+    }
+
+    /// [`ask`](Self::ask), with `body` right after the message's line, for a
+    /// verb that takes more than the hub reads as one line.
+    pub fn ask_with_body(&self, message: &Value, body: &[u8], wait: Duration) -> Result<Value, AskError> {
+        let mut sent = message.to_string().into_bytes();
+        sent.push(b'\n');
+        sent.extend_from_slice(body);
         let text = if let Some(hostport) = self.0.strip_prefix("tcp:") {
             let stream = TcpStream::connect(hostport).map_err(AskError::Unreachable)?;
             let _ = stream.set_read_timeout(Some(wait));
             let _ = stream.set_write_timeout(Some(wait));
-            converse::<TcpStream>(stream, line.as_bytes(), |s| s.shutdown(Shutdown::Write))
+            converse::<TcpStream>(stream, &sent, |s| s.shutdown(Shutdown::Write))
         } else {
             let path = self.0.strip_prefix("unix:").unwrap_or(&self.0);
             let stream = UnixStream::connect(path).map_err(AskError::Unreachable)?;
             let _ = stream.set_read_timeout(Some(wait));
             let _ = stream.set_write_timeout(Some(wait));
-            converse::<UnixStream>(stream, line.as_bytes(), |s| s.shutdown(Shutdown::Write))
+            converse::<UnixStream>(stream, &sent, |s| s.shutdown(Shutdown::Write))
         };
-        parse_answer(&text.map_err(|e| AskError::NoAnswer(e.to_string()))?)
+        parse_answer(&text.map_err(|e| {
+            AskError::NoAnswer(match e.kind() {
+                ErrorKind::WouldBlock | ErrorKind::TimedOut => format!("nothing came back within {}s", wait.as_secs()),
+                _ => e.to_string(),
+            })
+        })?)
     }
 }
 
@@ -128,13 +148,13 @@ fn is_own_socket(sock: &Path) -> bool {
     same_dir && sock.file_name() == Some("hub.sock".as_ref())
 }
 
-/// One line out, the write side closed, then everything the hub says.
+/// The message out, the write side closed, then everything the hub says.
 fn converse<S: Read + Write>(
     mut stream: S,
-    line: &[u8],
+    sent: &[u8],
     half_close: fn(&S) -> std::io::Result<()>,
 ) -> std::io::Result<String> {
-    stream.write_all(line)?;
+    stream.write_all(sent)?;
     half_close(&stream)?;
     let mut text = String::new();
     stream.read_to_string(&mut text)?;
