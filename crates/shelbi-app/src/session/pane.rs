@@ -230,7 +230,7 @@ impl PaneConnector {
         let deadline = Instant::now() + BIND_DEADLINE;
         loop {
             let found = matches!(probe_pane(&root, &self.name), PaneProbe::Live(_));
-            if found && std::os::unix::net::UnixStream::connect(&sock).is_ok() {
+            if found && shelbi_core::platform::ipc::UnixStream::connect(&sock).is_ok() {
                 return Ok(true);
             }
             if Instant::now() >= deadline {

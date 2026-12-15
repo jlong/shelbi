@@ -188,7 +188,7 @@ impl PaneLink for FakeLink {
         self.shared.ends.fetch_add(1, Ordering::SeqCst);
         if let Some(sock) = self.sock.lock().unwrap().as_ref() {
             if let Ok((conn, _)) = Connection::open(sock, None, capability::ALL) {
-                let _ = conn.kill(Some(libc::SIGHUP));
+                let _ = conn.kill(Some(shelbi_core::platform::signal::SIGHUP));
             }
         }
     }
@@ -243,7 +243,7 @@ impl Drop for Rig {
     fn drop(&mut self) {
         for sock in self.env.0.sockets.lock().unwrap().iter() {
             if let Ok((conn, _)) = Connection::open(sock, None, capability::ALL) {
-                let _ = conn.kill(Some(libc::SIGKILL));
+                let _ = conn.kill(Some(shelbi_core::platform::signal::SIGKILL));
             }
         }
         std::env::remove_var("SHELBI_HOME");
@@ -1065,7 +1065,7 @@ fn quit_session(r: &Rig, id: &PaneId) {
     let live = r.session_of(id).expect("the pane's session runs");
     live.record_kill_reason("quit").unwrap();
     let (conn, _) = Connection::open(&live.sock, None, capability::ALL).unwrap();
-    conn.kill(Some(libc::SIGHUP)).unwrap();
+    conn.kill(Some(shelbi_core::platform::signal::SIGHUP)).unwrap();
 }
 
 /// Quit and reopen the TUI with four panes (the task's acceptance): the
@@ -1130,7 +1130,7 @@ fn a_pane_whose_session_is_gone_offers_relaunch() {
     // While the TUI is away, b's program is killed.
     let live = r.session_of(&b).expect("b's session runs");
     let (conn, _) = Connection::open(&live.sock, None, capability::ALL).unwrap();
-    conn.kill(Some(libc::SIGKILL)).unwrap();
+    conn.kill(Some(shelbi_core::platform::signal::SIGKILL)).unwrap();
     drop(conn);
     r.until_gone(&b);
     let spawned = r.env.0.sockets.lock().unwrap().len();
@@ -1347,7 +1347,7 @@ fn capture_restore() {
     save(&r, "after-quit-unsplit");
     let live = r.session_of(&panes[1]).unwrap();
     let (conn, _) = Connection::open(&live.sock, None, capability::ALL).unwrap();
-    conn.kill(Some(libc::SIGKILL)).unwrap();
+    conn.kill(Some(shelbi_core::platform::signal::SIGKILL)).unwrap();
     r.until_gone(&panes[1]);
     r.open();
     r.until("one card", |r| matches!(r.view(&panes[1]), Some(PaneView::Ended(_))) && r.view(&panes[0]) == Some(PaneView::Live));

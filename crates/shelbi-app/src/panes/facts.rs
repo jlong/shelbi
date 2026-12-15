@@ -129,7 +129,6 @@ pub fn menu_facts(env: &LaunchEnv) -> MenuFacts {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
 
     use shelbi_core::{AgentManifest, Project};
@@ -166,9 +165,9 @@ agents:
     fn env_with(programs: &[&str], project: bool) -> (LaunchEnv, tempfile::TempDir) {
         let bin = tempfile::tempdir().unwrap();
         for program in programs {
-            let path = bin.path().join(program);
-            std::fs::write(&path, "#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            // Windows runs a file by its extension, not a mode bit.
+            let name = if cfg!(windows) { format!("{program}.cmd") } else { program.to_string() };
+            shelbi_state::test_support::write_executable(bin.path().join(name), "#!/bin/sh\n");
         }
         let project = project.then(|| {
             let mut config = Project::from_yaml_str(PROJECT_YAML).unwrap();

@@ -371,11 +371,7 @@ fn probe_with(
     if let Some(path) = path_env {
         cmd.env("PATH", path);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
+    shelbi_core::platform::new_process_group(&mut cmd);
     let Ok(mut child) = cmd.spawn() else {
         return Catalog::Unavailable;
     };

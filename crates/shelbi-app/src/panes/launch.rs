@@ -278,10 +278,15 @@ pub fn resolve(env: &LaunchEnv, pane: &PaneId, launch: &PaneLaunch) -> Result<Re
     })
 }
 
-/// `line` run by `/bin/sh`, so a configured command's quoting and an
+/// `line` run by the POSIX shell (`/bin/sh`; Git's `sh.exe` on Windows), so a configured command's quoting and an
 /// OpenCode launch's leading variable work as they do for dispatch.
 fn shell_line(line: String) -> Vec<String> {
-    vec!["/bin/sh".to_string(), "-c".to_string(), line]
+    vec![sh(), "-c".to_string(), line]
+}
+
+/// The POSIX shell launch lines run under.
+fn sh() -> String {
+    shelbi_core::platform::posix_shell().to_string_lossy().into_owned()
 }
 
 /// `argv`, printing `line` first when there is one (the deleted-directory
@@ -289,7 +294,7 @@ fn shell_line(line: String) -> Vec<String> {
 fn with_first_line(argv: Vec<String>, line: Option<String>) -> Vec<String> {
     let Some(line) = line else { return argv };
     let mut out = vec![
-        "/bin/sh".to_string(),
+        sh(),
         "-c".to_string(),
         r#"printf '%s\n' "$1"; shift; exec "$@""#.to_string(),
         "sh".to_string(),

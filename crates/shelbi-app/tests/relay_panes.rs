@@ -6,6 +6,10 @@
 //! service), and a current relay serving no `pane` service. Neither spawns
 //! anything, so no session or Shelbi home is touched.
 
+// Relays reach a far Shelbi over SSH, which a Windows hub refuses; and
+// `uds_windows` has no `UnixStream::pair`.
+#![cfg(unix)]
+
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;

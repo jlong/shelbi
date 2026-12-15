@@ -617,6 +617,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)] // stand_in is Unix-only, as above
     fn a_relay_on_a_host_without_shelbi_is_no_shelbi() {
         // What `relay_command`'s script does on a host with no `shelbi`:
         // before, this surfaced as Unreachable (catalog row 5).

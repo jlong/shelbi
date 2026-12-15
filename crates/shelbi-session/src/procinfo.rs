@@ -84,7 +84,17 @@ fn lookup(_pid: i32) -> Option<String> {
 /// The foreground process group of the terminal behind `fd` (a PTY master):
 /// `tcgetpgrp`. `None` when the call fails (no controlling session yet, or the
 /// PTY closed).
-pub fn foreground_pgrp(fd: std::os::unix::io::RawFd) -> Option<i32> {
+/// Always `None` on Windows: a ConPTY has no foreground process group.
+#[cfg(windows)]
+pub fn foreground_pgrp(_fd: crate::cwd::MasterFd) -> Option<i32> {
+    None
+}
+
+/// The foreground process group of the terminal behind `fd` (a PTY master):
+/// `tcgetpgrp`. `None` when the call fails (no controlling session yet, or the
+/// PTY closed).
+#[cfg(unix)]
+pub fn foreground_pgrp(fd: crate::cwd::MasterFd) -> Option<i32> {
     if fd < 0 {
         return None;
     }
@@ -181,6 +191,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))] // the only platforms with a lookup
     fn resolves_our_own_cwd() {
         let ours = std::env::current_dir().unwrap();
         let found = process_cwd(std::process::id() as i32).expect("own cwd");
@@ -193,6 +204,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn a_descriptor_that_is_not_a_terminal_has_no_foreground_group() {
         let file = tempfile::tempfile().unwrap();
         use std::os::unix::io::AsRawFd;
