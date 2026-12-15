@@ -609,3 +609,356 @@ fn a_first_connect_left_mid_flight_still_lands_green_and_never_pulls_the_window_
     assert_eq!(shown(cx, a), "alpha");
     assert_eq!(tabs_of(cx, a), ["alpha"]);
 }
+
+// ----- Tailscale (`tn-switcher`) --------------------------------------------
+
+/// Tailscale as the tests' daemon reports it: the file every process reads,
+/// and the lock a running daemon holds, so the app neither asks Tailscale nor
+/// retries an offline machine itself.
+struct Tailscale {
+    file: std::path::PathBuf,
+    clock: Arc<ManualClock>,
+    _daemon: std::fs::File,
+}
+
+impl Tailscale {
+    fn with_daemon(far: &FarHost, clock: &Arc<ManualClock>) -> Tailscale {
+        use std::os::fd::AsRawFd;
+        let lock = std::fs::File::create(shelbi_state::hub_lock_path().unwrap()).unwrap();
+        assert!(shelbi_state::hub_lock_path().unwrap().starts_with(far.home()), "the test's own lock");
+        // SAFETY: flock on a file this keeps open.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        Tailscale { file: far.home().join("tailnet.json"), clock: clock.clone(), _daemon: lock }
+    }
+
+    /// The daemon just read that [`HOST`] is `state`, and that Tailscale last
+    /// saw it two hours ago. What Shelbi noted about it stays.
+    fn says(&self, state: &str) {
+        use shelbi_app::launch::machines::Clock;
+        let now = chrono::DateTime::<chrono::Utc>::from(self.clock.wall());
+        let answered = std::fs::read(&self.file)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+            .map(|old| old["hosts"][HOST]["last_ssh_ok"].clone());
+        let mut host = serde_json::json!({ "peer": "nDevbox", "tailscale": state });
+        if state == "offline" {
+            host["last_seen"] = serde_json::json!(now - chrono::TimeDelta::hours(2));
+        }
+        if let Some(answered) = answered.filter(|a| !a.is_null()) {
+            host["last_ssh_ok"] = answered;
+        }
+        let file = serde_json::json!({
+            "version": 1, "checked_at": now, "every_secs": 3600, "backend": "running", "hosts": { HOST: host },
+        });
+        shelbi_state::atomic_write(&self.file, file.to_string().as_bytes()).unwrap();
+    }
+
+    /// What another Shelbi process (the CLI, the daemon) makes of [`HOST`],
+    /// with no link of its own.
+    fn elsewhere(&self) -> shelbi_state::tailnet::MachineState {
+        use shelbi_app::launch::machines::Clock;
+        let now = self.clock.wall().into();
+        let file = shelbi_state::tailnet::TailnetReader::default().read_at(now);
+        shelbi_state::tailnet::machine_state(file.as_deref(), HOST, None, now)
+    }
+}
+
+fn is_offline(cx: &mut TestAppContext, far: &FarHost) -> bool {
+    status_of(cx, far).offline().is_some()
+}
+
+/// How many looks answers stop counting after ([`tick`]s past a minute).
+const ANSWER_FADES: usize = 60 / REMOTE_WATCH.as_secs() as usize + 2;
+
+#[gpui::test]
+fn a_machine_back_online_reconnects_at_once(cx: &mut TestAppContext) {
+    let f = tearoff_fixture(cx, &["alpha"]);
+    let far = FarHost::new("ms-back");
+    reach(cx, &far);
+    let clock = watch_with_clock(cx);
+    let tailscale = Tailscale::with_daemon(&far, &clock);
+    let a = open_at(cx, &f, "alpha", 0, frame(0.0, 0.0), &["alpha"]);
+    open_far_in(cx, &far, a);
+    tailscale.says("online");
+    tick(cx, &clock, 2);
+
+    // It drops, and Tailscale says why: red as soon as its last answer is a
+    // minute old, not after a minute of hoping and the retries with it.
+    far.drop_link();
+    tick(cx, &clock, 1);
+    assert_eq!(status_of(cx, &far), MachineStatus::Reconnecting, "it answered seconds ago");
+    tailscale.says("offline");
+    tick(cx, &clock, ANSWER_FADES);
+    assert!(is_offline(cx, &far), "{:?}", status_of(cx, &far));
+    let s = read(cx, a, |w, cx| w.machine_screen(cx)).expect("the machine screen");
+    assert_eq!(s.kind, boot_view::MachineScreenKind::Offline);
+    assert_eq!(s.title, "devbox is offline");
+    assert!(s.body[0].ends_with("Shelbi reconnects when it comes back."), "{:?}", s.body);
+
+    // Nothing tries it, the panes included, however long it takes.
+    assert!(far.link.is_offline());
+    let probes = reg(cx, |r| r.probes(HOST));
+    tick(cx, &clock, 120);
+    assert_eq!(reg(cx, |r| r.probes(HOST)), probes, "the daemon is the one that tries");
+
+    // Back: one look later it's connected.
+    far.restore_link();
+    tailscale.says("online");
+    tick(cx, &clock, 1);
+    assert_eq!(status_of(cx, &far), MachineStatus::Connected);
+    assert!(!far.link.is_offline());
+    assert!(read(cx, a, |w, cx| w.machine_screen(cx)).is_none(), "the project again");
+}
+
+#[gpui::test]
+fn a_machine_back_online_gets_a_fresh_grace(cx: &mut TestAppContext) {
+    let f = tearoff_fixture(cx, &["alpha"]);
+    let far = FarHost::new("ms-back-slow");
+    reach(cx, &far);
+    let clock = watch_with_clock(cx);
+    let tailscale = Tailscale::with_daemon(&far, &clock);
+    let a = open_at(cx, &f, "alpha", 0, frame(0.0, 0.0), &["alpha"]);
+    open_far_in(cx, &far, a);
+    far.drop_link();
+    tailscale.says("offline");
+    tick(cx, &clock, 40);
+    assert!(is_offline(cx, &far));
+
+    // Online, and SSH isn't up yet: yellow, retried every few seconds.
+    tailscale.says("online");
+    let probes = reg(cx, |r| r.probes(HOST));
+    tick(cx, &clock, 3);
+    assert_eq!(status_of(cx, &far), MachineStatus::Reconnecting);
+    assert!(reg(cx, |r| r.probes(HOST)) >= probes + 2);
+    // It never comes: red, and the screen says SSH is the trouble.
+    tick(cx, &clock, 21);
+    assert_eq!(status_of(cx, &far), MachineStatus::Error(MachineError::Unreachable { retrying: true }));
+    let s = read(cx, a, |w, cx| w.machine_screen(cx)).expect("the machine screen");
+    let line = "It’s online on your tailnet, but SSH didn’t connect: ";
+    assert!(s.body.iter().any(|l| l.starts_with(line)), "{:?}", s.body);
+}
+
+#[gpui::test]
+fn a_first_connect_that_failed_offline_retries_once(cx: &mut TestAppContext) {
+    let f = tearoff_fixture(cx, &["alpha"]);
+    let far = FarHost::new("ms-first-offline");
+    reach(cx, &far);
+    let clock = watch_with_clock(cx);
+    let tailscale = Tailscale::with_daemon(&far, &clock);
+    tailscale.says("offline");
+    let down = RemoteError::Unreachable { host: HOST.into(), reason: "Operation timed out".into() };
+    far.remote.fail_host(HOST, down);
+    // A tab restored on it, and a window with no tab there yet.
+    let a = restored_on(cx, &f, &far_key(), 0);
+    let b = open_at(cx, &f, "alpha", 1, frame(1000.0, 0.0), &["alpha"]);
+    update(cx, b, |w, window, cx| w.pick_from_switcher(MachineId::Host(HOST.into()), window, cx));
+    cx.run_until_parked();
+    tick(cx, &clock, 1);
+    assert!(is_offline(cx, &far), "{:?}", status_of(cx, &far));
+    for w in [a, b] {
+        let s = read(cx, w, |w, cx| w.machine_screen(cx)).expect("the machine screen");
+        assert_eq!(s.kind, boot_view::MachineScreenKind::Offline);
+        assert_eq!(s.action, Some(boot_view::MachineAction::TryNow));
+        assert!(s.body[0].ends_with("Shelbi connects when it comes back."), "{:?}", s.body);
+    }
+    let connects = reg(cx, |r| r.connects(HOST));
+    tick(cx, &clock, 110);
+    assert_eq!(reg(cx, |r| r.connects(HOST)), connects, "nothing tries it meanwhile");
+
+    // Back, but SSH isn't: one try, and no more.
+    tailscale.says("online");
+    tick(cx, &clock, 10);
+    assert_eq!(reg(cx, |r| r.connects(HOST)), connects + 1);
+    assert_eq!(status_of(cx, &far), MachineStatus::Error(MachineError::Unreachable { retrying: false }));
+
+    // Away and back again with SSH up: both windows are on its projects.
+    tailscale.says("offline");
+    tick(cx, &clock, 1);
+    assert!(is_offline(cx, &far));
+    far.remote.add_host(HOST, USER, &[(PROJECT, "~/Workspaces/far")]);
+    tailscale.says("online");
+    tick(cx, &clock, 1);
+    assert_eq!(reg(cx, |r| r.connects(HOST)), connects + 2);
+    assert_eq!(status_of(cx, &far), MachineStatus::Connected);
+    assert!(read(cx, a, |w, _| w.shows_key(&far_key()) && w.is_remote()), "its tab opened");
+    // Its one project has a tab in the first window, so the second lands on a
+    // New tab there.
+    assert!(read(cx, b, |w, cx| w.machine_screen(cx).is_none() && w.on_new_tab() && !w.machine.is_local()));
+}
+
+#[gpui::test]
+fn try_now_reaches_the_tab_waiting_on_an_offline_machine(cx: &mut TestAppContext) {
+    let f = tearoff_fixture(cx, &["alpha"]);
+    let far = FarHost::new("ms-try-now");
+    reach(cx, &far);
+    let clock = watch_with_clock(cx);
+    let tailscale = Tailscale::with_daemon(&far, &clock);
+    tailscale.says("offline");
+    far.remote
+        .fail_host(HOST, RemoteError::Unreachable { host: HOST.into(), reason: "Operation timed out".into() });
+    let a = restored_on(cx, &f, &far_key(), 0);
+    cx.run_until_parked();
+    tick(cx, &clock, 1);
+    assert!(is_offline(cx, &far));
+    // Tailscale is wrong: the user tries it, and it answers.
+    far.remote.add_host(HOST, USER, &[(PROJECT, "~/Workspaces/far")]);
+    update(cx, a, |w, window, cx| {
+        w.machine_click(boot_view::MachineClick::Action(boot_view::MachineAction::TryNow), window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(status_of(cx, &far), MachineStatus::Connected);
+    assert!(read(cx, a, |w, _| w.shows_key(&far_key()) && w.is_remote()));
+}
+
+#[gpui::test]
+fn a_live_link_beats_an_offline_peer(cx: &mut TestAppContext) {
+    let f = tearoff_fixture(cx, &["alpha"]);
+    let far = FarHost::new("ms-live");
+    reach(cx, &far);
+    let clock = watch_with_clock(cx);
+    let tailscale = Tailscale::with_daemon(&far, &clock);
+    let a = open_at(cx, &f, "alpha", 0, frame(0.0, 0.0), &["alpha"]);
+    open_far_in(cx, &far, a);
+    tailscale.says("offline");
+    // It only lost Tailscale's control plane. The relay keeps answering, for
+    // longer than any one answer counts.
+    for _ in 0..ANSWER_FADES {
+        // The keepalive's next answer, which comes in real time.
+        far.link.live().unwrap().list_sessions().unwrap();
+        tick(cx, &clock, 1);
+        assert_eq!(status_of(cx, &far), MachineStatus::Connected);
+        assert_eq!(dot_of(cx, &far), Dot::Green);
+    }
+    assert!(reg(cx, |r| r.offline(HOST).is_none()));
+}
+
+#[gpui::test]
+fn every_process_agrees_on_a_machine(cx: &mut TestAppContext) {
+    use shelbi_state::tailnet::MachineState;
+    // The app's half of catalog row 31.
+    let f = tearoff_fixture(cx, &["alpha"]);
+    let far = FarHost::new("ms-agree");
+    reach(cx, &far);
+    let clock = watch_with_clock(cx);
+    let tailscale = Tailscale::with_daemon(&far, &clock);
+    tailscale.says("offline");
+    assert!(matches!(tailscale.elsewhere(), MachineState::Offline(_)));
+    // The app has a link: the CLI and the daemon, which have none, hear so.
+    let a = open_at(cx, &f, "alpha", 0, frame(0.0, 0.0), &["alpha"]);
+    open_far_in(cx, &far, a);
+    far.link.live().unwrap().list_sessions().unwrap();
+    tick(cx, &clock, 1);
+    assert_eq!(tailscale.elsewhere(), MachineState::Reachable);
+    assert_eq!(status_of(cx, &far), MachineStatus::Connected);
+
+    // It goes: everyone says offline.
+    far.drop_link();
+    tick(cx, &clock, ANSWER_FADES);
+    assert!(matches!(tailscale.elsewhere(), MachineState::Offline(_)));
+    assert!(is_offline(cx, &far));
+
+    // The daemon's own attempt gets through: the app hears so.
+    far.restore_link();
+    {
+        use shelbi_app::launch::machines::Clock;
+        shelbi_state::tailnet::note_answer_at(HOST, clock.wall().into());
+    }
+    tick(cx, &clock, 1);
+    assert_eq!(status_of(cx, &far), MachineStatus::Connected);
+}
+
+#[gpui::test]
+fn an_offline_machine_is_tried_every_5_minutes_without_a_daemon(cx: &mut TestAppContext) {
+    let f = tearoff_fixture(cx, &["alpha"]);
+    let far = FarHost::new("ms-5-minutes");
+    reach(cx, &far);
+    let clock = watch_with_clock(cx);
+    let tailscale = Tailscale::with_daemon(&far, &clock);
+    let a = open_at(cx, &f, "alpha", 0, frame(0.0, 0.0), &["alpha"]);
+    open_far_in(cx, &far, a);
+    far.drop_link();
+    tailscale.says("offline");
+    tick(cx, &clock, ANSWER_FADES);
+    assert!(is_offline(cx, &far));
+    let machines = machines(cx);
+    let probes = reg(cx, |r| r.probes(HOST));
+    // The daemon is gone, and Tailscale still says the same.
+    cx.update(|cx| machines.update(cx, |r, _| r.stop_looking(false)));
+    tick(cx, &clock, 201);
+    assert_eq!(reg(cx, |r| r.probes(HOST)), probes + 2, "in ten minutes");
+    assert!(is_offline(cx, &far), "a try that fails says nothing new");
+    far.restore_link();
+    tick(cx, &clock, 101);
+    assert_eq!(status_of(cx, &far), MachineStatus::Connected, "and one that works does");
+}
+
+/// Two far windows with no daemon running, and a `tailscale` that counts its
+/// runs.
+#[gpui::test]
+fn without_a_daemon_one_window_polls(cx: &mut TestAppContext) {
+    let f = tearoff_fixture(cx, &["alpha"]);
+    let far = FarHost::new("ms-no-daemon");
+    reach(cx, &far);
+    // Tailscale's status is stamped with the real time.
+    let clock = Arc::new(ManualClock::at(std::time::SystemTime::now()));
+    let cli = far.home().join("tailscale");
+    let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../crates/shelbi-state/tests/fixtures/tailnet/running.json");
+    let script = format!("#!/bin/sh\necho \"$*\" >> '{}'\ncat '{fixture}'\n", far.home().join("runs").display());
+    shelbi_state::test_support::write_executable(&cli, script);
+    let config = far.home().join("config.yaml");
+    let mut yaml = std::fs::read_to_string(&config).unwrap_or_default();
+    yaml.push_str(&format!("\ntools:\n  tailscale: {}\n", cli.display()));
+    std::fs::write(&config, yaml).unwrap();
+    let runs = || std::fs::read_to_string(far.home().join("runs")).map_or(0, |s| s.lines().count());
+
+    let machines = machines(cx);
+    let set = clock.clone();
+    cx.update(|cx| {
+        machines.update(cx, |r, cx| {
+            r.set_clock(set);
+            r.set_watching(true, cx);
+        })
+    });
+    let a = open_at(cx, &f, "alpha", 0, frame(0.0, 0.0), &["alpha"]);
+    tick(cx, &clock, 5);
+    assert_eq!(runs(), 0, "no machine shows, so nothing is asked");
+
+    // Another copy of the app, with the same machine and no daemon either.
+    let other = cx.new(|_| MachineRegistry::new(clock.clone(), true));
+    let remote = RemoteWindow::new(far.session(), far.listing(), far.link.clone(), far.remote.clone());
+    open_far_in(cx, &far, a);
+    second_window_on_far(cx, &f);
+    cx.update(|cx| other.update(cx, |r, cx| r.adopt(&remote, cx)));
+    tick(cx, &clock, 5);
+    assert_eq!(runs(), 1, "once for all of them");
+    assert!(reg(cx, |r| r.tailnet_file().is_some()), "and it's read");
+    assert!(cx.update(|cx| other.read(cx).tailnet_file().is_some()));
+
+    // A daemon starts: it does the asking from here.
+    let tailscale = Tailscale::with_daemon(&far, &clock);
+    let _ = std::fs::remove_file(&tailscale.file);
+    tick(cx, &clock, 30);
+    assert_eq!(runs(), 1);
+}
+
+#[gpui::test]
+fn a_list_of_machines_asks_tailscale_while_it_shows(cx: &mut TestAppContext) {
+    let f = tearoff_fixture(cx, &["alpha"]);
+    let far = FarHost::new("ms-list");
+    let clock = watch_with_clock(cx);
+    let tailscale = Tailscale::with_daemon(&far, &clock);
+    tailscale.says("offline");
+    let _a = open_at(cx, &f, "alpha", 0, frame(0.0, 0.0), &["alpha"]);
+    tick(cx, &clock, 2);
+    assert!(reg(cx, |r| r.tailnet_file().is_none()), "nothing is held, and no list shows");
+    let machines = machines(cx);
+    let shown = cx.update(|cx| machines.update(cx, |r, cx| r.show_machines(cx)));
+    cx.run_until_parked();
+    assert!(reg(cx, |r| r.offline(HOST).is_some()), "a recent machine's row knows");
+    assert_eq!(reg(cx, |r| r.status(HOST)), MachineStatus::Recent);
+    drop(shown);
+    tick(cx, &clock, 1);
+    let _ = std::fs::remove_file(&tailscale.file);
+    tick(cx, &clock, 2);
+    assert!(reg(cx, |r| r.tailnet_file().is_some()), "no longer read");
+}

@@ -609,3 +609,23 @@ fn a_first_run_new_tab_offers_no_shell(cx: &mut TestAppContext) {
     vcx.run_until_parked();
     assert_eq!(*asked.borrow(), 0);
 }
+
+#[gpui::test]
+fn an_offline_recent_machine_says_since_when(cx: &mut TestAppContext) {
+    let home = Home::new("offline-row", &[]);
+    let recents = home.recents();
+    recents
+        .remember(session("shelbi"), Utc.with_ymd_and_hms(2026, 12, 5, 9, 0, 0).unwrap())
+        .unwrap();
+    let (mut vcx, view, _) = tab_rig_with(cx, vec![project("web")], recents);
+    let row = |vcx: &mut VisualTestContext| vcx.update(|_, cx| view.read(cx).machine_rows(cx).remove(0));
+    assert!(!row(&mut vcx).subtitle.contains("offline"), "as ever without Tailscale");
+    vcx.update(|_, cx| {
+        let file = crate::machine_registry::staged_tailnet(&[("devbox", 2)], &[], Utc::now());
+        crate::machine_registry::registry(cx).update(cx, |r, cx| r.stage_tailnet(Some(file), cx));
+    });
+    let offline = row(&mut vcx);
+    assert_eq!(offline.subtitle, "jlong@devbox · offline · last seen 2h ago");
+    assert_eq!((offline.dot, offline.trailing), (Dot::Hollow, Trailing::Connect), "it can still be tried");
+    assert!(vcx.debug_bounds("launch-machine-0-connect").is_some());
+}

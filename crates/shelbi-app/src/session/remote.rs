@@ -120,6 +120,9 @@ impl RemoteSessionConnector {
     /// The host's channel: the current one, or a fresh one once the host
     /// checks out.
     fn channel(&self) -> Result<Arc<dyn RelayLink>, ConnectFailure> {
+        if self.link.is_offline() {
+            return Err(ConnectFailure::Unreachable(CONNECTION_LOST.into()));
+        }
         let opened = self
             .link
             .connect(&|| crate::remote_window::reconnect_check(self.remote.as_ref(), &self.session));

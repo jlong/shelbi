@@ -99,7 +99,8 @@
 //! `connect-choose` (580 wide, 2539:10950 and 2539:10951) the Connect to
 //! Remote Session dialog alone, with `connect-host-finding`,
 //! `-host-error`, `connect-choose-error` and `launch-connect` (the dialog
-//! over the launch window) checked by eye; it runs against the foundation's
+//! over the launch window) and `launch-offline` (two machines Tailscale says
+//! are offline) checked by eye; it runs against the foundation's
 //! `FakeRemote`. `SHELBI_VISUAL_ONLY=launch` renders just those.
 //! `cli-check`, `cli-install` and `cli-ready-<theme>.png` are the first
 //! launch's CLI setup screens before them; `SHELBI_VISUAL_ONLY=cli-setup`.
@@ -4916,7 +4917,27 @@ impl Run {
         });
 
         // The window, each state.
-        for (screen, model) in [("launch-projects", listed.clone()), ("launch-empty", LaunchModel::default()), ("launch-connect", listed.clone())] {
+        for (screen, model) in [
+            ("launch-projects", listed.clone()),
+            ("launch-empty", LaunchModel::default()),
+            ("launch-connect", listed.clone()),
+            // Tailscale says two of the machines are offline (`tn-switcher`):
+            // devbox was tried and is red, win1 is only recent.
+            ("launch-offline", listed.clone()),
+        ] {
+            let is_offline = screen == "launch-offline";
+            self.cx.update(|cx| {
+                use shelbi_app::launch::machines::Dot;
+                let registry = crate::machine_registry::registry(cx);
+                let file = is_offline.then(|| {
+                    let now = chrono::Utc::now();
+                    crate::machine_registry::staged_tailnet(&[("devbox", 2), ("win1", 72)], &["build-server"], now)
+                });
+                registry.update(cx, |r, cx| {
+                    r.stage_tailnet(file, cx);
+                    r.stage("devbox", if is_offline { Dot::Red } else { Dot::Hollow }, cx);
+                });
+            });
             let deps = Deps {
                 load: Arc::new(move |_| model.clone()),
                 daemon: Rc::new(|_| Arc::new(shelbi_app::launch::SharedDaemon)),
@@ -4947,6 +4968,13 @@ impl Run {
             self.write_sized(window, screen, SIZE.0 as u32);
             let _ = self.cx.update_window(window, |_, window, _| window.remove_window());
         }
+        self.cx.update(|cx| {
+            let registry = crate::machine_registry::registry(cx);
+            registry.update(cx, |r, cx| {
+                r.stage_tailnet(None, cx);
+                r.stage("devbox", shelbi_app::launch::machines::Dot::Hollow, cx);
+            });
+        });
 
         // The dialog alone, at each frame's size.
         enum Then {
@@ -6640,7 +6668,9 @@ impl Run {
     /// a recent, hollow), and the window on devbox for each dot the button
     /// shows (`state-switcher-dot-<green|yellow|red>`); the palette's machine
     /// rows (`state-switcher-palette`, `-palette-disconnect`). Nothing reaches a
-    /// host: the registry holds each machine as staged. The registry is let
+    /// host: the registry holds each machine as staged. With Tailscale saying
+    /// devbox and win1 are offline (`tn-switcher`): `state-switcher-open-offline`,
+    /// `-palette-offline` and `-dot-offline`. The registry is let
     /// go after, so the frames that follow have no switcher.
     fn switcher_states(&mut self, orch: &View) {
         use crate::views::sidebar::SidebarHost;
@@ -6689,6 +6719,45 @@ impl Run {
                 .unwrap();
             self.save(handle, &format!("state-switcher-{name}"));
         }
+
+        // Tailscale says devbox and win1 are offline (`tn-switcher`): the open
+        // menu, the palette, and the window on devbox. The frames above and
+        // below are what everyone without Tailscale sees.
+        let tailscale = |this: &mut Self, offline: &[(&str, i64)]| {
+            let file = (!offline.is_empty())
+                .then(|| crate::machine_registry::staged_tailnet(offline, &["mac2"], chrono::Utc::now()));
+            this.cx.update(|cx| {
+                let registry = crate::machine_registry::registry(cx);
+                registry.update(cx, |r, cx| r.stage_tailnet(file, cx));
+            });
+        };
+        tailscale(self, &[("devbox", 2), ("win1", 72)]);
+        stage(self, Dot::Red);
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        handle
+            .update(&mut self.cx, |w, window, cx| {
+                w.offscreen_sync_tabs(cx);
+                w.sidebar_event(crate::views::sidebar::SidebarEvent::ToggleMachineMenu, window, cx);
+            })
+            .unwrap();
+        self.save(handle, "state-switcher-open-offline");
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        handle.update(&mut self.cx, |w, _, cx| w.offscreen_sync_tabs(cx)).unwrap();
+        self.settle(handle);
+        handle.update(&mut self.cx, |w, window, cx| w.offscreen_open_overlay(None, window, cx)).unwrap();
+        self.settle(handle);
+        self.cx.simulate_keystrokes(handle.into(), "s w i t c h");
+        self.save(handle, "state-switcher-palette-offline");
+        let handle = self.open();
+        handle
+            .update(&mut self.cx, |w, window, cx| {
+                w.switch_machine(MachineId::Host("devbox".into()), window, cx);
+            })
+            .unwrap();
+        self.save(handle, "state-switcher-dot-offline");
+        tailscale(self, &[]);
 
         // The palette's machine rows (`ms-command`): `switch` finds Switch
         // Machine… and Switch to each other machine, each with its dot (win1

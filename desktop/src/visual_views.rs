@@ -516,12 +516,30 @@ pub fn run(out: PathBuf) -> ! {
             native: Some(shelbi_app::launch::NativeCapability::current()),
         };
         let err = |e: MachineError| MachineStatus::Error(e);
+        let now = chrono::Utc::now();
+        let gone = shelbi_state::tailnet::Offline {
+            last_seen: Some(now - chrono::TimeDelta::hours(2)),
+            expired: false,
+        };
+        let online = shelbi_state::tailnet::Unreachable {
+            failure: shelbi_state::tailnet::Failure {
+                part: shelbi_state::tailnet::FailedPart::Ssh,
+                line: Some("Connection refused".into()),
+            },
+            online: true,
+            renamed_to: None,
+        };
         let states: Vec<(&str, MachineStatus, Option<RemoteError>, bool)> = vec![
             ("connecting", MachineStatus::Connecting, None, false),
             ("reconnecting", MachineStatus::Reconnecting, None, false),
             ("unreachable", err(MachineError::Unreachable { retrying: false }), Some(unreachable.clone()), false),
             ("unreachable-busy", err(MachineError::Unreachable { retrying: false }), Some(unreachable.clone()), true),
-            ("still-trying", err(MachineError::Unreachable { retrying: true }), Some(unreachable), false),
+            ("still-trying", err(MachineError::Unreachable { retrying: true }), Some(unreachable.clone()), false),
+            // `tn-switcher`: what Tailscale adds.
+            ("offline", err(MachineError::Offline(gone)), Some(unreachable.clone()), false),
+            ("offline-busy", err(MachineError::Offline(gone)), Some(unreachable.clone()), true),
+            ("online-refused", err(MachineError::Unreachable { retrying: false }), Some(unreachable.clone()), false),
+            ("online-still-trying", err(MachineError::Unreachable { retrying: true }), Some(unreachable), false),
             ("sign-in", err(MachineError::SignIn { asked: true }), Some(refused), false),
             ("needs-key", err(MachineError::SignIn { asked: false }), Some(no_key), false),
             ("host-key", err(MachineError::HostKey), Some(RemoteError::HostKey { host: host.into() }), false),
@@ -555,6 +573,8 @@ pub fn run(out: PathBuf) -> ! {
                 listing: Some(&listing),
                 line: (name == "not-connected").then_some(line),
                 gone: (name == "project-gone").then_some("api"),
+                tailnet: name.starts_with("online-").then(|| online.clone()),
+                now,
             });
             let (_, window) = open(&mut cx, |cx| {
                 cx.new(|_| Screen(Box::new(move |theme, _| render_machine_screen(&screen, theme, |_, _, _| {}))))
@@ -1139,7 +1159,7 @@ impl gpui::Render for SwitcherView {
                 .rows()
                 .iter()
                 .zip(dots)
-                .map(|(row, dot)| RowLook { row, dot, said: said(dot).into() })
+                .map(|(row, dot)| RowLook { row, dot, said: said(dot).into(), offline: None })
                 .collect(),
             highlight: None,
             phase: 1.0,

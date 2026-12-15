@@ -64,6 +64,10 @@ pub trait RelayLink: Send + Sync {
     /// Whether the channel is still up (the keepalive answered and the far
     /// end hasn't closed it).
     fn is_reachable(&self) -> bool;
+    /// How long ago the far side was last heard from, or `None` while the
+    /// channel is down. An open channel isn't proof by itself: the machine can
+    /// be gone for a while before the keepalive gives up on it.
+    fn silent_for(&self) -> Option<Duration>;
     /// A fresh `query` stream.
     fn open_query(&self) -> Result<QueryStream, ClientError>;
     /// A fresh stream to one of the relay's services.
@@ -81,6 +85,9 @@ impl RelayLink for RemoteLink {
     }
     fn is_reachable(&self) -> bool {
         RemoteLink::is_reachable(self)
+    }
+    fn silent_for(&self) -> Option<Duration> {
+        self.is_reachable().then(|| self.channel().silent_for())
     }
     fn list_sessions(&self) -> Result<Vec<RelaySession>, ClientError> {
         self.channel().list_sessions()
@@ -121,6 +128,9 @@ impl RelayLink for ChannelLink {
     }
     fn is_reachable(&self) -> bool {
         self.channel.is_reachable()
+    }
+    fn silent_for(&self) -> Option<Duration> {
+        self.is_reachable().then(|| self.channel.silent_for())
     }
     fn list_sessions(&self) -> Result<Vec<RelaySession>, ClientError> {
         self.channel.list_sessions()

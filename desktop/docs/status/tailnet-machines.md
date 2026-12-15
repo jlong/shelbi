@@ -10,6 +10,7 @@ section here: what landed, its decisions, and what was verified.
 | `tn-probe` | Find, run and read Tailscale's status | Landed |
 | `tn-setting` | The setting and the Shelbi tag, in both clients and the CLI | Landed |
 | `tn-client-words` | Offline in both clients' Machines views and Settings, and the feed's machine rows | Landed |
+| `tn-switcher` | The desktop app says a machine is offline, and reconnects when it's back | Landed |
 
 ## tn-relay-reason
 
@@ -378,3 +379,70 @@ nothing writes `tailnet.json`, so nothing a user sees changes yet.
   `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-client-words/`.
 - **Not checked live:** a real machine going offline, since nothing writes the file
   until `tn-daemon`. That is for `tn-qa`.
+
+## tn-switcher: offline machines in the desktop app
+
+Plan section 11, the app's half of section 3, and rows 4, 31 and 32. What a user
+of the app sees when a machine is offline.
+
+### What landed
+
+- **The state** (`shelbi_app::launch::machines`). `MachineError::Offline` is an
+  unreachable machine that Tailscale says is offline. `MachineLife::tailnet_says`
+  takes Tailscale's answer. An offline machine skips the 60 seconds of yellow. The
+  moment it's back, one that was connected is tried with a fresh grace and
+  back-off, and a first connect that failed is tried once.
+- **The registry** (`machine_registry.rs`). One loop for the app, every 3 seconds
+  while it holds a machine or a New tab lists some. It notes which machines just
+  answered, reads `tailnet.json`, and tells every held machine.
+  - With no daemon running it also refreshes the status
+    (`refresh_if_due`, or `refresh_after_wake`) and tries an offline machine every 5
+    minutes. With one, the daemon does both.
+  - The panes on an offline machine stop running `ssh` for their own reconnects
+    (`HostLink::set_offline`).
+- **Evidence.** A connect, a listing, a reconnect, and any failure that came from
+  the far Shelbi stamp `last_ssh_ok`. So does a live link, but only when the relay
+  was heard from in the last 3 seconds (`RelayLink::silent_for`).
+- **What shows.** "Offline" in the switcher's menu, on held and recent machines,
+  with "Last seen 2h ago on Tailscale" as its tooltip. The offline machine screen,
+  and "It's online on your tailnet, but SSH didn't connect: …" on the can't-reach
+  one. The New tab's rows, the palette's lines and the spoken labels.
+
+### Decisions
+
+- **`Offline` carries the whole `tailnet::Offline`,** not just `last_seen` as the plan
+  writes it, so an expired key has its own words.
+- **Only an unreachable machine becomes offline.** Every other failure (a refused
+  sign-in, no Shelbi, a stopped daemon) came from the machine itself.
+- **A machine that just dropped stays yellow until its last answer is a minute old,**
+  unless Tailscale saw it later than that. That is `machine_state`'s rule 1, and
+  every process follows it.
+- **After a wake an offline machine is tried at once but stays red.** Nothing says
+  yet that the try will work.
+- **Try Now on a tab that was never connected connects for that tab,** so the window
+  lands on its project.
+- **Offline rows on the New tab keep Connect.** What the user asks for always runs.
+
+### For later subtasks
+
+- With a daemon running, only the daemon tries an offline machine in case Tailscale
+  is wrong. Until `tn-daemon` lands, Try Now is the way there.
+- `tn-ping` adds its diagnosis to the can't-reach screen, under `tailnet_line`.
+- `MachineRegistry::show_machines` keeps the status current for a picker. Hold what it
+  returns while the picker is open.
+
+### Verified
+
+- New tests in `shelbi-app`'s launch models, and in the desktop's machine,
+  switcher, New tab and machine screen tests. They cover row 31 (the app's half,
+  `every_process_agrees_on_a_machine`), row 32 (`without_a_daemon_one_window_polls`)
+  and the plan's three named tests.
+- The switcher, palette and New tab scenes in Light and Dark. Of the 86 frames the
+  base also draws, without Tailscale, 84 are identical and the other two differ
+  only in a spinner. Captures:
+  `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-switcher/`.
+- Root clippy, and the tests of `shelbi-state`, `shelbi-client` and `shelbi-app`.
+  The desktop build, clippy and full suite, with `tn-setting`'s counts of
+  `tailscale` runs.
+- **Not checked live:** a real machine going offline and coming back. Every test
+  uses a stand-in host and status, so that is for `tn-qa`.

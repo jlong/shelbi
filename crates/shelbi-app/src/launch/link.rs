@@ -29,7 +29,7 @@
 
 use std::collections::HashMap;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -234,6 +234,8 @@ pub struct HostLink {
     /// Held while a channel is being opened; the last failure and when.
     opening: Mutex<Option<(Instant, RemoteError)>>,
     opens: AtomicU64,
+    /// The machine is known to be offline ([`set_offline`](Self::set_offline)).
+    offline: AtomicBool,
 }
 
 impl HostLink {
@@ -250,6 +252,7 @@ impl HostLink {
             current: Mutex::new(None),
             opening: Mutex::new(None),
             opens: AtomicU64::new(0),
+            offline: AtomicBool::new(false),
         }
     }
 
@@ -284,6 +287,19 @@ impl HostLink {
     /// Whether the current channel is up.
     pub fn is_up(&self) -> bool {
         self.live().is_some()
+    }
+
+    /// Say whether the machine is known to be offline. While it is, the panes
+    /// on it don't run `ssh` for their own reconnects
+    /// ([`is_offline`](Self::is_offline)): whoever owns the link decides when
+    /// to try, and [`connect`](Self::connect) always does.
+    pub fn set_offline(&self, offline: bool) {
+        self.offline.store(offline, Ordering::SeqCst);
+    }
+
+    /// Whether the machine is known to be offline, and no channel is up.
+    pub fn is_offline(&self) -> bool {
+        self.offline.load(Ordering::SeqCst) && !self.is_up()
     }
 
     /// How many channels this link has opened.
@@ -364,6 +380,9 @@ impl RelayLink for HostLink {
     fn is_reachable(&self) -> bool {
         self.is_up()
     }
+    fn silent_for(&self) -> Option<Duration> {
+        self.live()?.silent_for()
+    }
     fn open_query(&self) -> Result<QueryStream, ClientError> {
         self.channel()?.open_query()
     }
@@ -388,7 +407,6 @@ fn end(child: &mut Child) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     /// A channel that is up until [`Fake::cut`] and serves nothing.
     struct Fake {
@@ -401,6 +419,9 @@ mod tests {
         }
         fn is_reachable(&self) -> bool {
             self.up.load(Ordering::SeqCst)
+        }
+        fn silent_for(&self) -> Option<Duration> {
+            self.is_reachable().then_some(Duration::ZERO)
         }
         fn open_query(&self) -> Result<QueryStream, ClientError> {
             Err(ClientError::Relay("fake".into()))
@@ -628,5 +649,14 @@ mod tests {
             }
             other => panic!("expected unreachable, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_offline_link_still_opens_when_asked() {
+        let (link, _) = fake_link();
+        link.set_offline(true);
+        assert!(link.is_offline());
+        link.connect(&|| Ok(())).unwrap();
+        assert!(!link.is_offline(), "a channel that is up says more");
     }
 }

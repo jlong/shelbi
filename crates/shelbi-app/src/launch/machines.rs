@@ -49,8 +49,22 @@
 //! A wake from sleep ([`WakeWatch`]) probes every held link at once and gives
 //! a dropped one a fresh grace ([`MachineLife::woke`]), so a laptop opened on
 //! a new network is yellow, not red, while the link comes back.
+//!
+//! # Tailscale ([`MachineLife::tailnet_says`])
+//!
+//! When Tailscale says the machine is offline, an unreachable one is
+//! [`MachineError::Offline`] instead, at once: waiting out the grace would
+//! only put off what is known. It isn't retried every few seconds either
+//! ([`MachineLife::retry_delay`]): the moment Tailscale stops saying so it is
+//! tried again, a machine that was up with a fresh grace and back-off, and a
+//! first connect once. A link that is up stays green whatever Tailscale says,
+//! and any failure other than unreachable means the machine answered. Without
+//! Tailscale nothing here differs.
 
 use std::time::{Duration, Instant, SystemTime};
+
+use chrono::{DateTime, Utc};
+use shelbi_state::tailnet::Offline;
 
 use super::remote::RemoteError;
 use super::ssh::WindowDecision;
@@ -65,6 +79,10 @@ pub const RETRY_FIRST: Duration = Duration::from_secs(3);
 
 /// The longest a dropped link waits between retries.
 pub const RETRY_MAX: Duration = Duration::from_secs(30);
+
+/// How often an offline machine is tried anyway when no daemon runs to do it
+/// (the daemon tries one this often), in case Tailscale is wrong.
+pub const RETRY_OFFLINE: Duration = Duration::from_secs(300);
 
 /// How far the wall clock must run ahead of (or behind) the monotonic one
 /// between two watch ticks to count as a wake from sleep (or a clock change).
@@ -156,7 +174,36 @@ impl MachineStatus {
             MachineStatus::Connecting => "connecting",
             MachineStatus::Connected => "connected",
             MachineStatus::Reconnecting => "reconnecting",
+            MachineStatus::Error(MachineError::Offline(_)) => "offline",
             MachineStatus::Error(_) => "can't connect",
+        }
+    }
+
+    /// Since when Tailscale says it's offline, while that is what is wrong.
+    pub fn offline(&self) -> Option<Offline> {
+        match self {
+            MachineStatus::Error(MachineError::Offline(offline)) => Some(*offline),
+            _ => None,
+        }
+    }
+
+    /// [`spoken`](Self::spoken) with what is known about an offline machine:
+    /// "offline, last seen 2h ago". `offline` is what Tailscale says about one
+    /// that isn't held.
+    pub fn spoken_at(&self, offline: Option<Offline>, now: DateTime<Utc>) -> String {
+        match self.offline_or(offline) {
+            Some(offline) => offline.short(now).replace(" · ", ", "),
+            None => self.spoken().to_string(),
+        }
+    }
+
+    /// The offline machine a list shows: one that is red for it, or one that
+    /// isn't held and Tailscale says is `offline`. Any other status says more
+    /// than that.
+    pub fn offline_or(&self, offline: Option<Offline>) -> Option<Offline> {
+        match self {
+            MachineStatus::Recent => offline,
+            status => status.offline(),
         }
     }
 
@@ -181,6 +228,8 @@ pub enum MachineError {
     /// link has been down past the grace, and Shelbi is still trying (Try
     /// Now); otherwise the first connect failed (Try Again).
     Unreachable { retrying: bool },
+    /// The host can't be reached, and Tailscale says it's offline.
+    Offline(Offline),
     /// The host wouldn't let the user in. `asked`: ssh asked and the answer
     /// was refused or cancelled, so nothing asks again until Sign In.
     SignIn { asked: bool },
@@ -243,7 +292,7 @@ impl MachineError {
             | MachineError::NotNative { .. }
             | MachineError::Changed { .. }
             | MachineError::DaemonStopped => true,
-            MachineError::Unreachable { .. } | MachineError::Failed(_) => false,
+            MachineError::Unreachable { .. } | MachineError::Offline(_) | MachineError::Failed(_) => false,
         }
     }
 
@@ -281,6 +330,8 @@ pub struct MachineLife {
     cause: Option<RemoteError>,
     /// Failures since the link was last up (the retry back-off).
     failures: u32,
+    /// What Tailscale says, while that is that the machine is offline.
+    offline: Option<Offline>,
     /// The connect in flight, if any.
     in_flight: Option<Attempt>,
     /// Bumped by every release, so earlier attempts go stale.
@@ -299,6 +350,7 @@ impl MachineLife {
             pending: None,
             cause: None,
             failures: 0,
+            offline: None,
             in_flight: None,
             generation: 0,
             next_attempt: 0,
@@ -398,15 +450,68 @@ impl MachineLife {
 
     /// The watch saw the link down without an attempt of its own (the relay
     /// went silent): a connected machine turns [`MachineStatus::Reconnecting`]
-    /// and its grace starts. Anything else is unchanged. Returns whether the
-    /// status changed.
+    /// and its grace starts, or [`MachineError::Offline`] when Tailscale
+    /// already says so. Anything else is unchanged. Returns whether the status
+    /// changed.
     pub fn lost(&mut self, now: Instant) -> bool {
         if self.status != MachineStatus::Connected {
             return false;
         }
         self.down_since = Some(now);
         self.set(MachineStatus::Reconnecting, now);
+        self.show_offline(now);
         true
+    }
+
+    /// What Tailscale says about the machine now: since when it's offline, or
+    /// `None` when it doesn't say that (it's online, it answered since, or
+    /// there's no Tailscale). Returns whether to try the machine at once: it
+    /// was [`MachineError::Offline`] and no longer is.
+    ///
+    /// While a connect is in flight a machine that came back stays as it is,
+    /// so the next call gives it its try if that one fails.
+    pub fn tailnet_says(&mut self, offline: Option<Offline>, now: Instant) -> bool {
+        let was_offline = self.status.offline().is_some();
+        if offline.is_none() && was_offline && self.in_flight.is_some() {
+            return false;
+        }
+        self.offline = offline;
+        if offline.is_some() {
+            self.show_offline(now);
+            return false;
+        }
+        if !was_offline {
+            return false;
+        }
+        self.failures = 0;
+        self.pending = None;
+        if self.was_up {
+            self.down_since = Some(now);
+            self.set(MachineStatus::Reconnecting, now);
+        } else {
+            self.set(MachineStatus::Connecting, now);
+        }
+        true
+    }
+
+    /// Turn an unreachable machine [`MachineError::Offline`] if Tailscale says
+    /// it is.
+    fn show_offline(&mut self, now: Instant) {
+        let Some(offline) = self.offline else { return };
+        let unreachable = match &self.status {
+            MachineStatus::Reconnecting => {
+                matches!(self.pending, None | Some(MachineError::Unreachable { .. }))
+            }
+            MachineStatus::Error(MachineError::Unreachable { .. } | MachineError::Offline(_)) => true,
+            MachineStatus::Error(_)
+            | MachineStatus::Recent
+            | MachineStatus::Connecting
+            | MachineStatus::Connected => false,
+        };
+        if unreachable {
+            self.pending = None;
+            self.set(MachineStatus::Error(MachineError::Offline(offline)), now);
+        }
     }
 
     /// Re-read the grace at `now`: a machine reconnecting past
@@ -446,8 +551,12 @@ impl MachineLife {
     }
 
     /// How long to wait before the next retry: [`RETRY_FIRST`], doubling
-    /// with each failure since the link was up, at most [`RETRY_MAX`].
+    /// with each failure since the link was up, at most [`RETRY_MAX`]. A
+    /// machine that is offline waits [`RETRY_OFFLINE`].
     pub fn retry_delay(&self) -> Duration {
+        if self.status.offline().is_some() {
+            return RETRY_OFFLINE;
+        }
         let doublings = self.failures.saturating_sub(1).min(16);
         RETRY_FIRST.saturating_mul(1 << doublings).min(RETRY_MAX)
     }
@@ -463,6 +572,12 @@ impl MachineLife {
         }
         match &self.status {
             MachineStatus::Connected => true,
+            // Tailscale was asked before the sleep, so it's worth a try, but
+            // nothing says yet that it will work.
+            MachineStatus::Error(MachineError::Offline(_)) => {
+                self.failures = 0;
+                self.was_up
+            }
             MachineStatus::Reconnecting | MachineStatus::Error(_) if self.retries_on_its_own() => {
                 self.down_since = Some(now);
                 self.failures = 0;
@@ -502,6 +617,7 @@ impl MachineLife {
         self.cause = Some(cause);
         if !self.was_up {
             self.set(MachineStatus::Error(error), now);
+            self.show_offline(now);
             return;
         }
         self.down_since.get_or_insert(now);
@@ -515,6 +631,7 @@ impl MachineLife {
             self.pending = Some(error);
             self.set(MachineStatus::Reconnecting, now);
         }
+        self.show_offline(now);
     }
 
     fn grace_over(&self, now: Instant) -> bool {
@@ -601,9 +718,14 @@ impl Default for ManualClock {
 #[cfg(any(test, feature = "test-support"))]
 impl ManualClock {
     pub fn new() -> ManualClock {
+        ManualClock::at(SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000))
+    }
+
+    /// One whose wall clock starts at `start_wall`.
+    pub fn at(start_wall: SystemTime) -> ManualClock {
         ManualClock {
             start: Instant::now(),
-            start_wall: SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000),
+            start_wall,
             moved: std::sync::Mutex::new((Duration::ZERO, Duration::ZERO)),
         }
     }
@@ -1172,5 +1294,167 @@ mod tests {
         a.lost(clock.now());
         assert_eq!(a.status(), &MachineStatus::Reconnecting);
         assert_eq!(b.status(), &MachineStatus::Connected);
+    }
+
+    // ----- Tailscale -----
+
+    fn gone(hours: i64) -> Offline {
+        let seen = DateTime::<Utc>::from(ManualClock::new().wall()) - chrono::TimeDelta::hours(hours);
+        Offline { last_seen: Some(seen), expired: false }
+    }
+
+    fn red(offline: Offline) -> MachineStatus {
+        MachineStatus::Error(MachineError::Offline(offline))
+    }
+
+    #[test]
+    fn an_offline_machine_skips_the_grace() {
+        let clock = ManualClock::new();
+        // Tailscale says so before the link drops.
+        let mut life = up(&clock);
+        assert!(!life.tailnet_says(Some(gone(1)), clock.now()));
+        assert_eq!(life.status(), &MachineStatus::Connected, "a live link beats it");
+        assert!(life.lost(clock.now()));
+        assert_eq!(life.status(), &red(gone(1)));
+        assert_eq!(life.dot(), Dot::Red);
+
+        // And after, while it's still yellow.
+        let mut life = up(&clock);
+        life.lost(clock.now());
+        retry_fails(&mut life, &clock, &unreachable());
+        clock.advance(Duration::from_secs(20));
+        assert_eq!(life.status(), &MachineStatus::Reconnecting);
+        assert!(!life.tailnet_says(Some(gone(1)), clock.now()));
+        assert_eq!(life.status(), &red(gone(1)));
+        assert_eq!(life.turns_red_at(), None);
+        // A newer answer replaces it.
+        life.tailnet_says(Some(gone(2)), clock.now());
+        assert_eq!(life.status().offline(), Some(gone(2)));
+    }
+
+    #[test]
+    fn an_offline_machine_is_hardly_retried() {
+        let clock = ManualClock::new();
+        let mut life = up(&clock);
+        life.tailnet_says(Some(gone(1)), clock.now());
+        life.lost(clock.now());
+        assert!(life.retries_on_its_own());
+        assert_eq!(life.retry_delay(), RETRY_OFFLINE);
+        retry_fails(&mut life, &clock, &unreachable());
+        assert_eq!(life.status(), &red(gone(1)), "a retry that fails changes nothing");
+        assert_eq!(life.retry_delay(), RETRY_OFFLINE);
+        let a = life.begin_connect(clock.now()).unwrap();
+        life.connected(a, clock.now());
+        assert_eq!(life.status(), &MachineStatus::Connected, "one that works proves Tailscale wrong");
+    }
+
+    #[test]
+    fn a_machine_back_online_starts_over() {
+        let clock = ManualClock::new();
+        let mut life = up(&clock);
+        life.lost(clock.now());
+        for _ in 0..6 {
+            retry_fails(&mut life, &clock, &unreachable());
+        }
+        life.tailnet_says(Some(gone(1)), clock.now());
+        clock.advance(Duration::from_secs(3600));
+        assert!(life.tailnet_says(None, clock.now()), "try it now");
+        assert_eq!(life.status(), &MachineStatus::Reconnecting);
+        assert_eq!(life.turns_red_at(), Some(clock.now() + RECONNECT_GRACE), "a fresh grace");
+        assert_eq!(life.retry_delay(), RETRY_FIRST, "and back-off");
+        assert!(!life.tailnet_says(None, clock.now()), "once");
+    }
+
+    #[test]
+    fn a_first_connect_that_failed_offline_is_tried_once_more() {
+        let clock = ManualClock::new();
+        let mut life = MachineLife::new(clock.now());
+        life.tailnet_says(Some(gone(1)), clock.now());
+        assert_eq!(life.status(), &MachineStatus::Recent, "not held: nothing to show on it");
+        let a = life.begin_connect(clock.now()).unwrap();
+        assert_eq!(life.status(), &MachineStatus::Connecting, "asked for, so it's tried");
+        life.failed(a, &unreachable(), clock.now());
+        assert_eq!(life.status(), &red(gone(1)));
+        assert_eq!(life.cause(), Some(&unreachable()));
+        assert!(!life.retries_on_its_own());
+
+        assert!(life.tailnet_says(None, clock.now()));
+        assert_eq!(life.status(), &MachineStatus::Connecting);
+        retry_fails(&mut life, &clock, &unreachable());
+        assert_eq!(life.status(), &MachineStatus::Error(MachineError::Unreachable { retrying: false }));
+        assert!(!life.tailnet_says(None, clock.now()), "only once");
+    }
+
+    #[test]
+    fn a_machine_back_while_it_is_being_tried_still_gets_its_try() {
+        let clock = ManualClock::new();
+        let mut life = MachineLife::new(clock.now());
+        life.tailnet_says(Some(gone(1)), clock.now());
+        retry_fails(&mut life, &clock, &unreachable());
+        // Try Now went out just before it came back.
+        let a = life.begin_connect(clock.now()).unwrap();
+        assert!(!life.tailnet_says(None, clock.now()));
+        life.failed(a, &unreachable(), clock.now());
+        assert!(life.tailnet_says(None, clock.now()));
+    }
+
+    #[test]
+    fn only_an_unreachable_machine_reads_as_offline() {
+        // Any other failure means it answered.
+        for error in every_remote_error() {
+            let clock = ManualClock::new();
+            let mut first = MachineLife::new(clock.now());
+            let mut held = up(&clock);
+            for life in [&mut first, &mut held] {
+                life.tailnet_says(Some(gone(1)), clock.now());
+                retry_fails(life, &clock, &error);
+                let offline = life.status().offline().is_some();
+                assert_eq!(offline, matches!(error, RemoteError::Unreachable { .. }), "{error:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_wake_tries_an_offline_machine_without_hoping() {
+        let clock = ManualClock::new();
+        let mut life = up(&clock);
+        life.tailnet_says(Some(gone(1)), clock.now());
+        life.lost(clock.now());
+        assert!(life.woke(clock.now()));
+        assert_eq!(life.status(), &red(gone(1)));
+    }
+
+    #[test]
+    fn without_tailscale_nothing_differs() {
+        let clock = ManualClock::new();
+        let (mut with, mut without) = (up(&clock), up(&clock));
+        let mut first = MachineLife::new(clock.now());
+        assert!(!first.tailnet_says(None, clock.now()));
+        retry_fails(&mut first, &clock, &unreachable());
+        assert!(!first.tailnet_says(None, clock.now()), "no retry of its own");
+        assert_eq!(first.status(), &MachineStatus::Error(MachineError::Unreachable { retrying: false }));
+        with.lost(clock.now());
+        without.lost(clock.now());
+        for _ in 0..30 {
+            clock.advance(RETRY_FIRST);
+            assert!(!with.tailnet_says(None, clock.now()));
+            for life in [&mut with, &mut without] {
+                life.tick(clock.now());
+                retry_fails(life, &clock, &unreachable());
+            }
+            assert_eq!(with.status(), without.status());
+            assert_eq!(with.retry_delay(), without.retry_delay());
+        }
+    }
+
+    #[test]
+    fn an_offline_machine_is_spoken_with_its_time() {
+        let now = DateTime::<Utc>::from(ManualClock::new().wall());
+        let offline = Some(gone(2));
+        assert_eq!(red(gone(2)).spoken(), "offline");
+        assert_eq!(red(gone(2)).spoken_at(None, now), "offline, last seen 2h ago");
+        assert_eq!(MachineStatus::Recent.spoken_at(offline, now), "offline, last seen 2h ago");
+        assert_eq!(MachineStatus::Recent.spoken_at(None, now), "not connected");
+        assert_eq!(MachineStatus::Connected.spoken_at(offline, now), "connected");
     }
 }

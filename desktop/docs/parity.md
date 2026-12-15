@@ -104,7 +104,9 @@ paths on every `cargo test`.
   at the tab bar's left, View ▸ Switch Machine… (⇧⌘M, Ctrl+Shift+M on Linux)
   and the palette's Switch to and Disconnect rows. The TUI is one machine per
   terminal: a remote project opens there over `ssh -t` (`shelbi remote
-  connect`), so its registry model never offers Switch Machine….
+  connect`), so its registry model never offers Switch Machine…. With
+  Tailscale, a machine that is offline says so there, on its screen, in the
+  palette and on the New tab (`tn-switcher`).
 - **Previous place, ⌘`** (`cmd-backtick-machines`): desktop only. The app
   keeps a most-recently-used list of places, a place being a window on a
   machine. ⌘` goes back to the last one (another window comes forward, or the
