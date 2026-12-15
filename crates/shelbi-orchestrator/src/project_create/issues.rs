@@ -6,7 +6,6 @@
 //! path is unit-tested), and refuse to strand a non-empty local board
 //! ([`ensure_board_not_stranded`]). The prompts live in each front end.
 
-use std::process::Command;
 
 use anyhow::{bail, Result};
 use shelbi_core::{GithubConnection, IssueTrackerBackend, IssueTrackerConfig};
@@ -188,7 +187,7 @@ pub struct RealGhProbe;
 
 impl GhProbe for RealGhProbe {
     fn gh_version(&mut self) -> Option<String> {
-        let output = Command::new("gh").arg("--version").output().ok()?;
+        let output = shelbi_core::platform::command("gh").arg("--version").output().ok()?;
         if !output.status.success() {
             return None;
         }
@@ -196,7 +195,7 @@ impl GhProbe for RealGhProbe {
     }
 
     fn gh_api_repo(&mut self, repo: &str) -> GhCommandResult {
-        match Command::new("gh")
+        match shelbi_core::platform::command("gh")
             .args(["api", &format!("repos/{repo}")])
             .output()
         {

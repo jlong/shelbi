@@ -988,7 +988,7 @@ fn is_job_runner(pid: u32, id: &str) -> bool {
     if !pid_alive(pid) {
         return false;
     }
-    let Ok(out) = std::process::Command::new("ps")
+    let Ok(out) = shelbi_core::platform::command("ps")
         .args(["-o", "args=", "-p", &pid.to_string()])
         .output()
     else {

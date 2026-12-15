@@ -470,7 +470,7 @@ impl HubFetch for CurlHubFetch {
 
 /// `curl -fsSL <url>` on the hub, bytes or a [`HubFetchError`].
 fn curl_bytes(url: &str) -> Result<Vec<u8>, HubFetchError> {
-    let out = std::process::Command::new("curl")
+    let out = shelbi_core::platform::command("curl")
         .args(["-fsSL", "--connect-timeout", "10", url])
         .output()
         .map_err(|e| HubFetchError::Other(format!("spawning curl: {e}")))?;
@@ -489,7 +489,7 @@ fn curl_bytes(url: &str) -> Result<Vec<u8>, HubFetchError> {
 fn sha256_hex(bytes: &[u8]) -> Result<String, HubFetchError> {
     use std::io::Write;
     for (prog, args) in [("sha256sum", &["-"][..]), ("shasum", &["-a", "256", "-"][..])] {
-        let mut child = match std::process::Command::new(prog)
+        let mut child = match shelbi_core::platform::command(prog)
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())

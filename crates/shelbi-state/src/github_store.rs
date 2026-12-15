@@ -3118,7 +3118,7 @@ fn run_gh_raw(token: &SecretToken, args: &[&str], deadline: Duration) -> Result<
 
     let cmd_str = || format!("gh {}", args.join(" "));
 
-    let mut cmd = std::process::Command::new("gh");
+    let mut cmd = shelbi_core::platform::command("gh");
     cmd.args(args)
         .env("GH_TOKEN", token.expose())
         .stdin(Stdio::null())

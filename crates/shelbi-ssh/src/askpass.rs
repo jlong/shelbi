@@ -205,7 +205,7 @@ fn platform_dialog_possible() -> bool {
 /// otherwise, and a dialog there would never be seen).
 #[cfg(target_os = "macos")]
 fn gui_session() -> bool {
-    match Command::new("launchctl")
+    match shelbi_core::platform::command("launchctl")
         .arg("managername")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -314,7 +314,7 @@ pub fn run_helper(prompt: &str) -> i32 {
     let icon = dialog_icon()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let mut cmd = Command::new(OSASCRIPT);
+    let mut cmd = shelbi_core::platform::command(OSASCRIPT);
     for line in DIALOG_SCRIPT.lines() {
         cmd.arg("-e").arg(line);
     }

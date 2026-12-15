@@ -309,7 +309,7 @@ pub fn font() -> Option<String> {
 /// Omarchy's monospace font as `omarchy-font-current` reads it: fontconfig's
 /// `monospace` match, the first of its family names.
 fn read_font() -> Option<String> {
-    let out = std::process::Command::new("fc-match")
+    let out = shelbi_core::platform::command("fc-match")
         .args(["monospace", "-f", "%{family}"])
         .output()
         .ok()?;

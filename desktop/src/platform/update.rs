@@ -25,7 +25,7 @@
 //! one GET a day.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -219,7 +219,7 @@ fn now_secs() -> u64 {
 }
 
 fn fetch_with_curl(url: &str) -> Result<String, String> {
-    let out = Command::new(super::os::curl())
+    let out = shelbi_core::platform::command(super::os::curl())
         .args(["--fail", "--silent", "--show-error", "--location"])
         .args(["--max-time", FETCH_TIMEOUT_SECS])
         .args(["--header", "Accept: application/vnd.github+json"])

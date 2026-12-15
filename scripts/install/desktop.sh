@@ -440,6 +440,9 @@ install_windows() {
   echo "==> building desktop app"
   (cd "$desktop" && cargo build --release --locked) ||
     fail "the desktop build failed (see desktop/README.md)"
+  # A console program would open a console window beside the app's own.
+  "$desktop/scripts/check-windows-subsystem.sh" "$desktop/target/release/shelbi-desktop.exe" ||
+    fail "the built app is not a GUI program"
 
   echo "==> installing shelbi-desktop.exe to $(cygpath -w "$exe")"
   mkdir -p "$dir"

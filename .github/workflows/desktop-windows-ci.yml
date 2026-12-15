@@ -65,6 +65,16 @@ jobs:
       - name: Build
         run: cargo build --locked
 
+      # A GUI program opens no console window, and still prints when piped
+      # (bash, not pwsh, waits for one).
+      - name: Check the built app
+        shell: bash
+        run: |
+          scripts/check-windows-subsystem.sh target/debug/shelbi-desktop.exe
+          printed="$(target/debug/shelbi-desktop.exe --version)"
+          echo "$printed"
+          grep -Eq '^shelbi-desktop [0-9]+\.[0-9]+\.[0-9]+' <<<"$printed"
+
       - name: Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
 

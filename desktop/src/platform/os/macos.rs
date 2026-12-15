@@ -106,6 +106,14 @@ pub fn set_identity(_cx: &mut gpui::App) {}
 /// shell: nothing to fill in.
 pub fn adopt_login_shell() {}
 
+/// The log goes to stderr (Console, or the terminal): `false`.
+pub fn log_to_file() -> bool {
+    false
+}
+
+/// The terminal's streams are the process's own here: nothing to do.
+pub fn use_terminal() {}
+
 /// Wait for an opener that finishes at once (`open`) and turn
 /// its exit into a message the caller can show.
 fn run_opener(mut cmd: std::process::Command, what: &str) -> Result<(), String> {

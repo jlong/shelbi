@@ -39,7 +39,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Mutex;
 
 use sha2::{Digest, Sha256};
@@ -337,7 +337,7 @@ pub fn sha256_file(path: &Path) -> io::Result<String> {
 /// without `-P`).
 fn unpack(archive: &Path, dest: &Path) -> Result<(), InstallError> {
     create_dir(dest)?;
-    let out = Command::new("/usr/bin/tar")
+    let out = shelbi_core::platform::command("/usr/bin/tar")
         .arg("-xzf")
         .arg(archive)
         .arg("-C")
@@ -585,7 +585,7 @@ pub struct SystemIo {
 
 impl Io for SystemIo {
     fn fetch(&self, url: &str, dest: &Path) -> Result<(), FetchError> {
-        let mut cmd = Command::new("/usr/bin/curl");
+        let mut cmd = shelbi_core::platform::command("/usr/bin/curl");
         cmd.args(["--fail", "--silent", "--show-error", "--location"])
             .args(["--connect-timeout", "20", "--max-time", "600", "--retry", "2"])
             .args(["--write-out", "%{http_code}"]);

@@ -22,7 +22,6 @@
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{anyhow, bail, Context, Result};
 
@@ -194,7 +193,7 @@ fn is_git_repo(path: &Path) -> bool {
     if path.join(".git").exists() {
         return true;
     }
-    Command::new("git")
+    shelbi_core::platform::command("git")
         .arg("-C")
         .arg(path)
         .args(["rev-parse", "--git-dir"])
@@ -397,7 +396,7 @@ fn finish_linear(project: &str, conn: &shelbi_core::LinearConnection, out: &mut 
 
 /// `git` runs on this machine.
 fn git_available() -> bool {
-    Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success())
+    shelbi_core::platform::command("git").arg("--version").output().is_ok_and(|o| o.status.success())
 }
 
 /// Verify every state destination the scaffold writes is a usable, writable
@@ -1002,7 +1001,7 @@ fn git_init(root: &Path, branch: &str, out: &mut dyn ScaffoldReporter) -> Result
     if validate_root(root) != RootValidation::NotGitRepo {
         return Ok(());
     }
-    let output = Command::new("git")
+    let output = shelbi_core::platform::command("git")
         .args(["init", "-b", branch])
         .current_dir(root)
         .output()

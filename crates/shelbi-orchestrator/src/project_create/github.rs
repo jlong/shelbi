@@ -10,7 +10,7 @@
 //! failure classification are unit-tested without `gh`.
 
 use std::io::Read;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use shelbi_app::github_setup::{GithubAccount, GithubAnswer, GithubFailure, GithubRequest};
@@ -35,7 +35,7 @@ pub struct RealGh;
 
 impl GhRun for RealGh {
     fn gh(&mut self, args: &[&str]) -> Option<GhCommandResult> {
-        let mut child = Command::new("gh")
+        let mut child = shelbi_core::platform::command("gh")
             .args(args)
             .env("GH_PROMPT_DISABLED", "1")
             .env("NO_COLOR", "1")

@@ -185,7 +185,7 @@ fn spawn_watched(argv: &[String], cwd: &Path) -> Result<()> {
     let (program, args) = argv.split_first().ok_or_else(|| Error::Other("nothing to launch".into()))?;
     // Windows' `PATH` has no `sh`; the POSIX shell is Git's.
     let program: &str = if cfg!(windows) && program == "sh" { crate::local_posix_sh() } else { program };
-    let mut child = std::process::Command::new(program)
+    let mut child = shelbi_core::platform::command(program)
         .args(args)
         .current_dir(cwd)
         .env_clear()

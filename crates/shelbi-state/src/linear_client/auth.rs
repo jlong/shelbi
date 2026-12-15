@@ -14,7 +14,7 @@
 //! The key is a [`SecretToken`]: `Debug` / `Display` are redacted.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use shelbi_core::{Error, Result};
 
@@ -130,7 +130,7 @@ fn keychain_read() -> Option<String> {
     if !cfg!(target_os = "macos") {
         return None;
     }
-    let out = Command::new("security")
+    let out = shelbi_core::platform::command("security")
         .args([
             "find-generic-password",
             "-s",
@@ -177,7 +177,7 @@ fn keychain_label() -> String {
 /// `-U` updates an existing item instead of failing on a duplicate.
 fn keychain_write_with(security: impl AsRef<std::ffi::OsStr>, key: &str) -> Result<()> {
     use std::io::Write;
-    let mut child = Command::new(security)
+    let mut child = shelbi_core::platform::command(security)
         .arg("-i")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

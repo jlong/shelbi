@@ -32,7 +32,6 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Base interval between daemon-liveness checks. A crashed daemon is back within
@@ -153,7 +152,7 @@ fn is_executable_file(path: &Path) -> bool {
 /// environment, and is `setsid`-detached so a later process-group kill of the
 /// session can't reach it mid-flight.
 fn start_daemon(exe: &Path) {
-    let mut cmd = Command::new(exe);
+    let mut cmd = shelbi_core::platform::command(exe);
     cmd.arg("__ensure-daemon");
     // Null stdio; exactly this environment.
     let how = shelbi_core::platform::Detached::new().env(daemon_spawn_env());

@@ -25,6 +25,10 @@
 //! * **Detaching** a spawn means a new process group with no console window
 //!   (`CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW`), the nearest analogue of
 //!   `setsid`: the child outlives its launcher and gets no console Ctrl+C.
+//! * **Console windows.** The desktop app has no console, so Windows opens one,
+//!   on screen, for every console program it starts. Everything it starts in
+//!   the background therefore comes from [`command`] (or a helper built on it),
+//!   which asks for no window in that case.
 //! * **Locks** are `LockFileEx` byte-range locks over the whole file, which
 //!   behave like `flock` for Shelbi's use (one lock per open file, released on
 //!   close or process exit).
@@ -73,9 +77,30 @@ pub fn canonicalize(path: impl AsRef<std::path::Path>) -> io::Result<std::path::
     dunce::canonicalize(path)
 }
 
+/// A [`Command`] for a background child: one that isn't meant to show a window.
+///
+/// Unix: `Command::new`. On Windows a console program (`git`, `sh`,
+/// `shelbi`) started by a process with no console, such as the desktop app,
+/// gets a new console *window*, which flashes over the user's screen. Started
+/// through this it gets a console with no window (`CREATE_NO_WINDOW`), which
+/// its own children share. From a process that has a console (the CLI, the TUI,
+/// the daemon, a session) nothing changes: the child shares that console, so it
+/// still hears Ctrl+C and can still prompt. A program with windows of its own
+/// shows them either way.
+///
+/// Every crate the desktop app links starts its children this way
+/// (`desktop/src/source_gate.rs` fails on one that doesn't).
+pub fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    #[cfg_attr(unix, allow(unused_mut))]
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    imp::no_console_window(&mut cmd);
+    cmd
+}
+
 /// A [`Command`] that runs `line` through [`posix_shell`] (`sh -c line`).
 pub fn sh_command(line: &str) -> Command {
-    let mut cmd = Command::new(posix_shell());
+    let mut cmd = command(posix_shell());
     cmd.arg("-c").arg(line);
     cmd
 }
@@ -217,6 +242,7 @@ pub fn session_parent_value() -> Option<String> {
 
 /// Put a child in a new process group it leads (Unix `process_group(0)`,
 /// Windows `CREATE_NEW_PROCESS_GROUP`) so [`signal_group`] reaches its helpers.
+/// On Windows it keeps what [`command`] does about console windows.
 pub fn new_process_group(cmd: &mut Command) {
     imp::new_process_group(cmd)
 }
@@ -761,7 +787,26 @@ mod imp {
     }
 
     pub fn new_process_group(cmd: &mut Command) {
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        // `creation_flags` replaces rather than ORs.
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | no_window_flag());
+    }
+
+    /// See [`super::command`].
+    pub fn no_console_window(cmd: &mut Command) {
+        cmd.creation_flags(no_window_flag());
+    }
+
+    /// `CREATE_NO_WINDOW` when this process has no console for a child to
+    /// share, else nothing. Asked each time: a process can gain or lose one.
+    fn no_window_flag() -> u32 {
+        // SAFETY: no arguments. It returns 0 without a console; any console
+        // has a code page, one with no window included (for which
+        // `GetConsoleWindow` would say null).
+        if unsafe { windows_sys::Win32::System::Console::GetConsoleCP() } == 0 {
+            CREATE_NO_WINDOW
+        } else {
+            0
+        }
     }
 
     pub fn spawn_detached(cmd: &mut Command, how: &super::Detached) -> io::Result<DetachedChild> {
@@ -1299,6 +1344,55 @@ mod tests {
         let err = signal_group(std::process::id(), signal::SIGKILL).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(signal_group(std::process::id(), 0).is_ok(), "0 is a probe, not a kill");
+    }
+
+    /// What [`a_child_of_a_process_without_a_console_gets_no_window`] runs, as
+    /// `SHELBI_TEST_CONSOLE_HELPER` says: `report` prints whether it has a
+    /// console and a console window; the others start a `report` of their own.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "a helper, run by another test"]
+    fn console_helper() {
+        use windows_sys::Win32::System::Console::{GetConsoleCP, GetConsoleWindow};
+        let Ok(mode) = std::env::var("SHELBI_TEST_CONSOLE_HELPER") else {
+            return;
+        };
+        if mode == "report" {
+            // SAFETY: neither takes an argument.
+            let (console, window) = unsafe { (GetConsoleCP() != 0, !GetConsoleWindow().is_null()) };
+            println!("console={console} window={window}");
+            return;
+        }
+        // SAFETY: no arguments.
+        assert_eq!(unsafe { GetConsoleCP() }, 0, "the helper was started without a console");
+        let mut cmd = command(std::env::current_exe().unwrap());
+        if mode == "group" {
+            new_process_group(&mut cmd);
+        }
+        let out = console_helper_args(&mut cmd, "report").output().unwrap();
+        print!("{}", String::from_utf8_lossy(&out.stdout));
+    }
+
+    #[cfg(windows)]
+    fn console_helper_args<'a>(cmd: &'a mut Command, mode: &str) -> &'a mut Command {
+        cmd.args(["--exact", "platform::tests::console_helper", "--ignored", "--nocapture"])
+            .env("SHELBI_TEST_CONSOLE_HELPER", mode)
+    }
+
+    /// The desktop app's case: no console of its own, so a console child would
+    /// open one on screen.
+    #[cfg(windows)]
+    #[test]
+    fn a_child_of_a_process_without_a_console_gets_no_window() {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
+        for mode in ["plain", "group"] {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.creation_flags(DETACHED_PROCESS);
+            let out = console_helper_args(&mut cmd, mode).output().unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(text.contains("console=true window=false"), "{mode}: {text}");
+        }
     }
 
     /// Wait up to ten seconds for `done`.

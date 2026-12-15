@@ -231,7 +231,7 @@ fn detached_command(exe: &std::path::Path, session_args: &[String]) -> Result<Co
     #[cfg(target_os = "linux")]
     if systemd_scope_opted_in() && systemd_user_manager_available() {
         if let Some(systemd_run) = find_on_path("systemd-run") {
-            let mut cmd = Command::new(systemd_run);
+            let mut cmd = shelbi_core::platform::command(systemd_run);
             cmd.arg("--user")
                 .arg("--scope")
                 .arg("--quiet")
@@ -245,7 +245,7 @@ fn detached_command(exe: &std::path::Path, session_args: &[String]) -> Result<Co
         }
     }
 
-    let mut cmd = Command::new(exe);
+    let mut cmd = shelbi_core::platform::command(exe);
     cmd.args(session_args);
     redirect_stdio_to_null(&mut cmd)?;
     setsid_before_exec(&mut cmd);
@@ -369,7 +369,7 @@ fn systemd_user_manager_available() -> bool {
 fn probe_user_manager_state(timeout: std::time::Duration) -> Option<String> {
     use std::io::Read;
 
-    let mut child = Command::new("systemctl")
+    let mut child = shelbi_core::platform::command("systemctl")
         .args(["--user", "is-system-running"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -136,10 +136,10 @@ fn moved_from_legacy(dir: &Path, legacy: &str, current: &str) -> PathBuf {
 /// cwd, so there git runs from `old`'s parent against the repository's common
 /// git dir instead.
 fn worktree_move_command(old: &Path) -> std::process::Command {
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = shelbi_core::platform::command("git");
     #[cfg(windows)]
     {
-        let common = std::process::Command::new("git")
+        let common = shelbi_core::platform::command("git")
             .arg("-C")
             .arg(old)
             .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])

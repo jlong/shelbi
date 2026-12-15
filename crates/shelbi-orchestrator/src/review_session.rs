@@ -460,7 +460,7 @@ pub fn diff_ready(project_name: &str, task_id: &str) -> Result<()> {
 
 /// The commit `rev` names in `worktree`, if it names one.
 fn rev_parse(worktree: &Path, rev: &str) -> Option<String> {
-    let out = std::process::Command::new("git")
+    let out = shelbi_core::platform::command("git")
         .arg("-C")
         .arg(worktree)
         .args(["rev-parse", "--verify", "--quiet", &format!("{rev}^{{commit}}")])

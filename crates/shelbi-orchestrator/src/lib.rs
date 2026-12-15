@@ -496,7 +496,7 @@ fn last_screen_line<B: session_backend::SessionBackend>(
 /// palette's workspace entries — both call here so they can't drift.
 pub fn focus_workspace(project_name: &str, workspace_name: &str) -> Result<()> {
     let shelbi_bin = current_exe_string()?;
-    let out = std::process::Command::new(&shelbi_bin)
+    let out = shelbi_core::platform::command(&shelbi_bin)
         .args(["--project", project_name, "open", workspace_name])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())

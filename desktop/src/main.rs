@@ -12,6 +12,12 @@
 // (`docs/gpui.md`). Those hooks would read as dead code there; every other
 // build (the default, `test`, macOS with the feature) still checks it.
 #![cfg_attr(all(feature = "visual-check", not(target_os = "macos")), allow(dead_code))]
+// A GUI program on Windows, so starting it opens no console window. That
+// holds in debug builds too, so CI checks the same program users get; only
+// the test harness stays a console program, to print its results. What a GUI
+// program has to do for its output is in `platform::os` (`use_terminal`,
+// `log_to_file`), and for its children in `shelbi_core::platform::command`.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod app;
 mod app_icon;
@@ -88,6 +94,8 @@ enum Mode {
     /// `--spike <session>`: one terminal element on one session, bypassing
     /// the project shell.
     Spike(String),
+    /// `--version`: print `shelbi-desktop <version>` and exit.
+    Version,
     /// `--print-version`: print the app's version and the CLI check, then
     /// exit (no window, no daemon). See `platform::print_version`.
     PrintVersion,
@@ -149,6 +157,7 @@ fn parse_args() -> Mode {
             Some(session) => Mode::Spike(session),
             None => usage("--spike needs a session (see `shelbi session ls`)"),
         },
+        Some("--version" | "-V") => Mode::Version,
         Some("--print-version") => Mode::PrintVersion,
         #[cfg(all(feature = "visual-check", target_os = "macos"))]
         Some("--visual-check") => Mode::VisualCheck(args.next()),
@@ -203,6 +212,7 @@ fn parse_args() -> Mode {
 /// `--bench-push` run everywhere).
 #[cfg(all(feature = "visual-check", not(target_os = "macos")))]
 fn macos_only(flag: &str) -> ! {
+    platform::os::use_terminal();
     eprintln!(
         "shelbi-desktop: {flag} renders offscreen through gpui's VisualTestAppContext, which gpui-pre 0.3.9 \
          provides only on macOS; run it on a Mac. On this platform the visual-check feature offers \
@@ -218,13 +228,15 @@ fn is_cli_command(arg: &str) -> bool {
 }
 
 fn not_the_cli(arg: &str) -> ! {
+    platform::os::use_terminal();
     eprintln!("shelbi-desktop: `{arg}` is a `shelbi` CLI command, not the app's; run `shelbi {arg}`");
     std::process::exit(2);
 }
 
 fn usage(problem: &str) -> ! {
+    platform::os::use_terminal();
     eprintln!(
-        "shelbi-desktop: {problem}\nusage: shelbi-desktop [<project>] | --spike <session> | --print-version"
+        "shelbi-desktop: {problem}\nusage: shelbi-desktop [<project>] | --spike <session> | --version | --print-version"
     );
     std::process::exit(2);
 }
@@ -255,11 +267,24 @@ fn main() {
     // `SHELL`: name the user's from the password database before any thread
     // reads the environment (Linux; nothing on macOS).
     platform::os::adopt_login_shell();
-    init_logging();
+    let mode = parse_args();
+    // The app logs to a file where it has no terminal to log to (Windows);
+    // every other mode is run from one and prints there.
+    let log_file = match mode {
+        Mode::App => platform::os::log_to_file(),
+        _ => {
+            platform::os::use_terminal();
+            false
+        }
+    };
+    if let Mode::Version = mode {
+        println!("shelbi-desktop {}", platform::version::APP_VERSION);
+        return;
+    }
+    init_logging(log_file);
     // Tools located outside the login PATH (`config.yaml` `tools:`) join the
     // PATH of the login environment the app's children run under.
     shelbi_state::tool_paths::install_path_extension();
-    let mode = parse_args();
     if let Mode::PrintVersion = mode {
         std::process::exit(platform::print_version::run());
     }
@@ -490,14 +515,14 @@ fn launch_route() -> LaunchRoute {
 }
 
 /// Log to stderr, `warn` and up by default (`RUST_LOG` overrides), so a
-/// not-implemented command's warning is visible when run from a terminal.
-fn init_logging() {
+/// not-implemented command's warning is visible when run from a terminal. No
+/// colors when stderr is a log file (`platform::os::log_to_file`).
+fn init_logging(log_file: bool) {
     use tracing_subscriber::{fmt, EnvFilter};
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn"));
-    fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .init();
+    let log = fmt().with_env_filter(filter).with_writer(std::io::stderr);
+    let log = if log_file { log.with_ansi(false) } else { log };
+    log.init();
     // GitHub retry notices are log lines here, not raw stderr prints: a
     // bundled app has no terminal, and this way they follow the log's filter.
     shelbi_state::set_retry_notice_sink(std::sync::Arc::new(|n: &shelbi_state::RetryNotice| {

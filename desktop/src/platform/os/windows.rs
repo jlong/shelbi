@@ -8,6 +8,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use shelbi_core::platform::command;
+
 /// The well-known install directories, in search order: `cargo install`
 /// (`%USERPROFILE%\.cargo\bin`, how the CLI is installed on Windows today),
 /// then `~\bin` (where `scripts/install.sh` puts it on the other OSes).
@@ -59,16 +61,16 @@ pub fn downloads_dir() -> PathBuf {
 /// Open a URL, file or folder with its default app (a folder in Explorer),
 /// through the shell's associations.
 pub fn open(target: &str) -> Result<(), String> {
-    shell_execute(target).map_err(|code| format!("Windows couldn't open {target} (error {code})"))
+    shell_execute(target, None).map_err(|code| format!("Windows couldn't open {target} (error {code})"))
 }
 
 /// Open `path` in the default app for its type, or in Notepad when its type
 /// (YAML, usually) has none.
 pub fn open_text(path: &Path) -> Result<(), String> {
-    match shell_execute(&path.to_string_lossy()) {
+    match shell_execute(&path.to_string_lossy(), None) {
         Ok(()) => Ok(()),
         Err(code) if code == NO_ASSOCIATION => {
-            let mut cmd = Command::new("notepad.exe");
+            let mut cmd = command("notepad.exe");
             cmd.arg(path);
             spawn_detached(cmd)
         }
@@ -86,7 +88,9 @@ pub fn open_with_app(app: &Path, file: &Path) -> Result<(), String> {
             app.display()
         ));
     }
-    let mut cmd = Command::new(app);
+    // An editor's launcher is often a script (`code.cmd`), which runs in a
+    // console of its own.
+    let mut cmd = command(app);
     cmd.arg(file);
     spawn_detached(cmd)
 }
@@ -96,24 +100,42 @@ pub fn open_with_app(app: &Path, file: &Path) -> Result<(), String> {
 /// line with (Git for Windows' `sh.exe`). The window is the user's default
 /// terminal (Windows Terminal or the console host), and it closes when the
 /// command exits.
+///
+/// Started through the shell rather than as a child: a child would get the
+/// app's own streams, which are its log file, where this gets its console's.
 pub fn run_in_terminal(command: &str) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-    let mut cmd = shelbi_core::platform::sh_command(command);
-    cmd.creation_flags(CREATE_NEW_CONSOLE);
-    let program = cmd.get_program().to_string_lossy().into_owned();
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("launching a terminal for `{command}` with {program}: {e}"))?;
-    reap(child.id(), move || child.wait());
-    Ok(())
+    let sh = shelbi_core::platform::posix_shell();
+    shell_execute(&sh.to_string_lossy(), Some(&format!("-c {}", quoted(command)))).map_err(|code| {
+        format!("launching a terminal for `{command}` with {}: error {code}", sh.display())
+    })
+}
+
+/// `arg` as one quoted word of a Windows command line, as the C runtime
+/// splits it: a quote is escaped, and so is each backslash before one.
+fn quoted(arg: &str) -> String {
+    let mut out = String::from("\"");
+    let mut backslashes = 0;
+    for c in arg.chars() {
+        match c {
+            '\\' => backslashes += 1,
+            '"' => {
+                out.push_str(&"\\".repeat(backslashes + 1));
+                backslashes = 0;
+            }
+            _ => backslashes = 0,
+        }
+        out.push(c);
+    }
+    out.push_str(&"\\".repeat(backslashes));
+    out.push('"');
+    out
 }
 
 /// The command that starts a fresh instance of the app: the executable
 /// itself (Windows can't replace a running `.exe`, so a rebuilt one is
 /// already at `exe` by the time the old one asks to relaunch).
 pub fn relaunch_command(exe: &Path) -> Command {
-    Command::new(exe)
+    command(exe)
 }
 
 /// Name the app's process to the shell (its AppUserModelID), which groups
@@ -125,6 +147,96 @@ pub fn set_identity(cx: &mut gpui::App) {
 /// Windows has no login shell to name: the environment comes from the
 /// registry at logon, so the launcher's is already the user's.
 pub fn adopt_login_shell() {}
+
+/// How large the log grows before a launch starts a new one.
+const LOG_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// Where the app logs: `<SHELBI_HOME>/logs/desktop.log`.
+pub fn log_path() -> Option<PathBuf> {
+    shelbi_state::shelbi_home().ok().map(|home| home.join("logs").join("desktop.log"))
+}
+
+/// Open the log to append to, the previous one kept as `desktop.log.old` once
+/// it is larger than `limit`.
+fn open_log(path: &Path, limit: u64) -> std::io::Result<std::fs::File> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    if std::fs::metadata(path).is_ok_and(|m| m.len() > limit) {
+        // Another instance may hold it open: then it just grows on.
+        let _ = std::fs::rename(path, path.with_extension("log.old"));
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(path)
+}
+
+/// Send the process's stdout and stderr to the log file, whether it did.
+///
+/// The app is a GUI program: started from the Start menu it has no streams at
+/// all, and from Git Bash it has the terminal's pipes, which break when that
+/// terminal closes (and `eprintln!` panics on a broken pipe). Replacing the
+/// process's own handles catches everything: the log, a panic's message, and
+/// what the shared crates or a child print. A stream redirected to a file
+/// (`2> log.txt`) is left alone.
+pub fn log_to_file() -> bool {
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_DISK;
+    use windows_sys::Win32::System::Console::{SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+
+    if stream_type(STD_ERROR_HANDLE) == FILE_TYPE_DISK {
+        return true;
+    }
+    let Some(log) = log_path().and_then(|p| open_log(&p, LOG_LIMIT).ok()) else {
+        return false;
+    };
+    // Never closed: the streams use it until the process exits.
+    let handle = log.into_raw_handle();
+    // SAFETY: `handle` is a live file handle this process owns.
+    unsafe {
+        SetStdHandle(STD_ERROR_HANDLE, handle);
+        if stream_type(STD_OUTPUT_HANDLE) != FILE_TYPE_DISK {
+            SetStdHandle(STD_OUTPUT_HANDLE, handle);
+        }
+    }
+    true
+}
+
+/// Print to the terminal the process was started from, for a mode that prints
+/// (`--version`) or a usage error. A GUI program isn't given its parent's
+/// console, so attach to it and open the streams that lead nowhere. One that
+/// is redirected or piped already works and stays as it is. With no parent
+/// console there is nowhere to print, and nothing changes.
+pub fn use_terminal() {
+    use std::os::windows::io::IntoRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::FILE_TYPE_UNKNOWN;
+    use windows_sys::Win32::System::Console::{
+        AttachConsole, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    // SAFETY: no pointers; it fails when there is no console to attach to.
+    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } == 0 {
+        return;
+    }
+    for stream in [STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        if stream_type(stream) != FILE_TYPE_UNKNOWN {
+            continue;
+        }
+        // Read access too: without it the console's mode can't be asked,
+        // which is how std tells a console from a file.
+        if let Ok(console) = std::fs::OpenOptions::new().read(true).write(true).open("CONOUT$") {
+            // SAFETY: a live handle this process owns, never closed.
+            unsafe { SetStdHandle(stream, console.into_raw_handle()) };
+        }
+    }
+}
+
+/// What one of the process's standard streams is (`FILE_TYPE_*`); unknown when
+/// it has none.
+fn stream_type(stream: windows_sys::Win32::System::Console::STD_HANDLE) -> u32 {
+    // SAFETY: a null or stale handle only makes the type unknown.
+    unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetFileType(windows_sys::Win32::System::Console::GetStdHandle(stream))
+    }
+}
 
 /// Whether the cursor is over `window` now, its frame included, with no
 /// other window between.
@@ -149,21 +261,22 @@ pub fn pointer_over(window: &gpui::Window) -> bool {
 /// `SE_ERR_NOASSOC`: no app is associated with the file's type.
 const NO_ASSOCIATION: isize = 31;
 
-/// `ShellExecuteW(open)` on `target`; the shell's error code when it fails
+/// `ShellExecuteW(open)` on `target`, with a program's command line `params`;
+/// the shell's error code when it fails
 /// (the call returns a value above 32 on success).
-fn shell_execute(target: &str) -> Result<(), isize> {
+fn shell_execute(target: &str, params: Option<&str>) -> Result<(), isize> {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
-    let (verb, file) = (wide("open"), wide(target));
-    // SAFETY: both strings are NUL-terminated and outlive the call; the
-    // other pointers may be null.
+    let (verb, file, params) = (wide("open"), wide(target), params.map(wide));
+    // SAFETY: the strings are NUL-terminated and outlive the call; the other
+    // pointers may be null.
     let code = unsafe {
         ShellExecuteW(
             std::ptr::null_mut(),
             verb.as_ptr(),
             file.as_ptr(),
-            std::ptr::null(),
+            params.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
             std::ptr::null(),
             SW_SHOWNORMAL,
         )
@@ -209,6 +322,59 @@ mod tests {
         let dirs = known_cli_dirs(Some(Path::new(r"C:\Users\me")));
         assert_eq!(dirs, [PathBuf::from(r"C:\Users\me\.cargo\bin"), PathBuf::from(r"C:\Users\me\bin")]);
         assert!(known_cli_dirs(None).is_empty());
+    }
+
+    #[test]
+    fn the_log_is_appended_to_and_replaced_once_large() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("shelbi-desktop-log-{}", std::process::id()));
+        let path = dir.join("logs").join("desktop.log");
+        open_log(&path, 8).unwrap().write_all(b"first").unwrap();
+        open_log(&path, 8).unwrap().write_all(b" second").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first second");
+        open_log(&path, 8).unwrap().write_all(b"third").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "third");
+        assert_eq!(std::fs::read_to_string(dir.join("logs").join("desktop.log.old")).unwrap(), "first second");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What [`a_panic_reaches_the_log_file`] runs in a process of its own.
+    #[test]
+    #[ignore = "a helper, run by another test"]
+    fn log_helper() {
+        if std::env::var_os("SHELBI_TEST_LOG_HELPER").is_none() {
+            return;
+        }
+        assert!(log_to_file());
+        eprintln!("a line on stderr");
+        println!("a line on stdout");
+        let _ = std::thread::spawn(|| panic!("a panic on a thread")).join();
+    }
+
+    #[test]
+    fn a_panic_reaches_the_log_file() {
+        let home = std::env::temp_dir().join(format!("shelbi-desktop-panic-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        let out = command(std::env::current_exe().unwrap())
+            .args(["--exact", "platform::os::imp::tests::log_helper", "--ignored", "--nocapture"])
+            .env("SHELBI_TEST_LOG_HELPER", "1")
+            .env("SHELBI_HOME", &home)
+            .env_remove("SHELBI_ROOT")
+            .output()
+            .unwrap();
+        let log = std::fs::read_to_string(home.join("logs").join("desktop.log")).unwrap_or_default();
+        for line in ["a line on stderr", "a line on stdout", "a panic on a thread"] {
+            assert!(log.contains(line), "no {line:?} in the log: {log}\nthe helper printed: {out:?}");
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+
+    #[test]
+    fn a_terminal_command_is_one_quoted_argument() {
+        assert_eq!(quoted("vim '/c/My File'"), r#""vim '/c/My File'""#);
+        assert_eq!(quoted(r#"say "hi""#), r#""say \"hi\"""#);
+        assert_eq!(quoted(r#"C:\a\"b" c\"#), r#""C:\a\\\"b\" c\\""#);
     }
 
     #[test]

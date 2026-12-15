@@ -227,7 +227,7 @@ fn render_diff_command(template: &str, worktree: &std::path::Path, base: &str) -
 /// exit to an `Err` carrying git's stderr. Used for the merge-base lookup where
 /// a failure should surface, not be swallowed.
 fn git_capture(worktree: &std::path::Path, args: &[&str]) -> Result<String> {
-    let out = std::process::Command::new("git")
+    let out = shelbi_core::platform::command("git")
         .arg("-C")
         .arg(worktree)
         .args(args)
@@ -247,7 +247,7 @@ fn git_capture(worktree: &std::path::Path, args: &[&str]) -> Result<String> {
 /// key is unset (a non-zero `git config --get` exit) or blank. Used to probe
 /// for a configured diff tool without treating "unset" as a hard error.
 fn git_config_value(worktree: &std::path::Path, key: &str) -> Option<String> {
-    let out = std::process::Command::new("git")
+    let out = shelbi_core::platform::command("git")
         .arg("-C")
         .arg(worktree)
         .args(["config", "--get", key])

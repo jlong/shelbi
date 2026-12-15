@@ -37,7 +37,7 @@ pub fn per_theme(arg: Option<String>) -> (PathBuf, &'static str) {
     let mut failed = false;
     for theme in ["dark", "light"] {
         println!("==== {theme} theme ====");
-        let status = std::process::Command::new(std::env::current_exe().expect("own path"))
+        let status = shelbi_core::platform::command(std::env::current_exe().expect("own path"))
             .args(std::env::args_os().skip(1))
             .env(THEME_VAR, theme)
             .status()

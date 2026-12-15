@@ -41,7 +41,6 @@
 //! The transport is a seam ([`SshTransport`]): tests drive [`SshRemote`]
 //! through a scripted fake and never reach a real host.
 
-use std::process::Command;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -365,7 +364,7 @@ fn local_user() -> String {
         .map(|u| u.trim().to_string())
         .find(|u| !u.is_empty())
         .or_else(|| {
-            let out = Command::new("id").arg("-un").output().ok()?;
+            let out = shelbi_core::platform::command("id").arg("-un").output().ok()?;
             let user = String::from_utf8_lossy(&out.stdout).trim().to_string();
             (!user.is_empty()).then_some(user)
         })
@@ -406,7 +405,7 @@ impl SshTransport for OpenSsh {
         shelbi_ssh::ssh_supported()?;
         let auth = SshAuth::detect().for_host(host);
         let argv = step_command(host, script, &auth, remote_control_path().as_deref());
-        let mut cmd = Command::new(&argv[0]);
+        let mut cmd = shelbi_core::platform::command(&argv[0]);
         cmd.args(&argv[1..]);
         let out = shelbi_ssh::askpass::run_until(&mut cmd, auth.askpass(), deadline)?;
         Ok(SshOutput {

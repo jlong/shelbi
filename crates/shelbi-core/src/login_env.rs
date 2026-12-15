@@ -195,7 +195,7 @@ fn fallback_env() -> BTreeMap<String, String> {
 /// Exposed (not private) so a controlling-tty regression test can drive it
 /// directly from a process that owns a pty.
 pub fn capture_env_bounded(shell: &str, timeout: Duration) -> Option<BTreeMap<String, String>> {
-    let mut cmd = Command::new(shell);
+    let mut cmd = crate::platform::command(shell);
     cmd.args(["-l", "-i", "-c", "env"]);
     bounded_capture_stdout(cmd, timeout).map(|out| parse_env_output(&out))
 }

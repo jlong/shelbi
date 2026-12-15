@@ -5891,7 +5891,7 @@ fn mount_skill_entry(host: &Host, src: &Path, dest: &Path) -> Result<()> {
             } else {
                 let dest_str = dest.to_string_lossy().into_owned();
                 let dest_uri = scp_remote_target(ssh_host, &dest_str);
-                let mut cmd = std::process::Command::new("scp");
+                let mut cmd = shelbi_core::platform::command("scp");
                 cmd.arg("-q").arg("-B").arg(src).arg(&dest_uri);
                 let out = cmd.output().map_err(Error::Io)?;
                 if !out.status.success() {
@@ -6093,7 +6093,7 @@ fn copy_dir_contents_to_remote(ssh_host: &str, src: &Path, dest: &Path) -> Resul
             copy_dir_contents_to_remote(ssh_host, &entry_path, &target)?;
         } else {
             let dest_uri = scp_remote_target(ssh_host, &target_str);
-            let mut cmd = std::process::Command::new("scp");
+            let mut cmd = shelbi_core::platform::command("scp");
             cmd.arg("-q").arg("-B").arg(&entry_path).arg(&dest_uri);
             let out = cmd.output().map_err(Error::Io)?;
             if !out.status.success() {
@@ -6503,7 +6503,7 @@ fn scp_text_to_remote(
     // needs no escaping; the remote `remote_path` half does — see
     // [`scp_remote_target`].
     let dest = scp_remote_target(ssh_host, remote_path);
-    let mut cmd = std::process::Command::new("scp");
+    let mut cmd = shelbi_core::platform::command("scp");
     // -q quiets scp's progress chatter; -B disables interactive prompts
     // (we expect keys via ssh-agent).
     cmd.arg("-q").arg("-B").arg(&tmp_path).arg(&dest);

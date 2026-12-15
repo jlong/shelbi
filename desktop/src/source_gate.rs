@@ -332,3 +332,194 @@ fn the_gate_flags_a_direct_read_and_skips_tests_docs_and_methods() {
         ]
     );
 }
+
+/// The crates the app links, whose code therefore runs inside it.
+const LINKED: &[&str] = &[
+    "shelbi-agent",
+    "shelbi-app",
+    "shelbi-client",
+    "shelbi-core",
+    "shelbi-docs",
+    "shelbi-orchestrator",
+    "shelbi-palette",
+    "shelbi-proto",
+    "shelbi-session",
+    "shelbi-ssh",
+    "shelbi-state",
+    "shelbi-term",
+];
+
+/// Files that may build a `Command` (or set its creation flags) by hand: the
+/// helpers themselves, the console window a terminal editor is meant to open
+/// in, and the modules only macOS or Linux compiles.
+const SPAWNS_BY_HAND: &[&str] = &[
+    "crates/shelbi-core/src/platform.rs",
+    "crates/shelbi-docs/src/command.rs",
+    "desktop/src/platform/os/windows.rs",
+    "desktop/src/platform/os/macos.rs",
+    "desktop/src/platform/os/linux.rs",
+];
+
+/// Finds `Command::new` and `.creation_flags(...)` outside tests, and the
+/// files whose whole module is test-gated (`#[cfg(test)] mod tests;`).
+struct SpawnScan<'a> {
+    file: &'a Path,
+    findings: Vec<Finding>,
+    test_files: Vec<PathBuf>,
+}
+
+impl<'a> Visit<'a> for SpawnScan<'a> {
+    fn visit_item_mod(&mut self, node: &'a syn::ItemMod) {
+        if !is_test_gated(&node.attrs) {
+            return visit::visit_item_mod(self, node);
+        }
+        if node.content.is_none() {
+            let dir = self.file.parent().unwrap();
+            let stem = self.file.file_stem().unwrap();
+            let base = if stem == "mod" || stem == "lib" || stem == "main" { dir.to_path_buf() } else { dir.join(stem) };
+            let path = node.attrs.iter().find_map(|attr| match &attr.meta {
+                syn::Meta::NameValue(nv) if nv.path.is_ident("path") => match &nv.value {
+                    syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(s), .. }) => Some(s.value()),
+                    _ => None,
+                },
+                _ => None,
+            });
+            if let Some(path) = path {
+                return self.test_files.push(dir.join(path));
+            }
+            let name = node.ident.to_string();
+            self.test_files.push(base.join(format!("{name}.rs")));
+            self.test_files.push(base.join(name));
+        }
+    }
+
+    fn visit_item_fn(&mut self, node: &'a syn::ItemFn) {
+        if !is_test_gated(&node.attrs) {
+            visit::visit_item_fn(self, node);
+        }
+    }
+
+    fn visit_impl_item_fn(&mut self, node: &'a syn::ImplItemFn) {
+        if !is_test_gated(&node.attrs) {
+            visit::visit_impl_item_fn(self, node);
+        }
+    }
+
+    fn visit_item_impl(&mut self, node: &'a syn::ItemImpl) {
+        if !is_test_gated(&node.attrs) {
+            visit::visit_item_impl(self, node);
+        }
+    }
+
+    fn visit_expr_path(&mut self, node: &'a syn::ExprPath) {
+        let segments: Vec<String> = node.path.segments.iter().map(|s| s.ident.to_string()).collect();
+        if segments.ends_with(&["Command".to_string(), "new".to_string()]) {
+            self.findings.push(Finding {
+                file: self.file.to_path_buf(),
+                line: node.path.segments.last().map_or(0, |s| s.ident.span().start().line),
+                path: segments.join("::"),
+            });
+        }
+        visit::visit_expr_path(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'a syn::ExprMethodCall) {
+        if node.method == "creation_flags" {
+            self.findings.push(Finding {
+                file: self.file.to_path_buf(),
+                line: node.method.span().start().line,
+                path: ".creation_flags()".into(),
+            });
+        }
+        visit::visit_expr_method_call(self, node);
+    }
+}
+
+fn scan_spawns(file: &Path, src: &str) -> (Vec<Finding>, Vec<PathBuf>) {
+    let ast = syn::parse_file(src).unwrap_or_else(|e| panic!("parse {}: {e}", file.display()));
+    let mut scan = SpawnScan {
+        file,
+        findings: Vec::new(),
+        test_files: Vec::new(),
+    };
+    scan.visit_file(&ast);
+    (scan.findings, scan.test_files)
+}
+
+/// The app has no console, so on Windows a console program it starts with a
+/// plain `Command::new` opens a console window on the user's screen. Every
+/// spawn in the app and the crates it links goes through
+/// `shelbi_core::platform::command`, which prevents that.
+#[test]
+fn no_spawn_can_flash_a_console_window() {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().to_path_buf();
+    let mut files = Vec::new();
+    rust_files(&repo.join("desktop/src"), &mut files);
+    for name in LINKED {
+        let src = repo.join("crates").join(name).join("src");
+        assert!(src.exists(), "the spawn gate can't find {}: update LINKED", src.display());
+        rust_files(&src, &mut files);
+    }
+    let (mut findings, mut test_files) = (Vec::new(), Vec::new());
+    for file in &files {
+        let text = std::fs::read_to_string(file).unwrap_or_else(|e| panic!("read {}: {e}", file.display()));
+        // Parsing every file takes a while: only one that spawns or declares
+        // an out-of-line test module matters.
+        let declares_tests = text.contains("test") && text.lines().any(|l| l.contains("mod ") && l.ends_with(';'));
+        if !declares_tests && !text.contains("Command::new") && !text.contains("creation_flags") {
+            continue;
+        }
+        let (found, tests) = scan_spawns(file, &text);
+        findings.extend(found);
+        test_files.extend(tests);
+    }
+    let by_hand: Vec<PathBuf> = SPAWNS_BY_HAND.iter().map(|f| repo.join(f)).collect();
+    findings.retain(|f| {
+        !by_hand.contains(&f.file) && !test_files.iter().any(|t| f.file.starts_with(t))
+    });
+    let list: String = findings
+        .iter()
+        .map(|f| format!("  {}:{}: `{}`\n", f.file.strip_prefix(&repo).unwrap_or(&f.file).display(), f.line, f.path))
+        .collect();
+    assert!(
+        findings.is_empty(),
+        "start background children with `shelbi_core::platform::command` (not `Command::new`), or \
+         Windows flashes a console window for each one the desktop app starts:\n{list}"
+    );
+}
+
+/// [`LINKED`] names every Shelbi crate in the app's own lockfile.
+#[test]
+fn the_spawn_gate_covers_every_linked_crate() {
+    let lock = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.lock")).unwrap();
+    let linked: Vec<&str> = lock
+        .lines()
+        .filter_map(|l| l.strip_prefix("name = \"")?.strip_suffix('"'))
+        .filter(|n| n.starts_with("shelbi-") && *n != "shelbi-desktop")
+        .collect();
+    assert_eq!(linked, LINKED);
+}
+
+#[test]
+fn the_spawn_gate_flags_a_bare_command_and_skips_tests() {
+    let src = r#"
+        #[cfg(test)]
+        mod fixtures;
+        #[cfg(test)]
+        #[path = "b_tests.rs"]
+        mod more;
+        fn run() {
+            let _ = std::process::Command::new("git").output();
+            let _ = Command::new("git").creation_flags(0).output();
+            let _ = shelbi_core::platform::command("git").output();
+        }
+        #[cfg(test)]
+        mod tests {
+            fn git() { Command::new("git"); }
+        }
+    "#;
+    let (found, tests) = scan_spawns(Path::new("a/b.rs"), src);
+    let found: Vec<String> = found.into_iter().map(|f| f.path).collect();
+    assert_eq!(found, ["std::process::Command::new", ".creation_flags()", "Command::new"]);
+    assert_eq!(tests, ["a/b/fixtures.rs", "a/b/fixtures", "a/b_tests.rs"].map(PathBuf::from));
+}

@@ -1568,7 +1568,7 @@ fn app_server_command(
     socket_path: &Path,
 ) -> Command {
     let endpoint = format!("unix://{}", socket_path.to_string_lossy());
-    let mut command = Command::new(&runner.command);
+    let mut command = shelbi_core::platform::command(&runner.command);
     command
         .args(&runner.flags)
         .args(["app-server", "--listen", &endpoint])
@@ -2004,7 +2004,7 @@ fn connect_until_ready(
 fn verify_remote_tui_support(
     runner: &shelbi_core::AgentRunnerSpec,
 ) -> NativeStartupResult<()> {
-    let output = Command::new(&runner.command)
+    let output = shelbi_core::platform::command(&runner.command)
         .args(&runner.flags)
         .args(["resume", "--help"])
         .stdin(Stdio::null())
@@ -2064,7 +2064,7 @@ fn spawn_remote_tui(
     thread_id: &str,
 ) -> Result<Child> {
     let endpoint = format!("unix://{}", socket_path.to_string_lossy());
-    Command::new(&runner.command)
+    shelbi_core::platform::command(&runner.command)
         .args(remote_tui_flags(&runner.flags))
         .arg("resume")
         .arg(thread_id)

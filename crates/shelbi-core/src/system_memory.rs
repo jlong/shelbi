@@ -1,8 +1,6 @@
 //! Cross-platform total-RAM probe + a small heuristic the wizard uses to
 //! suggest a sensible workspace count.
 
-#[cfg(target_os = "macos")]
-use std::process::Command;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -30,7 +28,7 @@ pub fn total_memory_bytes() -> crate::Result<u64> {
 
 #[cfg(target_os = "macos")]
 fn macos_sysctl_memsize() -> crate::Result<u64> {
-    let out = Command::new("sysctl")
+    let out = crate::platform::command("sysctl")
         .args(["-n", "hw.memsize"])
         .output()
         .map_err(crate::Error::Io)?;

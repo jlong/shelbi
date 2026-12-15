@@ -196,6 +196,14 @@ pub fn adopt_login_shell() {
     }
 }
 
+/// The log goes to stderr (the journal, or the terminal): `false`.
+pub fn log_to_file() -> bool {
+    false
+}
+
+/// The terminal's streams are the process's own here: nothing to do.
+pub fn use_terminal() {}
+
 /// The uid this process runs as (the owner of its `/proc` entry).
 fn current_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;

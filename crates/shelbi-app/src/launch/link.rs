@@ -70,7 +70,7 @@ impl RemoteLink {
         shelbi_ssh::ssh_supported().map_err(|e| RemoteError::Failed(e.to_string()))?;
         let auth = SshAuth::detect().for_host(&host);
         let argv = relay_command(&host, &auth, remote_control_path().as_deref());
-        let mut cmd = Command::new(&argv[0]);
+        let mut cmd = shelbi_core::platform::command(&argv[0]);
         cmd.args(&argv[1..]);
         RemoteLink::spawn_asking(&host, cmd, auth.askpass())
     }

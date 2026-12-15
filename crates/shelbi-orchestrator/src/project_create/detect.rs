@@ -7,7 +7,6 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -119,7 +118,7 @@ fn detect_default_branch(path: &Path) -> Option<String> {
 }
 
 fn git_line(cwd: &Path, args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).current_dir(cwd).output().ok()?;
+    let output = shelbi_core::platform::command("git").args(args).current_dir(cwd).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -204,7 +203,7 @@ pub fn read_in_repo_name(path: &Path) -> Option<String> {
 const COMMITTER_SCAN_DEPTH: &str = "2000";
 
 fn probe_team_signals(cwd: &Path, has_remote_origin: bool) -> TeamSignals {
-    let emails = Command::new("git")
+    let emails = shelbi_core::platform::command("git")
         .args(["log", "-n", COMMITTER_SCAN_DEPTH, "--format=%ae"])
         .current_dir(cwd)
         .output()

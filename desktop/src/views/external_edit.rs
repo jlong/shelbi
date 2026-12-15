@@ -131,7 +131,7 @@ pub fn spawn(launch: &Launch) -> Result<Option<std::process::Child>, String> {
         Launch::App { app, file } => crate::platform::os::open_with_app(app, file).map(|()| None).map_err(|e| {
             format!("{} couldn't open {}: {e}", shelbi_state::tools::app_display_name(app), file.display())
         }),
-        Launch::Direct { program, args } => std::process::Command::new(program)
+        Launch::Direct { program, args } => shelbi_core::platform::command(program)
             .args(args)
             .stdin(std::process::Stdio::null())
             .spawn()

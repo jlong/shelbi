@@ -241,7 +241,7 @@ impl SessionProbe for RealSessionProbe {
 /// touches the network, so a transient network outage can't flip it.
 #[cfg(target_os = "macos")]
 fn macos_manager_is_aqua() -> bool {
-    match std::process::Command::new("launchctl")
+    match crate::platform::command("launchctl")
         .arg("managername")
         .output()
     {

@@ -976,7 +976,7 @@ impl Probe for SystemProbe {
     }
 
     fn version(&self, path: &Path) -> Result<String, String> {
-        let mut cmd = Command::new(path);
+        let mut cmd = shelbi_core::platform::command(path);
         cmd.arg("--version");
         // A script's `#!/usr/bin/env node` needs the login PATH, not a
         // Finder launch's.
@@ -987,7 +987,7 @@ impl Probe for SystemProbe {
     }
 
     fn command_line_tools(&self) -> bool {
-        Command::new("/usr/bin/xcode-select")
+        shelbi_core::platform::command("/usr/bin/xcode-select")
             .arg("-p")
             .stdin(Stdio::null())
             .stdout(Stdio::null())

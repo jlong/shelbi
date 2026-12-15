@@ -10,7 +10,6 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
@@ -289,7 +288,7 @@ pub fn ensure_daemon_running_with(
 /// so it outlives the launching client and a launching `ssh`/terminal does not
 /// hang on its stdio.
 fn spawn_daemon_detached(launcher: &DaemonLauncher) -> std::io::Result<DetachedChild> {
-    let mut cmd = Command::new(&launcher.exe);
+    let mut cmd = shelbi_core::platform::command(&launcher.exe);
     cmd.arg("daemon");
     // stdin and stdout are null; stderr goes to the launcher's log, if any.
     let mut how = platform::Detached::new();

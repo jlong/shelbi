@@ -210,7 +210,7 @@ mod coretext {
 #[cfg(all(unix, not(target_os = "macos")))]
 mod coretext {
     pub fn installed() -> super::InstalledFonts {
-        std::process::Command::new("fc-list")
+        shelbi_core::platform::command("fc-list")
             .args(["--format", "%{family[0]}\t%{spacing}\n"])
             .output()
             .ok()

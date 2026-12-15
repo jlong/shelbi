@@ -143,7 +143,7 @@ fn unsupported_ssh_command() -> Command {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new("cmd.exe");
+        let mut cmd = shelbi_core::platform::command("cmd.exe");
         // Raw so cmd sees the line as written; the message has no metacharacters.
         cmd.raw_arg(format!("/D /C 1>&2 echo {SSH_UNSUPPORTED}& exit /b 255"));
         cmd
@@ -497,7 +497,7 @@ where
             let (head, tail) = argv
                 .split_first()
                 .expect("build_command requires at least one argv element");
-            let mut cmd = Command::new(local_program(head.as_ref()));
+            let mut cmd = shelbi_core::platform::command(local_program(head.as_ref()));
             cmd.args(tail.iter().map(|s| s.as_ref()));
             cmd
         }
@@ -505,7 +505,7 @@ where
             if ssh_supported().is_err() {
                 return unsupported_ssh_command();
             }
-            let mut cmd = Command::new("ssh");
+            let mut cmd = shelbi_core::platform::command("ssh");
             apply_ssh_control_opts(&mut cmd, host);
             cmd.arg(host);
             cmd.arg("--");
@@ -538,7 +538,7 @@ where
             let (head, tail) = argv
                 .split_first()
                 .expect("build_pty_command requires at least one argv element");
-            let mut cmd = Command::new(local_program(head.as_ref()));
+            let mut cmd = shelbi_core::platform::command(local_program(head.as_ref()));
             cmd.args(tail.iter().map(|s| s.as_ref()));
             cmd
         }
@@ -546,7 +546,7 @@ where
             if ssh_supported().is_err() {
                 return unsupported_ssh_command();
             }
-            let mut cmd = Command::new("ssh");
+            let mut cmd = shelbi_core::platform::command("ssh");
             apply_ssh_control_opts(&mut cmd, host);
             cmd.arg("-t");
             cmd.arg(host);
@@ -605,7 +605,7 @@ pub fn sign_in(
     }
     // The dialog names the host it is signing in to.
     let askpass = askpass.map(|a| a.clone().with_host(hostname.as_str()));
-    let mut cmd = Command::new("ssh");
+    let mut cmd = shelbi_core::platform::command("ssh");
     cmd.args(sign_in_argv(hostname, build_ssh_control_opts(hostname), askpass.is_some()));
     let out = askpass::run_until(&mut cmd, askpass.as_ref(), deadline)
         .map_err(|e| SignInError::Unreachable(e.to_string()))?;
@@ -1208,7 +1208,7 @@ fn control_path_opt() -> Vec<String> {
 /// rebinds the `-R` forward, rather than silently reusing a master whose
 /// forward failed to bind.
 fn drop_master(hostname: &str) {
-    let mut cmd = Command::new("ssh");
+    let mut cmd = shelbi_core::platform::command("ssh");
     for o in control_path_opt() {
         cmd.arg(o);
     }
@@ -1228,7 +1228,7 @@ fn master_check(hostname: &str) -> String {
     if let Err(e) = ssh_supported() {
         return e.to_string();
     }
-    let mut cmd = Command::new("ssh");
+    let mut cmd = shelbi_core::platform::command("ssh");
     for o in control_path_opt() {
         cmd.arg(o);
     }
@@ -1265,7 +1265,7 @@ pub fn master_alive(hostname: &str) -> bool {
     if ssh_supported().is_err() {
         return false;
     }
-    let mut cmd = Command::new("ssh");
+    let mut cmd = shelbi_core::platform::command("ssh");
     for o in control_path_opt() {
         cmd.arg(o);
     }
@@ -1358,7 +1358,7 @@ fn build_stream_local_unlink_master_args(hostname: &str) -> Vec<String> {
 /// StreamLocalBindUnlink to ordinary multiplexed slave commands could replace
 /// an already-healthy listener for only the lifetime of that slave.
 fn open_master_with_stream_local_unlink(hostname: &str) -> std::io::Result<Output> {
-    let mut cmd = Command::new("ssh");
+    let mut cmd = shelbi_core::platform::command("ssh");
     for a in build_stream_local_unlink_master_args(hostname) {
         cmd.arg(a);
     }
@@ -1382,7 +1382,7 @@ fn open_master_tcp(hostname: &str, port: u16) -> std::io::Result<Output> {
             return Err(std::io::Error::other(e.to_string()));
         }
     };
-    let mut cmd = Command::new("ssh");
+    let mut cmd = shelbi_core::platform::command("ssh");
     for a in build_tcp_master_args(hostname, &spec) {
         cmd.arg(a);
     }
@@ -2190,7 +2190,7 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut cmd = Command::new("ssh");
+    let mut cmd = shelbi_core::platform::command("ssh");
     apply_ssh_no_forward_opts(&mut cmd);
     cmd.arg(hostname);
     cmd.arg("--");

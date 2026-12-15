@@ -45,7 +45,6 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -454,7 +453,7 @@ enum GhAttempt {
 /// legible in the typed error.
 fn gh_auth_token_once() -> GhAttempt {
     let started = Instant::now();
-    let output = match Command::new("gh").args(["auth", "token"]).output() {
+    let output = match shelbi_core::platform::command("gh").args(["auth", "token"]).output() {
         Ok(output) => output,
         // Spawn failed — `gh` isn't installed / on PATH. Silent fall-through, as
         // the original probe did (this machine reaches `tokens.yml` instead).

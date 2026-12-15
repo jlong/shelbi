@@ -168,7 +168,8 @@ cargo run -- <project> # or a named one ($SHELBI_PROJECT works too)
 ```
 
 `rust-toolchain.toml` pins the toolchain, so rustup installs it on first use.
-Set `RUST_LOG` (default `warn`) to see more of the log on stderr.
+Set `RUST_LOG` (default `warn`) to see more of the log on stderr (on
+Windows, in `~\.shelbi\logs\desktop.log`).
 
 ### On Linux
 
@@ -332,10 +333,18 @@ differs sits behind `src/platform/os/windows.rs` and a few
   the row are marked for the system's hit test, so Windows itself moves,
   snaps, maximizes and closes the window. Every top row keeps
   `WINDOW_CONTROLS_W` clear for them.
-- The app is a console-subsystem program for now, so launched from
-  Explorer it opens a console window beside its own. Switching to the GUI
-  subsystem needs every child process the app and the shared crates start
-  to pass `CREATE_NO_WINDOW` first, or each would flash a console.
+- The app is a GUI program, so it opens no console window and doesn't close
+  with the terminal it was started from. It has no console for its children
+  to share either, and Windows would open a window for each console program
+  it starts (`git`, `shelbi`, `sh`), so the app and every crate it links
+  start them with `shelbi_core::platform::command`, never `Command::new`
+  (`src/source_gate.rs` checks). `scripts/check-windows-subsystem.sh`
+  checks the built program, in CI and in the installer.
+- The log, panics included, goes to `~\.shelbi\logs\desktop.log` instead of
+  stderr; `2> file` still redirects it. `--version`, `--print-version` and
+  usage errors print to the terminal the app was started from. PowerShell
+  and cmd don't wait for a GUI program, so their prompt may come first;
+  piped output arrives as usual.
 
 `.github/workflows/desktop-windows-ci.yml` builds, lints and tests
 `desktop/` on Windows for every pull request that touches it or the shared

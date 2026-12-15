@@ -76,8 +76,8 @@ fn parse_list(json: &str) -> Option<PullRequest> {
 
 fn gh(dir: &Path, args: &[&str]) -> Result<String, String> {
     use std::io::Read;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("gh")
+    use std::process::Stdio;
+    let mut child = crate::command::command("gh")
         .args(args)
         .current_dir(dir)
         .env("GH_PROMPT_DISABLED", "1")

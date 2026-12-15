@@ -14,7 +14,7 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use super::env::Env;
@@ -172,7 +172,7 @@ pub fn cli_control_protocol(cli: &Path, env: &Env) -> Option<u32> {
 /// `<cli> <arg>`'s stdout under `env`, when it exits 0 within
 /// [`VERSION_TIMEOUT`].
 fn cli_output(cli: &Path, arg: &str, env: &Env) -> Option<String> {
-    let mut child = Command::new(cli)
+    let mut child = shelbi_core::platform::command(cli)
         .arg(arg)
         .env_clear()
         .envs(env)

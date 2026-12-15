@@ -851,7 +851,7 @@ fn xdg_app_dirs(home: Option<&Path>, data_home: Option<String>, data_dirs: Optio
 fn git_global_difftool(path_dirs: &[PathBuf]) -> Option<String> {
     let git = find_on_path("git", path_dirs).unwrap_or_else(|| PathBuf::from("git"));
     ["diff.guitool", "diff.tool", "merge.guitool", "merge.tool"].iter().find_map(|key| {
-        let out = std::process::Command::new(&git)
+        let out = shelbi_core::platform::command(&git)
             .args(["config", "--global", "--get", key])
             .stdin(std::process::Stdio::null())
             .output()

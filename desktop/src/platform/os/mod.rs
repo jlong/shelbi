@@ -21,7 +21,10 @@
 //!   [`downloads_dir`]);
 //! - the app's identity for notifications ([`set_identity`]) and the login
 //!   shell a thin launcher environment leaves unnamed
-//!   ([`adopt_login_shell`]).
+//!   ([`adopt_login_shell`]);
+//! - where the process's output goes: a log file for the app
+//!   ([`log_to_file`]), the terminal for a mode that prints
+//!   ([`use_terminal`]). Only a Windows GUI program has to ask.
 //!
 //! The system services gpui already implements per OS (the clipboard, system
 //! notifications, the save panel) aren't wrapped again.
