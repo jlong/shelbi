@@ -37,18 +37,88 @@ use shelbi_session::SpawnSpec;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Enter,
+    Escape,
     Up,
     Down,
+    Left,
+    Right,
+    Tab,
+    /// Shift+Tab (Claude Code cycles its permission mode on it).
+    BackTab,
+    Space,
+    Backspace,
+    /// Ctrl+C, the interrupt character.
+    CtrlC,
 }
 
 impl Key {
+    /// Every key, in the order `shelbi session key --help` lists them.
+    pub const ALL: [Key; 11] = [
+        Key::Escape,
+        Key::Enter,
+        Key::Up,
+        Key::Down,
+        Key::Left,
+        Key::Right,
+        Key::Tab,
+        Key::BackTab,
+        Key::Space,
+        Key::Backspace,
+        Key::CtrlC,
+    ];
+
     /// The input bytes for this key.
     pub fn bytes(self) -> &'static [u8] {
         match self {
             Key::Enter => b"\r",
+            Key::Escape => b"\x1b",
             Key::Up => b"\x1b[A",
             Key::Down => b"\x1b[B",
+            Key::Right => b"\x1b[C",
+            Key::Left => b"\x1b[D",
+            Key::Tab => b"\t",
+            Key::BackTab => b"\x1b[Z",
+            Key::Space => b" ",
+            Key::Backspace => b"\x7f",
+            Key::CtrlC => b"\x03",
         }
+    }
+
+    /// The key's canonical name, as [`Key::parse`] reads it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Key::Enter => "Enter",
+            Key::Escape => "Escape",
+            Key::Up => "Up",
+            Key::Down => "Down",
+            Key::Left => "Left",
+            Key::Right => "Right",
+            Key::Tab => "Tab",
+            Key::BackTab => "BTab",
+            Key::Space => "Space",
+            Key::Backspace => "BSpace",
+            Key::CtrlC => "C-c",
+        }
+    }
+
+    /// Read a key name: the canonical [`name`](Key::name) or a common alias
+    /// (tmux's spellings among them), ignoring case. `None` for anything else.
+    pub fn parse(name: &str) -> Option<Key> {
+        let key = match name.to_ascii_lowercase().as_str() {
+            "enter" | "return" | "cr" => Key::Enter,
+            "escape" | "esc" => Key::Escape,
+            "up" => Key::Up,
+            "down" => Key::Down,
+            "left" => Key::Left,
+            "right" => Key::Right,
+            "tab" => Key::Tab,
+            "btab" | "s-tab" | "shift-tab" | "backtab" => Key::BackTab,
+            "space" => Key::Space,
+            "bspace" | "backspace" => Key::Backspace,
+            "c-c" | "ctrl-c" | "^c" => Key::CtrlC,
+            _ => return None,
+        };
+        Some(key)
     }
 }
 
@@ -720,6 +790,21 @@ fn try_injection_lock(target: &str) -> Option<InjectionGuard> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- named keys -------------------------------------------------------
+
+    #[test]
+    fn every_key_parses_from_its_own_name() {
+        for key in Key::ALL {
+            assert_eq!(Key::parse(key.name()), Some(key), "{key:?}");
+            assert_eq!(Key::parse(&key.name().to_ascii_uppercase()), Some(key), "{key:?}");
+        }
+        assert_eq!(Key::parse("Esc"), Some(Key::Escape));
+        assert_eq!(Key::parse("ctrl-c"), Some(Key::CtrlC));
+        assert_eq!(Key::parse("S-Tab"), Some(Key::BackTab));
+        assert_eq!(Key::parse("F13"), None);
+        assert_eq!(Key::parse(""), None);
+    }
 
     // --- backend-neutral target labels ----------------------------------
 
