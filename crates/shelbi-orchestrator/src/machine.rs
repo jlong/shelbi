@@ -50,8 +50,8 @@ pub enum Arch {
     Arm64,
 }
 
-/// A resolved remote platform. Not every `(os, arch)` pair has a published
-/// artifact (there is no Linux/arm64 build today); see [`Platform::artifact`].
+/// A resolved remote platform. Every `(os, arch)` pair has a published
+/// artifact; see [`Platform::artifact`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Platform {
     pub os: Os,
@@ -66,9 +66,6 @@ pub enum PlatformError {
     UnsupportedOs(String),
     /// `uname -m` was not an x86_64/arm64 synonym.
     UnsupportedArch(String),
-    /// A recognized OS and arch, but no published artifact for the pair
-    /// (Linux/arm64 today).
-    UnsupportedCombo { os: Os, arch: Arch },
 }
 
 impl Os {
@@ -123,23 +120,15 @@ pub fn detect_platform(uname_s: &str, uname_m: &str) -> Result<Platform, Platfor
 }
 
 impl Platform {
-    /// The release-artifact filename for this platform, or a
-    /// [`PlatformError::UnsupportedCombo`] when the pair has no published
-    /// build. The name matches `.goreleaser.yaml`'s template:
+    /// The release-artifact filename for this platform. The name matches
+    /// `.goreleaser.yaml`'s template:
     /// `shelbi_<Darwin|Linux>_<x86_64|arm64>.tar.gz`.
-    pub fn artifact(self) -> Result<String, PlatformError> {
-        // The only recognized-but-unbuilt pair today.
-        if let (Os::Linux, Arch::Arm64) = (self.os, self.arch) {
-            return Err(PlatformError::UnsupportedCombo {
-                os: self.os,
-                arch: self.arch,
-            });
-        }
-        Ok(format!(
+    pub fn artifact(self) -> String {
+        format!(
             "shelbi_{}_{}.tar.gz",
             self.os.artifact_token(),
             self.arch.artifact_token()
-        ))
+        )
     }
 }
 
@@ -940,11 +929,6 @@ impl PlatformError {
                  Manual steps: build `shelbi` from source for this architecture and put it on your \
                  PATH, or install it to ~/.shelbi/bin/shelbi."
             ),
-            PlatformError::UnsupportedCombo { os, arch } => format!(
-                "no published Shelbi binary for {os}/{arch} yet.\n\
-                 Manual steps: build `shelbi` from source on the machine and put it on your PATH, \
-                 or install it to ~/.shelbi/bin/shelbi."
-            ),
         }
     }
 }
@@ -1129,7 +1113,7 @@ pub fn setup(
     let platform = reachable
         .platform
         .map_err(SetupError::UnsupportedPlatform)?;
-    let artifact = platform.artifact().map_err(SetupError::UnsupportedPlatform)?;
+    let artifact = platform.artifact();
 
     // Idempotency / already-compatible short-circuits.
     if let Some(b) = &reachable.path_binary {
@@ -1251,25 +1235,11 @@ mod tests {
             (Os::Darwin, Arch::Arm64, "shelbi_Darwin_arm64.tar.gz"),
             (Os::Darwin, Arch::X86_64, "shelbi_Darwin_x86_64.tar.gz"),
             (Os::Linux, Arch::X86_64, "shelbi_Linux_x86_64.tar.gz"),
+            (Os::Linux, Arch::Arm64, "shelbi_Linux_arm64.tar.gz"),
         ];
         for (os, arch, want) in cases {
-            assert_eq!(Platform { os, arch }.artifact().unwrap(), want);
+            assert_eq!(Platform { os, arch }.artifact(), want);
         }
-    }
-
-    #[test]
-    fn linux_arm64_has_no_artifact() {
-        let p = Platform {
-            os: Os::Linux,
-            arch: Arch::Arm64,
-        };
-        assert_eq!(
-            p.artifact(),
-            Err(PlatformError::UnsupportedCombo {
-                os: Os::Linux,
-                arch: Arch::Arm64
-            })
-        );
     }
 
     // ---- version / compat ---------------------------------------------
