@@ -22,6 +22,7 @@
 
 use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -31,7 +32,7 @@ use ratatui::Frame;
 use shelbi_app::reachability::{ReachabilityProber, REACHABILITY_BACKOFF_MAX, REACHABILITY_CADENCE};
 use shelbi_app::theme::Tone;
 use shelbi_app::view::{
-    reachability_label, remote_binary_label, truncate_chars, workspace_state_badge, MachineRow,
+    offline_detail, reachability_label, remote_binary_label, truncate_chars, workspace_state_badge, MachineRow,
     MachineWorkspace, MachinesModel, SlotAssignment,
 };
 use shelbi_orchestrator::machine::{probe_host_reachability, Reachability};
@@ -233,7 +234,10 @@ fn tone(t: Tone) -> ratatui::style::Color {
 /// The reachability badge shown next to a remote machine's `ssh <host>` label.
 /// One span so both runtimes render it identically through [`machine_header_line`].
 fn reachability_span(r: &Reachability) -> Span<'static> {
-    let (text, t) = reachability_label(r, 40);
+    let (mut text, t) = reachability_label(r, 40);
+    if let Some(detail) = offline_detail(r, Utc::now()) {
+        text = format!("{text} · {detail}");
+    }
     Span::styled(format!("  {text}"), Style::default().fg(tone(t)))
 }
 
@@ -556,9 +560,7 @@ mod tests {
         gpu.reachability = Reachability::Reachable;
         let mut old = entry("old", MachineKind::Ssh, vec![ws("old-1", None, None)]);
         old.remote = Some(record(false));
-        old.reachability = Reachability::Unreachable {
-            error: "connection refused".into(),
-        };
+        old.reachability = Reachability::unreachable("connection refused");
         let fresh = entry("fresh", MachineKind::Ssh, vec![]);
         let mut app = app_with(vec![
             entry(
@@ -696,12 +698,21 @@ mod tests {
         assert!(t.contains("ssh gpu.local"), "keeps the ssh host label: {t}");
         assert!(t.contains("reachable"));
 
-        m.reachability = Reachability::Unreachable {
-            error: "connection refused".to_string(),
-        };
+        m.reachability = Reachability::unreachable("connection refused");
         let t = header_text(&m);
         assert!(t.contains("unreachable"));
         assert!(t.contains("connection refused"), "surfaces the error: {t}");
+
+        m.reachability = Reachability::Unreachable {
+            error: "offline · last seen 2h ago".into(),
+            offline: Some(shelbi_core::MachineOffline {
+                last_seen: Some(Utc::now() - chrono::TimeDelta::hours(2)),
+                expired: false,
+            }),
+        };
+        let t = header_text(&m);
+        assert!(t.contains("  ● offline · last seen 2h ago  "), "{t}");
+        assert!(!t.contains("unreachable"), "{t}");
     }
 
     #[test]
@@ -726,9 +737,7 @@ mod tests {
                 if up_probe.load(Ordering::Acquire) {
                     Reachability::Reachable
                 } else {
-                    Reachability::Unreachable {
-                        error: "connection refused".to_string(),
-                    }
+                    Reachability::unreachable("connection refused")
                 }
             },
         );
@@ -744,7 +753,7 @@ mod tests {
             matches!(r, Reachability::Unreachable { .. })
         });
         match down {
-            Reachability::Unreachable { error } => assert!(error.contains("refused")),
+            Reachability::Unreachable { error, .. } => assert!(error.contains("refused")),
             other => panic!("expected Unreachable, got {other:?}"),
         }
 

@@ -14,10 +14,12 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use shelbi_core::{Column, IssuePr, Machine, MachineKind, NavView, Reachability, StatusCategory, WorkspaceSpec};
 use shelbi_palette::{Decoration, DecorationColor};
 use shelbi_state::machine_state::MachineRecord;
+use shelbi_state::tailnet::Offline;
 use shelbi_state::{
     ErrorLogEntry, IssueFile, IssueHome, TrackerOwner, WorkspaceState, WorkspaceStatus,
     ZenModeState,
@@ -1650,15 +1652,26 @@ fn machine_workspace(input: &MachinesInput, w: &WorkspaceSpec, is_review_slot: b
 }
 
 /// The reachability badge text and tone the machines views show next to a
-/// remote's `ssh <host>` label. `error_max` bounds the unreachable reason.
+/// remote's `ssh <host>` label. `error_max` bounds the unreachable reason. An
+/// offline machine's [`offline_detail`] goes with it.
 pub fn reachability_label(r: &Reachability, error_max: usize) -> (String, Tone) {
     match r {
         Reachability::Reachable => ("● reachable".to_string(), Tone::Green),
         Reachability::Unknown => ("○ checking…".to_string(), Tone::DarkGray),
-        Reachability::Unreachable { error } => (
+        Reachability::Unreachable { offline: Some(_), .. } => ("● offline".to_string(), Tone::Red),
+        Reachability::Unreachable { error, .. } => (
             format!("● unreachable: {}", truncate_chars(error, error_max)),
             Tone::Red,
         ),
+    }
+}
+
+/// What is known about a machine Tailscale says is offline: "last seen 2h ago",
+/// or that its key expired. `None` for any other, and when nothing is known.
+pub fn offline_detail(r: &Reachability, now: DateTime<Utc>) -> Option<String> {
+    match r {
+        Reachability::Unreachable { offline: Some(offline), .. } => Offline::from(*offline).detail(now),
+        _ => None,
     }
 }
 
@@ -1839,7 +1852,7 @@ pub fn fit_label(steps: &[String], width: f32, mut measure: impl FnMut(&str) -> 
 }
 
 /// `s` with its first letter in upper case.
-fn capitalize(s: &str) -> String {
+pub fn capitalize(s: &str) -> String {
     let mut chars = s.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -3099,14 +3112,12 @@ mod tests {
         let mut results = HashMap::new();
         results.insert(
             "gpu".to_string(),
-            Reachability::Unreachable {
-                error: "ssh: connect to host gpu.lan port 22: Operation timed out".into(),
-            },
+            Reachability::unreachable("ssh: connect to host gpu.lan port 22: Operation timed out"),
         );
         // A stray result for the local machine is ignored.
         results.insert(
             "local".to_string(),
-            Reachability::Unreachable { error: "x".into() },
+            Reachability::unreachable("x"),
         );
         model.fold_reachability(&results);
         assert_eq!(model.machines[0].reachability, Reachability::Reachable);
@@ -3128,13 +3139,22 @@ mod tests {
             ("● reachable".to_string(), Tone::Green)
         );
         let (text, tone) = reachability_label(
-            &Reachability::Unreachable {
-                error: "a very long ssh failure reason".into(),
-            },
+            &Reachability::unreachable("a very long ssh failure reason"),
             10,
         );
         assert_eq!(text, "● unreachable: a very lo…");
         assert_eq!(tone, Tone::Red);
+        let now = Utc::now();
+        let offline = |last_seen, expired| Reachability::Unreachable {
+            error: "offline".into(),
+            offline: Some(shelbi_core::MachineOffline { last_seen, expired }),
+        };
+        let seen = offline(Some(now - chrono::TimeDelta::hours(2)), false);
+        assert_eq!(reachability_label(&seen, 40), ("● offline".to_string(), Tone::Red));
+        assert_eq!(offline_detail(&seen, now).as_deref(), Some("last seen 2h ago"));
+        assert_eq!(offline_detail(&offline(None, false), now), None, "no usable time");
+        assert_eq!(offline_detail(&offline(None, true), now).as_deref(), Some("its Tailscale key has expired"));
+        assert_eq!(offline_detail(&Reachability::unreachable("x"), now), None);
         assert_eq!(
             remote_binary_label(None).0,
             "not set up — run `shelbi machine setup`"

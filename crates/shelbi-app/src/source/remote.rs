@@ -394,7 +394,7 @@ impl ProjectSource for RemoteSource {
             host: host.to_string(),
         };
         take!(self.ask(query), Answer::MachineReachability)
-            .unwrap_or_else(|e| Reachability::Unreachable { error: self.text(e) })
+            .unwrap_or_else(|e| Reachability::unreachable(self.text(e)))
     }
 
     fn workflow_config(&self) -> Result<WorkflowConfig, String> {

@@ -86,7 +86,7 @@ fn same_debug<T: Debug>(what: &str, local: T, remote: T) {
 
 #[test]
 fn every_query_answers_over_the_relay_what_the_local_source_does() {
-    let _home = fixture();
+    let home = fixture();
     let local = LocalSource::new(PROJECT);
     let remote = remote_for(PROJECT);
     assert_eq!(remote.key(), &ProjectKey::remote("devbox", PROJECT));
@@ -148,6 +148,17 @@ fn every_query_answers_over_the_relay_what_the_local_source_does() {
             None => std::env::remove_var("PATH"),
         }
         same("machine_reachability", answers.0, answers.1);
+
+        // A machine Tailscale says is offline, as the far hub's file has it.
+        let now = chrono::Utc::now();
+        let file = serde_json::json!({
+            "version": 1, "checked_at": now, "every_secs": 20, "backend": "running",
+            "hosts": { "devbox-3": { "peer": "n3", "tailscale": "offline", "last_seen": now - chrono::TimeDelta::hours(2) } },
+        });
+        std::fs::write(home.root.join("tailnet.json"), file.to_string()).unwrap();
+        let answers = (local.machine_reachability("devbox-3"), remote.machine_reachability("devbox-3"));
+        assert!(matches!(answers.1, shelbi_core::Reachability::Unreachable { offline: Some(_), .. }), "{:?}", answers.1);
+        same("machine_reachability (offline)", answers.0, answers.1);
     }
 
     // --- config

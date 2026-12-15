@@ -628,7 +628,7 @@ fn status_cell(m: &MachineRow, status: &MachineStatus, theme: &Theme) -> Cell {
     let dot = match status {
         MachineStatus::Local | MachineStatus::Reachable => theme.icon_green,
         MachineStatus::Checking => theme.warning,
-        MachineStatus::Unreachable(_) => theme.error,
+        MachineStatus::Unreachable(_) | MachineStatus::Offline(_) => theme.error,
     };
     let id = SharedString::from(format!("machine-status-{name}"));
     let selector = id.clone();
@@ -643,24 +643,26 @@ fn status_cell(m: &MachineRow, status: &MachineStatus, theme: &Theme) -> Cell {
         .tooltip(style::tooltip(status.help()))
         .child(div().flex_none().size(px(STATUS_DOT)).rounded_full().bg(dot))
         .child(div().min_w_0().truncate().type_style(Type::Small).text_color(theme.foreground).child(status.label()));
-    let reason = match status {
-        MachineStatus::Unreachable(e) => {
-            let id = SharedString::from(format!("machine-error-{name}"));
-            let selector = id.clone();
-            Some(
-                div()
-                    .id(id)
-                    .debug_selector(move || selector.to_string())
-                    .min_w_0()
-                    .truncate()
-                    .type_style(Type::Small)
-                    .text_color(theme.error)
-                    .tooltip(style::tooltip(e.clone()))
-                    .child(e.clone()),
-            )
-        }
-        _ => None,
+    // Under it: SSH's own error, or when an offline machine was last seen.
+    let under = match status {
+        MachineStatus::Unreachable(e) => Some((format!("machine-error-{name}"), theme.error, e.clone())),
+        status => status
+            .offline_detail(chrono::Utc::now())
+            .map(|detail| (format!("machine-last-seen-{name}"), theme.muted, detail)),
     };
+    let reason = under.map(|(id, color, text)| {
+        let id = SharedString::from(id);
+        let selector = id.clone();
+        div()
+            .id(id)
+            .debug_selector(move || selector.to_string())
+            .min_w_0()
+            .truncate()
+            .type_style(Type::Small)
+            .text_color(color)
+            .tooltip(style::tooltip(text.clone()))
+            .child(text)
+    });
     let element = div().flex().flex_col().min_w_0().child(label).children(reason).into_any_element();
     Cell::Element { element, text: status.label().into() }
 }

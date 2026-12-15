@@ -43,9 +43,11 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use chrono::Utc;
 use shelbi_core::pool::{MachineChange, MachineFields, PoolError, PoolField, UpdateMachine};
 use shelbi_core::{Machine, MachineKind};
 use shelbi_state::keymap::{Key, KeyChord, Mods};
+use shelbi_state::tailnet::Offline;
 
 use super::workspaces::{tilde, MachineStatus, LOCAL_PHRASE};
 
@@ -461,6 +463,10 @@ impl MachineForm {
                  the project directory."
             )),
             MachineStatus::Unreachable(why) => Some(format!("Last status probe: {host} didn’t answer over SSH ({why}).")),
+            MachineStatus::Offline(offline) => {
+                let why = Offline::from(*offline).sentence(&host, Utc::now());
+                Some(format!("Last status probe: {why}."))
+            }
         }
     }
 
@@ -765,6 +771,12 @@ mod tests {
         let note = f.probe_note(&MachineStatus::Reachable).unwrap();
         assert!(note.starts_with("Last status probe:") && note.contains("doesn’t check the Shelbi CLI"), "{note}");
         assert!(f.probe_note(&MachineStatus::Unreachable("timed out".into())).unwrap().contains("timed out"));
+        let offline = shelbi_core::MachineOffline {
+            last_seen: Some(Utc::now() - chrono::TimeDelta::hours(2)),
+            expired: false,
+        };
+        let note = f.probe_note(&MachineStatus::Offline(offline)).unwrap();
+        assert!(note.ends_with(" is offline · last seen 2h ago."), "{note}");
         assert_eq!(f.probe_note(&MachineStatus::Checking), None);
         f.set(Field::Host, "build-2");
         assert_eq!(f.probe_note(&MachineStatus::Reachable), None, "a new host wasn't probed");

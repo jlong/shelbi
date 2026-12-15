@@ -32,7 +32,7 @@ use gpui::{
 use shelbi_app::reachability::{ReachabilityProber, REACHABILITY_BACKOFF_MAX, REACHABILITY_CADENCE};
 use shelbi_app::theme::Tone;
 use shelbi_app::view::{
-    reachability_label, remote_binary_label, workspace_state_badge, MachineRow, MachineWorkspace,
+    capitalize, offline_detail, reachability_label, remote_binary_label, workspace_state_badge, MachineRow, MachineWorkspace,
     MachinesModel,
 };
 use shelbi_app::CommandKind;
@@ -359,7 +359,9 @@ const RUNNER_W: f32 = 96.0;
 
 /// A machine's heading: `gpu   ssh gpu.lan   ● reachable`. The name is loud,
 /// where it is muted, and a remote's live reachability follows in its tone
-/// (green reachable, red with the reason when not, muted while checking).
+/// (green reachable, red with the reason when not, muted while checking). An
+/// offline machine's "Last seen 2h ago" is on the line under it
+/// ([`machine_metadata`]).
 fn machine_header(theme: &Theme, m: &MachineRow) -> impl IntoElement {
     let location = if m.is_local {
         "local".to_string()
@@ -404,8 +406,8 @@ fn machine_header(theme: &Theme, m: &MachineRow) -> impl IntoElement {
         })
 }
 
-/// The line under a machine's heading: its tags, then (remotes) the
-/// recorded `shelbi` binary, `[gpu, linux]   /usr/local/bin/shelbi v0.10.0`.
+/// The line under a machine's heading: when an offline one was last seen, its
+/// tags, then (remotes) the recorded `shelbi` binary, `[gpu, linux]   /usr/local/bin/shelbi v0.10.0`.
 /// `None` for a local machine with no tags.
 fn machine_metadata(theme: &Theme, m: &MachineRow) -> Option<gpui::Div> {
     if m.is_local && m.tags.is_empty() {
@@ -431,6 +433,16 @@ fn machine_metadata(theme: &Theme, m: &MachineRow) -> Option<gpui::Div> {
             .h(px(24.0))
             .min_w_0()
             .type_style(Type::XSmall)
+            .when_some(offline_detail(&m.reachability, chrono::Utc::now()), |d, detail| {
+                let id = format!("machine-last-seen-{}", m.name);
+                d.child(
+                    div()
+                        .debug_selector(move || id)
+                        .flex_none()
+                        .text_color(theme.muted)
+                        .child(capitalize(&detail)),
+                )
+            })
             .when(!m.tags.is_empty(), |d| {
                 d.child(
                     div()

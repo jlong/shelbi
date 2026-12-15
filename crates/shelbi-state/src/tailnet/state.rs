@@ -5,6 +5,7 @@
 //! it, so they agree, and the sentences beside it keep them saying the same.
 
 use chrono::{DateTime, Datelike, Local, TimeDelta, Utc};
+use shelbi_core::MachineOffline;
 
 use super::{PeerState, TailnetFile, TailnetHost, CLOCK_NUDGE};
 
@@ -90,6 +91,19 @@ pub struct Offline {
     pub last_seen: Option<DateTime<Utc>>,
     /// Its Tailscale key has expired.
     pub expired: bool,
+}
+
+/// As it travels in a [`Reachability`](shelbi_core::Reachability).
+impl From<Offline> for MachineOffline {
+    fn from(Offline { last_seen, expired }: Offline) -> Self {
+        MachineOffline { last_seen, expired }
+    }
+}
+
+impl From<MachineOffline> for Offline {
+    fn from(MachineOffline { last_seen, expired }: MachineOffline) -> Self {
+        Offline { last_seen, expired }
+    }
 }
 
 impl Offline {

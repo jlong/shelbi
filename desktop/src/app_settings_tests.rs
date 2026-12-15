@@ -4817,9 +4817,7 @@ fn a_remote_that_cant_be_reached_keeps_its_configuration(cx: &mut TestAppContext
         page.update(cx, |p, cx| {
             p.state_mut().set_reachability(std::collections::HashMap::from([(
                 probe_key("Build server", "build-server"),
-                shelbi_core::Reachability::Unreachable {
-                    error: "ssh: connect to host build-server port 22: Operation timed out".into(),
-                },
+                shelbi_core::Reachability::unreachable("ssh: connect to host build-server port 22: Operation timed out"),
             )]));
             cx.notify();
         })
@@ -4830,6 +4828,26 @@ fn a_remote_that_cant_be_reached_keeps_its_configuration(cx: &mut TestAppContext
     assert!(s.drawn("machine-dir-Build server") && s.drawn("machine-configure-Build server"));
     assert!(s.drawn("workspace-row-charlie"), "its workspaces stay listed");
     assert_eq!(status(&s), "Unreachable");
+
+    // Tailscale says it's offline: that, and when it was last seen.
+    s.update(|_, _, cx| {
+        page.update(cx, |p, cx| {
+            p.state_mut().set_reachability(std::collections::HashMap::from([(
+                probe_key("Build server", "build-server"),
+                shelbi_core::Reachability::Unreachable {
+                    error: "offline · last seen 2h ago".into(),
+                    offline: Some(shelbi_core::MachineOffline {
+                        last_seen: Some(chrono::Utc::now() - chrono::TimeDelta::hours(2)),
+                        expired: false,
+                    }),
+                },
+            )]));
+            cx.notify();
+        })
+    });
+    s.settle();
+    assert_eq!(status(&s), "Offline");
+    assert!(s.drawn("machine-last-seen-Build server") && !s.drawn("machine-error-Build server"));
     s.click("settings-nav-workflows");
     assert_eq!(s.page(), Some(SettingsPage::Workflows), "the rest of Settings carries on");
 }
