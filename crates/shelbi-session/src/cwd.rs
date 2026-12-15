@@ -236,6 +236,7 @@ mod tests {
 
     #[test]
     fn osc7_paths_are_percent_decoded() {
+        use std::os::unix::ffi::OsStringExt;
         assert_eq!(
             parse_osc7(b"7;file://mbp/Users/me/My%20Project%2Fsub", HOST),
             Some(PathBuf::from("/Users/me/My Project/sub"))
