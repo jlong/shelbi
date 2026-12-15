@@ -39,6 +39,9 @@ its checksum. If the machine can't reach the internet, the hub downloads the
 release and copies it over SSH. The resolved path is recorded in the hub's
 `~/.shelbi/machines.json` and shown by `status`.
 
+`setup` installs on macOS and Linux, on x86_64 and ARM (`arm64` or `aarch64`).
+ARM Linux needs a hub newer than 0.17.0, the last release without that build.
+
 A `kind: local` machine needs no setup: it runs the hub's own `shelbi`, and
 `setup` says so and changes nothing. An unknown machine name is an error.
 

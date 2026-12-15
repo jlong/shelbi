@@ -9,7 +9,8 @@ import type { OsKind } from "./os-preference"
  *   the `jlong/shelbi` tap (`scripts/release/update-homebrew-*.rb`; the cask
  *   needs arm64 and macOS 15, `depends_on macos: :sequoia`).
  * - Ubuntu / Debian: the signed APT repository (`build-apt-repo.sh`, amd64,
- *   `stable` suite), and for the desktop app the
+ *   `stable` suite), on ARM the `shelbi_Linux_arm64.tar.gz` release asset
+ *   (`.goreleaser.yaml`), and for the desktop app the
  *   `shelbi-desktop_Linux_x86_64.tar.gz` release asset
  *   (`desktop/scripts/linux-archive.sh`, built on Ubuntu 24.04), installed
  *   the way the AUR package's `package()` does, under `/usr/local`.
@@ -48,6 +49,18 @@ echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/shelbi-archive-keyring.gpg] ht
 
 sudo apt update
 sudo apt install shelbi`
+
+/** The ARM Linux CLI archive from the newest release. */
+export const LINUX_ARM_ARCHIVE_URL = `${REPO}/releases/latest/download/shelbi_Linux_arm64.tar.gz`
+
+const LINUX_ARM_ARCHIVE = `curl -fsSLO ${LINUX_ARM_ARCHIVE_URL}
+mkdir -p shelbi-cli
+tar -xzf shelbi_Linux_arm64.tar.gz -C shelbi-cli
+
+sudo install -Dm755 shelbi-cli/shelbi /usr/local/bin/shelbi
+sudo mkdir -p /usr/local/share/shelbi
+sudo cp -r shelbi-cli/plugins /usr/local/share/shelbi/
+shelbi`
 
 const LINUX_DESKTOP_ARCHIVE = `curl -fsSLO ${LINUX_DESKTOP_ARCHIVE_URL}
 mkdir -p shelbi-desktop
@@ -98,8 +111,15 @@ export const INSTALL_METHODS: Record<OsKind, Record<ClientKind, InstallMethod>> 
   },
   debian: {
     tui: {
-      blocks: [{ code: `${APT}\nshelbi` }],
-      note: "For amd64. The repository is signed, so `apt update` verifies it before anything installs.",
+      blocks: [
+        { label: "On amd64, from APT", code: `${APT}\nshelbi` },
+        {
+          label: "On ARM (aarch64), from the latest release",
+          code: LINUX_ARM_ARCHIVE,
+          download: { href: LINUX_ARM_ARCHIVE_URL, label: "Download .tar.gz" },
+        },
+      ],
+      note: "`uname -m` tells you which you have. The APT repository is signed, so `apt update` verifies it before anything installs. The ARM archive comes with every release after 0.17.0, and runs on any distro with glibc 2.30 or later.",
     },
     desktop: {
       blocks: [
@@ -130,6 +150,7 @@ export const INSTALL_AGENT_PROMPT =
   "Install Shelbi, the open-source agent orchestrator, on this machine. The exact commands for each system are at https://shelbi.dev/install. " +
   "Detect the OS and distro: on macOS use Homebrew (`brew install jlong/shelbi/shelbi`, adding `jlong/shelbi/shelbi-desktop` for the desktop app); " +
   "on Ubuntu or Debian (amd64) use the APT repository at https://apt.shelbi.dev; " +
+  "on ARM Linux (aarch64) use `shelbi_Linux_arm64.tar.gz` from the latest GitHub release; " +
   "on Arch or Omarchy clone https://github.com/jlong/shelbi and run `scripts/install.sh` (then `scripts/install/desktop.sh` for the desktop app). " +
   "If I haven't said, ask whether I want the terminal app (TUI) or the desktop app. " +
   "Finally, make sure at least one coding agent CLI (claude, codex or opencode) is installed and logged in, and run `shelbi --version` to confirm."

@@ -14,6 +14,7 @@ builds:
       - aarch64-apple-darwin
       - x86_64-apple-darwin
       - x86_64-unknown-linux-gnu
+      - aarch64-unknown-linux-gnu
 
 archives:
   - id: shelbi
@@ -83,9 +84,6 @@ nfpms:
         dst: /usr/share/shelbi/plugins/shelbi-docs/.codex-plugin/plugin.json
       - src: plugins/shelbi-docs/skills/shelbi-docs/SKILL.md
         dst: /usr/share/shelbi/plugins/shelbi-docs/skills/shelbi-docs/SKILL.md
-    overrides:
-      deb:
-        file_name_template: "{{ .ProjectName }}_{{ .Version }}_amd64"
 
 checksum:
   name_template: checksums.txt

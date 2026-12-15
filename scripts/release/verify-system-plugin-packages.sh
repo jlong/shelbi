@@ -91,7 +91,7 @@ while IFS= read -r deb; do
   done
   assert_listing_lacks_retired "$listing" "$DEB_PREFIX/"
   rm -f "$listing"
-done < <(find "$DIST_DIR" -maxdepth 1 -type f -name 'shelbi_*_amd64.deb' | sort)
+done < <(find "$DIST_DIR" -maxdepth 1 -type f -name 'shelbi_*.deb' | sort)
 
 if [[ "$deb_count" -eq 0 ]]; then
   echo "error: no Shelbi Debian package found in $DIST_DIR" >&2
