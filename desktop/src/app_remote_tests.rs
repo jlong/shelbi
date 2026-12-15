@@ -152,6 +152,45 @@ fn column_of(cx: &mut TestAppContext, handle: WindowHandle<ShelbiWindow>, id: &s
     })
 }
 
+/// Settings ▸ General in a window with only a remote project has this
+/// computer's Tailscale group; the remote's machines follow its own hub's
+/// settings, so Settings ▸ Workspaces doesn't point there.
+#[gpui::test]
+fn a_remote_projects_window_has_this_computers_tailscale_settings(cx: &mut TestAppContext) {
+    use shelbi_app::settings::tailscale::{Reading, Tailscale};
+    setup(cx);
+    cx.update(|cx| cx.set_global(TerminalSettings::default()));
+    let far = FarHost::new("tailscale");
+    let handle = open(cx, &far);
+    update(cx, handle, |w, window, cx| w.open_settings(Some(SettingsPage::General), window, cx));
+    let view = read(cx, handle, |w, _| match &w.route {
+        Route::Settings(view) => view.clone(),
+        _ => panic!("Settings is open"),
+    });
+    update(cx, handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.load_config(Default::default(), window, cx);
+            v.tailscale_read(Some(Reading { found: Tailscale::Running, again: Duration::from_secs(20) }), cx);
+        })
+    });
+    draw(cx, handle);
+    update(cx, handle, |_, _, cx| view.update(cx, |v, cx| v.offscreen_scroll_to_end(cx)));
+    draw(cx, handle);
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    assert!(vcx.debug_bounds("settings-tailscale-tag").is_some());
+    let at = vcx.debug_bounds("settings-tailscale-switch").expect("the switch is drawn").center();
+    vcx.simulate_click(at, gpui::Modifiers::none());
+    vcx.run_until_parked();
+    assert!(!view.read_with(&vcx, |v, _| v.saved().tailscale.enabled()), "saved here");
+    update(cx, handle, |_, _, cx| view.update(cx, |v, cx| v.toggle_tailscale(cx)));
+    assert!(view.read_with(cx, |v, _| v.tools().tailscale_in_use()));
+    update(cx, handle, |w, _, cx| w.show_settings_page(SettingsPage::Workspaces, cx));
+    draw(cx, handle);
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    assert!(vcx.debug_bounds("machines-heading").is_some());
+    assert!(vcx.debug_bounds("machines-tailscale-link").is_none());
+}
+
 #[gpui::test]
 fn the_remote_window_names_its_host_and_switches_among_its_projects(cx: &mut TestAppContext) {
     setup(cx);

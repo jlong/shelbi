@@ -8,6 +8,7 @@ section here: what landed, its decisions, and what was verified.
 |---|---|---|
 | `tn-relay-reason` | An unreachable machine says why, with or without Tailscale | Landed on `main` on its own (#2791) |
 | `tn-probe` | Find, run and read Tailscale's status | Landed |
+| `tn-setting` | The setting and the Shelbi tag, in both clients and the CLI | Landed |
 
 ## tn-relay-reason
 
@@ -259,3 +260,59 @@ Plan sections 2 and 4. Still nothing a user sees: `tn-daemon` polls, and the
   online, `ohmacky` offline, and `github.com`, a LAN address and an unknown name
   weren't mapped. The first refresh took 4.1 seconds, mostly the login shell that
   finds the CLI, and the next 0.14.
+
+## tn-setting: the Tailscale group
+
+Plan sections 5 (wireframe) and 6. The first part of the feature a user sees.
+
+### What landed
+
+- **One model** (`shelbi_app::settings::tailscale`): the group's words, the look
+  for Tailscale (`read`, and `Watch` for when), and `Group`, how it shows. The
+  two settings are fields of the General page's own form and saves.
+- **Settings ▸ General**, in both clients, after Tools and Notifications: the
+  switch, and the Shelbi tag while it's on and Tailscale is running. One line
+  stands for the group when Tailscale isn't found (switch dimmed) or isn't
+  running (switch usable).
+- **Settings ▸ Workspaces** points there while this computer uses Tailscale,
+  except for a project on another machine.
+- **`shelbi tailscale`**, with `on`, `off` and `tag`. It's left out of
+  `shelbi --help` for everyone.
+- **`shelbi config lint`** warns about a tag no machine can have
+  (`CONFIG_TAILSCALE_TAG`). The block's keys and types were checked already.
+- **The site's global configuration page** documents `tailscale:` and `tools:`.
+
+### Decisions
+
+- **The desktop's Settings opens with no project**: over the New tab, a shell's
+  tab, a machine's screen or the chooser, with the Global pages alone. Before,
+  ⌘, there changed the route and drew nothing. Picking a tab leaves it.
+- **Nothing shows until the first look lands**, so the group never flashes the
+  wrong state. Settings looks again when it opens, after a change, and as often
+  as the reading says.
+- **With the setting off, a look runs nothing.** It only checks whether there's a
+  file to run, so the switch can say "not found".
+- **A bad tag stays typed, with why, and isn't saved.** `my-devices` is saved as
+  `tag:my-devices`, and an empty field is the default.
+- **A Mac App Store Tailscale reads as "isn't running"**, as `tn-probe` left it.
+
+### Verified
+
+- **Off means off.** `test_support::CountingTailscale` is a `tailscale` that
+  counts its runs. With the setting off it counted zero in the TUI's and the
+  desktop's palette smoke tests, in every command `shelbi --help` lists
+  (`tailscale_cli.rs`), and in a daemon left running for 12 seconds. The first
+  three then turn the setting on and count one. The daemon has no such check,
+  since nothing in it asks yet: that is `tn-daemon`'s to add.
+- Each group state, a failed write and the tag in both clients. The desktop also
+  with no project, and in a window with only a remote project.
+- `shelbi --help` is the same with and without a CLI, and runs none.
+- The full desktop suite, and the tests of `shelbi-state`, `shelbi-app`,
+  `shelbi-tui` and `shelbi`. One of those fails on this Mac without this change
+  too: `a_signalled_session_records_the_signal_and_its_sender`, where `/bin/sh`
+  runs `bash`.
+- By hand, in a sandbox root with a stand-in `tailscale`: the TUI's four states
+  and `shelbi tailscale`. Captures, with the desktop's in Light and Dark:
+  `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-setting/`. The "before"
+  images are an earlier capture of the same page. The real Tailscale was never
+  run.

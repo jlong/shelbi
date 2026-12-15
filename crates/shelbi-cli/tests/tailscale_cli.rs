@@ -1,0 +1,296 @@
+//! `shelbi tailscale`, and "off means off": with `tailscale.enabled` off, no
+//! command and no daemon ever runs `tailscale` (`Plans/tailnet-machines.md`,
+//! section 13). Later Tailscale work is covered here without adding to it.
+//!
+//! Every process runs under its own short `/tmp` root with a scrubbed
+//! environment, its own `HOME`, and stubs for what reaches outside it (`ssh`,
+//! `gh`, the service managers), so neither the developer's live Shelbi nor
+//! their Tailscale is ever in reach. The only pids signalled are ones these
+//! tests spawned, or their own sandbox's pid file names.
+
+use std::path::PathBuf;
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use shelbi_state::test_support::{write_executable, CountingTailscale};
+
+const BIN: &str = env!("CARGO_BIN_EXE_shelbi");
+
+/// Programs the sandbox's commands find in place of the real ones: each fails.
+const STUBS: [&str; 10] =
+    ["ssh", "gh", "open", "xdg-open", "security", "launchctl", "systemctl", "loginctl", "claude", "codex"];
+
+/// A root with one open project `p`: a workspace here and one over SSH.
+struct Root {
+    path: PathBuf,
+}
+
+impl Root {
+    fn new(tag: &str) -> Root {
+        let path = PathBuf::from(format!("/tmp/shb-ts-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        let root = Root { path };
+        let (dir, repo) = (&root.path, root.path.join("repo"));
+        for made in [dir.join("projects/p/tasks"), dir.join("bin"), repo.clone()] {
+            std::fs::create_dir_all(made).unwrap();
+        }
+        for stub in STUBS {
+            write_executable(dir.join("bin").join(stub), "#!/bin/sh\nexit 255\n");
+        }
+        // What a login shell started in here finds first.
+        for profile in [".profile", ".zprofile", ".bash_profile"] {
+            std::fs::write(dir.join(profile), format!("export PATH='{}'\n", root.search_path())).unwrap();
+        }
+        let repo = repo.display();
+        std::fs::write(
+            dir.join("projects/p.yaml"),
+            format!(
+                "name: p\nrepo: {repo}\ndefault_branch: main\norchestrator:\n  runner: fake\n\
+                 agent_runners:\n  fake:\n    command: \"true\"\n    flags: []\n\
+                 machines:\n  - {{ name: local, kind: local, work_dir: {repo} }}\n  \
+                 - {{ name: devbox, kind: ssh, host: devbox, work_dir: /tmp/far }}\n\
+                 workspaces:\n  - {{ name: dev, machine: local }}\n  - {{ name: far, machine: devbox }}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(dir.join("projects/p/state.json"), br#"{"open":true}"#).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "init"],
+        ] {
+            let done = Command::new("git").current_dir(root.path.join("repo")).args(args).status().unwrap();
+            assert!(done.success());
+        }
+        root
+    }
+
+    fn search_path(&self) -> String {
+        format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.path.join("bin").display())
+    }
+
+    fn cmd(&self, args: &[String]) -> Command {
+        let mut cmd = Command::new(BIN);
+        cmd.env_clear()
+            .env("HOME", &self.path)
+            .env("PATH", self.search_path())
+            .env("SHELL", "/bin/sh")
+            .env("USER", std::env::var_os("USER").unwrap_or_default())
+            .env("SHELBI_ROOT", &self.path)
+            .env("SHELBI_PROJECT", "p")
+            .env("SHELBI_NO_RETIRE_UNITS", "1")
+            .env("SHELBI_YES", "0")
+            .current_dir(self.path.join("repo"))
+            .args(args)
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        self.cmd(&args).output().expect("run shelbi")
+    }
+
+    fn says(&self, args: &[&str]) -> String {
+        let out = self.run(args);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// Run `args` to its end, or stop it: some commands never end by
+    /// themselves.
+    fn run_briefly(&self, args: &[String]) {
+        let mut child = self.cmd(args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().expect("run shelbi");
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                stop(&mut child);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn config(&self) -> String {
+        std::fs::read_to_string(self.path.join("config.yaml")).unwrap()
+    }
+}
+
+fn stop(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        // A daemon and the sessions a command started here, and only those:
+        // each is asked for under this root. Signal 9, since a login shell
+        // ignores the usual one.
+        let _ = self.run(&["daemon", "stop"]);
+        for session in std::fs::read_dir(self.path.join("sessions")).into_iter().flatten().flatten() {
+            let _ = self.run(&["session", "kill", "--signal", "9", &session.file_name().to_string_lossy()]);
+            // Its folder stays until it's gone: it's where it says so.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !session.path().join("exit.json").exists() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Every command `--help` lists, with a value for each argument it needs.
+fn every_command(root: &Root) -> Vec<Vec<String>> {
+    fn walk(root: &Root, path: &[String], out: &mut Vec<Vec<String>>) {
+        let mut asked = path.to_vec();
+        asked.push("--help".into());
+        let help = String::from_utf8(root.cmd(&asked).output().unwrap().stdout).unwrap();
+        let listed = help.lines().skip_while(|l| !l.starts_with("Commands:")).skip(1);
+        let subs: Vec<&str> = listed
+            .take_while(|l| l.is_empty() || l.starts_with(' '))
+            .filter(|l| l.starts_with("  ") && !l.starts_with("   "))
+            .filter_map(|l| l.split_whitespace().next())
+            .filter(|name| *name != "help")
+            .collect();
+        if subs.is_empty() {
+            let usage = help.lines().find(|l| l.starts_with("Usage:")).unwrap_or_else(|| panic!("{path:?}: {help}"));
+            let mut args = path.to_vec();
+            args.extend(usage.split_whitespace().skip(2 + path.len()).filter_map(value));
+            out.push(args);
+        }
+        for sub in subs {
+            let mut path = path.to_vec();
+            path.push(sub.into());
+            walk(root, &path, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, &[], &mut out);
+    out
+}
+
+/// What to say for one word of a usage line.
+fn value(word: &str) -> Option<String> {
+    let name = word.trim_matches(['<', '>', '.', '|']);
+    if word.starts_with('[') {
+        return None;
+    }
+    Some(match name {
+        // One of several, of which the first will do.
+        "--pid" => return Some("--pid=999999".into()),
+        _ if name.starts_with("PID") => return None,
+        "DURATION" => "1m".into(),
+        "TIME" => "23:59".into(),
+        "ID" | "TASK_ID" | "TASK" => "t-1".into(),
+        "STATUS" | "FROM" => "todo".into(),
+        "NAME" | "WORKSPACE" => "dev".into(),
+        "HOST" => "devbox".into(),
+        "CMD" | "COMMAND" => "true".into(),
+        "THREAD" | "PR_NUMBER" => "1".into(),
+        _ => name.to_string(),
+    })
+}
+
+#[test]
+fn it_says_what_was_found_and_changes_each_setting() {
+    let root = Root::new("says");
+    let tailscale = CountingTailscale::install(&root.path, true);
+    // Keys a newer Shelbi, or the user, put there stay through every write.
+    let kept = "# mine\nmystery: { a: 1 }\n";
+    std::fs::write(root.path.join("config.yaml"), format!("{kept}tools:\n  tailscale: {}\n", tailscale.cli().display()))
+        .unwrap();
+
+    let on = root.says(&["tailscale"]);
+    assert!(on.starts_with("Tailscale is running\n"), "{on}");
+    assert!(on.contains("Use Tailscale for machine status: on\nShelbi tag: tag:shelbi\n"), "{on}");
+    assert!(on.contains("  mac2     online\n") && on.contains("  ohmacky  offline · last seen"), "{on}");
+    assert!(!on.contains("iphone"), "only machines Shelbi can run on: {on}");
+    assert_eq!(tailscale.runs().len(), 1);
+
+    assert!(root.says(&["tailscale", "tag", "my-devices"]).contains("Shelbi tag: tag:my-devices\n"));
+    assert!(root.config().contains("tag: tag:my-devices"), "{}", root.config());
+    let bad = root.run(&["tailscale", "tag", "my devices"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("letters, numbers and dashes"));
+    assert!(root.config().contains("tag: tag:my-devices"), "a bad tag changes nothing");
+
+    let before = tailscale.runs().len();
+    let off = root.says(&["tailscale", "off"]);
+    assert!(off.starts_with("Tailscale is off in Shelbi · machine status uses SSH\n"), "{off}");
+    assert!(off.contains("machine status: off\n") && !off.contains("devbox"), "{off}");
+    assert!(!root.path.join("tailnet.json").exists(), "what it knew is gone");
+    assert_eq!(tailscale.runs().len(), before, "and turning it off asks nothing");
+
+    root.says(&["tailscale", "on"]);
+    root.says(&["tailscale", "tag", "tag:shelbi"]);
+    let config = root.config();
+    assert!(config.starts_with(kept) && !config.contains("enabled") && !config.contains("tag:"), "{config}");
+}
+
+#[test]
+fn without_tailscale_it_says_so() {
+    let root = Root::new("none");
+    let says = root.says(&["tailscale"]);
+    assert!(says.starts_with("Tailscale not found · machine status uses SSH\n"), "{says}");
+    assert!(says.contains("machine status: on\n"), "{says}");
+}
+
+#[test]
+fn help_is_the_same_with_and_without_tailscale_and_never_looks_for_it() {
+    let root = Root::new("help");
+    let without: Vec<String> = ["--help", "-h", "help"].iter().map(|h| root.says(&[h])).collect();
+    let tailscale = CountingTailscale::install(&root.path, true);
+    for (help, before) in ["--help", "-h", "help"].iter().zip(&without) {
+        assert_eq!(&root.says(&[help]), before, "{help}");
+    }
+    assert!(without.iter().all(|h| !h.to_lowercase().contains("tailscale")), "{without:?}");
+    assert_eq!(tailscale.runs(), [""; 0]);
+    // Named in the docs, so it explains itself.
+    assert!(root.says(&["tailscale", "--help"]).contains("Settings ▸ General"));
+}
+
+#[test]
+fn with_the_setting_off_no_command_runs_tailscale() {
+    let root = Root::new("all");
+    let mut commands = every_command(&root);
+    assert!(commands.len() > 100, "{}", commands.len());
+    let more: [&[&str]; 8] = [
+        &[],
+        &["tailscale"],
+        &["tailscale", "tag", "mine"],
+        &["tailscale", "off"],
+        &["docs", "tree"],
+        &["machine", "check", "devbox"],
+        &["machine", "setup", "devbox"],
+        &["machine", "status", "devbox"],
+    ];
+    commands.extend(more.iter().map(|c| c.iter().map(|a| a.to_string()).collect()));
+
+    let tailscale = CountingTailscale::install(&root.path, false);
+    for command in &commands {
+        root.run_briefly(command);
+        assert_eq!(tailscale.runs(), [""; 0], "shelbi {}", command.join(" "));
+        assert!(!root.path.join("tailnet.json").exists(), "shelbi {}", command.join(" "));
+        if !root.config().contains("enabled: false") {
+            panic!("shelbi {} turned it on", command.join(" "));
+        }
+    }
+    // The script does count: on, the same binary runs it.
+    tailscale.set(true);
+    root.says(&["tailscale"]);
+    assert_eq!(tailscale.runs().len(), 1);
+}
+
+#[test]
+fn with_the_setting_off_a_daemon_left_running_never_runs_tailscale() {
+    let root = Root::new("daemon");
+    let tailscale = CountingTailscale::install(&root.path, false);
+    let args = ["daemon", "run"].map(String::from);
+    let mut daemon = root.cmd(&args).stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    // Past the longest it would wait to look at the setting again, and a few
+    // polls of the project's machines.
+    std::thread::sleep(Duration::from_secs(12));
+    let running = daemon.try_wait().unwrap().is_none();
+    stop(&mut daemon);
+    assert!(running, "the daemon stayed up");
+    assert_eq!(tailscale.runs(), [""; 0]);
+}

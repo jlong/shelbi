@@ -829,6 +829,7 @@ fn lint_global(
         if let Some(text) = texts.get(&entry.logical_id) {
             lint_typed_yaml::<UserConfig>(entry, text, out);
             lint_theme_ids(entry, text, out);
+            lint_tailscale_tag(entry, text, out);
         }
     }
     if let Some(entry) = find_entry(entries, "global.hub") {
@@ -881,6 +882,28 @@ fn lint_theme_ids(entry: &InventoryEntry, text: &str, out: &mut Vec<Diagnostic>)
             locate_nested_key(text, client.key(), key),
         ));
     }
+}
+
+/// A `tailscale.tag` no Tailscale machine could have: a warning, since it only
+/// orders a list. (The block's shape is the typed check's.)
+fn lint_tailscale_tag(entry: &InventoryEntry, text: &str, out: &mut Vec<Diagnostic>) {
+    let Ok(cfg) = yaml_serde::from_str::<UserConfig>(text) else {
+        return; // CONFIG_YAML_SYNTAX already says why
+    };
+    let tag = cfg.tailscale.tag();
+    let remedy = match shelbi_state::parse_tailscale_tag(tag) {
+        Ok(full) if full == tag => return,
+        Ok(full) => format!("Write it as Tailscale does: `{full}`."),
+        Err(why) => why,
+    };
+    out.push(diag(
+        entry,
+        Severity::Warning,
+        "CONFIG_TAILSCALE_TAG",
+        format!("`tailscale.tag: {tag}` isn't a tag a machine can have, so none is listed first"),
+        Some(remedy),
+        locate_nested_key(text, "tailscale", "tag"),
+    ));
 }
 
 /// Where `parent.key` is in a YAML file: the first `key:` indented under the
@@ -1782,6 +1805,34 @@ mod tests {
         let mut diagnostics = Vec::new();
         lint_typed_yaml::<UserConfig>(&entry, "desktop:\n  theme: 7\n  appearance: purple\n", &mut diagnostics);
         assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    }
+
+    #[test]
+    fn the_tailscale_block_is_checked() {
+        let entry = fake_entry("global.preferences", SurfaceFormat::Yaml);
+        let lint = |text: &str| {
+            let mut diagnostics = Vec::new();
+            lint_typed_yaml::<UserConfig>(&entry, text, &mut diagnostics);
+            lint_tailscale_tag(&entry, text, &mut diagnostics);
+            diagnostics
+        };
+        for fine in [
+            "",
+            "tailscale:\n  enabled: false\n  ssh: true\n  tag: tag:my-devices\ntools:\n  tailscale: /opt/ts/tailscale\n",
+        ] {
+            assert!(lint(fine).is_empty(), "{fine:?}: {:?}", lint(fine));
+        }
+        for (tag, remedy) in [("my-devices", "`tag:my-devices`"), ("'tag:my devices'", "letters, numbers and dashes")] {
+            let found = lint(&format!("editor: vim\ntailscale:\n  enabled: false\n  tag: {tag}\n"));
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!((found[0].code.as_str(), found[0].severity), ("CONFIG_TAILSCALE_TAG", Severity::Warning));
+            assert_eq!((found[0].location.line, found[0].location.column), (4, 3));
+            assert!(found[0].remediation.as_deref().unwrap().contains(remedy), "{found:?}");
+        }
+        let unknown = lint("tailscale:\n  enable: false\n");
+        assert!(unknown.iter().any(|d| d.code == "CONFIG_UNKNOWN_FIELD"), "{unknown:?}");
+        let wrong = lint("tailscale:\n  enabled: sometimes\n");
+        assert!(wrong.iter().any(|d| d.code == "CONFIG_YAML_SYNTAX"), "{wrong:?}");
     }
 
     #[test]

@@ -134,6 +134,8 @@ enum SettingsMsg {
     Written(Result<shelbi_state::UserConfig, String>, Option<PanelTools>),
     /// The installed editors and diff tools, for General's pickers.
     ToolsDetected(shelbi_state::tools::DetectedTools),
+    /// A look for Tailscale ended (`None`: it couldn't look).
+    Tailscale(Option<shelbi_app::settings::tailscale::Reading>),
     /// The Workflows page's read of its project's workflow config.
     WorkflowsLoaded(Ticket, Box<Result<WorkflowConfig, String>>),
     /// One Workflows edit, applied and saved.
@@ -198,6 +200,10 @@ pub(crate) type TrackerServiceFor =
 pub(crate) type DocsPortsFor = Arc<
     dyn Fn(&str) -> (shelbi_app::settings::store::Store, shelbi_app::settings::docs::Ask) + Send + Sync,
 >;
+
+/// Looks for Tailscale (blocking; run off the UI thread). Production reads
+/// the machine; a test's finds nothing unless it says so.
+type TailscaleReader = Arc<dyn Fn() -> Option<shelbi_app::settings::tailscale::Reading> + Send + Sync>;
 
 /// Reads the General summary for a project (blocking; run off the UI thread).
 type SettingsReader = Arc<dyn Fn(Option<&str>) -> GeneralSummary + Send + Sync>;
@@ -1713,6 +1719,7 @@ struct ShellState {
     /// Detects General's installed tools (disk in production; a fixture in
     /// tests).
     tools_reader: ToolsReader,
+    tailscale_reader: TailscaleReader,
     /// What the open panels' Edit / View Diff become after a General save.
     panel_tools: PanelToolsReader,
     /// `keys.yaml` for the Keybindings page (disk in production).
@@ -1958,6 +1965,10 @@ impl ShellState {
         });
         #[cfg(test)]
         let tools_reader: ToolsReader = Arc::new(|_| settings::fixture_detected());
+        #[cfg(not(test))]
+        let tailscale_reader: TailscaleReader = Arc::new(shelbi_app::settings::tailscale::read);
+        #[cfg(test)]
+        let tailscale_reader: TailscaleReader = Arc::new(|| None);
         let panel_tools: PanelToolsReader = Arc::new(|project: &str, cfg: &shelbi_state::UserConfig| {
             // Tests never read a project from the real `~/.shelbi`.
             let diff_command = !cfg!(test)
@@ -2085,6 +2096,7 @@ impl ShellState {
             tracker_service,
             docs_ports,
             tools_reader,
+            tailscale_reader,
             panel_tools,
             keys_store,
             agents_reader,
@@ -4629,6 +4641,7 @@ impl ShellState {
                     }
                 }
                 SettingsMsg::ToolsDetected(detected) => self.settings.tools_detected(detected),
+                SettingsMsg::Tailscale(reading) => self.settings.tailscale_read(Instant::now(), reading),
                 SettingsMsg::WorkflowsLoaded(ticket, config) => {
                     self.settings.workflows_loaded(&ticket, *config);
                 }
@@ -4731,6 +4744,9 @@ impl ShellState {
             if due {
                 self.load_settings(true);
             }
+            if self.settings.begin_tailscale(Instant::now()) {
+                self.look_for_tailscale();
+            }
         }
         // A theme config.yaml now holds (read on entering Settings or after
         // an outside edit, or just saved): every surface paints in it from
@@ -4740,6 +4756,19 @@ impl ShellState {
             self.dirty = true;
         }
         landed
+    }
+
+    /// Look for Tailscale off the UI thread, for General's group and
+    /// Workspaces' line.
+    fn look_for_tailscale(&mut self) {
+        let reader = self.tailscale_reader.clone();
+        let tx = self.settings_tx.clone();
+        let spawned = std::thread::Builder::new().name("shelbi-shell-tailscale".into()).spawn(move || {
+            let _ = tx.send(SettingsMsg::Tailscale(reader()));
+        });
+        if spawned.is_err() {
+            self.settings.tailscale_read(Instant::now(), None);
+        }
     }
 
     /// Write one preference off the UI thread (General's immediate-save
@@ -9583,6 +9612,68 @@ mod tests {
         home
     }
 
+    /// A home whose `tailscale` counts its runs, read by the shell's real look
+    /// for it, for the smoke test: with the setting off, nothing in the TUI may
+    /// run it, whatever later work adds. Dropped, the home is put back.
+    struct CountedTailscale {
+        home: PathBuf,
+        before: Option<std::ffi::OsString>,
+        tailscale: shelbi_state::test_support::CountingTailscale,
+        _env: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl CountedTailscale {
+        fn off() -> Self {
+            let env = crate::test_support::ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let home = temp_home("tailscale");
+            let before = std::env::var_os("SHELBI_HOME");
+            std::env::set_var("SHELBI_HOME", &home);
+            let tailscale = shelbi_state::test_support::CountingTailscale::install(&home, false);
+            CountedTailscale { home, before, tailscale, _env: env }
+        }
+
+        /// Open Settings on `page` and let the look for Tailscale it starts land.
+        fn look(&self, st: &mut ShellState, page: SettingsPage) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            st.tailscale_reader = Arc::new(move || {
+                let reading = shelbi_app::settings::tailscale::read();
+                tx.send(()).unwrap();
+                reading
+            });
+            assert!(!st.settings_open());
+            st.open_settings_at(Some(page));
+            st.poll_settings();
+            rx.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| panic!("{page:?} looks for Tailscale"));
+            // The read is in; its message follows at once.
+            while st.settings.looking_for_tailscale() {
+                st.poll_settings();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            st.leave_settings();
+        }
+
+        /// After the shell has done all it does: nothing ran `tailscale`,
+        /// though what it looks for is there to run.
+        fn check(self, st: &mut ShellState) {
+            self.look(st, SettingsPage::General);
+            self.look(st, SettingsPage::Workspaces);
+            assert_eq!(self.tailscale.runs(), [""; 0]);
+            self.tailscale.set(true);
+            self.look(st, SettingsPage::General);
+            assert_eq!(self.tailscale.runs().len(), 1, "it counts: on, the same look runs it");
+        }
+    }
+
+    impl Drop for CountedTailscale {
+        fn drop(&mut self) {
+            match self.before.take() {
+                Some(home) => std::env::set_var("SHELBI_HOME", home),
+                None => std::env::remove_var("SHELBI_HOME"),
+            }
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
+    }
+
     /// Run `body` in a temp `SHELBI_HOME` with the Zen intro already seen and
     /// the hub socket pointed into that home (no test probes the real hub).
     fn in_zen_home(tag: &str, body: impl FnOnce(&std::path::Path)) {
@@ -12537,9 +12628,11 @@ mod tests {
     /// run through the real UI path (Ctrl+Space opens the palette, the title is
     /// typed, the arrows land on the entry, Enter runs it), the frame is drawn
     /// on ratatui's `TestBackend` with the entry on screen, and the command's
-    /// effect is what reaches the executor.
+    /// effect is what reaches the executor. Tailscale is there but turned off,
+    /// and none of it may run `tailscale`.
     #[test]
     fn every_registry_command_runs_from_the_palette() {
+        let tailscale = CountedTailscale::off();
         let mut st = smoke_state();
         // `alpha`'s Developer shown, so its Switch Provider is listed.
         if let Some(row) = st.sidebar_model.as_mut().and_then(|m| m.workspaces.iter_mut().find(|w| w.name == "alpha")) {
@@ -12677,6 +12770,8 @@ mod tests {
         ] {
             assert!(ran.iter().any(|r| r == id), "{id} was walked");
         }
+        st.effect_tap = None;
+        tailscale.check(&mut st);
     }
 
     /// A smoke state whose `alpha` works on `t-1` as the Developer, shown in

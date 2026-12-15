@@ -58,7 +58,7 @@ use shelbi_app::settings::workspaces::{
     kind_label, Intent, Load, MachineRow, MachineStatus, PoolIndex, WorkspaceRow,
     WorkspacesState,
 };
-use shelbi_app::settings::{Job, Ticket};
+use shelbi_app::settings::{tailscale, Job, SettingsPage, Ticket};
 use shelbi_core::pool::{MachineChange, PoolError};
 
 use super::machine_form;
@@ -84,6 +84,9 @@ pub(crate) enum Item {
     Workspace(usize),
     AddMachine,
     Machine(usize),
+    /// "Tailscale settings are in General ›", while this computer uses
+    /// Tailscale.
+    Tailscale,
     /// Try again, after a read failed.
     Retry,
 }
@@ -103,6 +106,8 @@ pub(crate) enum Ask {
     /// Run this readiness request off the UI thread; its outcome comes back
     /// to [`WorkspacesPage::check_finished`].
     RunCheck(Box<CheckJob>),
+    /// Go to another Settings page.
+    ShowPage(SettingsPage),
 }
 
 /// A machine form's readiness request, for the shell's worker thread: the
@@ -200,6 +205,8 @@ pub(crate) struct WorkspacesPage {
     /// The remotes' prober, while the page shows (never under test).
     prober: Option<ReachabilityProber>,
     home: Option<PathBuf>,
+    /// Whether this computer uses Tailscale.
+    tailscale: bool,
     /// Results that landed after the page moved on (another project, a
     /// newer request).
     dropped: usize,
@@ -222,6 +229,7 @@ impl Default for WorkspacesPage {
             forms: 0,
             prober: None,
             home: std::env::var_os("HOME").map(PathBuf::from),
+            tailscale: false,
             dropped: 0,
             hits: Vec::new(),
         }
@@ -286,6 +294,13 @@ impl WorkspacesPage {
     #[cfg(test)]
     pub(crate) fn state_mut(&mut self) -> Option<&mut WorkspacesState> {
         self.state.as_mut()
+    }
+
+    /// Whether this computer uses Tailscale, and so the page says where its
+    /// settings are.
+    pub(crate) fn set_tailscale(&mut self, in_use: bool) {
+        self.tailscale = in_use;
+        self.cursor = self.cursor.min(self.items().len().saturating_sub(1));
     }
 
     /// Whether the form or the confirmation is up (it takes every key).
@@ -468,6 +483,7 @@ impl WorkspacesPage {
                 out.extend((0..index.workspaces.len()).map(Item::Workspace));
                 out.push(Item::AddMachine);
                 out.extend((0..index.machines.len()).map(Item::Machine));
+                out.extend(self.tailscale.then_some(Item::Tailscale));
                 out
             }
         }
@@ -499,6 +515,7 @@ impl WorkspacesPage {
                 Some(name) => self.open(Intent::ConfigureMachine(name)),
                 None => Ask::Stay,
             },
+            Item::Tailscale => Ask::ShowPage(SettingsPage::General),
             Item::Retry => Ask::Reload,
         }
     }
@@ -997,6 +1014,16 @@ impl WorkspacesPage {
                      project there. ⏎ or c on a machine configures it.",
                     Style::default().fg(palette().muted),
                 );
+                if self.tailscale {
+                    rows.push(PageRow::blank());
+                    let mut style = Style::default().fg(palette().cyan);
+                    if sel(Item::Tailscale) {
+                        style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+                    }
+                    for l in shelbi_app::overlay::error_log::wrap(tailscale::POINTER, width.max(1)) {
+                        rows.push(PageRow::item(Line::from(Span::styled(l, style)), at(Item::Tailscale)));
+                    }
+                }
             }
         }
         rows
