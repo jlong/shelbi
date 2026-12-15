@@ -73,9 +73,10 @@ use std::time::{Duration, Instant, SystemTime};
 use chrono::{DateTime, Utc};
 
 use shelbi_core::{
-    default_workflow, AwarenessMode, Column, IssueTrackerBackend, Project, StatusCategory, Workflow,
+    default_workflow, AwarenessMode, Column, Error, IssueTrackerBackend, Project, StatusCategory, Workflow,
     DEFAULT_WORKFLOW_NAME,
 };
+use crate::offline::StartedBy;
 use crate::workspace::upsert_pushed_tip;
 use crate::session_backend::{
     backend, KillReason, Liveness, SessionBackend, SessionTarget, SlotDeath,
@@ -5400,6 +5401,11 @@ fn maybe_supervise_workspace(
                     state.stand_down();
                     log_stand_down(project, &workspace.name, why);
                 }
+                Ok(Redispatch::Offline(why)) => {
+                    // Not a crash to count. The next tick tries again.
+                    state.forget_last_restart();
+                    tracing::debug!(workspace = %workspace.name, task = %task_id, "relaunch put off: {why}");
+                }
                 Ok(Redispatch::Relaunched) => {
                     if let Err(e) = shelbi_state::append_supervision_event(
                         &project.name,
@@ -5494,6 +5500,8 @@ pub(crate) enum Redispatch {
     /// The task no longer belongs on this slot; nothing was launched. Carries
     /// the `reason=` token for the stand-down line.
     Superseded(&'static str),
+    /// The machine is offline, so nothing was tried. Carries the refusal.
+    Offline(String),
 }
 
 /// Why a task can't be relaunched on `workspace_name`, read from the task itself
@@ -5543,7 +5551,7 @@ pub(crate) fn redispatch_workspace(
         crate::branch::branch_name_for_task(project, Some(&workflow), &tf.task)
             .map_err(|e| e.to_string())?;
     let agent = crate::dispatch::resolve_active_agent(&project.name, &tf.task);
-    crate::workspace::start_workspace_on_task(
+    let started = crate::workspace::start_workspace_on_task(
         crate::workspace::StartSpec {
             project,
             workspace,
@@ -5554,10 +5562,14 @@ pub(crate) fn redispatch_workspace(
             launch_override: tf.task.launch.as_ref(),
             // A crash relaunch: the same session coming back.
             fresh_dispatch: false,
+            started_by: StartedBy::Shelbi,
         },
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(Redispatch::Relaunched)
+    );
+    match started {
+        Ok(_) => Ok(Redispatch::Relaunched),
+        Err(Error::MachineOffline(why)) => Ok(Redispatch::Offline(why)),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 
@@ -5795,6 +5807,11 @@ fn maybe_dispatch_parked_active_gates(project: &Project) {
                 workspace = %g.workspace,
                 "auto-dispatched a parked agent-owned active gate",
             ),
+            // It's tried again when the machine is back, so a line every tick
+            // would say nothing.
+            Err(Error::MachineOffline(why)) => {
+                tracing::debug!(project = %project.name, task = %tf.task.id, "active gate put off: {why}");
+            }
             Err(e) => {
                 // Surface the failure in events.log, not just the tracing logs —
                 // a gate that can't be dispatched (no free workspace) is
@@ -6708,6 +6725,7 @@ pub(crate) fn resume_dev_workspace(
             launch_override: tf.task.launch.as_ref(),
             // The stranded session coming back after a quit.
             fresh_dispatch: false,
+            started_by: StartedBy::Shelbi,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -10779,6 +10797,31 @@ Auto mode works better when it knows your environment. Takes about a minute.
         assert_eq!(state.restart_count(), 0, "not a crash, so no budget spent");
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_relaunch_on_an_offline_machine_never_counts_toward_giving_up() {
+        let _g = crate::test_lock::isolated_home();
+        let home = std::path::PathBuf::from(std::env::var_os("SHELBI_HOME").unwrap());
+        let work_dir = home.join("repo");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let mut project = local_project(&work_dir);
+        project.machines[0].kind = shelbi_core::MachineKind::Ssh;
+        project.machines[0].host = Some("devbox".into());
+        shelbi_state::save_project(&project).unwrap();
+        shelbi_state::scaffold_project_statuses(&project.name).unwrap();
+        shelbi_state::scaffold_project_workflow(&project.name).unwrap();
+        shelbi_state::save_task(&project.name, &in_progress_task("t-dev", "alpha"), "work").unwrap();
+        let offline = shelbi_state::test_support::tailscale_offline(120);
+        shelbi_state::test_support::write_tailnet_file(&home, 1, "devbox", offline);
+
+        // More refusals than the cap allows crashes, all inside its window.
+        let mut state = SupervisionState::default();
+        supervise_alpha_after_it_dies(&project, &mut state, 20);
+        assert_eq!(state.restart_count(), 0, "log:\n{}", events_log());
+        assert!(state.ever_alive(), "still watched, so it's relaunched once the machine is back");
+        let log = events_log();
+        assert!(!log.contains("supervision="), "log:\n{log}");
     }
 
     #[test]

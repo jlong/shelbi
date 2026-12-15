@@ -3583,17 +3583,25 @@ pub fn list_ready(project: &str) -> Result<Vec<IssueFile>> {
 /// ([`BoardOccupancy`]). `review`-tagged slots are excluded from
 /// the pool entirely — they never take dev dispatch, so an idle review slot is
 /// not spare capacity and a review slot serving a handoff task is not a busy
-/// *dev* slot. This keeps the heartbeat's `idle_workspaces=` equal to the
+/// *dev* slot. Neither are workspaces on a machine that is offline
+/// ([`tailnet::offline_machines`]). This keeps the heartbeat's `idle_workspaces=` equal to the
 /// dev-slot view of `shelbi workspace list`. Surfaced in the heartbeat payload
 /// so the orchestrator can tell, at emit time, whether there's spare dev
 /// capacity to absorb eligible backlog work.
 pub fn idle_workspace_count(project: &Project) -> Result<usize> {
     let busy = BoardOccupancy::read(project)?.busy_slots(None);
-    Ok(idle_dev_workspace_count_from(
+    Ok(idle_dev_workspaces(project, &busy))
+}
+
+/// The idle dev workspaces of `project` that could start something now: a
+/// machine that is offline has none.
+fn idle_dev_workspaces(project: &Project, busy: &HashSet<String>) -> usize {
+    let offline = tailnet::offline_machines(project);
+    idle_dev_workspace_count_from(
         &project.workspaces,
-        |w| project.effective_tags(w).contains("review"),
-        &busy,
-    ))
+        |w| project.effective_tags(w).contains("review") || offline.contains_key(&w.machine),
+        busy,
+    )
 }
 
 /// Like [`idle_workspace_count`], but read from the daemon-published board
@@ -3620,17 +3628,13 @@ pub fn idle_workspace_count_warm(project: &Project) -> Result<Option<usize>> {
     };
     fold_assignment_overlay(&project.name, &project.issue_tracker, &mut board);
     let busy = BoardOccupancy::from_board(project, board).busy_slots(None);
-    Ok(Some(idle_dev_workspace_count_from(
-        &project.workspaces,
-        |w| project.effective_tags(w).contains("review"),
-        &busy,
-    )))
+    Ok(Some(idle_dev_workspaces(project, &busy)))
 }
 
 /// Pure core of [`idle_workspace_count`]: the dev-pool arithmetic once
-/// occupancy is known. Counts declared workspaces that are **not** review slots
-/// (`is_review` reports a workspace's `review` tag — via the project's effective
-/// tags at the call sites) and whose name is not in `busy` (the active-task set
+/// occupancy is known. Counts declared workspaces that are in the pool
+/// (`out_of_pool` reports a `review` tag, via the project's effective tags, or
+/// an offline machine) and whose name is not in `busy` (the active-task set
 /// from [`BoardOccupancy::busy_slots`]). Split out so unit tests can drive it
 /// with in-memory fixtures without touching disk or `SHELBI_HOME`.
 ///
@@ -3642,12 +3646,12 @@ pub fn idle_workspace_count_warm(project: &Project) -> Result<Option<usize>> {
 /// with, and it stays consistent whether the review slot is idle or serving.
 pub fn idle_dev_workspace_count_from(
     workspaces: &[shelbi_core::WorkspaceSpec],
-    is_review: impl Fn(&shelbi_core::WorkspaceSpec) -> bool,
+    out_of_pool: impl Fn(&shelbi_core::WorkspaceSpec) -> bool,
     busy: &HashSet<String>,
 ) -> usize {
     workspaces
         .iter()
-        .filter(|w| !is_review(w))
+        .filter(|w| !out_of_pool(w))
         .filter(|w| !busy.contains(w.name.as_str()))
         .count()
 }
@@ -8268,6 +8272,43 @@ statuses:
             None,
             "a stale index must not yield an idle count"
         );
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Neither the heartbeat's count nor the one read off disk offers a
+    /// workspace whose machine is offline, so nothing wakes Zen for it.
+    #[test]
+    fn idle_workspace_counts_leave_out_offline_machines() {
+        let _g = LOCK.lock().unwrap();
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        let name = "ghguard-idle-offline";
+        write_gh_project_ws(&home, name, &["alpha", "bravo", "charlie"]);
+        let mut idx = BoardIndex::fresh(vec![in_progress_card("t", Some("alpha"))]);
+        idx.repo = Some(github_board_repo("owner/repo"));
+        seed_assignment_overlay(name, &idx.board);
+        write_board_index(name, &idx).unwrap();
+        // `alpha` (busy) and `bravo` are on devbox, `charlie` is here.
+        let mut project = load_project(name).unwrap();
+        let mut devbox = project.machines[0].clone();
+        devbox.name = "devbox".into();
+        devbox.kind = shelbi_core::MachineKind::Ssh;
+        devbox.host = Some("devbox".into());
+        project.machines.push(devbox);
+        for workspace in &mut project.workspaces[..2] {
+            workspace.machine = "devbox".into();
+        }
+        let counts = || {
+            (idle_workspace_count_warm(&project).unwrap(), idle_workspace_count(&project).unwrap())
+        };
+        assert_eq!(counts(), (Some(2), 2), "no Tailscale");
+        test_support::write_tailnet_file(&home, 7200, "devbox", test_support::tailscale_offline(10));
+        assert_eq!(counts(), (Some(2), 2), "an old file");
+        test_support::write_tailnet_file(&home, 1, "devbox", serde_json::json!({ "tailscale": "online" }));
+        assert_eq!(counts(), (Some(2), 2), "online");
+        test_support::write_tailnet_file(&home, 1, "devbox", test_support::tailscale_offline(10));
+        assert_eq!(counts(), (Some(1), 1), "offline: only `charlie` can take work");
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&home);
     }

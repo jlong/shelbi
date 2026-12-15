@@ -41,6 +41,7 @@ pub mod machines_model;
 pub mod merge_conflict;
 pub mod migration;
 pub mod mutate;
+pub mod offline;
 mod opencode_inbox;
 mod opencode_sessions;
 pub mod poller;

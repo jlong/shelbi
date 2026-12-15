@@ -63,6 +63,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crate::offline::StartedBy;
 use crate::session_backend::SessionBackend;
 
 use shelbi_core::{IssueLaunchConfig, Project, RunnerKind, WorkspaceSpec};
@@ -591,6 +592,7 @@ fn relaunch_worker(project_name: &str, w: &WorkerSession, continue_conversation:
             launch_override: tf.task.launch.as_ref(),
             // The switched session itself, now on its new runner.
             fresh_dispatch: false,
+            started_by: StartedBy::User,
         },
         continue_conversation,
     )

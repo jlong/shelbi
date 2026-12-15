@@ -20,6 +20,7 @@ use shelbi_core::{
     WorkspaceSpec,
 };
 
+use crate::offline::StartedBy;
 use crate::session_backend::{backend, KillReason, Liveness, SessionBackend, SessionTarget};
 
 pub(crate) mod opencode;
@@ -2597,6 +2598,10 @@ pub struct StartSpec<'a> {
     /// this same issue; a relaunch keeps it
     /// ([`shelbi_state::session_runner::end_stale_workspace_session_runner`]).
     pub fresh_dispatch: bool,
+    /// Who asked. [`start_workspace_on_task`] refuses Shelbi's own starts on a
+    /// machine that is offline; whoever starts for the user has already tried
+    /// it ([`crate::offline::check_before_start`]).
+    pub started_by: StartedBy,
 }
 
 /// The runner spec + permission mode a dispatch should launch with, after the
@@ -2782,6 +2787,9 @@ fn restore_session_handoff(project: &str, workspace: &str, task_id: &str, text: 
 /// needed), and start the runner with an initial prompt. Bails on a dirty
 /// worktree so the user doesn't silently lose work.
 pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
+    if spec.started_by == StartedBy::Shelbi {
+        crate::offline::refuse_if_offline(spec.project, spec.workspace, spec.task_id)?;
+    }
     // Cutover gate (`rt-cutover-migration`): on the session backend, never start
     // an agent in a worktree that hasn't finished migrating off tmux — a
     // surviving tmux agent may still hold it. A no-op on the tmux runtime. This
@@ -16257,6 +16265,7 @@ mod sync_worktree_freshcut_tests {
             agent: None,
             launch_override: None,
             fresh_dispatch: true,
+            started_by: StartedBy::User,
         });
         drop(phase);
 
@@ -16310,6 +16319,7 @@ mod sync_worktree_freshcut_tests {
             agent: None,
             launch_override: None,
             fresh_dispatch: true,
+            started_by: StartedBy::User,
         });
 
         let events = std::fs::read_to_string(home.join("events.log")).unwrap_or_default();
@@ -16588,6 +16598,7 @@ mod sync_worktree_freshcut_tests {
             agent: None,
             launch_override: None,
             fresh_dispatch: true,
+            started_by: StartedBy::User,
         });
 
         let events = std::fs::read_to_string(home.join("events.log")).unwrap_or_default();
@@ -16646,6 +16657,7 @@ mod sync_worktree_freshcut_tests {
                 agent: None,
                 launch_override: None,
                 fresh_dispatch: true,
+                started_by: StartedBy::User,
             });
         };
         let body_for = |task_id: &str| {

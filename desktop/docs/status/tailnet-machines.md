@@ -16,6 +16,7 @@ section here: what landed, its decisions, and what was verified.
 | `tn-setup-ui` | Set Up, Install Shelbi and Update, in both clients | Landed |
 | `tn-daemon` | Poll it in the daemon, and record machines going offline and coming back | Landed |
 | `tn-picker-tui` | Ctrl+T in the TUI's Add machine form and Connect dialog | Landed |
+| `tn-cli-words` | The CLI says offline, idle counts leave it out, and the dispatch rule | Landed |
 
 ## tn-relay-reason
 
@@ -722,3 +723,71 @@ Plan sections 5 and 7.
 - Before and after captures:
   `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-picker-tui/`.
 - Not run against a real tailnet: the lists are fixtures.
+
+## tn-cli-words: the CLI's words and the dispatch rule
+
+Plan sections 4 and 5. `tn-daemon` writes the `tailnet.json` these read, so a hub
+with Tailscale shows them now.
+
+### What landed
+
+- **One question, two forms** (`tailnet.rs`). `offline_machines(project)` names
+  the project's offline machines, and `host_state(host, failure)` is the verdict
+  for one. Both only look at the file, so a tick can call them.
+- **The three commands.** `workspace list`, `status` and `machine status` use the
+  plan's words. An offline machine isn't probed at all. A machine that is online
+  but doesn't answer reads `unreachable (devbox is online; relay: …)`. A probe that
+  does answer is noted (`note_answer`).
+- **Idle counts.** A workspace on an offline machine leaves the idle count in
+  `shelbi status` and the heartbeat's `idle_workspaces=`, so Zen isn't woken for
+  it. One with work on it still counts as busy.
+- **The dispatch rule** (`shelbi-orchestrator/src/offline.rs`). Every launch says
+  who asked (`StartSpec::started_by`).
+  - Shelbi's own starts are refused with `Error::MachineOffline`, before anything
+    changes. A relaunch gives its restart back
+    (`SupervisionState::forget_last_restart`), and the auto-loader and the gates
+    use another machine's workspace if one is free. None of them logs an event or
+    counts a failure.
+  - A user's start makes one SSH attempt, 10 seconds at most
+    (`remote_session::try_host`). An answer is noted and the start goes ahead.
+    Otherwise it's refused with nothing changed. The same goes for a review load,
+    before the slot's current issue is evicted.
+- **A launch that fails** starts with what Tailscale knows: the machine went
+  offline meanwhile, or it's online and SSH didn't connect. Today's error follows.
+
+### Decisions
+
+- **Zen is told apart by its reason:** `zen:` or `orchestrator:zen-`. Every other
+  `shelbi issue start`, the orchestrator's included, counts as the user's.
+- **The check is also made before `start_workspace_on_task`.** The plan puts
+  Shelbi's own there, but the loader and the gates write the assignment and an
+  event first, so they ask earlier too. The one at the top stays as the backstop.
+- **"Answered, but SSH couldn't sign in"** replaces "didn't answer" when SSH
+  reached the machine and was refused.
+- **Only `ssh`'s own exit code, 255, counts as a connection failure.** A "Connection
+  refused" printed by a command on the far side is about something else.
+- **Only supervision's relaunch gives a restart back.** The relaunch passes act on
+  this computer's workspaces only, so no refusal can reach them today.
+- **A review load doesn't say "Trying it anyway…".** The clients' loads have nowhere
+  to print it, so an offline machine just takes up to 10 seconds to refuse.
+
+### Verified
+
+- Failure catalog rows 1 and 20 under the plan's test names, for the CLI and the
+  dispatch. `crates/shelbi-cli/tests/offline_words.rs` is the golden output of
+  each command with no file, an old one and a current one. Its stub `ssh` counts
+  its runs, and an offline machine gets none.
+- A refused start compares the whole home, the branches and the worktrees before
+  and after. Twenty refused relaunches count none.
+- Root clippy is clean, and the tests of `shelbi-state`, `shelbi-app`,
+  `shelbi-tui`, `shelbi` and `shelbi-orchestrator` pass on devbox, before the
+  rebase over `tn-daemon` and `tn-picker-tui`. After it: a compile check of the
+  workspace, and the tests of `shelbi-state`, which is where the two overlap.
+- `sixteen_busy_panes_keep_the_ui_responsive` (`shelbi-tui`) wants every tick under
+  2 seconds and fails now and then while devbox is busy: 2 runs of 6 without this
+  change, 3 of 6 with it. It passed in the last full run.
+- **The desktop checks were not run here.** They run on the hub. Nothing under
+  `desktop/src` changed.
+- **Not checked live:** no real machine was taken offline. That is `tn-qa`'s.
+- Captures: `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-cli-words/`
+  on devbox.

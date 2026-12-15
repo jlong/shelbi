@@ -1518,6 +1518,7 @@ fn resume(
             launch_override: tf.task.launch.as_ref(),
             // `issue resume`: the stranded session coming back.
             fresh_dispatch: false,
+            started_by: shelbi_orchestrator::offline::StartedBy::User,
         },
     ) {
         Ok(addr) => addr,
