@@ -9665,6 +9665,8 @@ mod tests {
         fn check(self, st: &mut ShellState) {
             self.look(st, SettingsPage::General);
             self.look(st, SettingsPage::Workspaces);
+            // What the Connect dialog and Add machine ask for when they open.
+            assert!(shelbi_app::launch::tailnet_peers(None).is_empty());
             assert_eq!(self.tailscale.runs(), [""; 0]);
             self.tailscale.set(true);
             self.look(st, SettingsPage::General);
@@ -15924,6 +15926,42 @@ workspaces:
         let gpu = page.state().unwrap().index().unwrap().machines.iter().position(|m| m.name == "gpu").unwrap();
         assert_eq!(page.items()[page.cursor()], settings::workspaces::Item::Machine(gpu), "the cursor follows");
         assert!(st.refresh_requests.get() > refreshes, "the sidebar and runtime views refresh");
+    }
+
+    /// Ctrl+T reaches both forms through the shell: none of its own keys
+    /// takes it first, and its tick reads the machines.
+    #[test]
+    fn ctrl_t_lists_the_tailnets_machines_in_both_forms() {
+        use crate::tailnet_picker::tests::{plan_peers, reader};
+        let _home = PoolHome::new(false);
+        let mut st = machines_state(Arc::new(FakeOps::default()));
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 50)).unwrap();
+        let mut pick = |st: &mut ShellState| {
+            let hinted = wait_until(Duration::from_secs(5), || {
+                st.poll_settings();
+                st.poll_launch();
+                draw_frame(&mut term, st).unwrap();
+                screen_text(&term).contains("Ctrl+T: pick from your tailnet")
+            });
+            assert!(hinted, "the machines are read");
+            ctrl(st, 't');
+            press(st, KeyCode::Down);
+            draw_frame(&mut term, st).unwrap();
+            assert!(screen_text(&term).contains("offline · last seen 2h ago"));
+            press(st, KeyCode::Enter);
+        };
+        st.settings.workspaces_mut().set_peers(|_| reader(plan_peers()));
+        type_key(&mut st, 'm');
+        pick(&mut st);
+        assert_eq!(st.settings.workspaces().machine_form().unwrap().text(MachineField::Host), "ohmacky");
+        press(&mut st, KeyCode::Esc);
+
+        st.effect_tap = None;
+        let recents = shelbi_app::launch::RecentRemotes::live();
+        let dialog = crate::launch::ConnectDialog::new(st.remote.clone().unwrap(), recents, false);
+        st.overlay = Some(ActiveOverlay::ConnectRemote(Box::new(dialog.with_peers(reader(plan_peers())))));
+        pick(&mut st);
+        assert!(matches!(&st.overlay, Some(ActiveOverlay::ConnectRemote(d)) if d.flow().host() == "ohmacky"));
     }
 
     #[test]

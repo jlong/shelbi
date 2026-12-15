@@ -19,7 +19,7 @@
 //!   command that opens a remote session ([`ssh::terminal_command`]).
 //! - [`terminal`] runs that terminal and reconnects it when `ssh` drops.
 //! - [`mod@tailnet_peers`] is the list a machine picker offers, for people on a
-//!   tailnet.
+//!   tailnet, and [`tailnet_picker`] the picker itself, for a form's SSH host.
 //! - [`shell`] is Open Shell, a New tab's plain login shell (the desktop
 //!   app's; [`shell::offers_shell`] says where it shows).
 //! - [`perform`] carries out a [`LaunchAction`]: opening a local project
@@ -39,6 +39,7 @@ pub mod setup;
 pub mod shell;
 pub mod ssh;
 pub mod tailnet_peers;
+pub mod tailnet_picker;
 pub mod terminal;
 
 use std::path::Path;
@@ -55,6 +56,7 @@ pub use route::{decide, route, Client, DaemonState, LaunchRoute};
 pub use link::{HostLink, RemoteLink};
 pub use ssh::{FallbackReason, NativeCapability, RemoteListing, SshRemote, WindowDecision};
 pub use tailnet_peers::{tailnet_peers, TailnetPeer};
+pub use tailnet_picker::TailnetPicker;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use remote::FakeRemote;

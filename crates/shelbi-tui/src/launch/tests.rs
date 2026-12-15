@@ -606,6 +606,9 @@ fn a_failed_install_says_why_and_try_again_runs_it_again() {
     let (mut app, remote, _sandbox) = refused(no_shelbi("devbox"), "devbox", fake.clone());
     press(&mut app, KeyCode::Enter);
     settle(&mut app, |a| matches!(phase(a), Some(Phase::Failed(_))));
+    // It can fail after the dialog's last look: the next one moves the keyboard
+    // to Try Again.
+    app.tick();
     let buf = draw(&mut app, 100, 30);
     capture("connect-install-failed", &buf);
     let screen = text(&buf);
@@ -794,4 +797,109 @@ fn the_connect_dialog_works_by_mouse() {
     let exit = settle(&mut app, |_| false);
     assert!(matches!(exit, Some(LaunchExit::OpenRemote(s)) if s.project == "shelbi"));
     assert_eq!(remote.connected()[0].project, "shelbi");
+}
+
+// --- Picking from the tailnet --------------------------------------------------
+
+use crate::tailnet_picker::tests::{plan_peers, reader};
+use shelbi_app::launch::TailnetPeer;
+
+/// The dialog, its machines read.
+fn tailnet_dialog(peers: Vec<TailnetPeer>) -> (ConnectDialog, Arc<FakeRemote>) {
+    let remote = Arc::new(devbox());
+    let recents = RecentRemotes::at(std::env::temp_dir().join("shelbi-launch-tests-unused.json"));
+    let mut dialog = ConnectDialog::new(remote.clone(), recents, false).with_peers(reader(peers.clone()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !peers.is_empty() && dialog.poll().is_none() {
+        assert!(Instant::now() < deadline, "the machines are read");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    (dialog, remote)
+}
+
+fn draw_dialog(dialog: &mut ConnectDialog, w: u16, h: u16) -> Buffer {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| {
+        let rect = dialog.rect(f.area());
+        dialog.render(f, rect);
+    })
+    .unwrap();
+    term.backend().buffer().clone()
+}
+
+fn dialog_key(dialog: &mut ConnectDialog, code: KeyCode) -> ConnectStep {
+    dialog.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn ctrl_t(dialog: &mut ConnectDialog) {
+    assert_eq!(dialog.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)), ConnectStep::Stay);
+}
+
+#[test]
+fn ctrl_t_picks_the_host_from_the_tailnet() {
+    let (mut dialog, remote) = tailnet_dialog(plan_peers());
+    for c in "dev".chars() {
+        dialog_key(&mut dialog, KeyCode::Char(c));
+    }
+    dialog_key(&mut dialog, KeyCode::Tab);
+    for (w, h) in [(100, 30), (60, 20), (34, 16)] {
+        let buf = draw_dialog(&mut dialog, w, h);
+        assert!(text(&buf).contains("Ctrl+T: pick"), "{}", text(&buf));
+        capture("connect-tailnet-hint", &buf);
+    }
+    ctrl_t(&mut dialog);
+    for (w, h) in [(100, 30), (60, 20), (34, 16)] {
+        let buf = draw_dialog(&mut dialog, w, h);
+        assert!(text(&buf).contains("● devbox"), "the selected machine shows:\n{}", text(&buf));
+        capture("connect-tailnet-open", &buf);
+    }
+    // Esc closes the list and leaves what was typed.
+    assert_eq!(dialog_key(&mut dialog, KeyCode::Esc), ConnectStep::Stay);
+    assert_eq!((dialog.flow().host(), dialog.focus()), ("dev", connect::Focus::Host));
+    ctrl_t(&mut dialog);
+    dialog_key(&mut dialog, KeyCode::Down);
+    dialog_key(&mut dialog, KeyCode::Up);
+    assert_eq!(dialog_key(&mut dialog, KeyCode::Enter), ConnectStep::Stay);
+    assert_eq!((dialog.flow().host(), dialog.focus()), ("devbox", connect::Focus::Host));
+    assert!(dialog.flow().busy().is_none() && remote.searched().is_empty(), "a pick runs nothing");
+    // Return again finds its sessions, and there's nothing to pick meanwhile.
+    dialog_key(&mut dialog, KeyCode::Enter);
+    assert!(dialog.flow().busy().is_some());
+    ctrl_t(&mut dialog);
+    assert!(!text(&draw_dialog(&mut dialog, 100, 30)).contains("Ctrl+T"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while dialog.flow().stage() == Stage::Host && Instant::now() < deadline {
+        dialog.poll();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(dialog.flow().stage(), Stage::Choose);
+    assert_eq!(remote.searched(), ["devbox"]);
+    assert!(!text(&draw_dialog(&mut dialog, 100, 30)).contains("Ctrl+T"));
+    assert_eq!(dialog_key(&mut dialog, KeyCode::Esc), ConnectStep::Close);
+}
+
+#[test]
+fn the_tailnet_list_works_by_mouse() {
+    let (mut dialog, _) = tailnet_dialog(plan_peers());
+    let mut click = |needle: &str| {
+        let (column, row) = find(&draw_dialog(&mut dialog, 100, 30), needle).unwrap_or_else(|| panic!("{needle} shows"));
+        let down = MouseEventKind::Down(MouseButton::Left);
+        assert_eq!(dialog.handle_mouse(MouseEvent { kind: down, column, row, modifiers: KeyModifiers::NONE }), ConnectStep::Stay);
+        (dialog.flow().host().to_string(), text(&draw_dialog(&mut dialog, 100, 30)).contains("● mac2"))
+    };
+    assert_eq!(click("Ctrl+T"), (String::new(), true), "the hint opens it");
+    assert_eq!(click("● mac2"), (String::new(), true), "an added machine can't be picked");
+    assert_eq!(click("Cancel"), (String::new(), false), "a click off the list only closes it");
+    click("Ctrl+T");
+    assert_eq!(click("○ ohmacky"), ("ohmacky".into(), false));
+}
+
+#[test]
+fn without_tailscale_the_connect_dialog_has_no_hint_and_ctrl_t_does_nothing() {
+    let (mut dialog, _) = tailnet_dialog(Vec::new());
+    dialog_key(&mut dialog, KeyCode::Tab);
+    let before = draw_dialog(&mut dialog, 100, 30);
+    ctrl_t(&mut dialog);
+    assert_eq!(draw_dialog(&mut dialog, 100, 30), before);
+    assert!(!text(&before).contains("Ctrl+T") && !text(&before).contains("tailnet"));
 }

@@ -44,11 +44,15 @@
 //! primary button Install Shelbi or Update Shelbi. The panel then shows the
 //! setup's checklist and its buttons, and searches the host again once it's
 //! done. Esc stops a setup that's running, then goes back to the host.
+//!
+//! On the host step, Ctrl+T lists the tailnet's machines to fill the host in
+//! from ([`crate::tailnet_picker`]), for someone who uses Tailscale.
 
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 use std::time::Instant;
 
+use chrono::Utc;
 use crossterm::event::{KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     layout::Rect,
@@ -70,6 +74,7 @@ use crate::button::{self, Align, Button};
 use crate::modal_form::{Control, FormLines};
 use crate::overlay::{centered_rect, dialog_frame, DIALOG_PAD_X};
 use crate::panel;
+use crate::tailnet_picker::{self, TailnetPicker, Took};
 use crate::textbox::Textbox;
 use crate::theme::palette;
 
@@ -96,6 +101,7 @@ enum Hit {
     Control(Focus),
     /// A session's Connect.
     Connect(usize),
+    Tailnet(tailnet_picker::Row),
 }
 
 /// What the dialog's host does next.
@@ -128,6 +134,7 @@ pub struct ConnectDialog {
     /// The setup the checklist shows, and its revision as last drawn.
     setup: Option<(HostSetup, u64)>,
     emoji: bool,
+    tailnet: TailnetPicker,
 }
 
 impl ConnectDialog {
@@ -145,6 +152,8 @@ impl ConnectDialog {
             installer: super::host_installer(),
             setup: None,
             emoji,
+            // It connects from this computer, so no project.
+            tailnet: TailnetPicker::new(tailnet_picker::live_peers(None)),
         }
     }
 
@@ -168,6 +177,13 @@ impl ConnectDialog {
     #[cfg(test)]
     pub fn setup(&self) -> Option<&HostSetup> {
         self.setup.as_ref().map(|(s, _)| s)
+    }
+
+    /// Offer the machines `reader` gives instead.
+    #[cfg(test)]
+    pub(crate) fn with_peers(mut self, reader: tailnet_picker::PeersReader) -> Self {
+        self.tailnet = TailnetPicker::new(reader);
+        self
     }
 
     pub fn flow(&self) -> &ConnectFlow {
@@ -216,10 +232,36 @@ impl ConnectDialog {
 
     /// A key press.
     pub fn handle_key(&mut self, ev: KeyEvent) -> ConnectStep {
+        if self.takes_host() {
+            let took = self.tailnet.key(ev);
+            if self.tailnet_took(took) {
+                return ConnectStep::Stay;
+            }
+        }
         match crate::keymap::chord_from_event(ev) {
             Some(chord) => self.key(chord),
             None => ConnectStep::Stay,
         }
+    }
+
+    /// Whether the host field shows and can be changed.
+    fn takes_host(&self) -> bool {
+        self.flow.stage() == Stage::Host && self.flow.busy().is_none()
+    }
+
+    /// Carry out what the tailnet list did. `false` when it was the dialog's.
+    fn tailnet_took(&mut self, took: Took) -> bool {
+        match took {
+            Took::Pass => return false,
+            Took::Moved => {}
+            Took::Picked(peer) => {
+                self.host = TextArea::default();
+                self.host.insert_str(&peer.host);
+                self.flow.set_host(&peer.host);
+            }
+        }
+        self.focus = Focus::Host;
+        true
     }
 
     pub fn key(&mut self, chord: KeyChord) -> ConnectStep {
@@ -270,6 +312,7 @@ impl ConnectDialog {
         if self.focus != Focus::Host || self.flow.busy().is_some() {
             return false;
         }
+        self.tailnet.close();
         self.host.insert_str(&text.replace(['\r', '\n'], ""));
         self.flow.set_host(&self.host.text());
         true
@@ -404,6 +447,14 @@ impl ConnectDialog {
     /// A finished call's answer: `Some` when one came back (redraw), with
     /// [`ConnectStep::Connected`] when the connection was made.
     pub fn poll(&mut self) -> Option<ConnectStep> {
+        let listed = self.takes_host() && self.tailnet.poll(Instant::now());
+        self.poll_job().or(listed.then_some(ConnectStep::Stay))
+    }
+
+    fn poll_job(&mut self) -> Option<ConnectStep> {
+        if self.setup.is_some() {
+            return self.poll_setup();
+        }
         if self.setup.is_some() {
             return self.poll_setup();
         }
@@ -462,6 +513,15 @@ impl ConnectDialog {
                 ConnectStep::Stay
             }
             MouseEventKind::Down(MouseButton::Left) => match at {
+                Some(Hit::Tailnet(row)) => {
+                    let took = self.tailnet.click(row);
+                    self.tailnet_took(took);
+                    ConnectStep::Stay
+                }
+                _ if self.tailnet.is_open() => {
+                    self.tailnet.close();
+                    ConnectStep::Stay
+                }
                 Some(Hit::Control(f @ (Focus::Host | Focus::Session(_)))) => {
                     self.set_focus(f);
                     ConnectStep::Stay
@@ -504,7 +564,8 @@ impl ConnectDialog {
             height: rect.height - 2 - 2 * pad,
         };
         let out = self.lines(content.width as usize);
-        out.render(f, content, Hit::Control(self.focus), &mut self.hits);
+        let focus = self.tailnet.focus().map_or(Hit::Control(self.focus), Hit::Tailnet);
+        out.render(f, content, focus, &mut self.hits);
     }
 
     fn lines(&self, width: usize) -> FormLines<Hit> {
@@ -601,6 +662,9 @@ impl ConnectDialog {
             None => vec![(remote::HOST_HINT, Style::default().fg(p.muted))],
         };
         out.field(remote::HOST_LABEL, field, focused, busy, &under, Hit::Control(Focus::Host));
+        if !busy {
+            self.tailnet.lines(out, Utc::now(), Hit::Tailnet);
+        }
     }
 
     fn choose_step(&self, out: &mut FormLines<Hit>) {
