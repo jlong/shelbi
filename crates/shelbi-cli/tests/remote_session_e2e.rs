@@ -36,6 +36,7 @@ use shelbi_orchestrator::remote_session::{self, RelayHandle, RemoteSsh};
 use shelbi_orchestrator::session_backend::{backend, Liveness, SessionBackend, SessionTarget};
 use shelbi_orchestrator::workspace::workspace_target;
 use shelbi_session::SpawnSpec;
+use shelbi_ssh::failure::ConnectionFailure;
 
 /// These tests mutate process-global env + the remote-session seam, so they
 /// serialize against each other through this lock.
@@ -87,7 +88,7 @@ impl RemoteSsh for LocalRelaySeam {
             .map_err(|e| Error::Other(format!("stub launch: {e}")))
     }
 
-    fn open_relay(&self, _host: &Host, _bin: &str) -> Result<RelayHandle> {
+    fn open_relay(&self, _host: &Host, _bin: &str) -> std::result::Result<RelayHandle, ConnectionFailure> {
         let root = shelbi_state::sessions_dir().map_err(|e| Error::Other(e.to_string()))?;
         let (hub, relay) = UnixStream::pair().map_err(Error::Io)?;
         let relay_read = relay.try_clone().map_err(Error::Io)?;
@@ -110,8 +111,8 @@ impl RemoteSsh for UnreachableSeam {
     fn launch(&self, _host: &Host, _bin: &str, _spec: &SpawnSpec) -> Result<()> {
         Err(Error::Other("unreachable (test)".into()))
     }
-    fn open_relay(&self, _host: &Host, _bin: &str) -> Result<RelayHandle> {
-        Err(Error::Other("unreachable (test)".into()))
+    fn open_relay(&self, _host: &Host, _bin: &str) -> std::result::Result<RelayHandle, ConnectionFailure> {
+        Err(Error::Other("unreachable (test)".into()).into())
     }
 }
 
@@ -261,7 +262,7 @@ impl RemoteSsh for DroppableRelaySeam {
         LocalRelaySeam.launch(host, bin, spec)
     }
 
-    fn open_relay(&self, _host: &Host, _bin: &str) -> Result<RelayHandle> {
+    fn open_relay(&self, _host: &Host, _bin: &str) -> std::result::Result<RelayHandle, ConnectionFailure> {
         let root = shelbi_state::sessions_dir().map_err(|e| Error::Other(e.to_string()))?;
         let (hub, relay) = UnixStream::pair().map_err(Error::Io)?;
         let relay_read = relay.try_clone().map_err(Error::Io)?;

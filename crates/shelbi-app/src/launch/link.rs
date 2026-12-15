@@ -28,7 +28,6 @@
 //! channel, which every pane, read and subscription on that host then uses.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -38,14 +37,15 @@ use shelbi_client::{ClientError, QueryStream, RelayChannel, RelayStream};
 use shelbi_proto::{RelayService, RelaySession, RELAY_SERVICES_VERSION};
 
 use shelbi_ssh::askpass::{wait_for_output, Askpass, PromptWatch};
+use shelbi_ssh::failure::StderrTail;
 
 use super::remote::{validate_host, RemoteError};
 use super::ssh::{classify_relay_failure, relay_command, remote_control_path, SshAuth, SshOutput, STEP_DEADLINE};
 use crate::source::remote::RelayLink;
 use crate::source::wire::Querier;
 
-/// How much of `ssh`'s stderr a link keeps, for the reason a link failed.
-const STDERR_KEEP: usize = 4096;
+/// How long to wait for the end of `ssh`'s stderr once it has ended.
+const LAST_WORDS_WAIT: Duration = Duration::from_millis(200);
 
 /// One `ssh <host> shelbi relay` and the [`RelayChannel`] over its stdio.
 /// Dropping it ends the `ssh` child (which this link started).
@@ -54,7 +54,7 @@ pub struct RemoteLink {
     channel: RelayChannel,
     relay_version: u16,
     child: Mutex<Child>,
-    stderr: Arc<Mutex<String>>,
+    stderr: StderrTail,
 }
 
 impl RemoteLink {
@@ -100,25 +100,7 @@ impl RemoteLink {
             })?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
-        let stderr = Arc::new(Mutex::new(String::new()));
-        if let Some(mut pipe) = child.stderr.take() {
-            let keep = stderr.clone();
-            std::thread::spawn(move || {
-                let mut chunk = [0u8; 1024];
-                while let Ok(n) = pipe.read(&mut chunk) {
-                    if n == 0 {
-                        break;
-                    }
-                    let mut kept = keep.lock().unwrap();
-                    kept.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                    if kept.len() > STDERR_KEEP {
-                        let cut = kept.len() - STDERR_KEEP;
-                        let cut = (cut..kept.len()).find(|i| kept.is_char_boundary(*i)).unwrap_or(0);
-                        kept.drain(..cut);
-                    }
-                }
-            });
-        }
+        let stderr = StderrTail::follow(child.stderr.take().expect("piped stderr"));
         // No channel yet: its keepalive counts silence as a dead link, and
         // the far side can't answer until the user has signed in. Whatever
         // comes first (the hello, or ssh giving up) ends this wait.
@@ -138,8 +120,8 @@ impl RemoteLink {
             Err(why) => {
                 let code = end(&mut child);
                 // Let the stderr reader catch ssh's last words.
-                std::thread::sleep(Duration::from_millis(50));
-                let said = stderr.lock().unwrap().clone();
+                stderr.wait_end(LAST_WORDS_WAIT);
+                let said = stderr.text();
                 let reason = said.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or(&why).to_string();
                 let out = SshOutput {
                     code,
@@ -186,7 +168,7 @@ impl RemoteLink {
 
     /// What `ssh` last printed on stderr, for a client explaining a drop.
     pub fn last_error(&self) -> Option<String> {
-        let said = self.stderr.lock().unwrap();
+        let said = self.stderr.text();
         said.lines().map(str::trim).rfind(|l| !l.is_empty()).map(str::to_string)
     }
 

@@ -791,7 +791,7 @@ impl shelbi_orchestrator::remote_session::RemoteSsh for ThirdMachine {
         &self,
         host: &shelbi_core::Host,
         _bin: &str,
-    ) -> shelbi_core::Result<shelbi_orchestrator::remote_session::RelayHandle> {
+    ) -> Result<shelbi_orchestrator::remote_session::RelayHandle, shelbi_ssh::failure::ConnectionFailure> {
         assert_eq!(
             host,
             &shelbi_core::Host::Ssh { host: THIRD.into() },
@@ -799,7 +799,7 @@ impl shelbi_orchestrator::remote_session::RemoteSsh for ThirdMachine {
         );
         if self.down.load(Ordering::SeqCst) > 0 {
             self.down.fetch_sub(1, Ordering::SeqCst);
-            return Err(shelbi_core::Error::Other("Network is unreachable".into()));
+            return Err(shelbi_core::Error::Other("Network is unreachable".into()).into());
         }
         self.opens.fetch_add(1, Ordering::SeqCst);
         let (near, far) = UnixStream::pair().unwrap();
@@ -945,7 +945,7 @@ fn a_two_hop_pane_reconnects_when_the_far_side_s_hop_drops() {
         notices,
         vec![
             "Reconnecting to devbox… (attempt 1) The connection was lost.".to_string(),
-            "Reconnecting to devbox… (attempt 2) `gpu-box` is unreachable".to_string(),
+            "Reconnecting to devbox… (attempt 2) `gpu-box` is unreachable: Network is unreachable".to_string(),
         ]
     );
 

@@ -164,8 +164,9 @@ are they running?" An `AGENT` of `-` with `idle` state is a free slot. `STATE`
 combines the board and a live probe: a slot with an in-progress or review issue
 shows `in_progress: <task-id>` or `review: <task-id>` from the board; every
 other slot's session is probed (over SSH for remotes) to tell `idle` from
-`occupied (user shell)`, `orphaned session`, or `unreachable (<reason>)`. For
-the poller's finer-grained read of an in-flight issue (`working`,
+`occupied (user shell)`, `orphaned session`, or `unreachable (<reason>)`. The
+reason is the last thing the connection said, such as
+``relay to `devbox`: Connection refused``. For the poller's finer-grained read of an in-flight issue (`working`,
 `awaiting_input`, `blocked`), use [`status`](#status).
 
 ## stop
