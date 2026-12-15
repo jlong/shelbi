@@ -1,6 +1,26 @@
 # Tailnet machines: status, picker, setup and Tailscale SSH
 
-Status: plan, ready for John's review (2026-12-15). Nothing is built yet.
+Status: plan, revision 2, ready for John's review (2026-12-15). Nothing is built yet.
+
+## Changes in revision 2
+
+John's decision: Part C (Tailscale SSH) stays in full, built after A and B.
+
+- **One answer in every process.** The daemon, the CLI and the apps each hold their own connections, so the shared file now carries when a machine last answered, and one function decides from that file (sections 3 and 4).
+- **No daemon, no problem.** The daemon exits when no local project is open. An app that needs the status then reads it itself, under the same lock. With no remotes, nothing polls (section 3).
+- **The ping line no longer blames SSH for Shelbi's own failures** (section 9).
+- **Tailscale SSH is never switched under running workers,** and its undo waits for a browser approval. Where the undo can't run, Shelbi only guides (section 10).
+- **The suggested policy rule is narrow:** from the hub only, not from every device with a tag (section 10).
+- **Settings move to Settings ▸ General** (section 6).
+- **No protocol bump,** so nobody loses native remote windows (section 4).
+- **The relay's real error becomes its own change,** for everyone, with or without Tailscale (`tn-relay-reason`).
+- **Dispatch to an offline machine:** refused at once when Shelbi starts it, one real attempt when you do (section 4).
+- **Breakdown:** 19 smaller subtasks. Setup no longer waits for the pickers.
+
+Two review notes didn't match Tailscale's code, so the plan says what the code does:
+
+- `tailscale set --ssh` counted down 5 seconds in 1.80. From 1.90 on it asks `[y/N]`, and **without a terminal it changes nothing**. Either way Shelbi passes `--accept-risk=lose-ssh`.
+- `tailscale ssh`, the client command, is refused only by the App Store build. It runs in the standalone build on mac1. It is the Tailscale SSH **server** that both Mac apps refuse.
 
 ## Summary
 
@@ -12,20 +32,20 @@ For people whose remotes are on a tailnet:
 4. **Diagnostics.** When a machine is online but Shelbi can't connect, `tailscale ping` says whether the network or the machine is at fault.
 5. **Tailscale SSH**, off by default: sign in with the tailnet identity instead of SSH keys.
 
-The daemon runs `tailscale status --json` every 20 seconds, works out which configured hosts are tailnet peers, and publishes one small file that the CLI, the TUI and the desktop app read. There is no new dependency and no API key.
+While there are remotes to watch, the daemon runs `tailscale status --json` every 20 seconds, works out which configured hosts are tailnet peers, and publishes one small file that the CLI, the TUI and the desktop app read. There is no new dependency and no API key.
 
-**People who don't use Tailscale see nothing new**, apart from one quiet line in Settings and the better remote setup, which isn't about Tailscale.
+**People who don't use Tailscale see no Tailscale**, apart from one quiet line in Settings. Two improvements here aren't about Tailscale and reach everyone: an unreachable machine shows its real SSH error (`tn-relay-reason`), and remote setup is better (Part B).
 
 **Worth knowing before you approve it:** Tailscale SSH helps less here than it sounds. devbox already uses it, mac2 can't, and only ohmacky would change (section 10).
 
 ## Decisions already made (John, 2026-12-15)
 
-- **Invisible without Tailscale.** With no `tailscale` CLI, with Tailscale stopped or logged out, or for a host that isn't a peer: no Tailscale UI (no empty "Tailnet" section, no "not on tailnet" label, no install nag). Machine state shows exactly as today.
+- **Invisible without Tailscale.** With no `tailscale` CLI, with Tailscale stopped or logged out, or for a host that isn't a peer: no Tailscale UI (no empty "Tailnet" section, no "not on tailnet" label, no install nag). Machine state shows exactly as it does for everyone else.
 - **On by default when detected.**
 - **Read-only, with one exception.** The only change Shelbi may make is `tailscale set --ssh` on a remote, with explicit consent for each machine. It never edits the tailnet policy.
 - **Every Tailscale setting is global**, never in a project's YAML. The choice for each machine is keyed by host, so a host used by several projects behaves the same in all of them.
-- **Tailscale SSH is off by default**, and plain SSH keeps working.
-- **A setting, "Use Tailscale for machine status"**, whose main job is turning it off. Off means Shelbi never runs `tailscale`. Without Tailscale it shows at most one quiet line with the toggle disabled.
+- **Tailscale SSH is off by default**, and plain SSH keeps working. It is in this plan in full, built after A and B.
+- **A setting, "Use Tailscale for machine status"**, whose main job is turning it off. Off means Shelbi never runs `tailscale`. Without Tailscale it shows at most one quiet line with the toggle disabled. It is on **Settings ▸ General**, so people with only remote projects, or none, can reach it.
 - **Integration: the `tailscale` CLI**, polled every 15 to 30 seconds with a cache. It works for the App Store and standalone macOS installs and for Linux, needs no keys, and has every field we need.
 
 | Not now | Why |
@@ -76,7 +96,24 @@ First match wins. This checks for files and runs nothing:
 
 On mac1, `/usr/local/bin/tailscale` is a small script that runs the app's binary. It works with a minimal `PATH` and from processes the daemon starts, both checked.
 
-When nothing is found, look again every 5 minutes and whenever Settings opens. Installing Tailscale needs no restart of Shelbi.
+When nothing is found, look again every 5 minutes while there are remotes, and whenever Settings or a picker opens. Installing Tailscale needs no restart of Shelbi.
+
+### Gate: does reading the status launch a stopped Mac app?
+
+If John quits Tailscale, a poll must not bring it back. Tailscale's source can't settle this, because on a Mac the CLI is the app's own binary and that part is closed. So **`tn-probe` tests it before any polling is merged**, and the answer goes in this section:
+
+| Case | How | Passes when |
+|---|---|---|
+| Standalone app, quit | Quit it, run the status read 10 times over 5 minutes | No Tailscale process appears, and the VPN stays off |
+| App Store app, quit | Same | Same |
+| Linux hub, `tailscaled` stopped | `systemctl stop tailscaled`, same reads | The service stays stopped |
+
+If either Mac app launches, Shelbi first checks that Tailscale is running, without its CLI, and runs the CLI only when it is:
+
+- **Standalone:** `/Library/Tailscale/ipnport` is a link, readable by anyone, that names the app's local port. Connect to that port and close. Refused or missing means not running.
+- **App Store:** look for its network extension, `io.tailscale.ipn.macos.network-extension`, in the process list.
+
+If neither check proves reliable for a build, Shelbi doesn't use Tailscale on that build.
 
 ### Running it
 
@@ -104,7 +141,7 @@ Node keys, user profiles, endpoints and traffic counters are never stored or log
 
 Input: the host string Shelbi gives to `ssh` (`mac2`, `devbox`, `jlong@devbox`, `100.94.14.119`, a MagicDNS name).
 
-1. **Ask ssh.** Run `ssh -G <host>` (about 4 ms, opens no connection) and read `hostname`, `proxyjump` and `proxycommand`. This resolves aliases, `Include` and `Match` exactly as the real connection will.
+1. **Ask ssh.** Run `ssh -G <host>` (about 4 ms, opens no connection) and read `hostname`, `proxyjump` and `proxycommand`. This resolves aliases, `Include` and `Match` exactly as the real connection will. **It also runs any `Match exec` command in the user's config**, as every `ssh` does, so it runs as rarely as the cache below allows, with a 2 second deadline and stdin closed.
 2. **A jump host or proxy command means no match.** The hub doesn't reach that machine directly, so the peer's state wouldn't explain a failure. Such hosts behave as today.
 3. **Match `hostname`:**
    1. an IP literal: the peer whose `TailscaleIPs` has it;
@@ -127,7 +164,11 @@ Rule 3.3 compares addresses, not labels, on purpose. If `mac2` resolves to a LAN
 
 **Which hosts get mapped:** the SSH machines of every registered project, plus the machines in `recent-remotes.json` (ohmacky is only there).
 
-**Cache:** the mapping is kept in memory. It is worked out again when a host is new, when `~/.ssh/config` changes, when the tailnet changes, and every 10 minutes. If a lookup fails or times out, the last good mapping is kept, so a DNS hiccup doesn't drop a machine's status.
+**Cache:** the two steps age differently.
+
+- **`ssh -G`** runs again when a host is new, when `~/.ssh/config` or a file it includes changes, when the tailnet changes, after a wake, and once an hour.
+- **The name lookup** (rule 3.3) runs again every 10 minutes.
+- If either fails or times out, the last good mapping is kept, so a DNS hiccup doesn't drop a machine's status.
 
 ## 3. Where it runs
 
@@ -136,17 +177,20 @@ Rule 3.3 compares addresses, not labels, on purpose. If `mac2` resolves to a LAN
           │ every 20 s                    │ cached
           ▼                               ▼
  ┌──────────────────── shelbi daemon ───────────────────┐
- │ tailnet thread: parse, map, weigh evidence           │
- │   ├─► relay cache and poller (in process)            │
- │   ├─► events.log: machine went offline / came back   │
- │   └─► ~/.shelbi/tailnet.json (0600, atomic write)    │
+ │ tailnet thread: parse, map, publish                  │
+ │   ├─► its relays and poller                          │
+ │   └─► events.log: machine went offline / came back   │
  └──────────────────────────┬───────────────────────────┘
+                            ▼
+              ~/.shelbi/tailnet.json   (one lock, atomic writes)
+              Tailscale's view + when each machine last answered
+                            ▲
           ┌─────────────────┼──────────────────┐
-          ▼                 ▼                  ▼
-    CLI (one read)   TUI (its refresh)   desktop (its registry watch)
+         CLI               TUI              desktop
+     read it, stamp "it answered", and refresh it if no daemon does
 ```
 
-**The daemon is the only thing that polls.** Clients read the file on ticks they already have: 500 ms in the TUI, 3 s in the desktop's machine registry, once per CLI command. No control protocol change is needed.
+**Why a file and not the daemon's memory.** Relays are cached per process (`RELAYS` in `remote_session.rs`). The daemon, each `shelbi` command, the TUI and the desktop app all hold their own, and the TUI and the app run their own reachability probes. The daemon can't see that the app's link is up. A CLI command lives for a second and can't remember when anything is due. So everything two processes must agree on is in the file.
 
 ```json
 {
@@ -161,25 +205,48 @@ Rule 3.3 compares addresses, not labels, on purpose. If `mac2` resolves to a LAN
       "tags": ["tag:shelbi"], "offers_ssh": true }
   ],
   "hosts": {
-    "devbox":  { "peer": "nA1", "state": "online" },
-    "ohmacky": { "peer": "nC3", "state": "offline", "last_seen": "2026-12-15T14:50:00Z" }
+    "devbox":  { "peer": "nA1", "tailscale": "online",
+                 "last_ssh_ok": "2026-12-15T14:55:11Z" },
+    "ohmacky": { "peer": "nC3", "tailscale": "offline",
+                 "last_seen": "2026-12-15T14:50:00Z",
+                 "last_ssh_ok": "2026-12-15T14:49:40Z",
+                 "next_real_attempt": "2026-12-15T14:58:20Z" }
   }
 }
 ```
 
+It holds **facts, not a verdict**. The verdict comes from one function (section 4).
+
+| Field | Who writes it |
+|---|---|
+| `checked_at` to `peers`, and each host's `peer`, `tailscale`, `last_seen` | Whoever ran `tailscale` (next table) |
+| `last_ssh_ok` | Any process that got an answer from the machine: an SSH command that ran, or a relay that replied. A relay that is merely open doesn't count. Rewritten only when the stored value is 20 seconds old, so a busy link costs 3 small writes a minute. |
+| `next_real_attempt` | The daemon only |
+
+Every write takes `tailnet.lock`, reads the file, changes only its own fields, and replaces the file atomically. A host that isn't a tailnet peer is never stamped, and without Tailscale there is no file.
+
+**Who runs `tailscale`**
+
+| Situation | Who | How often |
+|---|---|---|
+| The daemon is up, and there is an SSH machine or a recent remote | The daemon | Every 20 s |
+| Same, but Tailscale is stopped, logged out or failing | The daemon | Every 60 s |
+| The daemon is up, with no remotes at all | Nobody on a schedule | Once when a picker, the New tab or Settings opens, then every 20 s while it stays open |
+| No daemon (it exits when no local project is open) | The app that needs it: the desktop app while it shows a remote machine, or a picker | Same 20 s, only while it's needed |
+| CLI not found | Nobody | A few file checks (section 1) |
+| Setting off | Nobody, ever | The file is deleted |
+
+Every case uses one function, `tailnet::refresh_if_older_than`. It takes the lock and checks the file's age again before running anything, so two windows and a daemon starting together still run `tailscale` once. One-shot CLI commands only read. The exceptions are `shelbi tailscale` and `shelbi doctor`, which refresh.
+
 **Freshness.** A file older than three intervals (`checked_at + 3 × every_secs`) is ignored, as if it weren't there. A dead daemon or a laptop just out of sleep can never leave a stale "offline" on screen. The daemon polls at once after a wake, using the same clock-jump check as `WakeWatch`.
 
-**Cadence and cost**
+**Cost**
 
-| Situation | Poll | Cost |
-|---|---|---|
-| At least one SSH machine or recent remote | 20 s | About 40 ms of CPU per poll, or 0.2% of one core. 10 KB of JSON with 4 peers. |
-| Tailscale running, no remotes | 60 s | Keeps the picker ready. |
-| Stopped, logged out or failing | 60 s | |
-| CLI not found | never run | A few file checks every 5 minutes. |
-| Setting off | never run | The file is deleted. |
-
-It also removes cost. Today each workspace on a down machine waits out its own SSH timeout on every poll.
+- With 4 peers, a poll reads 10 KB of JSON and takes about 40 ms of CPU: 0.2% of one core.
+- **Large tailnets.** 1,000 peers is about 2.5 MB. The daemon waits at least 100 times as long as the last read took, between 20 seconds and 2 minutes, so it never spends more than about 1% of its time here. `every_secs` carries the interval in use, so freshness follows it.
+- **Clients don't re-parse on every tick.** The TUI ticks every 500 ms and the desktop's machine registry every 3 s. They check the file's modification time and identity first, and parse only when it changed.
+- `peers` has only the machines the picker could offer (section 7), so phones and shared nodes don't fill it.
+- It also removes cost. Today each workspace on a down machine waits out its own SSH timeout on every poll.
 
 ## 4. States and words
 
@@ -189,49 +256,71 @@ It also removes cost. Today each workspace on a down machine waits out its own S
 |---|---|---|
 | **Online** | `Online: true` | Nothing extra. A failure now reads as Shelbi's or SSH's. |
 | **Offline** | `Online: false` with a real `LastSeen`, or `Expired: true` | "offline · last seen 2h ago" |
-| **Unknown** | everything else | Exactly today's behavior |
+| **Unknown** | everything else | What someone without Tailscale sees |
 
-Unknown covers all of these, and Shelbi never tells them apart in the UI: CLI missing, setting off, stopped, logged out, starting up, host isn't a peer, behind a jump host, `Self.Online` false, stale file, and `Online: false` without a `LastSeen`. The reason goes to the debug log.
+Unknown covers all of these, and no machine's status tells them apart: CLI missing, setting off, stopped, logged out, starting up, host isn't a peer, behind a jump host, `Self.Online` false, stale file, and `Online: false` without a `LastSeen`. The reason goes to the debug log.
 
 ### Combining it with what Shelbi sees
 
-The strongest evidence wins:
+One pure function, `tailnet::machine_state(file, host, failure, now)`, used by the daemon, the CLI, the TUI and the desktop app. The first rule that fits wins:
 
-1. **A live link** (a relay or session that is up). The machine is connected, whatever Tailscale says. Shelbi never drops a working link because of Tailscale.
-2. **An SSH success after Tailscale's `LastSeen`**, within the last 60 seconds. Reachable.
-3. **Tailscale says offline.** Offline, at once, with no SSH attempt first.
-4. **An SSH or relay failure.** Unreachable, as today.
+1. **It answered in the last 60 seconds, and after Tailscale's `LastSeen`:** reachable, whatever Tailscale says.
+2. **Tailscale says offline:** offline, at once, with no SSH attempt first.
+3. **The caller's own attempt just failed:** unreachable, with the reason.
+4. **Otherwise:** unknown.
 
-Because Tailscale can be wrong about a peer that only lost its route to the control plane, the daemon still makes one real SSH attempt every 5 minutes to an offline machine. If it works, rule 2 and then rule 1 apply.
+**Why processes agree.** Rules 1 and 2 read only the file. A process that just got an answer stamps the file first and then asks the function, so it can't hold a private opinion. A live link keeps stamping, so it keeps its machine reachable everywhere, and Shelbi never drops a working link because of Tailscale. Only rule 3 is local: one process may have tried while another hasn't, as today.
 
-**What the user asks for always runs for real.** Try Now, Try Again, Connect, Test connection, `shelbi machine check` and `shelbi machine setup` all use SSH, and only their failure text mentions Tailscale. Dispatch is the exception: it refuses (below), because a half-started dispatch costs more than a wrong refusal.
+**The check that Tailscale is right.** A peer that only lost its route to the control plane reads offline but still answers. So **the daemon, and only the daemon, makes one real SSH attempt every 5 minutes** to an offline machine. It writes `next_real_attempt` before it tries, so a restart doesn't repeat it. A success stamps `last_ssh_ok`, and every process sees the machine as reachable.
+
+**What the user asks for always runs for real:** Try Now, Try Again, Connect, Test connection, `shelbi machine check`, `shelbi machine setup`, and starting an issue yourself. Only the text of a failure mentions Tailscale.
+
+**Dispatch**
+
+| Who starts it | Machine is offline |
+|---|---|
+| Shelbi itself: the supervisor's relaunch, an active gate, the review auto-loader, Zen (its `zen:` and `orchestrator:zen-` reasons) | Refused at once, before anything changes. It isn't a crash and doesn't count toward giving up. It's tried again when the machine is back. |
+| You: Start on the board in either client, or `shelbi issue start` | One real SSH attempt, 10 seconds at most, before the issue moves. If it answers, the dispatch goes ahead. If not, it's refused and nothing changed. |
+
+An `issue start` the orchestrator runs counts as yours, because Shelbi can't tell them apart. The cost is at most 10 seconds.
 
 ### Wording
 
 - Long: **devbox is offline · last seen 2h ago**. Short: **offline · last seen 2h ago**. No usable time: **devbox is offline**.
-- Ages: `just now`, `4m ago`, `2h ago`, `3d ago`, then a date after 30 days. One shared function, `shelbi_app::launch::machines::last_seen`.
+- Ages: `just now`, `4m ago`, `2h ago`, `3d ago`, then a date after 30 days. One shared function, beside `machine_state`, so the CLI, the hub and both apps say the same.
 - Tailscale is named only where the user might ask "says who?": the machine screen, the dispatch refusal and tooltips.
 - Expired key: **devbox is offline · its Tailscale key has expired**.
-- Online, but Shelbi can't get through: **devbox is online, but Shelbi's connection to it failed: \<ssh's last line\>**.
+- Online, but Shelbi can't get through: **devbox is online, but \<what failed\>: \<its last line\>**. "What failed" is either **SSH didn't connect** or **Shelbi's connection didn't start**; section 9 says how they're told apart.
+- Not tailnet, or unknown: **unreachable (relay to `devbox`: \<its last line\>)**. This is new for everyone, because today the reason is thrown away. It is `tn-relay-reason`, and not part of the Tailscale feature.
 
 ### Surface by surface
 
 | Surface | Offline | Online, connection failed | Tailscale unknown (no Tailscale) |
 |---|---|---|---|
-| `shelbi workspace list`, STATE | `offline (devbox last seen 2h ago)` | `unreachable (devbox is online; relay failed: <reason>)` | ``unreachable (relay to `devbox` is unreachable)``, as today |
+| `shelbi workspace list`, STATE | `offline (devbox last seen 2h ago)` | `unreachable (devbox is online; relay: <reason>)` | ``unreachable (relay to `devbox`: <reason>)`` |
 | Same, for a busy workspace | `in_progress: fix-login (devbox offline, last seen 2h ago)` | `in_progress: fix-login` | as today |
 | `shelbi status` | `workspaces: 5 idle, 1 busy, 3 offline (devbox, last seen 2h ago)` | as today | as today |
 | `shelbi machine status`, REACHABLE | `offline (2h ago)` | `unreachable`, as today | as today |
-| Dispatch (`shelbi issue start`, board, supervisor) | Refused before anything is changed | Today's error, plus "devbox is online" | as today |
+| Dispatch (`shelbi issue start`, board, supervisor) | Refused (table above) | Today's error, plus "devbox is online" | as today |
 | TUI Machines view and Settings | `● offline · last seen 2h ago` | `● unreachable: <reason>` | as today |
 | Desktop Machines view and Settings | "Offline", with "Last seen 2h ago" under it | "Unreachable" with the reason | as today |
 | Desktop switcher, New tab, machine screen | "Offline" and its screen (section 5) | Today's screen, "It's online on your tailnet." added | as today |
+| Activity feed, both apps | "devbox went offline", "devbox is back" | nothing | nothing |
 | Add Machine, Connect dialog | Tailnet button; failed tests say "offline" | "It's online, but…" added to the failure | No button, as today |
+
+"As today" in the last column means the same output as a build with `tn-relay-reason` and no Tailscale code. The tests compare against exactly that.
+
+**On the wire.** A native window opens only when both Shelbis speak the same `QUERY_PROTOCOL_VERSION`, so raising it would push people who have never heard of Tailscale into the terminal view. It stays at 1:
+
+- `Reachability::Unreachable` gains an optional `offline` field with `#[serde(default)]`. A new `Offline` variant would break an older reader. An older Shelbi ignores the field and shows "unreachable" with the reason.
+- The picker's list is a new query, `tailnet_peers`. An older far Shelbi already answers a query it doesn't know with `Unsupported`, which is read as "no tailnet machines".
+- The note in `wire.rs` that says a new query bumps the version is changed to allow a query whose absence the asker tolerates.
 
 Two side effects to handle:
 
 - **Idle counts.** `shelbi status` said "8 idle, 1 busy" while devbox's three workspaces were unreachable. Offline workspaces leave the idle count there and in the heartbeat's `idle_workspaces=`, so Zen isn't woken for capacity that doesn't exist.
 - **Remote projects.** A native window on another machine's project shows that hub's own view of its machines. The probe runs there (`ProjectSource::machine_reachability`), so it reads that hub's file.
+- **Activity feed.** The two new events (section 11) need their own row in the shared feed. Without one they'd show as raw text. `tn-client-words` owns it.
 
 ## 5. Wireframes
 
@@ -246,11 +335,12 @@ delta        devbox   -              conventional offline (devbox last seen 2h a
 echo         devbox   -              conventional offline (devbox last seen 2h ago)
 
 $ shelbi issue start fix-login --workspace delta
-error: devbox is offline (Tailscale last saw it 2h ago), so delta can't start fix-login.
+devbox looks offline (Tailscale last saw it 2h ago). Trying it anyway…
+error: devbox didn't answer, so delta can't start fix-login.
        Nothing was changed. Pick another workspace, or start it when devbox is back.
 ```
 
-Without Tailscale: today's output.
+Without Tailscale: no "offline", no extra attempt, and an unreachable workspace reads ``unreachable (relay to `devbox`: Connection refused)``.
 
 ### Desktop: machine switcher
 
@@ -287,7 +377,7 @@ Online, but the connection failed:
 
 ```
                     ⚠  Can't reach devbox
-        It's online on your tailnet, but Shelbi couldn't connect:
+        It's online on your tailnet, but SSH didn't connect:
         Connection refused.
 
               [ ↻ Try Again ]   [ Switch to This Mac ]
@@ -365,7 +455,29 @@ Without Tailscale there is no Ctrl+T hint, the chord does nothing, and the Machi
 
 ### Settings
 
-There is no Settings ▸ Machines page. Machines are a section of **Settings ▸ Workspaces**, in both clients, and the row goes under that section's table.
+On **Settings ▸ General**, in both clients. General is global and opens whatever the window shows, so someone with only remote projects, or none, can still turn this off.
+
+```
+ General
+   Tools            Editor · Diff tool · Shelbi CLI
+   Notifications    …
+   Tailscale
+   ┌──────────────────────────────────────────────────────────────────────┐
+   │ Use Tailscale for machine status                              [ on ] │
+   │ Shows when a machine is offline and offers your tailnet's machines.  │
+   │ … the rest of the group, drawn in section 10                         │
+   └──────────────────────────────────────────────────────────────────────┘
+
+ No CLI found:
+   Tailscale not found · machine status uses SSH             [ off, dimmed ]
+
+ Stopped or logged out:
+   Tailscale isn't running · machine status uses SSH                  [ on ]
+```
+
+Each of the last two lines replaces the whole group. When Tailscale is installed but not running, the toggle stays usable so it can still be turned off.
+
+Settings ▸ Workspaces keeps its Machines table, with the new status and a one-line pointer under it:
 
 ```
  Machines                                                     [ + Add machine ]
@@ -374,17 +486,10 @@ There is no Settings ▸ Machines page. Machines are a section of **Settings ▸
  │ devbox    ssh devbox         ~/Workspaces/shelbi        3   ● Offline       │
  │                                                             Last seen 2h ago│
  └────────────────────────────────────────────────────────────────────────────┘
- Use Tailscale for machine status                                         [ on ]
- … the rest of the Tailscale group, drawn in section 10
-
- When there is no CLI:
- Tailscale not found · machine status uses SSH                   [ off, dimmed ]
-
- When it is stopped or logged out:
- Tailscale isn't running · machine status uses SSH                        [ on ]
+ Tailscale settings are in General ›
 ```
 
-Each of the last two lines replaces the whole group. When Tailscale is installed but not running, the toggle stays usable so it can still be turned off.
+The pointer shows only when Tailscale is in use on this computer, and not on a remote project, whose machines follow that hub's own settings.
 
 ## 6. Settings and where they live
 
@@ -407,26 +512,29 @@ tailscale:
 
 ```json
 {
-  "devbox":  { "use": "on",  "peer": "nA1" },
-  "ohmacky": { "use": "on",  "peer": "nC3", "turned_on_by_shelbi": "2026-12-16T15:00:00Z" },
-  "mac2":    { "use": "off", "peer": "nB2" }
+  "devbox":  { "use": "on",  "peer": "nA1", "connected_with": "tailscale" },
+  "ohmacky": { "use": "on",  "peer": "nC3", "connected_with": "plain",
+               "turned_on_by_shelbi": "2026-12-16T15:00:00Z" },
+  "mac2":    { "use": "off", "peer": "nB2",
+               "cannot_serve": { "why": "app", "checked": "2026-12-16T15:02:00Z" } }
 }
 ```
 
-- **`tailscale-ssh.json`** works like `forward-modes.json`: a flat map keyed by the host string, written atomically. Updates take a lock, because two apps can write it. A missing or broken file means automatic for every machine. A host that isn't listed but is the same `peer` as one that is uses that entry, so `devbox` and `100.94.14.119` agree.
+- **`tailscale-ssh.json`** works like `forward-modes.json`: a flat map keyed by the host string, written atomically. Every update takes a lock and re-reads the file first, because two apps and the daemon can write it at once. A missing or broken file means automatic for every machine. A host that isn't listed but is the same `peer` as one that is uses that entry, so `devbox` and `100.94.14.119` agree.
+- **`use` is the choice, `connected_with` is what connections use now.** They differ while a machine is busy, since the switch waits for its workers (section 10). Only the daemon changes `connected_with`.
 - **Which wins:** the machine's own `on` or `off`, then the global switch. Either way it only applies to a machine that offers Tailscale SSH.
-- **Enabled off** takes effect on the daemon's next tick, and it checks the file at least every 5 seconds. It deletes `tailnet.json`, runs nothing, and turns the other settings off with it. Clients check the setting before they read the file.
+- **Enabled off** takes effect on the daemon's next tick, and it checks the file at least every 5 seconds. It deletes `tailnet.json`, runs nothing, and turns the other settings off with it. Clients check the setting before they read the file or refresh it. A machine already connected with Tailscale SSH keeps that connection until its workers finish. Keeping it doesn't run `tailscale`.
 
 **How each client reads and changes them**
 
 | | Reads | Changes |
 |---|---|---|
-| Desktop, TUI | Settings ▸ Workspaces, the Tailscale group under Machines, over one shared model in `shelbi_app::settings::tailscale` | The same rows: `update_user_config`, which keeps unknown keys, and the per-host file |
+| Desktop, TUI | Settings ▸ General, the Tailscale group, over one shared model in `shelbi_app::settings::tailscale` | The same rows: `update_user_config`, which keeps unknown keys, and the per-host file |
 | CLI | `shelbi tailscale`: what was found, each setting, and each machine's state | `shelbi tailscale on\|off`, `shelbi tailscale tag <tag>`, `shelbi tailscale ssh on\|off`, `shelbi tailscale ssh <host> on\|off\|auto` |
 | Config file | | Edit `config.yaml`. `shelbi config lint` checks the block. |
 
-- `shelbi tailscale` is new, because there is no `shelbi config set`. It's left out of `shelbi --help` when no Tailscale CLI is found, and says "Tailscale not found · machine status uses SSH" if run anyway.
-- **On a remote project** the group is hidden. That hub's own settings apply, and they are changed on that machine.
+- `shelbi tailscale` is new, because there is no `shelbi config set`. It is **always left out of `shelbi --help`**, so help never looks for a CLI and reads the same for everyone. The docs and the Settings group name it. With no CLI it says "Tailscale not found · machine status uses SSH".
+- **In a window on another machine's project**, General still shows this computer's settings. The other hub's are changed on that machine.
 - No config-upgrade sniffer is needed: unset already means the right thing for existing installs.
 
 ## 7. The picker
@@ -462,7 +570,7 @@ The user name is left to SSH config. If sign-in fails, today's message covers it
 ### Where the list comes from
 
 - **Connect dialog and New tab:** this machine's file, since the connection starts here.
-- **Add Machine:** the project's hub. For a remote project that is the other machine's tailnet view, so `ProjectSource` gains `tailnet_peers()`, which travels over the relay like its other reads.
+- **Add Machine:** the project's hub. For a remote project that is the other machine's tailnet view, so `ProjectSource` gains `tailnet_peers()`, which travels over the relay like its other reads. An older far Shelbi doesn't know it, and then the button isn't there (section 4).
 
 ## 8. Setting up a remote: pick it, Shelbi installs itself
 
@@ -485,7 +593,7 @@ devbox's hand-made `~/.shelbi/bin/shelbi` (0.17.0) is exactly where this puts it
 | Adding a machine | Pick, test, read, install, test again | One **Set Up** button: check, install, check again, as one checklist |
 | The hub is upgraded | The remote's copy becomes "too old" | **Update Shelbi on devbox**, one click. Only for the copy Shelbi manages |
 | The hub runs an unreleased build | The download 404s and reads as "no network" | Copy the hub's own binary when OS and CPU match. Otherwise: "This is a development build of Shelbi, and there's no release to install on devbox." |
-| Linux on ARM | "No published Shelbi binary" | Same message. Publishing that build is open question 13 |
+| Linux on ARM | "No published Shelbi binary" | Same message. Publishing that build is open question 6 |
 | Old Linux (glibc too old) | The binary lands but doesn't run, and setup reports success, because a missing version falls back to the hub's | Run `shelbi --version` after installing. No answer is a failure, and the previous binary is put back |
 
 **Consent.** Shelbi installs only after a click on Install Shelbi, Set Up or Update, or `shelbi machine setup`. Picking a peer never installs anything.
@@ -531,7 +639,21 @@ Every failure says what failed, whether anything changed, and the next step:
 
 ## 9. `tailscale ping` diagnostics
 
-When a machine is online but Shelbi can't connect, this answers "is it the network or the machine?"
+When a machine is online but Shelbi can't connect, this says which part failed. **It sorts the failure first and pings second.** The outage in "What this setup looks like today" is why: the relay was unreachable while `ssh devbox` answered in 0.7 s, so "the problem is SSH on devbox" would have been wrong.
+
+### Step 1: what failed?
+
+| Kind | How Shelbi knows | Ping? |
+|---|---|---|
+| **SSH didn't connect** | `ssh` exits 255 with its own connection error: refused, timed out, no route | Yes |
+| **SSH answered and refused the sign-in** | The existing `AuthDenied` and `HostKey` results, or a `tailscale:` refusal | No. The network is clearly up, and the sign-in message already says what to do. |
+| **Shelbi's connection** | SSH works, but the relay, the reverse forward or `shelbi relay` failed. Also a blank 255 or a `mux_client` error, which is Shelbi's shared connection breaking (`classify_mux_failure`). | No. SSH working proves the network. |
+
+When a relay dies without saying why, one plain `ssh <host> true` settles it, over a fresh connection that doesn't use the shared one, 10 seconds at most. If it works, the failure is Shelbi's.
+
+Shelbi's own failures read: **"SSH to devbox works, but Shelbi's connection to it didn't start: \<the relay's last error line\>."** The kept error output comes from `tn-relay-reason`.
+
+### Step 2: ping, only when SSH didn't connect
 
 **Command:** `tailscale ping --c 3 --timeout 2s <peer IPv4>`, killed after 6 seconds. Real output, from this setup:
 
@@ -543,27 +665,32 @@ ping "100.98.82.122" timed out                                      ohmacky, off
 
 `via DERP(iad)` means a Tailscale relay, and `via peer-relay(…)` another peer. A peer that only answers through DERP still exits 1 ("direct connection not established"), so **read the pong lines, not the exit code**. There's no JSON form. If the text doesn't match, leave the diagnosis out and show the plain error.
 
+**A pong proves less than it seems.** It is answered by Tailscale itself, below the machine's firewall and outside the tailnet's access rules. It doesn't show that port 22 is allowed or that SSH is running. So the text never says "the network is fine".
+
 | Result | Added to the error |
 |---|---|
-| Direct | "The network to devbox is fine (direct, 6 ms), so the problem is SSH on devbox." |
-| Relayed | "devbox is reachable only through Tailscale's relay in iad (48 ms). That's slower, but it should work, so the problem is probably SSH on devbox." |
+| Direct, SSH refused | "Tailscale reaches devbox directly (6 ms), but nothing accepted SSH there. Check that its SSH server is running." |
+| Direct, SSH timed out | "Tailscale reaches devbox directly (6 ms), but SSH got no answer. Check its SSH server, its firewall, and that your tailnet policy allows port 22." |
+| Relayed | The same line, starting "Tailscale reaches devbox through its relay in iad (48 ms)". |
 | No reply | "Tailscale lists devbox as online, but it didn't answer. It may have just gone to sleep." |
 
-- **When:** only after a failed connection to a peer that reads online. At most once per machine every 5 minutes, or again on Try Again. Never on a schedule, and never with the setting off.
+- **When:** only after "SSH didn't connect", to a peer that reads online. At most once per machine every 5 minutes across all processes, or again on Try Again. Never on a schedule, and never with the setting off.
 - **It never delays the error.** The error shows at once and this line is added when it arrives.
-- **Where:** the machine screen, Test connection, `shelbi machine check`, and the reason in `shelbi workspace list` when a recent result exists. It is kept in `tailnet.json` as `hosts.<host>.ping`.
+- **Where:** the machine screen, Test connection, `shelbi machine check`, and the reason in `shelbi workspace list` when a recent result exists. It is kept in `tailnet.json` as `hosts.<host>.ping`, with its time.
 
 **`shelbi doctor`.** `Plans/shelbi-doctor.md` has a Remote section, but it's a draft and today's command only reports API budgets. So this adds a small Remotes section to today's command, shaped like that plan's `Finding`, which moves into it later:
 
 ```
 Remotes
-  ✓ mac2       online · direct, 8 ms · ssh ok · shelbi 0.17.0
+  ✓ mac2       online · direct, 8 ms · ssh ok · relay ok · shelbi 0.17.0
   ✗ devbox     online · direct, 6 ms · ssh: Connection refused
-      → The network is fine. Check SSH on devbox: sudo systemctl status ssh
+      → Nothing accepted SSH on devbox: sudo systemctl status ssh
+  ✗ studio     online · ssh ok · relay: shelbi: command not found
+      → SSH works. Shelbi's connection didn't start: shelbi machine setup studio
   ✗ ohmacky    offline · last seen 2h ago
 ```
 
-Without Tailscale the same rows show only the `ssh` and `shelbi` parts.
+Without Tailscale the same rows show only the `ssh`, `relay` and `shelbi` parts.
 
 ## 10. Tailscale SSH
 
@@ -575,7 +702,7 @@ With Tailscale SSH, the tailnet identity signs you in. There are no keys and no 
 |---|---|
 | devbox | **Already on.** It answers as `Tailscale` and accepts the login with no key. Shelbi uses it today without knowing. |
 | ohmacky | Off, as far as its status shows. Linux, so it can be turned on. **The one machine this would change.** |
-| mac2 | **Can't run it.** It has the standalone Tailscale app, and both macOS app builds refuse to be a Tailscale SSH server. Only the open-source `tailscaled` can on a Mac. mac2 keeps needing SSH keys. |
+| mac2 | **Can't run it.** It has the standalone Tailscale app, and both Mac apps refuse to be a Tailscale SSH server. Only the open-source `tailscaled` can on a Mac. mac2 keeps needing SSH keys. |
 
 A live test against devbox, with keys disabled and `SSH_AUTH_SOCK` pointing nowhere, logged in fine.
 
@@ -583,11 +710,11 @@ A live test against devbox, with keys disabled and `SSH_AUTH_SOCK` pointing nowh
 
 - **A peer offers it** when its status has `sshHostKeys`. Tailscale publishes them only while its SSH server is on (devbox has 3, the others none).
 - **This tailnet allows it** when `Self.CapMap` has `https://tailscale.com/cap/ssh`. John's does.
-- The version and macOS build of a peer aren't in the status. They're read over SSH when the user asks to turn it on.
+- **Whether a Mac could offer it isn't in the status,** because the status doesn't say which Tailscale build a peer runs. Shelbi reads that over SSH when the user presses **Turn On…**, and remembers a "no" in `tailscale-ssh.json` (`cannot_serve`). Until then Settings says only what it knows: the machine doesn't offer it. The note is dropped if the peer starts offering it.
 
 ### How Shelbi connects: plain `ssh`, not `tailscale ssh`
 
-`tailscale ssh` is a wrapper that runs the system `ssh`. It is **refused in the App Store build**, and it picks its own options, which would get in the way of Shelbi's shared connection, reverse forward and sign-in dialog. Plain `ssh` to the tailnet address reaches the same server. Shelbi adds these to the `ssh <host>` it already runs:
+`tailscale ssh` is a wrapper that runs the system `ssh`. The App Store build refuses to run it (the standalone build does, checked on mac1), and it picks its own options, which would get in the way of Shelbi's shared connection, reverse forward and sign-in dialog. Plain `ssh` to the tailnet address reaches the same server. Shelbi adds these to the `ssh <host>` it already runs:
 
 ```
 -o HostName=<full MagicDNS name>          the peer's IPv4 when MagicDNS is off
@@ -598,11 +725,34 @@ A live test against devbox, with keys disabled and `SSH_AUTH_SOCK` pointing nowh
 ```
 
 - The host string stays `devbox`, so `User`, `ForwardAgent` and the rest of the alias still apply.
-- The known-hosts file is written by the daemon from the peers' `sshHostKeys`, the way `tailscale ssh` writes its own. A first connection needs no host-key prompt, and a wrong key is still refused.
+- The known-hosts file is written from the peers' `sshHostKeys` by whoever refreshes the status (section 3), the way `tailscale ssh` writes its own. A first connection needs no host-key prompt, and a wrong key is still refused.
 - **Don't use `IdentityAgent=none`.** It would also turn off agent forwarding.
 - One function in `shelbi-ssh` supplies these, used by the hub's commands and relays and by the apps' own connections (`launch/ssh.rs`), so they can't disagree.
+- **These options change which shared connection is used.** Its path is a hash that includes `HostName`. So every command that checks, closes or reuses the shared connection must pass them too, or it looks at the wrong one.
 
-When Tailscale is unknown, its setting is off, or the peer stops offering it, Shelbi uses today's arguments exactly.
+When a machine's mode is plain, Shelbi uses today's arguments exactly.
+
+### Changing a machine's mode
+
+Turning Tailscale SSH on or off **drops the shared connection and the reverse forward**, and workers on that machine can't follow it. A worker gets its hub address, `SHELBI_HUB_ADDR`, once, at launch. A new connection can land elsewhere:
+
+- The forward can change from a Unix socket to a TCP port, or to another port.
+- Even socket to socket, the name is built from the process id and start time of the process that opened it (`remote_hub_socket_token` in `ssh_control.rs`), so another process's connection gets another path.
+
+So nothing here can promise that the address survives, and **a mode never changes under a running worker:**
+
+| What | While a workspace on that machine, in any project, has an issue in progress or a dispatch is starting |
+|---|---|
+| **Turn On…** and **Turn Off…** | Refused: "fix-login is running on ohmacky (delta). Turn this on when it's done." |
+| The machine's own choice (Automatic, On, Off) | Refused, with the same line |
+| The global switch, or turning Tailscale off | Saved at once. Busy machines keep the connection they have, and Settings says "Switches when its workers finish". The daemon switches each one when it goes idle. |
+| The machine stops offering Tailscale SSH, or Tailscale stops | Keep the working connection. If it drops and can't be reopened that way, use plain SSH rather than lose the machine. Its workers keep running, but their messages may not arrive, so the machine says "Workers here can't report back. Restart them when you can", and the orchestrator gets one event. |
+
+"Busy" is read under the same lock a dispatch takes, and Turn On and Turn Off hold it until they finish, so the two can't cross. Open shells on that machine also drop, and the dialog says how many there are.
+
+**Workers from another computer.** Turning it on or off at the machine also cuts off any other hub that runs workers there. This hub's board can't show those, so the check also asks the machine itself for live worker sessions, whichever hub started them, and refuses if there are any.
+
+With no daemon there are no local projects open and nothing to protect, so the app applies a choice to its own links at once.
 
 **What "off" means.** Tailscale takes over port 22 on the machine's tailnet address. With this setting off, devbox still signs in through Tailscale SSH, as today. The setting controls whether Shelbi *relies* on it and skips keys. The Settings text says so.
 
@@ -610,7 +760,7 @@ When Tailscale is unknown, its setting is off, or the peer stops offering it, Sh
 
 Two things are needed: `tailscale set --ssh` on that machine, and an `ssh` rule in the tailnet policy.
 
-**Recommended: Shelbi offers to run `tailscale set --ssh`,** per machine, after explicit consent, and can undo it. The alternative is guidance only. See open question 11.
+**Recommended: Shelbi offers to run `tailscale set --ssh`,** per machine, after explicit consent, **and only where it can also undo it.** Everywhere else it shows the steps. The alternative is steps only. See open question 1.
 
 ```
  ┌ Turn on Tailscale SSH on ohmacky? ─────────────────────────────┐
@@ -620,53 +770,91 @@ Two things are needed: `tailscale set --ssh` on that machine, and an `ssh` rule 
  │ • Anyone your tailnet policy allows can then sign in to        │
  │   ohmacky without an SSH key.                                  │
  │ • SSH connections open to ohmacky over Tailscale will hang,    │
- │   yours included. Running agents keep going.                   │
- │ • If Shelbi can't sign in within 60 seconds, ohmacky turns     │
- │   it back off by itself.                                       │
+ │   yours included. 1 shell is open there.                       │
+ │ • Tailscale may ask you to approve the sign-in in a browser.   │
+ │ • If Shelbi can't sign in, ohmacky turns it back off by        │
+ │   itself within a minute.                                      │
  │                                                                │
  │                        [ Cancel ]  [ Turn On Tailscale SSH ]   │
  └────────────────────────────────────────────────────────────────┘
 ```
 
-**The undo matters.** If the policy has no matching rule, turning this on takes over port 22 and **locks the user out over the tailnet**. So the script:
+**The undo matters.** If the policy has no matching rule, turning this on takes over port 22 and **locks the user out over the tailnet**. The machine must undo it alone, because Shelbi can no longer sign in to do it.
 
-1. runs detached on the remote, since its own connection is about to hang;
-2. runs `tailscale set --ssh --accept-risk=lose-ssh` (without that flag it stops to ask a question);
-3. waits 60 seconds for Shelbi to sign in again with the options above and leave a confirmation file;
-4. otherwise runs `tailscale set --ssh=false --accept-risk=lose-ssh`.
+**The undo and a browser approval.** The default policy uses `check`, so the first sign-in can wait for a person, and Tailscale holds that sign-in open for up to 30 minutes. A fixed 60 seconds would undo it while John is still clicking. The approval prompt appears on the hub, and port 22 is closed to the hub until it's approved, so the hub needs another way to say "keep waiting". The undo is therefore a lease that the hub renews:
 
-It is refused while a dispatch to that machine is starting.
+1. **Check, over the old connection.** The machine is idle, for this hub and any other. The user may change Tailscale settings there, proved by running `tailscale set --ssh=false`, which changes nothing while it is already off. Its `sshd` is running.
+2. **Start the lease holder** on the remote, detached: `shelbi __tailnet-lease`. It listens on one random port of the machine's tailnet address, with a one-time token sent over SSH. It accepts three words: `keep`, `undo`, `done`. The hub says hello to it after the SSH command that started it has ended. **If the hello doesn't arrive, nothing is changed** and Shelbi shows the steps instead.
+3. **Turn it on:** `tailscale set --ssh --accept-risk=lose-ssh`. The lease is 60 seconds. (Without the flag, current versions ask `[y/N]`, and with no terminal they change nothing.)
+4. **Sign in again**, with the options above:
+
+| What the hub sees | What it does |
+|---|---|
+| Signed in | Sends `done` through the new SSH connection, which proves it works. The lease ends. |
+| An approval link | Shows "Approve the sign-in on Tailscale" with **Open Link**, and sends `keep` every 15 seconds while it waits. Each one resets the 60 seconds, up to 10 minutes in all. |
+| Refused by the policy | Sends `undo` now, instead of leaving the machine shut for a minute, and shows the rule to add. |
+| Cancel, the app closing, or the hub going away | `undo`, or silence, which undoes it within 60 seconds |
+
+5. **No word for 60 seconds:** the holder runs `tailscale set --ssh=false --accept-risk=lose-ssh`.
+
+One gap stays: if the machine restarts inside that window, the holder dies with it and Tailscale SSH stays on. The steps for turning it off at the machine are shown when it doesn't answer afterwards.
 
 | Situation | What Shelbi does |
 |---|---|
-| Linux, and the user is Tailscale's operator (devbox is set up this way) | Runs it. |
-| Linux, needs sudo | Tries `sudo -n`. If that asks for a password, shows `ssh -t ohmacky 'sudo tailscale set --ssh'` to run in a terminal, and says there's no automatic undo. |
-| macOS with a Tailscale app | Never offered. "mac2 uses the Tailscale app, which can't accept Tailscale SSH. Shelbi keeps using your SSH keys." |
+| Linux, and the user is root or Tailscale's operator (devbox is set up this way) | Offers to run it, as above. |
+| Linux, and it needs sudo | **Steps only.** The undo would need sudo too, with nobody there to type a password. |
+| The hello can't reach the machine (a firewall, or a policy that allows only port 22) | Steps only. |
+| Shelbi isn't installed there | Steps only, after offering Set Up (section 8). |
+| macOS with a Tailscale app | Found when the user presses **Turn On…**: "mac2 uses the Tailscale app, which can't accept Tailscale SSH. Shelbi keeps using your SSH keys." Nothing is changed, and the Settings row remembers it. |
 | Synology, QNAP | Not supported by Tailscale. Its own message is shown. |
 
-**Turning it off on the machine** (`tailscale set --ssh=false`) is offered only where Shelbi turned it on, uses the same undo, and first checks that the machine's own SSH server is running.
+**The steps**, in the safe order, each with Copy:
+
+1. Add the policy rule below first.
+2. At the machine itself, or over a connection that isn't Tailscale, run `sudo tailscale set --ssh`.
+3. Press **Check Again**. If it can't sign in, run `sudo tailscale set --ssh=false` at the machine. "There's no automatic undo this way, so don't do it from far away."
+
+**Turning it off on the machine** is offered only where Shelbi turned it on. It uses the same idle check and the same lease, and first checks that the machine's own SSH server is running. The lease's test sign-in is then with the user's SSH key. If that fails, the holder turns Tailscale SSH back on.
 
 ### The policy rule
 
-**Shelbi never edits the tailnet policy.** When sign-in is refused, it shows the rule to add, filled in from both machines, with a Copy button and a link to the admin console's access controls page. On this setup every machine is tagged `tag:thirty-two-pixels`, so:
+**Shelbi never edits the tailnet policy.** When sign-in is refused, it shows the rule to add, filled in from both machines, with a Copy button and a link to the admin console's access controls page.
+
+**Don't reuse the tag every device has.** On this setup all five devices have `tag:thirty-two-pixels`, the iPhone included. A rule from that tag to that tag with `accept` would let **every one of them, a lost phone too, sign in as `jlong` on every tagged machine with no key**. So Shelbi never suggests a rule whose source is a tag that other devices share. It suggests a tag that only the hub has:
 
 ```json
-{
+"tagOwners": { "tag:shelbi-hub": ["autogroup:admin"] },
+
+"ssh": [{
   "action": "accept",
-  "src":    ["tag:thirty-two-pixels"],
+  "src":    ["tag:shelbi-hub"],
   "dst":    ["tag:thirty-two-pixels"],
   "users":  ["jlong"]
-}
+}]
 ```
+
+```
+ Add this rule to your tailnet policy                     [ Copy ]
+   1. Add tag:shelbi-hub to the policy, then to mac1 only.
+   2. Add the rule.
+
+ mac1 can then sign in as jlong, with no key, on every machine that
+ has tag:thirty-two-pixels and accepts Tailscale SSH: devbox, ohmacky.
+ A rule from tag:thirty-two-pixels itself would also let
+ iphone-14-pro sign in to both.
+```
+
+The names come from the tailnet status, so the text always lists the real devices. mac1 keeps its other tag. A second tag on a machine that is already tagged doesn't change its identity.
 
 | This machine → remote | `src` / `dst` | Note |
 |---|---|---|
-| Tagged → tagged | the two tags | `accept` only. Tailscale doesn't allow `check` from a tagged device. |
-| Yours → yours, untagged | `autogroup:member` / `autogroup:self` | Tailscale's default policy has this rule with `check`. |
-| Yours → tagged | your login / the tag | |
+| Tagged → tagged (this setup) | `tag:shelbi-hub` / the remote's tag | `accept` only. Tailscale doesn't allow `check` from a tagged device. |
+| Yours → tagged | your login / the remote's tag | Covers every device signed in as you, your phone included. The text says so. |
+| Yours → yours, untagged | `autogroup:member` / `autogroup:self` | Tailscale's default policy already has this rule, with `check`. |
 | Tagged → untagged | none works | "A tagged machine can only use Tailscale SSH to reach other tagged machines." |
 
 - It names the one user, not `autogroup:nonroot`, which with a tag would let that source sign in as anyone.
+- It suggests `tag:shelbi-hub` only when the hub is already tagged. Tagging an untagged computer removes its user identity and changes its other rules.
 - It also says that access to port 22 must be allowed by the policy's network rules.
 
 ### Approval prompts (check mode)
@@ -676,7 +864,7 @@ A `check` rule makes Tailscale ask for approval in a browser every 12 hours by d
 - **Shelbi can't see the prompt today.** It runs `ssh` at `LogLevel=ERROR`, which hides it. Confirmed on devbox: a refused login printed "tailnet policy does not permit you to SSH as user …" at `INFO` and **nothing at all** at `ERROR`. Connections to a machine that offers Tailscale SSH therefore open at `INFO`, with only the `tailscale:` lines and the sign-in link kept.
 - **Before a dispatch,** Shelbi makes sure the shared connection is up. If Tailscale wants approval, the dispatch is refused before anything changes: "devbox needs you to approve the sign-in on Tailscale", with an **Open Link** button. The link is opened only on a click.
 - **Mid-dispatch,** work rides the connection already open. If it must be reopened and wants approval, the machine shows "Needs approval", the worker keeps running on its machine, and the orchestrator gets one event.
-- Settings recommends an `accept` rule for machines that run agents unattended.
+- Settings recommends an `accept` rule for machines that run agents unattended, from the hub only (above).
 
 ### What still needs keys
 
@@ -690,12 +878,12 @@ This replaces keys for **signing in to the machine**, and nothing else:
 
 `architecture.md` says Tailscale SSH makes the landing socket root-owned, which is why Shelbi falls back to TCP ports. That is true of older versions. Tailscale 1.106 creates it as the signed-in user, and devbox (1.106.4) runs on the Unix forward with no TCP record. Version 1.104 doesn't have that code.
 
-**Keep the fallback as it is.** It tests whether the socket is writable rather than guessing from the version. When a machine's mode changes, close the old shared connection, redial, and recheck the forward. `tn-qa` updates the architecture doc.
+**Keep the fallback as it is.** It tests whether the socket is writable rather than guessing from the version. When an idle machine's mode changes, the daemon closes the old shared connection, redials, and rechecks the forward before the next dispatch there. `tn-qa` updates the architecture doc.
 
 ### Settings
 
 ```
- Tailscale                                              (under the Machines table)
+ Tailscale                                                (Settings ▸ General)
  Use Tailscale for machine status                                         [ on ]
  Shows when a machine is offline and offers your tailnet's machines.
 
@@ -708,21 +896,35 @@ This replaces keys for **signing in to the machine**, and nothing else:
 
  Machine     Offers it                                   Use it
  devbox      Yes                                         [ Automatic ▾ ]
- mac2        No · the Tailscale app can't accept it
+ mac2        No                                          [ Turn On… ]
  ohmacky     No                                          [ Turn On… ]
 
  These settings apply to every project on this Mac.
 ```
 
-Off by default. Hidden without Tailscale, like everything else.
+After **Turn On…** on mac2, its row says what was found, and keeps saying it:
+
+```
+ mac2        No · uses the Tailscale app, which can't accept it
+```
+
+While a machine is busy:
+
+```
+ devbox      Yes · switches when its workers finish      [ Automatic ▾ ] (dimmed)
+```
+
+Off by default. Hidden without Tailscale, like everything else. The table lists machines in any project on this computer, and recent remotes, that are tailnet peers.
 
 ## 11. Relays, forwards and the switcher
 
 ### The hub's relays (`remote_session.rs`)
 
-- `get_relay` uses a cached live relay as today. Before it opens a **new** one to an offline machine it returns at once with "devbox is offline · last seen 2h ago", unless the 5 minute attempt is due.
+- `get_relay` uses a cached live relay as today. Before it opens a **new** one, it asks `machine_state`. For an offline machine it returns at once with "devbox is offline · last seen 2h ago". Two callers pass through: the daemon's own attempt when `next_real_attempt` is due, and anything the user asked to run for real.
+- This cache is per process, so a relay that answers also stamps `last_ssh_ok`. That is how the daemon's live relay keeps a CLI command from saying "offline".
 - That is still `Liveness::Unreachable`, with a better `reason`. There is **no new liveness state**, so "never read as dead" holds: no restarts, no redispatch, no orphan cleanup, and a worker's pane keeps its state.
-- The relay's stderr is kept (last 4 KB), and its last line becomes the reason when a relay to an online or unknown machine fails.
+- The relay's stderr is thrown away today. `tn-relay-reason` keeps the last 4 KB and its last line becomes the reason. **That change is for everyone and has nothing to do with Tailscale.**
+- `LogLevel` goes up to `INFO` only for a peer that offers Tailscale SSH (section 10). Everyone else's SSH runs exactly as today.
 
 ### Reverse forwards (`forward-modes.json`)
 
@@ -740,9 +942,9 @@ The app keeps its own links, apart from the hub's. `MachineLife` stays the one s
 
 - New `MachineError::Offline { last_seen }`. It is used when a connect fails, or a link is down, while Tailscale says offline. The dot is red.
 - A dropped link **skips the 60 second yellow grace** when Tailscale already says offline. The grace exists because we didn't know. Now we do.
-- While offline, retries slow from 30 seconds to 5 minutes. When the machine is back, `probe_now` runs at once with a fresh back-off, as after a wake.
+- While offline, the app **stops its own retries** and waits for `machine_state` to change, or for Try Now. The daemon's 5 minute attempt covers a wrong Tailscale for both. With no daemon running, the app keeps its retry timer, slowed to 5 minutes. When the machine is back, `probe_now` runs at once with a fresh back-off, as after a wake.
 - **One change to that plan:** a first connect that failed never retries by itself today. If it failed because the machine was offline and a window is still on its screen, Shelbi tries **once** when it comes back. The screen says so.
-- A link that is up stays green whatever Tailscale says.
+- A link that is up stays green whatever Tailscale says, and stamps `last_ssh_ok`, so the CLI and the TUI agree with it.
 
 ### Events
 
@@ -753,15 +955,17 @@ The app keeps its own links, apart from the hub's. `MachineLife` stays the one s
 
 Logged per project that declares the machine, after two polls agree, so a flapping peer doesn't fill the log. It wakes the orchestrator only when `active` is above zero, meaning a worker there has an issue in progress. The line explains itself, so the orchestrator's instructions don't change. If QA shows they must, that change ships with a `NeedsJudgment` sniffer.
 
+With no daemon there are no events, and nothing to wake. Both activity feeds show these as "devbox went offline · 1 issue in progress" and "devbox is back", from one row in `shelbi_app::activity`.
+
 ## 12. Failure catalog
 
 | # | Situation | What Shelbi does | Test |
 |---|---|---|---|
-| 1 | No CLI, setting off, stopped or logged out | Every surface is exactly as today. One quiet Settings line. | `no_tailscale_changes_nothing` (each surface), `stopped_and_logged_out_read_as_unknown` |
+| 1 | No CLI, setting off, stopped or logged out | Every surface matches a build with no Tailscale code (which has `tn-relay-reason`). One quiet Settings line. | `no_tailscale_changes_nothing` (each surface), `stopped_and_logged_out_read_as_unknown` |
 | 2 | Status is stale (daemon dead or hung) | The file is ignored after 3 intervals. | `an_old_snapshot_is_ignored` |
 | 3 | Machine just died, Tailscale still says online | Today's failure for a poll or two, then "offline". QA measures the lag. | `unreachable_becomes_offline_when_the_peer_drops` |
 | 4 | Peer reads offline but answers (it lost only the control plane) | A live link stays up. Otherwise the 5 minute attempt finds it. Try Now works at once. | `a_live_link_beats_an_offline_peer`, `an_ssh_success_beats_an_older_last_seen` |
-| 5 | Peer online, SSH refused | "devbox is online, but Shelbi's connection to it failed: Connection refused." | `online_and_refused_blames_the_connection` |
+| 5 | Peer online, SSH refused | "devbox is online, but SSH didn't connect: Connection refused." | `online_and_refused_blames_ssh` |
 | 6 | Peer online, SSH hangs (Tailscale SSH waiting for approval, or an ACL blocks port 22) | As 5, plus the ping result. If Tailscale sent a sign-in link, "devbox needs you to approve the sign-in" with Open Link. | `a_check_prompt_is_shown_not_hung` |
 | 7 | Reached only through DERP, or an exit node is in use | Nothing. Online is online, and `Relay`, `CurAddr` and `ExitNode` are not read. | `a_derp_only_peer_is_online` |
 | 8 | This hub is offline | `Self.Online` is false, so peers are unknown: as today, and no machine is called offline. | `an_offline_hub_trusts_no_peer` |
@@ -776,60 +980,97 @@ Logged per project that declares the machine, after two polls agree, so a flappi
 | 17 | `tailscale` hangs or prints megabytes | Killed at 5 s or 16 MB. The daemon's other work isn't held up. | `a_hung_cli_is_killed` |
 | 18 | Peer flaps | Status follows each poll. Events need two polls to agree. | `a_flapping_peer_logs_once` |
 | 19 | Machine goes offline with a worker on it | The issue stays in progress, nothing restarts, the orchestrator gets one event, and the worker is picked up again on return. | `an_offline_machine_never_loses_its_worker` |
-| 20 | Dispatch races the machine going offline | Refused if already known. Otherwise today's launch error, reworded. | `dispatch_to_an_offline_machine_changes_nothing` |
+| 20 | Dispatch to an offline machine | Started by Shelbi: refused at once. Started by you: one real attempt, then refused. If it goes offline mid-launch: today's launch error, reworded. | `an_automatic_dispatch_refuses_at_once`, `a_users_dispatch_tries_once`, `a_refused_dispatch_changes_nothing` |
 | 21 | Two spellings for one machine | Both get the right status. The picker shows the peer once. | `two_aliases_share_one_peer` |
-| 22 | Online, SSH fails, ping direct / relayed / no reply | The matching line from section 9, added after the error. | `ping_text_becomes_a_verdict` |
+| 22 | Online, SSH fails, ping direct / relayed / no reply | The matching line from section 9, added after the error. | `ping_text_becomes_a_line` |
 | 23 | `tailscale ping` output changes | The plain error, with no diagnosis. | `unreadable_ping_adds_nothing` |
 | 24 | Installed binary doesn't run | Reported as failed, and the previous one is put back. | `an_install_that_cannot_run_is_rolled_back` |
 | 25 | Install from an unreleased hub | Copies the hub's binary, or says there's no release. | `a_dev_hub_copies_itself` |
-| 26 | The policy has no SSH rule | Shows the rule to add. After Turn On, the machine turns itself back off in 60 seconds. | `a_refused_sign_in_shows_the_rule`, `turning_on_without_a_rule_undoes_itself` |
+| 26 | The policy has no SSH rule | Shows the rule to add. After Turn On, the hub tells the machine to undo at once. If that doesn't arrive, it undoes itself in 60 seconds. | `a_refused_sign_in_shows_the_rule`, `turning_on_without_a_rule_undoes_itself` |
 | 27 | Approval needed during a dispatch | Refused before anything changes. A running worker is left alone. | `a_dispatch_needing_approval_changes_nothing` |
-| 28 | A peer stops offering Tailscale SSH | Back to plain SSH. Settings says it no longer offers it. | `a_peer_that_stops_offering_uses_plain_ssh` |
-| 29 | Tailscale stops while SSH is set to use it | Plain SSH arguments, as today. | `unknown_tailscale_uses_todays_arguments` |
+| 28 | A peer stops offering Tailscale SSH | Back to plain SSH once idle, or when the connection drops. Settings says it no longer offers it. | `a_peer_that_stops_offering_uses_plain_ssh` |
+| 29 | Tailscale stops while SSH is set to use it | Plain SSH arguments, as today, with row 28's timing. | `unknown_tailscale_uses_todays_arguments` |
 | 30 | One host in two projects | One entry, the same behavior in both. | `the_ssh_choice_is_shared_across_projects` |
+| 31 | The app's link is up, and the CLI or daemon has none | All say the same. The link's stamp is in the file. | `every_process_agrees_on_a_machine` |
+| 32 | No daemon, only remote projects open | The app reads the status itself. Two windows still run `tailscale` once. | `without_a_daemon_one_window_polls` |
+| 33 | No remotes | Nothing runs until a picker, the New tab or Settings opens. | `no_remotes_means_no_polling` |
+| 34 | SSH works, but the relay doesn't start | "SSH to devbox works, but Shelbi's connection to it didn't start: …". No ping. | `a_relay_failure_never_blames_ssh` |
+| 35 | The shared connection breaks (blank 255, `mux_client`) | Counted as Shelbi's, not SSH's. | `a_broken_master_is_shelbis_failure` |
+| 36 | Tailnet with 1,000+ peers | Polls slow with the time a read takes. Clients parse once per change. | `a_large_tailnet_backs_off`, `an_unchanged_file_is_not_parsed` |
+| 37 | Mode change while a worker runs there | Refused, or put off until it's idle. Nothing is dropped. | `a_busy_machine_keeps_its_connection` |
+| 38 | Approval takes 5 minutes after Turn On | The lease is renewed while it waits, up to 10 minutes. | `a_pending_approval_holds_the_undo` |
+| 39 | The hub dies while waiting for approval | The machine undoes it within 60 seconds. | `silence_undoes_it` |
+| 40 | Turning it on needs sudo, or the lease can't be reached | Steps only. Nothing is changed. | `without_an_undo_nothing_is_run` |
+| 41 | Two processes write `tailscale-ssh.json` at once | Both changes are kept. | `two_writers_keep_both_changes` |
+| 42 | `Match exec` in the user's SSH config is slow or has effects | It runs only when the mapping is redone. Killed at 2 s, and the last mapping stays. | `match_exec_runs_once_per_remap`, `a_hung_match_exec_keeps_the_mapping` |
+| 43 | The other hub runs an older Shelbi | The native window still opens. No Tailnet button, and "unreachable" in place of "offline". | `an_older_hub_still_opens_natively` |
 
 ## 13. Breakdown
 
-Fifteen subtasks on an integration branch, `jlong/tailnet-machines`, in three parts that can each ship alone: **A** status and picker, **B** setup and diagnostics, **C** Tailscale SSH. Sizes are relative.
+Nineteen subtasks on an integration branch, `jlong/tailnet-machines`, in three parts: **A** status and picker, **B** setup and diagnostics, **C** Tailscale SSH, built last. Sizes are relative.
 
-**Fixtures.** Real `tailscale status --json` output, sanitized: names like `*.tail0000.ts.net`, IPs in `100.64.0.0/24`, and keys, users, endpoints and account names removed. The odd parts stay: the curly apostrophe in a `HostName`, `localhost` as a `HostName`, the zero `LastSeen`, and `Active: true` on an offline peer. Needed: `running` (one offline), `derp_only`, `expired`, `self_offline`, `stopped`, `needs_login`, `mullvad`, `renamed`, `other_tailnet`, `offers_ssh`, `tagged`, `garbage`. Also `tailscale ping` text: direct, DERP, peer relay, no reply. Capture `stopped` and `needs_login` from a throwaway `tailscaled` in a container, not by stopping Tailscale on one of John's machines.
+**Two subtasks aren't about Tailscale** and can go straight to `main`: `tn-relay-reason` and `tn-setup-core`.
+
+**Fixtures.** Real `tailscale status --json` output, sanitized: names like `*.tail0000.ts.net`, IPs in `100.64.0.0/24`, and keys, users, endpoints and account names removed. The odd parts stay: the curly apostrophe in a `HostName`, `localhost` as a `HostName`, the zero `LastSeen`, and `Active: true` on an offline peer. Needed: `running` (one offline), `derp_only`, `expired`, `self_offline`, `stopped`, `needs_login`, `mullvad`, `renamed`, `other_tailnet`, `offers_ssh`, `tagged`, `garbage`, and `large` (1,200 peers, generated from the real shape by a test helper, not checked in). Also `tailscale ping` text: direct, DERP, peer relay, no reply. Capture `stopped` and `needs_login` from a throwaway `tailscaled` in a container, not by stopping Tailscale on one of John's machines.
 
 **No test may run the real `tailscale`.** The runner refuses inside a test binary, like the `SHELBI_HOME` guard. Tests inject output, or point `tools.tailscale` at a script in their own home.
 
+**Off means off, proved in every client.** `tn-setting` adds a counting script as `tools.tailscale` to the existing smoke runs: every CLI command, the TUI's `every_registry_command_runs_from_the_palette`, the desktop's `app_smoke.rs`, and a daemon left running. With the setting off, the count must be zero. Later subtasks are covered without adding their own.
+
 ### Part A: status and picker
 
-#### tn-probe: find, read and map (M)
-- **Scope:** `shelbi-state/src/tailnet.rs` (the snapshot type, read, write, freshness), the `tailscale:` config block and `tools.tailscale`. `shelbi-ssh/src/tailnet.rs` (find the CLI, run it, parse, `ssh -G`, resolver, mapping). The evidence rules as a pure function. The `last_seen` wording. The fixtures.
+#### tn-relay-reason: say why a machine is unreachable (S, not Tailscale)
+- **Scope:** keep the last 4 KB of the relay's stderr in `remote_session.rs`, and show its last line in `Liveness::Unreachable`, `shelbi workspace list` and the Machines views. Sort a failure into SSH or Shelbi's connection (section 9, step 1), as a pure function `tn-ping` reuses. **Everyone gets this.** It ships first, so the "no Tailscale" comparisons start from it.
 - **Depends on:** nothing.
-- **Tests:** rows 1, 2, 4, 5, 7, 8, 10 to 17 and 21 as unit tests. A table test of section 2's examples with a fake `ssh -G` and resolver. Config round trip.
+- **Tests:** rows 34 and 35. Refused, timed out, exit 127, blank 255, and a relay that prints a lot. A silent relay still reads as it does today.
 
-#### tn-daemon: the poll, relays and reconnecting (L)
-- **Scope:** the tailnet thread, the published file, live-link evidence, the two events and their wake rule. In `remote_session.rs`, the fast answer, the 5 minute attempt, and keeping stderr, including the `tailscale:` messages that `LogLevel=ERROR` hides today (section 10). The skipped and immediate forward recheck. Reconnecting on return.
+#### tn-probe: find, run and read (M)
+- **Scope:** **first, the launch gate in section 1**, with its result written there, before any other code is merged. Then: find the CLI, run it, parse it. `shelbi-state/src/tailnet.rs`: the file's type, read, write, lock and freshness, and the check that skips an unchanged file. `refresh_if_older_than`. The `tailscale:` config block and `tools.tailscale`. The test guard. The fixtures.
+- **Depends on:** nothing. The gate needs a Mac where Tailscale can be quit for a few minutes (open question 4).
+- **Tests:** rows 1, 2, 7, 8, 15, 16, 17 and 36. Two processes refreshing together run the script once. Config round trip.
+
+#### tn-map: hosts, evidence and words (M)
+- **Scope:** `ssh -G`, the resolver and the mapping cache. `last_ssh_ok`, with its throttle. `machine_state`, and the `last_seen` wording beside it.
 - **Depends on:** `tn-probe`.
-- **Tests:** rows 3, 9, 18 and 19 with an injected clock and the `RemoteSsh` test seam. A stored TCP mode survives offline and online. Turning the setting off deletes the file and runs nothing, shown by a script that counts its runs.
+- **Tests:** rows 4, 5, 10 to 14, 21 and 42. A table test of section 2's examples with a fake `ssh -G` and resolver. `machine_state` for every combination of evidence. `Match exec` runs counted through a real `ssh -G` with a config in the test's home.
 
-#### tn-words: CLI, dispatch and the Machines views (M)
-- **Scope:** `Reachability::Offline { last_seen }`, with no wildcard arms, so each client must handle it. `probe_host_reachability` checks the file first, and the prober keeps its 30 second cadence for offline hosts. `workspace list`, `status`, `machine status`, idle counts and the heartbeat. The refusal at the top of `start_workspace_on_task`. The Machines views and Settings status in both clients. `QUERY_PROTOCOL_VERSION` goes to 2, covering this and `tn-picker-model`.
-- **Depends on:** `tn-probe`. Works from a fixture file, so it doesn't wait for `tn-daemon`.
-- **Tests:** rows 1, 5, 6 and 20. Golden output for each command with and without the file. Dispatch leaves the worktree, the board and the events untouched.
+#### tn-daemon: the poll and the events (M)
+- **Scope:** the tailnet thread, its cadence and back-off, the two events and their wake rule. The event in the state, CLI drain, awareness and wake classifiers. The setting taking effect.
+- **Depends on:** `tn-map`.
+- **Tests:** rows 3, 9, 18 and 33 with an injected clock. Turning the setting off deletes the file.
+
+#### tn-relays: the hub's connections (M)
+- **Scope:** the fast answer in `get_relay`, stamping when a relay answers, the daemon's 5 minute attempt, the skipped and immediate forward recheck, and reconnecting on return. `LogLevel=INFO` for peers that offer Tailscale SSH, keeping only its `tailscale:` lines, so a refusal on devbox is readable today.
+- **Depends on:** `tn-daemon`, `tn-relay-reason`.
+- **Tests:** row 19, with the `RemoteSsh` seam. A stored TCP mode survives offline and online. **Cross-process:** a real daemon and a real `shelbi` command in one test home give the same answer for a machine, in each of: live relay and Tailscale offline, attempt due, attempt just failed (row 31's CLI half). A CLI command never makes the 5 minute attempt.
+
+#### tn-cli-words: CLI and dispatch (M)
+- **Scope:** `workspace list`, `status`, `machine status`, idle counts and the heartbeat. The dispatch rule in section 4: your start at the top of `mutate::start`, Shelbi's own at the top of `start_workspace_on_task`.
+- **Depends on:** `tn-map`, `tn-relay-reason`. Works from a fixture file, so it doesn't wait for `tn-daemon`.
+- **Tests:** rows 1 and 20. Golden output for each command with no file, an old file and a current one. A refused dispatch leaves the worktree, the board and the events untouched. A refused relaunch doesn't count toward giving up.
+
+#### tn-client-words: the views and the activity feed (M)
+- **Scope:** the optional `offline` field on `Reachability::Unreachable`, and the prober asking `machine_state` before it runs SSH. The Machines views and the Settings status in both clients. **The activity feed's row for the two machine events**, in `shelbi_app::activity` and both clients.
+- **Depends on:** `tn-map`, `tn-relay-reason`.
+- **Tests:** rows 1 and 43: an answer with the field is read by the old type, and one without it by the new. `QUERY_PROTOCOL_VERSION` is still 1. The feed row in both clients, and an event for an unknown machine.
 
 #### tn-switcher: the desktop's machine states (M)
-- **Scope:** `MachineError::Offline`, the skipped grace, slower retries and the reconnect cue in `MachineLife` and `machine_registry.rs`. The switcher's "Offline", the machine screens, the New tab's recent rows, the palette lines and the VoiceOver labels.
-- **Depends on:** `tn-probe`. Desktop only.
-- **Tests:** `MachineLife` units with the injected clock. `a_machine_back_online_reconnects_at_once`, `a_first_connect_that_failed_offline_retries_once`, and `a_live_link_beats_an_offline_peer` in `app_machine_tests.rs`. Visual scenes in Light and Dark, with and without Tailscale.
+- **Scope:** `MachineError::Offline`, the skipped grace, the retries and the reconnect cue in `MachineLife` and `machine_registry.rs`. The app's links stamping the file. Reading the status itself when no daemon runs. The switcher's "Offline", the machine screens, the New tab's recent rows, the palette lines and the VoiceOver labels.
+- **Depends on:** `tn-map`. Desktop only.
+- **Tests:** rows 31 (the app's half) and 32. `MachineLife` units with the injected clock. `a_machine_back_online_reconnects_at_once`, `a_first_connect_that_failed_offline_retries_once`, and `a_live_link_beats_an_offline_peer` in `app_machine_tests.rs`. Visual scenes in Light and Dark, with and without Tailscale.
 
 #### tn-setting: the Tailscale group (M)
-- **Scope:** the status toggle and the Shelbi tag in Settings ▸ Workspaces ▸ Machines in both clients, over one shared model, hidden on remote projects. `shelbi tailscale`, with `on`, `off` and `tag`. `config lint`. The global configuration page on the site.
+- **Scope:** the status toggle and the Shelbi tag on Settings ▸ General in both clients, over one shared model, and the pointer in the Machines section. `shelbi tailscale`, with `on`, `off` and `tag`, hidden from `--help`. `config lint`. The global configuration page on the site. The "off means off" runs above.
 - **Depends on:** `tn-probe`.
-- **Tests:** each of the four row states in both clients. A write keeps unknown keys. A failed write puts the toggle back.
+- **Tests:** each of the four group states in both clients. It opens with no project, and in a window with only a remote project. A write keeps unknown keys. A failed write puts the toggle back. `shelbi --help` is the same with and without a CLI, and looks for none.
 
 #### tn-picker-model: the list and the host to fill (M)
-- **Scope:** `shelbi_app::launch::tailnet_peers`: filtering, tag order, `Added`, and the host choice, including reading aliases from SSH config. `ProjectSource::tailnet_peers()`, local and remote.
-- **Depends on:** `tn-probe`, and `tn-words` for the protocol bump.
-- **Tests:** devbox, mac2 and ohmacky fill the hosts in section 7, and the iPhone isn't offered. No tags, some tagged, and a custom tag. MagicDNS off. `Include`, patterns and the 100 alias cap. An empty list without Tailscale.
+- **Scope:** `shelbi_app::launch::tailnet_peers`: filtering, tag order, `Added`, and the host choice, including reading aliases from SSH config. `ProjectSource::tailnet_peers()` and its query, local and remote, with `Unsupported` read as none.
+- **Depends on:** `tn-map`.
+- **Tests:** devbox, mac2 and ohmacky fill the hosts in section 7, and the iPhone isn't offered. No tags, some tagged, and a custom tag. MagicDNS off. `Include`, patterns and the 100 alias cap. An empty list without Tailscale, and from an older hub.
 
 #### tn-picker-desktop (M)
-- **Scope:** the Tailnet button and menu in Add Machine and the Connect dialog. The New tab's "On your tailnet" group.
+- **Scope:** the Tailnet button and menu in Add Machine and the Connect dialog. The New tab's "On your tailnet" group. Both refresh when they open.
 - **Depends on:** `tn-picker-model`, `tn-switcher` (both change `launch.rs`).
 - **Tests:** pick by mouse and by keyboard. Esc closes only the menu. An edited Name is kept. A scene without Tailscale matches today's.
 
@@ -840,58 +1081,60 @@ Fifteen subtasks on an integration branch, `jlong/tailnet-machines`, in three pa
 
 ### Part B: setup and diagnostics
 
-#### tn-setup-core: finish the installer (M)
-- **Scope:** `machine::setup` and `machine_readiness`: check the installed binary runs and put the old one back if not, copy from an unreleased hub, update the managed copy, and the per-OS help text. Plain SSH only, no Tailscale.
+#### tn-setup-core: finish the installer (M, not Tailscale)
+- **Scope:** `machine::setup` and `machine_readiness`: check the installed binary runs and put the old one back if not, copy from an unreleased hub, update the managed copy, and the per-OS help text. Plain SSH only.
 - **Depends on:** nothing. Can start on day one.
 - **Tests:** rows 24 and 25. Each failure line. A `PATH` install is never touched. macOS without the command line tools. The fake `RemoteExec` covers all of it.
 
 #### tn-setup-ui: one button (M)
-- **Scope:** Set Up with the checklist in Add Machine, and Install Shelbi and Update on the machine screen and in the Connect dialog, in both clients.
-- **Depends on:** `tn-setup-core`, `tn-picker-desktop`, `tn-picker-tui` (same files).
-- **Tests:** nothing installs without a click. Cancel, retry, and a dropped connection. A typed host gets the same flow.
+- **Scope:** Set Up with the checklist in Add Machine, and Install Shelbi and Update on the machine screen and in the Connect dialog, in both clients. It works for a typed host, so **it doesn't wait for the pickers**. Whichever lands second in those forms rebases.
+- **Depends on:** `tn-setup-core` only.
+- **Tests:** nothing installs without a click. Cancel, retry, and a dropped connection. A typed host and, once the pickers exist, a picked one get the same flow.
 
-#### tn-ping: is it the network or the machine? (M)
-- **Scope:** run and read `tailscale ping`, the rate limit, the added lines, and the Remotes section in `shelbi doctor`.
-- **Depends on:** `tn-daemon`, `tn-words`, `tn-switcher`.
-- **Tests:** rows 22 and 23. The error isn't delayed. Never runs when off, offline or unknown. Doctor with and without Tailscale.
+#### tn-ping: which part failed? (M)
+- **Scope:** run and read `tailscale ping`, the shared rate limit, the added lines, and the Remotes section in `shelbi doctor`. It uses `tn-relay-reason`'s sorting of failures.
+- **Depends on:** `tn-cli-words`, `tn-client-words`, `tn-switcher`, the three places its line shows.
+- **Tests:** rows 22 and 23. The error isn't delayed. Never runs when off, offline or unknown, after a refused sign-in, or when SSH works and the relay doesn't. No line says the network is fine. Doctor with and without Tailscale.
 
 ### Part C: Tailscale SSH
 
-#### tn-ssh-connect: use it where it's offered (M)
-- **Scope:** `tailscale-ssh.json` and `tailscale.ssh`, the one function that supplies the arguments, the known-hosts file, the hub and app connections, closing the old connection on a change, reading Tailscale's messages, and the approval check before a dispatch.
-- **Depends on:** `tn-daemon`.
-- **Tests:** rows 27 to 30. Exact arguments for each mode, with today's arguments unchanged when it's off. A wrong host key is refused. Agent forwarding survives.
+#### tn-ssh-connect: use it where it's offered (L)
+- **Scope:** `tailscale-ssh.json` with its lock, and `tailscale.ssh`. The one function that supplies the arguments, used by every command that opens, checks or closes the shared connection. The known-hosts file, and the hub and app connections. **The idle check, and the daemon switching a machine when its workers finish.** Reading Tailscale's messages, and the approval check before a dispatch.
+- **Depends on:** `tn-relays`, `tn-cli-words` (both it and the approval check change the same dispatch refusal).
+- **Tests:** rows 6, 27 to 30, 37 and 41. Exact arguments for each mode, with today's arguments unchanged when it's plain. A mode change with a worker running is refused, for each way to ask, and a worker that another hub started counts. The global switch waits, and then switches once. A dispatch and a mode change racing for the lock. A wrong host key is refused. Agent forwarding survives.
 
-#### tn-ssh-enable: turn it on for a machine (M)
-- **Scope:** the remote script with its undo, operator and sudo, the macOS and NAS refusals, turning it off again, and the suggested rule.
+#### tn-ssh-enable: turn it on for a machine (L)
+- **Scope:** `shelbi __tailnet-lease` and the hub's side of it, the checks before it, steps for every case that can't undo, the macOS and NAS answers, turning it off again, and the suggested rule with its list of devices.
 - **Depends on:** `tn-ssh-connect`.
-- **Tests:** row 26. A fake `tailscale` script on a fake remote covers success, refusal, no confirmation within 60 seconds, sudo, and the Tailscale app. The four rule shapes.
+- **Tests:** rows 26 and 38 to 40. **Turning it on with a worker running is refused.** A fake `tailscale` script and a fake remote cover success, refusal, an approval after 5 minutes, an approval that never comes, the hub dying, the hello not arriving, sudo, and the Tailscale app. The rule for this setup never has the shared tag as its source, and its text names the iPhone. The no-op `--ssh=false` fails for a user who isn't the operator, checked against a real `tailscaled` in a container.
 
 #### tn-ssh-ui: settings and consent (M)
-- **Scope:** the global switch, the per-machine list and the consent dialog in both clients, the rule with Copy, Open Link for approvals, and `shelbi tailscale ssh`.
+- **Scope:** the global switch, the per-machine table and the consent dialog in both clients, the steps and the rule with Copy, Open Link for approvals, and `shelbi tailscale ssh`.
 - **Depends on:** `tn-ssh-enable`, `tn-setting`.
-- **Tests:** nothing runs without consent. Each row state in both clients. The CLI asks before turning it on, and needs `--yes` without a terminal.
+- **Tests:** nothing runs without consent. Each row state in both clients, including mac2 before and after Turn On… is pressed. A busy machine's row. The CLI asks before turning it on, and needs `--yes` without a terminal.
 
 ### Finish
 
 #### tn-qa: end to end and docs (L)
-- **Scope:** the whole catalog on real machines. Sleep ohmacky and time how long until Tailscale and then Shelbi notice, wake it and time the reconnect. Stop sshd on a test machine. Check that a stopped macOS Tailscale app isn't launched by our poll. Set up a clean Linux box and a clean Mac. **Turn Tailscale SSH on and test its undo on a throwaway machine or container first, not on ohmacky.** A pass on a computer with no Tailscale. Update `Engineering/architecture.md`, `desktop/docs/parity.md`, a status doc, and the site's remote sessions and configuration pages.
-- **Depends on:** everything above. Run it per part if the parts ship separately.
+- **Scope:** the whole catalog on real machines, **once for A and B and again for C**. Sleep ohmacky and time how long until Tailscale and then Shelbi notice, wake it and time the reconnect. Stop sshd on a test machine. Set up a clean Linux box and a clean Mac. **Turn Tailscale SSH on and test its undo, with and without an approval, on a throwaway machine or container first, not on ohmacky.** A pass on a computer with no Tailscale, and one with only remote projects. Update `Engineering/architecture.md`, `desktop/docs/parity.md`, a status doc, and the site's remote sessions and configuration pages.
+- **Depends on:** everything in the parts it covers.
 
 ### Order
 
 | Wave | Can run in parallel | Waits for |
 |---|---|---|
-| 1 | `tn-probe`, `tn-setup-core` | nothing |
-| 2 | `tn-daemon`, `tn-words`, `tn-switcher`, `tn-setting` | `tn-probe` |
-| 3 | `tn-picker-model`, `tn-ping`, `tn-ssh-connect` | `tn-words`; `tn-daemon`, `tn-words` and `tn-switcher`; `tn-daemon` |
-| 4 | `tn-picker-desktop`, `tn-picker-tui`, `tn-ssh-enable` | `tn-picker-model`; `tn-ssh-connect` |
-| 5 | `tn-setup-ui`, `tn-ssh-ui` | both pickers and `tn-setup-core`; `tn-ssh-enable` and `tn-setting` |
-| 6 | `tn-qa` | everything |
+| 1 | `tn-relay-reason`, `tn-probe`, `tn-setup-core` | nothing |
+| 2 | `tn-map`, `tn-setting`, `tn-setup-ui` | `tn-probe`; `tn-probe`; `tn-setup-core` |
+| 3 | `tn-daemon`, `tn-cli-words`, `tn-client-words`, `tn-switcher`, `tn-picker-model` | `tn-map` (and `tn-relay-reason` for the two `words`) |
+| 4 | `tn-relays`, `tn-picker-desktop`, `tn-picker-tui`, `tn-ping` | `tn-daemon`; `tn-picker-model` and `tn-switcher`; `tn-picker-model`; the two `words` and `tn-switcher` |
+| 5 | `tn-qa` for A and B | waves 1 to 4 |
+| 6 | `tn-ssh-connect`, then `tn-ssh-enable`, then `tn-ssh-ui` | `tn-relays` and `tn-cli-words`; each other |
+| 7 | `tn-qa` for C | wave 6 |
 
-- **Overlaps:** `tn-words` and `tn-setting` both touch the two Workspaces pages (the status cell, and a new group), so expect a small rebase. `tn-ping` and `tn-ssh-connect` both read SSH's error output: `tn-daemon` lands that helper first. `tn-setup-ui` and `tn-ssh-ui` both change the machine screen.
-- **By area:** CLI and hub are `tn-probe`, `tn-daemon`, `tn-setup-core`, `tn-ssh-connect` and `tn-ssh-enable`. Desktop only: `tn-switcher` and `tn-picker-desktop`. TUI only: `tn-picker-tui`. The rest touch both clients.
-- **Useful early:** `tn-probe`, `tn-daemon` and `tn-words` deliver offline status in the CLI, the TUI and dispatch without any of the picker.
+- **Each part ships alone.** Setup (`tn-setup-core`, `tn-setup-ui`) needs nothing from A. `tn-ping` needs A's status. C needs A's.
+- **Overlaps:** `tn-client-words` and `tn-setting` both touch the two Workspaces pages (the status cell, and the pointer). `tn-setup-ui` edits the same forms as the pickers, and the same machine screen as `tn-switcher`. Expect small rebases.
+- **By area:** CLI and hub are `tn-relay-reason`, `tn-probe`, `tn-map`, `tn-daemon`, `tn-relays`, `tn-cli-words`, `tn-setup-core`, `tn-ssh-connect` and `tn-ssh-enable`. Desktop only: `tn-switcher` and `tn-picker-desktop`. TUI only: `tn-picker-tui`. The rest touch both clients.
+- **Useful early:** `tn-relay-reason` alone would have explained this morning's devbox outage. Adding `tn-probe`, `tn-map`, `tn-daemon` and `tn-cli-words` delivers offline status in the CLI and dispatch.
 - Anything under `desktop/` also runs the desktop build, clippy and tests.
 
 ## 14. Follow-ups, not in this plan
@@ -907,19 +1150,30 @@ Fifteen subtasks on an integration branch, `jlong/tailnet-machines`, in three pa
 
 ## 15. Open questions for John
 
-1. **Where do the Tailscale settings go?** You said Settings ▸ Machines, but machines are a section of Settings ▸ Workspaces, which is a per-project page, and these cover the whole computer. *Recommended: a Tailscale group under the Machines table there, with "These settings apply to every project on this Mac". The alternative is General.*
-2. **Is red right for an offline machine?** *Recommended: yes, red plus the word "Offline". The dot says whether you can use the machine, and the word says why.*
-3. **May the switcher's rows show a word?** Figma has only a dot and a name. *Recommended: yes, a muted "Offline" on the right, and nothing for any other state.*
-4. **Should Shelbi connect by itself when a machine you're waiting for comes back?** *Recommended: yes, one attempt, and only while a window is on that machine's screen.*
-5. **Which name should the picker fill for a machine with no alias?** *Recommended: the short name (`mac2`) when it resolves, since that's what your projects already use. The full MagicDNS name otherwise.*
-6. **Should the New tab list tailnet machines you've never connected to?** *Recommended: yes, at most 5, under "On your tailnet". If it feels noisy, keep it to the Connect dialog.*
-7. **Should a machine going offline wake the orchestrator?** *Recommended: only when a worker there has an issue in progress.*
-8. **Should dispatch to an offline machine be refused, with no override?** *Recommended: yes. If Tailscale is wrong, the 5 minute attempt or Try Now clears it, and turning the setting off always works.*
-9. **Does the CLI need its own picker?** There's no `shelbi machine add` to pick for. *Recommended: no. The CLI gets the status words and `shelbi tailscale` for the settings.*
-10. **Should Shelbi mention it when Tailscale is installed but stopped and a `100.x` machine can't be reached?** It would help, but your rule says a stopped Tailscale shows nothing. *Recommended: keep the rule, and let the Settings line be the only mention.*
-11. **May Shelbi run `tailscale set --ssh` on a remote?** This is the one change it would make to Tailscale. *Recommended: yes, with the consent dialog for each machine and the 60 second undo. The undo is the main reason: a person following instructions by hand can lock themselves out. The alternative is to only show the command, which is simpler and drops most of `tn-ssh-enable`.*
-12. **Is Tailscale SSH worth building now?** On your machines it would change only ohmacky. *Recommended: ship A and B first, then decide on C. One piece is worth doing anyway, in `tn-daemon`: showing Tailscale's refusal messages, which are hidden today.*
-13. **Should we publish a Linux ARM build?** Setup stops on ARM Linux without one. *Recommended: yes, as its own small release task.*
-14. **Is `tag:shelbi` the right default tag?** *Recommended: yes. You can set yours to `tag:thirty-two-pixels` today and skip changing the tailnet policy.*
-15. **Should Shelbi update its own copy on a remote by itself after you upgrade?** *Recommended: no, one click. Agents may be running there.*
-16. **Should setup clone the project too?** "Pick it and done" stops short of that when adding a machine to a project. *Recommended: not in this plan. Say where to clone it, and follow up.*
+### These need you
+
+1. **May Shelbi run `tailscale set --ssh` on a remote?** This is the one change it would make to Tailscale. *Recommended: yes, with the consent dialog for each machine, only where the machine can undo it by itself, and never while a worker runs there. A person doing it by hand can lock themselves out. The alternative is steps only, which drops most of `tn-ssh-enable`.*
+2. **Would you add a `tag:shelbi-hub` tag to mac1 only?** Tailscale SSH to ohmacky needs a policy rule, and one built on `tag:thirty-two-pixels` would let your iPhone sign in to every machine with no key. Shelbi never edits the policy, so you'd add the tag and the rule. *Recommended: yes, when you turn it on for ohmacky.*
+3. **May everyone see the real SSH error on an unreachable machine?** It changes ``relay to `devbox` is unreachable`` to ``relay to `devbox`: Connection refused`` for people without Tailscale too. *Recommended: yes, as its own change (`tn-relay-reason`), first.*
+4. **Which Mac can have Tailscale quit for a few minutes?** `tn-probe` must learn whether our status read launches a stopped app, on the standalone and App Store builds, before any polling is merged. The Mac drops off the tailnet while it runs. *Recommended: mac2 when no workers are on it, or a spare Mac. The App Store build needs an Apple ID signed in.*
+5. **Is red plus the word "Offline" right in the switcher?** Figma has only a dot and a name. *Recommended: yes. The dot says whether you can use the machine, and a muted word on the right says why. Other states show no word.*
+6. **Should we publish a Linux ARM build?** Setup stops on ARM Linux without one. *Recommended: yes, as its own small release task.*
+
+### We'll go with these unless you object
+
+7. **No remotes means no polling.** Shelbi reads the tailnet only while a picker, the New tab or Settings is open, so a list can take a moment to appear the first time.
+8. **A machine you're waiting for connects by itself when it comes back:** one attempt, only while a window is on its screen.
+9. **The picker fills the short name** (`mac2`) when it resolves, as your projects do, and the full MagicDNS name otherwise.
+10. **The New tab lists tailnet machines you've never connected to,** at most 5, under "On your tailnet".
+11. **A machine going offline wakes the orchestrator** only when a worker there has an issue in progress.
+12. **A stopped Tailscale is mentioned only in Settings,** even when a `100.x` machine can't be reached. That follows your rule.
+13. **`tag:shelbi` is the default tag** for the picker's order. You can set yours to `tag:thirty-two-pixels` today.
+14. **Updating Shelbi on a remote takes one click.** It never happens by itself, since agents may be running there.
+15. **Setup doesn't clone the project.** It says where to clone it. A follow-up can do more.
+16. **The CLI has no picker,** because there's no `shelbi machine add` to pick for.
+
+### Decided in revision 2
+
+- Settings go on Settings ▸ General.
+- Dispatch to an offline machine is refused at once when Shelbi starts it, and tries once for real when you do.
+- Tailscale SSH (Part C) stays in full, after A and B.
