@@ -210,9 +210,18 @@ pub struct Report {
     /// What needs attention and what to do about it, in order. Empty only
     /// when ready.
     pub messages: Vec<String>,
+    /// What the machine lacks that doesn't stop it being ready (no agent CLI
+    /// yet). Shown after the rest.
+    #[serde(default)]
+    pub notes: Vec<String>,
     /// Whether Install CLI can help: SSH reached it, its platform has a
-    /// release, and its CLI isn't usable. A connection failure never offers it.
+    /// release, and its CLI isn't usable (and isn't a managed copy newer than
+    /// this one). A connection failure never offers it.
     pub offers_install: bool,
+    /// Set when Install CLI would update the older copy Shelbi manages there:
+    /// that copy's version. `None` when it would add one.
+    #[serde(default)]
+    pub updates_from: Option<String>,
     /// The compatible binary, when everything checked out.
     pub verified: Option<VerifiedCli>,
 }
@@ -232,7 +241,9 @@ impl Report {
             reach,
             stages,
             messages: vec![message.into()],
+            notes: vec![],
             offers_install: false,
+            updates_from: None,
             verified: None,
         }
     }
@@ -246,7 +257,9 @@ impl Report {
                 .map(|k| Stage::new(*k, StageState::Waiting, "Not checked"))
                 .collect(),
             messages: vec!["The check was stopped before it answered; nothing was verified.".into()],
+            notes: vec![],
             offers_install: false,
+            updates_from: None,
             verified: None,
         }
     }
@@ -927,10 +940,13 @@ fn report_panel(r: &Report, note: Option<&String>) -> Panel {
         } else {
             r.messages.join(" ")
         };
-        match note {
-            Some(n) if !n.is_empty() => format!("{n} {messages}"),
-            _ => messages,
-        }
+        note.into_iter()
+            .map(String::as_str)
+            .chain([messages.as_str()])
+            .chain(r.notes.iter().map(String::as_str))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
     };
     let panel = |tone, title: &str| Panel {
         tone,
@@ -981,7 +997,9 @@ pub mod samples {
                 passed(StageKind::Directory, "Checkout root"),
             ],
             messages: vec![],
+            notes: vec![],
             offers_install: false,
+            updates_from: None,
             verified: Some(VerifiedCli {
                 path: "/home/me/.shelbi/bin/shelbi".into(),
                 version: "0.9.0".into(),

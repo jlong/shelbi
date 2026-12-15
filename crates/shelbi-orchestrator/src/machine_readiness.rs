@@ -11,12 +11,14 @@
 //!
 //! What a check never does: install Git, clone anything, create or touch the
 //! project directory, or rewrite SSH config. Each of those comes back as an
-//! [`Issue`] saying what needs attention. Installing the Shelbi CLI is its own
+//! [`Issue`], and [`RemoteReport::message`] says exactly what to run for the
+//! machine's own OS, distro and shell. A missing agent CLI is only a note
+//! ([`RemoteReport::notes`]): the machine is ready without one. Installing the Shelbi CLI is its own
 //! explicit operation, [`install_cli`], which runs the existing idempotent
 //! [`machine::setup`] (reuse a compatible install; install the matching release
-//! to `~/.shelbi/bin/shelbi`; leave an incompatible package-manager binary
-//! untouched; copy from the hub when the remote has no outbound network) and
-//! then checks again.
+//! to `~/.shelbi/bin/shelbi`, updating an older copy there; leave an
+//! incompatible `shelbi` on the PATH untouched; copy from the hub when the
+//! remote can't download) and then checks again.
 //!
 //! A failed connection is never read as a missing CLI: SSH unreachable or
 //! timed out, an auth refusal and a refused host key are each their own
@@ -37,7 +39,7 @@ use shelbi_core::{shell_escape, Host};
 use shelbi_state::machine_state::{self, MachineRecord};
 
 use crate::machine::{
-    self as m, between, first_nonempty_line, Compat, HubFetch, MachineProbe,
+    self as m, between, first_nonempty_line, Compat, HubFetch, InstallSource, MachineProbe,
     PlatformError, RemoteExec, SetupAction, SetupError, Version,
 };
 
@@ -87,7 +89,7 @@ pub enum Readiness {
     /// The check was cancelled before it answered.
     Cancelled,
     /// SSH ran the check: what it found.
-    Reached(RemoteReport),
+    Reached(Box<RemoteReport>),
 }
 
 /// What a check found on a machine SSH reached.
@@ -98,6 +100,14 @@ pub struct RemoteReport {
     pub cli: CliStatus,
     pub git: GitStatus,
     pub dir: DirStatus,
+    /// `/etc/os-release`'s `ID` and `ID_LIKE`, space-separated (`ubuntu
+    /// debian`); empty when there is none, as on macOS.
+    pub distro: String,
+    /// The user's login shell, by name (`zsh`); empty when unknown.
+    pub shell: String,
+    /// The agent CLIs on the login shell's PATH (`claude`, `codex`, ...).
+    /// `None` when the login shell didn't say.
+    pub agents: Option<Vec<String>>,
 }
 
 /// The `shelbi` the machine would run.
@@ -117,7 +127,19 @@ pub enum CliStatus {
         path: String,
         version: Option<Version>,
         compat: Option<Compat>,
+        /// It's the copy in `~/.shelbi/bin`, which Shelbi manages and can
+        /// update, rather than one on the PATH, which it never touches.
+        managed: bool,
     },
+}
+
+/// What [`install_cli`] would do on a machine it can help.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallKind {
+    /// Put a compatible copy in `~/.shelbi/bin` (beside any other `shelbi`).
+    Install,
+    /// Update the older copy Shelbi manages there.
+    Update { from: Version },
 }
 
 /// Git, as Shelbi's SSH commands (a plain, non-login `sh`) find it.
@@ -127,6 +149,9 @@ pub enum GitStatus {
     /// Only the interactive login shell finds it, so Shelbi's worktree
     /// commands over SSH wouldn't.
     LoginShellOnly { path: String },
+    /// macOS without the Command Line Tools: `/usr/bin/git` is only a stub
+    /// that opens their installer.
+    NeedsCommandLineTools,
     Missing,
 }
 
@@ -206,10 +231,18 @@ impl Readiness {
     }
 
     /// One line on why the check couldn't reach the machine, with what to do
-    /// next; `None` once SSH ran it.
-    pub fn connection_message(&self, host: &str) -> Option<String> {
+    /// next; `None` once SSH ran it. `os` is a hint about the machine's OS from
+    /// elsewhere (a tailnet peer's, [`m::Os::from_hint`]), if there is one.
+    pub fn connection_message(&self, host: &str, os: Option<m::Os>) -> Option<String> {
         Some(match self {
             Readiness::Invalid(e) => e.message.clone(),
+            // Something there answered that no SSH server is listening.
+            Readiness::Unreachable { detail } if detail.to_ascii_lowercase().contains("connection refused") => {
+                format!(
+                    "SSH couldn’t reach {host}: {detail}. {} Then test again.",
+                    ssh_server_help(host, os)
+                )
+            }
             Readiness::Unreachable { detail } => format!(
                 "SSH couldn’t reach {host}: {detail}. Check the machine is on and the host or SSH \
                  alias is right, then test again."
@@ -230,6 +263,46 @@ impl Readiness {
             Readiness::Cancelled => "The check was cancelled.".to_string(),
             Readiness::Reached(_) => return None,
         })
+    }
+}
+
+/// How to turn on SSH on `host`, which only a person at that machine can do.
+/// Without a hint about its OS, it says both.
+pub fn ssh_server_help(host: &str, os: Option<m::Os>) -> String {
+    const LINUX: &str = "`sudo systemctl enable --now ssh` (`sshd` on Fedora and Arch)";
+    const MAC: &str = "System Settings ▸ General ▸ Sharing";
+    match os {
+        Some(m::Os::Darwin) => format!("Turn on Remote Login on {host}: {MAC}."),
+        Some(m::Os::Linux) => format!("Turn on SSH on {host}: {LINUX}."),
+        None => format!("Turn on SSH on {host}. On a Mac, that’s Remote Login in {MAC}. On Linux, run {LINUX}."),
+    }
+}
+
+/// The command that installs Git on a Linux distro, from its `/etc/os-release`
+/// ids (its own first, then the ones it's like).
+fn git_install_command(distro: &str) -> Option<&'static str> {
+    distro.split_whitespace().find_map(|id| {
+        Some(match id {
+            "debian" | "ubuntu" => "sudo apt install git",
+            "fedora" | "rhel" | "centos" => "sudo dnf install git",
+            "arch" => "sudo pacman -S git",
+            "suse" | "opensuse" | "opensuse-leap" | "opensuse-tumbleweed" => "sudo zypper install git",
+            "alpine" => "sudo apk add git",
+            _ => return None,
+        })
+    })
+}
+
+/// The file a login shell reads for every command, SSH's included, so a PATH
+/// set there is one `ssh host git` sees.
+fn shell_env_file(shell: &str) -> Option<&'static str> {
+    match shell {
+        "zsh" => Some("~/.zshenv"),
+        // Read by a bash that sshd starts; the usual file returns early for a
+        // shell that isn't interactive.
+        "bash" => Some("the top of ~/.bashrc"),
+        "fish" => Some("~/.config/fish/config.fish"),
+        _ => None,
     }
 }
 
@@ -260,10 +333,37 @@ impl RemoteReport {
         issues
     }
 
-    /// The CLI isn't usable and a release can be installed for the platform.
+    /// Whether [`install_cli`] can help: the CLI isn't usable and
+    /// [`RemoteReport::install_kind`] has something to do about it.
     pub fn offers_install(&self) -> bool {
-        !matches!(self.cli, CliStatus::Compatible { .. })
-            && self.platform.clone().and_then(m::Platform::artifact).is_ok()
+        self.install_kind().is_some()
+    }
+
+    /// What [`install_cli`] would do, or `None` when it can't help: the CLI is
+    /// fine, the platform has no release, or the managed copy is newer than
+    /// this hub (this hub is what needs updating).
+    pub fn install_kind(&self) -> Option<InstallKind> {
+        self.platform.clone().and_then(m::Platform::artifact).ok()?;
+        match &self.cli {
+            CliStatus::Compatible { .. } => None,
+            CliStatus::Incompatible { managed: true, compat: Some(Compat::TooNew), .. } => None,
+            CliStatus::Incompatible { managed: true, version: Some(from), .. } => {
+                Some(InstallKind::Update { from: *from })
+            }
+            CliStatus::Incompatible { .. } | CliStatus::Missing => Some(InstallKind::Install),
+        }
+    }
+
+    /// What the machine lacks that doesn't stop it being ready: an agent CLI
+    /// is needed only to run workspaces there, and Shelbi doesn't install one.
+    pub fn notes(&self, host: &str) -> Vec<String> {
+        match &self.agents {
+            Some(found) if found.is_empty() => vec![format!(
+                "No agent CLI was found on {host}. To run workspaces there, install one ({}) and sign in.",
+                agent_clis().collect::<Vec<_>>().join(", ")
+            )],
+            _ => Vec::new(),
+        }
     }
 
     /// The parts that checked out, for a success line ("Shelbi, Git, and
@@ -292,85 +392,107 @@ impl CliStatus {
                 path: b.path.clone(),
                 version: b.version,
                 compat: b.compat(hub),
+                managed: probe.shelbi_bin.is_some(),
             },
             None => CliStatus::Missing,
         }
     }
 }
 
-impl Issue {
-    /// What needs attention and what to do about it, for `work_dir`.
-    pub fn message(&self, work_dir: &str) -> String {
-        match self {
-            Issue::UnsupportedPlatform(e) => match e {
-                PlatformError::UnsupportedOs(os) => format!(
-                    "Shelbi doesn’t publish a CLI for this machine’s OS ({}). Build Shelbi there \
-                     from source, then test again.",
-                    if os.is_empty() { "unknown" } else { os }
-                ),
-                PlatformError::UnsupportedArch(arch) => format!(
-                    "Shelbi doesn’t publish a CLI for {arch}. Build Shelbi there from source, then \
-                     test again."
-                ),
-                PlatformError::UnsupportedCombo { os, arch } => format!(
-                    "Shelbi doesn’t publish a CLI for {os}/{arch} yet. Build Shelbi there from \
-                     source, then test again."
-                ),
-            },
-            Issue::Cli(CliStatus::Missing) => {
-                "The Shelbi CLI isn’t installed. Install CLI puts a compatible build in \
-                 ~/.shelbi/bin."
-                    .to_string()
+impl RemoteReport {
+    /// What `issue` (one of [`RemoteReport::issues`]) needs and what to do
+    /// about it, on this machine, for the project at `work_dir` on `host`.
+    /// Nothing here is run for the person: each names what to run.
+    pub fn message(&self, issue: &Issue, host: &str, work_dir: &str) -> String {
+        match issue {
+            Issue::UnsupportedPlatform(e) => e.message(),
+            Issue::Cli(cli) => cli.message(host),
+            Issue::Git(git) => self.git_message(git, host),
+            Issue::Dir(dir) => dir.message(host, work_dir),
+        }
+    }
+
+    fn git_message(&self, git: &GitStatus, host: &str) -> String {
+        match git {
+            GitStatus::Usable { .. } => String::new(),
+            GitStatus::NeedsCommandLineTools => format!(
+                "Git needs Apple’s Command Line Tools. Run `xcode-select --install` on {host} itself, not over SSH \
+                 (it opens a dialog there), then test again."
+            ),
+            GitStatus::LoginShellOnly { path } => {
+                let dir = path.rsplit_once('/').map_or(path.as_str(), |(dir, _)| dir);
+                let fix = match shell_env_file(&self.shell) {
+                    Some(file) => format!("Add {dir} to PATH in {file} on {host}"),
+                    None => "Put it on the PATH a plain `ssh host git` sees".to_string(),
+                };
+                format!(
+                    "Git is only on your login shell’s PATH ({path}), so Shelbi’s SSH commands can’t find it. \
+                     {fix}, then test again."
+                )
             }
-            Issue::Cli(CliStatus::Incompatible {
-                path,
-                version,
-                compat,
-            }) => {
-                let hub = m::hub_version();
+            GitStatus::Missing => match git_install_command(&self.distro) {
+                Some(command) => format!("Git isn’t installed. Run `{command}` on {host}, then test again."),
+                None => format!("Git isn’t installed. Install it on {host}, then test again."),
+            },
+        }
+    }
+}
+
+impl CliStatus {
+    fn message(&self, host: &str) -> String {
+        let hub = m::hub_version();
+        match self {
+            CliStatus::Compatible { .. } => String::new(),
+            CliStatus::Missing => "The Shelbi CLI isn’t installed. Install CLI puts a compatible build in \
+                 ~/.shelbi/bin."
+                .to_string(),
+            CliStatus::Incompatible { managed: true, version: Some(v), compat: Some(Compat::TooNew), .. } => {
+                m::newer_managed_message(host, v, &hub)
+            }
+            CliStatus::Incompatible { path, version, compat, managed } => {
                 let what = match (version, compat) {
                     (Some(v), Some(Compat::TooOld)) => format!("shelbi {v} at {path} is older than this app ({hub})"),
                     (Some(v), Some(Compat::TooNew)) => format!("shelbi {v} at {path} is newer than this app ({hub})"),
                     (Some(v), _) => format!("shelbi {v} at {path} doesn’t match this app ({hub})"),
                     (None, _) => format!("{path} didn’t report a Shelbi version"),
                 };
-                format!(
-                    "{what}. Install CLI adds a compatible build in ~/.shelbi/bin and leaves that one \
-                     as it is."
-                )
+                if *managed {
+                    format!("{what}. Install CLI replaces it with a compatible build.")
+                } else {
+                    format!(
+                        "{what}. Install CLI adds a compatible build in ~/.shelbi/bin and leaves that one as it is."
+                    )
+                }
             }
-            Issue::Cli(CliStatus::Compatible { .. }) => String::new(),
-            Issue::Git(GitStatus::LoginShellOnly { path }) => format!(
-                "Git is only on your login shell’s PATH ({path}), so Shelbi’s SSH commands can’t \
-                 find it. Put it on the PATH a plain `ssh host git` sees, then test again."
+        }
+    }
+}
+
+impl DirStatus {
+    fn message(&self, host: &str, work_dir: &str) -> String {
+        match self {
+            DirStatus::Missing => format!(
+                "{work_dir} doesn’t exist on {host}. Clone the project there (or correct the path), then test again."
             ),
-            Issue::Git(_) => "Git isn’t installed. Install Git on the machine, then test again.".to_string(),
-            Issue::Dir(d) => match d {
-                DirStatus::Missing => format!(
-                    "{work_dir} doesn’t exist. Clone the project there (or correct the path), then \
-                     test again."
-                ),
-                DirStatus::NotADirectory => format!("{work_dir} isn’t a directory. Correct the path."),
-                DirStatus::NotAccessible => format!(
-                    "{work_dir} can’t be opened by your SSH user. Fix its permissions, then test again."
-                ),
-                DirStatus::ReadOnly => format!(
-                    "{work_dir} isn’t writable by your SSH user, and workspaces are created inside \
-                     it. Fix its permissions, then test again."
-                ),
-                DirStatus::NotARepository => format!(
-                    "{work_dir} isn’t a Git checkout. Clone the project there (or correct the path), \
-                     then test again."
-                ),
-                DirStatus::NotRepoRoot { root } => format!(
-                    "{work_dir} is inside the checkout at {root}. Use the checkout’s root directory."
-                ),
-                DirStatus::GitRefused { detail } => format!("Git can’t read {work_dir}: {detail}"),
-                DirStatus::Unchecked => format!(
-                    "Whether {work_dir} is a Git checkout couldn’t be checked without Git."
-                ),
-                DirStatus::Usable => String::new(),
-            },
+            DirStatus::NotADirectory => format!("{work_dir} isn’t a directory. Correct the path."),
+            DirStatus::NotAccessible => {
+                format!("{work_dir} can’t be opened by your SSH user. Fix its permissions, then test again.")
+            }
+            DirStatus::ReadOnly => format!(
+                "{work_dir} isn’t writable by your SSH user, and workspaces are created inside it. Fix its \
+                 permissions, then test again."
+            ),
+            DirStatus::NotARepository => format!(
+                "{work_dir} isn’t a Git checkout. Clone the project there (or correct the path), then test again."
+            ),
+            DirStatus::NotRepoRoot { root } => {
+                format!("{work_dir} is inside the checkout at {root}. Use the checkout’s root directory.")
+            }
+            DirStatus::GitRefused { detail } => format!("Git can’t read {work_dir}: {detail}"),
+            DirStatus::Unchecked => {
+                format!("Whether {work_dir} is a Git checkout couldn’t be checked without Git.")
+            }
+            DirStatus::Usable => String::new(),
         }
     }
 }
@@ -383,28 +505,58 @@ impl Issue {
 const M_GITPATH: (&str, &str) = ("\u{1}GPB\u{1}", "\u{1}GPE\u{1}");
 const M_GITVER: (&str, &str) = ("\u{1}GVB\u{1}", "\u{1}GVE\u{1}");
 const M_GITLOGIN: (&str, &str) = ("\u{1}GLB\u{1}", "\u{1}GLE\u{1}");
+const M_GITTOOLS: &str = "\u{1}GTM\u{1}";
+const M_DISTRO: (&str, &str) = ("\u{1}DNB\u{1}", "\u{1}DNE\u{1}");
+const M_SHELL: (&str, &str) = ("\u{1}SNB\u{1}", "\u{1}SNE\u{1}");
+const M_AGENTS: (&str, &str) = ("\u{1}AGB\u{1}", "\u{1}AGE\u{1}");
 const M_DIR: (&str, &str) = ("\u{1}DSB\u{1}", "\u{1}DSE\u{1}");
 const M_DIRINFO: (&str, &str) = ("\u{1}DIB\u{1}", "\u{1}DIE\u{1}");
 
+/// macOS's stand-in for Git until the Command Line Tools are installed.
+const GIT_STUB: &str = "/usr/bin/git";
+
+/// The agent CLIs Shelbi can run, by the name they're looked up under.
+fn agent_clis() -> impl Iterator<Item = &'static str> {
+    shelbi_app::prereqs::Tool::Agent.binaries().iter().map(|b| b.command())
+}
+
 /// The check script: [`machine::probe_script`]'s platform and `shelbi`
 /// lookup, then Git (on a plain `sh`'s PATH, as Shelbi's worktree commands
-/// run it, else the login shell's) and the directory, which is only read:
-/// `test`, `cd`, `git rev-parse`. `work_dir` is shell-quoted. Pure text.
+/// run it, else the login shell's), what the help text depends on (distro,
+/// shell, agent CLIs) and the directory, which is only read: `test`, `cd`,
+/// `git rev-parse`. On a Mac without the Command Line Tools `/usr/bin/git` is
+/// never run: the stub would open a dialog there. `work_dir` is shell-quoted.
+/// Pure text.
 pub fn readiness_script(work_dir: &str) -> String {
     let (gpb, gpe) = M_GITPATH;
     let (gvb, gve) = M_GITVER;
     let (glb, gle) = M_GITLOGIN;
     let (dsb, dse) = M_DIR;
     let (dib, die) = M_DIRINFO;
+    let (dnb, dne) = M_DISTRO;
+    let (snb, sne) = M_SHELL;
+    let (agb, age) = M_AGENTS;
     let dir = shell_escape(work_dir);
+    // Run by the login shell, which may be fish: one plain line.
+    let agents = agent_clis()
+        .map(|a| format!("command -v {a} >/dev/null 2>&1 && echo shelbi-has:{a}"))
+        .collect::<Vec<_>>()
+        .join("; ");
     format!(
         r#"{probe}GP=$(command -v git 2>/dev/null)
+if [ "$GP" = {GIT_STUB} ] && [ "$(uname -s)" = Darwin ] && ! xcode-select -p >/dev/null 2>&1; then
+  GP=
+  printf '{M_GITTOOLS}\n'
+fi
 printf '{gpb}%s{gpe}\n' "$GP"
 if [ -n "$GP" ]; then
   printf '{gvb}%s{gve}\n' "$("$GP" --version 2>/dev/null)"
 else
   printf '{glb}%s{gle}\n' "$("$SH" -l -i -c 'command -v git' 2>/dev/null </dev/null)"
 fi
+printf '{dnb}%s{dne}\n' "$(sed -n 's/^ID=//p;s/^ID_LIKE=//p' /etc/os-release 2>/dev/null | tr -d "\"'" | tr '\n' ' ')"
+printf '{snb}%s{sne}\n' "${{SH##*/}}"
+printf '{agb}%s{age}\n' "$("$SH" -l -i -c '{agents}; echo shelbi-asked' 2>/dev/null </dev/null)"
 D={dir}
 I=
 if [ ! -e "$D" ]; then S=missing
@@ -437,11 +589,22 @@ pub fn parse_readiness_output(stdout: &str, hub: &Version) -> RemoteReport {
             path: path.to_string(),
             version: field(M_GITVER).unwrap_or("").to_string(),
         },
-        None => match field(M_GITLOGIN) {
-            Some(path) => GitStatus::LoginShellOnly { path: path.to_string() },
-            None => GitStatus::Missing,
-        },
+        None => {
+            let needs_tools = stdout.contains(M_GITTOOLS);
+            match field(M_GITLOGIN) {
+                // The login shell finding the same stub isn't finding Git.
+                Some(path) if !(needs_tools && path == GIT_STUB) => {
+                    GitStatus::LoginShellOnly { path: path.to_string() }
+                }
+                _ if needs_tools => GitStatus::NeedsCommandLineTools,
+                _ => GitStatus::Missing,
+            }
+        }
     };
+    // An answer without the last word is a login shell that couldn't say.
+    let agents = field(M_AGENTS).filter(|a| a.contains("shelbi-asked")).map(|a| {
+        a.lines().filter_map(|l| l.trim().strip_prefix("shelbi-has:")).map(str::to_string).collect()
+    });
     let info = field(M_DIRINFO).unwrap_or("").to_string();
     let dir = match field(M_DIR).unwrap_or("") {
         "ok" => DirStatus::Usable,
@@ -462,6 +625,9 @@ pub fn parse_readiness_output(stdout: &str, hub: &Version) -> RemoteReport {
         cli,
         git,
         dir,
+        distro: field(M_DISTRO).unwrap_or("").to_string(),
+        shell: field(M_SHELL).unwrap_or("").to_string(),
+        agents,
     }
 }
 
@@ -485,7 +651,7 @@ pub fn check(exec: &dyn RemoteExec, hub: &Version, target: &ReadinessTarget) -> 
             Some(MachineProbe::AuthDenied { detail }) => Readiness::AuthDenied { detail },
             Some(MachineProbe::HostKey { detail }) => Readiness::HostKey { detail },
             Some(MachineProbe::Reachable(_)) | None => {
-                Readiness::Reached(parse_readiness_output(&out.stdout, hub))
+                Readiness::Reached(Box::new(parse_readiness_output(&out.stdout, hub)))
             }
         },
     }
@@ -502,9 +668,9 @@ pub struct Installed {
 
 /// Install CLI: run the shared, idempotent [`machine::setup`] against the
 /// target's host (it reuses a compatible install, installs the matching release
-/// to `~/.shelbi/bin/shelbi`, never touches an incompatible package-manager
-/// binary, and copies the release from the hub when the remote has no network),
-/// then check readiness again so the answer reflects what's really there.
+/// to `~/.shelbi/bin/shelbi` or updates the older copy there, never touches a
+/// `shelbi` on the PATH, and copies from the hub when the remote can't
+/// download), then check readiness again so the answer reflects what's really there.
 pub fn install_cli(
     exec: &dyn RemoteExec,
     fetch: &dyn HubFetch,
@@ -561,7 +727,7 @@ pub fn save_verified_record(machine: &str, host: &str, readiness: &Readiness) ->
 /// failure leaves every stage after SSH unchecked.
 pub fn report(readiness: &Readiness, target: &ReadinessTarget) -> Report {
     let host = target.host.trim();
-    let message = || readiness.connection_message(host).unwrap_or_default();
+    let message = || readiness.connection_message(host, None).unwrap_or_default();
     let unreached = |reach, result: &str| Report::unreached(reach, result, message());
     match readiness {
         Readiness::Invalid(e) => unreached(Reach::Invalid(e.field), "Can’t test as typed"),
@@ -573,11 +739,11 @@ pub fn report(readiness: &Readiness, target: &ReadinessTarget) -> Report {
         Readiness::AuthDenied { .. } => unreached(Reach::AuthDenied, "Login refused"),
         Readiness::HostKey { .. } => unreached(Reach::HostKey, "Host key not trusted"),
         Readiness::Cancelled => Report::cancelled(),
-        Readiness::Reached(r) => reached_report(readiness, r, target.work_dir.trim()),
+        Readiness::Reached(r) => reached_report(readiness, r, host, target.work_dir.trim()),
     }
 }
 
-fn reached_report(readiness: &Readiness, r: &RemoteReport, work_dir: &str) -> Report {
+fn reached_report(readiness: &Readiness, r: &RemoteReport, host: &str, work_dir: &str) -> Report {
     use StageState::{Attention, Passed, Skipped};
     let cli_ok = matches!(r.cli, CliStatus::Compatible { .. });
     let git_ok = matches!(r.git, GitStatus::Usable { .. });
@@ -614,6 +780,7 @@ fn reached_report(readiness: &Readiness, r: &RemoteReport, work_dir: &str) -> Re
             if version.is_empty() { path.clone() } else { version.clone() },
         ),
         GitStatus::LoginShellOnly { .. } => Stage::new(StageKind::Git, Attention, "Only on the login shell’s PATH"),
+        GitStatus::NeedsCommandLineTools => Stage::new(StageKind::Git, Attention, "Needs the Command Line Tools"),
         GitStatus::Missing => Stage::new(StageKind::Git, Attention, "Not installed"),
     };
     let dir_result = |d: &DirStatus| match d {
@@ -649,15 +816,23 @@ fn reached_report(readiness: &Readiness, r: &RemoteReport, work_dir: &str) -> Re
             git,
             dir,
         ],
-        // Install CLI can't help on a platform without a release, so the CLI's
-        // message (which offers it) gives way to the platform's.
-        messages: r
-            .issues()
-            .iter()
-            .filter(|i| r.offers_install() || !matches!(i, Issue::Cli(_)))
-            .map(|i| i.message(work_dir))
-            .collect(),
+        messages: {
+            let issues = r.issues();
+            // Install CLI can't help on a platform without a release, so the
+            // CLI's message (which offers it) gives way to the platform's.
+            let no_release = issues.iter().any(|i| matches!(i, Issue::UnsupportedPlatform(_)));
+            issues
+                .iter()
+                .filter(|i| !(no_release && matches!(i, Issue::Cli(_))))
+                .map(|i| r.message(i, host, work_dir))
+                .collect()
+        },
+        notes: r.notes(host),
         offers_install: r.offers_install(),
+        updates_from: match r.install_kind() {
+            Some(InstallKind::Update { from }) => Some(from.to_string()),
+            _ => None,
+        },
         verified,
     }
 }
@@ -683,42 +858,9 @@ pub fn install_outcome(result: Result<Installed, SetupError>, target: &Readiness
             report: report(&done.readiness, target),
         },
         Err(e) => CheckOutcome::InstallFailed {
-            retry: !matches!(
-                e,
-                SetupError::Unreachable(_) | SetupError::AuthDenied(_) | SetupError::HostKey(_)
-            ),
-            message: install_failure(&e),
+            retry: e.retry_helps(),
+            message: e.message(target.host.trim()),
         },
-    }
-}
-
-/// Why setup failed, and what to do next, in the form's words.
-pub fn install_failure(e: &SetupError) -> String {
-    let d = |d: &str| d.trim().trim_end_matches('.').to_string();
-    let here = shelbi_app::settings::workspaces::LOCAL_PHRASE;
-    match e {
-        SetupError::Unreachable(x) => format!("SSH couldn’t reach the machine: {}. Check it’s on, then test again.", d(x)),
-        SetupError::AuthDenied(x) => format!(
-            "SSH couldn’t log in: {}. Make sure your keys log in without a prompt, then test again.",
-            d(x)
-        ),
-        SetupError::HostKey(x) => format!(
-            "SSH doesn’t trust the machine’s host key: {}. Verify it with `ssh` in a terminal, then test again.",
-            d(x)
-        ),
-        SetupError::UnsupportedPlatform(p) => Issue::UnsupportedPlatform(p.clone()).message(""),
-        SetupError::ReadOnlyHome(x) => format!(
-            "Couldn’t write ~/.shelbi/bin on the machine: {}. Make its home directory writable, then install again.",
-            d(x)
-        ),
-        SetupError::NoNetwork(x) => format!(
-            "Neither the machine nor {here} could download the release: {}. Check the network, then install again.",
-            d(x)
-        ),
-        SetupError::InstallFailed(x) => format!(
-            "The install failed: {}. Install again, or put a compatible shelbi on the machine’s PATH and test again.",
-            d(x)
-        ),
     }
 }
 
@@ -731,22 +873,29 @@ pub fn install_note(action: &SetupAction) -> String {
         SetupAction::Installed {
             path,
             version,
+            updated_from,
             alongside,
-            via_hub_copy,
+            from,
         } => {
-            let how = if *via_hub_copy {
-                format!(
-                    " (copied from {}; the machine has no outbound network)",
-                    shelbi_app::settings::workspaces::LOCAL_PHRASE
-                )
-            } else {
-                String::new()
+            let here = shelbi_app::settings::workspaces::LOCAL_PHRASE;
+            let how = match from {
+                InstallSource::Release => String::new(),
+                InstallSource::ReleaseViaHub => {
+                    format!(" (copied from {here}; the machine couldn’t download it)")
+                }
+                InstallSource::HubBinary => {
+                    format!(" (copied from {here}, which runs a development build)")
+                }
+            };
+            let did = match updated_from {
+                Some(old) => format!("Updated Shelbi from {old} to {version}"),
+                None => format!("Installed Shelbi {version}"),
             };
             let beside = alongside
                 .as_ref()
-                .map(|old| format!(" The older one at {} was left as it was.", old.path))
+                .map(|other| format!(" The one at {} was left as it was.", other.path))
                 .unwrap_or_default();
-            format!("Installed Shelbi {version} at {path}{how}.{beside}")
+            format!("{did} at {path}{how}.{beside}")
         }
     }
 }
@@ -834,8 +983,10 @@ pub mod fake {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use super::{Connect, M_DIR, M_DIRINFO, M_GITLOGIN, M_GITPATH, M_GITVER};
-    use crate::machine::{ExecOutput, HubFetch, HubFetchError, RemoteExec};
+    use super::{
+        Connect, M_AGENTS, M_DIR, M_DIRINFO, M_DISTRO, M_GITLOGIN, M_GITPATH, M_GITTOOLS, M_GITVER, M_SHELL,
+    };
+    use crate::machine::{ExecOutput, HubFetch, HubFetchError, Platform, RemoteExec};
 
     pub fn out(code: i32, stdout: &str, stderr: &str) -> ExecOutput {
         ExecOutput {
@@ -860,6 +1011,14 @@ pub mod fake {
         pub home_bin: Option<(&'a str, &'a str)>,
         pub git: Option<&'a str>,
         pub git_login: Option<&'a str>,
+        /// A Mac without the Command Line Tools (`git` is then `None`).
+        pub needs_tools: bool,
+        /// `/etc/os-release`'s ids.
+        pub distro: &'a str,
+        /// The login shell's name.
+        pub shell: &'a str,
+        /// The agent CLIs on the login PATH.
+        pub agents: &'a [&'a str],
         /// The directory's state token (`ok`, `missing`, `notroot`, ...).
         pub dir: &'a str,
         pub info: &'a str,
@@ -873,6 +1032,10 @@ pub mod fake {
                 home_bin: None,
                 git: Some("/usr/bin/git"),
                 git_login: None,
+                needs_tools: false,
+                distro: "ubuntu debian",
+                shell: "bash",
+                agents: &["claude"],
                 dir: "ok",
                 info: "",
             }
@@ -893,11 +1056,18 @@ pub mod fake {
                 mark(&mut s, ("\u{1}HBB\u{1}", "\u{1}HBE\u{1}"), p);
                 mark(&mut s, ("\u{1}HVB\u{1}", "\u{1}HVE\u{1}"), ver);
             }
+            if self.needs_tools {
+                s.push_str(M_GITTOOLS);
+            }
             mark(&mut s, M_GITPATH, self.git.unwrap_or(""));
             match self.git {
                 Some(_) => mark(&mut s, M_GITVER, "git version 2.43.0"),
                 None => mark(&mut s, M_GITLOGIN, self.git_login.unwrap_or("")),
             }
+            mark(&mut s, M_DISTRO, self.distro);
+            mark(&mut s, M_SHELL, self.shell);
+            let found: String = self.agents.iter().map(|a| format!("shelbi-has:{a}\n")).collect();
+            mark(&mut s, M_AGENTS, &format!("{found}shelbi-asked"));
             mark(&mut s, M_DIR, self.dir);
             mark(&mut s, M_DIRINFO, self.info);
             s
@@ -1012,9 +1182,10 @@ pub mod fake {
         })
     }
 
-    /// A scripted hub fetch: serves its one answer, once.
+    /// A scripted hub: serves its one release answer, once, and its own binary
+    /// to any platform it was given one for.
     #[derive(Default)]
-    pub struct Fetch(Mutex<Option<Result<Vec<u8>, HubFetchError>>>);
+    pub struct Fetch(Mutex<Option<Result<Vec<u8>, HubFetchError>>>, Option<(Platform, Vec<u8>)>);
 
     impl Fetch {
         /// No fetch expected.
@@ -1024,7 +1195,18 @@ pub mod fake {
 
         /// Serve the release tarball `bytes`.
         pub fn serving(bytes: Vec<u8>) -> Self {
-            Fetch(Mutex::new(Some(Ok(bytes))))
+            Fetch(Mutex::new(Some(Ok(bytes))), None)
+        }
+
+        /// The release fetch fails with `error`.
+        pub fn failing(error: HubFetchError) -> Self {
+            Fetch(Mutex::new(Some(Err(error))), None)
+        }
+
+        /// The hub runs on `platform`, and its own binary is `bytes`.
+        pub fn with_own(mut self, platform: Platform, bytes: Vec<u8>) -> Self {
+            self.1 = Some((platform, bytes));
+            self
         }
 
         /// Whether its answer was taken.
@@ -1036,6 +1218,9 @@ pub mod fake {
     impl HubFetch for Fetch {
         fn fetch_verified(&self, _: &str, _: &str, _: &str) -> Result<Vec<u8>, HubFetchError> {
             self.0.lock().unwrap().take().expect("an unexpected hub fetch")
+        }
+        fn own_binary(&self, platform: Platform) -> Result<Option<Vec<u8>>, HubFetchError> {
+            Ok(self.1.as_ref().filter(|(p, _)| *p == platform).map(|(_, b)| b.clone()))
         }
     }
 }
@@ -1132,7 +1317,7 @@ mod tests {
         for r in [timeout, refused, auth, key, cancelled] {
             assert!(!r.is_ready() && !r.offers_install() && r.record("build-server").is_none());
             assert!(r.report().is_none(), "nothing is claimed about the remote");
-            let msg = r.connection_message("build-server").unwrap();
+            let msg = r.connection_message("build-server", None).unwrap();
             assert!(!msg.to_lowercase().contains("cli"), "{msg}");
         }
     }
@@ -1193,7 +1378,7 @@ mod tests {
             &issues[..],
             [Issue::Cli(CliStatus::Incompatible { compat: Some(Compat::TooOld), .. })]
         ));
-        let msg = issues[0].message("/srv");
+        let msg = old.report().unwrap().message(&issues[0], "devbox", "/srv");
         assert!(msg.contains("older") && msg.contains("leaves that one"), "{msg}");
 
         let mute = Remote {
@@ -1281,14 +1466,176 @@ mod tests {
             .check();
             assert!(!r.is_ready() && !r.offers_install(), "{dir}");
             assert_eq!(r.report().unwrap().issues(), [Issue::Dir(want.clone())]);
-            assert!(!Issue::Dir(want).message("/srv/p").is_empty());
+            assert!(!r.report().unwrap().message(&Issue::Dir(want), "devbox", "/srv/p").is_empty());
         }
         // No answer about the directory is never usable.
         let r = Remote { dir: "", ..Remote::default() }.check();
         assert!(!r.is_ready());
     }
 
+    // ---- what the person has to do ----------------------------------------
+
+    /// The one message a machine with one problem shows.
+    fn only_message(r: Remote) -> String {
+        let mut messages = report(&r.check(), &target()).messages;
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        messages.remove(0)
+    }
+
+    #[test]
+    fn git_help_names_the_machines_own_command() {
+        let no_git = |distro| Remote { git: None, dir: "unchecked", distro, ..Remote::default() };
+        for (distro, command) in [
+            ("ubuntu debian", "sudo apt install git"),
+            ("debian", "sudo apt install git"),
+            ("pop ubuntu debian", "sudo apt install git"),
+            ("fedora", "sudo dnf install git"),
+            ("rocky rhel centos fedora", "sudo dnf install git"),
+            ("arch", "sudo pacman -S git"),
+            ("omarchy arch", "sudo pacman -S git"),
+            ("opensuse-tumbleweed opensuse suse", "sudo zypper install git"),
+            ("alpine", "sudo apk add git"),
+        ] {
+            let m = only_message(no_git(distro));
+            assert!(m.contains(&format!("Run `{command}` on build-server")), "{distro}: {m}");
+        }
+        // A distro nobody listed gets no guessed command.
+        for distro in ["", "nixos"] {
+            let m = only_message(no_git(distro));
+            assert!(m.contains("Install it on build-server") && !m.contains('`'), "{distro}: {m}");
+        }
+    }
+
+    #[test]
+    fn a_mac_without_the_command_line_tools_needs_them_for_git() {
+        let mac = Remote {
+            uname: ("Darwin", "arm64"),
+            git: None,
+            needs_tools: true,
+            // The login shell finds the same stub: that isn't Git either.
+            git_login: Some("/usr/bin/git"),
+            dir: "unchecked",
+            distro: "",
+            shell: "zsh",
+            ..Remote::default()
+        };
+        let r = mac.check();
+        assert_eq!(r.report().unwrap().git, GitStatus::NeedsCommandLineTools);
+        assert!(!r.is_ready());
+        let shown = report(&r, &target());
+        assert_eq!(state(&shown, StageKind::Git).1, "Needs the Command Line Tools");
+        let m = only_message(mac.clone());
+        assert!(m.contains("`xcode-select --install` on build-server itself"), "{m}");
+
+        // Homebrew's Git, only on the login shell's PATH: the file to edit.
+        let brew = Remote { git_login: Some("/opt/homebrew/bin/git"), ..mac };
+        let m = only_message(brew.clone());
+        assert!(m.contains("Add /opt/homebrew/bin to PATH in ~/.zshenv on build-server"), "{m}");
+        let m = only_message(Remote { shell: "nu", ..brew });
+        assert!(m.contains("a plain `ssh host git` sees"), "an unknown shell gets no guessed file: {m}");
+    }
+
+    #[test]
+    fn a_missing_checkout_says_where_to_clone_it() {
+        let m = only_message(Remote { dir: "missing", ..Remote::default() });
+        assert!(m.contains("/home/me/my project") && m.contains("on build-server"), "{m}");
+    }
+
+    #[test]
+    fn a_missing_agent_cli_is_named_and_stops_nothing() {
+        let none = report(&Remote { agents: &[], ..Remote::default() }.check(), &target());
+        assert!(none.is_ready(), "the machine is ready without one");
+        assert!(none.messages.is_empty());
+        assert!(none.notes[0].contains("claude") && none.notes[0].contains("codex"), "{:?}", none.notes);
+        // Any one is enough, and a login shell that didn't answer says nothing.
+        let one = report(&Remote { agents: &["codex"], ..Remote::default() }.check(), &target());
+        assert!(one.notes.is_empty());
+        let silent = Remote { agents: &[], ..Remote::default() }.stdout().replace("shelbi-asked", "");
+        assert_eq!(parse_readiness_output(&silent, &hub()).agents, None);
+        assert!(parse_readiness_output(&silent, &hub()).notes("x").is_empty());
+    }
+
+    #[test]
+    fn a_refused_connection_says_how_to_turn_ssh_on() {
+        let refused = Readiness::Unreachable { detail: "port 22: Connection refused".into() };
+        let help = |os| refused.connection_message("mac2", os).unwrap();
+        let mac = help(m::Os::from_hint("macOS"));
+        assert!(mac.contains("Turn on Remote Login on mac2: System Settings ▸ General ▸ Sharing."), "{mac}");
+        assert!(!mac.contains("systemctl"), "{mac}");
+        let linux = help(m::Os::from_hint("linux"));
+        assert!(linux.contains("sudo systemctl enable --now ssh") && !linux.contains("Remote Login"), "{linux}");
+        // A typed host, or an OS Shelbi doesn't run on: both.
+        for os in [None, m::Os::from_hint("iOS")] {
+            assert!(help(os).contains("Remote Login") && help(os).contains("systemctl"), "{}", help(os));
+        }
+        // A machine that's off isn't a machine with SSH off.
+        let off = Readiness::Unreachable { detail: "No route to host".into() };
+        assert!(!off.connection_message("mac2", None).unwrap().contains("Remote Login"));
+    }
+
     // ---- Install CLI ------------------------------------------------------
+
+    #[test]
+    fn an_older_managed_copy_is_an_update_and_a_newer_one_is_this_hubs_problem() {
+        let managed = |version| Remote {
+            path_bin: None,
+            home_bin: Some(("/home/me/.shelbi/bin/shelbi", version)),
+            ..Remote::default()
+        };
+        let old = managed("shelbi 0.8.0").check();
+        assert_eq!(old.report().unwrap().install_kind(), Some(InstallKind::Update { from: v(0, 8, 0) }));
+        let shown = report(&old, &target());
+        assert!(shown.offers_install);
+        assert_eq!(shown.updates_from.as_deref(), Some("0.8.0"));
+        assert!(!shown.messages[0].contains("leaves that one"), "{:?}", shown.messages);
+
+        let newer = report(&managed("shelbi 9.1.0").check(), &target());
+        assert!(!newer.offers_install, "installing would downgrade it");
+        assert_eq!(newer.updates_from, None);
+        assert!(newer.messages[0].contains("build-server has Shelbi 9.1 in ~/.shelbi/bin"), "{:?}", newer.messages);
+
+        // One that doesn't run is replaced, with nothing to update from.
+        let broken = managed("").check();
+        assert_eq!(broken.report().unwrap().install_kind(), Some(InstallKind::Install));
+        // A newer one on the PATH is left alone, and a copy goes beside it.
+        let beside = Remote { path_bin: Some(("/usr/bin/shelbi", "shelbi 9.1.0")), ..Remote::default() }.check();
+        assert_eq!(beside.report().unwrap().install_kind(), Some(InstallKind::Install));
+    }
+
+    #[test]
+    fn install_notes_say_what_was_updated_and_where_it_came_from() {
+        let here = shelbi_app::settings::workspaces::LOCAL_PHRASE;
+        let note = |updated_from, from| {
+            install_note(&SetupAction::Installed {
+                path: "~/.shelbi/bin/shelbi".into(),
+                version: v(0, 9, 0),
+                updated_from,
+                alongside: None,
+                from,
+            })
+        };
+        assert_eq!(
+            note(Some(v(0, 8, 0)), InstallSource::Release),
+            "Updated Shelbi from 0.8.0 to 0.9.0 at ~/.shelbi/bin/shelbi."
+        );
+        assert_eq!(
+            note(None, InstallSource::HubBinary),
+            format!(
+                "Installed Shelbi 0.9.0 at ~/.shelbi/bin/shelbi (copied from {here}, which runs a development build)."
+            )
+        );
+    }
+
+    #[test]
+    fn an_install_that_cant_be_repeated_isnt_offered_again() {
+        let failed = |e| match install_outcome(Err(e), &target()) {
+            CheckOutcome::InstallFailed { message, retry } => (message, retry),
+            other => panic!("{other:?}"),
+        };
+        let (message, retry) = failed(SetupError::NoRelease);
+        assert!(!retry && message.contains("no release to install on build-server"), "{message}");
+        assert!(failed(SetupError::ConnectionLost(String::new())).1);
+    }
 
     #[test]
     fn install_reuses_a_compatible_cli_and_rechecks() {
@@ -1319,8 +1666,8 @@ mod tests {
         ]);
         let done = install_cli(&exec, &no_fetch(), &hub(), &target()).unwrap();
         match &done.action {
-            SetupAction::Installed { alongside, via_hub_copy, .. } => {
-                assert!(!via_hub_copy);
+            SetupAction::Installed { alongside, from, .. } => {
+                assert_eq!(*from, InstallSource::Release);
                 assert_eq!(alongside.as_ref().unwrap().path, "/usr/bin/shelbi", "left untouched");
             }
             other => panic!("{other:?}"),
@@ -1350,7 +1697,7 @@ mod tests {
         ]);
         let fetch = Fetch::serving(b"tarball".to_vec());
         let done = install_cli(&exec, &fetch, &hub(), &target()).unwrap();
-        assert!(matches!(done.action, SetupAction::Installed { via_hub_copy: true, .. }));
+        assert!(matches!(done.action, SetupAction::Installed { from: InstallSource::ReleaseViaHub, .. }));
         assert_eq!(exec.stdin.lock().unwrap()[0], b"tarball");
         assert!(done.readiness.is_ready());
     }
@@ -1482,6 +1829,44 @@ mod tests {
         assert_eq!(run(&root_path.join("nope")).dir, DirStatus::Missing);
         assert!(!root_path.join("nope").exists(), "the check creates nothing");
         assert_eq!(run(&root_path).dir, DirStatus::NotARepository);
+    }
+
+    /// On a Mac without the Command Line Tools, `/usr/bin/git` is never run:
+    /// the stub opens a dialog on that Mac. Real `/bin/sh`, with `uname` and
+    /// `xcode-select` standing in.
+    #[cfg(unix)]
+    #[test]
+    fn the_script_asks_xcode_select_before_it_runs_a_macs_git() {
+        use shelbi_state::test_support::write_executable;
+        if !std::path::Path::new(GIT_STUB).exists() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        write_executable(
+            root.path().join("uname"),
+            "#!/bin/sh\n[ \"$1\" = -m ] && echo arm64 || echo Darwin\n",
+        );
+        write_executable(root.path().join("claude"), "#!/bin/sh\n");
+        let run = |tools: i32| {
+            write_executable(root.path().join("xcode-select"), format!("#!/bin/sh\nexit {tools}\n"));
+            let out = std::process::Command::new("/bin/sh")
+                .arg("-c")
+                .arg(readiness_script("/"))
+                .env("SHELL", "/bin/sh")
+                .env("HOME", root.path())
+                .env("PATH", format!("{}:/usr/bin:/bin", root.path().display()))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            (parse_readiness_output(&stdout, &hub()), stdout)
+        };
+        let (without, stdout) = run(2);
+        assert!(matches!(without.git, GitStatus::NeedsCommandLineTools | GitStatus::LoginShellOnly { .. }), "{without:?}");
+        assert!(!stdout.contains(M_GITVER.0), "Git was never asked its version");
+        let (with, _) = run(0);
+        assert!(matches!(with.git, GitStatus::Usable { ref path, .. } if path == GIT_STUB), "{with:?}");
+        assert_eq!(with.shell, "sh");
+        assert!(with.agents.unwrap().contains(&"claude".to_string()));
     }
 
     // ---- the forms' report and service --------------------------------------
@@ -1747,7 +2132,8 @@ mod tests {
                         path: "/usr/bin/shelbi".into(),
                         version: parse_version("0.8.0"),
                     }),
-                    via_hub_copy: true,
+                    updated_from: None,
+                    from: InstallSource::ReleaseViaHub,
                 },
                 readiness: ready.clone(),
             }),
@@ -1780,6 +2166,6 @@ mod tests {
         let home = install_outcome(Err(SetupError::ReadOnlyHome("Read-only file system".into())), &target());
         assert!(home.offers_install());
         let CheckOutcome::InstallFailed { message, .. } = home else { panic!() };
-        assert!(message.starts_with("Couldn’t write ~/.shelbi/bin") && message.contains("install again"));
+        assert!(message.starts_with("Shelbi can’t write to ~/.shelbi/bin on build-server") && message.contains("try again"));
     }
 }

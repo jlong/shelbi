@@ -82,12 +82,15 @@ pub mod samples {
                 version: "git version 2.43.0".into(),
             },
             dir: DirStatus::Usable,
+            distro: "ubuntu debian".into(),
+            shell: "bash".into(),
+            agents: Some(vec!["claude".into()]),
         }
     }
 
     /// Everything checked out.
     pub fn ready() -> Report {
-        report(Readiness::Reached(ready_readiness()))
+        report(Readiness::Reached(Box::new(ready_readiness())))
     }
 
     /// Reached, but an older CLI is on the PATH.
@@ -98,15 +101,16 @@ pub mod samples {
             path: "/usr/local/bin/shelbi".into(),
             version: Some(old),
             compat: Some(shelbi_orchestrator::machine::classify_compat(&old, &hub())),
+            managed: false,
         };
-        report(Readiness::Reached(r))
+        report(Readiness::Reached(Box::new(r)))
     }
 
     /// Reached, with the project directory missing.
     pub fn no_directory() -> Report {
         let mut r = ready_readiness();
         r.dir = DirStatus::Missing;
-        report(Readiness::Reached(r))
+        report(Readiness::Reached(Box::new(r)))
     }
 
     /// SSH couldn't connect.
