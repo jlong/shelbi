@@ -146,7 +146,7 @@ Node keys, user profiles, endpoints and traffic counters are never stored or log
 
 **As built in `tn-probe`**, where it differs from the plan or the data surprised us:
 
-- **`LastSeen` is rounded up to the next 10 minutes, so it can be in the future.** mac2 dropped at 16:15 and read 16:20. Taken as is, "answered after `LastSeen`" (section 4, rule 1) would call a machine that still answers offline for up to 10 minutes. So the file's `last_seen` is never later than the first check that found the machine offline, and stays put while it's offline.
+- **`LastSeen` is rounded to the nearest 10 minutes, so it can be up to 5 in the future.** mac2 dropped at 16:15:39 and read 16:20, then dropped at 16:33 and read 16:30. Taken as is, "answered after `LastSeen`" (section 4, rule 1) could call a machine that still answers offline for up to 5 minutes. So the file's `last_seen` is never later than the first check that found the machine offline, and stays put while it's offline.
 - **In the file, each peer has `tailscale` (online, offline, unknown) and `last_seen`,** not `online: true`. A yes or no can't say unknown.
 - **The file also has `tailnet` and `failures`,** for noticing a switch and for slowing down after three failures. A tailnet with no `StableID` is stored as a hash of its name, because that name can be an email address.
 - **Two locks.** `tailnet.lock` is held only for a write. The run of `tailscale`, up to 5 seconds, is under `tailnet-refresh.lock`, so noting that a machine answered never waits for it.
