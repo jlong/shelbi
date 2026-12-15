@@ -122,3 +122,87 @@ untested and reads as no Tailscale. The Linux row wasn't run live.
 - Capture a real `needs_login`, and `stopped` with peers, from a throwaway
   `tailscaled`. Both fixtures are written by hand for now.
 - The gate for the App Store build and for Linux (`tn-qa`).
+
+## tn-setup-core: finish the installer
+
+Plan section 8, and rows 24 and 25 of the failure catalog. Plain SSH only:
+nothing here knows about Tailscale. The buttons and the checklist are
+`tn-setup-ui`'s.
+
+### What landed
+
+- **The new binary must run before it's put in place** (`machine.rs`). The three
+  install scripts (the machine's own download, a release the hub fetched, the
+  hub's own binary) share one opening and one ending. They stage the binary in a
+  scratch directory inside `~/.shelbi/bin`, run it with `--version`, and rename
+  it over the target only when it reports a version this hub can use. Anything
+  else is `SetupError::WontRun`, with the first line of the machine's error and
+  whether a previous copy is still there. Setup no longer assumes the hub's
+  version when the binary says nothing.
+- **An unreleased hub copies itself.** A 404 for the release, heard by the
+  machine or by the hub, is now different from having no network. The hub then
+  sends its own binary (`HubFetch::own_binary`, gzipped over stdin) to a machine
+  with the same OS and CPU; any other machine gets `SetupError::NoRelease`. In
+  the desktop app "its own binary" is the CLI the app found
+  (`shelbi_state::hub_cli`), never the app.
+- **Updating the managed copy.** An older copy in `~/.shelbi/bin` is updated, and
+  the result says from which version. A newer one is never replaced
+  (`SetupError::ManagedNewer`: update this computer). A `shelbi` on the `PATH` is
+  never touched, older or newer. `RemoteReport::install_kind` says which of
+  Install or Update applies, and the forms' `Report::updates_from` carries it.
+- **One wording.** `SetupError::message(host)` is what both the CLI and the forms
+  show: what failed, whether anything changed, what to do next. `retry_helps`
+  says whether to offer it again.
+- **Help for the machine's own OS.** The check also reads the distro, the login
+  shell and the agent CLIs, so its messages name the Git package command, the
+  Command Line Tools on a Mac, the file to add Git's folder to `PATH` in, and
+  where to clone the project. A refused connection says how to turn on SSH, for
+  the OS given as a hint (`Os::from_hint` reads Tailscale's names) or for both.
+  With no agent CLI the machine is still ready, with a note
+  (`Report::notes`, shown after the rest in both clients).
+
+### Decisions
+
+- **The old copy is kept rather than put back.** The plan says to check the
+  installed binary and restore the old one if it doesn't run. Checking the staged
+  binary first gives the same result with no moment when the machine has a broken
+  `shelbi`, including when the connection drops. So the message ends "The previous
+  version was kept." instead of "was put back."
+- **A 404 is read from curl's message, not its exit code.** The documented code is
+  22, but macOS's curl exits 56 for a 404 over HTTP/2.
+- **Linux on ARM keeps its own message.** The plan's table says "Same message" as
+  an unreleased build, but a released hub isn't a development build, so it still
+  says that no CLI is published for that platform.
+- **On a Mac without the Command Line Tools `/usr/bin/git` is never run.** The stub
+  opens a dialog on that Mac, so the check asks `xcode-select -p` first.
+- **The agent note appears only when none is found.** The check doesn't know which
+  one the project uses, and naming each missing one would nag people who use one.
+- **The wire shape only grew.** `Report::notes` and `Report::updates_from` default
+  when an older hub doesn't send them.
+
+### For `tn-setup-ui`
+
+`install_kind` / `updates_from` pick the button (Install Shelbi, or Update), and
+the messages still call it "Install CLI", today's label: change the wording in
+`CliStatus::message` with the button. A picked peer's OS goes to
+`Readiness::connection_message` as its hint; the forms' `report` passes none yet.
+
+### Verified
+
+- Root clippy clean; tests for `shelbi-state`, `shelbi-app`,
+  `shelbi-orchestrator`, `shelbi-tui` and `shelbi`: all pass but
+  `a_signalled_session_records_the_signal_and_its_sender`, which fails on a Mac
+  whose `/bin/sh` is bash (the sender reads `/bin/bash`) and isn't touched here.
+  Desktop build, clippy and tests pass.
+- Rows 24 and 25 (`an_install_that_cannot_run_is_rolled_back`,
+  `a_dev_hub_copies_itself`), each failure line, and an untouched `PATH` install.
+  The install scripts also run for real in `/bin/sh` under a temp home, with
+  stand-ins for `uname` and `curl`.
+- On devbox (Ubuntu), under a throwaway `HOME` that was then removed: a real
+  install of 0.17.0 and a real 404, with both curl and wget. Its own
+  `~/.shelbi/bin/shelbi` was unchanged. The check script ran there and on this Mac.
+- **Not checked live:** mac2 didn't answer SSH (timed out), so a Mac over SSH, a Mac
+  without the Command Line Tools, an old-glibc Linux and a development hub copying
+  itself to another machine are covered by tests only. They are for `tn-qa`.
+- Before and after captures of the install failure and a missing checkout:
+  `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-setup-core/`.

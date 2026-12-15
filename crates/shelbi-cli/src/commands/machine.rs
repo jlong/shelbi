@@ -97,7 +97,7 @@ fn setup(machine: &Machine) -> Result<()> {
             }
             Ok(())
         }
-        Err(e) => Err(anyhow!("{}: {}", machine.name, e.message())),
+        Err(e) => Err(anyhow!("{}: {}", machine.name, e.message(&machine.name))),
     }
 }
 
@@ -116,23 +116,31 @@ fn report_action(name: &str, action: &m::SetupAction) {
         m::SetupAction::Installed {
             path,
             version,
+            updated_from,
             alongside,
-            via_hub_copy,
+            from,
         } => {
-            let how = if *via_hub_copy {
-                " (fetched on the hub and copied over SSH; the machine had no outbound network)"
-            } else {
-                ""
+            let how = match from {
+                m::InstallSource::Release => "",
+                m::InstallSource::ReleaseViaHub => {
+                    " (fetched on the hub and copied over SSH; the machine couldn't download it)"
+                }
+                m::InstallSource::HubBinary => {
+                    " (the hub's own binary, copied over SSH; its version has no release)"
+                }
             };
-            println!("{name}: installed shelbi {version} to {path}{how}.");
+            match updated_from {
+                Some(old) => println!("{name}: updated shelbi {old} to {version} at {path}{how}."),
+                None => println!("{name}: installed shelbi {version} to {path}{how}."),
+            }
             if let Some(old) = alongside {
                 let old_v = old
                     .version
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "unknown".into());
                 println!(
-                    "{name}: left the existing shelbi {old_v} at {} untouched (too old for this \
-                     hub); the managed copy sits alongside it.",
+                    "{name}: left the existing shelbi {old_v} at {} untouched (this hub can't use \
+                     it); the managed copy sits alongside it.",
                     old.path
                 );
             }
@@ -183,24 +191,28 @@ fn check(machine: &Machine) -> Result<()> {
         work_dir: machine.work_dir.display().to_string(),
     };
     let readiness = r::check_host(&target, Default::default());
-    if let Some(message) = readiness.connection_message(&host) {
+    if let Some(message) = readiness.connection_message(&host, None) {
         return Err(anyhow!("{}: {message}", machine.name));
     }
     let report = readiness.report().expect("reached");
     let issues = report.issues();
+    for note in report.notes(&host) {
+        println!("{}: {note}", machine.name);
+    }
     if issues.is_empty() {
         let _ = r::save_verified_record(&machine.name, &host, &readiness);
         println!("{}: ready. {}", machine.name, report.ready_summary());
         return Ok(());
     }
     for issue in &issues {
-        println!("{}: {}", machine.name, issue.message(&target.work_dir));
+        println!("{}: {}", machine.name, report.message(issue, &host, &target.work_dir));
     }
-    if readiness.offers_install() {
-        println!(
-            "{}: run `shelbi machine setup {}` to install a compatible CLI.",
-            machine.name, machine.name
-        );
+    if let Some(kind) = report.install_kind() {
+        let what = match kind {
+            r::InstallKind::Install => "install a compatible CLI".to_string(),
+            r::InstallKind::Update { from } => format!("update its shelbi {from}"),
+        };
+        println!("{}: run `shelbi machine setup {}` to {what}.", machine.name, machine.name);
     }
     Err(anyhow!("{}: not ready", machine.name))
 }
