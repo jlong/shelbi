@@ -69,6 +69,7 @@ use shelbi_app::launch::{
 };
 use shelbi_app::source::ProjectKey;
 use shelbi_state::keymap::{Key as Code, KeyChord, Mods};
+use shelbi_state::tailnet::Offline;
 
 use super::connect_remote::{ConnectDialog, ConnectEvent};
 use crate::app::CloseWindow;
@@ -428,6 +429,10 @@ impl MachineFacts for Facts<'_> {
         Some(self.registry?.remote(host)?.session.user.clone())
     }
 
+    fn offline(&self, host: &str) -> Option<Offline> {
+        self.registry?.offline(host)
+    }
+
     fn open_here(&self, machine: &MachineId) -> Vec<String> {
         self.away.get(machine).cloned().unwrap_or_default()
     }
@@ -462,6 +467,9 @@ pub struct LaunchView {
     menu: Option<RowMenu>,
     /// The app's machines: their status, listings and hold, observed.
     registry: Entity<MachineRegistry>,
+    /// Held while it lists machines: what Tailscale says about them is kept
+    /// up to date ([`MachineRegistry::show_machines`]).
+    _shows_machines: Option<Rc<()>>,
     focus: FocusHandle,
     services: LaunchServices,
     deps: Deps,
@@ -511,6 +519,7 @@ impl LaunchView {
             load: 0,
             menu: None,
             registry,
+            _shows_machines: None,
             focus,
             services: services(cx),
             deps,
@@ -646,6 +655,11 @@ impl LaunchView {
             let _ = this.update(cx, |this, cx| {
                 if load == this.load {
                     this.model = model;
+                    match this.model.machines.is_empty() {
+                        true => this._shows_machines = None,
+                        false if this._shows_machines.is_some() => {}
+                        false => this._shows_machines = Some(this.registry.update(cx, |r, cx| r.show_machines(cx))),
+                    }
                     this.selected = this.selected.min(this.rows(cx).len().saturating_sub(1));
                     cx.notify();
                 }
@@ -1077,7 +1091,7 @@ impl LaunchView {
                             .into_any_element(),
                     };
                     let lead = machine_dot(format!("{id}-dot"), m.dot, theme).into_any_element();
-                    let spoken = m.spoken(&status);
+                    let spoken = m.spoken(&status, chrono::Utc::now());
                     let menu_row = m.clone();
                     machines.push(
                         card_led(id, lead, m.title.clone(), m.subtitle.clone(), row == self.selected, Some(trailing), theme)

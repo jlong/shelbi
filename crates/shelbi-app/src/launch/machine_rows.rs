@@ -17,6 +17,7 @@
 //! out).
 
 use chrono::{DateTime, Utc};
+use shelbi_state::tailnet::Offline;
 
 use super::machines::{Dot, MachineError, MachineId, MachineNames, MachineStatus};
 use super::recent::{RecentMachine, RecentRemote};
@@ -32,6 +33,9 @@ pub const THIS_MAC: &str = if cfg!(target_os = "macos") { "This Mac" } else { "T
 pub const SWITCH_WORD: &str = "Switch";
 /// A machine that isn't held: its row's button.
 pub const CONNECT_LABEL: &str = "Connect";
+/// What a machine Tailscale says is offline has at its trailing edge, here
+/// and in the machine switcher.
+pub const OFFLINE_WORD: &str = "Offline";
 /// A row's context menu.
 pub const OPEN_IN_NEW_WINDOW: &str = "Open in New Window";
 pub const DISCONNECT: &str = "Disconnect";
@@ -72,14 +76,17 @@ pub struct MachineRow {
     /// Whether the app holds the machine (Disconnect rather than Remove from
     /// Recents in its context menu). This Mac is never held.
     pub held: bool,
+    /// Set when it's shown as offline.
+    pub offline: Option<Offline>,
 }
 
 impl MachineRow {
-    /// The row's spoken label ("devbox, connected", "This Mac, mac1").
-    pub fn spoken(&self, status: &MachineStatus) -> String {
+    /// The row's spoken label ("devbox, connected", "devbox, offline, last
+    /// seen 2h ago", "This Mac, mac1").
+    pub fn spoken(&self, status: &MachineStatus, now: DateTime<Utc>) -> String {
         match self.id {
             MachineId::Local => self.title.replace(" · ", ", "),
-            MachineId::Host(_) => format!("{}, {}", self.title, status.spoken()),
+            MachineId::Host(_) => format!("{}, {}", self.title, status.spoken_at(self.offline, now)),
         }
     }
 
@@ -133,6 +140,8 @@ pub trait MachineFacts {
     fn held(&self) -> Vec<String>;
     /// The far user on `host`, when the registry's connection knows it.
     fn user(&self, host: &str) -> Option<String>;
+    /// What Tailscale says about `host` when that is that it's offline.
+    fn offline(&self, host: &str) -> Option<Offline>;
     /// The projects (by name) the window left open on `machine`, in tab
     /// order: its away set there.
     fn open_here(&self, machine: &MachineId) -> Vec<String>;
@@ -199,6 +208,7 @@ impl MachineList<'_> {
             dot: super::machines::LOCAL_DOT,
             trailing: Trailing::Word(SWITCH_WORD),
             held: false,
+            offline: None,
         }
     }
 
@@ -207,7 +217,9 @@ impl MachineList<'_> {
         let status = facts.status(host);
         let address = self.address(host, facts);
         let open = facts.open_here(&id);
+        let offline = status.offline_or(facts.offline(host));
         let detail = match &status {
+            _ if offline.is_some() => offline.map(|o| o.short(self.now)),
             MachineStatus::Error(error) => Some(short_line(error).to_string()),
             _ if !open.is_empty() => Some(open.join(", ")),
             _ => last.map(|at| last_used(at, self.now)),
@@ -221,6 +233,7 @@ impl MachineList<'_> {
             dot: status.dot(),
             trailing: trailing(&status),
             held: status.is_held(),
+            offline,
             id,
         }
     }
@@ -251,6 +264,7 @@ pub fn trailing(status: &MachineStatus) -> Trailing {
         MachineStatus::Connecting => Trailing::Word("Connecting…"),
         MachineStatus::Connected => Trailing::Word("Connected"),
         MachineStatus::Reconnecting => Trailing::Word("Reconnecting…"),
+        MachineStatus::Error(MachineError::Offline(_)) => Trailing::Word(OFFLINE_WORD),
         MachineStatus::Error(_) => Trailing::Word("Can't connect"),
     }
 }
@@ -261,6 +275,7 @@ pub fn short_line(error: &MachineError) -> &'static str {
     match error {
         MachineError::Unreachable { retrying: true } => "Can't reach it, still trying",
         MachineError::Unreachable { retrying: false } => "Can't reach it",
+        MachineError::Offline(_) => "offline",
         MachineError::SignIn { .. } => "Needs you to sign in",
         MachineError::HostKey => "Its host key isn't trusted",
         MachineError::NoShelbi => "Shelbi isn't installed there",
@@ -313,6 +328,7 @@ mod tests {
         status: BTreeMap<String, MachineStatus>,
         users: BTreeMap<String, String>,
         open: BTreeMap<MachineId, Vec<String>>,
+        offline: BTreeMap<String, Offline>,
     }
 
     impl MachineFacts for Facts {
@@ -324,6 +340,9 @@ mod tests {
         }
         fn user(&self, host: &str) -> Option<String> {
             self.users.get(host).cloned()
+        }
+        fn offline(&self, host: &str) -> Option<Offline> {
+            self.offline.get(host).copied()
         }
         fn open_here(&self, machine: &MachineId) -> Vec<String> {
             self.open.get(machine).cloned().unwrap_or_default()
@@ -450,7 +469,7 @@ mod tests {
         assert_eq!(got[0].menu(), [RowMenuItem::OpenInNewWindow], "This Mac");
         assert_eq!(got[1].menu(), [RowMenuItem::OpenInNewWindow, RowMenuItem::Disconnect]);
         assert_eq!(got[2].menu(), [RowMenuItem::OpenInNewWindow, RowMenuItem::RemoveFromRecents]);
-        assert_eq!(got[1].spoken(&MachineStatus::Connected), "devbox, connected");
+        assert_eq!(got[1].spoken(&MachineStatus::Connected, at(12)), "devbox, connected");
     }
 
     #[test]
@@ -458,6 +477,7 @@ mod tests {
         for error in [
             MachineError::Unreachable { retrying: true },
             MachineError::Unreachable { retrying: false },
+            MachineError::Offline(Offline { last_seen: None, expired: false }),
             MachineError::SignIn { asked: true },
             MachineError::HostKey,
             MachineError::NoShelbi,
@@ -487,5 +507,29 @@ mod tests {
         for (then, want) in cases {
             assert_eq!(last_used(then, now), want);
         }
+    }
+
+    #[test]
+    fn an_offline_machine_says_since_when_held_or_not() {
+        let offline = Offline { last_seen: Some(at(12) - chrono::TimeDelta::hours(2)), expired: false };
+        let mut facts = Facts::default();
+        for name in ["ohmacky", "mac2", "devbox"] {
+            facts.offline.insert(name.into(), offline);
+        }
+        facts.status.insert("mac2".into(), MachineStatus::Connected);
+        facts.status.insert("devbox".into(), MachineStatus::Error(MachineError::Offline(offline)));
+        facts.open.insert(host("devbox"), vec!["Shelbi".into()]);
+        let recents = [recent("ohmacky", 11), recent("mac2", 10), recent("devbox", 9)];
+        let got = rows(&MachineId::Local, &recents, &[session("ohmacky", "jlong")], &facts);
+
+        assert_eq!(got[0].subtitle, "jlong@ohmacky · offline · last seen 2h ago");
+        assert_eq!((got[0].dot, got[0].trailing), (Dot::Hollow, Trailing::Connect), "it can still be tried");
+        assert_eq!(got[0].spoken(&MachineStatus::Recent, at(12)), "ohmacky, offline, last seen 2h ago");
+
+        assert_eq!(got[1].subtitle, "mac2 · last used 2 days ago", "a live link knows better");
+        assert_eq!(got[1].spoken(&MachineStatus::Connected, at(12)), "mac2, connected");
+
+        assert_eq!(got[2].subtitle, "devbox · offline · last seen 2h ago");
+        assert_eq!((got[2].dot, got[2].trailing), (Dot::Red, Trailing::Word("Offline")));
     }
 }

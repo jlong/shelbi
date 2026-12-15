@@ -7,6 +7,7 @@
 
 use std::path::Path;
 
+use chrono::{DateTime, Utc};
 use gpui::{
     div, prelude::*, px, AnyElement, ClipboardItem, IntoElement, SharedString,
 };
@@ -22,6 +23,7 @@ use crate::theme::style::{Type, Typography};
 use shelbi_app::launch::machines::{MachineError, MachineStatus};
 use shelbi_app::launch::remote::{RemoteError, RemoteSession, REOPEN_LABEL};
 use shelbi_app::launch::RemoteListing;
+use shelbi_state::tailnet::Unreachable;
 
 /// The CLI's install and upgrade commands and the app's own upgrade
 /// command: this OS's package manager's (Homebrew on macOS, yay on Linux).
@@ -470,6 +472,8 @@ pub enum MachineScreenKind {
     /// It can't be reached: its first connect failed, or it went down past
     /// the grace and Shelbi is still trying.
     Unreachable,
+    /// It can't be reached, and Tailscale says it's offline.
+    Offline,
     /// A sign-in was asked for and refused: Sign In asks again.
     SignIn,
     /// It wants a password or passphrase Shelbi couldn't ask for: a key.
@@ -613,6 +617,10 @@ pub struct MachineFacts<'a> {
     pub connecting_for: Option<std::time::Duration>,
     /// How long ago its link went down.
     pub down_for: Option<std::time::Duration>,
+    /// What Tailscale adds when it can't be reached but isn't offline.
+    pub tailnet: Option<Unreachable>,
+    /// The wall clock.
+    pub now: DateTime<Utc>,
     /// The listing it gave, when it doesn't open natively.
     pub listing: Option<&'a RemoteListing>,
     /// The window's own line when the machine has no error of its own
@@ -685,18 +693,38 @@ impl MachineScreen {
             Some(MachineStatus::Error(error)) => match error {
                 MachineError::Unreachable { retrying: true } => {
                     let when = facts.down_for.map(ago).unwrap_or_else(|| "a while ago".into());
-                    MachineScreen::new(K::Unreachable, &host, format!("Can’t reach {host}"))
-                        .say(format!(
-                            "Shelbi lost its connection to {host} {when} and is still trying. \
-                             Check that it’s on and answers over SSH."
-                        ))
+                    let lost = format!("Shelbi lost its connection to {host} {when} and is still trying.");
+                    let s = MachineScreen::new(K::Unreachable, &host, format!("Can’t reach {host}"));
+                    match &facts.tailnet {
+                        Some(tailnet) => s.say(lost).say(tailnet_line(&host, tailnet)),
+                        None => s.say(format!("{lost} Check that it’s on and answers over SSH.")),
+                    }
+                    .act(MachineAction::TryNow)
+                }
+                MachineError::Unreachable { retrying: false } => {
+                    let s = MachineScreen::new(K::Unreachable, &host, format!("Can’t reach {host}"));
+                    try_again(match &facts.tailnet {
+                        Some(tailnet) => s.say(tailnet_line(&host, tailnet)),
+                        None => s
+                            .say(cause.unwrap_or_else(|| format!("Shelbi couldn’t connect to {host}.")))
+                            .say("Check that it’s on and answers over SSH, then try again."),
+                    })
+                }
+                MachineError::Offline(offline) => {
+                    let seen = match offline.last_seen {
+                        _ if offline.expired => "Its Tailscale key has expired. Sign in to Tailscale on it again.".into(),
+                        Some(seen) => format!(
+                            "Tailscale last saw it {}. Check that it’s on and awake.",
+                            shelbi_state::tailnet::ago(seen, facts.now)
+                        ),
+                        None => "Tailscale says it’s offline. Check that it’s on and awake.".to_string(),
+                    };
+                    // It was connected before, or this was its first connect.
+                    let then = if facts.down_for.is_some() { "reconnects" } else { "connects" };
+                    MachineScreen::new(K::Offline, &host, format!("{host} is offline"))
+                        .say(format!("{seen} Shelbi {then} when it comes back."))
                         .act(MachineAction::TryNow)
                 }
-                MachineError::Unreachable { retrying: false } => try_again(
-                    MachineScreen::new(K::Unreachable, &host, format!("Can’t reach {host}"))
-                        .say(cause.unwrap_or_else(|| format!("Shelbi couldn’t connect to {host}.")))
-                        .say("Check that it’s on and answers over SSH, then try again."),
-                ),
                 MachineError::SignIn { asked: true } => {
                     let line = facts
                         .cause
@@ -777,6 +805,17 @@ impl MachineScreen {
         screen.busy = facts.busy && screen.action.is_some();
         screen
     }
+}
+
+/// What Tailscale adds about a machine that can't be reached but isn't
+/// offline: it was renamed, or it's online and something else is wrong.
+fn tailnet_line(host: &str, tailnet: &Unreachable) -> String {
+    let line = tailnet.sentence(host).unwrap_or_default().replace('\'', "’");
+    let line = match line.strip_prefix(&format!("{host} is online, ")) {
+        Some(rest) => format!("It’s online on your tailnet, {rest}"),
+        None => line,
+    };
+    format!("{}.", line.trim_end_matches('.'))
 }
 
 /// "Connecting to devbox…", the waiting tab, and the seconds once it's slow.
@@ -1356,7 +1395,17 @@ mod tests {
     mod machine_screens {
         use super::super::*;
         use shelbi_app::launch::machines::{MachineError, MachineStatus};
+        use shelbi_state::tailnet::{FailedPart, Failure, Offline};
         use std::time::Duration;
+
+        fn now() -> DateTime<Utc> {
+            "2026-12-15T14:00:00Z".parse().unwrap()
+        }
+
+        /// Last seen two hours ago.
+        fn gone() -> Offline {
+            Offline { last_seen: Some(now() - chrono::TimeDelta::hours(2)), expired: false }
+        }
 
         fn of(status: MachineStatus, cause: Option<RemoteError>) -> MachineScreen {
             MachineScreen::of(&MachineFacts {
@@ -1365,6 +1414,7 @@ mod tests {
                 cause: cause.as_ref(),
                 project: Some("web"),
                 can_connect: true,
+                now: now(),
                 ..MachineFacts::default()
             })
         }
@@ -1374,6 +1424,7 @@ mod tests {
             vec![
                 (MachineError::Unreachable { retrying: false }, Some(RemoteError::Unreachable { host: host.clone(), reason: "timed out".into() })),
                 (MachineError::Unreachable { retrying: true }, None),
+                (MachineError::Offline(gone()), Some(RemoteError::Unreachable { host: host.clone(), reason: "timed out".into() })),
                 (MachineError::SignIn { asked: true }, Some(RemoteError::AuthFailed { host: host.clone(), reason: "denied".into(), asked: true })),
                 (MachineError::SignIn { asked: false }, Some(RemoteError::AuthFailed { host: host.clone(), reason: "denied".into(), asked: false })),
                 (MachineError::HostKey, Some(RemoteError::HostKey { host: host.clone() })),
@@ -1392,6 +1443,7 @@ mod tests {
             let expect = [
                 (K::Unreachable, A::TryAgain, false),
                 (K::Unreachable, A::TryNow, false),
+                (K::Offline, A::TryNow, false),
                 (K::SignIn, A::SignIn, false),
                 (K::NeedsKey, A::TryAgain, true),
                 (K::HostKey, A::TryAgain, true),
@@ -1426,6 +1478,62 @@ mod tests {
             for label in [INSTALL_LINK_LABEL, CHANGE_HOST_LABEL, TERMINAL_VIEW_LABEL] {
                 assert!(!label.contains('\u{2014}'));
             }
+        }
+
+        #[test]
+        fn an_offline_machine_says_since_when_and_what_happens_next() {
+            let screen = |offline, down_for| {
+                let status = MachineStatus::Error(MachineError::Offline(offline));
+                let facts = MachineFacts { host: "jlong@devbox", status: Some(&status), down_for, now: now(), ..MachineFacts::default() };
+                MachineScreen::of(&facts)
+            };
+            let first = screen(gone(), None);
+            assert_eq!(first.title, "devbox is offline");
+            assert_eq!(
+                first.body,
+                ["Tailscale last saw it 2h ago. Check that it’s on and awake. Shelbi connects when it comes back."]
+            );
+            assert_eq!(first.action, Some(MachineAction::TryNow), "it can always be tried");
+            let held = screen(gone(), Some(Duration::from_secs(5)));
+            assert!(held.body[0].ends_with("Shelbi reconnects when it comes back."));
+            let expired = screen(Offline { expired: true, ..gone() }, None);
+            assert!(expired.body[0].starts_with("Its Tailscale key has expired."), "{expired:?}");
+            let unseen = screen(Offline { last_seen: None, expired: false }, None);
+            assert!(unseen.body[0].starts_with("Tailscale says it’s offline."), "{unseen:?}");
+        }
+
+        #[test]
+        fn a_machine_online_on_the_tailnet_says_ssh_is_the_trouble() {
+            let cause = RemoteError::Unreachable { host: "devbox".into(), reason: "timed out".into() };
+            let screen = |retrying, tailnet| {
+                let status = MachineStatus::Error(MachineError::Unreachable { retrying });
+                MachineScreen::of(&MachineFacts {
+                    host: "devbox",
+                    status: Some(&status),
+                    cause: Some(&cause),
+                    can_connect: true,
+                    tailnet,
+                    now: now(),
+                    ..MachineFacts::default()
+                })
+            };
+            let failure = Failure { part: FailedPart::Ssh, line: Some("Connection refused".into()) };
+            let online = Unreachable { failure, online: true, renamed_to: None };
+            let line = "It’s online on your tailnet, but SSH didn’t connect: Connection refused.";
+            let first = screen(false, Some(online.clone()));
+            assert_eq!((first.title.as_str(), first.body), ("Can’t reach devbox", vec![line.to_string()]));
+            assert_eq!(first.action, Some(MachineAction::TryAgain));
+            assert_eq!(screen(true, Some(online.clone())).body[1], line);
+            let renamed = Unreachable { renamed_to: Some("builder.tail0000.ts.net".into()), ..online };
+            assert_eq!(
+                screen(false, Some(renamed)).body,
+                ["devbox is now called builder on your tailnet. Change its SSH host to builder.tail0000.ts.net."]
+            );
+            // Without Tailscale, as ever.
+            assert_eq!(
+                screen(false, None).body,
+                ["Couldn't connect to devbox: timed out", "Check that it’s on and answers over SSH, then try again."]
+            );
         }
 
         #[test]

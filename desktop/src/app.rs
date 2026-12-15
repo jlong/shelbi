@@ -2517,15 +2517,21 @@ impl ShelbiWindow {
             Dot::Hollow => Dot::Yellow,
             dot => dot,
         };
+        let now = registry.wall();
+        let offline_of = |id: &MachineId| id.host().and_then(|host| registry.offline(host));
         let menu = menu_phase.map(|phase| machine_switcher::MenuProps {
             rows: self
                 .switcher
                 .rows()
                 .iter()
-                .map(|row| machine_switcher::RowLook {
-                    dot: registry.dot(&row.id),
-                    said: machine_switcher::spoken(&row.id, &status_of(&row.id)),
-                    row,
+                .map(|row| {
+                    let (status, offline) = (status_of(&row.id), offline_of(&row.id));
+                    machine_switcher::RowLook {
+                        dot: registry.dot(&row.id),
+                        said: machine_switcher::spoken(&row.id, &status, offline, now),
+                        offline: status.offline_or(offline).map(|o| machine_switcher::offline_tooltip(o, now)),
+                        row,
+                    }
                 })
                 .collect(),
             highlight: self.switcher.highlight(),
@@ -2549,7 +2555,7 @@ impl ShelbiWindow {
         machine_switcher::SwitcherProps {
             switcher: &self.switcher,
             focus: &self.switcher_focus,
-            said: machine_switcher::spoken(&self.machine, &status),
+            said: machine_switcher::spoken(&self.machine, &status, None, now),
             name,
             address,
             dot,
@@ -2780,6 +2786,11 @@ impl ShelbiWindow {
             }
             MachineEvent::Released(host) => self.host_released(host, window, cx),
             MachineEvent::Listed(host) => self.listing_refreshed(host, window, cx),
+            MachineEvent::CameBack(host) => {
+                if self.pending.as_ref().is_some_and(|key| key.host() == Some(host.as_str())) {
+                    self.retry_pending(window, cx);
+                }
+            }
         }
     }
 
@@ -3063,6 +3074,11 @@ impl ShelbiWindow {
                 MachineAction::StartShelbi => self.start_far_daemon(host, window, cx),
                 MachineAction::SignIn => self.sign_in_to_far_host(host, window, cx),
                 MachineAction::TryAgain | MachineAction::Reopen if pending => self.retry_pending(window, cx),
+                // An offline machine this tab was never connected to: the tab
+                // waits on the connect.
+                MachineAction::TryNow if pending && self.registry.read(cx).remote(&host).is_none() => {
+                    self.retry_pending(window, cx)
+                }
                 MachineAction::Reopen => self.reopen_remote(window, cx),
                 // A held link is probed now; a machine that never got
                 // through (nothing held to probe) connects again.
@@ -3246,6 +3262,8 @@ impl ShelbiWindow {
             connecting_for: registry.connecting_for(full),
             down_for: registry.down_for(full),
             listing: registry.not_native_listing(full),
+            tailnet: registry.unreachable(full),
+            now: registry.wall(),
             ..MachineFacts::default()
         };
         if let Some(key) = pending {
@@ -8062,12 +8080,13 @@ impl ShelbiWindow {
                     Some(host) => registry.status(host),
                     None => MachineStatus::Connected,
                 },
+                offline: row.id.host().and_then(|host| registry.offline(host)),
                 id: row.id,
                 name: row.name,
                 current: row.current,
             })
             .collect();
-        entries(&machines)
+        entries(&machines, registry.wall())
     }
 
     /// Run one of the palette's machine rows: Switch to goes as a pick in

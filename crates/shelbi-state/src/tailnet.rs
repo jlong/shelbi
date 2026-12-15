@@ -412,7 +412,8 @@ impl TailnetReader {
         self.read_at(Utc::now())
     }
 
-    fn read_at(&mut self, now: DateTime<Utc>) -> Option<Arc<TailnetFile>> {
+    /// [`read`](Self::read) for a caller that keeps its own clock.
+    pub fn read_at(&mut self, now: DateTime<Utc>) -> Option<Arc<TailnetFile>> {
         self.read_any_age().filter(|file| file.is_fresh(now))
     }
 
@@ -441,7 +442,9 @@ pub fn note_answer(host: &str) {
     note_answer_at(host, Utc::now());
 }
 
-fn note_answer_at(host: &str, now: DateTime<Utc>) {
+/// [`note_answer`] for an answer that came at `now`: heard a moment ago, or
+/// by a caller that keeps its own clock.
+pub fn note_answer_at(host: &str, now: DateTime<Utc>) {
     static READER: Mutex<Option<TailnetReader>> = Mutex::new(None);
     let file = {
         let mut reader = READER.lock().unwrap_or_else(|e| e.into_inner());

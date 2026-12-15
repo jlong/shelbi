@@ -884,6 +884,9 @@ mod tests {
         fn is_reachable(&self) -> bool {
             true
         }
+        fn silent_for(&self) -> Option<std::time::Duration> {
+            self.is_reachable().then_some(std::time::Duration::ZERO)
+        }
         fn open_query(&self) -> Result<shelbi_client::QueryStream, shelbi_client::ClientError> {
             Err(shelbi_client::ClientError::UnexpectedEof)
         }
