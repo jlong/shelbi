@@ -1177,3 +1177,13 @@ Nineteen subtasks on an integration branch, `jlong/tailnet-machines`, in three p
 - Settings go on Settings ▸ General.
 - Dispatch to an offline machine is refused at once when Shelbi starts it, and tries once for real when you do.
 - Tailscale SSH (Part C) stays in full, after A and B.
+### John's answers (2026-12-15)
+
+1. **Yes**, Shelbi may run `tailscale set --ssh`: consent per machine, only where the machine can undo it by itself, never while a worker runs there.
+2. **The shared tag is fine.** No `tag:shelbi-hub`. The suggested rule may use `tag:thirty-two-pixels` (the user's own tag) as its source. Shelbi still states the breadth plainly next to the rule ("every device with this tag, your iPhone included, can sign in without a key"), and offers the hub-only form as the narrower alternative. `tn-ssh-enable`'s test "the rule never has the shared tag as its source" becomes "the rule's text names the devices it lets in".
+3. **Yes**, the real SSH error for everyone, shipped first as `tn-relay-reason`.
+4. **mac2, when no workers are on it**, for `tn-probe`'s launch gate. The App Store build test needs an Apple ID signed in there.
+5. **Yes**, red dot plus a muted "Offline" in the switcher.
+6. **Yes**, publish a Linux ARM build, as its own small release task.
+
+Questions 7 to 16 take the recommended answers.
