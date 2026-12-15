@@ -23,9 +23,10 @@ These subcommands are for inspecting and poking a session directly.
 | `new` | Spawn a detached session running a command (everything after `--`). |
 | `kill` | Kill a session by signalling its child's process group. |
 | `send` | Send text to a session's PTY, delivered as a bracketed paste. |
+| `key` | Press named keys in a session (Escape, Enter, the arrows, ...). |
 | `snapshot` | Print a session's visible screen as text, optionally with scrollback. |
 
-`kill`, `send`, and `snapshot` take a `<SESSION>` selector, tried in this
+`kill`, `send`, `key`, and `snapshot` take a `<SESSION>` selector, tried in this
 order: an exact short-id, a full name, a workspace (the last `/` segment of a
 name, e.g. `alpha`), a short-id prefix, then a name substring. When several
 sessions match, `-p <project>` narrows to that project's sessions, and a live
@@ -33,6 +34,11 @@ session beats its dead predecessors. If none is live and they all share one
 name, the newest wins. Anything still ambiguous is an error listing the
 candidates; no match prints
 ``no session matching `<sel>` (try `shelbi session ls`)``.
+
+`key` and `snapshot` also reach a workspace on another machine. When the
+selector is the name of a workspace the project places on an SSH machine, they
+go to that workspace's agent session through the machine's relay, so you can
+read and close a remote worker's dialog from the hub.
 
 ### `ls`
 
@@ -103,6 +109,31 @@ shelbi session send [--enter] <SESSION> <TEXT>
 
 Fails if the session is dead.
 
+### `key`
+
+```text
+shelbi session key <SESSION> <KEY>...
+```
+
+Presses each key in order, as the raw bytes a terminal sends for it (no paste),
+and prints `pressed <keys> in <session>`. This is how a dialog that only a
+keypress clears is closed from outside the pane, which `send` can't do because
+it delivers text as a paste.
+
+| Key | Also accepted | Bytes |
+| --- | --- | --- |
+| `Escape` | `Esc` | `ESC` |
+| `Enter` | `Return` | `CR` |
+| `Up`, `Down`, `Left`, `Right` | | `ESC [ A`, `B`, `D`, `C` |
+| `Tab` | | `TAB` |
+| `BTab` | `S-Tab`, `Shift-Tab` | `ESC [ Z` |
+| `Space` | | a space |
+| `BSpace` | `Backspace` | `DEL` |
+| `C-c` | `Ctrl-C` | `ETX` (interrupt) |
+
+Names are case-insensitive. An unknown name is an error, and nothing is sent.
+Fails if the session is dead.
+
 ### `snapshot`
 
 ```text
@@ -113,7 +144,7 @@ shelbi session snapshot [--history <HISTORY>] <SESSION>
 | --- | --- | --- | --- |
 | `--history <HISTORY>` | number | visible screen only | Include this many lines of scrollback above the visible screen. |
 
-Works on dead sessions too: it prints the session's final screen, which is the
+Works on dead sessions on this machine too: it prints the session's final screen, which is the
 way to inspect an agent that has exited.
 
 ## Flags
@@ -123,7 +154,7 @@ Every subcommand accepts the same options:
 | Flag | Type | Default | Description |
 | --- | --- | --- | --- |
 | `--root <PATH>` | string | install-time default / `$SHELBI_ROOT` / `~/.shelbi` | Override the Shelbi root directory. The flag wins over both the env var and the compile-time default. |
-| `-p, --project <PROJECT>` | string | `$SHELBI_PROJECT` | Prefer this project's sessions when a selector is ambiguous (`kill`, `send`, `snapshot`). `ls` and `new` ignore it. |
+| `-p, --project <PROJECT>` | string | `$SHELBI_PROJECT` | Prefer this project's sessions when a selector is ambiguous (`kill`, `send`, `key`, `snapshot`), and the project whose remote workspaces `key` and `snapshot` reach. `ls` and `new` ignore it. |
 
 ## Examples
 
@@ -138,6 +169,14 @@ several projects have an `alpha` workspace):
 
 ```bash
 shelbi session snapshot alpha --history 200 -p myapp
+```
+
+Close a one-time notice a worker on a remote machine is stopped on (the
+`dialog:notice` block reason):
+
+```bash
+shelbi session snapshot echo -p myapp
+shelbi session key echo Escape -p myapp
 ```
 
 ## See also

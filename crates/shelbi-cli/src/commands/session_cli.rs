@@ -10,6 +10,9 @@
 //! - `kill` — signal a session's child process group.
 //! - `send` — deliver text (optionally with a trailing Enter) to a session's
 //!   PTY, via a bracketed paste.
+//! - `key` — press named keys (Escape, Enter, the arrows, Tab, C-c, ...) in a
+//!   session, as the raw bytes a terminal sends for them: how a modal dialog
+//!   that only a keypress clears is closed from outside the pane.
 //! - `snapshot` — print a session's visible screen as text.
 //! - `attach` — a rendered, full-screen, single-session client (see
 //!   [`super::session_attach`]).
@@ -19,12 +22,19 @@
 //! selector accepts a short-id, a full session name, a workspace (the last
 //! path segment of a name), or any unambiguous prefix/substring of either;
 //! when `--project` is set it breaks ties toward that project's sessions.
+//!
+//! `key` and `snapshot` also reach a workspace on another machine: when the
+//! selector names a workspace the project config places on an SSH machine,
+//! they address its agent session through that machine's relay, as the
+//! orchestrator's own sends do.
 
 use std::path::PathBuf;
 
 use anyhow::{anyhow, bail, Result};
 use clap::Subcommand;
 use shelbi_client::DiscoveredSession;
+use shelbi_core::Host;
+use shelbi_orchestrator::session_backend::{backend, Key, SessionBackend, SessionTarget};
 use shelbi_proto::capability;
 use shelbi_session::SpawnSpec;
 
@@ -82,6 +92,17 @@ pub enum SessionCmd {
         #[arg(long)]
         enter: bool,
     },
+    /// Press named keys in a session, in order, as raw keypresses (no paste).
+    /// Closes a dialog only a keypress clears, e.g. `key <workspace> Escape`.
+    Key {
+        /// Session selector (short-id, name, workspace, or unambiguous prefix).
+        /// A workspace on a remote machine is reached through its relay.
+        session: String,
+        /// Keys to press: Escape, Enter, Up, Down, Left, Right, Tab, BTab,
+        /// Space, BSpace, C-c (case-insensitive; Esc, Return, Ctrl-C also work).
+        #[arg(required = true, value_parser = parse_key)]
+        keys: Vec<Key>,
+    },
     /// Print a session's visible screen as text (optionally with history).
     Snapshot {
         /// Session selector (short-id, name, workspace, or unambiguous prefix).
@@ -112,6 +133,7 @@ pub fn run(project: Option<String>, cmd: SessionCmd) -> Result<()> {
             text,
             enter,
         } => send(project.as_deref(), &session, &text, enter),
+        SessionCmd::Key { session, keys } => key(project.as_deref(), &session, &keys),
         SessionCmd::Snapshot { session, history } => {
             snapshot(project.as_deref(), &session, history)
         }
@@ -326,16 +348,81 @@ fn send(project: Option<&str>, selector: &str, text: &str, enter: bool) -> Resul
     Ok(())
 }
 
-fn snapshot(project: Option<&str>, selector: &str, history: Option<u32>) -> Result<()> {
+/// clap's parser for a key name.
+fn parse_key(name: &str) -> std::result::Result<Key, String> {
+    Key::parse(name).ok_or_else(|| {
+        let names: Vec<&str> = Key::ALL.iter().map(|k| k.name()).collect();
+        format!("unknown key `{name}`; one of: {}", names.join(", "))
+    })
+}
+
+fn key_names(keys: &[Key]) -> String {
+    keys.iter().map(|k| k.name()).collect::<Vec<_>>().join(" ")
+}
+
+fn key(project: Option<&str>, selector: &str, keys: &[Key]) -> Result<()> {
+    if let Some((host, target)) = remote_workspace(project, selector) {
+        for k in keys {
+            backend().send_key(&host, &target, *k).map_err(|e| anyhow!(e))?;
+        }
+        println!("pressed {} in {selector} on {}", key_names(keys), host_label(&host));
+        return Ok(());
+    }
     let sessions = discover()?;
     let idx = resolve_index(&sessions, project, selector)?;
-    let snap = shelbi_client::snapshot(&sessions[idx], history)
-        .map_err(|e| anyhow!("snapshotting session: {e}"))?;
-    print!("{}", snap.text);
-    if !snap.text.ends_with('\n') {
+    let s = &sessions[idx];
+    if !s.alive {
+        bail!("session {} ({}) is dead; cannot send keys to it", s.short_id, s.meta.name);
+    }
+    let (conn, _events) = shelbi_client::Connection::open(&s.sock, None, capability::ALL)
+        .map_err(|e| anyhow!("connecting to session: {e}"))?;
+    for k in keys {
+        conn.input(k.bytes()).map_err(|e| anyhow!("sending {}: {e}", k.name()))?;
+    }
+    println!("pressed {} in {} ({})", key_names(keys), s.short_id, s.meta.name);
+    Ok(())
+}
+
+fn snapshot(project: Option<&str>, selector: &str, history: Option<u32>) -> Result<()> {
+    let text = if let Some((host, target)) = remote_workspace(project, selector) {
+        backend()
+            .history(&host, &target, history.unwrap_or(0) as usize)
+            .map_err(|e| anyhow!(e))?
+    } else {
+        let sessions = discover()?;
+        let idx = resolve_index(&sessions, project, selector)?;
+        shelbi_client::snapshot(&sessions[idx], history)
+            .map_err(|e| anyhow!("snapshotting session: {e}"))?
+            .text
+    };
+    print!("{text}");
+    if !text.ends_with('\n') {
         println!();
     }
     Ok(())
+}
+
+/// The machine and agent session of a workspace on another machine, when
+/// `selector` names a workspace of the project whose machine the project
+/// config reaches over SSH. `None` for anything else, which resolves against
+/// this machine's sessions instead.
+fn remote_workspace(project: Option<&str>, selector: &str) -> Option<(Host, SessionTarget)> {
+    let project_name = super::require_project(project.map(str::to_string)).ok()?;
+    let config = shelbi_state::load_project(&project_name).ok()?;
+    let ws = config.workspace(selector)?;
+    let host = config.machine(&ws.machine)?.host();
+    if !host.is_ssh() {
+        return None;
+    }
+    let target = shelbi_orchestrator::workspace::workspace_target(&config, ws).ok()?;
+    Some((host, target))
+}
+
+fn host_label(host: &Host) -> String {
+    match host {
+        Host::Local => "this machine".to_string(),
+        Host::Ssh { host } => host.clone(),
+    }
 }
 
 fn attach(project: Option<&str>, selector: &str, detach_key: &str) -> Result<()> {

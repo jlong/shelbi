@@ -394,3 +394,56 @@ fn a_client_attach_through_the_relay_recovers_after_an_ssh_drop() {
     again.conn.input(b"pong\r").unwrap();
     assert!(read_until(&rx, "pong"), "the reattached session takes input");
 }
+
+/// A worker on a remote machine stopped on a dialog that only a keypress
+/// clears (the 2026-12-15 autocompact notice): the hub presses Escape in its
+/// agent session through the machine's relay, the path `shelbi session key
+/// <workspace> Escape` takes, and the dialog closes.
+#[test]
+fn escape_closes_a_dialog_in_a_remote_session() {
+    use shelbi_orchestrator::session_backend::Key;
+
+    let _env = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let home = tempfile::tempdir().unwrap();
+    std::env::set_var("SHELBI_HOME", home.path());
+    remote_session::set_test_seam(Some(Arc::new(LocalRelaySeam)));
+
+    let host = Host::Ssh {
+        host: "box".into(),
+    };
+    let target = demo_remote_workspace(home.path());
+    struct Guard<'a> {
+        host: &'a Host,
+        target: &'a SessionTarget,
+    }
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            let _ = backend().kill(self.host, self.target);
+            remote_session::set_test_seam(None);
+            std::env::remove_var("SHELBI_HOME");
+        }
+    }
+    let _guard = Guard {
+        host: &host,
+        target: &target,
+    };
+
+    // A stand-in dialog: raw mode, one keypress, closed only by a bare ESC.
+    let dialog = "stty raw -echo; printf 'NOTICE Enter to confirm · Esc to cancel\\r\\n'; \
+                  k=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n'); \
+                  [ \"$k\" = 1b ] && printf 'DIALOG-CLOSED\\r\\n' || printf 'GOT-%s\\r\\n' \"$k\"; \
+                  exec cat";
+    backend().spawn(&host, &target, Some(dialog)).expect("remote spawn");
+    let up = wait_for(Duration::from_secs(10), || {
+        backend().snapshot(&host, &target).ok()?.contains("NOTICE").then_some(())
+    });
+    assert!(up.is_some(), "the dialog never showed over the relay");
+
+    backend().send_key(&host, &target, Key::Escape).expect("press Escape over the relay");
+    let closed = wait_for(Duration::from_secs(10), || {
+        let snap = backend().snapshot(&host, &target).ok()?;
+        (snap.contains("DIALOG-CLOSED") || snap.contains("GOT-")).then_some(snap)
+    })
+    .expect("the dialog never answered");
+    assert!(closed.contains("DIALOG-CLOSED"), "{closed}");
+}

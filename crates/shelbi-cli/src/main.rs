@@ -489,7 +489,7 @@ enum Cmd {
         cmd: commands::remote::RemoteCmd,
     },
     /// Inspect and drive the session backend directly: `ls`, `new`, `kill`,
-    /// `send`, `snapshot`. A debug surface over `shelbi-client` /
+    /// `send`, `key`, `snapshot`. A debug surface over `shelbi-client` /
     /// `shelbi-session` (`shelbi attach <workspace>` is the rendered client).
     Session {
         #[command(subcommand)]
@@ -1414,6 +1414,7 @@ mod cli_tests {
     #[test]
     fn session_group_parses_its_subcommands() {
         use commands::session_cli::SessionCmd;
+        use shelbi_orchestrator::session_backend::Key;
 
         let ls = Cli::parse_from(["shelbi", "session", "ls"]);
         assert!(matches!(ls.cmd, Some(Cmd::Session { cmd: SessionCmd::Ls })));
@@ -1437,6 +1438,17 @@ mod cli_tests {
             send.cmd,
             Some(Cmd::Session { cmd: SessionCmd::Send { enter: true, .. } })
         ));
+
+        let key = Cli::parse_from(["shelbi", "session", "key", "alpha", "Esc", "down", "C-c"]);
+        match key.cmd {
+            Some(Cmd::Session { cmd: SessionCmd::Key { session, keys } }) => {
+                assert_eq!(session, "alpha");
+                assert_eq!(keys, vec![Key::Escape, Key::Down, Key::CtrlC]);
+            }
+            other => panic!("expected session key, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["shelbi", "session", "key", "alpha"]).is_err(), "a key is required");
+        assert!(Cli::try_parse_from(["shelbi", "session", "key", "alpha", "F13"]).is_err());
     }
 
     #[test]

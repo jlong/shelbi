@@ -458,6 +458,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         sniff_orchestrator_codex_batch_ack(entry, &text, out);
         sniff_orchestrator_job_estimate(entry, &text, out);
         sniff_orchestrator_worker_jobs(entry, &text, out);
+        sniff_orchestrator_dialog_keys(entry, &text, out);
         sniff_deprecated_task_command(entry, &text, out);
         sniff_zen_merge_reason_format(entry, &text, out);
         sniff_zen_assignee_scope(entry, &text, out);
@@ -3005,7 +3006,44 @@ fn sniff_orchestrator_worker_jobs(entry: &InventoryEntry, text: &str, out: &mut 
     ));
 }
 
-/// Detect the pre-rename `shelbi task <verb>` board command in an agent's prose/// Detect the pre-rename `shelbi task <verb>` board command in an agent's prose
+/// Detect the pre-rename `shelbi task <verb>` board command in an agent's prose/// The stable code for "the orchestrator instructions predate closing a dialog
+/// with `shelbi session key`".
+pub(crate) const ORCH_DIALOG_KEYS_CODE: &str = "ORCH_DIALOG_KEYS_MISSING";
+
+/// Flag orchestrator instructions that have no rule for a worker blocked on a
+/// dialog (`reason=dialog:<kind>`) that names `shelbi session key`, so a worker
+/// stopped on a one-time Claude Code notice (`dialog:notice`) waits for the
+/// user to attach and press Esc, though the orchestrator could.
+///
+/// The fix adds a reaction rule and command-reference lines to prose a project
+/// may have forked, so [`Classification::NeedsJudgment`]. Only a copy with a
+/// `## Reaction rules` section is a candidate; one that names `shelbi session
+/// key` anywhere never fires, so the sniff is idempotent.
+fn sniff_orchestrator_dialog_keys(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    if !text.contains(REACTION_RULES_SECTION_HEADING) || text.contains("shelbi session key") {
+        return;
+    }
+    out.push(finding(
+        entry,
+        Classification::NeedsJudgment,
+        ORCH_DIALOG_KEYS_CODE,
+        "orchestrator instructions have no rule for a worker blocked on a dialog \
+         (`reason=dialog:<kind>`), so a worker stopped on a one-time Claude Code notice waits \
+         for the user to attach and press Esc",
+        "In `## Reaction rules`, before the pane-death rule, add one for `project=<you> \
+         workspace=<name> working -> blocked reason=dialog:<kind>`: read the dialog with \
+         `shelbi session snapshot <name>`; `dialog:notice` is a one-time Claude Code notice or \
+         settings choice, not a permission prompt, so close it with `shelbi session key <name> \
+         Escape`; any other kind (`permission`, `reads-outside`, `question`, `trust`, \
+         `unknown`) is a decision to tell the user about. Both commands reach a workspace on a \
+         remote machine. In the command reference, after `shelbi workspace stop`, list \
+         `shelbi session snapshot <workspace>` and `shelbi session key <workspace> <key>...`. \
+         Mirror the shipped default template.",
+        locate_line_containing(text, "reason=dialog"),
+    ));
+}
+
+/// Detect the pre-rename `shelbi task <verb>` board command in an agent's prose
 /// (orchestrator `instructions.md` or `zenmode.md`). The board command was
 /// renamed `shelbi task` -> `shelbi issue` (design D5); `shelbi task` still works
 /// as a deprecated alias, so a forked copy on the old wording is not *broken* —
@@ -4471,6 +4509,11 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
             "These are prose instructions a project may have forked and customized, so the \
              `shelbi job log` guidance can't be merged in mechanically without risking local \
              edits; the orchestrator refreshes its own copy instead."
+        }
+        ORCH_DIALOG_KEYS_CODE => {
+            "These are prose instructions a project may have forked and customized, so the \
+             dialog reaction rule can't be merged in mechanically without risking local edits; \
+             the orchestrator refreshes its own copy instead."
         }
         ORCH_WORKER_JOBS_CODE => {
             "These are prose instructions a project may have forked and customized, so the \
@@ -7039,6 +7082,29 @@ My own rule: keep bodies short.
         let mut out = Vec::new();
         sniff_orchestrator_worker_jobs(&orch_entry(), shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS, &mut out);
         assert!(find(&out, ORCH_WORKER_JOBS_CODE).is_none(), "shipped default trips it: {:?}", codes(&out));
+    }
+
+    // ---- dialog keys --------------------------------------------------------
+
+    #[test]
+    fn dialog_rules_without_session_key_are_needs_judgment() {
+        let text = "# Orchestrator\n\n## Reaction rules\n\n- `reason=dialog:*` lines mean a worker is blocked.\n";
+        let mut out = Vec::new();
+        sniff_orchestrator_dialog_keys(&orch_entry(), text, &mut out);
+        let f = find(&out, ORCH_DIALOG_KEYS_CODE).expect("finding");
+        assert_eq!(f.classification, Classification::NeedsJudgment);
+        assert!(!f.rationale.is_empty());
+        for clean in [
+            "## Reaction rules\n\nClose a notice with `shelbi session key <name> Escape`.\n",
+            "# Orchestrator\n\nNo reaction rules here.\n",
+        ] {
+            let mut out = Vec::new();
+            sniff_orchestrator_dialog_keys(&orch_entry(), clean, &mut out);
+            assert!(find(&out, ORCH_DIALOG_KEYS_CODE).is_none(), "{clean}: {:?}", codes(&out));
+        }
+        let mut out = Vec::new();
+        sniff_orchestrator_dialog_keys(&orch_entry(), shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS, &mut out);
+        assert!(find(&out, ORCH_DIALOG_KEYS_CODE).is_none(), "shipped default trips it: {:?}", codes(&out));
     }
 
     /// Drift guard: the shipped orchestrator template teaches job estimates
