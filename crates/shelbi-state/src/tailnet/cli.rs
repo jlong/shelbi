@@ -13,7 +13,7 @@
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -184,6 +184,26 @@ pub fn status_json(cli: &Path) -> Result<Vec<u8>, RunError> {
 
 /// Run `cli` and return its stdout.
 pub(super) fn run(cli: &Path, args: &[&str], deadline: Duration, cap: usize) -> Result<Vec<u8>, RunError> {
+    output(command(cli, args)?, deadline, cap)
+}
+
+/// [`run`] for a command whose lines say more than its exit code: whatever it
+/// printed, also when it failed or was killed at the deadline.
+pub(super) fn run_for_lines(
+    cli: &Path,
+    args: &[&str],
+    deadline: Duration,
+    cap: usize,
+) -> Result<Vec<u8>, RunError> {
+    let ran = finish(command(cli, args)?, deadline, cap)?;
+    match ran.out {
+        Some(Output::Whole(bytes)) => Ok(bytes),
+        Some(Output::OverCap) => Err(RunError::TooMuchOutput(cap)),
+        None => Err(RunError::TimedOut(deadline)),
+    }
+}
+
+fn command(cli: &Path, args: &[&str]) -> Result<Command, RunError> {
     if confined_to().is_some_and(|home| !is_inside(cli, &home)) {
         return Err(RunError::NotInATest(cli.to_path_buf()));
     }
@@ -191,12 +211,36 @@ pub(super) fn run(cli: &Path, args: &[&str], deadline: Duration, cap: usize) -> 
     // The macOS app's binary is the CLI only when told so. `cli` may be a link
     // to it, and every other build ignores this, so always say it.
     command.args(args).env("TAILSCALE_BE_CLI", "1");
-    output(command, deadline, cap)
+    Ok(command)
 }
 
 /// Run `command` with stdin closed and return its stdout. At the deadline or
 /// past `cap` bytes it's killed, with everything it started.
-pub(super) fn output(mut command: Command, deadline: Duration, cap: usize) -> Result<Vec<u8>, RunError> {
+pub(super) fn output(command: Command, deadline: Duration, cap: usize) -> Result<Vec<u8>, RunError> {
+    let ran = finish(command, deadline, cap)?;
+    match (ran.out, ran.status) {
+        (Some(Output::OverCap), _) => Err(RunError::TooMuchOutput(cap)),
+        (Some(Output::Whole(bytes)), Some(status)) if status.success() => Ok(bytes),
+        (_, Some(status)) => Err(RunError::Failed(status.code(), ran.said)),
+        (_, None) => Err(RunError::TimedOut(deadline)),
+    }
+}
+
+/// How a run ended.
+struct Ran {
+    /// What it printed, up to the kill if it was killed. `None` if something
+    /// it started still holds the pipe.
+    out: Option<Output>,
+    /// `None` when it was killed.
+    status: Option<ExitStatus>,
+    /// The last line of its stderr, when it failed.
+    said: String,
+}
+
+/// How long to wait, after a kill, for what was already printed.
+const LAST_WORDS_WAIT: Duration = Duration::from_millis(200);
+
+fn finish(mut command: Command, deadline: Duration, cap: usize) -> Result<Ran, RunError> {
     use std::os::unix::process::CommandExt;
 
     let until = Instant::now() + deadline;
@@ -215,9 +259,9 @@ pub(super) fn output(mut command: Command, deadline: Duration, cap: usize) -> Re
     // The output ends when the command and everything holding its pipe is gone,
     // or at the cap. Then the command itself must exit by the same deadline.
     let left = |until: Instant| until.saturating_duration_since(Instant::now());
-    let out = stdout.recv_timeout(left(until));
+    let mut out = stdout.recv_timeout(left(until)).ok();
     let status = match &out {
-        Ok(Output::Whole(_)) => loop {
+        Some(Output::Whole(_)) => loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
@@ -231,19 +275,16 @@ pub(super) fn output(mut command: Command, deadline: Duration, cap: usize) -> Re
         // can't have been reused.
         unsafe { libc::kill(-group, libc::SIGKILL) };
         let _ = child.wait();
+        out = out.or_else(|| stdout.recv_timeout(LAST_WORDS_WAIT).ok());
     }
-    match (out, status) {
-        (Ok(Output::Whole(bytes)), Some(status)) if status.success() => Ok(bytes),
-        (Ok(Output::Whole(_)), Some(status)) => {
-            let line = match stderr.recv_timeout(left(until)) {
-                Ok(Output::Whole(bytes)) => last_line(&bytes),
-                _ => String::new(),
-            };
-            Err(RunError::Failed(status.code(), line))
-        }
-        (Ok(Output::OverCap), _) => Err(RunError::TooMuchOutput(cap)),
-        _ => Err(RunError::TimedOut(deadline)),
-    }
+    let said = match status {
+        Some(status) if !status.success() => match stderr.recv_timeout(left(until)) {
+            Ok(Output::Whole(bytes)) => last_line(&bytes),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    };
+    Ok(Ran { out, status, said })
 }
 
 enum Output {

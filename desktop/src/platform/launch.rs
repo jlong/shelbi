@@ -101,6 +101,32 @@ fn staged_peers(_: &App) -> Option<Arc<PeersFn>> {
     None
 }
 
+/// What finds out more about a connection to a host that failed with a reason.
+/// The flag is that the user just asked to try again. Blocking.
+pub type Explain = dyn Fn(&str, &str, bool) -> Option<String> + Send + Sync;
+
+/// What a machine's failure is explained with, when a test sets its own.
+#[derive(Clone)]
+pub struct ExplainFailure(pub Arc<Explain>);
+
+impl Global for ExplainFailure {}
+
+/// The explainer set for the app, else the live one, which may run one plain
+/// `ssh` and one `tailscale ping` (a test's default runs nothing).
+pub fn explainer(cx: &App) -> Arc<Explain> {
+    if let Some(explain) = cx.try_global::<ExplainFailure>() {
+        return explain.0.clone();
+    }
+    #[cfg(test)]
+    return Arc::new(|_, _, _| None);
+    #[cfg(not(test))]
+    Arc::new(|host, reason, again| {
+        let failure = shelbi_ssh::failure::classify_failure(None, reason);
+        let name = shelbi_app::remote_window::bare_host(host);
+        shelbi_orchestrator::diagnosis::explain(host, name, &failure, again)
+    })
+}
+
 /// A finished bootstrap: its result, and its events (the daemon's relaunch
 /// and detach pushes still arrive on them).
 pub type Booted = (Ready, async_channel::Receiver<BootstrapEvent>);

@@ -1,7 +1,7 @@
 ---
 title: shelbi doctor
 order: 31.5
-summary: Runtime health checks for a project, mainly its issue tracker's API budget (GitHub or Linear), with a warning when a budget would run out within 30 minutes.
+summary: Runtime health checks for a project, mainly the machines it reaches over SSH and its issue tracker's API budget (GitHub or Linear), with a warning when a budget would run out within 30 minutes.
 ---
 
 ```text
@@ -24,6 +24,10 @@ It checks:
   `events.log rotation: ok`, or `DEFERRED` with each blocking project, its
   position, and when it last read. Rotation is forced at 32 MiB, and the project
   that lost history gets a `data-lost` line in `events.log`.
+- **Remotes.** For a project with SSH machines, a row for each: whether SSH gets
+  in, whether Shelbi's own connection starts there, and the version of `shelbi`
+  that answered. A row that fails says what to run. If you use Tailscale, the
+  row also says whether the machine is online and how it's reached.
 - **GitHub API budget.** For a project whose board lives on
   [GitHub Issues](/docs/concepts/github-issues), the observed request rate over
   the last hour for the GraphQL and REST budgets, the remaining budget, and the
@@ -46,8 +50,21 @@ reader to throttle. It also flags a parked connection circuit breaker
 (`network: UNREACHABLE`) and the daemon's last board-refresh failure when the
 board isn't refreshing.
 
-A project on the local `file_system` board has no API budget, so only the
-hub-wide checks run:
+The Remotes section tries each part by itself, so a machine where SSH works but
+Shelbi doesn't start isn't mistaken for a network problem:
+
+```text
+Remotes
+  ✓ mac2    online · direct, 8 ms · ssh ok · relay ok · shelbi 0.17.0
+  ✗ devbox  online · direct, 6 ms · ssh: Connection refused
+      → Nothing accepted SSH on devbox: sudo systemctl status ssh
+  ✗ studio  online · ssh ok · relay: shelbi: command not found
+      → SSH works. Shelbi's connection didn't start: shelbi machine setup studio
+```
+
+A machine that doesn't answer can take up to half a minute.
+
+A project on the local `file_system` board has no API budget to check:
 
 ```text
 macOS login session: ok

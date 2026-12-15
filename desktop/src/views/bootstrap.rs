@@ -24,7 +24,7 @@ use shelbi_app::launch::machines::{MachineError, MachineStatus};
 use shelbi_app::launch::remote::{RemoteError, RemoteSession, REOPEN_LABEL};
 use shelbi_app::launch::setup::{SetupFlow, SetupKind, SetupPress};
 use shelbi_app::launch::RemoteListing;
-use shelbi_state::tailnet::Unreachable;
+use shelbi_state::tailnet::{FailedPart, Unreachable};
 
 /// The CLI's install and upgrade commands and the app's own upgrade
 /// command: this OS's package manager's (Homebrew on macOS, yay on Linux).
@@ -641,6 +641,8 @@ pub struct MachineFacts<'a> {
     pub down_for: Option<std::time::Duration>,
     /// What Tailscale adds when it can't be reached but isn't offline.
     pub tailnet: Option<Unreachable>,
+    /// What was found out since about why it can't be reached.
+    pub diagnosis: Option<&'a str>,
     /// The wall clock.
     pub now: DateTime<Utc>,
     /// The listing it gave, when it doesn't open natively.
@@ -678,6 +680,11 @@ impl MachineScreen {
             self.body.push(line);
         }
         self
+    }
+
+    /// What was found out after the error was shown, in a paragraph of its own.
+    fn say_found(self, found: Option<&str>) -> Self {
+        self.say(found.unwrap_or_default().replace('\'', "’"))
     }
 
     fn act(mut self, action: MachineAction) -> Self {
@@ -732,19 +739,28 @@ impl MachineScreen {
                     let lost = format!("Shelbi lost its connection to {host} {when} and is still trying.");
                     let s = MachineScreen::new(K::Unreachable, &host, format!("Can’t reach {host}"));
                     match &facts.tailnet {
-                        Some(tailnet) => s.say(lost).say(tailnet_line(&host, tailnet)),
+                        Some(tailnet) => s.say(lost).say(tailnet_line(&host, tailnet, facts.diagnosis)),
+                        None if facts.diagnosis.is_some() => s.say(lost),
                         None => s.say(format!("{lost} Check that it’s on and answers over SSH.")),
                     }
+                    .say_found(facts.diagnosis)
                     .act(MachineAction::TryNow)
                 }
                 MachineError::Unreachable { retrying: false } => {
                     let s = MachineScreen::new(K::Unreachable, &host, format!("Can’t reach {host}"));
                     try_again(match &facts.tailnet {
-                        Some(tailnet) => s.say(tailnet_line(&host, tailnet)),
-                        None => s
-                            .say(cause.unwrap_or_else(|| format!("Shelbi couldn’t connect to {host}.")))
-                            .say("Check that it’s on and answers over SSH, then try again."),
+                        Some(tailnet) => s.say(tailnet_line(&host, tailnet, facts.diagnosis)),
+                        None => {
+                            let s = s.say(cause.unwrap_or_else(|| format!("Shelbi couldn’t connect to {host}.")));
+                            // Without Tailscale, all there is to find out is
+                            // that it does answer over SSH.
+                            match facts.diagnosis {
+                                Some(_) => s,
+                                None => s.say("Check that it’s on and answers over SSH, then try again."),
+                            }
+                        }
                     })
+                    .say_found(facts.diagnosis)
                 }
                 MachineError::Offline(offline) => {
                     let seen = match offline.last_seen {
@@ -852,8 +868,12 @@ impl MachineScreen {
 }
 
 /// What Tailscale adds about a machine that can't be reached but isn't
-/// offline: it was renamed, or it's online and something else is wrong.
-fn tailnet_line(host: &str, tailnet: &Unreachable) -> String {
+/// offline: it was renamed, or it's online and something else is wrong. Nothing
+/// when the failure was Shelbi's and `found` says more about that.
+fn tailnet_line(host: &str, tailnet: &Unreachable, found: Option<&str>) -> String {
+    if found.is_some() && tailnet.failure.part == FailedPart::Shelbi {
+        return String::new();
+    }
     let line = tailnet.sentence(host).unwrap_or_default().replace('\'', "’");
     let line = match line.strip_prefix(&format!("{host} is online, ")) {
         Some(rest) => format!("It’s online on your tailnet, {rest}"),
@@ -1593,6 +1613,48 @@ mod tests {
                 screen(false, None).body,
                 ["Couldn't connect to devbox: timed out", "Check that it’s on and answers over SSH, then try again."]
             );
+        }
+
+        /// Found out after the error showed, so it only ever adds a paragraph.
+        #[test]
+        fn what_was_found_out_follows_the_error() {
+            let cause = RemoteError::Unreachable { host: "devbox".into(), reason: "Connection refused".into() };
+            let body = |retrying, part: Option<FailedPart>, diagnosis| {
+                let status = MachineStatus::Error(MachineError::Unreachable { retrying });
+                let online = |part| Unreachable {
+                    failure: Failure { part, line: Some("Connection refused".into()) },
+                    online: true,
+                    renamed_to: None,
+                };
+                let facts = MachineFacts {
+                    host: "jlong@devbox",
+                    status: Some(&status),
+                    cause: Some(&cause),
+                    can_connect: true,
+                    tailnet: part.map(online),
+                    diagnosis,
+                    now: now(),
+                    ..MachineFacts::default()
+                };
+                MachineScreen::of(&facts).body
+            };
+            let pinged = "Tailscale reaches devbox directly (6 ms), but nothing accepted SSH there.";
+            for retrying in [false, true] {
+                let mut want = body(retrying, Some(FailedPart::Ssh), None);
+                want.push(pinged.into());
+                assert_eq!(body(retrying, Some(FailedPart::Ssh), Some(pinged)), want);
+            }
+            // Shelbi's own failure is said once.
+            let shelbis = "SSH to devbox works, but Shelbi's connection to it didn't start.";
+            let said = shelbis.replace('\'', "’");
+            assert_eq!(body(false, Some(FailedPart::Shelbi), Some(shelbis)), std::slice::from_ref(&said));
+            // Nor is anyone told to check SSH once it's known to work.
+            for retrying in [false, true] {
+                let now = body(retrying, None, Some(shelbis));
+                assert_eq!((now.len(), now.last()), (2, Some(&said)));
+                assert!(!now[0].contains("answers over SSH"), "{now:?}");
+                assert!(body(retrying, None, None).concat().contains("answers over SSH"));
+            }
         }
 
         #[test]

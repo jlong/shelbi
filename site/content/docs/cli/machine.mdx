@@ -90,6 +90,11 @@ Linux distribution, `xcode-select --install` on a Mac without the Command Line
 Tools, or where to clone the project. A machine with no agent CLI (`claude`,
 `codex`, and so on) gets a note but still counts as ready. A local machine has nothing to check over SSH, and `check` says so.
 
+When it can't connect, `check` prints the error at once, then takes up to 16
+seconds to find out more. It says so when plain SSH works and only Shelbi's
+connection failed. If you use Tailscale and SSH didn't connect, it says whether
+Tailscale itself reaches the machine.
+
 ### `status`
 
 ```text

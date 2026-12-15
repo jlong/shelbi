@@ -3273,6 +3273,7 @@ impl ShelbiWindow {
             down_for: registry.down_for(full),
             listing: registry.not_native_listing(full),
             tailnet: registry.unreachable(full),
+            diagnosis: registry.diagnosis(full),
             now: registry.wall(),
             setup: registry.setup(full),
             ..MachineFacts::default()

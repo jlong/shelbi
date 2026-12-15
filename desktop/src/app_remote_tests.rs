@@ -866,6 +866,8 @@ fn a_remote_windows_machine_form_checks_and_saves_on_the_far_hub(cx: &mut TestAp
             work_dir: "/srv/far".into(),
             record_as: None,
         },
+        failure: None,
+        again: false,
     };
     let outcome = (engine.readiness)(&request, Default::default());
     assert!(outcome.is_ready(), "the far hub's answer: {outcome:?}");

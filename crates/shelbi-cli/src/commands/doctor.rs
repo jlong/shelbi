@@ -18,7 +18,8 @@
 //!   `remaining`, falling back to the published board index's last-seen budget.
 //!
 //! It also reports hub-wide health that isn't about any one budget: the macOS
-//! login session, and whether `events.log` rotation is being held back.
+//! login session, and whether `events.log` rotation is being held back. And it
+//! checks the machines the project reaches over SSH (`doctor_remotes`).
 //!
 //! For each budget it projects a time-to-exhaustion (`remaining / rate`) and, when
 //! that is under [`EXHAUSTION_WARN`], prints a warning naming the top callers so an
@@ -44,8 +45,8 @@ const EXHAUSTION_WARN: Duration = Duration::from_secs(30 * 60);
 /// [`observed_rate`]), so this only bounds how much history is read.
 const OBSERVATION_WINDOW: Duration = Duration::from_secs(3_600);
 
-/// Entry point for `shelbi doctor [--project NAME]`. Read-only and side-effect
-/// free; always exits 0 (it is a report, not a gate) — the warning is the signal.
+/// Entry point for `shelbi doctor [--project NAME]`. It changes nothing on any
+/// machine; always exits 0 (it is a report, not a gate) — the warning is the signal.
 pub fn run(project: Option<String>) -> Result<()> {
     let project = require_project(project)?;
 
@@ -56,9 +57,10 @@ pub fn run(project: Option<String>) -> Result<()> {
     report_session_health();
     report_event_log_rotation();
 
-    let cfg = shelbi_state::load_project(&project)
-        .map_err(|e| anyhow!(e))?
-        .issue_tracker;
+    let loaded = shelbi_state::load_project(&project).map_err(|e| anyhow!(e))?;
+    super::doctor_remotes::report(&loaded);
+
+    let cfg = loaded.issue_tracker;
     if !cfg.backend.is_remote() {
         println!(
             "doctor: project `{project}` uses a local ({}) issue backend — no API budget to check",

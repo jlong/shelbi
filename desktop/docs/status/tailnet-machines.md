@@ -19,6 +19,7 @@ section here: what landed, its decisions, and what was verified.
 | `tn-cli-words` | The CLI says offline, idle counts leave it out, and the dispatch rule | Landed |
 | `tn-picker-desktop` | The desktop app's Tailnet button and menu, and the New tab's "On your tailnet" | Landed |
 | `tn-relays` | Leave an offline machine alone, try it every 5 minutes, and pick it up when it returns | Landed |
+| `tn-ping` | What a failed connection's error is followed by, and Remotes in `shelbi doctor` | Landed |
 
 ## tn-relay-reason
 
@@ -948,3 +949,95 @@ reconnects.
 - Desktop build, clippy and tests pass. Nothing under `desktop/src` changed.
 - **Not checked live:** no real machine was taken offline, and no real Tailscale
   SSH refusal was read at INFO. That is `tn-qa`'s.
+
+## tn-ping: whose failure it is, and how far Tailscale gets
+
+A failed connection still shows its error at once. A moment later, one line may
+follow it: that SSH works and only Shelbi's connection failed, or how far
+Tailscale itself gets to the machine.
+
+### What landed
+
+- **The ping** (`crates/shelbi-state/src/tailnet/ping.rs`). `tailnet::ping(host,
+  again)` runs `tailscale ping --c 3 --timeout 2s <IPv4>`, reads its lines, and
+  keeps the result in `tailnet.json`. A process claims the ping in the file before
+  it runs, so others wait for that result instead of running their own.
+- **When it runs.** Only for a machine that reads online, with a fresh file, the
+  setting on, and Tailscale up. Only after SSH was refused or got no answer. Once
+  in 5 minutes for each machine, however many processes ask, or again for Try
+  Again, Try Now and Test again. `tailnet::FailedPart` has `SignIn` now, so a
+  refused sign-in can't be taken for a machine that didn't answer.
+- **Whose failure it is** (`crates/shelbi-orchestrator/src/diagnosis.rs`). When the
+  shared connection or the relay failed without naming a connection error, one
+  plain `ssh <host> true` settles it, over a connection of its own
+  (`SshExec::fresh`), 10 seconds at most. If that works, the line is "SSH to devbox
+  works, but Shelbi's connection to it didn't start: …", and nothing is pinged.
+  This part needs no Tailscale.
+- **The machine screen** (desktop). `MachineRegistry::find_out_more` asks once when
+  a machine goes red, and again when the user tries again. The retries in between
+  ask nothing, so it never becomes a schedule.
+- **Test connection** (both clients). The report says what failed
+  (`Report::failure`). The form shows it, then runs a second, quiet request
+  (`ReadinessIntent::Explain`) whose answer is added to the report. For a remote
+  project the far hub runs both. A hub from before this sends no `failure`, so it's
+  never asked.
+- **`shelbi machine check`** prints the error, then the line.
+- **`shelbi workspace list`** never pings. It prints a result from the last 5
+  minutes below the table, once for each machine.
+- **`shelbi doctor`** has a Remotes section
+  (`crates/shelbi-cli/src/commands/doctor_remotes.rs`): a row for each SSH machine,
+  with what to run when something is wrong.
+
+### Decisions
+
+- **`pings` is its own map in `tailnet.json`, by peer ID.** The plan has
+  `hosts.<host>.ping`. A machine being typed into Add machine has no `hosts` entry,
+  and two names for one machine should share the limit.
+- **Doctor also pings a machine where everything works.** The plan says a ping runs
+  only after SSH didn't connect, but its own example shows "direct, 8 ms" on a
+  healthy row. Doctor follows the example, within the same limit. It still never
+  pings when SSH works and the relay doesn't, or after a refused sign-in.
+- **A no-reply ping is read from what it printed before it was killed.** Three tries
+  of 2 seconds end just as the 6 seconds run out. Two "timed out" lines are enough.
+- **Text that isn't recognized adds nothing, and counts toward the limit.**
+- **"No route to host" and "Host is down" read as no answer.** A reset or closed
+  connection, and a name that doesn't resolve, get no ping.
+- **The line in `workspace list` is below the table.** It's too long for a cell that
+  repeats for each workspace.
+- **A check that ran out of time counts as Shelbi's until a plain `ssh` says
+  otherwise**, because a hung shared connection looks the same.
+- **The machine screen drops "Check that it's on and answers over SSH"** once it's
+  known that SSH works. Test connection and the CLI keep the error as it was shown,
+  and the line after it corrects it.
+- **`shelbi machine check` and `doctor` aren't Try Again.** They reuse a result from
+  the last 5 minutes.
+
+### Verified
+
+- Failure catalog rows 22 and 23 under the plan's test names, and row 34's "never
+  pings" in `diagnosis`. No ping runs with the setting off, with the machine offline or
+  unknown, after a refused sign-in, or when SSH works and the relay doesn't. Two
+  processes that ask at once share one run, and no line says the network is fine.
+- `crates/shelbi-cli/tests/doctor_remotes.rs` runs the real binary with a stub
+  `ssh` and `tailscale`: doctor with Tailscale, without it and with it off, and that
+  `machine check` prints its error while the ping still runs.
+- The desktop registry asks once for an outage, not for its retries, and again for
+  Try Again and Try Now. Both clients' forms show the error before the line.
+- The real TUI in a sandbox with the same stubs: Test connection shows the error,
+  then the line.
+- Root clippy, and the tests of `shelbi-state`, `shelbi-ssh`, `shelbi-app`,
+  `shelbi-tui` and the new and Tailscale ones of `shelbi`, after the rebase onto
+  `tn-relays`. All of `shelbi` and `shelbi-orchestrator`, where
+  `a_signalled_session_records_the_signal_and_its_sender` failed as it always does on
+  this Mac.
+- `a_hung_cli_is_killed` failed once while three builds ran: its script gets 500 ms
+  to start. It passed 5 times alone and in the full run after that.
+- `focus_chords_are_not_forwarded_but_backspace_is` (`shelbi-tui`) failed once in the
+  last run, refused by its own test session. It passed 5 times alone and in the full
+  run after that. Nothing here touches that code.
+- The desktop build, clippy and full suite (1,912), before the rebase onto
+  `tn-relays`. After it, the build, clippy and the machine tests.
+- The machine screens for an unreachable machine are identical to `tn-switcher`'s
+  when there is nothing to add.
+- **Not checked live:** a real `tailscale ping`. That is `tn-qa`'s.
+- Captures: `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-ping/`.

@@ -804,7 +804,30 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut cmd = build_command(host, argv);
+    tracing::debug!(host = ?host, ?deadline, "ssh::run_with_deadline");
+    finish_by_deadline(build_command(host, argv), deadline, cancel)
+}
+
+/// Run `argv` on `hostname` over a connection of its own, as a plain `ssh`
+/// typed in a terminal makes it: not the shared connection, whoever set that
+/// up, and no reverse forward. What says whether SSH works when the shared
+/// connection is what may have failed.
+pub fn run_fresh_with_deadline<I, S>(
+    hostname: &str,
+    argv: I,
+    deadline: Duration,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    finish_by_deadline(build_fresh_command(hostname, argv), deadline, cancel)
+}
+
+/// Run `cmd` to its end, or kill it and everything it started at the deadline,
+/// or once `cancel` trips.
+fn finish_by_deadline(mut cmd: Command, deadline: Duration, cancel: Option<&AtomicBool>) -> std::io::Result<Output> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -820,7 +843,7 @@ where
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
     }
-    tracing::debug!(?cmd, host = ?host, ?deadline, "ssh::run_with_deadline");
+    tracing::debug!(?cmd, ?deadline, "ssh::finish_by_deadline");
     let mut child = cmd.spawn()?;
     // Capture the pid now, while the child is unreaped, so the normal-exit
     // branch below can signal its process group without first re-reading an
@@ -2065,6 +2088,20 @@ where
     cmd
 }
 
+/// [`build_no_forward_command`] that also ignores a shared connection the user
+/// keeps themselves (`ControlPath` in their `ssh` config).
+fn build_fresh_command<I, S>(hostname: &str, argv: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut cmd = Command::new("ssh");
+    // `ssh` takes the first value it's given for an option.
+    cmd.args(["-o", "ControlPath=none"]);
+    cmd.args(build_no_forward_command(hostname, argv).get_args());
+    cmd
+}
+
 fn run_without_reverse_forward<I, S>(hostname: &str, argv: I) -> std::io::Result<Output>
 where
     I: IntoIterator<Item = S>,
@@ -3131,6 +3168,16 @@ mod tests {
             "no-forward fallback must carry keepalive: {args:?}"
         );
         assert!(args.iter().any(|a| a == "TCPKeepAlive=yes"), "{args:?}");
+    }
+
+    /// Whatever the user's `ssh` config or Shelbi shares, it connects itself.
+    #[test]
+    fn a_fresh_connection_shares_nothing() {
+        let cmd = build_fresh_command("devbox", ["true"]);
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[..2], ["-o", "ControlPath=none"], "before anything else sets it: {args:?}");
+        assert!(args.iter().any(|a| a == "ControlMaster=no") && !args.iter().any(|a| a == "-R"), "{args:?}");
+        assert_eq!(args[args.len() - 3..], ["devbox", "--", "true"]);
     }
 
     /// Build an [`Output`] from a local `sh -c` so the mux-failure classifier

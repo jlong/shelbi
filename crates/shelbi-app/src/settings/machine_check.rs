@@ -52,6 +52,7 @@ use std::time::Instant;
 use shelbi_core::pool::{usable_ssh_host, MachineChange, PoolError};
 use shelbi_core::{Machine, MachineKind};
 use shelbi_state::keymap::KeyChord;
+use shelbi_state::tailnet::Failure;
 
 use super::machine_form::{self as draft, CheckButtons, Controls};
 use crate::launch::setup::{self, SetupKind};
@@ -256,6 +257,11 @@ pub struct Report {
     pub restart: Option<PendingRestart>,
     /// The compatible binary, when everything checked out.
     pub verified: Option<VerifiedCli>,
+    /// The connection that failed, when there may be more to say about it: the
+    /// form then asks ([`ReadinessIntent::Explain`]). A hub from before that
+    /// sends none, so it's never asked.
+    #[serde(default)]
+    pub failure: Option<Failure>,
 }
 
 impl Report {
@@ -278,6 +284,7 @@ impl Report {
             updates_from: None,
             restart: None,
             verified: None,
+            failure: None,
         }
     }
 
@@ -295,6 +302,7 @@ impl Report {
             updates_from: None,
             restart: None,
             verified: None,
+            failure: None,
         }
     }
 
@@ -331,6 +339,8 @@ pub enum CheckOutcome {
     /// The setup failed: why, and what to do by hand. `retry` when
     /// installing again could help (not for a connection that failed).
     InstallFailed { message: String, retry: bool },
+    /// What there is to add about a connection that failed, if anything.
+    Explained(Option<String>),
 }
 
 impl CheckOutcome {
@@ -338,7 +348,7 @@ impl CheckOutcome {
     pub fn report(&self) -> Option<&Report> {
         match self {
             CheckOutcome::Checked(r) | CheckOutcome::Installed { report: r, .. } => Some(r),
-            CheckOutcome::InstallFailed { .. } => None,
+            CheckOutcome::InstallFailed { .. } | CheckOutcome::Explained(_) => None,
         }
     }
 
@@ -383,6 +393,9 @@ pub enum ReadinessIntent {
     TestAgain,
     /// Install or update Shelbi there if it needs it, then check again.
     InstallCli,
+    /// Not a button: what more there is to say about the failed connection just
+    /// shown, whose error doesn't wait for it.
+    Explain,
 }
 
 /// The machine a readiness request is about: the draft as it stands, which
@@ -417,6 +430,13 @@ pub struct ReadinessRequest {
     /// install that updates does that anyway.)
     #[serde(default)]
     pub restart: bool,
+    /// With [`ReadinessIntent::Explain`]: what failed.
+    #[serde(default)]
+    pub failure: Option<Failure>,
+    /// With [`ReadinessIntent::Explain`]: the user had asked to try again, so
+    /// what was found out a moment ago won't do.
+    #[serde(default)]
+    pub again: bool,
     pub target: ReadinessTarget,
 }
 
@@ -542,10 +562,15 @@ impl CheckStop {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `request` starts: its stop flag (already tripped on a closed form).
+    /// `request` starts: its stop flag (already tripped on a closed form). An
+    /// [`ReadinessIntent::Explain`] isn't the form's running check: nothing
+    /// stops it, and the form drops an answer it has moved on from.
     pub fn start(&self, request: &ReadinessRequest) -> Arc<AtomicBool> {
         let mut s = self.lock();
         let flag = Arc::new(AtomicBool::new(s.closed));
+        if request.intent == ReadinessIntent::Explain {
+            return flag;
+        }
         s.running = Some(Running {
             run: request.run,
             install: request.intent == ReadinessIntent::InstallCli,
@@ -636,6 +661,9 @@ pub enum Landed {
     /// Set Up's check found Shelbi missing or old: run the install it was
     /// pressed for.
     Next(ReadinessRequest),
+    /// The region shows it: a connection that failed. Run this too, with nothing
+    /// on screen to say so; what it finds is added there.
+    Explain(ReadinessRequest),
 }
 
 /// The setup button now.
@@ -710,6 +738,8 @@ pub struct ReadinessForm {
     /// went.
     look: Option<u64>,
     looked: Option<Instant>,
+    /// The run finding out more about the failed connection on show.
+    explaining: Option<u64>,
 }
 
 impl Deref for ReadinessForm {
@@ -745,6 +775,7 @@ impl ReadinessForm {
             before: None,
             look: None,
             looked: None,
+            explaining: None,
         }
     }
 
@@ -1082,6 +1113,10 @@ impl ReadinessForm {
                         let title = if updating { "Shelbi didn’t update" } else { "Shelbi didn’t install" };
                         panel(Tone::Error, title, message.clone())
                     }
+                    // Never the region's own answer (`finish_explaining`).
+                    CheckOutcome::Explained(more) => {
+                        panel(Tone::Idle, NOT_CHECKED_TITLE, more.clone().unwrap_or_default())
+                    }
                     CheckOutcome::Checked(r) => report_panel(r, None),
                     CheckOutcome::Installed { note, report, .. } => report_panel(report, Some(note)),
                 };
@@ -1173,6 +1208,7 @@ impl ReadinessForm {
         self.runs += 1;
         self.press = press;
         self.look = None;
+        self.explaining = None;
         self.check = Check::Checking { run: self.runs, key, intent };
         Some(self.request(self.runs, intent, press == Press::Restart))
     }
@@ -1202,6 +1238,8 @@ impl ReadinessForm {
             run,
             intent,
             restart,
+            failure: None,
+            again: false,
             target: ReadinessTarget {
                 project: self.project().to_string(),
                 machine: self.configured().map(|m| m.name.clone()),
@@ -1221,6 +1259,10 @@ impl ReadinessForm {
             self.look = None;
             return self.finish_look(outcome);
         }
+        if self.explaining == Some(run) {
+            self.explaining = None;
+            return self.finish_explaining(outcome);
+        }
         let Check::Checking { run: r, key, intent } = &self.check else {
             return Landed::Dropped;
         };
@@ -1232,6 +1274,7 @@ impl ReadinessForm {
             return Landed::Dropped;
         }
         let checked = *intent != ReadinessIntent::InstallCli;
+        let again = *intent == ReadinessIntent::TestAgain;
         self.check = Check::Done {
             key: key.clone(),
             outcome: Box::new(outcome),
@@ -1241,7 +1284,40 @@ impl ReadinessForm {
                 return Landed::Next(install);
             }
         }
-        Landed::Shown
+        match self.explain(again) {
+            Some(request) => Landed::Explain(request),
+            None => Landed::Shown,
+        }
+    }
+
+    /// Ask what more there is to say about the failed connection on show.
+    fn explain(&mut self, again: bool) -> Option<ReadinessRequest> {
+        let Check::Done { outcome, .. } = &self.check else {
+            return None;
+        };
+        let failure = outcome.report()?.failure.clone()?;
+        self.runs += 1;
+        self.explaining = Some(self.runs);
+        Some(ReadinessRequest {
+            failure: Some(failure),
+            again,
+            ..self.request(self.runs, ReadinessIntent::Explain, false)
+        })
+    }
+
+    /// What there was to add, after the error it's about.
+    fn finish_explaining(&mut self, outcome: CheckOutcome) -> Landed {
+        let current = self.check_key();
+        match (&mut self.check, outcome) {
+            (Check::Done { key, outcome }, CheckOutcome::Explained(Some(more))) if *key == current => {
+                let (CheckOutcome::Checked(report) | CheckOutcome::Installed { report, .. }) = &mut **outcome else {
+                    return Landed::Dropped;
+                };
+                report.messages.push(more);
+                Landed::Shown
+            }
+            _ => Landed::Dropped,
+        }
     }
 
     /// A quiet look answered: only what the machine waits for is taken from it.
@@ -1252,7 +1328,7 @@ impl ReadinessForm {
         };
         let shown = match &mut **outcome {
             CheckOutcome::Checked(r) | CheckOutcome::Installed { report: r, .. } => r,
-            CheckOutcome::InstallFailed { .. } => return Landed::Dropped,
+            CheckOutcome::InstallFailed { .. } | CheckOutcome::Explained(_) => return Landed::Dropped,
         };
         match look.report() {
             Some(found) if found.reach == Reach::Reached && *key == current => {
@@ -1382,6 +1458,7 @@ pub mod samples {
                 version: "0.9.0".into(),
                 source: shelbi_state::machine_state::SOURCE_SHELBI_BIN.into(),
             }),
+            failure: None,
         }
     }
 
@@ -1953,6 +2030,75 @@ mod tests {
         assert_eq!((f.panel().title.as_str(), label(&f)), ("Setup stopped", Some(("Try Again", true))));
         assert!(f.panel().detail.contains("safe to try again"));
         assert_eq!(f.finish_check(install.run, installs("", samples::ready())), Landed::Dropped);
+    }
+
+    fn refused() -> Report {
+        let failure = Failure { part: shelbi_state::tailnet::FailedPart::Ssh, line: Some("Connection refused".into()) };
+        Report { failure: Some(failure), ..samples::unreachable() }
+    }
+
+    #[test]
+    fn a_failed_connection_shows_at_once_and_what_was_found_is_added() {
+        const MORE: &str = "Tailscale reaches devbox directly (6 ms), but nothing accepted SSH there.";
+        let found = || CheckOutcome::Explained(Some(MORE.into()));
+        let mut f = draft();
+        let request = f.begin_check(ReadinessIntent::Test).unwrap();
+        let Landed::Explain(explain) = f.finish_check(request.run, checked(refused())) else { panic!() };
+        // The error waits for nothing, and nothing says that more may come.
+        let shown = f.panel();
+        assert_eq!((shown.tone, shown.title.as_str()), (Tone::Error, "Couldn’t connect"));
+        assert_eq!((f.running(), f.test_label()), (None, "Test again"));
+        assert_eq!((explain.intent, explain.failure.is_some(), explain.again), (ReadinessIntent::Explain, true, false));
+        assert_eq!(f.finish_check(explain.run, found()), Landed::Shown);
+        assert_eq!(f.panel().detail, format!("{} {MORE}", shown.detail));
+        assert!(f.details().unwrap().contains(MORE), "and it's copied");
+        assert_eq!(f.finish_check(explain.run, found()), Landed::Dropped, "once");
+
+        // Test again asks again. Nothing found adds nothing.
+        let request = f.begin_check(f.test_intent()).unwrap();
+        let Landed::Explain(explain) = f.finish_check(request.run, checked(refused())) else { panic!() };
+        assert!(explain.again);
+        assert_eq!(f.finish_check(explain.run, CheckOutcome::Explained(None)), Landed::Dropped);
+        assert_eq!(f.panel(), shown);
+    }
+
+    #[test]
+    fn an_explanation_the_form_moved_on_from_is_dropped() {
+        let found = || CheckOutcome::Explained(Some("more".into()));
+        let failed = |f: &mut ReadinessForm| {
+            let request = f.begin_check(f.test_intent()).unwrap();
+            let Landed::Explain(explain) = f.finish_check(request.run, checked(refused())) else { panic!() };
+            explain
+        };
+        // Another check runs, and answered meanwhile.
+        let mut f = draft();
+        let old = failed(&mut f);
+        let stop = CheckStop::default();
+        stop.start(&old);
+        let next = f.begin_check(ReadinessIntent::TestAgain).unwrap();
+        let flag = stop.start(&next);
+        assert_eq!(f.finish_check(old.run, found()), Landed::Dropped);
+        stop.finish(old.run);
+        stop.cancel();
+        assert!(flag.load(Ordering::Acquire), "the check is still the one that Stop stops");
+        assert_eq!(f.finish_check(next.run, checked(samples::ready())), Landed::Shown);
+        assert_eq!(f.finish_check(old.run, found()), Landed::Dropped);
+        // Another machine was typed.
+        let mut f = draft();
+        let old = failed(&mut f);
+        f.set(Field::Host, "other.lan");
+        assert_eq!(f.finish_check(old.run, found()), Landed::Dropped);
+        assert_eq!(f.panel().title, NOT_CHECKED_TITLE);
+    }
+
+    /// A far hub from before this sends a report without `failure`.
+    #[test]
+    fn an_older_hub_is_never_asked() {
+        let mut old = serde_json::to_value(refused()).unwrap();
+        old.as_object_mut().unwrap().remove("failure");
+        let mut f = draft();
+        let request = f.begin_check(ReadinessIntent::Test).unwrap();
+        assert_eq!(f.finish_check(request.run, checked(serde_json::from_value(old).unwrap())), Landed::Shown);
     }
 
     /// John's rule (q-001): the old daemon runs on while there's work there,

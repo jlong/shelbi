@@ -11,6 +11,7 @@
 use anyhow::{anyhow, Result};
 use clap::Subcommand;
 use shelbi_core::{Machine, MachineKind};
+use shelbi_orchestrator::diagnosis;
 use shelbi_orchestrator::machine as m;
 use shelbi_orchestrator::machine_readiness as r;
 use shelbi_state::tailnet::{self, MachineState};
@@ -193,7 +194,16 @@ fn check(machine: &Machine) -> Result<()> {
     };
     let readiness = r::check_host(&target, Default::default());
     if let Some(message) = readiness.connection_message(&host, None) {
-        return Err(anyhow!("{}: {message}", machine.name));
+        let Some(failure) = readiness.unexplained() else {
+            return Err(anyhow!("{}: {message}", machine.name));
+        };
+        // As `main` would print it, but before the seconds that finding out
+        // more can take.
+        eprintln!("Error: {}: {message}", machine.name);
+        if let Some(more) = diagnosis::explain_failure(&host, &machine.name, &failure, false) {
+            eprintln!("\n{more}");
+        }
+        std::process::exit(1);
     }
     let report = readiness.report().expect("reached");
     let issues = report.issues();

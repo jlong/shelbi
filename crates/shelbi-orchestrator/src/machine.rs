@@ -367,6 +367,8 @@ pub struct SshExec {
     /// Trips to kill an in-flight script (and refuse new ones), for a caller
     /// whose result no one will read any more (a closed form).
     cancel: Option<Arc<AtomicBool>>,
+    /// Over a connection of its own ([`SshExec::fresh`]).
+    fresh: bool,
 }
 
 impl SshExec {
@@ -377,6 +379,7 @@ impl SshExec {
             label: label.into(),
             deadline: ssh_deadline(),
             cancel: None,
+            fresh: false,
         }
     }
 
@@ -390,7 +393,16 @@ impl SshExec {
             label: label.into(),
             deadline,
             cancel: None,
+            fresh: false,
         }
+    }
+
+    /// An exec for `host` whose scripts run as a plain `ssh` typed in a terminal
+    /// would: over a connection of their own, never Shelbi's shared one. What
+    /// says whether SSH itself works there.
+    pub fn fresh(host: &str, deadline: Duration) -> Self {
+        let ssh = Host::Ssh { host: host.to_string() };
+        SshExec { fresh: true, ..Self::with_deadline(ssh, host, deadline) }
     }
 
     /// Kill the in-flight script when `cancel` trips (the call returns
@@ -420,12 +432,14 @@ impl RemoteExec for SshExec {
         // wedge (see `shelbi_ssh::run_with_deadline`): on timeout it returns
         // `TimedOut`, which we surface as Unreachable rather than "no binary".
         self.cancelled()?;
-        let out = shelbi_ssh::run_with_deadline_cancellable(
-            &self.host,
-            ["sh", "-c", script],
-            self.deadline,
-            self.cancel.as_deref(),
-        )?;
+        let argv = ["sh", "-c", script];
+        let cancel = self.cancel.as_deref();
+        let out = match &self.host {
+            Host::Ssh { host } if self.fresh => {
+                shelbi_ssh::run_fresh_with_deadline(host, argv, self.deadline, cancel)?
+            }
+            host => shelbi_ssh::run_with_deadline_cancellable(host, argv, self.deadline, cancel)?,
+        };
         Ok(ExecOutput {
             code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -814,7 +828,7 @@ pub fn classify_probe_failure(out: &ExecOutput) -> Option<MachineProbe> {
 }
 
 /// Stands in for a failed command's own words when it said nothing.
-const NO_DIAGNOSTIC: &str = "(no diagnostic)";
+pub(crate) const NO_DIAGNOSTIC: &str = "(no diagnostic)";
 
 pub(crate) fn first_nonempty_line(s: &str) -> String {
     s.lines()
@@ -880,7 +894,7 @@ fn probe_tailnet_host(exec: &dyn RemoteExec, host: &str) -> Reachability {
             }),
             // It was renamed: the new name is the whole answer.
             MachineState::Unreachable(u)
-                if u.renamed_to.is_some() && u.failure.part == tailnet::FailedPart::Ssh =>
+                if u.renamed_to.is_some() && u.failure.part != tailnet::FailedPart::Shelbi =>
             {
                 u.sentence(host).map(Reachability::unreachable)
             }
@@ -890,7 +904,7 @@ fn probe_tailnet_host(exec: &dyn RemoteExec, host: &str) -> Reachability {
     if let Some(offline) = known(None) {
         return offline;
     }
-    match attempt(exec) {
+    match try_ssh(exec) {
         Ok(()) => {
             tailnet::note_answer(host);
             Reachability::Reachable
@@ -902,10 +916,11 @@ fn probe_tailnet_host(exec: &dyn RemoteExec, host: &str) -> Reachability {
 
 /// An SSH failure as `shelbi_state::tailnet`, which can't see `shelbi_ssh`,
 /// takes it.
-fn tailnet_failure(failure: &ConnectionFailure) -> tailnet::Failure {
+pub fn tailnet_failure(failure: &ConnectionFailure) -> tailnet::Failure {
     tailnet::Failure {
         part: match failure.part {
-            FailedPart::Ssh | FailedPart::SignIn => tailnet::FailedPart::Ssh,
+            FailedPart::Ssh => tailnet::FailedPart::Ssh,
+            FailedPart::SignIn => tailnet::FailedPart::SignIn,
             FailedPart::Shelbi => tailnet::FailedPart::Shelbi,
         },
         line: failure.line.clone(),
@@ -925,7 +940,7 @@ fn tailnet_failure(failure: &ConnectionFailure) -> tailnet::Failure {
 /// [`Reachability::Reachable`]. Pure over the seam, so it is testable with a
 /// fake and needs no real host.
 pub fn probe_reachability(exec: &dyn RemoteExec) -> Reachability {
-    attempt(exec).map_or_else(unreachable_because, |()| Reachability::Reachable)
+    try_ssh(exec).map_or_else(unreachable_because, |()| Reachability::Reachable)
 }
 
 fn unreachable_because(failure: ConnectionFailure) -> Reachability {
@@ -933,7 +948,7 @@ fn unreachable_because(failure: ConnectionFailure) -> Reachability {
 }
 
 /// Run `true` over there, and say what failed when it doesn't exit 0.
-fn attempt(exec: &dyn RemoteExec) -> Result<(), ConnectionFailure> {
+pub fn try_ssh(exec: &dyn RemoteExec) -> Result<(), ConnectionFailure> {
     match exec.run_script("true") {
         // The transport itself failed or timed out (an unreachable host, or a
         // Tailscale-SSH wedge the deadline killed): unreachable, IO error as the

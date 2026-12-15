@@ -34,6 +34,9 @@
 //!   every Shelbi process shares, and tells each machine whether it's offline.
 //!   One that came back is tried at once. With no daemon to do it, the app also
 //!   asks Tailscale. Without Tailscale all of it finds nothing.
+//! - **what more there is to say about its failure** (`tn-ping`,
+//!   [`MachineRegistry::find_out_more`]): asked once when it goes red, and again
+//!   for Try Again or Try Now, never by the retries in between.
 //! - **its setup** (`tn-setup-ui`): Install Shelbi or Update Shelbi pressed on
 //!   its machine screen ([`MachineRegistry::begin_setup`]), kept here so every
 //!   window on the host shows the one checklist. Once it's done the host is
@@ -58,7 +61,8 @@ use shelbi_app::launch::setup::{HostSetup, Phase, SetupFlow, SetupKind, SetupPre
 use shelbi_app::launch::RemoteListing;
 use shelbi_app::session::remote::RemoteSessionConnector;
 use shelbi_app::source::remote::RelayLink;
-use shelbi_ssh::failure::{classify_failure, FailedPart};
+use shelbi_orchestrator::machine::tailnet_failure;
+use shelbi_ssh::failure::classify_failure;
 use shelbi_state::tailnet::{self, machine_state, MachineState, Offline, TailnetFile, TailnetReader, Unreachable};
 
 use crate::app::RemoteWindow;
@@ -146,6 +150,18 @@ struct Machine {
     acting: u32,
     /// The setup its machine screen shows, and the task that follows it.
     setup: Option<(HostSetup, Task<()>)>,
+    /// What was asked about its failure, until it's up again.
+    diagnosis: Option<Diagnosis>,
+    /// The user asked to try again, and that hasn't landed yet.
+    asked_again: bool,
+}
+
+/// What more there is to say about a machine that can't be reached.
+struct Diagnosis {
+    /// The failure's own words, which it's about.
+    reason: String,
+    /// `None` while it's being found out, and when there's nothing to add.
+    line: Option<String>,
 }
 
 impl Machine {
@@ -164,6 +180,8 @@ impl Machine {
             not_native: None,
             acting: 0,
             setup: None,
+            diagnosis: None,
+            asked_again: false,
         }
     }
 
@@ -387,17 +405,75 @@ impl MachineRegistry {
         let Some(RemoteError::Unreachable { reason, .. }) = self.cause(host) else {
             return None;
         };
-        let failed = classify_failure(None, reason);
-        let failure = tailnet::Failure {
-            part: match failed.part {
-                FailedPart::Ssh | FailedPart::SignIn => tailnet::FailedPart::Ssh,
-                FailedPart::Shelbi => tailnet::FailedPart::Shelbi,
-            },
-            line: failed.line,
-        };
+        let failure = tailnet_failure(&classify_failure(None, reason));
         match machine_state(self.tailnet.file.as_deref(), host, Some(failure), self.wall()) {
             MachineState::Unreachable(u) if u.sentence(host).is_some() => Some(u),
             _ => None,
+        }
+    }
+
+    /// What was found out about the failure `host` shows, as a sentence or two.
+    pub fn diagnosis(&self, host: &str) -> Option<&str> {
+        let reason = self.unreached(host)?;
+        let diagnosis = self.machines.get(host)?.diagnosis.as_ref()?;
+        diagnosis.line.as_deref().filter(|_| diagnosis.reason == reason)
+    }
+
+    /// Why `host` can't be reached, while that is what its error says.
+    fn unreached(&self, host: &str) -> Option<&str> {
+        match (self.machines.get(host)?.life.status(), self.cause(host)?) {
+            (MachineStatus::Error(MachineError::Unreachable { .. }), RemoteError::Unreachable { reason, .. }) => {
+                Some(reason)
+            }
+            _ => None,
+        }
+    }
+
+    /// `host`'s connect or probe landed: when it can't be reached, find out what
+    /// more there is to say about that, off the UI thread. The error is on
+    /// screen already. A machine that stays down is asked about once, however
+    /// often it's retried, unless the user tries it again.
+    fn find_out_more(&mut self, host: &str, cx: &mut Context<Self>) {
+        let reason = self.unreached(host).map(str::to_string);
+        let Some(machine) = self.machines.get_mut(host) else {
+            return;
+        };
+        if *machine.life.status() == MachineStatus::Connected {
+            machine.diagnosis = None;
+            machine.asked_again = false;
+        }
+        let Some(reason) = reason else {
+            return;
+        };
+        let again = std::mem::take(&mut machine.asked_again);
+        if machine.diagnosis.is_some() && !again {
+            return;
+        }
+        machine.diagnosis = Some(Diagnosis { reason: reason.clone(), line: None });
+        let explain = crate::platform::launch::explainer(cx);
+        let host = host.to_string();
+        let asked = cx.background_executor().spawn({
+            let (host, reason) = (host.clone(), reason.clone());
+            async move { explain(&host, &reason, again) }
+        });
+        cx.spawn(async move |this, cx| {
+            let line = asked.await;
+            this.update(cx, |this, cx| {
+                let diagnosis = this.machines.get_mut(&host).and_then(|m| m.diagnosis.as_mut());
+                if let Some(diagnosis) = diagnosis.filter(|d| d.reason == reason) {
+                    diagnosis.line = line;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The user wants `host` tried again: what was found out may have changed.
+    fn note_asked_again(&mut self, host: &str) {
+        if let Some(machine) = self.machines.get_mut(host) {
+            machine.asked_again = matches!(machine.life.status(), MachineStatus::Error(_));
         }
     }
 
@@ -533,6 +609,7 @@ impl MachineRegistry {
     /// again. Nothing happens while a connect or probe is already in the
     /// air (it answers sooner), or for one connected now.
     pub fn retry(&mut self, host: &str, cx: &mut Context<Self>) {
+        self.note_asked_again(host);
         match self.machines.get(host) {
             Some(machine) if machine.flight.is_some() => {}
             Some(machine) if machine.remote.is_some() => {
@@ -546,6 +623,7 @@ impl MachineRegistry {
 
     fn connect_to(&mut self, host: String, target: Target, done: Waiter, cx: &mut Context<Self>) {
         let now = self.clock.now();
+        self.note_asked_again(&host);
         let machine = self.machines.entry(host).or_insert_with(|| Machine::new(now));
         machine.waiters.push(done);
         match machine.flight {
@@ -668,7 +746,9 @@ impl MachineRegistry {
         if held {
             cx.emit(MachineEvent::Listed(host.clone()));
         }
-        if machine.remote.is_some() {
+        let is_held = machine.remote.is_some();
+        self.find_out_more(&host, cx);
+        if is_held {
             self.ensure_watch(&host, cx);
         } else {
             // A first connect that failed: let go if no window is on it now.
@@ -759,7 +839,9 @@ impl MachineRegistry {
         if machine.life.tick(now) {
             tracing::info!(host, "a dropped link stayed down past the grace");
             cx.notify();
+            self.find_out_more(host, cx);
         }
+        let machine = self.machines.get_mut(host)?;
         if machine.flight.is_none() && machine.note_lost(host, now) {
             cx.notify();
         }
@@ -856,9 +938,12 @@ impl MachineRegistry {
         if answered {
             note_answer(host, self.clock.wall().into(), cx);
         }
-        if let Some(target) = machine.connect_next.take() {
+        let next = machine.connect_next.take();
+        let recheck = next.is_none() && std::mem::take(&mut machine.recheck);
+        self.find_out_more(host, cx);
+        if let Some(target) = next {
             self.start_connect(target, cx);
-        } else if std::mem::take(&mut machine.recheck) {
+        } else if recheck {
             self.start_probe(host, cx);
         }
         if relist {
@@ -1320,6 +1405,7 @@ impl MachineRegistry {
         machine.next_probe = None;
         machine.watch = None;
         machine.not_native = None;
+        machine.diagnosis = None;
         if let Some((setup, _)) = machine.setup.take() {
             setup.cancel();
         }
