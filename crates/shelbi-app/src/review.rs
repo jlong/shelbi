@@ -399,13 +399,17 @@ pub enum ActiveView {
     Chat,
     Diff,
     Editor,
+    /// The user shell in the slot's worktree (the desktop's; the TUI's panel
+    /// has no shell row, so it never shows it).
+    Shell,
 }
 
 impl ActiveView {
-    /// The daemon-spawned content role it shows (`None` for the agent chat).
+    /// The daemon-spawned content role it shows (`None` for the agent chat and
+    /// the user shell, which are the slot's own sessions).
     pub fn role(self) -> Option<ReviewRole> {
         match self {
-            ActiveView::Chat => None,
+            ActiveView::Chat | ActiveView::Shell => None,
             ActiveView::Diff => Some(ReviewRole::Diff),
             ActiveView::Editor => Some(ReviewRole::Editor),
         }
@@ -427,8 +431,8 @@ pub enum PanelRow {
     /// The task's pull request: open it in the browser. Only with a link.
     Pr,
     Switch(ReviewSwitch),
-    /// The user shell beside the content, on or off (the desktop's; the TUI
-    /// asks for no shell row).
+    /// The user shell, a content view like the switch entries above it (the
+    /// desktop's; the TUI asks for no shell row).
     Shell,
     Approve,
     Reject,
@@ -461,8 +465,8 @@ pub enum PanelEffect {
     /// Tear the review down (the TUI's `q`): the daemon ends the editor,
     /// diff and server sessions and frees the slot's port.
     Close,
-    /// Open or close the user shell beside the content (the desktop's).
-    ToggleShell,
+    /// Show the user shell (the desktop's).
+    ShowShell,
 }
 
 /// The panel's rows: Back, `More` (only with a body), the info rows (the
@@ -533,7 +537,7 @@ pub fn activate_row(row: PanelRow, has_body: bool, merging: bool, apps: AppTools
             (PanelEffect::ShowEditor, Some(ActiveView::Editor))
         }
         PanelRow::Switch(ReviewSwitch::Browser) => (PanelEffect::OpenBrowser, None),
-        PanelRow::Shell => (PanelEffect::ToggleShell, None),
+        PanelRow::Shell => (PanelEffect::ShowShell, Some(ActiveView::Shell)),
         PanelRow::Approve | PanelRow::Reject if merging => (PanelEffect::None, None),
         PanelRow::Approve => (PanelEffect::Approve, None),
         PanelRow::Reject => (PanelEffect::RejectPrompt, None),
@@ -712,6 +716,9 @@ pub struct ReviewPanelState {
     rows: Vec<PanelRow>,
     selected: usize,
     active: ActiveView,
+    /// The last view shown that isn't the shell: where the shell's end
+    /// returns to.
+    under_shell: ActiveView,
     has_body: bool,
     merging: bool,
     status_line: Option<String>,
@@ -738,6 +745,7 @@ impl ReviewPanelState {
             rows,
             selected,
             active: ActiveView::Chat,
+            under_shell: ActiveView::Chat,
             has_body: model.has_body(),
             merging: false,
             status_line: None,
@@ -782,6 +790,19 @@ impl ReviewPanelState {
     /// diff back to Chat).
     pub fn set_active(&mut self, view: ActiveView) {
         self.active = view;
+        if view != ActiveView::Shell {
+            self.under_shell = view;
+        }
+    }
+
+    /// The user shell ended: if it was the active view, the one it was opened
+    /// over is active again. Returns whether that changed the view.
+    pub fn shell_ended(&mut self) -> bool {
+        let was = self.active == ActiveView::Shell;
+        if was {
+            self.active = self.under_shell;
+        }
+        was
     }
 
     pub fn is_merging(&self) -> bool {
@@ -835,7 +856,7 @@ impl ReviewPanelState {
         self.selected = idx;
         let (effect, view) = activate_row(row, self.has_body, self.merging, self.apps);
         if let Some(view) = view {
-            self.active = view;
+            self.set_active(view);
         }
         effect
     }
@@ -1202,11 +1223,35 @@ mod tests {
         let shell = rows.iter().position(|r| *r == PanelRow::Shell).expect("a shell row");
         assert_eq!(rows[shell - 1], PanelRow::Switch(ReviewSwitch::Browser));
         assert_eq!(rows[shell + 1], PanelRow::Approve);
-        assert_eq!(p.click(PanelRow::Shell), PanelEffect::ToggleShell);
-        assert_eq!(p.active(), ActiveView::Chat, "the shell is not a content view");
+        assert_eq!(p.click(PanelRow::Shell), PanelEffect::ShowShell);
+        assert_eq!(p.active(), ActiveView::Shell, "the shell is a content view");
         // A rebuilt model keeps the row.
         p.sync(&m);
         assert!(p.rows().contains(&PanelRow::Shell));
+        assert_eq!(p.active(), ActiveView::Shell);
+    }
+
+    #[test]
+    fn the_shells_end_returns_to_the_view_it_was_opened_over() {
+        let m = ReviewPanelModel::build(&info(false, true), Some(&row(ReviewState::Serving)));
+        let mut p = ReviewPanelState::with_shell(&m, true);
+        assert!(!p.shell_ended(), "it isn't up");
+        p.click(PanelRow::Switch(ReviewSwitch::Diff));
+        p.click(PanelRow::Shell);
+        p.click(PanelRow::Shell);
+        assert!(p.shell_ended());
+        assert_eq!(p.active(), ActiveView::Diff);
+        // Ending in the background leaves the view alone.
+        p.click(PanelRow::Shell);
+        p.click(PanelRow::Switch(ReviewSwitch::Chat));
+        assert!(!p.shell_ended());
+        assert_eq!(p.active(), ActiveView::Chat);
+        // A view the host fell back to counts too.
+        p.click(PanelRow::Switch(ReviewSwitch::Editor));
+        p.set_active(ActiveView::Chat);
+        p.click(PanelRow::Shell);
+        assert!(p.shell_ended());
+        assert_eq!(p.active(), ActiveView::Chat);
     }
 
     #[test]

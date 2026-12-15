@@ -70,6 +70,9 @@ through per-frame variable overrides measured from the 1x PNGs.
   `ReviewPanelState::with_shell` (the desktop's); `panel_rows` and
   `ReviewPanelState::new` (the TUI's) never include it, and the TUI maps
   `ToggleShell` to no action, as it already does for the workspace's.
+  *Since `review-shell-main-area`* the review's Shell is a view of its own
+  (`ActiveView::Shell`, `PanelEffect::ShowShell`) that fills the main area
+  instead of splitting it; only the Workspace view uses the split.
 - **⌘1 to ⌘N pick the panel's views** while a panel holds the column
   (`app.rs` `nav_chord` routes `NavChord::Row` to `ReviewView::view_shortcut`
   / `WorkspaceView::view_shortcut`); the sidebar's numbered rows answer them

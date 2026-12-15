@@ -21,6 +21,8 @@
 //!   `diff-blame.png`, `diff-filter.png`, `diff-visual.png`,
 //!   `diff-comment.png` (the editor) and `diff-thread.png` (what it left).
 //!   Run with `SHELBI_VISUAL_THEME=light` for the light frames;
+//! - `review-shell.png`: Shell, the user shell filling the main area, and
+//!   `review-shell-failed.png`: one that couldn't start, its Retry;
 //! - `review-loading.png`: a slot still loading (waiting for its health
 //!   check), no URL location yet;
 //! - `review-merging.png`: an approve in flight, the panel inert;
@@ -35,6 +37,7 @@ use shelbi_app::review::diff_load::DiffLoad;
 use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -109,7 +112,11 @@ impl Relauncher for Sessions {
     }
 }
 
-struct Ops;
+#[derive(Default)]
+struct Ops {
+    /// Refuse to start the user shell.
+    no_shell: AtomicBool,
+}
 
 impl ReviewOps for Ops {
     fn resolve(&self, _project: &str, _task: &str) -> Result<ReviewTarget, String> {
@@ -125,7 +132,10 @@ impl ReviewOps for Ops {
         Ok(())
     }
 
-    fn shell_op(&self, _project: &str, _slot: &str, _op: shelbi_app::WorkspaceSessionOp) -> Result<(), String> {
+    fn shell_op(&self, _project: &str, _slot: &str, op: shelbi_app::WorkspaceSessionOp) -> Result<(), String> {
+        if op == shelbi_app::WorkspaceSessionOp::EnsureShell && self.no_shell.load(Ordering::Relaxed) {
+            return Err("the review worktree at /Users/me/code/demo/.shelbi/wt/review-1 isn't there".into());
+        }
         Ok(())
     }
 }
@@ -176,6 +186,11 @@ const REVIEWER_SCREEN: &str = "\x1b[1m╭─────────────
 \x1b[38;5;208m⏺\x1b[0m The server is up on http://localhost:4101.\r\n\
 \x1b[38;5;208m⏺\x1b[0m Both criteria hold: the cache warms on boot, startup is 1.4s.\r\n";
 
+const SHELL_SCREEN: &str = "\x1b[32m➜\x1b[0m  \x1b[36mreview-1\x1b[0m \x1b[34mgit:(\x1b[31mjlong/cold-start\x1b[34m)\x1b[0m git log --oneline -2\r\n\
+\x1b[33m4c1f0ab\x1b[0m Warm the application cache at startup\r\n\
+\x1b[33m9e27d31\x1b[0m Read the cache through one loader\r\n\
+\x1b[32m➜\x1b[0m  \x1b[36mreview-1\x1b[0m \x1b[34mgit:(\x1b[31mjlong/cold-start\x1b[34m)\x1b[0m ";
+
 const DIFF_SCREEN: &str = "\x1b[1mdiff --git a/src/boot.rs b/src/boot.rs\x1b[0m\r\n\
 \x1b[36m@@ -12,6 +12,7 @@\x1b[0m fn start(config: &Config) -> Result<()> {\r\n\
      let db = Db::open(&config.db)?;\r\n\
@@ -205,6 +220,7 @@ struct Run {
     handle: WindowHandle<ShelbiWindow>,
     now: Rc<Cell<Instant>>,
     window: AnyWindowHandle,
+    ops: Arc<Ops>,
     out: PathBuf,
     failures: usize,
 }
@@ -229,14 +245,17 @@ pub fn run(out: PathBuf) -> ! {
     let sessions = Arc::new(Sessions::default());
     sessions.screens.lock().unwrap().extend([
         ("demo/ws/review-1".to_string(), REVIEWER_SCREEN.as_bytes().to_vec()),
+        ("demo/ws/review-1/shell".to_string(), SHELL_SCREEN.as_bytes().to_vec()),
         ("demo/review/review-1/diff".to_string(), DIFF_SCREEN.as_bytes().to_vec()),
     ]);
     let now = Rc::new(Cell::new(Instant::now()));
     let clock = now.clone();
+    let ops = Arc::new(Ops::default());
+    let review_ops = ops.clone();
     let handle = cx
         .open_offscreen_window(size(px(1200.0), px(700.0)), move |window, cx| {
             let deps = ReviewDeps {
-                ops: Arc::new(Ops),
+                ops: review_ops,
                 sessions: Rc::new(move |_task| SessionDeps {
                     connector: sessions.clone(),
                     relauncher: sessions.clone(),
@@ -255,6 +274,7 @@ pub fn run(out: PathBuf) -> ! {
         handle,
         now,
         window,
+        ops,
         out,
         failures: 0,
     };
@@ -522,6 +542,25 @@ impl Run {
         self.save("review-diff-failed.png");
         self.update(|v, cx| v.apply(PanelEffect::ShowChat, cx));
         self.builtin_diff();
+
+        // Shell: refused by the daemon, then retried into the main area.
+        self.ops.no_shell.store(true, Ordering::Relaxed);
+        self.update(|v, cx| v.apply(PanelEffect::ShowShell, cx));
+        self.advance(Duration::from_millis(600));
+        self.save("review-shell-failed.png");
+        self.ops.no_shell.store(false, Ordering::Relaxed);
+        self.handle
+            .update(&mut self.cx, |w, window, cx| {
+                if let Some(review) = w.offscreen_review() {
+                    review.update(cx, |v, cx| v.view_shortcut(5, window, cx));
+                }
+            })
+            .unwrap();
+        self.advance(Duration::from_millis(600));
+        let active = self.view().read_with(&self.cx, |v, _| v.panel().map(|p| p.active()));
+        self.expect("Shell is the view on show", active == Some(ActiveView::Shell));
+        self.save("review-shell.png");
+        self.update(|v, cx| v.apply(PanelEffect::ShowChat, cx));
 
         // Still loading.
         self.update(|v, cx| v.update_row(Some(row(ReviewState::Loading)), cx));

@@ -1039,7 +1039,7 @@ fn map_effect(effect: PanelEffect) -> ReviewAction {
         PanelEffect::Close => ReviewAction::Close,
         // The TUI's panel has no user-shell row (the desktop's), so this
         // never comes out of it.
-        PanelEffect::ToggleShell => ReviewAction::None,
+        PanelEffect::ShowShell => ReviewAction::None,
     }
 }
 
