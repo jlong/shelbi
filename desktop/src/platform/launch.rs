@@ -18,7 +18,8 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{App, Global};
 use shelbi_app::launch::setup::HostInstaller;
-use shelbi_app::launch::{DaemonStarter, RecentRemotes, RemoteConnector};
+use shelbi_app::launch::{DaemonStarter, RecentRemotes, RemoteConnector, TailnetPeer};
+use shelbi_app::source::ProjectSource;
 
 use super::version::APP_VERSION;
 use super::{Bootstrap, BootstrapEvent, BootstrapState, Ready, SystemPlatform};
@@ -66,6 +67,38 @@ pub fn host_installer(cx: &App) -> Arc<dyn HostInstaller> {
     return Arc::new(shelbi_app::launch::setup::FakeInstaller::default());
     #[cfg(not(test))]
     shelbi_orchestrator::host_setup::installer()
+}
+
+/// Reads the tailnet's machines a picker offers (blocking: off the UI thread).
+pub type PeersFn = dyn Fn() -> Vec<TailnetPeer> + Send + Sync;
+
+/// The machines every picker offers, when a test or a visual check sets them.
+#[cfg(any(test, feature = "visual-check"))]
+pub struct StagedPeers(pub Arc<PeersFn>);
+
+#[cfg(any(test, feature = "visual-check"))]
+impl Global for StagedPeers {}
+
+/// What the Connect dialog and the New tab offer: the machines this one's
+/// tailnet has, since they connect from here.
+pub fn tailnet_peers(cx: &App) -> Arc<PeersFn> {
+    staged_peers(cx).unwrap_or_else(|| Arc::new(|| shelbi_app::launch::tailnet_peers(None)))
+}
+
+/// What Add machine offers: the machines `project`'s own machine sees, since
+/// that is the one that will connect.
+pub fn project_peers(project: Arc<dyn ProjectSource>, cx: &App) -> Arc<PeersFn> {
+    staged_peers(cx).unwrap_or_else(|| Arc::new(move || project.tailnet_peers()))
+}
+
+#[cfg(any(test, feature = "visual-check"))]
+fn staged_peers(cx: &App) -> Option<Arc<PeersFn>> {
+    cx.try_global::<StagedPeers>().map(|staged| staged.0.clone())
+}
+
+#[cfg(not(any(test, feature = "visual-check")))]
+fn staged_peers(_: &App) -> Option<Arc<PeersFn>> {
+    None
 }
 
 /// A finished bootstrap: its result, and its events (the daemon's relaunch

@@ -704,3 +704,152 @@ fn an_offline_recent_machine_says_since_when(cx: &mut TestAppContext) {
     assert_eq!((offline.dot, offline.trailing), (Dot::Hollow, Trailing::Connect), "it can still be tried");
     assert!(vcx.debug_bounds("launch-machine-0-connect").is_some());
 }
+
+// ---- The tailnet (`tn-picker-desktop`) -------------------------------------
+
+/// A machine on the tailnet, online, that SSH knows as `host`.
+pub(crate) fn peer(name: &str, host: &str) -> TailnetPeer {
+    TailnetPeer {
+        name: name.into(),
+        os: "linux".into(),
+        host: host.into(),
+        state: shelbi_state::tailnet::PeerState::Online,
+        ..Default::default()
+    }
+}
+
+/// What every picker offers from here on.
+pub(crate) fn stage_peers(cx: &mut TestAppContext, peers: Vec<TailnetPeer>) {
+    cx.update(|cx| cx.set_global(crate::platform::launch::StagedPeers(Arc::new(move || peers.clone()))));
+}
+
+#[gpui::test]
+fn the_tailnets_other_machines_come_after_the_machines(cx: &mut TestAppContext) {
+    let home = Home::new("tailnet", &[]);
+    let recents = home.recents();
+    machine_at(&recents, "mac2", 3);
+    let offline = TailnetPeer {
+        state: shelbi_state::tailnet::PeerState::Offline,
+        last_seen: Some(Utc::now() - chrono::TimeDelta::hours(2)),
+        ..peer("ohmacky", "ohmacky")
+    };
+    stage_peers(cx, vec![peer("devbox", "jlong@devbox"), peer("mac2", "mac2"), offline]);
+    let mut r = rig(cx, vec![project("web")], FakeRemote::new(), recents, FakeDaemon::new());
+    assert!(r.drawn("launch-tailnet-heading"));
+    assert!(r.drawn("launch-tailnet-1") && !r.drawn("launch-tailnet-2"), "mac2 is listed above");
+    assert!(!r.drawn("launch-tailnet-all"));
+    let view = r.view.clone();
+    let rows = r.cx.update(|_, cx| view.read(cx).rows(cx));
+    let Row::Machine(last) = rows.last().unwrap() else { panic!("{rows:?}") };
+    assert_eq!((last.title.as_str(), last.subtitle.as_str()), ("ohmacky", "Linux · offline · last seen 2h ago"));
+
+    r.click("launch-tailnet-0-connect");
+    r.click_with("launch-tailnet-1", gpui::Modifiers { alt: true, ..Default::default() });
+    r.right_click("launch-tailnet-0");
+    assert!(r.drawn("launch-machine-menu-new-window") && !r.drawn("launch-machine-menu-remove"));
+    r.keys("escape");
+    // web, mac2, devbox.
+    r.keys("up up up down down enter");
+    let devbox = MachinePick { machine: host("jlong@devbox"), new_window: false };
+    assert_eq!(r.picks(), [devbox.clone(), MachinePick { machine: host("ohmacky"), new_window: true }, devbox]);
+}
+
+#[gpui::test]
+fn five_of_the_tailnets_machines_show_until_all_are_asked_for(cx: &mut TestAppContext) {
+    let _home = Home::new("tailnet-all", &[]);
+    stage_peers(cx, ["a", "b", "c", "d", "e", "f", "g"].map(|n| peer(n, n)).to_vec());
+    let (mut vcx, view, _) = tab_rig(cx, vec![project("web")]);
+    assert!(vcx.debug_bounds("launch-tailnet-4").is_some() && vcx.debug_bounds("launch-tailnet-5").is_none());
+    assert!(vcx.debug_bounds("launch-tailnet-all").is_some());
+    vcx.update(|window, cx| view.read(cx).focus.clone().focus(window, cx));
+    vcx.simulate_keystrokes("down down down down down down enter");
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("launch-tailnet-6").is_some() && vcx.debug_bounds("launch-tailnet-all").is_none());
+    let on = vcx.update(|_, cx| view.read(cx).rows(cx)[view.read(cx).selected].clone());
+    assert!(matches!(on, Row::Machine(m) if m.title == "f"), "the keyboard is on the first of the rest");
+}
+
+#[gpui::test]
+fn without_tailnet_machines_the_screen_says_nothing_about_them(cx: &mut TestAppContext) {
+    let _home = Home::new("no-tailnet", &[]);
+    let mut r = rig(cx, vec![project("web")], FakeRemote::new(), RecentRemotes::none(), FakeDaemon::new());
+    assert!(r.drawn("launch-machines-empty") && !r.drawn("launch-tailnet"));
+    r.click("launch-connect-remote");
+    assert!(!r.drawn("tailnet-button"));
+    // Tab does what it did.
+    let dialog = r.dialog();
+    let took = dialog.update_in(&mut r.cx, |d, window, cx| d.key(KeyChord::parse("tab").unwrap(), window, cx));
+    assert!(!took);
+}
+
+#[gpui::test]
+fn a_first_run_still_says_no_projects_yet(cx: &mut TestAppContext) {
+    let _home = Home::new("tailnet-first-run", &[]);
+    stage_peers(cx, vec![peer("devbox", "devbox")]);
+    let mut r = rig(cx, Vec::new(), FakeRemote::new(), RecentRemotes::none(), FakeDaemon::new());
+    assert!(r.drawn("launch-empty") && !r.drawn("launch-tailnet"));
+    r.click("launch-connect-remote");
+    assert!(r.drawn("tailnet-button"), "the dialog offers it");
+}
+
+#[gpui::test]
+fn the_dialog_fills_the_host_from_the_tailnet(cx: &mut TestAppContext) {
+    let _home = Home::new("tailnet-dialog", &[]);
+    stage_peers(cx, vec![peer("devbox", "jlong@devbox"), peer("mac2", "mac2"), peer("pi", "100.64.0.9")]);
+    let mut r = rig(cx, vec![project("web")], FakeRemote::new(), RecentRemotes::none(), FakeDaemon::new());
+    r.click("launch-connect-remote");
+    let typed = |r: &mut Rig| {
+        let dialog = r.dialog();
+        dialog.read_with(&r.cx, |d, cx| (d.host_text(cx), d.flow().host().to_string()))
+    };
+
+    // By mouse, and a press outside closes it.
+    r.click("tailnet-button");
+    assert!(r.drawn("tailnet-menu"));
+    r.click("tailnet-button");
+    assert!(!r.drawn("tailnet-menu"), "a second click closes it");
+    r.click("tailnet-button");
+    r.click("tailnet-peer-0");
+    assert_eq!(typed(&mut r), ("jlong@devbox".to_string(), "jlong@devbox".to_string()));
+    assert!(!r.drawn("tailnet-menu"));
+    assert_eq!(r.step(), Stage::Host);
+    assert!(!r.drawn("connect-error"), "nothing is searched until asked");
+
+    // By keyboard: Tab reaches it, ↓ opens it, and Esc closes only the menu.
+    r.keys("tab down down escape");
+    assert!(r.drawn("connect-dialog") && !r.drawn("tailnet-menu"));
+    assert_eq!(typed(&mut r).0, "jlong@devbox");
+    r.keys("space down down down enter");
+    assert_eq!(typed(&mut r).0, "100.64.0.9");
+    // The keyboard is back in the field.
+    r.keys("backspace");
+    assert_eq!(typed(&mut r), ("100.64.0.".to_string(), "100.64.0.".to_string()));
+    r.keys("escape");
+    assert!(!r.drawn("connect-dialog"));
+}
+
+#[gpui::test]
+fn a_later_reading_updates_what_is_offered(cx: &mut TestAppContext) {
+    let _home = Home::new("tailnet-later", &[]);
+    let now: Arc<std::sync::Mutex<Vec<TailnetPeer>>> = Arc::default();
+    let read = now.clone();
+    cx.update(|cx| cx.set_global(crate::platform::launch::StagedPeers(Arc::new(move || read.lock().unwrap().clone()))));
+    let mut r = rig(cx, vec![project("web")], FakeRemote::new(), RecentRemotes::none(), FakeDaemon::new());
+    r.click("launch-connect-remote");
+    assert!(!r.drawn("tailnet-button") && !r.drawn("launch-tailnet"));
+    let pass = |r: &mut Rig, time| {
+        r.cx.executor().advance_clock(time);
+        r.cx.run_until_parked();
+    };
+    *now.lock().unwrap() = vec![peer("devbox", "devbox")];
+    pass(&mut r, shelbi_state::tailnet::IDLE_POLL);
+    assert!(r.drawn("tailnet-button") && r.drawn("launch-tailnet"));
+    r.keys("tab space");
+    assert!(r.drawn("tailnet-menu"));
+    now.lock().unwrap().clear();
+    pass(&mut r, shelbi_state::tailnet::POLL);
+    assert!(!r.drawn("tailnet-button") && !r.drawn("tailnet-menu") && !r.drawn("launch-tailnet"));
+    r.keys("x");
+    let dialog = r.dialog();
+    assert_eq!(dialog.read_with(&r.cx, |d, cx| d.host_text(cx)), "x", "the button's keyboard went to the field");
+}

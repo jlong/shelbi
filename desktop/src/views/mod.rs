@@ -148,6 +148,7 @@ pub mod review;
 pub mod tab_bar;
 pub mod tab_drag;
 pub mod tab_tearoff;
+pub mod tailnet_menu;
 pub mod task_detail;
 pub mod task_panel;
 pub mod settings;

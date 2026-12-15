@@ -55,8 +55,8 @@ use shelbi_state::keymap::KeyChord;
 
 use super::machine_form::{self as draft, CheckButtons, Controls};
 use crate::launch::setup::{self, SetupKind};
-use crate::remote_window::bare_host;
 use crate::launch::TailnetPeer;
+use crate::remote_window::bare_host;
 
 pub use super::machine_form::{CheckKey, Field, Focus, SaveRequest};
 
@@ -615,6 +615,8 @@ pub enum Action {
     Save(u64, SaveRequest),
     /// Open the folder chooser for the local machine's directory.
     Browse,
+    /// Open the tailnet's machines, for the SSH host.
+    Tailnet,
     /// Run this readiness request.
     Check(ReadinessRequest),
     /// Cancel was pressed on the setup: trip its flag ([`CheckStop::cancel`]).
@@ -796,6 +798,11 @@ impl ReadinessForm {
         self.set(Field::Host, &peer.host);
         self.draft.fill_name(&peer.name);
         self.draft.set_focus(Focus::Field(Field::Host));
+    }
+
+    /// Whether the SSH host field has the Tailnet button.
+    pub fn show_tailnet(&mut self, shown: bool) {
+        self.draft.show_tailnet(shown);
     }
 
     /// Save `run` answered. Returns the change when it took (the form
@@ -1293,6 +1300,7 @@ impl ReadinessForm {
             draft::Action::Cancel => Action::Cancel,
             draft::Action::Save(run, request) => Action::Save(run, *request),
             draft::Action::Browse => Action::Browse,
+            draft::Action::Tailnet => Action::Tailnet,
             draft::Action::Test => self.begin_check(self.test_intent()).map_or(Action::Stay, Action::Check),
             draft::Action::Setup => self.press_setup(),
             draft::Action::Copy => self.details().map_or(Action::Stay, Action::Copy),
@@ -1456,19 +1464,6 @@ mod tests {
 
     fn checked(r: Report) -> CheckOutcome {
         CheckOutcome::Checked(r)
-    }
-
-    #[test]
-    fn picking_a_tailnet_machine_fills_the_draft_and_drops_the_old_check() {
-        let mut f = ReadinessForm::add("p");
-        f.set(Field::WorkDir, "/srv/p");
-        f.set(Field::Host, "old");
-        assert!(matches!(f.press(Focus::Test), Action::Check(_)));
-        let peer = TailnetPeer { name: "devbox".into(), host: "me@devbox".into(), ..Default::default() };
-        f.pick_peer(&peer);
-        assert_eq!((f.text(Field::Name), f.text(Field::Host)), ("devbox", "me@devbox"));
-        assert_eq!(f.check(), &Check::NotChecked, "the one running was for another host");
-        assert_eq!(f.focus(), Focus::Field(Field::Host));
     }
 
     #[test]
@@ -1805,6 +1800,22 @@ mod tests {
         assert!(!flag.load(Ordering::Acquire), "a finished run isn't touched");
         assert!(stop.closed());
         assert!(stop.start(&asks(3, ReadinessIntent::Test)).load(Ordering::Acquire), "a closed form's check starts stopped");
+    }
+
+    #[test]
+    fn picking_a_tailnet_machine_fills_the_draft_and_drops_the_old_check() {
+        let mut f = ReadinessForm::add("p");
+        f.show_tailnet(true);
+        assert_eq!(f.press(Focus::Tailnet), Action::Tailnet);
+        f.set(Field::WorkDir, "/srv/p");
+        f.set(Field::Host, "old");
+        assert!(matches!(f.press(Focus::Test), Action::Check(_)));
+        let peer = TailnetPeer { name: "devbox".into(), host: "jlong@devbox".into(), ..Default::default() };
+        f.pick_peer(&peer);
+        assert_eq!((f.text(Field::Name), f.text(Field::Host)), ("devbox", "jlong@devbox"));
+        assert_eq!(f.check(), &Check::NotChecked, "the one running was for another host");
+        assert!(!f.saving());
+        assert_eq!(f.focus(), Focus::Field(Field::Host));
     }
 
     #[test]

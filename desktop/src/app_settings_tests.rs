@@ -5389,6 +5389,104 @@ impl Settings {
     }
 }
 
+/// devbox, a machine the project has, and one that is offline.
+fn stage_tailnet(cx: &mut TestAppContext) {
+    use crate::views::launch::tests::{peer, stage_peers};
+    use shelbi_app::launch::TailnetPeer;
+    let gone = TailnetPeer {
+        state: shelbi_state::tailnet::PeerState::Offline,
+        last_seen: Some(chrono::Utc::now() - chrono::TimeDelta::hours(2)),
+        ..peer("ohmacky", "ohmacky.tail0000.ts.net")
+    };
+    let added = TailnetPeer { added: true, ..peer("build-server", "build-server") };
+    stage_peers(cx, vec![TailnetPeer { alias: true, ..peer("devbox", "jlong@devbox") }, added, gone]);
+}
+
+#[gpui::test]
+fn add_machine_picks_from_the_tailnet_by_mouse(cx: &mut TestAppContext) {
+    let _home = Home::with_project("mf-tailnet", "alpha");
+    write_pool("alpha", SMALL_POOL);
+    stage_tailnet(cx);
+    let mut s = Settings::open_machines(cx, QuietOps::default());
+    s.click("machines-add");
+    s.click("tailnet-button");
+    assert!(s.drawn("tailnet-menu") && s.drawn("tailnet-mark-0"));
+    assert!(s.drawn("tailnet-offline-2") && !s.drawn("tailnet-offline-0"));
+    s.click("tailnet-peer-1");
+    assert!(s.drawn("tailnet-menu"), "one the project has can't be picked");
+    assert_eq!(s.form_text(MachineField::Host), "");
+    s.click("tailnet-peer-2");
+    assert!(!s.drawn("tailnet-menu"));
+    assert_eq!(s.form_text(MachineField::Host), "ohmacky.tail0000.ts.net");
+    assert_eq!(s.form_text(MachineField::Name), "ohmacky");
+    assert!(s.form_focused(MachineField::Host));
+    let form = s.form();
+    assert!(s.read(|_, cx| *form.read(cx).state().check() == Check::NotChecked), "nothing is tested");
+    assert_eq!(s.machine_names(), ["This Mac", "Build server"], "or saved");
+
+    // A name the user wrote is kept.
+    s.type_in_form(MachineField::Name, "Build box");
+    s.click("tailnet-button");
+    s.click("tailnet-peer-0");
+    assert_eq!(s.form_text(MachineField::Host), "jlong@devbox");
+    assert_eq!(s.form_text(MachineField::Name), "Build box");
+    s.type_in_form(MachineField::WorkDir, "/srv/p");
+    s.click("machine-form-confirm");
+    s.saved();
+    let p = shelbi_state::load_project("alpha").unwrap();
+    assert_eq!(p.machine("Build box").unwrap().host.as_deref(), Some("jlong@devbox"));
+}
+
+#[gpui::test]
+fn add_machine_picks_from_the_tailnet_by_keyboard(cx: &mut TestAppContext) {
+    let _home = Home::with_project("mf-tailnet-keys", "alpha");
+    write_pool("alpha", SMALL_POOL);
+    stage_tailnet(cx);
+    let mut s = Settings::open_machines(cx, QuietOps::default());
+    s.click("machines-add");
+    // Name, SSH host, Tailnet.
+    s.h.cx.simulate_keystrokes("tab tab space");
+    s.settle();
+    assert!(s.drawn("tailnet-menu"));
+    s.h.cx.simulate_keystrokes("escape");
+    s.settle();
+    assert!(!s.drawn("tailnet-menu") && s.machine_form().is_some(), "Esc closes only the menu");
+    assert_eq!(s.form_text(MachineField::Host), "");
+    s.h.cx.simulate_keystrokes("down down enter");
+    s.settle();
+    assert_eq!(s.form_text(MachineField::Host), "ohmacky.tail0000.ts.net", "past the one already added");
+    assert_eq!(s.form_text(MachineField::Name), "ohmacky");
+    assert!(s.form_focused(MachineField::Host));
+    s.h.cx.simulate_keystrokes("escape");
+    s.settle();
+    assert!(s.machine_form().is_none(), "the form's own again");
+}
+
+#[gpui::test]
+fn the_tailnet_is_offered_only_to_add_a_machine_and_only_when_there_is_one(cx: &mut TestAppContext) {
+    let _home = Home::with_project("mf-no-tailnet", "alpha");
+    write_pool("alpha", SMALL_POOL);
+    let mut s = Settings::open_machines(cx, QuietOps::default());
+    s.click("machines-add");
+    assert!(s.drawn("machine-host-input") && !s.drawn("tailnet-button"));
+    s.h.cx.simulate_keystrokes("tab tab");
+    s.settle();
+    assert!(s.form_focused(MachineField::WorkDir), "today's Tab order");
+    s.click("machine-form-cancel");
+
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(0));
+    let reads = asked.clone();
+    s.h.cx.update(|_, cx| {
+        cx.set_global(crate::platform::launch::StagedPeers(std::sync::Arc::new(move || {
+            *reads.lock().unwrap() += 1;
+            vec![crate::views::launch::tests::peer("devbox", "devbox")]
+        })))
+    });
+    s.click("machine-configure-Build server");
+    assert!(s.drawn("machine-host-input") && !s.drawn("tailnet-button"));
+    assert_eq!(*asked.lock().unwrap(), 0, "it isn't asked");
+}
+
 #[gpui::test]
 fn a_verified_draft_is_recorded_only_once_it_is_added(cx: &mut TestAppContext) {
     let _home = Home::with_project("mf-verified-add", "alpha");

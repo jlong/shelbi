@@ -55,11 +55,15 @@ use super::machine_form_state::{
 use super::settings_ui::{self as ui, DialogFocus};
 use super::workspace_dialog::text_field;
 use shelbi_app::launch::setup::COPY_DETAILS_LABEL;
+use super::tailnet_menu::{self, TailnetEvent, TailnetMenu};
+use shelbi_app::launch::tailnet_picker::PickerKey;
+use shelbi_app::launch::TailnetPeer;
 use shelbi_app::settings::machine_form::TAGS_HELP;
 use crate::assets::{heroicon, icons};
 use crate::elements::spinner;
 use crate::keys::chord_from_keystroke;
 use super::host_setup;
+use crate::platform::launch::PeersFn;
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
 
@@ -164,6 +168,8 @@ pub struct MachineFormView {
     stop: CheckStop,
     /// An SSH machine's form looks whether a busy one is idle yet.
     clock: gpui::Task<()>,
+    /// The Tailnet button and menu in the SSH host field, on Add machine.
+    tailnet: Option<Entity<TailnetMenu>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -235,6 +241,7 @@ impl MachineFormView {
             engine,
             stop: CheckStop::default(),
             clock: gpui::Task::ready(()),
+            tailnet: None,
             _subscriptions: subscriptions,
         };
         view.sync_focus(window, cx);
@@ -252,6 +259,52 @@ impl MachineFormView {
             });
         }
         view
+    }
+
+    /// Offer the tailnet's machines (`peers`) in the SSH host field, while
+    /// there are any.
+    pub fn offer_tailnet(&mut self, peers: Arc<PeersFn>, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = cx.new(|cx| TailnetMenu::new(peers, cx));
+        self._subscriptions.push(cx.observe_in(&menu, window, |this, menu, window, cx| {
+            let had_focus = this.state.focus() == Focus::Tailnet;
+            this.state.show_tailnet(menu.read(cx).picker().is_offered());
+            if had_focus && this.state.focus() != Focus::Tailnet {
+                this.sync_focus(window, cx);
+            }
+            cx.notify();
+        }));
+        self._subscriptions.push(cx.subscribe_in(&menu, window, |this, _, event: &TailnetEvent, window, cx| {
+            this.keyboard = false;
+            match event {
+                TailnetEvent::Clicked => this.state.set_focus(Focus::Field(Field::Host)),
+                TailnetEvent::Picked(peer) => this.pick_peer(peer, window, cx),
+            }
+            this.sync_focus(window, cx);
+            cx.notify();
+        }));
+        self.tailnet = Some(menu);
+    }
+
+    /// Fill the draft from a picked machine.
+    fn pick_peer(&mut self, peer: &TailnetPeer, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.pick_peer(peer);
+        for field in [Field::Name, Field::Host] {
+            let text = self.state.text(field).to_string();
+            self.input(field).clone().update(cx, |input, cx| {
+                if input.value() != text.as_str() {
+                    input.set_value(text, window, cx);
+                }
+            });
+        }
+        self.stop_stale_check();
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    /// The Tailnet button and menu (`--visual-figma`).
+    #[cfg(feature = "visual-check")]
+    pub fn tailnet(&self) -> Option<&Entity<TailnetMenu>> {
+        self.tailnet.as_ref()
     }
 
     /// The form's state.
@@ -324,6 +377,14 @@ impl MachineFormView {
         if !self.has_keys(window, cx) {
             return false;
         }
+        // An open menu's keys are its own: Esc closes it and not the form.
+        let menu_key = self.tailnet.clone().and_then(|menu| menu.update(cx, |menu, cx| menu.key(chord, cx)));
+        if let Some(key) = menu_key {
+            if let PickerKey::Picked(peer) = key {
+                self.pick_peer(&peer, window, cx);
+            }
+            return true;
+        }
         let Some(action) = self.state.key(chord) else {
             return false;
         };
@@ -351,6 +412,11 @@ impl MachineFormView {
             }
             Action::Save(run, request) => self.save(run, request, window, cx),
             Action::Browse => self.browse(window, cx),
+            Action::Tailnet => {
+                if let Some(menu) = &self.tailnet {
+                    menu.update(cx, |menu, cx| menu.toggle(cx));
+                }
+            }
             Action::Check(request) => self.check(request, window, cx),
             Action::StopSetup => self.stop.cancel(),
             Action::Copy(text) => cx.write_to_clipboard(gpui::ClipboardItem::new_string(text)),
@@ -510,6 +576,23 @@ impl MachineFormView {
     fn field(&self, field: Field, selector: &'static str, window: &Window, cx: &App) -> Div {
         let mono = matches!(field, Field::Host | Field::WorkDir);
         text_field(self.input(field), selector, None, self.state.field_error(field).is_some(), false, mono, window, cx)
+    }
+
+    /// The SSH host field, with the Tailnet button inside its right edge and
+    /// its menu under it while there are machines to offer.
+    fn host_field(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let field = self.field(Field::Host, "machine-host-input", window, cx);
+        let Some(menu) = self.tailnet.clone().filter(|menu| menu.read(cx).picker().is_offered()) else {
+            return field;
+        };
+        let ring = self.keyboard && self.state.focus() == Focus::Tailnet;
+        menu.update(cx, |menu, cx| {
+            let button = menu.button(ring, theme, cx);
+            let field = field
+                .pr(px(2.0 + tailnet_menu::BUTTON_W))
+                .child(div().absolute().top(px(1.0)).right(px(1.0)).child(button));
+            menu.under(field, theme, cx)
+        })
     }
 
     fn button(&self, id: &'static str, label: &'static str, focus: Focus, kind: ButtonKind, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -678,7 +761,7 @@ impl Render for MachineFormView {
         let host = remote.then(|| {
             ui::form_field("machine-host", "SSH host", &theme)
                 .helper("Uses your SSH config and keys.")
-                .control(self.field(Field::Host, "machine-host-input", window, cx))
+                .control(self.host_field(&theme, window, cx))
                 .error(self.state.field_error(Field::Host).map(str::to_string))
         });
         let work_dir_field = self.field(Field::WorkDir, "machine-work-dir-input", window, cx);

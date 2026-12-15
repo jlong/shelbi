@@ -17,6 +17,7 @@ section here: what landed, its decisions, and what was verified.
 | `tn-daemon` | Poll it in the daemon, and record machines going offline and coming back | Landed |
 | `tn-picker-tui` | Ctrl+T in the TUI's Add machine form and Connect dialog | Landed |
 | `tn-cli-words` | The CLI says offline, idle counts leave it out, and the dispatch rule | Landed |
+| `tn-picker-desktop` | The desktop app's Tailnet button and menu, and the New tab's "On your tailnet" | Landed |
 
 ## tn-relay-reason
 
@@ -791,3 +792,80 @@ with Tailscale shows them now.
 - **Not checked live:** no real machine was taken offline. That is `tn-qa`'s.
 - Captures: `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-cli-words/`
   on devbox.
+
+## tn-picker-desktop: pick a tailnet machine in the desktop app
+
+Plan section 5 (New tab, Add machine, Connect dialog). Someone without
+Tailscale sees none of it.
+
+### What landed
+
+- **A Tailnet button in the SSH host field** of Add machine and the Connect
+  dialog (`desktop/src/views/tailnet_menu.rs`). Its menu lists the machines:
+  dot, name, OS, the host a pick fills in, and `SSH` or `Added`. An offline one
+  says when it was last seen. Tagged machines come first, the rest under "Other
+  machines". A pick fills SSH host, and Name in Add machine. It tests, installs
+  and saves nothing.
+- **"On your tailnet" in the New tab and the launch window,** under "Remote
+  machines": the machines not listed above, five and then **Show all**. A row
+  connects through `pick_machine`, like the rows above it.
+- **Both lists are read when the view opens and again while it is open,** off the
+  UI thread (`watch_peers`): every `tailnet::POLL`, or `IDLE_POLL` while there
+  is nothing to offer.
+
+### Shared with the TUI
+
+`tn-picker-tui` landed first with the same shared picker. This keeps one copy of
+it and adds what the desktop's button, pointer and New tab need:
+
+- `TailnetPeer::mark()`, `state_line()` and `spoken()` are a row's words, and
+  `TailnetPicker::point_at()` follows the pointer.
+- `ReadinessForm::show_tailnet()`, `Focus::Tailnet` and `Action::Tailnet` are the
+  button's place in Add machine's Tab order. The TUI opens its list with Ctrl+T
+  and never calls `show_tailnet`, so its Tab order is unchanged.
+- `machine_rows::tailnet_rows()` makes the New tab's rows.
+
+### Decisions
+
+- **Name follows the next pick until the user edits it.** The plan says a pick
+  fills Name when it is empty. Read strictly, picking a second machine would keep
+  the first one's name on it. A name the user typed is never touched.
+- **Only Add machine has the button, not Configure,** as in the plan.
+- **On a first run the New tab still says "No projects yet".** With no projects
+  and no machines, the tailnet's machines aren't listed there. The Connect dialog
+  still offers them.
+- **A tailnet row's menu has only Open in New Window.** It isn't a recent machine,
+  so there is nothing to remove.
+- **An offline machine can be picked.** Its dot is hollow, since Shelbi isn't
+  connected to it.
+- **Esc closes only the menu, and so does Tab,** which then moves on.
+- **In the Connect dialog, Tab goes between the field and the button** only while
+  the button shows. Otherwise its keys are what they were.
+- **Tests and visual scenes set the list** with the `StagedPeers` global. Without
+  it they run the real function, so the counts of `tailscale` runs with the
+  setting off cover these views too.
+
+### Verified
+
+- New tests: pick by mouse and by keyboard in both dialogs. Esc closes only the
+  menu. A typed Name is kept, and an Added machine can't be picked. With no
+  machines there is no button and no heading, and Tab does what it did. Five rows
+  and Show all. A machine that appears or goes while the view is open.
+- Root clippy, and the tests of `shelbi-app` and `shelbi-tui`. Earlier full `shelbi-tui` runs on a busy machine failed four
+  tests of real terminals and of speed. Each passed when run alone or with its
+  group, and the umbrella branch without this change had a failure like it.
+- The desktop build, clippy and full suite (1,908). After the last rebase, onto
+  `tn-cli-words`: both clippy runs, all of `shelbi-app`, and the TUI and desktop
+  tests about machines, connecting and the tailnet.
+- The scenes without Tailscale, against earlier captures. `launch-projects`,
+  `launch-offline`, `connect-host-error` and `tn-setup-ui`'s two Connect scenes
+  are identical. Of the ten machine form scenes, eight differ from
+  `tn-setup-ui`'s only in the sandbox's random path. The checking and installing
+  ones also lack the note under the buttons, which its final code hides while a
+  check runs. `launch-empty`, `launch-connect`, `connect-host` and
+  `connect-choose` had no earlier capture to compare.
+- New scenes, light and dark: `launch-tailnet`, `connect-host-tailnet`,
+  `connect-host-tailnet-menu`, `state-machine-add-tailnet` and
+  `state-machine-add-tailnet-menu`. They are in
+  `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-picker-desktop/`.
+- **Not checked live:** a real tailnet. Every test and scene uses a made-up list.
