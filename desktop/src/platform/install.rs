@@ -694,7 +694,7 @@ mod tests {
         let out = home.join("release");
         fs::create_dir_all(&out).unwrap();
         let archive = out.join("shelbi_Darwin_arm64.tar.gz");
-        let status = Command::new("/usr/bin/tar")
+        let status = std::process::Command::new("/usr/bin/tar")
             .arg("-czf")
             .arg(&archive)
             .arg("-C")
