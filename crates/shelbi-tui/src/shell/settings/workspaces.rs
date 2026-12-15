@@ -146,7 +146,8 @@ pub(crate) enum Checked {
     Done,
     /// Say this on the status line: the page can't.
     Say(String),
-    /// Run the install Set Up goes on to.
+    /// Run this next: the install Set Up goes on to, or what more there is to
+    /// say about a failed connection.
     Next(Box<CheckJob>),
 }
 
@@ -867,6 +868,12 @@ impl WorkspacesPage {
                     mcheck::Landed::Shown => {
                         m.started = None;
                         m.form.settle_focus();
+                    }
+                    mcheck::Landed::Explain(request) => {
+                        m.started = None;
+                        m.form.settle_focus();
+                        let cancel = m.stop.start(&request);
+                        return Checked::Next(Box::new(CheckJob { form, request, cancel }));
                     }
                     mcheck::Landed::Dropped if effect.is_some() => m.aside = effect,
                     mcheck::Landed::Dropped => {}
@@ -2707,6 +2714,29 @@ mod tests {
 
     fn missing_cli<'a>() -> Remote<'a> {
         Remote { path_bin: None, ..Remote::default() }
+    }
+
+    /// The error is on screen before anything else is asked, and the form can be
+    /// used meanwhile.
+    #[test]
+    fn a_failed_connection_shows_and_then_says_what_was_found() {
+        const FOUND: &str = "Tailscale reaches gpu.lan directly (6 ms), but SSH got no answer.";
+        let mut page = gpu_draft();
+        let job = run_check(page.layer_key(key(KeyCode::Enter)));
+        let timed_out = out(255, "", "ssh: connect to host gpu.lan port 22: Operation timed out");
+        let (service, _) = readiness(&Arc::new(Script::new(vec![Ok(timed_out)])), fake::Fetch::none());
+        let Checked::Next(explain) = answer(&mut page, &job, &service) else { panic!("asked") };
+        assert_eq!(explain.request.intent, ReadinessIntent::Explain);
+        assert!(!page.checking());
+        let shown = prose(&screen(&mut page, 100, 50));
+        assert!(shown.contains("Couldn’t connect") && shown.contains("Operation timed out"), "{shown}");
+        assert!(shown.contains("Test again") && !shown.contains("Tailscale reaches"), "{shown}");
+        page.layer_key(key(KeyCode::Tab));
+        assert!(!explain.cancel.load(std::sync::atomic::Ordering::Acquire), "a key doesn't stop it");
+        let found = mcheck::CheckOutcome::Explained(Some(FOUND.into()));
+        assert_eq!(page.check_finished(explain.form, &explain.request, found), Checked::Done);
+        let after = prose(&screen(&mut page, 100, 50));
+        assert!(after.contains("Operation timed out") && after.contains(FOUND), "{after}");
     }
 
     #[test]

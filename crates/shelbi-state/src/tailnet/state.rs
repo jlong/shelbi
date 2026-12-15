@@ -5,6 +5,7 @@
 //! it, so they agree, and the sentences beside it keep them saying the same.
 
 use chrono::{DateTime, Datelike, Local, TimeDelta, Utc};
+use serde::{Deserialize, Serialize};
 use shelbi_core::MachineOffline;
 
 use super::{PeerState, TailnetFile, TailnetHost, CLOCK_NUDGE};
@@ -70,18 +71,23 @@ fn answered_lately(host: &TailnetHost, now: DateTime<Utc>) -> bool {
 }
 
 /// Which part of a connection failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum FailedPart {
+    /// SSH didn't connect.
     Ssh,
+    /// SSH reached the machine, which refused the sign-in.
+    SignIn,
     /// SSH worked, and Shelbi's own connection over it didn't.
     Shelbi,
 }
 
 /// A caller's attempt to reach a machine that didn't work.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Failure {
     pub part: FailedPart,
     /// The last thing it said, when it said anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<String>,
 }
 
@@ -147,12 +153,12 @@ impl Unreachable {
     /// Tailscale sees.
     pub fn sentence(&self, name: &str) -> Option<String> {
         // When SSH got through, the old name still works.
-        if let (Some(host), FailedPart::Ssh) = (&self.renamed_to, self.failure.part) {
+        if let (Some(host), FailedPart::Ssh | FailedPart::SignIn) = (&self.renamed_to, self.failure.part) {
             let called = host.split('.').next().unwrap_or(host);
             return Some(format!("{name} is now called {called} on your tailnet. Change its SSH host to {host}."));
         }
         let what = match self.failure.part {
-            FailedPart::Ssh => "SSH didn't connect",
+            FailedPart::Ssh | FailedPart::SignIn => "SSH didn't connect",
             FailedPart::Shelbi => "Shelbi's connection didn't start",
         };
         let line = self.failure.line.as_ref().map(|line| format!(": {line}")).unwrap_or_default();

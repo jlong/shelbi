@@ -5341,6 +5341,58 @@ fn set_up_checks_then_installs_from_one_press(cx: &mut TestAppContext) {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "setting up adds no machine");
 }
 
+/// `tn-ping`: a failed check is on screen before anything else is asked, and
+/// what was found out is added to it.
+#[gpui::test]
+fn a_failed_check_shows_before_what_was_found_out(cx: &mut TestAppContext) {
+    use shelbi_state::tailnet::{FailedPart, Failure};
+    const FOUND: &str = "Tailscale reaches devbox directly (6 ms), but nothing accepted SSH there.";
+    let _home = Home::with_project("mf-explain", "alpha");
+    write_pool("alpha", SMALL_POOL);
+    let failure = Failure { part: FailedPart::Ssh, line: Some("Connection refused".into()) };
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (log, failed) = (seen.clone(), failure.clone());
+    cx.update(|cx| {
+        cx.set_global(MachineEngine {
+            save: save_with(QuietOps::default()),
+            readiness: std::sync::Arc::new(move |request: &_, _| {
+                let request: &shelbi_app::settings::machine_check::ReadinessRequest = request;
+                log.lock().unwrap().push((request.intent, request.failure.clone()));
+                match request.intent {
+                    ReadinessIntent::Explain => CheckOutcome::Explained(Some(FOUND.into())),
+                    _ => {
+                        let mut report = samples::unreachable();
+                        report.failure = Some(failed.clone());
+                        CheckOutcome::Checked(report)
+                    }
+                }
+            }),
+            record: recording_records().0,
+        })
+    });
+    let mut s = Settings::open_workspaces(cx);
+    s.click("machine-configure-Build server");
+    let detail = |s: &Settings| s.read(|_, cx| s.form().read(cx).state().panel().detail);
+    let form = s.form();
+    // What each redraw of the form showed, as (title, detail).
+    let shown = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let _watch = s.h.cx.update(|_, cx| {
+        let shown = shown.clone();
+        cx.observe(&form, move |form, cx| {
+            let panel = form.read(cx).state().panel();
+            shown.borrow_mut().push((panel.title, panel.detail));
+        })
+    });
+    s.click("machine-test");
+    s.saved();
+    assert_eq!(*seen.lock().unwrap(), [(ReadinessIntent::Test, None), (ReadinessIntent::Explain, Some(failure))]);
+    let after = detail(&s);
+    assert!(after.contains(FOUND), "{after}");
+    let first = shown.borrow().iter().find(|(title, _)| title == "Couldn’t connect").cloned();
+    let (_, first) = first.expect("the failure showed");
+    assert!(!first.contains(FOUND) && after.starts_with(&first), "{first} / {after}");
+}
+
 /// Cancel stops the install's own flag, and its answer is dropped.
 #[gpui::test]
 fn cancel_stops_a_set_up(cx: &mut TestAppContext) {

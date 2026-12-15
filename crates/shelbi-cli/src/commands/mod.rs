@@ -3,6 +3,7 @@ pub mod agent;
 pub mod changelog;
 pub mod config;
 pub mod doctor;
+mod doctor_remotes;
 mod config_surfaces;
 mod config_upgrade;
 mod config_upgrade_apply;

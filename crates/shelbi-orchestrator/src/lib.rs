@@ -26,6 +26,7 @@ pub mod job_route;
 pub mod branch;
 pub mod cancel;
 pub(crate) mod codex_rpc;
+pub mod diagnosis;
 pub mod dispatch;
 pub mod far;
 mod danger_glob;

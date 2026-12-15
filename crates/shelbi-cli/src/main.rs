@@ -228,7 +228,8 @@ enum Cmd {
         #[command(subcommand)]
         cmd: commands::config::ConfigCmd,
     },
-    /// Runtime health checks for the project's GitHub API budget: the observed
+    /// Runtime health checks for the project: the machines it reaches over SSH,
+    /// and its GitHub API budget: the observed
     /// request rate, remaining budget, projected time-to-exhaustion, and a
     /// warning (naming the top callers) when a budget would run out within 30
     /// minutes at the current rate.

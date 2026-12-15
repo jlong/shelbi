@@ -624,6 +624,16 @@ pub fn try_host(host: &Host) -> std::result::Result<(), ConnectionFailure> {
     Ok(())
 }
 
+/// Start a relay of its own on `host` and wait for its hello: whether Shelbi's
+/// connection works there, once SSH does.
+pub fn try_relay(host: &Host) -> std::result::Result<(), ConnectionFailure> {
+    let handle = seam().open_relay(host, &relay_bin_for_host(host))?;
+    match handle.channel().peer_version(TRY_DEADLINE) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(handle.failure()),
+    }
+}
+
 /// Best-effort remote `shelbi` path for a host, for starting its relay.
 ///
 /// The session backend addresses a target by [`Host`] alone, so it looks up the
@@ -633,7 +643,7 @@ pub fn try_host(host: &Host) -> std::result::Result<(), ConnectionFailure> {
 /// its path; failing that it falls back to `shelbi` on the remote PATH. The authoritative compatibility gate runs at dispatch
 /// ([`resolve_remote_bin`], which has the machine name), so this only picks the
 /// binary to drive once dispatch has cleared it.
-pub(crate) fn relay_bin_for_host(host: &Host) -> String {
+pub fn relay_bin_for_host(host: &Host) -> String {
     match host {
         Host::Ssh { host } => {
             let records = shelbi_state::machine_state::load_machine_records();

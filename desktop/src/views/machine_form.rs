@@ -500,8 +500,9 @@ impl MachineFormView {
                     return;
                 }
                 // Set Up goes on to the install its check found was needed.
-                if let Landed::Next(install) = this.state.finish_check(run, outcome) {
-                    this.check(install, window, cx);
+                // A connection that failed is shown, and then asked about.
+                if let Landed::Next(next) | Landed::Explain(next) = this.state.finish_check(run, outcome) {
+                    this.check(next, window, cx);
                 }
                 this.state.settle_focus();
                 this.sync_focus(window, cx);

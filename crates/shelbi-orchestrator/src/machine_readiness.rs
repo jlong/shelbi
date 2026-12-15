@@ -37,8 +37,11 @@ use shelbi_app::settings::machine_check::{
     StageKind, StageState, VerifiedCli,
 };
 use shelbi_core::{shell_escape, Host};
+use shelbi_ssh::failure::classify_failure;
 use shelbi_state::machine_state::{self, MachineRecord};
+use shelbi_state::tailnet::{FailedPart, Failure};
 
+use crate::diagnosis;
 use crate::machine::{
     self as m, between, first_nonempty_line, Compat, HubFetch, InstallSource, MachineProbe,
     PlatformError, RemoteExec, SetupAction, SetupError, Version,
@@ -232,6 +235,24 @@ impl Readiness {
             }),
             _ => None,
         }
+    }
+
+    /// The connection that failed, when there may be more to say about it than
+    /// [`Self::connection_message`] does ([`crate::diagnosis`]). `None` when a
+    /// sign-in was refused, which that says all about.
+    pub fn unexplained(&self) -> Option<Failure> {
+        let failure = match self {
+            Readiness::Unreachable { detail } => {
+                let said = if detail == m::NO_DIAGNOSTIC { "" } else { detail.as_str() };
+                m::tailnet_failure(&classify_failure(Some(255), said))
+            }
+            // The shared connection can be what hung, so a plain `ssh` says.
+            Readiness::TimedOut { detail } => Failure { part: FailedPart::Shelbi, line: Some(detail.clone()) },
+            _ => return None,
+        };
+        let is_settled = failure.part == FailedPart::SignIn || diagnosis::waits_for_sign_in(&failure);
+        let says_more = failure.part == FailedPart::Shelbi || failure.is_worth_a_ping();
+        (!is_settled && says_more).then_some(failure)
     }
 
     /// One line on why the check couldn't reach the machine, with what to do
@@ -758,7 +779,10 @@ pub fn save_verified_record(machine: &str, host: &str, readiness: &Readiness) ->
 pub fn report(readiness: &Readiness, target: &ReadinessTarget) -> Report {
     let host = target.host.trim();
     let message = || readiness.connection_message(host, None).unwrap_or_default();
-    let unreached = |reach, result: &str| Report::unreached(reach, result, message());
+    let unreached = |reach, result: &str| Report {
+        failure: readiness.unexplained(),
+        ..Report::unreached(reach, result, message())
+    };
     match readiness {
         Readiness::Invalid(e) => unreached(Reach::Invalid(e.field), "Can’t test as typed"),
         Readiness::Unreachable { .. } => unreached(Reach::Unreachable, "Couldn’t connect"),
@@ -865,6 +889,7 @@ fn reached_report(readiness: &Readiness, r: &RemoteReport, host: &str, work_dir:
         },
         restart: r.restart.clone(),
         verified,
+        failure: None,
     }
 }
 
@@ -971,6 +996,7 @@ pub fn service() -> ReadinessService {
         Arc::new(|host, intent, cancel| -> Box<dyn RemoteExec> {
             let ssh = Host::Ssh { host: host.to_string() };
             let deadline = match intent {
+                ReadinessIntent::Explain => return Box::new(diagnosis::plain_ssh(host).with_cancel(cancel)),
                 ReadinessIntent::Test | ReadinessIntent::TestAgain => READINESS_DEADLINE,
                 // Long enough for the machine's daemon to finish its jobs and
                 // restart, too.
@@ -1010,6 +1036,14 @@ pub fn service_with(
                 ReadinessIntent::InstallCli => {
                     let exec = connect(target.host.trim(), request.intent, cancel);
                     install_outcome(install_cli(&*exec, &*fetch, &hub, &target, request.restart), &target)
+                }
+                ReadinessIntent::Explain => {
+                    let host = target.host.trim();
+                    let plain = connect(host, request.intent, cancel);
+                    let name = shelbi_app::remote_window::bare_host(host);
+                    CheckOutcome::Explained(request.failure.as_ref().and_then(|failure| {
+                        diagnosis::explain_over(&*plain, host, name, failure, request.again)
+                    }))
                 }
             }
         }),
@@ -2071,6 +2105,8 @@ mod tests {
             run: 1,
             intent,
             restart: false,
+            failure: None,
+            again: false,
             target: shelbi_app::settings::machine_check::ReadinessTarget {
                 project: "p".into(),
                 machine: record_as.map(str::to_string),
@@ -2079,6 +2115,48 @@ mod tests {
                 work_dir: "/home/me/my project".into(),
                 record_as: record_as.map(str::to_string),
             },
+        }
+    }
+
+    /// The error is the check's whole answer, and says itself that there may be
+    /// more to it: finding that out is a run of its own.
+    #[test]
+    fn a_failed_connection_is_explained_in_a_second_run() {
+        let _home = crate::test_lock::isolated_home();
+        let refused = out(255, "", "ssh: connect to host build-server port 22: Connection refused");
+        let script = Arc::new(Script::new(vec![Ok(refused)]));
+        let (s, _) = service(&script, fake::Fetch::none());
+        let CheckOutcome::Checked(shown) = s.run(&request(ReadinessIntent::Test, None), Arc::default()) else { panic!() };
+        assert_eq!((shown.reach, script.scripts.lock().unwrap().len()), (Reach::Unreachable, 1));
+        let failure = shown.failure.expect("it may be more than SSH could say");
+        assert_eq!((failure.part, failure.line.as_deref()), (FailedPart::Ssh, Some("Connection refused")));
+
+        // The shared connection hung, and a plain `ssh` gets in.
+        let hung = Readiness::TimedOut { detail: "command did not finish within 30s".into() }.unexplained();
+        script.push(vec![Ok(out(0, "", ""))]);
+        let explain = ReadinessRequest { failure: hung, ..request(ReadinessIntent::Explain, None) };
+        let CheckOutcome::Explained(Some(more)) = s.run(&explain, Arc::default()) else { panic!() };
+        assert_eq!(
+            more,
+            "SSH to build-server works, but Shelbi's connection to it didn't start: command did not finish within 30s."
+        );
+    }
+
+    #[test]
+    fn only_a_failure_with_more_to_it_is_asked_about() {
+        let asks = |r: Readiness| r.unexplained().map(|f| f.part);
+        let detail = |s: &str| s.to_string();
+        assert_eq!(asks(Readiness::Unreachable { detail: detail("No route to host") }), Some(FailedPart::Ssh));
+        assert_eq!(asks(Readiness::Unreachable { detail: detail(m::NO_DIAGNOSTIC) }), Some(FailedPart::Shelbi));
+        for settled in [
+            Readiness::Unreachable { detail: detail("ssh: Could not resolve hostname devbox: nodename") },
+            Readiness::AuthDenied { detail: detail("Permission denied (publickey).") },
+            Readiness::HostKey { detail: detail("Host key verification failed.") },
+            Readiness::TimedOut { detail: detail("… stderr before kill: To authenticate, visit: https://example.com") },
+            Readiness::Cancelled,
+            Remote::default().check(),
+        ] {
+            assert_eq!(asks(settled.clone()), None, "{settled:?}");
         }
     }
 

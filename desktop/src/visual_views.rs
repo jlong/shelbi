@@ -530,6 +530,7 @@ pub fn run(out: PathBuf) -> ! {
             online: true,
             renamed_to: None,
         };
+        let silent = RemoteError::Unreachable { host: host.into(), reason: "the relay didn't start".into() };
         let states: Vec<(&str, MachineStatus, Option<RemoteError>, bool)> = vec![
             ("connecting", MachineStatus::Connecting, None, false),
             ("reconnecting", MachineStatus::Reconnecting, None, false),
@@ -540,7 +541,10 @@ pub fn run(out: PathBuf) -> ! {
             ("offline", err(MachineError::Offline(gone)), Some(unreachable.clone()), false),
             ("offline-busy", err(MachineError::Offline(gone)), Some(unreachable.clone()), true),
             ("online-refused", err(MachineError::Unreachable { retrying: false }), Some(unreachable.clone()), false),
-            ("online-still-trying", err(MachineError::Unreachable { retrying: true }), Some(unreachable), false),
+            ("online-still-trying", err(MachineError::Unreachable { retrying: true }), Some(unreachable.clone()), false),
+            // `tn-ping`: what was found out after the error.
+            ("online-pinged", err(MachineError::Unreachable { retrying: false }), Some(unreachable), false),
+            ("settled", err(MachineError::Unreachable { retrying: false }), Some(silent), false),
             ("sign-in", err(MachineError::SignIn { asked: true }), Some(refused), false),
             ("needs-key", err(MachineError::SignIn { asked: false }), Some(no_key), false),
             ("host-key", err(MachineError::HostKey), Some(RemoteError::HostKey { host: host.into() }), false),
@@ -575,6 +579,14 @@ pub fn run(out: PathBuf) -> ! {
                 line: (name == "not-connected").then_some(line),
                 gone: (name == "project-gone").then_some("api"),
                 tailnet: name.starts_with("online-").then(|| online.clone()),
+                diagnosis: match name {
+                    "online-pinged" => Some(
+                        "Tailscale reaches devbox directly (6 ms), but nothing accepted SSH there. \
+                         Check that its SSH server is running.",
+                    ),
+                    "settled" => Some("SSH to devbox works, but Shelbi's connection to it didn't start."),
+                    _ => None,
+                },
                 now,
                 setup: None,
             });

@@ -1,4 +1,5 @@
 mod hosts;
+mod ping;
 mod state;
 
 use std::net::TcpListener;
@@ -325,7 +326,9 @@ fn a_refresh_keeps_what_shelbi_learned_about_a_host() {
     let found = routes(&[("jlong@devbox", "nDevbox"), ("gone", "nGone")]);
 
     let after = TailnetFile::after(Some(&before), &status("running"), found.clone(), at("15:00:20"), Duration::ZERO);
-    assert_eq!(after.hosts["jlong@devbox"], TailnetHost { tailscale: PeerState::Online, ..devbox.clone() });
+    let now = TailnetHost { ip: "100.64.0.3".parse().ok(), tailscale: PeerState::Online, ..devbox.clone() };
+    assert_eq!(after.hosts["jlong@devbox"], now);
+    let unknown = TailnetHost { tailscale: PeerState::Unknown, ..now };
     assert_eq!(after.hosts["gone"].tailscale, PeerState::Unknown);
 
     // The same spelling, and now another machine.
@@ -334,7 +337,7 @@ fn a_refresh_keeps_what_shelbi_learned_about_a_host() {
     assert_eq!((moved.hosts["jlong@devbox"].last_ssh_ok, moved.hosts.len()), (None, 1));
 
     let failed = TailnetFile::after_failure(Some(&after), found.clone(), at("15:00:40"));
-    assert_eq!(failed.hosts["jlong@devbox"], devbox, "nothing from Tailscale, and the rest kept");
+    assert_eq!(failed.hosts["jlong@devbox"], unknown, "nothing from Tailscale, and the rest kept");
     assert_eq!(failed.tailnet.as_deref(), Some("tStable1"));
 
     let elsewhere = TailnetFile::after(Some(&after), &status("other_tailnet"), found, at("15:00:40"), Duration::ZERO);

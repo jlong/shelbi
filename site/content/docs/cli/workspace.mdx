@@ -166,7 +166,8 @@ shows `in_progress: <task-id>` or `review: <task-id>` from the board; every
 other slot's session is probed (over SSH for remotes) to tell `idle` from
 `occupied (user shell)`, `orphaned session`, or `unreachable (<reason>)`. The
 reason is the last thing the connection said, such as
-``relay to `devbox`: Connection refused``. For the poller's finer-grained read of an in-flight issue (`working`,
+``relay to `devbox`: Connection refused``. If Shelbi found out more about that
+machine in the last 5 minutes, it's printed below the table. For the poller's finer-grained read of an in-flight issue (`working`,
 `awaiting_input`, `blocked`), use [`status`](#status).
 
 ## stop

@@ -810,6 +810,99 @@ fn try_now_reaches_the_tab_waiting_on_an_offline_machine(cx: &mut TestAppContext
     assert!(read(cx, a, |w, _| w.shows_key(&far_key()) && w.is_remote()));
 }
 
+/// What [`crate::platform::launch::ExplainFailure`] was asked, as (reason, again).
+#[derive(Clone, Default)]
+struct Asked(Arc<std::sync::Mutex<Vec<(String, bool)>>>);
+
+impl Asked {
+    fn all(&self) -> Vec<(String, bool)> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+/// Answer every question about a failure with `line`.
+fn explain_with(cx: &mut TestAppContext, line: &'static str) -> Asked {
+    let asked = Asked::default();
+    let seen = asked.clone();
+    cx.update(|cx| {
+        cx.set_global(crate::platform::launch::ExplainFailure(Arc::new(move |host, reason, again| {
+            assert_eq!(host, HOST);
+            seen.0.lock().unwrap().push((reason.to_string(), again));
+            Some(line.to_string())
+        })))
+    });
+    asked
+}
+
+/// `tn-ping`: the error shows first, and what was found out about it follows.
+#[gpui::test]
+fn a_failure_is_asked_about_once_and_again_for_try_again(cx: &mut TestAppContext) {
+    const FOUND: &str = "Tailscale reaches devbox directly (6 ms), but nothing accepted SSH there.";
+    let f = tearoff_fixture(cx, &["alpha"]);
+    let far = FarHost::new("ms-explain");
+    reach(cx, &far);
+    watch_with_clock(cx);
+    let asked = explain_with(cx, FOUND);
+    let refused = || RemoteError::Unreachable { host: HOST.into(), reason: "Connection refused".into() };
+    far.remote.fail_host(HOST, refused());
+    let a = restored_on(cx, &f, &far_key(), 0);
+    cx.run_until_parked();
+    let body = |cx: &mut TestAppContext| read(cx, a, |w, cx| w.machine_screen(cx)).expect("the machine screen").body;
+    assert_eq!(body(cx).last().unwrap(), FOUND);
+    assert_eq!(asked.all(), [("Connection refused".to_string(), false)]);
+
+    // It's about that failure only: another one is on screen without it.
+    let machines = machines(cx);
+    let timed_out = RemoteError::Unreachable { host: HOST.into(), reason: "Operation timed out".into() };
+    cx.update(|cx| machines.update(cx, |r, cx| r.fail_now(HOST, timed_out, cx)));
+    assert!(!body(cx).iter().any(|line| line == FOUND));
+
+    update(cx, a, |w, window, cx| {
+        w.machine_click(boot_view::MachineClick::Action(boot_view::MachineAction::TryAgain), window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(asked.all().last().unwrap(), &("Connection refused".to_string(), true));
+    assert_eq!((body(cx).last().unwrap().as_str(), asked.all().len()), (FOUND, 2));
+
+    // Up, and nothing is left of it.
+    far.remote.add_host(HOST, USER, &[(PROJECT, "~/Workspaces/far")]);
+    update(cx, a, |w, window, cx| {
+        w.machine_click(boot_view::MachineClick::Action(boot_view::MachineAction::TryAgain), window, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(status_of(cx, &far), MachineStatus::Connected);
+    assert!(reg(cx, |r| r.diagnosis(HOST).is_none()));
+}
+
+/// A dropped link is retried for as long as it's down, and that never asks
+/// Tailscale on a schedule.
+#[gpui::test]
+fn the_retries_of_a_dropped_link_ask_nothing_more(cx: &mut TestAppContext) {
+    let f = tearoff_fixture(cx, &["alpha"]);
+    let far = FarHost::new("ms-explain-retry");
+    reach(cx, &far);
+    let clock = watch_with_clock(cx);
+    let asked = explain_with(cx, "found");
+    let a = open_at(cx, &f, "alpha", 0, frame(0.0, 0.0), &["alpha"]);
+    open_far_in(cx, &far, a);
+    far.drop_link();
+    tick(cx, &clock, 1);
+    assert_eq!(status_of(cx, &far), MachineStatus::Reconnecting);
+    assert!(asked.all().is_empty(), "nothing to explain while it's only reconnecting");
+    let looks = (RECONNECT_GRACE.as_secs() / REMOTE_WATCH.as_secs()) as usize;
+    tick(cx, &clock, looks + 2);
+    assert_eq!(status_of(cx, &far), MachineStatus::Error(MachineError::Unreachable { retrying: true }));
+    let probes = reg(cx, |r| r.probes(HOST));
+    tick(cx, &clock, 200);
+    assert!(reg(cx, |r| r.probes(HOST)) > probes + 2);
+    assert_eq!(asked.all().len(), 1, "{:?}", asked.all());
+    // Try Now asks again.
+    let machines = machines(cx);
+    cx.update(|cx| machines.update(cx, |r, cx| r.retry(HOST, cx)));
+    cx.run_until_parked();
+    assert_eq!((asked.all().len(), asked.all()[1].1), (2, true));
+}
+
 #[gpui::test]
 fn a_live_link_beats_an_offline_peer(cx: &mut TestAppContext) {
     let f = tearoff_fixture(cx, &["alpha"]);

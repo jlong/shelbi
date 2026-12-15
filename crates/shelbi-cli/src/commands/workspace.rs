@@ -11,9 +11,11 @@ use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use clap::Subcommand;
 use shelbi_core::{Column, Host, IntegrationMode, Issue, WorkspaceSpec};
+use shelbi_orchestrator::machine::tailnet_failure;
 use shelbi_orchestrator::pool_admin::{self, PoolError};
 use shelbi_orchestrator::session_backend::KillReason;
 use shelbi_orchestrator::workspace as orch_workspace;
+use shelbi_ssh::failure::classify_failure;
 use shelbi_state::tailnet::{self, FailedPart, Failure, MachineState, Offline};
 use shelbi_state::WorkspaceStatus;
 
@@ -250,12 +252,15 @@ pub(crate) fn print_workspaces(project: &str) -> Result<()> {
     let review_by_ws = review_assignments(&p, &review);
 
     let offline = tailnet::offline_machines(&p);
-    let occupied = occupied_idle_workspaces(&p, &assigned, &review_by_ws, &offline)?;
+    let (occupied, diagnoses) = occupied_idle_workspaces(&p, &assigned, &review_by_ws, &offline)?;
     let modes = workspace_integration_modes(&p);
     for line in
         render_list_with_occupied(&p.workspaces, &assigned, &review_by_ws, &occupied, &modes, &offline)?
     {
         println!("{line}");
+    }
+    for line in diagnoses {
+        println!("\n{line}");
     }
 
     // Cutover: call out workspaces still pending the tmux→session migration, so
@@ -397,12 +402,22 @@ fn probe_failed(machine: &shelbi_core::Machine, reason: String) -> OccupiedKind 
     }
 }
 
+/// What a recent `tailscale ping` adds to `machine` failing for `reason`. It
+/// only looks at the last result: a listing never pings.
+fn last_diagnosis(machine: &shelbi_core::Machine, reason: &str) -> Option<String> {
+    let Host::Ssh { host } = machine.host() else { return None };
+    let said = reason.strip_prefix(&format!("relay to `{host}`: ")).unwrap_or(reason);
+    tailnet::last_diagnosis(&host, &machine.name, &tailnet_failure(&classify_failure(None, said)))
+}
+
+/// The workspaces with no work on them that aren't just idle, and what there is
+/// to add below the table about the machines that can't be reached.
 fn occupied_idle_workspaces(
     project: &shelbi_core::Project,
     in_progress: &[&Issue],
     review_by_ws: &BTreeMap<String, String>,
     offline: &BTreeMap<String, Offline>,
-) -> Result<BTreeMap<String, OccupiedKind>> {
+) -> Result<(BTreeMap<String, OccupiedKind>, Vec<String>)> {
     // A slot assigned an in-progress task OR serving a review-column task is
     // already accounted for by the renderer (`in_progress: <id>` / `review:
     // <id>`) — skip it here so a live review pane is never probed into an
@@ -420,6 +435,7 @@ fn occupied_idle_workspaces(
     // deadline × workspaces.
     let mut machine_down: BTreeMap<String, OccupiedKind> = BTreeMap::new();
     let mut occupied = BTreeMap::new();
+    let mut diagnoses = Vec::new();
     for workspace in &project.workspaces {
         if assigned.contains(workspace.name.as_str()) {
             continue;
@@ -460,13 +476,14 @@ fn occupied_idle_workspaces(
                 occupied.insert(workspace.name.clone(), kind);
             }
             orch_workspace::SlotProbe::Unreachable { reason } => {
+                diagnoses.extend(last_diagnosis(machine, &reason));
                 let kind = probe_failed(machine, reason);
                 machine_down.insert(workspace.machine.clone(), kind.clone());
                 occupied.insert(workspace.name.clone(), kind);
             }
         }
     }
-    Ok(occupied)
+    Ok((occupied, diagnoses))
 }
 
 /// Render the `shelbi workspace list` table: a header row followed by one

@@ -176,3 +176,29 @@ fn an_online_machine_that_fails_says_both() {
     assert_eq!(sandbox.reachable(), "unreachable");
     assert!(sandbox.ssh_runs() > 0);
 }
+
+/// What a recent ping found: below the table, once
+/// for the machine, and a listing never pings.
+#[test]
+fn a_recent_ping_is_added_below_the_list() {
+    let sandbox = Sandbox::new();
+    let list = || sandbox.run(&["--project", "demo", "workspace", "list"]);
+    let online = json!({ "tailscale": "online", "ip": "100.64.0.3" });
+    sandbox.tailscale_says(1, online.clone());
+    let before = list();
+    assert!(!before.contains("Tailscale"), "{before}");
+    let pinged = |mins: i64| {
+        sandbox.tailscale_says(1, online.clone());
+        let path = sandbox.home().join("tailnet.json");
+        let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let at = chrono::Utc::now() - chrono::TimeDelta::minutes(mins);
+        file["pings"] = json!({ "nTest": { "at": at, "answer": { "via": "direct", "ms": 6 } } });
+        std::fs::write(&path, file.to_string()).unwrap();
+        list()
+    };
+    let line = "\nTailscale reaches devbox directly (6 ms), but nothing accepted SSH there. \
+                Check that its SSH server is running.\n";
+    let after = pinged(1);
+    assert_eq!(after, format!("{before}{line}"), "the table is the same");
+    assert_eq!(pinged(6), before, "an old one says nothing");
+}

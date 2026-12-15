@@ -31,6 +31,7 @@
 
 mod cli;
 mod hosts;
+mod ping;
 mod state;
 mod status;
 #[cfg(test)]
@@ -51,6 +52,7 @@ use crate::{acquire_file_lock, acquire_file_lock_deadline, atomic_write, shelbi_
 pub use cli::find as find_cli;
 pub use hosts::{hosts_in_use, ssh_aliases, RECENT_REMOTES_FILE};
 use hosts::Routes;
+pub use ping::{ping, Ping, Pong, PING_AGAIN};
 pub use state::{ago, machine_state, FailedPart, Failure, MachineState, Offline, Unreachable};
 pub use status::{Node, Status};
 
@@ -145,6 +147,9 @@ pub struct TailnetFile {
     /// string it gives `ssh`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hosts: BTreeMap<String, TailnetHost>,
+    /// The last few minutes' pings, by [`Peer::id`].
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pings: BTreeMap<String, Ping>,
     /// How `ssh` reaches every host in use, kept for the next refresh.
     #[serde(default, skip_serializing_if = "is_default")]
     routes: Routes,
@@ -191,6 +196,9 @@ pub struct Peer {
 pub struct TailnetHost {
     /// The [`Node::id`] it is.
     pub peer: String,
+    /// Where to ping it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<IpAddr>,
     #[serde(default)]
     pub tailscale: PeerState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -307,6 +315,7 @@ impl TailnetFile {
                     let node = status.peer(&peer);
                     let state = node.map(|n| status.state_of(n)).unwrap_or_default();
                     let host_now = TailnetHost {
+                        ip: node.and_then(|n| ping::ping_address(&n.ips)),
                         tailscale: state,
                         last_seen: node.and_then(|n| last_seen(n, state)),
                         expired: state == PeerState::Offline && node.is_some_and(|n| n.expired),
@@ -318,6 +327,7 @@ impl TailnetFile {
                     Some((host.clone(), host_now))
                 })
                 .collect(),
+            pings: prev.map(|f| f.recent_pings(now)).unwrap_or_default(),
             routes,
             asked: prev.map(|f| f.asked.clone()).unwrap_or_default(),
         }
@@ -342,6 +352,7 @@ impl TailnetFile {
             me: None,
             peers: Vec::new(),
             hosts,
+            pings: prev.map(|f| f.recent_pings(now)).unwrap_or_default(),
             routes,
             asked: prev.map(|f| f.asked.clone()).unwrap_or_default(),
         }
@@ -513,6 +524,23 @@ pub fn host_state(host: &shelbi_core::Host, failure: Option<Failure>) -> Option<
     let now = Utc::now();
     let file = with_reader(|reader| reader.read_at(now));
     Some(machine_state(file.as_deref(), host, failure, now))
+}
+
+/// What the last ping of `host` adds to `failure`, as sentences about `name`,
+/// while that still counts ([`TailnetFile::last_ping`]). It only looks at the
+/// file. `None` without Tailscale.
+pub fn last_diagnosis(host: &str, name: &str, failure: &Failure) -> Option<String> {
+    let now = Utc::now();
+    let file = with_reader(|reader| reader.read_at(now))?;
+    file.last_ping(host, now)?.explain(name, failure)
+}
+
+/// The OS of the machine `host` is, as Tailscale names it (`linux`, `macOS`),
+/// when it says.
+pub fn os_of(host: &str) -> Option<String> {
+    let file = with_reader(TailnetReader::read)?;
+    let id = &file.hosts.get(host)?.peer;
+    file.peers.iter().find(|p| p.id == *id).map(|p| p.os.clone()).filter(|os| !os.is_empty())
 }
 
 /// This process's own reader, so asking again costs two looks at a file's time.
