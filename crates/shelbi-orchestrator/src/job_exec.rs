@@ -25,6 +25,7 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -50,12 +51,12 @@ const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
 /// it always has.
 const ENV_FILE: &str = "env.json";
 
-/// Leave the caller's environment for job `id`'s runner (owner-only, deleted
-/// by the runner as soon as it reads it).
-pub(crate) fn write_job_env(project: &str, id: &str) -> Result<()> {
+/// Leave the caller's environment in a job's directory for its runner
+/// (owner-only, deleted by the runner as soon as it reads it).
+pub(crate) fn write_job_env(dir: &Path) -> Result<()> {
     let env: BTreeMap<String, String> = std::env::vars().collect();
     let body = serde_json::to_vec(&env).map_err(|e| Error::Other(format!("job env: {e}")))?;
-    let path = awareness::job_dir(project, id)?.join(ENV_FILE);
+    let path = dir.join(ENV_FILE);
     let mut options = std::fs::OpenOptions::new();
     options.create(true).write(true).truncate(true);
     #[cfg(unix)]
@@ -67,13 +68,30 @@ pub(crate) fn write_job_env(project: &str, id: &str) -> Result<()> {
     file.write_all(&body).map_err(Error::Io)
 }
 
-/// Read and delete the environment `job run` left for job `id`. `None` when
-/// there is none (a runner started some other way).
-fn take_job_env(project: &str, id: &str) -> Option<BTreeMap<String, String>> {
-    let path = awareness::job_dir(project, id).ok()?.join(ENV_FILE);
+/// Read and delete the environment `job run` left in a job's directory, with
+/// this runner's own terminal variables ([`TERMINAL_VARS`]). `None` when there
+/// is none (a runner started some other way).
+pub(crate) fn take_job_env(dir: &Path) -> Option<BTreeMap<String, String>> {
+    let path = dir.join(ENV_FILE);
     let text = std::fs::read(&path).ok()?;
     let _ = std::fs::remove_file(&path);
-    serde_json::from_slice(&text).ok()
+    let mut env: BTreeMap<String, String> = serde_json::from_slice(&text).ok()?;
+    for key in TERMINAL_VARS {
+        match std::env::var(key) {
+            Ok(value) => env.insert(key.to_string(), value),
+            Err(_) => env.remove(key),
+        };
+    }
+    Some(env)
+}
+
+/// The login shell a job runs under: the caller's `$SHELL`, else this
+/// process's.
+pub(crate) fn job_shell(env: Option<&BTreeMap<String, String>>) -> String {
+    env.and_then(|e| e.get("SHELL").cloned())
+        .or_else(|| std::env::var("SHELL").ok())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/sh".to_string())
 }
 
 /// The terminal variables the session sets for its child, which the
@@ -107,21 +125,8 @@ pub fn run_job_exec(project: &str, id: &str, argv: &[String]) -> Result<()> {
     if let Err(e) = awareness::set_job_runner_pid(project, id, std::process::id()) {
         tracing::warn!(project, job = %id, error = %e, "job runner pid not recorded");
     }
-    let mut env = take_job_env(project, id);
-    if let Some(env) = env.as_mut() {
-        for key in TERMINAL_VARS {
-            match std::env::var(key) {
-                Ok(value) => env.insert(key.to_string(), value),
-                Err(_) => env.remove(key),
-            };
-        }
-    }
-    let shell = env
-        .as_ref()
-        .and_then(|e| e.get("SHELL").cloned())
-        .or_else(|| std::env::var("SHELL").ok())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/bin/sh".to_string());
+    let env = take_job_env(&awareness::job_dir(project, id)?);
+    let shell = job_shell(env.as_ref());
     run_command(project, id, &login_shell_argv(&shell, argv), env.as_ref(), true)
 }
 
@@ -154,9 +159,21 @@ fn run_command(
     if let Some(parent) = output_path.parent() {
         shelbi_state::ensure_dir(parent)?;
     }
-    let status = run_in_pty(&output_path, argv, env, live);
-    let tail = awareness::tail_lines(&output_path, awareness::JOB_TAIL_LINES);
-    let result = match status {
+    let result = run_to_result(&output_path, argv, env, live);
+    awareness::write_job_result(project, id, &result)
+}
+
+/// Run `argv` in a PTY, its output as plain text appended to `output_path`,
+/// and say how it ended.
+pub(crate) fn run_to_result(
+    output_path: &Path,
+    argv: &[String],
+    env: Option<&BTreeMap<String, String>>,
+    live: bool,
+) -> JobResult {
+    let status = run_in_pty(output_path, argv, env, live);
+    let tail = awareness::tail_lines(output_path, awareness::JOB_TAIL_LINES);
+    match status {
         Ok(Exit { code, signal }) => JobResult {
             exit_code: code,
             signal,
@@ -171,9 +188,14 @@ fn run_command(
             tail,
             error: Some(error),
         },
-    };
-    awareness::write_job_result(project, id, &result)
+    }
 }
+
+/// Set once a runner has nothing left but to hand its result to a hub on
+/// another machine ([`crate::job_remote`]), which can take as long as the
+/// connection to it is down: a signal then ends the runner, since the command's
+/// process group is gone and its id may be another's.
+pub(crate) static COMMAND_GONE: AtomicBool = AtomicBool::new(false);
 
 /// How the command ended: an exit code, or the signal that ended it.
 struct Exit {
@@ -334,6 +356,9 @@ fn forward_signals(pid: libc::pid_t, master: Arc<Mutex<Box<dyn MasterPty + Send>
                     let _ = master.lock().unwrap().resize(pty_size(size));
                 }
                 continue;
+            }
+            if COMMAND_GONE.load(Ordering::SeqCst) {
+                std::process::exit(1);
             }
             // A hangup stays a hangup; an interrupt or terminate is a
             // terminate, what `job cancel` has always sent the command.

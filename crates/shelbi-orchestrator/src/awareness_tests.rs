@@ -46,6 +46,8 @@ fn mins(n: u64) -> Duration {
 #[derive(Default)]
 struct FakeProbe {
     alive: RefCell<HashSet<u32>>,
+    /// Jobs on another machine whose runner is known to have gone.
+    gone_runners: RefCell<HashSet<String>>,
     ci: RefCell<Option<WatchVerdict>>,
     pr: RefCell<Option<WatchVerdict>>,
     remote_calls: Cell<u32>,
@@ -61,6 +63,9 @@ struct FakeProbe {
 impl AwarenessProbe for FakeProbe {
     fn pid_alive(&self, pid: u32) -> bool {
         self.alive.borrow().contains(&pid)
+    }
+    fn remote_runner_gone(&self, _: &Project, id: &str, _: &JobRemote) -> bool {
+        self.gone_runners.borrow().contains(id)
     }
     fn commit_ci(&self, _: &Project, _: &str, _: bool) -> Result<Option<WatchVerdict>> {
         self.remote_calls.set(self.remote_calls.get() + 1);
@@ -714,4 +719,33 @@ fn a_worker_started_jobs_overdue_alert_goes_to_the_worker() {
     assert_eq!(ev[0], format!(r#"project=demo job id={id} overdue estimate=30m elapsed=1h label="desktop tests""#));
     assert!(ev[1].starts_with(&format!("project=demo job id={id} kind=pid")), "{ev:?}");
     assert_eq!(probe.delivered.borrow().len(), 2);
+}
+
+/// A job on another machine: no pid of this machine's is its runner's, so only
+/// its report, or its machine saying the runner is gone, ends it.
+#[test]
+fn a_remote_job_ends_by_its_report_or_once_its_runner_is_known_to_be_gone() {
+    let _home = home();
+    let probe = FakeProbe::default();
+    let mut state = AwarenessTickState::default();
+    let add = |kind| {
+        let remote = JobRemote { host: "far".into(), key: "k".into() };
+        awareness::add_job_at(P, NewJob { kind, target: "77".into(), ..NewJob::default() }, Some(remote)).unwrap().id
+    };
+    let (command, watch, lost) = (add(JobKind::Command), add(JobKind::Pid), add(JobKind::Command));
+    let now = Utc::now();
+    // Pid 77 isn't running here, and none has a runner's pid: nothing is said.
+    run(&mut state, now + chrono::Duration::minutes(30), &probe);
+    assert!(events().is_empty() && store().jobs.len() == 3, "{:?}", events());
+
+    finish(&command, 3, &["boom"]);
+    finish(&watch, 0, &[]);
+    probe.gone_runners.borrow_mut().insert(lost.clone());
+    // Just started, a runner may not be up yet.
+    run(&mut state, now, &probe);
+    assert!(matches!(store().jobs.as_slice(), [only] if only.id == lost));
+    run(&mut state, now + chrono::Duration::minutes(5), &probe);
+    let status = |id: &str| awareness::find_job_record(P, id).unwrap().unwrap().status;
+    assert_eq!((status(&command), status(&watch), status(&lost)), (JobStatus::Failed, JobStatus::Exited, JobStatus::Failed));
+    assert!(events()[2].contains("the job runner exited without recording a result"), "{:?}", events());
 }

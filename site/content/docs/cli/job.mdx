@@ -58,9 +58,32 @@ another issue, the job writes its `job` line to the events log as above, and
 the orchestrator handles it. `job list` marks a worker's job `by <workspace>`,
 `job list --all` adds a `by:` line, and `job log` names who started it.
 
-A worker on a remote machine runs that machine's `shelbi`, whose jobs the hub
-doesn't watch, so its result is never routed back. The shipped agent preamble
-tells agents to run the command directly where `shelbi` isn't on the PATH.
+### On a remote machine
+
+A worker on a remote machine starts jobs the same way. The command runs on the
+worker's machine, and the job is kept on the hub: it is in the hub's `job
+list`, the worker shows as waiting, an estimate that runs out is reported, and
+the result goes to the worker's session. `job list`, `job log`, `job estimate`
+and `job cancel` reach the hub's jobs from either machine. This holds whether or
+not a project of the same name is registered on the worker's machine.
+
+- The output is sent to the hub as it is written, so `job log` reads it there.
+  The worker's machine keeps its own copy under `~/.shelbi/hub-jobs/` for a week
+  after the job ends. The path is printed when the job starts.
+- The Jobs screen shows a running remote job's output so far, not its live
+  terminal.
+- `--pid` watches a process on the worker's machine.
+- A canceled command is stopped within a few seconds, when its machine next
+  reports to the hub.
+- If the connection to the hub drops, the job keeps running, and what the hub
+  missed is sent once it is back, for up to a day after the job ends.
+- A job can't be started while the hub can't be reached. `shelbi job run` says
+  so and doesn't run the command, and the worker can run it directly instead.
+- Both machines need a `shelbi` that supports this. An older one on the hub
+  doesn't answer, and `job run` says so.
+
+The shipped agent preamble tells agents to run the command directly where
+`shelbi` isn't on the PATH.
 
 ## run
 
@@ -88,7 +111,7 @@ Watches something already running:
 
 | Option | Meaning |
 | --- | --- |
-| `--pid <PID>` | A process on this machine, until it exits. |
+| `--pid <PID>` | A process on the machine you run the command on, until it exits. |
 | `--ci <SHA>` | A commit's CI on GitHub, until every reported check has finished. A short sha or ref is resolved in the current repository. |
 | `--pr <NUMBER>` | A pull request, until it merges, closes, or its checks settle. |
 | `--label <LABEL>` | A short name for the event and `job list`. |

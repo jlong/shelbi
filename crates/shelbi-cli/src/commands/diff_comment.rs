@@ -10,9 +10,6 @@
 //! both clients with no refresh: an open view looks at the store every couple of
 //! seconds.
 
-use std::io::{Read, Write};
-use std::net::{Shutdown, TcpStream};
-use std::os::unix::net::UnixStream;
 use std::time::Duration;
 
 use anyhow::{anyhow, Result};
@@ -20,6 +17,7 @@ use clap::Subcommand;
 use serde_json::{json, Value};
 use shelbi_app::diff::comments::{format_comment, Author, CommentDoc};
 use shelbi_app::diff::store::DiffStore;
+use shelbi_state::hub_link::{AskError, HubAddr};
 
 use super::require_project;
 
@@ -149,45 +147,11 @@ fn hub_result(answer: Value) -> Result<Value> {
 
 /// Ask the hub, when this pane knows where it is. `None`: nobody to ask.
 fn ask_hub(message: &Value) -> Option<Result<Value>> {
-    let addr = std::env::var("SHELBI_HUB_ADDR")
-        .ok()
-        .filter(|a| !a.is_empty())
-        .or_else(|| std::env::var("SHELBI_HUB_SOCK").ok().filter(|s| !s.is_empty()).map(|s| format!("unix:{s}")))?;
-    let mut line = message.to_string();
-    line.push('\n');
-    let answer = if let Some(hostport) = addr.strip_prefix("tcp:") {
-        let stream = TcpStream::connect(hostport).ok()?;
-        stream.set_read_timeout(Some(HUB_WAIT)).ok()?;
-        // Named: with objc2's blanket `Read for &CFRetained<T>` in the
-        // build, inferring `S` from the closure alone overflows.
-        converse::<TcpStream>(&stream, line.as_bytes(), |s: &TcpStream| s.shutdown(Shutdown::Write))
-    } else {
-        let stream = UnixStream::connect(addr.strip_prefix("unix:").unwrap_or(&addr)).ok()?;
-        stream.set_read_timeout(Some(HUB_WAIT)).ok()?;
-        converse::<UnixStream>(&stream, line.as_bytes(), |s: &UnixStream| s.shutdown(Shutdown::Write))
-    };
-    Some(answer)
-}
-
-/// One line out, then the answer line. The daemon may lead with a hello.
-fn converse<'a, S>(stream: &'a S, line: &[u8], half_close: impl Fn(&S) -> std::io::Result<()>) -> Result<Value>
-where
-    &'a S: Read + Write,
-{
-    let mut writer: &S = stream;
-    writer.write_all(line)?;
-    half_close(stream)?;
-    let mut text = String::new();
-    let mut reader: &S = stream;
-    reader.read_to_string(&mut text)?;
-    parse_answer(&text)
-}
-
-fn parse_answer(text: &str) -> Result<Value> {
-    text.lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .find(|v| v.get("ok").is_some())
-        .ok_or_else(|| anyhow!("the hub didn't answer: it may be older than this shelbi (run `shelbi reload`)"))
+    match HubAddr::from_env()?.ask(message, HUB_WAIT) {
+        Ok(answer) => Some(Ok(answer)),
+        Err(AskError::Unreachable(_)) => None,
+        Err(e) => Some(Err(anyhow!(e))),
+    }
 }
 
 /// The `diff-comment` verb, on the hub. Always a line of JSON, so the worker
@@ -294,12 +258,5 @@ mod tests {
         let text = list_text(&doc);
         assert!(text.starts_with("1. [thread abc-1] a.rs:3\n"), "{text}");
         assert_eq!(list_text(&CommentDoc::default()), "No comments on this task.\n");
-    }
-
-    #[test]
-    fn the_answer_is_found_past_a_hello_line() {
-        let answer = parse_answer("{\"daemon\":\"hello\"}\n{\"ok\":true}\n").unwrap();
-        assert_eq!(answer["ok"], true);
-        assert!(parse_answer("ok\n").unwrap_err().to_string().contains("didn't answer"));
     }
 }

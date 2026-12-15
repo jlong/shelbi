@@ -12,6 +12,10 @@
 //! workspace now serves another task), or the job has no starter, the report is
 //! the `job` line in `events.log` it always was.
 //!
+//! A worker on another machine is reached the same way. Asking whether its
+//! session is up goes over SSH, so the tick only checks that the workspace
+//! exists ([`starter_may_be_live`]) and the delivery asks.
+//!
 //! The prompt is delivered off the tick's thread ([`deliver_or_fall_back`]):
 //! it takes the workspace's lock, as every send and dispatch does, re-checks
 //! the session under it, and falls back to the feed when the session has moved
@@ -156,7 +160,7 @@ fn whole_minutes(d: Duration) -> Duration {
 pub fn starter_from_env(project: &str) -> Option<JobStarter> {
     starter_from(project, |key| std::env::var(key).ok(), |task| {
         let project = shelbi_state::load_project(project).ok()?;
-        workspace_serving(&project, task, |name| SessionProcessBackend.live_session_task(name))
+        workspace_serving(&project, task, |name| live_session_task(&Host::Local, name))
     })
 }
 
@@ -199,32 +203,48 @@ fn workspace_serving(
         .workspaces
         .iter()
         .find(|ws| {
-            local_session_name(project, &ws.name)
-                .is_some_and(|name| session_task(&name).flatten().as_deref() == Some(task))
+            workspace_session(project, &ws.name)
+                .filter(|(host, _)| *host == Host::Local)
+                .is_some_and(|(_, name)| session_task(&name).flatten().as_deref() == Some(task))
         })
         .map(|ws| ws.name.clone())
 }
 
-/// The session name of `workspace`'s agent, when it runs on this machine. A
-/// remote workspace's job could not have been started here: its `shelbi`
-/// writes the remote machine's own store.
-fn local_session_name(project: &Project, workspace: &str) -> Option<String> {
+/// The machine and session name of `workspace`'s agent.
+fn workspace_session(project: &Project, workspace: &str) -> Option<(Host, String)> {
     let spec = project.workspace(workspace)?;
-    let machine = project.machine(&spec.machine)?;
-    if machine.host() != Host::Local {
-        return None;
-    }
+    let host = project.machine(&spec.machine)?.host();
     let target = crate::workspace::workspace_target(project, spec).ok()?;
-    Some(session_name(&target))
+    Some((host, session_name(&target)))
+}
+
+/// The task the live session `name` on `host` serves: `None` when there is no
+/// live session of that name (or its machine can't be asked), `Some(None)` for
+/// one serving no task. Over SSH for another machine, so it can block.
+fn live_session_task(host: &Host, name: &str) -> Option<Option<String>> {
+    match host {
+        Host::Local => SessionProcessBackend.live_session_task(name),
+        Host::Ssh { .. } => crate::remote_session::live_session_task(host, name),
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Delivering a report
 
 /// Whether `starter`'s session is up and still serves the task it started the
-/// job for, so a report can go to it.
+/// job for, so a report can go to it. Blocks on SSH for a worker on another
+/// machine.
 pub fn starter_live(project: &Project, starter: &JobStarter) -> bool {
-    starter_live_with(project, starter, |name| SessionProcessBackend.live_session_task(name))
+    starter_live_with(project, starter, live_session_task)
+}
+
+/// [`starter_live`] without waiting on another machine: a worker there counts
+/// as live, for [`deliver_or_fall_back`] to find out.
+pub fn starter_may_be_live(project: &Project, starter: &JobStarter) -> bool {
+    match workspace_session(project, &starter.workspace) {
+        Some((Host::Ssh { .. }, _)) => true,
+        _ => starter_live(project, starter),
+    }
 }
 
 /// [`starter_live`] over a lookup of a live session's task (`None`: no live
@@ -232,12 +252,12 @@ pub fn starter_live(project: &Project, starter: &JobStarter) -> bool {
 fn starter_live_with(
     project: &Project,
     starter: &JobStarter,
-    session_task: impl Fn(&str) -> Option<Option<String>>,
+    session_task: impl Fn(&Host, &str) -> Option<Option<String>>,
 ) -> bool {
-    let Some(name) = local_session_name(project, &starter.workspace) else {
+    let Some((host, name)) = workspace_session(project, &starter.workspace) else {
         return false;
     };
-    match (session_task(&name), starter.task.as_deref()) {
+    match (session_task(&host, &name), starter.task.as_deref()) {
         (None, _) => false,
         // A session redispatched to another task (or now serving none) isn't the
         // one that asked.
@@ -297,16 +317,24 @@ mod tests {
     #[test]
     fn a_starter_is_live_only_while_its_session_serves_the_same_task() {
         let p = project();
+        let sessions = |_: &Host, name: &str| sessions(name);
         assert!(starter_live_with(&p, &starter("alpha", Some("t1")), sessions));
         // Redispatched to another task: not the session that asked.
         assert!(!starter_live_with(&p, &starter("bravo", Some("t1")), sessions));
         // Session gone.
-        assert!(!starter_live_with(&p, &starter("alpha", Some("t1")), |_| None));
+        assert!(!starter_live_with(&p, &starter("alpha", Some("t1")), |_, _| None));
         // No task recorded: any live session of the workspace will do.
         assert!(starter_live_with(&p, &starter("bravo", None), sessions));
-        // Unknown and remote workspaces never are.
         assert!(!starter_live_with(&p, &starter("ghost", None), sessions));
-        assert!(!starter_live_with(&p, &starter("remote", None), |_| Some(None)));
+        // A worker on another machine is asked for there, by its own session's
+        // name. The tick doesn't wait for that.
+        let far = |host: &Host, name: &str| {
+            assert_eq!((host, name), (&Host::Ssh { host: "far.example".into() }, "w-remote/ws/agent"));
+            Some(Some("t1".to_string()))
+        };
+        assert!(starter_live_with(&p, &starter("remote", Some("t1")), far));
+        assert!(!starter_live_with(&p, &starter("remote", Some("t2")), far));
+        assert!(starter_may_be_live(&p, &starter("remote", Some("t2"))));
     }
 
     fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
