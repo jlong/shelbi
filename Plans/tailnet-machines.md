@@ -185,6 +185,12 @@ Rule 3.3 compares addresses, not labels, on purpose. If `mac2` resolves to a LAN
 - **`ssh -G`** runs again when a host is new, when `~/.ssh/config` or a file it includes changes, when the tailnet changes, after a wake, and once an hour.
 - **The name lookup** (rule 3.3) runs again every 10 minutes.
 - If either fails or times out, the last good mapping is kept, so a DNS hiccup doesn't drop a machine's status.
+**As built in `tn-map`:**
+
+- **The answers are cached in `tailnet.json`,** under `routes`, so a second process doesn't run `Match exec` again. It holds where each host in use connects, tailnet or not.
+- **A failed `ssh -G` or lookup is tried again after 10 minutes,** not on the next poll.
+- **`hosts.<host>.renamed_to`** has the new name after a rename (row 11).
+- **`last_ssh_ok` is also rewritten inside the 20 seconds when the stored one is older than `last_seen`.** Otherwise a machine that just answered would read as offline.
 
 ## 3. Where it runs
 
