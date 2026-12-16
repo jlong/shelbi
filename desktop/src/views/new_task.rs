@@ -426,7 +426,7 @@ impl NewTaskDialog {
                 },
                 button,
                 move |cx| {
-                    let theme = cx.global::<Theme>().opaque();
+                    let theme = Theme::of(cx).opaque();
                     rows.into_iter()
                         .map(|(i, o)| menu_row(menu, i, &o, cursor == Some(i), &theme, cx))
                         .collect()
@@ -653,7 +653,7 @@ impl Focusable for NewTaskDialog {
 impl Render for NewTaskDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A dialog: opaque over a translucent window, its fields too.
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         self.follow_focus(window, cx);
         let m = self.form.model();
         let title = dialog_text_field(

@@ -733,6 +733,15 @@ pub fn probe(host: &Host, name: &str) -> Liveness {
     }
 }
 
+/// The task the live remote session `name` was started for: `None` when there
+/// is no live session of that name or the machine can't be reached,
+/// `Some(None)` for one that names no task.
+pub fn live_session_task(host: &Host, name: &str) -> Option<Option<String>> {
+    let bin = relay_bin_for_host(host);
+    let sessions = with_channel(host, &bin, |ch| ch.list_sessions()).ok()?;
+    sessions.into_iter().find(|s| s.alive && s.name == name).map(|s| s.task)
+}
+
 /// Send text (no trailing Enter) to the remote session's input.
 pub fn send_text(host: &Host, name: &str, text: &str) -> Result<()> {
     let bin = relay_bin_for_host(host);

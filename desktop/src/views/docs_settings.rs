@@ -620,7 +620,7 @@ mod offscreen {
 
 impl Render for DocsSettingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         if std::mem::take(&mut self.reload) {
             self.visit_page(window, cx);
         }

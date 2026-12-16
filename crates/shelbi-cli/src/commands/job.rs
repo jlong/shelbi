@@ -14,6 +14,9 @@
 //! list --all` lists it, and `job log <id>` prints a command job's output,
 //! running or finished, while its log is kept.
 //!
+//! A worker on another machine gets the same commands over its hub's records
+//! ([`hub`]); what it runs still runs where it is.
+//!
 //! `__job-exec` is the hidden runner `job run` starts as the child of a
 //! Shelbi session of its own (`<project>/job/<id>`), so the Jobs screen can
 //! show the job's live terminal; it runs the command under the caller's login
@@ -35,6 +38,8 @@ use shelbi_state::awareness::{self, Job, JobKind, JobRecord, JobStarter, NewJob}
 const FOLLOW_POLL: Duration = Duration::from_millis(250);
 
 use super::require_registered_project;
+
+pub mod hub;
 
 #[derive(Debug, Subcommand)]
 pub enum JobCmd {
@@ -111,6 +116,12 @@ pub enum JobCmd {
 }
 
 pub fn run(project_opt: Option<String>, cmd: JobCmd) -> Result<()> {
+    if let Some(session) = hub::Session::of_worker() {
+        let project = super::require_project(project_opt.clone())?;
+        if hub::run(&session, &project, &cmd)? {
+            return Ok(());
+        }
+    }
     let project = require_registered_project(project_opt)?;
     match cmd {
         JobCmd::Run { label, estimate, cmd } => {
@@ -127,17 +138,7 @@ pub fn run(project_opt: Option<String>, cmd: JobCmd) -> Result<()> {
         }
         JobCmd::Watch { pid, ci, pr, label, estimate } => {
             let estimate = parse_estimate(estimate.as_deref())?;
-            let (kind, target) = match (pid, ci, pr) {
-                (Some(pid), _, _) => {
-                    if !runner::pid_alive(pid) {
-                        bail!("no running process {pid}");
-                    }
-                    (JobKind::Pid, pid.to_string())
-                }
-                (_, Some(sha), _) => (JobKind::Ci, resolve_commit(&sha)?),
-                (_, _, Some(pr)) => (JobKind::Pr, pr.to_string()),
-                _ => bail!("pass one of --pid, --ci or --pr"),
-            };
+            let (kind, target) = watch_target(pid, ci.as_deref(), pr)?;
             let job = awareness::add_job(&project, NewJob { kind, target, label, estimate, started_by: job_route::starter_from_env(&project) })
                 .map_err(|e| anyhow!(e))?;
             println!("✓ job {} watching {}", job.id, job.display_label());
@@ -147,53 +148,91 @@ pub fn run(project_opt: Option<String>, cmd: JobCmd) -> Result<()> {
         }
         JobCmd::Estimate { id, duration } => {
             let d = shelbi_core::parse_duration(&duration).map_err(|e| anyhow!(e))?;
-            let had = awareness::read_awareness(&project)
-                .map_err(|e| anyhow!(e))?
-                .jobs
-                .iter()
-                .find(|j| j.id == id)
-                .map(|j| j.estimate.is_some());
-            let Some(job) = awareness::set_job_estimate(&project, &id, d).map_err(|e| anyhow!(e))? else {
-                if awareness::find_job_record(&project, &id).map_err(|e| anyhow!(e))?.is_some() {
-                    bail!("job `{id}` has finished; estimates apply to running jobs");
-                }
-                bail!("no running job `{id}` (see `shelbi job list`)");
-            };
-            let verb = if had == Some(true) { "revised" } else { "set" };
-            println!(
-                "✓ {verb} estimate for job {}: {} ({})",
-                job.id,
-                shelbi_core::display_duration(d),
-                progress_of(&job, Utc::now()).map(|p| p.status_text()).unwrap_or_default()
-            );
+            let (job, had) = set_estimate(&project, &id, d)?;
+            print_estimated(&job, had, d);
             Ok(())
         }
         JobCmd::List { all, json } => {
-            let mut jobs = awareness::read_awareness(&project).map_err(|e| anyhow!(e))?.jobs;
-            newest_started_first(&mut jobs);
-            let history = if all {
-                awareness::read_job_history(&project).map_err(|e| anyhow!(e))?
-            } else {
-                Vec::new()
-            };
-            if json {
-                println!("{}", serde_json::to_string_pretty(&list_json(&jobs, &history)?)?);
-            } else if all {
-                print!("{}", render_all(&jobs, &history, Utc::now()));
-            } else {
-                print!("{}", render_list(&jobs, Utc::now()));
-            }
+            let (jobs, history) = read_list(&project, all)?;
+            print_list(&jobs, &history, all, json)
+        }
+        JobCmd::Log { id, lines, follow } => quietly_closed(print_log(&project, &id, lines, follow)),
+        JobCmd::Cancel { id } => {
+            print_canceled(&cancel(&project, &id)?);
             Ok(())
         }
-        JobCmd::Log { id, lines, follow } => log(&project, &id, lines, follow),
-        JobCmd::Cancel { id } => match runner::cancel_job(&project, &id).map_err(|e| anyhow!(e))? {
-            Some(job) => {
-                println!("✓ canceled job {}: {}", job.id, job.display_label());
-                Ok(())
-            }
-            None => bail!("no job `{id}` (see `shelbi job list`)"),
-        },
     }
+}
+
+/// What `job watch` is to watch. A pid must be running here; a commit is
+/// resolved in the current repository.
+fn watch_target(pid: Option<u32>, ci: Option<&str>, pr: Option<u64>) -> Result<(JobKind, String)> {
+    Ok(match (pid, ci, pr) {
+        (Some(pid), _, _) => {
+            if !runner::pid_alive(pid) {
+                bail!("no running process {pid}");
+            }
+            (JobKind::Pid, pid.to_string())
+        }
+        (_, Some(sha), _) => (JobKind::Ci, resolve_commit(sha)?),
+        (_, _, Some(pr)) => (JobKind::Pr, pr.to_string()),
+        _ => bail!("pass one of --pid, --ci or --pr"),
+    })
+}
+
+/// Set running job `id`'s estimate. Returns the job, and whether it had one.
+fn set_estimate(project: &str, id: &str, d: Duration) -> Result<(Job, bool)> {
+    let had = awareness::read_awareness(project)
+        .map_err(|e| anyhow!(e))?
+        .jobs
+        .iter()
+        .any(|j| j.id == id && j.estimate.is_some());
+    let Some(job) = awareness::set_job_estimate(project, id, d).map_err(|e| anyhow!(e))? else {
+        if awareness::find_job_record(project, id).map_err(|e| anyhow!(e))?.is_some() {
+            bail!("job `{id}` has finished; estimates apply to running jobs");
+        }
+        bail!("no running job `{id}` (see `shelbi job list`)");
+    };
+    Ok((job, had))
+}
+
+fn print_estimated(job: &Job, had: bool, d: Duration) {
+    println!(
+        "✓ {} estimate for job {}: {} ({})",
+        if had { "revised" } else { "set" },
+        job.id,
+        shelbi_core::display_duration(d),
+        progress_of(job, Utc::now()).map(|p| p.status_text()).unwrap_or_default()
+    );
+}
+
+/// The running jobs, newest first, and with `all` the finished ones.
+fn read_list(project: &str, all: bool) -> Result<(Vec<Job>, Vec<JobRecord>)> {
+    let mut jobs = awareness::read_awareness(project).map_err(|e| anyhow!(e))?.jobs;
+    newest_started_first(&mut jobs);
+    let history = if all { awareness::read_job_history(project).map_err(|e| anyhow!(e))? } else { Vec::new() };
+    Ok((jobs, history))
+}
+
+fn print_list(jobs: &[Job], history: &[JobRecord], all: bool, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(&list_json(jobs, history)?)?);
+    } else if all {
+        print!("{}", render_all(jobs, history, Utc::now()));
+    } else {
+        print!("{}", render_list(jobs, Utc::now()));
+    }
+    Ok(())
+}
+
+fn cancel(project: &str, id: &str) -> Result<Job> {
+    runner::cancel_job(project, id)
+        .map_err(|e| anyhow!(e))?
+        .ok_or_else(|| anyhow!("no job `{id}` (see `shelbi job list`)"))
+}
+
+fn print_canceled(job: &Job) {
+    println!("✓ canceled job {}: {}", job.id, job.display_label());
 }
 
 /// `--estimate`'s value, parsed: `45m`, `2h`, `1h30m`, `1d`.
@@ -240,6 +279,12 @@ fn against(progress: &EstimateProgress) -> String {
 pub fn exec(project_opt: Option<String>, id: String, cmd: Vec<String>) -> Result<()> {
     let project = super::require_project(project_opt)?;
     runner::run_job_exec(&project, &id, &cmd).map_err(|e| anyhow!(e))
+}
+
+/// `shelbi __job-remote <dir>`: the runner of a job this machine runs for a hub
+/// on another (see [`hub`]).
+pub fn exec_remote(dir: &Path) -> Result<()> {
+    shelbi_orchestrator::job_remote::run(dir).map_err(|e| anyhow!(e))
 }
 
 /// The full sha of `rev` in the current repository; a 40-hex sha is taken as
@@ -358,10 +403,10 @@ enum Found {
     DirOnly,
 }
 
-/// `shelbi job log <id> [-n N] [-f]`. A closed stdout (`| head`) ends it
+/// `result` of a `job log`, less a closed stdout (`| head`), which ends it
 /// quietly.
-fn log(project: &str, id: &str, lines: Option<usize>, follow: bool) -> Result<()> {
-    match print_log(project, id, lines, follow) {
+fn quietly_closed(result: Result<()>) -> Result<()> {
+    match result {
         Err(e)
             if e
                 .downcast_ref::<std::io::Error>()
@@ -373,44 +418,72 @@ fn log(project: &str, id: &str, lines: Option<usize>, follow: bool) -> Result<()
     }
 }
 
-fn print_log(project: &str, id: &str, lines: Option<usize>, follow: bool) -> Result<()> {
+/// Job `id`, running or finished, or only its directory.
+fn find(project: &str, id: &str) -> Result<Found> {
     let store = awareness::read_awareness(project).map_err(|e| anyhow!(e))?;
     let path = awareness::job_output_path(project, id).map_err(|e| anyhow!(e))?;
-    let found = if let Some(job) = store.jobs.into_iter().find(|j| j.id == id) {
-        Found::Running(job)
+    if let Some(job) = store.jobs.into_iter().find(|j| j.id == id) {
+        Ok(Found::Running(job))
     } else if let Some(record) = awareness::find_job_record(project, id).map_err(|e| anyhow!(e))? {
-        Found::Finished(record)
+        Ok(Found::Finished(record))
     } else if path.exists() {
-        Found::DirOnly
+        Ok(Found::DirOnly)
     } else {
         bail!("no job `{id}` (see `shelbi job list --all`; finished jobs are kept for the newest 200 within 30 days)");
-    };
+    }
+}
+
+/// What `job log` prints above a job's output: who started it and how it stands
+/// against its estimate, on stderr, so the output itself pipes clean. A watch
+/// has no output, so its status is printed instead, and `false` returned: that
+/// is all there is. `kept` is whether the output is still there, and `missing`
+/// why not.
+fn print_log_heading(found: &Found, id: &str, kept: bool, missing: &str, out: &mut impl Write) -> Result<bool> {
     let now = Utc::now();
-    let mut stdout = std::io::stdout().lock();
-    let kind = match &found {
-        Found::Running(j) => j.kind,
-        Found::Finished(r) => r.kind,
-        Found::DirOnly => JobKind::Command,
-    };
-    // On stderr, so the output itself pipes clean.
-    if let Some(by) = started_by_line(&found) {
+    if let Some(by) = started_by_line(found) {
         eprintln!("{by}");
     }
-    if kind != JobKind::Command {
-        let text = match &found {
-            Found::Running(job) => watch_status_running(job, now),
-            Found::Finished(record) => watch_status_finished(record, now),
-            Found::DirOnly => unreachable!("a directory-only job is a command"),
-        };
-        stdout.write_all(text.as_bytes())?;
-        return Ok(());
+    let status = match found {
+        Found::Running(job) if job.kind != JobKind::Command => Some(watch_status_running(job, now)),
+        Found::Finished(record) if record.kind != JobKind::Command => Some(watch_status_finished(record, now)),
+        _ => None,
+    };
+    if let Some(status) = status {
+        out.write_all(status.as_bytes())?;
+        return Ok(false);
     }
-    if !path.exists() && !matches!(found, Found::Running(_)) {
-        bail!("job {id}'s output is no longer kept ({} is gone)", path.display());
+    if !kept && !matches!(found, Found::Running(_)) {
+        bail!("job {id}'s output is no longer kept ({missing})");
     }
-    // On stderr, so the output itself pipes clean.
-    if let Some(header) = log_header(&found, now) {
+    if let Some(header) = log_header(found, now) {
         eprintln!("{header}");
+    }
+    Ok(true)
+}
+
+/// What `job log --follow` ends with, on stderr: how the job ended.
+fn print_log_end(id: &str, result: Option<&awareness::JobResult>) {
+    let Some(result) = result else {
+        eprintln!("job {id} is no longer running");
+        return;
+    };
+    let status = if result.succeeded() { "ok" } else { "failed" };
+    let exit = result
+        .exit_code
+        .or(result.signal.map(|s| 128 + s))
+        .map(|c| format!(", exit {c}"))
+        .unwrap_or_default();
+    eprintln!("job {id} finished: {status}{exit}");
+}
+
+/// `shelbi job log <id> [-n N] [-f]` over this machine's records.
+fn print_log(project: &str, id: &str, lines: Option<usize>, follow: bool) -> Result<()> {
+    let found = find(project, id)?;
+    let path = awareness::job_output_path(project, id).map_err(|e| anyhow!(e))?;
+    let mut stdout = std::io::stdout().lock();
+    let missing = format!("{} is gone", path.display());
+    if !print_log_heading(&found, id, path.exists(), &missing, &mut stdout)? {
+        return Ok(());
     }
     let start = match (lines, path.exists()) {
         (Some(n), true) => awareness::last_lines_offset(&path, n)?,
@@ -424,17 +497,7 @@ fn print_log(project: &str, id: &str, lines: Option<usize>, follow: bool) -> Res
         return Ok(());
     }
     follow_log(&path, pos, &mut stdout, || job_ended(project, &job), FOLLOW_POLL)?;
-    if let Ok(Some(result)) = awareness::read_job_result(project, id) {
-        let status = if result.succeeded() { "ok" } else { "failed" };
-        let exit = result
-            .exit_code
-            .or(result.signal.map(|s| 128 + s))
-            .map(|c| format!(", exit {c}"))
-            .unwrap_or_default();
-        eprintln!("job {id} finished: {status}{exit}");
-    } else {
-        eprintln!("job {id} is no longer running");
-    }
+    print_log_end(id, awareness::read_job_result(project, id).ok().flatten().as_ref());
     Ok(())
 }
 
@@ -595,7 +658,7 @@ mod tests {
     use std::sync::Arc;
 
     fn job(id: &str, kind: JobKind, target: &str, started_at: DateTime<Utc>) -> Job {
-        Job { id: id.into(), kind, target: target.into(), label: None, started_at, runner_pid: None, estimate: None, next_alert_at: None, started_by: None }
+        Job { id: id.into(), kind, target: target.into(), label: None, started_at, runner_pid: None, estimate: None, next_alert_at: None, started_by: None, remote: None }
     }
 
     #[test]

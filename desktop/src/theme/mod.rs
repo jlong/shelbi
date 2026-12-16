@@ -38,20 +38,26 @@ pub mod omarchy;
 pub mod palette;
 pub mod spring;
 pub mod style;
+pub mod surface;
 pub mod window;
 
 use std::ops::Deref;
 
 use gpui::{rgba, App, Context, Global, Hsla, Subscription, Window, WindowAppearance};
 use shelbi_app::theme::resolve::resolve;
-use shelbi_app::theme::{Appearance, ClientTheme, Environment, Paint, ThemeChoice, ThemeClient, ThemePreference, Tone};
+use shelbi_app::theme::contrast::raise;
+use shelbi_app::theme::{
+    Appearance, ClientTheme, Environment, Paint, Rgb, ThemeChoice, ThemeClient, ThemePreference, Tone,
+};
 use shelbi_palette::DecorationColor;
 use shelbi_term::render::Rgb as TermRgb;
 
 pub use palette::{Palette, Rgba};
+pub use surface::Place;
 
 /// The resolved theme, installed as a gpui [`Global`]. Views read the roles
-/// through it (`cx.global::<Theme>().muted`).
+/// through [`Theme::of`] (`Theme::of(cx).muted`), which answers with the
+/// theme of the region being drawn ([`surface`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
     /// The desktop's theme setting this theme was resolved from, kept so an
@@ -83,6 +89,8 @@ pub struct Theme {
     /// re-resolve (the contrast, the opacity, Omarchy coming or going)
     /// starts from the window, not from what was painted.
     window: WindowAppearance,
+    /// Which of a window's regions this paints ([`surface`]).
+    place: Place,
 }
 
 impl Deref for Theme {
@@ -152,6 +160,7 @@ impl Theme {
             system: source,
             contrast,
             window: system,
+            place: Place::App,
         })
     }
 
@@ -165,8 +174,15 @@ impl Theme {
             }
         };
         let contrast = b.contrast.min(*contrast::CONTRAST_RANGE.end());
-        let colors = standard.with_contrast(contrast);
+        let app = standard.with_contrast(contrast);
+        let colors = app.placed(b.place);
         let canvas = colors.canvas.rgb;
+        // A terminal on its own canvas keeps its own colors; on the
+        // sidebar's, its default background is that, whatever the contrast.
+        let terminal = match b.place {
+            Place::MainResting => terminal.on_surface(&colors),
+            Place::App | Place::NavFocused => terminal,
+        };
         Self {
             setting: b.setting,
             choice: b.choice,
@@ -178,12 +194,13 @@ impl Theme {
             system: b.system,
             painted: b.painted,
             window: if is_dark(b.window) { WindowAppearance::Dark } else { WindowAppearance::Light },
+            place: b.place,
         }
     }
 
-    /// What this theme was built from, at `contrast`: re-building it
-    /// re-derives nothing.
-    fn rebuilt(&self, contrast: u8) -> Self {
+    /// What this theme was built from, at `contrast`, for `place`:
+    /// re-building it re-derives nothing.
+    fn rebuilt(&self, contrast: u8, place: Place) -> Self {
         Self::build(Built {
             setting: self.setting,
             choice: self.choice,
@@ -192,12 +209,22 @@ impl Theme {
             system: self.system,
             contrast,
             window: self.window,
+            place,
         })
+    }
+
+    /// This theme as `place`'s region paints it ([`surface`]), its opacity
+    /// kept.
+    pub fn placed(self, place: Place) -> Self {
+        if self.place == place {
+            return self;
+        }
+        self.rebuilt(self.contrast, place).with_opacity(self.opacity)
     }
 
     /// This theme at `contrast` percent, its opacity kept.
     pub fn with_contrast(self, contrast: u8) -> Self {
-        self.rebuilt(contrast).with_opacity(self.opacity)
+        self.rebuilt(contrast, self.place).with_opacity(self.opacity)
     }
 
     /// This theme on a machine whose desktop theme is now `source`, its
@@ -281,12 +308,16 @@ impl Theme {
         theme
     }
 
-    /// This theme in an opaque window: the palette at its contrast.
-    fn solid(&self) -> Self {
+    /// This theme in an opaque window: the palette at its contrast, for the
+    /// region it paints. For what covers part of its own region and belongs
+    /// to it (the task pane over the board, a form's pinned bar): it hides
+    /// what is under it and sits on the region's surface, dark with the
+    /// focus. What floats over the window paints from [`Theme::opaque`].
+    pub fn solid(&self) -> Self {
         if !self.translucent() {
             return *self;
         }
-        self.rebuilt(self.contrast)
+        self.rebuilt(self.contrast, self.place)
     }
 
     /// The tint for the fill role `fill` laid on the fill role `base`
@@ -314,12 +345,17 @@ impl Theme {
         self.opacity < 1.0
     }
 
-    /// This theme with opaque surfaces and fills: an overlay (a dialog,
-    /// the task pane over another screen) paints from it, so it stays
-    /// readable over a translucent window, as does a fill whose drop shadow
-    /// would show through it.
+    /// The app's own theme with opaque surfaces and fills: an overlay (a
+    /// dialog, a menu, a notice band) paints from it, so it stays readable
+    /// over a translucent window, as does a fill whose drop shadow would
+    /// show through it. It is the same whichever region it's asked for in:
+    /// what floats over a window looks alike wherever the focus is.
     pub fn opaque(&self) -> Self {
-        self.solid()
+        if self.place == Place::App {
+            self.solid()
+        } else {
+            self.rebuilt(self.contrast, Place::App)
+        }
     }
 
     /// `surface` for a layer that sits on that same surface (a view in the
@@ -411,6 +447,7 @@ struct Built {
     system: Option<omarchy::SystemTheme>,
     contrast: u8,
     window: WindowAppearance,
+    place: Place,
 }
 
 fn is_dark(appearance: WindowAppearance) -> bool {
@@ -535,6 +572,41 @@ impl TerminalPalette {
             search_match: c(palette.search_match),
             search_current: c(palette.search_current),
             ansi,
+        }
+    }
+
+    /// These colors on `resting`'s canvas in place of their own background:
+    /// a terminal without the focus. The highlights are laid over it, and a
+    /// text color that reads worse there than where it came from moves just
+    /// far enough to read as it did, or to [`AA`](palette::AA) where it read
+    /// better than that.
+    fn on_surface(self, resting: &Palette) -> Self {
+        let under = resting.canvas.rgb;
+        let rgb = |c: TermRgb| Rgb::new(c.r, c.g, c.b);
+        let term = |c: Rgb| TermRgb::new(c.r, c.g, c.b);
+        let own = rgb(self.background);
+        let text = |c: TermRgb| {
+            let was = rgb(c).contrast_ratio(own);
+            // A color that is the background (an Omarchy theme's black) has
+            // no contrast to keep.
+            if was < 1.05 {
+                return c;
+            }
+            let c = Rgba { rgb: rgb(c), a: 0xff };
+            term(raise(c, under, was.min(palette::AA)).rgb)
+        };
+        let over = |role: Rgba| term(role.over(under));
+        Self {
+            foreground: text(self.foreground),
+            bold_foreground: text(self.bold_foreground),
+            dim_foreground: text(self.dim_foreground),
+            background: term(under),
+            cursor: text(self.cursor),
+            cursor_text: term(under),
+            selection: over(resting.text_selection),
+            search_match: over(resting.search_match),
+            search_current: over(resting.search_current),
+            ansi: self.ansi.map(text),
         }
     }
 }
@@ -974,7 +1046,8 @@ mod tests {
             if system == WindowAppearance::Dark {
                 assert!(lum(more.canvas) < lum(standard.canvas) && lum(more.sidebar) < lum(standard.sidebar));
             } else {
-                assert!(lum(more.sidebar) > lum(standard.sidebar));
+                // No nearer to its white canvas: the two stay told apart.
+                assert_eq!(more.sidebar, standard.sidebar);
             }
         }
     }

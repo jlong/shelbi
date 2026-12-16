@@ -415,10 +415,10 @@ impl DocEditor {
         cx.notify();
     }
 
-    /// The theme the editor paints from: the opaque one, as the task pane
-    /// it sits in is opaque over whatever it floats on.
+    /// The theme the editor paints from: the solid one, as the task pane
+    /// it sits in is solid over whatever it floats on.
     fn theme(&self, cx: &App) -> Theme {
-        cx.global::<Theme>().opaque()
+        Theme::of(cx).solid()
     }
 
     /// The text changed from outside (a read, the draft store): put it in

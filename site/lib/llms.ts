@@ -347,7 +347,7 @@ function renderOverview(fullSize: string): string {
 ### At a glance
 
 - **Clients:** a terminal UI (run \`shelbi\`) and a native desktop app (\`Shelbi.app\`). Same projects, sessions and commands in both.
-- **Platforms:** macOS (Apple silicon and Intel) and Ubuntu amd64 have prebuilt packages. The desktop app is packaged for macOS 15 or later on Apple silicon. GitHub Releases also carry Linux x86_64 archives of the CLI and the desktop app. Arch, Omarchy and everything else build from source (needs Rust).
+- **Platforms:** macOS (Apple silicon and Intel) and Ubuntu amd64 have prebuilt packages. The desktop app is packaged for macOS 15 or later on Apple silicon. GitHub Releases also carry Linux archives: the CLI for x86_64 and ARM (aarch64, in every release after 0.17.0), and the desktop app for x86_64. Arch, Omarchy and everything else build from source (needs Rust).
 - **Coding agent CLIs it runs:** Claude Code (\`claude\`), Codex (\`codex\`), OpenCode 2.3 or later (\`opencode\`), Grok (\`grok\`), Antigravity (\`agy\`) and Pi (\`pi\`). Install and sign in to at least one.
 - **Requirements:** \`git\`, \`gh\` and at least one agent CLI (plus \`brew\` on macOS); Shelbi checks for them on every start. A remote machine needs \`ssh\` access without a password prompt, plus \`git\`, the agent CLI and a compatible \`shelbi\` binary (\`shelbi machine setup\` installs one).
 - **License and source:** MIT, ${REPO_URL}. Issues: ${REPO_URL}/issues.

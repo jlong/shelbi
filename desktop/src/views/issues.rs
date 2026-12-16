@@ -38,7 +38,9 @@
 //! itself isn't drawn until the window shows it.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
@@ -142,7 +144,7 @@ pub struct CardGhost {
 impl Render for CardGhost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Opaque: it floats over the board with a drop shadow.
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         div()
             .w(px(COLUMN_WIDTH))
             .flex()
@@ -233,6 +235,8 @@ pub struct IssuesView {
     pub(super) needs_focus: bool,
     open_refresher: shelbi_app::Refresher<(BoardRead, u64)>,
     closed_refresher: shelbi_app::Refresher<(Result<ClosedPage, String>, u64)>,
+    /// The next closed read is the Done column's Retry.
+    history_retry: Arc<AtomicBool>,
     /// The fingerprints of the last reads folded in: a refresh that reads
     /// the same board again (most of them) is not folded, which would
     /// rebuild the whole model on the UI thread every 750 ms.
@@ -315,8 +319,14 @@ impl IssuesView {
             (read, print)
         });
         let source = handle.source.clone();
+        let history_retry = Arc::new(AtomicBool::new(false));
+        let retry = history_retry.clone();
         let closed_refresher = shelbi_app::spawn_worker(move |_| {
-            let page = source.closed_page();
+            let page = if retry.swap(false, Ordering::Relaxed) {
+                source.retry_closed_page()
+            } else {
+                source.closed_page()
+            };
             let print = fingerprint(&page);
             (page, print)
         });
@@ -336,6 +346,7 @@ impl IssuesView {
             needs_focus: true,
             open_refresher,
             closed_refresher,
+            history_retry,
             open_print: None,
             closed_print: None,
             detail_cache: None,
@@ -825,7 +836,7 @@ impl IssuesView {
         let minute = shelbi_app::estimate::minute_of(chrono::Utc::now());
         if minute != self.estimate_minute {
             self.estimate_minute = minute;
-            changed |= self.state.has_estimates();
+            changed |= self.state.has_estimates() || self.state.model().done_stale.is_some();
         }
         let interval = if self.project.key().is_local() {
             REFRESH_INTERVAL
@@ -962,10 +973,12 @@ impl IssuesView {
         self.last_refresh = Instant::now();
     }
 
-    /// The Done column's Retry: read the history again now, and fold the
-    /// answer even when it's the same failure as before.
+    /// The Done column's Retry: read the history from the tracker again now,
+    /// and fold the answer even when it's the same failure as before.
     fn retry_history(&mut self) {
+        self.state.mark_history_retrying();
         self.closed_print = None;
+        self.history_retry.store(true, Ordering::Relaxed);
         self.closed_refresher.request();
     }
 
@@ -1658,7 +1671,7 @@ impl IssuesView {
     /// 2753:12123).
     fn render_header_menu(&self, cx: &mut Context<Self>) -> gpui::Div {
         use super::board_state::HeaderItem;
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let (open, cursor) = match self.state.mode {
             Mode::HeaderMenu { cursor } => (true, cursor),
             _ => (false, None),
@@ -1676,7 +1689,7 @@ impl IssuesView {
             "board-menu",
             button,
             move |cx| {
-                let theme = *cx.global::<Theme>();
+                let theme = Theme::of(cx);
                 let mut rows: Vec<AnyElement> = Vec::new();
                 for (ix, item) in items.iter().copied().enumerate() {
                     if ix > 0 {
@@ -1944,6 +1957,16 @@ impl IssuesView {
                 this.apply_intents(intents, window, cx);
                 cx.notify();
             }));
+        // An old history the tracker couldn't be read to replace (why is in the
+        // log): said above the cards, where it shows without scrolling past
+        // them.
+        let stale = (col.category == shelbi_core::StatusCategory::Done)
+            .then_some(self.state.model().done_stale.as_ref())
+            .flatten()
+            .map(|stale| {
+                let note = shelbi_app::board::stale_history_note(stale, chrono::Utc::now()).join(" · ");
+                history_row("history-stale", note, !stale.retrying, theme, cx)
+            });
         // Only the cards in view are built (`board_list.rs`); the list asks
         // for each as it scrolls in.
         let list_state = self.lists()[&col.status_id].state.clone();
@@ -1972,6 +1995,7 @@ impl IssuesView {
             .h_full()
             .rounded_lg()
             .child(header)
+            .children(stale)
             .child(body)
             .when(refused.is_some(), |d| d.opacity(0.35))
             .when(drop.is_some() && refused.is_none(), |d| {
@@ -1992,7 +2016,7 @@ impl IssuesView {
     /// as the column's flex gap and glow room placed it: the glow's room
     /// above the first, the 8px gap above the rest, the glow's room beside.
     fn render_column_item(&self, ci: usize, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let model = self.state.model();
         let Some(col) = model.columns.get(ci) else {
             return div().into_any_element();
@@ -2040,28 +2064,9 @@ impl IssuesView {
                 // The first read failed (its error is in the log): say so,
                 // and offer to read again now. The refresh cadence re-reads
                 // it anyway.
-                Some(Item::HistoryFailed) => div()
-                    .debug_selector(|| "history-failed".into())
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1()
-                    .type_style(Type::XSmall)
-                    .child(div().text_color(theme.muted).child(HISTORY_FAILED))
-                    .child(
-                        div()
-                            .id("history-retry")
-                            .text_color(theme.link)
-                            .hover(|s| s.text_color(theme.link_hover))
-                            .cursor_pointer()
-                            .child("Retry")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                this.retry_history();
-                                cx.notify();
-                            })),
-                    )
-                    .into_any_element(),
+                Some(Item::HistoryFailed) => {
+                    history_row("history-failed", HISTORY_FAILED.to_string(), true, &theme, cx).into_any_element()
+                }
                 Some(Item::LoadMore) => {
                     let hint = "m";
                     div()
@@ -2510,7 +2515,7 @@ impl Render for IssuesView {
         // The pane's session follows its task (opened, switched, closed, or
         // gone from the board) as the pane draws it.
         self.sync_session(false, cx);
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let detail = self.render_detail(&theme, cx);
         if self.floating || self.closing_over() {
             // Over another screen: the pane and its assign picker, on a layer
@@ -2792,6 +2797,43 @@ fn muted_row(theme: &Theme, text: &'static str) -> gpui::Div {
     div().px_2().py_1().type_style(Type::XSmall).text_color(theme.muted).child(text)
 }
 
+/// What the Done column says of a history it couldn't read, with the Retry
+/// that reads it again now (the refresh cadence re-reads it anyway) when
+/// `retry` offers one.
+fn history_row(
+    selector: &'static str,
+    text: String,
+    retry: bool,
+    theme: &Theme,
+    cx: &mut Context<IssuesView>,
+) -> gpui::Div {
+    div()
+        .debug_selector(move || selector.into())
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .type_style(Type::XSmall)
+        .child(div().text_color(theme.muted).child(text))
+        .when(retry, |row| {
+            row.child(
+                div()
+                    .id("history-retry")
+                    .debug_selector(|| "history-retry".into())
+                    .text_color(theme.link)
+                    .hover(|s| s.text_color(theme.link_hover))
+                    .cursor_pointer()
+                    .child("Retry")
+                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        this.retry_history();
+                        cx.notify();
+                    })),
+            )
+        })
+}
+
 /// A menu or popover: Taskpage's raised surface with its ring and shadow.
 pub(super) fn panel(theme: &Theme) -> gpui::Div {
     style::popover(div().flex().flex_col().py_2(), theme)
@@ -2937,6 +2979,49 @@ mod tests {
         cx.update(|window, cx| view.read(cx).search_focused(window, cx))
     }
 
+    /// An old history the tracker couldn't be read to replace: the cards stay,
+    /// under a note whose Retry reads the tracker again.
+    #[gpui::test]
+    fn an_old_history_keeps_its_cards_under_a_note_with_retry(cx: &mut gpui::TestAppContext) {
+        use crate::views::board_state::tests::issue;
+        let page = |stale: Option<shelbi_state::StaleHistory>| ClosedPage {
+            issues: vec![issue("D-1", "done")],
+            next_cursor: None,
+            stale,
+        };
+        // Wide enough that the done column is on screen, and with a card of the
+        // open read's own in it (an empty column folds away).
+        let (view, mut cx) = open_board_sized(cx, vec![issue("A", "todo"), issue("B", "done")], Some(gpui::size(px(2000.0), px(900.0))));
+        assert!(drawn(&mut cx, "history-failed"), "nothing saved, and the read failed");
+        assert!(!drawn(&mut cx, "history-stale"));
+
+        let old = page(Some(shelbi_state::StaleHistory {
+            fetched_at: chrono::Utc::now() - chrono::Duration::minutes(27),
+            error: "no `gh`".into(),
+            retrying: false,
+        }));
+        view.update(&mut cx, |v, cx| {
+            v.fold_reads(None, Some((Ok(old), 1)));
+            cx.notify();
+        });
+        assert!(drawn(&mut cx, "history-stale"));
+        assert!(!drawn(&mut cx, "history-failed"));
+        assert!(view.read_with(&cx, |v, _| v.state.model().card("D-1").is_some()));
+
+        click(&mut cx, "history-retry");
+        view.read_with(&cx, |v, _| {
+            assert!(v.history_retry.load(Ordering::Relaxed), "the next read is the Retry");
+            assert!(v.state.model().done_stale.as_ref().is_some_and(|s| s.retrying), "it says so at once");
+        });
+        assert!(drawn(&mut cx, "history-stale") && !drawn(&mut cx, "history-retry"));
+
+        view.update(&mut cx, |v, cx| {
+            v.fold_reads(None, Some((Ok(page(None)), 2)));
+            cx.notify();
+        });
+        assert!(!drawn(&mut cx, "history-stale"), "the refresh landed");
+    }
+
     /// "Load more" through the view's own folds: its answer on the done
     /// channel, then a refresher read that differs from the last one (so it's
     /// folded), which is the read that used to rewind the cursor.
@@ -2950,6 +3035,7 @@ mod tests {
                 card
             }],
             next_cursor: Some(next.into()),
+            stale: None,
         };
         let (view, mut cx) = open_board(cx, vec![issue("A", "todo")]);
         view.update(&mut cx, |v, cx| {

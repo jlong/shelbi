@@ -2251,7 +2251,7 @@ impl TerminalPane {
 
 impl Render for TerminalPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let notice = match &self.status {
             PaneStatus::Live => None,
             PaneStatus::Connecting => Some(format!("Connecting to {}…", self.selector)),

@@ -20,6 +20,7 @@ use shelbi_app::session::{ConnectFailure, GridSize, RetryPolicy, SessionRef};
 use shelbi_client::SessionEvent;
 use shelbi_term::Size;
 
+use super::surface_host::painted;
 use super::window_tests::{bounds_in, draw, fixture, open, read, release_at, shown, update, vcx, Fixture};
 use super::*;
 use crate::elements::terminal::session::{Connected, SessionIo};
@@ -41,6 +42,8 @@ pub(super) struct State {
     ended: Mutex<Vec<PaneId>>,
     /// Every resize a pane's terminal sent.
     resizes: Mutex<Vec<(PaneId, Size)>>,
+    /// How many times a pane's terminal sent its program input.
+    inputs: Mutex<usize>,
     /// Where a pane's program is now (its `cwd` answer).
     cwd: Mutex<Option<PathBuf>>,
     /// How many times the facts were read.
@@ -182,8 +185,12 @@ struct FakeIo {
 }
 
 impl SessionIo for FakeIo {
-    fn input(&self, _: Vec<u8>) {}
-    fn paste(&self, _: String, _: bool) {}
+    fn input(&self, _: Vec<u8>) {
+        *self.state.inputs.lock().unwrap() += 1;
+    }
+    fn paste(&self, _: String, _: bool) {
+        *self.state.inputs.lock().unwrap() += 1;
+    }
     fn resize(&self, size: Size) {
         self.state.resizes.lock().unwrap().push((self.id.clone(), size));
     }
@@ -402,7 +409,7 @@ fn a_split_opens_the_load_menu_and_starts_in_the_checkout(cx: &mut TestAppContex
     assert!(pane_has_keys(cx, h, &id), "the new pane takes the keys");
     assert!(drawn(cx, h, "pane-main".into()) && drawn(cx, h, format!("pane-{id}")));
     let main = main_id(cx, h);
-    assert!(!drawn(cx, h, format!("pane-scrim-{main}")), "the main pane has no scrim");
+    assert!(!drawn(cx, h, format!("pane-cover-{main}")), "the main pane takes its own clicks");
 }
 
 #[gpui::test]
@@ -480,21 +487,234 @@ fn focus_moves_between_panes_and_a_click_focuses_without_reaching_the_program(cx
     let (_f, h, _) = setup(cx);
     let shell = shell_pane(cx, h);
     let main = main_id(cx, h);
-    assert!(!drawn(cx, h, format!("pane-scrim-{shell}")), "the focused pane is clear");
+    assert!(!drawn(cx, h, format!("pane-cover-{shell}")), "the focused pane takes its own clicks");
     chord(cx, h, PaneCommand::Focus(shelbi_app::panes::Direction::Left));
     assert_eq!(focused(cx, h), main);
-    assert!(drawn(cx, h, format!("pane-scrim-{shell}")), "the unfocused shell has its scrim");
+    assert!(drawn(cx, h, format!("pane-cover-{shell}")), "a click on the unfocused shell isn't its program's");
     chord(cx, h, PaneCommand::FocusNext);
     assert_eq!(focused(cx, h), shell);
     assert!(pane_has_keys(cx, h, &shell));
     chord(cx, h, PaneCommand::FocusPrevious);
     assert_eq!(focused(cx, h), main);
-    // A click on the shell's scrim focuses it.
-    let at = bounds_in(cx, h, leak(format!("pane-scrim-{shell}"))).unwrap().center();
+    // A click on the shell focuses it.
+    let at = bounds_in(cx, h, leak(format!("pane-cover-{shell}"))).unwrap().center();
     vcx(cx, h).simulate_click(at, Modifiers::none());
     cx.run_until_parked();
     assert_eq!(focused(cx, h), shell);
     assert!(pane_has_keys(cx, h, &shell));
+}
+
+// ----- the dark background follows the focus (`focus-background`) ------------------
+
+/// The color painted in region `selector`: at its edge (a terminal's inset)
+/// and in its body, which must agree. Something floating over the body (the
+/// palette, a dialog) leaves the edge alone to go by.
+fn painted_in(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, selector: String) -> gpui::Hsla {
+    let area = bounds_in(cx, h, leak(selector.clone())).unwrap_or_else(|| panic!("{selector} is drawn"));
+    let (edge, body) = (
+        point(area.left() + px(3.0), area.bottom() - px(3.0)),
+        point(area.left() + area.size.width * 0.5, area.top() + area.size.height * 0.75),
+    );
+    update(cx, h, |w, window, _| {
+        let at = |p| painted::fill(window, p).unwrap_or_else(|| panic!("{selector} is painted"));
+        let covered = w.overlay.is_some() || w.modal_open() || w.tab_menu.is_open();
+        assert!(covered || painted::same(at(edge), at(body)), "{selector}: its inset is its body's color");
+        at(edge)
+    })
+}
+
+/// Which regions are on the canvas: the nav and each pane in `panes`. Every
+/// other must be on the sidebar's color.
+fn dark_regions(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>, panes: &[&PaneId]) -> Vec<String> {
+    draw(cx, h);
+    let theme = cx.update(|cx| *cx.global::<Theme>());
+    let mut regions = vec!["leading-column".to_string()];
+    regions.extend(panes.iter().map(|id| {
+        let main = layout(cx, h).main_pane() == Some(*id);
+        if main { "pane-main".into() } else { format!("pane-{id}") }
+    }));
+    regions.retain(|region| {
+        let color = painted_in(cx, h, region.clone());
+        let dark = painted::same(color, theme.canvas);
+        assert!(dark || painted::same(color, theme.sidebar), "{region}: neither surface: {color:?}");
+        dark
+    });
+    regions
+}
+
+#[gpui::test]
+fn the_focused_pane_or_the_nav_alone_is_on_the_canvas(cx: &mut TestAppContext) {
+    use shelbi_app::panes::Direction;
+    let (_f, h, _) = setup(cx);
+    let shell = shell_pane(cx, h);
+    let main = main_id(cx, h);
+    let panes = [&main, &shell];
+    let shell_region = format!("pane-{shell}");
+    assert_eq!(dark_regions(cx, h, &panes), [shell_region.as_str()], "the new pane");
+
+    // By key.
+    chord(cx, h, PaneCommand::Focus(Direction::Left));
+    assert_eq!(dark_regions(cx, h, &panes), ["pane-main"]);
+    // By the mouse.
+    let at = bounds_in(cx, h, leak(format!("pane-cover-{shell}"))).unwrap().center();
+    vcx(cx, h).simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(dark_regions(cx, h, &panes), [shell_region.as_str()]);
+    // By the palette (the command runs for real, not into the tests' tap).
+    update(cx, h, |w, _, _| w.tap = None);
+    palette_run(cx, h, "Focus Pane Left", "pane:focus-left");
+    assert_eq!(dark_regions(cx, h, &panes), ["pane-main"]);
+
+    // The nav takes it from every pane, and gives it back.
+    chord(cx, h, PaneCommand::Focus(Direction::Right));
+    update(cx, h, |w, window, cx| w.focus_sidebar(window, cx));
+    assert_eq!(dark_regions(cx, h, &panes), ["leading-column"]);
+    update(cx, h, |w, window, cx| w.focus_main(window, cx));
+    assert_eq!(dark_regions(cx, h, &panes), [shell_region.as_str()]);
+
+    // A press in the main pane, the pane last focused, with the keys on the
+    // nav.
+    chord(cx, h, PaneCommand::Focus(Direction::Left));
+    update(cx, h, |w, window, cx| w.focus_sidebar(window, cx));
+    assert_eq!(dark_regions(cx, h, &panes), ["leading-column"]);
+    let at = bounds_in(cx, h, "pane-main").unwrap().center();
+    vcx(cx, h).simulate_click(at, Modifiers::none());
+    cx.run_until_parked();
+    assert_eq!(dark_regions(cx, h, &panes), ["pane-main"]);
+
+    // A third pane.
+    let third = split_with(cx, h, PaneCommand::SplitDown, LaunchKind::Shell);
+    assert_eq!(dark_regions(cx, h, &[&main, &shell, &third]), [format!("pane-{third}")]);
+
+    // Zoomed, it is all there is; the nav still takes the focus from it.
+    chord(cx, h, PaneCommand::Zoom);
+    assert_eq!(dark_regions(cx, h, &[&third]), [format!("pane-{third}")]);
+    update(cx, h, |w, window, cx| w.focus_sidebar(window, cx));
+    assert_eq!(dark_regions(cx, h, &[&third]), ["leading-column"]);
+    update(cx, h, |w, window, cx| w.focus_main(window, cx));
+    chord(cx, h, PaneCommand::Zoom);
+
+    // Too small for three, the focused one alone.
+    vcx(cx, h).simulate_resize(size(px(560.0), px(420.0)));
+    draw(cx, h);
+    assert!(drawn(cx, h, "pane-squeezed".into()));
+    assert_eq!(dark_regions(cx, h, &[&third]), [format!("pane-{third}")]);
+}
+
+#[gpui::test]
+fn what_floats_over_the_regions_moves_no_background(cx: &mut TestAppContext) {
+    let (_f, h, _) = setup(cx);
+    let shell = shell_pane(cx, h);
+    let main = main_id(cx, h);
+    let panes = [&main, &shell];
+    for nav in [false, true] {
+        update(cx, h, |w, window, cx| if nav { w.focus_sidebar(window, cx) } else { w.focus_main(window, cx) });
+        let was = dark_regions(cx, h, &panes);
+        assert_eq!(was, [if nav { "leading-column".to_string() } else { format!("pane-{shell}") }]);
+        // The palette.
+        update(cx, h, |w, window, cx| w.open_palette(window, cx));
+        assert!(read(cx, h, |w, _| w.overlay.is_some()));
+        assert_eq!(dark_regions(cx, h, &panes), was, "under the palette");
+        keys(cx, h, "escape");
+        assert_eq!(dark_regions(cx, h, &panes), was, "the palette closed");
+        // A dialog.
+        update(cx, h, |w, window, cx| w.open_feedback(window, cx));
+        assert!(read(cx, h, |w, _| w.modal_open()));
+        assert_eq!(dark_regions(cx, h, &panes), was, "under a dialog");
+        keys(cx, h, "escape");
+        assert!(!read(cx, h, |w, _| w.modal_open()));
+        assert_eq!(dark_regions(cx, h, &panes), was, "the dialog closed");
+        // A tab's menu.
+        super::window_tests::right_click_in(cx, h, "tab-alpha");
+        assert!(read(cx, h, |w, _| w.tab_menu.is_open()));
+        assert_eq!(dark_regions(cx, h, &panes), was, "under a menu");
+        keys(cx, h, "escape");
+        assert_eq!(dark_regions(cx, h, &panes), was, "the menu closed");
+    }
+    // The load menu, over the pane a split just made and focused.
+    update(cx, h, |w, window, cx| w.focus_main(window, cx));
+    chord(cx, h, PaneCommand::SplitDown);
+    assert!(menu_open(cx, h));
+    let new = focused(cx, h);
+    draw(cx, h);
+    let theme = cx.update(|cx| *cx.global::<Theme>());
+    assert!(painted::same(painted_in(cx, h, format!("pane-choosing-{new}")), theme.canvas));
+    assert_eq!(dark_regions(cx, h, &panes), Vec::<String>::new());
+}
+
+/// A window in the background keeps its regions as they were.
+#[gpui::test]
+fn a_background_window_keeps_its_backgrounds(cx: &mut TestAppContext) {
+    let (f, a, _) = setup(cx);
+    let shell = shell_pane(cx, a);
+    let main = main_id(cx, a);
+    update(cx, a, |_, window, _| window.activate_window());
+    let was = dark_regions(cx, a, &[&main, &shell]);
+    let b = open(cx, &f, "alpha", 1);
+    update(cx, b, |_, window, _| window.activate_window());
+    assert_eq!(dark_regions(cx, a, &[&main, &shell]), was);
+}
+
+/// The program in a pane doesn't hear of it: the background is the client's
+/// to paint.
+#[gpui::test]
+fn a_focus_change_sends_the_program_nothing_but_its_background(cx: &mut TestAppContext) {
+    use shelbi_app::panes::Direction;
+    let (_f, h, state) = setup(cx);
+    let shell = shell_pane(cx, h);
+    state.output(&shell, "$ ");
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    draw(cx, h);
+    let grid = |cx: &mut TestAppContext| {
+        read(cx, h, |w, cx| {
+            let set = w.shown_panes().unwrap();
+            set.sessions[&shell].view.read(cx).pane().unwrap().read(cx).view().emulator().size()
+        })
+    };
+    let (resizes, connects, size) = (state.resizes(), state.connects(&shell), grid(cx));
+    *state.inputs.lock().unwrap() = 0;
+    for _ in 0..2 {
+        chord(cx, h, PaneCommand::Focus(Direction::Left));
+        update(cx, h, |w, window, cx| w.focus_sidebar(window, cx));
+        draw(cx, h);
+        chord(cx, h, PaneCommand::Focus(Direction::Right));
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        draw(cx, h);
+    }
+    assert_eq!(state.resizes(), resizes, "no resize");
+    assert_eq!(state.connects(&shell), connects, "no reconnect");
+    assert_eq!(*state.inputs.lock().unwrap(), 0, "no input");
+    assert_eq!(grid(cx), size);
+}
+
+/// On a translucent window each region paints its surface once: a second
+/// coat would thicken the glass there.
+#[gpui::test]
+fn no_region_is_painted_twice_on_the_glass(cx: &mut TestAppContext) {
+    let (_f, h, _) = setup(cx);
+    cx.update(|cx| {
+        let glass = cx.global::<Theme>().with_opacity(0.7);
+        crate::theme::install(glass, cx);
+    });
+    let once = |cx: &mut TestAppContext, region: String, what: &str| {
+        draw(cx, h);
+        let area = bounds_in(cx, h, leak(region.clone())).unwrap_or_else(|| panic!("{region} is drawn"));
+        let at = point(area.left() + px(3.0), area.bottom() - px(3.0));
+        let coats = update(cx, h, |_, window, _| painted::coats(window, at));
+        assert_eq!(coats.len(), 1, "{what}, {region}: {coats:?}");
+        assert!((coats[0].a - 0.7).abs() < 0.01, "{what}, {region}: {coats:?}");
+    };
+    once(cx, "leading-column".into(), "one pane");
+    let shell = shell_pane(cx, h);
+    for nav in [false, true] {
+        update(cx, h, |w, window, cx| if nav { w.focus_sidebar(window, cx) } else { w.focus_main(window, cx) });
+        for region in ["leading-column".to_string(), "pane-main".into(), format!("pane-{shell}"), "pane-divider-0".into()] {
+            once(cx, region, if nav { "the nav focused" } else { "a pane focused" });
+        }
+    }
 }
 
 /// ⌘` (`cmd-backtick-machines`) is the window's, not the focused

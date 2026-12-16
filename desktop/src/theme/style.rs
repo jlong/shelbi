@@ -1749,7 +1749,7 @@ struct Tooltip(SharedString);
 
 impl gpui::Render for Tooltip {
     fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         tooltip_box(&theme)
             .debug_selector(|| "tooltip".into())
             .max_w(px(360.0))

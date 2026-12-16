@@ -7,7 +7,6 @@
 //! lookup is cached per process so branch creation does not pay a `gh` call
 //! every time.
 
-use std::process::Command;
 use std::sync::OnceLock;
 
 use shelbi_core::{substitute_placeholders, validate_branch, Error, Project, Result, Issue, Workflow};
@@ -113,7 +112,7 @@ where
 fn github_login() -> Option<String> {
     GITHUB_LOGIN
         .get_or_init(|| {
-            let out = Command::new("gh")
+            let out = shelbi_core::gh_cli::command()
                 .args(["api", "user", "--jq", ".login"])
                 .output()
                 .ok()?;

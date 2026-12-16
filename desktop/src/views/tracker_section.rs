@@ -641,7 +641,7 @@ impl TrackerSection {
 
 impl Render for TrackerSection {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let guided = style::button("issues-settings-guided", tr::GUIDED_SETUP, ButtonKind::Secondary, ButtonSize::Small, false, &theme)
             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(TrackerEvent::GuidedSetup)));
         let mut page = ui::page("settings-issues", SharedString::from(self.page.eyebrow.clone()), SettingsPage::Issues.label(), &theme)

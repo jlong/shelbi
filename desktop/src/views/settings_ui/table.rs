@@ -798,7 +798,7 @@ pub struct RowGhost(pub SharedString);
 
 impl Render for RowGhost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         style::popover(
             div()
                 .flex()
@@ -936,7 +936,7 @@ struct Layout<'a> {
 
 impl RenderOnce for Table {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let Table { state, columns, rows, body, draft, reorder, keep_columns, two_line } = self;
         let (id, sort, width_cell) = {
             let s = state.read(cx);
@@ -2184,7 +2184,7 @@ pub mod gallery {
 
     impl Render for TableGallery {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let theme = *cx.global::<Theme>();
+            let theme = Theme::of(cx);
             let block = |text: &'static str, table: Table, w: f32| {
                 div().flex().flex_col().w(px(w)).child(caption(text, &theme)).child(table)
             };

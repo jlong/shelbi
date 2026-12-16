@@ -260,7 +260,7 @@ impl OnboardingView {
 
 impl Render for OnboardingView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let m = self.state.model();
         let runner = (m.step == OnboardingStep::Harness).then(|| self.state.runner());
         watch_runner_models(runner, |this: &mut Self| &mut this.watching_models, self, cx);

@@ -448,7 +448,7 @@ impl SshDialogView {
 
 impl Render for SshDialogView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         let view = self.ssh.view();
         let parts = self.parts(&view, &theme, cx);
         if std::mem::take(&mut self.reveal) {

@@ -508,3 +508,27 @@ fn closing_a_window_ends_its_shell_tabs_unless_its_the_last(cx: &mut TestAppCont
     cx.run_until_parked();
     assert_eq!(shells.ended(), 1);
 }
+
+/// Settings over a shell's tab shows in the shell's place, not under its
+/// panes, and leaving it brings the shell back with the keys.
+#[gpui::test]
+fn settings_opens_in_the_place_of_a_shell(cx: &mut TestAppContext) {
+    let (f, shells) = setup(cx);
+    cx.update(|cx| cx.set_global(TerminalSettings::default()));
+    let (h, id) = with_shell(cx, &f);
+    update(cx, h, |w, window, cx| w.perform(HostCall::OpenSettings, window, cx));
+    draw(cx, h);
+    assert!(drawn(cx, h, "settings-sidebar".into()) && drawn(cx, h, "settings".into()), "the page shows");
+    assert!(!drawn(cx, h, "panes".into()), "in place of the shell");
+    assert!(read(cx, h, |w, _| w.nav_is_dark()), "its sidebar has the keys");
+
+    // ⌘W closes Settings, not the shell out of sight.
+    update(cx, h, |w, window, cx| w.close_window(window, cx));
+    draw(cx, h);
+    assert!(read(cx, h, |w, _| w.on_shell_tab() && matches!(w.route, Route::View)));
+    assert!(drawn(cx, h, "shell-tab".into()) && drawn(cx, h, "panes".into()));
+    assert_eq!(phase(cx, h, &id), SessionPhase::Live);
+    assert_eq!((shells.connects(), shells.ended()), (1, 0), "the same shell");
+    let has_keys = update(cx, h, |w, window, cx| w.focused_pane_target(cx).is_some_and(|f| f.is_focused(window)));
+    assert!(has_keys);
+}

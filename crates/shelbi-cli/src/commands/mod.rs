@@ -12,6 +12,7 @@ pub mod detach;
 pub mod diff_comment;
 pub mod events;
 pub mod guard;
+mod hub_session;
 pub mod hub_version;
 pub mod init;
 pub mod issue;
@@ -328,7 +329,9 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
                 next_cursor: None,
                 remaining: None,
                 reset: None,
-            }),
+                stale: None,
+            })
+            .from_tracker(Some(shelbi_state::github_board_repo("owner/repo"))),
         )
         .unwrap();
 

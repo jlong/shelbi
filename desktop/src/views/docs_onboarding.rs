@@ -219,7 +219,7 @@ impl DocsSetupView {
 
 impl Render for DocsSetupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         self.render_steps(&theme, window, cx)
     }
 }

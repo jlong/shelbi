@@ -732,7 +732,7 @@ impl ConnectDialog {
 impl Render for ConnectDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A dialog: opaque over a translucent window, its fields too.
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         let (content, min_h) = match self.flow.stage() {
             Stage::Host => (self.render_host(&theme, window, cx), HOST_H),
             Stage::Choose => (self.render_choose(&theme, cx), CHOOSE_H),

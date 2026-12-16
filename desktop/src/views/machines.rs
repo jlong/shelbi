@@ -298,7 +298,7 @@ impl Render for MachinesView {
             self.needs_focus = false;
             window.focus(&self.focus, cx);
         }
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let count = self.state.model().workspace_count();
         let divider = || div().h(px(1.0)).flex_none().bg(theme.divider);
         div()

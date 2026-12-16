@@ -272,7 +272,7 @@ pub fn fields<V: 'static>(
             host.harness_menu(),
             harness_button,
             move |cx| {
-                let theme = *cx.global::<Theme>();
+                let theme = Theme::of(cx);
                 items
                     .into_iter()
                     .map(|h| {
@@ -317,7 +317,7 @@ pub fn fields<V: 'static>(
             host.model_menu(),
             model_button,
             move |cx| {
-                let theme = *cx.global::<Theme>();
+                let theme = Theme::of(cx);
                 let mut rows: Vec<AnyElement> = items
                     .into_iter()
                     .enumerate()

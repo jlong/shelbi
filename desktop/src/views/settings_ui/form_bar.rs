@@ -166,7 +166,7 @@ impl RenderOnce for FormBar {
             .px(px(PAGE_PAD_X))
             .border_t_1()
             .border_color(theme.divider)
-            .bg(theme.opaque().canvas)
+            .bg(theme.solid().canvas)
             // Clicks on the bar never reach the page under it.
             .occlude()
             .child(row)

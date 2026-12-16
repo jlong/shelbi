@@ -132,7 +132,10 @@ impl QueryAnswers {
             Query::ProjectSummary { .. } => Answer::ProjectSummary(source.project_summary().map_err(failed)?),
             Query::EditTargets { .. } => Answer::EditTargets(source.edit_targets()),
             Query::OpenBoard { .. } => Answer::OpenBoard(Box::new(source.open_board())),
-            Query::ClosedPage { .. } => Answer::ClosedPage(Some(source.closed_page().map_err(failed)?)),
+            Query::ClosedPage { retry, .. } => {
+                let page = if retry { source.retry_closed_page() } else { source.closed_page() };
+                Answer::ClosedPage(Some(page.map_err(failed)?))
+            }
             Query::MoreClosed { cursor, .. } => Answer::MoreClosed(source.more_closed(&cursor).map_err(failed)?),
             Query::Search { text, page, .. } => Answer::Search(source.search(&text, page)),
             Query::IssueState { id, .. } => Answer::IssueState(source.issue_state(&id)),
@@ -205,6 +208,10 @@ impl ProjectSource for LocalSource {
 
     fn closed_page(&self) -> Result<ClosedPage, String> {
         board::read_closed_page(self.name())
+    }
+
+    fn retry_closed_page(&self) -> Result<ClosedPage, String> {
+        board::retry_closed_page(self.name())
     }
 
     fn more_closed(&self, cursor: &str) -> Result<ClosedPage, String> {

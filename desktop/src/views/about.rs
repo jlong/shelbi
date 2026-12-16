@@ -170,7 +170,7 @@ impl AboutView {
 
 impl Render for AboutView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let identity = div()
             .flex()
             .flex_col()

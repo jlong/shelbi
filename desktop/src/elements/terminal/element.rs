@@ -160,7 +160,7 @@ impl Element for TerminalElement {
     ) -> Frame {
         let started = Instant::now();
         // The theme's terminal colors, with the ANSI colors the user changed.
-        let surfaces = *cx.global::<Theme>();
+        let surfaces = Theme::of(cx);
         let (own, theme) = {
             let pane = self.pane.read(cx);
             let own = surfaces.terminal_palette(pane.surface);

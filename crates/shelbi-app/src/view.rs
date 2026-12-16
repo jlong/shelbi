@@ -918,6 +918,10 @@ pub struct IssuesModel {
     /// page has landed since: the column shows it with a retry in place of
     /// the loading row. The board keeps re-reading on its refresh cadence.
     pub done_error: Option<String>,
+    /// The history shown is old and the tracker couldn't be read to replace
+    /// it: said above the cards ([`crate::board::stale_history_note`]), with a
+    /// way to retry. `None` while an old page's refresh is merely running.
+    pub done_stale: Option<shelbi_state::StaleHistory>,
     /// The done column offers "load more": more terminal history, or, while
     /// a remote search's results show, more of them.
     pub has_more_done: bool,
@@ -1139,6 +1143,7 @@ impl IssuesModel {
                 .failure()
                 .filter(|_| !search.showing_results())
                 .map(str::to_string),
+            done_stale: input.closed.stale().filter(|_| !search.showing_results()).cloned(),
             has_more_done: match search.status() {
                 Some(status) if search.showing_results() => status.has_more,
                 _ => input.closed.has_more(),
@@ -2769,6 +2774,7 @@ mod tests {
         input.apply_closed(Ok(board::ClosedPage {
             issues: Vec::new(),
             next_cursor: None,
+            stale: None,
         }));
         input
     }
@@ -2850,6 +2856,7 @@ mod tests {
         input.apply_closed(Ok(board::ClosedPage {
             issues: vec![older, newer],
             next_cursor: Some("next".into()),
+            stale: None,
         }));
         let model = IssuesModel::build(&input, &BoardFilters::default());
         assert!(!model.done_loading);
@@ -2874,11 +2881,34 @@ mod tests {
         input.apply_closed(Ok(board::ClosedPage {
             issues: vec![issue("D-1", "done")],
             next_cursor: None,
+            stale: None,
         }));
         let model = IssuesModel::build(&input, &BoardFilters::default());
         assert!(!model.done_loading);
         assert_eq!(model.done_error, None);
         assert_eq!(model.columns[4].cards.len(), 1);
+    }
+
+    #[test]
+    fn issues_board_done_column_keeps_its_cards_when_its_history_is_old() {
+        let stale = shelbi_state::StaleHistory {
+            fetched_at: chrono::Utc::now() - chrono::Duration::minutes(27),
+            error: "no token".into(),
+            retrying: false,
+        };
+        let mut input = BoardInput {
+            loading: false,
+            ..BoardInput::default()
+        };
+        input.apply_closed(Ok(board::ClosedPage {
+            issues: vec![issue("D-1", "done")],
+            next_cursor: None,
+            stale: Some(stale.clone()),
+        }));
+        let model = IssuesModel::build(&input, &BoardFilters::default());
+        assert_eq!(model.columns[4].cards.len(), 1);
+        assert_eq!(model.done_stale, Some(stale));
+        assert_eq!((model.done_loading, model.done_error), (false, None));
     }
 
     #[test]

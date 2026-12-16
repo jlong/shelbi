@@ -738,6 +738,15 @@ One bullet per event prefix. React to every matching line.
   When the result lands it goes `waiting -> working`; if it then sits with
   nothing pending it goes `-> awaiting_input`, the free signal above.
 
+- `project=<you> workspace=<name> working -> blocked reason=dialog:<kind>` →
+  the worker is stopped on a dialog only a keypress clears. Read it with
+  `shelbi session snapshot <name>`. `dialog:notice` is a one-time Claude Code
+  notice or settings choice, not a permission prompt: close it with
+  `shelbi session key <name> Escape`, which keeps the current setting. Any
+  other kind (`permission`, `reads-outside`, `question`, `trust`, `unknown`)
+  is a decision, so tell the user rather than answering it yourself. Both
+  commands reach a workspace on a remote machine too.
+
 - `project=<you> workspace=<name> pane_alive=false` (or any other pane-death
   signal, including `server_alive=false`) → **you don't restart it — the
   supervisor does.** The sidebar's auto-restart supervision watches every pane
@@ -1004,6 +1013,11 @@ The `shelbi` CLI is on your PATH. Commands you'll use most:
 - `shelbi issue prio <id> --top|--up|--down|--bottom|--set N` — reorder.
 - `shelbi workspace list` — see the pool and what each workspace is on.
 - `shelbi workspace stop <name>` — kill a workspace's pane.
+- `shelbi session snapshot <workspace>` — read a workspace's screen, on any
+  machine.
+- `shelbi session key <workspace> <key>...` — press named keys (`Escape`,
+  `Enter`, `Up`, `Down`, `Tab`, `C-c`, ...) in a workspace's session, on any
+  machine: how a dialog only a keypress clears is closed.
 <!-- shelbi:heartbeat -->
 - `shelbi orchestrator events next --follow [--max-lifetime <span>]` — the
   durable claim/ack event drain and your source of truth. The **only**

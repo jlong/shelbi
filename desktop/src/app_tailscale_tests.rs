@@ -201,6 +201,7 @@ fn assert_opens_alone(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) {
     ] {
         assert_eq!(bounds_in(cx, h, selector).is_some(), shown, "{selector}");
     }
+    assert!(read(cx, h, |w, _| w.nav_is_dark()), "its sidebar has the keys, and the dark background");
     click_in(cx, h, SWITCH);
     assert!(!view.read_with(cx, |v, _| v.saved().tailscale.enabled()), "and works");
     // The rows take the keys, and a project's page stays out of reach.

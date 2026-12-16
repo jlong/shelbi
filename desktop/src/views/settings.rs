@@ -2217,7 +2217,7 @@ fn parse_size(text: &str) -> Option<i32> {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         if let Some((editor, _)) = &self.editor {
             return div().size_full().child(editor.clone()).into_any_element();
         }

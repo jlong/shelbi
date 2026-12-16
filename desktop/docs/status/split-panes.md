@@ -814,12 +814,13 @@ the pane's session in the split's directory.
   color while dragged). A tab of one pane returns the main view unchanged.
   Session panes in a split are inset 8 × 6 (16 × 12 with one pane, as
   today).
-- **Focus indicator**: unfocused session panes carry `pane_inactive_scrim`
-  (new token: `#ffffff0f` Dark, `#0000000f` Light, the built-in value in
-  Omarchy themes, contrast-checked for text on it). A press on the scrim
-  focuses the pane and stops there, so the program never sees it; the
-  wheel still scrolls it. The main pane has no scrim and a press in it goes
-  on to its view.
+- **Focus indicator**: the focused pane is on `canvas`, every other pane
+  and the nav on `sidebar`; with the nav focused, every pane is on `sidebar`
+  (`focus-background`, which replaced the `pane_inactive_scrim` tint this
+  shipped with; see `theme.md`, "The focused region"). A press on an
+  unfocused session pane focuses it and stops there, so the program never
+  sees it; the wheel still scrolls it. A press in the main pane goes on to
+  its view.
 - **Zoom chip** "Zoomed · N panes" at the zoomed pane's top right, styled
   as the tab bar's selected chip (`nav_chip`); a click un-zooms. **Squeezed
   band** "Window too small for N panes" under the focused pane, a Yellow
@@ -866,11 +867,11 @@ the pane's session in the split's directory.
 
 ### Decisions
 
-- **No Figma frames yet** for the scrim, chip, band, divider and card
+- **No Figma frames yet** for the chip, band, divider and card
   (plan 9.3 items 1 and 4). Per the reply to q-001 they are built from the
   9.1 wireframes and existing tokens, and every new value is a token
-  (`pane_inactive_scrim`, `pane_bell`) or an existing style, so the Figma
-  pass only changes numbers. **Awaiting Figma**: the scrim's strength, the
+  (`pane_bell`) or an existing style, so the Figma
+  pass only changes numbers. **Awaiting Figma**: the
   divider (1pt `divider` in a 5pt grab), the zoom chip (`nav_chip`, 8pt from
   the pane's corner), the squeezed band (Yellow `notice_band`), the bell
   edge (1pt `pane_bell`), the choosing placeholder and the ended card.

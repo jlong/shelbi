@@ -201,6 +201,82 @@ fn every_query_answers_over_the_relay_what_the_local_source_does() {
     same("closed_page (missing)", missing.closed_page(), channel_less.closed_page());
 }
 
+/// A history the far machine couldn't refresh crosses the relay whole: its
+/// cards, how old they are and why, and the user's Retry going the other way.
+#[test]
+fn an_old_history_crosses_the_relay() {
+    let home = fixture();
+    let project = "gh-project";
+    let yaml = std::fs::read_to_string(home.root.join(format!("projects/{PROJECT}.yaml"))).unwrap();
+    let yaml = yaml.replace(&format!("name: {PROJECT}"), &format!("name: {project}"));
+    std::fs::write(
+        home.root.join(format!("projects/{project}.yaml")),
+        format!("{yaml}\nissue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(home.root.join(format!("projects/{project}/tasks"))).unwrap();
+    let workflows = |p: &str| home.root.join(format!("projects/{p}/workflows"));
+    std::fs::create_dir_all(workflows(project)).unwrap();
+    for file in std::fs::read_dir(workflows(PROJECT)).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), workflows(project).join(file.file_name())).unwrap();
+    }
+    let at: chrono::DateTime<chrono::Utc> = "2026-11-02T10:00:00Z".parse().unwrap();
+    let card = shelbi_state::IssueFile {
+        task: serde_json::from_value(serde_json::json!({
+            "id": "shipped", "title": "Ship it", "column": "done", "priority": 0,
+            "created_at": at, "updated_at": at
+        }))
+        .unwrap(),
+        body: String::new(),
+        tracker_assignees: Vec::new(),
+        home: shelbi_state::IssueHome::Tracker {
+            backend: shelbi_core::IssueTrackerBackend::Github,
+            identifier: None,
+            url: None,
+            rank: None,
+        },
+    };
+    let mut history = shelbi_state::DoneHistory::from_page(&shelbi_state::ClosedPage {
+        issues: vec![card],
+        ..Default::default()
+    })
+    .from_tracker(Some(shelbi_state::github_board_repo("owner/repo")));
+    history.fetched_at = (chrono::Utc::now() - chrono::Duration::minutes(27)).to_rfc3339();
+    shelbi_state::write_done_history(project, &history).unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    shelbi_state::set_test_gh_runner(move |_| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(shelbi_core::Error::Other("gh isn't installed".into()))
+    });
+
+    let remote = remote_for(project);
+    let until = |what: &str, done: &dyn Fn(&shelbi_app::board::ClosedPage) -> bool| {
+        for _ in 0..500 {
+            let page = remote.closed_page().unwrap();
+            assert_eq!(page.issues.len(), 1, "the saved card is always there");
+            if done(&page) {
+                return page;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("{what}");
+    };
+    let settled = |page: &shelbi_app::board::ClosedPage| page.stale.as_ref().is_some_and(|s| !s.retrying);
+    let page = until("the failed refresh never showed", &settled);
+    let stale = page.stale.unwrap();
+    assert!(stale.error.contains("gh isn't installed"), "{}", stale.error);
+    assert_eq!(stale.age(chrono::Utc::now()), "27m");
+    let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+    remote.closed_page().unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before, "left alone until it's due");
+    remote.retry_closed_page().unwrap();
+    until("the retry never settled", &settled);
+    assert!(calls.load(std::sync::atomic::Ordering::SeqCst) > before, "Retry read the tracker again");
+    shelbi_state::clear_test_gh_runner();
+}
+
 /// A remote source for `project` over an in-process relay answering with
 /// the far side's real handler.
 fn remote_for(project: &str) -> RemoteSource {

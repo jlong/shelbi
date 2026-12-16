@@ -636,7 +636,7 @@ impl DocsView {
     /// ⋯'s menu, or the history it opened.
     fn render_doc_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.doc_menu.as_ref()?;
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         let panel = match menu {
             DocMenu::Actions => {
                 let items: Vec<AnyElement> = DocAction::ALL

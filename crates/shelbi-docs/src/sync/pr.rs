@@ -31,14 +31,19 @@ pub const PR_BODY: &str = "Edits to the project's docs made in Shelbi's docs. Sh
      as the docs change; merge it to land them. The next edit after it merges opens a new one.";
 
 /// [`PullRequests`] through the `gh` CLI.
-#[derive(Debug, Default, Clone)]
-pub struct GhPullRequests;
+#[derive(Debug, Clone)]
+pub struct GhPullRequests {
+    /// Makes each `gh` command, ready for its arguments: the caller knows
+    /// where `gh` is (`shelbi_core::gh_cli::command`).
+    pub gh: fn() -> std::process::Command,
+}
 
 const GH_DEADLINE: Duration = Duration::from_secs(45);
 
 impl PullRequests for GhPullRequests {
     fn ensure_open(&self, worktree: &Path, head: &str, base: &str) -> Result<PullRequest, String> {
         let listed = gh(
+            (self.gh)(),
             worktree,
             &["pr", "list", "--head", head, "--state", "open", "--json", "number,url", "--limit", "1"],
         )?;
@@ -46,6 +51,7 @@ impl PullRequests for GhPullRequests {
             return Ok(pr);
         }
         let created = gh(
+            (self.gh)(),
             worktree,
             &["pr", "create", "--head", head, "--base", base, "--title", PR_TITLE, "--body", PR_BODY],
         )?;
@@ -74,10 +80,10 @@ fn parse_list(json: &str) -> Option<PullRequest> {
     })
 }
 
-fn gh(dir: &Path, args: &[&str]) -> Result<String, String> {
+fn gh(mut command: std::process::Command, dir: &Path, args: &[&str]) -> Result<String, String> {
     use std::io::Read;
-    use std::process::{Command, Stdio};
-    let mut child = Command::new("gh")
+    use std::process::Stdio;
+    let mut child = command
         .args(args)
         .current_dir(dir)
         .env("GH_PROMPT_DISABLED", "1")
@@ -86,7 +92,11 @@ fn gh(dir: &Path, args: &[&str]) -> Result<String, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("couldn't run gh: {e}"))?;
+        .map_err(|e| match e.kind() {
+            // Also what a working directory that's gone fails with.
+            std::io::ErrorKind::NotFound if dir.is_dir() => "couldn't find `gh`, the GitHub CLI".to_string(),
+            _ => format!("couldn't run gh: {e}"),
+        })?;
     let started = std::time::Instant::now();
     let status = loop {
         match child.try_wait() {

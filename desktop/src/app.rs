@@ -152,6 +152,7 @@ use crate::projects::{self, Catalog, ProjectEntry};
 use crate::refresh::{ControlWatcher, DaemonLink, FeedEvent, SessionNoticeKind};
 use crate::theme::motion::{SharedTrack, SlideTrack};
 use crate::theme::style;
+use crate::theme::surface::{self, Surfaces};
 use crate::theme::{self, Hue, Theme};
 use crate::views::activity::{ActivityEvent, ActivityView};
 use crate::views::activity_reader::ActivityReader;
@@ -1748,6 +1749,8 @@ pub struct ShelbiWindow {
     /// split (or its saved layout) for as long as it is open, shown or not
     /// (`sp-desktop-panes`); a shell tab's always (`sp-desktop-restore`).
     panes: HashMap<String, crate::panes::PaneSet>,
+    /// Which region has the dark background (`app_surface.rs`).
+    surface: surface_host::SurfaceState,
     /// The project tabs whose saved layout this window has read.
     panes_checked: HashSet<String>,
     /// When the window wakes to write a pane layout whose save is pending.
@@ -3471,6 +3474,7 @@ impl ShelbiWindow {
             shell: None,
             shells: HashMap::new(),
             panes: HashMap::new(),
+            surface: Default::default(),
             panes_checked: HashSet::new(),
             pane_save_wake: None,
             tab_menu: tab_bar::TabMenu::default(),
@@ -4899,6 +4903,12 @@ impl ShelbiWindow {
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.on_new_tab() {
             self.close_new_tab(false, window, cx);
+            return;
+        }
+        // Over a shell, Settings goes first: closing the shell under it would
+        // end one that isn't on screen, busy or not.
+        if self.settings_alone() && self.on_shell_tab() {
+            self.leave_settings(window, cx);
             return;
         }
         // A split tab's focused session pane closes ahead of the window (a
@@ -9267,7 +9277,9 @@ impl ShelbiWindow {
             .filter(|p| p.read(cx).target().workspace() == target.workspace() && p.read(cx).project() == self.project_handle.key())
     }
 
-    fn render_main(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The main area, on `theme`: its surface as the focus leaves it. A
+    /// split tab's other panes are each on their own of `surfaces`.
+    fn render_main(&self, theme: &Theme, surfaces: &Surfaces, cx: &mut Context<Self>) -> impl IntoElement {
         // The board's detail over the main area, or the one just closed
         // there sliding back out (unless the board itself shows now).
         let board_shown = matches!(self.route, Route::View) && matches!(self.client.view(), View::Issues);
@@ -9339,7 +9351,7 @@ impl ShelbiWindow {
         // A split tab lays the main pane's view out among its others; a tab
         // of one pane is the view as it always was.
         let body = match self.shown_panes() {
-            Some(set) => crate::panes::render::render(set, &self.shown_id(), body, theme, std::time::Instant::now(), cx),
+            Some(set) => crate::panes::render::render(set, &self.shown_id(), body, surfaces, std::time::Instant::now(), cx),
             None => body,
         };
         // A band along the foot of the main area, tinted by what it says.
@@ -9356,7 +9368,8 @@ impl ShelbiWindow {
             .min_w_0()
             .overflow_hidden()
             .h_full()
-            .bg(theme.canvas)
+            // A split tab's panes are each on their own surface.
+            .when(!self.panes_lay_out(), |main| main.bg(theme.canvas))
             .child(body)
             // The notices along the foot, under the screen: the session lost,
             // a newer release, the status, the banner and the review
@@ -9665,7 +9678,7 @@ impl SidebarHost for ShelbiWindow {
 
 impl Render for ShelbiWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let weak = cx.entity().downgrade();
         match &self.boot {
             Boot::Ready(_) => self.render_shell(&theme, window, cx),
@@ -9809,7 +9822,11 @@ impl ShelbiWindow {
             sidebar_reveal::place(shown_px, column_px(true), reveal.position, self.reveal.shown())
         });
         let column_shown = placement.is_some();
-        let column = placement.map(|place| {
+        // The region with the focus is on the canvas, every other on the
+        // sidebar: each is drawn with its own theme.
+        let nav_shown = column_shown && (!self.chooser || self.settings_alone()) && !self.editing_workflow(cx);
+        let surfaces = self.sync_surfaces(nav_shown, window, cx);
+        let column = placement.map(|place| surface::on(surfaces.nav(), cx, |theme, cx| {
             let width = place.content;
             let layer = |selector: &'static str, l: Layer| {
                 div()
@@ -9838,7 +9855,7 @@ impl ShelbiWindow {
                         chip,
                         palette_chord: &self.palette_chord,
                     },
-                    &theme,
+                    theme,
                     cx,
                 ))
             });
@@ -9848,7 +9865,7 @@ impl ShelbiWindow {
                     review,
                     &self.model,
                     self.link,
-                    &theme,
+                    theme,
                     cx,
                 ))
             });
@@ -9857,7 +9874,7 @@ impl ShelbiWindow {
                     ws,
                     &self.model,
                     self.link,
-                    &theme,
+                    theme,
                     cx,
                 ))
             });
@@ -9869,7 +9886,7 @@ impl ShelbiWindow {
                     &self.settings_track,
                     (!self.chooser).then(|| self.model.project_label.clone().into()),
                     &self.palette_chord,
-                    &theme,
+                    theme,
                     cx,
                 ))
             });
@@ -9907,7 +9924,7 @@ impl ShelbiWindow {
                         .children(settings)
                         .children(docs),
                 )
-        });
+        }));
         let divider_color = if self.dragging {
             theme.icon
         } else {
@@ -9917,6 +9934,11 @@ impl ShelbiWindow {
         // starts at x 281); every other frame puts the main area right
         // after the column at x 280, the fill change the only edge.
         let rule = self.column.target() == Occupant::Review;
+        // In a split tab the pane beside the column can be on its surface
+        // too, with no fill change between them: a rule over the column's
+        // edge (it takes no room, so nothing moves as the focus does).
+        let edge = !rule && self.panes_lay_out();
+        let main_theme = *surfaces.pane(self.main_has_pane_focus());
         // Where the main area starts: a machine dialog centers over it.
         let main_left = placement.map_or(0.0, |p| p.visible + if rule { 1.0 } else { 0.0 });
         let handle = column_shown.then(|| {
@@ -9932,10 +9954,10 @@ impl ShelbiWindow {
                 // The rule over the canvas (which the window no longer
                 // paints under it while translucent).
                 .when(rule, |d| {
-                    d.bg(theme.canvas)
+                    d.bg(main_theme.canvas)
                         .child(div().absolute().top_0().bottom_0().left_0().w(px(1.0)).bg(divider_color))
                 })
-                .when(!rule && self.dragging, |d| {
+                .when(edge || (!rule && self.dragging), |d| {
                     d.child(div().absolute().top_0().bottom_0().left(px(-1.0)).w(px(1.0)).bg(divider_color))
                 })
                 .child(
@@ -10083,7 +10105,7 @@ impl ShelbiWindow {
         self.poll_pane_saves(cx);
         let shell = if self.settings_alone() {
             // Settings with no project, in place of what it was opened over.
-            let main = self.render_main(&theme, cx);
+            let main = surface::on(&main_theme, cx, |theme, cx| self.render_main(theme, &surfaces, cx));
             shell.children(column).children(handle).child(main)
         } else if let Some(launch) = self.new_tab.clone().filter(|_| self.chooser) {
             self.keep_new_tab_keys(&launch, window, cx);
@@ -10106,7 +10128,8 @@ impl ShelbiWindow {
             let panes = self
                 .panes
                 .get(&tab)
-                .map(|set| crate::panes::render::render(set, &tab, div().into_any_element(), &theme, std::time::Instant::now(), cx));
+                .map(|set| crate::panes::render::render(set, &tab, div().into_any_element(), &surfaces, std::time::Instant::now(), cx));
+            let laid_out = self.panes.get(&tab).is_some_and(|set| set.lays_out());
             shell.child(
                 div()
                     .debug_selector(|| "shell-tab".into())
@@ -10114,7 +10137,8 @@ impl ShelbiWindow {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .bg(theme.canvas)
+                    // Its panes are each on their own surface.
+                    .when(!laid_out, |d| d.bg(theme.canvas))
                     .children(panes),
             )
         } else if let Some(screen) = self.machine_screen(cx) {
@@ -10154,7 +10178,7 @@ impl ShelbiWindow {
             self.run_waiting_split(window, cx);
             self.sync_pane_insets(cx);
             self.keep_pane_keys(window, cx);
-            let main = self.render_main(&theme, cx);
+            let main = surface::on(&main_theme, cx, |theme, cx| self.render_main(theme, &surfaces, cx));
             shell.children(column).children(handle).child(main)
         };
 
@@ -10491,6 +10515,11 @@ impl ShelbiWindow {
         self.shown_id()
     }
 
+    /// Give the nav the keyboard, as its chord does.
+    pub(crate) fn offscreen_focus_nav(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_sidebar(window, cx);
+    }
+
     /// The shown set's session panes, in layout order, as a restore left
     /// them (the restore scenes): each `Some` card replaces the pane's
     /// terminal; `restoring` panes are still being looked for.
@@ -10625,6 +10654,9 @@ mod tab_tearoff_host;
 
 #[path = "app_panes.rs"]
 mod panes_host;
+
+#[path = "app_surface.rs"]
+mod surface_host;
 
 #[path = "app_pane_restore.rs"]
 mod panes_restore;

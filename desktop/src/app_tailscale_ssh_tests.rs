@@ -314,3 +314,56 @@ fn a_machine_without_shelbi_can_be_set_up(cx: &mut TestAppContext) {
     assert!(!matches!(t.dialog().unwrap().phase, Phase::Failed(_)));
     assert_eq!(t.ssh.calls(), [""; 0], "setting it up isn't agreeing to this");
 }
+
+/// Whether the settings sidebar and the page are each on the dark background,
+/// as painted under the dialog's scrim.
+fn dark(t: &mut Rig) -> (bool, bool) {
+    use super::surface_host::painted;
+    t.h.draw();
+    let column = t.h.cx.debug_bounds("leading-column").expect("the sidebar shows");
+    let foot = column.bottom() - gpui::px(3.0);
+    let [nav, page] = [column.left() + gpui::px(3.0), column.right() + gpui::px(3.0)].map(|x| gpui::point(x, foot));
+    let (nav, page, theme) = t.h.cx.update(|window, cx| {
+        let at = |p| painted::fill(window, p).expect("painted");
+        (at(nav), at(page), *cx.global::<Theme>())
+    });
+    let dark = |fill| {
+        let dark = painted::same(fill, theme.canvas);
+        assert!(dark || painted::same(fill, theme.sidebar), "neither surface: {fill:?}");
+        dark
+    };
+    (dark(nav), dark(page))
+}
+
+/// The dialog is no region: the one that had the keys keeps the dark
+/// background from its first frame until it closes, whatever it shows.
+#[gpui::test]
+fn the_dark_background_stays_where_it_was_under_the_dialog(cx: &mut TestAppContext) {
+    let mut t = rig(cx, vec![machine("ohmacky", Offers::No)]);
+    for in_page in [false, true] {
+        if in_page {
+            let tag = t.view.read_with(&t.h.cx, |v, _| v.tag_input());
+            t.h.cx.update(|window, cx| window.focus(&gpui::Focusable::focus_handle(tag.read(cx), cx), cx));
+            t.h.draw();
+        } else {
+            t.h.focus_window();
+        }
+        let was = dark(&mut t);
+        assert_eq!(was, (!in_page, in_page), "whoever has the keys");
+        t.ask("n-ohmacky", Turn::On);
+        assert_eq!(dark(&mut t), was, "it asks");
+        t.h.key("tab");
+        assert_eq!(dark(&mut t), was, "its keys move");
+        for phase in [
+            Phase::Running { progress: Progress::Changing, cancelled: false },
+            Phase::Failed(refused("ohmacky")),
+            Phase::Done,
+        ] {
+            t.stage(phase.clone());
+            assert_eq!(dark(&mut t), was, "{phase:?}");
+        }
+        t.h.key("escape");
+        assert!(t.dialog().is_none());
+        assert_eq!(dark(&mut t), was, "it closed");
+    }
+}

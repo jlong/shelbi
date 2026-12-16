@@ -137,7 +137,7 @@ impl Focusable for ConfirmPrompt {
 impl Render for ConfirmPrompt {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Opaque over a translucent window, as the overlays are.
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         let buttons = self.actions.iter().enumerate().map(|(ix, action)| {
             let id = SharedString::from(format!("prompt-button-{ix}"));
             style::button(id, action.label().clone(), kind(self.level, ix, action), ButtonSize::Base, ix == self.focused, &theme)
