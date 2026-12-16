@@ -137,7 +137,7 @@ Added December 2026 (`Plans/tailnet-machines.md`; what landed and why is in `des
 - **Whose failure it is.** When a connection fails and the machine isn't offline, a plain `ssh <host> true` tells Shelbi's own failure from SSH's, and `tailscale ping` (once in 5 minutes for each machine) says how far Tailscale gets. `shelbi doctor` shows both under Remotes.
 - **Setup.** `shelbi machine setup` and the clients' Set Up, Install Shelbi and Update share one installer. It stages the release in `~/.shelbi/bin`, runs it, then renames it into place, so a build that won't run never replaces one that does. If the machine can't download, the hub does it and copies it over. A hub with an unreleased version copies its own binary to a machine with the same OS and CPU.
 
-As measured on real machines: offline shows within about 20 seconds of Tailscale saying so, the event within about 40, and a returned machine is in use again within about 25.
+Measured with a simulated outage of a real Linux machine: offline shows about 20 seconds after Tailscale would say so, the event after about 40, and the machine is in use again about 25 seconds after it returns. How long Tailscale itself takes to notice was not measured.
 
 ## 5. Workflows engine
 
