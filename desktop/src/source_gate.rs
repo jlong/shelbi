@@ -50,6 +50,7 @@ const FORBIDDEN: &[&[&str]] = &[
     // Board, task detail, search, palette.
     &["read_open_board"],
     &["read_closed_page"],
+    &["retry_closed_page"],
     &["load_more_closed"],
     &["issue_store_for"],
     &["resolve_issue_store"],

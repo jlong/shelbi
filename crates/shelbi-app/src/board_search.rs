@@ -660,6 +660,7 @@ mod tests {
         input.apply_closed(Ok(ClosedPage {
             issues: vec![issue("d-1", "Recent change", "done")],
             next_cursor: Some("c".into()),
+            stale: None,
         }));
         let mut s = remote(t0);
         s.set_query("change", t0);

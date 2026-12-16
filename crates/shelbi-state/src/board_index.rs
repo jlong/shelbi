@@ -312,7 +312,7 @@ pub fn board_refresh_error_path(project: &str) -> Result<PathBuf> {
 /// Collapse a multi-line / oversized error into a single status-safe line: run
 /// whitespace together and cap the length so a status line and an events.log
 /// record stay one tidy line.
-fn sanitize_refresh_error(error: &str) -> String {
+pub(crate) fn sanitize_refresh_error(error: &str) -> String {
     let one_line = error.split_whitespace().collect::<Vec<_>>().join(" ");
     const MAX: usize = 240;
     if one_line.chars().count() > MAX {
@@ -936,7 +936,7 @@ fn age_secs_of(fetched_at: &str) -> Option<u64> {
 }
 
 /// Format a compact age like `12s`, `4m`, `2h`, `3d` for the staleness banner.
-fn format_age(secs: u64) -> String {
+pub(crate) fn format_age(secs: u64) -> String {
     if secs < 60 {
         format!("{secs}s")
     } else if secs < 3_600 {

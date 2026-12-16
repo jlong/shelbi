@@ -18,7 +18,8 @@
 //! backend request, as long as the page is under ten minutes old. A merge or
 //! cancel done through shelbi patches the just-completed issue in immediately
 //! (write-through), so the operator's own completion shows at the top of the
-//! column before the TTL expires.
+//! column before the TTL expires. A page past its TTL is still shown, while
+//! [`crate::done_refresh`] reads a new one behind it.
 //!
 //! This is a single **page** (the first 50, newest-closed first — see
 //! [`crate::issue_store::ClosedPage`]); "load more" pages fetched interactively
@@ -43,7 +44,8 @@ use crate::IssueFile;
 pub const DONE_HISTORY_FILE: &str = "done-history.json";
 
 /// How long a cached done-history page is served before a fresh backend fetch is
-/// due — ten minutes (`Plans/github-issue-caching-and-rate-limits.md` §4). Far
+/// due — ten minutes (`Plans/github-issue-caching-and-rate-limits.md` §4). The
+/// page is still shown while that fetch runs, and when it fails. Far
 /// longer than the open board's cadence: the terminal history barely changes,
 /// only the Issues board reads it, and a closed sweep is expensive. A merge or
 /// cancel through shelbi patches the page immediately (write-through), so an
@@ -66,6 +68,12 @@ pub struct DoneHistory {
     /// signal: a page younger than [`DONE_HISTORY_TTL`] is served without a
     /// backend request.
     pub fetched_at: String,
+    /// The tracker the page was read from, as [`crate::board_index`] stamps its
+    /// index (`github.com/<owner>/<repo>`, a Linear team and its filters). A
+    /// page from a tracker the project no longer uses is never served
+    /// ([`belongs_to`](Self::belongs_to)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     /// Remaining API budget on the token behind the read, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remaining: Option<u64>,
@@ -81,6 +89,7 @@ impl DoneHistory {
             issues: page.issues.clone(),
             next_cursor: page.next_cursor.clone(),
             fetched_at: Utc::now().to_rfc3339(),
+            repo: None,
             remaining: page.remaining,
             reset: page.reset,
         }
@@ -93,6 +102,33 @@ impl DoneHistory {
             next_cursor: self.next_cursor.clone(),
             remaining: self.remaining,
             reset: self.reset,
+            stale: None,
+        }
+    }
+
+    /// This page, read from the tracker `repo`
+    /// ([`crate::board_index::expected_board_repo`]).
+    pub fn from_tracker(mut self, repo: Option<String>) -> Self {
+        self.repo = repo;
+        self
+    }
+
+    /// When the page was read; `None` when the stamp doesn't parse.
+    pub fn fetched_at(&self) -> Option<DateTime<Utc>> {
+        DateTime::parse_from_rfc3339(&self.fetched_at)
+            .ok()
+            .map(|ts| ts.with_timezone(&Utc))
+    }
+
+    /// Whether this page is the history of the tracker a project uses now:
+    /// `repo` on `backend`. A page saved before pages were stamped is, when
+    /// each of its issues says it lives in that kind of tracker.
+    pub fn belongs_to(&self, repo: Option<&str>, backend: shelbi_core::IssueTrackerBackend) -> bool {
+        match (self.repo.as_deref(), repo) {
+            (None, Some(_)) => {
+                !self.issues.is_empty() && self.issues.iter().all(|f| f.home.backend() == Some(backend))
+            }
+            (stamped, repo) => stamped == repo,
         }
     }
 
@@ -101,11 +137,32 @@ impl DoneHistory {
     /// can't vouch for its age), so a corrupt value forces a re-fetch rather
     /// than serving indefinitely.
     pub fn is_fresh(&self) -> bool {
-        let Ok(ts) = DateTime::parse_from_rfc3339(&self.fetched_at) else {
-            return false;
-        };
-        let age = Utc::now().signed_duration_since(ts.with_timezone(&Utc));
-        age.to_std().is_ok_and(|a| a < DONE_HISTORY_TTL)
+        self.fetched_at()
+            .is_some_and(|ts| Utc::now().signed_duration_since(ts).to_std().is_ok_and(|a| a < DONE_HISTORY_TTL))
+    }
+}
+
+/// Why a page is older than [`DONE_HISTORY_TTL`]: the tracker couldn't be read
+/// to replace it. Rides the page ([`ClosedPage::stale`]) to whoever shows it,
+/// a remote window included.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleHistory {
+    /// When the page was read.
+    pub fetched_at: DateTime<Utc>,
+    /// What the last try failed with.
+    #[serde(default)]
+    pub error: String,
+    /// The user asked for another try and it's still running.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retrying: bool,
+}
+
+impl StaleHistory {
+    /// The page's age at `now`, as the board's freshness banner writes one
+    /// (`27m`).
+    pub fn age(&self, now: DateTime<Utc>) -> String {
+        let secs = now.signed_duration_since(self.fetched_at).num_seconds();
+        crate::board_index::format_age(secs.try_into().unwrap_or(0))
     }
 }
 
@@ -274,6 +331,7 @@ mod tests {
             next_cursor: next.map(str::to_string),
             remaining: None,
             reset: None,
+            stale: None,
         }
     }
 

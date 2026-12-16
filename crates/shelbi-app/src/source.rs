@@ -232,6 +232,9 @@ pub trait ProjectSource: Send + Sync {
     /// The newest page of closed issues (`read_closed_page`); `Err` says why
     /// there's none.
     fn closed_page(&self) -> Result<ClosedPage, String>;
+    /// [`closed_page`](Self::closed_page) for the user's Retry
+    /// (`retry_closed_page`).
+    fn retry_closed_page(&self) -> Result<ClosedPage, String>;
     /// The page of closed issues after `cursor` (the done column's "load
     /// more"): a live fetch from the tracker.
     fn more_closed(&self, cursor: &str) -> Result<ClosedPage, String>;
@@ -759,6 +762,9 @@ pub mod null {
             }
         }
         fn closed_page(&self) -> Result<ClosedPage, String> {
+            Err(NOTHING.into())
+        }
+        fn retry_closed_page(&self) -> Result<ClosedPage, String> {
             Err(NOTHING.into())
         }
         fn more_closed(&self, _cursor: &str) -> Result<ClosedPage, String> {

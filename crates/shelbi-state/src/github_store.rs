@@ -1018,6 +1018,7 @@ impl IssueStore for GitHubStore {
                     next_cursor: page.next_cursor,
                     remaining: page.remaining,
                     reset: page.reset,
+                    stale: None,
                 })
             }
             Err(e) if crate::gh_retry::is_rate_limit_error(&e) => Err(e),
@@ -1033,6 +1034,7 @@ impl IssueStore for GitHubStore {
                     next_cursor: None,
                     remaining: None,
                     reset: None,
+                    stale: None,
                 })
             }
         }
@@ -11156,6 +11158,7 @@ pub(crate) mod tests {
                 issues: vec![idx_issue("older", "done", "2026-07-01T00:00:00Z")],
                 next_cursor: None,
                 fetched_at: Utc::now().to_rfc3339(),
+                repo: None,
                 remaining: None,
                 reset: None,
             },

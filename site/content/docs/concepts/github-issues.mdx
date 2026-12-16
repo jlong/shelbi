@@ -407,6 +407,13 @@ terminal history barely changes, so it is served from disk without a backend
 request until the TTL expires, and a merge or cancel through Shelbi patches the
 page immediately so the move is visible on the next paint.
 
+A page past its TTL is still shown at once while Shelbi refreshes it in the
+background. If the tracker can't be read, the issues stay on the board under a
+note such as "History from 27m ago · couldn't refresh", with a way to retry.
+`shelbi issue list --status done` waits up to 10 seconds for the refresh, then
+prints the saved page and says on stderr that it's old. Linear boards work the
+same way.
+
 ### GraphQL with a REST fallback
 
 The board refresh uses GraphQL, which bills against a separate 5,000-points-per-

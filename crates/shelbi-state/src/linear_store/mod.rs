@@ -661,6 +661,7 @@ impl IssueStore for LinearStore {
             next_cursor: page.page_info.end_cursor,
             remaining: budget.requests.remaining,
             reset: budget.requests.reset_at,
+            stale: None,
         })
     }
 

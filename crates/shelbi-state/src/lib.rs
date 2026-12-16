@@ -30,6 +30,7 @@ mod daemon_lifecycle;
 mod daemon_poller;
 pub mod disk;
 pub mod done_history;
+mod done_refresh;
 pub mod error_log;
 mod event_log;
 pub mod gh_budget;
@@ -139,7 +140,8 @@ pub use board_index::{
 };
 pub use done_history::{
     done_history_path, patch_done_history_issue, read_done_history, remove_done_history_issue,
-    update_done_history, write_done_history, DoneHistory, DONE_HISTORY_FILE, DONE_HISTORY_TTL,
+    update_done_history, write_done_history, DoneHistory, StaleHistory, DONE_HISTORY_FILE,
+    DONE_HISTORY_TTL,
 };
 pub use error_log::{
     append_error, clear_errors, error_log_path, mark_errors_read, read_errors,
