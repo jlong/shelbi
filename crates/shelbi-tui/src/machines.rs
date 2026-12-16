@@ -300,6 +300,10 @@ fn render_body(f: &mut Frame, app: &MachinesApp, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
     for (mi, m) in app.model.machines.iter().enumerate() {
         lines.push(machine_header_line(m));
+        if let Some(notice) = &m.notice {
+            let style = Style::default().fg(tone(Tone::Yellow));
+            lines.push(Line::from(Span::styled(format!("    {notice}"), style)));
+        }
         if m.workspaces.is_empty() {
             lines.push(Line::from(Span::styled(
                 "    (no workspaces)".to_string(),
@@ -462,6 +466,7 @@ mod tests {
             tags: vec![],
             remote: None,
             reachability: Reachability::Unknown,
+            notice: None,
             workspaces,
         }
     }
@@ -529,6 +534,22 @@ mod tests {
 
         let idle = text(&ws("dev-2", None, None));
         assert!(idle.contains("idle") && idle.contains(" - "), "{idle:?}");
+    }
+
+    #[test]
+    fn a_machine_whose_workers_cant_report_back_says_so() {
+        let mut gpu = entry("gpu", MachineKind::Ssh, vec![ws("dev-1", None, None)]);
+        gpu.notice = Some(shelbi_app::view::CUT_OFF_NOTICE.into());
+        let mut app = app_with(vec![gpu, entry("box", MachineKind::Ssh, vec![])]);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
+        terminal.draw(|f| render_full(f, &mut app, f.area())).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row = |y| (0..100).map(|x| buffer[(x, y)].symbol()).collect::<String>();
+        let rows: Vec<String> = (0..12).map(row).collect();
+        let at = rows.iter().position(|r| r.contains("gpu  ssh")).unwrap();
+        assert_eq!(rows[at + 1].trim(), "Workers here can't report back. Restart them when you can.");
+        assert!(rows[at + 2].contains("dev-1"));
+        assert_eq!(rows.iter().filter(|r| r.contains("Workers here")).count(), 1);
     }
 
     /// Machine headers (reachability, tags, the remote binary in each

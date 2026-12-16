@@ -32,6 +32,7 @@
 mod cli;
 mod hosts;
 mod ping;
+pub mod ssh;
 mod state;
 mod status;
 #[cfg(test)]
@@ -216,6 +217,14 @@ pub struct TailnetHost {
     /// When the daemon next tries it for real while it's offline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_real_attempt: Option<DateTime<Utc>>,
+    /// Its SSH config leads to another SSH server on the machine than
+    /// Tailscale's, by a port or a host key name of its own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own_server: bool,
+    /// Its Tailscale SSH server wants the sign-in approved in a browser. Kept
+    /// until one works ([`ssh::waiting_approval`] says whether it still waits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ssh::Approval>,
 }
 
 impl TailnetHost {
@@ -242,9 +251,10 @@ impl TailnetFile {
         self.age(now).is_some_and(|age| age < self.every() * 3)
     }
 
-    /// The tailnet machine `host` is has its Tailscale SSH server on.
+    /// The tailnet machine `host` is has its Tailscale SSH server on, and
+    /// `ssh` gets to it.
     pub fn offers_ssh(&self, host: &str) -> bool {
-        let peer = self.hosts.get(host).map(|h| h.peer.as_str());
+        let peer = self.hosts.get(host).filter(|h| !h.own_server).map(|h| h.peer.as_str());
         self.peers.iter().any(|p| p.offers_ssh && Some(p.id.as_str()) == peer)
     }
 
@@ -322,6 +332,8 @@ impl TailnetFile {
                         renamed_to: node.and_then(|n| route.renamed_to(n)),
                         last_ssh_ok: was.and_then(|h| h.last_ssh_ok),
                         next_real_attempt: was.and_then(|h| h.next_real_attempt),
+                        own_server: route.own_server,
+                        approval: was.and_then(|h| h.approval.clone()),
                         peer,
                     };
                     Some((host.clone(), host_now))
@@ -442,17 +454,31 @@ fn remove() -> Result<()> {
     Ok(())
 }
 
-/// Whether Shelbi may run `tailscale`. A config that doesn't read might say
-/// no, so it means no.
+/// What the user's settings let Shelbi do with Tailscale.
+#[derive(Debug, Clone, Copy, Default)]
+struct Allowed {
+    /// "Use Tailscale for machine status".
+    status: bool,
+    /// "Connect with Tailscale SSH", which is off while that one is.
+    ssh: bool,
+}
+
+/// A config that doesn't read might say no, so it means no.
+fn allowed() -> Allowed {
+    let read = |c: crate::UserConfig| Allowed { status: c.tailscale.enabled(), ssh: c.tailscale.ssh() };
+    crate::load_user_config().map(read).unwrap_or_default()
+}
+
+/// Whether Shelbi may run `tailscale`.
 fn is_enabled() -> bool {
-    crate::load_user_config().is_ok_and(|c| c.tailscale.enabled())
+    allowed().status
 }
 
 /// The file for one long-lived reader, such as a window that looks at it on
 /// every tick. It's parsed again only when it changed.
 #[derive(Debug, Default)]
 pub struct TailnetReader {
-    config: Watched<bool>,
+    config: Watched<Allowed>,
     file: Watched<Option<Arc<TailnetFile>>>,
 }
 
@@ -480,7 +506,16 @@ impl TailnetReader {
     /// Whether Shelbi may run `tailscale` ("Use Tailscale for machine
     /// status"). Looks at the config's time only, until it changes.
     pub fn is_enabled(&mut self) -> bool {
-        crate::user_config_path().is_ok_and(|path| *self.config.get(&path, |_| is_enabled()))
+        self.allowed().status
+    }
+
+    /// Whether "Connect with Tailscale SSH" is on.
+    fn ssh(&mut self) -> bool {
+        self.allowed().ssh
+    }
+
+    fn allowed(&mut self) -> Allowed {
+        crate::user_config_path().map(|path| *self.config.get(&path, |_| allowed())).unwrap_or_default()
     }
 }
 
@@ -802,6 +837,10 @@ fn refresh(
     if !is_enabled() {
         remove()?;
         return Ok(Refresh::Off);
+    }
+    // Before anyone can read that a machine offers Tailscale SSH.
+    if let Some(Err(e)) = status.as_ref().ok().map(ssh::save_known_hosts) {
+        tracing::debug!("the tailnet's host keys couldn't be saved: {e}");
     }
     let file = rewrite(|prev| {
         Some(match &status {

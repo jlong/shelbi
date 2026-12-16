@@ -202,6 +202,7 @@ mod tests {
             } else {
                 Reachability::Unknown
             },
+            notice: None,
             workspaces: workspaces.iter().map(|w| ws(w)).collect(),
         }
     }

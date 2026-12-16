@@ -250,7 +250,7 @@ pub use event_log::{
     append_board_unreachable_event,
     append_daemon_event,
     append_ci_event, append_clarification_event, append_job_event, append_reminder_event,
-    append_job_overdue_event, append_machine_event, append_task_overdue_event, machine_event_wakes, MachineEvent, quote_event_text, split_event_words, unquote_event_value, JobEvent, append_dispatch_event, append_external_event,
+    append_job_overdue_event, append_machine_event, append_task_overdue_event, machine_event_wakes, MachineEvent, MachineWork, quote_event_text, split_event_words, unquote_event_value, JobEvent, append_dispatch_event, append_external_event,
     append_handoff_action_failed_event, append_handoff_refused_event,
     append_orphan_reap_failed_event,
     append_handoff_event, append_handoff_launch_event, append_orchestrator_switch_event, append_agent_switch_event, append_heartbeat_event, append_integration_event, append_issue_comment_event,
@@ -1093,6 +1093,16 @@ pub struct WorkspaceLock(#[allow(dead_code)] FileLockGuard);
 /// The lock file is a sibling of the project's other locks under
 /// `<project_dir>/`.
 pub fn lock_workspace(project: &str, workspace: &str) -> Result<WorkspaceLock> {
+    Ok(WorkspaceLock(acquire_file_lock(&workspace_lock_path(project, workspace)?)?))
+}
+
+/// [`lock_workspace`] without the wait: `None` while a dispatch, or anything
+/// else that takes it, holds the lock.
+pub fn try_lock_workspace(project: &str, workspace: &str) -> Result<Option<WorkspaceLock>> {
+    Ok(try_acquire_file_lock_exclusive(&workspace_lock_path(project, workspace)?)?.map(WorkspaceLock))
+}
+
+fn workspace_lock_path(project: &str, workspace: &str) -> Result<PathBuf> {
     // `validate_project_name` runs inside `project_dir`; the workspace name
     // comes from trusted project config, but keep the lock file name flat by
     // rejecting a name that would introduce a path separator.
@@ -1101,8 +1111,7 @@ pub fn lock_workspace(project: &str, workspace: &str) -> Result<WorkspaceLock> {
             "invalid workspace name for lock: {workspace:?}"
         )));
     }
-    let path = project_dir(project)?.join(format!("workspace-{workspace}.lock"));
-    Ok(WorkspaceLock(acquire_file_lock(&path)?))
+    Ok(project_dir(project)?.join(format!("workspace-{workspace}.lock")))
 }
 
 /// Public RAII handle for the project-scoped review-load lock. Released when

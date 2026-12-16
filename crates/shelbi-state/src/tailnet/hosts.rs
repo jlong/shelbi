@@ -91,6 +91,8 @@ pub(super) struct Route {
     /// host or proxy command, and while `ssh -G` has never answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     connects_to: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) own_server: bool,
     /// When to run `ssh -G` again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ask_ssh_at: Option<DateTime<Utc>>,
@@ -106,10 +108,19 @@ pub(super) struct Route {
     by_own_name: bool,
 }
 
+/// Where `ssh` connects for a host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Destination {
+    pub name: String,
+    /// The user's config gives it a port or a host key name of its own, so
+    /// what answers there isn't Tailscale's SSH server.
+    pub own_server: bool,
+}
+
 /// What mapping asks outside this process. Tests answer it themselves.
 pub(super) struct Ask<'a> {
     /// Where `ssh` connects for a host. `None` when it goes through another.
-    pub ssh: &'a (dyn Fn(&str) -> Result<Option<String>, String> + Sync),
+    pub ssh: &'a (dyn Fn(&str) -> Result<Option<Destination>, String> + Sync),
     pub lookup: &'a (dyn Fn(&str) -> Result<Vec<IpAddr>, String> + Sync),
     /// Whether a name has to resolve now to count, a machine's own full
     /// MagicDNS name included. So it is for a host the picker would fill in.
@@ -187,13 +198,14 @@ impl Routes {
         for (host, answer) in ask_each(unasked.collect(), ask.ssh) {
             let route = routes.get_mut(&host).expect("asked about these");
             match answer {
-                Ok(connects_to) => {
-                    let connects_to = connects_to.map(|name| name.trim_end_matches('.').to_ascii_lowercase());
+                Ok(destination) => {
+                    let own_server = destination.as_ref().is_some_and(|d| d.own_server);
+                    let connects_to = destination.map(|d| d.name.trim_end_matches('.').to_ascii_lowercase());
                     if route.connects_to != connects_to {
                         // What was known is about another machine.
                         *route = Route { connects_to, ..Route::default() };
                     }
-                    route.ask_ssh_at = Some(now + ASK_SSH_AGAIN);
+                    (route.own_server, route.ask_ssh_at) = (own_server, Some(now + ASK_SSH_AGAIN));
                 }
                 Err(why) => {
                     tracing::debug!("where ssh connects for {host} isn't known: {why}");
@@ -309,7 +321,7 @@ fn ask_each<T: Send>(
 
 /// Where `ssh` would connect for `host`, from `ssh -G`. It opens no
 /// connection.
-fn ask_ssh(host: &str) -> Result<Option<String>, String> {
+fn ask_ssh(host: &str) -> Result<Option<Destination>, String> {
     let mut command = Command::new("ssh");
     if cli::confined_to().is_some() {
         // A test's own config, and never the user's with its `Match exec`.
@@ -322,16 +334,17 @@ fn ask_ssh(host: &str) -> Result<Option<String>, String> {
 }
 
 /// The outer `None`: this isn't `ssh -G`'s output.
-pub(super) fn read_route(printed: &str) -> Option<Option<String>> {
+pub(super) fn read_route(printed: &str) -> Option<Option<Destination>> {
     let value = |key: &str| printed.lines().find_map(|l| l.strip_prefix(key)?.strip_prefix(' ')).map(str::trim);
     let hostname = value("hostname").filter(|name| !name.is_empty())?;
     let direct = ["proxyjump", "proxycommand"].iter().all(|key| value(key).is_none_or(|v| v == "none"));
-    Some(direct.then(|| hostname.to_string()))
+    let own_server = value("port").is_some_and(|port| port != "22") || value("hostkeyalias").is_some();
+    Some(direct.then(|| Destination { name: hostname.to_string(), own_server }))
 }
 
 /// The system resolver's addresses for `name`. It can't be interrupted, so one
 /// that hangs is left behind on its own thread.
-fn look_up(name: &str) -> Result<Vec<IpAddr>, String> {
+pub(super) fn look_up(name: &str) -> Result<Vec<IpAddr>, String> {
     if let Some(home) = cli::confined_to() {
         // A test's own names, one `name address` a line, and never the network's.
         let names = std::fs::read_to_string(home.join("names")).unwrap_or_default();

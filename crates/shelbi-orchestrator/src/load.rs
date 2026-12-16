@@ -18,7 +18,7 @@ use shelbi_core::{Column, Error, Project, Result, Issue, WorkspaceSpec, Workflow
 use shelbi_state::{IssueFile, ReviewLoadFailure};
 
 use crate::branch;
-use crate::offline::{check_before_start, refuse_if_offline, StartedBy};
+use crate::offline::{check_before_start, refuse_if_not_ready, StartedBy};
 use crate::supervision::{BASE_BACKOFF, CRASH_LOOP_WINDOW, MAX_RESTARTS_IN_WINDOW};
 use crate::workspace::{start_workspace_on_task, StartSpec};
 
@@ -899,7 +899,7 @@ fn dispatch_task_onto(
     started_by: StartedBy,
 ) -> Result<String> {
     if started_by == StartedBy::Shelbi {
-        refuse_if_offline(project, ws, &tf.task.id)?;
+        refuse_if_not_ready(project, ws, &tf.task.id)?;
     }
     // Refuse to launch when the workflow's templated `base_branch` can't be
     // fully resolved from this task's frontmatter — a first-class guard at the
@@ -1082,7 +1082,7 @@ pub fn dispatch_active_gate(project_name: &str, task_id: &str) -> Result<Dispatc
     if chosen.is_none() {
         if let Some(ws) = plan_active_gate_workspace(&project, &required, &busy) {
             // The only ones free are offline.
-            refuse_if_offline(&project, ws, task_id)?;
+            refuse_if_not_ready(&project, ws, task_id)?;
         }
     }
     let chosen = chosen

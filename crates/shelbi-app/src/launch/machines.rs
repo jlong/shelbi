@@ -233,6 +233,8 @@ pub enum MachineError {
     /// The host wouldn't let the user in. `asked`: ssh asked and the answer
     /// was refused or cancelled, so nothing asks again until Sign In.
     SignIn { asked: bool },
+    /// Tailscale holds the sign-in until someone opens this link.
+    NeedsApproval { link: String },
     /// SSH doesn't trust the host's key.
     HostKey,
     /// The host has no Shelbi.
@@ -261,6 +263,7 @@ impl MachineError {
             RemoteError::InvalidHost(message) => MachineError::Failed(message.clone()),
             RemoteError::Unreachable { .. } => MachineError::Unreachable { retrying: false },
             RemoteError::AuthFailed { asked, .. } => MachineError::SignIn { asked: *asked },
+            RemoteError::NeedsApproval { link, .. } => MachineError::NeedsApproval { link: link.clone() },
             RemoteError::HostKey { .. } => MachineError::HostKey,
             RemoteError::NoShelbi { .. } => MachineError::NoShelbi,
             RemoteError::VersionMismatch { .. } => MachineError::NotNative {
@@ -292,7 +295,11 @@ impl MachineError {
             | MachineError::NotNative { .. }
             | MachineError::Changed { .. }
             | MachineError::DaemonStopped => true,
-            MachineError::Unreachable { .. } | MachineError::Offline(_) | MachineError::Failed(_) => false,
+            // Approving it is all there is to do: the next try finds it open.
+            MachineError::NeedsApproval { .. }
+            | MachineError::Unreachable { .. }
+            | MachineError::Offline(_)
+            | MachineError::Failed(_) => false,
         }
     }
 
@@ -624,7 +631,8 @@ impl MachineLife {
         if error.needs_user() {
             self.pending = None;
             self.set(MachineStatus::Error(error), now);
-        } else if self.grace_over(now) {
+        } else if self.grace_over(now) || matches!(error, MachineError::NeedsApproval { .. }) {
+            // An approval shows its link at once, and the retries find it given.
             self.pending = None;
             self.set(MachineStatus::Error(error.still_retrying()), now);
         } else {
@@ -842,6 +850,7 @@ mod tests {
             unreachable(),
             RemoteError::AuthFailed { host: h(), reason: "Permission denied".into(), asked: true },
             RemoteError::AuthFailed { host: h(), reason: "Permission denied".into(), asked: false },
+            RemoteError::NeedsApproval { host: h(), link: "https://login.tailscale.com/a/1".into() },
             RemoteError::HostKey { host: h() },
             RemoteError::NoShelbi { host: h() },
             RemoteError::VersionMismatch { host: h(), local: "0.13.0".into(), remote: "0.12.1".into(), update: false },
@@ -872,6 +881,7 @@ mod tests {
             MachineError::Unreachable { retrying: false },
             MachineError::SignIn { asked: true },
             MachineError::SignIn { asked: false },
+            MachineError::NeedsApproval { link: "https://login.tailscale.com/a/1".into() },
             MachineError::HostKey,
             MachineError::NoShelbi,
             MachineError::NotNative {
@@ -918,8 +928,8 @@ mod tests {
             .collect();
         assert_eq!(
             waits,
-            [false, false, true, false, true, true, true, true, true, false],
-            "InvalidHost, Unreachable, AuthFailed{{asked}}, AuthFailed{{!asked}}, HostKey, NoShelbi, \
+            [false, false, true, false, false, true, true, true, true, true, false],
+            "InvalidHost, Unreachable, AuthFailed{{asked}}, AuthFailed{{!asked}}, NeedsApproval, HostKey, NoShelbi, \
              VersionMismatch, DaemonStopped, NoLongerNative, Failed"
         );
     }
@@ -982,6 +992,22 @@ mod tests {
         assert!(life.connected(a, clock.now()));
         assert_eq!(life.status(), &MachineStatus::Connected);
         assert_eq!(life.cause(), None);
+    }
+
+    #[test]
+    fn an_approval_shows_its_link_at_once_and_is_retried() {
+        let clock = ManualClock::new();
+        let mut life = up(&clock);
+        assert!(life.lost(clock.now()));
+        let link = "https://login.tailscale.com/a/123".to_string();
+        let error = RemoteError::NeedsApproval { host: "devbox".into(), link: link.clone() };
+        retry_fails(&mut life, &clock, &error);
+        assert_eq!(life.status(), &MachineStatus::Error(MachineError::NeedsApproval { link }));
+        assert!(life.retries_on_its_own());
+        // Approved: the next try connects.
+        let a = life.begin_connect(clock.now()).unwrap();
+        assert!(life.connected(a, clock.now()));
+        assert_eq!(life.status(), &MachineStatus::Connected);
     }
 
     #[test]

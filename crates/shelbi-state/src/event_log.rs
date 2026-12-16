@@ -2340,30 +2340,42 @@ pub fn append_job_overdue_event(
 }
 
 /// What happened to a machine, as [`append_machine_event`] records it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MachineEvent {
-    Offline {
-        last_seen: Option<DateTime<Utc>>,
-        /// How many of the project's workspaces are on it.
-        workspaces: usize,
-        /// How many of those have an issue in progress. `None` when the board
-        /// couldn't be read.
-        active: Option<usize>,
-    },
+    Offline { last_seen: Option<DateTime<Utc>>, work: MachineWork },
     Online,
+    /// Tailscale wants someone to open `link` and approve the sign-in before
+    /// Shelbi can connect to it again.
+    NeedsApproval { link: String, work: MachineWork },
+    /// Its connection was replaced under running workers, which can't report
+    /// back until they are restarted.
+    CutOff { work: MachineWork },
 }
 
-/// Append a machine that went offline, or came back, for one project that uses
-/// it:
+/// What a project has on a machine that something happened to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MachineWork {
+    /// How many of the project's workspaces are on it.
+    pub workspaces: usize,
+    /// How many of those have an issue in progress. `None` when the board
+    /// couldn't be read.
+    pub active: Option<usize>,
+}
+
+/// Append what happened to a machine, for one project that uses it:
 ///
 /// ```text
 /// <rfc3339> project=<p> machine=devbox state=offline source=tailscale last_seen=2026-12-15T14:50:00Z workspaces=3 active=1
 /// <rfc3339> project=<p> machine=devbox state=online source=tailscale
+/// <rfc3339> project=<p> machine=devbox state=needs-approval source=tailscale workspaces=3 active=1 link="https://login.tailscale.com/a/…"
+/// <rfc3339> project=<p> machine=devbox state=cut-off source=tailscale workspaces=3 active=1 note="Workers there can't report back. …"
 /// ```
 pub fn append_machine_event(project: &str, machine: &str, event: MachineEvent) -> Result<()> {
-    let state = match event {
-        MachineEvent::Offline { .. } => "offline",
-        MachineEvent::Online => "online",
+    let (state, work) = match &event {
+        MachineEvent::Offline { work, .. } => ("offline", Some(work)),
+        MachineEvent::Online => ("online", None),
+        MachineEvent::NeedsApproval { work, .. } => ("needs-approval", Some(work)),
+        MachineEvent::CutOff { work } => ("cut-off", Some(work)),
     };
     // The name as the user wrote it, since readers show it and look it up.
     let machine = match sanitize_field(machine) {
@@ -2375,22 +2387,30 @@ pub fn append_machine_event(project: &str, machine: &str, event: MachineEvent) -
         Utc::now().to_rfc3339(),
         sanitize_field(project),
     );
-    if let MachineEvent::Offline { last_seen, workspaces, active } = event {
-        if let Some(seen) = last_seen {
-            line.push_str(&format!(" last_seen={}", seen.to_rfc3339_opts(SecondsFormat::Secs, true)));
-        }
-        line.push_str(&format!(" workspaces={workspaces}"));
-        if let Some(active) = active {
+    if let MachineEvent::Offline { last_seen: Some(seen), .. } = &event {
+        line.push_str(&format!(" last_seen={}", seen.to_rfc3339_opts(SecondsFormat::Secs, true)));
+    }
+    if let Some(work) = work {
+        line.push_str(&format!(" workspaces={}", work.workspaces));
+        if let Some(active) = work.active {
             line.push_str(&format!(" active={active}"));
         }
+    }
+    match &event {
+        MachineEvent::NeedsApproval { link, .. } => line.push_str(&format!(" link={}", quote_event_text(link, link.len()))),
+        MachineEvent::CutOff { .. } => {
+            let note = "Workers there can't report back. Restart them when you can.";
+            line.push_str(&format!(" note={}", quote_event_text(note, AWARENESS_TEXT_BUDGET)));
+        }
+        MachineEvent::Offline { .. } | MachineEvent::Online => {}
     }
     append_event_line(&line)
 }
 
 /// Whether a machine line wakes the orchestrator, from the line's `key=value`
-/// fields, or `None` when they aren't a machine line's. Only a machine that
-/// went offline with an issue in progress on it does. Everything else about a
-/// machine is for the activity feed.
+/// fields, or `None` when they aren't a machine line's. Only one that can't be
+/// reached, or can't report back, with an issue in progress on it does.
+/// Everything else about a machine is for the activity feed.
 ///
 /// Every consumer that decides what reaches an orchestrator asks this one.
 pub fn machine_event_wakes(fields: &BTreeMap<String, String>) -> Option<bool> {
@@ -2398,7 +2418,7 @@ pub fn machine_event_wakes(fields: &BTreeMap<String, String>) -> Option<bool> {
     field("machine")?;
     field("source")?;
     match field("state")? {
-        "offline" => Some(field("active").and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n > 0)),
+        "offline" | "needs-approval" | "cut-off" => Some(field("active").and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n > 0)),
         "online" => Some(false),
         _ => None,
     }
@@ -4647,12 +4667,19 @@ mod tests {
         let home = fresh_home();
         std::env::set_var("SHELBI_HOME", &home);
         let last_seen = Some("2026-12-15T14:50:00.1Z".parse().unwrap());
-        let offline = |active| MachineEvent::Offline { last_seen, workspaces: 3, active };
+        let work = |active| MachineWork { workspaces: 3, active };
+        let offline = |active| MachineEvent::Offline { last_seen, work: work(active) };
+        let link = "https://login.tailscale.com/a/123".to_string();
         append_machine_event("demo", "devbox", offline(Some(1))).unwrap();
         append_machine_event("demo", "devbox", offline(Some(0))).unwrap();
-        append_machine_event("demo", "my active=9\nbox", MachineEvent::Offline { last_seen: None, workspaces: 0, active: None })
-            .unwrap();
+        let nothing = MachineWork { workspaces: 0, active: None };
+        append_machine_event("demo", "my active=9\nbox", MachineEvent::Offline { last_seen: None, work: nothing }).unwrap();
         append_machine_event("demo", "devbox", MachineEvent::Online).unwrap();
+        for active in [1, 0] {
+            let event = MachineEvent::NeedsApproval { link: link.clone(), work: work(Some(active)) };
+            append_machine_event("demo", "devbox", event).unwrap();
+        }
+        append_machine_event("demo", "devbox", MachineEvent::CutOff { work: work(Some(2)) }).unwrap();
         let log = std::fs::read_to_string(events_log_path().unwrap()).unwrap();
         let bodies: Vec<_> = log.lines().map(|l| l.split_once(' ').unwrap().1).collect();
         assert_eq!(
@@ -4662,6 +4689,10 @@ mod tests {
                 "project=demo machine=devbox state=offline source=tailscale last_seen=2026-12-15T14:50:00Z workspaces=3 active=0",
                 "project=demo machine=\"my active=9 box\" state=offline source=tailscale workspaces=0",
                 "project=demo machine=devbox state=online source=tailscale",
+                "project=demo machine=devbox state=needs-approval source=tailscale workspaces=3 active=1 link=\"https://login.tailscale.com/a/123\"",
+                "project=demo machine=devbox state=needs-approval source=tailscale workspaces=3 active=0 link=\"https://login.tailscale.com/a/123\"",
+                "project=demo machine=devbox state=cut-off source=tailscale workspaces=3 active=2 \
+                 note=\"Workers there can't report back. Restart them when you can.\"",
             ]
         );
         let fields = |line: &str| -> BTreeMap<String, String> {
@@ -4669,7 +4700,7 @@ mod tests {
             words.map(|(k, v)| (k.to_string(), v.to_string())).collect()
         };
         let wakes: Vec<_> = log.lines().map(|l| machine_event_wakes(&fields(l))).collect();
-        assert_eq!(wakes, [Some(true), Some(false), Some(false), Some(false)]);
+        assert_eq!(wakes, [true, false, false, false, true, false, true].map(Some));
         for line in log.lines() {
             let envelope = EventEnvelope::from_log_line(line);
             assert_eq!((envelope.kind, envelope.project.as_deref()), (EventKind::Machine, Some("demo")), "{line}");

@@ -479,6 +479,8 @@ pub enum MachineScreenKind {
     SignIn,
     /// It wants a password or passphrase Shelbi couldn't ask for: a key.
     NeedsKey,
+    /// Tailscale holds the sign-in until someone approves it in a browser.
+    NeedsApproval,
     /// SSH doesn't trust its host key.
     HostKey,
     /// It has no Shelbi: Install Shelbi.
@@ -602,7 +604,7 @@ pub struct MachineScreen {
     /// What happened and what to do, a paragraph each.
     pub body: Vec<String>,
     /// A command to run in a terminal, with a copy button (the host key's
-    /// `ssh devbox`).
+    /// `ssh devbox`), or a link to open.
     pub command: Option<String>,
     /// The main button, if there is one to press.
     pub action: Option<MachineAction>,
@@ -793,6 +795,17 @@ impl MachineScreen {
                             .say(cause.unwrap_or_else(|| format!("Shelbi couldn’t sign in to {host}."))),
                     );
                     s.change_host = true;
+                    s
+                }
+                MachineError::NeedsApproval { link } => {
+                    let mut s = try_again(
+                        MachineScreen::new(K::NeedsApproval, &host, format!("{host} needs your approval"))
+                            .say(format!(
+                                "Tailscale wants you to approve the sign-in to {host}. Open this link in a \
+                                 browser, approve it, then try again:"
+                            )),
+                    );
+                    s.command = Some(link.clone());
                     s
                 }
                 MachineError::HostKey => {
@@ -1500,12 +1513,14 @@ mod tests {
 
         fn every_error() -> Vec<(MachineError, Option<RemoteError>)> {
             let host = "jlong@devbox".to_string();
+            let link = "https://login.tailscale.com/a/123";
             vec![
                 (MachineError::Unreachable { retrying: false }, Some(RemoteError::Unreachable { host: host.clone(), reason: "timed out".into() })),
                 (MachineError::Unreachable { retrying: true }, None),
                 (MachineError::Offline(gone()), Some(RemoteError::Unreachable { host: host.clone(), reason: "timed out".into() })),
                 (MachineError::SignIn { asked: true }, Some(RemoteError::AuthFailed { host: host.clone(), reason: "denied".into(), asked: true })),
                 (MachineError::SignIn { asked: false }, Some(RemoteError::AuthFailed { host: host.clone(), reason: "denied".into(), asked: false })),
+                (MachineError::NeedsApproval { link: link.into() }, Some(RemoteError::NeedsApproval { host: host.clone(), link: link.into() })),
                 (MachineError::HostKey, Some(RemoteError::HostKey { host: host.clone() })),
                 (MachineError::NoShelbi, Some(RemoteError::NoShelbi { host: host.clone() })),
                 (MachineError::NotNative { notice: "Shelbi on devbox can't open a full window here.".into() }, None),
@@ -1525,6 +1540,7 @@ mod tests {
                 (K::Offline, A::TryNow, false),
                 (K::SignIn, A::SignIn, false),
                 (K::NeedsKey, A::TryAgain, true),
+                (K::NeedsApproval, A::TryAgain, false),
                 (K::HostKey, A::TryAgain, true),
                 (K::NoShelbi, A::InstallShelbi, true),
                 (K::NotNative, A::TryAgain, false),
@@ -1539,6 +1555,14 @@ mod tests {
                 assert!(!s.title.is_empty() && !s.body.is_empty(), "{error:?}: {s:?}");
                 assert!(!s.in_progress());
             }
+        }
+
+        #[test]
+        fn an_approval_shows_its_link_to_copy() {
+            let link = "https://login.tailscale.com/a/123";
+            let s = of(MachineStatus::Error(MachineError::NeedsApproval { link: link.into() }), None);
+            assert_eq!(s.title, "devbox needs your approval");
+            assert_eq!(s.command.as_deref(), Some(link));
         }
 
         #[test]

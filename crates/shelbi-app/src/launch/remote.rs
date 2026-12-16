@@ -100,6 +100,10 @@ pub enum RemoteError {
     /// an agent ([`shelbi_ssh::askpass::auth_failed_message`]).
     #[error("{}", shelbi_ssh::askpass::auth_failed_message(.host, .reason, *.asked))]
     AuthFailed { host: String, reason: String, asked: bool },
+    /// Tailscale holds the sign-in until someone opens `link` and approves it.
+    /// The `ssh` that asked waits, so trying again after that just works.
+    #[error("{}: {link}", shelbi_state::tailnet::ssh::needs_approval(crate::remote_window::bare_host(.host)))]
+    NeedsApproval { host: String, link: String },
     /// SSH doesn't trust the host's key: it changed, or it is new and the
     /// user said No (or couldn't be asked). Shelbi never accepts a key on the
     /// user's behalf.

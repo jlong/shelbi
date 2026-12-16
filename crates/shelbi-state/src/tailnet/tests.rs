@@ -1,5 +1,6 @@
 mod hosts;
 mod ping;
+mod ssh;
 mod state;
 
 use std::net::TcpListener;

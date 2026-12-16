@@ -9,6 +9,8 @@ use std::io::Read;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use shelbi_state::tailnet::ssh::{approval_in, approval_line};
+
 use crate::{AUTH_MARKERS, HOST_KEY_MARKERS};
 
 /// How much of a child's stderr [`StderrTail`] keeps, from its end.
@@ -210,9 +212,14 @@ const CHATTER: &[&str] = &["#", "warning: ", "** ", "allocated port ", "shared c
 
 /// `stderr` from a connection opened at `LogLevel=INFO`
 /// ([`hears_tailscale`](crate::hears_tailscale)), without what that level
-/// added, except the line it was raised for: Tailscale's refusal.
+/// added, except what it was raised for: Tailscale's refusal, and the link it
+/// waits for.
 pub fn without_chatter(stderr: &str) -> String {
+    let link = approval_link(stderr);
     let is_chatter = |line: &&str| {
+        if link.as_ref().is_some_and(|link| line.contains(link)) {
+            return false;
+        }
         let line = line.trim_start().to_ascii_lowercase();
         CHATTER.iter().any(|start| line.starts_with(start))
     };
@@ -221,15 +228,38 @@ pub fn without_chatter(stderr: &str) -> String {
 
 /// Why Tailscale SSH refused the sign-in, if it did: "tailscale: tailnet policy
 /// does not permit you to SSH as user …".
-pub(crate) fn tailscale_line(stderr: &str) -> Option<String> {
+pub fn tailscale_line(stderr: &str) -> Option<String> {
     let says = |line: &&str| line.trim_start().to_ascii_lowercase().starts_with(TAILSCALE);
     last_line(stderr.split(['\n', '\r']).rfind(says)?)
+}
+
+/// The link Tailscale's SSH server waits for someone to open before it lets a
+/// sign-in through ("# To authenticate, visit: https://…"). `None` once it has.
+pub fn approval_link(stderr: &str) -> Option<String> {
+    let mut link = None;
+    // A line still being read could hold half a link.
+    for line in stderr.split_inclusive('\n').filter(|line| line.ends_with('\n')) {
+        let said = line.to_ascii_lowercase();
+        if said.contains("to authenticate, visit") {
+            link = line.split_whitespace().find(|word| word.starts_with("https://"));
+        } else if said.contains("authentication checked") {
+            link = None;
+        }
+    }
+    link.filter(|link| link.chars().all(|c| c.is_ascii_graphic())).map(str::to_string)
 }
 
 /// Sort a connection's exit `code` (`None` when it has none) and its `stderr`
 /// into what failed and what it said last.
 pub fn classify_failure(code: Option<i32>, stderr: &str) -> ConnectionFailure {
     let ssh_worked = code.is_some_and(|code| code != SSH_FAILED);
+    let waits_for = || {
+        let link = stderr.lines().find_map(approval_in).map(str::to_string);
+        link.or_else(|| approval_link(stderr))
+    };
+    if let Some(link) = waits_for().filter(|_| !ssh_worked) {
+        return ConnectionFailure { part: FailedPart::SignIn, code, line: Some(approval_line(&link)) };
+    }
     // It says why, and `ssh` can still say that the connection closed after.
     if let Some(refusal) = tailscale_line(stderr).filter(|_| !ssh_worked) {
         return ConnectionFailure { part: FailedPart::SignIn, code, line: Some(refusal) };

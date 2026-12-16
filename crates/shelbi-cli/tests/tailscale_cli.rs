@@ -348,6 +348,7 @@ printf '%s\n' "$SHELBI_TEST_CALLER $(printf '%s' "$*" | tr '\n' ' ')" >> "$HOME/
 case " $* " in *" -G "*) echo "hostname 100.64.0.3"; exit 0 ;; esac
 [ -e "$HOME/up" ] || { echo "ssh: connect to host devbox port 22: Operation timed out" >&2; exit 255; }
 case "$*" in
+  *"-O check"*) exit 0 ;;
   *" -- true") exit 0 ;;
   *relay*) exec env -i HOME="$HOME/far" SHELBI_ROOT="$HOME/far" PATH="$PATH" USER="$USER" SHELL=/bin/sh "$HOME/bin/shelbi" relay ;;
 esac

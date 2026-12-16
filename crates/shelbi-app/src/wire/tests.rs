@@ -316,6 +316,7 @@ fn machines_model_round_trips() {
                 host: None,
             }),
             reachability: Reachability::unreachable("ssh timed out"),
+            notice: Some(crate::view::CUT_OFF_NOTICE.into()),
             workspaces: vec![
                 MachineWorkspace {
                     name: "alpha".into(),
@@ -370,6 +371,7 @@ fn machines_model_round_trips() {
                     "checked_at": "2026-11-02T09:00:00Z"
                 },
                 "reachability": { "unreachable": { "error": "ssh timed out" } },
+                "notice": "Workers here can't report back. Restart them when you can.",
                 "workspaces": [
                     {
                         "name": "alpha",

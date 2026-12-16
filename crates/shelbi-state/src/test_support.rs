@@ -63,6 +63,21 @@ pub fn write_executable(path: impl AsRef<Path>, body: impl AsRef<[u8]>) {
         .unwrap_or_else(|e| panic!("rename stub {} -> {}: {e}", staged.display(), path.display()));
 }
 
+/// A `tailnet.json` from this moment in which `host` is an online machine,
+/// `<host>.tail0000.ts.net` at 100.64.0.3, and has Tailscale's SSH server on if
+/// it `offers` it.
+pub fn write_tailscale_ssh(home: &std::path::Path, host: &str, offers: bool) {
+    write_tailnet_file(home, 1, host, serde_json::json!({ "tailscale": "online" }));
+    let path = home.join("tailnet.json");
+    let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    file["self"] = serde_json::json!({ "name": "hub", "online": true });
+    file["peers"] = serde_json::json!([{
+        "id": "nTest", "name": host, "dns_name": format!("{host}.tail0000.ts.net"),
+        "ips": ["100.64.0.3"], "tailscale": "online", "offers_ssh": offers,
+    }]);
+    std::fs::write(&path, file.to_string()).unwrap();
+}
+
 /// Write `home/tailnet.json` as a refresh `age_secs` ago would have left it,
 /// with one `hosts` entry: the machine `host` is, and what is known about it
 /// (`{"tailscale": "offline", "last_seen": "…"}`).

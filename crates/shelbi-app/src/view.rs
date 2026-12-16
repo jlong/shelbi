@@ -1366,8 +1366,21 @@ pub struct MachineRow {
     /// [`ReachabilityProber`]: crate::reachability::ReachabilityProber
     #[serde(default)]
     pub reachability: Reachability,
+    /// What the user has to do about this machine, on a line of its own under
+    /// the heading ([`CUT_OFF_NOTICE`], [`approval_notice`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
     #[serde(default)]
     pub workspaces: Vec<MachineWorkspace>,
+}
+
+/// What a machine whose connection was replaced under its workers says, until
+/// none of them is left.
+pub const CUT_OFF_NOTICE: &str = "Workers here can't report back. Restart them when you can.";
+
+/// What a machine says while a sign-in to it waits for someone to open `link`.
+pub fn approval_notice(link: &str) -> String {
+    format!("Needs approval. Approve the sign-in on Tailscale: {link}")
 }
 
 impl MachineRow {
@@ -1515,6 +1528,8 @@ pub struct MachinesInput {
     /// The project's workspaces, each with whether it is a review slot.
     pub workspaces: Vec<(WorkspaceSpec, bool)>,
     pub records: HashMap<String, MachineRecord>,
+    /// Machine name -> [`MachineRow::notice`].
+    pub notices: HashMap<String, String>,
     pub statuses: HashMap<String, WorkspaceStatus>,
     /// The board's in-progress tasks.
     pub in_progress: Vec<IssueFile>,
@@ -1570,6 +1585,7 @@ impl MachinesModel {
                     } else {
                         Reachability::Unknown
                     },
+                    notice: input.notices.get(&m.name).cloned(),
                     workspaces,
                 }
             })
@@ -3035,6 +3051,7 @@ mod tests {
                 (ws_spec("gpu-1", "gpu"), false),
             ],
             records,
+            notices: HashMap::from([("gpu".to_string(), CUT_OFF_NOTICE.to_string())]),
             statuses,
             in_progress: vec![working],
             review_slots,
@@ -3069,6 +3086,8 @@ mod tests {
         assert_eq!(model.display_name.as_deref(), Some("Demo"));
         assert_eq!(model.workspace_count(), 3);
         assert_eq!(model.workspace_positions(), vec![(0, 0), (0, 1), (1, 0)]);
+        let notices: Vec<_> = model.machines.iter().map(|m| m.notice.as_deref()).collect();
+        assert_eq!(notices, [None, Some(CUT_OFF_NOTICE), None]);
         let local = &model.machines[0];
         assert!(local.is_local);
         assert_eq!(local.reachability, Reachability::Reachable, "the hub is never probed");

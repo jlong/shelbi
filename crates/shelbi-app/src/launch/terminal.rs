@@ -338,6 +338,7 @@ mod tests {
 
     #[test]
     fn quitting_the_far_shelbi_closes_the_session() {
+        let _home = crate::launch::test_support::Sandbox::new("terminal");
         let mut runner = Exits(VecDeque::from([Some(0)]), 0);
         let mut waits = Waits { notices: Vec::new(), stop_after: usize::MAX };
         let end = run(&session(), &FakeRemote::new(), &mut runner, &mut waits, policy());
@@ -348,6 +349,7 @@ mod tests {
 
     #[test]
     fn a_drop_reconnects_with_the_shared_notice_until_the_host_answers() {
+        let _home = crate::launch::test_support::Sandbox::new("terminal");
         let mut runner = Exits(VecDeque::from([Some(255), Some(0)]), 0);
         let mut waits = Waits { notices: Vec::new(), stop_after: usize::MAX };
         let connector = Flaky(Mutex::new(VecDeque::from([down("Network is unreachable"), Ok(())])));
@@ -368,6 +370,7 @@ mod tests {
 
     #[test]
     fn the_user_can_stop_reconnecting() {
+        let _home = crate::launch::test_support::Sandbox::new("terminal");
         let mut runner = Exits(VecDeque::from([None]), 0);
         let mut waits = Waits { notices: Vec::new(), stop_after: 1 };
         let connector = Flaky(Mutex::new(VecDeque::from([down("timed out"), down("timed out")])));
@@ -378,6 +381,7 @@ mod tests {
 
     #[test]
     fn a_reconnect_that_finds_the_daemon_stopped_hands_it_back_without_starting_it() {
+        let _home = crate::launch::test_support::Sandbox::new("terminal");
         let mut runner = Exits(VecDeque::from([Some(255)]), 0);
         let mut waits = Waits { notices: Vec::new(), stop_after: usize::MAX };
         let connector = Flaky(Mutex::new(VecDeque::from([Err(RemoteError::DaemonStopped {
@@ -393,6 +397,7 @@ mod tests {
 
     #[test]
     fn a_far_failure_ends_with_its_status() {
+        let _home = crate::launch::test_support::Sandbox::new("terminal");
         let mut runner = Exits(VecDeque::from([Some(127)]), 0);
         let mut waits = Waits { notices: Vec::new(), stop_after: usize::MAX };
         let end = run(&session(), &FakeRemote::new(), &mut runner, &mut waits, policy());

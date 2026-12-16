@@ -123,7 +123,12 @@ fn label(event: &NormalizedEvent) -> Option<&'static str> {
         "job_overdue" => "job overdue",
         "task_overdue" => "task overdue",
         "pane_death" => "pane death",
-        "machine_state" if shelbi_state::machine_event_wakes(&event.metadata) == Some(true) => "machine offline",
+        "machine_state" if shelbi_state::machine_event_wakes(&event.metadata) == Some(true) => {
+            match event.metadata.get("state").map(String::as_str) {
+                Some("offline") => "machine offline",
+                _ => "machine",
+            }
+        }
         "review_ready" => "review ready",
         "clarification" => "question",
         "zen_mode_transition" => "zen",
@@ -637,11 +642,13 @@ mod tests {
     #[test]
     fn a_machine_event_is_delivered_only_when_work_was_lost() {
         let (_g, _home) = setup_home();
-        let offline = |active| shelbi_state::MachineEvent::Offline { last_seen: None, workspaces: 3, active };
+        let work = |active| shelbi_state::MachineWork { workspaces: 3, active };
+        let offline = |active| shelbi_state::MachineEvent::Offline { last_seen: None, work: work(active) };
         let append = |event| shelbi_state::append_machine_event("demo", "devbox", event).unwrap();
         for event in [offline(Some(0)), offline(None), shelbi_state::MachineEvent::Online] {
+            let what = format!("{event:?}");
             append(event);
-            assert_eq!(collect("demo", Policy::All), Delivery::Quiet, "{event:?}");
+            assert_eq!(collect("demo", Policy::All), Delivery::Quiet, "{what}");
         }
         append(offline(Some(1)));
         // It can wait for the turn in progress to end.
@@ -649,6 +656,12 @@ mod tests {
         assert_eq!(
             lines(collect("demo", Policy::All)),
             ["shelbi machine offline: machine=devbox state=offline source=tailscale workspaces=3 active=1"]
+        );
+        append(shelbi_state::MachineEvent::CutOff { work: work(Some(1)) });
+        assert_eq!(
+            lines(collect("demo", Policy::All)),
+            ["shelbi machine: machine=devbox state=cut-off source=tailscale workspaces=3 active=1 \
+              note=\"Workers there can't report back. Restart them when you can.\""]
         );
     }
 

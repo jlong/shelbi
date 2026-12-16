@@ -2,8 +2,13 @@
 
 use std::collections::BTreeSet;
 
-use super::super::hosts::{self, directives, read_route, Ask};
+use super::super::hosts::{self, directives, read_route, Ask, Destination};
 use super::*;
+
+/// `name`, at the usual port.
+fn usual(name: &str) -> Destination {
+    Destination { name: name.into(), own_server: false }
+}
 
 /// What `ssh -G` and the resolver say, and every question they were asked.
 #[derive(Default)]
@@ -64,7 +69,7 @@ impl World {
                 return Err("hung".to_string());
             }
             let to = self.ssh.get(host).copied().unwrap_or(Some(host.rsplit('@').next().unwrap()));
-            Ok(to.map(str::to_string))
+            Ok(to.map(usual))
         };
         let lookup = |name: &str| {
             self.asked.lock().unwrap().push(format!("dns {name}"));
@@ -120,7 +125,7 @@ fn a_jump_host_is_never_mapped() {
     let (routes, asked) = World::plan().map(&Routes::default(), &["inside"], &status("running"), at("15:00:00"));
     assert_eq!((peer(&routes, "inside"), asked), (None, vec!["ssh inside".to_string()]));
 
-    assert_eq!(read_route("user jlong\nhostname mac2\nport 22\n"), Some(Some("mac2".into())));
+    assert_eq!(read_route("user jlong\nhostname mac2\nport 22\n"), Some(Some(usual("mac2"))));
     for proxy in ["proxyjump devbox", "proxycommand nc %h %p"] {
         assert_eq!(read_route(&format!("hostname mac2\nproxyusefdpass no\n{proxy}\n")), Some(None));
     }
@@ -340,7 +345,7 @@ fn many_hosts_are_asked_a_few_at_a_time() {
         most.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
         std::thread::sleep(Duration::from_millis(5));
         running.fetch_sub(1, Ordering::SeqCst);
-        Ok(Some("100.64.0.3".to_string()))
+        Ok(Some(usual("100.64.0.3")))
     };
     let ask = Ask { ssh: &ssh, lookup: &|_| Err("not asked".into()), must_resolve: true };
     let hosts: BTreeSet<String> = (0..200).map(|i| format!("host{i}")).collect();

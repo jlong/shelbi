@@ -253,7 +253,19 @@ impl MachinesView {
                 .flex_none()
                 .gap(px(2.0))
                 .child(machine_header(theme, machine))
-                .when_some(machine_metadata(theme, machine), |d, line| d.child(line));
+                .when_some(machine_metadata(theme, machine), |d, line| d.child(line))
+                .when_some(machine.notice.clone(), |d, notice| {
+                    let id = format!("machine-notice-{}", machine.name);
+                    let color = machines_tone(theme, Tone::Yellow);
+                    d.child(
+                        div()
+                            .debug_selector(move || id)
+                            .flex_none()
+                            .type_style(Type::XSmall)
+                            .text_color(color)
+                            .child(notice),
+                    )
+                });
             if machine.workspaces.is_empty() {
                 group = group.child(
                     div()

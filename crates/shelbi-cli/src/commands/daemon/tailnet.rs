@@ -33,7 +33,9 @@ use shelbi_app::launch::machines::{Clock, SystemClock, WakeWatch};
 use shelbi_core::{Host, Machine, Project};
 use shelbi_orchestrator::remote_session::try_host;
 use shelbi_state::tailnet::{self, MachineState, PeerState, Refresh, TailnetFile, TailnetReader};
-use shelbi_state::{BoardState, MachineEvent};
+use shelbi_state::{BoardState, MachineEvent, MachineWork};
+
+use super::tailscale_ssh::Connections;
 
 /// How often the thread looks whether something cut its wait short. Each look
 /// compares two clocks and two files' times.
@@ -48,10 +50,14 @@ pub(super) fn spawn_tailnet_watch(stop: Arc<AtomicBool>) {
         .name("shelbi-tailnet".into())
         .spawn(move || {
             let mut poll = Poll::new(SystemClock, Live::default());
+            let mut connections = Connections::new();
             while !stop.load(Ordering::SeqCst) {
                 for change in poll.tick() {
                     record(&change);
                 }
+                // With the setting off too: turning it off is one of the
+                // things that changes how Shelbi connects.
+                connections.tick(Instant::now());
                 let mut waited = Duration::ZERO;
                 while waited < TICK && !stop.load(Ordering::SeqCst) {
                     thread::sleep(STOP_POLL_SLICE);
@@ -279,27 +285,32 @@ fn side_of(file: &TailnetFile, host: &str) -> Option<Side> {
     }
 }
 
-/// Write `change` to `events.log`, once for each project that declares the
-/// machine, under the name that project gives it.
 fn record(change: &Change) {
+    let last_seen = change.last_seen;
+    tell_projects(&change.host, |work| match change.side {
+        Side::Online => MachineEvent::Online,
+        Side::Offline => MachineEvent::Offline { last_seen, work: work() },
+    });
+}
+
+/// Write what happened to `host` to `events.log`, once for each project that
+/// declares the machine, under the name that project gives it. `event` makes it
+/// from what the project has there, if it needs to know.
+pub(super) fn tell_projects(host: &str, event: impl Fn(&dyn Fn() -> MachineWork) -> MachineEvent) {
     let projects = shelbi_state::registered_projects().unwrap_or_default();
     for (id, project) in &projects {
-        let is_it = |m: &&Machine| matches!(m.host(), Host::Ssh { host } if host == change.host);
+        let is_it = |m: &&Machine| matches!(m.host(), Host::Ssh { host: other } if other == host);
         for machine in project.machines.iter().filter(is_it) {
-            let event = match change.side {
-                Side::Online => MachineEvent::Online,
-                Side::Offline => {
-                    let workspaces = project.workspaces.iter().filter(|w| w.machine == machine.name);
-                    let busy = busy_workspaces(id, project);
-                    MachineEvent::Offline {
-                        last_seen: change.last_seen,
-                        workspaces: workspaces.clone().count(),
-                        active: busy.map(|busy| workspaces.filter(|w| busy.contains(&w.name)).count()),
-                    }
+            let work = || {
+                let workspaces = project.workspaces.iter().filter(|w| w.machine == machine.name);
+                let busy = busy_workspaces(id, project);
+                MachineWork {
+                    workspaces: workspaces.clone().count(),
+                    active: busy.map(|busy| workspaces.filter(|w| busy.contains(&w.name)).count()),
                 }
             };
-            if let Err(e) = shelbi_state::append_machine_event(id, &machine.name, event) {
-                tracing::debug!(project = %id, "{} couldn't be reported: {e}", change.host);
+            if let Err(e) = shelbi_state::append_machine_event(id, &machine.name, event(&work)) {
+                tracing::debug!(project = %id, "{host} couldn't be reported: {e}");
             }
         }
     }

@@ -8,6 +8,7 @@ use chrono::{DateTime, Datelike, Local, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use shelbi_core::MachineOffline;
 
+use super::ssh::{approval_in, needs_approval};
 use super::{PeerState, TailnetFile, TailnetHost, CLOCK_NUDGE};
 
 /// How long an answer counts. Longer than [`super::STAMP_EVERY`], so a link in
@@ -156,6 +157,9 @@ impl Unreachable {
         if let (Some(host), FailedPart::Ssh | FailedPart::SignIn) = (&self.renamed_to, self.failure.part) {
             let called = host.split('.').next().unwrap_or(host);
             return Some(format!("{name} is now called {called} on your tailnet. Change its SSH host to {host}."));
+        }
+        if let Some(link) = self.failure.line.as_deref().and_then(approval_in) {
+            return Some(format!("{}: {link}", needs_approval(name)));
         }
         let what = match self.failure.part {
             FailedPart::Ssh | FailedPart::SignIn => "SSH didn't connect",

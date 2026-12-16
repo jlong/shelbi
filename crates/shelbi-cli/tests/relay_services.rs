@@ -83,6 +83,8 @@ impl Sandbox {
 
     /// The link a remote window would open to this machine, over the stub.
     fn link(&self) -> RemoteLink {
+        // The command reads there how to sign in.
+        shelbi_state::mount_shared_test_home();
         let mut argv = relay_command("fakehost", &SshAuth::Batch, None);
         argv[0] = self.root.join("bin").join("ssh").display().to_string();
         let path = format!("{}:/usr/bin:/bin:/usr/sbin:/sbin", self.root.join("bin").display());

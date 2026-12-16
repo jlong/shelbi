@@ -504,6 +504,7 @@ fn every_machine_screen_has_switch_to_this_mac(cx: &mut TestAppContext) {
         RemoteError::DaemonStopped { host: HOST.into() },
         RemoteError::AuthFailed { host: HOST.into(), reason: "Permission denied".into(), asked: true },
         RemoteError::HostKey { host: HOST.into() },
+        RemoteError::NeedsApproval { host: HOST.into(), link: "https://login.tailscale.com/a/123".into() },
         RemoteError::NoShelbi { host: HOST.into() },
         RemoteError::NoLongerNative { host: HOST.into(), message: "Shelbi on devbox is now 0.0.2.".into() },
     ];
