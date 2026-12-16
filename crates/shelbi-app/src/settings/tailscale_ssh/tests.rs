@@ -410,6 +410,11 @@ fn the_keys_start_on_what_is_safe() {
     let waits = running(Progress::NeedsApproval { link: "https://login.tailscale.com/a/1".into() });
     assert_eq!(waits.place_after(Place::Press(Press::Cancel)), Place::Press(Press::Cancel));
     assert_eq!(running(Progress::Changing).place_after(Place::Press(Press::Confirm)), Place::Press(Press::Cancel));
+    // It came before the client looked, so they were still on the button that
+    // agreed. They end up in the same place.
+    for agreed in [Press::Confirm, Press::TryAgain, Press::CheckAgain] {
+        assert_eq!(waits.place_after(Place::Press(agreed)), Place::Press(Press::Cancel), "{agreed:?}");
+    }
 
     let failed = View { phase: Phase::Failed(test_support::by_hand("devbox")), ..ask };
     assert_eq!(failed.copies().len(), 4, "two commands and two rules");

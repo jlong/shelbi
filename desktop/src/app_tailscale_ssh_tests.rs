@@ -261,6 +261,18 @@ fn the_approval_opens_only_on_its_button(cx: &mut TestAppContext) {
     assert!(t.dialog().is_none());
 }
 
+/// The link can come before the dialog first looks at what it runs. The keys
+/// go from the button that agreed to Cancel all the same.
+#[gpui::test]
+fn the_keys_are_on_cancel_however_soon_the_link_comes(cx: &mut TestAppContext) {
+    let mut t = rig(cx, vec![machine("ohmacky", Offers::No)]);
+    t.ask("n-ohmacky", Turn::On);
+    t.h.key("tab");
+    t.stage(Phase::Running { progress: Progress::NeedsApproval { link: LINK.into() }, cancelled: false });
+    t.h.key("tab enter");
+    assert_eq!(t.h.cx.opened_url().as_deref(), Some(LINK), "{:?}", t.dialog().unwrap().phase);
+}
+
 /// Leaving the settings takes the dialog with it, which cancels the change.
 #[gpui::test]
 fn leaving_the_settings_cancels_it(cx: &mut TestAppContext) {
