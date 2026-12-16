@@ -22,6 +22,7 @@ section here: what landed, its decisions, and what was verified.
 | `tn-ping` | What a failed connection's error is followed by, and Remotes in `shelbi doctor` | Landed |
 | `tn-qa-ab` | Parts A and B on real machines, what that fixed, and the docs | Landed, with the checks under "Not checked" left |
 | `tn-ssh-connect` | Sign in with Tailscale SSH, and change how without cutting off a worker | Landed. Nothing turns it on yet |
+| `tn-ssh-enable` | Turn a machine's Tailscale SSH server on or off, with an undo the machine runs itself, and the policy rule | Landed. No client offers it yet |
 
 ## tn-relay-reason
 
@@ -1230,3 +1231,89 @@ the server on at a machine. Until then only `tailscale.ssh: true` in
 - **A real sign-in with Tailscale SSH, a real approval and a real wrong host key.** The
   tests use a fake `ssh`. devbox already runs Tailscale's server, so `tn-qa`'s second pass can try
   the first without changing anything there.
+
+## tn-ssh-enable: turn it on for a machine
+
+Shelbi can run `tailscale set --ssh` on a machine, and the machine changes it back
+by itself when nobody can sign in afterwards. Nothing calls it yet: `tn-ssh-ui` asks
+for the user's consent and shows what comes back. **Nobody's Tailscale settings were
+changed while building this.**
+
+### What landed
+
+- **`shelbi_state::tailnet::lease`**, the machine's side, run as the hidden
+  `shelbi __tailnet-lease look|start|hold|say`. `look` only reads. `start` checks that
+  the undo can run and leaves a detached holder. The holder listens on a random port of
+  the machine's tailnet address for a one-time token, makes the change, and undoes it
+  after 60 seconds without a word, or after 10 minutes in all.
+- **`shelbi_orchestrator::tailscale_ssh::turn`**, the hub's side. `turn(host, name,
+  Turn::On | Turn::Off, tell, cancel)` blocks until it worked or is undone. `tell` hears
+  each `Progress`, with the approval's link. The error, `Stopped`, has `message()`,
+  `steps()` with the commands to copy, `offers_setup()` and the `policy` rule.
+- **`shelbi_state::tailnet::policy`**, the rule to add, filled in from both machines.
+  `allows` names every device the rule lets in. The hub-only form comes as `narrower`
+  when the rule would let in more than this computer.
+- **`tailscale-ssh.json`** has `turned_on_by_shelbi` and `cannot_serve`, as the plan
+  draws them (`ssh::turned_on_by_shelbi`, `ssh::cannot_serve`).
+- **One change of a machine at a time,** across processes (`ssh::try_lock_change`).
+  `hold_idle` takes it, so the daemon doesn't switch a connection in the middle of a
+  change, and a second change is refused.
+
+### Decisions
+
+- **The holder makes the change, not the hub over SSH.** The plan doesn't say which. The
+  SSH connection that would carry the answer is one the change can cut off. So there are
+  two more words than the plan's `keep`, `undo` and `done`: `hello` and `change`.
+- **A holder that is told to end (SIGTERM) undoes the change first.** This narrows the
+  plan's one open gap: a normal restart or shutdown undoes it, if `tailscale` still
+  answers by then. A power cut doesn't. On a Linux machine that ends a user's processes
+  at logout (`KillUserProcesses=yes`) it also means that turning it on is undone, not
+  left without an undo.
+- **A refusal counts once it came three times in a row,** about two seconds. The plan
+  undoes at once. A machine may ask for the policy's SSH rules only once its server is
+  on, and one early refusal would tell the user to add a rule they have. `tn-qa-c` can
+  measure whether this is needed.
+- **"Check Again" is `turn` with `Turn::On`.** Where the server is already on it runs
+  nothing there, and only tries to sign in. If that is refused, it gives the command to
+  turn it off at the machine.
+- **Whether the server is on is read with `tailscale get ssh`,** and before that existed
+  with `debug prefs`. `Self.sshHostKeys` is empty on the machine itself (seen on devbox).
+- **A machine whose own Shelbi has Tailscale turned off gets steps only.** "Off" means
+  that nothing there runs `tailscale`, whoever asks.
+- **The rule uses the tag that the fewest devices have,** on both ends. With one shared
+  tag that is the shared tag, as John decided.
+- **Turning it off tests the key without a dialog,** as Shelbi's background connections
+  do. A key whose passphrase nobody has entered reads as one that doesn't work, and the
+  machine turns Tailscale SSH back on.
+
+### For `tn-ssh-ui`
+
+- Call `turn` off the UI thread, and only after the consent dialog. It can take 10
+  minutes while an approval waits. Dispatches to that machine's workspaces wait for it.
+- The dialog's "1 shell is open there" isn't here. The client knows its own shells.
+- Show `policy::PORT_22` and a link to `policy::ACCESS_CONTROLS` with the rule.
+
+### Verified
+
+- `crates/shelbi-cli/tests/tailnet_lease.rs` runs the real `shelbi` on both sides, with a
+  fake `ssh` and a fake `tailscale`: success, refusal with the rule, an approval that
+  comes after three leases, one that never comes, the hub killed, cancel, a SIGTERM to the
+  holder, the holder out of reach, sudo, no Shelbi and an old one, the Tailscale app, a
+  NAS, a worker running, two changes at once, and turning it off with and without a key
+  that works. Its leases are 3 seconds. The real 60 seconds and 10 minutes are checked as
+  numbers in `shelbi-state`.
+- Root: clippy is clean, and the whole suite ran under `check-test-home.sh
+  --no-fail-fast`: 8609 passed and 2 failed. Both failed before this change too.
+  `a_signalled_session_records_the_signal_and_its_sender` is the known failure on this
+  Mac. `install_answers_say_what_setup_did` had no Shelbi home of its own and passed only
+  after a test that set one. It has one now, and passes alone.
+- `desktop/`: build and clippy are clean, 1913 tests passed. Neither `Cargo.lock` moved.
+
+### Left for `tn-qa-c`
+
+- **That `tailscale set --ssh=false` fails for a user who isn't the operator, against a
+  real `tailscaled`.** This Mac has no container tool, and none was to be installed. The
+  fake `tailscale` refuses with the words from Tailscale's source.
+- Any real change: that connections open at that moment hang, how soon Tailscale shows
+  the hub the host keys, whether an early refusal happens, and a real approval.
+- A Mac with the open-source `tailscaled`, and a NAS.

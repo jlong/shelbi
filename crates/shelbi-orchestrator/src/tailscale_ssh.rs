@@ -15,6 +15,8 @@
 //! - A busy machine's connection is only given up when it already dropped and
 //!   can't be opened again the same way.
 //!
+//! Turning the machine's own Tailscale SSH server on or off is in [`turn`].
+//!
 //! With no daemon no local project is open, so no worker is either, whatever
 //! the boards say, and every change is made at once.
 
@@ -26,6 +28,8 @@ use shelbi_state::tailnet::ssh::{self, Connection, Next, Use};
 use shelbi_state::{BoardState, WorkspaceLock};
 
 use crate::remote_session;
+
+pub mod turn;
 
 /// How long one attempt to open a dropped connection again may take.
 const REOPEN_DEADLINE: Duration = Duration::from_secs(10);
@@ -52,6 +56,8 @@ pub enum Busy {
     Working { task: Option<String>, workspace: String },
     /// Something is being started on `workspace`.
     Starting { workspace: String },
+    /// How it's connected to, or its own Tailscale SSH server, is being changed.
+    Changing,
     /// Nobody could say.
     Unknown,
 }
@@ -63,6 +69,7 @@ impl Busy {
             Busy::Working { task: Some(task), workspace } => format!("{task} is running on {machine} ({workspace})"),
             Busy::Working { task: None, workspace } => format!("A worker is running on {machine} ({workspace})"),
             Busy::Starting { workspace } => format!("{workspace} is starting on {machine}"),
+            Busy::Changing => format!("Shelbi is already changing how it connects to {machine}"),
             Busy::Unknown => format!("Shelbi can't tell whether a worker is running on {machine}"),
         }
     }
@@ -78,6 +85,7 @@ impl Busy {
 /// A machine that has no worker and gets none while this is held.
 #[must_use = "a dispatch can start as soon as this is dropped"]
 pub struct Idle {
+    _change: ssh::ChangeLock,
     _locks: Vec<WorkspaceLock>,
 }
 
@@ -107,6 +115,10 @@ pub fn hold_idle(host: &str, reach: Reach) -> Result<std::result::Result<Idle, B
 /// [`hold_idle`]. Without a daemon only a start that is under way counts, such
 /// as that of a project that is just opening.
 fn hold(host: &str, reach: Reach, has_daemon: bool) -> Result<std::result::Result<Idle, Busy>> {
+    // Also for a machine no project uses, which has no workspace to lock.
+    let Some(change) = ssh::try_lock_change(host)? else {
+        return Ok(Err(Busy::Changing));
+    };
     let declared = declared(host)?;
     let workspaces = |project: &Project, machines: &[Machine]| -> Vec<String> {
         let on_it = project.workspaces.iter().filter(|w| machines.iter().any(|m| m.name == w.machine));
@@ -146,7 +158,7 @@ fn hold(host: &str, reach: Reach, has_daemon: bool) -> Result<std::result::Resul
             return Ok(Err(Busy::Working { task, workspace }));
         }
     }
-    Ok(Ok(Idle { _locks: locks }))
+    Ok(Ok(Idle { _change: change, _locks: locks }))
 }
 
 /// The first of `workspaces` with a worker, from `project`'s board. `Err` when
@@ -249,6 +261,8 @@ fn settle_over(over: &dyn Over, host: &str) -> Result<Settled> {
     }
     let idle = match hold(host, Reach::ThisHub, over.has_daemon())? {
         Ok(idle) => idle,
+        // Whoever is at it leaves the connection as it should be.
+        Err(Busy::Changing) => return Ok(Settled::Waiting(Busy::Changing)),
         Err(busy) => return settle_busy(over, host, busy),
     };
     if was_cut_off {
@@ -331,13 +345,19 @@ impl Over for OverSsh {
             shelbi_app::launch::ssh::close_shared(host, &shelbi_ssh::opts_for(before));
             return;
         }
-        let projects = declared(host).unwrap_or_default();
-        let machines = projects.iter().flat_map(|(_, _, machines)| machines);
-        // No project uses it: it's only this computer's recent machine.
-        let Some(configured) = machines.map(|m| m.forward).reduce(|a, b| a.or(b)) else { return };
-        if let Err(e) = shelbi_ssh::ensure_reverse_forward(&Host::Ssh { host: host.to_string() }, configured) {
-            tracing::debug!("{host}'s new connection isn't ready: {e}");
-        }
+        ready_forward(host);
+    }
+}
+
+/// Open the shared connection in force to `host` and check its reverse forward,
+/// when a project uses the machine.
+fn ready_forward(host: &str) {
+    let projects = declared(host).unwrap_or_default();
+    let machines = projects.iter().flat_map(|(_, _, machines)| machines);
+    // No project uses it: it's only this computer's recent machine.
+    let Some(configured) = machines.map(|m| m.forward).reduce(|a, b| a.or(b)) else { return };
+    if let Err(e) = shelbi_ssh::ensure_reverse_forward(&Host::Ssh { host: host.to_string() }, configured) {
+        tracing::debug!("{host}'s new connection isn't ready: {e}");
     }
 }
 
