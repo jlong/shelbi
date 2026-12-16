@@ -1551,7 +1551,9 @@ Each needs something nobody has agreed to yet. `sandbox` is a home of its own
 - **A worker started by `shelbi issue resume` loses its way back** when the shared
   connection drops, until it's started again. It reports to a socket of the short-lived
   command that started it, and nobody opens that again. No Tailscale is needed for it,
-  and the code is the same on `main`. It wasn't run on `main`.
+  and the code is the same on `main`. It wasn't run on `main`. Fixed
+  since (`resume-keeps-reporting`): the daemon starts a resumed worker, as it does a
+  dispatched one, so it reports through the daemon's forward.
 - **Workers on a machine are started with the hub's `$SHELL`** (`workspace_session.rs`,
   `remote_session.rs`), so a shell that only the hub has should keep them from starting.
   Also the same on `main`.

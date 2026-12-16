@@ -33,7 +33,7 @@ pub struct StartParams<'a> {
 }
 
 /// Poll cadence of [`await_launch`].
-const LAUNCH_POLL_INTERVAL: Duration = Duration::from_secs(2);
+pub(super) const LAUNCH_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 pub(crate) fn start(
     params: &StartParams<'_>,
@@ -454,7 +454,7 @@ pub(crate) fn start(
 
 /// Undo the in_progress move `start` persisted before spawning, after a spawn
 /// failure.
-fn rollback_start(
+pub(super) fn rollback_start(
     project: &str,
     original: &Issue,
     _body: &str,
@@ -482,7 +482,7 @@ fn rollback_start(
 /// Roll the in_progress move back AND tear down the pane the failed launch
 /// spawned. Both halves are best-effort; each surfaces its own failure.
 #[allow(clippy::too_many_arguments)]
-fn rollback_and_teardown(
+pub(super) fn rollback_and_teardown(
     project: &str,
     project_yaml: &shelbi_core::Project,
     workspace: &shelbi_core::WorkspaceSpec,
@@ -599,7 +599,7 @@ fn release_supplanted_pane(
 }
 
 /// Terminal outcome of [`await_launch`].
-enum LaunchWait {
+pub(super) enum LaunchWait {
     Completed(SessionTarget),
     SpawnFailed(shelbi_core::Error),
     Panicked,
@@ -608,7 +608,7 @@ enum LaunchWait {
 
 /// Wait for the launch worker thread, measuring the timeout from the LAST
 /// observed launch-progress signal rather than one wall clock from the start.
-fn await_launch(
+pub(super) fn await_launch(
     rx: &std::sync::mpsc::Receiver<shelbi_core::Result<SessionTarget>>,
     idle_deadline: Duration,
     poll_interval: Duration,
@@ -637,7 +637,7 @@ fn await_launch(
 }
 
 /// The launch-progress token [`await_launch`] watches.
-fn dispatch_progress_token(project: &str, task_id: &str, workspace: &str) -> u64 {
+pub(super) fn dispatch_progress_token(project: &str, task_id: &str, workspace: &str) -> u64 {
     let Ok(path) = shelbi_state::events_log_path() else {
         return 0;
     };
@@ -705,7 +705,7 @@ fn count_dispatch_events(
 }
 
 /// Compose the dispatch event's `reason=` by appending the resolved agent name.
-fn dispatch_reason_with_agent(base: &str, agent: &str) -> String {
+pub(super) fn dispatch_reason_with_agent(base: &str, agent: &str) -> String {
     format!("{base} agent={agent}")
 }
 
@@ -753,7 +753,7 @@ fn start_destination_status(workflow: &Workflow) -> Option<&WorkflowStatus> {
 
 /// Where a dispatch lands the card (keeping a card parked in an agent-owned
 /// active gate in place).
-fn dispatch_destination_status<'a>(
+pub(super) fn dispatch_destination_status<'a>(
     workflow: &'a Workflow,
     current_column: &Column,
 ) -> Option<&'a WorkflowStatus> {
@@ -777,7 +777,7 @@ fn required_active_tags(
         .unwrap_or_default()
 }
 
-fn resolve_active_agent_for_dispatch(
+pub(super) fn resolve_active_agent_for_dispatch(
     project: &str,
     issue: &Issue,
     sink: &mut dyn OutputSink,

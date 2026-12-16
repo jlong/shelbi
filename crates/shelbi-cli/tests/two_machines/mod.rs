@@ -57,8 +57,12 @@ impl Machines {
         shelbi_state::test_support::write_executable(root.join("bin/ssh"), STUB_SSH);
         std::os::unix::fs::symlink(BIN, root.join("bin/shelbi")).unwrap();
         // The daemon takes its PATH from a login shell, and a real one may put
-        // the system's `ssh` ahead of the stub. This one reports what it got.
-        shelbi_state::test_support::write_executable(root.join("bin/login-shell"), "#!/bin/sh\nexec env\n");
+        // the system's `ssh` ahead of the stub. This one reports what it got. A
+        // worker the daemon launches names the same shell, so that line runs.
+        shelbi_state::test_support::write_executable(
+            root.join("bin/login-shell"),
+            "#!/bin/sh\ncase \"$2\" in \"cd \"*) exec /bin/sh \"$@\" ;; esac\nexec env\n",
+        );
         let work = root.join("work");
         let config = |machine: &str| {
             format!(
