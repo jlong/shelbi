@@ -26,6 +26,8 @@
 //!   where a save of them stands.
 //! - [`tailscale`]: the General page's Tailscale group: what it found, how
 //!   the group shows, and its words.
+//! - [`tailscale_ssh`]: that group's table of machines, and the dialog that
+//!   turns Tailscale SSH on or off at one, with what runs it.
 //! - [`terminal_preview`]: the Terminal page's canned preview session.
 //! - [`theme_gallery`]: the Theme gallery's cards (each previewed from its
 //!   palette) and its live preview by pointer and keys.
@@ -73,6 +75,7 @@ pub mod store;
 pub mod summary;
 pub mod table;
 pub mod tailscale;
+pub mod tailscale_ssh;
 pub mod terminal_preview;
 pub mod theme_gallery;
 pub mod tracker;

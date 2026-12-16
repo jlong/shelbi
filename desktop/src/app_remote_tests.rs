@@ -170,7 +170,7 @@ fn a_remote_projects_window_has_this_computers_tailscale_settings(cx: &mut TestA
     update(cx, handle, |_, window, cx| {
         view.update(cx, |v, cx| {
             v.load_config(Default::default(), window, cx);
-            v.tailscale_read(Some(Reading { found: Tailscale::Running, again: Duration::from_secs(20) }), cx);
+            v.tailscale_read(Some(Reading { found: Tailscale::Running, machines: Vec::new(), again: Duration::from_secs(20) }), cx);
         })
     });
     draw(cx, handle);

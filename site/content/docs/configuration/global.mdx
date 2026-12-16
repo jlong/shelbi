@@ -148,12 +148,13 @@ machine and nothing else: there is no account to connect.
 | --- | --- | --- | --- | --- |
 | `tailscale.enabled` | bool | no | `true` | Use Tailscale for machine status. When this is `false`, Shelbi never runs `tailscale`. |
 | `tailscale.tag` | string | no | `tag:shelbi` | The Shelbi tag. Machines with this Tailscale tag are listed first when you add one. |
+| `tailscale.ssh` | bool | no | `false` | Connect with [Tailscale SSH](/docs/concepts/remote-sessions#sign-in-with-tailscale-ssh) to the machines that offer it. Off means that Shelbi doesn't rely on it. |
 
 ```yaml
 # ~/.shelbi/config.yaml
 tailscale:
-  enabled: false
   tag: tag:my-devices
+  ssh: true
 ```
 
 These settings apply to every project on this machine. Change them in
@@ -164,7 +165,13 @@ These settings apply to every project on this machine. Change them in
 shelbi tailscale            # what was found, each setting, your tailnet's machines
 shelbi tailscale off        # or: on
 shelbi tailscale tag tag:my-devices
+shelbi tailscale ssh on               # or: off
+shelbi tailscale ssh devbox on        # one machine: on, off or auto
 ```
+
+A machine set to `auto` follows `tailscale.ssh`. Turning Tailscale SSH on for a
+machine that doesn't offer it runs `tailscale set --ssh` there, so Shelbi asks
+first. Without a terminal, agree to it with `--yes`.
 
 `shelbi tailscale` isn't listed in `shelbi --help`. With no Tailscale on the
 machine it says so, and machine status uses SSH.

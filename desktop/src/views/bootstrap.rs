@@ -588,6 +588,8 @@ pub enum MachineClick {
     TerminalView(RemoteSession),
     /// The install instructions ([`INSTALL_URL`]).
     Install,
+    /// The page where the user approves the sign-in.
+    OpenLink(String),
     /// A button of the setup's checklist.
     Setup(SetupPress),
 }
@@ -674,6 +676,11 @@ impl MachineScreen {
             projects: Vec::new(),
             setup: None,
         }
+    }
+
+    /// Where the user approves the sign-in, when it waits for that.
+    pub fn approval(&self) -> Option<&str> {
+        self.command.as_deref().filter(|_| self.kind == MachineScreenKind::NeedsApproval)
     }
 
     fn say(mut self, line: impl Into<String>) -> Self {
@@ -1064,13 +1071,28 @@ pub fn render_machine_screen(
         // The main button first, as this screen's others.
         buttons = buttons.children(press.into_iter().rev());
     }
+    // Approving it is what helps, and trying again comes after that.
+    if let Some(link) = screen.approval() {
+        buttons = buttons.child(
+            style::icon_label_button(
+                "machine-screen-open-link",
+                icons::ARROW_TOP_RIGHT_ON_SQUARE,
+                shelbi_app::settings::tailscale_ssh::OPEN_LINK_LABEL,
+                ButtonKind::Success,
+                ButtonSize::Base,
+                theme,
+            )
+            .on_click(click(MachineClick::OpenLink(link.to_string()))),
+        );
+    }
     if let Some(action) = screen.action {
+        let kind = if screen.approval().is_some() { ButtonKind::Secondary } else { action.kind() };
         buttons = buttons.child(if screen.busy {
             style::pending_button(
                 "machine-screen-action",
                 action.busy_label(),
                 crate::elements::spinner::spinner_sized("machine-screen-busy", theme.foreground, 16.0),
-                action.kind(),
+                kind,
                 ButtonSize::Base,
                 theme,
             )
@@ -1079,7 +1101,7 @@ pub fn render_machine_screen(
                 "machine-screen-action",
                 action.icon(),
                 action.label(),
-                action.kind(),
+                kind,
                 ButtonSize::Base,
                 theme,
             )

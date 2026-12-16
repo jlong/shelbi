@@ -31,6 +31,9 @@ use crate::remote_session;
 
 pub mod turn;
 
+mod actions;
+pub use actions::{actions, command_actions};
+
 /// How long one attempt to open a dropped connection again may take.
 const REOPEN_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -120,15 +123,11 @@ fn hold(host: &str, reach: Reach, has_daemon: bool) -> Result<std::result::Resul
         return Ok(Err(Busy::Changing));
     };
     let declared = declared(host)?;
-    let workspaces = |project: &Project, machines: &[Machine]| -> Vec<String> {
-        let on_it = project.workspaces.iter().filter(|w| machines.iter().any(|m| m.name == w.machine));
-        on_it.map(|w| w.name.clone()).collect()
-    };
 
     // Every lock first, so that what the boards say stays true.
     let mut locks = Vec::new();
     for (id, project, machines) in &declared {
-        for workspace in workspaces(project, machines) {
+        for workspace in workspaces_on(project, machines) {
             match shelbi_state::try_lock_workspace(id, &workspace)? {
                 Some(lock) => locks.push(lock),
                 None => {
@@ -141,7 +140,7 @@ fn hold(host: &str, reach: Reach, has_daemon: bool) -> Result<std::result::Resul
     }
     let mut unread = Vec::new();
     for (id, project, machines) in declared.iter().filter(|_| has_daemon) {
-        match working_on(id, project, &workspaces(project, machines)) {
+        match working_on(id, project, &workspaces_on(project, machines)) {
             Ok(None) => {}
             Ok(Some(busy)) => return Ok(Err(busy)),
             Err(_) => unread.push(id.as_str()),
@@ -159,6 +158,29 @@ fn hold(host: &str, reach: Reach, has_daemon: bool) -> Result<std::result::Resul
         }
     }
     Ok(Ok(Idle { _change: change, _locks: locks }))
+}
+
+/// What runs on the machine `host` is, as far as this computer's boards say. It
+/// takes no lock, so it never gets in a dispatch's way, and it may be out of
+/// date: [`hold_idle`] is what decides.
+pub fn working(host: &str) -> Option<Busy> {
+    // Without one no local project is open ([`hold`]).
+    if !shelbi_state::daemon_lock_held() {
+        return None;
+    }
+    working_in(declared(host).ok()?)
+}
+
+fn working_in(declared: Vec<(String, Project, Vec<Machine>)>) -> Option<Busy> {
+    declared.iter().find_map(|(id, project, machines)| {
+        working_on(id, project, &workspaces_on(project, machines)).ok().flatten()
+    })
+}
+
+/// The workspaces of `project` on `machines`.
+fn workspaces_on(project: &Project, machines: &[Machine]) -> Vec<String> {
+    let on_it = project.workspaces.iter().filter(|w| machines.iter().any(|m| m.name == w.machine));
+    on_it.map(|w| w.name.clone()).collect()
 }
 
 /// The first of `workspaces` with a worker, from `project`'s board. `Err` when

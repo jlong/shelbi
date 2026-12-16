@@ -344,6 +344,11 @@ paths on every `cargo test`.
   line under Settings ▸ Workspaces' machines that leads to it. In a desktop
   window with no project (the New tab, the chooser) Settings opens with the
   Global pages alone; the TUI always has a project.
+  **Connect with Tailscale SSH** (`tn-ssh-ui`) is the same in both, over
+  `shelbi_app::settings::tailscale_ssh`: the switch, the machines' table with its
+  menu or Turn On…, and the dialog that asks first, then shows the approval's
+  link, or the steps and the rule with Copy on each. The dialog counts the
+  shells this client has open on the machine, which is always none in the TUI.
 - **Settings ▸ Terminal**: the desktop edits its own terminals' font, size,
   Option key, scrollbar and ANSI colors (`desktop:` in `config.yaml`) and
   previews them. In the TUI the host terminal owns all of that, so its

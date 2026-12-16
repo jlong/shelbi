@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui::{App, Global};
 use shelbi_app::launch::setup::HostInstaller;
+use shelbi_app::settings::tailscale_ssh::SshActions;
 use shelbi_app::launch::{DaemonStarter, RecentRemotes, RemoteConnector, TailnetPeer};
 use shelbi_app::source::ProjectSource;
 
@@ -67,6 +68,26 @@ pub fn host_installer(cx: &App) -> Arc<dyn HostInstaller> {
     return Arc::new(shelbi_app::launch::setup::FakeInstaller::default());
     #[cfg(not(test))]
     shelbi_orchestrator::host_setup::installer()
+}
+
+/// What Settings turns Tailscale SSH on and off with, when a test or a visual
+/// check sets its own.
+#[derive(Clone)]
+pub struct StagedSsh(pub Arc<dyn SshActions>);
+
+impl Global for StagedSsh {}
+
+/// The actions set for the app, else the live ones, which reach machines over
+/// the user's own `ssh`. A test or a visual check never gets those: its
+/// default does nothing.
+pub fn ssh_actions(cx: &App) -> Arc<dyn SshActions> {
+    if let Some(staged) = cx.try_global::<StagedSsh>() {
+        return staged.0.clone();
+    }
+    #[cfg(any(test, feature = "visual-check"))]
+    return Arc::new(shelbi_app::settings::tailscale_ssh::test_support::FakeSsh::default());
+    #[cfg(not(any(test, feature = "visual-check")))]
+    shelbi_orchestrator::tailscale_ssh::actions()
 }
 
 /// Reads the tailnet's machines a picker offers (blocking: off the UI thread).

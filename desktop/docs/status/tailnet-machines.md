@@ -22,7 +22,8 @@ section here: what landed, its decisions, and what was verified.
 | `tn-ping` | What a failed connection's error is followed by, and Remotes in `shelbi doctor` | Landed |
 | `tn-qa-ab` | Parts A and B on real machines, what that fixed, and the docs | Landed, with the checks under "Not checked" left |
 | `tn-ssh-connect` | Sign in with Tailscale SSH, and change how without cutting off a worker | Landed. Nothing turns it on yet |
-| `tn-ssh-enable` | Turn a machine's Tailscale SSH server on or off, with an undo the machine runs itself, and the policy rule | Landed. No client offers it yet |
+| `tn-ssh-enable` | Turn a machine's Tailscale SSH server on or off, with an undo the machine runs itself, and the policy rule | Landed |
+| `tn-ssh-ui` | The switch, each machine's choice, and the dialog that asks first, in both clients and the CLI | Landed. Nothing was turned on at a real machine yet (`tn-qa-c`) |
 
 ## tn-relay-reason
 
@@ -1317,3 +1318,75 @@ changed while building this.**
 - Any real change: that connections open at that moment hang, how soon Tailscale shows
   the hub the host keys, whether an early refusal happens, and a real approval.
 - A Mac with the open-source `tailscaled`, and a NAS.
+
+## tn-ssh-ui: the settings and the consent
+
+Plan section 10, in Settings ▸ General in both clients and as `shelbi tailscale ssh`.
+**No machine's Tailscale SSH was turned on or off while building this.**
+
+### What landed
+
+- **One model** (`shelbi_app::settings::tailscale_ssh`): every word, a machine's row
+  (`Machine`, `Offers`, `Control`), the table with its saves (`SshTable`), and the dialog
+  (`SshDialog`, whose `View` says what to draw, its buttons, what Copy copies and where
+  the keys start). It reaches a machine only through the `SshActions` trait, since
+  `shelbi-app` can't use the orchestrator. `shelbi_orchestrator::tailscale_ssh::actions`
+  is the live one. `test_support` has a row in every state and `FakeSsh`.
+- **Settings ▸ General**, while Tailscale is running: the switch, and a table of the
+  machines that Shelbi connects to on the tailnet. A machine that offers it has a menu.
+  One that doesn't has Turn On…. A machine Shelbi turned it on for also has "Turn Off on
+  devbox…". Both open the dialog.
+- **The dialog** asks, names the command, and runs it only from its own button. Then it
+  shows how far it is, the approval's link with Open Link, or why it didn't work, with
+  the steps and the rule. Every command and rule has its own Copy. Where Shelbi is
+  missing or too old there, its button installs or updates it and then asks again.
+- **`shelbi tailscale ssh on|off`**, and `shelbi tailscale ssh devbox on|off|auto`. It
+  prints what the dialog says and asks. Without a terminal it needs `--yes`. Ctrl+C
+  undoes it.
+- **The desktop's "needs your approval" screen** has Open Link, before Try Again.
+- **`turn::check`** signs in and changes nothing. `turn` is the one that asks a machine
+  to change.
+
+### Decisions
+
+- **"Check Again" is `check`, not `turn` as `tn-ssh-enable` had it.** `turn` first asks
+  the machine's Shelbi, and some of these machines have none. It can also change the
+  machine, which the user hasn't agreed to a second time.
+- **The rule is the one for the shared tag**, with every device it lets in named right
+  under it, and the rule for this computer alone as the second choice. That is John's
+  answer 2. The plan's section 10 drew only the narrow one.
+- **The keys start on Cancel, and stay on a button while it's there.** Pressing Return
+  twice on Turn On… agrees to nothing.
+- **Closing cancels.** Cancel, Esc, leaving Settings, closing the window and ending the
+  client all drop the dialog. The change is undone in the background, and by the machine
+  itself when Shelbi is gone. The dialog then says "devbox is changing it back", and
+  never that it's done.
+- **A busy row says what runs:** "Yes · fix-login is running on devbox (delta)". The
+  plan's "switches when its workers finish" is for a machine whose connection is about to
+  change.
+- **A machine that was chosen and stopped offering it says "No longer".**
+- **The command looks at Tailscale again before it decides.** On a reading five seconds
+  old it asked to turn it on at a machine that offered it already.
+- **An approval nobody gave is called that.** When the machine's own ten minutes ended
+  just before the hub's, the hub said "Permission denied".
+- **The desktop counts the panes its windows have open on the machine** ("1 shell is open
+  there"). The TUI has none on another machine, so it says nothing.
+
+### Verified
+
+- The model, both clients and the command against `FakeSsh`: every row's state, mac2
+  before and after it's asked, a busy machine, nothing run before the dialog's own
+  button, a refused choice, the approval, the steps and the rules with each Copy, and
+  closing. `tailnet_lease.rs` runs the real command against the fake `ssh` and
+  `tailscale`, and `tailscale_cli.rs` has the three new commands in its off-means-off
+  list.
+- @@RESULTS@@
+- Captures in Light and Dark, of both clients:
+  `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-ssh-ui/`. The desktop's come
+  from `SHELBI_VISUAL_ONLY=settings-tailscale-ssh`, the TUI's from
+  `SHELBI_THEME_DUMP=<dir> cargo test -p shelbi-tui --lib tailscale`.
+
+### Left for `tn-qa-c`
+
+- Everything that needs a real machine: the list under `tn-ssh-enable`, and the dialog in
+  both clients against one.

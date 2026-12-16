@@ -24,7 +24,7 @@ const TAG: &str = "settings-tailscale-tag";
 const CARD: &str = "settings-general-tailscale-card";
 const POINTER: &str = "machines-tailscale-link";
 
-fn config(enabled: bool) -> UserConfig {
+pub(super) fn config(enabled: bool) -> UserConfig {
     let mut tailscale = TailscaleConfig::default();
     tailscale.set_enabled(enabled);
     UserConfig { tailscale, ..Default::default() }
@@ -38,7 +38,7 @@ fn settings_of(w: &ShelbiWindow) -> Entity<SettingsView> {
 }
 
 /// Settings ▸ General over `cfg`, after a look that found `found`.
-fn general(cx: &mut TestAppContext, cfg: UserConfig, found: Tailscale) -> (Harness, Entity<SettingsView>) {
+pub(super) fn general(cx: &mut TestAppContext, cfg: UserConfig, found: Tailscale) -> (Harness, Entity<SettingsView>) {
     cx.update(|cx| cx.set_global(TerminalSettings::default()));
     let mut h = Harness::open(cx);
     h.perform(vec![HostCall::OpenSettings]);
@@ -55,10 +55,10 @@ fn general(cx: &mut TestAppContext, cfg: UserConfig, found: Tailscale) -> (Harne
 }
 
 fn reading(found: Tailscale) -> Reading {
-    Reading { found, again: std::time::Duration::from_secs(20) }
+    Reading { found, machines: Vec::new(), again: std::time::Duration::from_secs(20) }
 }
 
-fn saved(h: &mut Harness, view: &Entity<SettingsView>) -> TailscaleConfig {
+pub(super) fn saved(h: &mut Harness, view: &Entity<SettingsView>) -> TailscaleConfig {
     view.read_with(&h.cx, |v, _| v.saved().tailscale.clone())
 }
 
@@ -279,7 +279,7 @@ impl Counted {
         cx.update(|cx| {
             cx.set_global(TerminalSettings::default());
             cx.set_global(TailscaleReader(Arc::new(move || {
-                let reading = shelbi_app::settings::tailscale::read();
+                let reading = shelbi_app::settings::tailscale::read(&|_, _| None);
                 seen.fetch_add(1, SeqCst);
                 reading
             })));

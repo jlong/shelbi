@@ -136,6 +136,8 @@ enum SettingsMsg {
     ToolsDetected(shelbi_state::tools::DetectedTools),
     /// A look for Tailscale ended (`None`: it couldn't look).
     Tailscale(Option<shelbi_app::settings::tailscale::Reading>),
+    /// What the user chose for a machine's Tailscale SSH was saved, or why not.
+    SshChosen(Result<(), String>),
     /// The Workflows page's read of its project's workflow config.
     WorkflowsLoaded(Ticket, Box<Result<WorkflowConfig, String>>),
     /// One Workflows edit, applied and saved.
@@ -1966,7 +1968,10 @@ impl ShellState {
         #[cfg(test)]
         let tools_reader: ToolsReader = Arc::new(|_| settings::fixture_detected());
         #[cfg(not(test))]
-        let tailscale_reader: TailscaleReader = Arc::new(shelbi_app::settings::tailscale::read);
+        let tailscale_reader: TailscaleReader = {
+            let ssh = crate::launch::ssh_actions();
+            Arc::new(move || shelbi_app::settings::tailscale::read(&|host, name| ssh.busy(host, name)))
+        };
         #[cfg(test)]
         let tailscale_reader: TailscaleReader = Arc::new(|| None);
         let panel_tools: PanelToolsReader = Arc::new(|project: &str, cfg: &shelbi_state::UserConfig| {
@@ -4648,6 +4653,7 @@ impl ShellState {
                 }
                 SettingsMsg::ToolsDetected(detected) => self.settings.tools_detected(detected),
                 SettingsMsg::Tailscale(reading) => self.settings.tailscale_read(Instant::now(), reading),
+                SettingsMsg::SshChosen(result) => self.settings.ssh_chosen(result),
                 SettingsMsg::WorkflowsLoaded(ticket, config) => {
                     self.settings.workflows_loaded(&ticket, *config);
                 }
@@ -4747,6 +4753,7 @@ impl ShellState {
         if self.settings_open() {
             let (probed, due) = self.settings.tick(Instant::now());
             landed |= probed;
+            landed |= self.settings.poll_ssh();
             if due {
                 self.load_settings(true);
             }
@@ -4779,6 +4786,19 @@ impl ShellState {
         }
     }
 
+    /// Save what the user chose for a machine's Tailscale SSH, off the UI
+    /// thread: it may wait for a connection to close.
+    fn choose_ssh(&mut self, choice: shelbi_app::settings::tailscale_ssh::Choice) {
+        let ssh = self.settings.ssh_actions();
+        let tx = self.settings_tx.clone();
+        let spawned = std::thread::Builder::new().name("shelbi-shell-ssh-choice".into()).spawn(move || {
+            let _ = tx.send(SettingsMsg::SshChosen(ssh.choose(&choice)));
+        });
+        if let Err(e) = spawned {
+            self.settings.ssh_chosen(Err(format!("couldn't start the save: {e}")));
+        }
+    }
+
     /// Write one preference off the UI thread (General's immediate-save
     /// controls). The form shows it pending until the result lands.
     fn write_setting(&mut self, change: shelbi_app::settings::general::Change) {
@@ -4786,11 +4806,15 @@ impl ShellState {
         let panel_tools = self.panel_tools.clone();
         // An open panel's Edit / View Diff follow the new setting.
         let project = self.client.project().map(str::to_string).filter(|_| self.review.is_some() || self.workspace.is_some());
+        let ssh = self.settings.ssh_actions();
         let tx = self.settings_tx.clone();
         let spawned = std::thread::Builder::new()
             .name("shelbi-shell-settings-write".into())
             .spawn(move || {
                 let written = writer(&change);
+                if written.is_ok() && change.is_tailscale_switch() {
+                    ssh.settle();
+                }
                 let tools = match (&written, project) {
                     (Ok(cfg), Some(project)) => Some(panel_tools(&project, cfg)),
                     _ => None,
@@ -4832,6 +4856,10 @@ impl ShellState {
             SettingsAction::Reload => self.load_settings(true),
             SettingsAction::Save => self.save_settings(),
             SettingsAction::Write(change) => self.write_setting(change),
+            SettingsAction::ChooseSsh(choice) => self.choose_ssh(choice),
+            SettingsAction::LookForTailscale => self.settings.ask_for_tailscale(),
+            SettingsAction::OpenUrl(url) => self.open_url(url),
+            SettingsAction::Copy(text) => copy_to_clipboard(&text),
             SettingsAction::EditFile(path) => self.pending_editor = Some(path),
             SettingsAction::Commit => self.start_workflows_commit(),
             SettingsAction::EditWorkflow { name, status } => self.edit_workflow(&name, status),
@@ -9644,7 +9672,7 @@ mod tests {
         fn look(&self, st: &mut ShellState, page: SettingsPage) {
             let (tx, rx) = std::sync::mpsc::channel();
             st.tailscale_reader = Arc::new(move || {
-                let reading = shelbi_app::settings::tailscale::read();
+                let reading = shelbi_app::settings::tailscale::read(&|_, _| None);
                 tx.send(()).unwrap();
                 reading
             });
@@ -13766,6 +13794,39 @@ mod tests {
         settle_settings(st);
         st.poll_settings();
         press(st, KeyCode::Tab);
+    }
+
+    /// What Tailscale SSH's part of General asks of the shell: every call that
+    /// reaches a machine is made off the UI thread, and the link opens.
+    #[test]
+    fn general_runs_tailscale_ssh_off_the_ui_thread() {
+        use shelbi_app::settings::tailscale::{Reading, Tailscale};
+        use shelbi_app::settings::tailscale_ssh::test_support::{every_row, FakeSsh};
+        let mut st = settings_state();
+        let fake = Arc::new(FakeSsh::default());
+        st.settings.set_ssh_actions(fake.clone());
+        st.tailscale_reader = Arc::new(|| {
+            Some(Reading { found: Tailscale::Running, machines: every_row(), again: Duration::from_secs(60) })
+        });
+        on_general_page(&mut st);
+        settle_until(&mut st, "the machines show", |st| st.settings.focus_on("devbox").is_some());
+        let go = |st: &mut ShellState, label: &str| {
+            let at = st.settings.focus_on(label).unwrap_or_else(|| panic!("{label} is on the page"));
+            (0..60).for_each(|_| press(st, KeyCode::Up));
+            (0..at).for_each(|_| press(st, KeyCode::Down));
+            press(st, KeyCode::Enter);
+        };
+
+        go(&mut st, "Connect with Tailscale SSH");
+        settle_until(&mut st, "connections follow the switch", |_| fake.calls() == ["settle"]);
+
+        go(&mut st, "devbox");
+        press(&mut st, KeyCode::Down);
+        press(&mut st, KeyCode::Enter);
+        settle_until(&mut st, "the choice is saved", |_| fake.calls() == ["settle", "choose devbox On"]);
+
+        go(&mut st, "Open Link");
+        assert_eq!(st.opened_urls, ["https://login.tailscale.com/a/123"]);
     }
 
     /// Settings ▸ Appearance, read, with the focus on its Mode row.

@@ -102,8 +102,8 @@ otherwise the terminal view.
 
 ## With Tailscale
 
-If you use [Tailscale](https://tailscale.com), Shelbi adds two things. Nothing
-here appears if you don't, and nothing needs setting up.
+If you use [Tailscale](https://tailscale.com), Shelbi adds three things.
+Nothing here appears if you don't, and the first two need no setting up.
 
 **Pick a machine instead of typing its host.** In the desktop app, the
 **SSH host** field has a **Tailnet** button that lists the Mac and Linux
@@ -122,8 +122,39 @@ first thing in the error when a connection to it fails:
 You can still try to connect to one. The desktop app reconnects when the machine
 comes back.
 
+**Sign in without SSH keys.** This one is off until you
+[turn it on](#sign-in-with-tailscale-ssh).
+
 Shelbi still connects with your own `ssh`. To turn this off, see
 [Tailscale settings](/docs/configuration/global#tailscale).
+
+### Sign in with Tailscale SSH
+
+[Tailscale SSH](https://tailscale.com/kb/1193/tailscale-ssh) signs you in with
+your tailnet identity instead of an SSH key. Turn on **Connect with Tailscale
+SSH** in **Settings ▸ General**, in the desktop app or the TUI, and Shelbi uses
+it for every machine that offers it. A table there lists your machines, says
+which ones offer it, and has a choice for each: **Automatic**, which follows the
+switch, **On** or **Off**. Pushing to Git from a machine can still need a key.
+
+**Turn On…** is for a machine that doesn't offer it yet. Shelbi asks first, then
+runs `tailscale set --ssh` there. If it can't sign in afterwards, the machine
+turns it back off by itself within a minute. While a worker runs on the machine,
+Shelbi leaves it alone.
+
+- **Tailscale may ask you to approve the sign-in.** Shelbi shows the link and
+  waits for up to 10 minutes.
+- **Your tailnet policy has to allow it.** If it doesn't, Shelbi shows the rule
+  to add, and every device the rule lets in. You add it in Tailscale's admin
+  console: Shelbi never changes your policy.
+- **Some machines can't undo it by themselves**, such as one where changing
+  Tailscale's settings needs `sudo`. Shelbi changes nothing there, and shows the
+  commands to run yourself.
+- **The Tailscale app for macOS can't accept it.** A Mac needs the open-source
+  command-line version.
+
+From a terminal, use
+[`shelbi tailscale ssh`](/docs/configuration/global#tailscale).
 
 ## SSH and credentials
 

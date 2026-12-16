@@ -93,6 +93,7 @@ use shelbi_app::settings::general::{self, Change, GeneralForm, SaveStatus, ToolS
 use shelbi_app::settings::keybindings::Change as KeysChange;
 use shelbi_app::settings::summary::{self, FileState, GeneralSummary, ProjectSummary};
 use shelbi_app::settings::tailscale::{self, Group, Reading, Watch};
+use shelbi_app::settings::tailscale_ssh::{self, SshActions, SshTable};
 use shelbi_app::settings::terminal_preview;
 use shelbi_app::settings::{
     Header, Job, JobState, LeaveGuard, PageSet, SettingsNav, SettingsPage, Ticket,
@@ -122,6 +123,7 @@ mod agents;
 pub(crate) mod issues;
 mod machine_form;
 pub(crate) mod properties;
+mod ssh_layer;
 mod theme_list;
 mod tool_picker;
 pub(crate) mod docs;
@@ -136,6 +138,7 @@ use agents::{AgentsHit, AgentsPage, Outcome};
 use issues::IssuesPage;
 use docs::DocsPage;
 use properties::PropertiesPage;
+use ssh_layer::SshLayer;
 use theme_list::ThemeList;
 use tool_picker::ToolLayer;
 pub(crate) use workflow_editor::{run_work, EditorDone, EditorWork};
@@ -258,6 +261,15 @@ pub(crate) enum SettingsAction {
     Save,
     /// Write this preference to `config.yaml` (an immediate-save control).
     Write(Change),
+    /// Save what the user chose for a machine's Tailscale SSH, off the UI
+    /// thread ([`SettingsShell::ssh_chosen`] takes how that went).
+    ChooseSsh(tailscale_ssh::Choice),
+    /// Look for Tailscale again.
+    LookForTailscale,
+    /// Open this in the browser.
+    OpenUrl(String),
+    /// Copy this.
+    Copy(String),
     /// Open this file in the user's editor (`config.yaml`, an agent's Edit
     /// YAML); the page reads again when the editor returns.
     EditFile(PathBuf),
@@ -426,8 +438,15 @@ enum Does {
     /// "Use Tailscale for machine status" (Enter or Space flips it, ←/→ turn
     /// it off and on).
     Tailscale,
+    /// "Connect with Tailscale SSH", as the switch above it.
+    TailscaleSsh,
     /// The Shelbi tag: Enter types it.
     TailscaleTag,
+    /// A machine's Use it, in Tailscale SSH's table: Enter opens its menu, or
+    /// asks about turning it on there. By [`tailscale_ssh::Machine::id`].
+    SshMachine(String),
+    /// Open the link to approve the sign-in to a machine.
+    SshLink(String),
     /// Open a file in the editor.
     EditFile(PathBuf),
     /// One of the Orchestrator page's event delivery radio options (Enter
@@ -540,6 +559,10 @@ pub(crate) struct SettingsShell {
     tools: ToolLayer,
     /// When to look for Tailscale, for General's group and Workspaces' line.
     tailscale: Watch,
+    /// The machines' Tailscale SSH, in that group.
+    ssh: SshTable,
+    /// A machine's menu or the Tailscale SSH dialog, over the General page.
+    ssh_layer: SshLayer,
     /// A theme loaded or saved that the shell hasn't applied yet.
     theme_out: Option<ClientTheme>,
     /// Theme's list over the General page, while it shows.
@@ -631,6 +654,8 @@ impl Default for SettingsShell {
             form: GeneralForm::default(),
             tools: ToolLayer::default(),
             tailscale: Watch::default(),
+            ssh: SshTable::default(),
+            ssh_layer: SshLayer::default(),
             theme_out: None,
             themes: ThemeList::default(),
             themes_pending: false,
@@ -819,6 +844,7 @@ impl SettingsShell {
     /// the Workspaces page stops probing.
     pub(crate) fn close(&mut self) {
         self.close_theme_list();
+        self.ssh_layer.close();
         self.keys.blur();
         self.workspaces.hidden();
     }
@@ -1218,7 +1244,7 @@ impl SettingsShell {
     /// handed to the shell to apply.
     pub(crate) fn config_written(&mut self, result: Result<UserConfig, String>) {
         let theme_save = matches!(self.form.pending(), Some(Change::Theme(_)));
-        if result.is_ok() && matches!(self.form.pending(), Some(Change::TailscaleEnabled(_))) {
+        if result.is_ok() && self.form.pending().is_some_and(Change::is_tailscale_switch) {
             self.tailscale.ask();
         }
         let written = self.keep_row(|s| s.form.saved_result(result));
@@ -1296,8 +1322,43 @@ impl SettingsShell {
     pub(crate) fn tailscale_read(&mut self, now: std::time::Instant, reading: Option<Reading>) {
         self.tailscale.landed(now, reading.as_ref());
         if let Some(reading) = reading {
-            self.keep_row(|s| s.form.set_found(reading.found));
+            self.keep_row(|s| {
+                s.form.set_found(reading.found);
+                s.ssh.set_machines(reading.machines);
+            });
         }
+    }
+
+    /// Look for Tailscale as soon as it can.
+    pub(crate) fn ask_for_tailscale(&mut self) {
+        self.tailscale.ask();
+    }
+
+    /// What reaches a machine's Tailscale SSH from here.
+    pub(crate) fn ssh_actions(&self) -> Arc<dyn SshActions> {
+        self.ssh_layer.actions.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_ssh_actions(&mut self, actions: Arc<dyn SshActions>) {
+        self.ssh_layer.actions = actions;
+    }
+
+    /// How many rows down the page the action called `label` is.
+    #[cfg(test)]
+    pub(crate) fn focus_on(&self, label: &str) -> Option<usize> {
+        self.actions().iter().position(|a| a.label == label)
+    }
+
+    /// The choice for a machine was saved, or why not.
+    pub(crate) fn ssh_chosen(&mut self, result: Result<(), String>) {
+        self.keep_row(|s| s.ssh.chosen(result));
+        self.tailscale.ask();
+    }
+
+    /// The Tailscale SSH dialog may have moved on. Whether to draw again.
+    pub(crate) fn poll_ssh(&mut self) -> bool {
+        self.ssh_layer.poll()
     }
 
     /// Whether a look for Tailscale is in flight (the shell's tests).
@@ -2025,7 +2086,20 @@ impl SettingsShell {
                 out.push(PageAction { label: tailscale::STATUS_LABEL.into(), note: None, does: Does::Tailscale });
             }
             if group == Some(Group::On) {
+                out.push(PageAction { label: tailscale_ssh::SSH_LABEL.into(), note: None, does: Does::TailscaleSsh });
                 out.push(PageAction { label: tailscale::TAG_LABEL.into(), note: None, does: Does::TailscaleTag });
+                let machines = self.ssh.machines();
+                let can_act = |m: &&tailscale_ssh::Machine| m.control() != tailscale_ssh::Control::None;
+                out.extend(machines.iter().filter(can_act).map(|m| PageAction {
+                    label: m.name.clone(),
+                    note: None,
+                    does: Does::SshMachine(m.id.clone()),
+                }));
+                out.extend(machines.into_iter().filter_map(|m| m.approval).map(|link| PageAction {
+                    label: tailscale_ssh::OPEN_LINK_LABEL.into(),
+                    note: None,
+                    does: Does::SshLink(link),
+                }));
             }
             out.push(PageAction {
                 label: "Edit config.yaml".into(),
@@ -2156,10 +2230,19 @@ impl SettingsShell {
                 SettingsAction::Stay
             }
             Does::Tailscale => write(self.form.toggle_tailscale()),
+            Does::TailscaleSsh => write(self.form.toggle_tailscale_ssh()),
             Does::TailscaleTag => {
                 self.form.begin_edit_tag();
                 SettingsAction::Stay
             }
+            Does::SshMachine(id) => {
+                if let Some(machine) = self.ssh.machine(&id).filter(|_| !self.ssh.is_saving()) {
+                    self.form.cancel_edit();
+                    self.ssh_layer.open(&machine);
+                }
+                SettingsAction::Stay
+            }
+            Does::SshLink(link) => SettingsAction::OpenUrl(link),
             Does::EditFile(path) => SettingsAction::EditFile(path),
             Does::Awareness(mode) => {
                 let next = self.orchestrator.choose(mode);
@@ -2250,6 +2333,11 @@ impl SettingsShell {
             self.region = Region::Page;
             let change = self.tools.key(&mut self.form, k, nav_for(k, keymaps));
             return write(change);
+        }
+        if self.nav.page() == SettingsPage::General && self.ssh_layer.is_open() {
+            // A machine's menu or the Tailscale SSH dialog holds every key.
+            self.region = Region::Page;
+            return self.ssh_layer.key(&mut self.ssh, k, nav_for(k, keymaps));
         }
         if self.typing() {
             return self.field_key(k);
@@ -2433,6 +2521,8 @@ impl SettingsShell {
                     return write(self.form.step_app_icon(step));
                 } else if sideways && on == Some(&Does::Tailscale) {
                     return write(self.form.set_tailscale_enabled(k.code == KeyCode::Right));
+                } else if sideways && on == Some(&Does::TailscaleSsh) {
+                    return write(self.form.set_tailscale_ssh(k.code == KeyCode::Right));
                 } else if sideways && matches!(on, Some(Does::Awareness(_))) {
                     let next = self.orchestrator.step(step);
                     let action = self.save_orchestrator(next);
@@ -2586,6 +2676,9 @@ impl SettingsShell {
             // A tool's list or the Browse prompt is modal.
             let change = self.tools.mouse(&mut self.form, m);
             return write(change);
+        }
+        if self.nav.page() == SettingsPage::General && self.ssh_layer.is_open() && self.guard.prompt().is_none() {
+            return self.ssh_layer.mouse(&mut self.ssh, m);
         }
         if self.guard.prompt().is_some() {
             // The prompt is modal: only its buttons answer.
@@ -2762,6 +2855,8 @@ impl SettingsShell {
             theme_list::HINTS.to_string()
         } else if self.nav.page() == SettingsPage::General && self.tools.is_open() {
             self.tools.hints(&moves)
+        } else if self.nav.page() == SettingsPage::General && self.ssh_layer.is_open() {
+            self.ssh_layer.hints(&moves)
         } else {
             hints(self.region, self.nav.page(), self.typing(), &moves)
         };
@@ -2777,6 +2872,7 @@ impl SettingsShell {
         }
         if self.nav.page() == SettingsPage::General {
             self.tools.render(&self.form, f, main);
+            self.ssh_layer.render(&self.ssh, f, main);
         }
         if self.nav.page() == SettingsPage::Appearance {
             self.themes.render(f, main);
@@ -2926,7 +3022,7 @@ impl SettingsShell {
                 SettingsPage::Workflows => self.workflows.modal_open(),
                 SettingsPage::Agents => self.agents.menu_open(),
                 SettingsPage::Workspaces => self.workspaces.modal(),
-                SettingsPage::General => self.tools.is_open(),
+                SettingsPage::General => self.tools.is_open() || self.ssh_layer.is_open(),
                 SettingsPage::Appearance => self.themes.is_open(),
                 _ => false,
             }
@@ -3064,7 +3160,7 @@ impl SettingsShell {
         match self.nav.page() {
             SettingsPage::General => {
                 let focus = (self.region == Region::Page).then_some(self.action);
-                general_rows(&self.general, &self.form, self.save_error.as_deref(), width, actions, focus)
+                general_rows(&self.general, &self.form, &self.ssh, self.save_error.as_deref(), width, actions, focus)
             }
             SettingsPage::Appearance => {
                 let focus = (self.region == Region::Page).then_some(self.action);
@@ -3431,6 +3527,7 @@ fn appearance_rows(
 fn general_rows(
     job: &Job<GeneralSummary>,
     form: &GeneralForm,
+    ssh: &SshTable,
     save_error: Option<&str>,
     width: usize,
     actions: &[PageAction],
@@ -3492,7 +3589,7 @@ fn general_rows(
             }
         }
         if let Some(group) = form.tailscale_group() {
-            tailscale_rows(&mut rows, form, group, at(&Does::Tailscale), at(&Does::TailscaleTag), focus, width);
+            tailscale_rows(&mut rows, form, group, ssh, &at, focus, width);
             rows.push(Row::blank());
         }
         heading(&mut rows, "This computer");
@@ -3694,42 +3791,35 @@ fn switch(on: bool, dim: bool) -> Span<'static> {
     Span::styled(if on { "[■■ on ]" } else { "[ off  ]" }, Style::default().fg(color))
 }
 
-/// General's Tailscale group: the switch, and the tag while it's on and
-/// running. Without Tailscale, or with it stopped, one line and its switch.
+/// General's Tailscale group: the switch, and while it's on and running
+/// Tailscale SSH's switch, the tag and the machines. Without Tailscale, or with it stopped, one line and its switch.
 fn tailscale_rows(
     rows: &mut Vec<Row>,
     form: &GeneralForm,
     group: Group,
-    toggle: Option<usize>,
-    tag: Option<usize>,
+    ssh: &SshTable,
+    at: &dyn Fn(&Does) -> Option<usize>,
     focus: Option<usize>,
     width: usize,
 ) {
+    let toggle = at(&Does::Tailscale);
     let muted = Style::default().fg(palette().muted);
     let dim = group == Group::NotFound;
     if group.line().is_none() {
         heading(rows, tailscale::TITLE);
     }
-    let mut style = if dim { muted } else { Style::default().fg(palette().white) };
-    if toggle.is_some() && focus == toggle {
-        style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
-    }
-    let switch = switch(!dim && form.tailscale().enabled(), dim);
     let label = group.line().unwrap_or(tailscale::STATUS_LABEL);
-    let mut push = |spans: Vec<Span<'static>>| rows.push(Row { action: toggle, ..Row::text(Line::from(spans)) });
-    if panel::display_width(label) + 2 + switch.width() <= width {
-        push(vec![Span::styled(label, style), Span::raw("  "), switch]);
-    } else {
-        for line in shelbi_app::overlay::error_log::wrap(label, width.max(1)) {
-            push(vec![Span::styled(line, style)]);
-        }
-        push(vec![switch]);
-    }
+    switch_rows(rows, label, !dim && form.tailscale().enabled(), dim, toggle, focus, width);
     if group.line().is_some() {
         return;
     }
     wrapped(rows, tailscale::STATUS_HELP, width, muted);
-    if let Some(i) = tag {
+    if let Some(i) = at(&Does::TailscaleSsh) {
+        rows.push(Row::blank());
+        switch_rows(rows, tailscale_ssh::SSH_LABEL, form.tailscale().ssh(), false, Some(i), focus, width);
+        wrapped(rows, tailscale_ssh::SSH_HELP, width, muted);
+    }
+    if let Some(i) = at(&Does::TailscaleTag) {
         rows.push(Row::blank());
         let draft = form.draft().filter(|_| form.typing() == Some(Typing::TailscaleTag));
         let text = draft.map_or_else(|| form.tailscale().tag().to_string(), |d| d.text());
@@ -3744,9 +3834,43 @@ fn tailscale_rows(
             Some(e) if draft.is_some() => wrapped(rows, e, width, Style::default().fg(palette().red)),
             _ => wrapped(rows, tailscale::TAG_HELP, width, muted),
         }
+        if !ssh.machines().is_empty() {
+            rows.push(Row::blank());
+            let actions = |m: &tailscale_ssh::Machine| {
+                let link = m.approval.clone().and_then(|link| at(&Does::SshLink(link)));
+                (at(&Does::SshMachine(m.id.clone())), link)
+            };
+            ssh_layer::table_rows(rows, ssh, actions, focus, width);
+        }
     }
     rows.push(Row::blank());
     wrapped(rows, tailscale::SCOPE_NOTE, width, muted);
+}
+
+/// A switch beside its label, under it when there's no room.
+fn switch_rows(
+    rows: &mut Vec<Row>,
+    label: &str,
+    on: bool,
+    dim: bool,
+    action: Option<usize>,
+    focus: Option<usize>,
+    width: usize,
+) {
+    let mut style = Style::default().fg(if dim { palette().muted } else { palette().white });
+    if action.is_some() && focus == action {
+        style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+    }
+    let switch = switch(on, dim);
+    let mut push = |spans: Vec<Span<'static>>| rows.push(Row { action, ..Row::text(Line::from(spans)) });
+    if panel::display_width(label) + 2 + switch.width() <= width {
+        push(vec![Span::styled(label.to_string(), style), Span::raw("  "), switch]);
+    } else {
+        for line in shelbi_app::overlay::error_log::wrap(label, width.max(1)) {
+            push(vec![Span::styled(line, style)]);
+        }
+        push(vec![switch]);
+    }
 }
 
 /// The Navigation page (the shared wireframe): a toggle per view, in the
@@ -4632,6 +4756,11 @@ mod tests {
     use super::*;
     use ratatui::style::Color;
     use shelbi_app::settings::tailscale::Tailscale;
+    use shelbi_app::settings::tailscale_ssh::test_support::{
+        by_hand, every_row, machine as ssh_machine, refused, FakeSsh,
+    };
+    use shelbi_app::settings::tailscale_ssh::{self as ssh, Again, Failed, Offers, Phase, Progress, Turn};
+    use shelbi_state::tailnet::ssh::{Use, WhyNot};
     use shelbi_state::ThemePreference;
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -4830,7 +4959,7 @@ mod tests {
         assert!(s.save_error.is_none());
     }
 
-    fn screen(s: &mut SettingsShell, w: u16, h: u16) -> String {
+    fn drawn(s: &mut SettingsShell, w: u16, h: u16) -> ratatui::buffer::Buffer {
         let km = keymaps();
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
         term.draw(|f| {
@@ -4848,7 +4977,11 @@ mod tests {
             s.render(f, side, main, &chrome);
         })
         .unwrap();
-        let buf = term.backend().buffer();
+        term.backend().buffer().clone()
+    }
+
+    fn screen(s: &mut SettingsShell, w: u16, h: u16) -> String {
+        let buf = drawn(s, w, h);
         let mut out = String::new();
         for y in 0..buf.area.height {
             for x in 0..buf.area.width {
@@ -5225,7 +5358,278 @@ mod tests {
 
     fn looked(s: &mut SettingsShell, found: Tailscale) {
         let now = std::time::Instant::now();
-        s.tailscale_read(now, Some(Reading { found, again: std::time::Duration::from_secs(20) }));
+        with_machines(s, now, found, Vec::new());
+    }
+
+    fn with_machines(
+        s: &mut SettingsShell,
+        now: std::time::Instant,
+        found: Tailscale,
+        machines: Vec<tailscale_ssh::Machine>,
+    ) {
+        s.tailscale_read(now, Some(Reading { found, machines, again: std::time::Duration::from_secs(20) }));
+    }
+
+    /// General with these machines in Tailscale SSH's table, the keys on
+    /// `on`'s row, and the actions its dialog runs.
+    fn with_ssh(machines: Vec<tailscale_ssh::Machine>, on: &str) -> (SettingsShell, Arc<FakeSsh>) {
+        let mut s = with_tailscale(true, Tailscale::Running);
+        with_machines(&mut s, std::time::Instant::now(), Tailscale::Running, machines);
+        let fake = Arc::new(FakeSsh::default());
+        s.ssh_layer.actions = fake.clone();
+        s.action = labels(&s).iter().position(|l| l == on).unwrap_or_else(|| panic!("{on}: {:?}", labels(&s)));
+        (s, fake)
+    }
+
+    fn press(s: &mut SettingsShell, code: KeyCode) -> SettingsAction {
+        s.handle_key(key(code), &keymaps())
+    }
+
+    /// Let the dialog's thread get to `until`.
+    fn ssh_until(s: &mut SettingsShell, until: impl Fn(&ssh::View) -> bool) -> ssh::View {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            s.poll_ssh();
+            let view = s.ssh_layer.view().expect("the dialog shows");
+            if until(&view) {
+                return view;
+            }
+            assert!(std::time::Instant::now() < deadline, "{view:?}");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn each_machine_says_what_it_offers_and_what_can_be_done() {
+        let (mut s, _) = with_ssh(every_row(), "devbox");
+        let text = screen(&mut s, 140, 90);
+        let row = |name: &str| {
+            let is_it = |l: &&str| l.contains(&format!(" {name} ")) && l.contains('│');
+            text.lines().find(is_it).unwrap_or_else(|| panic!("{name}:\n{text}"))
+        };
+        for (name, says, control) in [
+            ("devbox", "Yes", "Automatic ▾"),
+            ("ours", "Yes", "On ▾"),
+            ("switching", "Yes · switches when its workers finish", "Automatic ▾"),
+            ("busy", "Yes · fix-login is running on busy (delta)", "Automatic ▾"),
+            ("waits", "Yes · needs you to approve the sign-in", "Automatic ▾"),
+            ("ohmacky", "No", "Turn On…"),
+            ("busy-off", "No · fix-login is running on busy-off (delta)", "Turn On…"),
+            ("stopped", "No longer", "Turn On…"),
+            ("mac2", "No · uses the Tailscale app, which can't accept it", ""),
+            ("nas", "No · Tailscale doesn't support it there", ""),
+            ("own-port", "No · your SSH config uses another SSH server there", ""),
+            ("away", "Offline · last seen 2h ago", ""),
+        ] {
+            let cells: Vec<&str> = row(name).rsplit('│').take(2).map(|c| c.trim_matches([' ', '▌', '▐'])).collect();
+            assert_eq!(cells, [control, says], "{name}");
+        }
+        for want in ["waits needs you to approve the sign-in on Tailscale.", "Open Link", "Connect with Tailscale SSH"] {
+            assert!(text.contains(want), "{want}:\n{text}");
+        }
+        // Where nothing can be done, the keys have nowhere to stop.
+        assert!(["mac2", "nas", "own-port", "away"].iter().all(|m| !labels(&s).iter().any(|l| l == m)));
+
+        // At 80 columns nothing is cut: the words go on below.
+        let text = screen(&mut s, 80, 120).replace('\n', " ");
+        for word in ["uses the", "Tailscale app,", "can't accept it"] {
+            assert!(text.contains(word), "{word}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn mac2_offers_to_turn_it_on_until_it_is_known_that_it_cant() {
+        let (mut s, fake) = with_ssh(vec![ssh_machine("mac2", Offers::No)], "mac2");
+        press(&mut s, KeyCode::Enter);
+        assert_eq!(s.ssh_layer.view().unwrap().title(), "Turn on Tailscale SSH on mac2?");
+        let why = "mac2 uses the Tailscale app, which can't accept Tailscale SSH.";
+        fake.answer(&[], Err(Failed { message: why.into(), policy: None, again: Again::No, ..refused("mac2") }));
+        press(&mut s, KeyCode::Tab);
+        press(&mut s, KeyCode::Enter);
+        let view = ssh_until(&mut s, |v| matches!(v.phase, Phase::Failed(_)));
+        assert_eq!(view.buttons().len(), 1, "only Close");
+        assert!(screen(&mut s, 120, 60).contains("which can't accept"));
+        assert_eq!(press(&mut s, KeyCode::Enter), SettingsAction::LookForTailscale);
+
+        let cant = ssh_machine("mac2", Offers::Cant(WhyNot::App));
+        with_machines(&mut s, std::time::Instant::now(), Tailscale::Running, vec![cant]);
+        let text = screen(&mut s, 120, 60);
+        assert!(text.contains("uses the Tailscale app") && !text.contains("Turn On…"), "{text}");
+        assert!(!labels(&s).contains(&"mac2".to_string()));
+    }
+
+    #[test]
+    fn nothing_runs_at_a_machine_before_the_user_agrees() {
+        let (mut s, fake) = with_ssh(vec![ssh_machine("ohmacky", Offers::No)], "ohmacky");
+        press(&mut s, KeyCode::Enter);
+        let text = screen(&mut s, 120, 60);
+        for want in ["Shelbi will run this on ohmacky:", "  tailscale set --ssh", "will hang, yours", " Cancel "] {
+            assert!(text.contains(want), "{want}:\n{text}");
+        }
+        // Cancel has the keys, so a second Enter only closes it.
+        assert_eq!(press(&mut s, KeyCode::Enter), SettingsAction::LookForTailscale);
+        assert!(!s.ssh_layer.is_open());
+        press(&mut s, KeyCode::Enter);
+        press(&mut s, KeyCode::Esc);
+        assert!(!s.ssh_layer.is_open() && fake.calls().is_empty());
+
+        // A busy machine isn't asked about, and says why.
+        let busy = every_row().into_iter().find(|m| m.name == "busy-off").unwrap();
+        let (mut s, fake) = with_ssh(vec![busy], "busy-off");
+        press(&mut s, KeyCode::Enter);
+        assert!(!s.ssh_layer.is_open() && fake.calls().is_empty());
+        let text = screen(&mut s, 140, 60);
+        assert!(text.contains("fix-login is running on busy-off (delta). Turn this on when it's done."), "{text}");
+    }
+
+    #[test]
+    fn the_dialog_shows_the_approval_and_closing_settings_undoes_the_change() {
+        let (mut s, fake) = with_ssh(vec![ssh_machine("ohmacky", Offers::No)], "ohmacky");
+        let link = "https://login.tailscale.com/a/123".to_string();
+        fake.waits(&[Progress::Changing, Progress::NeedsApproval { link: link.clone() }]);
+        press(&mut s, KeyCode::Enter);
+        press(&mut s, KeyCode::Tab);
+        press(&mut s, KeyCode::Enter);
+        ssh_until(&mut s, |v| v.link().is_some());
+        let text = screen(&mut s, 120, 60);
+        assert!(text.contains(&link) && text.contains("Shelbi waits up to"), "{text}");
+        // The link opens only when the user says so.
+        press(&mut s, KeyCode::Tab);
+        assert_eq!(press(&mut s, KeyCode::Enter), SettingsAction::OpenUrl(link));
+        assert_eq!(fake.calls(), ["turn on ohmacky"]);
+        s.close();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while fake.calls() != ["turn on ohmacky", "undone ohmacky"] {
+            assert!(std::time::Instant::now() < deadline, "{:?}", fake.calls());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_failure_shows_the_steps_and_each_rule_with_its_copy() {
+        let ohmacky = ssh_machine("ohmacky", Offers::No);
+        let (mut s, _) = with_ssh(vec![ohmacky.clone()], "ohmacky");
+        let failed = by_hand("ohmacky");
+        s.ssh_layer.stage(&ohmacky, Turn::On, Phase::Failed(failed.clone()));
+        let text = screen(&mut s, 120, 80);
+        for want in [
+            "needs sudo",
+            "2. At ohmacky itself",
+            "Add this rule to your tailnet policy",
+            "iphone-14-pro",
+            "Or allow only this computer",
+            "    \"action\": \"accept\",",
+            "tag:shelbi-hub",
+            "allow port 22",
+            "Open Access Controls ›",
+            "Check Again",
+        ] {
+            assert!(text.contains(want), "{want}:\n{text}");
+        }
+        // The keys go through every Copy, then the policy page, then the buttons.
+        let Some(shelbi_state::tailnet::policy::Suggestion::Add { rule, narrower }) = failed.policy.map(|p| *p) else { panic!() };
+        for copied in ["sudo tailscale set --ssh", "sudo tailscale set --ssh=false", &rule.text, &narrower.unwrap().text] {
+            assert_eq!(press(&mut s, KeyCode::Enter), SettingsAction::Copy(copied.into()));
+            press(&mut s, KeyCode::Tab);
+        }
+        assert_eq!(press(&mut s, KeyCode::Enter), SettingsAction::OpenUrl(tailscale_ssh::ACCESS_CONTROLS.into()));
+        assert!(screen(&mut s, 120, 80).contains("Copied"));
+
+        // In a small terminal the keys bring each rule into view, the buttons
+        // staying where they are.
+        for tabs in 0..6 {
+            let text = screen(&mut s, 80, 24);
+            assert!(text.contains("Check Again"), "{tabs}:\n{text}");
+            press(&mut s, KeyCode::Tab);
+        }
+    }
+
+    #[test]
+    fn the_menu_saves_a_choice_and_a_refusal_says_why() {
+        let (mut s, fake) = with_ssh(every_row(), "devbox");
+        press(&mut s, KeyCode::Enter);
+        let text = screen(&mut s, 120, 60);
+        assert!(text.contains("Use it on devbox") && text.contains("follows the switch above ✓"), "{text}");
+        press(&mut s, KeyCode::Down);
+        let SettingsAction::ChooseSsh(choice) = press(&mut s, KeyCode::Enter) else { panic!("a choice to save") };
+        assert_eq!((choice.name.as_str(), choice.choice), ("devbox", Some(Use::On)));
+        assert!(!s.ssh_layer.is_open() && s.ssh.is_saving());
+        s.ssh_chosen(Err("devbox has workers running.".into()));
+        assert!(screen(&mut s, 120, 80).contains("devbox has workers running."));
+
+        // Off at the machine itself is there only where Shelbi turned it on,
+        // and asks first.
+        s.action = labels(&s).iter().position(|l| l == "ours").unwrap();
+        press(&mut s, KeyCode::Enter);
+        press(&mut s, KeyCode::End);
+        assert!(screen(&mut s, 120, 60).contains("Turn Off on ours…"));
+        press(&mut s, KeyCode::Enter);
+        assert_eq!(s.ssh_layer.view().unwrap().title(), "Turn off Tailscale SSH on ours?");
+        assert!(fake.calls().is_empty());
+    }
+
+    #[test]
+    fn a_click_works_the_table_the_menu_and_the_dialog() {
+        let (mut s, _) = with_ssh(vec![ssh_machine("devbox", Offers::Yes), ssh_machine("ohmacky", Offers::No)], "devbox");
+        let (side, main) = (Rect::new(0, 0, 28, 60), Rect::new(28, 0, 92, 60));
+        let click = |s: &mut SettingsShell, at: &str| {
+            let (x, y) = find(&screen(s, 120, 60), at);
+            s.handle_mouse(click_at(x, y), side, main)
+        };
+        click(&mut s, "Automatic ▾");
+        assert!(matches!(click(&mut s, " Off "), SettingsAction::ChooseSsh(_)));
+        s.ssh_chosen(Ok(()));
+        click(&mut s, "Turn On…");
+        assert!(s.ssh_layer.view().is_some());
+        assert_eq!(click(&mut s, " Cancel "), SettingsAction::LookForTailscale);
+        assert!(!s.ssh_layer.is_open());
+    }
+
+    /// The table and each step of the dialog, in Light, and with
+    /// `SHELBI_THEME_DUMP=<dir>` written there in both, for checking by eye.
+    #[test]
+    fn tailscale_ssh_reads_in_light() {
+        let ohmacky = ssh_machine("ohmacky", Offers::No);
+        let link = "https://login.tailscale.com/a/1234567890".to_string();
+        let approval = Phase::Running { progress: Progress::NeedsApproval { link }, cancelled: false };
+        for (name, phase) in [
+            ("table", None),
+            ("menu", None),
+            ("ask", Some(Phase::Ask)),
+            ("approval", Some(approval)),
+            ("rule", Some(Phase::Failed(refused("ohmacky")))),
+            ("steps", Some(Phase::Failed(by_hand("ohmacky")))),
+        ] {
+            let (mut s, _) = with_ssh(every_row(), if name == "menu" { "ours" } else { "busy-off" });
+            match phase {
+                Some(phase) => s.ssh_layer.stage(&ohmacky, Turn::On, phase),
+                None if name == "menu" => drop(press(&mut s, KeyCode::Enter)),
+                None => {}
+            }
+            for (w, h) in [(130, 78), (80, 24)] {
+                let name = format!("tailscale-ssh-{name}-{w}x{h}");
+                if let Ok(dir) = std::env::var("SHELBI_THEME_DUMP") {
+                    let dark = drawn(&mut s, w, h);
+                    crate::theme::dump_dark_html(std::path::Path::new(&dir), &format!("{name}-dark"), &dark);
+                }
+                crate::theme::with_appearance(Appearance::Light, || {
+                    crate::theme::assert_light_readable(&name, &drawn(&mut s, w, h));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn the_tailscale_ssh_switch_saves_and_looks_again() {
+        let (mut s, _) = with_ssh(Vec::new(), tailscale_ssh::SSH_LABEL);
+        let now = std::time::Instant::now();
+        assert!(!s.begin_tailscale(now));
+        assert_eq!(press(&mut s, KeyCode::Right), SettingsAction::Write(Change::TailscaleSsh(true)));
+        assert!(screen(&mut s, 120, 60).contains("Connect with Tailscale SSH  [■■ on ]"));
+        let mut cfg = UserConfig::default();
+        cfg.tailscale.set_ssh(true);
+        s.config_written(Ok(cfg));
+        assert!(s.begin_tailscale(now));
     }
 
     fn labels(s: &SettingsShell) -> Vec<String> {
@@ -5241,7 +5645,10 @@ mod tests {
         let line_with = |text: &str, want: &str| text.lines().any(|l| l.contains(want));
 
         let (rows, text) = group(true, Tailscale::Running);
-        assert_eq!(rows[..3], ["Use Tailscale for machine status", "Shelbi tag", "Edit config.yaml"]);
+        assert_eq!(
+            rows[..4],
+            ["Use Tailscale for machine status", "Connect with Tailscale SSH", "Shelbi tag", "Edit config.yaml"]
+        );
         for want in ["Use Tailscale for machine status  [■■ on ]", "tag:shelbi", tailscale::STATUS_HELP, tailscale::TAG_HELP, tailscale::SCOPE_NOTE] {
             assert!(text.contains(want), "{want:?}:\n{text}");
         }

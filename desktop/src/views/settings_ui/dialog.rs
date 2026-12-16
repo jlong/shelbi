@@ -40,7 +40,7 @@
 //! ring ([`DialogFocus`]).
 
 use gpui::{
-    div, prelude::*, px, AnyElement, App, ClickEvent, Div, SharedString, Stateful, Window,
+    div, prelude::*, px, AnyElement, App, ClickEvent, Div, ScrollHandle, SharedString, Stateful, Window,
 };
 
 use super::ERROR_ICON;
@@ -77,12 +77,14 @@ const ERROR_ICON_GAP: f32 = 6.0;
 const FOOTER_GAP: f32 = 24.0;
 /// The form dialog's fields to its footer.
 const FORM_FOOTER_GAP: f32 = 32.0;
+/// A focused field's ring, outside the field.
+const RING_ROOM: f32 = 4.0;
 /// Between a footer's buttons.
 const BUTTON_GAP: f32 = 8.0;
 /// A pending button's spinner.
 const BUTTON_SPINNER: f32 = 16.0;
 /// The least room the scrim keeps around a dialog.
-const SCRIM_PAD: f32 = 40.0;
+pub const SCRIM_PAD: f32 = 40.0;
 
 /// A footer button's click handler.
 type Handler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
@@ -169,6 +171,8 @@ pub fn form_dialog(
         description: None,
         fields: Vec::new(),
         error: None,
+        scroll: None,
+        footer: None,
         theme: theme.opaque(),
     }
 }
@@ -182,6 +186,8 @@ pub struct FormDialog {
     description: Option<SharedString>,
     fields: Vec<AnyElement>,
     error: Option<SharedString>,
+    scroll: Option<ScrollHandle>,
+    footer: Option<AnyElement>,
     actions: Actions,
     theme: Theme,
 }
@@ -256,6 +262,18 @@ impl FormDialog {
     /// The line under the title (`Base`, `muted`): what the draft is for.
     pub fn description(mut self, text: impl Into<SharedString>) -> Self {
         self.description = Some(text.into());
+        self
+    }
+
+    /// Follows the fields' scroll, each field an item of it.
+    pub fn scroll(mut self, scroll: &ScrollHandle) -> Self {
+        self.scroll = Some(scroll.clone());
+        self
+    }
+
+    /// The host's own buttons, in place of Cancel and the confirm button.
+    pub fn footer(mut self, footer: impl IntoElement) -> Self {
+        self.footer = Some(footer.into_any_element());
         self
     }
 
@@ -425,9 +443,18 @@ impl RenderOnce for FormDialog {
             .flex_shrink(1.0)
             .min_h_0()
             .gap(px(FIELD_GAP))
-            .mt(px(FORM_HEADER_GAP))
+            // Room for a focus ring inside what the scroll cuts off.
+            .p(px(RING_ROOM))
+            .mx(px(-RING_ROOM))
+            .mb(px(-RING_ROOM))
+            .mt(px(FORM_HEADER_GAP - RING_ROOM))
             .overflow_y_scroll()
+            .when_some(self.scroll, |d, scroll| d.track_scroll(&scroll))
             .children(self.fields);
+        let footer = match self.footer {
+            Some(footer) => div().child(footer),
+            None => self.actions.render(&theme),
+        };
         panel(&id, FORM_W, FORM_PAD, &theme)
             .child(header)
             .child(fields)
@@ -435,7 +462,7 @@ impl RenderOnce for FormDialog {
                 self.error
                     .map(|e| error_line(part("error"), e, &theme).flex_none().mt(px(FIELD_GAP))),
             )
-            .child(self.actions.render(&theme).flex_none().mt(px(FORM_FOOTER_GAP)))
+            .child(footer.flex_none().mt(px(FORM_FOOTER_GAP)))
     }
 }
 

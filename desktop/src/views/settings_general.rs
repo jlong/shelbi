@@ -10,7 +10,8 @@
 //!
 //!  Tools            Editor · Diff tool · Shelbi CLI, the PATH callout
 //!  Notifications    three switches
-//!  Tailscale        Use Tailscale for machine status · Shelbi tag
+//!  Tailscale        Use Tailscale for machine status · Connect with Tailscale
+//!                   SSH · Shelbi tag, the machines' table
 //! ```
 //!
 //! Tailscale's group is the shared model's (`shelbi_app::settings::tailscale`):
@@ -377,7 +378,8 @@ impl SettingsView {
     }
 
     /// The Tailscale group, once the config and the first look for Tailscale
-    /// are in: the switch, and the tag while it's on and running. Without
+    /// are in: the switch, and while it's on and running the one for Tailscale
+    /// SSH, the tag and the machines ([`super::tailscale_ssh`]). Without
     /// Tailscale, or while it's stopped, one row stands for all of it.
     fn render_tailscale(
         &mut self,
@@ -404,9 +406,15 @@ impl SettingsView {
         let status = controls::toggle_row(TAILSCALE_SWITCH, &self.tailscale_focus, inert, row, move |_, cx| {
             let _ = weak.update(cx, |this, cx| this.toggle_tailscale(cx));
         });
-        let tag = (group == Group::On).then(|| self.render_tailscale_tag(unread, theme, window, cx));
-        let card = ui::card("settings-general-tailscale-card", theme).child(status).children(tag);
-        let section = ui::section("settings-general-tailscale", theme).child(card);
+        let mut card = ui::card("settings-general-tailscale-card", theme).child(status);
+        let mut machines = Vec::new();
+        if group == Group::On {
+            card = card
+                .child(self.render_ssh_switch(unread, theme, window, cx))
+                .child(self.render_tailscale_tag(unread, theme, window, cx));
+            machines = self.render_ssh_table(theme, window, cx);
+        }
+        let section = ui::section("settings-general-tailscale", theme).child(card).children(machines);
         Some(if group.line().is_none() {
             section.title(tailscale::TITLE).footnote(tailscale::SCOPE_NOTE)
         } else {

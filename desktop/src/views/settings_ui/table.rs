@@ -1367,6 +1367,8 @@ fn render_row(
                     let wrapped = cells.get_mut(*i)?;
                     match wrapped.take() {
                         Some(Cell::Element { element, .. }) if c.control => Some(wrapped_control(c, element, theme)),
+                        // A blank cell needs no heading here.
+                        Some(Cell::Text { text, .. }) if text.is_empty() => None,
                         other => {
                             *wrapped = other;
                             wrapped.as_ref().map(|cell| wrapped_line(c, cell, theme))
