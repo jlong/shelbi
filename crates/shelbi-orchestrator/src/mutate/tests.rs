@@ -1815,3 +1815,309 @@ fn a_local_issue_on_a_github_project_never_takes_a_github_id() {
     std::env::remove_var("SHELBI_HOME");
     let _ = std::fs::remove_dir_all(&home);
 }
+
+// --- what a dispatch lands on, and which agent it launches ------------------
+
+fn write_workflow(project: &str, name: &str, yaml: &str) {
+    let dir = shelbi_state::workflows_dir(project).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{name}.yaml")), yaml).unwrap();
+}
+
+#[test]
+fn start_event_line_carries_agent_segment_via_move_to_round_trip() {
+    // Acceptance (a) end-to-end check: the on-disk line shape after
+    // emission contains the `_agent=<name>` segment. We exercise the
+    // emission path through `append_task_event` directly with the
+    // composed reason (mirrors what `start()` writes) so the test
+    // doesn't need to stand up a real tmux pane to spawn the
+    // workspace.
+    let _g = crate::test_lock::acquire();
+    let home = fresh_home();
+    std::env::set_var("SHELBI_HOME", &home);
+
+    let dispatched =
+        start::dispatch_reason_with_agent("orchestrator:auto-dispatch workspace=alpha", "developer");
+    shelbi_state::append_task_event(
+        "demo",
+        "demo-issue",
+        "default",
+        Column::todo(),
+        Column::in_progress(),
+        &dispatched,
+    )
+    .unwrap();
+
+    let log = std::fs::read_to_string(shelbi_state::events_log_path().unwrap()).unwrap();
+    assert!(
+        log.contains(" reason=orchestrator:auto-dispatch_workspace=alpha_agent=developer "),
+        "log: {log}",
+    );
+
+    std::env::remove_var("SHELBI_HOME");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn resolve_active_agent_dispatches_developer_for_default_workflow() {
+    // Acceptance criterion (a) from the issue: a default `shelbi issue
+    // start` resolves the active status's agent and lands on
+    // `developer`. The resolver doesn't care about Zen mode for an
+    // `owner: agent` status, so this passes regardless of state.
+    let _g = crate::test_lock::acquire();
+    let home = fresh_home();
+    std::env::set_var("SHELBI_HOME", &home);
+    shelbi_state::materialize_default_agents("p").unwrap();
+    write_workflow(
+        "p",
+        "default",
+        r#"
+name: default
+statuses:
+  - { id: backlog,     name: Backlog,    category: backlog,  owner: user                       }
+  - { id: todo,        name: Todo,       category: ready,    owner: agent, agent: orchestrator }
+  - { id: in-progress, name: InProgress, category: active,   owner: agent, agent: developer    }
+  - { id: review,      name: Review,     category: handoff,  owner: user,  agent: orchestrator }
+  - { id: done,        name: Done,       category: done,     owner: user                       }
+"#,
+    );
+
+    let issue = task(Column::todo(), "t1");
+    let agent = start::resolve_active_agent_for_dispatch("p", &issue, &mut NullSink).unwrap();
+    assert_eq!(agent, "developer");
+
+    std::env::remove_var("SHELBI_HOME");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn resolve_active_agent_falls_back_to_developer_for_workflow_without_active() {
+    // A legacy workflow without an `active`-category status (rare,
+    // but possible with the historic minimal flow). The resolver
+    // can't resolve through the workflow, so it falls back to the
+    // bundled `developer` agent — that way the spawn path still
+    // mounts agent context, instead of silently dispatching with
+    // nothing.
+    let _g = crate::test_lock::acquire();
+    let home = fresh_home();
+    std::env::set_var("SHELBI_HOME", &home);
+    shelbi_state::materialize_default_agents("p").unwrap();
+    write_workflow(
+        "p",
+        "default",
+        r#"
+name: default
+statuses:
+  - { id: backlog, name: Backlog, category: backlog, owner: user }
+  - { id: done,    name: Done,    category: done,    owner: user }
+"#,
+    );
+    let issue = task(Column::todo(), "t2");
+    let agent = start::resolve_active_agent_for_dispatch("p", &issue, &mut NullSink).unwrap();
+    assert_eq!(agent, shelbi_state::DEVELOPER_AGENT);
+
+    std::env::remove_var("SHELBI_HOME");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A workflow with a custom agent-owned active gate (`adversarial-review`)
+/// between `in-progress` and `review`, plus an `owner: user` active status
+/// (`staging`) to prove that only *agent*-owned active gates auto-keep a
+/// card in place. This is the [add-to-workflow] topology the fix targets.
+const GATED_WORKFLOW: &str = r#"
+name: default
+statuses:
+  - { id: backlog,            name: Backlog,           category: backlog, owner: user }
+  - { id: todo,               name: Todo,              category: ready,   owner: agent, agent: orchestrator }
+  - { id: in-progress,        name: InProgress,        category: active,  owner: agent, agent: developer }
+  - { id: adversarial-review, name: AdversarialReview, category: active,  owner: agent, agent: adversarial-review }
+  - { id: staging,            name: Staging,           category: active,  owner: user,  agent: qa }
+  - { id: review,             name: Review,            category: handoff, owner: user }
+  - { id: done,               name: Done,              category: done,    owner: user }
+"#;
+
+#[test]
+fn dispatch_destination_keeps_agent_owned_active_gates_and_falls_through_otherwise() {
+    // Pure resolver — the "dispatch path test harness" for criterion (a),
+    // asserted without a live pane. No SHELBI_HOME needed.
+    let wf = shelbi_core::Workflow::from_yaml_str(GATED_WORKFLOW).unwrap();
+
+    // A card parked in the agent-owned `adversarial-review` gate stays in
+    // the gate: that status IS the destination, so the gate's own agent is
+    // dispatched onto it in place.
+    assert_eq!(
+        start::dispatch_destination_status(&wf, &Column::from_status_id("adversarial-review"))
+            .map(|s| s.id.as_str()),
+        Some("adversarial-review"),
+    );
+
+    // A card in `todo` (or any non-active status) resolves to the canonical
+    // `in-progress` — a single-active-status dispatch is unchanged (d).
+    assert_eq!(
+        start::dispatch_destination_status(&wf, &Column::todo()).map(|s| s.id.as_str()),
+        Some("in-progress"),
+    );
+
+    // An `owner: user` active status must NOT short-circuit: a human-driven
+    // column falls through to the canonical resolution, so it never
+    // auto-keeps a card in place (criterion c — nothing auto-launches there).
+    assert_eq!(
+        start::dispatch_destination_status(&wf, &Column::from_status_id("staging"))
+            .map(|s| s.id.as_str()),
+        Some("in-progress"),
+    );
+}
+
+/// The `statuses.yaml` catalog for the gated topology — the identity half
+/// (id/name/category) the workflow file below references. `load_workflow`
+/// requires it to exist and resolves the workflow's categories against it.
+const GATED_STATUSES: &str = r#"
+statuses:
+  - { id: backlog,            name: Backlog,           category: backlog }
+  - { id: todo,               name: Todo,              category: ready }
+  - { id: in-progress,        name: InProgress,        category: active }
+  - { id: adversarial-review, name: AdversarialReview, category: active }
+  - { id: review,             name: Review,            category: handoff }
+  - { id: done,               name: Done,              category: done }
+"#;
+
+/// The workflow file for the gated topology: references only (id + owner +
+/// agent), no repeated name/category. `adversarial` and `developer` are
+/// materialized by `materialize_default_agents`, so the agent references
+/// validate.
+const GATED_WORKFLOW_REFS: &str = r#"
+name: default
+statuses:
+  - { id: backlog,            owner: user }
+  - { id: todo,               owner: agent, agent: orchestrator }
+  - { id: in-progress,        owner: agent, agent: developer }
+  - { id: adversarial-review, owner: agent, agent: adversarial }
+  - { id: review,             owner: user }
+  - { id: done,               owner: user }
+"#;
+
+fn write_statuses(project: &str, yaml: &str) {
+    let dir = shelbi_state::workflows_dir(project).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("statuses.yaml"), yaml).unwrap();
+}
+
+#[test]
+fn resolve_active_agent_dispatches_the_gate_agent_for_a_parked_custom_active_status() {
+    // Criterion (a), end to end through the real workflow loader: a card
+    // already sitting in the agent-owned `adversarial-review` gate resolves
+    // to that gate's agent, not the developer of `in-progress`. Asserted
+    // through the dispatch resolver, not a spawned pane.
+    let _g = crate::test_lock::acquire();
+    let home = fresh_home();
+    std::env::set_var("SHELBI_HOME", &home);
+    shelbi_state::materialize_default_agents("p").unwrap();
+    write_statuses("p", GATED_STATUSES);
+    write_workflow("p", "default", GATED_WORKFLOW_REFS);
+
+    let parked = task(Column::from_status_id("adversarial-review"), "t-gate");
+    assert_eq!(
+        start::resolve_active_agent_for_dispatch("p", &parked, &mut NullSink).unwrap(),
+        "adversarial",
+    );
+
+    // Criterion (d): a card still in `todo` dispatches the canonical
+    // developer, exactly as a single-active-status workflow does.
+    let queued = task(Column::todo(), "t-queued");
+    assert_eq!(
+        start::resolve_active_agent_for_dispatch("p", &queued, &mut NullSink).unwrap(),
+        "developer",
+    );
+
+    std::env::remove_var("SHELBI_HOME");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+// --- resume -----------------------------------------------------------------
+
+fn resume_with(
+    project: &str,
+    id: &str,
+    workspace: Option<&str>,
+    recheck: Recheck<'_>,
+) -> Result<ChangeNote, MutateError> {
+    let kind = MutationKind::Resume { workspace: workspace.map(str::to_string), reason: None, take: false };
+    apply(project, id, &kind, &mut NullSink, recheck)
+}
+
+/// It needs to know which workspace holds the in-flight work, and fails before
+/// touching anything rather than guessing.
+#[test]
+fn resume_needs_an_assigned_or_named_workspace() {
+    let _g = crate::test_lock::acquire();
+    let home = fresh_home();
+    std::env::set_var("SHELBI_HOME", &home);
+    shelbi_state::save_task("p", &task(Column::in_progress(), "orphan"), "").unwrap();
+
+    let err = resume_with("p", "orphan", None, &mut no_recheck()).unwrap_err().to_string();
+    assert!(err.contains("no assigned workspace"), "{err}");
+    let err = resume_with("p", "orphan", Some("ghost"), &mut no_recheck()).unwrap_err().to_string();
+    assert!(err.contains("workspace `ghost` not declared"), "{err}");
+
+    std::env::remove_var("SHELBI_HOME");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// `fake_github_issue`'s issue is in `todo`, so a resume that got past the gate
+/// would move it and say so.
+#[test]
+fn resume_passes_the_same_ownership_gate_as_a_start() {
+    let _g = crate::test_lock::acquire();
+    let home = fresh_home();
+    std::env::set_var("SHELBI_HOME", &home);
+    write_github_project_yaml("gh");
+
+    for (assignees, refusal) in [(&["alice"][..], "assigned to @alice"), (&[], "not assigned to anyone")] {
+        let calls = fake_github_issue(assignees);
+        let err = resume_with("gh", "t", Some("dev"), &mut no_recheck()).unwrap_err().to_string();
+        assert!(err.contains(refusal) && err.contains("--take"), "{err}");
+        assert!(!claimed(&calls), "resume never claims on its own");
+        assert!(!events_log().contains("task=t "), "a refused resume moves nothing: {}", events_log());
+        shelbi_state::clear_test_gh_runner();
+    }
+
+    // The launch can't run here, so this may fail later: not at the gate.
+    fake_github_issue(&["octocat"]);
+    if let Err(e) = resume_with("gh", "t", Some("dev"), &mut no_recheck()) {
+        let e = e.to_string();
+        assert!(!e.contains("Shelbi only starts issues assigned to you"), "{e}");
+        assert!(!e.contains("login could not be resolved"), "{e}");
+    }
+
+    shelbi_state::clear_test_gh_runner();
+    std::env::remove_var("SHELBI_HOME");
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+/// A card that had drifted out of `in_progress` goes back where it was when the
+/// relaunch fails, and one that moved on since the client looked is left alone.
+#[test]
+fn a_failed_or_stale_resume_leaves_the_card_where_it_was() {
+    let _g = crate::test_lock::acquire();
+    let home = fresh_home();
+    std::env::set_var("SHELBI_HOME", &home);
+    let _repo = startable_project();
+    shelbi_state::materialize_default_agents("s").unwrap();
+    write_statuses("s", GATED_STATUSES);
+    write_workflow("s", "default", GATED_WORKFLOW_REFS);
+    shelbi_state::save_task("s", &task(Column::todo(), "t"), "body").unwrap();
+
+    let mut gone = current_state("s", "t").unwrap();
+    gone.status = "review".into();
+    let err = resume_with("s", "t", Some("dev"), &mut daemon_recheck("s", "t", gone)).unwrap_err();
+    assert!(matches!(err, MutateError::Stale { .. }), "{err}");
+    assert_eq!(shelbi_state::load_task("s", "t").unwrap().task.assigned_to, None);
+
+    let err = resume_with("s", "t", Some("dev"), &mut no_recheck()).unwrap_err().to_string();
+    assert!(err.starts_with("resuming workspace: "), "{err}");
+    let after = shelbi_state::load_task("s", "t").unwrap().task;
+    assert_eq!((after.column, after.assigned_to), (Column::todo(), None));
+
+    std::env::remove_var("SHELBI_HOME");
+    let _ = std::fs::remove_dir_all(&home);
+}
