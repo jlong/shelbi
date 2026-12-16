@@ -5392,6 +5392,8 @@ mod tests {
             s.poll_ssh();
             let view = s.ssh_layer.view().expect("the dialog shows");
             if until(&view) {
+                // The view may be newer than the poll, which moves the keys.
+                s.poll_ssh();
                 return view;
             }
             assert!(std::time::Instant::now() < deadline, "{view:?}");

@@ -1380,7 +1380,13 @@ Plan section 10, in Settings ▸ General in both clients and as `shelbi tailscal
   closing. `tailnet_lease.rs` runs the real command against the fake `ssh` and
   `tailscale`, and `tailscale_cli.rs` has the three new commands in its off-means-off
   list.
-- @@RESULTS@@
+- Both workspaces' suites and clippy with `-D warnings`. The desktop's tests all pass. In
+  the root run, `a_signalled_session_records_the_signal_and_its_sender` fails, as it did
+  before on this Mac. `the_large_diff_opens_in_under_a_second` took 1.4 s while the Mac
+  was busy, and passes alone.
+- `cancel_stops_an_install_before_its_next_step` (`machine_readiness`) failed for want of
+  a home of its own, since a failed install also looks at whether the machine is offline.
+  It has one now.
 - Captures in Light and Dark, of both clients:
   `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-ssh-ui/`. The desktop's come
   from `SHELBI_VISUAL_ONLY=settings-tailscale-ssh`, the TUI's from

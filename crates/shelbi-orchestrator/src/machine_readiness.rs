@@ -2395,6 +2395,7 @@ mod tests {
 
     #[test]
     fn cancel_stops_an_install_before_its_next_step() {
+        let _home = crate::test_lock::isolated_home();
         let script = Arc::new(Script::new(vec![Remote { path_bin: None, ..Remote::default() }.reply()]));
         script.hold.store(true, std::sync::atomic::Ordering::Release);
         let (s, _) = service(&script, fake::Fetch::none());
