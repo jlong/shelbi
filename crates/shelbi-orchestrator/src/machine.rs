@@ -1048,6 +1048,15 @@ pub fn record_for(effective: &EffectiveBinary, host: &str) -> Option<MachineReco
     })
 }
 
+/// [`record_for`] the `shelbi` the machine has now, with its full path. `None`
+/// when there isn't one or the machine can't be asked.
+pub fn probe_record(exec: &dyn RemoteExec, hub: &Version, host: &str) -> Option<MachineRecord> {
+    match probe_machine(exec, hub) {
+        MachineProbe::Reachable(reachable) => record_for(&reachable.effective(hub), host),
+        _ => None,
+    }
+}
+
 // ===========================================================================
 // Setup (install)
 // ===========================================================================
@@ -2270,6 +2279,24 @@ mod tests {
         let err = setup(&exec, &no_fetch(), &hub).unwrap_err();
         assert!(matches!(err, SetupError::ReadOnlyHome(_)));
         assert!(err.message("devbox").contains("~/.shelbi/bin on devbox"));
+    }
+
+    #[test]
+    fn the_record_after_an_install_has_the_binarys_full_path() {
+        let hub = v(0, 9, 0);
+        let installed = format!("{}shelbi 0.9.0{}\n", M_INSTALLED.0, M_INSTALLED.1);
+        let after = probe_stdout("Linux", "x86_64", None, Some(("/home/me/.shelbi/bin/shelbi", "shelbi 0.9.0")));
+        let exec = FakeExec::new(vec![
+            Ok(out(0, &probe_stdout("Linux", "x86_64", None, None), "")),
+            Ok(out(0, &installed, "")),
+            Ok(out(0, &after, "")),
+        ]);
+        assert!(matches!(setup(&exec, &no_fetch(), &hub), Ok(SetupAction::Installed { .. })));
+        let record = probe_record(&exec, &hub, "devbox").unwrap();
+        assert_eq!(record.path, "/home/me/.shelbi/bin/shelbi", "a connection can't run `~/…`");
+        assert!(record.compatible && record.is_for_host("devbox"));
+        let gone = FakeExec::new(vec![Ok(out(255, "", "ssh: connect to host devbox port 22: Connection refused"))]);
+        assert!(probe_record(&gone, &hub, "devbox").is_none());
     }
 
     #[test]

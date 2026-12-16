@@ -107,6 +107,15 @@ paths on every `cargo test`.
   connect`), so its registry model never offers Switch Machine…. With
   Tailscale, a machine that is offline says so there, on its screen, in the
   palette and on the New tab (`tn-switcher`).
+- **Tailnet machines** (`Plans/tailnet-machines.md`). The same list
+  (`shelbi_app::launch::tailnet_peers`), in the same order, from each client's own
+  control: the desktop's Tailnet button in Add machine and Connect, and "On your
+  tailnet" on its New tab (`tn-picker-desktop`); Ctrl+T in the same two fields in
+  the TUI, which has no New tab (`tn-picker-tui`). Set Up, Install Shelbi and
+  Update (`tn-setup-ui`), what a failed Test connection adds (`tn-ping`), and
+  "devbox is offline · last seen 2h ago" before a failed connection's error
+  (`tn-qa-ab`) are the same in both. The desktop's machine screen adds the
+  ping's line too; the TUI has no machine screen.
 - **Previous place, ⌘`** (`cmd-backtick-machines`): desktop only. The app
   keeps a most-recently-used list of places, a place being a window on a
   machine. ⌘` goes back to the last one (another window comes forward, or the
@@ -885,6 +894,7 @@ The TUI does not use `WorkspaceHeader` at all; its workspace panel header is the
 | `is_local` | "local" vs `ssh <host>`; gates reachability and binary badges (`machines.rs` `machine_header_line`) | same (`views/machines.rs` `machine_header`) | ✓ |
 | `tags` | `[a, b]` badge in workflow-badge color (`machines.rs` `machine_header_line`) | `[a, b]` in the workflow badge's text color on the line under the heading (`views/machines.rs` `machine_metadata`) | not exercised: the machine has no tags |
 | `remote` | remote binary `path vX` / incompatible / "not set up" badge, remotes only (`machines.rs` `machine_header_line`) | same text on the line under the heading, muted when resolved, remotes only (`views/machines.rs` `machine_metadata`) | not exercised: no remote machine |
+| `workspace_badge`, `task_cell` (methods) | an idle workspace on a machine Tailscale says is offline reads `offline`, in its state and its task cell; one with an issue keeps saying which (`machines.rs` `workspace_line`) | same words, same cells (`views/machines.rs` `state_cell`, `workspace_row`) | not exercised: no remote machine |
 | `reachability` | reachable / checking / unreachable badge, remotes only, error truncated at 40; a machine Tailscale says is offline reads `● offline · last seen 2h ago` (`machines.rs` `reachability_span`) | same label after the ssh host, remotes only, error truncated at 80 with the whole reason on hover; offline reads `● offline`, with "Last seen 2h ago" on the line under it (`views/machines.rs` `machine_header`, `machine_metadata`) | not exercised: no remote machine |
 | `workspaces` | one line per workspace, "(no workspaces)" when empty (`machines.rs` `render_body`) | one clickable row per workspace, "(no workspaces)" when empty (`views/machines.rs` `render_body`) | ✓ |
 

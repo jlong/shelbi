@@ -227,6 +227,31 @@ fn it_says_what_was_found_and_changes_each_setting() {
 }
 
 #[test]
+fn a_machine_added_a_moment_ago_is_looked_up() {
+    let root = Root::new("added");
+    let tailscale = CountingTailscale::install(&root.path, true);
+    // `gpu` is `mac2` on the tailnet, and `devbox` isn't on it.
+    let ssh = "#!/bin/sh\ncase \"$*\" in *gpu) echo 'hostname 100.64.0.3' ;; *) echo 'hostname 192.0.2.1' ;; esac\n";
+    write_executable(root.path.join("bin/ssh"), ssh);
+    let row = |host: &str| {
+        let says = root.says(&["tailscale"]);
+        let row = says.lines().find(|l| l.trim_start().starts_with(host)).unwrap_or_else(|| panic!("{says}"));
+        row.split_whitespace().skip(1).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(row("devbox"), "not on your tailnet");
+    assert_eq!(row("devbox"), "not on your tailnet");
+    assert_eq!(tailscale.runs().len(), 1, "what it just found is used again");
+
+    let project = root.path.join("projects/p.yaml");
+    let yaml = std::fs::read_to_string(&project).unwrap();
+    let added = "workspaces:\n".to_string();
+    let machine = "  - { name: gpu, kind: ssh, host: gpu, work_dir: /tmp/far }\n";
+    std::fs::write(&project, yaml.replace(&added, &format!("{machine}{added}"))).unwrap();
+    assert_eq!(row("gpu"), "online");
+    assert_eq!(tailscale.runs().len(), 2);
+}
+
+#[test]
 fn without_tailscale_it_says_so() {
     let root = Root::new("none");
     let says = root.says(&["tailscale"]);

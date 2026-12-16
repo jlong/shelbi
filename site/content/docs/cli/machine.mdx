@@ -112,7 +112,8 @@ hub      local      /opt/homebrew/bin/shelbi        0.11.0   yes
 devbox   yes        /home/you/.shelbi/bin/shelbi    0.11.0   yes
 ```
 
-`REACHABLE` is `local`, `yes`, `unreachable`, `auth-denied`, or `host-key`. A
+`REACHABLE` is `local`, `yes`, `unreachable`, `auth-denied`, or `host-key`, or
+`offline (2h ago)` when you use Tailscale and it says the machine is offline. A
 local machine shows the hub's own executable. For a machine that can't be
 reached, the last recorded path is shown with ` (last known)`. `COMPATIBLE` is
 `yes`, `no`, `not installed`, or `-` (no record).

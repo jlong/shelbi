@@ -8,6 +8,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write;
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
@@ -44,13 +45,26 @@ pub fn run(cmd: Option<TailscaleCmd>) -> Result<()> {
         })?;
     }
     let settings = shelbi_state::load_user_config()?.tailscale;
-    let refresh = tailnet::refresh_if_older_than(tailnet::POLL)?;
-    print!("{}", report(&settings, &refresh, tailnet::find_cli().is_some(), Utc::now()));
+    let hosts = tailnet::hosts_in_use();
+    let mut refresh = tailnet::refresh_if_older_than(tailnet::POLL)?;
+    if let Refresh::Recent(file) = &refresh {
+        // A machine added since then isn't in it.
+        if Tailscale::from(file) == Tailscale::Running && !hosts.iter().all(|host| file.looked_for(host)) {
+            refresh = tailnet::refresh_if_older_than(Duration::ZERO)?;
+        }
+    }
+    print!("{}", report(&settings, &refresh, &hosts, tailnet::find_cli().is_some(), Utc::now()));
     Ok(())
 }
 
 /// What was found, each setting, and the tailnet's machines.
-fn report(settings: &TailscaleConfig, refresh: &Refresh, found: bool, now: DateTime<Utc>) -> String {
+fn report(
+    settings: &TailscaleConfig,
+    refresh: &Refresh,
+    hosts: &BTreeSet<String>,
+    found: bool,
+    now: DateTime<Utc>,
+) -> String {
     let file = match refresh {
         Refresh::Recent(file) | Refresh::Ran(file) => Some(file),
         Refresh::Off | Refresh::NotFound => None,
@@ -65,7 +79,7 @@ fn report(settings: &TailscaleConfig, refresh: &Refresh, found: bool, now: DateT
     let on = if settings.enabled() { "on" } else { "off" };
     let mut out = format!("{status}\n\n{STATUS_LABEL}: {on}\n{TAG_LABEL}: {}\n", settings.tag());
     if let Some(file) = running {
-        machines(&mut out, file, &tailnet::hosts_in_use(), settings.tag(), now);
+        machines(&mut out, file, hosts, settings.tag(), now);
     }
     out
 }

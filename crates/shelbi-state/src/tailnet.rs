@@ -358,6 +358,12 @@ impl TailnetFile {
         }
     }
 
+    /// Whether a refresh has looked for `host` on the tailnet. Until one has,
+    /// its absence from `hosts` says nothing.
+    pub fn looked_for(&self, host: &str) -> bool {
+        self.routes.hosts.contains_key(host)
+    }
+
     /// That the machine `host` is, in use or only asked about, is offline.
     fn offline(&self, host: &str, now: DateTime<Utc>) -> Option<Offline> {
         if self.hosts.contains_key(host) {

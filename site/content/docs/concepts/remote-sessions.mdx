@@ -25,7 +25,8 @@ Open **Connect to Remote Session** from any of these:
 It is the same two-step dialog wherever you start:
 
 1. **SSH host.** Type an SSH alias from your `~/.ssh/config` (`devbox`) or
-   `user@hostname`, then **Find Sessions**.
+   `user@hostname`, then **Find Sessions**. If you use Tailscale, you can
+   [pick a machine from your tailnet](#with-tailscale) instead.
 2. **Choose session.** Shelbi signs in, shows the user it is **Connected as**,
    and lists that machine's projects with their folders. Pick one and
    **Connect**. **Change host** goes back to step 1.
@@ -99,6 +100,31 @@ anything to that machine, and shows **Reopen**. Reopen opens the project again
 in whichever window now fits: the full window if the versions match again,
 otherwise the terminal view.
 
+## With Tailscale
+
+If you use [Tailscale](https://tailscale.com), Shelbi adds two things. Nothing
+here appears if you don't, and nothing needs setting up.
+
+**Pick a machine instead of typing its host.** In the desktop app, the
+**SSH host** field has a **Tailnet** button that lists the Mac and Linux
+machines on your tailnet, and a New tab lists them under **On your tailnet**. In
+the TUI, press Ctrl+T in the field. Shelbi fills in your own SSH alias for the
+machine when you have one, and its name on your tailnet when you don't. Machines
+with the [Shelbi tag](/docs/configuration/global#tailscale) are listed first.
+
+**See that a machine is offline.** An offline machine says so, with when
+Tailscale last saw it: in the machine switcher, on a New tab, in the picker, and
+first thing in the error when a connection to it fails:
+
+> devbox is offline · last seen 2h ago. Couldn't connect to devbox: Operation
+> timed out
+
+You can still try to connect to one. The desktop app reconnects when the machine
+comes back.
+
+Shelbi still connects with your own `ssh`. To turn this off, see
+[Tailscale settings](/docs/configuration/global#tailscale).
+
 ## SSH and credentials
 
 Shelbi uses your existing SSH setup:
@@ -143,15 +169,15 @@ would. Stopping it is up to you, on that machine.
 ## Requirements and errors
 
 The other machine needs Shelbi installed and at least one project. The dialog
-explains each thing that can go wrong:
+can install it, and explains each thing that can go wrong:
 
 | Message | What to do |
 | --- | --- |
 | Couldn't connect to *host* | Check the name, your network, or VPN. `ssh <host>` in a terminal shows the same failure. |
 | Couldn't sign in to *host* | The password was wrong, or you clicked **Cancel**: connect again. Without a dialog (see above), load your key (`ssh-add`) or add it to the host (`ssh-copy-id <host>`). |
 | *host*'s host key isn't trusted | You answered **No** to the host-key question, or the key changed. Run `ssh <host>` once to check it. |
-| Shelbi isn't installed on *host* | Install Shelbi there. Shelbi looks on your login shell's `PATH`, then in `~/.shelbi/bin`. |
-| Shelbi on *host* is *X*, and this machine has *Y* | Update one so both share the same major and minor version (patch releases mix fine). |
+| Shelbi isn't installed on *host* | Click **Install Shelbi**. It goes in `~/.shelbi/bin` on that machine. Shelbi looks on your login shell's `PATH` there first, then in that folder. |
+| Shelbi on *host* is *X*, and this machine has *Y* | Update one so both share the same major and minor version (patch releases mix fine). When the other machine has the older one and Shelbi installed it, click **Update Shelbi**. |
 | Shelbi isn't running on *host* | Click **Start Shelbi**, or start it there yourself. |
 
 To see what a remote client will find on a machine, run
