@@ -26,6 +26,7 @@ pub mod job_remote;
 pub mod job_route;
 pub mod branch;
 pub mod cancel;
+mod ci_poll;
 pub(crate) mod codex_rpc;
 pub mod diagnosis;
 pub mod dispatch;
