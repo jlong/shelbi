@@ -150,6 +150,8 @@ pub struct KanbanApp {
     more_fetch: Option<(MoreRequest, Receiver<Result<ClosedPageRead, String>>)>,
     /// Fetches the page after a cursor: the live read outside tests.
     more_fetcher: SharedMoreFetcher,
+    /// Reads the done history from the tracker again, for the refresh key.
+    history_retrier: Arc<dyn Fn(&str) + Send + Sync>,
     /// Coalesces the transient GitHub board-refresh failure so a persistent
     /// outage (the board read parks every tick) logs a bounded number of error
     /// entries instead of one per tick. See [`crate::error_report`].
@@ -453,6 +455,9 @@ impl KanbanApp {
             header_hits: Vec::new(),
             more_fetch: None,
             more_fetcher: Arc::new(board_rules::load_more_closed),
+            history_retrier: Arc::new(|project| {
+                let _ = board_rules::retry_closed_page(project);
+            }),
             refresh_errors: crate::error_report::TransientErrorLog::new("github"),
             pending_moves: HashMap::new(),
             transition_runner: Arc::new(GitTransitionRunner),
@@ -847,6 +852,20 @@ impl KanbanApp {
     pub fn refresh(&mut self) {
         let data = Self::read_board_data(&self.project_name);
         self.apply_board_data(data);
+        self.retry_history();
+    }
+
+    /// Read the done history from the tracker again now, when the last try
+    /// failed: the refresh key is the done column's Retry. It runs off the UI
+    /// thread, and the closed refresher's next read shows how it went.
+    fn retry_history(&mut self) {
+        let closed = &mut self.input.closed;
+        if closed.stale().is_none() && closed.failure().is_none() {
+            return;
+        }
+        closed.mark_retrying();
+        let (retry, project) = (self.history_retrier.clone(), self.project_name.clone());
+        std::thread::spawn(move || retry(&project));
     }
 
     /// Read everything one board refresh needs — off the UI thread when the caller
@@ -868,7 +887,7 @@ impl KanbanApp {
     /// the on-demand closed column (`gh-cache-p2-done-column-on-demand`). Split
     /// off the core board read ([`read_board_data`](Self::read_board_data)) onto
     /// its own refresher: it is the one read that can hit the backend (a live
-    /// GraphQL fetch when the ten-minute `done-history.json` cache has aged out),
+    /// fetch when no `done-history.json` is saved on this computer yet),
     /// so keeping it off the core snapshot means the open board, sidebar and
     /// machines paint from their fast local caches without waiting on it. Served
     /// from the done-history cache otherwise, so this adds no backend request
@@ -2579,7 +2598,7 @@ fn render_column(
         .constraints([Constraint::Length(1), Constraint::Min(0)])
         .split(area);
     let header_area = chunks[0];
-    let list_area = chunks[1];
+    let mut list_area = chunks[1];
     f.render_widget(Paragraph::new(title_line), header_area);
     header_hits.push(HeaderHit {
         area: header_area,
@@ -2589,6 +2608,22 @@ fn render_column(
     // Reserve a 2-char right gutter so adjacent cells don't visually
     // collide; List doesn't clip Line spans on its own.
     let max_text = area.width.saturating_sub(2) as usize;
+    // An old history the tracker couldn't be read to replace: said above the
+    // cards, where it shows without scrolling past them.
+    if column.category == StatusCategory::Done {
+        let note = stale_history_lines(app, max_text);
+        let rows = (note.len() as u16).min(list_area.height);
+        if rows > 0 {
+            let style = Style::default()
+                .fg(palette().ansi_dark_gray)
+                .add_modifier(Modifier::ITALIC);
+            let lines: Vec<Line> = note.into_iter().map(|l| Line::from(Span::styled(l, style))).collect();
+            let [note_area, rest] =
+                Layout::vertical([Constraint::Length(rows), Constraint::Min(0)]).areas(list_area);
+            f.render_widget(Paragraph::new(lines), note_area);
+            list_area = rest;
+        }
+    }
     // A full blank row separates consecutive cards so each reads as a
     // distinct block. Rendered as its own (unstyled) list item between
     // cards — never leading the first card or trailing the last — so the
@@ -2728,6 +2763,33 @@ fn render_column(
             card_top = card_top.saturating_add(1);
         }
     }
+}
+
+/// The lines the done column shows above its cards when its history is old and
+/// couldn't be refreshed: `History from 27m ago · couldn't refresh · r retry`
+/// (the refresh key), broken between its parts to fit `width`. Empty otherwise,
+/// and while a search's results stand in for the history.
+fn stale_history_lines(app: &KanbanApp, width: usize) -> Vec<String> {
+    let Some(stale) = app.input.closed.stale().filter(|_| !app.search.showing_results()) else {
+        return Vec::new();
+    };
+    let mut parts = board_rules::stale_history_note(stale, chrono::Utc::now()).to_vec();
+    if !stale.retrying {
+        if let Some(chord) = app.keymaps().kanban.first_chord_for(KanbanAction::Refresh) {
+            parts.push(format!("{} retry", format_chord_or_unbound(Some(chord), app.display_style())));
+        }
+    }
+    let mut lines: Vec<String> = Vec::new();
+    for part in parts {
+        match lines.last_mut() {
+            Some(line) if line.chars().count() + 3 + part.chars().count() <= width => {
+                line.push_str(" · ");
+                line.push_str(&part);
+            }
+            _ => lines.push(part),
+        }
+    }
+    lines
 }
 
 /// The row the done column shows under its cards while it has no history:
@@ -3863,6 +3925,71 @@ mod tests {
         assert_eq!(text(&app), None, "a later failure keeps the last-known lanes");
     }
 
+    fn old_history(issues: Vec<IssueFile>) -> ClosedPageRead {
+        ClosedPageRead {
+            stale: Some(shelbi_state::StaleHistory {
+                fetched_at: chrono::Utc::now() - chrono::Duration::minutes(27),
+                error: "no `gh`".into(),
+                retrying: false,
+            }),
+            ..closed(issues, None)
+        }
+    }
+
+    #[test]
+    fn an_old_history_shows_its_cards_under_a_note() {
+        use ratatui::{backend::TestBackend, Terminal};
+        let mut app = KanbanApp::new("demo");
+        app.apply_board_data(warm_board(Vec::new()));
+        app.keymaps = shelbi_state::keymap::load_keymaps(None).0;
+        app.apply_closed_page(Ok(old_history(vec![done_card("shipped")])));
+        let draw = |app: &mut KanbanApp, width| {
+            let mut term = Terminal::new(TestBackend::new(width, 20)).unwrap();
+            term.draw(|f| render_full(f, app, f.area())).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..buf.area.height)
+                .map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        let wide = draw(&mut app, 300);
+        let note = wide.iter().position(|l| l.contains("History from 27m ago · couldn't refresh · ")).expect("the note");
+        assert!(wide[note].contains("couldn't refresh · r retry"), "{}", wide[note]);
+        assert!(wide[note + 1].contains("shipped"), "the card is right under it");
+        assert_eq!(app.card_hits[0].area.y as usize, note + 1, "and clicks land on it");
+        assert_eq!(
+            stale_history_lines(&app, 24),
+            ["History from 27m ago", "couldn't refresh", "r retry"],
+            "a narrow column gets it whole"
+        );
+        assert_eq!(stale_history_lines(&app, 28), ["History from 27m ago", "couldn't refresh · r retry"]);
+        assert_eq!(done_history_row(&app), None, "not the row for no history");
+
+        app.apply_closed_page(Ok(closed(vec![done_card("shipped")], None)));
+        assert!(!draw(&mut app, 300).iter().any(|l| l.contains("History from")), "the refresh landed");
+    }
+
+    #[test]
+    fn the_refresh_key_retries_a_history_that_failed() {
+        let mut app = KanbanApp::new("demo");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        app.history_retrier = Arc::new(move |project| tx.lock().unwrap().send(project.to_string()).unwrap());
+        let retried = || rx.recv_timeout(std::time::Duration::from_secs(10)).expect("a retry");
+
+        app.apply_closed_page(Err("history read failed: no token".into()));
+        app.retry_history();
+        assert_eq!(retried(), "demo");
+        app.apply_closed_page(Ok(old_history(vec![done_card("d1")])));
+        app.retry_history();
+        assert_eq!(retried(), "demo");
+        let note = stale_history_lines(&app, 300);
+        assert_eq!(note, ["History from 27m ago · refreshing…"], "it says so at once");
+
+        app.apply_closed_page(Ok(closed(vec![done_card("d1")], None)));
+        app.retry_history();
+        assert!(rx.try_recv().is_err(), "a history that's fine is left to its own refresh");
+    }
+
     #[test]
     fn has_more_done_tracks_the_closed_page_cursor() {
         // The "load more" affordance in the done column is offered exactly when
@@ -3891,6 +4018,7 @@ mod tests {
         ClosedPageRead {
             issues,
             next_cursor: next.map(str::to_string),
+            stale: None,
         }
     }
 

@@ -909,6 +909,7 @@ mod tests {
             estimate: None,
             next_alert_at: None,
             started_by: None,
+            remote: None,
         }
     }
 

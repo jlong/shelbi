@@ -260,6 +260,12 @@ impl PaneSet {
         self.is_split() || self.is_shell_tab() || self.splitting || self.split_waiting.is_some()
     }
 
+    /// Whether each pane is drawn at its own place, on its own background
+    /// (the main area under them has none): the split area was measured.
+    pub fn lays_out(&self) -> bool {
+        (self.is_split() || self.is_shell_tab()) && self.area.is_some()
+    }
+
     /// Whether the tab's layout has a divider being dragged.
     pub fn dragging(&self) -> bool {
         self.drag.is_some()

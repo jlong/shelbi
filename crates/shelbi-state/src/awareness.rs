@@ -199,6 +199,31 @@ pub struct Job {
     /// they go to the orchestrator's feed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_by: Option<JobStarter>,
+    /// Set when the job runs on another machine: a `command` or `pid` job a
+    /// worker there started. Its runner streams its output and its result to
+    /// this store ([`JobResult`]), so no pid of this machine is its own. A
+    /// `ci` / `pr` watch never has one: the hub samples GitHub itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<JobRemote>,
+}
+
+/// Where a job on another machine runs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRemote {
+    /// The machine's SSH host.
+    pub host: String,
+    /// Minted by the runner's side for this one job. It tells the job apart
+    /// from any other of the same id on that machine (its own hub's, another
+    /// hub's), and is what the runner's reports are matched on.
+    pub key: String,
+}
+
+impl JobRemote {
+    /// The job's name on the machine it runs on (`j4-1f0c9a3e`): its
+    /// directory's, and its session's last segment.
+    pub fn local_id(&self, id: &str) -> String {
+        format!("{id}-{}", self.key)
+    }
 }
 
 /// Who started a job: the workspace whose agent session ran `shelbi job run`
@@ -412,6 +437,11 @@ pub struct NewJob {
 
 /// Register a job and return it with its minted id.
 pub fn add_job(project: &str, job: NewJob) -> Result<Job> {
+    add_job_at(project, job, None)
+}
+
+/// [`add_job`] for a job running on another machine ([`Job::remote`]).
+pub fn add_job_at(project: &str, job: NewJob, remote: Option<JobRemote>) -> Result<Job> {
     validate_job_estimate(job.estimate)?;
     update_awareness(project, |store| {
         let mut new = Job {
@@ -424,6 +454,7 @@ pub fn add_job(project: &str, job: NewJob) -> Result<Job> {
             estimate: None,
             next_alert_at: None,
             started_by: job.started_by,
+            remote,
         };
         if let Some(estimate) = job.estimate {
             new.set_estimate(estimate);
@@ -1350,6 +1381,7 @@ mod tests {
             estimate: None,
             next_alert_at: None,
             started_by: None,
+            remote: None,
         };
         JobRecord { exit_code: Some(0), ..JobRecord::finished(&job, JobStatus::Ok, finished_at) }
     }

@@ -195,7 +195,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         self.sync_terminal_page(cx);
         // A config that won't read leaves the page read-only (as General).
         let unreadable = !self.loaded && matches!(self.state, SaveStatus::Failed(_));

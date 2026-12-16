@@ -116,6 +116,7 @@ pub fn scrim(id: impl Into<SharedString>, theme: &Theme) -> Stateful<Div> {
         .p(px(SCRIM_PAD))
         .bg(theme.opaque().scrim)
         .occlude()
+        .child(crate::theme::surface::dialog_shown())
 }
 
 /// A confirm dialog: `title` (a question: "Delete reviewer?"), `body` (what

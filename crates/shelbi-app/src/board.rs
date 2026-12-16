@@ -25,7 +25,7 @@ use shelbi_core::{
     default_project_statuses, default_workflow, Issue, IssuePr, ProjectStatuses, StatusCategory, Workflow,
     DEFAULT_WORKFLOW_NAME,
 };
-use shelbi_state::{IssueFile, KanbanColumnOverride, OwnershipGate};
+use shelbi_state::{IssueFile, KanbanColumnOverride, OwnershipGate, StaleHistory};
 
 use crate::view::ColumnDef;
 
@@ -873,23 +873,41 @@ pub struct ClosedPage {
     pub issues: Vec<IssueFile>,
     /// Cursor for the next page; `None` when this is the whole history.
     pub next_cursor: Option<String>,
+    /// Set when this is a saved page the tracker couldn't be read to replace.
+    /// An older hub never sends it: it answers such a read with an error.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stale: Option<StaleHistory>,
 }
 
-/// Read the first page of terminal history, on its own refresher. Served from
-/// the ten-minute done-history cache, so at most one live fetch per TTL.
+/// Read the first page of terminal history, on its own refresher. The page
+/// saved on this computer is answered at once, whatever its age; one over ten
+/// minutes old is refreshed in the background, and the read after that lands
+/// has it ([`shelbi_state::IssueStore::board_history`]). Only with nothing
+/// saved does this wait for the tracker.
 ///
 /// Read whatever state the open board is in: a board whose index stays cold
 /// (a tracker project the daemon isn't refreshing, an index from an older
 /// schema) would otherwise never fill its done column. A store with no
 /// history answers an empty page, which lands like any other.
 ///
-/// `Err` says why there's no page (the store can't be built, or the read
-/// failed): [`BoardInput::apply_closed`] shows it until a page lands, and
-/// keeps the last-known lanes after one has.
+/// `Err` says why there's no page (the store can't be built, or nothing is
+/// saved and the read failed): [`BoardInput::apply_closed`] shows it until a
+/// page lands, and keeps the last-known lanes after one has. A refresh that
+/// failed is on the page ([`ClosedPage::stale`]).
 pub fn read_closed_page(project: &str) -> Result<ClosedPage, String> {
+    read_history(project, false)
+}
+
+/// [`read_closed_page`] for the user's Retry: read the tracker again now,
+/// rather than after the wait that follows a failure.
+pub fn retry_closed_page(project: &str) -> Result<ClosedPage, String> {
+    read_history(project, true)
+}
+
+fn read_history(project: &str, retry: bool) -> Result<ClosedPage, String> {
     let store = shelbi_state::issue_store_for(project).map_err(|e| format!("history read failed: {e}"))?;
     store
-        .closed_page(None)
+        .board_history(retry)
         .map(|page| closed_page(project, page))
         .map_err(|e| format!("history read failed: {e}"))
 }
@@ -912,7 +930,16 @@ fn closed_page(project: &str, page: shelbi_state::ClosedPage) -> ClosedPage {
     ClosedPage {
         issues,
         next_cursor: page.next_cursor,
+        stale: page.stale,
     }
+}
+
+/// What a board says of a history it couldn't refresh, above the cards it still
+/// shows: `History from 27m ago`, then `couldn't refresh` (with a way to retry
+/// beside it) or, while a retry runs, `refreshing…`.
+pub fn stale_history_note(stale: &StaleHistory, now: chrono::DateTime<chrono::Utc>) -> [String; 2] {
+    let state = if stale.retrying { "refreshing…" } else { "couldn't refresh" };
+    [format!("History from {} ago", stale.age(now)), state.to_string()]
 }
 
 // ---------------------------------------------------------------------------
@@ -973,6 +1000,8 @@ pub struct ClosedHistory {
     fetching: bool,
     /// Why page 1 hasn't landed: the last read failed before any page did.
     failure: Option<String>,
+    /// Page 1 is an old one the tracker couldn't be read to replace.
+    stale: Option<StaleHistory>,
 }
 
 impl ClosedHistory {
@@ -987,6 +1016,20 @@ impl ClosedHistory {
     /// and shows nothing.
     pub fn failure(&self) -> Option<&str> {
         self.failure.as_deref()
+    }
+
+    /// Why page 1 is old, when the tracker couldn't be read to replace it: the
+    /// board says so above the cards ([`stale_history_note`]).
+    pub fn stale(&self) -> Option<&StaleHistory> {
+        self.stale.as_ref()
+    }
+
+    /// Show a retry the user just asked for as running, until a read says how
+    /// it went.
+    pub fn mark_retrying(&mut self) {
+        if let Some(stale) = &mut self.stale {
+            stale.retrying = true;
+        }
     }
 
     /// Whether the done column is still waiting on its first page: nothing
@@ -1035,6 +1078,7 @@ impl ClosedHistory {
     /// pages beyond it.
     pub fn apply_first(&mut self, page: ClosedPage) {
         self.failure = None;
+        self.stale = page.stale;
         if !same_cards(&self.first, &page.issues) {
             self.more.clear();
             self.fetching = false;
@@ -1264,6 +1308,11 @@ impl BoardInput {
             Ok(page) => {
                 if self.closed.failure().is_some() {
                     tracing::info!(project = ?self.display_name, "done history loaded");
+                }
+                if let Some(stale) = &page.stale {
+                    if self.closed.stale().is_none_or(|was| was.error != stale.error) {
+                        tracing::warn!(project = ?self.display_name, "couldn't refresh done history: {}", stale.error);
+                    }
                 }
                 self.closed.apply_first(page);
             }
@@ -1609,6 +1658,7 @@ mod tests {
         input.apply_closed(Ok(ClosedPage {
             issues: vec![issue("d", "done")],
             next_cursor: Some("c1".into()),
+            stale: None,
         }));
         assert!(input.closed.landed());
         assert_eq!(input.tasks().len(), 2);
@@ -1623,6 +1673,7 @@ mod tests {
                 Ok(ClosedPage {
                     issues: vec![issue("d", "done"), issue("e", "done")],
                     next_cursor: None,
+                    stale: None,
                 }),
             )
             .unwrap();
@@ -1636,6 +1687,7 @@ mod tests {
         ClosedPage {
             issues: ids.iter().map(|id| issue(id, "done")).collect(),
             next_cursor: next.map(str::to_string),
+            stale: None,
         }
     }
 
@@ -1697,6 +1749,39 @@ mod tests {
         assert_eq!(input.closed.failure(), None);
         assert_eq!(history_ids(&input), ["a", "b"]);
         assert_eq!(input.closed.next_cursor(), Some("p2"));
+    }
+
+    #[test]
+    fn a_history_that_couldnt_be_refreshed_keeps_its_cards_and_says_how_old_it_is() {
+        let now = chrono::Utc::now();
+        let stale = StaleHistory {
+            fetched_at: now - chrono::Duration::minutes(27),
+            error: "no `gh`".into(),
+            retrying: false,
+        };
+        let old = || ClosedPage { stale: Some(stale.clone()), ..page(&["a", "b"], Some("p2")) };
+        let mut input = BoardInput::default();
+        input.apply_closed(Ok(old()));
+        assert_eq!(history_ids(&input), ["a", "b"]);
+        assert_eq!(input.closed.failure(), None);
+        let note = |input: &BoardInput| stale_history_note(input.closed.stale().unwrap(), now).join(" · ");
+        assert_eq!(note(&input), "History from 27m ago · couldn't refresh");
+        input.closed.mark_retrying();
+        assert_eq!(note(&input), "History from 27m ago · refreshing…");
+
+        // "Load more" fails on the same tracker: every card stays.
+        load_more(&mut input, page(&["c"], Some("p3")));
+        input.apply_closed(Ok(old()));
+        let request = input.closed.begin_more().expect("a next page");
+        assert!(input.finish_more(&request, Err("load more failed: no `gh`".into())).is_err());
+        assert_eq!(history_ids(&input), ["a", "b", "c"]);
+        assert!(input.closed.stale().is_some());
+
+        // The refresh landed.
+        input.apply_closed(Ok(page(&["a", "b"], Some("p2"))));
+        assert_eq!(input.closed.stale(), None);
+        input.closed.mark_retrying();
+        assert_eq!(input.closed.stale(), None, "nothing to retry");
     }
 
     #[test]

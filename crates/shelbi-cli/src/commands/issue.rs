@@ -581,6 +581,21 @@ fn is_terminal_status(status: &Column) -> bool {
     )
 }
 
+/// The issues in the terminal column `col`, from the store's done-history page.
+/// When the tracker couldn't be read and the page is an old one, that's said on
+/// stderr, so stdout stays the listing alone.
+fn closed_issues_for_cli(project: &str, col: &Column) -> Result<Vec<shelbi_state::IssueFile>> {
+    let page = cached_issue_store(project)?.closed_page(None).map_err(|e| anyhow!(e))?;
+    if let Some(stale) = &page.stale {
+        eprintln!(
+            "note: couldn't read the tracker ({}); showing the history saved {} ago",
+            stale.error,
+            stale.age(chrono::Utc::now())
+        );
+    }
+    Ok(shelbi_state::done_history::page_in_status(&page, col))
+}
+
 /// Load one issue through the configured backend, erroring when it doesn't
 /// exist — the `Result<IssueFile>` shape the old `load_task` free function had,
 /// so callers that expect the issue to be present read the same.
@@ -836,11 +851,11 @@ fn list(
     // in the open index — so it reads its column through the store's on-demand
     // done-history page (§4): the first 50 closed issues, served from the
     // long-TTL `done-history.json` cache with no request when the page is under
-    // ten minutes old, never a full `state=closed` sweep.
+    // ten minutes old, never a full `state=closed` sweep. Past that the tracker
+    // is read first, and the saved page printed (with a note on stderr) when it
+    // can't be.
     let all = match &filter {
-        Some(col) if is_terminal_status(col) => cached_issue_store(project)?
-            .list_in_status(col)
-            .map_err(|e| anyhow!(e))?,
+        Some(col) if is_terminal_status(col) => closed_issues_for_cli(project, col)?,
         Some(col) => super::read_open_board_for_cli(project)?
             .into_iter()
             .filter(|tf| &tf.task.column == col)

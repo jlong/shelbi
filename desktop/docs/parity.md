@@ -135,6 +135,12 @@ paths on every `cargo test`.
   in `keys.yaml`, shown beside each palette row; the desktop's are fixed app
   chords (⌘\\, ⌥⌘ arrows ...) with a Linux column of their own, shown on the
   menu items (its palette draws no key column).
+- **The focused region** (`focus-background`): the desktop puts the region
+  that has the keyboard (the nav, the main area, or one pane of a split) on
+  the `canvas` color and every other on `sidebar`, terminals' default
+  background included (`theme.md`, "The focused region"). The TUI keeps its
+  own cues, the focused pane's border and the sidebar's selection: its
+  backgrounds are the user's terminal's, which it doesn't repaint.
 - **The document editor's keys** (`docs-contextstore-shortcuts`): the desktop
   edits a document in place (`views/doc_editor`, over
   `shelbi_app::markdown_edit`) and takes ContextStore's typed triggers and
@@ -805,6 +811,7 @@ The TUI does not use `WorkspaceHeader` at all; its workspace panel header is the
 | `error` | equivalent: refresh error written to `status_line` (`kanban.rs` `fail_refresh`), shown in footer (`render_footer`) | footer status when no newer status (`views/issues.rs` `render_footer`) | not exercised: refusals showed on their cards |
 | `done_loading` | equivalent `input.closed.filling()`: "loading history…" row in done column, in place of "(empty)" (`kanban.rs` `done_history_row`) | "Loading history…" row in done column (`views/issues.rs` `render_column`) | not exercised: no history to page |
 | `done_error` | equivalent `input.closed.failure()`: "couldn't load history · retrying" row in done column, the reason in `tui.log` (`kanban.rs` `done_history_row`) | "Couldn't load history" row with a Retry link in done column, the reason in the log (`views/issues.rs` `render_column`, `retry_history`) | not exercised: history read never failed |
+| `done_stale` | equivalent `input.closed.stale()`: "History from 27m ago · couldn't refresh · r retry" above the done column's cards, broken between its parts to fit, the refresh key retrying (`kanban.rs` `stale_history_lines`, `retry_history`) | the same note above the done column's cards, with a Retry link; the reason in the log (`views/issues.rs` `render_column`, `history_row`) | not exercised: added after the walk |
 | `has_more_done` | equivalent `has_more_done()`: "↓ load more (m)" row in done column, paging GitHub search results while they show (`kanban.rs` `render_column`, `load_more_done`) | "Load more (m)" clickable row in done column, paging GitHub search results while they show (`views/issues.rs` `render_column`, `load_more`) | not exercised: no GitHub |
 | `search` | equivalent `app.search.status()`: `/query` in the title row, a muted `…` while a GitHub search is on its way, then the match count or "showing local results" (`kanban.rs` `search_spans`) | a spinner glyph in the toolbar's search field while a GitHub search is on its way, and the match count or "showing local results" beside it (`views/issues.rs` `render_search`, `render_header`) | not exercised: no GitHub |
 | `show_workflow_badges` | equivalent computed locally via `show_card_workflow_label`, gates card badge (`kanban.rs` `render_columns` / `card_meta_line`) | not shown: the desktop card always carries its workflow badge, as the Figma card draws it (`views/issues.rs` `card_meta`) | not shown |

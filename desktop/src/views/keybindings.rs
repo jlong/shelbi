@@ -702,7 +702,7 @@ impl KeybindingsPage {
     /// The search row pinned under the main area's top, on the canvas with
     /// a rule under it, lined up with the page's column.
     fn render_pinned(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let opaque = theme.opaque();
+        let opaque = theme.solid();
         div()
             .debug_selector(|| "keybindings-toolbar-pinned".into())
             .absolute()
@@ -867,7 +867,7 @@ impl EventEmitter<KeybindingsEvent> for KeybindingsPage {}
 
 impl Render for KeybindingsPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let groups = self.state.groups();
         // The app's fixed chords, under "All contexts" only.
         let app = if self.state.context.is_none() {

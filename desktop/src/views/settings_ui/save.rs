@@ -153,7 +153,7 @@ impl SaveIndicator {
 
 impl Render for SaveIndicator {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         save_indicator("settings-save-indicator", self.shown, &theme)
     }
 }

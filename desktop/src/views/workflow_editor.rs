@@ -1626,7 +1626,7 @@ fn dropdown_in<V: 'static>(
             cx.stop_propagation();
             toggle(this, cx)
         }));
-    let theme = *cx.global::<Theme>();
+    let theme = Theme::of(cx);
     let panel = open.then(|| {
         let items = items(cx);
         let menu = panel(id, width, &theme).children(items);
@@ -1651,7 +1651,7 @@ pub(super) fn text_field(
     window: &Window,
     cx: &App,
 ) -> Div {
-    field(input, selector, placeholder, invalid, None, cx.global::<Theme>(), window, cx)
+    field(input, selector, placeholder, invalid, None, &Theme::of(cx), window, cx)
 }
 
 /// [`text_field`] in a dialog: drawn from the opaque theme, as the dialog
@@ -1677,7 +1677,7 @@ pub(super) fn dialog_text_field_with(
     window: &Window,
     cx: &App,
 ) -> Div {
-    field(input, selector, placeholder, invalid, button, &cx.global::<Theme>().opaque(), window, cx)
+    field(input, selector, placeholder, invalid, button, &Theme::of(cx).opaque(), window, cx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1815,14 +1815,14 @@ impl WorkflowEditor {
         window: &Window,
         cx: &App,
     ) -> Div {
-        let theme = cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let focused = input.read(cx).focus_handle(cx).is_focused(window);
-        let content = placeholder_input(input, placeholder.unwrap_or_default(), mono, theme, cx);
+        let content = placeholder_input(input, placeholder.unwrap_or_default(), mono, &theme, cx);
         let selector: SharedString = selector.into();
         let field = if invalid {
-            controls::invalid_field(content, focused, theme)
+            controls::invalid_field(content, focused, &theme)
         } else {
-            controls::field(content, focused, theme)
+            controls::field(content, focused, &theme)
         };
         field.debug_selector(move || selector.to_string()).w_full().min_w_0()
     }
@@ -1830,7 +1830,7 @@ impl WorkflowEditor {
 
 impl Render for WorkflowEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         self.sync_selects(window, cx);
         let body = match self.state.as_ref() {
             None => self.render_loading(&theme).into_any_element(),
@@ -1996,7 +1996,7 @@ impl WorkflowEditor {
     /// workflow under a rule (disabled, with the reason, for the default
     /// and the only workflow; confirmed in a dialog otherwise).
     fn more_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let Some(state) = self.state.as_ref() else {
             return Vec::new();
         };
@@ -2188,7 +2188,7 @@ impl WorkflowEditor {
             "workflow-add-status-menu",
             header_button("workflow-add-status", Some(icons::PLUS), "Add status", theme),
             |cx| {
-                let theme = *cx.global::<Theme>();
+                let theme = Theme::of(cx);
                 if addable.is_empty() {
                     // Nothing left to add: say so.
                     return vec![div()
@@ -2376,7 +2376,7 @@ impl WorkflowEditor {
                 style::icon_button(format!("workflow-add-action-{index}"), icons::PLUS_BUTTON, IconButtonSize::Small, false, theme)
                     .tooltip(style::tooltip("Add an action")),
                 move |cx| {
-                    let theme = *cx.global::<Theme>();
+                    let theme = Theme::of(cx);
                     let mut items: Vec<AnyElement> = missing
                         .iter()
                         .map(|&action| {
@@ -2433,7 +2433,7 @@ impl WorkflowEditor {
             "workflow-script-menu",
             action_pill(format!("workflow-script-{index}"), RUN_SCRIPT, open, theme),
             move |cx| {
-                let theme = *cx.global::<Theme>();
+                let theme = Theme::of(cx);
                 vec![
                     menu_item(format!("workflow-script-{index}-edit"), if open { "Done" } else { "Edit" }, false, &theme)
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.toggle_script(index, window, cx)))
@@ -2469,7 +2469,7 @@ impl WorkflowEditor {
             "workflow-action-menu",
             action_pill(format!("workflow-action-{index}-{slot}"), action_label(action), open, theme),
             move |cx| {
-                let theme = *cx.global::<Theme>();
+                let theme = Theme::of(cx);
                 let mut items: Vec<AnyElement> = others
                     .iter()
                     .map(|&a| {

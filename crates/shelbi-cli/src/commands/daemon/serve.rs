@@ -27,6 +27,12 @@
 //!   event when the worker never confirms delivery.
 //! - `message-ack` (Phase 9) — emitted by the worker after it processes a
 //!   message; appends an `ack=worker` event and clears the pending entry.
+//! - `job`: `shelbi job` run by a worker on another machine, and its job's
+//!   runner there reporting output and result; answered with a line of JSON
+//!   (`commands::job::hub`).
+//! - `docs`: `shelbi docs` run by a worker on another machine. The only verb
+//!   with a body after its line (`bytes` long); answered with a line of JSON
+//!   (`commands::docs::hub`).
 //! - `subscribe` (Phase 3, remove-tmux) — hands the connection to a streaming
 //!   loop that pushes change notifications (board and workspace changes) to the
 //!   client until it disconnects, so a UI need not poll. One-way: no ack, and
@@ -106,6 +112,8 @@ use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
+
+use super::super::docs::hub as docs_hub;
 
 /// Environment variable that overrides the default unacked-message ack
 /// timeout. Value is parsed as whole seconds; any non-positive or
@@ -1083,6 +1091,22 @@ fn handle_client(stream: UnixStream, daemon: &Daemon) {
             stream_changes(&stream, &daemon.stop, project_filter.as_deref());
             return;
         }
+        // `docs` is followed by its request, which can be a whole document.
+        if let Some(head) = docs_hub::Head::parse(line) {
+            if head.bytes > docs_hub::MAX_CALL_BYTES {
+                eprintln!("shelbi daemon: docs request of {} bytes; closing connection", head.bytes);
+                return;
+            }
+            let mut body = Vec::new();
+            match (&mut reader).take(head.bytes as u64).read_to_end(&mut body) {
+                Ok(n) if n == head.bytes => {}
+                // Cut off: half a request is none.
+                _ => return,
+            }
+            let _ = (&stream).write_all(docs_hub::answer_hub(&head, &body).as_bytes());
+            let _ = (&stream).write_all(b"\n");
+            continue;
+        }
         match dispatch(line, daemon) {
             // A verb with a custom reply (e.g. `refresh-board` → the new
             // `fetched_at`) writes that reply, newline-terminated, in place of
@@ -1218,6 +1242,13 @@ struct Message {
     /// A `diff-comment` reply's text. Newlines are escaped by the JSON.
     #[serde(default)]
     body: Option<String>,
+    /// `job`'s request ([`shelbi_orchestrator::job_remote::JobRequest`]),
+    /// parsed by its handler so the asker hears what is wrong with it.
+    #[serde(default)]
+    job: Option<serde_json::Value>,
+    /// The session a `job` request comes from.
+    #[serde(default)]
+    from: Option<serde_json::Value>,
     /// `runner-state`'s state: `working`, `idle`, `background`, `blocked`
     /// or `paused`.
     #[serde(default)]
@@ -1252,6 +1283,11 @@ fn dispatch(raw: &str, daemon: &Daemon) -> Result<Option<String>> {
             msg.thread.as_deref(),
             msg.author.as_deref(),
             msg.body.as_deref(),
+        ))),
+        "job" => Ok(Some(super::super::job::hub::answer_hub(
+            msg.project.as_deref(),
+            msg.from.as_ref(),
+            msg.job.as_ref(),
         ))),
         // Debug-escaped so a control-byte-laden verb can't smuggle ANSI
         // sequences into the daemon log.

@@ -146,7 +146,7 @@ impl Skeleton {
 
 impl Render for Skeleton {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         if self.shown {
             skeleton(&theme).debug_selector(|| "settings-skeleton".into())
         } else {

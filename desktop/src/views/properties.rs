@@ -238,7 +238,7 @@ pub(super) fn input_field(
     window: &Window,
     cx: &App,
 ) -> (gpui::Div, bool) {
-    let theme = *cx.global::<Theme>();
+    let theme = Theme::of(cx);
     let focused = input.read(cx).focus_handle(cx).is_focused(window);
     let empty = input.read(cx).value().is_empty();
     let field = Input::new(input).appearance(false).h_full().px_0().text_color(theme.form_text);
@@ -617,7 +617,7 @@ impl PropertiesPage {
 
 impl Render for PropertiesPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         if std::mem::take(&mut self.reload) {
             self.load(window, cx);
         }

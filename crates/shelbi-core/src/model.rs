@@ -370,16 +370,27 @@ pub fn default_dialog_signatures(command: &str) -> Vec<DialogSignature> {
             // trusting shelbi's own worktree, allowing reads *outside* it is a
             // real scope expansion that must stay a human/orchestrator call.
             DialogSignature::new("reads-outside", "reads outside the working director"),
+            // One-time notices and settings choices Claude Code puts up on
+            // its own (observed 2026-12-15: "Autocompact now defaults to 400k
+            // tokens", Apply / Keep, Esc closes). Not permission prompts, so
+            // the orchestrator may close them with Esc. Any other select
+            // dialog that asks no permission question is reported as
+            // `notice` too (`detect_blocking_dialog`); this names the one
+            // seen even if its wording grows a question.
+            DialogSignature::new("notice", "Autocompact now defaults"),
+            // Claude Code's select-dialog footer. A tool-permission prompt
+            // asks `Do you want to …?` above it; one that doesn't is a
+            // notice (`detect_blocking_dialog` renames it).
             DialogSignature::new("permission", "Enter to confirm"),
             // Interactive question/selection widget (`AskUserQuestion`). Two
             // anchors so single- and multi-select variants both match: the
             // single-select footer's `Enter to select`, and the `n to add
             // notes` affordance present across variants. Listed after the
-            // permission confirm so a multi-select widget that shows `Enter to
-            // confirm` still resolves to a dialog (as `permission`) — either
-            // way the slot surfaces as blocked. Detection order in
-            // `detect_blocking_dialog` is first-match, so the earlier trust /
-            // permission kinds win when their wording is also present.
+            // permission confirm: a multi-select widget that shows `Enter to
+            // confirm` (and asks no permission question) falls through the
+            // footer to this kind in `detect_blocking_dialog`. Detection order
+            // is otherwise first-match, so the earlier trust / permission
+            // kinds win when their wording is also present.
             DialogSignature::new("question", "Enter to select"),
             DialogSignature::new("question", "to add notes"),
         ],
@@ -5885,9 +5896,9 @@ updated_at: 2026-06-19T00:00:00Z
         // as `dialog:reads-outside`, not a generic `dialog:permission`.
         assert!(sigs.iter().any(|s| s.kind == "reads-outside"));
 
-        // The permission confirm is listed before the question anchors so a
-        // multi-select widget showing `Enter to confirm` still resolves (as
-        // `permission`) via `detect_blocking_dialog`'s first-match order.
+        // The permission confirm is listed before the question anchors; a
+        // multi-select widget showing `Enter to confirm` falls through the
+        // bare footer to `question` in `detect_blocking_dialog`.
         let permission_at = sigs.iter().position(|s| s.kind == "permission").unwrap();
         let question_at = sigs.iter().position(|s| s.kind == "question").unwrap();
         assert!(permission_at < question_at);
@@ -5897,6 +5908,9 @@ updated_at: 2026-06-19T00:00:00Z
         // `Enter to confirm` footer.
         let reads_outside_at = sigs.iter().position(|s| s.kind == "reads-outside").unwrap();
         assert!(reads_outside_at < permission_at);
+        // So is the named one-time notice (the autocompact choice).
+        let notice_at = sigs.iter().position(|s| s.kind == "notice").unwrap();
+        assert!(notice_at < permission_at);
 
         // A basename is used, so an absolute path to the same binary still
         // resolves the built-ins.

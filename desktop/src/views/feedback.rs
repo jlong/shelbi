@@ -536,7 +536,7 @@ fn panel(id: &'static str, label: &'static str, theme: &Theme) -> Stateful<Div> 
 impl Render for FeedbackDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A dialog: opaque over a translucent window, its fields too.
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         self.follow_focus(window, cx);
         let panel = if self.form.sent() {
             self.render_thanks(&theme, window, cx)

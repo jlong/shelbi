@@ -24,6 +24,7 @@ section here: what landed, its decisions, and what was verified.
 | `tn-ssh-connect` | Sign in with Tailscale SSH, and change how without cutting off a worker | Landed. Nothing turns it on yet |
 | `tn-ssh-enable` | Turn a machine's Tailscale SSH server on or off, with an undo the machine runs itself, and the policy rule | Landed |
 | `tn-ssh-ui` | The switch, each machine's choice, and the dialog that asks first, in both clients and the CLI | Landed. Nothing was turned on at a real machine yet (`tn-qa-c`) |
+| `tn-merge-main` | Current `main` (`de95918c`) in the umbrella, and what that changed here | Landed |
 
 ## tn-relay-reason
 
@@ -1396,3 +1397,39 @@ Plan section 10, in Settings ▸ General in both clients and as `shelbi tailscal
 
 - Everything that needs a real machine: the list under `tn-ssh-enable`, and the dialog in
   both clients against one.
+
+## tn-merge-main: current `main`, before the last QA pass
+
+Merged `main` at `de95918c` (#2807) into the umbrella.
+
+### Conflicts
+
+- **`machine.rs`, `machine_readiness.rs`:** `main` publishes an ARM Linux build (#2792),
+  so `Platform::artifact` can't fail and `PlatformError::UnsupportedCombo` is gone. The
+  umbrella's installer, its messages and `install_kind` stay, over that simpler call. An
+  ARM Linux machine is now offered Install.
+- **`workflow_editor.rs`:** the umbrella's field with a button inside it, reading
+  `Theme::of(cx)`.
+
+### What merged cleanly and was wrong
+
+- **Settings with no project** draws the main area in a branch of its own, which `main`'s
+  regions (`theme.md`, "The focused region") didn't know. Its sidebar now counts as the
+  nav, and its page is drawn on its region's theme.
+- **Settings over a shell's tab showed the shell.** The panes of the tab under it were
+  laid out in its place. The umbrella had this before the merge. `pane_tab` now answers
+  `None` while Settings is there, and ⌘W leaves Settings first, so it can't end a shell
+  that isn't on screen.
+- The Tailscale SSH dialog read the app's theme directly. It reads `Theme::of(cx)`.
+
+The other new views already followed the rule: they are handed their region's theme, or
+paint from `theme.opaque()` as dialogs and menus do. Both of Settings' own dialogs sit on
+`settings_ui::scrim`, which carries `surface::dialog_shown()`.
+
+### Checked against `main`'s remote jobs and docs
+
+- A job runner's liveness goes through `with_channel`, so an offline machine answers
+  `Unreachable`, never "gone", and its jobs stay running.
+- Job sessions aren't workers: `live_workers` and `__finish-update` leave them out, so a
+  job alone doesn't hold up a change of connection. Its runner lives through one, and is
+  told the hub's address again when it goes quiet.

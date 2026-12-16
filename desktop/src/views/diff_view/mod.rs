@@ -662,7 +662,7 @@ impl DiffView {
                     "diff-files",
                     count,
                     cx.processor(|this, range: Range<usize>, _window, cx| {
-                        let theme = *cx.global::<Theme>();
+                        let theme = Theme::of(cx);
                         range.map(|file| this.render_file_row(file, &theme, cx)).collect::<Vec<_>>()
                     }),
                 )
@@ -750,7 +750,7 @@ impl Render for DiffView {
         if std::mem::take(&mut self.wants_focus) {
             window.focus(&self.focus_handle, cx);
         }
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let panel_rows = overlays::pr_info_rows_fit(window);
         self.session.state_mut().set_pr_info_height(panel_rows);
         let placeholder = self.render_placeholder(&theme, cx);

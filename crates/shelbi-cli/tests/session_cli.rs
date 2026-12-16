@@ -18,6 +18,7 @@ fn shelbi(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_shelbi"))
         .args(args)
         .env("SHELBI_HOME", home)
+        .env_remove("SHELBI_ROOT")
         .env_remove("SHELBI_PROJECT")
         .env_remove("TASK_ID")
         .output()
@@ -159,4 +160,105 @@ fn selector_with_no_match_errors() {
     assert!(!out.status.success());
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("no session") || err.contains("no sessions"), "stderr was: {err}");
+}
+
+/// `shelbi session key` presses each named key as the raw bytes a terminal
+/// sends for it. The child puts its PTY in raw mode (so `\r` and `C-c` reach it
+/// unchanged) and writes every byte it reads, as hex, to a file. Runs under its
+/// own `SHELBI_ROOT` with the hub's sockets unset, so it can never reach the
+/// live hub or its sessions.
+#[test]
+fn session_key_delivers_each_named_key_as_its_bytes() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_shelbi"))
+            .args(args)
+            .env("SHELBI_ROOT", root.path())
+            .env_remove("SHELBI_HOME")
+            .env_remove("SHELBI_HUB_SOCK")
+            .env_remove("SHELBI_CONTROL_SOCK")
+            .env_remove("SHELBI_HUB_ADDR")
+            .env_remove("SHELBI_PROJECT")
+            .env_remove("TASK_ID")
+            .current_dir(cwd.path())
+            .output()
+            .expect("run shelbi")
+    };
+
+    let keys: [(&str, &[u8]); 11] = [
+        ("Escape", b"\x1b"),
+        ("Enter", b"\r"),
+        ("Up", b"\x1b[A"),
+        ("Down", b"\x1b[B"),
+        ("Left", b"\x1b[D"),
+        ("Right", b"\x1b[C"),
+        ("Tab", b"\t"),
+        ("BTab", b"\x1b[Z"),
+        ("Space", b" "),
+        ("BSpace", b"\x7f"),
+        ("C-c", b"\x03"),
+    ];
+    let expected: Vec<u8> = keys.iter().flat_map(|(_, b)| b.iter().copied()).collect();
+    let out_file = cwd.path().join("keys.hex");
+    let script = format!(
+        "stty raw -echo; printf 'READYMARK\\n'; dd bs=1 count={} 2>/dev/null | od -An -tx1 -v > {}; printf 'DONEMARK\\n'; exec cat",
+        expected.len(),
+        out_file.display(),
+    );
+    let new = run(&[
+        "session",
+        "new",
+        "--name",
+        "demo/ws/keys",
+        "--cwd",
+        cwd.path().to_str().unwrap(),
+        "--",
+        "/bin/sh",
+        "-c",
+        &script,
+    ]);
+    assert!(new.status.success(), "session new failed: {}", String::from_utf8_lossy(&new.stderr));
+    let id = stdout(&new)
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(2))
+        .expect("new should print the session id")
+        .to_string();
+    // `SHELBI_HOME` names the same root for the guard's `kill`.
+    let _guard = KillGuard { home: root.path().to_path_buf(), id: id.clone() };
+
+    // The child is in raw mode once its marker is on screen.
+    wait_for(Duration::from_secs(10), || {
+        stdout(&run(&["session", "snapshot", &id])).contains("READYMARK").then_some(())
+    })
+    .expect("the child should start");
+
+    // One invocation per key, by workspace selector.
+    for (name, _) in &keys {
+        let pressed = run(&["session", "key", "keys", name]);
+        assert!(
+            pressed.status.success(),
+            "session key {name} failed: {}",
+            String::from_utf8_lossy(&pressed.stderr)
+        );
+    }
+
+    let hex = wait_for(Duration::from_secs(10), || {
+        stdout(&run(&["session", "snapshot", &id]))
+            .contains("DONEMARK")
+            .then(|| std::fs::read_to_string(&out_file).ok())
+            .flatten()
+    })
+    .expect("the child should read every key's bytes");
+    let got: Vec<u8> = hex
+        .split_whitespace()
+        .map(|b| u8::from_str_radix(b, 16).expect("hex byte"))
+        .collect();
+    assert_eq!(got, expected, "bytes the child received");
+
+    // An unknown key name is refused before anything is sent.
+    let bad = run(&["session", "key", "keys", "F13"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("unknown key"), "{bad:?}");
 }

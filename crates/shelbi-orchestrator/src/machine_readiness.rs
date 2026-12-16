@@ -354,8 +354,7 @@ impl RemoteReport {
     /// What needs attention before it's ready, in order; empty when ready.
     pub fn issues(&self) -> Vec<Issue> {
         let mut issues = Vec::new();
-        let artifact = self.platform.clone().and_then(m::Platform::artifact);
-        if let Err(e) = &artifact {
+        if let Err(e) = &self.platform {
             // Only when the CLI isn't already there: a compatible build on an
             // unpublished platform (built from source) is fine.
             if !matches!(self.cli, CliStatus::Compatible { .. }) {
@@ -387,7 +386,7 @@ impl RemoteReport {
     /// fine, the platform has no release, or the managed copy is newer than
     /// this hub (this hub is what needs updating).
     pub fn install_kind(&self) -> Option<InstallKind> {
-        self.platform.clone().and_then(m::Platform::artifact).ok()?;
+        self.platform.as_ref().ok()?;
         match &self.cli {
             CliStatus::Compatible { .. } => None,
             CliStatus::Incompatible { managed: true, compat: Some(Compat::TooNew), .. } => None,
@@ -820,15 +819,15 @@ fn reached_report(readiness: &Readiness, r: &RemoteReport, host: &str, work_dir:
     use StageState::{Attention, Passed, Skipped};
     let cli_ok = matches!(r.cli, CliStatus::Compatible { .. });
     let git_ok = matches!(r.git, GitStatus::Usable { .. });
-    let platform = match r.platform.clone().and_then(|p| p.artifact().map(|_| p)) {
+    let platform = match &r.platform {
         Ok(p) => Stage::new(StageKind::Platform, Passed, format!("{} {}", p.os, p.arch)),
         // A compatible CLI built from source runs there; nothing to install.
         Err(e) if cli_ok => Stage::new(
             StageKind::Platform,
             Passed,
-            format!("{} (no release; CLI present)", platform_words(&e)),
+            format!("{} (no release; CLI present)", platform_words(e)),
         ),
-        Err(e) => Stage::new(StageKind::Platform, Attention, format!("No release for {}", platform_words(&e))),
+        Err(e) => Stage::new(StageKind::Platform, Attention, format!("No release for {}", platform_words(e))),
     };
     let cli = match &r.cli {
         CliStatus::Compatible { path, version, .. } => {
@@ -918,7 +917,6 @@ fn platform_words(e: &PlatformError) -> String {
         PlatformError::UnsupportedOs(os) if os.is_empty() => "an unknown OS".into(),
         PlatformError::UnsupportedOs(os) => os.clone(),
         PlatformError::UnsupportedArch(arch) => arch.clone(),
-        PlatformError::UnsupportedCombo { os, arch } => format!("{os} {arch}"),
     }
 }
 
@@ -2060,9 +2058,9 @@ mod tests {
                 false,
             ),
             (
-                Remote { uname: ("Linux", "aarch64"), path_bin: None, ..Remote::default() },
+                Remote { uname: ("Linux", "riscv64"), path_bin: None, ..Remote::default() },
                 StageKind::Platform,
-                "No release for Linux arm64",
+                "No release for riscv64",
                 false,
             ),
             (Remote { git: None, dir: "unchecked", ..Remote::default() }, StageKind::Git, "Not installed", false),
@@ -2102,7 +2100,7 @@ mod tests {
         assert_eq!(state(&r, StageKind::Directory), (StageState::Skipped, "Needs Git to check".to_string()));
         // A compatible CLI on a platform without a release is fine.
         let r = report(
-            &Remote { uname: ("Linux", "aarch64"), ..Remote::default() }.check(),
+            &Remote { uname: ("Linux", "riscv64"), ..Remote::default() }.check(),
             &target(),
         );
         assert!(r.is_ready(), "{:?}", stages(&r));

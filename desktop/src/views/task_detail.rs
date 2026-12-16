@@ -146,9 +146,10 @@ pub fn render(
     cx: &mut Context<IssuesView>,
 ) -> AnyElement {
     // The pane floats over what it covers (the board, or a live session
-    // over Review and Workspace), so it paints from the opaque theme: on a
-    // translucent window the board would otherwise show through it.
-    let theme = &theme.opaque();
+    // over Review and Workspace), so it is solid: on a translucent window
+    // the board would otherwise show through it. It is part of the main
+    // area, on that surface.
+    let theme = &theme.solid();
     let title = match &content {
         PaneContent::Task(d) => format!("{} / {}", workflow_label(&d.workflow_name), d.id),
         _ => format!("Task / {id}"),
@@ -245,7 +246,7 @@ pub(super) fn render_card_menu(view: &IssuesView, cx: &mut Context<IssuesView>) 
     };
     let rows = menu_rows(view, id);
     view.card_menu_scroll.follow(*cursor);
-    let theme = *cx.global::<Theme>();
+    let theme = Theme::of(cx);
     let items = menu_items("card-menu", rows, *cursor, view.card_menu_scroll.clone(), BoardState::choose_card_action, cx);
     let menu = placed(&view.card_menu_anchor, style::menu_panel("card-menu", style::MENU_WIDTH, &theme).children(items))
         .gap(CONTEXT_GAP)
@@ -297,7 +298,7 @@ fn menu_items(
     choose: fn(&mut BoardState, usize) -> Vec<Intent>,
     cx: &mut Context<IssuesView>,
 ) -> Vec<AnyElement> {
-    let theme = cx.global::<Theme>().opaque();
+    let theme = Theme::of(cx).opaque();
     let mut items: Vec<AnyElement> = Vec::new();
     for (ix, row) in rows.into_iter().enumerate() {
         let danger = row.action == PaneAction::Delete;
@@ -933,7 +934,7 @@ fn picker_rows(
     scroll: ScrollHandle,
     cx: &mut Context<IssuesView>,
 ) -> Vec<AnyElement> {
-    let theme = cx.global::<Theme>().opaque();
+    let theme = Theme::of(cx).opaque();
     let items: Vec<AnyElement> = rows
         .into_iter()
         .enumerate()

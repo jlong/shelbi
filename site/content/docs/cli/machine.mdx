@@ -51,6 +51,9 @@ it is always safe to run `setup` again.
 A hub running a development build has no release to install. Setup copies the
 hub's own binary to a machine with the same OS and CPU, and stops on any other.
 
+`setup` installs on macOS and Linux, on x86_64 and ARM (`arm64` or `aarch64`).
+ARM Linux needs a hub newer than 0.17.0, the last release without that build.
+
 A `kind: local` machine needs no setup: it runs the hub's own `shelbi`, and
 `setup` says so and changes nothing. An unknown machine name is an error.
 

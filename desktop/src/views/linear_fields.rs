@@ -347,7 +347,7 @@ fn picker<V: 'static>(
         host.menu_id(pick),
         button,
         move |cx| {
-            let theme = *cx.global::<Theme>();
+            let theme = Theme::of(cx);
             rows.into_iter()
                 .enumerate()
                 .map(|(i, row)| {

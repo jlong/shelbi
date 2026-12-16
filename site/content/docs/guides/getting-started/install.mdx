@@ -89,8 +89,8 @@ commands are:
 </CodeTabs>
 
 The APT repository is signed, so `apt update` verifies the repository
-metadata before `apt install` sees the package. The first Ubuntu package is
-published for `amd64` in the `stable` suite.
+metadata before `apt install` sees the package. It carries `amd64` packages in
+the `stable` suite. For ARM, see [Linux on ARM](#linux-on-arm).
 
 The APT key fingerprint is published at:
 
@@ -109,6 +109,26 @@ the CLI formula, so name both when you install it, as in the
 
 If you're hacking on Shelbi or testing unreleased changes, use the
 [source-build path](#install-from-source-for-development) instead.
+
+### Linux on ARM
+
+Every release after 0.17.0 has a CLI build for 64-bit ARM Linux (`uname -m`
+prints `aarch64`), such as a Raspberry Pi on a 64-bit OS or an ARM cloud
+server. It isn't in the APT repository, so install the archive:
+
+```bash
+curl -fsSLO https://github.com/jlong/shelbi/releases/latest/download/shelbi_Linux_arm64.tar.gz
+mkdir -p shelbi-cli
+tar -xzf shelbi_Linux_arm64.tar.gz -C shelbi-cli
+
+sudo install -Dm755 shelbi-cli/shelbi /usr/local/bin/shelbi
+sudo mkdir -p /usr/local/share/shelbi
+sudo cp -r shelbi-cli/plugins /usr/local/share/shelbi/
+```
+
+It needs glibc 2.30 or later (Debian 11 and Ubuntu 20.04 have it). The desktop app has no
+ARM Linux build. To run workspaces on an ARM machine, you don't install anything
+there yourself: [`shelbi machine setup`](/docs/cli/machine) does it over SSH.
 
 ## Prerequisites
 

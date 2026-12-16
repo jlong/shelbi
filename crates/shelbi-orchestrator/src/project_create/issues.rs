@@ -6,8 +6,6 @@
 //! path is unit-tested), and refuse to strand a non-empty local board
 //! ([`ensure_board_not_stranded`]). The prompts live in each front end.
 
-use std::process::Command;
-
 use anyhow::{bail, Result};
 use shelbi_core::{GithubConnection, IssueTrackerBackend, IssueTrackerConfig};
 
@@ -80,8 +78,9 @@ impl GithubPreflightError {
     pub fn guidance(&self) -> String {
         match self {
             GithubPreflightError::GhNotInstalled => {
-                "GitHub CLI (gh) was not found on PATH. Install it \
-                 (https://cli.github.com), run `gh auth login`, then try again."
+                "Couldn't find `gh`, the GitHub CLI. Install it (https://cli.github.com), or if \
+                 it is installed, add its folder to PATH in your shell's startup files, then \
+                 try again."
                     .to_string()
             }
             GithubPreflightError::NotAuthenticated => {
@@ -188,7 +187,7 @@ pub struct RealGhProbe;
 
 impl GhProbe for RealGhProbe {
     fn gh_version(&mut self) -> Option<String> {
-        let output = Command::new("gh").arg("--version").output().ok()?;
+        let output = shelbi_core::gh_cli::command().arg("--version").output().ok()?;
         if !output.status.success() {
             return None;
         }
@@ -196,7 +195,7 @@ impl GhProbe for RealGhProbe {
     }
 
     fn gh_api_repo(&mut self, repo: &str) -> GhCommandResult {
-        match Command::new("gh")
+        match shelbi_core::gh_cli::command()
             .args(["api", &format!("repos/{repo}")])
             .output()
         {
@@ -421,9 +420,9 @@ mod tests {
             github_preflight("jlong/shelbi", &mut probe),
             Err(GithubPreflightError::GhNotInstalled)
         );
-        assert!(GithubPreflightError::GhNotInstalled
-            .guidance()
-            .contains("Install"));
+        let guidance = GithubPreflightError::GhNotInstalled.guidance();
+        assert!(guidance.contains("Couldn't find `gh`"), "{guidance}");
+        assert!(!guidance.contains("gh auth login"), "{guidance}");
     }
 
     #[test]

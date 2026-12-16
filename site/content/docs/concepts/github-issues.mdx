@@ -407,6 +407,13 @@ terminal history barely changes, so it is served from disk without a backend
 request until the TTL expires, and a merge or cancel through Shelbi patches the
 page immediately so the move is visible on the next paint.
 
+A page past its TTL is still shown at once while Shelbi refreshes it in the
+background. If the tracker can't be read, the issues stay on the board under a
+note such as "History from 27m ago · couldn't refresh", with a way to retry.
+`shelbi issue list --status done` waits up to 10 seconds for the refresh, then
+prints the saved page and says on stderr that it's old. Linear boards work the
+same way.
+
 ### GraphQL with a REST fallback
 
 The board refresh uses GraphQL, which bills against a separate 5,000-points-per-
@@ -477,6 +484,12 @@ minutes at the current rate.
   no auth token found for the `github` issue-tracker backend: checked $GH_TOKEN,
   $GITHUB_TOKEN, `gh auth token`, and <token_file>; run `gh auth login` or set GH_TOKEN
   ```
+
+- **`gh` can't be found:** the error starts with ``couldn't find `gh` ``. Logging
+  in again doesn't help. Install `gh`, or add the folder it is in to `PATH` in
+  your shell's startup files. The desktop app reads `PATH` from your login shell,
+  so it finds the same `gh` whether you open it from Finder, the Dock, or a
+  terminal.
 
 Shelbi never renders stale data as if it were live: an unreachable or
 unauthenticated read surfaces a clear error instead.

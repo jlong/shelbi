@@ -182,7 +182,8 @@ use crate::visual_fixtures::*;
 
 /// `SHELBI_VISUAL_ONLY=panels` renders only the Review and Workspace
 /// screens and their panels' states; `=settings` only Settings; `=issues`
-/// only the board and the task pane.
+/// only the board and the task pane; `=done-history` only the Done column when
+/// its history can't be refreshed.
 const ONLY_VAR: &str = "SHELBI_VISUAL_ONLY";
 
 /// The narrow Settings frames' window (`state-settings-narrow-*`): a
@@ -2335,10 +2336,10 @@ impl Run {
     ///   chat in a tab that never split, as `orchestrator` draws it);
     /// - `panes-load-menu`: just split, the load menu over the new pane;
     /// - `panes-choosing`: the menu gone, the pane's placeholder;
-    /// - `panes-two`: a shell beside the chat, focused (the chat clear, as
-    ///   the main pane always is);
-    /// - `panes-three`: a second shell below it, focused, the first under
-    ///   the inactive scrim;
+    /// - `panes-two`: a shell beside the chat, focused: it alone is on the
+    ///   canvas;
+    /// - `panes-three`: a second shell below it, focused, the first on the
+    ///   sidebar's color with the chat;
     /// - `panes-zoomed`: that shell zoomed, its chip at its top right.
     ///
     /// `SHELBI_VISUAL_ONLY=panes` renders just these.
@@ -2420,6 +2421,106 @@ impl Run {
         chord(self, handle, PaneCommand::Zoom);
         self.save(handle, "panes-zoomed");
         self.restored_panes(orch);
+    }
+
+    /// Which region has the dark background (`focus-background`; no Figma
+    /// frame draws these, so checked by eye against the task's wireframes):
+    ///
+    /// - `focus-one`, `focus-one-nav`: the chat alone, it or the nav focused;
+    /// - `focus-split-{main,shell,nav}`: the chat beside a shell, each with
+    ///   the focus in turn;
+    /// - `focus-split-three`: a third pane below the shell, focused;
+    /// - `focus-board`, `focus-board-nav`: the board;
+    /// - `focus-task-nav`: the task pane over it, the nav focused;
+    /// - `focus-settings`: Settings as it opens (its sidebar takes the keys);
+    /// - `focus-<view>-nav`: Activity, Machines and Jobs with the nav focused.
+    ///
+    /// `SHELBI_VISUAL_ONLY=focus` renders just these.
+    fn focus_backgrounds(&mut self, orch: &View) {
+        use shelbi_app::panes::{Direction, LaunchKind, PaneCommand};
+        let settle = |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
+            run.settle(handle);
+            handle
+                .update(&mut run.cx, |w, _, cx| w.offscreen_flush_pane_resizes(cx))
+                .unwrap();
+            run.settle(handle);
+        };
+        let pane = move |run: &mut Self, handle: WindowHandle<ShelbiWindow>, cmd: PaneCommand| {
+            handle
+                .update(&mut run.cx, |w, window, cx| w.run_pane_command(cmd, window, cx))
+                .unwrap();
+            settle(run, handle);
+        };
+        let load = move |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
+            handle
+                .update(&mut run.cx, |w, window, cx| w.load_pane(LaunchKind::Shell, window, cx))
+                .unwrap();
+            settle(run, handle);
+        };
+        let nav = |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
+            handle
+                .update(&mut run.cx, |w, window, cx| w.offscreen_focus_nav(window, cx))
+                .unwrap();
+        };
+
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.settle(handle);
+        self.capture(handle, "focus-one");
+        nav(self, handle);
+        self.save(handle, "focus-one-nav");
+
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.settle(handle);
+        pane(self, handle, PaneCommand::SplitRight);
+        load(self, handle);
+        self.capture(handle, "focus-split-shell");
+        pane(self, handle, PaneCommand::Focus(Direction::Left));
+        self.capture(handle, "focus-split-main");
+        nav(self, handle);
+        self.capture(handle, "focus-split-nav");
+        pane(self, handle, PaneCommand::Focus(Direction::Right));
+        pane(self, handle, PaneCommand::SplitDown);
+        load(self, handle);
+        self.save(handle, "focus-split-three");
+
+        let handle = self.open();
+        self.click(handle, View::Issues);
+        self.wait_for_board(handle);
+        if let (Some(board), _, _) = self.views(handle) {
+            board.update(&mut self.cx, |v, cx| {
+                v.state_mut().select(1, 0);
+                cx.notify();
+            });
+        }
+        self.capture(handle, "focus-board");
+        nav(self, handle);
+        self.capture(handle, "focus-board-nav");
+        if let (Some(board), _, _) = self.views(handle) {
+            board.update(&mut self.cx, |v, cx| {
+                v.state_mut().open_detail("retry-agent");
+                cx.notify();
+            });
+        }
+        self.settle(handle);
+        nav(self, handle);
+        self.save(handle, "focus-task-nav");
+
+        for (view, name) in [(View::Activity, "activity"), (View::Machines, "machines"), (View::Jobs, "jobs")] {
+            let handle = self.open();
+            self.click(handle, view);
+            self.settle(handle);
+            nav(self, handle);
+            self.save(handle, &format!("focus-{name}-nav"));
+        }
+        let handle = self.open();
+        handle
+            .update(&mut self.cx, |w, window, cx| {
+                w.offscreen_open_settings(crate::views::settings_nav::SettingsPage::General, window, cx)
+            })
+            .unwrap();
+        self.save(handle, "focus-settings");
     }
 
     /// Bringing panes back (`sp-desktop-restore`; no Figma frame draws them
@@ -2716,6 +2817,7 @@ impl Run {
             estimate: None,
             next_alert_at: None,
             started_by: None,
+            remote: None,
         };
         let jobs = vec![
             job(
@@ -6439,6 +6541,11 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "done-history") {
+            self.done_history();
+            return;
+        }
+
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "issues") {
             self.issues();
             return;
@@ -6548,6 +6655,11 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "focus") {
+            self.focus_backgrounds(&orch);
+            return;
+        }
+
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "orchestrator-switch") {
             self.orchestrator_switch_running(&orch);
             return;
@@ -6566,6 +6678,7 @@ impl Run {
         self.save(handle, "orchestrator");
         self.terminal_states(&orch);
         self.split_panes(&orch);
+        self.focus_backgrounds(&orch);
         self.orchestrator_onboarding(&orch);
 
         self.issues();
@@ -7526,6 +7639,100 @@ impl Run {
         // A card's task pane over the board, in progress and ready to start.
         self.task_panes();
 
+    }
+
+    /// The Done column on a GitHub project whose history is 27 minutes old and
+    /// whose `gh` fails every call (`state-issues-done-old`), then with nothing
+    /// saved (`state-issues-done-failed`). The history is read through the real
+    /// store; the open columns keep the fixture's cards.
+    fn done_history(&mut self) {
+        let home = shelbi_state::root().expect("the sandbox's root");
+        let bin = home.join("no-gh");
+        std::fs::create_dir_all(&bin).expect("the stub's directory");
+        std::fs::write(bin.join("gh"), "#!/bin/sh\necho \"couldn't connect\" >&2\nexit 1\n").expect("write the stub");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).expect("chmod the stub");
+        }
+        let path = std::env::var("PATH").unwrap_or_default();
+        // SAFETY: an offscreen tool; nothing else here reads `PATH` meanwhile.
+        unsafe { std::env::set_var("PATH", format!("{}:{path}", bin.display())) };
+
+        // The open columns' cards, read while the project is still local.
+        let open = || shelbi_app::board::read_open_board(PROJECT);
+        let mut cards = vec![open(), open()];
+
+        let yaml = home.join(format!("projects/{PROJECT}.yaml"));
+        let local = std::fs::read_to_string(&yaml).expect("the fixture's project");
+        std::fs::write(
+            &yaml,
+            format!("{local}\nissue_tracker:\n  backend: github\n  github:\n    repo: example/none\n"),
+        )
+        .expect("put the project on GitHub");
+        let at = chrono::Utc::now();
+        let issues = [
+            "Remember the last open project",
+            "Copy a block of terminal output",
+            "Show a worker's branch on its card",
+            "Stop the poller when the hub sleeps",
+            "Group the activity feed by day",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(n, title)| shelbi_state::IssueFile {
+            task: serde_json::from_value(serde_json::json!({
+                "id": format!("done-{n}"), "title": title, "column": "done", "priority": 0,
+                "created_at": at, "updated_at": at
+            }))
+            .expect("an issue"),
+            body: String::new(),
+            tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Tracker {
+                backend: shelbi_core::IssueTrackerBackend::Github,
+                identifier: Some(format!("#{}", 240 - n)),
+                url: None,
+                rank: None,
+            },
+        })
+        .collect::<Vec<_>>();
+        let saved = home.join(format!("projects/{PROJECT}/done-history.json"));
+        let source = shelbi_orchestrator::source::local_handle(PROJECT);
+        for (screen, history) in [("state-issues-done-old", true), ("state-issues-done-failed", false)] {
+            if history {
+                let page = serde_json::json!({
+                    "fetched_at": (at - chrono::Duration::minutes(27)).to_rfc3339(),
+                    "issues": issues,
+                });
+                std::fs::write(&saved, page.to_string()).expect("save the history");
+            } else {
+                let _ = std::fs::remove_file(&saved);
+            }
+            // Staged before the window opens, so it's the first page it reads.
+            let handle = self.open();
+            self.click(handle, View::Issues);
+            let (Some(board), _, _) = self.views(handle) else { return };
+            board.update(&mut self.cx, |v, _| v.stop_workers());
+            // A refresh that failed behind the first read shows on a later one.
+            let mut page = source.source.closed_page();
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(100));
+                page = source.source.closed_page();
+            }
+            // What its workers were still reading lands before the scene's.
+            self.settle(handle);
+            let read = cards.pop().expect("a read per screen");
+            board.update(&mut self.cx, |v, cx| {
+                let state = v.state_mut();
+                state.apply_reads(Some(read), Some(page));
+                // Backlog and To do fold away, so Done fits in the window.
+                state.toggle_column(0);
+                state.toggle_column(1);
+                state.select(2, 0);
+                cx.notify();
+            });
+            self.save(handle, screen);
+        }
+        std::fs::write(&yaml, local).expect("put the project back");
     }
 
     /// Set the board's workflow filter to `task`, as the Issues frames'

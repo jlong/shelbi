@@ -316,7 +316,7 @@ impl JobsRemindersView {
 
 impl Render for JobsRemindersView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let toolbar = self.render_toolbar(&theme, cx);
         let content = match self.segment {
             Segment::Jobs => self.jobs.clone().map(|v| v.into_any_element()),

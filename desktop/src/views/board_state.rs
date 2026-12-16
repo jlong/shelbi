@@ -600,6 +600,12 @@ impl BoardState {
         self.rebuild();
     }
 
+    /// Show the Done column's Retry as running until a read says how it went.
+    pub fn mark_history_retrying(&mut self) {
+        self.input.closed.mark_retrying();
+        self.rebuild();
+    }
+
     /// Start a "load more" fetch of the done history. `None` when there's
     /// nothing to fetch, or one is already running.
     pub fn begin_more(&mut self) -> Option<MoreRequest> {
@@ -2730,6 +2736,7 @@ pub(crate) mod tests {
         let done = ClosedPage {
             issues: vec![issue("D", "done")],
             next_cursor: None,
+            stale: None,
         };
         b.apply_reads(Some(read(vec![issue("A", "todo"), issue("B", "todo")])), Some(Ok(done)));
         assert_eq!(b.generation(), before + 1, "one rebuild");
@@ -2802,6 +2809,7 @@ pub(crate) mod tests {
         b.apply_closed(Ok(ClosedPage {
             issues: vec![issue("D-1", "done")],
             next_cursor: Some("c1".into()),
+            stale: None,
         }));
         b.select(1, 1);
         let before = b.selected_card().map(|c| c.id.clone());
@@ -3614,6 +3622,7 @@ pub(crate) mod tests {
         b.apply_closed(Ok(ClosedPage {
             issues: vec![issue("D", "done")],
             next_cursor: Some("p2".into()),
+            stale: None,
         }));
         assert!(!b.model().done_loading);
         assert_eq!(press(&mut b, "m"), vec![Intent::LoadMore]);
@@ -3625,6 +3634,7 @@ pub(crate) mod tests {
         ClosedPage {
             issues: ids.iter().map(|id| issue(id, "done")).collect(),
             next_cursor: next.map(str::to_string),
+            stale: None,
         }
     }
 

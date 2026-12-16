@@ -223,6 +223,16 @@ pub enum Error {
     #[error("{0}")]
     GhTokenProbeFailed(Box<GhTokenProbeFailure>),
 
+    /// The GitHub CLI couldn't be started because it wasn't found, so nothing
+    /// that reaches GitHub can work. Distinct from
+    /// [`Error::MissingIssueTrackerAuth`]: the login may well be fine, and
+    /// `gh auth login` can't fix this.
+    #[error(
+        "couldn't find `gh`, the GitHub CLI: install it (https://cli.github.com), \
+         or if it is installed, add its folder to PATH in your shell's startup files"
+    )]
+    GhNotFound,
+
     /// An out-of-repo `tokens.yml` exists but its filesystem permissions are
     /// looser than `0600`, so a secret is readable by group/other. Refusing to
     /// read it (rather than silently trusting a world-readable secret) mirrors

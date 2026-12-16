@@ -782,7 +782,7 @@ impl Slider {
 
 impl Render for Slider {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let fraction = slider_fraction(self.value, &self.range);
         let focused = !self.disabled && self.focus.is_focused(window);
         let track = self.track.clone();

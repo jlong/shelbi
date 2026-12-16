@@ -1809,7 +1809,7 @@ impl ReviewView {
     /// The main area beside the panel: the view on show (the content terminal,
     /// Shelbi's own diff, or the user shell). Empty when nothing was shown.
     pub fn render_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let root = div()
             .id("review-view")
             .debug_selector(|| "review-view".into())
@@ -2007,7 +2007,7 @@ impl Render for ReviewView {
             window.focus(&target, cx);
         }
         self.land_wanted_content(window, cx);
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         // The current view switch's chip slides when the main area changes.
         let chip = {
             let key = self.review.as_ref().and_then(|r| active_switch_id(&r.panel));

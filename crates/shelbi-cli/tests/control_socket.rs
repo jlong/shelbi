@@ -285,6 +285,7 @@ fn a_board_move_from_a_stale_card_is_refused_after_a_cli_move() {
         input.apply_closed(Ok(shelbi_app::board::ClosedPage {
             issues: Vec::new(),
             next_cursor: None,
+            stale: None,
         }));
         let model =
             shelbi_app::IssuesModel::build(&input, &shelbi_app::BoardFilters::default());

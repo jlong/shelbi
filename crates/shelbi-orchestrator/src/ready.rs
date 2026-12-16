@@ -612,10 +612,41 @@ pub fn detect_blocking_dialog(
         return None;
     }
     let lower = screen.to_ascii_lowercase();
-    signatures
+    let mut hits = signatures
         .iter()
-        .find(|sig| lower.contains(&sig.pattern.to_ascii_lowercase()))
-        .map(|sig| sig.kind.clone())
+        .filter(|sig| lower.contains(&sig.pattern.to_ascii_lowercase()));
+    let first = hits.next()?;
+    if is_bare_select_footer(first, &lower) {
+        // The footer only says "a menu". A later, more telling signature (the
+        // question widget's) names it; with none, it's a notice.
+        return Some(hits.next().map_or_else(|| NOTICE_KIND.to_string(), |sig| sig.kind.clone()));
+    }
+    Some(first.kind.clone())
+}
+
+/// The kind a Claude Code dialog that asks no permission question is reported
+/// as (`reason=dialog:notice`): a one-time notice or settings choice (the
+/// autocompact default, ...) that Esc closes without changing anything.
+pub const NOTICE_KIND: &str = "notice";
+
+/// The footer every Claude Code select dialog draws, tool-permission prompts
+/// and one-time notices alike. The built-in `permission` signature matches on
+/// it, so on its own it doesn't say which kind of dialog is up.
+const SELECT_FOOTER: &str = "enter to confirm";
+
+/// The question every Claude Code tool-permission prompt asks: `Do you want to
+/// proceed?`, `Do you want to make this edit to …?`, `Would you like to
+/// proceed?` (plan approval).
+const PERMISSION_QUESTIONS: [&str; 2] = ["do you want to", "would you like to proceed"];
+
+/// Whether `sig` matched only on the select footer of a dialog that asks no
+/// permission question: the case where `permission` would name it wrongly
+/// (observed 2026-12-15, Claude Code's autocompact choice reported as
+/// `dialog:permission`).
+fn is_bare_select_footer(sig: &shelbi_core::DialogSignature, lower: &str) -> bool {
+    sig.kind == "permission"
+        && sig.pattern.eq_ignore_ascii_case(SELECT_FOOTER)
+        && !PERMISSION_QUESTIONS.iter().any(|q| lower.contains(q))
 }
 
 /// True when a captured pane shows Claude Code's *agent-exited* chrome: the
@@ -1868,6 +1899,58 @@ pub(crate) mod tests {
         );
     }
 
+    // The one-time choice that stopped echo on 2026-12-15, reported then as
+    // `dialog:permission`.
+    const AUTOCOMPACT_NOTICE_SCREEN: &str = "\
+ Autocompact now defaults to 400k tokens
+
+ ❯ 1. Apply to all models
+   2. Apply to Opus only
+   3. Keep 1M
+
+ Enter to confirm · Esc to cancel";
+
+    // A tool-permission prompt: the same footer, under a permission question.
+    const PERMISSION_PROMPT_SCREEN: &str = "\
+ Bash command
+
+   cargo test --workspace
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for cargo test commands in this project
+   3. No, and tell Claude what to do differently (esc)
+
+ Enter to confirm · Esc to cancel";
+
+    #[test]
+    fn detect_blocking_dialog_names_a_notice_for_what_it_is() {
+        let sigs = shelbi_core::default_dialog_signatures("claude");
+        assert_eq!(
+            detect_blocking_dialog(AUTOCOMPACT_NOTICE_SCREEN, &sigs).as_deref(),
+            Some(NOTICE_KIND)
+        );
+        // A notice Shelbi has no signature for: still not a permission prompt.
+        let other = AUTOCOMPACT_NOTICE_SCREEN.replace("Autocompact now defaults to 400k tokens", "Try the new theme");
+        assert_eq!(detect_blocking_dialog(&other, &sigs).as_deref(), Some(NOTICE_KIND));
+        // A real permission prompt keeps its name.
+        assert_eq!(
+            detect_blocking_dialog(PERMISSION_PROMPT_SCREEN, &sigs).as_deref(),
+            Some("permission")
+        );
+        let plan = PERMISSION_PROMPT_SCREEN.replace("Do you want to proceed?", "Would you like to proceed?");
+        assert_eq!(detect_blocking_dialog(&plan, &sigs).as_deref(), Some("permission"));
+        // A multi-select question widget showing the footer is a question.
+        let multi = format!("{QUESTION_WIDGET_SCREEN}\n Enter to confirm");
+        assert_eq!(detect_blocking_dialog(&multi, &sigs).as_deref(), Some("question"));
+        // A project's own `permission` signature on other wording is untouched.
+        let custom = [shelbi_core::DialogSignature::new("permission", "Allow command?")];
+        assert_eq!(
+            detect_blocking_dialog(" Allow command?\n  yes / no", &custom).as_deref(),
+            Some("permission")
+        );
+    }
+
     #[test]
     fn detect_blocking_dialog_flags_the_question_widget() {
         // A worker parked on an interactive question/selection widget in a
@@ -2698,6 +2781,8 @@ Auto mode works better when it knows your environment. Takes about a minute.
                     Key::Up if self.arrows_work => self.cursor.set(at.saturating_sub(1)),
                     Key::Up | Key::Down => {}
                     Key::Enter => self.answered.set(Some(self.options[at].1)),
+                    // The answerer only moves and confirms.
+                    _ => {}
                 }
             }
             match self.answered.get() {

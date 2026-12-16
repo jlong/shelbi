@@ -479,6 +479,19 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         cmd: Vec<String>,
     },
+    /// (internal) The runner of a job this machine runs for a hub on another:
+    /// what a `shelbi job run` by a worker on a remote machine starts, as the
+    /// child of a session. Reports the job's output and result to the hub. Not
+    /// for direct use.
+    #[command(hide = true)]
+    #[command(name = "__job-remote")]
+    JobRemote { dir: std::path::PathBuf },
+    /// (internal) Tell the runner of a hub's job on this machine where the hub
+    /// is now. Run by the hub over SSH after its daemon restarted. Not for
+    /// direct use.
+    #[command(hide = true)]
+    #[command(name = "__job-hub")]
+    JobHub { job: String, hub: String },
     /// (internal) The per-session process (remove-tmux backend): own one PTY
     /// and one headless terminal emulator, answer terminal queries with no
     /// client attached, serve clients on a Unix socket, and on child exit write
@@ -521,7 +534,7 @@ enum Cmd {
         cmd: commands::remote::RemoteCmd,
     },
     /// Inspect and drive the session backend directly: `ls`, `new`, `kill`,
-    /// `send`, `snapshot`. A debug surface over `shelbi-client` /
+    /// `send`, `key`, `snapshot`. A debug surface over `shelbi-client` /
     /// `shelbi-session` (`shelbi attach <workspace>` is the rendered client).
     Session {
         #[command(subcommand)]
@@ -603,6 +616,10 @@ fn main() -> Result<()> {
         Some(Cmd::Question { cmd }) => commands::question::run(cli.project, cmd),
         Some(Cmd::Remind { cmd }) => commands::remind::run(cli.project, cmd),
         Some(Cmd::Job { cmd }) => commands::job::run(cli.project, cmd),
+        Some(Cmd::JobRemote { dir }) => commands::job::exec_remote(&dir),
+        Some(Cmd::JobHub { job, hub }) => {
+            shelbi_orchestrator::job_remote::set_hub(&job, &hub).map_err(|e| anyhow::anyhow!(e))
+        }
         Some(Cmd::JobExec { id, cmd }) => commands::job::exec(cli.project, id, cmd),
         Some(Cmd::Open { name }) => commands::open::run(cli.project, name),
         Some(Cmd::Docs(args)) => commands::docs::run(cli.project, args),
@@ -1449,6 +1466,7 @@ mod cli_tests {
     #[test]
     fn session_group_parses_its_subcommands() {
         use commands::session_cli::SessionCmd;
+        use shelbi_orchestrator::session_backend::Key;
 
         let ls = Cli::parse_from(["shelbi", "session", "ls"]);
         assert!(matches!(ls.cmd, Some(Cmd::Session { cmd: SessionCmd::Ls })));
@@ -1472,6 +1490,17 @@ mod cli_tests {
             send.cmd,
             Some(Cmd::Session { cmd: SessionCmd::Send { enter: true, .. } })
         ));
+
+        let key = Cli::parse_from(["shelbi", "session", "key", "alpha", "Esc", "down", "C-c"]);
+        match key.cmd {
+            Some(Cmd::Session { cmd: SessionCmd::Key { session, keys } }) => {
+                assert_eq!(session, "alpha");
+                assert_eq!(keys, vec![Key::Escape, Key::Down, Key::CtrlC]);
+            }
+            other => panic!("expected session key, got {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["shelbi", "session", "key", "alpha"]).is_err(), "a key is required");
+        assert!(Cli::try_parse_from(["shelbi", "session", "key", "alpha", "F13"]).is_err());
     }
 
     #[test]

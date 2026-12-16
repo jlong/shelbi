@@ -488,7 +488,7 @@ impl SwitchPanel {
 impl Render for SwitchPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A dialog: opaque over a translucent window.
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         let m = self.state.model();
         // An open panel waits for a live-catalog runner's model list
         // (OpenCode, Grok, Antigravity, Pi) and redraws when it settles.

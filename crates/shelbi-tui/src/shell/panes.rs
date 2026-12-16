@@ -416,7 +416,16 @@ pub(crate) struct PaneHost {
     exit_rule: panes::ExitRule,
     /// Which pane pumps first this tick.
     pump_turn: usize,
+    /// What [`PUMP_TIME`] is measured on: the real clock, unless a test
+    /// counts work instead of timing it.
+    pump_clock: PumpClock,
+    /// How many events the last pump applied, across the panes.
+    #[cfg(test)]
+    pumped: usize,
 }
+
+/// Reads the time for [`PaneHost::pump`].
+type PumpClock = Box<dyn FnMut() -> Instant + Send>;
 
 impl PaneHost {
     pub fn new(project: &str, env: Arc<dyn PaneEnv>) -> Self {
@@ -443,6 +452,9 @@ impl PaneHost {
             restore_rx: None,
             exit_rule: panes::ExitRule::default(),
             pump_turn: 0,
+            pump_clock: Box::new(Instant::now),
+            #[cfg(test)]
+            pumped: 0,
         }
     }
 
@@ -541,6 +553,19 @@ impl PaneHost {
     #[cfg(test)]
     pub fn set_quick_exit(&mut self, quick: Duration) {
         self.exit_rule = panes::ExitRule { quick };
+    }
+
+    /// Measure the pump's time on `clock`, which it reads once as each pane's
+    /// turn starts and once after each event.
+    #[cfg(test)]
+    pub fn set_pump_clock(&mut self, clock: impl FnMut() -> Instant + Send + 'static) {
+        self.pump_clock = Box::new(clock);
+    }
+
+    /// How many events the last [`Self::pump`] applied, across the panes.
+    #[cfg(test)]
+    pub fn pumped(&self) -> usize {
+        self.pumped
     }
 
     // ----- layout and size -------------------------------------------------
@@ -887,11 +912,21 @@ impl PaneHost {
         ids.rotate_left(first);
         let share = PUMP_TIME / ids.len() as u32;
         let mut changed = false;
+        #[cfg(test)]
+        {
+            self.pumped = 0;
+        }
         for id in ids {
             let Some(s) = self.sessions.get_mut(&id) else { continue };
             let mut bell = false;
-            let until = Instant::now() + share;
-            changed |= s.manager.pump_output_at_most(&mut bell, PUMP_BUDGET, Some(until));
+            let clock = &mut self.pump_clock;
+            let until = clock() + share;
+            let pumped = s.manager.pump_output_at_most(&mut bell, PUMP_BUDGET, || clock() >= until);
+            changed |= pumped.changed;
+            #[cfg(test)]
+            {
+                self.pumped += pumped.events;
+            }
             if bell {
                 if id == focused {
                     *ring = true;

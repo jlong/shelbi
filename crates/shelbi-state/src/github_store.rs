@@ -1018,6 +1018,7 @@ impl IssueStore for GitHubStore {
                     next_cursor: page.next_cursor,
                     remaining: page.remaining,
                     reset: page.reset,
+                    stale: None,
                 })
             }
             Err(e) if crate::gh_retry::is_rate_limit_error(&e) => Err(e),
@@ -1033,6 +1034,7 @@ impl IssueStore for GitHubStore {
                     next_cursor: None,
                     remaining: None,
                     reset: None,
+                    stale: None,
                 })
             }
         }
@@ -3118,7 +3120,7 @@ fn run_gh_raw(token: &SecretToken, args: &[&str], deadline: Duration) -> Result<
 
     let cmd_str = || format!("gh {}", args.join(" "));
 
-    let mut cmd = std::process::Command::new("gh");
+    let mut cmd = shelbi_core::gh_cli::command();
     cmd.args(args)
         .env("GH_TOKEN", token.expose())
         .stdin(Stdio::null())
@@ -3133,10 +3135,13 @@ fn run_gh_raw(token: &SecretToken, args: &[&str], deadline: Duration) -> Result<
         cmd.process_group(0);
     }
 
-    let mut child = cmd.spawn().map_err(|e| Error::Command {
-        cmd: cmd_str(),
-        status: "failed to spawn".to_string(),
-        stderr: e.to_string(),
+    let mut child = cmd.spawn().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Error::GhNotFound,
+        _ => Error::Command {
+            cmd: cmd_str(),
+            status: "failed to spawn".to_string(),
+            stderr: e.to_string(),
+        },
     })?;
 
     let mut stdout_pipe = child.stdout.take().expect("stdout was piped");
@@ -3884,6 +3889,7 @@ pub fn gh_failure_reason(err: &Error) -> String {
     }
     match err {
         Error::MissingIssueTrackerAuth { .. } => "No GitHub login here: run gh auth login".to_string(),
+        Error::GhNotFound => "Couldn't find gh, the GitHub CLI".to_string(),
         Error::Command { stderr, .. } => {
             let said = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("gh failed");
             said.strip_prefix("gh: ").unwrap_or(said).to_string()
@@ -5631,6 +5637,7 @@ pub(crate) mod tests {
             fix: String::new(),
         };
         assert_eq!(gh_failure_reason(&no_login), "No GitHub login here: run gh auth login");
+        assert_eq!(gh_failure_reason(&Error::GhNotFound), "Couldn't find gh, the GitHub CLI");
     }
 
     #[test]
@@ -11151,6 +11158,7 @@ pub(crate) mod tests {
                 issues: vec![idx_issue("older", "done", "2026-07-01T00:00:00Z")],
                 next_cursor: None,
                 fetched_at: Utc::now().to_rfc3339(),
+                repo: None,
                 remaining: None,
                 reset: None,
             },

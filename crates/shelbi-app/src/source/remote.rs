@@ -228,6 +228,22 @@ macro_rules! take {
     };
 }
 
+impl RemoteSource {
+    /// The first page of closed issues, or the user's Retry of it.
+    fn history(&self, retry: bool) -> Result<ClosedPage, String> {
+        let query = Query::ClosedPage {
+            project: self.name(),
+            retry,
+        };
+        // The answer stays an `Option` on the wire. This release answers a
+        // failure as an error, with its reason; an older far side answers
+        // `None`, with none.
+        take!(self.ask(query), Answer::ClosedPage)
+            .map_err(|e| self.text(e))?
+            .ok_or_else(|| "history read failed on the remote machine".to_string())
+    }
+}
+
 impl ProjectSource for RemoteSource {
     fn key(&self) -> &ProjectKey {
         &self.key
@@ -276,12 +292,11 @@ impl ProjectSource for RemoteSource {
     }
 
     fn closed_page(&self) -> Result<ClosedPage, String> {
-        // The answer stays an `Option` on the wire. This release answers a
-        // failure as an error, with its reason; an older far side answers
-        // `None`, with none.
-        take!(self.ask(Query::ClosedPage { project: self.name() }), Answer::ClosedPage)
-            .map_err(|e| self.text(e))?
-            .ok_or_else(|| "history read failed on the remote machine".to_string())
+        self.history(false)
+    }
+
+    fn retry_closed_page(&self) -> Result<ClosedPage, String> {
+        self.history(true)
     }
 
     fn more_closed(&self, cursor: &str) -> Result<ClosedPage, String> {

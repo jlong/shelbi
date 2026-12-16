@@ -430,7 +430,7 @@ pub(super) fn github_picker<V: FlowHost>(host: &V,
         pick.menu_id(),
         button,
         move |cx| {
-            let theme = *cx.global::<Theme>();
+            let theme = Theme::of(cx);
             rows.into_iter()
                 .enumerate()
                 .map(|(i, row)| {

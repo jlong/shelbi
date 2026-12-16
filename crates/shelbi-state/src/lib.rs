@@ -30,6 +30,7 @@ mod daemon_lifecycle;
 mod daemon_poller;
 pub mod disk;
 pub mod done_history;
+mod done_refresh;
 pub mod error_log;
 mod event_log;
 pub mod gh_budget;
@@ -43,6 +44,7 @@ pub use gh_retry::notify_retry_for_test;
 pub mod github_store;
 pub mod linear_store;
 mod hub_config;
+pub mod hub_link;
 mod hub_version;
 mod issue_cache;
 pub mod machine_state;
@@ -139,7 +141,8 @@ pub use board_index::{
 };
 pub use done_history::{
     done_history_path, patch_done_history_issue, read_done_history, remove_done_history_issue,
-    update_done_history, write_done_history, DoneHistory, DONE_HISTORY_FILE, DONE_HISTORY_TTL,
+    update_done_history, write_done_history, DoneHistory, StaleHistory, DONE_HISTORY_FILE,
+    DONE_HISTORY_TTL,
 };
 pub use error_log::{
     append_error, clear_errors, error_log_path, mark_errors_read, read_errors,
@@ -496,7 +499,7 @@ pub fn config_project_dir(project: &str) -> Result<PathBuf> {
 /// (Shelbi ContextStore docs/planning:reviews/adversarial-2026-07/state-runtime.md
 /// F14): a hostile or synced workspace/agent name could
 /// otherwise escape a project's `workspaces/` or `~/.shelbi/projects/<p>/agents/`.
-pub(crate) fn ensure_flat_path_component(kind: &str, name: &str) -> Result<()> {
+pub fn ensure_flat_path_component(kind: &str, name: &str) -> Result<()> {
     use std::path::{Component, Path};
     let mut comps = Path::new(name).components();
     match (comps.next(), comps.next()) {

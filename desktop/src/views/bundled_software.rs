@@ -414,7 +414,7 @@ fn text_style(theme: &Theme) -> TextViewStyle {
 
 impl Render for BundledSoftwareView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let list = self.render_list(&theme, window, cx);
         let detail = self.render_detail(&theme, cx);
         div()
