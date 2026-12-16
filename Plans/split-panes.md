@@ -371,7 +371,7 @@ The session answers a new **`cwd` request**: capability `cwd`, ext frames `0x8c`
   - TUI: the divider follows the mouse cell by cell, and each pane's session gets its size once the drag ends.
   - A double-click on a divider equalizes that split's children.
 - **The focused-pane indicator.**
-  - **Desktop**: unfocused session panes get a light scrim (new token `pane_inactive_scrim`, about 6% of `canvas`'s opposite, set per theme). The focused pane is clear, and its cursor is solid while the others are hollow, as today. There is no ring: a ring around every terminal is noisy. With one pane, nothing changes. Figma decides the exact look (section 9.3).
+  - **Desktop**: the pane with the focus is on the dark `canvas` background, and every other pane and the nav are on the lighter `sidebar` one. While the nav has the focus, it is the one on `canvas` and no pane is (`focus-background`, from John on 2026-12-15; it replaced the `pane_inactive_scrim` tint this shipped with). The focused pane's cursor is solid while the others are hollow. There is no ring: a ring around every terminal is noisy. With one pane, the main area follows the same rule. The details are in `desktop/docs/theme.md`, "The focused region".
   - **TUI**: the divider segments that border the focused pane are drawn in the accent color, as tmux's `pane-active-border-style` does. Only the focused pane shows its cursor (today's rule, `mod.rs:7541`).
   - **Zoomed**: the desktop shows a small "Zoomed · 3 panes" chip at the pane's top right. The TUI shows `[Z 3]` in the status band.
 - **Input follows focus.** Keys, paste, IME and focus-in/out events go to the focused pane. Focusing a session pane sends `claim_size`, so the PTY takes this view's size even if another client was typing.
@@ -484,7 +484,7 @@ There is no Figma for panes yet. These wireframes are the spec until it exists, 
 
 ### 9.1 Desktop
 
-A split project tab. The main pane on the left shows the orchestrator chat. A shell is split right, and an agent is split down below it. The focused pane is the shell, and the other session pane carries the scrim:
+A split project tab. The main pane on the left shows the orchestrator chat. A shell is split right, and an agent is split down below it. The focused pane is the shell, on `canvas`. The main pane, the other session pane and the nav are on `sidebar` (shaded here for the session pane only):
 
 ```
  ● ● ●  │ ● shelbi │ ● api │ zsh │ +                                         
@@ -501,7 +501,7 @@ A split project tab. The main pane on the left shows the orchestrator chat. A sh
 │            │ ┃ message the orchestrator    │░ ▯                          ░│
 └────────────┴───────────────────────────────┴──────────────────────────────┘
                main pane (unchanged)          │ 1pt divider, 5pt grab area
-                                              ░ = pane_inactive_scrim  ▯ = hollow cursor
+                                              ░ = on `sidebar`  ▯ = hollow cursor
 ```
 
 A pane that is waiting for the load menu, with the palette open over the window:
@@ -591,7 +591,7 @@ A `Choosing` pane's placeholder: `Open a shell, editor, runner or agent · enter
 
 ### 9.3 Figma needed from John before the UI subtasks start
 
-1. **The split tab, Light and Dark.** The divider weight and color, the pane insets in a split, and how unfocused panes recede (the scrim token's value, or another treatment). Needed before `sp-desktop-panes`.
+1. **The split tab, Light and Dark.** The divider weight and color, the pane insets in a split, and how unfocused panes recede. Needed before `sp-desktop-panes`. **Settled for the unfocused look (2026-12-15):** no scrim; the focused region is on `canvas` and every other one on `sidebar`, the nav included (section 5). The two are at least 3.5 apart in CIE L* in every theme, which moved Light's `sidebar` from `#f9f9fc` to `#f3f4f8`. Figma's frames still draw the old Light value.
 2. **The palette submenu.** The breadcrumb, `›` rows, dimmed rows with a reason, and the footer hints. Needed before `sp-palette-menus`'s desktop half.
 3. **The `Choosing` placeholder, the ended card, the "can't attach" card, and the Relaunch All band.** Needed before `sp-desktop-restore`.
 4. **The zoomed chip and the squeezed band.** Needed before `sp-desktop-panes`; it can follow the rest if needed.
@@ -701,7 +701,7 @@ Eleven subtasks. **The shared model and the session layer come first** and don't
 - **Scope**:
   - `PaneSet` per tab, keyed by tab id, owned by `ShelbiWindow` across tab switches. It holds a `SessionView` per session pane, which hides and detaches when its tab hides.
   - A recursive split renderer that generalizes `workspace_layout::render_split` to the tree, with `ResizeHold` during drags.
-  - Insets in a split, the inactive scrim token (Light and Dark, contrast-checked), the zoom chip, and the squeezed band.
+  - Insets in a split, the inactive scrim token (since replaced by the focused region's background, section 5), the zoom chip, and the squeezed band.
   - Focus routing: `chat_focused`, `focus_main_view`, `keep_shell_keys` and `takes_from_terminal` ask the `PaneSet`.
   - `PANE_CHORDS` (macOS and Linux columns) and ⌘W's pane-first rule. The doc editor's ⌘-arrow arms get exact modifiers.
   - The split → load menu flow and the `Choosing` placeholder. Bell flash. Click-to-focus without delivering the click.
