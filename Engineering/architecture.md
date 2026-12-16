@@ -66,6 +66,8 @@ The root is `~/.shelbi/` (overridable via `$SHELBI_HOME`, resolved in `shelbi-st
 - `projects/<name>/`: per-project state (below).
 - `workspaces/<ws>/status.yaml`: the poller's view of each workspace's state.
 - `ssh/`: ControlMaster sockets, mode 0700 (section 4), plus `forward-modes.json` recording per-host forward decisions.
+- `tailnet.json`: what Tailscale last said about the machines in use, and what Shelbi learned itself (section 4). It exists only while Tailscale is found and its setting is on.
+- `machines.json`: the `shelbi` each remote machine has, with its full path. Connections run that path.
 - `agents/`, `sessions/`, `logs/`: hub-shared agent definitions, session records, TUI and orchestrator logs.
 
 Per project, under `projects/<name>/`:
@@ -93,6 +95,7 @@ The main line shapes, from the actual format strings:
 - Dispatch and rebase: `<ts> dispatch task=<id> workspace=<ws> status=<s> detail=<d>` and `<ts> rebase task=<id> workspace=<ws> branch=<b> status=ok|up-to-date|conflict|skipped detail=<d>`.
 - Heartbeat: `<ts> project=<p> heartbeat zen_eligible=<n> idle_workspaces=<m>`.
 - Messaging: `message=<id> task=<id> push=ok`, `ack=worker` or `ack=timeout`, and `question=<id> task=<id> kind=clarification text=<folded, 120-char truncated>`.
+- Machines: `<ts> project=<p> machine=<name> state=offline source=tailscale last_seen=<ts> workspaces=<n> active=<n>` and `state=online`, one line for each project that uses the machine, after two readings in a row agree. Only the daemon writes them.
 - Supervision and mode: `supervision=restart|restart-failed|gave-up` lines and `mode=zen <prev> -> <new> reason=<source>`.
 
 Heartbeats use adaptive backoff (`maybe_emit_heartbeat()` in `poller.rs`). Defaults from `shelbi-core/src/model.rs`: standard interval 180s, cap 3600s, both configurable per project via the `heartbeat:` block. Any real event landing in the log resets the cadence to standard; when the board is quiescent (no task in a ready, active, or handoff category) the interval doubles up to the cap. Before emitting, the poller probes connectivity with a 1-second TCP connect to 1.1.1.1:443 and skips the beat when offline.
@@ -116,13 +119,25 @@ Who reads: the orchestrator, two ways. Runners that support background monitorin
 
 ## 4. Multi-machine
 
-`shelbi-ssh` multiplexes everything through OpenSSH ControlMaster. Every SSH invocation carries `ControlMaster=auto`, `ControlPersist=600`, `ConnectTimeout=5`, `BatchMode=yes`, `ExitOnForwardFailure=no`, `LogLevel=ERROR`, with the control path templated as `~/.shelbi/ssh/%C` (`%C` is OpenSSH's connection hash, keeping the path under the 104-byte macOS `sun_path` cap). First contact pays roughly a second to open the master; every subsequent command rides the multiplexed connection in about 10ms.
+`shelbi-ssh` multiplexes everything through OpenSSH ControlMaster. Every SSH invocation carries `ControlMaster=auto`, `ControlPersist=600`, `ConnectTimeout=5`, `BatchMode=yes`, `ExitOnForwardFailure=no`, `LogLevel=ERROR` (`INFO` on the relay and a sign-in to a machine that offers Tailscale SSH, so a refusal's reason is heard), with the control path templated as `~/.shelbi/ssh/%C` (`%C` is OpenSSH's connection hash, keeping the path under the 104-byte macOS `sun_path` cap). First contact pays roughly a second to open the master; every subsequent command rides the multiplexed connection in about 10ms.
 
 Workers on remote machines reach the hub daemon through a reverse forward. The default is a Unix forward: the local `hub.sock` is forwarded to a remote landing socket `/tmp/shelbi-hub-<uid>-<pid>-<start>.sock`, opened with `StreamLocalBindUnlink=yes`. Tailscale SSH breaks this: it binds the remote landing socket root-owned, so `shelbi-ssh` probes writability (`test -w`) and watches cleanup stderr for `Operation not permitted`; on either signal it falls back to a TCP loopback forward, sweeping ports 47100-47115 with `ExitOnForwardFailure=yes` to detect bind collisions. The decision is persisted per host in `~/.shelbi/forward-modes.json`. The worker environment encodes the outcome with a scheme tag: `SHELBI_HUB_ADDR=unix:<path>` (plus legacy `SHELBI_HUB_SOCK`) or `SHELBI_HUB_ADDR=tcp:127.0.0.1:<port>`, and worker-side shell dispatches on the prefix.
 
 The wire contract for remote execution is `shell_escape()` in `shelbi-core/src/shell.rs`: each argv element is escaped independently, then space-joined, because the remote shell re-tokenizes the string. Characters in `[A-Za-z0-9._/:=-]` pass through bare, everything else gets single-quoted with internal quotes escaped as `'\''`, empty strings become `''`, and a leading `=` always forces quoting because zsh (the macOS default remote shell) expands unquoted leading-`=` words as `=command` filename expansion. Session names like `shelbi-w-bob:agent` survive because of that last rule.
 
 Machines are declared in the project YAML: `name`, `kind` (local or ssh), `work_dir`, `host` (required for ssh), optional `tags` and an optional `forward` override (unix or tcp; omitted means auto-detect). Every workspace's worktree lives at `<machine.work_dir>/.shelbi/wt/<workspace>`, created with `git worktree add` from the machine's checkout by `sync_worktree()` in `shelbi-orchestrator/src/workspace.rs`, which also heals stale worktree directories whose `.git` gitlink no longer points into the repo.
+
+### Offline machines (Tailscale)
+
+Added December 2026 (`Plans/tailnet-machines.md`; what landed and why is in `desktop/docs/status/tailnet-machines.md`). It's all in `shelbi_state::tailnet`. Without Tailscale, or with `tailscale.enabled: false`, nothing below runs and every surface behaves as it did before.
+
+- **Reading.** `tailscale status --json` is run by whichever process needs it, at most every 20 seconds for the whole machine, and written to `tailnet.json` under a lock. With a daemon running, the daemon polls. Without one, the open client does. Each host in use is matched to a tailnet machine by what `ssh -G` says it connects to. On a Mac, Shelbi first checks that the app is up, because running its CLI would start the VPN again.
+- **The verdict.** `machine_state(file, host, failure, now)` is the only place that decides a machine is offline, so every process agrees. A recent answer over SSH beats what Tailscale says. A file that is too old says nothing.
+- **What offline changes.** A background connection to an offline machine is refused at once with "devbox is offline · last seen 2h ago". Its workers and their issues stay as they are. The daemon alone tries SSH once when the machine drops and then every 5 minutes, in case Tailscale is wrong. When the machine is back, the poll loops drop the silent relay and connect again. Automatic dispatch skips it. Anything a person asks for (start, Test connection, Connect) still runs once for real, and its error starts with the offline line.
+- **Whose failure it is.** When a connection fails and the machine isn't offline, a plain `ssh <host> true` tells Shelbi's own failure from SSH's, and `tailscale ping` (once in 5 minutes for each machine) says how far Tailscale gets. `shelbi doctor` shows both under Remotes.
+- **Setup.** `shelbi machine setup` and the clients' Set Up, Install Shelbi and Update share one installer. It stages the release in `~/.shelbi/bin`, runs it, then renames it into place, so a build that won't run never replaces one that does. If the machine can't download, the hub does it and copies it over. A hub with an unreleased version copies its own binary to a machine with the same OS and CPU.
+
+As measured on real machines: offline shows within about 20 seconds of Tailscale saying so, the event within about 40, and a returned machine is in use again within about 25.
 
 ## 5. Workflows engine
 
