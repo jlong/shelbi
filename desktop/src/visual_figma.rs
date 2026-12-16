@@ -122,7 +122,9 @@
 //! `state-settings-tailscale{,-off,-not-running,-not-found}` are Settings ▸
 //! General's Tailscale group, `-workspaces` the line that leads to it, and
 //! `-no-project` Settings over the New tab
-//! (`SHELBI_VISUAL_ONLY=settings-tailscale`).
+//! (`SHELBI_VISUAL_ONLY=settings-tailscale`). `state-settings-tailscale-ssh*`
+//! are its machines' table and the Tailscale SSH dialog
+//! (`SHELBI_VISUAL_ONLY=settings-tailscale-ssh`).
 //! `SHELBI_VISUAL_ONLY=panels` renders just the Review and Workspace
 //! screens and those states; `=settings` just Settings, its state and the
 //! components; `=issues` just the board, its states and the task pane;
@@ -3351,6 +3353,7 @@ impl Run {
         }
         self.settings_general_states();
         self.settings_tailscale();
+        self.settings_tailscale_ssh();
         // The Shelbi CLI field is read-only (`dt-cli-path-readonly`): there
         // is no focused state to draw.
         self.settings_project();
@@ -3470,7 +3473,7 @@ impl Run {
                         let mut cfg = shelbi_state::UserConfig::default();
                         cfg.tailscale.set_enabled(enabled);
                         v.load_config(cfg, window, cx);
-                        v.tailscale_read(Some(Reading { found, again: std::time::Duration::from_secs(20) }), cx);
+                        v.tailscale_read(Some(Reading { found, machines: Vec::new(), again: std::time::Duration::from_secs(20) }), cx);
                     });
                 })
                 .unwrap();
@@ -3483,6 +3486,86 @@ impl Run {
                 .unwrap();
             self.settle(handle);
             self.settle(handle);
+            self.save(handle, screen);
+        }
+    }
+
+    /// `state-settings-tailscale-ssh*`: the machines' table with a row in
+    /// every state, a machine's menu, and the dialog as it asks, waits for the
+    /// approval, shows the rule, and shows the steps by hand.
+    fn settings_tailscale_ssh(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        use shelbi_app::settings::tailscale::{Reading, Tailscale};
+        use shelbi_app::settings::tailscale_ssh::test_support::{by_hand, every_row, refused};
+        use shelbi_app::settings::tailscale_ssh::{Phase, Progress, Turn};
+        let link = "https://login.tailscale.com/a/1a2b3c4d5e6f".to_string();
+        let waits = Phase::Running { progress: Progress::NeedsApproval { link }, cancelled: false };
+        for (screen, menu, phase) in [
+            ("state-settings-tailscale-ssh", false, None),
+            ("state-settings-tailscale-ssh-menu", true, None),
+            ("state-settings-tailscale-ssh-ask", false, Some(Phase::Ask)),
+            ("state-settings-tailscale-ssh-approval", false, Some(waits)),
+            ("state-settings-tailscale-ssh-rule", false, Some(Phase::Failed(refused("ohmacky")))),
+            ("state-settings-tailscale-ssh-steps", false, Some(Phase::Failed(by_hand("ohmacky")))),
+            ("state-settings-tailscale-ssh-done", false, Some(Phase::Done)),
+            ("state-settings-tailscale-ssh-narrow", false, None),
+            ("state-settings-tailscale-ssh-narrow-steps", false, Some(Phase::Failed(by_hand("ohmacky")))),
+        ] {
+            let is_narrow = screen.contains("-narrow");
+            let handle = match is_narrow {
+                false => self.open(),
+                true => {
+                    crate::theme::motion::reset_pointers();
+                    let root = self.root();
+                    let size = size(px(SETTINGS_NARROW_W), px(self.height as f32));
+                    self.cx.open_offscreen_window(size, root).expect("open the offscreen window")
+                }
+            };
+            handle
+                .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(SettingsPage::General, window, cx))
+                .unwrap();
+            self.settle(handle);
+            let settings = handle.update(&mut self.cx, |w, _, _| w.offscreen_settings()).unwrap().expect("Settings");
+            handle
+                .update(&mut self.cx, |_, window, cx| {
+                    settings.update(cx, |v, cx| {
+                        let mut cfg = shelbi_state::UserConfig::default();
+                        cfg.tailscale.set_ssh(true);
+                        v.load_config(cfg, window, cx);
+                        let again = std::time::Duration::from_secs(20);
+                        v.tailscale_read(Some(Reading { found: Tailscale::Running, machines: every_row(), again }), cx);
+                    })
+                })
+                .unwrap();
+            self.settle(handle);
+            handle.update(&mut self.cx, |_, _, cx| settings.update(cx, |v, cx| v.offscreen_scroll_to_end(cx))).unwrap();
+            self.settle(handle);
+            handle
+                .update(&mut self.cx, |_, window, cx| {
+                    settings.update(cx, |v, cx| {
+                        if menu {
+                            // The one that also turns off.
+                            let select = v.ssh_select("n-ours").expect("its menu");
+                            select.update(cx, |s, cx| s.open(window, cx));
+                        }
+                        if phase.is_some() {
+                            v.ask_ssh("n-ohmacky", Turn::On, window, cx);
+                        }
+                    })
+                })
+                .unwrap();
+            self.settle(handle);
+            if let Some(phase) = phase {
+                let dialog = handle.update(&mut self.cx, |w, _, cx| w.ssh_dialog(cx)).unwrap().expect("the dialog");
+                handle.update(&mut self.cx, |_, _, cx| dialog.update(cx, |d, cx| d.stage(phase, cx))).unwrap();
+                self.settle(handle);
+            }
+            if is_narrow {
+                self.write_capture_at(handle.into(), screen, SETTINGS_NARROW_W as u32);
+                self.cx.update_window(handle.into(), |_, window, _| window.remove_window()).unwrap();
+                self.cx.run_until_parked();
+                continue;
+            }
             self.save(handle, screen);
         }
     }
@@ -6278,6 +6361,10 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-tailscale-ssh") {
+            self.settings_tailscale_ssh();
+            return;
+        }
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-tailscale") {
             self.settings_tailscale();
             return;

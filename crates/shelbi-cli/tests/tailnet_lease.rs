@@ -23,7 +23,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use shelbi_orchestrator::tailscale_ssh::turn::{turn_with, Now, Progress, Stopped, Timing, Turn, Why};
+use shelbi_orchestrator::tailscale_ssh::turn::{check_with, turn_with, Now, Progress, Stopped, Timing, Turn, Why};
+use shelbi_app::settings::tailscale_ssh::Again;
 use shelbi_orchestrator::tailscale_ssh::Busy;
 use shelbi_state::tailnet::lease::{last_answer, say, Answer, Cannot, Message, Reply, Request, Word};
 use shelbi_state::tailnet::policy::Suggestion;
@@ -355,7 +356,7 @@ fn a_refused_sign_in_shows_the_rule() {
         assert!(rule.allows.contains(device) && rule.lets_in.iter().any(|d| d == device), "{device}: {}", rule.allows);
     }
     assert!(narrower.text.contains(r#""src":    ["tag:shelbi-hub"]"#) && narrower.lets_in == ["mac1"]);
-    assert!(stopped.steps().is_empty(), "it's back as it was");
+    assert!(stopped.steps("Check").is_empty(), "it's back as it was");
 }
 
 #[test]
@@ -512,7 +513,7 @@ fn without_an_undo_nothing_is_run() {
     let world = World::new("noundo");
     let by_hand = |stopped: &Stopped| {
         assert_eq!(stopped.now, Now::NothingChanged);
-        let copies: Vec<_> = stopped.steps().iter().map(|s| s.copy).collect();
+        let copies: Vec<_> = stopped.steps("Check").iter().map(|s| s.copy).collect();
         assert_eq!(copies, [None, Some("sudo tailscale set --ssh"), Some("sudo tailscale set --ssh=false")]);
         assert!(matches!(stopped.policy, Some(Suggestion::Add { .. })), "the rule goes first: {stopped:?}");
         assert!(!world.serves());
@@ -572,7 +573,7 @@ fn a_mac_with_the_tailscale_app_is_left_alone() {
         stopped.message(),
         "devbox uses the Tailscale app, which can't accept Tailscale SSH. Shelbi keeps using your SSH keys."
     );
-    assert!(stopped.now == Now::NothingChanged && stopped.steps().is_empty() && stopped.policy.is_none());
+    assert!(stopped.now == Now::NothingChanged && stopped.steps("Check").is_empty() && stopped.policy.is_none());
     assert_eq!(world.ran(), [""; 0], "running the app's CLI can start the app");
     assert_eq!(ssh::cannot_serve(HOST).map(|c| c.why), Some(WhyNot::App));
 }
@@ -586,7 +587,7 @@ fn a_nas_gives_tailscales_own_reason() {
         stopped.message(),
         "devbox can't accept Tailscale SSH. Tailscale says: The Tailscale SSH server does not run on Synology."
     );
-    assert!(stopped.now == Now::NothingChanged && stopped.steps().is_empty());
+    assert!(stopped.now == Now::NothingChanged && stopped.steps("Check").is_empty());
     assert_eq!(ssh::cannot_serve(HOST).map(|c| c.why), Some(WhyNot::Unsupported));
     assert!(!world.serves() && ssh::in_force(HOST) == Connection::Plain);
 }
@@ -643,7 +644,7 @@ fn check_again_after_the_steps_by_hand_only_signs_in() {
     let refused = world.turn_on();
     assert!(matches!(refused.why, Why::Refused(_)), "{refused:?}");
     assert!(refused.now == Now::NothingChanged && refused.policy.is_some());
-    let copies: Vec<_> = refused.steps().iter().map(|s| s.copy).collect();
+    let copies: Vec<_> = refused.steps("Check").iter().map(|s| s.copy).collect();
     assert_eq!(copies, [Some("sudo tailscale set --ssh=false")], "there's no undo, so it says how");
 
     world.set("policy", "accept");
@@ -651,6 +652,80 @@ fn check_again_after_the_steps_by_hand_only_signs_in() {
     assert!(ssh::in_force(HOST).is_tailscale() && ssh::choice(HOST) == Some(Use::On));
     assert_eq!(ssh::turned_on_by_shelbi(HOST), None, "Shelbi didn't");
     assert_eq!(world.sets(), [""; 0]);
+}
+
+/// After the steps by hand on a machine without Shelbi, which couldn't be asked
+/// whether it's on.
+#[test]
+fn check_again_needs_no_shelbi_there() {
+    let world = World::new("check");
+    std::fs::remove_file(world.root.join("far/bin/shelbi")).unwrap();
+    let timing = Timing { one_try: Duration::from_secs(2), ..world.timing() };
+    let check = || check_with(&timing, HOST, HOST, &|_| {}, &AtomicBool::new(false));
+
+    let not_on = check().unwrap_err();
+    assert_eq!((&not_on.why, not_on.now), (&Why::NotOnYet, Now::NothingChanged));
+    assert_eq!(not_on.message(), "Tailscale doesn't say that Tailscale SSH is on at devbox.");
+    assert!(not_on.steps("Check").len() == 3 && not_on.policy.is_some() && not_on.again() == Again::Check);
+
+    // Turned on by hand, before the rule was added.
+    world.set("serves", "true");
+    world.set("policy", "refuse");
+    let refused = check().unwrap_err();
+    assert!(matches!(refused.why, Why::Refused(_)) && refused.policy.is_some(), "{refused:?}");
+    assert_eq!(refused.again(), Again::Check);
+    let copies: Vec<_> = refused.steps("Check").iter().map(|s| s.copy).collect();
+    assert_eq!(copies, [Some("sudo tailscale set --ssh=false")]);
+
+    world.set("policy", "accept");
+    check().unwrap();
+    assert!(ssh::in_force(HOST).is_tailscale() && ssh::choice(HOST) == Some(Use::On));
+    assert_eq!(ssh::turned_on_by_shelbi(HOST), None);
+    assert_eq!(world.ran(), [""; 0], "nothing ran its tailscale");
+}
+
+/// The command asks first, and without a terminal it needs `--yes`.
+#[test]
+fn the_command_changes_nothing_before_the_user_agrees() {
+    let world = World::new("command");
+    let run = |args: &[&str]| {
+        let mut command = Command::new(BIN);
+        command.args(["tailscale", "ssh"]).args(args).stdin(Stdio::null());
+        command.env("HOME", world.root.join("hub"));
+        let out = command.output().unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (out.status.success(), text(&out.stdout) + &text(&out.stderr))
+    };
+
+    let (went, said) = run(&["devbox", "on"]);
+    assert!(!went, "{said}");
+    for part in ["Turn on Tailscale SSH on devbox?", "tailscale set --ssh\n", "will hang", "--yes"] {
+        assert!(said.contains(part), "{part}: {said}");
+    }
+    assert_eq!(world.ran(), [""; 0], "it didn't even ask the machine");
+    assert!(!world.serves() && ssh::choice(HOST).is_none());
+
+    let (went, said) = run(&["nowhere", "on"]);
+    assert!(!went && said.contains("nowhere isn't a machine on your tailnet that Shelbi connects to"), "{said}");
+
+    // It offers it already, so there is nothing to agree to.
+    world.set("serves", "true");
+    let (went, said) = run(&["devbox", "on"]);
+    assert!(went && said.contains("Shelbi signs in to devbox with Tailscale SSH now."), "{said}");
+    assert!(ssh::in_force(HOST).is_tailscale());
+    assert!(world.sets().is_empty());
+
+    // Someone else turned it on there, so off is only about this computer.
+    let (went, said) = run(&["devbox", "off"]);
+    assert!(went && said.contains("devbox: off"), "{said}");
+    assert_eq!((ssh::choice(HOST), ssh::in_force(HOST)), (Some(Use::Off), Connection::Plain));
+    assert!(world.serves() && world.sets().is_empty());
+
+    let (went, said) = run(&["on"]);
+    assert!(went && said.contains("Connect with Tailscale SSH: on"), "{said}");
+    let (went, said) = run(&["devbox", "auto"]);
+    assert!(went && said.contains("devbox: automatic"), "{said}");
+    assert!(ssh::in_force(HOST).is_tailscale(), "as the switch says");
 }
 
 #[test]
@@ -664,7 +739,7 @@ fn when_the_undo_isnt_known_to_have_run_it_says_how_to_do_it_there() {
         "Shelbi couldn't sign in to devbox with Tailscale SSH on: Operation timed out. Shelbi can't tell whether \
          devbox turned Tailscale SSH back off."
     );
-    let steps = |turn| stopped(turn).steps().into_iter().map(|s| (s.text, s.copy)).collect::<Vec<_>>();
+    let steps = |turn| stopped(turn).steps("Check").into_iter().map(|s| (s.text, s.copy)).collect::<Vec<_>>();
     let back = |to: &str| format!("At devbox itself, run this to turn it back {to}.");
     assert_eq!(steps(Turn::On), [(back("off"), Some("sudo tailscale set --ssh=false"))]);
     assert_eq!(steps(Turn::Off), [(back("on"), Some("sudo tailscale set --ssh"))]);

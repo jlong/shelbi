@@ -236,8 +236,9 @@ enum Cmd {
     Doctor,
     /// How Shelbi uses Tailscale on this computer: what was found, each
     /// setting, and your tailnet's machines. `on` and `off` set "Use Tailscale
-    /// for machine status", and `tag` the tag whose machines are listed first
-    /// when you add one. Also in Settings ▸ General.
+    /// for machine status", `ssh` connects with Tailscale SSH, and `tag` sets the
+    /// tag whose machines are listed first when you add one. Also in Settings ▸
+    /// General.
     // Hidden whether or not Tailscale is here, so help reads the same for
     // everyone and never looks for it.
     #[command(hide = true)]
@@ -634,7 +635,7 @@ fn main() -> Result<()> {
             commands::config::run(cli.project, explicit_project, cmd)
         }
         Some(Cmd::Doctor) => commands::doctor::run(cli.project),
-        Some(Cmd::Tailscale { cmd }) => commands::tailscale::run(cmd),
+        Some(Cmd::Tailscale { cmd }) => commands::tailscale::run(cmd, cli.yes),
         Some(Cmd::Events { cmd }) => commands::events::run(cmd),
         Some(Cmd::Daemon { cmd }) => commands::daemon::run(cmd),
         Some(Cmd::Zen { cmd }) => commands::zen::run(cli.project, cmd),

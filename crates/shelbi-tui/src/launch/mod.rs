@@ -85,6 +85,15 @@ pub fn host_installer() -> Arc<dyn shelbi_app::launch::setup::HostInstaller> {
     shelbi_orchestrator::host_setup::installer()
 }
 
+/// What turns Tailscale SSH on or off at another machine. A test gets one that
+/// answers from a script, so none reaches a real machine.
+pub fn ssh_actions() -> Arc<dyn shelbi_app::settings::tailscale_ssh::SshActions> {
+    #[cfg(test)]
+    return Arc::new(shelbi_app::settings::tailscale_ssh::test_support::FakeSsh::default());
+    #[cfg(not(test))]
+    shelbi_orchestrator::tailscale_ssh::actions()
+}
+
 /// Open `session`, connected to from the standalone launch screen (the
 /// terminal is back to normal by now): that machine's Shelbi for the project
 /// runs in this terminal until the user quits it, reconnecting when `ssh`

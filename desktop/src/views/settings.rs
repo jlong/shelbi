@@ -144,6 +144,8 @@ use crate::theme::Theme;
 // Each page with its own render code: the view routes to it.
 #[path = "settings_general.rs"]
 mod general;
+#[path = "settings_tailscale_ssh.rs"]
+mod tailscale_ssh;
 #[path = "settings_appearance.rs"]
 mod appearance;
 #[cfg(test)]
@@ -177,7 +179,15 @@ impl TailscaleReader {
     fn get(cx: &App) -> Option<TailscaleReader> {
         cx.try_global::<TailscaleReader>()
             .cloned()
-            .or_else(|| (!cfg!(any(test, feature = "visual-check"))).then(|| TailscaleReader(Arc::new(shelbi_app::settings::tailscale::read))))
+            .or_else(|| {
+                if cfg!(any(test, feature = "visual-check")) {
+                    return None;
+                }
+                let actions = crate::platform::launch::ssh_actions(cx);
+                Some(TailscaleReader(Arc::new(move || {
+                    shelbi_app::settings::tailscale::read(&|host, name| actions.busy(host, name))
+                })))
+            })
     }
 }
 
@@ -465,6 +475,8 @@ pub struct SettingsView {
     /// tag is typed in, and the tag last put there.
     tailscale: Watch,
     tailscale_focus: FocusHandle,
+    /// "Connect with Tailscale SSH": its table and dialog.
+    ssh: tailscale_ssh::SshPart,
     tag_input: Entity<InputState>,
     tag_shown: String,
     /// The ANSI colors the user changed, the sixteen fields they are typed
@@ -683,6 +695,7 @@ impl SettingsView {
             app_icons: AppIcons::new(),
             tailscale: Watch::default(),
             tailscale_focus: cx.focus_handle(),
+            ssh: tailscale_ssh::SshPart::new(cx),
             tag_input,
             tag_shown: String::new(),
             ansi: [None; 16],
@@ -1136,11 +1149,18 @@ impl SettingsView {
         .detach();
     }
 
+    /// Look now, whenever the next look was due.
+    fn look_again(&mut self, cx: &mut Context<Self>) {
+        self.tailscale.ask();
+        self.look_for_tailscale(cx);
+    }
+
     /// A look for Tailscale ended (`None`: it couldn't look).
     pub(crate) fn tailscale_read(&mut self, reading: Option<Reading>, cx: &mut Context<Self>) {
         self.tailscale.landed(Instant::now(), reading.as_ref());
         if let Some(reading) = reading {
             self.tools.set_found(reading.found);
+            self.ssh.table.set_machines(reading.machines);
             self.follow_tailscale(cx);
         }
     }
@@ -2101,11 +2121,11 @@ impl SettingsView {
             if written.as_ref().is_none_or(|c| tool_setting_of(c).is_some()) {
                 cx.emit(SettingsEvent::ToolsChanged);
             }
-            if matches!(written, Some(Change::TailscaleEnabled(_))) {
+            if written.is_some_and(|c| c.is_tailscale_switch()) {
                 // Off, the look runs nothing and forgets what it knew; on, it
                 // finds out.
-                self.tailscale.ask();
-                self.look_for_tailscale(cx);
+                self.look_again(cx);
+                self.settle_tailscale(cx);
             }
         }
         self.follow_tailscale(cx);
@@ -2177,7 +2197,7 @@ fn tool_setting_of(change: &Change) -> Option<ToolSetting> {
     match change {
         Change::DiffTool(_) => Some(ToolSetting::DiffTool),
         Change::Editor(_) => Some(ToolSetting::Editor),
-        Change::Theme(_) | Change::AppIcon(_) | Change::TailscaleEnabled(_) | Change::TailscaleTag(_) => None,
+        Change::Theme(_) | Change::AppIcon(_) | Change::TailscaleEnabled(_) | Change::TailscaleSsh(_) | Change::TailscaleTag(_) => None,
     }
 }
 

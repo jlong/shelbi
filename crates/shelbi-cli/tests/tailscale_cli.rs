@@ -201,7 +201,8 @@ fn it_says_what_was_found_and_changes_each_setting() {
 
     let on = root.says(&["tailscale"]);
     assert!(on.starts_with("Tailscale is running\n"), "{on}");
-    assert!(on.contains("Use Tailscale for machine status: on\nShelbi tag: tag:shelbi\n"), "{on}");
+    let settings = "Use Tailscale for machine status: on\nConnect with Tailscale SSH: off\nShelbi tag: tag:shelbi\n";
+    assert!(on.contains(settings), "{on}");
     assert!(on.contains("  mac2     online\n") && on.contains("  ohmacky  offline · last seen"), "{on}");
     assert!(!on.contains("iphone"), "only machines Shelbi can run on: {on}");
     assert_eq!(tailscale.runs().len(), 1);
@@ -212,6 +213,14 @@ fn it_says_what_was_found_and_changes_each_setting() {
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("letters, numbers and dashes"));
     assert!(root.config().contains("tag: tag:my-devices"), "a bad tag changes nothing");
+
+    assert!(root.says(&["tailscale", "ssh", "on"]).contains("Connect with Tailscale SSH: on\n"));
+    assert!(root.config().contains("ssh: true"), "{}", root.config());
+    root.says(&["tailscale", "ssh", "off"]);
+    // For one machine, it has to be one that Shelbi connects to.
+    let none = root.run(&["tailscale", "ssh", "iphone-14-pro", "on", "--yes"]);
+    assert!(!none.status.success());
+    assert!(String::from_utf8_lossy(&none.stderr).contains("isn't a machine on your tailnet that Shelbi connects to"));
 
     let before = tailscale.runs().len();
     let off = root.says(&["tailscale", "off"]);
@@ -278,11 +287,14 @@ fn with_the_setting_off_no_command_runs_tailscale() {
     let root = Root::new("all");
     let mut commands = every_command(&root);
     assert!(commands.len() > 100, "{}", commands.len());
-    let more: [&[&str]; 9] = [
+    let more: [&[&str]; 12] = [
         &["__tailnet-lease", "look"],
         &[],
         &["tailscale"],
         &["tailscale", "tag", "mine"],
+        &["tailscale", "ssh", "on"],
+        &["tailscale", "ssh", "devbox", "on", "--yes"],
+        &["tailscale", "ssh", "devbox", "auto"],
         &["tailscale", "off"],
         &["docs", "tree"],
         &["machine", "check", "devbox"],

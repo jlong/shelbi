@@ -713,6 +713,21 @@ pub(crate) fn hosts_in_use(cx: &App) -> BTreeSet<String> {
         .collect()
 }
 
+/// How many shells and other panes the app's windows have open on the machine
+/// `host` is. Not while one of them is being updated, which hides its own.
+pub(crate) fn shells_on(host: &str, cx: &App) -> usize {
+    use crate::panes::set::PaneMachine;
+    let is_there = |set: &&crate::panes::PaneSet| match &set.machine {
+        PaneMachine::Local => false,
+        PaneMachine::Remote(far) => shelbi_state::tailnet::ssh::is_same_machine(&far.host, host),
+    };
+    shelbi_windows(cx)
+        .into_iter()
+        .filter_map(|h| h.read(cx).ok())
+        .map(|w| w.panes.values().filter(is_there).flat_map(|set| set.sessions.values()).filter(|s| s.ended.is_none()).count())
+        .sum()
+}
+
 /// A machine picked where no window of the app's moves (the launch window's
 /// machine row, a remote project there, a row's Open in New Window): the
 /// frontmost window already on `machine` comes up (on `then`'s tab, when
@@ -3067,6 +3082,7 @@ impl ShelbiWindow {
                 cx.defer(move |cx| crate::views::remote_session::open_terminal_view(session, connector, cx));
             }
             MachineClick::Install => cx.open_url(boot_view::INSTALL_URL),
+            MachineClick::OpenLink(link) => cx.open_url(&link),
             MachineClick::Setup(press) => {
                 if let Some(text) = self.registry.update(cx, |r, _| r.press_setup(&host, press)) {
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
@@ -5515,7 +5531,7 @@ impl ShelbiWindow {
             return;
         };
         let view = view.clone();
-        if self.pool_dialog.is_some() || view.read(cx).machine_form().is_some() {
+        if self.dialog_open(cx) {
             return;
         }
         let page = view.read(cx).workspaces();
@@ -5580,8 +5596,7 @@ impl ShelbiWindow {
     /// Feedback…) over the window, closing an overlay first. It waits while
     /// another dialog is up, and opens once.
     pub(crate) fn open_feedback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let machine_form = matches!(&self.route, Route::Settings(view) if view.read(cx).machine_form().is_some());
-        if self.modal_open() || machine_form {
+        if self.dialog_open(cx) {
             return;
         }
         if self.overlay.is_some() {
@@ -5601,8 +5616,7 @@ impl ShelbiWindow {
     /// pickers list the board's workflows (read from disk when the board
     /// hasn't loaded). It waits while another dialog is up, and opens once.
     pub(crate) fn open_new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let machine_form = matches!(&self.route, Route::Settings(view) if view.read(cx).machine_form().is_some());
-        if self.modal_open() || machine_form || self.chooser {
+        if self.dialog_open(cx) || self.chooser {
             return;
         }
         if self.overlay.is_some() {
@@ -5667,8 +5681,7 @@ impl ShelbiWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let machine_form = matches!(&self.route, Route::Settings(view) if view.read(cx).machine_form().is_some());
-        if self.modal_open() || machine_form {
+        if self.dialog_open(cx) {
             return;
         }
         if self.overlay.is_some() {
@@ -5706,6 +5719,24 @@ impl ShelbiWindow {
             d.update(cx, |d, cx| d.dismiss(cx));
         } else if let Some((d, _, _)) = &self.connect {
             d.update(cx, |d, cx| d.dismiss(cx));
+        }
+    }
+
+    /// [`Self::modal_open`], or one of Settings' own dialogs is up (a
+    /// machine's form, Tailscale SSH at a machine).
+    fn dialog_open(&self, cx: &App) -> bool {
+        let in_settings = match &self.route {
+            Route::Settings(view) => view.read(cx).machine_form().is_some() || self.ssh_dialog(cx).is_some(),
+            _ => false,
+        };
+        in_settings || self.modal_open()
+    }
+
+    /// Settings ▸ General's dialog for Tailscale SSH at a machine.
+    pub(crate) fn ssh_dialog(&self, cx: &App) -> Option<Entity<crate::views::ssh_dialog::SshDialogView>> {
+        match &self.route {
+            Route::Settings(view) => view.read(cx).ssh_dialog(),
+            _ => None,
         }
     }
 
@@ -9076,7 +9107,7 @@ impl ShelbiWindow {
         }
         // A workspace dialog is modal: it takes its keys ahead of everything
         // (`WorkspaceDialog::key`), and nothing behind it gets any.
-        if self.modal_open() {
+        if self.modal_open() || self.ssh_dialog(cx).is_some() {
             return;
         }
         let Some(chord) = chord else {
@@ -10137,6 +10168,11 @@ impl ShelbiWindow {
             _ => None,
         };
 
+        // Settings ▸ General's dialog for Tailscale SSH at a machine.
+        let ssh_dialog = self
+            .ssh_dialog(cx)
+            .map(|dialog| crate::views::ssh_dialog::render_layer(dialog, px(main_left), &theme));
+
         // The workspace dialog, over the whole window, its panel centered over
         // the main area.
         let pool_dialog = self.pool_dialog.as_ref().map(|(dialog, _)| {
@@ -10238,6 +10274,7 @@ impl ShelbiWindow {
                 }))
             })
             .children(machine_form)
+            .children(ssh_dialog)
             .children(pool_dialog)
             .children(feedback)
             .children(new_task)
@@ -10679,6 +10716,10 @@ mod new_tab_tests;
 #[cfg(test)]
 #[path = "app_tailscale_tests.rs"]
 mod tailscale_tests;
+
+#[cfg(test)]
+#[path = "app_tailscale_ssh_tests.rs"]
+mod tailscale_ssh_tests;
 
 #[cfg(test)]
 #[path = "app_shell_tab_tests.rs"]

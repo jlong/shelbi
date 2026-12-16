@@ -159,6 +159,8 @@ pub enum Change {
     DiffTool(Option<ToolChoice>),
     /// "Use Tailscale for machine status" (`tailscale.enabled`).
     TailscaleEnabled(bool),
+    /// "Connect with Tailscale SSH" (`tailscale.ssh`).
+    TailscaleSsh(bool),
     /// The Shelbi tag (`tailscale.tag`).
     TailscaleTag(String),
 }
@@ -179,14 +181,24 @@ impl Change {
             Change::AppIcon(icon) => cfg.desktop.app_icon = Some(*icon),
             Change::Editor(editor) => cfg.editor = editor.clone(),
             Change::DiffTool(diff_tool) => cfg.diff_tool = diff_tool.clone(),
-            Change::TailscaleEnabled(_) | Change::TailscaleTag(_) => self.apply_tailscale(&mut cfg.tailscale),
+            Change::TailscaleEnabled(_) | Change::TailscaleSsh(_) | Change::TailscaleTag(_) => {
+                self.apply_tailscale(&mut cfg.tailscale)
+            }
         }
+    }
+
+    /// Whether it's a Tailscale switch, which changes how Shelbi connects:
+    /// once it's saved, look for Tailscale again, and have
+    /// [`SshActions::settle`](super::tailscale_ssh::SshActions::settle) follow it.
+    pub fn is_tailscale_switch(&self) -> bool {
+        matches!(self, Change::TailscaleEnabled(_) | Change::TailscaleSsh(_))
     }
 
     /// Apply this change to the `tailscale:` block, if it's one of its keys.
     fn apply_tailscale(&self, tailscale: &mut TailscaleConfig) {
         match self {
             Change::TailscaleEnabled(on) => tailscale.set_enabled(*on),
+            Change::TailscaleSsh(on) => tailscale.set_ssh(*on),
             Change::TailscaleTag(tag) => tailscale.set_tag(tag),
             Change::Theme(_) | Change::AppIcon(_) | Change::Editor(_) | Change::DiffTool(_) => {}
         }
@@ -819,6 +831,7 @@ impl GeneralForm {
             Change::Editor(choice) => choice.as_ref() == self.tool(ToolSetting::Editor),
             Change::DiffTool(choice) => choice.as_ref() == self.tool(ToolSetting::DiffTool),
             Change::TailscaleEnabled(on) => *on == self.tailscale().enabled(),
+            Change::TailscaleSsh(on) => *on == self.tailscale().ssh(),
             Change::TailscaleTag(tag) => tag == self.tailscale().tag(),
             Change::Theme(theme) => *theme == self.client_theme(),
             Change::AppIcon(icon) => *icon == self.app_icon(),
@@ -904,6 +917,23 @@ impl GeneralForm {
         let change = Change::TailscaleEnabled(on);
         let usable = self.tailscale_group().is_some_and(|g| g != Group::NotFound);
         if !usable || !self.editable() || self.shows(&change) {
+            return None;
+        }
+        self.cancel_edit();
+        self.begin(change)
+    }
+
+    /// "Connect with Tailscale SSH" was flipped: the change to write, or
+    /// `None` while the switch isn't shown or the form can't save.
+    pub fn toggle_tailscale_ssh(&mut self) -> Option<Change> {
+        self.set_tailscale_ssh(!self.tailscale().ssh())
+    }
+
+    /// Turn it on or off: the change to write, as
+    /// [`Self::toggle_tailscale_ssh`].
+    pub fn set_tailscale_ssh(&mut self, on: bool) -> Option<Change> {
+        let change = Change::TailscaleSsh(on);
+        if self.tailscale_group() != Some(Group::On) || !self.editable() || self.shows(&change) {
             return None;
         }
         self.cancel_edit();

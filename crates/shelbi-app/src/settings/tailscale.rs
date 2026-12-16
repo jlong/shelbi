@@ -6,10 +6,16 @@
 //!  Tailscale
 //!  Use Tailscale for machine status                              [ on ]
 //!  Shows when a machine is offline and offers your tailnet's machines.
+//!  Connect with Tailscale SSH                                    [ off ]
+//!  Signs in with your tailnet identity instead of SSH keys, …
 //!  Shelbi tag                                     [ tag:shelbi        ]
 //!  Machines with this tag are listed first when you add one.
+//!  Machine     Offers it                          Use it
+//!  devbox      Yes                                [ Automatic ▾ ]
 //!  These settings apply to every project on this Mac.
 //! ```
+//!
+//! The Tailscale SSH switch's words and the table are [`super::tailscale_ssh`]'s.
 //!
 //! The settings are this computer's, whichever project (or none) the window
 //! shows, so they go through the General page's own form and saves
@@ -24,6 +30,8 @@
 use std::time::{Duration, Instant};
 
 use shelbi_state::tailnet::{self, Backend, Refresh, TailnetFile};
+
+use super::tailscale_ssh::{read_machines, Machine};
 
 /// The group's title.
 pub const TITLE: &str = "Tailscale";
@@ -68,17 +76,24 @@ impl From<&TailnetFile> for Tailscale {
 }
 
 /// A look for Tailscale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reading {
     pub found: Tailscale,
+    /// The machines Shelbi connects to that are on the tailnet, while it runs.
+    pub machines: Vec<Machine>,
     /// How long to wait before looking again, while Settings stays open.
     pub again: Duration,
 }
 
+/// How often to look while a row is about to change by itself: a worker ends,
+/// or someone approves a sign-in.
+pub const SOON: Duration = Duration::from_secs(5);
+
 /// Look for Tailscale, and ask it for its status when the setting is on and
 /// the shared file isn't recent. Blocks for as long as `tailscale` runs, so
-/// never call it from a UI thread. `None` when it couldn't look.
-pub fn read() -> Option<Reading> {
+/// never call it from a UI thread. `None` when it couldn't look. `busy` says
+/// what runs at a host ([`super::tailscale_ssh::SshActions::busy`]).
+pub fn read(busy: &dyn Fn(&str, &str) -> Option<String>) -> Option<Reading> {
     let refresh = tailnet::refresh_if_older_than(tailnet::POLL)
         .map_err(|e| tracing::debug!("couldn't look for Tailscale: {e}"))
         .ok()?;
@@ -88,14 +103,20 @@ pub fn read() -> Option<Reading> {
         Refresh::Off => Tailscale::Installed,
         Refresh::Recent(file) | Refresh::Ran(file) => Tailscale::from(file),
     };
+    let machines = match &refresh {
+        Refresh::Recent(file) | Refresh::Ran(file) if found == Tailscale::Running => read_machines(file, busy),
+        _ => Vec::new(),
+    };
+    let is_moving = |m: &Machine| m.busy.is_some() || m.is_pending || m.approval.is_some();
     let again = match found {
         // Nothing changes by itself but an install.
         Tailscale::NotFound | Tailscale::Installed => tailnet::FIND_AGAIN,
         // The user may be starting it right now, to see this change.
         Tailscale::NotRunning => tailnet::POLL,
+        Tailscale::Running if machines.iter().any(is_moving) => SOON,
         Tailscale::Running => refresh.wait(),
     };
-    Some(Reading { found, again })
+    Some(Reading { found, machines, again })
 }
 
 /// When to look, while Settings shows something that depends on it: when it
@@ -221,7 +242,7 @@ mod tests {
     fn one_look_at_a_time_and_a_change_asks_again() {
         let mut w = Watch::default();
         let t = Instant::now();
-        let reading = Reading { found: Tailscale::Running, again: Duration::from_secs(20) };
+        let reading = Reading { found: Tailscale::Running, machines: Vec::new(), again: Duration::from_secs(20) };
         assert!(w.begin(t));
         assert!(!w.begin(t), "one at a time");
         w.landed(t, Some(&reading));
@@ -282,6 +303,24 @@ mod tests {
         f.set_found(Tailscale::Installed);
         assert_eq!(f.toggle_tailscale(), Some(Change::TailscaleEnabled(true)));
         assert_eq!(f.tailscale_group(), Some(Group::On));
+    }
+
+    #[test]
+    fn the_ssh_switch_is_there_only_while_tailscale_runs() {
+        let mut f = form(TailscaleConfig::default(), Tailscale::Running);
+        assert!(!f.tailscale().ssh(), "off by default");
+        let change = f.toggle_tailscale_ssh().unwrap();
+        assert_eq!(change, Change::TailscaleSsh(true));
+        assert!(f.tailscale().ssh(), "shown while it saves");
+        f.saved_result(Ok(written(&change)));
+        assert_eq!(written(&change).tailscale, TailscaleConfig { ssh: Some(true), ..Default::default() });
+        assert_eq!(f.set_tailscale_ssh(true), None, "already on");
+        let change = f.toggle_tailscale_ssh().unwrap();
+        assert_eq!(written(&change).tailscale, TailscaleConfig::default(), "off writes no key");
+
+        for found in [Tailscale::NotFound, Tailscale::NotRunning, Tailscale::Installed] {
+            assert_eq!(form(TailscaleConfig::default(), found).toggle_tailscale_ssh(), None, "{found:?}");
+        }
     }
 
     #[test]

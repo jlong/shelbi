@@ -3,6 +3,8 @@
 //! section 6). Both write `~/.shelbi/config.yaml` through
 //! [`shelbi_state::update_user_config`], which keeps keys it doesn't know.
 //!
+//! `shelbi tailscale ssh` is in [`ssh`].
+//!
 //! It's left out of `shelbi --help` for everyone, so help never has to look
 //! for Tailscale. With the setting off nothing here runs `tailscale`.
 
@@ -15,8 +17,11 @@ use chrono::{DateTime, Utc};
 use clap::Subcommand;
 
 use shelbi_app::settings::tailscale::{Tailscale, NOT_FOUND, NOT_RUNNING, STATUS_LABEL, TAG_LABEL};
+use shelbi_app::settings::tailscale_ssh::{read_machines, SSH_LABEL};
 use shelbi_state::tailnet::{self, MachineState, Offline, PeerState, Refresh, TailnetFile};
 use shelbi_state::TailscaleConfig;
+
+mod ssh;
 
 #[derive(Debug, Subcommand)]
 pub enum TailscaleCmd {
@@ -29,20 +34,42 @@ pub enum TailscaleCmd {
         /// Such as `tag:shelbi` (the default). `tag:` can be left out.
         tag: String,
     },
+    /// Connect with Tailscale SSH: `shelbi tailscale ssh on` for every machine
+    /// that offers it, or `shelbi tailscale ssh devbox on` for one.
+    ///
+    /// Turning it on for a machine that doesn't offer it runs `tailscale set
+    /// --ssh` there, so it asks first. `--yes` agrees to that without being
+    /// asked, and is needed without a terminal. `auto` has the machine
+    /// follow the setting for all of them. Off means that Shelbi doesn't rely
+    /// on it.
+    Ssh {
+        /// `on` or `off`. For one machine, its name and then `on`, `off` or
+        /// `auto`.
+        #[arg(required = true, num_args = 1..=2, value_name = "MACHINE> <ON|OFF|AUTO")]
+        what: Vec<String>,
+    },
 }
 
-pub fn run(cmd: Option<TailscaleCmd>) -> Result<()> {
-    if let Some(cmd) = cmd {
+/// `yes` is the flag itself. The environment can't agree to a change at a
+/// machine.
+pub fn run(cmd: Option<TailscaleCmd>, yes: bool) -> Result<()> {
+    if let Some(TailscaleCmd::Ssh { what }) = &cmd {
+        if !ssh::run(what, yes)? {
+            return Ok(());
+        }
+    } else if let Some(cmd) = cmd {
         // Checked before anything is written.
         let tag = match &cmd {
             TailscaleCmd::Tag { tag } => Some(shelbi_state::parse_tailscale_tag(tag).map_err(|e| anyhow!(e))?),
-            TailscaleCmd::On | TailscaleCmd::Off => None,
+            TailscaleCmd::On | TailscaleCmd::Off | TailscaleCmd::Ssh { .. } => None,
         };
         shelbi_state::update_user_config(|c| match (&cmd, &tag) {
             (TailscaleCmd::On, _) => c.tailscale.set_enabled(true),
             (TailscaleCmd::Off, _) => c.tailscale.set_enabled(false),
             (TailscaleCmd::Tag { .. }, tag) => c.tailscale.set_tag(tag.as_deref().unwrap_or_default()),
+            (TailscaleCmd::Ssh { .. }, _) => {}
         })?;
+        shelbi_orchestrator::tailscale_ssh::settle_without_daemon();
     }
     let settings = shelbi_state::load_user_config()?.tailscale;
     let hosts = tailnet::hosts_in_use();
@@ -77,9 +104,11 @@ fn report(
         (true, Some(_), Some(_)) => "Tailscale is running",
     };
     let on = if settings.enabled() { "on" } else { "off" };
-    let mut out = format!("{status}\n\n{STATUS_LABEL}: {on}\n{TAG_LABEL}: {}\n", settings.tag());
+    let ssh = if settings.ssh() { "on" } else { "off" };
+    let mut out = format!("{status}\n\n{STATUS_LABEL}: {on}\n{SSH_LABEL}: {ssh}\n{TAG_LABEL}: {}\n", settings.tag());
     if let Some(file) = running {
         machines(&mut out, file, hosts, settings.tag(), now);
+        section(&mut out, "Tailscale SSH", ssh::rows(&read_machines(file, &ssh::busy)));
     }
     out
 }

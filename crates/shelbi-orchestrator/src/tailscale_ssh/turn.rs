@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use shelbi_app::launch::setup::SetupKind;
+use shelbi_app::settings::tailscale_ssh::{Again, Failed};
 use shelbi_core::Host;
 use shelbi_ssh::failure::{classify_failure, ConnectionFailure, FailedPart};
 use shelbi_state::tailnet::lease::{self, Answer, Cannot, Message, Passed, Reply, Request, Word};
@@ -27,24 +29,11 @@ use shelbi_state::tailnet::policy::{self, Suggestion};
 use shelbi_state::tailnet::ssh::{self, Connection, WhyNot};
 use shelbi_state::tailnet::{self, Peer, PeerState};
 
+pub use shelbi_app::settings::tailscale_ssh::{Progress, Step};
 pub use shelbi_state::tailnet::lease::Turn;
 
 use super::{hold_idle, ready_forward, Busy, Idle, Reach};
 use crate::remote_session;
-
-/// What is going on, for whoever waits.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Progress {
-    /// Nothing is changed yet.
-    Checking,
-    /// The machine is being changed. From here on it undoes it by itself.
-    Changing,
-    SigningIn,
-    /// Tailscale wants someone to open this link and approve the sign-in. Open
-    /// it only when the user says so.
-    NeedsApproval { link: String },
-    ChangingBack,
-}
 
 /// Why the machine isn't turned the way it was asked to be.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,6 +70,8 @@ pub enum Why {
     NoSignIn(String),
     /// Tailscale didn't show this computer the change in time.
     NotShown,
+    /// The user turned it on there, and Tailscale doesn't show it.
+    NotOnYet,
     /// The machine undid it before the sign-in worked.
     TooLate,
     Failed(String),
@@ -107,14 +98,6 @@ pub struct Stopped {
     /// The rule the tailnet's policy needs, when that is what is missing or the
     /// first of the [`steps`](Stopped::steps).
     pub policy: Option<Suggestion>,
-}
-
-/// One thing for the user to do.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Step {
-    pub text: String,
-    /// A command to copy.
-    pub copy: Option<&'static str>,
 }
 
 const ON_BY_HAND: &str = "sudo tailscale set --ssh";
@@ -170,6 +153,7 @@ impl Stopped {
             Why::NotApproved => "Nobody approved the sign-in on Tailscale in time.".into(),
             Why::NoSignIn(line) => format!("Shelbi couldn't sign in to {name} with Tailscale SSH {on_off}: {line}."),
             Why::NotShown => format!("Tailscale didn't say in time that Tailscale SSH is on at {name}."),
+            Why::NotOnYet => format!("Tailscale doesn't say that Tailscale SSH is on at {name}."),
             Why::TooLate => format!("{name} heard nothing from Shelbi for too long."),
             Why::Failed(said) => format!("Tailscale SSH couldn't be turned {on_off} on {name}: {said}"),
         }
@@ -206,8 +190,9 @@ impl Stopped {
 
     /// What the user can do by hand, in the safe order: where Shelbi changed
     /// nothing because the machine couldn't undo it, and where it can't tell
-    /// what the machine did.
-    pub fn steps(&self) -> Vec<Step> {
+    /// what the machine did. `check` is how the user has Shelbi try to sign in
+    /// after that: "Press Check Again".
+    pub fn steps(&self, check: &str) -> Vec<Step> {
         let step = |text: String, copy| Step { text, copy: Some(copy) };
         let at_it = |copy| {
             let back = if copy == OFF_BY_HAND { "off" } else { "on" };
@@ -217,7 +202,9 @@ impl Stopped {
             (Now::Unknown, Turn::On) => return vec![at_it(OFF_BY_HAND)],
             (Now::Unknown, Turn::Off) => return vec![at_it(ON_BY_HAND)],
             // It was on before Shelbi looked.
-            (Now::NothingChanged, Turn::On) if matches!(self.why, Why::Refused(_)) => return vec![at_it(OFF_BY_HAND)],
+            (Now::NothingChanged, Turn::On) if matches!(self.why, Why::Refused(_) | Why::NoSignIn(_)) => {
+                return vec![at_it(OFF_BY_HAND)];
+            }
             _ if !self.is_for_steps() => return Vec::new(),
             _ => {}
         }
@@ -229,7 +216,7 @@ impl Stopped {
                 Step { text: "Add the rule to your tailnet policy first.".into(), copy: None },
                 step(by_hand, ON_BY_HAND),
                 step(
-                    format!("Press Check Again. If Shelbi can't sign in, run this at {name}. {no_undo}"),
+                    format!("{check}. If Shelbi can't sign in, run this at {name}. {no_undo}"),
                     OFF_BY_HAND,
                 ),
             ],
@@ -243,7 +230,7 @@ impl Stopped {
     /// The change itself could work. Only its undo couldn't.
     fn is_for_steps(&self) -> bool {
         let can_by_hand = match &self.why {
-            Why::NoUndo | Why::NoShelbi | Why::OldShelbi => true,
+            Why::NoUndo | Why::NoShelbi | Why::OldShelbi | Why::NotOnYet => true,
             Why::Cannot(cannot) => matches!(
                 cannot,
                 Cannot::NeedsSudo | Cannot::SetOff | Cannot::NoSshServer | Cannot::Failed { .. } | Cannot::Other
@@ -251,6 +238,33 @@ impl Stopped {
             _ => false,
         };
         can_by_hand && self.now == Now::NothingChanged
+    }
+
+    /// What can come after this.
+    pub fn again(&self) -> Again {
+        match &self.why {
+            Why::NotOnTailnet | Why::OtherServer | Why::NotOurs | Why::Unsupported(_) => Again::No,
+            Why::Cannot(Cannot::MacApp) => Again::No,
+            // The machine is the user's to change. Only the sign-in is left.
+            _ if self.turn.is_on() && !self.steps("").is_empty() => Again::Check,
+            _ => Again::Try,
+        }
+    }
+
+    /// For the dialog that asked for it. `check` is as in [`Stopped::steps`].
+    pub fn into_failed(self, check: &str) -> Failed {
+        let update = || SetupKind::Update { from: String::new() };
+        Failed {
+            message: self.message(),
+            steps: self.steps(check),
+            again: self.again(),
+            setup: match self.why {
+                Why::NoShelbi => Some(SetupKind::Install),
+                Why::OldShelbi => Some(update()),
+                _ => None,
+            },
+            policy: self.policy.map(Box::new),
+        }
     }
 }
 
@@ -297,8 +311,7 @@ impl Default for Timing {
 /// approve the sign-in. `cancel` undoes it. `tell` hears how far it is.
 ///
 /// **The user has to have agreed to this, for this machine.** Where the server
-/// is already on, turning it on changes nothing there and only tries to sign in,
-/// so this is also what "Check Again" does after the steps by hand.
+/// is already on, turning it on changes nothing there and only tries to sign in.
 pub fn turn(
     host: &str,
     name: &str,
@@ -307,6 +320,25 @@ pub fn turn(
     cancel: &AtomicBool,
 ) -> Result<(), Box<Stopped>> {
     turn_with(&Timing::default(), host, name, turn, tell, cancel)
+}
+
+/// Sign in with Tailscale SSH to the machine `host` is, called `name`, after the
+/// user turned it on there by hand, and have Shelbi do so from then on. It
+/// changes nothing on the machine, and needs no Shelbi there.
+pub fn check(host: &str, name: &str, tell: &dyn Fn(Progress), cancel: &AtomicBool) -> Result<(), Box<Stopped>> {
+    check_with(&Timing::default(), host, name, tell, cancel)
+}
+
+/// [`check`], for a test that can't take as long.
+#[doc(hidden)]
+pub fn check_with(
+    timing: &Timing,
+    host: &str,
+    name: &str,
+    tell: &dyn Fn(Progress),
+    cancel: &AtomicBool,
+) -> Result<(), Box<Stopped>> {
+    Change::new(timing, host, Turn::On, tell, cancel).end(name, Change::check)
 }
 
 /// [`turn`], for a test that can't take as long.
@@ -319,16 +351,7 @@ pub fn turn_with(
     tell: &dyn Fn(Progress),
     cancel: &AtomicBool,
 ) -> Result<(), Box<Stopped>> {
-    let ssh = Host::Ssh { host: host.to_string() };
-    let mut change = Change { timing, host, ssh, turn, tell, cancel, peer: None, user: None };
-    change.run().map_err(|(why, now)| {
-        tracing::info!(host, ?turn, ?why, ?now, "Tailscale SSH wasn't changed");
-        let mut stopped = Stopped { turn, name: name.to_string(), why, now, policy: None };
-        if turn.is_on() && (matches!(stopped.why, Why::Refused(_)) || stopped.is_for_steps()) {
-            stopped.policy = change.policy();
-        }
-        Box::new(stopped)
-    })
+    Change::new(timing, host, turn, tell, cancel).end(name, Change::run)
 }
 
 /// One change of one machine.
@@ -367,7 +390,43 @@ fn unchanged(why: Why) -> (Why, Now) {
     (why, Now::NothingChanged)
 }
 
-impl Change<'_> {
+impl<'a> Change<'a> {
+    fn new(
+        timing: &'a Timing,
+        host: &'a str,
+        turn: Turn,
+        tell: &'a dyn Fn(Progress),
+        cancel: &'a AtomicBool,
+    ) -> Change<'a> {
+        let ssh = Host::Ssh { host: host.to_string() };
+        Change { timing, host, ssh, turn, tell, cancel, peer: None, user: None }
+    }
+
+    /// Run `what`, and where that didn't work, say what would.
+    fn end(mut self, name: &str, what: impl FnOnce(&mut Self) -> Ended<()>) -> Result<(), Box<Stopped>> {
+        what(&mut self).map_err(|(why, now)| {
+            let turn = self.turn;
+            tracing::info!(host = self.host, ?turn, ?why, ?now, "Tailscale SSH wasn't changed");
+            let mut stopped = Stopped { turn, name: name.to_string(), why, now, policy: None };
+            if turn.is_on() && (matches!(stopped.why, Why::Refused(_)) || stopped.is_for_steps()) {
+                stopped.policy = self.policy();
+            }
+            Box::new(stopped)
+        })
+    }
+
+    /// Only the sign-in, where the user made the change.
+    fn check(&mut self) -> Ended<()> {
+        (self.tell)(Progress::Checking);
+        let peer = self.find_peer().map_err(unchanged)?;
+        self.peer = Some(peer.clone());
+        // It may have been turned on just now.
+        if !self.wait_until_shown(true, self.timing.one_try) {
+            return Err(unchanged(if self.is_cancelled() { Why::Cancelled } else { Why::NotOnYet }));
+        }
+        self.as_it_is(&peer).map_err(unchanged)
+    }
+
     fn run(&mut self) -> Ended<()> {
         (self.tell)(Progress::Checking);
         let peer = self.find_peer().map_err(unchanged)?;
@@ -584,6 +643,11 @@ impl Change<'_> {
             } else if failure.part == FailedPart::SignIn {
                 refused += 1;
                 if refused >= self.timing.refusals {
+                    // With nobody to approve it, the machine changes back, and
+                    // then refuses.
+                    if link_told.is_some() {
+                        self.keep(holder).map_err(|_| Why::NotApproved)?;
+                    }
                     return Err(if is_policy(&failure) { Why::Refused(line) } else { Why::NoSignIn(line) });
                 }
             } else if Instant::now() >= until {

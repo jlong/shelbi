@@ -269,7 +269,20 @@ impl<H: Copy + PartialEq> FormLines<H> {
     /// Draw the lines into `content`, scrolled to keep `focus` in view (the
     /// footer pinned to the bottom when they don't all fit), and record
     /// each control's (visible) click target in `hits`.
-    pub(crate) fn render(mut self, f: &mut Frame, content: Rect, focus: H, hits: &mut Vec<(Rect, H)>) {
+    pub(crate) fn render(self, f: &mut Frame, content: Rect, focus: H, hits: &mut Vec<(Rect, H)>) {
+        self.render_scrolled(f, content, focus, 0, hits);
+    }
+
+    /// [`Self::render`], scrolled `by` lines from there by hand. Returns how
+    /// many of them there was room for.
+    pub(crate) fn render_scrolled(
+        mut self,
+        f: &mut Frame,
+        content: Rect,
+        focus: H,
+        by: isize,
+        hits: &mut Vec<(Rect, H)>,
+    ) -> isize {
         let height = content.height as usize;
         // The footer pins only when the fields keep a few rows of their own.
         let at = self.footer.filter(|at| self.lines.len() > height && self.lines.len() - at + 4 <= height);
@@ -283,7 +296,9 @@ impl<H: Copy + PartialEq> FormLines<H> {
                 (height, Vec::new())
             }
         };
-        let skip = self.scroll(focus, body_h);
+        let to_focus = self.scroll(focus, body_h);
+        let last = self.lines.len().saturating_sub(body_h).max(to_focus);
+        let skip = to_focus.saturating_add_signed(by).min(last);
         let body = Rect { height: body_h as u16, ..content };
         f.render_widget(Paragraph::new(self.lines.into_iter().skip(skip).collect::<Vec<_>>()), body);
         let footer_y = content.y + body_h as u16;
@@ -300,6 +315,7 @@ impl<H: Copy + PartialEq> FormLines<H> {
                 hits.push((Rect { x: content.x + c.x, y, width: c.w.max(1), height: 1 }, c.hit));
             }
         }
+        skip as isize - to_focus as isize
     }
 }
 
