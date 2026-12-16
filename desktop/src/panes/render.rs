@@ -9,10 +9,13 @@
 //! a window too small for the layout shows the focused pane alone with a
 //! band saying so (the squeeze) instead of slivers.
 //!
-//! - Unfocused session panes carry the `pane_inactive_scrim`; a press on one
-//!   focuses it without reaching its program (iTerm's rule), the wheel
-//!   still scrolls it. The focused pane is clear, and its cursor is solid
-//!   while the others' are hollow, as today. No ring.
+//! - Each pane paints its own background, and reads its colors from it
+//!   ([`crate::theme::surface`]): the focused pane's is the canvas (unless
+//!   the nav has the focus), every other's the sidebar's, as are the strips
+//!   the dividers stand in. No scrim, no ring. The focused pane's cursor is
+//!   solid while the others' are hollow.
+//! - A press on an unfocused session pane focuses it without reaching its
+//!   program (iTerm's rule); the wheel still scrolls it.
 //! - A zoomed pane carries a small "Zoomed · 3 panes" chip at its top
 //!   right; a click on it un-zooms.
 //! - An unfocused pane whose program rang the bell flashes its edge in
@@ -38,27 +41,28 @@ use super::{CANT_ATTACH_TEXT, CHOOSING_TEXT, REATTACHING_TEXT};
 use crate::app::ShelbiWindow;
 use crate::elements::terminal::metrics::PRIMARY_FAMILY;
 use crate::theme::style::{self, ButtonKind, ButtonSize};
+use crate::theme::surface::{self, Surfaces};
 use crate::theme::{Hue, Theme};
 
 /// The inset of the zoom chip from its pane's top and right edges.
 const CHIP_INSET: f32 = 8.0;
 
-/// `main` and the tab's other panes, laid out. `main` is the main pane's
-/// view (the body the main area always drew); a tab of one pane returns it
-/// as it is.
+/// `main` and the tab's other panes, laid out, each on its own of
+/// `surfaces`. `main` is the main pane's view (the body the main area always
+/// drew); a tab of one pane returns it as it is.
 pub fn render(
     set: &PaneSet,
     tab: &str,
     main: AnyElement,
-    theme: &Theme,
+    surfaces: &Surfaces,
     now: Instant,
     cx: &mut Context<ShelbiWindow>,
 ) -> AnyElement {
     if !set.measures() {
         return main;
     }
-    let band = set.wants_relaunch_all().then(|| relaunch_all_band(set, tab, theme, cx));
-    let panes = render_panes(set, tab, main, theme, now, cx);
+    let band = set.wants_relaunch_all().then(|| relaunch_all_band(set, tab, surfaces.app(), cx));
+    let panes = render_panes(set, tab, main, surfaces, now, cx);
     match band {
         // The band sits over the split area, which is measured under it.
         Some(band) => div()
@@ -103,7 +107,7 @@ fn render_panes(
     set: &PaneSet,
     tab: &str,
     main: AnyElement,
-    theme: &Theme,
+    surfaces: &Surfaces,
     now: Instant,
     cx: &mut Context<ShelbiWindow>,
 ) -> AnyElement {
@@ -143,7 +147,8 @@ fn render_panes(
     if solved.squeezed {
         // Too small for the layout: the focused pane alone, and the band.
         let focused = set.layout.focused().clone();
-        let pane = pane_element(set, &tab, &focused, &mut main, true, theme, now, cx);
+        let pane = pane_element(set, &tab, &focused, &mut main, true, surfaces, now, cx);
+        let theme = surfaces.app();
         let band = style::notice_band(theme.opaque().hue(Hue::Yellow).1, theme)
             .debug_selector(|| "pane-squeezed".into())
             .child(div().min_w_0().child(format!("Window too small for {count} panes")));
@@ -158,11 +163,13 @@ fn render_panes(
     let zoomed = set.layout.zoomed().cloned();
     let mut children: Vec<AnyElement> = Vec::new();
     for (id, rect) in &solved.panes {
-        let pane = pane_element(set, &tab, id, &mut main, *id == focused, theme, now, cx);
-        let chip = (zoomed.as_ref() == Some(id)).then(|| zoom_chip(&tab, count, theme, cx));
+        let pane = pane_element(set, &tab, id, &mut main, *id == focused, surfaces, now, cx);
+        let chip = (zoomed.as_ref() == Some(id)).then(|| zoom_chip(&tab, count, surfaces.app(), cx));
         children.push(at(*rect).child(pane).children(chip).into_any_element());
     }
     let dragging = set.drag.as_ref().map(|d| d.path.clone());
+    // The strips between panes are no pane's: they never have the focus.
+    let theme = surfaces.pane(false);
     for (i, d) in solved.dividers.iter().enumerate() {
         let lit = dragging.as_ref() == Some(&d.path);
         let color = if lit { theme.icon } else { theme.divider };
@@ -229,9 +236,25 @@ fn at(r: Rect<f32>) -> Div {
 }
 
 /// Pane `id`: the main pane's view (taken from `main`, drawn once), a
-/// choosing pane's placeholder, or a session pane's terminal or ended card.
+/// choosing pane's placeholder, or a session pane's terminal or ended card,
+/// on its surface.
 #[allow(clippy::too_many_arguments)]
 fn pane_element(
+    set: &PaneSet,
+    tab: &SharedString,
+    id: &PaneId,
+    main: &mut Option<AnyElement>,
+    focused: bool,
+    surfaces: &Surfaces,
+    now: Instant,
+    cx: &mut Context<ShelbiWindow>,
+) -> AnyElement {
+    surface::on(surfaces.pane(focused), cx, |theme, cx| pane_content(set, tab, id, main, focused, theme, now, cx))
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pane_content(
     set: &PaneSet,
     tab: &SharedString,
     id: &PaneId,
@@ -280,6 +303,7 @@ fn pane_element(
                 .min_w_0()
                 .min_h_0()
                 .overflow_hidden()
+                .bg(theme.canvas)
                 .capture_any_mouse_down(cx.listener(move |w, _: &MouseDownEvent, _, cx| w.pane_main_pressed(&tab, cx)))
                 .children(main.take())
                 .into_any_element()
@@ -339,9 +363,8 @@ fn pane_element(
                 None => session.view.clone().into_any_element(),
             };
             let bell = session.bell_until.is_some_and(|until| until > now) && !focused;
-            // An ended card has no program to keep a click from: it is
-            // dimmed alike, but its buttons take the click (a press on it
-            // focuses the pane too, below).
+            // An ended card has no program to keep a click from: its buttons
+            // take the click (a press on it focuses the pane too, below).
             let card = session.ended.is_some();
             let card_focus = (card && !focused).then(|| {
                 let (tab, id) = (tab.clone(), id.clone());
@@ -349,18 +372,17 @@ fn pane_element(
                     w.pane_clicked(&tab, &id, window, cx)
                 }
             });
-            let scrim = (!focused && set.layout.len() > 1 && card).then(|| {
-                div().absolute().inset_0().bg(theme.pane_inactive_scrim).into_any_element()
-            });
-            let scrim = scrim.or_else(|| (!focused && set.layout.len() > 1).then(|| {
+            // Over an unfocused terminal, and clear: the surface it sits on
+            // says it isn't focused, this keeps the first click from its
+            // program.
+            let cover = (!focused && !card && set.layout.len() > 1).then(|| {
                 let (tab, id) = (tab.clone(), id.clone());
-                let selector = format!("pane-scrim-{key}");
+                let selector = format!("pane-cover-{key}");
                 div()
                     .id(SharedString::from(selector.clone()))
                     .debug_selector(move || selector)
                     .absolute()
                     .inset_0()
-                    .bg(theme.pane_inactive_scrim)
                     // A press focuses the pane and stops here, so a click
                     // to focus doesn't move vim's cursor; the wheel still
                     // scrolls it.
@@ -373,7 +395,7 @@ fn pane_element(
                         }),
                     )
                     .into_any_element()
-            }));
+            });
             let edge = bell.then(|| {
                 div()
                     .debug_selector(|| "pane-bell".into())
@@ -386,7 +408,7 @@ fn pane_element(
             if let Some(focus) = card_focus {
                 pane = pane.on_mouse_down(MouseButton::Left, cx.listener(focus));
             }
-            pane.child(body).children(scrim).children(edge).into_any_element()
+            pane.child(body).children(cover).children(edge).into_any_element()
         }
         None => div().into_any_element(),
     }

@@ -2313,10 +2313,10 @@ impl Run {
     ///   chat in a tab that never split, as `orchestrator` draws it);
     /// - `panes-load-menu`: just split, the load menu over the new pane;
     /// - `panes-choosing`: the menu gone, the pane's placeholder;
-    /// - `panes-two`: a shell beside the chat, focused (the chat clear, as
-    ///   the main pane always is);
-    /// - `panes-three`: a second shell below it, focused, the first under
-    ///   the inactive scrim;
+    /// - `panes-two`: a shell beside the chat, focused: it alone is on the
+    ///   canvas;
+    /// - `panes-three`: a second shell below it, focused, the first on the
+    ///   sidebar's color with the chat;
     /// - `panes-zoomed`: that shell zoomed, its chip at its top right.
     ///
     /// `SHELBI_VISUAL_ONLY=panes` renders just these.
@@ -2398,6 +2398,106 @@ impl Run {
         chord(self, handle, PaneCommand::Zoom);
         self.save(handle, "panes-zoomed");
         self.restored_panes(orch);
+    }
+
+    /// Which region has the dark background (`focus-background`; no Figma
+    /// frame draws these, so checked by eye against the task's wireframes):
+    ///
+    /// - `focus-one`, `focus-one-nav`: the chat alone, it or the nav focused;
+    /// - `focus-split-{main,shell,nav}`: the chat beside a shell, each with
+    ///   the focus in turn;
+    /// - `focus-split-three`: a third pane below the shell, focused;
+    /// - `focus-board`, `focus-board-nav`: the board;
+    /// - `focus-task-nav`: the task pane over it, the nav focused;
+    /// - `focus-settings`: Settings as it opens (its sidebar takes the keys);
+    /// - `focus-<view>-nav`: Activity, Machines and Jobs with the nav focused.
+    ///
+    /// `SHELBI_VISUAL_ONLY=focus` renders just these.
+    fn focus_backgrounds(&mut self, orch: &View) {
+        use shelbi_app::panes::{Direction, LaunchKind, PaneCommand};
+        let settle = |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
+            run.settle(handle);
+            handle
+                .update(&mut run.cx, |w, _, cx| w.offscreen_flush_pane_resizes(cx))
+                .unwrap();
+            run.settle(handle);
+        };
+        let pane = move |run: &mut Self, handle: WindowHandle<ShelbiWindow>, cmd: PaneCommand| {
+            handle
+                .update(&mut run.cx, |w, window, cx| w.run_pane_command(cmd, window, cx))
+                .unwrap();
+            settle(run, handle);
+        };
+        let load = move |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
+            handle
+                .update(&mut run.cx, |w, window, cx| w.load_pane(LaunchKind::Shell, window, cx))
+                .unwrap();
+            settle(run, handle);
+        };
+        let nav = |run: &mut Self, handle: WindowHandle<ShelbiWindow>| {
+            handle
+                .update(&mut run.cx, |w, window, cx| w.offscreen_focus_nav(window, cx))
+                .unwrap();
+        };
+
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.settle(handle);
+        self.capture(handle, "focus-one");
+        nav(self, handle);
+        self.save(handle, "focus-one-nav");
+
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        self.settle(handle);
+        pane(self, handle, PaneCommand::SplitRight);
+        load(self, handle);
+        self.capture(handle, "focus-split-shell");
+        pane(self, handle, PaneCommand::Focus(Direction::Left));
+        self.capture(handle, "focus-split-main");
+        nav(self, handle);
+        self.capture(handle, "focus-split-nav");
+        pane(self, handle, PaneCommand::Focus(Direction::Right));
+        pane(self, handle, PaneCommand::SplitDown);
+        load(self, handle);
+        self.save(handle, "focus-split-three");
+
+        let handle = self.open();
+        self.click(handle, View::Issues);
+        self.wait_for_board(handle);
+        if let (Some(board), _, _) = self.views(handle) {
+            board.update(&mut self.cx, |v, cx| {
+                v.state_mut().select(1, 0);
+                cx.notify();
+            });
+        }
+        self.capture(handle, "focus-board");
+        nav(self, handle);
+        self.capture(handle, "focus-board-nav");
+        if let (Some(board), _, _) = self.views(handle) {
+            board.update(&mut self.cx, |v, cx| {
+                v.state_mut().open_detail("retry-agent");
+                cx.notify();
+            });
+        }
+        self.settle(handle);
+        nav(self, handle);
+        self.save(handle, "focus-task-nav");
+
+        for (view, name) in [(View::Activity, "activity"), (View::Machines, "machines"), (View::Jobs, "jobs")] {
+            let handle = self.open();
+            self.click(handle, view);
+            self.settle(handle);
+            nav(self, handle);
+            self.save(handle, &format!("focus-{name}-nav"));
+        }
+        let handle = self.open();
+        handle
+            .update(&mut self.cx, |w, window, cx| {
+                w.offscreen_open_settings(crate::views::settings_nav::SettingsPage::General, window, cx)
+            })
+            .unwrap();
+        self.save(handle, "focus-settings");
     }
 
     /// Bringing panes back (`sp-desktop-restore`; no Figma frame draws them
@@ -6246,6 +6346,11 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "focus") {
+            self.focus_backgrounds(&orch);
+            return;
+        }
+
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "orchestrator-switch") {
             self.orchestrator_switch_running(&orch);
             return;
@@ -6264,6 +6369,7 @@ impl Run {
         self.save(handle, "orchestrator");
         self.terminal_states(&orch);
         self.split_panes(&orch);
+        self.focus_backgrounds(&orch);
         self.orchestrator_onboarding(&orch);
 
         self.issues();

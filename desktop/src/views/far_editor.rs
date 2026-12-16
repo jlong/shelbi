@@ -178,7 +178,7 @@ impl FarEditorView {
 
 impl Render for FarEditorView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let titlebar = div()
             .flex_none()
             .h(px(TITLEBAR_H))

@@ -13,7 +13,7 @@
 //!   shows again.
 //! - [`render`] draws a split tab: the solved layout's panes at their rects
 //!   over the measured area, the dividers and their grab areas, the
-//!   unfocused panes' scrim, the zoom chip and the squeezed band. A tab of
+//!   unfocused panes' click layer, the zoom chip and the squeezed band. A tab of
 //!   one pane draws exactly as before panes existed.
 //! - The window's half (`app_panes.rs`) runs the chords, the split → load
 //!   menu flow, focus, close and the pane sessions' events.

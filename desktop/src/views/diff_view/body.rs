@@ -142,7 +142,7 @@ impl Element for DiffBody {
         self.view.update(cx, |view, cx| {
             let settings = TerminalSettings::current(cx);
             let metrics = CellMetrics::cached(window, &settings.font_family, settings.font_size);
-            let theme = *cx.global::<Theme>();
+            let theme = Theme::of(cx);
             let row_h = row_height(&metrics);
             let rows = ((f32::from(bounds.size.height) / f32::from(row_h)) as usize).max(1);
             let focused = view.focus_handle.is_focused(window) && !view.list_focus();

@@ -1100,7 +1100,7 @@ pub const REVIEW_TERMINAL_INSET_X: f32 = 12.0;
 
 impl Render for SessionView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let root = div()
             .id("session-view")
             .debug_selector(|| "session-view".into())

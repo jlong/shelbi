@@ -124,6 +124,12 @@ paths on every `cargo test`.
   in `keys.yaml`, shown beside each palette row; the desktop's are fixed app
   chords (⌘\\, ⌥⌘ arrows ...) with a Linux column of their own, shown on the
   menu items (its palette draws no key column).
+- **The focused region** (`focus-background`): the desktop puts the region
+  that has the keyboard (the nav, the main area, or one pane of a split) on
+  the `canvas` color and every other on `sidebar`, terminals' default
+  background included (`theme.md`, "The focused region"). The TUI keeps its
+  own cues, the focused pane's border and the sidebar's selection: its
+  backgrounds are the user's terminal's, which it doesn't repaint.
 - **The document editor's keys** (`docs-contextstore-shortcuts`): the desktop
   edits a document in place (`views/doc_editor`, over
   `shelbi_app::markdown_edit`) and takes ContextStore's typed triggers and

@@ -178,7 +178,7 @@ pub struct DocsDragGhost {
 
 impl Render for DocsDragGhost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         style::popover(div(), &theme)
             .flex()
             .flex_row()
@@ -1378,7 +1378,7 @@ impl DocsView {
     /// The main area: the set-up screen, the open document, or a prompt to
     /// pick one.
     pub fn render_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let body = match &self.status {
             None => note("docs-main-loading", "Loading the docs…", None, &theme).into_any_element(),
             Some(Err(e)) => note("docs-main-error", "Couldn't reach the docs", Some(e.clone()), &theme).into_any_element(),
@@ -1697,7 +1697,7 @@ impl DocsView {
     /// The context menu, while open: at the pointer, over everything.
     fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         let mut items: Vec<AnyElement> = Vec::new();
         if menu.moving {
             let path = menu.path.clone().unwrap_or_default();
@@ -2017,7 +2017,7 @@ impl DocsView {
 impl Render for DocsView {
     /// The leading column's Documentation sidebar.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let header = self.render_header(&theme, cx);
         let set_up = matches!(&self.status, Some(Ok(s)) if s.set_up);
         let now = (self.clock)();

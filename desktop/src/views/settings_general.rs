@@ -124,7 +124,7 @@ pub fn cli_path_warning(running: Option<(PathBuf, bool)>, home: Option<PathBuf>)
 impl SettingsView {
     /// The General page.
     pub(super) fn render_general(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         // A config that won't read leaves the page read-only.
         let unread = !self.loaded && matches!(self.state, SaveStatus::Failed(_));
         let page = ui::page(PAGE_ID, "Global", "General", &theme)

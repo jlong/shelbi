@@ -359,7 +359,7 @@ impl Focusable for CliSetupView {
 
 impl Render for CliSetupView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let root = div()
             .id("cli-setup")
             .debug_selector(|| "cli-setup".into())

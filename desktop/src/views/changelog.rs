@@ -645,7 +645,7 @@ impl ChangelogView {
     /// whenever the text or the query changes.
     fn highlight_body(&mut self, id: &str, cx: &mut Context<Self>) {
         let query = self.model.query().to_string();
-        let color = cx.global::<Theme>().search_match;
+        let color = Theme::of(cx).search_match;
         let Some(body) = self.bodies.get_mut(id) else {
             return;
         };
@@ -1576,7 +1576,7 @@ impl ChangelogView {
     /// header), or the row under them, in the centered column (kept clear
     /// of the timeline strip when the page is narrow).
     fn render_item(&mut self, k: usize, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let has_more = self.model.has_more();
         let (row, before, after) = {
             let rows = self.model.rows();
@@ -2029,7 +2029,7 @@ impl Render for ChangelogView {
             self.needs_focus = false;
             window.focus(&self.focus, cx);
         }
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let header = self.render_header(&theme, window, cx);
         let body = self.render_body(&theme, window, cx);
         div()
