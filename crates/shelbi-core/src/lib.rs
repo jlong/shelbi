@@ -2,6 +2,7 @@ pub mod agent_manifest;
 pub mod duration;
 pub mod error;
 pub mod file_limit;
+pub mod gh_cli;
 pub mod github;
 pub mod home;
 pub mod integration;

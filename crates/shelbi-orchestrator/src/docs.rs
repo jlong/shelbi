@@ -167,7 +167,9 @@ pub fn spec_for(project: &Project, config: &DocsConfig) -> Result<ServiceSpec, S
         _ => Layout::branch(repo, worktree, config.worktree_branch()),
     };
     let pull_requests: Option<Arc<dyn shelbi_docs::sync::pr::PullRequests>> = match config.source {
-        DocsSource::Folder => Some(Arc::new(shelbi_docs::sync::pr::GhPullRequests)),
+        DocsSource::Folder => Some(Arc::new(shelbi_docs::sync::pr::GhPullRequests {
+            gh: shelbi_core::gh_cli::command,
+        })),
         DocsSource::Branch => None,
     };
     Ok(ServiceSpec {
