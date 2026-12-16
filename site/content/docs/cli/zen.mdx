@@ -250,6 +250,10 @@ There is no separate check-result read that a brief A-to-B-to-A head change
 could confuse. Incomplete, paginated, or moved-head results fail closed and
 the whole pinned flow must restart from a fresh probe.
 
+If GitHub's rate limit runs out, or the network drops, `ci-watch` says so on
+stderr and waits, as long as it can try again before its timeout. If it can't,
+it fails right away with GitHub's error.
+
 ### The landing is pinned to what CI graded
 
 `probe`, `pr-create`, and `ci-watch` keep a record of each task's flow in

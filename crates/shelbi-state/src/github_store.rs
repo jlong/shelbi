@@ -3848,6 +3848,81 @@ pub fn graphql_read(project: &str, args: &[&str]) -> Result<String> {
     graphql_governed_read(project, &crate::gh_retry::RetryPolicy::reads(), args)
 }
 
+/// A GraphQL read that the caller runs itself, governed like every other one:
+/// a parked budget or a dead network answers at once without running it, it is
+/// recorded in the request log as `caller`, and a limit it hits parks the budget
+/// for everyone. For the orchestrator's own `gh` calls, which run in the
+/// project's checkout through the login shell rather than on a resolved token.
+///
+/// `gh_host` is the GitHub host it goes to, and `what` is the command as errors
+/// name it, after `gh`. `run` returns the response body; if that asks for
+/// `rateLimit { cost remaining resetAt }`, the cost is logged and the budget
+/// recorded.
+pub fn graphql_governed(
+    project: &str,
+    gh_host: &str,
+    caller: &str,
+    what: &str,
+    run: &dyn Fn() -> Result<String>,
+) -> Result<String> {
+    invalidate_token_on_401(
+        project,
+        governed_read(
+            project,
+            &host_budget_key(project, gh_host),
+            &crate::gh_retry::RetryPolicy::reads(),
+            crate::gh_budget::Budget::Graphql,
+            &[what],
+            &|_| run(),
+            None,
+            Some(caller),
+        ),
+    )
+}
+
+/// When a failed [`graphql_governed`] call is worth making again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphqlRetry {
+    /// Epoch seconds.
+    pub at: i64,
+    /// Whether GitHub's rate limit is what's in the way, and not the network.
+    pub rate_limited: bool,
+}
+
+/// When to repeat a [`graphql_governed`] call that failed with `err`: when the
+/// rate limit resets, or when the network is next tried. `None` when waiting
+/// wouldn't help.
+pub fn graphql_retry(project: &str, gh_host: &str, err: &Error) -> Option<GraphqlRetry> {
+    let now = read_now();
+    let key = host_budget_key(project, gh_host);
+    if crate::gh_retry::is_rate_limit_error(err) {
+        let at = crate::gh_budget::parked_until(&key, crate::gh_budget::Budget::Graphql, now)
+            .or_else(|| crate::gh_retry::rate_limit_reset_epoch(err, now))
+            .unwrap_or(now + crate::gh_budget::DEFAULT_PARK_SECS);
+        Some(GraphqlRetry { at, rate_limited: true })
+    } else if crate::gh_retry::is_connection_error(err) {
+        let at = crate::gh_budget::unreachable_parked_until(&key, now)
+            .unwrap_or(now + crate::gh_budget::UNREACHABLE_WINDOW_START_SECS);
+        Some(GraphqlRetry { at, rate_limited: false })
+    } else {
+        None
+    }
+}
+
+/// The budget file a `gh` call to `gh_host` shares. On github.com that is the
+/// project token's, the one the board reads park. Another host (GitHub
+/// Enterprise) has limits of its own, so it gets a file of its own, as does a
+/// login no token can be read from. A test never reads the developer's token.
+fn host_budget_key(project: &str, gh_host: &str) -> String {
+    let under_test = cfg!(any(test, feature = "test-support"));
+    if gh_host == "github.com" && !under_test {
+        if let Ok(token) = resolve_github_token_by_name(project) {
+            return crate::gh_budget::token_key(token.expose());
+        }
+    }
+    crate::gh_budget::token_key(&format!("host:{gh_host}"))
+}
+
 /// A GraphQL mutation on `project`'s token. A parked budget refuses it up front,
 /// naming why, instead of a 403 from `gh`. It runs under the create policy,
 /// since most of these post something: a limit is waited out, and a connection

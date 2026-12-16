@@ -463,6 +463,16 @@ shelbi: refusing to write to owner/repo: only 98 GitHub REST requests remain
 (reserve floor 100); the limit resets at 2026-10-02T13:36:00+00:00. Not sending the request.
 ```
 
+### The CI check on issues in review
+
+The hub also reads the checks of every open pull request whose issue is in
+review, to report a pass or a failure to the orchestrator. It reads up to 25
+pull requests in one GraphQL query, which costs 1 point. A pull request with
+checks still running is read every 30 seconds. One with nothing left to wait for
+is read every 2 minutes, so that is the longest a new push or a re-run check
+goes unnoticed. These reads, and those of `shelbi zen ci-watch`, count in the
+numbers above and stop while the GraphQL budget is parked.
+
 `shelbi doctor` adds the observed request rate, a projected time to run out,
 and a warning naming the top callers when a budget would run out within 30
 minutes at the current rate.

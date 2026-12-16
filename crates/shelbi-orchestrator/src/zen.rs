@@ -45,7 +45,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use shelbi_core::{
     checks_for_task_in_workflow, danger_paths_for_workflow, Column, Error, Host, Machine,
-    MergeStrategy, PrCi, PrState, Project, Result, StatusCategory, Issue, TransitionAction, Workflow, WorkflowStatus,
+    MergeStrategy, PrState, Project, Result, StatusCategory, Issue, TransitionAction, Workflow, WorkflowStatus,
     WorkspaceSpec,
 };
 
@@ -55,9 +55,10 @@ use crate::git::{
     commit_subject, compose_pr_body, gh_pr_merge, locate_hub_workdir, locate_workspace_worktree,
     login_shell_prefix, lookup_merged_pr, lookup_open_pr_in_repository, lookup_origin_repository,
     lookup_origin_repository_selector, lookup_origin_repository_with_push_target,
-    lookup_pr_identity, parse_pr_number_from_url, repository_owner_and_name, pr_head_contains_tip, pr_title,
+    lookup_pr_identity, lookup_repository_governed, origin_push_target, parse_pr_number_from_url,
+    pr_head_contains_tip, pr_title, repository_owner_and_name,
     resolve_branch_tip, run_in_dir, run_login_shell_script_with_deadline, squash_merge_subject,
-    MergedPr, RepositoryIdentity,
+    GovernedGh, MergedPr, RepositoryIdentity,
 };
 use crate::workspace::{rebase_workspace_branch_onto_default, workspace_worktree, RebaseOutcome};
 
@@ -588,7 +589,7 @@ fn pr_create_impl(
     // a fresh PR. A server-side push hook may also have opened a PR, so this
     // lookup covers both normal reuse and that race window.
     if let Some(num) =
-        lookup_open_pr_in_repository(&host, &wt, branch, &origin_repository.selector)?
+        lookup_open_pr_in_repository(&project.name, &host, &wt, branch, &origin_repository)?
     {
         verify_pr_identity(
             &host,
@@ -1042,6 +1043,9 @@ fn optional_remote_branch_sha(
 /// while the merge-state confirmation closes the zero-checks hole: a CLEAN PR
 /// with no checks can be green, but a missing required context which has not
 /// started yet leaves GitHub BLOCKED and keeps polling.
+///
+/// A rate limit, or a dropped connection, that ends before the timeout is waited
+/// out and named on stderr. One that doesn't is an error.
 pub fn ci_watch(
     project: &Project,
     pr: u64,
@@ -1059,7 +1063,9 @@ fn ci_watch_with_poll_interval(
     poll_interval: Duration,
     settle_grace: Duration,
 ) -> Result<CiVerdict> {
-    let verdict = poll_ci_until_verdict(project, pr, expected, timeout, poll_interval, settle_grace)?;
+    let say = |line: &str| eprintln!("ci-watch: {line}");
+    let verdict =
+        poll_ci_until_verdict(project, pr, expected, timeout, poll_interval, settle_grace, &say)?;
     crate::zen_flow::note_ci_verdict(project, pr, expected, &verdict);
     Ok(verdict)
 }
@@ -1071,18 +1077,24 @@ fn poll_ci_until_verdict(
     timeout: Duration,
     poll_interval: Duration,
     settle_grace: Duration,
+    say: &dyn Fn(&str),
 ) -> Result<CiVerdict> {
     let (host, dir) = locate_hub_workdir(project)?;
     let wt = dir.to_string_lossy().into_owned();
-    let repository = lookup_origin_repository(&host, &wt)?;
-    expected.verify_repository(&repository, "before CI watch")?;
+    let origin = origin_push_target(&host, &wt)?;
     let started = Instant::now();
     let deadline = started + timeout;
+    let repository = wait_out_github(project, origin.gh_host(), deadline, say, || {
+        lookup_repository_governed(&project.name, &host, &wt, &origin)
+    })?;
+    expected.verify_repository(&repository, "before CI watch")?;
     loop {
         // This single response is the preflight, the poll, and the final
         // green authority. There is no interval in which checks can be read
         // from a transient B while both surrounding head reads see A.
-        let snapshot = ci_snapshot(&host, &wt, &repository, pr)?;
+        let snapshot = wait_out_github(project, &repository.host, deadline, say, || {
+            ci_snapshot(&project.name, &host, &wt, &repository, pr)
+        })?;
         verify_ci_watch_snapshot(&snapshot, pr, expected, "while polling checks")?;
         // `started` tracks the pinned head: `ci_watch` runs immediately after
         // `pr-create` publishes this exact commit, and head movement is rejected
@@ -1103,175 +1115,40 @@ fn poll_ci_until_verdict(
     }
 }
 
-/// Cross-tick memory for the scoped CI poll, one entry per in-review task whose
-/// terminal CI verdict has already been emitted as a `ci` event. Keyed
-/// `task_id -> (head_sha, conclusion)` so the sweep re-emits only on a genuine
-/// transition (a new head, or a conclusion that flipped) rather than every tick.
-///
-/// The map is in-memory and starts empty on a hub restart — deliberately: the
-/// first sweep after a restart re-emits each in-review PR's current terminal
-/// verdict, which is exactly the reconcile that recovers a `ci` event missed
-/// while the hub was down.
-#[derive(Debug, Default)]
-pub struct ScopedCiState {
-    seen: std::collections::BTreeMap<String, (String, String)>,
-    /// `task_id -> (head_sha, first observed)` for the head currently under
-    /// watch. The scoped poll is a single sample per tick, so it keeps its own
-    /// clock here: the settle grace that guards against premature green
-    /// (see [`CI_SETTLE_GRACE`]) is measured from the first tick that saw this
-    /// head. Reset when the head moves; dropped when the task leaves review.
-    first_seen: std::collections::BTreeMap<String, (String, Instant)>,
-}
-
-impl ScopedCiState {
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-/// One scoped, conditional CI sweep over the PRs currently in review.
-///
-/// For every task in a `handoff`-category status (the in-review set) with an
-/// open PR, this polls the PR's checks exactly once and, on a terminal
-/// pass/fail transition, emits a `ci` state-change line into `events.log` via
-/// [`shelbi_state::append_ci_event`] — so CI flows through the same
-/// follower/reaction path as any other event. When the in-review set is empty
-/// it makes no GitHub call at all and clears the transition memory: there is no
-/// unconditional CI clock, only a poll scoped to work actually awaiting CI.
-///
-/// Best-effort: a per-PR lookup or snapshot error is logged and skipped so one
-/// unreachable PR never stalls the sweep. Shares the single CI-poll
-/// implementation with [`ci_watch`] — both grade the same atomic
-/// [`ci_snapshot`] through [`classify_ci_snapshot`]; the difference is only
-/// that the blocking command loops to a deadline while this takes one sample
-/// per hub tick.
-pub fn scoped_ci_poll(project: &Project, state: &mut ScopedCiState) -> Result<()> {
-    scoped_ci_poll_at(project, state, Instant::now(), CI_SETTLE_GRACE)
-}
-
-/// Clock-injectable core of [`scoped_ci_poll`]. `now` and `settle_grace` make
-/// the premature-green settle window deterministic under test.
-fn scoped_ci_poll_at(
+/// Run one GitHub read of [`ci_watch`], waiting out a rate limit or a dropped
+/// connection that ends before `deadline` and saying so through `say`. A wait
+/// that would outlast the deadline fails with the error that caused it, as does
+/// any other failure. Reads parked by another process wait the same way.
+fn wait_out_github<T>(
     project: &Project,
-    state: &mut ScopedCiState,
-    now: Instant,
-    settle_grace: Duration,
-) -> Result<()> {
-    let in_review = in_review_tasks_with_branch(project)?;
-    if in_review.is_empty() {
-        // Conditional: no PR is awaiting CI, so run no clock and forget prior
-        // transitions (a task can re-enter review later with a fresh head).
-        state.seen.clear();
-        state.first_seen.clear();
-        return Ok(());
-    }
-    let (host, dir) = locate_hub_workdir(project)?;
-    let wt = dir.to_string_lossy().into_owned();
-    let repository = lookup_origin_repository(&host, &wt)?;
-
-    // Drop memory for tasks that have since left the in-review set so the map
-    // can't grow without bound across a long-lived hub.
-    let live: std::collections::BTreeSet<&str> =
-        in_review.iter().map(|(task, _)| task.id.as_str()).collect();
-    state.seen.retain(|id, _| live.contains(id.as_str()));
-    state.first_seen.retain(|id, _| live.contains(id.as_str()));
-
-    for (task, branch) in &in_review {
-        let task_id = &task.id;
-        let pr = match lookup_open_pr_in_repository(&host, &wt, branch, &repository.selector) {
-            Ok(Some(pr)) => {
-                // A task that reached review without its PR recorded (it
-                // predates recording, or a person opened the PR) gets it here.
-                if task.pr.as_ref().map(|p| p.number) != Some(pr) {
-                    let repo = crate::pr_record::PrRepo {
-                        host: &host,
-                        wt: &wt,
-                        repository: Some(&repository.selector),
-                    };
-                    crate::pr_record::record_found(project, &repo, task, branch, pr, None);
-                }
-                pr
-            }
-            Ok(None) => continue, // no PR yet — nothing to grade
-            Err(e) => {
-                tracing::debug!(
-                    task = %task_id, branch = %branch, error = %e,
-                    "scoped CI poll: PR lookup failed"
-                );
-                continue;
-            }
+    gh_host: &str,
+    deadline: Instant,
+    say: &dyn Fn(&str),
+    read: impl Fn() -> Result<T>,
+) -> Result<T> {
+    loop {
+        let err = match read() {
+            Ok(value) => return Ok(value),
+            Err(err) => err,
         };
-        let snapshot = match ci_snapshot(&host, &wt, &repository, pr) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::debug!(
-                    task = %task_id, pr, error = %e,
-                    "scoped CI poll: snapshot failed"
-                );
-                continue;
-            }
+        let Some(retry) = shelbi_state::graphql_retry(&project.name, gh_host, &err) else {
+            return Err(err);
         };
-        let head_sha = snapshot.head_oid.clone();
-        // Measure the settle grace from the first tick that saw this exact head.
-        // A moved head restarts the clock: the new commit's Actions runs have
-        // their own race to win before an all-passing snapshot is trusted.
-        let first_seen = state
-            .first_seen
-            .entry(task_id.clone())
-            .and_modify(|entry| {
-                if entry.0 != head_sha {
-                    *entry = (head_sha.clone(), now);
-                }
-            })
-            .or_insert_with(|| (head_sha.clone(), now));
-        let settle_satisfied = now.saturating_duration_since(first_seen.1) >= settle_grace;
-        let (conclusion, check) = match classify_ci_snapshot(&snapshot, settle_satisfied) {
-            Some(CiVerdict::Green) => ("success", "all".to_string()),
-            Some(CiVerdict::Red { check, .. }) => ("failure", check),
-            // `None` = still pending / not yet mergeable; `Timeout` is only
-            // produced by the deadline loop, never a single snapshot. Either
-            // way there's no terminal transition to emit this tick.
-            Some(CiVerdict::Timeout) | None => {
-                note_pr_ci(project, pr, branch, &head_sha, None);
-                continue;
-            }
+        let wait = Duration::from_secs((retry.at - chrono::Utc::now().timestamp()).max(1) as u64);
+        let reason = if retry.rate_limited {
+            "GitHub's rate limit is spent"
+        } else {
+            "Can't reach GitHub"
         };
-        let ci = if conclusion == "success" { PrCi::Passing } else { PrCi::Failing };
-        note_pr_ci(project, pr, branch, &head_sha, Some(ci));
-        if ci_should_emit(state.seen.get(task_id), &head_sha, conclusion) {
-            shelbi_state::append_ci_event(
-                &project.name,
-                task_id,
-                pr,
-                &check,
-                conclusion,
-                &head_sha,
-            )?;
-            state
-                .seen
-                .insert(task_id.clone(), (head_sha, conclusion.to_string()));
+        let until = chrono::DateTime::from_timestamp(retry.at, 0)
+            .map(|at| at.with_timezone(&chrono::Local).format("%H:%M:%S").to_string())
+            .unwrap_or_default();
+        if wait >= deadline.saturating_duration_since(Instant::now()) {
+            say(&format!("{reason}. The next try, at {until}, is past this watch's timeout."));
+            return Err(err);
         }
-    }
-    Ok(())
-}
-
-/// What the task sheet shows of a PR's checks. Best-effort, like the rest of
-/// the sweep's bookkeeping.
-fn note_pr_ci(project: &Project, pr: u64, branch: &str, head_sha: &str, verdict: Option<PrCi>) {
-    if let Err(e) = shelbi_state::pr_status::note_ci(&project.name, pr, branch, head_sha, verdict) {
-        tracing::debug!(pr, error = %e, "scoped CI poll: status note failed");
-    }
-}
-
-/// Whether a freshly-observed terminal verdict is a new transition worth
-/// emitting, given the `(head_sha, conclusion)` we last emitted for this task.
-/// A first observation (`None`), a moved head, or a flipped conclusion each
-/// count; an unchanged verdict is suppressed so a settled PR emits one line,
-/// not one per tick.
-fn ci_should_emit(prev: Option<&(String, String)>, head_sha: &str, conclusion: &str) -> bool {
-    match prev {
-        Some((seen_head, seen_conclusion)) => seen_head != head_sha || seen_conclusion != conclusion,
-        None => true,
+        say(&format!("{reason}. Waiting until {until} to check again."));
+        std::thread::sleep(wait);
     }
 }
 
@@ -1281,7 +1158,7 @@ fn ci_should_emit(prev: Option<&(String, String)>, head_sha: &str, conclusion: &
 /// `review` column, so a custom workflow whose handoff status is renamed still
 /// counts. A task whose branch can't be resolved is skipped rather than failing
 /// the whole sweep.
-fn in_review_tasks_with_branch(project: &Project) -> Result<Vec<(Issue, String)>> {
+pub(crate) fn in_review_tasks_with_branch(project: &Project) -> Result<Vec<(Issue, String)>> {
     let mut out = Vec::new();
     // Only Handoff-category (review) tasks are kept below, and those are always
     // open, so the cheap open-only read suffices.
@@ -1669,6 +1546,13 @@ pub(crate) struct CiSnapshotCheck {
     is_github_actions: bool,
 }
 
+impl CiSnapshot {
+    /// Whether any check, required or not, has yet to finish.
+    pub(crate) fn has_pending_check(&self) -> bool {
+        self.checks.iter().any(|check| check.state == SnapshotCheckState::Pending)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SnapshotCheckState {
     Pass,
@@ -1676,14 +1560,16 @@ enum SnapshotCheckState {
     Fail,
 }
 
-/// Atomic PR-head and check provenance query. `isRequired` is deliberately
-/// queried on every context: name/URL alone are not unique across reruns, and
-/// an optional passing check must never stand in for a pending required one.
-pub(crate) const CI_SNAPSHOT_QUERY: &str = r#"
-query ShelbiCiSnapshot($owner: String!, $name: String!, $number: Int!) {
-  repository(owner: $owner, name: $name) {
-    id
-    pullRequest(number: $number) {
+/// What a CI snapshot reads of a pull request, in GraphQL. `$number` is how the
+/// enclosing query spells the PR's own number, which `isRequired` needs.
+///
+/// `isRequired` is deliberately queried on every context: name/URL alone are not
+/// unique across reruns, and an optional passing check must never stand in for a
+/// pending required one.
+macro_rules! ci_pull_request_fields {
+    ($number:literal) => {
+        concat!(
+            r#"
       state
       baseRefName
       baseRefOid
@@ -1705,25 +1591,49 @@ query ShelbiCiSnapshot($owner: String!, $name: String!, $number: Int!) {
                     status
                     conclusion
                     detailsUrl
-                    isRequired(pullRequestNumber: $number)
+                    isRequired(pullRequestNumber: "#,
+            $number,
+            r#")
                     checkSuite { app { slug } }
                   }
                   ... on StatusContext {
                     context
                     state
                     targetUrl
-                    isRequired(pullRequestNumber: $number)
+                    isRequired(pullRequestNumber: "#,
+            $number,
+            r#")
                   }
                 }
               }
             }
           }
         }
-      }
+      }"#
+        )
+    };
+}
+
+/// Atomic PR-head and check provenance query for one pull request.
+pub(crate) const CI_SNAPSHOT_QUERY: &str = concat!(
+    r#"
+query ShelbiCiSnapshot($owner: String!, $name: String!, $number: Int!) {
+  rateLimit { cost remaining resetAt }
+  repository(owner: $owner, name: $name) {
+    id
+    pullRequest(number: $number) {"#,
+    ci_pull_request_fields!("$number"),
+    r#"
     }
   }
 }
-"#;
+"#
+);
+
+/// The same fields for PR `number`, to read several pull requests in one query.
+pub(crate) fn ci_fields_of_pull_request(number: u64) -> String {
+    ci_pull_request_fields!("__NUMBER__").replace("__NUMBER__", &number.to_string())
+}
 
 /// Read the PR head, latest commit, requiredness, and complete status rollup
 /// in one GraphQL response. This is the provenance boundary for a green
@@ -1731,6 +1641,7 @@ query ShelbiCiSnapshot($owner: String!, $name: String!, $number: Int!) {
 /// Pagination deliberately fails closed because a second request would no
 /// longer be an atomic snapshot of the same PR head.
 fn ci_snapshot(
+    project: &str,
     host: &Host,
     wt: &str,
     repository: &RepositoryIdentity,
@@ -1756,32 +1667,22 @@ fn ci_snapshot(
         "-F",
         number_field.as_str(),
     ];
-    let out = run_in_dir(host, wt, &args)?;
-    if !out.status.success() {
-        return Err(Error::Command {
-            cmd: format!(
-                "gh api graphql --hostname {} <Shelbi CI snapshot for PR #{pr}>",
-                repository.host
-            ),
-            status: out.status.to_string(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        });
-    }
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|error| {
+    let what = format!(
+        "api graphql --hostname {} <Shelbi CI snapshot for PR #{pr}>",
+        repository.host
+    );
+    let gh = GovernedGh { project, gh_host: &repository.host, caller: "ci-watch", what: &what };
+    let body = gh.run(host, wt, &args)?;
+    let value: serde_json::Value = serde_json::from_str(&body).map_err(|error| {
         Error::Other(format!(
             "GitHub returned invalid CI snapshot JSON for PR #{pr}: {error}"
         ))
     })?;
-    if let Some(errors) = value.get("errors") {
-        if !matches!(errors, serde_json::Value::Null)
-            && !errors
-                .as_array()
-                .is_some_and(|errors| errors.is_empty())
-        {
-            return Err(Error::Other(format!(
-                "GitHub GraphQL returned errors for PR #{pr}; refusing an incomplete CI snapshot"
-            )));
-        }
+    if let Some(error) = graphql_errors(&value).first() {
+        return Err(Error::Other(format!(
+            "GitHub GraphQL returned errors for PR #{pr}; refusing an incomplete CI snapshot: {}",
+            graphql_error_message(error)
+        )));
     }
     let api_repository = value.pointer("/data/repository").ok_or_else(|| {
         Error::Other(format!(
@@ -1808,6 +1709,32 @@ fn ci_snapshot(
                 repository.name_with_owner
             ))
         })?;
+    parse_pull_request_snapshot(api_repository_id, pr, pull_request)
+}
+
+/// The errors a GraphQL response carries, if any.
+pub(crate) fn graphql_errors(value: &serde_json::Value) -> &[serde_json::Value] {
+    match value.get("errors") {
+        Some(serde_json::Value::Array(errors)) => errors,
+        None | Some(serde_json::Value::Null) => &[],
+        Some(other) => std::slice::from_ref(other),
+    }
+}
+
+pub(crate) fn graphql_error_message(error: &serde_json::Value) -> &str {
+    error
+        .get("message")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("no message")
+}
+
+/// Parse a `pullRequest` read with [`CI_SNAPSHOT_QUERY`]'s fields, failing
+/// closed on anything that isn't one open PR's head with its complete checks.
+pub(crate) fn parse_pull_request_snapshot(
+    repository_id: &str,
+    pr: u64,
+    pull_request: &serde_json::Value,
+) -> Result<CiSnapshot> {
     let state = pull_request
         .get("state")
         .and_then(serde_json::Value::as_str)
@@ -1872,7 +1799,7 @@ fn ci_snapshot(
     }
     let checks = parse_rollup_checks(&format!("PR #{pr}"), commit)?;
     Ok(CiSnapshot {
-        repository_id: api_repository_id.to_string(),
+        repository_id: repository_id.to_string(),
         base_ref: base_ref.to_string(),
         base_oid: base_oid.to_string(),
         head_oid,
@@ -2943,25 +2870,6 @@ mod tests {
         // the orchestrator's prompt can split on `:` without ambiguity.
         assert_eq!(line.matches(':').count(), 2);
         assert!(line.starts_with("red:lint_strict:"));
-    }
-    #[test]
-    fn ci_should_emit_only_on_transition() {
-        // First observation of any task always emits — the scoped poll has no
-        // prior memory of it (also the fresh-restart reconcile path).
-        assert!(ci_should_emit(None, "sha1", "success"));
-
-        // An unchanged verdict for the same head is suppressed, so a settled PR
-        // emits one `ci` line, not one every tick.
-        let prev = ("sha1".to_string(), "success".to_string());
-        assert!(!ci_should_emit(Some(&prev), "sha1", "success"));
-
-        // A flipped conclusion on the same head is a transition (e.g. a rerun
-        // that turned a red check green).
-        assert!(ci_should_emit(Some(&prev), "sha1", "failure"));
-
-        // A moved head re-grades from scratch even at the same conclusion — the
-        // green (or red) now describes a different commit.
-        assert!(ci_should_emit(Some(&prev), "sha2", "success"));
     }
 
     #[test]
@@ -6335,10 +6243,11 @@ esac
             let repository =
                 lookup_origin_repository(&Host::Local, worktree.to_str().unwrap()).unwrap();
             let open_pr = lookup_open_pr_in_repository(
+                PROJECT_NAME,
                 &Host::Local,
                 worktree.to_str().unwrap(),
                 TASK_BRANCH,
-                &repository.selector,
+                &repository,
             )
             .unwrap();
             (repository, open_pr)
@@ -6787,7 +6696,7 @@ esac
         let (base, _origin, worktree) = setup_repo(false);
         let reviewed_head = task_branch_head(&worktree);
         let stub = tempfile::tempdir().unwrap();
-        install_scoped_ci_third_party_only_stub(stub.path(), &reviewed_head, 379);
+        install_ci_watch_third_party_only_stub(stub.path(), &reviewed_head, 379);
         let identity = ci_identity(&reviewed_head);
 
         let result = {
@@ -6939,28 +6848,10 @@ esac
         );
     }
 
-    // ----------------------------------------------------------------------
-    // Scoped CI poll — the conditional per-tick sweep over in-review PRs.
-    // ----------------------------------------------------------------------
-
-    /// The `ci` lines currently in the test `events.log`. Must be called while
-    /// the `EnvGuard`'s `SHELBI_HOME` is in scope so the path resolves to the
-    /// hermetic home rather than the developer's real one.
-    fn scoped_ci_event_lines() -> Vec<String> {
-        let path = shelbi_state::events_log_path().unwrap();
-        std::fs::read_to_string(&path)
-            .unwrap_or_default()
-            .lines()
-            .filter(|line| line.contains(" ci pr="))
-            .map(str::to_string)
-            .collect()
-    }
-
-    /// A `gh` stub for the scoped CI poll. Unlike [`install_ci_watch_stub`] it
-    /// also answers `gh pr list` (the scoped poll looks the PR up itself),
-    /// returning one open PR (`pr`) whose atomic snapshot is a single green
+    /// A `gh` stub that, unlike [`install_ci_watch_stub`], also answers `gh pr
+    /// list`, returning one open PR (`pr`) whose atomic snapshot is a single green
     /// required check bound to `head`.
-    fn install_scoped_ci_green_stub(stub_home: &Path, head: &str, pr: u64) -> PathBuf {
+    fn install_open_green_pr_stub(stub_home: &Path, head: &str, pr: u64) -> PathBuf {
         let bin = stub_home.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let log_file = stub_home.join("gh.log");
@@ -7035,109 +6926,12 @@ esac
         log_file
     }
 
-    #[test]
-    fn scoped_ci_poll_is_a_noop_when_nothing_is_in_review() {
-        let _lock = crate::test_lock::acquire();
-        let (base, _origin, worktree) = setup_repo(false);
-        let stub = tempfile::tempdir().unwrap();
-        // Install a fully-capable green stub: if the poll ever shells out, its
-        // log will be non-empty. The empty-log assertion below is what proves
-        // the empty-in-review early return runs *before* any gh work.
-        let log = install_scoped_ci_green_stub(stub.path(), &task_branch_head(&worktree), 379);
-        let project = ci_project(base.path(), &worktree);
-
-        let (result, seen_after, ci_lines, gh) = {
-            let _env = EnvGuard::install(stub.path());
-            // A task that is NOT in a handoff-category status, so the in-review
-            // set is empty and the sweep must short-circuit.
-            let mut not_in_review = task();
-            not_in_review.column = Column::in_progress();
-            shelbi_state::save_task(PROJECT_NAME, &not_in_review, "").unwrap();
-
-            let mut state = ScopedCiState::new();
-            // Seed stale transition memory to prove the empty-set branch clears
-            // it (a task can re-enter review later with a fresh head).
-            state
-                .seen
-                .insert("stale".into(), ("sha".into(), "success".into()));
-
-            let result = scoped_ci_poll(&project, &mut state);
-            let ci_lines = scoped_ci_event_lines();
-            (result, state.seen.clone(), ci_lines, gh_calls(&log))
-        };
-
-        assert!(result.is_ok(), "empty in-review set must not error: {result:?}");
-        assert!(
-            seen_after.is_empty(),
-            "the empty-in-review branch must clear transition memory, got {seen_after:?}"
-        );
-        assert!(
-            ci_lines.is_empty(),
-            "no ci line may be appended when nothing is in review: {ci_lines:?}"
-        );
-        assert!(
-            gh.is_empty(),
-            "the early return must precede locate_hub_workdir and any gh call: {gh}"
-        );
-    }
-
-    #[test]
-    fn scoped_ci_poll_emits_ci_event_on_green_transition_and_dedupes() {
-        let _lock = crate::test_lock::acquire();
-        let (base, _origin, worktree) = setup_repo(false);
-        let reviewed_head = task_branch_head(&worktree);
-        let stub = tempfile::tempdir().unwrap();
-        let _log = install_scoped_ci_green_stub(stub.path(), &reviewed_head, 379);
-        let project = ci_project(base.path(), &worktree);
-
-        let (first, second) = {
-            let _env = EnvGuard::install(stub.path());
-            // `task()` sits in the `review` column (Handoff category) with an
-            // explicit `branch:` of TASK_BRANCH, so it is the in-review PR.
-            shelbi_state::save_task(PROJECT_NAME, &task(), "").unwrap();
-
-            let mut state = ScopedCiState::new();
-            scoped_ci_poll(&project, &mut state).unwrap();
-            let first = scoped_ci_event_lines();
-            // Second sweep, same settled green head: the transition is
-            // remembered, so nothing new is emitted.
-            scoped_ci_poll(&project, &mut state).unwrap();
-            let second = scoped_ci_event_lines();
-            (first, second)
-        };
-
-        assert_eq!(
-            first.len(),
-            1,
-            "the green transition must emit exactly one ci line: {first:?}"
-        );
-        let line = &first[0];
-        assert!(line.contains(" ci pr=379 "), "wrong pr in ci line: {line}");
-        assert!(
-            line.contains(&format!("task={}", task().id)),
-            "wrong task in ci line: {line}"
-        );
-        assert!(
-            line.contains("conclusion=success"),
-            "green must record a success conclusion: {line}"
-        );
-        assert!(
-            line.contains(&format!("head_sha={reviewed_head}")),
-            "ci line must carry the reviewed head sha: {line}"
-        );
-        assert_eq!(
-            second.len(),
-            1,
-            "a settled green must not re-emit on the next sweep (transition dedup): {second:?}"
-        );
-    }
-
-    /// A scoped-poll `gh` stub whose atomic snapshot is the premature-green
+    /// A `gh` stub whose atomic snapshot is the premature-green
     /// shape: an unprotected PR (no required checks) whose only reported context
     /// is an already-green third-party status — no GitHub Actions run has
     /// attached to the head yet. CLEAN merge state, exactly as GitHub reports in
     /// the seconds after a force-push.
-    fn install_scoped_ci_third_party_only_stub(stub_home: &Path, head: &str, pr: u64) -> PathBuf {
+    fn install_ci_watch_third_party_only_stub(stub_home: &Path, head: &str, pr: u64) -> PathBuf {
         let bin = stub_home.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let log_file = stub_home.join("gh.log");
@@ -7211,63 +7005,79 @@ esac
         log_file
     }
 
-    #[test]
-    fn scoped_ci_poll_withholds_green_until_the_settle_grace_on_a_third_party_only_head() {
-        // The hub's `ci … conclusion=success` event must follow the same
-        // premature-green rule as `ci-watch`: a freshly-pushed head whose only
-        // reported check is an already-green third-party status must not emit a
-        // success transition until GitHub Actions attaches (not modeled here) or
-        // the settle grace elapses.
-        let _lock = crate::test_lock::acquire();
+    /// The line `gh` fails with once the hourly limit is spent.
+    fn rate_limited(reset_at: i64) -> Output {
+        use std::os::unix::process::ExitStatusExt;
+        Output {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: format!("gh: API rate limit exceeded\nx-ratelimit-reset: {reset_at}\n").into_bytes(),
+        }
+    }
+
+    /// Run a `ci-watch` against a GitHub that refuses the second call it gets
+    /// (the first is the repository lookup) until `reset_in` seconds from now,
+    /// and shows a green PR from then on. Returns the result, what the watch
+    /// said, and the request log.
+    fn ci_watch_through_a_rate_limit(
+        reset_in: i64,
+        timeout: Duration,
+    ) -> (Result<CiVerdict>, Vec<String>, String) {
         let (base, _origin, worktree) = setup_repo(false);
-        let reviewed_head = task_branch_head(&worktree);
+        let head = task_branch_head(&worktree);
         let stub = tempfile::tempdir().unwrap();
-        let _log = install_scoped_ci_third_party_only_stub(stub.path(), &reviewed_head, 379);
-        let project = ci_project(base.path(), &worktree);
-
-        let (within_grace, after_grace) = {
-            let _env = EnvGuard::install(stub.path());
-            shelbi_state::save_task(PROJECT_NAME, &task(), "").unwrap();
-
-            let grace = Duration::from_secs(60);
-            let start = Instant::now();
-            let mut state = ScopedCiState::new();
-
-            // First observation of this head, inside the settle window: the
-            // all-passing-but-Actions-free snapshot is pending, so no event.
-            scoped_ci_poll_at(&project, &mut state, start, grace).unwrap();
-            let within_grace = scoped_ci_event_lines();
-            // The sheet shows what's known meanwhile, and the task in review
-            // got its PR recorded from the same lookup.
-            let status_within_grace = shelbi_state::pr_status::load(PROJECT_NAME).prs[&379].ci;
-            let recorded = shelbi_state::load_task(PROJECT_NAME, &task().id).unwrap().task.pr;
-
-            // A later tick, past the grace: the head genuinely carries no Actions
-            // CI, so it settles green and emits exactly one success line.
-            scoped_ci_poll_at(&project, &mut state, start + grace + Duration::from_secs(1), grace)
-                .unwrap();
-            let after_grace = scoped_ci_event_lines();
-            let status_after_grace = shelbi_state::pr_status::load(PROJECT_NAME).prs[&379].ci;
-            assert_eq!(status_within_grace, Some(PrCi::Pending));
-            assert_eq!(status_after_grace, Some(PrCi::Passing));
-            assert_eq!(recorded.map(|p| p.number), Some(379));
-            (within_grace, after_grace)
-        };
-
-        assert!(
-            within_grace.is_empty(),
-            "no ci success event may be emitted inside the settle window: {within_grace:?}"
+        install_ci_watch_stub(stub.path(), &head, &head, 1, false, false);
+        let reset_at = chrono::Utc::now().timestamp() + reset_in;
+        let green = std::fs::read(stub.path().join("first-pass.json")).unwrap();
+        let mut calls = 0;
+        let _gh = crate::git::fake_gh::install(move |_| {
+            calls += 1;
+            let refused = rate_limited(reset_at);
+            let stdout = match calls {
+                1 => format!("{ORIGIN_REPOSITORY_ID}\n{ORIGIN_REPOSITORY_NAME}\nhttps://github.com/example/repo\n").into_bytes(),
+                2 => return refused,
+                _ if chrono::Utc::now().timestamp() < reset_at => panic!("asked again before the reset"),
+                _ => green.clone(),
+            };
+            Output { status: Default::default(), stdout, stderr: Vec::new() }
+        });
+        let _env = EnvGuard::install(stub.path());
+        shelbi_state::set_test_park_side_effects(true);
+        let said = std::cell::RefCell::new(Vec::new());
+        let result = poll_ci_until_verdict(
+            &ci_project(base.path(), &worktree),
+            379,
+            &ci_identity(&head),
+            timeout,
+            Duration::ZERO,
+            Duration::ZERO,
+            &|line| said.borrow_mut().push(line.to_string()),
         );
-        assert_eq!(
-            after_grace.len(),
-            1,
-            "past the settle grace a no-Actions head settles to one success line: {after_grace:?}"
-        );
-        assert!(
-            after_grace[0].contains("conclusion=success"),
-            "the settled transition must record success: {}",
-            after_grace[0]
-        );
+        shelbi_state::set_test_park_side_effects(false);
+        let log = std::fs::read_to_string(stub.path().join("shelbi-home/gh-requests.log")).unwrap();
+        (result, said.into_inner(), log)
+    }
+
+    #[test]
+    fn ci_watch_waits_out_a_rate_limit_that_resets_before_its_deadline() {
+        let _lock = crate::test_lock::acquire();
+        let (result, said, log) = ci_watch_through_a_rate_limit(4, Duration::from_secs(60));
+        assert_eq!(result.unwrap(), CiVerdict::Green);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("GitHub's rate limit is spent. Waiting until "), "{said:?}");
+        let outcomes: Vec<&str> = log.lines().filter_map(|l| l.split_once("caller=")).map(|(_, l)| l).collect();
+        assert_eq!(outcomes, ["repo-view outcome=ok", "ci-watch outcome=err:ratelimit", "ci-watch outcome=ok"]);
+    }
+
+    #[test]
+    fn ci_watch_fails_at_once_on_a_rate_limit_that_outlasts_its_deadline() {
+        let _lock = crate::test_lock::acquire();
+        let started = Instant::now();
+        let (result, said, _) = ci_watch_through_a_rate_limit(1800, Duration::from_secs(60));
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("rate limit exceeded"), "{error}");
+        assert!(said[0].contains("past this watch's timeout"), "{said:?}");
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     /// The GitHub-merge-reconcile transition lines currently in the test
@@ -7401,7 +7211,7 @@ esac
         // A fully-capable stub: if the pass ever shells out, its log is
         // non-empty. The empty-log assertion proves the no-candidate early
         // return runs *before* any gh work (locate_hub_workdir / repo lookup).
-        let log = install_scoped_ci_green_stub(stub.path(), &task_branch_head(&worktree), 236);
+        let log = install_open_green_pr_stub(stub.path(), &task_branch_head(&worktree), 236);
         let project = ci_project(base.path(), &worktree);
 
         let (reconciled, gh) = {

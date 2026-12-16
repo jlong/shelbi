@@ -264,7 +264,7 @@ fn run_poller_loop(project_name: String, shutdown: Arc<AtomicBool>) {
     // poller restart re-seeds it to empty on purpose — the first sweep then
     // re-emits each in-review PR's terminal verdict, reconciling any `ci` event
     // missed while the hub was down.
-    let mut ci_poll = crate::zen::ScopedCiState::new();
+    let mut ci_poll = crate::ci_poll::ScopedCiState::new();
     let mut last_ci_poll: Option<Instant> = None;
 
     // GitHub-merge reconcile clock. Project-wide (needs the whole review
@@ -813,13 +813,13 @@ struct AwarenessDigest {
 /// board with an in-review PR awaiting CI polls GitHub gently — CI checks take
 /// minutes, so a per-tick round-trip would be wasteful and rate-limit-hostile.
 /// The sweep is *also* conditional inside
-/// [`crate::zen::scoped_ci_poll`]: it makes no gh call at all when
-/// nothing is in review, so a quiet board pays nothing.
+/// [`crate::ci_poll::scoped_ci_poll`]: it makes no gh call at all when nothing
+/// is in review, and reads a PR whose checks have settled less often than this.
 const CI_POLL_CADENCE: Duration = Duration::from_secs(30);
 
 /// Run one scoped CI sweep for `project` when the cadence is due and the box is
 /// online. On any in-review PR's pass/fail transition this emits a `ci` event
-/// into the unified stream (see [`crate::zen::scoped_ci_poll`]),
+/// into the unified stream (see [`crate::ci_poll::scoped_ci_poll`]),
 /// which the orchestrator reacts to like a review marker (merge on success,
 /// bounce on failure). Best-effort: a sweep error is logged, never fatal.
 ///
@@ -828,7 +828,7 @@ const CI_POLL_CADENCE: Duration = Duration::from_secs(30);
 /// once connectivity returns.
 fn maybe_poll_ci(
     project: &Project,
-    state: &mut crate::zen::ScopedCiState,
+    state: &mut crate::ci_poll::ScopedCiState,
     last_poll: &mut Option<Instant>,
     is_online: impl Fn() -> bool,
 ) {
@@ -843,7 +843,7 @@ fn maybe_poll_ci(
         return;
     }
     *last_poll = Some(now);
-    if let Err(e) = crate::zen::scoped_ci_poll(project, state) {
+    if let Err(e) = crate::ci_poll::scoped_ci_poll(project, state) {
         tracing::warn!(project = %project.name, error = %e, "scoped CI poll failed");
     }
 }
