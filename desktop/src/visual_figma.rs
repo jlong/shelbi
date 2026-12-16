@@ -52,8 +52,11 @@
 //! (`state-review-*`, `state-workspace-*`: More opening the task detail
 //! over the screen, each view's ⌘N, Approve
 //! and Reject hovered and pressed), and Machines' (`machines-unreachable`:
-//! the remote down, its row selected; `machines-idle-selected`,
-//! `machines-review-selected`), Settings' (`state-keybindings-*`: the bindings editor's capture,
+//! the remote down, its row selected; `machines-offline`: Tailscale says it's
+//! offline; `machines-cut-off`: its workers can't report back;
+//! `machines-idle-selected`, `machines-review-selected`, and
+//! `activity-machine`, a machine's rows in the feed;
+//! `SHELBI_VISUAL_ONLY=machines` renders just those), Settings' (`state-keybindings-*`: the bindings editor's capture,
 //! conflict, search, picker and customized states; `state-workflow-form-*`:
 //! the workflow editor edited, its leave prompt, and its form's foot;
 //! `state-settings-scaffold*`: the Settings redesign's scaffold, every
@@ -97,7 +100,8 @@
 //! `connect-choose` (580 wide, 2539:10950 and 2539:10951) the Connect to
 //! Remote Session dialog alone, with `connect-host-finding`,
 //! `-host-error`, `connect-choose-error` and `launch-connect` (the dialog
-//! over the launch window) checked by eye; it runs against the foundation's
+//! over the launch window) and `launch-offline` (two machines Tailscale says
+//! are offline) checked by eye; it runs against the foundation's
 //! `FakeRemote`. `SHELBI_VISUAL_ONLY=launch` renders just those.
 //! `cli-check`, `cli-install` and `cli-ready-<theme>.png` are the first
 //! launch's CLI setup screens before them; `SHELBI_VISUAL_ONLY=cli-setup`.
@@ -115,6 +119,12 @@
 //! `-option`, with `SHELBI_VISUAL_ONLY=settings-terminal`), and again in the
 //! narrowest window that keeps Terminal's two columns
 //! (`state-settings-tightest-terminal`, `-scrolled`, `-option`).
+//! `state-settings-tailscale{,-off,-not-running,-not-found}` are Settings ▸
+//! General's Tailscale group, `-workspaces` the line that leads to it, and
+//! `-no-project` Settings over the New tab
+//! (`SHELBI_VISUAL_ONLY=settings-tailscale`). `state-settings-tailscale-ssh*`
+//! are its machines' table and the Tailscale SSH dialog
+//! (`SHELBI_VISUAL_ONLY=settings-tailscale-ssh`).
 //! `SHELBI_VISUAL_ONLY=panels` renders just the Review and Workspace
 //! screens and those states; `=settings` just Settings, its state and the
 //! components; `=issues` just the board, its states and the task pane;
@@ -452,6 +462,17 @@ impl gpui::Render for MenuSheet {
             .as_ref()
             .map(|o| crate::views::overlay::render_layer(o, size, None, &keymaps, &theme, window, cx));
         div().relative().size_full().bg(theme.canvas).font_family("Geist").children(layer)
+    }
+}
+
+/// A machine Tailscale last saw two hours ago.
+fn offline_two_hours() -> shelbi_core::Reachability {
+    shelbi_core::Reachability::Unreachable {
+        error: "offline · last seen 2h ago".into(),
+        offline: Some(shelbi_core::MachineOffline {
+            last_seen: Some(chrono::Utc::now() - chrono::TimeDelta::hours(2)),
+            expired: false,
+        }),
     }
 }
 
@@ -2077,6 +2098,8 @@ pub fn run(out: PathBuf, theme: &'static str, native: bool) -> ! {
         crate::assets::load_fonts(cx);
         crate::elements::terminal::TerminalSettings::init(cx);
         cx.set_global(crate::panes::TestPanes(Arc::new(VisualPanes)));
+        // No scene reads this machine's tailnet; the `*-tailnet*` ones stage it.
+        cx.set_global(crate::platform::launch::StagedPeers(Arc::new(Vec::new)));
         let entry = |name: &str, label: &str| crate::projects::ProjectEntry {
             name: name.into(),
             label: label.into(),
@@ -2756,6 +2779,61 @@ impl Run {
             self.cx.simulate_keystrokes(handle.into(), keys);
         }
         self.save(handle, screen);
+    }
+
+    /// Every Machines screen, then the feed's rows for a machine going
+    /// offline and coming back (`activity-machine`, checked by eye).
+    /// `SHELBI_VISUAL_ONLY=machines` renders just these.
+    fn machines_screens(&mut self) {
+        // Machines, the remote reachable. Its frame titles the two
+        // in-progress tasks shorter than the Issues frame does: the mockups
+        // disagree, so retitle them for this screen only.
+        let titles: Vec<(&str, String)> = MACHINES_TITLES
+            .iter()
+            .map(|(id, title)| (*id, retitle(id, title)))
+            .collect();
+        self.machines("machines", shelbi_core::Reachability::Reachable, 0);
+        // States the frame doesn't draw: the remote down (its row selected),
+        // and an idle row and the review slot selected.
+        let down = shelbi_core::Reachability::unreachable("ssh: connect to host gpu.lan port 22: Operation timed out");
+        self.machines("machines-unreachable", down, 4);
+        self.machines("machines-offline", offline_two_hours(), 4);
+        // Its connection was replaced under a worker.
+        use shelbi_state::tailnet::ssh;
+        ssh::set_connection("gpu.lan", &ssh::Connection::Plain, true).unwrap();
+        self.machines("machines-cut-off", shelbi_core::Reachability::Reachable, 4);
+        ssh::clear_cut_off("gpu.lan").unwrap();
+        self.machines("machines-idle-selected", shelbi_core::Reachability::Reachable, 2);
+        self.machines("machines-review-selected", shelbi_core::Reachability::Reachable, 3);
+        for (id, title) in &titles {
+            retitle(id, title);
+        }
+
+        let log = shelbi_state::shelbi_home().unwrap().join("events.log");
+        let events = std::fs::read_to_string(&log).unwrap();
+        // The feed's clock is pinned just after the fixture's last event.
+        let last = events.lines().last().and_then(|l| l.split(' ').next()).unwrap();
+        let last = chrono::DateTime::parse_from_rfc3339(last).unwrap();
+        let at = |secs: i64| (last + chrono::TimeDelta::seconds(secs)).to_rfc3339();
+        let machine = format!(
+            "{} project={PROJECT} machine=gpu state=offline source=tailscale workspaces=2 active=1\n\
+             {} project={PROJECT} machine=gpu state=online source=tailscale\n",
+            at(20),
+            at(60),
+        );
+        std::fs::write(&log, format!("{events}{machine}")).unwrap();
+        let handle = self.open();
+        self.click(handle, View::Activity);
+        let activity = self.views(handle).1.expect("the Activity view");
+        let loaded = self.wait(handle, Duration::from_secs(10), |cx| {
+            activity.read_with(cx, |v, _| {
+                let titles: Vec<String> = v.state().feed().rows().map(|r| v.state().line(r).title).collect();
+                titles.iter().take(2).eq(["gpu is back", "gpu went offline · 1 issue in progress"])
+            })
+        });
+        self.expect("activity-machine: the machine's two rows", loaded);
+        self.save(handle, "activity-machine");
+        std::fs::write(&log, events).unwrap();
     }
 
     /// The Machines view with every remote answering `reachability` and
@@ -3441,6 +3519,8 @@ impl Run {
             self.save(handle, screen);
         }
         self.settings_general_states();
+        self.settings_tailscale();
+        self.settings_tailscale_ssh();
         // The Shelbi CLI field is read-only (`dt-cli-path-readonly`): there
         // is no focused state to draw.
         self.settings_project();
@@ -3525,6 +3605,134 @@ impl Run {
                 .unwrap();
             self.settle(handle);
             self.settle(handle);
+            self.save(handle, screen);
+        }
+    }
+
+    /// `state-settings-tailscale-*`: General's Tailscale group (its end) for
+    /// each thing a look can find, Settings ▸ Workspaces' line, and Settings
+    /// with no project (over the New tab). Nothing here looks for the real
+    /// one.
+    fn settings_tailscale(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        use shelbi_app::settings::tailscale::{Reading, Tailscale};
+        for (screen, enabled, found, page) in [
+            ("state-settings-tailscale", true, Tailscale::Running, SettingsPage::General),
+            ("state-settings-tailscale-off", false, Tailscale::Installed, SettingsPage::General),
+            ("state-settings-tailscale-not-running", true, Tailscale::NotRunning, SettingsPage::General),
+            ("state-settings-tailscale-not-found", true, Tailscale::NotFound, SettingsPage::General),
+            ("state-settings-tailscale-workspaces", true, Tailscale::Running, SettingsPage::Workspaces),
+            ("state-settings-tailscale-no-project", true, Tailscale::Running, SettingsPage::General),
+        ] {
+            let handle = self.open();
+            if screen.ends_with("no-project") {
+                handle.update(&mut self.cx, |w, window, cx| w.offscreen_new_tab(window, cx)).unwrap();
+                self.settle(handle);
+            }
+            handle
+                .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(page, window, cx))
+                .unwrap();
+            self.settle(handle);
+            handle
+                .update(&mut self.cx, |w, window, cx| {
+                    let Some(v) = w.offscreen_settings() else { return };
+                    v.update(cx, |v, cx| {
+                        let mut cfg = shelbi_state::UserConfig::default();
+                        cfg.tailscale.set_enabled(enabled);
+                        v.load_config(cfg, window, cx);
+                        v.tailscale_read(Some(Reading { found, machines: Vec::new(), again: std::time::Duration::from_secs(20) }), cx);
+                    });
+                })
+                .unwrap();
+            self.settle(handle);
+            handle
+                .update(&mut self.cx, |w, _, cx| {
+                    let Some(v) = w.offscreen_settings() else { return };
+                    v.update(cx, |v, cx| v.offscreen_scroll_to_end(cx));
+                })
+                .unwrap();
+            self.settle(handle);
+            self.settle(handle);
+            self.save(handle, screen);
+        }
+    }
+
+    /// `state-settings-tailscale-ssh*`: the machines' table with a row in
+    /// every state, a machine's menu, and the dialog as it asks, waits for the
+    /// approval, shows the rule, and shows the steps by hand.
+    fn settings_tailscale_ssh(&mut self) {
+        use crate::views::settings_nav::SettingsPage;
+        use shelbi_app::settings::tailscale::{Reading, Tailscale};
+        use shelbi_app::settings::tailscale_ssh::test_support::{by_hand, every_row, refused};
+        use shelbi_app::settings::tailscale_ssh::{Phase, Progress, Turn};
+        let link = "https://login.tailscale.com/a/1a2b3c4d5e6f".to_string();
+        let waits = Phase::Running { progress: Progress::NeedsApproval { link }, cancelled: false };
+        for (screen, menu, phase) in [
+            ("state-settings-tailscale-ssh", false, None),
+            ("state-settings-tailscale-ssh-menu", true, None),
+            ("state-settings-tailscale-ssh-ask", false, Some(Phase::Ask)),
+            ("state-settings-tailscale-ssh-approval", false, Some(waits)),
+            ("state-settings-tailscale-ssh-rule", false, Some(Phase::Failed(refused("ohmacky")))),
+            ("state-settings-tailscale-ssh-steps", false, Some(Phase::Failed(by_hand("ohmacky")))),
+            ("state-settings-tailscale-ssh-done", false, Some(Phase::Done)),
+            ("state-settings-tailscale-ssh-narrow", false, None),
+            ("state-settings-tailscale-ssh-narrow-steps", false, Some(Phase::Failed(by_hand("ohmacky")))),
+        ] {
+            let is_narrow = screen.contains("-narrow");
+            let handle = match is_narrow {
+                false => self.open(),
+                true => {
+                    crate::theme::motion::reset_pointers();
+                    let root = self.root();
+                    let size = size(px(SETTINGS_NARROW_W), px(self.height as f32));
+                    self.cx.open_offscreen_window(size, root).expect("open the offscreen window")
+                }
+            };
+            handle
+                .update(&mut self.cx, |w, window, cx| w.offscreen_open_settings(SettingsPage::General, window, cx))
+                .unwrap();
+            self.settle(handle);
+            let settings = handle.update(&mut self.cx, |w, _, _| w.offscreen_settings()).unwrap().expect("Settings");
+            handle
+                .update(&mut self.cx, |_, window, cx| {
+                    settings.update(cx, |v, cx| {
+                        let mut cfg = shelbi_state::UserConfig::default();
+                        cfg.tailscale.set_ssh(true);
+                        v.load_config(cfg, window, cx);
+                        let again = std::time::Duration::from_secs(20);
+                        v.tailscale_read(Some(Reading { found: Tailscale::Running, machines: every_row(), again }), cx);
+                    })
+                })
+                .unwrap();
+            self.settle(handle);
+            handle.update(&mut self.cx, |_, _, cx| settings.update(cx, |v, cx| v.offscreen_scroll_to_end(cx))).unwrap();
+            self.settle(handle);
+            handle
+                .update(&mut self.cx, |_, window, cx| {
+                    settings.update(cx, |v, cx| {
+                        if menu {
+                            // The one that also turns off.
+                            let select = v.ssh_select("n-ours").expect("its menu");
+                            select.update(cx, |s, cx| s.open(window, cx));
+                        }
+                        if phase.is_some() {
+                            v.ask_ssh("n-ohmacky", Turn::On, window, cx);
+                        }
+                    })
+                })
+                .unwrap();
+            self.settle(handle);
+            if let Some(phase) = phase {
+                let dialog = handle.update(&mut self.cx, |w, _, cx| w.ssh_dialog(cx)).unwrap().expect("the dialog");
+                handle.update(&mut self.cx, |_, _, cx| dialog.update(cx, |d, cx| d.stage(phase, cx))).unwrap();
+                self.settle(handle);
+            }
+            if is_narrow {
+                self.write_capture_at(handle.into(), screen, SETTINGS_NARROW_W as u32);
+                self.cx.update_window(handle.into(), |_, window, _| window.remove_window()).unwrap();
+                self.cx.run_until_parked();
+                continue;
+            }
             self.save(handle, screen);
         }
     }
@@ -4101,13 +4309,12 @@ impl Run {
     fn settings_workspaces(&mut self) {
         use crate::views::settings_nav::SettingsPage;
         use shelbi_app::settings::workspaces::{Intent, MachineStatus};
-        let down = shelbi_core::Reachability::Unreachable {
-            error: "ssh: connect to host gpu.lan port 22: Operation timed out".into(),
-        };
+        let down = shelbi_core::Reachability::unreachable("ssh: connect to host gpu.lan port 22: Operation timed out");
         let up = || shelbi_core::Reachability::Reachable;
         for (screen, reachability, want, menu, dialog) in [
             ("settings-workspaces", up(), "Reachable", false, None),
             ("state-workspaces-unreachable", down, "Unreachable", false, None),
+            ("state-workspaces-offline", offline_two_hours(), "Offline", false, None),
             ("state-workspaces-menu", up(), "Reachable", true, None),
             ("settings-workspaces-new", up(), "Reachable", false, Some(Intent::NewWorkspace)),
             ("settings-workspaces-edit", up(), "Reachable", false, Some(Intent::EditWorkspace("alpha".into()))),
@@ -4296,6 +4503,8 @@ impl Run {
             ("settings-machine-add", Intent::AddMachine, typed, ready()),
             ("settings-machine-configure", gpu(), &[], ready()),
             ("state-machine-add-empty", Intent::AddMachine, &[], vec![]),
+            ("state-machine-add-tailnet", Intent::AddMachine, typed, vec![]),
+            ("state-machine-add-tailnet-menu", Intent::AddMachine, &[], vec![]),
             ("state-machine-configure-local", Intent::ConfigureMachine("hub".into()), &[], vec![]),
             ("state-machine-checking", gpu(), &[], test(None)),
             (
@@ -4339,6 +4548,8 @@ impl Run {
             ),
         ];
         for (screen, intent, typed, steps) in shots {
+            let offers = screen.contains("-tailnet");
+            self.stage_peers(if offers { tailnet_sample() } else { Vec::new() });
             let handle = self.open();
             handle
                 .update(&mut self.cx, |w, window, cx| {
@@ -4368,8 +4579,26 @@ impl Run {
                     });
                 })
                 .unwrap();
+            if offers {
+                let offered = self.wait(handle, Duration::from_secs(10), |cx| {
+                    let form = settings.read_with(cx, |v, _| v.machine_form()).expect("the machine form is open");
+                    let menu = form.read_with(cx, |f, _| f.tailnet().cloned()).expect("Add machine has the menu");
+                    menu.read_with(cx, |m, _| m.picker().is_offered())
+                });
+                self.expect(&format!("{screen}: the Tailnet button shows"), offered);
+            }
+            if screen.ends_with("-menu") {
+                handle
+                    .update(&mut self.cx, |_, _, cx| {
+                        let form = settings.read(cx).machine_form().expect("the machine form is open");
+                        let menu = form.read(cx).tailnet().cloned().expect("Add machine has the menu");
+                        menu.update(cx, |m, cx| m.toggle(cx));
+                    })
+                    .unwrap();
+            }
             self.save(handle, screen);
         }
+        self.stage_peers(Vec::new());
     }
 
     /// The agent details editor (the Agent Details frame, 2405:6965,
@@ -4959,8 +5188,13 @@ impl Run {
                     reason: "ssh: Could not resolve hostname devbox".into(),
                 },
             )
+            .with_failing_host("gpu-box", RemoteError::NoShelbi { host: "gpu-box".into() })
             .failing_connect(RemoteError::Failed("Shelbi on build-server isn't running.".into()));
         self.cx.update(|cx| {
+            cx.set_global(crate::platform::launch::HostInstall(Arc::new(
+                shelbi_app::launch::setup::FakeInstaller::default()
+                    .fails("The connection dropped. Try again, it’s safe to repeat."),
+            )));
             cx.set_global(LaunchServices {
                 remote: Arc::new(fake),
                 recents: RecentRemotes::none(),
@@ -4968,7 +5202,31 @@ impl Run {
         });
 
         // The window, each state.
-        for (screen, model) in [("launch-projects", listed.clone()), ("launch-empty", LaunchModel::default()), ("launch-connect", listed.clone())] {
+        for (screen, model) in [
+            ("launch-projects", listed.clone()),
+            ("launch-empty", LaunchModel::default()),
+            ("launch-connect", listed.clone()),
+            // Tailscale says two of the machines are offline (`tn-switcher`):
+            // devbox was tried and is red, win1 is only recent.
+            ("launch-offline", listed.clone()),
+            // The tailnet's other machines (`tn-picker-desktop`), with more
+            // than show at first.
+            ("launch-tailnet", LaunchModel { projects: vec![project("Shelbi", "shelbi")], remotes: Vec::new(), ..listed.clone() }),
+        ] {
+            self.stage_peers(if screen == "launch-tailnet" { tailnet_sample() } else { Vec::new() });
+            let is_offline = screen == "launch-offline";
+            self.cx.update(|cx| {
+                use shelbi_app::launch::machines::Dot;
+                let registry = crate::machine_registry::registry(cx);
+                let file = is_offline.then(|| {
+                    let now = chrono::Utc::now();
+                    crate::machine_registry::staged_tailnet(&[("devbox", 2), ("win1", 72)], &["build-server"], now)
+                });
+                registry.update(cx, |r, cx| {
+                    r.stage_tailnet(file, cx);
+                    r.stage("devbox", if is_offline { Dot::Red } else { Dot::Hollow }, cx);
+                });
+            });
             let deps = Deps {
                 load: Arc::new(move |_| model.clone()),
                 daemon: Rc::new(|_| Arc::new(shelbi_app::launch::SharedDaemon)),
@@ -4999,10 +5257,20 @@ impl Run {
             self.write_sized(window, screen, SIZE.0 as u32);
             let _ = self.cx.update_window(window, |_, window, _| window.remove_window());
         }
+        self.cx.update(|cx| {
+            let registry = crate::machine_registry::registry(cx);
+            registry.update(cx, |r, cx| {
+                r.stage_tailnet(None, cx);
+                r.stage("devbox", shelbi_app::launch::machines::Dot::Hollow, cx);
+            });
+        });
 
         // The dialog alone, at each frame's size.
         enum Then {
             Nothing,
+            /// The Tailnet button, then its menu on the second machine.
+            Tailnet,
+            TailnetMenu,
             Finding,
             Find,
             FindThenConnect,
@@ -5014,8 +5282,16 @@ impl Run {
             ("connect-host-error", "devbox", 372.0, Then::Find),
             ("connect-choose", "build-server", 456.0, Then::Find),
             ("connect-choose-error", "build-server", 486.0, Then::FindThenConnect),
+            // No frame draws these (`tn-setup-ui`): Install Shelbi offered,
+            // and its checklist after a failure.
+            ("state-connect-install-offered", "gpu-box", 372.0, Then::Find),
+            ("state-connect-install-failed", "gpu-box", 372.0, Then::FindThenConnect),
+            ("connect-host-tailnet", "devbox", 340.0, Then::Tailnet),
+            ("connect-host-tailnet-menu", "", 500.0, Then::TailnetMenu),
         ];
         for (screen, host, height, then) in states {
+            let offers = matches!(then, Then::Tailnet | Then::TailnetMenu);
+            self.stage_peers(if offers { tailnet_sample() } else { Vec::new() });
             let handle = self
                 .cx
                 .open_offscreen_window(size(px(DIALOG_W), px(height)), |window, cx| cx.new(|cx| ConnectDialog::new(window, cx)))
@@ -5036,7 +5312,19 @@ impl Run {
                 this.settle_sheet(window);
             };
             match then {
-                Then::Nothing => {}
+                Then::Nothing | Then::Tailnet => {}
+                Then::TailnetMenu => {
+                    self.settle_sheet(window);
+                    self.cx
+                        .update_window(window, |_, window, cx| {
+                            view.update(cx, |d, cx| {
+                                for key in ["tab", "down", "down"] {
+                                    d.key(shelbi_state::keymap::KeyChord::parse(key).expect("a chord"), window, cx);
+                                }
+                            })
+                        })
+                        .unwrap();
+                }
                 Then::Finding => {
                     self.cx
                         .update_window(window, |_, _, cx| view.update(cx, |d, cx| d.offscreen_finding(cx)))
@@ -5052,6 +5340,13 @@ impl Run {
             self.write_sized(window, screen, DIALOG_W as u32);
             let _ = self.cx.update_window(window, |_, window, _| window.remove_window());
         }
+        self.stage_peers(Vec::new());
+    }
+
+    /// What the pickers offer from here on.
+    fn stage_peers(&mut self, peers: Vec<shelbi_app::launch::TailnetPeer>) {
+        self.cx
+            .update(|cx| cx.set_global(crate::platform::launch::StagedPeers(Arc::new(move || peers.clone()))));
     }
 
     /// The Add Project wizard (`dt-add-project-wizard`) in an 800 × 580
@@ -6206,6 +6501,11 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "machines") {
+            self.machines_screens();
+            return;
+        }
+
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "reminders") {
             self.reminders();
             return;
@@ -6225,6 +6525,15 @@ impl Run {
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "workflows") {
             self.settings_workflows_with(false);
             self.settings_statuses_managed();
+            return;
+        }
+
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-tailscale-ssh") {
+            self.settings_tailscale_ssh();
+            return;
+        }
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "settings-tailscale") {
+            self.settings_tailscale();
             return;
         }
 
@@ -6492,25 +6801,7 @@ impl Run {
         self.save(handle, "workspace-idle");
         self.sidebar = sidebar_model();
 
-        // Machines, the remote reachable. Its frame titles the two
-        // in-progress tasks shorter than the Issues frame does: the mockups
-        // disagree, so retitle them for this screen only.
-        let titles: Vec<(&str, String)> = MACHINES_TITLES
-            .iter()
-            .map(|(id, title)| (*id, retitle(id, title)))
-            .collect();
-        self.machines("machines", shelbi_core::Reachability::Reachable, 0);
-        // States the frame doesn't draw: the remote down (its row selected),
-        // and an idle row and the review slot selected.
-        let down = shelbi_core::Reachability::Unreachable {
-            error: "ssh: connect to host gpu.lan port 22: Operation timed out".into(),
-        };
-        self.machines("machines-unreachable", down, 4);
-        self.machines("machines-idle-selected", shelbi_core::Reachability::Reachable, 2);
-        self.machines("machines-review-selected", shelbi_core::Reachability::Reachable, 3);
-        for (id, title) in &titles {
-            retitle(id, title);
-        }
+        self.machines_screens();
 
         self.jobs();
 
@@ -6716,7 +7007,9 @@ impl Run {
     /// a recent, hollow), and the window on devbox for each dot the button
     /// shows (`state-switcher-dot-<green|yellow|red>`); the palette's machine
     /// rows (`state-switcher-palette`, `-palette-disconnect`). Nothing reaches a
-    /// host: the registry holds each machine as staged. The registry is let
+    /// host: the registry holds each machine as staged. With Tailscale saying
+    /// devbox and win1 are offline (`tn-switcher`): `state-switcher-open-offline`,
+    /// `-palette-offline` and `-dot-offline`. The registry is let
     /// go after, so the frames that follow have no switcher.
     fn switcher_states(&mut self, orch: &View) {
         use crate::views::sidebar::SidebarHost;
@@ -6765,6 +7058,45 @@ impl Run {
                 .unwrap();
             self.save(handle, &format!("state-switcher-{name}"));
         }
+
+        // Tailscale says devbox and win1 are offline (`tn-switcher`): the open
+        // menu, the palette, and the window on devbox. The frames above and
+        // below are what everyone without Tailscale sees.
+        let tailscale = |this: &mut Self, offline: &[(&str, i64)]| {
+            let file = (!offline.is_empty())
+                .then(|| crate::machine_registry::staged_tailnet(offline, &["mac2"], chrono::Utc::now()));
+            this.cx.update(|cx| {
+                let registry = crate::machine_registry::registry(cx);
+                registry.update(cx, |r, cx| r.stage_tailnet(file, cx));
+            });
+        };
+        tailscale(self, &[("devbox", 2), ("win1", 72)]);
+        stage(self, Dot::Red);
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        handle
+            .update(&mut self.cx, |w, window, cx| {
+                w.offscreen_sync_tabs(cx);
+                w.sidebar_event(crate::views::sidebar::SidebarEvent::ToggleMachineMenu, window, cx);
+            })
+            .unwrap();
+        self.save(handle, "state-switcher-open-offline");
+        let handle = self.open();
+        self.click(handle, orch.clone());
+        handle.update(&mut self.cx, |w, _, cx| w.offscreen_sync_tabs(cx)).unwrap();
+        self.settle(handle);
+        handle.update(&mut self.cx, |w, window, cx| w.offscreen_open_overlay(None, window, cx)).unwrap();
+        self.settle(handle);
+        self.cx.simulate_keystrokes(handle.into(), "s w i t c h");
+        self.save(handle, "state-switcher-palette-offline");
+        let handle = self.open();
+        handle
+            .update(&mut self.cx, |w, window, cx| {
+                w.switch_machine(MachineId::Host("devbox".into()), window, cx);
+            })
+            .unwrap();
+        self.save(handle, "state-switcher-dot-offline");
+        tailscale(self, &[]);
 
         // The palette's machine rows (`ms-command`): `switch` finds Switch
         // Machine… and Switch to each other machine, each with its dot (win1
@@ -7694,3 +8026,29 @@ const IMAGES_DOC: &str = "# Images\n\nThe review screen, as it shipped:\n\n![The
 
 /// `docs-headings`' document: every heading level, each over body text.
 const HEADING_LEVELS_DOC: &str = "# Heading levels\n\nEach level has its own size and weight, as ContextStore's editor sets them.\n\n## Section\n\nA section heading over a paragraph of body text.\n\n### Subsection\n\nBody text reads at the document's size, which the terminal font size sets.\n\n#### Detail\n\nA detail heading, a step above the body.\n\n##### Minor\n\nA minor heading, close to the body's size.\n\n###### Note\n\nThe smallest level, in the secondary text color.\n";
+
+/// A tailnet with everything a row can say: tagged machines first, an SSH
+/// alias, one the project has, one offline, and more than the New tab shows.
+fn tailnet_sample() -> Vec<shelbi_app::launch::TailnetPeer> {
+    use shelbi_app::launch::TailnetPeer;
+    use shelbi_state::tailnet::PeerState;
+    let peer = |name: &str, os: &str, host: &str| TailnetPeer {
+        name: name.into(),
+        os: os.into(),
+        host: host.into(),
+        state: PeerState::Online,
+        ..Default::default()
+    };
+    vec![
+        TailnetPeer { tagged: true, alias: true, ..peer("gpu-box", "linux", "jlong@gpu-box") },
+        TailnetPeer { tagged: true, added: true, ..peer("ci-runner", "linux", "ci-runner") },
+        TailnetPeer { alias: true, ..peer("mac2", "macOS", "mac2") },
+        TailnetPeer {
+            state: PeerState::Offline,
+            last_seen: Some(chrono::Utc::now() - chrono::Duration::hours(2)),
+            ..peer("ohmacky", "macOS", "ohmacky.tail0000.ts.net")
+        },
+        peer("pi", "linux", "pi.tail0000.ts.net"),
+        peer("studio", "macOS", "studio.tail0000.ts.net"),
+    ]
+}

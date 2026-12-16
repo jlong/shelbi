@@ -11,27 +11,41 @@
 //! held. On a remote window, This Mac comes first (Switch). The window's own
 //! machine is never listed.
 //!
+//! Under those, "On your tailnet": the machines a picker would offer that
+//! aren't listed yet ([`tailnet_rows`]), for people who have any.
+//!
 //! Toolkit-free: the client hands over what its registry and window know
 //! ([`MachineFacts`]) and draws the rows. The TUI's launch screen doesn't
 //! use it (it has no machines: [`super::LaunchModel::row_count`] leaves them
 //! out).
 
 use chrono::{DateTime, Utc};
+use shelbi_state::tailnet::Offline;
 
 use super::machines::{Dot, MachineError, MachineId, MachineNames, MachineStatus};
 use super::recent::{RecentMachine, RecentRemote};
+use super::tailnet_peers::TailnetPeer;
 use crate::remote_window::bare_host;
 
 /// The machines section's heading.
 pub const MACHINES_HEADING: &str = "Remote machines";
 /// The machines section with no machine to list.
 pub const MACHINES_EMPTY: &str = "Machines you connect to show here.";
+/// The heading over the tailnet's other machines ([`tailnet_rows`]). With none
+/// of them it isn't there.
+pub const TAILNET_HEADING: &str = "On your tailnet";
+/// How many of those show until [`SHOW_ALL_LABEL`] is picked.
+pub const TAILNET_SHOWN: usize = 5;
+pub const SHOW_ALL_LABEL: &str = "Show all";
 /// The local machine's row title, before its name.
 pub const THIS_MAC: &str = if cfg!(target_os = "macos") { "This Mac" } else { "This computer" };
 /// This Mac's row's trailing word (a remote window's New tab).
 pub const SWITCH_WORD: &str = "Switch";
 /// A machine that isn't held: its row's button.
 pub const CONNECT_LABEL: &str = "Connect";
+/// What a machine Tailscale says is offline has at its trailing edge, here
+/// and in the machine switcher.
+pub const OFFLINE_WORD: &str = "Offline";
 /// A row's context menu.
 pub const OPEN_IN_NEW_WINDOW: &str = "Open in New Window";
 pub const DISCONNECT: &str = "Disconnect";
@@ -72,20 +86,28 @@ pub struct MachineRow {
     /// Whether the app holds the machine (Disconnect rather than Remove from
     /// Recents in its context menu). This Mac is never held.
     pub held: bool,
+    /// Set when it's shown as offline.
+    pub offline: Option<Offline>,
+    /// It's only known from the tailnet ([`tailnet_rows`]).
+    pub from_tailnet: bool,
 }
 
 impl MachineRow {
-    /// The row's spoken label ("devbox, connected", "This Mac, mac1").
-    pub fn spoken(&self, status: &MachineStatus) -> String {
+    /// The row's spoken label ("devbox, connected", "devbox, offline, last
+    /// seen 2h ago", "This Mac, mac1").
+    pub fn spoken(&self, status: &MachineStatus, now: DateTime<Utc>) -> String {
         match self.id {
+            _ if self.from_tailnet => format!("{}, {}", self.title, self.subtitle.replace(" · ", ", ")),
             MachineId::Local => self.title.replace(" · ", ", "),
-            MachineId::Host(_) => format!("{}, {}", self.title, status.spoken()),
+            MachineId::Host(_) => format!("{}, {}", self.title, status.spoken_at(self.offline, now)),
         }
     }
 
     /// The context menu's items, in order.
     pub fn menu(&self) -> Vec<RowMenuItem> {
         match (&self.id, self.held) {
+            // There's nothing to forget.
+            _ if self.from_tailnet => vec![RowMenuItem::OpenInNewWindow],
             (MachineId::Local, _) => vec![RowMenuItem::OpenInNewWindow],
             (MachineId::Host(_), true) => vec![RowMenuItem::OpenInNewWindow, RowMenuItem::Disconnect],
             (MachineId::Host(_), false) => vec![RowMenuItem::OpenInNewWindow, RowMenuItem::RemoveFromRecents],
@@ -133,6 +155,8 @@ pub trait MachineFacts {
     fn held(&self) -> Vec<String>;
     /// The far user on `host`, when the registry's connection knows it.
     fn user(&self, host: &str) -> Option<String>;
+    /// What Tailscale says about `host` when that is that it's offline.
+    fn offline(&self, host: &str) -> Option<Offline>;
     /// The projects (by name) the window left open on `machine`, in tab
     /// order: its away set there.
     fn open_here(&self, machine: &MachineId) -> Vec<String>;
@@ -199,6 +223,8 @@ impl MachineList<'_> {
             dot: super::machines::LOCAL_DOT,
             trailing: Trailing::Word(SWITCH_WORD),
             held: false,
+            offline: None,
+            from_tailnet: false,
         }
     }
 
@@ -207,7 +233,9 @@ impl MachineList<'_> {
         let status = facts.status(host);
         let address = self.address(host, facts);
         let open = facts.open_here(&id);
+        let offline = status.offline_or(facts.offline(host));
         let detail = match &status {
+            _ if offline.is_some() => offline.map(|o| o.short(self.now)),
             MachineStatus::Error(error) => Some(short_line(error).to_string()),
             _ if !open.is_empty() => Some(open.join(", ")),
             _ => last.map(|at| last_used(at, self.now)),
@@ -221,6 +249,8 @@ impl MachineList<'_> {
             dot: status.dot(),
             trailing: trailing(&status),
             held: status.is_held(),
+            offline,
+            from_tailnet: false,
             id,
         }
     }
@@ -244,6 +274,29 @@ impl MachineList<'_> {
     }
 }
 
+/// The rows under [`TAILNET_HEADING`], in the order the machines come in: the
+/// ones `listed` above doesn't have, nor the machine the window is `on`. None
+/// is connected, since a connected machine is listed above.
+pub fn tailnet_rows(peers: &[TailnetPeer], on: &MachineId, listed: &[MachineRow], now: DateTime<Utc>) -> Vec<MachineRow> {
+    let is_new = |p: &&TailnetPeer| {
+        on.host() != Some(p.host.as_str()) && !listed.iter().any(|row| row.id.host() == Some(p.host.as_str()))
+    };
+    let row = |p: &TailnetPeer| MachineRow {
+        id: MachineId::Host(p.host.clone()),
+        title: p.name.clone(),
+        subtitle: match p.state_line(now) {
+            Some(state) => format!("{} · {state}", p.os_label()),
+            None => p.os_label().to_string(),
+        },
+        dot: MachineStatus::Recent.dot(),
+        trailing: Trailing::Connect,
+        held: false,
+        offline: p.offline(),
+        from_tailnet: true,
+    };
+    peers.iter().filter(is_new).map(row).collect()
+}
+
 /// A row's trailing edge for a machine in `status`.
 pub fn trailing(status: &MachineStatus) -> Trailing {
     match status {
@@ -251,6 +304,7 @@ pub fn trailing(status: &MachineStatus) -> Trailing {
         MachineStatus::Connecting => Trailing::Word("Connecting…"),
         MachineStatus::Connected => Trailing::Word("Connected"),
         MachineStatus::Reconnecting => Trailing::Word("Reconnecting…"),
+        MachineStatus::Error(MachineError::Offline(_)) => Trailing::Word(OFFLINE_WORD),
         MachineStatus::Error(_) => Trailing::Word("Can't connect"),
     }
 }
@@ -261,7 +315,9 @@ pub fn short_line(error: &MachineError) -> &'static str {
     match error {
         MachineError::Unreachable { retrying: true } => "Can't reach it, still trying",
         MachineError::Unreachable { retrying: false } => "Can't reach it",
+        MachineError::Offline(_) => "offline",
         MachineError::SignIn { .. } => "Needs you to sign in",
+        MachineError::NeedsApproval { .. } => "Needs approval",
         MachineError::HostKey => "Its host key isn't trusted",
         MachineError::NoShelbi => "Shelbi isn't installed there",
         MachineError::NotNative { .. } => "Runs another version of Shelbi",
@@ -313,6 +369,7 @@ mod tests {
         status: BTreeMap<String, MachineStatus>,
         users: BTreeMap<String, String>,
         open: BTreeMap<MachineId, Vec<String>>,
+        offline: BTreeMap<String, Offline>,
     }
 
     impl MachineFacts for Facts {
@@ -324,6 +381,9 @@ mod tests {
         }
         fn user(&self, host: &str) -> Option<String> {
             self.users.get(host).cloned()
+        }
+        fn offline(&self, host: &str) -> Option<Offline> {
+            self.offline.get(host).copied()
         }
         fn open_here(&self, machine: &MachineId) -> Vec<String> {
             self.open.get(machine).cloned().unwrap_or_default()
@@ -450,7 +510,37 @@ mod tests {
         assert_eq!(got[0].menu(), [RowMenuItem::OpenInNewWindow], "This Mac");
         assert_eq!(got[1].menu(), [RowMenuItem::OpenInNewWindow, RowMenuItem::Disconnect]);
         assert_eq!(got[2].menu(), [RowMenuItem::OpenInNewWindow, RowMenuItem::RemoveFromRecents]);
-        assert_eq!(got[1].spoken(&MachineStatus::Connected), "devbox, connected");
+        assert_eq!(got[1].spoken(&MachineStatus::Connected, at(12)), "devbox, connected");
+    }
+
+    #[test]
+    fn the_tailnet_rows_are_the_machines_not_listed_above() {
+        use shelbi_state::tailnet::PeerState;
+        let peer = |name: &str, host: &str, state| TailnetPeer {
+            name: name.into(),
+            os: "linux".into(),
+            host: host.into(),
+            state,
+            last_seen: (state == PeerState::Offline).then(|| at(12) - chrono::TimeDelta::hours(2)),
+            ..Default::default()
+        };
+        let peers = [
+            peer("devbox", "jlong@devbox", PeerState::Online),
+            peer("mac2", "mac2", PeerState::Online),
+            peer("pi", "pi.tail0000.ts.net", PeerState::Unknown),
+            peer("ohmacky", "ohmacky", PeerState::Offline),
+            peer("here", "here", PeerState::Online),
+        ];
+        let on = host("here");
+        let above = rows(&on, &[recent("jlong@devbox", 11)], &[], &Facts::default());
+        let got = tailnet_rows(&peers, &on, &above, at(12));
+        let lines: Vec<_> = got.iter().map(|r| (r.title.as_str(), r.subtitle.as_str())).collect();
+        assert_eq!(lines, [("mac2", "Linux · online"), ("pi", "Linux"), ("ohmacky", "Linux · offline · last seen 2h ago")]);
+        assert_eq!(got[1].id, host("pi.tail0000.ts.net"), "connects to what SSH knows it by");
+        assert!(got.iter().all(|r| (r.dot, r.trailing) == (Dot::Hollow, Trailing::Connect)));
+        assert_eq!(got[0].menu(), [RowMenuItem::OpenInNewWindow], "nothing to forget");
+        assert_eq!(got[2].spoken(&MachineStatus::Recent, at(12)), "ohmacky, Linux, offline, last seen 2h ago");
+        assert!(tailnet_rows(&[], &on, &above, at(12)).is_empty());
     }
 
     #[test]
@@ -458,7 +548,9 @@ mod tests {
         for error in [
             MachineError::Unreachable { retrying: true },
             MachineError::Unreachable { retrying: false },
+            MachineError::Offline(Offline { last_seen: None, expired: false }),
             MachineError::SignIn { asked: true },
+            MachineError::NeedsApproval { link: "https://login.tailscale.com/a/1".into() },
             MachineError::HostKey,
             MachineError::NoShelbi,
             MachineError::NotNative { notice: "x".into() },
@@ -487,5 +579,29 @@ mod tests {
         for (then, want) in cases {
             assert_eq!(last_used(then, now), want);
         }
+    }
+
+    #[test]
+    fn an_offline_machine_says_since_when_held_or_not() {
+        let offline = Offline { last_seen: Some(at(12) - chrono::TimeDelta::hours(2)), expired: false };
+        let mut facts = Facts::default();
+        for name in ["ohmacky", "mac2", "devbox"] {
+            facts.offline.insert(name.into(), offline);
+        }
+        facts.status.insert("mac2".into(), MachineStatus::Connected);
+        facts.status.insert("devbox".into(), MachineStatus::Error(MachineError::Offline(offline)));
+        facts.open.insert(host("devbox"), vec!["Shelbi".into()]);
+        let recents = [recent("ohmacky", 11), recent("mac2", 10), recent("devbox", 9)];
+        let got = rows(&MachineId::Local, &recents, &[session("ohmacky", "jlong")], &facts);
+
+        assert_eq!(got[0].subtitle, "jlong@ohmacky · offline · last seen 2h ago");
+        assert_eq!((got[0].dot, got[0].trailing), (Dot::Hollow, Trailing::Connect), "it can still be tried");
+        assert_eq!(got[0].spoken(&MachineStatus::Recent, at(12)), "ohmacky, offline, last seen 2h ago");
+
+        assert_eq!(got[1].subtitle, "mac2 · last used 2 days ago", "a live link knows better");
+        assert_eq!(got[1].spoken(&MachineStatus::Connected, at(12)), "mac2, connected");
+
+        assert_eq!(got[2].subtitle, "devbox · offline · last seen 2h ago");
+        assert_eq!((got[2].dot, got[2].trailing), (Dot::Red, Trailing::Word("Offline")));
     }
 }

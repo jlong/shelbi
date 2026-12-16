@@ -12,6 +12,7 @@
 
 use gpui::TestAppContext;
 use shelbi_app::launch::machines::{Dot, MachineError, MachineId, MachineStatus, RECONNECT_GRACE};
+use shelbi_app::launch::setup::{DaemonRefresh, FakeInstaller, SetupPress};
 use shelbi_app::launch::NativeCapability;
 
 use super::machine_tests::{far_key, machines, open_far_in, reg, restored_on, status_of, tick, watch_with_clock, FAR};
@@ -229,16 +230,144 @@ fn a_host_without_shelbi_shows_install(cx: &mut TestAppContext) {
     assert_eq!(s.kind, MachineScreenKind::NoShelbi);
     assert_eq!(s.title, "Shelbi isn’t installed on devbox");
     assert!(s.install);
-    assert_eq!(s.action, Some(MachineAction::TryAgain));
+    assert_eq!(s.action, Some(MachineAction::InstallShelbi));
+    assert_eq!(s.body[1], "Installs Shelbi in ~/.shelbi/bin on devbox.");
     assert!(s.change_host);
     assert_leaves_home_and_keeps_tabs(cx, a);
     assert!(drawn(cx, a, "machine-screen-install"));
 
-    // Installed meanwhile: Try Again opens it.
-    far.remote.add_host(HOST, USER, &[(PROJECT, "~/Workspaces/far")]);
+    // Installed, on the click: it connects and the tab opens.
+    let remote = far.remote.clone();
+    let installer = install_with(
+        cx,
+        FakeInstaller::default()
+            .installs(DaemonRefresh::Current)
+            .on_call(move |_| remote.add_host(HOST, USER, &[(PROJECT, "~/Workspaces/far")])),
+    );
+    draw(cx, a);
+    cx.run_until_parked();
+    assert!(installer.calls().is_empty(), "nothing installs without the click");
     click(cx, a, "machine-screen-action");
     cx.run_until_parked();
+    assert_eq!(installer.calls(), ["install devbox"]);
+    draw(cx, a);
     assert!(read(cx, a, |w, _| w.shows_key(&far_key()) && w.is_remote()));
+}
+
+/// Set what Install Shelbi and Update Shelbi run.
+fn install_with(cx: &mut TestAppContext, installer: FakeInstaller) -> Arc<FakeInstaller> {
+    let installer = Arc::new(installer);
+    let set = installer.clone();
+    cx.update(|cx| cx.set_global(crate::platform::launch::HostInstall(set)));
+    installer
+}
+
+#[gpui::test]
+fn an_install_that_loses_the_connection_says_so_and_tries_again(cx: &mut TestAppContext) {
+    let (_f, far, a) = first_connect_fails(cx, "msc-install-drop", RemoteError::NoShelbi { host: HOST.into() });
+    let dropped = "The connection dropped. Try again, it’s safe to repeat.";
+    let remote = far.remote.clone();
+    let tries = std::sync::atomic::AtomicUsize::new(0);
+    let installer = install_with(
+        cx,
+        FakeInstaller::default().fails(dropped).installs(DaemonRefresh::Current).on_call(move |_| {
+            if tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                remote.add_host(HOST, USER, &[(PROJECT, "~/Workspaces/far")]);
+            }
+        }),
+    );
+    click(cx, a, "machine-screen-action");
+    cx.run_until_parked();
+    let s = screen(cx, a);
+    assert_eq!(s.kind, MachineScreenKind::SettingUp);
+    assert_eq!(s.setup.as_ref().and_then(|f| f.message()).as_deref(), Some(dropped));
+    assert!(s.change_host && s.install, "the other ways on are still there");
+    assert!(drawn(cx, a, "host-setup-message"));
+    assert_leaves_home_and_keeps_tabs(cx, a);
+
+    click(cx, a, "host-setup-copy");
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|c| c.text())).unwrap();
+    assert!(copied.contains(dropped), "{copied}");
+
+    click(cx, a, "host-setup-retry");
+    cx.run_until_parked();
+    draw(cx, a);
+    assert_eq!(installer.calls(), ["install devbox", "install devbox"]);
+    assert!(read(cx, a, |w, _| w.shows_key(&far_key()) && w.is_remote()));
+}
+
+#[gpui::test]
+fn a_cancelled_install_stops_and_connects_to_nothing(cx: &mut TestAppContext) {
+    let (_f, far, a) = first_connect_fails(cx, "msc-install-cancel", RemoteError::NoShelbi { host: HOST.into() });
+    let before = reg(cx, |r| r.connects(HOST));
+    install_with(cx, FakeInstaller::default().installs(DaemonRefresh::Current));
+    let s = press_without_running(cx, a, MachineAction::InstallShelbi);
+    assert_eq!(s.kind, MachineScreenKind::SettingUp);
+    assert!(s.setup.as_ref().unwrap().running() && !s.change_host);
+    cx.update(|cx| {
+        a.update(cx, |w, window, cx| w.machine_click(boot_view::MachineClick::Setup(SetupPress::Cancel), window, cx))
+            .unwrap()
+    });
+    cx.run_until_parked();
+    let s = screen(cx, a);
+    let message = s.setup.as_ref().and_then(|f| f.message()).unwrap();
+    assert!(message.starts_with("Stopped."), "{message}");
+    assert!(drawn(cx, a, "host-setup-retry"));
+    assert_eq!(reg(cx, |r| r.connects(HOST)), before, "its late answer connects nothing");
+    assert_eq!(status_of(cx, &far), MachineStatus::Error(MachineError::NoShelbi));
+}
+
+#[gpui::test]
+fn an_older_managed_shelbi_updates_on_the_click_and_waits_to_restart(cx: &mut TestAppContext) {
+    let f = tearoff_fixture(cx, &["alpha"]);
+    let far = FarHost::new("msc-update");
+    reach(cx, &far);
+    far.remote.set_far_version(HOST, "0.0.1", Some(NativeCapability::current()));
+    far.remote.set_managed(HOST);
+    let a = restored_on(cx, &f, &far_key(), 0);
+    cx.run_until_parked();
+    let s = screen(cx, a);
+    assert_eq!((s.kind, s.action), (MachineScreenKind::NotNative, Some(MachineAction::UpdateShelbi)));
+    assert_eq!(s.projects.len(), 1, "the terminal view is still offered");
+
+    // Updated, with an issue in progress there: it isn't restarted.
+    let remote = far.remote.clone();
+    let busy = DaemonRefresh::Stale { running: vec!["fix-login (delta)".into()] };
+    let idle = DaemonRefresh::Stale { running: Vec::new() };
+    let installer = install_with(
+        cx,
+        FakeInstaller::default().installs(busy).daemon(Ok(idle)).daemon(Ok(DaemonRefresh::Restarted)).on_call(move |call| {
+            if call.starts_with("restart") {
+                remote.set_far_version(HOST, env!("CARGO_PKG_VERSION"), Some(NativeCapability::current()));
+            }
+        }),
+    );
+    click(cx, a, "machine-screen-action");
+    cx.run_until_parked();
+    assert_eq!(installer.calls(), ["update devbox"], "never restarted silently");
+    let flow = screen(cx, a).setup.unwrap();
+    assert!(!flow.can_restart(), "{flow:?}");
+    assert!(flow.message().unwrap().contains("fix-login"), "{:?}", flow.message());
+    click(cx, a, "host-setup-restart");
+    assert_eq!(installer.calls(), ["update devbox"], "the button is off while it's busy");
+
+    // It looks again by itself; once idle the button is on, and a press of
+    // it restarts Shelbi and connects.
+    reg_setup_looks(cx);
+    assert!(screen(cx, a).setup.unwrap().can_restart());
+    assert_eq!(installer.calls(), ["update devbox", "check devbox"]);
+    click(cx, a, "host-setup-restart");
+    cx.run_until_parked();
+    draw(cx, a);
+    assert_eq!(installer.calls().last().unwrap(), "restart devbox");
+    assert!(read(cx, a, |w, _| w.shows_key(&far_key()) && w.is_remote()));
+}
+
+/// The setup's clock found its last look old.
+fn reg_setup_looks(cx: &mut TestAppContext) {
+    let machines = machines(cx);
+    cx.update(|cx| machines.update(cx, |r, _| r.setup_look_now(HOST)));
+    cx.run_until_parked();
 }
 
 #[gpui::test]
@@ -375,6 +504,7 @@ fn every_machine_screen_has_switch_to_this_mac(cx: &mut TestAppContext) {
         RemoteError::DaemonStopped { host: HOST.into() },
         RemoteError::AuthFailed { host: HOST.into(), reason: "Permission denied".into(), asked: true },
         RemoteError::HostKey { host: HOST.into() },
+        RemoteError::NeedsApproval { host: HOST.into(), link: "https://login.tailscale.com/a/123".into() },
         RemoteError::NoShelbi { host: HOST.into() },
         RemoteError::NoLongerNative { host: HOST.into(), message: "Shelbi on devbox is now 0.0.2.".into() },
     ];

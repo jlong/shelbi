@@ -19,9 +19,20 @@
 //!   launch window's, [`super::launch::card`]) each with its own Connect,
 //!   then Cancel and Connect (Primary) for the selected one.
 //!
+//! - **Setup** (`tn-setup-ui`): a host with no Shelbi, or an older copy Shelbi
+//!   manages there, makes the Host screen's button Install Shelbi or Update
+//!   Shelbi, with what that does beside it. A press shows the checklist
+//!   ([`super::host_setup`]) and its buttons, and once it's done the host is
+//!   searched again. Nothing is installed without the press.
+//!
+//! - **Tailnet** (`tn-picker-desktop`): with machines on the user's tailnet,
+//!   the host field has a Tailnet button whose menu fills it in
+//!   ([`TailnetMenu`]). Without any, there's nothing about it.
+//!
 //! Keys, ahead of the host field: Return is the screen's primary action, Esc
-//! cancels, ↑ / ↓ move through the sessions. The pointer over a session
-//! selects it.
+//! cancels (a running setup first, then back to the host), ↑ / ↓ move
+//! through the sessions, and Tab goes between the host field and the Tailnet
+//! button. An open menu has them first. The pointer over a session selects it.
 
 use gpui::{
     div, prelude::*, px, App, ClickEvent, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, Role, Stateful,
@@ -30,15 +41,19 @@ use gpui::{
 use gpui_kit::component::input::{InputEvent, InputState};
 use shelbi_app::launch::connect::{Busy, ConnectFlow, Stage};
 use shelbi_app::launch::remote as copy;
-use shelbi_app::launch::{self, RemoteSession};
+use shelbi_app::launch::setup::{HostSetup, Phase, SetupFlow, SetupPress};
+use shelbi_app::launch::tailnet_picker::PickerKey;
+use shelbi_app::launch::{self, RemoteError, RemoteSession, TailnetPeer};
 use shelbi_state::keymap::{Key as Code, KeyChord, Mods};
 
+use super::host_setup;
 use super::launch::card;
-use super::workflow_editor::dialog_text_field;
+use super::tailnet_menu::{TailnetEvent, TailnetMenu};
+use super::workflow_editor::dialog_text_field_with;
 use crate::assets::{heroicon, icons};
 use crate::elements::spinner;
 use crate::keys::chord_from_keystroke;
-use crate::platform::launch::{services, LaunchServices};
+use crate::platform::launch::{services, tailnet_peers, LaunchServices};
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
 
@@ -70,6 +85,11 @@ pub struct ConnectDialog {
     focus: FocusHandle,
     host_input: Entity<InputState>,
     services: LaunchServices,
+    /// The setup the checklist shows, and the task that follows it.
+    setup: Option<(HostSetup, gpui::Task<()>)>,
+    tailnet: Entity<TailnetMenu>,
+    /// The Tailnet button has the keyboard, not the host field.
+    on_tailnet: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -79,6 +99,7 @@ impl ConnectDialog {
         let services = services(cx);
         let focus = cx.focus_handle();
         let host_input = cx.new(|cx| InputState::new(window, cx));
+        let tailnet = cx.new(|cx| TailnetMenu::new(tailnet_peers(cx), cx));
         let this_window = window.window_handle();
         let me = cx.weak_entity();
         let subscriptions = vec![
@@ -95,12 +116,32 @@ impl ConnectDialog {
                     cx.stop_propagation();
                 }
             }),
-            cx.subscribe_in(&host_input, window, |this, input, event: &InputEvent, _, cx| {
-                if let InputEvent::Change = event {
+            cx.subscribe_in(&host_input, window, |this, input, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
                     let text = input.read(cx).value().to_string();
                     this.flow.set_host(&text);
                     cx.notify();
                 }
+                InputEvent::Focus => {
+                    this.on_tailnet = false;
+                    cx.notify();
+                }
+                _ => {}
+            }),
+            cx.observe_in(&tailnet, window, |this, menu, window, cx| {
+                if this.on_tailnet && !menu.read(cx).picker().is_offered() {
+                    this.on_tailnet = false;
+                    this.sync_focus(window, cx);
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(&tailnet, window, |this, _, event: &TailnetEvent, window, cx| {
+                if let TailnetEvent::Picked(peer) = event {
+                    this.pick_peer(peer, window, cx);
+                }
+                this.on_tailnet = false;
+                this.sync_focus(window, cx);
+                cx.notify();
             }),
         ];
         let mut dialog = ConnectDialog {
@@ -108,6 +149,9 @@ impl ConnectDialog {
             focus,
             host_input,
             services,
+            setup: None,
+            tailnet,
+            on_tailnet: false,
             _subscriptions: subscriptions,
         };
         dialog.sync_focus(window, cx);
@@ -115,13 +159,16 @@ impl ConnectDialog {
     }
 
     /// The Host screen with `host` in the field and `error` under it: a
-    /// machine screen's Change Host… (the address that failed, and why), so
-    /// the user can fix the address or type another. Editing it clears the
-    /// line.
-    pub fn with_host(host: &str, error: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// machine screen's Change Host… (the address that failed, and why), or a
+    /// recent session that wouldn't connect, so the user can fix the address or
+    /// type another, or install what it needs. Editing it clears the line.
+    pub fn with_host(host: &str, error: Option<&RemoteError>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut dialog = ConnectDialog::new(window, cx);
         dialog.host_input.update(cx, |s, cx| s.set_value(host.to_string(), window, cx));
-        dialog.flow = ConnectFlow::with_host(host, error);
+        dialog.flow = match error {
+            Some(error) => ConnectFlow::with_failure(host, error),
+            None => ConnectFlow::with_host(host, None),
+        };
         dialog
     }
 
@@ -134,6 +181,21 @@ impl ConnectDialog {
     #[cfg(test)]
     pub fn host_text(&self, cx: &App) -> String {
         self.host_input.read(cx).value().to_string()
+    }
+
+    /// Fill the host field from a picked machine. Nothing is searched until
+    /// the user asks.
+    fn pick_peer(&mut self, peer: &TailnetPeer, window: &mut Window, cx: &mut Context<Self>) {
+        self.host_input.update(cx, |s, cx| s.set_value(peer.host.clone(), window, cx));
+        self.flow.set_host(&peer.host);
+        self.on_tailnet = false;
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    /// Whether the host field has the Tailnet button now.
+    fn offers_tailnet(&self, cx: &App) -> bool {
+        self.flow.stage() == Stage::Host && self.tailnet.read(cx).picker().is_offered()
     }
 
     /// Put `host` in the field (tests, `--visual-figma`).
@@ -153,20 +215,44 @@ impl ConnectDialog {
     }
 
     /// Close without connecting (Cancel, Esc, the window's ⌘W), dropping
-    /// whatever runs.
+    /// whatever runs. A setup is stopped.
     pub fn dismiss(&mut self, cx: &mut Context<Self>) {
+        if let Some((setup, _)) = self.setup.take() {
+            setup.cancel();
+        }
         cx.emit(ConnectEvent::Closed(None));
     }
 
     /// A key the dialog takes. `false` lets it through to the host field.
     pub(crate) fn key(&mut self, chord: KeyChord, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.offers_tailnet(cx) {
+            if let Some(key) = self.tailnet.update(cx, |menu, cx| menu.key(chord, cx)) {
+                if let PickerKey::Picked(peer) = key {
+                    self.pick_peer(&peer, window, cx);
+                }
+                return true;
+            }
+            match chord.code {
+                Code::Tab | Code::BackTab if chord.mods == Mods::NONE || chord.mods == Mods::SHIFT => {
+                    self.on_tailnet = !self.on_tailnet;
+                    self.sync_focus(window, cx);
+                    cx.notify();
+                    return true;
+                }
+                Code::Enter | Code::Char(' ') | Code::Down if self.on_tailnet && chord.mods == Mods::NONE => {
+                    self.tailnet.update(cx, |menu, cx| menu.toggle(cx));
+                    return true;
+                }
+                _ => {}
+            }
+        }
         if chord.mods != Mods::NONE {
             return false;
         }
         let choose = self.flow.stage() == Stage::Choose;
         match chord.code {
             Code::Enter => self.primary(None, window, cx),
-            Code::Esc => self.dismiss(cx),
+            Code::Esc => self.escape(window, cx),
             Code::Up | Code::Down if choose => {
                 if self.flow.busy().is_none() {
                     let at = self.flow.selected();
@@ -184,6 +270,17 @@ impl ConnectDialog {
     /// `row`, else the selected one).
     fn primary(&mut self, row: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
         match self.flow.stage() {
+            // A row's own Connect is still that.
+            Stage::Host | Stage::Choose if row.is_none() && self.flow.offers_setup().is_some() => {
+                self.set_up(window, cx)
+            }
+            // Return is the checklist's main button.
+            Stage::Setup => {
+                let main = self.setup.as_ref().and_then(|(s, _)| s.flow().buttons().pop());
+                if let Some(main) = main.filter(|b| b.enabled && b.press != SetupPress::Cancel) {
+                    self.press_setup(main.press, cx);
+                }
+            }
             Stage::Host => {
                 if let Some(host) = self.flow.find() {
                     self.search(host, window, cx);
@@ -206,6 +303,75 @@ impl ConnectDialog {
         cx.notify();
     }
 
+    /// Esc: stop a running setup, then back to the host, then close.
+    pub(super) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.setup {
+            Some((setup, _)) if setup.flow().running() => setup.cancel(),
+            Some(_) => self.change_host(window, cx),
+            None => self.dismiss(cx),
+        }
+        cx.notify();
+    }
+
+    /// The primary button (tests).
+    #[cfg(test)]
+    pub fn press_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.primary(None, window, cx);
+    }
+
+    /// Install Shelbi or Update Shelbi was pressed: the only way one starts.
+    fn set_up(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((host, kind)) = self.flow.begin_setup() else {
+            return;
+        };
+        let (setup, changed) = host_setup::begin(&host, kind, cx);
+        let follow = cx.spawn_in(window, async move |this, cx| loop {
+            host_setup::turn(&changed, cx.background_executor()).await;
+            let on = this.update_in(cx, |this, window, cx| this.setup_moved(window, cx));
+            if !on.unwrap_or(false) {
+                return;
+            }
+        });
+        self.setup = Some((setup, follow));
+    }
+
+    /// The setup changed, or its clock ran. Once it's done the host is
+    /// searched again. Returns whether there's still one to follow.
+    fn setup_moved(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((setup, _)) = &self.setup else {
+            return false;
+        };
+        setup.tick(std::time::Instant::now());
+        let flow = setup.flow();
+        cx.notify();
+        if *flow.phase() != Phase::Done {
+            return true;
+        }
+        if let Some((_, follow)) = self.setup.take() {
+            // This is that task: it ends by itself.
+            follow.detach();
+        }
+        if let Some(host) = self.flow.setup_done(flow.host()) {
+            self.search(host, window, cx);
+        }
+        self.sync_focus(window, cx);
+        false
+    }
+
+    /// One of the checklist's buttons.
+    fn press_setup(&mut self, press: SetupPress, cx: &mut Context<Self>) {
+        if let Some(text) = self.setup.as_ref().and_then(|(s, _)| s.press(press)) {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        }
+        cx.notify();
+    }
+
+    /// The setup's checklist (tests).
+    #[cfg(test)]
+    pub fn setup_flow(&self) -> Option<SetupFlow> {
+        self.setup.as_ref().map(|(s, _)| s.flow())
+    }
+
     /// Start Shelbi on `host` off the UI thread, then connect.
     fn start(&mut self, host: String, window: &mut Window, cx: &mut Context<Self>) {
         let remote = self.services.remote.clone();
@@ -226,7 +392,12 @@ impl ConnectDialog {
 
     /// Change host: back to the field, its text kept.
     fn change_host(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.flow.change_host();
+        if self.setup.take().is_some() {
+            self.flow.leave_setup();
+        } else {
+            self.flow.change_host();
+        }
+        self.on_tailnet = false;
         self.sync_focus(window, cx);
         cx.notify();
     }
@@ -237,6 +408,7 @@ impl ConnectDialog {
             && match self.flow.stage() {
                 Stage::Host => !self.flow.host().trim().is_empty(),
                 Stage::Choose => !self.flow.sessions().is_empty(),
+                Stage::Setup => false,
             }
     }
 
@@ -287,8 +459,8 @@ impl ConnectDialog {
     /// dialog.
     fn sync_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let handle = match self.flow.stage() {
-            Stage::Host => self.host_input.read(cx).focus_handle(cx),
-            Stage::Choose => self.focus.clone(),
+            Stage::Host if !self.on_tailnet => self.host_input.read(cx).focus_handle(cx),
+            Stage::Host | Stage::Choose | Stage::Setup => self.focus.clone(),
         };
         if !handle.is_focused(window) {
             window.focus(&handle, cx);
@@ -362,7 +534,14 @@ fn action(id: &'static str, label: &'static str, enabled: bool, busy: bool, them
 impl ConnectDialog {
     fn render_host(&self, theme: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let flow = &self.flow;
-        let field = dialog_text_field(&self.host_input, "connect-host", None, flow.error().is_some(), window, cx).w_full();
+        let offered = self.offers_tailnet(cx);
+        let ring = self.on_tailnet;
+        let button = offered.then(|| self.tailnet.update(cx, |menu, cx| menu.button(ring, theme, cx)).into_any_element());
+        let field = dialog_text_field_with(&self.host_input, "connect-host", None, flow.error().is_some(), button, window, cx).w_full();
+        let field = match offered {
+            true => self.tailnet.update(cx, |menu, cx| menu.under(field, theme, cx)),
+            false => field,
+        };
         let details = div()
             .flex()
             .flex_col()
@@ -388,7 +567,8 @@ impl ConnectDialog {
                     .debug_selector(|| "connect-host-hint".into())
                     .type_style(Type::Small)
                     .text_color(theme.muted)
-                    .child(copy::HOST_HINT),
+                    // What Install Shelbi or Update Shelbi does, beside it.
+                    .child(flow.offers_setup().map_or_else(|| copy::HOST_HINT.to_string(), |kind| kind.note(flow.host()))),
             );
         let find = action(
             "connect-find",
@@ -496,10 +676,40 @@ impl ConnectDialog {
                     .gap(px(12.0))
                     .w_full()
                     .child(list)
-                    .children(flow.error().map(|e| error_line(e, theme))),
+                    .children(flow.error().map(|e| error_line(e, theme)))
+                    .children(flow.offers_setup().map(|kind| {
+                        div()
+                            .debug_selector(|| "connect-setup-note".into())
+                            .type_style(Type::Small)
+                            .text_color(theme.muted)
+                            .child(kind.note(flow.sessions().first().map_or("", |s| s.host.as_str())))
+                    })),
             )
             .child(div().flex_1().min_h(px(12.0)))
             .child(self.footer(connect, theme, cx))
+    }
+
+    /// The checklist of the setup running, and its buttons.
+    fn render_setup(&self, flow: &SetupFlow, theme: &Theme, cx: &mut Context<Self>) -> Div {
+        let me = cx.weak_entity();
+        let buttons = host_setup::buttons(flow, theme, move |press, _, cx| {
+            me.update(cx, |this, cx| this.press_setup(press, cx)).ok();
+        });
+        let back = (!flow.running()).then(|| {
+            style::button("connect-change-host", copy::CHANGE_HOST_LABEL, ButtonKind::Secondary, ButtonSize::Base, false, theme)
+                .role(Role::Button)
+                .aria_label(copy::CHANGE_HOST_LABEL)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.change_host(window, cx)))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(GAP))
+            .size_full()
+            .child(heading(flow.title(), theme))
+            .child(host_setup::checklist(flow, theme))
+            .child(div().flex_1().min_h(px(12.0)))
+            .child(div().flex().justify_end().gap(px(12.0)).w_full().children(back).children(buttons))
     }
 
     /// Cancel and the screen's primary button, at the right.
@@ -526,6 +736,10 @@ impl Render for ConnectDialog {
         let (content, min_h) = match self.flow.stage() {
             Stage::Host => (self.render_host(&theme, window, cx), HOST_H),
             Stage::Choose => (self.render_choose(&theme, cx), CHOOSE_H),
+            Stage::Setup => match self.setup.as_ref().map(|(s, _)| s.flow()) {
+                Some(flow) => (self.render_setup(&flow, &theme, cx), HOST_H),
+                None => (div(), HOST_H),
+            },
         };
         let panel = div()
             .id("connect-dialog")
@@ -572,9 +786,12 @@ impl Render for ConnectDialog {
 
 /// The [`LaunchServices`] a test runs the dialog against.
 #[cfg(test)]
-pub fn test_services(remote: shelbi_app::launch::FakeRemote, recents: shelbi_app::launch::RecentRemotes) -> LaunchServices {
+pub fn test_services(
+    remote: impl Into<std::sync::Arc<shelbi_app::launch::FakeRemote>>,
+    recents: shelbi_app::launch::RecentRemotes,
+) -> LaunchServices {
     LaunchServices {
-        remote: std::sync::Arc::new(remote),
+        remote: remote.into(),
         recents,
     }
 }

@@ -870,6 +870,7 @@ mod tests {
             "2026-07-22T14:00:00+00:00 ssh reverse-forward host=devbox mode=tcp status=failed detail=master_open_failed",
             "2026-07-22T14:00:00+00:00 send project=demo workspace=alpha status=submitted detail=busy_observed",
             "2026-07-22T14:00:00+00:00 project=shelbi handoff outcome=written detail=/tmp/h.md",
+            "2026-07-22T14:00:00+00:00 project=shelbi machine=devbox state=offline source=tailscale workspaces=3 active=1",
             "2026-06-24T10:00:00Z zen-dryrun task=fix-typo action=consider-auto-promote detail=mechanically-eligible",
             "2026-06-23T12:00:00+00:00 project=demo heartbeat zen_eligible=5 idle_workspaces=4",
             "2026-06-23T12:00:00+00:00 frobnicate=xyz weird",
@@ -908,6 +909,26 @@ mod tests {
                 assert!(!text.contains("reason="), "raw kv in row: {text:?}");
                 assert!(!text.contains(" -> "), "raw arrow in row: {text:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_machine_going_offline_and_back_reads_as_a_sentence() {
+        let mut app = ActivityApp::new("demo");
+        let now = Utc.with_ymd_and_hms(2026, 12, 15, 17, 5, 0).unwrap();
+        for (line, want) in [
+            (
+                "2026-12-15T14:50:20Z project=shelbi machine=devbox state=offline source=tailscale last_seen=2026-12-15T14:50:00Z workspaces=3 active=1",
+                "[machine] devbox went offline · 1 issue in progress",
+            ),
+            ("2026-12-15T17:04:40Z project=shelbi machine=devbox state=online source=tailscale", "[machine] devbox is back"),
+            // One the project doesn't declare.
+            ("2026-12-15T17:04:40Z project=shelbi machine=gone state=online source=tailscale", "[machine] gone is back"),
+        ] {
+            let lines = render_event(&parse_event_line(line), &mut app, 100, now, None);
+            let text = line_text(&lines[0]).split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(text.starts_with(want), "{text:?}");
+            assert!(lines.iter().all(|l| !line_text(l).contains('=')), "raw wire syntax: {text:?}");
         }
     }
 

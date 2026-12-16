@@ -43,7 +43,7 @@ mod section;
 pub mod table;
 
 pub use callout::{callout, CalloutTone};
-pub use dialog::{confirm_dialog, form_dialog, form_field, scrim, DialogFocus, CONFIRM_W};
+pub use dialog::{confirm_dialog, form_dialog, form_field, scrim, DialogFocus, CONFIRM_W, SCRIM_PAD};
 pub use empty::{empty_state, Skeleton, SKELETON_DELAY};
 pub use form_bar::{form_bar, with_form_bar, FormBar};
 pub use page::{eyebrow, menu_button, page, PageWidth};

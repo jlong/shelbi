@@ -222,6 +222,9 @@ enum WakePriority {
     /// due, a watched job finished, or an active task ran past its estimate.
     /// Above heartbeats so it is delivered ahead of a routine board digest.
     Awareness,
+    /// A machine went offline, or its workers can't report back, with an issue
+    /// in progress on it ([`shelbi_state::machine_event_wakes`]).
+    MachineOffline,
     WorkspaceFree,
     Ready,
     /// A card entered an `active`-category status that this move did not itself
@@ -4580,6 +4583,7 @@ fn wake_label(event: &NormalizedEvent) -> (&'static str, &'static str) {
         "zen_mode" => ("Zen change", "Zen changes"),
         "supervision" => ("supervision update", "supervision updates"),
         "pane_death" => ("pane exited", "panes exited"),
+        "machine_state" => ("machine update", "machine updates"),
         _ => ("event", "events"),
     }
 }
@@ -4748,6 +4752,9 @@ fn line_priority(parsed: &ParsedLine, board_in_flight: bool) -> Option<WakePrior
     {
         return Some(WakePriority::Awareness);
     }
+    if let Some(wakes) = shelbi_state::machine_event_wakes(&parsed.fields) {
+        return wakes.then_some(WakePriority::MachineOffline);
+    }
     if parsed.fields.get("mode").map(String::as_str) == Some("zen")
         || (parsed.fields.contains_key("zen") && !parsed.fields.contains_key("heartbeat"))
     {
@@ -4817,6 +4824,8 @@ fn event_kind(parsed: &ParsedLine) -> String {
         "job_done"
     } else if parsed.fields.contains_key("overdue") {
         "task_overdue"
+    } else if shelbi_state::machine_event_wakes(&parsed.fields).is_some() {
+        "machine_state"
     } else if parsed.fields.contains_key("heartbeat") {
         "heartbeat"
     } else if parsed.fields.get("mode").map(String::as_str) == Some("zen")
@@ -4964,6 +4973,32 @@ mod tests {
         }
         assert!(WakePriority::Heartbeat < WakePriority::Awareness);
         assert!(!WakePriority::Awareness.is_keep_alive());
+    }
+
+    #[test]
+    fn a_machine_wakes_only_when_work_was_lost() {
+        let priority = |rest: &str| {
+            let line = format!("t project=demo machine=devbox {rest}");
+            assert_eq!(event_kind(&parsed(&line)), "machine_state", "{line}");
+            let by_mode = [AwarenessMode::Heartbeat, AwarenessMode::Awareness]
+                .map(|mode| line_priority_in(mode, &parsed(&line), true));
+            assert_eq!(by_mode[0], by_mode[1], "{line}");
+            let batch = scan_text_batch("demo", 0, &format!("{line}\n"), true).unwrap();
+            assert_eq!((batch.actionable, batch.keep_alive), (by_mode[0].is_some(), false), "{line}");
+            assert_eq!(batch.events.len(), 1, "the next batch carries it either way: {line}");
+            assert!(!batch.is_urgent(), "{line}");
+            by_mode[0]
+        };
+        let offline = "state=offline source=tailscale workspaces=3";
+        assert_eq!(priority(&format!("{offline} active=1")), Some(WakePriority::MachineOffline));
+        assert_eq!(priority(&format!("{offline} active=0")), None);
+        assert_eq!(priority(offline), None);
+        for state in ["needs-approval", "cut-off"] {
+            let line = format!("state={state} source=tailscale workspaces=3 active=");
+            assert_eq!(priority(&format!("{line}1")), Some(WakePriority::MachineOffline));
+            assert_eq!(priority(&format!("{line}0")), None);
+        }
+        assert_eq!(priority("state=online source=tailscale"), None);
     }
 
     #[test]

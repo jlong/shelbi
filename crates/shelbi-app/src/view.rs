@@ -14,10 +14,12 @@
 
 use std::collections::{BTreeSet, HashMap};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use shelbi_core::{Column, IssuePr, Machine, MachineKind, NavView, Reachability, StatusCategory, WorkspaceSpec};
 use shelbi_palette::{Decoration, DecorationColor};
 use shelbi_state::machine_state::MachineRecord;
+use shelbi_state::tailnet::Offline;
 use shelbi_state::{
     ErrorLogEntry, IssueFile, IssueHome, TrackerOwner, WorkspaceState, WorkspaceStatus,
     ZenModeState,
@@ -1369,9 +1371,50 @@ pub struct MachineRow {
     /// [`ReachabilityProber`]: crate::reachability::ReachabilityProber
     #[serde(default)]
     pub reachability: Reachability,
+    /// What the user has to do about this machine, on a line of its own under
+    /// the heading ([`CUT_OFF_NOTICE`], [`approval_notice`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
     #[serde(default)]
     pub workspaces: Vec<MachineWorkspace>,
 }
+
+/// What a machine whose connection was replaced under its workers says, until
+/// none of them is left.
+pub const CUT_OFF_NOTICE: &str = "Workers here can't report back. Restart them when you can.";
+
+/// What a machine says while a sign-in to it waits for someone to open `link`.
+pub fn approval_notice(link: &str) -> String {
+    format!("Needs approval. Approve the sign-in on Tailscale: {link}")
+}
+
+impl MachineRow {
+    /// Whether `w` waits for this machine to come back: Tailscale says the
+    /// machine is offline and the workspace has no work on it.
+    fn waits_for_machine(&self, w: &MachineWorkspace) -> bool {
+        let is_offline = matches!(self.reachability, Reachability::Unreachable { offline: Some(_), .. });
+        is_offline && w.state.is_none() && w.assignment == SlotAssignment::Idle
+    }
+
+    /// The badge of `w`, a workspace on this machine: its observed state
+    /// ([`workspace_state_badge`]), or `offline` where that would be `idle` and
+    /// the machine is offline.
+    pub fn workspace_badge(&self, w: &MachineWorkspace) -> (&'static str, Tone) {
+        match self.waits_for_machine(w) {
+            true => (OFFLINE, Tone::DarkGray),
+            false => workspace_state_badge(w.state),
+        }
+    }
+
+    /// [`MachineWorkspace::task_cell`] of `w`, a workspace on this machine, or
+    /// `offline` as [`Self::workspace_badge`] says.
+    pub fn task_cell(&self, w: &MachineWorkspace) -> String {
+        if self.waits_for_machine(w) { OFFLINE.to_string() } else { w.task_cell() }
+    }
+}
+
+/// What a workspace with nothing to do is while its machine is offline.
+const OFFLINE: &str = "offline";
 
 /// A workspace under its machine.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1490,6 +1533,8 @@ pub struct MachinesInput {
     /// The project's workspaces, each with whether it is a review slot.
     pub workspaces: Vec<(WorkspaceSpec, bool)>,
     pub records: HashMap<String, MachineRecord>,
+    /// Machine name -> [`MachineRow::notice`].
+    pub notices: HashMap<String, String>,
     pub statuses: HashMap<String, WorkspaceStatus>,
     /// The board's in-progress tasks.
     pub in_progress: Vec<IssueFile>,
@@ -1545,6 +1590,7 @@ impl MachinesModel {
                     } else {
                         Reachability::Unknown
                     },
+                    notice: input.notices.get(&m.name).cloned(),
                     workspaces,
                 }
             })
@@ -1655,15 +1701,26 @@ fn machine_workspace(input: &MachinesInput, w: &WorkspaceSpec, is_review_slot: b
 }
 
 /// The reachability badge text and tone the machines views show next to a
-/// remote's `ssh <host>` label. `error_max` bounds the unreachable reason.
+/// remote's `ssh <host>` label. `error_max` bounds the unreachable reason. An
+/// offline machine's [`offline_detail`] goes with it.
 pub fn reachability_label(r: &Reachability, error_max: usize) -> (String, Tone) {
     match r {
         Reachability::Reachable => ("● reachable".to_string(), Tone::Green),
         Reachability::Unknown => ("○ checking…".to_string(), Tone::DarkGray),
-        Reachability::Unreachable { error } => (
+        Reachability::Unreachable { offline: Some(_), .. } => ("● offline".to_string(), Tone::Red),
+        Reachability::Unreachable { error, .. } => (
             format!("● unreachable: {}", truncate_chars(error, error_max)),
             Tone::Red,
         ),
+    }
+}
+
+/// What is known about a machine Tailscale says is offline: "last seen 2h ago",
+/// or that its key expired. `None` for any other, and when nothing is known.
+pub fn offline_detail(r: &Reachability, now: DateTime<Utc>) -> Option<String> {
+    match r {
+        Reachability::Unreachable { offline: Some(offline), .. } => Offline::from(*offline).detail(now),
+        _ => None,
     }
 }
 
@@ -1844,7 +1901,7 @@ pub fn fit_label(steps: &[String], width: f32, mut measure: impl FnMut(&str) -> 
 }
 
 /// `s` with its first letter in upper case.
-fn capitalize(s: &str) -> String {
+pub fn capitalize(s: &str) -> String {
     let mut chars = s.chars();
     match chars.next() {
         Some(first) => first.to_uppercase().chain(chars).collect(),
@@ -3024,6 +3081,7 @@ mod tests {
                 (ws_spec("gpu-1", "gpu"), false),
             ],
             records,
+            notices: HashMap::from([("gpu".to_string(), CUT_OFF_NOTICE.to_string())]),
             statuses,
             in_progress: vec![working],
             review_slots,
@@ -3058,6 +3116,8 @@ mod tests {
         assert_eq!(model.display_name.as_deref(), Some("Demo"));
         assert_eq!(model.workspace_count(), 3);
         assert_eq!(model.workspace_positions(), vec![(0, 0), (0, 1), (1, 0)]);
+        let notices: Vec<_> = model.machines.iter().map(|m| m.notice.as_deref()).collect();
+        assert_eq!(notices, [None, Some(CUT_OFF_NOTICE), None]);
         let local = &model.machines[0];
         assert!(local.is_local);
         assert_eq!(local.reachability, Reachability::Reachable, "the hub is never probed");
@@ -3066,6 +3126,24 @@ mod tests {
         assert_eq!(gpu.reachability, Reachability::Unknown, "checking until probed");
         assert_eq!(gpu.remote.as_ref().map(|r| r.version.as_str()), Some("0.10.0"));
         assert!(model.machines[2].remote.is_none(), "not set up yet");
+    }
+
+    #[test]
+    fn an_idle_workspace_on_an_offline_machine_is_offline() {
+        let mut gpu = MachinesModel::build(&machines_input()).machines.remove(1);
+        let mut slot = MachineWorkspace { name: "gpu-1".into(), ..MachineWorkspace::default() };
+        let says = |m: &MachineRow, w: &MachineWorkspace| (m.workspace_badge(w).0, m.task_cell(w));
+        for reachability in [Reachability::Reachable, Reachability::Unknown, Reachability::unreachable("timed out")] {
+            gpu.reachability = reachability;
+            assert_eq!(says(&gpu, &slot), ("idle", "idle".into()), "{:?}", gpu.reachability);
+        }
+        let offline = Some(shelbi_core::MachineOffline::default());
+        gpu.reachability = Reachability::Unreachable { error: "offline".into(), offline };
+        assert_eq!(says(&gpu, &slot), ("offline", "offline".into()));
+        // One with work on it keeps saying which.
+        slot.state = Some(WorkspaceState::Working);
+        slot.assignment = SlotAssignment::InProgress(vec!["t1".into()]);
+        assert_eq!(says(&gpu, &slot), ("working", "in_progress: t1".into()));
     }
 
     #[test]
@@ -3129,14 +3207,12 @@ mod tests {
         let mut results = HashMap::new();
         results.insert(
             "gpu".to_string(),
-            Reachability::Unreachable {
-                error: "ssh: connect to host gpu.lan port 22: Operation timed out".into(),
-            },
+            Reachability::unreachable("ssh: connect to host gpu.lan port 22: Operation timed out"),
         );
         // A stray result for the local machine is ignored.
         results.insert(
             "local".to_string(),
-            Reachability::Unreachable { error: "x".into() },
+            Reachability::unreachable("x"),
         );
         model.fold_reachability(&results);
         assert_eq!(model.machines[0].reachability, Reachability::Reachable);
@@ -3158,13 +3234,22 @@ mod tests {
             ("● reachable".to_string(), Tone::Green)
         );
         let (text, tone) = reachability_label(
-            &Reachability::Unreachable {
-                error: "a very long ssh failure reason".into(),
-            },
+            &Reachability::unreachable("a very long ssh failure reason"),
             10,
         );
         assert_eq!(text, "● unreachable: a very lo…");
         assert_eq!(tone, Tone::Red);
+        let now = Utc::now();
+        let offline = |last_seen, expired| Reachability::Unreachable {
+            error: "offline".into(),
+            offline: Some(shelbi_core::MachineOffline { last_seen, expired }),
+        };
+        let seen = offline(Some(now - chrono::TimeDelta::hours(2)), false);
+        assert_eq!(reachability_label(&seen, 40), ("● offline".to_string(), Tone::Red));
+        assert_eq!(offline_detail(&seen, now).as_deref(), Some("last seen 2h ago"));
+        assert_eq!(offline_detail(&offline(None, false), now), None, "no usable time");
+        assert_eq!(offline_detail(&offline(None, true), now).as_deref(), Some("its Tailscale key has expired"));
+        assert_eq!(offline_detail(&Reachability::unreachable("x"), now), None);
         assert_eq!(
             remote_binary_label(None).0,
             "not set up — run `shelbi machine setup`"

@@ -35,6 +35,7 @@ mod shell;
 mod sidebar;
 pub mod startup;
 mod table;
+mod tailnet_picker;
 mod textbox;
 mod workspace_panel;
 pub mod theme;

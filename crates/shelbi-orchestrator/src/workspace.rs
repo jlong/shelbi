@@ -20,6 +20,7 @@ use shelbi_core::{
     WorkspaceSpec,
 };
 
+use crate::offline::StartedBy;
 use crate::session_backend::{backend, KillReason, Liveness, SessionBackend, SessionTarget};
 
 pub(crate) mod opencode;
@@ -2597,6 +2598,10 @@ pub struct StartSpec<'a> {
     /// this same issue; a relaunch keeps it
     /// ([`shelbi_state::session_runner::end_stale_workspace_session_runner`]).
     pub fresh_dispatch: bool,
+    /// Who asked. [`start_workspace_on_task`] refuses Shelbi's own starts on a
+    /// machine that is offline; whoever starts for the user has already tried
+    /// it ([`crate::offline::check_before_start`]).
+    pub started_by: StartedBy,
 }
 
 /// The runner spec + permission mode a dispatch should launch with, after the
@@ -2782,6 +2787,9 @@ fn restore_session_handoff(project: &str, workspace: &str, task_id: &str, text: 
 /// needed), and start the runner with an initial prompt. Bails on a dirty
 /// worktree so the user doesn't silently lose work.
 pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
+    if spec.started_by == StartedBy::Shelbi {
+        crate::offline::refuse_if_not_ready(spec.project, spec.workspace, spec.task_id)?;
+    }
     // Cutover gate (`rt-cutover-migration`): on the session backend, never start
     // an agent in a worktree that hasn't finished migrating off tmux — a
     // surviving tmux agent may still hold it. A no-op on the tmux runtime. This
@@ -5862,9 +5870,7 @@ fn mount_skill_entry(host: &Host, src: &Path, dest: &Path) -> Result<()> {
             } else {
                 let dest_str = dest.to_string_lossy().into_owned();
                 let dest_uri = scp_remote_target(ssh_host, &dest_str);
-                let mut cmd = std::process::Command::new("scp");
-                cmd.arg("-q").arg("-B").arg(src).arg(&dest_uri);
-                let out = cmd.output().map_err(Error::Io)?;
+                let out = scp(ssh_host, src, &dest_uri)?;
                 if !out.status.success() {
                     return Err(Error::Command {
                         cmd: format!("scp {} {dest_uri}", src.display()),
@@ -6034,6 +6040,27 @@ fn copy_dir_contents_local(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Copy the local `src` to `dest` ([`scp_remote_target`]) on `ssh_host`. It
+/// opens a connection of its own, signing in as every other one there does, once
+/// the shared one is in: a sign-in that waits for an approval would hold `scp`
+/// up.
+fn scp(ssh_host: &str, src: &Path, dest: &str) -> Result<std::process::Output> {
+    let host = Host::Ssh { host: ssh_host.to_string() };
+    if let Some(failed) = shelbi_ssh::not_ready(&host, shelbi_ssh::SIGN_IN_DEADLINE).map_err(Error::Io)? {
+        return Ok(failed);
+    }
+    scp_command(ssh_host, src, dest).output().map_err(Error::Io)
+}
+
+fn scp_command(ssh_host: &str, src: &Path, dest: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("scp");
+    cmd.args(shelbi_ssh::connection_opts(ssh_host));
+    // -q quiets scp's progress chatter; -B disables interactive prompts
+    // (we expect keys via ssh-agent).
+    cmd.arg("-q").arg("-B").arg(src).arg(dest);
+    cmd
+}
+
 /// Recursively copy `src` (a directory's contents) into a remote `dest`
 /// over SCP. v1 default agents ship with empty skills, so this happy
 /// path is normally a no-op; when users start populating `skills/` the
@@ -6064,9 +6091,7 @@ fn copy_dir_contents_to_remote(ssh_host: &str, src: &Path, dest: &Path) -> Resul
             copy_dir_contents_to_remote(ssh_host, &entry_path, &target)?;
         } else {
             let dest_uri = scp_remote_target(ssh_host, &target_str);
-            let mut cmd = std::process::Command::new("scp");
-            cmd.arg("-q").arg("-B").arg(&entry_path).arg(&dest_uri);
-            let out = cmd.output().map_err(Error::Io)?;
+            let out = scp(ssh_host, &entry_path, &dest_uri)?;
             if !out.status.success() {
                 return Err(Error::Command {
                     cmd: format!("scp {} {dest_uri}", entry_path.display()),
@@ -6471,12 +6496,9 @@ fn scp_text_to_remote(
     // needs no escaping; the remote `remote_path` half does — see
     // [`scp_remote_target`].
     let dest = scp_remote_target(ssh_host, remote_path);
-    let mut cmd = std::process::Command::new("scp");
-    // -q quiets scp's progress chatter; -B disables interactive prompts
-    // (we expect keys via ssh-agent).
-    cmd.arg("-q").arg("-B").arg(&tmp_path).arg(&dest);
-    let out = cmd.output().map_err(Error::Io)?;
+    let out = scp(ssh_host, &tmp_path, &dest);
     let _ = std::fs::remove_file(&tmp_path);
+    let out = out?;
     if !out.status.success() {
         return Err(Error::Command {
             cmd: format!("scp {} {dest}", tmp_path.display()),
@@ -13796,6 +13818,21 @@ mod rebase_git_tests {
     /// shell) and prove a spaced/metacharacter path lands as one argument
     /// rather than word-splitting.
     #[test]
+    fn scp_signs_in_as_ssh_does() {
+        use shelbi_state::tailnet::ssh::{set_connection, Connection};
+        let _g = crate::test_lock::isolated_home();
+        let args = || -> Vec<String> {
+            let cmd = scp_command("devbox", Path::new("/tmp/a"), "devbox:b");
+            cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        let plain = ["-q", "-B", "/tmp/a", "devbox:b"].map(String::from);
+        assert_eq!(args(), plain);
+        set_connection("devbox", &Connection::Tailscale { host_name: "devbox.ts.net".into() }, false).unwrap();
+        assert_eq!(args(), [&shelbi_ssh::connection_opts("devbox")[..], &plain].concat());
+        assert_eq!(args()[..2], ["-o", "HostName=devbox.ts.net"]);
+    }
+
+    #[test]
     fn scp_remote_target_path_survives_remote_shell_as_one_word() {
         let target = scp_remote_target("devbox", "/work/my app/$X/.claude");
         // scp splits on the first `:`; the remote side sees only what follows.
@@ -16257,6 +16294,7 @@ mod sync_worktree_freshcut_tests {
             agent: None,
             launch_override: None,
             fresh_dispatch: true,
+            started_by: StartedBy::User,
         });
         drop(phase);
 
@@ -16310,6 +16348,7 @@ mod sync_worktree_freshcut_tests {
             agent: None,
             launch_override: None,
             fresh_dispatch: true,
+            started_by: StartedBy::User,
         });
 
         let events = std::fs::read_to_string(home.join("events.log")).unwrap_or_default();
@@ -16588,6 +16627,7 @@ mod sync_worktree_freshcut_tests {
             agent: None,
             launch_override: None,
             fresh_dispatch: true,
+            started_by: StartedBy::User,
         });
 
         let events = std::fs::read_to_string(home.join("events.log")).unwrap_or_default();
@@ -16646,6 +16686,7 @@ mod sync_worktree_freshcut_tests {
                 agent: None,
                 launch_override: None,
                 fresh_dispatch: true,
+                started_by: StartedBy::User,
             });
         };
         let body_for = |task_id: &str| {

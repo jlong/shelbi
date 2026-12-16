@@ -22,7 +22,7 @@ stub arms it implemented. `dt-parity-audit` removed the stub for good.
 | [`status/desktop-app.md`](status/desktop-app.md) | The umbrella: foundation, and the record of the whole effort |
 | [`status/desktop-linux.md`](status/desktop-linux.md) | The Linux port's umbrella: what runs on Linux, how it ships, and where each piece is recorded |
 | [`status/split-panes.md`](status/split-panes.md) | Split panes' umbrella (desktop and TUI): what each `sp-*` subtask landed, its decisions, and what was verified; the failure catalog's tests, the real walks, and the manual checks left (`sp-qa`) |
-| [`status/tailnet-machines.md`](status/tailnet-machines.md) | Tailnet machines' umbrella (CLI, desktop and TUI): what each `tn-*` subtask landed, its decisions, and what was verified |
+| [`status/tailnet-machines.md`](status/tailnet-machines.md) | Tailnet machines' umbrella (offline status, a machine picker, remote setup, Tailscale SSH): what each `tn-*` subtask landed, its decisions, and what was verified |
 
 ## The Linux port (`desktop-linux`)
 

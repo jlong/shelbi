@@ -56,7 +56,7 @@ use ratatui::{
 };
 use shelbi_app::launch::{
     self, DaemonStarter, LaunchError, LaunchModel, LaunchOutcome, LaunchState, RecentRemotes, RemoteConnector,
-    RemoteSession,
+    RemoteError, RemoteSession,
 };
 use shelbi_app::overlay::error_log::wrap;
 use shelbi_state::keymap::{Key, Mods};
@@ -119,6 +119,9 @@ pub enum LaunchStep {
     AddProject,
     /// Open the Connect to Remote Session dialog.
     ConnectDialog,
+    /// Open it on this host, which needs Shelbi installed or updated, as the
+    /// failed connect said.
+    OfferSetup(String, RemoteError),
     /// Connected to this recent session (now first in the list): open it
     /// ([`super::open_remote`]).
     Connected(RemoteSession),
@@ -340,6 +343,7 @@ impl LaunchScreen {
                 let notice = format!("Connecting to {} on {}…", session.display_label(), session.host);
                 let recents = self.recents.clone();
                 self.run(notice, move || {
+                    shelbi_orchestrator::tailscale_ssh::settle_before_connecting(&session.host);
                     launch::connect_remote(session, remote.as_ref(), &recents).map(LaunchOutcome::Connected)
                 });
                 LaunchStep::Stay
@@ -385,8 +389,17 @@ impl LaunchScreen {
             // Open Shell is a desktop New tab's (`launch::shell::offers_shell`):
             // the TUI has no tabs and never offers it, so nothing runs it here.
             Ok(LaunchOutcome::OpenShell) => LaunchStep::Stay,
+            // A recent session whose host needs Shelbi installed or updated:
+            // the Connect dialog says so and offers it.
+            Err(LaunchError::Remote(
+                ref e @ (RemoteError::NoShelbi { ref host }
+                | RemoteError::VersionMismatch { ref host, update: true, .. }),
+            )) => {
+                self.notice = None;
+                LaunchStep::OfferSetup(host.clone(), e.clone())
+            }
             Err(e) => {
-                self.notice = Some(Notice::Error(e.to_string()));
+                self.notice = Some(Notice::Error(e.said()));
                 LaunchStep::Stay
             }
         })

@@ -10,7 +10,12 @@
 //!
 //!  Tools            Editor · Diff tool · Shelbi CLI, the PATH callout
 //!  Notifications    three switches
+//!  Tailscale        Use Tailscale for machine status · Connect with Tailscale
+//!                   SSH · Shelbi tag, the machines' table
 //! ```
+//!
+//! Tailscale's group is the shared model's (`shelbi_app::settings::tailscale`):
+//! one quiet row without a `tailscale` to run or while it's stopped.
 //!
 //! Display (Contrast, the windows' translucency), the theme and the App
 //! icon are on Settings ▸ Appearance (`settings_appearance.rs`).
@@ -19,7 +24,8 @@ use std::path::PathBuf;
 
 use gpui::{deferred, div, prelude::*, px, AnyElement, Context, Focusable, SharedString, Window};
 use gpui_kit::component::input::{Escape, Input};
-use shelbi_app::settings::general::{Change, SaveStatus, ToolSetting};
+use shelbi_app::settings::general::{SaveStatus, ToolSetting};
+use shelbi_app::settings::tailscale::{self, Group};
 
 use super::{SettingsView, Switch};
 use crate::elements::controls;
@@ -137,6 +143,7 @@ impl SettingsView {
         };
         page.child(self.render_tools(unread, &theme, window, cx))
             .child(self.render_notifications(unread, &theme, window, cx))
+            .children(self.render_tailscale(unread, &theme, window, cx))
             .into_any_element()
     }
 
@@ -369,16 +376,92 @@ impl SettingsView {
             .description(NOTIFICATIONS_DESCRIPTION)
             .child(card)
     }
-}
 
-/// What a failed tool write retries: the same setting and choice.
-pub(super) fn retry_change(change: &Change) -> Option<(ToolSetting, Option<shelbi_state::ToolChoice>)> {
-    match change {
-        Change::Editor(choice) => Some((ToolSetting::Editor, choice.clone())),
-        Change::DiffTool(choice) => Some((ToolSetting::DiffTool, choice.clone())),
-        Change::Theme(_) | Change::AppIcon(_) => None,
+    /// The Tailscale group, once the config and the first look for Tailscale
+    /// are in: the switch, and while it's on and running the one for Tailscale
+    /// SSH, the tag and the machines ([`super::tailscale_ssh`]). Without
+    /// Tailscale, or while it's stopped, one row stands for all of it.
+    fn render_tailscale(
+        &mut self,
+        unread: bool,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<impl IntoElement> {
+        let group = self.tools.tailscale_group()?;
+        let found = group != Group::NotFound;
+        let label = group.line().unwrap_or(tailscale::STATUS_LABEL);
+        let inert = unread || !found;
+        let row = ui::row_inline("settings-tailscale-status-row", label, theme)
+            .disabled(inert)
+            .control(controls::settings_switch(
+                TAILSCALE_SWITCH,
+                found && self.tools.tailscale().enabled(),
+                self.tailscale_focus.is_focused(window),
+                Some(TAILSCALE_SWITCH.into()),
+                theme,
+            ));
+        let row = if group.line().is_none() { row.description(tailscale::STATUS_HELP) } else { row };
+        let weak = cx.entity().downgrade();
+        let status = controls::toggle_row(TAILSCALE_SWITCH, &self.tailscale_focus, inert, row, move |_, cx| {
+            let _ = weak.update(cx, |this, cx| this.toggle_tailscale(cx));
+        });
+        let mut card = ui::card("settings-general-tailscale-card", theme).child(status);
+        let mut machines = Vec::new();
+        if group == Group::On {
+            card = card
+                .child(self.render_ssh_switch(unread, theme, window, cx))
+                .child(self.render_tailscale_tag(unread, theme, window, cx));
+            machines = self.render_ssh_table(theme, window, cx);
+        }
+        let section = ui::section("settings-general-tailscale", theme).child(card).children(machines);
+        Some(if group.line().is_none() {
+            section.title(tailscale::TITLE).footnote(tailscale::SCOPE_NOTE)
+        } else {
+            section
+        })
+    }
+
+    /// The Shelbi tag's row: a field saved on Return and when it loses the
+    /// keyboard; Esc puts the saved tag back.
+    fn render_tailscale_tag(
+        &mut self,
+        unread: bool,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.follow_tag(window, cx);
+        let focused = self.tag_input.read(cx).focus_handle(cx).is_focused(window);
+        let error = self.tools.draft_error().map(str::to_string);
+        let input = Input::new(&self.tag_input)
+            .appearance(false)
+            .h_full()
+            .px_0()
+            .type_style(Type::Base)
+            .text_color(theme.form_text);
+        let field = match &error {
+            Some(_) => controls::invalid_field(input, focused, theme),
+            None => controls::field(input, focused, theme),
+        };
+        let field = controls::mono(field)
+            .id("settings-tailscale-tag")
+            .debug_selector(|| "settings-tailscale-tag".into())
+            .w(px(ui::control_w::TEXT))
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                this.cancel_tag(window, cx);
+                cx.stop_propagation();
+            }));
+        ui::row_inline("settings-tailscale-tag-row", tailscale::TAG_LABEL, theme)
+            .description(tailscale::TAG_HELP)
+            .error(error)
+            .disabled(unread)
+            .control(field)
     }
 }
+
+/// The Tailscale switch's row: its id and selector, and the switch's hover.
+const TAILSCALE_SWITCH: &str = "settings-tailscale-switch";
 
 /// Open `config.yaml` in a text editor, writing it first when there is
 /// none (an editor won't open a missing file).

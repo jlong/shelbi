@@ -155,7 +155,7 @@ workspace lives at `<work_dir>/.shelbi/wt/<workspace-name>`.
 | `work_dir` | path | yes | — | Base directory the repo checkout and worktrees live under. `~` is expanded. |
 | `host` | string | no | `name` | SSH hostname for `kind: ssh`; defaults to `name` when omitted. Ignored for `local`. |
 | `tags` | list of string | no | `[]` | Capability tags every workspace on this machine inherits (e.g. `gpu`). A tag declared here applies to all of the machine's slots without repeating it per workspace, so a machine-level `review` tag turns every slot on that machine into a review slot. The legacy shorthands (`tag: x`, `tags: x`) still load, but the [config-upgrade pass](/docs/concepts/config-upgrade) rewrites them to `tags: [x]`. Elided when empty. |
-| `forward` | `unix` \| `tcp` | no | auto | How the hub reverse-forwards its daemon socket to an `ssh` machine. Unset (the default) auto-detects: start with a Unix-socket forward and fall back to TCP loopback if the Unix landing socket is unusable (the Tailscale-SSH root-owned-socket case). `tcp` skips detection and forwards over TCP loopback from the first attempt; `unix` pins the Unix forward and disables the fallback. Ignored for `local`. Elided when unset. |
+| `forward` | `unix` \| `tcp` | no | auto | How the hub reverse-forwards its daemon socket to an `ssh` machine. Unset (the default) auto-detects: start with a Unix-socket forward and fall back to TCP loopback if the Unix landing socket is unusable (Tailscale SSH up to Tailscale 1.104 makes it owned by root). `tcp` skips detection and forwards over TCP loopback from the first attempt; `unix` pins the Unix forward and disables the fallback. Ignored for `local`. Elided when unset. |
 
 ```yaml
 machines:

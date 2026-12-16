@@ -1448,6 +1448,9 @@ fn remote_panes_reconnect_with_their_machine(cx: &mut TestAppContext) {
     let name = format!("{}/pane/{shell}", crate::remote_fixture::PROJECT);
     let far_panes = far.panes.clone().unwrap();
     assert_eq!(far_panes.names(), std::slice::from_ref(&name), "spawned there, under the far project's name");
+    // What the dialog for Tailscale SSH says is open there.
+    let host = read(cx, h, |w, _| w.machine.host().unwrap().to_string());
+    assert_eq!(cx.update(|cx| (shells_on(&host, cx), shells_on("elsewhere", cx))), (1, 0));
 
     // The link drops: the pane waits for its machine, and reattaches.
     far.cut_link();

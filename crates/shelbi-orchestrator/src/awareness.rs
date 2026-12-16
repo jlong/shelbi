@@ -632,7 +632,13 @@ fn active_tasks(project: &Project) -> Option<HashMap<String, Option<String>>> {
             return None;
         }
     };
-    let catalog = shelbi_state::load_project_statuses(&project.name).ok();
+    Some(active_tasks_in(&project.name, board))
+}
+
+/// The issues on `board` in an `active`-category status (resolved through
+/// `project`'s `statuses.yaml`), mapped to their assigned workspace.
+pub fn active_tasks_in(project: &str, board: Vec<shelbi_state::IssueFile>) -> HashMap<String, Option<String>> {
+    let catalog = shelbi_state::load_project_statuses(project).ok();
     let category = |col: &shelbi_core::Column| {
         catalog
             .as_ref()
@@ -640,13 +646,11 @@ fn active_tasks(project: &Project) -> Option<HashMap<String, Option<String>>> {
             .map(|s| s.category)
             .unwrap_or_else(|| col.category())
     };
-    Some(
-        board
-            .into_iter()
-            .filter(|tf| category(&tf.task.column) == StatusCategory::Active)
-            .map(|tf| (tf.task.id, tf.task.assigned_to))
-            .collect(),
-    )
+    board
+        .into_iter()
+        .filter(|tf| category(&tf.task.column) == StatusCategory::Active)
+        .map(|tf| (tf.task.id, tf.task.assigned_to))
+        .collect()
 }
 
 /// The current category of `task_id` (resolved through `statuses.yaml`), or

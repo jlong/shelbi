@@ -1914,7 +1914,33 @@ pub enum Reachability {
     Unreachable {
         #[serde(default)]
         error: String,
+        /// Set when Tailscale says the machine is offline, which is then why.
+        /// Optional on the wire: a Shelbi from before it shows `error`, and an
+        /// answer from one reads as `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offline: Option<MachineOffline>,
     },
+}
+
+impl Reachability {
+    /// Unreachable because of `error`, with nothing known from Tailscale.
+    pub fn unreachable(error: impl Into<String>) -> Reachability {
+        Reachability::Unreachable {
+            error: error.into(),
+            offline: None,
+        }
+    }
+}
+
+/// A machine Tailscale says is offline. How to say it is
+/// `shelbi_state::tailnet::Offline`'s.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineOffline {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<DateTime<Utc>>,
+    /// Its Tailscale key has expired.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expired: bool,
 }
 
 /// How the hub exposes its daemon socket to a remote machine via SSH.

@@ -138,6 +138,7 @@ pub fn link_failed_notice(host: &str, error: &RemoteError) -> String {
     let next = match error {
         // It already says what to do.
         RemoteError::HostKey { .. } => String::new(),
+        RemoteError::NeedsApproval { .. } => " Then open it again.".to_string(),
         RemoteError::Unreachable { .. } => format!(" Open it again once {host} answers."),
         RemoteError::DaemonStopped { .. } => " Start Shelbi there, then open it again.".to_string(),
         _ => " Open it again to retry.".to_string(),

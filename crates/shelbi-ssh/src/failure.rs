@@ -9,6 +9,8 @@ use std::io::Read;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use shelbi_state::tailnet::ssh::{approval_in, approval_line};
+
 use crate::{AUTH_MARKERS, HOST_KEY_MARKERS};
 
 /// How much of a child's stderr [`StderrTail`] keeps, from its end.
@@ -199,10 +201,70 @@ const SSH_MARKERS: &[&str] = &[
     "not responding",
 ];
 
+/// How a Tailscale SSH server starts the line that says why it refused someone.
+const TAILSCALE: &str = "tailscale:";
+
+/// What `ssh` adds to its stderr at `LogLevel=INFO`, by how each line starts:
+/// its notices about a new host key, a forward or the key exchange, and
+/// Tailscale's own comments on a sign-in that worked. None is ever why a
+/// connection failed.
+const CHATTER: &[&str] = &["#", "warning: ", "** ", "allocated port ", "shared connection to "];
+
+/// `stderr` from a connection opened at `LogLevel=INFO`
+/// ([`hears_tailscale`](crate::hears_tailscale)), without what that level
+/// added, except what it was raised for: Tailscale's refusal, and the link it
+/// waits for.
+pub fn without_chatter(stderr: &str) -> String {
+    let link = approval_link(stderr);
+    let is_chatter = |line: &&str| {
+        if link.as_ref().is_some_and(|link| line.contains(link)) {
+            return false;
+        }
+        let line = line.trim_start().to_ascii_lowercase();
+        CHATTER.iter().any(|start| line.starts_with(start))
+    };
+    stderr.split_inclusive('\n').filter(|line| !is_chatter(line)).collect()
+}
+
+/// Why Tailscale SSH refused the sign-in, if it did: "tailscale: tailnet policy
+/// does not permit you to SSH as user …".
+pub fn tailscale_line(stderr: &str) -> Option<String> {
+    let says = |line: &&str| line.trim_start().to_ascii_lowercase().starts_with(TAILSCALE);
+    last_line(stderr.split(['\n', '\r']).rfind(says)?)
+}
+
+/// The link Tailscale's SSH server waits for someone to open before it lets a
+/// sign-in through ("# To authenticate, visit: https://…"). `None` once it has.
+pub fn approval_link(stderr: &str) -> Option<String> {
+    let mut link = None;
+    // A line still being read could hold half a link.
+    for line in stderr.split_inclusive('\n').filter(|line| line.ends_with('\n')) {
+        let said = line.to_ascii_lowercase();
+        if said.contains("to authenticate, visit") {
+            link = line.split_whitespace().find(|word| word.starts_with("https://"));
+        } else if said.contains("authentication checked") {
+            link = None;
+        }
+    }
+    link.filter(|link| link.chars().all(|c| c.is_ascii_graphic())).map(str::to_string)
+}
+
 /// Sort a connection's exit `code` (`None` when it has none) and its `stderr`
 /// into what failed and what it said last.
 pub fn classify_failure(code: Option<i32>, stderr: &str) -> ConnectionFailure {
-    let part = if code.is_some_and(|code| code != SSH_FAILED) {
+    let ssh_worked = code.is_some_and(|code| code != SSH_FAILED);
+    let waits_for = || {
+        let link = stderr.lines().find_map(approval_in).map(str::to_string);
+        link.or_else(|| approval_link(stderr))
+    };
+    if let Some(link) = waits_for().filter(|_| !ssh_worked) {
+        return ConnectionFailure { part: FailedPart::SignIn, code, line: Some(approval_line(&link)) };
+    }
+    // It says why, and `ssh` can still say that the connection closed after.
+    if let Some(refusal) = tailscale_line(stderr).filter(|_| !ssh_worked) {
+        return ConnectionFailure { part: FailedPart::SignIn, code, line: Some(refusal) };
+    }
+    let part = if ssh_worked {
         // The far side's own exit code: SSH did its job.
         FailedPart::Shelbi
     } else {
@@ -232,7 +294,7 @@ fn line_part(line: &str) -> Option<FailedPart> {
         None
     } else if has(MASTER_MARKERS) {
         Some(FailedPart::Shelbi)
-    } else if line.starts_with("tailscale:") || has(HOST_KEY_MARKERS) || has(AUTH_MARKERS) {
+    } else if line.starts_with(TAILSCALE) || has(HOST_KEY_MARKERS) || has(AUTH_MARKERS) {
         Some(FailedPart::SignIn)
     } else if has(SSH_MARKERS) {
         Some(FailedPart::Ssh)
@@ -322,6 +384,34 @@ mod tests {
             "tailscale: tailnet policy does not permit you to SSH to this node\r\nConnection closed by 100.64.0.7 port 22",
         ] {
             assert_eq!(classify_failure(Some(255), stderr).part, FailedPart::SignIn, "{stderr}");
+        }
+    }
+
+    const REFUSAL: &str = "tailscale: tailnet policy does not permit you to SSH as user \"root\"";
+
+    #[test]
+    fn tailscales_refusal_is_the_reason_whatever_ssh_says_after_it() {
+        for after in ["", "Connection closed by 100.64.0.7 port 22\r\n", "root@devbox: Permission denied (tailscale).\r\n"] {
+            let failure = classify_failure(Some(255), &format!("{REFUSAL}\r\n{after}"));
+            assert_eq!(failure.part, FailedPart::SignIn);
+            assert_eq!(failure.relay_reason("devbox"), format!("relay to `devbox`: {REFUSAL}"));
+        }
+        // Signed in: whatever the far command prints is its own.
+        let failure = classify_failure(Some(1), &format!("{REFUSAL}\nno home directory\n"));
+        assert_eq!((failure.part, failure.line.as_deref()), (FailedPart::Shelbi, Some("no home directory")));
+    }
+
+    #[test]
+    fn what_info_adds_is_never_the_reason() {
+        let chatter = "Warning: Permanently added 'devbox' (ED25519) to the list of known hosts.\r\n\
+                       # Authentication checked with Tailscale SSH.\r\n\
+                       # Time since last authentication: 3h\r\n\
+                       ** WARNING: connection is not using a post-quantum key exchange algorithm.\r\n\
+                       Warning: remote port forwarding failed for listen path /tmp/shelbi.sock\r\n";
+        // A relay that then died without a word reads as it does at ERROR.
+        assert_eq!(classify_failure(Some(255), &without_chatter(chatter)), classify_failure(Some(255), ""));
+        for said in [REFUSAL, "Timeout, server devbox not responding.", "mux_client_request_session: read from master failed"] {
+            assert_eq!(without_chatter(&format!("{chatter}{said}\r\n")), format!("{said}\r\n"));
         }
     }
 

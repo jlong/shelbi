@@ -17,7 +17,7 @@ use serde::Serialize;
 use shelbi_app::settings::agents::fixture::Home;
 use shelbi_app::source::remote::{ChannelLink, RemoteSource};
 use shelbi_app::source::{ActivityWindow, ProjectKey, ProjectSource};
-use shelbi_client::{RelayChannel, RelayServices};
+use shelbi_client::{QueryHandler, RelayChannel, RelayServices};
 use shelbi_orchestrator::source::{LocalSource, QueryAnswers};
 
 const PROJECT: &str = "far-project";
@@ -65,6 +65,11 @@ fn fixture() -> Home {
         ),
     )
     .unwrap();
+    // A tailnet, as a stand-in for `tailscale` prints it.
+    let status = concat!(env!("CARGO_MANIFEST_DIR"), "/../shelbi-state/tests/fixtures/tailnet/running.json");
+    let cli = home.root.join("tailscale");
+    shelbi_state::test_support::write_executable(&cli, format!("#!/bin/sh\ncat '{status}'\n"));
+    std::fs::write(home.root.join("config.yaml"), format!("tools:\n  tailscale: {}\n", cli.display())).unwrap();
     home
 }
 
@@ -86,7 +91,7 @@ fn same_debug<T: Debug>(what: &str, local: T, remote: T) {
 
 #[test]
 fn every_query_answers_over_the_relay_what_the_local_source_does() {
-    let _home = fixture();
+    let home = fixture();
     let local = LocalSource::new(PROJECT);
     let remote = remote_for(PROJECT);
     assert_eq!(remote.key(), &ProjectKey::remote("devbox", PROJECT));
@@ -148,7 +153,28 @@ fn every_query_answers_over_the_relay_what_the_local_source_does() {
             None => std::env::remove_var("PATH"),
         }
         same("machine_reachability", answers.0, answers.1);
+
+        // A machine Tailscale says is offline, as the far hub's file has it.
+        let now = chrono::Utc::now();
+        let file = serde_json::json!({
+            "version": 1, "checked_at": now, "every_secs": 20, "backend": "running",
+            "hosts": { "devbox-3": { "peer": "n3", "tailscale": "offline", "last_seen": now - chrono::TimeDelta::hours(2) } },
+        });
+        std::fs::write(home.root.join("tailnet.json"), file.to_string()).unwrap();
+        let answers = (local.machine_reachability("devbox-3"), remote.machine_reachability("devbox-3"));
+        assert!(matches!(answers.1, shelbi_core::Reachability::Unreachable { offline: Some(_), .. }), "{:?}", answers.1);
+        same("machine_reachability (offline)", answers.0, answers.1);
     }
+    // The file above is fresh and has no machines: without it, the stand-in
+    // `tailscale` is read again.
+    let _ = std::fs::remove_file(home.root.join("tailnet.json"));
+    assert_eq!(local.tailnet_peers().len(), 3, "the fixture's tailnet reads");
+    same("tailnet_peers", local.tailnet_peers(), remote.tailnet_peers());
+    // A far Shelbi from before the question has nothing to offer, and the
+    // same link still answers everything else.
+    let older = remote_answering(PROJECT, older_than("tailnet_peers"));
+    assert!(older.tailnet_peers().is_empty());
+    assert!(older.project_exists());
 
     // --- config
     same_debug("workflow_config", local.workflow_config(), remote.workflow_config());
@@ -254,10 +280,23 @@ fn an_old_history_crosses_the_relay() {
 /// A remote source for `project` over an in-process relay answering with
 /// the far side's real handler.
 fn remote_for(project: &str) -> RemoteSource {
+    remote_answering(project, QueryAnswers::default().handler())
+}
+
+/// The far side's handler as it was before it knew `query`: it can't read it.
+fn older_than(query: &'static str) -> QueryHandler {
+    let now = QueryAnswers::default().handler();
+    Arc::new(move |payload: &[u8], reply: &mut dyn FnMut(Vec<u8>)| {
+        let then = String::from_utf8_lossy(payload).replace(query, "not_known_yet");
+        now(then.as_bytes(), reply)
+    })
+}
+
+fn remote_answering(project: &str, query: QueryHandler) -> RemoteSource {
     let (near, far) = UnixStream::pair().unwrap();
     let far_read = far.try_clone().unwrap();
     let services = RelayServices {
-        query: Some(QueryAnswers::default().handler()),
+        query: Some(query),
         ..RelayServices::default()
     };
     let root = std::env::temp_dir().join(format!("rs-{}-no-sessions", std::process::id()));

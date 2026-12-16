@@ -41,12 +41,17 @@
 //! The transport is a seam ([`SshTransport`]): tests drive [`SshRemote`]
 //! through a scripted fake and never reach a real host.
 
-use std::process::Command;
-use std::time::Duration;
+use std::process::{Command, Stdio};
+use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+use shelbi_ssh::failure::tailscale_line;
+use shelbi_ssh::{connection_opts, has_tailscale_server, AT_INFO};
+use shelbi_state::tailnet::ssh::{approval_in, in_force, wrong_tailnet_key};
 
 use super::remote::{validate_host, RemoteConnector, RemoteError, RemoteSession};
+use super::setup::SetupKind;
 
 /// The `remote list --json` shape this Shelbi reads. A host speaking another
 /// is refused as a version mismatch.
@@ -122,16 +127,18 @@ impl SshAuth {
     }
 }
 
-/// The `-o` options a remote-session `ssh` runs with: `BatchMode=yes` for
-/// [`SshAuth::Batch`] (an explicit `BatchMode=no` when it may ask), the
+/// The `-o` options a remote-session `ssh` to `host` runs with: how Shelbi
+/// signs in to it now ([`connection_opts`], nothing with the user's keys),
+/// `BatchMode=yes` for [`SshAuth::Batch`] (an explicit `BatchMode=no` when it may ask), the
 /// [`COMMON_OPTIONS`], and the shared connection on `control_path` when
 /// there is one.
-pub fn ssh_options(auth: &SshAuth, control_path: Option<&str>) -> Vec<String> {
+pub fn ssh_options(host: &str, auth: &SshAuth, control_path: Option<&str>) -> Vec<String> {
     let batch = match auth {
         SshAuth::Batch => "BatchMode=yes",
         SshAuth::Ask(_) => "BatchMode=no",
     };
-    let mut options: Vec<String> = vec!["-o".into(), batch.into()];
+    let mut options = connection_opts(host);
+    options.extend(["-o".into(), batch.into()]);
     options.extend(COMMON_OPTIONS.iter().map(|o| o.to_string()));
     if let Some(path) = control_path {
         options.extend([
@@ -226,6 +233,11 @@ pub struct RemoteListing {
     /// unchanged: an older client ignores the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native: Option<NativeCapability>,
+    /// Where the far `shelbi` is, as the probe that read this listing found
+    /// it (never in the listing itself): whether Shelbi may update it
+    /// ([`Self::setup`]).
+    #[serde(skip)]
+    pub binary: Option<String>,
 }
 
 impl RemoteListing {
@@ -255,7 +267,15 @@ impl RemoteListing {
             daemon_running: super::route::daemon_state() == super::DaemonState::Running,
             projects,
             native: Some(NativeCapability::current()),
+            binary: None,
         })
+    }
+
+    /// What Update Shelbi would do for this host: `Some` when its Shelbi is
+    /// the copy Shelbi manages there and older than this build's, so that
+    /// replacing it is what the full window needs.
+    pub fn setup(&self) -> Option<SetupKind> {
+        super::setup::update_for(self.binary.as_deref()?, &self.version, env!("CARGO_PKG_VERSION"))
     }
 
     /// The listing's projects as sessions on `host`.
@@ -390,6 +410,21 @@ pub trait SshTransport: Send + Sync {
     /// Run the `sh` script `script` on `host`, giving up after `deadline`.
     /// `Err` only when `ssh` couldn't be run or timed out.
     fn run(&self, host: &str, script: &str, deadline: Duration) -> std::io::Result<SshOutput>;
+
+    /// [`Self::run`] with `stdin` fed to the script, stopped when `cancel`
+    /// trips (`ErrorKind::Interrupted`). What Install Shelbi and Update run on
+    /// ([`super::setup`]). A transport that can't says so.
+    fn run_fed(
+        &self,
+        host: &str,
+        script: &str,
+        stdin: Option<&[u8]>,
+        deadline: Duration,
+        cancel: &AtomicBool,
+    ) -> std::io::Result<SshOutput> {
+        let _ = (host, script, stdin, deadline, cancel);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// The host's `ssh` with [`ssh_options`]: asking through the dialog where it
@@ -401,11 +436,27 @@ pub struct OpenSsh;
 
 impl SshTransport for OpenSsh {
     fn run(&self, host: &str, script: &str, deadline: Duration) -> std::io::Result<SshOutput> {
+        self.run_fed(host, script, None, deadline, &AtomicBool::new(false))
+    }
+
+    fn run_fed(
+        &self,
+        host: &str,
+        script: &str,
+        stdin: Option<&[u8]>,
+        deadline: Duration,
+        cancel: &AtomicBool,
+    ) -> std::io::Result<SshOutput> {
         let auth = SshAuth::detect().for_host(host);
+        let started = Instant::now();
+        if let Some(refused) = not_ready(host, &auth, deadline)? {
+            return Ok(refused);
+        }
+        let deadline = deadline.saturating_sub(started.elapsed());
         let argv = step_command(host, script, &auth, remote_control_path().as_deref());
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]);
-        let out = shelbi_ssh::askpass::run_until(&mut cmd, auth.askpass(), deadline)?;
+        let out = shelbi_ssh::askpass::run_until_fed(&mut cmd, auth.askpass(), deadline, stdin, Some(cancel))?;
         Ok(SshOutput {
             code: out.status.code(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -415,10 +466,52 @@ impl SshTransport for OpenSsh {
     }
 }
 
+/// Before anything on the shared connection to `host`: with Tailscale's SSH
+/// server there, make sure the connection is up
+/// ([`shelbi_ssh::open_shared`] says why). `Some` is `ssh`'s failure to open it.
+/// Every other host's connection is opened by the first step.
+pub(super) fn not_ready(host: &str, auth: &SshAuth, deadline: Duration) -> std::io::Result<Option<SshOutput>> {
+    let control_path = remote_control_path().filter(|_| has_tailscale_server(host));
+    let Some(control_path) = control_path else { return Ok(None) };
+    let is_up = || control(host, &connection_opts(host), &control_path, "check").is_ok_and(|status| status.success());
+    if is_up() {
+        return Ok(None);
+    }
+    let _lock = shelbi_state::lock_ssh_master(&format!("r-{host}"));
+    if is_up() {
+        return Ok(None);
+    }
+    let argv = step_command(host, "true", auth, Some(&control_path));
+    let mut open = Command::new(&argv[0]);
+    open.args(AT_INFO).args(&argv[1..]);
+    let out = shelbi_ssh::open_shared(host, open, auth.askpass(), deadline.min(STEP_DEADLINE))?;
+    Ok((out.status.code() == Some(SSH_CONNECTION_LOST)).then(|| SshOutput {
+        code: out.status.code(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        asked: auth.askpass().is_some(),
+        ..SshOutput::default()
+    }))
+}
+
+/// Close the shared connection to `host` that was signed in with `opts`
+/// ([`connection_opts`] before a change), and every terminal and link on it.
+pub fn close_shared(host: &str, opts: &[String]) {
+    if let Some(control_path) = remote_control_path() {
+        let _ = control(host, opts, &control_path, "exit");
+    }
+}
+
+/// `ssh -O <what>` for the connection to `host` on `control_path`.
+fn control(host: &str, opts: &[String], control_path: &str, what: &str) -> std::io::Result<std::process::ExitStatus> {
+    let mut cmd = Command::new("ssh");
+    cmd.args(opts).args(["-o", &format!("ControlPath={control_path}"), "-O", what, host]);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status()
+}
+
 /// The `ssh` that runs one step: `script` on `host`, on the shared connection.
 pub fn step_command(host: &str, script: &str, auth: &SshAuth, control_path: Option<&str>) -> Vec<String> {
     let mut argv = vec!["ssh".to_string()];
-    argv.extend(ssh_options(auth, control_path));
+    argv.extend(ssh_options(host, auth, control_path));
     argv.extend(NO_FORWARDS.map(String::from));
     argv.extend([host.to_string(), "--".to_string(), remote_sh(script)]);
     argv
@@ -512,7 +605,7 @@ exec \"$P\" --project {}
         );
     }
     argv.extend(["ssh".to_string(), "-t".to_string()]);
-    argv.extend(ssh_options(&auth, control_path));
+    argv.extend(ssh_options(&session.host, &auth, control_path));
     argv.push(session.host.clone());
     argv.push("--".to_string());
     argv.push(remote_sh(&script));
@@ -550,7 +643,7 @@ exec \"$P\" relay
 "
     );
     let mut argv = vec!["ssh".to_string(), "-T".to_string()];
-    argv.extend(ssh_options(auth, control_path));
+    argv.extend(ssh_options(host, auth, control_path));
     argv.extend(NO_FORWARDS.map(String::from));
     argv.push(host.to_string());
     argv.push("--".to_string());
@@ -709,6 +802,7 @@ pub fn parse_probe(host: &str, out: &SshOutput, local_version: &str) -> Result<R
         host: host.to_string(),
         local: local_version.to_string(),
         remote: remote_version.clone(),
+        update: super::setup::update_for(binary, &remote_version, local_version).is_some(),
     };
     let listing = between(&out.stdout, M_LISTING).unwrap_or("");
     let status = between(&out.stdout, M_STATUS).map(str::trim);
@@ -723,7 +817,7 @@ pub fn parse_probe(host: &str, out: &SshOutput, local_version: &str) -> Result<R
             last_line(listing).unwrap_or("it exited without saying why")
         )));
     }
-    let Some(listing) = json_object(listing).and_then(|j| serde_json::from_str::<RemoteListing>(j).ok())
+    let Some(mut listing) = json_object(listing).and_then(|j| serde_json::from_str::<RemoteListing>(j).ok())
     else {
         return Err(mismatch());
     };
@@ -731,9 +825,11 @@ pub fn parse_probe(host: &str, out: &SshOutput, local_version: &str) -> Result<R
         return Err(RemoteError::VersionMismatch {
             host: host.to_string(),
             local: local_version.to_string(),
+            update: super::setup::update_for(binary, &listing.version, local_version).is_some(),
             remote: listing.version,
         });
     }
+    listing.binary = Some(binary.to_string());
     Ok(RemoteHost {
         host: host.to_string(),
         binary: binary.to_string(),
@@ -778,7 +874,17 @@ pub fn classify_ssh_failure(host: &str, out: &SshOutput) -> Option<RemoteError> 
     let text = out.stderr.to_ascii_lowercase();
     let reason = || last_line(&out.stderr).unwrap_or("ssh exited without saying why").to_string();
     let host_s = host.to_string();
+    if let Some(link) = out.stderr.lines().find_map(approval_in) {
+        return Some(RemoteError::NeedsApproval { host: host_s, link: link.to_string() });
+    }
+    if let Some(refusal) = tailscale_line(&out.stderr).filter(|_| out.code == Some(SSH_CONNECTION_LOST)) {
+        return Some(RemoteError::Failed(format!("Couldn't sign in to {host}: {refusal}.")));
+    }
     if HOST_KEY_MARKERS.iter().any(|m| text.contains(m)) {
+        // Nothing to accept in a terminal: these keys come from Tailscale.
+        if in_force(host).is_tailscale() {
+            return Some(RemoteError::Failed(wrong_tailnet_key(host)));
+        }
         return Some(RemoteError::HostKey { host: host_s });
     }
     if AUTH_MARKERS.iter().any(|m| text.contains(m)) {
@@ -865,6 +971,7 @@ fn last_line(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launch::test_support::Sandbox;
     use std::sync::Mutex;
 
     /// A scripted transport: each host answers a fixed [`SshOutput`] (or an
@@ -928,6 +1035,7 @@ mod tests {
                 },
             ],
             native: None,
+            binary: None,
         }
     }
 
@@ -1000,6 +1108,7 @@ mod tests {
 
     #[test]
     fn each_failure_mode_has_its_own_error() {
+        let _home = Sandbox::new("ssh");
         let (remote, _) = remote(
             FakeSsh::default()
                 .answer(
@@ -1058,13 +1167,35 @@ mod tests {
             RemoteError::VersionMismatch {
                 host: "old".into(),
                 local: "0.42.0".into(),
-                remote: "0.41.9".into()
+                remote: "0.41.9".into(),
+                update: false,
             }
         );
         assert_eq!(
             err("newer").to_string(),
             "Shelbi on newer is 0.43.0, and this machine has 0.42.0. Update them to the same version."
         );
+    }
+
+    #[test]
+    fn an_older_managed_copy_can_be_updated_and_a_package_cant() {
+        let managed = |out: SshOutput| SshOutput {
+            stdout: format!("{}/home/jlong/.shelbi/bin/shelbi{}\n{}", M_BIN.0, M_BIN.1, out.stdout),
+            ..out
+        };
+        let update = Some(SetupKind::Update { from: "0.41.9".into() });
+        let too_old = || answered("shelbi 0.41.9", "error: unrecognized subcommand 'remote'", 2);
+        let error = |out| parse_probe("devbox", &out, "0.42.0").unwrap_err();
+        assert_eq!(error(managed(too_old())).setup(), update);
+        assert_eq!(error(managed(ok_host("0.41.9", true))).setup(), update);
+        assert_eq!(error(too_old()).setup(), None, "a package is its owner's to update");
+        assert_eq!(error(managed(ok_host("0.43.0", true))).setup(), None, "never a downgrade");
+
+        // A patch apart connects, and only the full window needs the update.
+        let mut found = parse_probe("devbox", &managed(ok_host("0.0.1", true)), "0.0.2").unwrap().listing;
+        assert_eq!(found.setup(), Some(SetupKind::Update { from: "0.0.1".into() }));
+        found.version = env!("CARGO_PKG_VERSION").into();
+        assert_eq!(found.setup(), None);
     }
 
     #[test]
@@ -1177,6 +1308,7 @@ mod tests {
 
     #[test]
     fn the_terminal_runs_the_hosts_tui_for_the_project_without_prompting() {
+        let _home = Sandbox::new("ssh");
         let argv = terminal_command_with(&devbox_session(), &SshAuth::Batch, None);
         assert_eq!(&argv[..2], ["ssh", "-t"]);
         assert!(has(&argv, ["-o", "BatchMode=yes"]));
@@ -1192,6 +1324,7 @@ mod tests {
 
     #[test]
     fn an_interactive_terminal_asks_through_the_helper_on_the_shared_connection() {
+        let _home = Sandbox::new("ssh");
         let askpass = shelbi_ssh::askpass::Askpass::new("/Applications/Shelbi.app/Contents/MacOS/shelbi-desktop");
         let argv = terminal_command_with(
             &devbox_session(),
@@ -1219,7 +1352,8 @@ mod tests {
 
     #[test]
     fn steps_ask_only_when_a_dialog_can_be_shown() {
-        let batch = ssh_options(&SshAuth::Batch, Some("/h/ssh/r-%C"));
+        let _home = Sandbox::new("ssh");
+        let batch = ssh_options("devbox", &SshAuth::Batch, Some("/h/ssh/r-%C"));
         assert!(has(&batch, ["-o", "BatchMode=yes"]));
         assert!(has(&batch, ["-o", "ConnectTimeout=10"]));
         assert!(has(&batch, ["-o", "ServerAliveInterval=15"]));
@@ -1227,6 +1361,7 @@ mod tests {
         assert!(has(&batch, ["-o", "ControlPath=/h/ssh/r-%C"]));
 
         let ask = ssh_options(
+            "devbox",
             &SshAuth::Ask(shelbi_ssh::askpass::Askpass::new("/usr/local/bin/shelbi")),
             None,
         );
@@ -1251,6 +1386,7 @@ mod tests {
 
     #[test]
     fn classify_relay_exit_127_as_no_shelbi() {
+        let _home = Sandbox::new("ssh");
         // The relay script's own exit when it finds no `shelbi` (catalog row 5).
         let out = failed(NO_SHELBI_EXIT, "Shelbi isn't installed on this machine.");
         assert_eq!(
@@ -1274,6 +1410,7 @@ mod tests {
 
     #[test]
     fn a_relay_failing_in_ssh_keeps_ssh_s_reason() {
+        let _home = Sandbox::new("ssh");
         let refused = failed(255, "ssh: connect to host devbox port 22: Connection refused");
         assert!(matches!(
             classify_relay_failure("devbox", &refused),
@@ -1322,12 +1459,61 @@ mod tests {
 
     const CONTROL_PATH: &str = "/Users/alex/.shelbi/ssh/r-%C";
 
+    #[test]
+    fn every_command_signs_in_with_tailscale_where_shelbi_does() {
+        use shelbi_state::tailnet::ssh::{set_connection, Connection};
+        let _home = Sandbox::new("ssh");
+        let commands = || {
+            let session = RemoteSession { host: "devbox".into(), ..devbox_session() };
+            [
+                step_command("devbox", "true", &SshAuth::Batch, Some(CONTROL_PATH)),
+                relay_command("devbox", &SshAuth::Batch, Some(CONTROL_PATH)),
+                terminal_command_with(&session, &SshAuth::Batch, Some(CONTROL_PATH)),
+            ]
+        };
+        let plain = commands();
+        assert!(plain.iter().flatten().all(|a| !a.starts_with("HostName=") && !a.starts_with("PubkeyAuth")));
+
+        let over = Connection::Tailscale { host_name: "devbox.tail0000.ts.net".into() };
+        set_connection("devbox", &over, false).unwrap();
+        let opts = connection_opts("devbox");
+        assert_eq!(opts[..2], ["-o", "HostName=devbox.tail0000.ts.net"]);
+        for (with, plain) in commands().iter().zip(&plain) {
+            let at = plain.iter().position(|a| a == "-o").unwrap();
+            assert_eq!(*with, [&plain[..at], &opts, &plain[at..]].concat(), "ahead of the rest, which stays");
+        }
+        // Another machine isn't touched, and neither is this one once it's back.
+        assert!(!step_command("studio", "true", &SshAuth::Batch, None).contains(&opts[1]));
+        set_connection("devbox", &Connection::Plain, false).unwrap();
+        assert_eq!(commands(), plain);
+    }
+
+    #[test]
+    fn what_tailscale_says_about_a_sign_in_has_its_own_errors() {
+        use shelbi_state::tailnet::ssh::{approval_line, set_connection, Connection};
+        let _home = Sandbox::new("ssh");
+        let link = "https://login.tailscale.com/a/123";
+        let error = classify_ssh_failure("jlong@devbox", &failed(255, &approval_line(link))).unwrap();
+        assert_eq!(error, RemoteError::NeedsApproval { host: "jlong@devbox".into(), link: link.into() });
+        assert_eq!(error.to_string(), format!("devbox needs you to approve the sign-in on Tailscale: {link}"));
+        let refusal = "tailscale: tailnet policy does not permit you to SSH as user \"jlong\"";
+        let said = classify_ssh_failure("devbox", &failed(255, &format!("{refusal}\nConnection closed by 100.64.0.3\n")));
+        assert_eq!(said.unwrap().to_string(), format!("Couldn't sign in to devbox: {refusal}."));
+
+        // Nobody is told to accept a key that Tailscale says is wrong.
+        let wrong = || classify_ssh_failure("devbox", &failed(255, "Host key verification failed.")).unwrap();
+        assert!(matches!(wrong(), RemoteError::HostKey { .. }));
+        set_connection("devbox", &Connection::Tailscale { host_name: "devbox.ts.net".into() }, false).unwrap();
+        assert!(wrong().to_string().contains("isn't the one Tailscale has for it"), "{}", wrong());
+    }
+
     fn asking() -> SshAuth {
         SshAuth::Ask(shelbi_ssh::askpass::Askpass::new("/Applications/Shelbi.app/Contents/MacOS/shelbi-desktop"))
     }
 
     #[test]
     fn the_relay_rides_the_connection_the_steps_signed_in() {
+        let _home = Sandbox::new("ssh");
         let argv = relay_command("alex@studio", &asking(), Some(CONTROL_PATH));
         assert_no_forwards(&argv);
         assert!(has(&argv, ["-o", "ControlMaster=auto"]), "{argv:?}");
@@ -1346,6 +1532,7 @@ mod tests {
 
     #[test]
     fn a_relay_that_cant_ask_never_prompts_and_can_still_go_alone() {
+        let _home = Sandbox::new("ssh");
         let argv = relay_command("devbox", &SshAuth::Batch, None);
         assert_no_forwards(&argv);
         assert!(has(&argv, ["-o", "BatchMode=yes"]), "{argv:?}");
@@ -1354,6 +1541,7 @@ mod tests {
 
     #[test]
     fn the_steps_open_a_shared_connection_with_no_forwards() {
+        let _home = Sandbox::new("ssh");
         for auth in [SshAuth::Batch, asking()] {
             let argv = step_command("devbox", &probe_script(), &auth, Some(CONTROL_PATH));
             assert_no_forwards(&argv);
@@ -1383,6 +1571,7 @@ mod tests {
 
     #[test]
     fn the_relay_link_carries_no_forward() {
+        let _home = Sandbox::new("ssh");
         let argv = relay_command("devbox", &SshAuth::Batch, Some(CONTROL_PATH));
         assert_eq!(argv[0], "ssh");
         assert_no_forwards(&argv);
