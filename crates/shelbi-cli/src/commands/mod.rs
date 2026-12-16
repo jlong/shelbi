@@ -40,6 +40,7 @@ pub mod session;
 pub mod session_attach;
 pub mod session_cli;
 pub mod status;
+pub mod tailnet_lease;
 pub mod tailscale;
 mod temp_dir;
 pub mod tracker;

@@ -31,7 +31,9 @@
 
 mod cli;
 mod hosts;
+pub mod lease;
 mod ping;
+pub mod policy;
 pub mod ssh;
 mod state;
 mod status;
@@ -767,6 +769,15 @@ pub fn refresh_if_older_than(max_age: Duration) -> Result<Refresh> {
 /// was asleep, and may be on another network. Blocks like [`refresh_if_due`].
 pub fn refresh_after_wake() -> Result<Refresh> {
     refresh(Some(Duration::ZERO), true, read_status)
+}
+
+/// Tailscale's whole view right now, for what `tailnet.json` doesn't keep, such
+/// as who owns a machine. `None` without Tailscale, with the setting off, and
+/// while it can't say. Blocks for as long as `tailscale` runs.
+pub fn status_now() -> Option<Status> {
+    let cli = is_enabled().then(find_cli)??;
+    let status = read_status(&cli).map_err(|why| tracing::debug!("no Tailscale right now: {why}"));
+    status.ok().filter(Status::is_trusted)
 }
 
 /// Ask Tailscale, unless asking would start it.

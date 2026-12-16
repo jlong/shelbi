@@ -278,7 +278,8 @@ fn with_the_setting_off_no_command_runs_tailscale() {
     let root = Root::new("all");
     let mut commands = every_command(&root);
     assert!(commands.len() > 100, "{}", commands.len());
-    let more: [&[&str]; 8] = [
+    let more: [&[&str]; 9] = [
+        &["__tailnet-lease", "look"],
         &[],
         &["tailscale"],
         &["tailscale", "tag", "mine"],

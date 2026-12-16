@@ -2272,6 +2272,7 @@ mod tests {
 
     #[test]
     fn install_answers_say_what_setup_did() {
+        let _home = crate::test_lock::isolated_home();
         use crate::machine::{parse_version, ResolvedBinary};
         let v = parse_version("0.9.0").unwrap();
         let ready = Remote::default().check();

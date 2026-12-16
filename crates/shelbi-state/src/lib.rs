@@ -910,6 +910,7 @@ pub(crate) fn read_to_string_at(path: &Path) -> std::io::Result<String> {
 /// whole sequence against every other process — and every other thread of
 /// this process — that locks the same path.
 #[must_use = "the lock is released as soon as the guard is dropped"]
+#[derive(Debug)]
 pub(crate) struct FileLockGuard {
     _file: fs::File,
 }

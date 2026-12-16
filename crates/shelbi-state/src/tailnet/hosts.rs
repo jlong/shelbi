@@ -155,6 +155,7 @@ pub(super) fn peers_of(
         me: None,
         allows_ssh: false,
         peers: peers.collect(),
+        logins: BTreeMap::new(),
     };
     let (in_use, others): (BTreeSet<_>, _) = hosts.into_iter().partition(|h| file.routes.hosts.contains_key(h));
     let asked = file.asked.clone().refreshed(others, &status, ssh_config, now, ask);

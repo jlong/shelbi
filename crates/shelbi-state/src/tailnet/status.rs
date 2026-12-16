@@ -9,6 +9,7 @@
 //! display name, and an iPhone's is `localhost`), and neither is `Active`
 //! (true for a machine that is offline).
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use chrono::{DateTime, Datelike, Utc};
@@ -34,6 +35,10 @@ pub struct Status {
     pub allows_ssh: bool,
     /// Every other machine, by name.
     pub peers: Vec<Node>,
+    /// The sign-in name of each person on it, by [`Node::owner`]. Often an email
+    /// address: it's only for a policy rule the user asked to see, never for a
+    /// file or a log.
+    pub logins: BTreeMap<u64, String>,
 }
 
 /// A machine on the tailnet.
@@ -57,6 +62,9 @@ pub struct Node {
     /// One of Mullvad's exit nodes.
     pub mullvad: bool,
     pub tags: Vec<String>,
+    /// Whose it is, by the key in [`Status::logins`]. A machine with a tag is
+    /// nobody's.
+    pub owner: Option<u64>,
     /// Published only while its Tailscale SSH server is on.
     pub ssh_host_keys: Vec<String>,
 }
@@ -81,7 +89,7 @@ impl Node {
 impl Status {
     /// Tailscale isn't up, so it wasn't asked.
     pub(super) fn not_running() -> Status {
-        Status { backend: Backend::Stopped, tailnet: None, me: None, allows_ssh: false, peers: Vec::new() }
+        Status { backend: Backend::Stopped, tailnet: None, me: None, allows_ssh: false, peers: Vec::new(), logins: BTreeMap::new() }
     }
 
     /// Parse the CLI's output. The error says why, for the debug log, and
@@ -101,6 +109,7 @@ impl Status {
             me: node(&v["Self"]),
             allows_ssh: v["Self"]["CapMap"].get(SSH_CAPABILITY).is_some(),
             peers,
+            logins: v["User"].as_object().into_iter().flatten().filter_map(login).collect(),
         })
     }
 
@@ -146,9 +155,15 @@ fn node(v: &Value) -> Option<Node> {
         expired: v["Expired"].as_bool().unwrap_or(false),
         shared: v["ShareeNode"].as_bool().unwrap_or(false),
         mullvad: !v["Location"].is_null() || tags.iter().any(|t| t == MULLVAD_TAG),
+        owner: v["UserID"].as_u64().filter(|_| tags.is_empty()),
         tags,
         ssh_host_keys: texts(&v["sshHostKeys"]),
     })
+}
+
+/// One entry of `User`, which is keyed by the id as text.
+fn login((id, user): (&String, &Value)) -> Option<(u64, String)> {
+    Some((id.parse().ok()?, text(&user["LoginName"])?))
 }
 
 fn text(v: &Value) -> Option<String> {

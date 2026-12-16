@@ -182,6 +182,38 @@ pub fn status_json(cli: &Path) -> Result<Vec<u8>, RunError> {
     run(cli, &["status", "--json"], DEADLINE, OUTPUT_CAP)
 }
 
+/// Whether this machine's Tailscale SSH server is on. `None` when it can't be
+/// told. (`Self.sshHostKeys` in the status stays empty on the machine itself.)
+pub(super) fn serves_ssh(cli: &Path) -> Option<bool> {
+    if let Ok(said) = run(cli, &["get", "ssh"], DEADLINE, OUTPUT_CAP) {
+        if let Ok(on) = String::from_utf8_lossy(&said).trim().parse() {
+            return Some(on);
+        }
+    }
+    // Before there was `get`.
+    let prefs = run(cli, &["debug", "prefs"], DEADLINE, OUTPUT_CAP).ok()?;
+    serde_json::from_slice::<serde_json::Value>(&prefs).ok()?["RunSSH"].as_bool()
+}
+
+/// `tailscale set --ssh`, or `--ssh=false`. The error is everything it said.
+///
+/// With `accept_risk` it also does what cuts off the caller's own connection.
+/// Without, current versions refuse that when nobody can be asked.
+pub(super) fn set_ssh(cli: &Path, on: bool, accept_risk: bool, deadline: Duration) -> Result<(), String> {
+    let mut args = vec!["set", if on { "--ssh" } else { "--ssh=false" }];
+    if accept_risk {
+        args.push("--accept-risk=lose-ssh");
+    }
+    let command = command(cli, &args).map_err(|e| e.to_string())?;
+    let ran = finish(command, deadline, OUTPUT_CAP).map_err(|e| e.to_string())?;
+    match ran.status {
+        Some(status) if status.success() => Ok(()),
+        Some(_) if !ran.stderr.trim().is_empty() => Err(ran.stderr.trim().to_string()),
+        Some(status) => Err(format!("tailscale ended with {status}")),
+        None => Err(RunError::TimedOut(deadline).to_string()),
+    }
+}
+
 /// Run `cli` and return its stdout.
 pub(super) fn run(cli: &Path, args: &[&str], deadline: Duration, cap: usize) -> Result<Vec<u8>, RunError> {
     output(command(cli, args)?, deadline, cap)
@@ -221,7 +253,7 @@ pub(super) fn output(command: Command, deadline: Duration, cap: usize) -> Result
     match (ran.out, ran.status) {
         (Some(Output::OverCap), _) => Err(RunError::TooMuchOutput(cap)),
         (Some(Output::Whole(bytes)), Some(status)) if status.success() => Ok(bytes),
-        (_, Some(status)) => Err(RunError::Failed(status.code(), ran.said)),
+        (_, Some(status)) => Err(RunError::Failed(status.code(), last_line(&ran.stderr))),
         (_, None) => Err(RunError::TimedOut(deadline)),
     }
 }
@@ -233,8 +265,8 @@ struct Ran {
     out: Option<Output>,
     /// `None` when it was killed.
     status: Option<ExitStatus>,
-    /// The last line of its stderr, when it failed.
-    said: String,
+    /// What it said on stderr, when it failed.
+    stderr: String,
 }
 
 /// How long to wait, after a kill, for what was already printed.
@@ -277,14 +309,14 @@ fn finish(mut command: Command, deadline: Duration, cap: usize) -> Result<Ran, R
         let _ = child.wait();
         out = out.or_else(|| stdout.recv_timeout(LAST_WORDS_WAIT).ok());
     }
-    let said = match status {
+    let stderr = match status {
         Some(status) if !status.success() => match stderr.recv_timeout(left(until)) {
-            Ok(Output::Whole(bytes)) => last_line(&bytes),
+            Ok(Output::Whole(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
             _ => String::new(),
         },
         _ => String::new(),
     };
-    Ok(Ran { out, status, said })
+    Ok(Ran { out, status, stderr })
 }
 
 enum Output {
@@ -303,7 +335,6 @@ fn read_capped(pipe: impl Read + Send + 'static, cap: usize) -> mpsc::Receiver<O
     rx
 }
 
-fn last_line(bytes: &[u8]) -> String {
-    let text = String::from_utf8_lossy(bytes);
+fn last_line(text: &str) -> String {
     text.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or_default().to_string()
 }

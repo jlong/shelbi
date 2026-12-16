@@ -5,7 +5,10 @@
 //! {
 //!   "devbox":  { "use": "on", "peer": "nA1", "connected_with": "tailscale",
 //!                "host_name": "devbox.tail0000.ts.net" },
-//!   "ohmacky": { "use": "off", "peer": "nC3" }
+//!   "ohmacky": { "use": "on", "peer": "nC3", "connected_with": "plain",
+//!                "turned_on_by_shelbi": "2026-12-16T15:00:00Z" },
+//!   "mac2":    { "peer": "nB2",
+//!                "cannot_serve": { "why": "app", "checked": "2026-12-16T15:02:00Z" } }
 //! }
 //! ```
 //!
@@ -71,9 +74,32 @@ pub struct SshMachine {
     /// be able to report back. Cleared once none is left.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut_off: bool,
+    /// When Shelbi turned its Tailscale SSH server on, while that stands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turned_on_by_shelbi: Option<DateTime<Utc>>,
+    /// Why it can't have one, as found when the user last asked for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cannot_serve: Option<CannotServe>,
     /// Whatever else is kept about it.
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
+}
+
+/// A machine that can't be a Tailscale SSH server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CannotServe {
+    pub why: WhyNot,
+    pub checked: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WhyNot {
+    /// It uses one of the Tailscale apps for the Mac.
+    App,
+    /// Tailscale doesn't support it there, such as on a Synology or QNAP NAS.
+    #[serde(other)]
+    Unsupported,
 }
 
 impl SshMachine {
@@ -231,6 +257,72 @@ pub fn clear_cut_off(host: &str) -> Result<()> {
             machine.cut_off = false;
         }
     })
+}
+
+/// What `read` finds in the entry of `host`, or in that of another name of the
+/// same machine.
+fn find<T>(host: &str, read: impl Fn(&SshMachine) -> Option<T>) -> Option<T> {
+    let (machines, tailnet) = (machines(), last_reading());
+    if let Some(own) = machines.get(host).and_then(&read) {
+        return Some(own);
+    }
+    let peer = peer_of(host, &machines, tailnet.as_deref())?;
+    machines.values().filter(|m| m.peer.as_ref() == Some(&peer)).find_map(read)
+}
+
+/// When Shelbi turned the machine's Tailscale SSH server on. Only then does it
+/// offer to turn it off.
+pub fn turned_on_by_shelbi(host: &str) -> Option<DateTime<Utc>> {
+    find(host, |m| m.turned_on_by_shelbi)
+}
+
+/// Why the machine can't have a Tailscale SSH server, as far as anyone asked.
+/// Nothing once it has one after all.
+pub fn cannot_serve(host: &str) -> Option<CannotServe> {
+    let offers = last_reading().is_some_and(|file| file.offers_ssh(host));
+    find(host, |m| m.cannot_serve.clone()).filter(|_| !offers)
+}
+
+/// Record that Shelbi just turned the machine's Tailscale SSH server `on`, or
+/// off again. On, connections to it use that. Off, it's back to the global
+/// switch, so that nothing is left of the change.
+pub fn note_turned(host: &str, on: bool) -> Result<()> {
+    set_choice(host, on.then_some(Use::On))?;
+    change_entry(host, |m| {
+        m.turned_on_by_shelbi = on.then(Utc::now);
+        m.cannot_serve = None;
+    })
+}
+
+/// Record that the machine can't have a Tailscale SSH server.
+pub fn note_cannot_serve(host: &str, why: WhyNot) -> Result<()> {
+    change_entry(host, |m| m.cannot_serve = Some(CannotServe { why, checked: Utc::now() }))
+}
+
+/// Change the entry of `host`, and every other one for the same machine.
+fn change_entry(host: &str, change: impl Fn(&mut SshMachine)) -> Result<()> {
+    let tailnet = last_reading();
+    update(|machines| {
+        let peer = peer_of(host, machines, tailnet.as_deref());
+        machines.entry(host.to_string()).or_default().peer = peer.clone();
+        let is_it = |(name, m): &(&String, &mut SshMachine)| *name == host || (peer.is_some() && m.peer == peer);
+        machines.iter_mut().filter(is_it).for_each(|(_, m)| change(m));
+    })
+}
+
+/// Held by whoever changes how Shelbi connects to a machine, or the machine's
+/// own Tailscale SSH server, for as long as that takes.
+#[must_use = "another process can change it as soon as this is dropped"]
+#[derive(Debug)]
+pub struct ChangeLock(#[allow(dead_code)] crate::FileLockGuard);
+
+/// The [`ChangeLock`] of the machine `host` is, whichever of its names that is.
+/// `None` while someone else has it.
+pub fn try_lock_change(host: &str) -> Result<Option<ChangeLock>> {
+    let peer = peer_of(host, &machines(), last_reading().as_deref());
+    let key = crate::gh_budget::token_key(peer.as_deref().unwrap_or(host));
+    let path = crate::ssh_control_dir()?.join(format!("change-{key}.lock"));
+    Ok(crate::try_acquire_file_lock_exclusive(&path)?.map(ChangeLock))
 }
 
 /// What is left to do about how Shelbi connects to a machine.

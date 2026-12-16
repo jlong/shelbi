@@ -492,6 +492,15 @@ enum Cmd {
     /// session state. Not for direct use.
     #[command(hide = true)]
     Relay(commands::relay::Args),
+    /// (internal) Turn this machine's Tailscale SSH server on or off for a hub,
+    /// so that it's undone by itself when nobody can sign in afterwards. Not for
+    /// direct use.
+    #[command(hide = true)]
+    #[command(name = shelbi_state::tailnet::lease::COMMAND)]
+    TailnetLease {
+        #[command(subcommand)]
+        cmd: commands::tailnet_lease::LeaseCmd,
+    },
     /// (internal) Ask the user for what an `ssh` prompt wants (a password, a
     /// passphrase, a yes/no) in a macOS dialog and print the answer for ssh.
     /// ssh runs Shelbi as its askpass program with `SHELBI_ASKPASS_HELPER=1`
@@ -663,6 +672,7 @@ fn main() -> Result<()> {
             std::process::exit(shelbi_ssh::askpass::run_helper(prompt.as_deref().unwrap_or_default()))
         }
         Some(Cmd::Relay(args)) => commands::relay::run(args),
+        Some(Cmd::TailnetLease { cmd }) => commands::tailnet_lease::run(cmd),
         Some(Cmd::Remote { cmd }) => commands::remote::run(cmd),
         Some(Cmd::Session { cmd }) => commands::session_cli::run(cli.project, cmd),
         Some(Cmd::ZenOrchStart { project }) => commands::zen_lifecycle::orch_start(&project),
