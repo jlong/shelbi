@@ -1433,3 +1433,18 @@ paint from `theme.opaque()` as dialogs and menus do. Both of Settings' own dialo
 - Job sessions aren't workers: `live_workers` and `__finish-update` leave them out, so a
   job alone doesn't hold up a change of connection. Its runner lives through one, and is
   told the hub's address again when it goes quiet.
+
+### Verified
+
+- `desktop/`: build, clippy with `-D warnings`, and all 1940 tests. New:
+  `the_dark_background_stays_where_it_was_under_the_dialog` (the sidebar's and the main
+  area's, through the dialog's phases) and `settings_opens_in_the_place_of_a_shell`, which
+  failed before the fix.
+- Root: clippy with `-D warnings`, and the tests.
+  `a_signalled_session_records_the_signal_and_its_sender` fails, as before on this Mac.
+  With three suites running at once,
+  `from_a_pane_with_a_hub_address_it_asks_the_hub_and_reports_its_refusal` and
+  `twenty_statuses_and_forty_transitions_route_quickly` failed too. Both pass alone.
+- Captures in Light and Dark of the dialog, Settings with no project, and the machine
+  screens: `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-merge-main/`.
+- No Tailscale setting was changed on any machine, and no test ran the real `tailscale`.
