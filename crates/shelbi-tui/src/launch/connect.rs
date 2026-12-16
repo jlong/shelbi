@@ -396,6 +396,7 @@ impl ConnectDialog {
         let remote = self.remote.clone();
         let searched = host.clone();
         let spawned = std::thread::Builder::new().name("shelbi-find-sessions".into()).spawn(move || {
+            shelbi_orchestrator::tailscale_ssh::settle_before_connecting(&searched);
             let _ = tx.send(remote.find_sessions(&searched));
         });
         match spawned {

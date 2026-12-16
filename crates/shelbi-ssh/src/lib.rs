@@ -858,7 +858,11 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    finish_by_deadline(build_fresh_command(hostname, argv), deadline, cancel)
+    let mut out = finish_by_deadline(build_fresh_command(hostname, argv), deadline, cancel)?;
+    if hears_tailscale(&Host::Ssh { host: hostname.to_string() }) {
+        out.stderr = failure::without_chatter(&String::from_utf8_lossy(&out.stderr)).into_bytes();
+    }
+    Ok(out)
 }
 
 /// Run `cmd` to its end, or kill it and everything it started at the deadline,
@@ -1546,6 +1550,14 @@ fn probe_forward(
     classify_forward_probe(&output)
 }
 
+/// Whether the reverse forward of this process to `host`, over the shared
+/// connection that is open now, answers from over there. Changes nothing.
+pub fn reverse_forward_works(host: &str, configured: Option<shelbi_core::ForwardMode>) -> bool {
+    let remote_sock = shelbi_state::remote_hub_socket_path();
+    let forward = shelbi_state::effective_forward(host, configured);
+    matches!(probe_forward(host, forward, &remote_sock.to_string_lossy()), ForwardProbe::Healthy)
+}
+
 /// When each host's forward was last checked. Lets the workspace threads that
 /// share a host share one check, instead of each running its own every interval.
 fn forward_check_stamps(
@@ -2154,6 +2166,9 @@ where
     let mut cmd = Command::new("ssh");
     // `ssh` takes the first value it's given for an option.
     cmd.args(["-o", "ControlPath=none"]);
+    if hears_tailscale(&Host::Ssh { host: hostname.to_string() }) {
+        cmd.args(AT_INFO);
+    }
     cmd.args(build_no_forward_command(hostname, argv).get_args());
     cmd
 }

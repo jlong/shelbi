@@ -52,6 +52,7 @@ pub fn run(cmd: RemoteCmd) -> Result<()> {
 }
 
 fn connect(host: &str, project: Option<&str>) -> Result<()> {
+    shelbi_orchestrator::tailscale_ssh::settle_before_connecting(host);
     let remote = SshRemote::new();
     let (_, sessions) = remote.find_sessions(host).map_err(|e| anyhow!(e.said()))?;
     let session = pick(host, &sessions, project)?.clone();

@@ -406,7 +406,8 @@ impl<'a> Change<'a> {
     fn end(mut self, name: &str, what: impl FnOnce(&mut Self) -> Ended<()>) -> Result<(), Box<Stopped>> {
         what(&mut self).map_err(|(why, now)| {
             let turn = self.turn;
-            tracing::info!(host = self.host, ?turn, ?why, ?now, "Tailscale SSH wasn't changed");
+            // Not `info`, which a command prints above what it tells the user.
+            tracing::debug!(host = self.host, ?turn, ?why, ?now, "Tailscale SSH wasn't changed");
             let mut stopped = Stopped { turn, name: name.to_string(), why, now, policy: None };
             if turn.is_on() && (matches!(stopped.why, Why::Refused(_)) || stopped.is_for_steps()) {
                 stopped.policy = self.policy();

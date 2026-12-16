@@ -43,8 +43,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 use shelbi_core::Host;
-use shelbi_ssh::failure::{classify_failure, ConnectionFailure, FailedPart};
-use shelbi_state::tailnet::{self, MachineState};
+use shelbi_ssh::failure::{classify_failure, tailscale_line, ConnectionFailure, FailedPart};
+use shelbi_state::tailnet::{self, ssh, MachineState};
 use shelbi_state::machine_state::{MachineRecord, SOURCE_PATH, SOURCE_SHELBI_BIN};
 
 // ===========================================================================
@@ -804,11 +804,18 @@ pub fn classify_probe_failure(out: &ExecOutput) -> Option<MachineProbe> {
     if out.success() {
         return None;
     }
+    // Its SSH server answered, whatever `ssh` says about the connection after.
+    if let Some(detail) = turned_down_by_tailscale(&out.stderr).filter(|_| out.code == Some(255)) {
+        return Some(MachineProbe::AuthDenied { detail });
+    }
     let text = format!("{}\n{}", out.stdout, out.stderr).to_ascii_lowercase();
     if HOST_KEY_MARKERS.iter().any(|m| text.contains(m)) {
-        return Some(MachineProbe::HostKey {
-            detail: first_nonempty_line(&out.stderr),
-        });
+        // A changed key comes with a box of `@`s around it.
+        let detail = match text.contains("remote host identification has changed") {
+            true => "it isn’t the key SSH has on record".into(),
+            false => first_nonempty_line(&out.stderr),
+        };
+        return Some(MachineProbe::HostKey { detail });
     }
     if AUTH_MARKERS.iter().any(|m| text.contains(m)) {
         return Some(MachineProbe::AuthDenied {
@@ -821,6 +828,25 @@ pub fn classify_probe_failure(out: &ExecOutput) -> Option<MachineProbe> {
         });
     }
     None
+}
+
+/// What Tailscale's own SSH server said when it didn't let a sign-in through:
+/// its refusal, or the approval it waits for ([`ssh::approval_line`]).
+fn turned_down_by_tailscale(stderr: &str) -> Option<String> {
+    let link = stderr.lines().find_map(ssh::approval_in);
+    link.map(ssh::approval_line).or_else(|| tailscale_line(stderr))
+}
+
+/// What to do when `detail` is [`turned_down_by_tailscale`]'s, as no SSH key
+/// helps then. `again` is how the sentence about trying again starts.
+pub(crate) fn tailscale_message(host: &str, detail: &str, again: &str) -> Option<String> {
+    if let Some(link) = ssh::approval_in(detail) {
+        return Some(format!("{}: {link}", ssh::needs_approval(host)));
+    }
+    let why = detail.strip_prefix("tailscale:")?.trim().trim_end_matches('.');
+    Some(format!(
+        "SSH reached {host}, but Tailscale refused the sign-in: {why}. Your tailnet policy has to allow it. {again}"
+    ))
 }
 
 /// Stands in for a failed command's own words when it said nothing.
@@ -1149,6 +1175,7 @@ impl SetupError {
     pub fn failure_message(&self, host: &str, name: &str) -> String {
         match self {
             SetupError::Unreachable(_) => crate::machine_readiness::after_offline(host, name, self.message(name)),
+            SetupError::HostKey(_) if ssh::in_force(host).is_tailscale() => ssh::wrong_tailnet_key(name),
             _ => self.message(name),
         }
     }
@@ -1165,10 +1192,12 @@ impl SetupError {
         let unchanged = format!("Nothing on {host} was changed.");
         match self {
             SetupError::Unreachable(d) => format!("SSH couldn’t reach {host}{}. Check it’s on, then try again.", why(d)),
-            SetupError::AuthDenied(d) => format!(
-                "SSH couldn’t log in to {host}{}. Make sure your keys log in without a prompt, then try again.",
-                why(d)
-            ),
+            SetupError::AuthDenied(d) => tailscale_message(host, d, "Then try again.").unwrap_or_else(|| {
+                format!(
+                    "SSH couldn’t log in to {host}{}. Make sure your keys log in without a prompt, then try again.",
+                    why(d)
+                )
+            }),
             SetupError::HostKey(d) => format!(
                 "SSH doesn’t trust {host}’s host key{}. Verify it with `ssh` in a terminal, then try again.",
                 why(d)
@@ -1825,6 +1854,21 @@ mod tests {
             classify_probe_failure(&out(255, "", "Host key verification failed.\r\nConnection closed")),
             Some(MachineProbe::HostKey { .. })
         ));
+        // Tailscale's server turned the sign-in down, so the machine is there.
+        let refusal = "tailscale: tailnet policy does not permit you to SSH as user \"me\"";
+        let closed = format!("{refusal}\r\nConnection closed by 100.64.0.3 port 22\r\n");
+        let approve = ssh::approval_line("https://login.tailscale.com/a/1");
+        for (said, want) in [(closed.as_str(), refusal), (approve.as_str(), approve.as_str())] {
+            let Some(MachineProbe::AuthDenied { detail }) = classify_probe_failure(&out(255, "", said)) else {
+                panic!("{said}")
+            };
+            assert_eq!(detail, want);
+        }
+        // The box of `@`s around a changed key isn't the reason.
+        let changed = "@@@@@@@@@@@\n@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\n@@@@@@@@@@@\n\
+                       Host key verification failed.";
+        let Some(MachineProbe::HostKey { detail }) = classify_probe_failure(&out(255, "", changed)) else { panic!() };
+        assert_eq!(detail, "it isn’t the key SSH has on record");
         // A clean run is not a failure.
         assert!(classify_probe_failure(&out(0, "ok", "")).is_none());
     }

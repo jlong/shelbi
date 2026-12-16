@@ -70,8 +70,8 @@ pub struct SshMachine {
     /// path depends on it, so it only changes when the connection does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     host_name: Option<String>,
-    /// Its connection was replaced under running workers, which may no longer
-    /// be able to report back. Cleared once none is left.
+    /// Its connection was replaced under running workers, which can't report
+    /// back over the new one. Cleared once none is left.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut_off: bool,
     /// When Shelbi turned its Tailscale SSH server on, while that stands.

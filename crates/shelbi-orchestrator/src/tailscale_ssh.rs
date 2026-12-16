@@ -25,6 +25,7 @@ use std::time::Duration;
 use shelbi_core::{Error, Host, Machine, Project, Result};
 use shelbi_state::occupancy::{BoardOccupancy, SlotOccupancy};
 use shelbi_state::tailnet::ssh::{self, Connection, Next, Use};
+use shelbi_state::tailnet::{self, Refresh};
 use shelbi_state::{BoardState, WorkspaceLock};
 
 use crate::remote_session;
@@ -250,8 +251,8 @@ pub enum Settled {
     /// Connections now sign in the other way.
     Switched,
     /// Its connection dropped, couldn't be opened again the same way, and was
-    /// replaced under running workers. They go on working, and can't report
-    /// back.
+    /// replaced under running workers, and what they report to isn't there any
+    /// more. They go on working.
     CutOff,
 }
 
@@ -273,6 +274,28 @@ pub fn settle_without_daemon() {
         if let Err(e) = settle(&host) {
             tracing::warn!("{host} couldn't be connected to the way the settings say: {e}");
         }
+    }
+}
+
+/// [`settle`] `host` with Tailscale's latest status, before a terminal opens a
+/// project on it. With no daemon nobody else does: the desktop app looks on a
+/// timer of its own, and a terminal has none. Nothing with a daemon, or for
+/// someone who never turned Tailscale SSH on. Blocks on `tailscale`.
+pub fn settle_before_connecting(host: &str) {
+    settle_first(&OverSsh, tailnet::refresh_if_due, host);
+}
+
+fn settle_first(over: &dyn Over, refresh: impl FnOnce() -> Result<Refresh>, host: &str) {
+    let is_used = || {
+        let is_on = shelbi_state::load_user_config().is_ok_and(|c| c.tailscale.ssh());
+        is_on || !ssh::machines().is_empty()
+    };
+    if over.has_daemon() || !is_used() {
+        return;
+    }
+    // An error here is no reason not to try: the connection says what is wrong.
+    if let Err(e) = refresh().and_then(|_| settle_over(over, host)) {
+        tracing::debug!("{host} couldn't be connected to the way the settings say: {e}");
     }
 }
 
@@ -301,7 +324,10 @@ fn settle_busy(over: &dyn Over, host: &str, busy: Busy) -> Result<Settled> {
     if !gives_up || over.is_open(host) || over.reopens(host) {
         return Ok(Settled::Waiting(busy));
     }
-    replace(over, host, &Connection::Plain, true)?;
+    if replace(over, host, &Connection::Plain, true)? {
+        ssh::clear_cut_off(host)?;
+        return Ok(Settled::Switched);
+    }
     Ok(Settled::CutOff)
 }
 
@@ -319,16 +345,17 @@ fn switch(over: &dyn Over, host: &str, next: Next, _idle: &Idle) -> Result<Settl
     Ok(Settled::Switched)
 }
 
-/// Connect to `host` as `to` says from now on.
-fn replace(over: &dyn Over, host: &str, to: &Connection, cut_off: bool) -> Result<()> {
+/// Connect to `host` as `to` says from now on. Whether workers that were
+/// running there can still report back ([`Over::replaced`]).
+fn replace(over: &dyn Over, host: &str, to: &Connection, cut_off: bool) -> Result<bool> {
     let before = ssh::in_force(host);
-    tracing::info!(host, ?before, ?to, cut_off, "changing how Shelbi signs in");
+    // Not `info`: a command that changes it would print it.
+    tracing::debug!(host, ?before, ?to, cut_off, "changing how Shelbi signs in");
     // First, so that nothing opens the old one again once it's closed.
     ssh::set_connection(host, to, cut_off)?;
     ssh::set_approval(host, None);
     remote_session::drop_relay(&Host::Ssh { host: host.to_string() });
-    over.replaced(host, &before);
-    Ok(())
+    Ok(over.replaced(host, &before))
 }
 
 /// The shared connection itself. Tests have none.
@@ -342,7 +369,10 @@ trait Over {
     /// one in force now and check its reverse forward, so that the next dispatch
     /// finds both ready. Without, close the apps' own as well: their windows
     /// connect again.
-    fn replaced(&self, host: &str, before: &Connection);
+    ///
+    /// Whether the new one carries the reverse forward at the address the old
+    /// one had, and it answers: a worker was given that address at launch.
+    fn replaced(&self, host: &str, before: &Connection) -> bool;
 }
 
 struct OverSsh;
@@ -361,26 +391,29 @@ impl Over for OverSsh {
         matches!(opened, Ok(None)) || ssh::waiting_approval(host).is_some()
     }
 
-    fn replaced(&self, host: &str, before: &Connection) {
+    fn replaced(&self, host: &str, before: &Connection) -> bool {
         shelbi_ssh::close_shared(host, before);
         if !self.has_daemon() {
             shelbi_app::launch::ssh::close_shared(host, &shelbi_ssh::opts_for(before));
-            return;
+            return false;
         }
-        ready_forward(host);
+        ready_forward(host)
     }
 }
 
 /// Open the shared connection in force to `host` and check its reverse forward,
-/// when a project uses the machine.
-fn ready_forward(host: &str) {
+/// when a project uses the machine. Whether it's where it was, and answers.
+fn ready_forward(host: &str) -> bool {
     let projects = declared(host).unwrap_or_default();
     let machines = projects.iter().flat_map(|(_, _, machines)| machines);
     // No project uses it: it's only this computer's recent machine.
-    let Some(configured) = machines.map(|m| m.forward).reduce(|a, b| a.or(b)) else { return };
+    let Some(configured) = machines.map(|m| m.forward).reduce(|a, b| a.or(b)) else { return false };
+    let was_at = shelbi_state::effective_forward(host, configured);
     if let Err(e) = shelbi_ssh::ensure_reverse_forward(&Host::Ssh { host: host.to_string() }, configured) {
         tracing::debug!("{host}'s new connection isn't ready: {e}");
+        return false;
     }
+    shelbi_state::effective_forward(host, configured) == was_at && shelbi_ssh::reverse_forward_works(host, configured)
 }
 
 #[cfg(test)]

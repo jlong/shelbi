@@ -39,7 +39,7 @@ use shelbi_app::settings::machine_check::{
 use shelbi_core::{shell_escape, Host};
 use shelbi_ssh::failure::classify_failure;
 use shelbi_state::machine_state::{self, MachineRecord};
-use shelbi_state::tailnet::{FailedPart, Failure};
+use shelbi_state::tailnet::{ssh, FailedPart, Failure};
 
 use crate::diagnosis;
 use crate::machine::{
@@ -261,6 +261,7 @@ impl Readiness {
         let message = self.connection_message(host, None)?;
         Some(match self {
             Readiness::Unreachable { .. } | Readiness::TimedOut { .. } => after_offline(host, name, message),
+            Readiness::HostKey { .. } if ssh::in_force(host).is_tailscale() => ssh::wrong_tailnet_key(name),
             _ => message,
         })
     }
@@ -287,10 +288,14 @@ impl Readiness {
                  reachable (a VPN or Tailscale login may be waiting), then test again.",
                 READINESS_DEADLINE.as_secs()
             ),
-            Readiness::AuthDenied { detail } => format!(
-                "SSH reached {host} but couldn’t log in: {detail}. Make sure `ssh {host}` logs in \
-                 with your keys without a password prompt, then test again."
-            ),
+            Readiness::AuthDenied { detail } => {
+                m::tailscale_message(host, detail, "Then test again.").unwrap_or_else(|| {
+                    format!(
+                        "SSH reached {host} but couldn’t log in: {detail}. Make sure `ssh {host}` logs in \
+                         with your keys without a password prompt, then test again."
+                    )
+                })
+            }
             Readiness::HostKey { detail } => format!(
                 "SSH doesn’t trust {host}’s host key: {detail}. Run `ssh {host}` in a terminal to \
                  verify the key (or fix its entry in ~/.ssh/known_hosts), then test again."
@@ -1668,6 +1673,41 @@ mod tests {
         // A machine that's off isn't a machine with SSH off.
         let off = Readiness::Unreachable { detail: "No route to host".into() };
         assert!(!off.connection_message("mac2", None).unwrap().contains("Remote Login"));
+    }
+
+    #[test]
+    fn a_sign_in_that_tailscale_turns_down_never_talks_about_keys() {
+        let _home = crate::test_lock::isolated_home();
+        let says = |detail: String| {
+            let check = Readiness::AuthDenied { detail: detail.clone() }.failure_message("devbox", "devbox");
+            (check.unwrap(), SetupError::AuthDenied(detail).failure_message("devbox", "devbox"))
+        };
+        let (check, setup) = says("tailscale: tailnet policy does not permit you to SSH as user \"me\"".into());
+        assert_eq!(
+            check,
+            "SSH reached devbox, but Tailscale refused the sign-in: tailnet policy does not permit you to SSH as \
+             user \"me\". Your tailnet policy has to allow it. Then test again."
+        );
+        assert_eq!(setup, check.replace("test again", "try again"));
+        let link = "https://login.tailscale.com/a/1";
+        let (check, setup) = says(ssh::approval_line(link));
+        assert_eq!(check, format!("devbox needs you to approve the sign-in on Tailscale: {link}"));
+        assert_eq!(setup, check);
+    }
+
+    /// Its file isn't the one the user could fix a key in.
+    #[test]
+    fn a_wrong_key_with_tailscale_ssh_never_names_known_hosts() {
+        let _home = crate::test_lock::isolated_home();
+        let says = || {
+            let check = Readiness::HostKey { detail: "it isn’t the key SSH has on record".into() };
+            let setup = SetupError::HostKey("it isn’t the key SSH has on record".into());
+            [check.failure_message("devbox", "devbox").unwrap(), setup.failure_message("devbox", "devbox")]
+        };
+        assert!(says()[0].contains("~/.ssh/known_hosts") && says()[1].contains("Verify it with `ssh`"));
+        let over = ssh::Connection::Tailscale { host_name: "devbox.tail0000.ts.net".into() };
+        ssh::set_connection("devbox", &over, false).unwrap();
+        assert_eq!(says(), [ssh::wrong_tailnet_key("devbox"), ssh::wrong_tailnet_key("devbox")]);
     }
 
     // ---- Installing -------------------------------------------------------

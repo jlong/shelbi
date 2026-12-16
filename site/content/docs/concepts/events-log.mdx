@@ -207,8 +207,9 @@ woken only when `active` is above zero.
 Two more lines are about Tailscale SSH. `needs-approval` means Tailscale wants
 someone to open `link=` and approve the sign-in before Shelbi can connect to the
 machine again. `cut-off` means the machine stopped offering Tailscale SSH and its
-connection dropped, so Shelbi went back to plain SSH. Workers already running
-there carry on, but can't report back until they're restarted.
+connection dropped, so Shelbi went back to plain SSH, and workers already running
+there can't report back over the new connection. They carry on, but nothing they
+say arrives until they're restarted. When they can still report, there is no line.
 
 ### Zen and CI lines
 

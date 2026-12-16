@@ -104,7 +104,11 @@ fn after(host: &str, settled: Result<Settled>) -> Duration {
             tell_projects(host, |work| MachineEvent::CutOff { work: work() });
             RETRY
         }
-        Ok(Settled::AsItWas | Settled::Switched) => RETRY,
+        Ok(Settled::Switched) => {
+            tracing::info!("{host}: changed how Shelbi signs in, as the settings say");
+            RETRY
+        }
+        Ok(Settled::AsItWas) => RETRY,
         Err(e) => {
             tracing::warn!("{host} couldn't be connected to the way the settings say: {e}");
             FAILED_RETRY

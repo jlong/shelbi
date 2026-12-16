@@ -166,7 +166,11 @@ fn ssh_fix(name: &str, found: &Checked, failure: &ConnectionFailure) -> String {
     }
     let known = m::tailnet_failure(failure);
     let refused = failure.line.as_ref().is_some_and(|l| l.to_ascii_lowercase().contains("connection refused"));
+    let from_tailscale = failure.line.as_ref().is_some_and(|l| l.starts_with("tailscale:"));
     match (failure.part, &found.pong) {
+        (FailedPart::SignIn, _) if from_tailscale => {
+            format!("Your tailnet policy has to let this computer sign in to {name}.")
+        }
         (FailedPart::SignIn, _) => format!("SSH reached {name} and couldn't sign in. See what it asks for: ssh {name}"),
         _ if diagnosis::waits_for_sign_in(&known) => {
             format!("SSH reached {name}, which is waiting for you to sign in: ssh {name}")
@@ -280,6 +284,8 @@ mod tests {
         assert!(fix(ssh(TIMED_OUT, Some(Pong::NoReply))).contains("gone to sleep"));
         assert!(!fix(ssh(TIMED_OUT, Some(Pong::Unreadable))).contains("tailnet"));
         assert!(fix(ssh("devbox: Permission denied (publickey).", None)).contains("couldn't sign in"));
+        let policy = "tailscale: tailnet policy does not permit you to SSH as user \"me\"";
+        assert!(fix(ssh(policy, None)).contains("Your tailnet policy has to let this computer sign in to devbox."));
         let there = |v| Checked { ssh: Some(Ok(())), relay: Some(Ok(())), version: m::parse_version(v), ..Checked::default() };
         assert!(fix(there("0.16.0")).contains("shelbi machine setup devbox"));
         assert!(fix(there("0.18.0")).contains("Update Shelbi here"));

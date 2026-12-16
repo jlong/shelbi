@@ -343,6 +343,7 @@ impl LaunchScreen {
                 let notice = format!("Connecting to {} on {}…", session.display_label(), session.host);
                 let recents = self.recents.clone();
                 self.run(notice, move || {
+                    shelbi_orchestrator::tailscale_ssh::settle_before_connecting(&session.host);
                     launch::connect_remote(session, remote.as_ref(), &recents).map(LaunchOutcome::Connected)
                 });
                 LaunchStep::Stay

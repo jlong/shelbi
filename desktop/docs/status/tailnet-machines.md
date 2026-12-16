@@ -23,8 +23,9 @@ section here: what landed, its decisions, and what was verified.
 | `tn-qa-ab` | Parts A and B on real machines, what that fixed, and the docs | Landed, with the checks under "Not checked" left |
 | `tn-ssh-connect` | Sign in with Tailscale SSH, and change how without cutting off a worker | Landed. Nothing turns it on yet |
 | `tn-ssh-enable` | Turn a machine's Tailscale SSH server on or off, with an undo the machine runs itself, and the policy rule | Landed |
-| `tn-ssh-ui` | The switch, each machine's choice, and the dialog that asks first, in both clients and the CLI | Landed. Nothing was turned on at a real machine yet (`tn-qa-c`) |
+| `tn-ssh-ui` | The switch, each machine's choice, and the dialog that asks first, in both clients and the CLI | Landed. Nothing was turned on at a real machine yet |
 | `tn-merge-main` | Current `main` (`de95918c`) in the umbrella, and what that changed here | Landed |
+| `tn-qa-c` | Part C on real machines, what that fixed, and the docs | Landed, with the checks under "Not checked" left |
 
 ## tn-relay-reason
 
@@ -1448,3 +1449,125 @@ paint from `theme.opaque()` as dialogs and menus do. Both of Settings' own dialo
 - Captures in Light and Dark of the dialog, Settings with no project, and the machine
   screens: `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-merge-main/`.
 - No Tailscale setting was changed on any machine, and no test ran the real `tailscale`.
+
+## tn-qa-c: Tailscale SSH on real machines
+
+The second pass of plan section 13's `tn-qa`: Part C. It ran from this Mac in a sandbox
+home, against devbox (Linux, Tailscale 1.106.4), which already runs Tailscale's SSH
+server. **No Tailscale setting was changed on any machine**, so turning it on, and the
+undo, still haven't run for real. "Not checked" has the steps.
+
+### Fixed
+
+- **Workers that still report were called cut off.** When devbox stopped offering
+  Tailscale SSH and the connection dropped, Shelbi went back to keys and told the
+  orchestrator "Workers there can't report back. Restart them". The worker had missed
+  one report. Shelbi now asks whether the reverse forward answers where it was, and
+  says so only when it doesn't (`Over::replaced`).
+- **Tailscale refusing a sign-in read as a machine that is off.** `machine check`,
+  `setup` and `status` said "couldn't reach … Check the machine is on", and `doctor`
+  said "it ended without saying why". They now give Tailscale's reason and name the
+  tailnet policy. A wait for an approval gives its link.
+- **A wrong host key read as "@@@@@@@@@@@ … fix its entry in ~/.ssh/known_hosts".** The
+  row of `@`s is never the reason now, with or without Tailscale. On Tailscale SSH the
+  message is the one the rest of Shelbi uses, since that key isn't in the user's file.
+- **In a terminal with only remote projects the setting did nothing.** With no daemon,
+  only the desktop app brought a machine in line. `shelbi remote connect` and the TUI's
+  launch screen now do it before they connect (`settle_before_connecting`). It asks
+  nothing for someone who never turned Tailscale SSH on.
+- **A dropped terminal reconnected the old way.** Its `ssh` arguments were built once.
+  They are now built for each attempt.
+- **`shelbi tailscale ssh devbox on` printed an internal log line** above its answer.
+
+### Checked live
+
+| What | Result |
+|---|---|
+| devbox with the setting off | The order is a look at the shared connection, one sign-in that hears Tailscale, then the command. Dispatch and reports work over the Unix forward, and over TCP with the first port taken (47101, and saved) |
+| Dropping that connection | The daemon has it back within 10 s. One 10 s report was missed over Unix, none over TCP |
+| Turning the switch on while a worker runs | Saved at once. The connection stays until the worker ends, then changes within a few seconds |
+| One machine's choice while busy | Refused: "qa-worker-3 is running on devbox (dev1). Turn this on when it's done." |
+| Signing in with Tailscale SSH | Works with no key, against Tailscale's host keys, and with a dead `SSH_AUTH_SOCK`. No approval was asked for. Agent forwarding still works |
+| A worker over it, and a drop | Works over TCP and over the Unix forward. No report was lost |
+| The wrong host key | Refused. The file was written again within 25 s, and the next connection worked |
+| A user the policy doesn't allow | Refused, with Tailscale's reason |
+| Row 28, a machine that stops offering it (simulated) | Idle: back to keys at the next status reading. With a worker: kept, and replaced only when it dropped |
+| Row 29, Tailscale stops (simulated) | The same. `tailscale`, `doctor` and `machine status` fall back to SSH, and it's all back 57 s after Tailscale returns |
+| `__tailnet-lease look` | devbox: on. This Mac: it's the app, so it can't |
+| Settings in the TUI, and in the desktop app's views drawn offscreen, over the real reading | The table, the menu and the dialog. Turn On was never pressed |
+| No Tailscale (row 1) | 17 commands and every `ssh` they run, compared with `main`, with `tailscale.ssh: true` set. Only `doctor`'s new section, its help line and one clearer error differ. No output mentions Tailscale |
+| Only remote projects (row 32) | The first connection to a machine uses keys, later ones use Tailscale SSH, and turning it off under an open session reconnects it |
+
+"Simulated" means a script in `tools.tailscale` that passes on the real
+`tailscale status` and edits it. devbox itself went on as before.
+
+### Not checked
+
+Each needs something nobody has agreed to yet. `sandbox` is a home of its own
+(`SHELBI_ROOT`), never the live one.
+
+- **Turning it on and off, and the undo.** Needs a container on devbox (q-001), a
+  single-use ephemeral auth key in `~/.shelbi-tnqa-key` (q-002), and John to edit the
+  tailnet policy for the steps that say so.
+  1. On devbox: `sudo lxd init --minimal`, `lxc launch ubuntu:24.04 tnqa`,
+     `lxc config device add tnqa tun unix-char path=/dev/net/tun`, `lxc restart tnqa`.
+  2. In it: install `openssh-server` and Tailscale, and add a user `qa` with this Mac's
+     public key. Copy the key file in, and run
+     `tailscale up --auth-key=file:/root/key --hostname=tnqa --operator=qa`. Delete both
+     copies of the key file.
+  3. In the sandbox, add a machine `tnqa` with the host `qa@tnqa`, and run
+     `shelbi machine setup tnqa`. That is also the clean Linux install.
+  4. With no `ssh` rule for it in the policy: `shelbi tailscale ssh tnqa on --yes`.
+     Expect the refusal and the rule to add. In the container (`lxc exec`),
+     `tailscale get ssh` must say `false` within 60 s, and `ssh qa@tnqa` must work.
+  5. Again, and kill that `shelbi` with SIGKILL as it signs in. The same must hold.
+  6. John adds the rule. Run it again: it signs in. Dispatch a worker, then
+     `shelbi tailscale ssh tnqa off --yes`. Note how long open connections hang, how
+     soon the hub has the host keys, and whether an early refusal is seen.
+  7. John changes the rule to `"action": "check"`. Run it again: it gives a link, and
+     waits. Approve it after 2 minutes. Then once more without approving: it's off again
+     after 10 minutes.
+- **`tailscale set --ssh=false` for someone who isn't the operator.** In the same
+  container: `tailscale set --operator=`, then as `qa` run `tailscale set --ssh=false`.
+  Expect "Access denied". `shelbi tailscale ssh tnqa on --yes` must then show the steps,
+  with `tailscale get ssh` still `false`.
+- **A stopped SSH server.** In the container: `systemctl stop ssh.socket ssh`, then
+  `shelbi machine check tnqa`. Expect "Connection refused" and how to turn it on.
+- **An old glibc.** `lxc launch ubuntu:18.04 tnqa-old`, then `shelbi machine setup` for
+  it. Expect a refusal that leaves nothing behind.
+- **Afterwards:** `lxc delete -f tnqa tnqa-old`, remove the rule, and if LXD isn't
+  staying, `sudo snap remove --purge lxd core26 snapd`.
+- **A real sleep and wake** (q-003). With ohmacky awake and a sandbox worker on it, run
+  `systemctl suspend` there. Time how long until `tailscale status` says offline, then
+  Shelbi, then the event. Wake it, and time the same three and the worker's next report.
+- **The desktop app's real window.** This Mac's screen was locked the whole time, and a
+  locked session draws no frames. Unlocked: run `desktop/target/debug/shelbi-desktop`
+  with the sandbox's `SHELBI_ROOT` and `desktop.cli_path`, and open Settings ▸ General,
+  Machines, and the switcher. Don't press Turn On Tailscale SSH.
+- **A Mac with the open-source `tailscaled`, and a NAS.** There is none here.
+
+### Found, and left alone
+
+- **A worker started by `shelbi issue resume` loses its way back** when the shared
+  connection drops, until it's started again. It reports to a socket of the short-lived
+  command that started it, and nobody opens that again. No Tailscale is needed for it,
+  and the code is the same on `main`. It wasn't run on `main`.
+- **Workers on a machine are started with the hub's `$SHELL`** (`workspace_session.rs`,
+  `remote_session.rs`), so a shell that only the hub has should keep them from starting.
+  Also the same on `main`.
+- **`auto` right after `off` can be refused** with "Shelbi is already changing how it
+  connects to devbox", for the few seconds the daemon takes.
+- **When the far terminal drops, the reconnect notice is written over its last screen.**
+  The same on `main`.
+
+### Verified
+
+- Root: `cargo clippy --workspace --all-targets -- -D warnings`, and
+  `scripts/ci/check-test-home.sh --no-fail-fast`. Three tests failed in the full run.
+  `a_signalled_session_records_the_signal_and_its_sender` always fails on this Mac.
+  `folder_mode_commits_to_the_rolling_branch_and_keeps_one_pr` and
+  `a_pane_whose_session_is_gone_offers_relaunch` failed with the Mac at a load of about
+  500, and each passed three times out of three alone.
+- `desktop/`: build, clippy with `-D warnings`, and every test.
+- `site/`: lint and build.
+- Captures are in the project's `scratch/tailnet-machines/tn-qa-c/`.

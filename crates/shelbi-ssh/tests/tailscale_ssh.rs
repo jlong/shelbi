@@ -20,7 +20,7 @@ use shelbi_state::test_support::{write_executable, write_tailscale_ssh};
 /// Plays the machine. `up-<HostName>` is a shared connection to it, and a
 /// command that carries `-R` opens one. While `check` exists, opening one
 /// prints Tailscale's link and waits for the file to go. `refuses` is what it
-/// says instead of signing in.
+/// says instead of signing in, at `INFO` only, as a real one does.
 const FAKE_SSH: &str = r#"#!/bin/sh
 state=$FAKE_SSH_STATE
 printf '%s\n' "$*" >> "$state/log"
@@ -36,8 +36,12 @@ case " $* " in
   *" -O check "*) [ -e "$state/up-$name" ]; exit $? ;;
   *" -O exit "*) rm -f "$state/up-$name"; exit 0 ;;
 esac
+case " $* " in *" ControlPath=none "*) fresh=1 ;; *) fresh= ;; esac
+if [ -e "$state/refuses" ] && { [ -n "$fresh" ] || [ -n "$forwards" -a ! -e "$state/up-$name" ]; }; then
+  [ -n "$info" ] && cat "$state/refuses" >&2
+  exit 255
+fi
 if [ -n "$forwards" ] && [ ! -e "$state/up-$name" ]; then
-  if [ -e "$state/refuses" ]; then cat "$state/refuses" >&2; exit 255; fi
   if [ -e "$state/check" ]; then
     if [ -n "$info" ]; then
       echo '# Tailscale SSH requires an additional check.' >&2
@@ -251,6 +255,12 @@ fn a_refusal_reaches_every_command() {
     let out = run(&devbox(), ["true"]).unwrap();
     assert_eq!(String::from_utf8(out.stderr).unwrap(), format!("{refusal}\n"));
     assert_eq!(sign_in(&devbox(), None, Duration::from_secs(5)), Err(SignInError::Auth(refusal.into())));
+    // And the plain `ssh` that says whose failure it is, also with the user's keys.
+    for connection in [over_tailscale(), Connection::Plain] {
+        set_connection(HOST, &connection, false).unwrap();
+        let out = run_fresh_with_deadline(HOST, ["true"], Duration::from_secs(5), None).unwrap();
+        assert_eq!(String::from_utf8(out.stderr).unwrap(), format!("{refusal}\n"), "{connection:?}");
+    }
 }
 
 /// What the system's `ssh` makes of the options, over a config for the alias.

@@ -82,6 +82,8 @@ struct Fake {
     reopens: AtomicBool,
     tried: AtomicUsize,
     replaced: Mutex<Vec<(Connection, Connection)>>,
+    /// The new connection has the reverse forward where the old one had it.
+    still_reports: AtomicBool,
 }
 
 impl Fake {
@@ -109,8 +111,9 @@ impl Over for Fake {
         self.reopens.load(Ordering::SeqCst)
     }
 
-    fn replaced(&self, host: &str, before: &Connection) {
+    fn replaced(&self, host: &str, before: &Connection) -> bool {
         self.replaced.lock().unwrap().push((before.clone(), ssh::in_force(host)));
+        self.still_reports.load(Ordering::SeqCst)
     }
 }
 
@@ -276,6 +279,49 @@ fn a_peer_that_stops_offering_uses_plain_ssh() {
     assert_eq!(notice().unwrap(), format!("Needs approval. Approve the sign-in on Tailscale: {link}"));
 }
 
+/// A terminal with only remote projects has no daemon to do this for it.
+#[test]
+fn a_terminal_signs_in_the_way_the_settings_say() {
+    let fixture = Fixture::new();
+    let asked = AtomicUsize::new(0);
+    let refresh = || {
+        asked.fetch_add(1, Ordering::SeqCst);
+        Ok(Refresh::Off)
+    };
+    let alone = Fake { no_daemon: true, ..Fake::open() };
+
+    // Someone who doesn't use Tailscale SSH: nothing is even asked.
+    settle_first(&alone, refresh, "devbox");
+    assert_eq!((asked.load(Ordering::SeqCst), ssh::in_force("devbox")), (0, Connection::Plain));
+
+    fixture.tailscale_ssh(true);
+    settle_first(&Fake::open(), refresh, "devbox");
+    assert_eq!((asked.load(Ordering::SeqCst), ssh::in_force("devbox")), (0, Connection::Plain), "the daemon's to do");
+    settle_first(&alone, refresh, "devbox");
+    assert_eq!((asked.load(Ordering::SeqCst), ssh::in_force("devbox")), (1, tailscale()));
+    // And back, when the machine no longer offers it.
+    fixture.offers(false);
+    settle_first(&alone, refresh, "devbox");
+    assert_eq!(ssh::in_force("devbox"), Connection::Plain);
+}
+
+/// Nobody is told to restart a worker that still reports.
+#[test]
+fn a_worker_that_still_reports_isnt_cut_off() {
+    let fixture = Fixture::new();
+    let over = Fake::open();
+    fixture.tailscale_ssh(true);
+    settle_over(&over, "devbox").unwrap();
+    fixture.move_issue("s", "fix-login", Column::in_progress());
+    fixture.offers(false);
+    over.open.store(false, Ordering::SeqCst);
+    over.reopens.store(false, Ordering::SeqCst);
+    over.still_reports.store(true, Ordering::SeqCst);
+    assert_eq!(settle_over(&over, "devbox").unwrap(), Settled::Switched);
+    assert_eq!(ssh::in_force("devbox"), Connection::Plain);
+    assert!(!ssh::machines()["devbox"].cut_off);
+}
+
 #[test]
 fn the_ssh_choice_is_shared_across_projects() {
     let fixture = Fixture::new();
@@ -341,7 +387,7 @@ fn a_dispatch_and_a_change_never_overlap() {
         fn reopens(&self, _: &str) -> bool {
             true
         }
-        fn replaced(&self, _: &str, _: &Connection) {
+        fn replaced(&self, _: &str, _: &Connection) -> bool {
             assert!(shelbi_state::try_lock_workspace("s", "delta").unwrap().is_none());
             let done = self.0.clone();
             *self.1.lock().unwrap() = Some(std::thread::spawn(move || {
@@ -350,6 +396,7 @@ fn a_dispatch_and_a_change_never_overlap() {
             }));
             std::thread::sleep(Duration::from_millis(100));
             self.0.store(true, Ordering::SeqCst);
+            false
         }
     }
     let slow = Slow(Arc::default(), Mutex::default());
