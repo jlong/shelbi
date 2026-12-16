@@ -96,7 +96,8 @@ exactly one is on `canvas`. There is no ring and no scrim.
 - **What floats** (menus, popovers, dialogs, the palette, notice bands, a
   selected segment's chip) isn't a region: it paints from `theme.opaque()`,
   the app's theme wherever it's asked for, and while it is open the region
-  that had the focus keeps the background. The task pane and the job and
+  that had the focus keeps the background. So it does while a tab's or a
+  project's name is edited in place. The task pane and the job and
   reminder sheets are part of the main area and paint from `theme.solid()`.
 - **The change is immediate**, no fade.
 - **Told apart everywhere.** The two surfaces are at least 3.5 apart in CIE

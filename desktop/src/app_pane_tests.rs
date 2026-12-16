@@ -92,7 +92,7 @@ impl State {
         self.resizes.lock().unwrap().len()
     }
 
-    fn output(&self, id: &PaneId, text: &str) {
+    pub(super) fn output(&self, id: &PaneId, text: &str) {
         let data = text.as_bytes().to_vec();
         self.stream(id).unbounded_send(SessionEvent::Output { seq: 0, data }).unwrap();
     }
@@ -640,6 +640,99 @@ fn what_floats_over_the_regions_moves_no_background(cx: &mut TestAppContext) {
     let theme = cx.update(|cx| *cx.global::<Theme>());
     assert!(painted::same(painted_in(cx, h, format!("pane-choosing-{new}")), theme.canvas));
     assert_eq!(dark_regions(cx, h, &panes), Vec::<String>::new());
+}
+
+/// Whether the nav's rows have the keyboard (the window's own handle).
+fn nav_has_keys(cx: &mut TestAppContext, h: WindowHandle<ShelbiWindow>) -> bool {
+    update(cx, h, |w, window, _| w.client.focus() == Focus::Sidebar && w.focus_handle.is_focused(window))
+}
+
+/// A project's name being edited, on its tab or in the sidebar's header
+/// (`rename-shell-tabs`), moves neither the dark background nor the focus:
+/// Return and Esc give the keyboard back to the nav or the pane that had it.
+/// A click elsewhere takes both.
+#[gpui::test]
+fn a_rename_moves_no_background_and_gives_the_keyboard_back(cx: &mut TestAppContext) {
+    use super::rename_tests::{double_click, editing};
+    use super::window_tests::{click_in, right_click_in};
+    let (_f, h, _) = setup(cx);
+    // Only an active window tells the field that the keyboard left.
+    update(cx, h, |w, window, _| {
+        w.reduce_motion = Rc::new(|| true);
+        window.activate_window()
+    });
+    let shell = shell_pane(cx, h);
+    let main = main_id(cx, h);
+    let panes = [&main, &shell];
+    let shell_region = format!("pane-{shell}");
+    let focus = |cx: &mut TestAppContext, nav: bool| {
+        update(cx, h, |w, window, cx| if nav { w.focus_sidebar(window, cx) } else { w.focus_main(window, cx) });
+        draw(cx, h);
+    };
+    for nav in [true, false] {
+        let was = [if nav { "leading-column" } else { shell_region.as_str() }];
+        for name in ["sidebar-header-name", "tab-alpha"] {
+            for menu in [false, true] {
+                for close in ["enter", "escape"] {
+                    let what = format!("{name}, the nav focused: {nav}, by its menu: {menu}, {close}");
+                    focus(cx, nav);
+                    assert_eq!(dark_regions(cx, h, &panes), was, "{what}: before");
+                    if menu {
+                        right_click_in(cx, h, name);
+                        click_in(cx, h, "tab-context-rename");
+                    } else {
+                        double_click(cx, h, name);
+                    }
+                    assert_eq!(editing(cx, h), Some("Alpha".into()), "{what}");
+                    assert_eq!(dark_regions(cx, h, &panes), was, "{what}: editing");
+                    // Another frame, and a key typed, change nothing.
+                    keys(cx, h, "end");
+                    assert_eq!(dark_regions(cx, h, &panes), was, "{what}: still editing");
+                    keys(cx, h, close);
+                    assert_eq!(editing(cx, h), None, "{what}");
+                    assert_eq!(dark_regions(cx, h, &panes), was, "{what}: after");
+                    assert_eq!((nav_has_keys(cx, h), pane_has_keys(cx, h, &shell)), (nav, !nav), "{what}: the keyboard");
+                }
+            }
+            // Clicked away from: into the main pane, then onto the other.
+            for (region, at_shell) in [("pane-main", false), (shell_region.as_str(), true)] {
+                focus(cx, nav);
+                if !nav && at_shell {
+                    // From the main pane.
+                    chord(cx, h, PaneCommand::Focus(shelbi_app::panes::Direction::Left));
+                }
+                double_click(cx, h, name);
+                assert!(editing(cx, h).is_some());
+                let at = bounds_in(cx, h, leak(region.to_string())).unwrap().center();
+                vcx(cx, h).simulate_click(at, Modifiers::none());
+                cx.run_until_parked();
+                draw(cx, h);
+                assert_eq!(editing(cx, h), None, "{name}, nav {nav}: a click on {region} closes the field");
+                assert_eq!(dark_regions(cx, h, &panes), [region], "{name}, nav {nav}: where the click was");
+                assert_eq!(pane_has_keys(cx, h, &shell), at_shell, "{name}, nav {nav}");
+                assert!(!nav_has_keys(cx, h));
+                chord(cx, h, PaneCommand::Focus(shelbi_app::panes::Direction::Right));
+            }
+        }
+    }
+    // Window ▸ Panes from the field moves the focus to that pane (the
+    // command runs for real, not into the tests' tap).
+    update(cx, h, |w, _, _| w.tap = None);
+    focus(cx, true);
+    double_click(cx, h, "tab-alpha");
+    menu_pick(cx, h, "pane:focus-left");
+    assert_eq!((editing(cx, h), dark_regions(cx, h, &panes)), (None, vec!["pane-main".to_string()]));
+    // The window going inactive saves, and the keyboard is where it was
+    // when it comes back.
+    focus(cx, true);
+    double_click(cx, h, "sidebar-header-name");
+    vcx(cx, h).deactivate_window();
+    cx.run_until_parked();
+    draw(cx, h);
+    assert_eq!(editing(cx, h), None, "another window came to the front");
+    update(cx, h, |_, window, _| window.activate_window());
+    assert_eq!(dark_regions(cx, h, &panes), ["leading-column"]);
+    assert!(nav_has_keys(cx, h));
 }
 
 /// A window in the background keeps its regions as they were.

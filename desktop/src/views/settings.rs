@@ -802,6 +802,12 @@ impl SettingsView {
         self.navigation.clone()
     }
 
+    /// The shown project was renamed outside Settings: its Project page, if it
+    /// has read the config, reads it again.
+    pub(crate) fn project_renamed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.properties.update(cx, |p, cx| p.refresh(window, cx));
+    }
+
     /// The Properties page's view.
     #[cfg(any(test, feature = "visual-check"))]
     pub(crate) fn properties(&self) -> Entity<PropertiesPage> {

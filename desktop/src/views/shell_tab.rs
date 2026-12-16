@@ -19,7 +19,8 @@
 //! back with its panes reattached.
 //!
 //! The tab bar draws a shell's tab with the terminal mark where a project's
-//! has its dot, labelled with the shell's name (`zsh`).
+//! has its dot, labelled with the shell's name (`zsh`) until the user renames
+//! it (`crate::app`'s `rename_host`). The label is saved with the layout.
 //!
 //! Tests set where a shell opens ([`TestShellPlaces`]) and the panes' fakes
 //! (`crate::panes::TestPanes`); with none set a test window runs no shell at
@@ -87,9 +88,15 @@ impl ShellTab {
         ShellTab { label: label.into() }
     }
 
-    /// What its tab says: the shell's name.
+    /// What its tab says: the shell's name, or the one the user gave it.
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    /// The user renamed it. The name is theirs from then on: nothing the
+    /// shell or a program in it does (a terminal title) changes it.
+    pub fn rename(&mut self, name: String) {
+        self.label = name;
     }
 
     /// Its first pane: a Shell in `spec`'s folder.

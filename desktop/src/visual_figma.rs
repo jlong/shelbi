@@ -2400,6 +2400,71 @@ impl Run {
         self.restored_panes(orch);
     }
 
+    /// Renaming in place (`rename-shell-tabs`; no Figma frame draws it, so
+    /// checked by eye):
+    ///
+    /// - `rename-shell-tab`, `rename-shell-menu`: a shell's tab with its name
+    ///   in a field, and its menu;
+    /// - `rename-project-tab`, `rename-project-menu`: a project's;
+    /// - `rename-header`, `rename-header-nav`: the project's name in the
+    ///   sidebar's header in a field, the chat or the nav focused before it.
+    ///
+    /// `SHELBI_VISUAL_ONLY=rename` renders just these.
+    fn rename(&mut self, orch: &View) {
+        use crate::views::name_field::NamePlace;
+        use crate::views::sidebar::{SidebarEvent, SidebarHost};
+        for shell in [true, false] {
+            let handle = self.open();
+            self.click(handle, orch.clone());
+            self.settle(handle);
+            if shell {
+                handle
+                    .update(&mut self.cx, |w, window, cx| w.open_shell(window, cx))
+                    .unwrap();
+                self.settle(handle);
+            }
+            let kind = if shell { "shell" } else { "project" };
+            handle
+                .update(&mut self.cx, |w, window, cx| {
+                    let tab = w.offscreen_selected_tab();
+                    w.offscreen_anchor_tab_menu(&tab);
+                    w.sidebar_event(SidebarEvent::OpenTabMenu(tab, NamePlace::Tab), window, cx);
+                    cx.notify();
+                })
+                .unwrap();
+            self.capture(handle, &format!("rename-{kind}-menu"));
+            // As the menu's Rename does.
+            self.rename_in(handle, NamePlace::Tab);
+            self.save(handle, &format!("rename-{kind}-tab"));
+        }
+        for (nav, screen) in [(false, "rename-header"), (true, "rename-header-nav")] {
+            let handle = self.open();
+            self.click(handle, orch.clone());
+            self.settle(handle);
+            if nav {
+                handle
+                    .update(&mut self.cx, |w, window, cx| w.offscreen_focus_nav(window, cx))
+                    .unwrap();
+                self.settle(handle);
+            }
+            self.rename_in(handle, NamePlace::Header);
+            self.save(handle, screen);
+        }
+    }
+
+    /// Edit the shown tab's name at `place`.
+    fn rename_in(&mut self, handle: WindowHandle<ShelbiWindow>, place: crate::views::name_field::NamePlace) {
+        let open = handle
+            .update(&mut self.cx, |w, window, cx| {
+                let tab = w.offscreen_selected_tab();
+                w.begin_rename(&tab, place, window, cx);
+                cx.notify();
+                w.renaming()
+            })
+            .unwrap();
+        self.expect("rename: the name is a field", open);
+    }
+
     /// Which region has the dark background (`focus-background`; no Figma
     /// frame draws these, so checked by eye against the task's wireframes):
     ///
@@ -6341,6 +6406,10 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "rename") {
+            self.rename(&orch);
+            return;
+        }
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "panes") {
             self.split_panes(&orch);
             return;
@@ -6369,6 +6438,7 @@ impl Run {
         self.save(handle, "orchestrator");
         self.terminal_states(&orch);
         self.split_panes(&orch);
+        self.rename(&orch);
         self.focus_backgrounds(&orch);
         self.orchestrator_onboarding(&orch);
 

@@ -148,6 +148,8 @@ impl ShelbiWindow {
     /// equalizes; a split and Close Pane are this window's own. ⌘W reaches
     /// Close Pane through the window's Close ([`Self::close_focused_pane`]).
     pub(crate) fn run_pane_command(&mut self, cmd: PaneCommand, window: &mut Window, cx: &mut Context<Self>) {
+        // A name's field would keep the keyboard from the pane.
+        self.commit_rename(window, cx);
         let arranged = match cmd {
             PaneCommand::SplitRight => Arranged::Split(SplitDir::Right),
             PaneCommand::SplitDown => Arranged::Split(SplitDir::Down),
@@ -790,6 +792,7 @@ impl ShelbiWindow {
     /// A press on an unfocused session pane: it takes focus, and the press
     /// stops there (the program never sees it).
     pub(crate) fn pane_clicked(&mut self, tab: &str, id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(window, cx);
         let Some(set) = self.panes_of(tab) else {
             return;
         };

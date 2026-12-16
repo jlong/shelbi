@@ -320,6 +320,14 @@ impl PropertiesPage {
         page
     }
 
+    /// The config changed under the page: read it again, if it was read at
+    /// all (a page not shown yet reads it when it is).
+    pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.loaded() {
+            self.load(window, cx);
+        }
+    }
+
     /// Read the project's config off the UI thread and show it.
     pub fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let source = self.handle.source.clone();

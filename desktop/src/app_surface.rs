@@ -9,7 +9,7 @@
 //! the palette is the window's focus moved, which this reads.
 //!
 //! Focus that isn't a region's (the palette, a dialog, a menu, the machine
-//! switcher) changes nothing: the region that had it keeps the background
+//! switcher, a tab's or project's name being edited) changes nothing: the region that had it keeps the background
 //! until a region has it again.
 
 use gpui::Focusable;
@@ -74,7 +74,8 @@ impl ShelbiWindow {
     /// Whose keyboard focus the window's is, with the nav on screen.
     fn region_keys(&self, dialog: bool, window: &Window, cx: &App) -> Keys {
         // Menus, dialogs and the palette (the load menu is one) float over
-        // the regions.
+        // the regions. A name's field is drawn in the nav's header or the tab
+        // bar, and gives the keys back when it closes.
         if dialog
             || self.overlay.is_some()
             || self.modal_open()
@@ -82,6 +83,7 @@ impl ShelbiWindow {
             || self.switcher.is_open()
             || self.switcher_focus.is_focused(window)
             || self.image_menu.is_some()
+            || self.rename_has_keys(window, cx)
         {
             return Keys::Elsewhere;
         }

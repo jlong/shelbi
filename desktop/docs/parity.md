@@ -270,7 +270,11 @@ paths on every `cargo test`.
   the window moving to the neighbor tab, and the `+` opens a New tab
   showing the launch screen (`new-tab-launch`), where a pick becomes that tab. Right-clicking a tab opens its context
   menu: Close Project (that tab's) and Close All Other Projects (the
-  registry's `action:close-other-projects`, kept for that tab). The TUI shows one project per screen
+  registry's `action:close-other-projects`, kept for that tab), then Rename
+  Project (`rename-shell-tabs`; a shell tab's menu is Rename Tab alone), the
+  same editing in place as a double click on the tab or on the sidebar
+  header's project name. It writes the project's `name:`, which both clients
+  also edit in Settings ▸ Project. The TUI shows one project per screen
   and switches through the palette's Projects column. No registry command or
   view model field is added: the tabs are the window's own chrome, like the
   sidebar width.
