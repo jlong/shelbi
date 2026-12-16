@@ -32,7 +32,7 @@ use gpui::{
 use shelbi_app::reachability::{ReachabilityProber, REACHABILITY_BACKOFF_MAX, REACHABILITY_CADENCE};
 use shelbi_app::theme::Tone;
 use shelbi_app::view::{
-    capitalize, offline_detail, reachability_label, remote_binary_label, workspace_state_badge, MachineRow, MachineWorkspace,
+    capitalize, offline_detail, reachability_label, remote_binary_label, MachineRow, MachineWorkspace,
     MachinesModel,
 };
 use shelbi_app::CommandKind;
@@ -266,7 +266,7 @@ impl MachinesView {
             for (wi, ws) in machine.workspaces.iter().enumerate() {
                 let selected = self.state.is_selected(mi, wi);
                 group = group.child(
-                    workspace_row(theme, ws, selected)
+                    workspace_row(theme, machine, ws, selected)
                         .id(("machine-workspace", mi * 1000 + wi))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             let intents = this.state.click(mi, wi);
@@ -471,17 +471,17 @@ fn machines_tone(theme: &Theme, tone: Tone) -> gpui::Hsla {
 /// The state cell: the observed state, except that a review slot serving its
 /// task reads `review` (the Machines frame); a slot still starting its server
 /// says so in the review cell.
-fn state_cell(w: &MachineWorkspace) -> (&'static str, Tone) {
+fn state_cell(m: &MachineRow, w: &MachineWorkspace) -> (&'static str, Tone) {
     match w.state {
         Some(shelbi_state::WorkspaceState::Serving) => ("review", Tone::Cyan),
-        state => workspace_state_badge(state),
+        _ => m.workspace_badge(w),
     }
 }
 
 /// One workspace: name, state, runner, `<status>: <task title>`, a review
 /// slot's server, and the branch right-aligned.
-fn workspace_row(theme: &Theme, w: &MachineWorkspace, selected: bool) -> gpui::Div {
-    let (state, state_tone) = state_cell(w);
+fn workspace_row(theme: &Theme, m: &MachineRow, w: &MachineWorkspace, selected: bool) -> gpui::Div {
+    let (state, state_tone) = state_cell(m, w);
     let review = w.review.as_ref().and_then(|r| {
         // A serving slot already reads `review` in the state cell; say only
         // what that doesn't: a server still starting, and its URL.
@@ -559,7 +559,7 @@ fn workspace_row(theme: &Theme, w: &MachineWorkspace, selected: bool) -> gpui::D
         // The task by title; its id (what `shelbi workspace list` prints) on
         // hover.
         .child({
-            let cell = w.task_cell();
+            let cell = m.task_cell(w);
             let ids = w.assignment.cell();
             div()
                 .id(SharedString::from(format!("machine-task-{}", w.name)))

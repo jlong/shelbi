@@ -358,6 +358,25 @@ impl TailnetFile {
         }
     }
 
+    /// Whether a refresh has looked for `host` on the tailnet. Until one has,
+    /// its absence from `hosts` says nothing.
+    pub fn looked_for(&self, host: &str) -> bool {
+        self.routes.hosts.contains_key(host)
+    }
+
+    /// That the machine `host` is, in use or only asked about, is offline.
+    fn offline(&self, host: &str, now: DateTime<Utc>) -> Option<Offline> {
+        if self.hosts.contains_key(host) {
+            return match machine_state(Some(self), host, None, now) {
+                MachineState::Offline(offline) => Some(offline),
+                _ => None,
+            };
+        }
+        let id = self.asked.hosts.get(host).filter(|_| self.is_fresh(now))?.peer.as_ref()?;
+        let peer = self.peers.iter().find(|p| p.id == *id && p.tailscale == PeerState::Offline)?;
+        Some(Offline { last_seen: peer.last_seen, expired: false })
+    }
+
     /// Since when this file says the peer `id` is offline.
     fn offline_since(&self, id: &str) -> Option<DateTime<Utc>> {
         let peers = self.peers.iter().filter(|p| p.id == id).map(|p| (p.tailscale, p.last_seen));
@@ -524,6 +543,17 @@ pub fn host_state(host: &shelbi_core::Host, failure: Option<Failure>) -> Option<
     let now = Utc::now();
     let file = with_reader(|reader| reader.read_at(now));
     Some(machine_state(file.as_deref(), host, failure, now))
+}
+
+/// What to say before the error of a connection to `host` that just failed, when
+/// Tailscale says the machine is offline: "devbox is offline · last seen 2h
+/// ago." It only looks at the file, so any thread can call it. A host that isn't
+/// in use yet counts once a picker has asked about it ([`peers_of`]). `None`
+/// without Tailscale.
+pub fn offline_line(host: &str, name: &str) -> Option<String> {
+    let now = Utc::now();
+    let file = with_reader(|reader| reader.read_at(now))?;
+    file.offline(host, now).map(|offline| format!("{}.", offline.sentence(name, now)))
 }
 
 /// What the last ping of `host` adds to `failure`, as sentences about `name`,

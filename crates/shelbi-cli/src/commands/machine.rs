@@ -15,7 +15,7 @@ use shelbi_orchestrator::diagnosis;
 use shelbi_orchestrator::machine as m;
 use shelbi_orchestrator::machine_readiness as r;
 use shelbi_state::tailnet::{self, MachineState};
-use shelbi_state::machine_state::{self, MachineRecord, SOURCE_PATH, SOURCE_SHELBI_BIN};
+use shelbi_state::machine_state::{self, SOURCE_PATH, SOURCE_SHELBI_BIN};
 
 use super::require_project;
 
@@ -93,13 +93,14 @@ fn setup(machine: &Machine) -> Result<()> {
         Ok(action) => {
             report_action(&machine.name, &action);
             // Persist the resolved binary so `status` can show it even when a
-            // later reachability probe is slow.
-            if let Some(rec) = record_from_action(&action, &ssh_host(machine)) {
+            // later reachability probe is slow, and so connections run it. It's
+            // looked up, because an install only knows its own path as `~/…`.
+            if let Some(rec) = m::probe_record(&exec, &hub, &ssh_host(machine)) {
                 let _ = machine_state::save_machine_record(&machine.name, Some(rec));
             }
             Ok(())
         }
-        Err(e) => Err(anyhow!("{}: {}", machine.name, e.message(&machine.name))),
+        Err(e) => Err(anyhow!("{}: {}", machine.name, e.failure_message(&ssh_host(machine), &machine.name))),
     }
 }
 
@@ -158,27 +159,6 @@ fn ssh_host(machine: &Machine) -> String {
     }
 }
 
-fn record_from_action(action: &m::SetupAction, host: &str) -> Option<MachineRecord> {
-    let (path, version, compatible, source) = match action {
-        m::SetupAction::AlreadyCompatible {
-            path,
-            version,
-            source,
-        } => (path.clone(), *version, true, *source),
-        m::SetupAction::Installed { path, version, .. } => {
-            (path.clone(), *version, true, SOURCE_SHELBI_BIN)
-        }
-    };
-    Some(MachineRecord {
-        path,
-        version: version.to_string(),
-        compatible,
-        source: source.to_string(),
-        checked_at: chrono::Utc::now(),
-        host: Some(host.to_string()),
-    })
-}
-
 // ---------------------------------------------------------------------------
 // check
 
@@ -193,7 +173,7 @@ fn check(machine: &Machine) -> Result<()> {
         work_dir: machine.work_dir.display().to_string(),
     };
     let readiness = r::check_host(&target, Default::default());
-    if let Some(message) = readiness.connection_message(&host, None) {
+    if let Some(message) = readiness.failure_message(&host, &machine.name) {
         let Some(failure) = readiness.unexplained() else {
             return Err(anyhow!("{}: {message}", machine.name));
         };

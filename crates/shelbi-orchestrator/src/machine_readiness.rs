@@ -255,6 +255,16 @@ impl Readiness {
         (!is_settled && says_more).then_some(failure)
     }
 
+    /// [`Self::connection_message`], after what Tailscale says about the machine
+    /// `name` when that is that it's offline.
+    pub fn failure_message(&self, host: &str, name: &str) -> Option<String> {
+        let message = self.connection_message(host, None)?;
+        Some(match self {
+            Readiness::Unreachable { .. } | Readiness::TimedOut { .. } => after_offline(host, name, message),
+            _ => message,
+        })
+    }
+
     /// One line on why the check couldn't reach the machine, with what to do
     /// next; `None` once SSH ran it. `os` is a hint about the machine's OS from
     /// elsewhere (a tailnet peer's, [`m::Os::from_hint`]), if there is one.
@@ -288,6 +298,15 @@ impl Readiness {
             Readiness::Cancelled => "The check was cancelled.".to_string(),
             Readiness::Reached(_) => return None,
         })
+    }
+}
+
+/// `message`, about a connection to `host` that just failed, after the line that
+/// says the machine `name` is offline when Tailscale does.
+pub(crate) fn after_offline(host: &str, name: &str, message: String) -> String {
+    match shelbi_state::tailnet::offline_line(host, name) {
+        Some(offline) => format!("{offline} {message}"),
+        None => message,
     }
 }
 
@@ -778,7 +797,7 @@ pub fn save_verified_record(machine: &str, host: &str, readiness: &Readiness) ->
 /// failure leaves every stage after SSH unchecked.
 pub fn report(readiness: &Readiness, target: &ReadinessTarget) -> Report {
     let host = target.host.trim();
-    let message = || readiness.connection_message(host, None).unwrap_or_default();
+    let message = || readiness.failure_message(host, shelbi_app::remote_window::bare_host(host)).unwrap_or_default();
     let unreached = |reach, result: &str| Report {
         failure: readiness.unexplained(),
         ..Report::unreached(reach, result, message())
@@ -925,7 +944,7 @@ pub fn install_outcome(result: Result<Installed, SetupError>, target: &Readiness
         }
         Err(e) => CheckOutcome::InstallFailed {
             retry: e.retry_helps(),
-            message: e.message(target.host.trim()),
+            message: e.failure_message(target.host.trim(), shelbi_app::remote_window::bare_host(target.host.trim())),
         },
     }
 }

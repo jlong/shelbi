@@ -32,7 +32,7 @@ use ratatui::Frame;
 use shelbi_app::reachability::{ReachabilityProber, REACHABILITY_BACKOFF_MAX, REACHABILITY_CADENCE};
 use shelbi_app::theme::Tone;
 use shelbi_app::view::{
-    offline_detail, reachability_label, remote_binary_label, truncate_chars, workspace_state_badge, MachineRow,
+    offline_detail, reachability_label, remote_binary_label, truncate_chars, MachineRow,
     MachineWorkspace, MachinesModel, SlotAssignment,
 };
 use shelbi_orchestrator::machine::{probe_host_reachability, Reachability};
@@ -244,7 +244,7 @@ fn reachability_span(r: &Reachability) -> Span<'static> {
 /// A short badge for an observed workspace state.
 #[cfg(test)]
 fn state_badge(state: Option<shelbi_state::WorkspaceState>) -> (&'static str, ratatui::style::Color) {
-    let (label, t) = workspace_state_badge(state);
+    let (label, t) = shelbi_app::view::workspace_state_badge(state);
     (label, tone(t))
 }
 
@@ -308,7 +308,7 @@ fn render_body(f: &mut Frame, app: &MachinesApp, area: Rect) {
         }
         for (wi, w) in m.workspaces.iter().enumerate() {
             let is_selected = selected == Some((mi, wi));
-            lines.push(workspace_line(w, is_selected, area.width));
+            lines.push(workspace_line(m, w, is_selected, area.width));
         }
         lines.push(Line::from(String::new())); // blank between machines
     }
@@ -357,8 +357,8 @@ fn machine_header_line(m: &MachineRow) -> Line<'static> {
 /// `shelbi workspace list` prints it) with the task's title, its branch, and a
 /// review slot's server state and URL. The desktop's Machines rows show the
 /// same cells (`desktop/src/views/machines.rs` `workspace_row`).
-fn workspace_line(w: &MachineWorkspace, selected: bool, width: u16) -> Line<'static> {
-    let (badge, badge_tone) = workspace_state_badge(w.state);
+fn workspace_line(m: &MachineRow, w: &MachineWorkspace, selected: bool, width: u16) -> Line<'static> {
+    let (badge, badge_tone) = m.workspace_badge(w);
     let badge_color = tone(badge_tone);
     let pointer = if selected { "▸ " } else { "  " };
     let base = if selected {
@@ -381,7 +381,7 @@ fn workspace_line(w: &MachineWorkspace, selected: bool, width: u16) -> Line<'sta
     ];
     match &w.assignment {
         SlotAssignment::Idle => {
-            spans.push(Span::styled("idle", base.fg(palette().ansi_dark_gray)));
+            spans.push(Span::styled(m.task_cell(w), base.fg(palette().ansi_dark_gray)));
         }
         assignment => {
             spans.push(Span::styled(assignment.cell(), base.fg(palette().ansi_gray)));
@@ -499,7 +499,7 @@ mod tests {
     #[test]
     fn a_workspace_row_shows_agent_assignment_title_branch_and_review() {
         let text = |w: &WorkspaceRow| -> String {
-            workspace_line(w, false, 200)
+            workspace_line(&entry("gpu", MachineKind::Ssh, vec![]), w, false, 200)
                 .spans
                 .iter()
                 .map(|s| s.content.to_string())

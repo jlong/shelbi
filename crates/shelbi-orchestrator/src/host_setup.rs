@@ -126,9 +126,9 @@ pub(crate) fn restart_deadline() -> Duration {
     shelbi_state::DAEMON_JOB_DRAIN + Duration::from_secs(60)
 }
 
-/// [`SetupError::message`] for `host` as someone reads it: without the user.
+/// [`SetupError::failure_message`] for `host` as someone reads it: without the user.
 fn failure_message(error: &SetupError, host: &str) -> String {
-    error.message(shelbi_app::remote_window::bare_host(host))
+    error.failure_message(host, shelbi_app::remote_window::bare_host(host))
 }
 
 /// The script that asks the managed copy to finish an update.

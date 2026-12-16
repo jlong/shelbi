@@ -472,11 +472,19 @@ fn the_picker_asks_the_real_ssh_once() {
     ask();
     assert_eq!(home.execs(), 3, "and another process has these too");
 
+    // A failed connection is told what's known by then, and asks nothing.
+    assert_eq!(offline_line("ohmacky", "ohmacky"), None, "it doesn't resolve");
+    assert_eq!(offline_line("box", "box"), None, "it's online");
+    assert_eq!(offline_line("never-asked", "never-asked"), None);
+    assert_eq!(home.execs(), 3);
+
     // After a wake it's all asked again.
     std::fs::write(home.dir.join("names"), "ohmacky 100.64.0.4\n").unwrap();
     ran(refresh_after_wake().unwrap());
     assert_eq!(ask().len(), 2);
     assert_eq!(home.execs(), 6);
+    let says = offline_line("ohmacky", "ohmacky").unwrap();
+    assert!(says.starts_with("ohmacky is offline · last seen ") && says.ends_with('.'), "{says}");
 
     home.config("tailscale:\n  enabled: false\n");
     assert!(ask().is_empty());

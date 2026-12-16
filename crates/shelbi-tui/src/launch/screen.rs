@@ -398,7 +398,7 @@ impl LaunchScreen {
                 LaunchStep::OfferSetup(host.clone(), e.clone())
             }
             Err(e) => {
-                self.notice = Some(Notice::Error(e.to_string()));
+                self.notice = Some(Notice::Error(e.said()));
                 LaunchStep::Stay
             }
         })

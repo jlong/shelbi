@@ -202,3 +202,29 @@ fn a_recent_ping_is_added_below_the_list() {
     assert_eq!(after, format!("{before}{line}"), "the table is the same");
     assert_eq!(pinged(6), before, "an old one says nothing");
 }
+
+/// What the user asks for runs for real, and its error is today's, after the
+/// line that says the machine is offline.
+#[test]
+fn a_connection_the_user_asked_for_says_offline_before_its_error() {
+    let sandbox = Sandbox::new();
+    let said = |args: &[&str], name: &str| {
+        let out = sandbox.run(&[&["--project", "demo"], args].concat());
+        assert!(sandbox.ssh_runs() > 0, "{args:?} really tries it");
+        out.replace(&format!("{name} is offline · last seen 2h ago. "), "<offline> ")
+    };
+    for (args, name) in [
+        (&["machine", "check", "devbox"][..], "devbox"),
+        (&["machine", "setup", "devbox"], "devbox"),
+        (&["remote", "connect", "jlong@devbox.example"], "devbox.example"),
+    ] {
+        let _ = std::fs::remove_file(sandbox.home().join("tailnet.json"));
+        let today = said(args, name);
+        assert!(today.contains("Connection refused") && !today.contains("offline"), "{today}");
+        let host = if args[0] == "remote" { args[2] } else { "devbox.example" };
+        write_tailnet_file(&sandbox.home(), 1, host, tailscale_offline(125));
+        let offline = said(args, name);
+        assert_eq!(offline.replace("<offline> ", ""), today, "nothing else changes");
+        assert_eq!(offline.matches("<offline> ").count(), 1, "{offline}");
+    }
+}
