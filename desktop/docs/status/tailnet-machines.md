@@ -1123,6 +1123,13 @@ set by an `ssh` wrapper in the sandbox. The machines themselves weren't clean.
   `the_record_after_an_install_has_the_binarys_full_path`,
   `a_machine_without_tmux_has_no_old_session` and
   `a_machine_added_a_moment_ago_is_looked_up`.
+- Root clippy, and the tests of `shelbi-state`, `shelbi-orchestrator`,
+  `shelbi-app`, `shelbi-tui` and `shelbi`. Desktop clippy and its full suite
+  (1,912). The site's lint and build. Two root tests failed:
+  `a_signalled_session_records_the_signal_and_its_sender`, as always on this Mac,
+  and `a_dropped_file_pastes_into_the_main_session_even_with_the_sidebar_focused`
+  once, refused by its own test session. That one then passed 6 times alone and in
+  3 full runs, and nothing here touches its code.
 - Captures: `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-qa-ab/`. Of the
   12 desktop Machines frames, only the two with an offline machine changed.
 - Docs: `Engineering/architecture.md`, `desktop/docs/parity.md`, and the site's
