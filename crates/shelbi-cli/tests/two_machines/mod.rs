@@ -20,13 +20,16 @@ const BIN: &str = env!("CARGO_BIN_EXE_shelbi");
 const SETTLE: Duration = Duration::from_secs(90);
 
 /// The network: the remote command, in the worker's home. A forwarded socket is
-/// a link to the hub's. `-O` asks after a master connection, which there never
-/// is.
+/// a link to the hub's, put in place whole: the daemon's polls each make it again
+/// while a worker's command may be connecting. `-O` asks after a master
+/// connection, which there never is.
 const STUB_SSH: &str = r#"#!/bin/sh
 while [ $# -gt 0 ]; do
   case "$1" in
     -O) exit 255 ;;
-    -R) case "$2" in /*) ln -sf "${2#*:}" "${2%%:*}" ;; esac; shift 2 ;;
+    -R)
+      case "$2" in /*) at="${2%%:*}"; ln -sf "${2#*:}" "$at.$$" && mv -f "$at.$$" "$at" ;; esac
+      shift 2 ;;
     -o|-L|-S|-p|-l|-F|-i) shift 2 ;;
     --) shift; break ;;
     -*) shift ;;
@@ -57,11 +60,12 @@ impl Machines {
         shelbi_state::test_support::write_executable(root.join("bin/ssh"), STUB_SSH);
         std::os::unix::fs::symlink(BIN, root.join("bin/shelbi")).unwrap();
         // The daemon takes its PATH from a login shell, and a real one may put
-        // the system's `ssh` ahead of the stub. This one reports what it got. A
-        // worker the daemon launches names the same shell, so that line runs.
+        // the system's `ssh` ahead of the stub. This one reports what it got.
+        // Only the hub has it: the two machines share this one's files, so on
+        // the worker's it fails as a missing one would.
         shelbi_state::test_support::write_executable(
             root.join("bin/login-shell"),
-            "#!/bin/sh\ncase \"$2\" in \"cd \"*) exec /bin/sh \"$@\" ;; esac\nexec env\n",
+            format!("#!/bin/sh\n[ \"$HOME\" = '{}' ] || exit 127\nexec env\n", root.join("hub").display()),
         );
         let work = root.join("work");
         let config = |machine: &str| {

@@ -1032,10 +1032,11 @@ pub fn open_stream(host: &Host, name: &str) -> std::result::Result<shelbi_client
 }
 
 /// Build the default-size `SpawnSpec` for a remote dispatch launch line. The
-/// launch already `cd`s into the worktree and sets the hub env before `exec`, so
-/// it is run under the login shell (`$SHELL -lc`).
+/// launch `cd`s into the worktree, sets the hub env and `exec`s the remote
+/// user's own login shell, so all it needs here is a POSIX shell that is on
+/// every machine. Never the hub's `$SHELL`: the remote may not have it (a
+/// Homebrew fish), and the session then dies without a word.
 pub fn remote_launch_spec(name: String, worktree: PathBuf, task: Option<String>, launch_line: String) -> SpawnSpec {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
     let (cols, rows) = crate::session_process_backend::SessionProcessBackend::default_size();
     SpawnSpec {
         env: Vec::new(),
@@ -1046,7 +1047,7 @@ pub fn remote_launch_spec(name: String, worktree: PathBuf, task: Option<String>,
         rows,
         task,
         raw_output_log: false,
-        child_argv: vec![shell, "-lc".to_string(), launch_line],
+        child_argv: vec!["/bin/sh".to_string(), "-c".to_string(), launch_line],
     }
 }
 

@@ -203,9 +203,9 @@ impl SessionBackend for SessionProcessBackend {
     fn spawn(&self, host: &Host, target: &SessionTarget, command: Option<&str>) -> Result<()> {
         // `spawn` is the trait's *remote* workspace path (the local dispatch
         // uses the inherent `Backend::spawn_local_pane`). A remote session runs
-        // the given launch command under a login shell; the dispatch path
-        // (`deploy_and_spawn`) builds the full `cd … && … exec <runner>` line and
-        // passes it here, having already resolved+gated the remote binary.
+        // the given launch line under `/bin/sh`; a line that wants the remote
+        // user's login shell `exec`s it itself, as `remote_user_shell_script`
+        // does.
         if !host.is_ssh() {
             return Err(Error::Other(
                 "local workspace spawn uses spawn_local_pane, not the neutral spawn".into(),

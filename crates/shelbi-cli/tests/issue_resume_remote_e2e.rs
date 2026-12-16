@@ -150,3 +150,17 @@ fn a_resumed_remote_worker_reports_after_the_connection_drops() {
         assert_eq!(hub, m.landing, "the {started} worker reports through the daemon's forward");
     }
 }
+
+/// The hub's user has a shell the worker's machine doesn't, such as a Homebrew
+/// fish: [`Machines`]'s `login-shell` is one. The worker starts all the same,
+/// under the shell its own machine has (`remote-worker-shell`).
+#[test]
+fn a_remote_worker_starts_without_the_hubs_shell() {
+    let mut m = Machines::new("shell", false);
+    dispatchable(&m);
+    m.start_daemon("l1.sock");
+    ok(&m.on_hub(&["-p", "demo", "issue", "add", "Try it", "--id", "t1", "--status", "todo"]).output().unwrap());
+
+    launch(&m, &["start", "t1", "--workspace", "charlie"]);
+    launch(&m, &["resume", "t1"]);
+}
