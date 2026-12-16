@@ -1359,6 +1359,7 @@ Plan section 10, in Settings ▸ General in both clients and as `shelbi tailscal
   answer 2. The plan's section 10 drew only the narrow one.
 - **The keys start on Cancel, and stay on a button while it's there.** Pressing Return
   twice on Turn On… agrees to nothing.
+  They go back to Cancel while the change runs, whether or not Open Link is there yet.
 - **Closing cancels.** Cancel, Esc, leaving Settings, closing the window and ending the
   client all drop the dialog. The change is undone in the background, and by the machine
   itself when Shelbi is gone. The dialog then says "devbox is changing it back", and

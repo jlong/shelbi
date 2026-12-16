@@ -5507,6 +5507,26 @@ mod tests {
         }
     }
 
+    /// The link can come before the dialog first looks at what it runs.
+    #[test]
+    fn the_keys_are_on_cancel_however_soon_the_link_comes() {
+        let (mut s, fake) = with_ssh(vec![ssh_machine("ohmacky", Offers::No)], "ohmacky");
+        let link = "https://login.tailscale.com/a/123".to_string();
+        fake.waits(&[Progress::Changing, Progress::NeedsApproval { link: link.clone() }]);
+        press(&mut s, KeyCode::Enter);
+        press(&mut s, KeyCode::Tab);
+        press(&mut s, KeyCode::Enter);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while s.ssh_layer.view().unwrap().link().is_none() {
+            assert!(std::time::Instant::now() < deadline, "{:?}", s.ssh_layer.view());
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(s.poll_ssh(), "its first look");
+        press(&mut s, KeyCode::Tab);
+        let pressed = press(&mut s, KeyCode::Enter);
+        assert_eq!(pressed, SettingsAction::OpenUrl(link), "{:?}", s.ssh_layer.view().unwrap().phase);
+    }
+
     #[test]
     fn a_failure_shows_the_steps_and_each_rule_with_its_copy() {
         let ohmacky = ssh_machine("ohmacky", Offers::No);

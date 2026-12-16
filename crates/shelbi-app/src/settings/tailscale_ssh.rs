@@ -634,11 +634,13 @@ impl View {
     }
 
     /// Where the keys start: what's safe to press without reading. That is
-    /// Cancel while it asks.
+    /// Cancel while it asks. While it runs it's Cancel too, with or without
+    /// Open Link next to it: the link can come before a client first looks,
+    /// and the keys mustn't be somewhere else then.
     pub fn first_place(&self) -> Place {
         let buttons = self.buttons();
         let button = match self.phase {
-            Phase::Ask => buttons.first(),
+            Phase::Ask | Phase::Running { .. } => buttons.first(),
             Phase::Failed(_) if !self.copies().is_empty() => return Place::Copy(0),
             _ => buttons.last(),
         };
