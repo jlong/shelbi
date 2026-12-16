@@ -63,6 +63,44 @@ pub fn write_executable(path: impl AsRef<Path>, body: impl AsRef<[u8]>) {
         .unwrap_or_else(|e| panic!("rename stub {} -> {}: {e}", staged.display(), path.display()));
 }
 
+/// A `tailnet.json` from this moment in which `host` is an online machine,
+/// `<host>.tail0000.ts.net` at 100.64.0.3, and has Tailscale's SSH server on if
+/// it `offers` it.
+pub fn write_tailscale_ssh(home: &std::path::Path, host: &str, offers: bool) {
+    write_tailnet_file(home, 1, host, serde_json::json!({ "tailscale": "online" }));
+    let path = home.join("tailnet.json");
+    let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    file["self"] = serde_json::json!({ "name": "hub", "online": true });
+    file["peers"] = serde_json::json!([{
+        "id": "nTest", "name": host, "dns_name": format!("{host}.tail0000.ts.net"),
+        "ips": ["100.64.0.3"], "tailscale": "online", "offers_ssh": offers,
+    }]);
+    std::fs::write(&path, file.to_string()).unwrap();
+}
+
+/// Write `home/tailnet.json` as a refresh `age_secs` ago would have left it,
+/// with one `hosts` entry: the machine `host` is, and what is known about it
+/// (`{"tailscale": "offline", "last_seen": "…"}`).
+pub fn write_tailnet_file(home: &Path, age_secs: i64, host: &str, known: serde_json::Value) {
+    let mut entry = serde_json::json!({ "peer": "nTest" });
+    entry.as_object_mut().unwrap().extend(known.as_object().expect("an object").clone());
+    let file = serde_json::json!({
+        "version": 1,
+        "checked_at": chrono::Utc::now() - chrono::TimeDelta::seconds(age_secs),
+        "every_secs": 20,
+        "backend": "running",
+        "hosts": { host: entry },
+    });
+    crate::atomic_write(&home.join("tailnet.json"), file.to_string().as_bytes()).unwrap();
+}
+
+/// What [`write_tailnet_file`] takes for a machine Tailscale says is offline,
+/// last seen `ago_mins` minutes ago.
+pub fn tailscale_offline(ago_mins: i64) -> serde_json::Value {
+    let seen = chrono::Utc::now() - chrono::TimeDelta::minutes(ago_mins);
+    serde_json::json!({ "tailscale": "offline", "last_seen": seen })
+}
+
 /// `cp` by absolute path: tests point `PATH` at stub-only directories, so a
 /// bare `cp` lookup isn't reliable while they run.
 fn cp_binary() -> PathBuf {
@@ -71,6 +109,51 @@ fn cp_binary() -> PathBuf {
         .map(PathBuf::from)
         .find(|p| p.is_file())
         .unwrap_or_else(|| PathBuf::from("cp"))
+}
+
+/// A `tailscale` that counts its runs, in a test's own Shelbi home: what
+/// proves that with `tailscale.enabled` off, Shelbi never runs it.
+///
+/// Both files it needs are in `home`, because a test only runs a `tailscale`
+/// that is in its own home ([`crate::tailnet::find_cli`]). It says a small
+/// tailnet is running.
+pub struct CountingTailscale {
+    home: PathBuf,
+}
+
+impl CountingTailscale {
+    /// Put one in `home`, named by `tools.tailscale` in its `config.yaml`
+    /// (written over), with the setting on or off.
+    pub fn install(home: &Path, enabled: bool) -> CountingTailscale {
+        let it = CountingTailscale { home: home.to_path_buf() };
+        std::fs::create_dir_all(home).unwrap();
+        std::fs::write(home.join("tailscale-status.json"), include_bytes!("../tests/fixtures/tailnet/running.json"))
+            .unwrap();
+        let dir = home.display();
+        write_executable(
+            it.cli(),
+            format!("#!/bin/sh\necho \"$*\" >> '{dir}/tailscale-runs'\ncat '{dir}/tailscale-status.json'\n"),
+        );
+        it.set(enabled);
+        it
+    }
+
+    /// Write the config again, with the setting on or off.
+    pub fn set(&self, enabled: bool) {
+        let cli = self.cli();
+        let text = format!("tools:\n  tailscale: {}\ntailscale:\n  enabled: {enabled}\n", cli.display());
+        std::fs::write(self.home.join("config.yaml"), text).unwrap();
+    }
+
+    pub fn cli(&self) -> PathBuf {
+        self.home.join("tailscale")
+    }
+
+    /// What it was run with, a line a run.
+    pub fn runs(&self) -> Vec<String> {
+        let text = std::fs::read_to_string(self.home.join("tailscale-runs")).unwrap_or_default();
+        text.lines().map(str::to_string).collect()
+    }
 }
 
 #[cfg(test)]

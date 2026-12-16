@@ -721,14 +721,6 @@ impl WorkspaceDialog {
                         .into_any_element()
                 })
                 .collect();
-            let mut shadow = style::menu_shadow();
-            shadow.push(gpui::BoxShadow {
-                color: theme.ring,
-                offset: gpui::point(px(0.0), px(0.0)),
-                blur_radius: px(0.0),
-                spread_radius: px(1.0),
-                inset: false,
-            });
             let list = div()
                 .id("workspace-dialog-machines")
                 .debug_selector(|| "workspace-dialog-machines".into())
@@ -740,7 +732,7 @@ impl WorkspaceDialog {
                 .max_h(px(PICKER_MENU_MAX_H))
                 .bg(theme.raised)
                 .rounded(px(PICKER_MENU_RADIUS))
-                .shadow(shadow)
+                .shadow(style::select_shadow(theme))
                 .type_style(Type::Small)
                 .text_color(theme.foreground)
                 .overflow_y_scroll()

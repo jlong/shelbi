@@ -14,8 +14,9 @@ tasks needs a compatible `shelbi` binary of its own. These commands find, check,
 or install one, and report each machine's status.
 
 A remote binary is compatible when its `major.minor` version matches the hub's.
-Patch versions may differ. An older binary is reported as too old (and `setup`
-installs a managed copy alongside it); a newer one is too new.
+Patch versions may differ. An older or newer `shelbi` on the machine's `PATH`
+isn't used and is never changed: `setup` installs a copy Shelbi manages, at
+`~/.shelbi/bin/shelbi`, alongside it.
 
 Machines are declared under the `machines:` block of the project YAML. The hub
 reaches them over SSH.
@@ -24,20 +25,31 @@ reaches them over SSH.
 
 | Subcommand | Description |
 | --- | --- |
-| `setup <NAME>` | Find or install a compatible `shelbi` on a remote machine. Probes the machine's interactive-login PATH for a compatible binary; otherwise installs the matching release to `~/.shelbi/bin/shelbi`. Idempotent: a second run with a compatible binary already in place changes nothing. |
+| `setup <NAME>` | Find or install a compatible `shelbi` on a remote machine. Probes the machine's interactive-login PATH for a compatible binary; otherwise installs the matching release to `~/.shelbi/bin/shelbi`, or updates the older copy there. Idempotent: a second run with a compatible binary already in place changes nothing. |
 | `check <NAME>` | Verify a machine is ready for this project: SSH connects, a compatible `shelbi` is present, Git is usable, and the machine's `work_dir` is a writable checkout root. Read-only on the machine; records the verified binary when everything passes. |
 | `status [<NAME>]` | Show each machine's reachability, resolved `shelbi` path, version, and whether it is compatible with this hub. With `NAME`, shows just that one. |
 
 ### `setup`
 
 The hub probes the remote's interactive-login shell for a `shelbi` on `PATH`. A
-compatible binary found there is used as-is. A package-manager install that is
-too old is never overwritten: Shelbi installs its own copy at
-`~/.shelbi/bin/shelbi` alongside it and uses that. Installs detect the remote's
-OS and architecture, fetch the release matching the hub's version, and verify
-its checksum. If the machine can't reach the internet, the hub downloads the
-release and copies it over SSH. The resolved path is recorded in the hub's
-`~/.shelbi/machines.json` and shown by `status`.
+compatible binary found there is used as-is, and any other is never overwritten:
+Shelbi installs its own copy at `~/.shelbi/bin/shelbi` alongside it and uses
+that. Installs detect the remote's OS and architecture, fetch the release
+matching the hub's version, and verify its checksum. If the machine can't
+download it, the hub does and copies it over SSH. The resolved path is recorded
+in the hub's `~/.shelbi/machines.json` and shown by `status`.
+
+After you upgrade the hub, run `setup` again to update a machine's managed copy.
+Setup only ever moves that copy forward: if it is newer than the hub, setup
+changes nothing and tells you to update the hub.
+
+The new binary has to run on the machine before it replaces anything. If it
+doesn't (on a Linux too old for it, for example), setup reports the error and
+keeps the previous copy. The same is true when the connection drops part way, so
+it is always safe to run `setup` again.
+
+A hub running a development build has no release to install. Setup copies the
+hub's own binary to a machine with the same OS and CPU, and stops on any other.
 
 `setup` installs on macOS and Linux, on x86_64 and ARM (`arm64` or `aarch64`).
 ARM Linux needs a hub newer than 0.17.0, the last release without that build.
@@ -75,8 +87,16 @@ shelbi machine check <NAME>
 On success it prints `<name>: ready.` followed by a summary, and records the
 verified binary in the hub's `~/.shelbi/machines.json`. Otherwise it prints one
 `<name>: <issue>` line per problem, suggests `shelbi machine setup <name>` when
-an install would fix it, and exits non-zero with `<name>: not ready`. A local
-machine has nothing to check over SSH, and `check` says so.
+an install would fix it, and exits non-zero with `<name>: not ready`. Each
+problem names what to run on that machine: the Git package command for its
+Linux distribution, `xcode-select --install` on a Mac without the Command Line
+Tools, or where to clone the project. A machine with no agent CLI (`claude`,
+`codex`, and so on) gets a note but still counts as ready. A local machine has nothing to check over SSH, and `check` says so.
+
+When it can't connect, `check` prints the error at once, then takes up to 16
+seconds to find out more. It says so when plain SSH works and only Shelbi's
+connection failed. If you use Tailscale and SSH didn't connect, it says whether
+Tailscale itself reaches the machine.
 
 ### `status`
 
@@ -95,7 +115,8 @@ hub      local      /opt/homebrew/bin/shelbi        0.11.0   yes
 devbox   yes        /home/you/.shelbi/bin/shelbi    0.11.0   yes
 ```
 
-`REACHABLE` is `local`, `yes`, `unreachable`, `auth-denied`, or `host-key`. A
+`REACHABLE` is `local`, `yes`, `unreachable`, `auth-denied`, or `host-key`, or
+`offline (2h ago)` when you use Tailscale and it says the machine is offline. A
 local machine shows the hub's own executable. For a machine that can't be
 reached, the last recorded path is shown with ` (last known)`. `COMPATIBLE` is
 `yes`, `no`, `not installed`, or `-` (no record).

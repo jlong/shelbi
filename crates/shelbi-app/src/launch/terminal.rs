@@ -115,10 +115,10 @@ pub fn run(
     waiter: &mut dyn ReconnectWait,
     policy: ReconnectPolicy,
 ) -> TerminalEnd {
-    let argv = terminal_command(session);
     let mut reconnect = ReconnectController::new(policy);
     loop {
-        let code = match runner.run(&argv) {
+        // Each time, since how Shelbi signs in to the host may have changed.
+        let code = match runner.run(&terminal_command(session)) {
             Ok(code) => code,
             Err(e) => {
                 return TerminalEnd::Refused(RemoteError::Failed(format!("Couldn't run ssh: {e}")))
@@ -338,6 +338,7 @@ mod tests {
 
     #[test]
     fn quitting_the_far_shelbi_closes_the_session() {
+        let _home = crate::launch::test_support::Sandbox::new("terminal");
         let mut runner = Exits(VecDeque::from([Some(0)]), 0);
         let mut waits = Waits { notices: Vec::new(), stop_after: usize::MAX };
         let end = run(&session(), &FakeRemote::new(), &mut runner, &mut waits, policy());
@@ -348,6 +349,7 @@ mod tests {
 
     #[test]
     fn a_drop_reconnects_with_the_shared_notice_until_the_host_answers() {
+        let _home = crate::launch::test_support::Sandbox::new("terminal");
         let mut runner = Exits(VecDeque::from([Some(255), Some(0)]), 0);
         let mut waits = Waits { notices: Vec::new(), stop_after: usize::MAX };
         let connector = Flaky(Mutex::new(VecDeque::from([down("Network is unreachable"), Ok(())])));
@@ -367,7 +369,29 @@ mod tests {
     }
 
     #[test]
+    fn a_reconnect_signs_in_the_way_that_is_in_force_by_then() {
+        use shelbi_state::tailnet::ssh::{set_connection, Connection};
+
+        /// Drops once, after which the host goes back to the user's keys.
+        struct Dropped(Vec<bool>);
+        impl TerminalRunner for Dropped {
+            fn run(&mut self, argv: &[String]) -> std::io::Result<Option<i32>> {
+                self.0.push(argv.iter().any(|arg| arg == "HostName=devbox.tail0000.ts.net"));
+                set_connection("devbox", &Connection::Plain, false).unwrap();
+                Ok(Some(if self.0.len() == 1 { 255 } else { 0 }))
+            }
+        }
+        let _home = crate::launch::test_support::Sandbox::new("terminal");
+        let over_tailscale = Connection::Tailscale { host_name: "devbox.tail0000.ts.net".into() };
+        set_connection("devbox", &over_tailscale, false).unwrap();
+        let (mut runner, mut waits) = (Dropped(Vec::new()), Waits { notices: Vec::new(), stop_after: usize::MAX });
+        let end = run(&session(), &Flaky(Mutex::default()), &mut runner, &mut waits, policy());
+        assert_eq!((end, runner.0), (TerminalEnd::Closed, vec![true, false]));
+    }
+
+    #[test]
     fn the_user_can_stop_reconnecting() {
+        let _home = crate::launch::test_support::Sandbox::new("terminal");
         let mut runner = Exits(VecDeque::from([None]), 0);
         let mut waits = Waits { notices: Vec::new(), stop_after: 1 };
         let connector = Flaky(Mutex::new(VecDeque::from([down("timed out"), down("timed out")])));
@@ -378,6 +402,7 @@ mod tests {
 
     #[test]
     fn a_reconnect_that_finds_the_daemon_stopped_hands_it_back_without_starting_it() {
+        let _home = crate::launch::test_support::Sandbox::new("terminal");
         let mut runner = Exits(VecDeque::from([Some(255)]), 0);
         let mut waits = Waits { notices: Vec::new(), stop_after: usize::MAX };
         let connector = Flaky(Mutex::new(VecDeque::from([Err(RemoteError::DaemonStopped {
@@ -393,6 +418,7 @@ mod tests {
 
     #[test]
     fn a_far_failure_ends_with_its_status() {
+        let _home = crate::launch::test_support::Sandbox::new("terminal");
         let mut runner = Exits(VecDeque::from([Some(127)]), 0);
         let mut waits = Waits { notices: Vec::new(), stop_after: usize::MAX };
         let end = run(&session(), &FakeRemote::new(), &mut runner, &mut waits, policy());

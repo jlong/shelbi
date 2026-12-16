@@ -1,0 +1,232 @@
+{
+ "Version": "1.106.4-t88274021a-g0d21e28df",
+ "TUN": true,
+ "BackendState": "Running",
+ "HaveNodeKey": true,
+ "AuthURL": "",
+ "TailscaleIPs": [
+  "100.64.0.1",
+  "fd7a:115c:a1e0::1"
+ ],
+ "Self": {
+  "ID": "nSelf1",
+  "NodeID": 1001,
+  "PublicKey": "nodekey:0000000000000000000000000000000000000000000000000000000000000001",
+  "DNSName": "mac1.tail0000.ts.net.",
+  "TailscaleIPs": [
+   "100.64.0.1",
+   "fd7a:115c:a1e0::1"
+  ],
+  "AllowedIPs": [
+   "100.64.0.1/32",
+   "fd7a:115c:a1e0::1/128"
+  ],
+  "UserID": 1,
+  "Addrs": null,
+  "HostName": "MacBook Air (4)",
+  "OS": "macOS",
+  "Online": true,
+  "LastSeen": "0001-01-01T00:00:00Z",
+  "Active": false,
+  "Relay": "iad",
+  "CurAddr": "",
+  "PeerRelay": "",
+  "ExitNode": false,
+  "ExitNodeOption": false,
+  "InNetworkMap": true,
+  "InMagicSock": false,
+  "InEngine": false,
+  "KeyExpiry": "2027-06-01T00:00:00Z",
+  "Created": "0001-01-01T00:00:00Z",
+  "LastWrite": "0001-01-01T00:00:00Z",
+  "LastHandshake": "0001-01-01T00:00:00Z",
+  "RxBytes": 0,
+  "TxBytes": 0,
+  "Tags": [
+   "tag:my-devices"
+  ],
+  "CapMap": {
+   "funnel": null,
+   "https": null,
+   "https://tailscale.com/cap/ssh": null,
+   "ssh-behavior-v1": null,
+   "ssh-env-vars": null
+  }
+ },
+ "Health": [],
+ "MagicDNSSuffix": "tail0000.ts.net",
+ "CurrentTailnet": {
+  "Name": "someone@example.com",
+  "StableID": "tStable1",
+  "MagicDNSSuffix": "tail0000.ts.net",
+  "MagicDNSEnabled": true
+ },
+ "CertDomains": null,
+ "ExtraRecords": null,
+ "Peer": {
+  "nodekey:0000000000000000000000000000000000000000000000000000000000000004": {
+   "ID": "nOhmacky",
+   "NodeID": 1004,
+   "PublicKey": "nodekey:0000000000000000000000000000000000000000000000000000000000000004",
+   "DNSName": "ohmacky.tail0000.ts.net.",
+   "TailscaleIPs": [
+    "100.64.0.4",
+    "fd7a:115c:a1e0::4"
+   ],
+   "AllowedIPs": [
+    "100.64.0.4/32",
+    "fd7a:115c:a1e0::4/128"
+   ],
+   "UserID": 1,
+   "Addrs": null,
+   "HostName": "ohmacky",
+   "OS": "linux",
+   "Online": false,
+   "LastSeen": "2026-12-15T14:50:00.1Z",
+   "Active": true,
+   "Relay": "iad",
+   "CurAddr": "",
+   "PeerRelay": "",
+   "ExitNode": false,
+   "ExitNodeOption": false,
+   "InNetworkMap": true,
+   "InMagicSock": true,
+   "InEngine": true,
+   "KeyExpiry": "2027-06-01T00:00:00Z",
+   "Created": "0001-01-01T00:00:00Z",
+   "LastWrite": "0001-01-01T00:00:00Z",
+   "LastHandshake": "0001-01-01T00:00:00Z",
+   "RxBytes": 0,
+   "TxBytes": 0,
+   "Tags": [
+    "tag:my-devices"
+   ]
+  },
+  "nodekey:0000000000000000000000000000000000000000000000000000000000000005": {
+   "ID": "nPhone",
+   "NodeID": 1005,
+   "PublicKey": "nodekey:0000000000000000000000000000000000000000000000000000000000000005",
+   "DNSName": "iphone-14-pro.tail0000.ts.net.",
+   "TailscaleIPs": [
+    "100.64.0.5",
+    "fd7a:115c:a1e0::5"
+   ],
+   "AllowedIPs": [
+    "100.64.0.5/32",
+    "fd7a:115c:a1e0::5/128"
+   ],
+   "UserID": 1,
+   "Addrs": null,
+   "HostName": "localhost",
+   "OS": "iOS",
+   "Online": true,
+   "LastSeen": "0001-01-01T00:00:00Z",
+   "Active": false,
+   "Relay": "iad",
+   "CurAddr": "",
+   "PeerRelay": "",
+   "ExitNode": false,
+   "ExitNodeOption": false,
+   "InNetworkMap": true,
+   "InMagicSock": true,
+   "InEngine": false,
+   "KeyExpiry": "2027-06-01T00:00:00Z",
+   "Created": "0001-01-01T00:00:00Z",
+   "LastWrite": "0001-01-01T00:00:00Z",
+   "LastHandshake": "0001-01-01T00:00:00Z",
+   "RxBytes": 0,
+   "TxBytes": 0,
+   "Tags": [
+    "tag:my-devices"
+   ]
+  },
+  "nodekey:0000000000000000000000000000000000000000000000000000000000000002": {
+   "ID": "nMac2",
+   "NodeID": 1002,
+   "PublicKey": "nodekey:0000000000000000000000000000000000000000000000000000000000000002",
+   "DNSName": "mac2.tail0000.ts.net.",
+   "TailscaleIPs": [
+    "100.64.0.2",
+    "fd7a:115c:a1e0::2"
+   ],
+   "AllowedIPs": [
+    "100.64.0.2/32",
+    "fd7a:115c:a1e0::2/128"
+   ],
+   "UserID": 1,
+   "Addrs": null,
+   "HostName": "Someone’s MacBook Air (2)",
+   "OS": "macOS",
+   "Online": true,
+   "LastSeen": "0001-01-01T00:00:00Z",
+   "Active": true,
+   "Relay": "iad",
+   "CurAddr": "192.0.2.2:41641",
+   "PeerRelay": "",
+   "ExitNode": false,
+   "ExitNodeOption": false,
+   "InNetworkMap": true,
+   "InMagicSock": true,
+   "InEngine": true,
+   "KeyExpiry": "2027-06-01T00:00:00Z",
+   "Created": "0001-01-01T00:00:00Z",
+   "LastWrite": "0001-01-01T00:00:00Z",
+   "LastHandshake": "0001-01-01T00:00:00Z",
+   "RxBytes": 0,
+   "TxBytes": 0
+  },
+  "nodekey:0000000000000000000000000000000000000000000000000000000000000003": {
+   "ID": "nDevbox",
+   "NodeID": 1003,
+   "PublicKey": "nodekey:0000000000000000000000000000000000000000000000000000000000000003",
+   "DNSName": "devbox.tail0000.ts.net.",
+   "TailscaleIPs": [
+    "100.64.0.3",
+    "fd7a:115c:a1e0::3"
+   ],
+   "AllowedIPs": [
+    "100.64.0.3/32",
+    "fd7a:115c:a1e0::3/128"
+   ],
+   "UserID": 1,
+   "Addrs": null,
+   "HostName": "devbox",
+   "OS": "linux",
+   "Online": true,
+   "LastSeen": "0001-01-01T00:00:00Z",
+   "Active": true,
+   "Relay": "iad",
+   "CurAddr": "192.0.2.3:41641",
+   "PeerRelay": "",
+   "ExitNode": false,
+   "ExitNodeOption": false,
+   "InNetworkMap": true,
+   "InMagicSock": true,
+   "InEngine": true,
+   "Created": "0001-01-01T00:00:00Z",
+   "LastWrite": "0001-01-01T00:00:00Z",
+   "LastHandshake": "0001-01-01T00:00:00Z",
+   "RxBytes": 0,
+   "TxBytes": 0,
+   "Tags": [
+    "tag:my-devices",
+    "tag:shelbi"
+   ],
+   "sshHostKeys": [
+    "ssh-rsa AAAAAAAAAAAAAAAAAAAA0",
+    "ecdsa-sha2-nistp256 AAAAAAAAAAAAAAAAAAAA1",
+    "ssh-ed25519 AAAAAAAAAAAAAAAAAAAA2"
+   ]
+  }
+ },
+ "User": {
+  "1": {
+   "ID": 1,
+   "LoginName": "someone@example.com",
+   "DisplayName": "Someone"
+  }
+ },
+ "ClientVersion": {
+  "RunningLatest": true
+ }
+}

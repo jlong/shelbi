@@ -24,6 +24,10 @@
 //! - [`summary`]: what the TUI's General page summarizes.
 //! - [`general`]: the General page's appearance and editor preferences, and
 //!   where a save of them stands.
+//! - [`tailscale`]: the General page's Tailscale group: what it found, how
+//!   the group shows, and its words.
+//! - [`tailscale_ssh`]: that group's table of machines, and the dialog that
+//!   turns Tailscale SSH on or off at one, with what runs it.
 //! - [`terminal_preview`]: the Terminal page's canned preview session.
 //! - [`theme_gallery`]: the Theme gallery's cards (each previewed from its
 //!   palette) and its live preview by pointer and keys.
@@ -49,7 +53,7 @@
 //!   workspace forms, over the shared pool service.
 //! - [`machine_form`]: the Add machine / Configure machine forms' draft,
 //!   over the shared machine service, and [`machine_check`]: their
-//!   connection check (readiness stages, Install CLI) over the readiness
+//!   connection check (readiness stages, Set Up) over the readiness
 //!   service.
 //! - [`workflow_editor`]: one workflow's editor (its draft, the changes the
 //!   Form and the Builder make to it, Save, Discard and the leave prompt).
@@ -70,6 +74,8 @@ pub mod properties;
 pub mod store;
 pub mod summary;
 pub mod table;
+pub mod tailscale;
+pub mod tailscale_ssh;
 pub mod terminal_preview;
 pub mod theme_gallery;
 pub mod tracker;
@@ -265,6 +271,14 @@ impl PageSet {
             | SettingsPage::Navigation.bit(),
     );
 
+    /// This computer's own pages: what Settings offers with no project open.
+    pub const GLOBAL: PageSet = PageSet(
+        SettingsPage::General.bit()
+            | SettingsPage::Appearance.bit()
+            | SettingsPage::Keybindings.bit()
+            | SettingsPage::Terminal.bit(),
+    );
+
     /// No page.
     pub const NONE: PageSet = PageSet(0);
 
@@ -350,6 +364,16 @@ impl SettingsNav {
     /// The pages this client offers.
     pub fn available(&self) -> PageSet {
         self.available
+    }
+
+    /// Offer `available` from now on (the window has a project to show the
+    /// settings of, or doesn't). The page stays when it's still offered.
+    pub fn offer(&mut self, available: PageSet) {
+        self.available = available;
+        self.cursor = self.cursor.filter(|p| available.contains(*p));
+        if !available.contains(self.page) {
+            self.page = available.first().unwrap_or_default();
+        }
     }
 
     /// The page shown.
@@ -723,6 +747,22 @@ mod tests {
         assert_eq!(project_only.len(), 1);
         assert_eq!(project_only[0].header, Header::Project);
         assert_eq!(PageSet::ALL.sections().len(), 2);
+    }
+
+    #[test]
+    fn with_no_project_only_this_computers_pages_are_offered() {
+        let global: Vec<_> = pages().filter(|p| p.scope() == Scope::Global).collect();
+        assert_eq!(PageSet::GLOBAL, PageSet::of(&global));
+        let mut nav = SettingsNav::default();
+        nav.show(SettingsPage::Workspaces);
+        nav.offer(PageSet::GLOBAL);
+        assert_eq!(nav.page(), SettingsPage::General, "a project's page goes");
+        assert!(!nav.show(SettingsPage::Workspaces));
+        nav.show(SettingsPage::Terminal);
+        nav.step(true);
+        assert_eq!(nav.selected(), SettingsPage::Terminal, "the last row");
+        nav.offer(PageSet::ALL);
+        assert_eq!(nav.page(), SettingsPage::Terminal, "stays while it's offered");
     }
 
     #[test]

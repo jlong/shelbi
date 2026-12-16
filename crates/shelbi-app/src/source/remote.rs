@@ -45,7 +45,7 @@ use crate::board_search::{SearchFailure, SearchPage};
 use crate::changelog::ChangelogData;
 use crate::changes::{ChangeSubscription, ChangeWake};
 use crate::command::EditItem;
-use crate::launch::RemoteLink;
+use crate::launch::{RemoteLink, TailnetPeer};
 use crate::layout_sub::LayoutSubscription;
 use crate::settings::summary::ProjectSummary;
 use crate::settings::workflow_editor::ProjectGit;
@@ -64,6 +64,10 @@ pub trait RelayLink: Send + Sync {
     /// Whether the channel is still up (the keepalive answered and the far
     /// end hasn't closed it).
     fn is_reachable(&self) -> bool;
+    /// How long ago the far side was last heard from, or `None` while the
+    /// channel is down. An open channel isn't proof by itself: the machine can
+    /// be gone for a while before the keepalive gives up on it.
+    fn silent_for(&self) -> Option<Duration>;
     /// A fresh `query` stream.
     fn open_query(&self) -> Result<QueryStream, ClientError>;
     /// A fresh stream to one of the relay's services.
@@ -81,6 +85,9 @@ impl RelayLink for RemoteLink {
     }
     fn is_reachable(&self) -> bool {
         RemoteLink::is_reachable(self)
+    }
+    fn silent_for(&self) -> Option<Duration> {
+        self.is_reachable().then(|| self.channel().silent_for())
     }
     fn list_sessions(&self) -> Result<Vec<RelaySession>, ClientError> {
         self.channel().list_sessions()
@@ -121,6 +128,9 @@ impl RelayLink for ChannelLink {
     }
     fn is_reachable(&self) -> bool {
         self.channel.is_reachable()
+    }
+    fn silent_for(&self) -> Option<Duration> {
+        self.is_reachable().then(|| self.channel.silent_for())
     }
     fn list_sessions(&self) -> Result<Vec<RelaySession>, ClientError> {
         self.channel.list_sessions()
@@ -409,7 +419,13 @@ impl ProjectSource for RemoteSource {
             host: host.to_string(),
         };
         take!(self.ask(query), Answer::MachineReachability)
-            .unwrap_or_else(|e| Reachability::Unreachable { error: self.text(e) })
+            .unwrap_or_else(|e| Reachability::unreachable(self.text(e)))
+    }
+
+    /// An older far Shelbi answers that it can't read the question, which is
+    /// no machines to offer, like any other failure.
+    fn tailnet_peers(&self) -> Vec<TailnetPeer> {
+        take!(self.ask(Query::TailnetPeers { project: self.name() }), Answer::TailnetPeers).unwrap_or_default()
     }
 
     fn workflow_config(&self) -> Result<WorkflowConfig, String> {

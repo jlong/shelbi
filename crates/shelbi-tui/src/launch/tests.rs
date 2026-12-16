@@ -14,7 +14,8 @@ use chrono::{TimeZone, Utc};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{backend::TestBackend, buffer::Buffer, layout::Rect, Terminal};
 use shelbi_app::launch::connect::Stage;
-use shelbi_app::launch::{self, remote, FakeDaemon, FakeRemote, LocalProject, RecentRemote};
+use shelbi_app::launch::setup::{DaemonRefresh, FakeInstaller, Phase};
+use shelbi_app::launch::{self, remote, FakeDaemon, FakeRemote, LocalProject, RecentRemote, RemoteError};
 
 use super::*;
 use crate::theme::palette;
@@ -543,6 +544,150 @@ fn a_stopped_remote_daemon_is_started_only_when_the_user_asks() {
     assert_eq!(exit, Some(LaunchExit::OpenRemote(remote.connected()[0].clone())));
 }
 
+/// The Connect dialog on `host`, whose search just failed.
+fn refused(remote: FakeRemote, host: &str, fake: Arc<FakeInstaller>) -> (LaunchApp, Arc<FakeRemote>, Sandbox) {
+    let sandbox = Sandbox::new();
+    let (mut app, _, remote) = app_with(LaunchModel::default(), remote, sandbox.recents());
+    press(&mut app, KeyCode::Down);
+    press(&mut app, KeyCode::Enter);
+    app.connect_dialog_mut().unwrap().set_installer(fake);
+    type_text(&mut app, host);
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app, |a| a.connect_dialog().is_some_and(|d| d.flow().error().is_some()));
+    (app, remote, sandbox)
+}
+
+fn no_shelbi(host: &str) -> FakeRemote {
+    FakeRemote::new().with_failing_host(host, RemoteError::NoShelbi { host: host.into() })
+}
+
+fn phase(app: &LaunchApp) -> Option<Phase> {
+    Some(app.connect_dialog()?.setup()?.flow().phase().clone())
+}
+
+#[test]
+fn a_typed_host_without_shelbi_gets_it_on_a_press_then_lists_its_sessions() {
+    let fake = Arc::new(FakeInstaller::default().installs(DaemonRefresh::Current));
+    let (mut app, remote, _sandbox) = refused(no_shelbi("devbox"), "devbox", fake.clone());
+    let buf = draw(&mut app, 100, 30);
+    capture("connect-install-offered", &buf);
+    let screen = text(&buf);
+    assert!(screen.contains("Shelbi isn't installed on devbox."), "{screen}");
+    assert!(screen.contains("Install Shelbi") && !screen.contains("Find Sessions"), "{screen}");
+    for _ in 0..5 {
+        app.tick();
+    }
+    assert!(fake.calls().is_empty(), "nothing installs without a press");
+
+    // The install gives the host a Shelbi with a project.
+    remote.add_host("devbox", "jlong", &[("shelbi", "~/Workspaces/shelbi")]);
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app, |a| stage(a) == Some(Stage::Choose));
+    assert_eq!(fake.calls(), ["install devbox"]);
+}
+
+#[test]
+fn another_host_typed_over_the_offer_is_searched_not_installed() {
+    let fake = Arc::new(FakeInstaller::default());
+    let (mut app, remote, _sandbox) = refused(no_shelbi("devbox"), "devbox", fake.clone());
+    press(&mut app, KeyCode::BackTab);
+    press(&mut app, KeyCode::BackTab);
+    type_text(&mut app, "2");
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app, |a| a.connect_dialog().is_some_and(|d| d.flow().busy().is_none()));
+    assert_eq!(remote.searched(), ["devbox", "devbox2"]);
+    assert!(fake.calls().is_empty());
+}
+
+#[test]
+fn a_failed_install_says_why_and_try_again_runs_it_again() {
+    let dropped = "The connection dropped. Try again, it’s safe to repeat.";
+    let fake = Arc::new(FakeInstaller::default().fails(dropped).installs(DaemonRefresh::Current));
+    let (mut app, remote, _sandbox) = refused(no_shelbi("devbox"), "devbox", fake.clone());
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app, |a| matches!(phase(a), Some(Phase::Failed(_))));
+    // It can fail after the dialog's last look: the next one moves the keyboard
+    // to Try Again.
+    app.tick();
+    let buf = draw(&mut app, 100, 30);
+    capture("connect-install-failed", &buf);
+    let screen = text(&buf);
+    for want in ["✓ Connected to devbox", "✓ Linux x86_64", "✗ Shelbi didn’t install", dropped, "Copy Details", "Try Again"] {
+        assert!(screen.contains(want), "{want}:\n{screen}");
+    }
+    remote.add_host("devbox", "jlong", &[("shelbi", "~/Workspaces/shelbi")]);
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app, |a| stage(a) == Some(Stage::Choose));
+    assert_eq!(fake.calls().len(), 2);
+}
+
+#[test]
+fn esc_stops_an_install_then_goes_back_to_the_host() {
+    // Held until the test lets go, as a slow download is.
+    let (go, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    let fake = FakeInstaller::default().installs(DaemonRefresh::Current).on_call(move |_| {
+        let _ = held.lock().unwrap().recv();
+    });
+    let (mut app, remote, _sandbox) = refused(no_shelbi("devbox"), "devbox", Arc::new(fake));
+    press(&mut app, KeyCode::Enter);
+    let buf = draw(&mut app, 100, 30);
+    capture("connect-installing", &buf);
+    assert!(text(&buf).contains("◐ Connecting to devbox…"), "{}", text(&buf));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(phase(&app), Some(Phase::Stopped), "the dialog stays, to say so");
+    go.send(()).unwrap();
+    app.tick();
+    assert!(text(&draw(&mut app, 100, 30)).contains("Nothing on devbox was changed."));
+    press(&mut app, KeyCode::Esc);
+    assert_eq!((stage(&app), phase(&app)), (Some(Stage::Host), None));
+    assert_eq!(remote.searched().len(), 1, "a stopped install isn't searched again");
+}
+
+/// John's rule (q-001): the old daemon keeps running while there's work there,
+/// and the button says what it waits for.
+#[test]
+fn an_update_on_a_busy_machine_offers_the_restart_switched_off() {
+    let old = RemoteError::VersionMismatch {
+        host: "devbox".into(),
+        local: "0.17.0".into(),
+        remote: "0.16.0".into(),
+        update: true,
+    };
+    let stale = DaemonRefresh::Stale { running: vec!["fix-login (delta)".into()] };
+    let fake = Arc::new(FakeInstaller::default().installs(stale));
+    let (mut app, _, _sandbox) =
+        refused(FakeRemote::new().with_failing_host("devbox", old), "devbox", fake.clone());
+    let offered = draw(&mut app, 100, 30);
+    capture("connect-update-offered", &offered);
+    assert!(text(&offered).contains("Update Shelbi") && text(&offered).contains("Shelbi restarts on"));
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app, |a| matches!(phase(a), Some(Phase::Restart { .. })));
+    let buf = draw(&mut app, 100, 30);
+    capture("connect-update-busy", &buf);
+    let screen = text(&buf);
+    for want in ["! Restart Shelbi on devbox to finish updating", "fix-login (delta)", "Restart Shelbi"] {
+        assert!(screen.contains(want), "{want}:\n{screen}");
+    }
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(fake.calls(), ["update devbox"], "the button is off");
+}
+
+#[test]
+fn a_recent_session_on_a_host_that_lost_shelbi_opens_the_dialog_with_the_offer() {
+    let sandbox = Sandbox::new();
+    let gone = RemoteError::NoShelbi { host: "devbox".into() };
+    let (mut app, _, _) = app_with(figma_model(), devbox().failing_connect(gone), sandbox.recents());
+    while !matches!(app.screen().focus(), Target::Remote(_)) {
+        press(&mut app, KeyCode::Down);
+    }
+    press(&mut app, KeyCode::Enter);
+    settle(&mut app, |a| a.connect_dialog().is_some());
+    let flow = app.connect_dialog().unwrap().flow();
+    assert_eq!((flow.host(), flow.primary_label()), ("devbox", "Install Shelbi"));
+    assert_eq!(app.connect_dialog().unwrap().focus(), connect::Focus::Primary);
+}
+
 #[test]
 fn without_a_connector_connecting_is_not_offered() {
     for (w, h) in SIZES {
@@ -652,4 +797,109 @@ fn the_connect_dialog_works_by_mouse() {
     let exit = settle(&mut app, |_| false);
     assert!(matches!(exit, Some(LaunchExit::OpenRemote(s)) if s.project == "shelbi"));
     assert_eq!(remote.connected()[0].project, "shelbi");
+}
+
+// --- Picking from the tailnet --------------------------------------------------
+
+use crate::tailnet_picker::tests::{plan_peers, reader};
+use shelbi_app::launch::TailnetPeer;
+
+/// The dialog, its machines read.
+fn tailnet_dialog(peers: Vec<TailnetPeer>) -> (ConnectDialog, Arc<FakeRemote>) {
+    let remote = Arc::new(devbox());
+    let recents = RecentRemotes::at(std::env::temp_dir().join("shelbi-launch-tests-unused.json"));
+    let mut dialog = ConnectDialog::new(remote.clone(), recents, false).with_peers(reader(peers.clone()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !peers.is_empty() && dialog.poll().is_none() {
+        assert!(Instant::now() < deadline, "the machines are read");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    (dialog, remote)
+}
+
+fn draw_dialog(dialog: &mut ConnectDialog, w: u16, h: u16) -> Buffer {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| {
+        let rect = dialog.rect(f.area());
+        dialog.render(f, rect);
+    })
+    .unwrap();
+    term.backend().buffer().clone()
+}
+
+fn dialog_key(dialog: &mut ConnectDialog, code: KeyCode) -> ConnectStep {
+    dialog.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+}
+
+fn ctrl_t(dialog: &mut ConnectDialog) {
+    assert_eq!(dialog.handle_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)), ConnectStep::Stay);
+}
+
+#[test]
+fn ctrl_t_picks_the_host_from_the_tailnet() {
+    let (mut dialog, remote) = tailnet_dialog(plan_peers());
+    for c in "dev".chars() {
+        dialog_key(&mut dialog, KeyCode::Char(c));
+    }
+    dialog_key(&mut dialog, KeyCode::Tab);
+    for (w, h) in [(100, 30), (60, 20), (34, 16)] {
+        let buf = draw_dialog(&mut dialog, w, h);
+        assert!(text(&buf).contains("Ctrl+T: pick"), "{}", text(&buf));
+        capture("connect-tailnet-hint", &buf);
+    }
+    ctrl_t(&mut dialog);
+    for (w, h) in [(100, 30), (60, 20), (34, 16)] {
+        let buf = draw_dialog(&mut dialog, w, h);
+        assert!(text(&buf).contains("● devbox"), "the selected machine shows:\n{}", text(&buf));
+        capture("connect-tailnet-open", &buf);
+    }
+    // Esc closes the list and leaves what was typed.
+    assert_eq!(dialog_key(&mut dialog, KeyCode::Esc), ConnectStep::Stay);
+    assert_eq!((dialog.flow().host(), dialog.focus()), ("dev", connect::Focus::Host));
+    ctrl_t(&mut dialog);
+    dialog_key(&mut dialog, KeyCode::Down);
+    dialog_key(&mut dialog, KeyCode::Up);
+    assert_eq!(dialog_key(&mut dialog, KeyCode::Enter), ConnectStep::Stay);
+    assert_eq!((dialog.flow().host(), dialog.focus()), ("devbox", connect::Focus::Host));
+    assert!(dialog.flow().busy().is_none() && remote.searched().is_empty(), "a pick runs nothing");
+    // Return again finds its sessions, and there's nothing to pick meanwhile.
+    dialog_key(&mut dialog, KeyCode::Enter);
+    assert!(dialog.flow().busy().is_some());
+    ctrl_t(&mut dialog);
+    assert!(!text(&draw_dialog(&mut dialog, 100, 30)).contains("Ctrl+T"));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while dialog.flow().stage() == Stage::Host && Instant::now() < deadline {
+        dialog.poll();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(dialog.flow().stage(), Stage::Choose);
+    assert_eq!(remote.searched(), ["devbox"]);
+    assert!(!text(&draw_dialog(&mut dialog, 100, 30)).contains("Ctrl+T"));
+    assert_eq!(dialog_key(&mut dialog, KeyCode::Esc), ConnectStep::Close);
+}
+
+#[test]
+fn the_tailnet_list_works_by_mouse() {
+    let (mut dialog, _) = tailnet_dialog(plan_peers());
+    let mut click = |needle: &str| {
+        let (column, row) = find(&draw_dialog(&mut dialog, 100, 30), needle).unwrap_or_else(|| panic!("{needle} shows"));
+        let down = MouseEventKind::Down(MouseButton::Left);
+        assert_eq!(dialog.handle_mouse(MouseEvent { kind: down, column, row, modifiers: KeyModifiers::NONE }), ConnectStep::Stay);
+        (dialog.flow().host().to_string(), text(&draw_dialog(&mut dialog, 100, 30)).contains("● mac2"))
+    };
+    assert_eq!(click("Ctrl+T"), (String::new(), true), "the hint opens it");
+    assert_eq!(click("● mac2"), (String::new(), true), "an added machine can't be picked");
+    assert_eq!(click("Cancel"), (String::new(), false), "a click off the list only closes it");
+    click("Ctrl+T");
+    assert_eq!(click("○ ohmacky"), ("ohmacky".into(), false));
+}
+
+#[test]
+fn without_tailscale_the_connect_dialog_has_no_hint_and_ctrl_t_does_nothing() {
+    let (mut dialog, _) = tailnet_dialog(Vec::new());
+    dialog_key(&mut dialog, KeyCode::Tab);
+    let before = draw_dialog(&mut dialog, 100, 30);
+    ctrl_t(&mut dialog);
+    assert_eq!(draw_dialog(&mut dialog, 100, 30), before);
+    assert!(!text(&before).contains("Ctrl+T") && !text(&before).contains("tailnet"));
 }

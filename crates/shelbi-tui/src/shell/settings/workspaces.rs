@@ -58,7 +58,7 @@ use shelbi_app::settings::workspaces::{
     kind_label, Intent, Load, MachineRow, MachineStatus, PoolIndex, WorkspaceRow,
     WorkspacesState,
 };
-use shelbi_app::settings::{Job, Ticket};
+use shelbi_app::settings::{tailscale, Job, SettingsPage, Ticket};
 use shelbi_core::pool::{MachineChange, PoolError};
 
 use super::machine_form;
@@ -66,6 +66,7 @@ use crate::button::Button;
 use super::HoverKey;
 use crate::modal_form::{self, Field, FormLines};
 use crate::panel;
+use crate::tailnet_picker::{self, PeersReader, TailnetPicker, Took};
 use crate::table::{Cell, Column, Table, TableLine};
 use crate::textbox::Textbox;
 use crate::theme::palette;
@@ -84,6 +85,9 @@ pub(crate) enum Item {
     Workspace(usize),
     AddMachine,
     Machine(usize),
+    /// "Tailscale settings are in General ›", while this computer uses
+    /// Tailscale.
+    Tailscale,
     /// Try again, after a read failed.
     Retry,
 }
@@ -103,6 +107,8 @@ pub(crate) enum Ask {
     /// Run this readiness request off the UI thread; its outcome comes back
     /// to [`WorkspacesPage::check_finished`].
     RunCheck(Box<CheckJob>),
+    /// Go to another Settings page.
+    ShowPage(SettingsPage),
 }
 
 /// A machine form's readiness request, for the shell's worker thread: the
@@ -134,8 +140,19 @@ pub(crate) struct Landed {
     pub record: Option<mcheck::Record>,
 }
 
+/// What a finished readiness request leaves the shell to do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Checked {
+    Done,
+    /// Say this on the status line: the page can't.
+    Say(String),
+    /// Run this next: the install Set Up goes on to, or what more there is to
+    /// say about a failed connection.
+    Next(Box<CheckJob>),
+}
+
 /// An open Add machine / Configure machine form.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct MachineLayer {
     /// Which form this is (a check's answer names it).
     id: u64,
@@ -146,10 +163,21 @@ pub(crate) struct MachineLayer {
     started: Option<Instant>,
     /// What an install whose answer the form dropped did on the machine.
     aside: Option<String>,
+    /// On Add machine, the tailnet's machines to pick the SSH host from.
+    tailnet: Option<TailnetPicker>,
+}
+
+impl MachineLayer {
+    /// The job for `request`, its clock and stop flag started.
+    fn begin(&mut self, request: ReadinessRequest) -> Box<CheckJob> {
+        self.started = Some(Instant::now());
+        let cancel = self.stop.start(&request);
+        Box::new(CheckJob { form: self.id, request, cancel })
+    }
 }
 
 /// The modal layer over the page.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 enum Layer {
     /// New / Edit workspace. `fresh` while a New form's suggested name
     /// hasn't been typed over: the first key replaces it.
@@ -169,6 +197,8 @@ enum Hit {
     ConfirmRemove,
     /// A control of the machine form.
     Machine(mform::Focus),
+    /// A line of its tailnet list.
+    Tailnet(tailnet_picker::Row),
 }
 
 /// The page's state. One per Settings: it outlives a visit.
@@ -200,6 +230,10 @@ pub(crate) struct WorkspacesPage {
     /// The remotes' prober, while the page shows (never under test).
     prober: Option<ReachabilityProber>,
     home: Option<PathBuf>,
+    /// Whether this computer uses Tailscale.
+    tailscale: bool,
+    /// Gives the reader of a project's tailnet machines, for Add machine.
+    peers: fn(&str) -> PeersReader,
     /// Results that landed after the page moved on (another project, a
     /// newer request).
     dropped: usize,
@@ -222,6 +256,8 @@ impl Default for WorkspacesPage {
             forms: 0,
             prober: None,
             home: std::env::var_os("HOME").map(PathBuf::from),
+            tailscale: false,
+            peers: |project| tailnet_picker::live_peers(Some(project.to_string())),
             dropped: 0,
             hits: Vec::new(),
         }
@@ -286,6 +322,43 @@ impl WorkspacesPage {
     #[cfg(test)]
     pub(crate) fn state_mut(&mut self) -> Option<&mut WorkspacesState> {
         self.state.as_mut()
+    }
+
+    /// Whether this computer uses Tailscale, and so the page says where its
+    /// settings are.
+    pub(crate) fn set_tailscale(&mut self, in_use: bool) {
+        self.tailscale = in_use;
+        self.cursor = self.cursor.min(self.items().len().saturating_sub(1));
+    }
+
+    /// Offer these machines in Add machine.
+    #[cfg(test)]
+    pub(crate) fn set_peers(&mut self, peers: fn(&str) -> PeersReader) {
+        self.peers = peers;
+    }
+
+    /// The run loop's tick, for Add machine's tailnet list. Returns whether to
+    /// redraw.
+    pub(crate) fn poll_tailnet(&mut self, now: Instant) -> bool {
+        match &mut self.layer {
+            Some(Layer::Machine(m)) => m.tailnet.as_mut().is_some_and(|t| t.poll(now)),
+            _ => false,
+        }
+    }
+
+    /// Carry out what Add machine's tailnet list did. `None` when it was the
+    /// form's.
+    fn tailnet_took(&mut self, took: Took) -> Option<Ask> {
+        let Some(Layer::Machine(m)) = self.layer.as_mut() else {
+            return None;
+        };
+        match took {
+            Took::Pass => return None,
+            Took::Moved => {}
+            Took::Picked(peer) => m.form.pick_peer(&peer),
+        }
+        m.form.set_focus(mform::Focus::Field(mform::Field::Host));
+        Some(self.act_machine(mcheck::Action::Stay))
     }
 
     /// Whether the form or the confirmation is up (it takes every key).
@@ -398,7 +471,7 @@ impl WorkspacesPage {
         let host = m.form.check_key().host;
         if m.form.installing() {
             return Some(format!(
-                "Nothing was saved. The Shelbi CLI install on {host} keeps running; this page says what it \
+                "Nothing was saved. Shelbi’s install on {host} keeps running; this page says what it \
                  did when it finishes."
             ));
         }
@@ -408,13 +481,14 @@ impl WorkspacesPage {
         }
     }
 
-    fn new_machine_layer(form: ReadinessForm, id: u64) -> Layer {
+    fn new_machine_layer(form: ReadinessForm, id: u64, tailnet: Option<TailnetPicker>) -> Layer {
         Layer::Machine(Box::new(MachineLayer {
             id,
             form,
             stop: CheckStop::default(),
             started: None,
             aside: None,
+            tailnet,
         }))
     }
 
@@ -468,6 +542,7 @@ impl WorkspacesPage {
                 out.extend((0..index.workspaces.len()).map(Item::Workspace));
                 out.push(Item::AddMachine);
                 out.extend((0..index.machines.len()).map(Item::Machine));
+                out.extend(self.tailscale.then_some(Item::Tailscale));
                 out
             }
         }
@@ -499,6 +574,7 @@ impl WorkspacesPage {
                 Some(name) => self.open(Intent::ConfigureMachine(name)),
                 None => Ask::Stay,
             },
+            Item::Tailscale => Ask::ShowPage(SettingsPage::General),
             Item::Retry => Ask::Reload,
         }
     }
@@ -557,8 +633,9 @@ impl WorkspacesPage {
             }
             Intent::AddMachine => {
                 if self.index().is_some() {
+                    let tailnet = TailnetPicker::new((self.peers)(&project));
                     self.forms += 1;
-                    self.layer = Some(Self::new_machine_layer(ReadinessForm::add(&project), self.forms));
+                    self.layer = Some(Self::new_machine_layer(ReadinessForm::add(&project), self.forms, Some(tailnet)));
                 }
                 Ask::Stay
             }
@@ -568,7 +645,7 @@ impl WorkspacesPage {
                     Some(row) => {
                         let form = ReadinessForm::configure(&project, &row.config, row.workspaces, self.home.as_deref());
                         self.forms += 1;
-                        self.layer = Some(Self::new_machine_layer(form, self.forms));
+                        self.layer = Some(Self::new_machine_layer(form, self.forms, None));
                     }
                     None => self.note(format!("{name} isn’t declared any more.")),
                 }
@@ -606,6 +683,14 @@ impl WorkspacesPage {
 
     /// A key while the layer is up: every key is the layer's.
     pub(crate) fn layer_key(&mut self, k: KeyEvent) -> Ask {
+        if let Some(Layer::Machine(m)) = self.layer.as_mut() {
+            if let Some(tailnet) = m.tailnet.as_mut().filter(|_| !m.form.saving()) {
+                let took = tailnet.key(k);
+                if let Some(ask) = self.tailnet_took(took) {
+                    return ask;
+                }
+            }
+        }
         let action = match self.layer.as_mut() {
             None => return Ask::Stay,
             Some(Layer::Machine(m)) => {
@@ -625,6 +710,9 @@ impl WorkspacesPage {
     /// focused text field, as one line. Returns whether a field took it.
     pub(crate) fn paste(&mut self, pasted: &str) -> bool {
         if let Some(Layer::Machine(m)) = self.layer.as_mut() {
+            if let Some(tailnet) = m.tailnet.as_mut() {
+                tailnet.close();
+            }
             let took = machine_form::paste(&mut m.form, pasted);
             m.stop.stop_unless(m.form.running());
             return took;
@@ -650,8 +738,20 @@ impl WorkspacesPage {
         if !matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
             return Ask::Stay;
         }
-        let Some(hit) = self.hits.iter().rev().find(|(r, _)| panel::in_rect(*r, m.column, m.row)).map(|(_, h)| *h)
-        else {
+        let hit = self.hits.iter().rev().find(|(r, _)| panel::in_rect(*r, m.column, m.row)).map(|(_, h)| *h);
+        if let Some(Layer::Machine(m)) = self.layer.as_mut() {
+            if let Some(tailnet) = m.tailnet.as_mut() {
+                if let Some(Hit::Tailnet(row)) = hit {
+                    let took = tailnet.click(row);
+                    return self.tailnet_took(took).unwrap_or(Ask::Stay);
+                }
+                if tailnet.is_open() {
+                    tailnet.close();
+                    return Ask::Stay;
+                }
+            }
+        }
+        let Some(hit) = hit else {
             return Ask::Stay;
         };
         if let (Some(Layer::Machine(m)), Hit::Machine(focus)) = (self.layer.as_mut(), hit) {
@@ -714,6 +814,9 @@ impl WorkspacesPage {
         let Some(Layer::Machine(m)) = self.layer.as_mut() else {
             return Ask::Stay;
         };
+        if action == mcheck::Action::StopSetup {
+            m.stop.cancel();
+        }
         m.stop.stop_unless(m.form.running());
         if m.form.running().is_none() {
             m.started = None;
@@ -733,18 +836,19 @@ impl WorkspacesPage {
                 Ask::RunMachine(ticket, Box::new(mform::Job { project, run, request }))
             }
             mcheck::Action::Check(request) => {
-                m.started = Some(Instant::now());
                 m.aside = None;
-                let cancel = m.stop.start(request.run);
-                Ask::RunCheck(Box::new(CheckJob {
-                    form: m.id,
-                    request,
-                    cancel,
-                }))
+                Ask::RunCheck(m.begin(request))
+            }
+            mcheck::Action::Copy(text) => {
+                crate::shell::copy_to_clipboard(&text);
+                Ask::Stay
             }
             // The TUI has no folder chooser (the directory is typed): the
-            // form never offers it.
-            mcheck::Action::Stay | mcheck::Action::Browse => Ask::Stay,
+            // form never offers it. Nor the Tailnet button.
+            mcheck::Action::Stay
+            | mcheck::Action::StopSetup
+            | mcheck::Action::Browse
+            | mcheck::Action::Tailnet => Ask::Stay,
         }
     }
 
@@ -753,31 +857,50 @@ impl WorkspacesPage {
     /// says what it did to the machine: on the form, when the draft has moved
     /// on, else on the page (nothing about the machine was saved). Returns
     /// what to say on the shell's status line when the page can't (the
-    /// project switched).
-    pub(crate) fn check_finished(&mut self, form: u64, request: &ReadinessRequest, outcome: CheckOutcome) -> Option<String> {
+    /// project switched), or the install a Set Up goes on to.
+    pub(crate) fn check_finished(&mut self, form: u64, request: &ReadinessRequest, outcome: CheckOutcome) -> Checked {
         let effect = outcome.side_effect(&request.target.host);
         if let Some(Layer::Machine(m)) = self.layer.as_mut() {
             if m.id == form {
                 m.stop.finish(request.run);
-                if m.form.finish_check(request.run, outcome) {
-                    m.started = None;
-                    m.form.settle_focus();
-                    return None;
+                match m.form.finish_check(request.run, outcome) {
+                    mcheck::Landed::Next(install) => return Checked::Next(m.begin(install)),
+                    mcheck::Landed::Shown => {
+                        m.started = None;
+                        m.form.settle_focus();
+                    }
+                    mcheck::Landed::Explain(request) => {
+                        m.started = None;
+                        m.form.settle_focus();
+                        let cancel = m.stop.start(&request);
+                        return Checked::Next(Box::new(CheckJob { form, request, cancel }));
+                    }
+                    mcheck::Landed::Dropped if effect.is_some() => m.aside = effect,
+                    mcheck::Landed::Dropped => {}
                 }
-                if effect.is_some() {
-                    m.aside = effect;
-                }
-                return None;
+                return Checked::Done;
             }
         }
-        let effect = effect?;
+        let Some(effect) = effect else {
+            return Checked::Done;
+        };
         match &self.state {
             Some(s) if s.project() == request.target.project => {
                 self.note(effect);
-                None
+                Checked::Done
             }
-            _ => Some(format!("{}: {effect}", request.target.project)),
+            _ => Checked::Say(format!("{}: {effect}", request.target.project)),
         }
+    }
+
+    /// The quiet look at a machine waiting to restart Shelbi, when one is due.
+    pub(crate) fn poll_machine(&mut self, now: Instant) -> Option<Box<CheckJob>> {
+        let Some(Layer::Machine(m)) = self.layer.as_mut() else {
+            return None;
+        };
+        let request = m.form.poll(now)?;
+        let cancel = m.stop.start(&request);
+        Some(Box::new(CheckJob { form: m.id, request, cancel }))
     }
 
     /// A machine save finished. A current one answers its form (closing it
@@ -977,12 +1100,16 @@ impl WorkspacesPage {
                     let row = line.row;
                     let item = row.and_then(|i| at(Item::Machine(i)));
                     rows.push(PageRow::table(line, MACHINES_TABLE, item));
-                    // Why a machine is unreachable, under its row's last line.
+                    // Why a machine is down, under its row's last line.
                     if let (Some(i), true) = (row, ends_row) {
-                        if let MachineStatus::Unreachable(e) = &statuses[i] {
-                            for l in shelbi_app::overlay::error_log::wrap(&format!("SSH couldn’t reach it: {e}"), width.saturating_sub(2).max(1)) {
+                        let why = match &statuses[i] {
+                            MachineStatus::Unreachable(e) => Some((format!("SSH couldn’t reach it: {e}"), palette().red)),
+                            status => status.offline_detail(chrono::Utc::now()).map(|detail| (detail, palette().muted)),
+                        };
+                        if let Some((why, color)) = why {
+                            for l in shelbi_app::overlay::error_log::wrap(&why, width.saturating_sub(2).max(1)) {
                                 rows.push(PageRow::item(
-                                    Line::from(Span::styled(format!("  {l}"), Style::default().fg(palette().red))),
+                                    Line::from(Span::styled(format!("  {l}"), Style::default().fg(color))),
                                     item,
                                 ));
                             }
@@ -997,6 +1124,16 @@ impl WorkspacesPage {
                      project there. ⏎ or c on a machine configures it.",
                     Style::default().fg(palette().muted),
                 );
+                if self.tailscale {
+                    rows.push(PageRow::blank());
+                    let mut style = Style::default().fg(palette().cyan);
+                    if sel(Item::Tailscale) {
+                        style = style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
+                    }
+                    for l in shelbi_app::overlay::error_log::wrap(tailscale::POINTER, width.max(1)) {
+                        rows.push(PageRow::item(Line::from(Span::styled(l, style)), at(Item::Tailscale)));
+                    }
+                }
             }
         }
         rows
@@ -1018,10 +1155,15 @@ impl WorkspacesPage {
                 let extra = machine_form::Extra {
                     elapsed: m.started.map(|at| at.elapsed()),
                     aside: m.aside.as_deref(),
+                    tailnet: m.tailnet.as_ref(),
                 };
                 let mut hits = Vec::new();
                 machine_form::render(f, main, &m.form, probe.as_ref(), extra, &mut hits);
-                self.hits = hits.into_iter().map(|(r, focus)| (r, Hit::Machine(focus))).collect();
+                let hit = |spot| match spot {
+                    machine_form::Spot::Control(focus) => Hit::Machine(focus),
+                    machine_form::Spot::Tailnet(row) => Hit::Tailnet(row),
+                };
+                self.hits = hits.into_iter().map(|(r, spot)| (r, hit(spot))).collect();
             }
             Layer::Form { form, fresh } => {
                 let (form, fresh) = (form.clone(), *fresh);
@@ -1098,7 +1240,7 @@ impl WorkspacesPage {
                 let pad = w.saturating_sub(panel::display_width(&text));
                 let style = if i == open {
                     Style::default().fg(palette().white).bg(palette().selection).add_modifier(Modifier::BOLD)
-                } else if matches!(m.status, MachineStatus::Unreachable(_)) {
+                } else if m.status.is_down() {
                     Style::default().fg(palette().red).bg(palette().input_well)
                 } else {
                     Style::default().fg(palette().gray).bg(palette().input_well)
@@ -1441,7 +1583,7 @@ fn machine_table(rows: &[MachineRow], statuses: &[MachineStatus]) -> Table {
             Some(host) => {
                 let color = match status {
                     MachineStatus::Reachable => palette().green,
-                    MachineStatus::Unreachable(_) => palette().red,
+                    MachineStatus::Unreachable(_) | MachineStatus::Offline(_) => palette().red,
                     MachineStatus::Local => palette().gray,
                     MachineStatus::Checking => palette().muted,
                 };
@@ -1654,9 +1796,7 @@ mod tests {
         let key = shelbi_app::settings::workspaces::probe_key("Build server", "build-server");
         page.state_mut().unwrap().set_reachability(HashMap::from([(
             key.clone(),
-            Reachability::Unreachable {
-                error: "Connection timed out".into(),
-            },
+            Reachability::unreachable("Connection timed out"),
         )]));
         let text = text(&page, 100);
         assert!(text.contains("Unreachable"), "{text}");
@@ -1664,6 +1804,16 @@ mod tests {
         let build = text.lines().find(|l| l.starts_with("  Build server ")).unwrap();
         assert!(build.contains("│ /home/me/my-project ") && build.contains("│ 2 "), "the configuration stays:\n{text}");
         assert!(text.contains("Reachable means SSH answered"), "{text}");
+        page.state_mut().unwrap().set_reachability(HashMap::from([(key.clone(), Reachability::Unreachable {
+            error: "offline · last seen 2h ago".into(),
+            offline: Some(shelbi_core::MachineOffline {
+                last_seen: Some(chrono::Utc::now() - chrono::TimeDelta::hours(2)),
+                expired: false,
+            }),
+        })]));
+        let text = self::text(&page, 100);
+        assert!(text.contains("│ Offline ") && text.contains("\n  Last seen 2h ago"), "{text}");
+        assert!(!text.contains("SSH couldn’t reach it"), "{text}");
         page.state_mut().unwrap().set_reachability(HashMap::from([(key, Reachability::Reachable)]));
         let text = self::text(&page, 100);
         let lines: Vec<&str> = text.lines().collect();
@@ -2544,7 +2694,7 @@ mod tests {
 
     /// Run `job` through `service` as the shell's thread would, and hand the
     /// outcome back.
-    fn answer(page: &mut WorkspacesPage, job: &CheckJob, service: &ReadinessService) -> Option<String> {
+    fn answer(page: &mut WorkspacesPage, job: &CheckJob, service: &ReadinessService) -> Checked {
         let outcome = service.run(&job.request, job.cancel.clone());
         page.check_finished(job.form, &job.request, outcome)
     }
@@ -2564,6 +2714,29 @@ mod tests {
 
     fn missing_cli<'a>() -> Remote<'a> {
         Remote { path_bin: None, ..Remote::default() }
+    }
+
+    /// The error is on screen before anything else is asked, and the form can be
+    /// used meanwhile.
+    #[test]
+    fn a_failed_connection_shows_and_then_says_what_was_found() {
+        const FOUND: &str = "Tailscale reaches gpu.lan directly (6 ms), but SSH got no answer.";
+        let mut page = gpu_draft();
+        let job = run_check(page.layer_key(key(KeyCode::Enter)));
+        let timed_out = out(255, "", "ssh: connect to host gpu.lan port 22: Operation timed out");
+        let (service, _) = readiness(&Arc::new(Script::new(vec![Ok(timed_out)])), fake::Fetch::none());
+        let Checked::Next(explain) = answer(&mut page, &job, &service) else { panic!("asked") };
+        assert_eq!(explain.request.intent, ReadinessIntent::Explain);
+        assert!(!page.checking());
+        let shown = prose(&screen(&mut page, 100, 50));
+        assert!(shown.contains("Couldn’t connect") && shown.contains("Operation timed out"), "{shown}");
+        assert!(shown.contains("Test again") && !shown.contains("Tailscale reaches"), "{shown}");
+        page.layer_key(key(KeyCode::Tab));
+        assert!(!explain.cancel.load(std::sync::atomic::Ordering::Acquire), "a key doesn't stop it");
+        let found = mcheck::CheckOutcome::Explained(Some(FOUND.into()));
+        assert_eq!(page.check_finished(explain.form, &explain.request, found), Checked::Done);
+        let after = prose(&screen(&mut page, 100, 50));
+        assert!(after.contains("Operation timed out") && after.contains(FOUND), "{after}");
     }
 
     #[test]
@@ -2591,7 +2764,7 @@ mod tests {
 
         let script = Arc::new(Script::new(vec![Remote::default().reply()]));
         let (service, records) = readiness(&script, fake::Fetch::none());
-        assert_eq!(answer(&mut page, &job, &service), None);
+        assert_eq!(answer(&mut page, &job, &service), Checked::Done);
         assert!(!page.checking());
         let done = prose(&screen(&mut page, 100, 50));
         for want in [
@@ -2645,11 +2818,7 @@ mod tests {
             let shown = prose(&screen(&mut page, 100, 50));
             assert!(shown.contains(title), "{title}: {shown}");
             assert!(!shown.contains("Connection successful"), "{shown}");
-            let offered = page.hits.iter().any(|(_, h)| *h == Hit::Machine(mform::Focus::InstallCli));
-            assert_eq!(offered, install, "{title}: {shown}");
-            if !install {
-                assert!(!shown.contains("Install CLI"), "nothing points at a button that isn't there: {shown}");
-            }
+            assert!(shown.contains("Set Up") && !shown.contains("Install CLI"), "{title}: {shown}");
         }
     }
 
@@ -2660,18 +2829,18 @@ mod tests {
         let (service, _) = readiness(&script, fake::Fetch::none());
         let job = run_check(page.layer_key(key(KeyCode::Enter)));
         answer(&mut page, &job, &service);
-        tab_to_machine(&mut page, mform::Focus::InstallCli);
+        tab_to_machine(&mut page, mform::Focus::Setup);
 
         // The first install can't write ~/.shelbi/bin.
         script.push(vec![missing_cli().reply(), Ok(out(10, "", "mkdir: /home/me/.shelbi: Read-only file system"))]);
         let job = run_check(page.layer_key(key(KeyCode::Enter)));
         assert_eq!(job.request.intent, ReadinessIntent::InstallCli);
         let shown = prose(&screen(&mut page, 100, 50));
-        assert!(shown.contains("Installing the Shelbi CLI…") && shown.contains("Installing on gpu.lan"), "{shown}");
-        assert!(!shown.contains("Stop check"), "an install runs to its end: {shown}");
+        assert!(shown.contains("Installing Shelbi…") && shown.contains("Installing on gpu.lan"), "{shown}");
+        assert!(!shown.contains("Stop check"), "Cancel stops it: {shown}");
         answer(&mut page, &job, &service);
         let form = page.machine_form().unwrap();
-        assert_eq!(form.panel().title, "Couldn’t install the CLI");
+        assert_eq!(form.panel().title, "Shelbi didn’t install");
         assert!(form.panel().detail.contains("~/.shelbi/bin"));
         assert!(form.offers_install(), "it can be tried again");
 
@@ -2688,7 +2857,7 @@ mod tests {
             after.reply(),
         ]));
         let (service, _) = readiness(&script, fake::Fetch::serving(b"tarball".to_vec()));
-        tab_to_machine(&mut page, mform::Focus::InstallCli);
+        tab_to_machine(&mut page, mform::Focus::Setup);
         let job = run_check(page.layer_key(key(KeyCode::Enter)));
         answer(&mut page, &job, &service);
         let form = page.machine_form().unwrap();
@@ -2697,7 +2866,7 @@ mod tests {
         assert!(shown.contains("Connection successful"), "{shown}");
         assert!(shown.contains("Installed Shelbi 0.9.0 at ~/.shelbi/bin/shelbi (copied from"), "{shown}");
         assert_eq!(script.stdin.lock().unwrap()[0], b"tarball");
-        assert_eq!(page.machine_form().unwrap().focus(), mform::Focus::Test, "Install CLI went; focus stays in the form");
+        assert_eq!(page.machine_form().unwrap().focus(), mform::Focus::Test, "the setup button went; focus stays in the form");
     }
 
     #[test]
@@ -2733,7 +2902,7 @@ mod tests {
         let job = run_check(page.layer_key(key(KeyCode::Enter)));
         page.layer_key(key(KeyCode::Esc));
         assert!(!page.modal() && job.cancel.load(Ordering::Acquire));
-        assert_eq!(page.check_finished(job.form, &job.request, mcheck::CheckOutcome::Checked(mcheck::samples::ready())), None);
+        assert_eq!(page.check_finished(job.form, &job.request, mcheck::CheckOutcome::Checked(mcheck::samples::ready())), Checked::Done);
         assert_eq!(page.state().unwrap().notice(), None, "a closed form's check says nothing");
         page.page_key(key(KeyCode::Char('m')));
         assert_eq!(page.machine_form().unwrap().check(), &mcheck::Check::NotChecked, "a new form isn't answered");
@@ -2755,7 +2924,7 @@ mod tests {
             tab_to_machine(page, mform::Focus::Test);
             let job = run_check(page.layer_key(key(KeyCode::Enter)));
             answer(page, &job, &service);
-            tab_to_machine(page, mform::Focus::InstallCli);
+            tab_to_machine(page, mform::Focus::Setup);
             run_check(page.layer_key(key(KeyCode::Enter)))
         };
 
@@ -2765,9 +2934,9 @@ mod tests {
         page.layer_key(key(KeyCode::Esc));
         assert!(!job.cancel.load(Ordering::Acquire) || page.machine_form().is_none());
         let notice = page.state().unwrap().notice().unwrap().to_string();
-        assert!(notice.starts_with("Nothing was saved. The Shelbi CLI install on gpu.lan keeps running"), "{notice}");
+        assert!(notice.starts_with("Nothing was saved. Shelbi’s install on gpu.lan keeps running"), "{notice}");
         let (service, _) = readiness(&installed_ready(), fake::Fetch::none());
-        assert_eq!(answer(&mut page, &job, &service), None);
+        assert_eq!(answer(&mut page, &job, &service), Checked::Done);
         let notice = page.state().unwrap().notice().unwrap().to_string();
         assert!(notice.starts_with("On gpu.lan: Installed Shelbi 0.9.0"), "{notice}");
 
@@ -2782,8 +2951,7 @@ mod tests {
         // The draft moved on while installing: the form says what it did.
         let mut page = gpu_draft();
         let job = needs_cli(&mut page);
-        page.layer_key(key(KeyCode::BackTab));
-        page.layer_key(key(KeyCode::BackTab));
+        tab_to_machine(&mut page, mform::Focus::Field(mform::Field::WorkDir));
         type_text(&mut page, "x"); // the directory changes
         answer(&mut page, &job, &service_for(installed_ready()));
         let (_, aside) = page.machine_layer().unwrap();
@@ -2795,7 +2963,7 @@ mod tests {
         let mut page = gpu_draft();
         let job = needs_cli(&mut page);
         page.project_changed();
-        let status = answer(&mut page, &job, &service_for(installed_ready())).expect("said on the status line");
+        let Checked::Say(status) = answer(&mut page, &job, &service_for(installed_ready())) else { panic!("said on the status line") };
         assert!(status.starts_with(&format!("{PROJECT}: On gpu.lan: Installed")), "{status}");
     }
 
@@ -2848,10 +3016,251 @@ mod tests {
         answer(&mut page, &job, &service_for(script));
         let shown = screen(&mut page, 36, 60);
         let read = prose(&shown);
-        for want in ["Shelbi CLI needed", "Install CLI", "Test again"] {
+        for want in ["Shelbi CLI needed", "Set Up", "Test again"] {
             assert!(read.contains(want), "{want:?}:\n{shown}");
         }
         // Every control is still reachable by click.
-        assert!(page.hits.iter().any(|(_, h)| *h == Hit::Machine(mform::Focus::InstallCli)));
+        assert!(page.hits.iter().any(|(_, h)| *h == Hit::Machine(mform::Focus::Setup)));
+    }
+
+    fn next(checked: Checked) -> CheckJob {
+        match checked {
+            Checked::Next(job) => *job,
+            other => panic!("Set Up goes on: {other:?}"),
+        }
+    }
+
+    /// The typed host's whole Set Up: one press checks, installs and checks
+    /// again, as one checklist.
+    #[test]
+    fn set_up_on_a_typed_host_runs_to_a_ready_machine() {
+        let mut page = gpu_draft();
+        let offered = prose(&screen(&mut page, 100, 50));
+        assert!(offered.contains("Set Up") && offered.contains("installs Shelbi in ~/.shelbi/bin"), "{offered}");
+        tab_to_machine(&mut page, mform::Focus::Setup);
+        let script = Arc::new(Script::new(vec![missing_cli().reply()]));
+        let (service, _) = readiness(&script, fake::Fetch::none());
+        let check = run_check(page.layer_key(key(KeyCode::Enter)));
+        assert_eq!(check.request.intent, ReadinessIntent::Test);
+        let running = prose(&screen(&mut page, 100, 50));
+        assert!(!running.contains("Stop check"), "one way to stop it: {running}");
+        let install = next(answer(&mut page, &check, &service));
+        assert_eq!(install.request.intent, ReadinessIntent::InstallCli);
+        let shown = prose(&screen(&mut page, 100, 50));
+        for want in ["Installing Shelbi…", "✓ SSH Connected", "✓ Platform Linux x86_64", "Installing on gpu.lan"] {
+            assert!(shown.contains(want), "{want:?}: {shown}");
+        }
+        let after = Remote {
+            path_bin: None,
+            home_bin: Some(("/home/me/.shelbi/bin/shelbi", "shelbi 0.9.0")),
+            ..Remote::default()
+        };
+        script.push(vec![missing_cli().reply(), Ok(out(0, &installed("0.9.0"), "")), after.reply()]);
+        assert_eq!(answer(&mut page, &install, &service), Checked::Done);
+        let done = prose(&screen(&mut page, 100, 50));
+        assert!(done.contains("Connection successful") && !done.contains("Set Up "), "{done}");
+    }
+
+    #[test]
+    fn cancel_stops_a_running_set_up_and_a_dropped_connection_can_be_tried_again() {
+        let mut page = gpu_draft();
+        tab_to_machine(&mut page, mform::Focus::Setup);
+        let script = Arc::new(Script::new(vec![missing_cli().reply()]));
+        let (service, _) = readiness(&script, fake::Fetch::none());
+        let check = run_check(page.layer_key(key(KeyCode::Enter)));
+        let install = next(answer(&mut page, &check, &service));
+        assert_eq!(page.layer_key(key(KeyCode::Enter)), Ask::Stay, "Enter on Cancel");
+        assert!(install.cancel.load(Ordering::Acquire), "the install is told to stop");
+        let shown = prose(&screen(&mut page, 100, 50));
+        assert!(shown.contains("Setup stopped") && shown.contains("Try Again"), "{shown}");
+        assert_eq!(answer(&mut page, &install, &service), Checked::Done);
+
+        // Try Again, and the connection drops half way.
+        script.push(vec![missing_cli().reply()]);
+        let check = run_check(page.layer_key(key(KeyCode::Enter)));
+        let install = next(answer(&mut page, &check, &service));
+        script.push(vec![missing_cli().reply(), Ok(out(255, "", "Connection to gpu.lan closed by remote host."))]);
+        answer(&mut page, &install, &service);
+        let shown = prose(&screen(&mut page, 100, 50));
+        for want in ["Shelbi didn’t install", "The connection dropped", "Try again, it’s safe to repeat.", "Copy Details"] {
+            assert!(shown.contains(want), "{want:?}: {shown}");
+        }
+        assert_eq!(run_check(page.layer_key(key(KeyCode::Enter))).request.intent, ReadinessIntent::InstallCli);
+    }
+
+    #[test]
+    fn restart_shelbi_is_off_until_the_machine_is_idle() {
+        let managed = |daemon| Remote {
+            path_bin: None,
+            home_bin: Some(("/home/me/.shelbi/bin/shelbi", "shelbi 0.9.0")),
+            daemon,
+            ..Remote::default()
+        };
+        let mut page = gpu_draft();
+        let script = Arc::new(Script::new(vec![managed(r#"{"daemon":"stale","running":["fix-login (delta)"]}"#).reply()]));
+        let (service, _) = readiness(&script, fake::Fetch::none());
+        let job = run_check(page.layer_key(key(KeyCode::Enter)));
+        answer(&mut page, &job, &service);
+        let shown = prose(&screen(&mut page, 100, 50));
+        for want in ["Restart Shelbi on gpu.lan to finish updating", "fix-login (delta)", "Restart Shelbi"] {
+            assert!(shown.contains(want), "{want:?}: {shown}");
+        }
+        tab_to_machine(&mut page, mform::Focus::Setup);
+        assert_eq!(page.layer_key(key(KeyCode::Enter)), Ask::Stay, "off");
+
+        let t = Instant::now();
+        assert_eq!(page.poll_machine(t), None);
+        let look = page.poll_machine(t + shelbi_app::launch::setup::IDLE_POLL).expect("a look");
+        assert!(!page.checking(), "it's quiet");
+        script.push(vec![managed(r#"{"daemon":"stale","running":[]}"#).reply()]);
+        answer(&mut page, &look, &service);
+        let restart = run_check(page.layer_key(key(KeyCode::Enter)));
+        assert!(restart.request.restart);
+    }
+
+    // --- picking from the tailnet (tn-picker-tui) ------------------------------
+
+    use crate::tailnet_picker::tests::{plan_peers, reader};
+
+    /// Add machine over the plan's tailnet, its machines read.
+    fn add_from_tailnet() -> WorkspacesPage {
+        let mut page = loaded();
+        page.set_peers(|project| {
+            assert_eq!(project, PROJECT);
+            reader(plan_peers())
+        });
+        page.open(Intent::AddMachine);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !page.poll_tailnet(Instant::now()) {
+            assert!(Instant::now() < deadline, "the machines are read");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        page
+    }
+
+    fn ctrl_t(page: &mut WorkspacesPage) {
+        assert_eq!(page.layer_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL)), Ask::Stay);
+    }
+
+    fn name_and_host(page: &WorkspacesPage) -> (&str, &str) {
+        let form = page.machine_form().expect("the form is up");
+        (form.text(mform::Field::Name), form.text(mform::Field::Host))
+    }
+
+    #[test]
+    fn ctrl_t_fills_add_machine_in_from_the_tailnet() {
+        let mut page = add_from_tailnet();
+        assert!(screen(&mut page, 100, 50).contains("Ctrl+T: pick from your tailnet"));
+        // From any control of the form.
+        tab_to_machine(&mut page, mform::Focus::Cancel);
+        ctrl_t(&mut page);
+        let shown = screen(&mut page, 100, 50);
+        for row in ["● devbox   Linux  devbox", "● mac2     macOS  mac2     Added", "○ ohmacky  Linux  ohmacky  offline · last seen 2h ago"] {
+            assert!(shown.contains(row), "{row:?}:\n{shown}");
+        }
+        // Esc closes the list, not the form.
+        page.layer_key(key(KeyCode::Esc));
+        assert!(page.modal() && !screen(&mut page, 100, 50).contains("● mac2"));
+        assert_eq!(name_and_host(&page), ("", ""));
+        assert_eq!(page.machine_form().unwrap().focus(), mform::Focus::Field(mform::Field::Host));
+
+        ctrl_t(&mut page);
+        assert_eq!(page.layer_key(key(KeyCode::Enter)), Ask::Stay, "nothing is tested or saved");
+        assert_eq!(name_and_host(&page), ("devbox", "devbox"));
+        assert!(page.machine_form().unwrap().running().is_none());
+
+        // A name that was typed is kept.
+        tab_to_machine(&mut page, mform::Focus::Field(mform::Field::Name));
+        type_text(&mut page, "-2");
+        ctrl_t(&mut page);
+        page.layer_key(key(KeyCode::Down));
+        page.layer_key(key(KeyCode::Enter));
+        assert_eq!(name_and_host(&page), ("devbox-2", "ohmacky"));
+        // Return is the form's again.
+        assert!(matches!(page.layer_key(key(KeyCode::Enter)), Ask::RunMachine(..)));
+        ctrl_t(&mut page);
+        assert!(!screen(&mut page, 100, 50).contains("Ctrl+T"), "not while it saves");
+    }
+
+    #[test]
+    fn typing_or_pasting_closes_the_tailnet_list_and_lands_in_the_field() {
+        let mut page = add_from_tailnet();
+        ctrl_t(&mut page);
+        page.layer_key(key(KeyCode::Char('g')));
+        ctrl_t(&mut page);
+        assert!(page.paste("pu.lan"));
+        assert_eq!(name_and_host(&page), ("", "gpu.lan"));
+        assert!(!screen(&mut page, 100, 50).contains("● mac2"));
+    }
+
+    #[test]
+    fn the_tailnet_list_takes_clicks() {
+        let mut page = add_from_tailnet();
+        let mut click = |hit: Hit| {
+            screen(&mut page, 100, 50);
+            let (r, _) = *page.hits.iter().find(|(_, h)| *h == hit).expect("drawn");
+            let kind = MouseEventKind::Down(MouseButton::Left);
+            page.layer_mouse(MouseEvent { kind, column: r.x, row: r.y, modifiers: KeyModifiers::NONE });
+            let picked = page.machine_form().expect("the form stays").text(mform::Field::Host).to_string();
+            (picked, screen(&mut page, 100, 50).contains("● mac2"))
+        };
+        let none = String::new;
+        assert_eq!(click(Hit::Tailnet(tailnet_picker::Row::Hint)), (none(), true));
+        assert_eq!(click(Hit::Tailnet(tailnet_picker::Row::Peer(1))), (none(), true), "already added");
+        assert_eq!(click(Hit::Machine(mform::Focus::Cancel)), (none(), false), "a click off the list only closes it");
+        click(Hit::Tailnet(tailnet_picker::Row::Hint));
+        assert_eq!(click(Hit::Tailnet(tailnet_picker::Row::Peer(2))), ("ohmacky".into(), false));
+    }
+
+    #[test]
+    fn the_selected_tailnet_machine_stays_in_view_in_a_small_terminal() {
+        let mut page = add_from_tailnet();
+        ctrl_t(&mut page);
+        let shown = screen(&mut page, 34, 24);
+        assert!(shown.contains("● devbox") && shown.contains("○ ohmacky"), "the others show too:\n{shown}");
+        page.layer_key(key(KeyCode::Down));
+        for (w, h) in [(120, 50), (60, 24), (34, 20), (20, 12)] {
+            let shown = screen(&mut page, w, h);
+            assert!(shown.contains("○ ohma") && shown.contains("● mac2"), "{w}x{h}:\n{shown}");
+        }
+    }
+
+    /// With no machines to offer, and for a machine the project already has.
+    #[test]
+    fn without_tailscale_or_on_configure_ctrl_t_does_nothing() {
+        let mut none = loaded();
+        none.open(Intent::AddMachine);
+        let mut configure = loaded();
+        configure.set_peers(|_| reader(plan_peers()));
+        configure.activate(item_at(&configure, Item::Machine(1)));
+        for mut page in [none, configure] {
+            let now = Instant::now();
+            for i in 0..20 {
+                assert!(!page.poll_tailnet(now + Duration::from_secs(i * 30)));
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let before = screen(&mut page, 100, 50);
+            assert!(!before.contains("Ctrl+T") && !before.contains("tailnet"), "{before}");
+            ctrl_t(&mut page);
+            assert_eq!(screen(&mut page, 100, 50), before);
+        }
+    }
+
+    /// Writes the form to `$SHELBI_MACHINE_CAPTURE`, for checking it by eye.
+    #[test]
+    #[ignore = "writes captures for review; run with SHELBI_MACHINE_CAPTURE set"]
+    fn capture_add_machine() {
+        let Ok(dir) = std::env::var("SHELBI_MACHINE_CAPTURE") else { return };
+        let mut without = loaded();
+        without.open(Intent::AddMachine);
+        let mut open = add_from_tailnet();
+        ctrl_t(&mut open);
+        for (name, mut page) in [("add-machine", without), ("add-machine-tailnet-hint", add_from_tailnet()), ("add-machine-tailnet-open", open)] {
+            for (w, h) in [(120, 50), (60, 30), (34, 24)] {
+                let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+                term.draw(|f| page.render_layer(f, f.area())).unwrap();
+                crate::theme::dump_dark_html(std::path::Path::new(&dir), &format!("{name}-{w}x{h}"), term.backend().buffer());
+            }
+        }
     }
 }

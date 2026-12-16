@@ -26,7 +26,8 @@
 //! remote ([`rows`]: newest first, held ones never dropped), a rule, and
 //! Connect to remote. Each machine row is its dot (green connected or This
 //! Mac, yellow connecting, red can't connect, a hollow ring for a recent
-//! machine not connected), its name, and a check on the window's machine.
+//! machine not connected), its name, "Offline" when Tailscale says it is
+//! (since when is the row's tooltip), and a check on the window's machine.
 //! ↑/↓ move over the rows and Connect to remote (wrapping), Return picks,
 //! Esc closes it and gives focus back, and a letter jumps to the next
 //! machine whose name starts with it. A right-click on a row opens its menu
@@ -44,8 +45,11 @@ use gpui::{
     canvas, deferred, div, prelude::*, px, AnyElement, Bounds, Context, Div, FocusHandle, Hsla, MouseButton,
     MouseDownEvent, Role, SharedString, Size, Stateful,
 };
+use chrono::{DateTime, Utc};
+use shelbi_app::launch::machine_rows::OFFLINE_WORD;
 use shelbi_app::launch::machines::{Dot, MachineId, MachineNames, MachineStatus};
 use shelbi_app::launch::recent::RecentMachine;
+use shelbi_state::tailnet::Offline;
 
 use super::sidebar::{SidebarEvent, SidebarHost};
 use crate::assets::{heroicon, icons, ICON_SIZE_MENU};
@@ -197,11 +201,22 @@ pub fn dot_drawing(dot: Dot, theme: &Theme) -> (crate::assets::Icon, Hsla) {
 }
 
 /// How a machine's state reads aloud and in the tooltip: "connected",
-/// "connecting", "can't connect", "not connected"; This Mac is "this Mac".
-pub fn spoken(id: &MachineId, status: &MachineStatus) -> &'static str {
+/// "connecting", "can't connect", "not connected", "offline, last seen 2h
+/// ago"; This Mac is "this Mac". `offline` is what Tailscale says about a
+/// machine that isn't held.
+pub fn spoken(id: &MachineId, status: &MachineStatus, offline: Option<Offline>, now: DateTime<Utc>) -> String {
     match id {
-        MachineId::Local => "this Mac",
-        MachineId::Host(_) => status.spoken(),
+        MachineId::Local => "this Mac".into(),
+        MachineId::Host(_) => status.spoken_at(offline, now),
+    }
+}
+
+/// What an offline machine's row says when the pointer rests on it.
+pub fn offline_tooltip(offline: Offline, now: DateTime<Utc>) -> String {
+    match offline.last_seen {
+        _ if offline.expired => "Its Tailscale key has expired".into(),
+        Some(seen) => format!("Last seen {} on Tailscale", shelbi_state::tailnet::ago(seen, now)),
+        None => "Tailscale says it’s offline".into(),
     }
 }
 
@@ -493,12 +508,13 @@ impl MachineSwitcher {
     }
 }
 
-/// One machine row as a frame draws it: the row, its dot and what it says
-/// aloud.
+/// One machine row as a frame draws it: the row, its dot, what it says aloud,
+/// and the tooltip of one that is offline.
 pub struct RowLook<'a> {
     pub row: &'a MachineRow,
     pub dot: Dot,
-    pub said: &'static str,
+    pub said: String,
+    pub offline: Option<String>,
 }
 
 /// The menu, as one frame draws it.
@@ -526,7 +542,7 @@ pub struct SwitcherProps<'a> {
     /// (`jlong@devbox`), for the tooltip; `None` on this Mac.
     pub address: Option<String>,
     pub dot: Dot,
-    pub said: &'static str,
+    pub said: String,
     /// How far into the bar it is ([`MachineSwitcher::slide`]).
     pub phase: f32,
     /// The window is narrow: no name.
@@ -578,8 +594,8 @@ fn render_button<H: SidebarHost>(props: &SwitcherProps<'_>, theme: &Theme, cx: &
     let open = props.menu.as_ref().is_some_and(|m| m.open);
     let hover = theme.background_hover;
     let pressed = theme.surface_depth_20;
-    let label = button_label(&props.name, props.said);
-    let tooltip = tooltip_text(&props.name, props.address.as_deref(), props.said);
+    let label = button_label(&props.name, &props.said);
+    let tooltip = tooltip_text(&props.name, props.address.as_deref(), &props.said);
     let anchor = style::anchor_probe(&props.switcher.anchor);
     // The app's focus ring, inside the button's edge (the slot clips
     // whatever lies outside it while it slides).
@@ -809,7 +825,7 @@ fn menu_row(id: impl Into<SharedString>, lit: bool, theme: &Theme) -> Stateful<D
         .hover(move |s| s.bg(hover))
 }
 
-/// One machine's row: dot, name, the check on the window's machine.
+/// One machine's row: dot, name, "Offline", the check on the window's machine.
 fn render_row<H: SidebarHost>(
     ix: usize,
     look: &RowLook<'_>,
@@ -825,7 +841,7 @@ fn render_row<H: SidebarHost>(
     let selector = format!("machine-row-{ix}");
     menu_row(selector.clone(), lit, theme)
         .role(Role::Button)
-        .aria_label(SharedString::from(row_label(look.row, look.said)))
+        .aria_label(SharedString::from(row_label(look.row, &look.said)))
         .child(
             div()
                 .debug_selector({
@@ -840,6 +856,17 @@ fn render_row<H: SidebarHost>(
                 .child(heroicon(icon).flex_none().text_color(color)),
         )
         .child(div().flex_1().min_w_0().truncate().child(look.row.name.clone()))
+        .children(look.offline.is_some().then(|| {
+            div()
+                .debug_selector({
+                    let word = format!("{selector}-offline");
+                    move || word
+                })
+                .flex_none()
+                .text_color(theme.muted)
+                .child(OFFLINE_WORD)
+        }))
+        .when_some(look.offline.clone(), |d, offline| d.tooltip(style::tooltip(offline)))
         .children(look.row.current.then(|| {
             div()
                 .debug_selector({
@@ -871,7 +898,7 @@ fn render_row<H: SidebarHost>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{TimeZone, Utc};
+    use chrono::TimeZone;
 
     fn recent(host: &str, minute: u32) -> RecentMachine {
         RecentMachine {
@@ -999,10 +1026,20 @@ mod tests {
     fn the_labels_say_the_machine_and_its_state() {
         assert_eq!(button_label("devbox", "reconnecting"), "Machine: devbox, reconnecting. Switch machine");
         let here = MachineRow { id: MachineId::Local, name: "mac1".into(), current: true };
-        assert_eq!(row_label(&here, spoken(&MachineId::Local, &MachineStatus::Recent)), "mac1, this Mac, current");
+        let now = Utc.with_ymd_and_hms(2026, 12, 12, 9, 0, 0).unwrap();
+        let said = |id: &MachineId, status: &MachineStatus, offline| spoken(id, status, offline, now);
+        assert_eq!(row_label(&here, &said(&here.id, &MachineStatus::Recent, None)), "mac1, this Mac, current");
         let far = MachineRow { id: host("devbox"), name: "devbox".into(), current: false };
         let red = MachineStatus::Error(shelbi_app::launch::machines::MachineError::HostKey);
-        assert_eq!(row_label(&far, spoken(&far.id, &red)), "devbox, can't connect");
+        assert_eq!(row_label(&far, &said(&far.id, &red, None)), "devbox, can't connect");
+        let offline = Offline { last_seen: Some(now - chrono::TimeDelta::hours(2)), expired: false };
+        assert_eq!(
+            row_label(&far, &said(&far.id, &MachineStatus::Recent, Some(offline))),
+            "devbox, offline, last seen 2h ago"
+        );
+        assert_eq!(offline_tooltip(offline, now), "Last seen 2h ago on Tailscale");
+        let expired = Offline { expired: true, ..offline };
+        assert_eq!(offline_tooltip(expired, now), "Its Tailscale key has expired");
     }
 
     #[test]

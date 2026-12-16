@@ -57,6 +57,7 @@ use gpui::{
 };
 use shelbi_app::reachability::{ReachabilityProber, REACHABILITY_BACKOFF_MAX, REACHABILITY_CADENCE};
 use shelbi_app::settings::general::SaveStatus;
+use shelbi_app::settings::tailscale::POINTER;
 use shelbi_app::settings::workspace_form::Outcome;
 use shelbi_app::settings::workspaces::{
     kind_label, Intent, Load, MachineRow, MachineStatus, PoolIndex, WorkspaceRow, WorkspacesState,
@@ -115,6 +116,8 @@ pub enum WorkspacesEvent {
     Changed,
     /// Esc on the page: the keys go back to the settings sidebar.
     Leave,
+    /// Show Settings ▸ General, where Tailscale's settings are.
+    ShowGeneral,
 }
 
 /// The control a dialog was asked for from, for focus to return to.
@@ -162,6 +165,8 @@ pub struct WorkspacesPage {
     /// The workspaces table's width as last painted (its worktree paths are
     /// cut to the name column's room).
     table_w: Rc<StdCell<f32>>,
+    /// Whether this computer uses Tailscale.
+    tailscale: bool,
     /// The remotes' prober, once the project has one; never under test.
     prober: Option<ReachabilityProber>,
     _poll: Option<Task<()>>,
@@ -206,6 +211,7 @@ impl WorkspacesPage {
             reload: false,
             reload_on_return: false,
             table_w: Rc::new(StdCell::new(PAGE_MAX_W)),
+            tailscale: false,
             prober: None,
             _poll: None,
             _subscriptions: subscriptions,
@@ -246,6 +252,16 @@ impl WorkspacesPage {
         }
         self.follow_targets(cx);
         cx.notify();
+    }
+
+    /// Whether this computer uses Tailscale: the machines' section then says
+    /// where its settings are, for a project here. Another computer's
+    /// project follows that computer's own settings.
+    pub fn set_tailscale(&mut self, in_use: bool, cx: &mut Context<Self>) {
+        if self.tailscale != in_use {
+            self.tailscale = in_use;
+            cx.notify();
+        }
     }
 
     /// Re-read the config when next drawn (the page was shown again). A
@@ -612,7 +628,7 @@ fn status_cell(m: &MachineRow, status: &MachineStatus, theme: &Theme) -> Cell {
     let dot = match status {
         MachineStatus::Local | MachineStatus::Reachable => theme.icon_green,
         MachineStatus::Checking => theme.warning,
-        MachineStatus::Unreachable(_) => theme.error,
+        MachineStatus::Unreachable(_) | MachineStatus::Offline(_) => theme.error,
     };
     let id = SharedString::from(format!("machine-status-{name}"));
     let selector = id.clone();
@@ -627,24 +643,26 @@ fn status_cell(m: &MachineRow, status: &MachineStatus, theme: &Theme) -> Cell {
         .tooltip(style::tooltip(status.help()))
         .child(div().flex_none().size(px(STATUS_DOT)).rounded_full().bg(dot))
         .child(div().min_w_0().truncate().type_style(Type::Small).text_color(theme.foreground).child(status.label()));
-    let reason = match status {
-        MachineStatus::Unreachable(e) => {
-            let id = SharedString::from(format!("machine-error-{name}"));
-            let selector = id.clone();
-            Some(
-                div()
-                    .id(id)
-                    .debug_selector(move || selector.to_string())
-                    .min_w_0()
-                    .truncate()
-                    .type_style(Type::Small)
-                    .text_color(theme.error)
-                    .tooltip(style::tooltip(e.clone()))
-                    .child(e.clone()),
-            )
-        }
-        _ => None,
+    // Under it: SSH's own error, or when an offline machine was last seen.
+    let under = match status {
+        MachineStatus::Unreachable(e) => Some((format!("machine-error-{name}"), theme.error, e.clone())),
+        status => status
+            .offline_detail(chrono::Utc::now())
+            .map(|detail| (format!("machine-last-seen-{name}"), theme.muted, detail)),
     };
+    let reason = under.map(|(id, color, text)| {
+        let id = SharedString::from(id);
+        let selector = id.clone();
+        div()
+            .id(id)
+            .debug_selector(move || selector.to_string())
+            .min_w_0()
+            .truncate()
+            .type_style(Type::Small)
+            .text_color(color)
+            .tooltip(style::tooltip(text.clone()))
+            .child(text)
+    });
     let element = div().flex().flex_col().min_w_0().child(label).children(reason).into_any_element();
     Cell::Element { element, text: status.label().into() }
 }
@@ -771,12 +789,26 @@ impl WorkspacesPage {
             Some(index) => (self.machine_rows(index, theme), Body::Rows),
             None => (Vec::new(), Body::Loading),
         };
-        ui::section("machines-heading", theme)
+        let section = ui::section("machines-heading", theme)
             .title("Machines")
             .description(MACHINES_DESCRIPTION)
             .action(add)
-            .child(Table::new(&self.machines, machine_columns()).rows(rows).body(body))
-            .into_any_element()
+            .child(Table::new(&self.machines, machine_columns()).rows(rows).body(body));
+        if !self.tailscale || self.is_remote() {
+            return section.into_any_element();
+        }
+        let pointer = div()
+            .id("machines-tailscale-link")
+            .debug_selector(|| "machines-tailscale-link".into())
+            .role(Role::Link)
+            .aria_label(POINTER)
+            .type_style(Type::Small)
+            .text_color(theme.link)
+            .cursor_pointer()
+            .hover(|s| s.underline())
+            .child(POINTER)
+            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(WorkspacesEvent::ShowGeneral)));
+        section.footnote_element(div().flex().flex_row().child(pointer)).into_any_element()
     }
 
     /// The open menu: a workspace's ⋮ (Remove workspace…) or the header's ⋯

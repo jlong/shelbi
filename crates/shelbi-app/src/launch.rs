@@ -12,10 +12,14 @@
 //! - [`remote`] is the Connect to Remote Session seam ([`RemoteConnector`]),
 //!   its session type, and the dialog's words.
 //! - [`connect`] is that dialog's two steps ([`ConnectFlow`]).
+//! - [`setup`] is Install Shelbi and Update on a host that needs it: the
+//!   checklist, and what runs it ([`setup::HostSetup`]).
 //! - [`ssh`] is the real connector ([`ssh::SshRemote`]): the host's own
 //!   `shelbi remote list --json` over the user's `ssh`, and the terminal
 //!   command that opens a remote session ([`ssh::terminal_command`]).
 //! - [`terminal`] runs that terminal and reconnects it when `ssh` drops.
+//! - [`mod@tailnet_peers`] is the list a machine picker offers, for people on a
+//!   tailnet, and [`tailnet_picker`] the picker itself, for a form's SSH host.
 //! - [`shell`] is Open Shell, a New tab's plain login shell (the desktop
 //!   app's; [`shell::offers_shell`] says where it shows).
 //! - [`perform`] carries out a [`LaunchAction`]: opening a local project
@@ -31,8 +35,11 @@ pub mod machines;
 pub mod recent;
 pub mod remote;
 pub mod route;
+pub mod setup;
 pub mod shell;
 pub mod ssh;
+pub mod tailnet_peers;
+pub mod tailnet_picker;
 pub mod terminal;
 
 use std::path::Path;
@@ -48,6 +55,8 @@ pub use remote::{validate_host, RemoteConnector, RemoteError, RemoteSession};
 pub use route::{decide, route, Client, DaemonState, LaunchRoute};
 pub use link::{HostLink, RemoteLink};
 pub use ssh::{FallbackReason, NativeCapability, RemoteListing, SshRemote, WindowDecision};
+pub use tailnet_peers::{tailnet_peers, TailnetPeer};
+pub use tailnet_picker::TailnetPicker;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use remote::FakeRemote;
@@ -288,6 +297,16 @@ pub enum LaunchError {
     Daemon(String),
     #[error(transparent)]
     Remote(#[from] RemoteError),
+}
+
+impl LaunchError {
+    /// The line a client shows for it ([`RemoteError::said`]).
+    pub fn said(&self) -> String {
+        match self {
+            LaunchError::Remote(error) => error.said(),
+            e => e.to_string(),
+        }
+    }
 }
 
 /// Carry out `action`. Opening a project and connecting block (a daemon

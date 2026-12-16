@@ -1,0 +1,29 @@
+{
+ "Version": "1.106.4-t88274021a-g0d21e28df",
+ "TUN": true,
+ "BackendState": "NeedsLogin",
+ "HaveNodeKey": false,
+ "AuthURL": "",
+ "TailscaleIPs": null,
+ "Self": {
+  "ID": "",
+  "PublicKey": "nodekey:0000000000000000000000000000000000000000000000000000000000000000",
+  "HostName": "MacBook Air (4)",
+  "DNSName": "",
+  "OS": "macOS",
+  "UserID": 0,
+  "TailscaleIPs": null,
+  "Online": false,
+  "LastSeen": "0001-01-01T00:00:00Z",
+  "Active": false
+ },
+ "Health": [
+  "You are logged out."
+ ],
+ "MagicDNSSuffix": "",
+ "CurrentTailnet": null,
+ "CertDomains": null,
+ "Peer": null,
+ "User": null,
+ "ClientVersion": null
+}

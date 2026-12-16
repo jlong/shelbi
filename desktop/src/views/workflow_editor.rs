@@ -1651,7 +1651,7 @@ pub(super) fn text_field(
     window: &Window,
     cx: &App,
 ) -> Div {
-    field(input, selector, placeholder, invalid, &Theme::of(cx), window, cx)
+    field(input, selector, placeholder, invalid, None, &Theme::of(cx), window, cx)
 }
 
 /// [`text_field`] in a dialog: drawn from the opaque theme, as the dialog
@@ -1664,7 +1664,20 @@ pub(super) fn dialog_text_field(
     window: &Window,
     cx: &App,
 ) -> Div {
-    field(input, selector, placeholder, invalid, &Theme::of(cx).opaque(), window, cx)
+    dialog_text_field_with(input, selector, placeholder, invalid, None, window, cx)
+}
+
+/// [`dialog_text_field`] with a Small button inside its right edge.
+pub(super) fn dialog_text_field_with(
+    input: &Entity<InputState>,
+    selector: impl Into<SharedString>,
+    placeholder: Option<SharedString>,
+    invalid: bool,
+    button: Option<AnyElement>,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    field(input, selector, placeholder, invalid, button, &Theme::of(cx).opaque(), window, cx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1673,6 +1686,7 @@ fn field(
     selector: impl Into<SharedString>,
     placeholder: Option<SharedString>,
     invalid: bool,
+    button: Option<AnyElement>,
     theme: &Theme,
     window: &Window,
     cx: &App,
@@ -1707,7 +1721,9 @@ fn field(
                     .text_color(theme.form_hint)
                     .child(text),
             )
-        });
+        })
+        // Past the text's inset, to 1pt from the edge.
+        .children(button.map(|button| div().flex_none().ml(px(8.0)).mr(px(-7.0)).child(button)));
     let selector: SharedString = selector.into();
     let field = if invalid {
         controls::invalid_textbox(content, focused, theme)

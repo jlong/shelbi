@@ -127,6 +127,8 @@ impl Lab {
         )
         .unwrap();
 
+        // The command reads there how to sign in.
+        shelbi_state::mount_shared_test_home();
         let sshd = Command::new(SSHD)
             .args(["-D", "-f", &at("sshd_config"), "-E", &at("sshd.log")])
             .stdin(Stdio::null())

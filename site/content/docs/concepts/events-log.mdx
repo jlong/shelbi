@@ -188,6 +188,29 @@ their [estimate](/docs/cli/issue#estimate). Free text is double-quoted. Every
 event system records them, but they matter most on the awareness system, where
 nothing else wakes the orchestrator on a schedule.
 
+### Machines going offline
+
+```
+<ts> project=<p> machine=<name> state=offline source=tailscale last_seen=<ts> workspaces=<n> active=<n>
+<ts> project=<p> machine=<name> state=online source=tailscale
+<ts> project=<p> machine=<name> state=needs-approval source=tailscale workspaces=<n> active=<n> link="<url>"
+<ts> project=<p> machine=<name> state=cut-off source=tailscale workspaces=<n> active=<n> note="<text>"
+```
+
+When the hub uses Tailscale, it writes a line for each project that uses a
+machine when that machine drops off your tailnet, and another when it's back.
+Two checks in a row must agree first, so a flaky connection doesn't fill the
+log. `workspaces=` is how many of the project's workspaces are on the machine,
+and `active=` how many of those have an issue in progress. The orchestrator is
+woken only when `active` is above zero.
+
+Two more lines are about Tailscale SSH. `needs-approval` means Tailscale wants
+someone to open `link=` and approve the sign-in before Shelbi can connect to the
+machine again. `cut-off` means the machine stopped offering Tailscale SSH and its
+connection dropped, so Shelbi went back to plain SSH, and workers already running
+there can't report back over the new connection. They carry on, but nothing they
+say arrives until they're restarted. When they can still report, there is no line.
+
 ### Zen and CI lines
 
 ```

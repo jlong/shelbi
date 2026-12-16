@@ -17,6 +17,7 @@
 use std::collections::HashMap;
 
 use shelbi_app::view::{MachinesInput, MachinesModel, ReviewSlot, ReviewState};
+use shelbi_state::tailnet::ssh;
 use shelbi_state::{
     load_project, load_task_workflow, load_workspace_status, BoardOccupancy, IssueFile,
 };
@@ -32,6 +33,7 @@ pub fn read_machines_model(project: &str) -> anyhow::Result<MachinesModel> {
 pub fn read_machines_input(project_name: &str) -> anyhow::Result<MachinesInput> {
     let project = load_project(project_name)?;
     let records = shelbi_state::machine_state::load_machine_records();
+    let notices = project.machines.iter().filter_map(|m| Some((m.name.clone(), notice(m)?))).collect();
     let statuses = project
         .workspaces
         .iter()
@@ -143,6 +145,7 @@ pub fn read_machines_input(project_name: &str) -> anyhow::Result<MachinesInput> 
         machines: project.machines.clone(),
         workspaces,
         records,
+        notices,
         statuses,
         in_progress,
         review_slots,
@@ -150,6 +153,16 @@ pub fn read_machines_input(project_name: &str) -> anyhow::Result<MachinesInput> 
         titles,
         runners,
     })
+}
+
+/// What the user has to do about `machine`, if anything.
+fn notice(machine: &shelbi_core::Machine) -> Option<String> {
+    let shelbi_core::Host::Ssh { host } = machine.host() else { return None };
+    if let Some(approval) = ssh::waiting_approval(&host) {
+        return Some(shelbi_app::view::approval_notice(&approval.link));
+    }
+    let is_cut_off = ssh::machines().get(&host).is_some_and(|m| m.cut_off);
+    is_cut_off.then(|| shelbi_app::view::CUT_OFF_NOTICE.to_string())
 }
 
 /// A runner's name as the Machines view shows it: `Claude`, `Codex`,

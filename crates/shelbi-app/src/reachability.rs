@@ -17,8 +17,9 @@
 //! neither a slow SSH connect nor a wedged host can stall rendering.
 //!
 //! The probe is injected as a closure (this crate does no SSH): both clients
-//! pass `shelbi_orchestrator::machine::probe_reachability` over a short-deadline
-//! `SshExec`, and tests supply a deterministic stub.
+//! pass `shelbi_orchestrator::machine::probe_host_reachability`, which tries no
+//! SSH for a machine Tailscale says is offline, and tests supply a
+//! deterministic stub.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,7 +45,9 @@ type ProbeFn = dyn Fn(&str, &str) -> Reachability + Send + Sync;
 
 /// The next polling interval for a host given its current interval and the
 /// latest probe result. A success resets to `cadence`; a failure doubles the
-/// current interval (saturating) up to `max`. Split out as a pure function so
+/// current interval (saturating) up to `max`. A machine Tailscale says is
+/// offline keeps to `cadence`: asking costs no SSH, and it is tried as soon as
+/// Tailscale says it's back. Split out as a pure function so
 /// the backoff shape is unit-testable without threads or sleeping.
 fn next_interval(
     current: Option<Duration>,
@@ -53,7 +56,7 @@ fn next_interval(
     result: &Reachability,
 ) -> Duration {
     match result {
-        Reachability::Reachable => cadence,
+        Reachability::Reachable | Reachability::Unreachable { offline: Some(_), .. } => cadence,
         // Unknown never reaches the store path, but treat it like a failure for
         // totality.
         Reachability::Unreachable { .. } | Reachability::Unknown => {
@@ -270,9 +273,7 @@ mod tests {
     fn next_interval_resets_on_success_and_backs_off_on_failure() {
         let cadence = Duration::from_secs(30);
         let max = Duration::from_secs(300);
-        let down = Reachability::Unreachable {
-            error: String::new(),
-        };
+        let down = Reachability::unreachable(String::new());
         // First failure doubles the cadence, each subsequent one doubles again
         // up to the cap.
         assert_eq!(
@@ -298,6 +299,12 @@ mod tests {
             ),
             cadence
         );
+        // Offline costs no SSH to ask about, so it never slows down.
+        let offline = Reachability::Unreachable {
+            error: String::new(),
+            offline: Some(Default::default()),
+        };
+        assert_eq!(next_interval(Some(max), cadence, max, &offline), cadence);
     }
 
     #[test]
@@ -312,9 +319,7 @@ mod tests {
                 if up_probe.load(Ordering::Acquire) {
                     Reachability::Reachable
                 } else {
-                    Reachability::Unreachable {
-                        error: "connection refused".to_string(),
-                    }
+                    Reachability::unreachable("connection refused")
                 }
             },
         );
@@ -323,7 +328,7 @@ mod tests {
         // First it reports the host down, with the error.
         wait_for(Duration::from_secs(2), || {
             match prober.snapshot().get("gpu") {
-                Some(Reachability::Unreachable { error }) => {
+                Some(Reachability::Unreachable { error, .. }) => {
                     assert!(error.contains("refused"));
                     Some(())
                 }

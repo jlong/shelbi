@@ -104,7 +104,18 @@ paths on every `cargo test`.
   at the tab bar's left, View ▸ Switch Machine… (⇧⌘M, Ctrl+Shift+M on Linux)
   and the palette's Switch to and Disconnect rows. The TUI is one machine per
   terminal: a remote project opens there over `ssh -t` (`shelbi remote
-  connect`), so its registry model never offers Switch Machine….
+  connect`), so its registry model never offers Switch Machine…. With
+  Tailscale, a machine that is offline says so there, on its screen, in the
+  palette and on the New tab (`tn-switcher`).
+- **Tailnet machines** (`Plans/tailnet-machines.md`). The same list
+  (`shelbi_app::launch::tailnet_peers`), in the same order, from each client's own
+  control: the desktop's Tailnet button in Add machine and Connect, and "On your
+  tailnet" on its New tab (`tn-picker-desktop`); Ctrl+T in the same two fields in
+  the TUI, which has no New tab (`tn-picker-tui`). Set Up, Install Shelbi and
+  Update (`tn-setup-ui`), what a failed Test connection adds (`tn-ping`), and
+  "devbox is offline · last seen 2h ago" before a failed connection's error
+  (`tn-qa-ab`) are the same in both. The desktop's machine screen adds the
+  ping's line too; the TUI has no machine screen.
 - **Previous place, ⌘`** (`cmd-backtick-machines`): desktop only. The app
   keeps a most-recently-used list of places, a place being a window on a
   machine. ⌘` goes back to the last one (another window comes forward, or the
@@ -337,6 +348,17 @@ paths on every `cargo test`.
   in … / View Diff when a save lands. The TUI keeps its summary of where the
   settings live; the desktop's General also edits the CLI path,
   notifications and window effects, which are the desktop's own.
+  **Its Tailscale group** (`tn-setting`) is the same in both, over
+  `shelbi_app::settings::tailscale`: "Use Tailscale for machine status" and
+  the Shelbi tag, one line when Tailscale isn't found or isn't running, and a
+  line under Settings ▸ Workspaces' machines that leads to it. In a desktop
+  window with no project (the New tab, the chooser) Settings opens with the
+  Global pages alone; the TUI always has a project.
+  **Connect with Tailscale SSH** (`tn-ssh-ui`) is the same in both, over
+  `shelbi_app::settings::tailscale_ssh`: the switch, the machines' table with its
+  menu or Turn On…, and the dialog that asks first, then shows the approval's
+  link, or the steps and the rule with Copy on each. The dialog counts the
+  shells this client has open on the machine, which is always none in the TUI.
 - **Settings ▸ Terminal**: the desktop edits its own terminals' font, size,
   Option key, scrollbar and ANSI colors (`desktop:` in `config.yaml`) and
   previews them. In the TUI the host terminal owns all of that, so its
@@ -888,7 +910,9 @@ The TUI does not use `WorkspaceHeader` at all; its workspace panel header is the
 | `is_local` | "local" vs `ssh <host>`; gates reachability and binary badges (`machines.rs` `machine_header_line`) | same (`views/machines.rs` `machine_header`) | ✓ |
 | `tags` | `[a, b]` badge in workflow-badge color (`machines.rs` `machine_header_line`) | `[a, b]` in the workflow badge's text color on the line under the heading (`views/machines.rs` `machine_metadata`) | not exercised: the machine has no tags |
 | `remote` | remote binary `path vX` / incompatible / "not set up" badge, remotes only (`machines.rs` `machine_header_line`) | same text on the line under the heading, muted when resolved, remotes only (`views/machines.rs` `machine_metadata`) | not exercised: no remote machine |
-| `reachability` | reachable / checking / unreachable badge, remotes only, error truncated at 40 (`machines.rs` `reachability_span`) | same label after the ssh host, remotes only, error truncated at 80 with the whole reason on hover (`views/machines.rs` `machine_header`) | not exercised: no remote machine |
+| `workspace_badge`, `task_cell` (methods) | an idle workspace on a machine Tailscale says is offline reads `offline`, in its state and its task cell; one with an issue keeps saying which (`machines.rs` `workspace_line`) | same words, same cells (`views/machines.rs` `state_cell`, `workspace_row`) | not exercised: no remote machine |
+| `reachability` | reachable / checking / unreachable badge, remotes only, error truncated at 40; a machine Tailscale says is offline reads `● offline · last seen 2h ago` (`machines.rs` `reachability_span`) | same label after the ssh host, remotes only, error truncated at 80 with the whole reason on hover; offline reads `● offline`, with "Last seen 2h ago" on the line under it (`views/machines.rs` `machine_header`, `machine_metadata`) | not exercised: no remote machine |
+| `notice` | a yellow line under the heading, when someone has to act: "Workers here can't report back. Restart them when you can.", or "Needs approval." with Tailscale's link (`machines.rs` `render_body`) | same line, under the tags and the binary (`views/machines.rs`) | not exercised: no remote machine |
 | `workspaces` | one line per workspace, "(no workspaces)" when empty (`machines.rs` `render_body`) | one clickable row per workspace, "(no workspaces)" when empty (`views/machines.rs` `render_body`) | ✓ |
 
 ### `MachineWorkspace`
@@ -921,6 +945,7 @@ Neither client builds or reads `MachinesInput`. Both call the shared reader `she
 | `machines` | via `MachineRow` name/kind/host/is_local/tags: machine header (`machines.rs` `machine_header_line`) | via same: machine header (`views/machines.rs` `machine_header`) | ✓ |
 | `workspaces` | via `MachineWorkspace.name` (+ `is_review_slot`, unshown): workspace lines (`machines.rs` `workspace_line`) | via same: workspace rows (`views/machines.rs` `workspace_row`) | ✓ |
 | `records` | via `MachineRow.remote`: binary badge (`machines.rs` `machine_header_line`) | via same: binary badge (`views/machines.rs` `machine_header`) | not exercised: no remote machine |
+| `notices` | via `MachineRow.notice`: the line under the heading (`machines.rs` `render_body`) | via same (`views/machines.rs`) | not exercised: no remote machine |
 | `statuses` | via `state` only (badge); `current_task` unshown (`machines.rs` `workspace_line`) | via `state` only (badge); `current_task` unshown (`views/machines.rs` `workspace_row`) | ✓ |
 | `in_progress` | via `assignment`, `agent`, `task_title`, `branch` (`machines.rs` `workspace_line`) | via `assignment`, `agent`, `task_title`, `branch` (`views/machines.rs` `workspace_row`) | ✓ |
 | `review_slots` | via `review` (state + URL) and `assignment` (`machines.rs` `workspace_line`) | via `review` (state + URL) and `assignment` (`views/machines.rs` `workspace_row`) | ✓ |

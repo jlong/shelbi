@@ -5,13 +5,14 @@
 //! It starts under the window's tab bar, like the app sidebar. Top to
 //! bottom: the header row (the back button beside the Settings title, in
 //! Large/Semibold, then Search and Toggle sidebar, as the app sidebar's),
-//! then each of [`SECTIONS`] in order: its header and its pages' nav rows,
+//! then each section of `shelbi_app::settings::SECTIONS` in order: its header and its pages' nav rows,
 //! each with its ⌃N. The Global section (General, Keybindings, Terminal:
 //! this Mac's `config.yaml` and `keys.yaml`), then the project section,
 //! headed by the shown project's name (the tab bar switches projects, and a
 //! switch reopens Settings on the new project): Project, Orchestrator,
 //! Agents, Issues, Documentation, Workflows, Workspaces and Navigation (the
-//! tenth and eleventh pages, so they have no ⌃N). Both headers share one quiet style, and a 24pt gap
+//! tenth and eleventh pages, so they have no ⌃N). With no project open, the
+//! project section is left out. Both headers share one quiet style, and a 24pt gap
 //! separates the sections, with no divider. No footer: no Zen pill and no
 //! settings gear.
 //!
@@ -31,7 +32,7 @@ use crate::theme::Theme;
 // The pages, their sections and numbers, and the sidebar's navigation are
 // shared with the TUI (`shelbi_app::settings`); this client offers every page
 // (`SettingsNav::default`).
-pub use shelbi_app::settings::{Header, SettingsNav, SettingsPage, SECTIONS};
+pub use shelbi_app::settings::{Header, PageSet, SettingsNav, SettingsPage};
 
 /// How a page looks in this client: its icon and its nav row's selector.
 pub trait PageLook {
@@ -114,13 +115,14 @@ const SECTION_GAP: f32 = 24.0;
 const ROWS_PAD_Y: f32 = 8.0;
 
 /// The settings sidebar. `chip` is the sliding selection while it moves
-/// (measured on `track`); `project` is the shown project's name;
+/// (measured on `track`); `project` is the shown project's name (`None` with
+/// no project open, which leaves its section out);
 /// `palette_chord` the header's Search names.
 pub fn render<H: SidebarHost>(
     nav: SettingsNav,
     chip: Option<Bounds<Pixels>>,
     track: &SharedTrack,
-    project: SharedString,
+    project: Option<SharedString>,
     palette_chord: &str,
     theme: &Theme,
     cx: &mut Context<H>,
@@ -159,10 +161,19 @@ pub fn render<H: SidebarHost>(
     .debug_selector(|| "settings-header".into());
     let selected = nav.selected();
     let inline = chip.is_none();
-    let sections = SECTIONS
-        .iter()
+    let sections = nav
+        .available()
+        .sections()
+        .into_iter()
+        .filter_map(|section| {
+            let title = match section.header {
+                Header::Title(title) => title.into(),
+                Header::Project => project.clone()?,
+            };
+            Some((section, title))
+        })
         .enumerate()
-        .map(|(ix, section)| {
+        .map(|(ix, (section, title))| {
             let rows: Vec<_> = section
                 .pages
                 .iter()
@@ -203,10 +214,7 @@ pub fn render<H: SidebarHost>(
                 })
                 .collect();
             let first = ix == 0;
-            let header = match section.header {
-                Header::Title(title) => section_header(title.into(), first, false, theme),
-                Header::Project => section_header(project.clone(), first, true, theme),
-            };
+            let header = section_header(title, first, section.header == Header::Project, theme);
             div()
                 .flex()
                 .flex_col()

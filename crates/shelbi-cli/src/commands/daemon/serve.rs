@@ -399,6 +399,9 @@ fn serve_foreground(lock_wait: Duration) -> Result<()> {
     // The per-project docs manager: each open project's docs service (its
     // single writer, watcher and sync clock).
     super::docs::spawn_docs_manager(stop.clone());
+    // Tailscale's status, for every process on this computer. Nothing runs
+    // without remotes, without Tailscale, or with the setting off.
+    super::tailnet::spawn_tailnet_watch(stop.clone());
     // Exit when no project is open (the on-demand lifecycle: nothing to serve,
     // and the next open restarts us). A short minimum-lifetime debounce keeps a
     // just-started daemon alive long enough for the opener to record its open
@@ -842,8 +845,19 @@ fn prune_stale_control_masters() {
 /// as an occupied port on the next allocation sweep (the false-exhaustion bug).
 /// Runs once at startup, before any poller re-establishes forwards, so there is
 /// no race with an in-flight ensure. Best-effort: never fails the daemon start.
+///
+/// A machine Tailscale last said was offline keeps its decision. Its master is
+/// dead because the machine is gone, which says nothing about the forward that
+/// works there, and it has no workers to mislead until it's back and its
+/// forward is checked.
 fn reconcile_forward_modes() {
-    let released = shelbi_state::reconcile_forward_state(|host, _hf| shelbi_ssh::master_alive(host));
+    let tailnet = shelbi_state::tailnet::TailnetReader::default().read_any_age();
+    let was_offline = |host: &str| {
+        let known = tailnet.as_ref().and_then(|file| file.hosts.get(host));
+        known.is_some_and(|h| h.tailscale == shelbi_state::tailnet::PeerState::Offline)
+    };
+    let released =
+        shelbi_state::reconcile_forward_state(|host, _hf| was_offline(host) || shelbi_ssh::master_alive(host));
     if !released.is_empty() {
         eprintln!(
             "shelbi daemon: forward-mode reconciliation — released {} stale entr{} ({})",

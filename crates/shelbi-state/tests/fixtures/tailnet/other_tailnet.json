@@ -1,0 +1,119 @@
+{
+ "Version": "1.106.4-t88274021a-g0d21e28df",
+ "TUN": true,
+ "BackendState": "Running",
+ "HaveNodeKey": true,
+ "AuthURL": "",
+ "TailscaleIPs": [
+  "100.64.0.1",
+  "fd7a:115c:a1e0::1"
+ ],
+ "Self": {
+  "ID": "nOtherSelf",
+  "NodeID": 1001,
+  "PublicKey": "nodekey:0000000000000000000000000000000000000000000000000000000000000001",
+  "DNSName": "mac1.tail2222.ts.net.",
+  "TailscaleIPs": [
+   "100.64.0.1",
+   "fd7a:115c:a1e0::1"
+  ],
+  "AllowedIPs": [
+   "100.64.0.1/32",
+   "fd7a:115c:a1e0::1/128"
+  ],
+  "UserID": 1,
+  "Addrs": null,
+  "HostName": "MacBook Air (4)",
+  "OS": "macOS",
+  "Online": true,
+  "LastSeen": "0001-01-01T00:00:00Z",
+  "Active": false,
+  "Relay": "iad",
+  "CurAddr": "",
+  "PeerRelay": "",
+  "ExitNode": false,
+  "ExitNodeOption": false,
+  "InNetworkMap": true,
+  "InMagicSock": false,
+  "InEngine": false,
+  "KeyExpiry": "2027-06-01T00:00:00Z",
+  "Created": "0001-01-01T00:00:00Z",
+  "LastWrite": "0001-01-01T00:00:00Z",
+  "LastHandshake": "0001-01-01T00:00:00Z",
+  "RxBytes": 0,
+  "TxBytes": 0,
+  "Tags": [
+   "tag:my-devices"
+  ],
+  "CapMap": {
+   "funnel": null,
+   "https": null,
+   "https://tailscale.com/cap/ssh": null,
+   "ssh-behavior-v1": null,
+   "ssh-env-vars": null
+  }
+ },
+ "Health": [],
+ "MagicDNSSuffix": "tail2222.ts.net",
+ "CurrentTailnet": {
+  "Name": "other@example.com",
+  "StableID": "tStable2",
+  "MagicDNSSuffix": "tail2222.ts.net",
+  "MagicDNSEnabled": true
+ },
+ "CertDomains": null,
+ "ExtraRecords": null,
+ "Peer": {
+  "nodekey:0000000000000000000000000000000000000000000000000000000000000003": {
+   "ID": "nOther1",
+   "NodeID": 1003,
+   "PublicKey": "nodekey:0000000000000000000000000000000000000000000000000000000000000003",
+   "DNSName": "buildbox.tail2222.ts.net.",
+   "TailscaleIPs": [
+    "100.64.0.20"
+   ],
+   "AllowedIPs": [
+    "100.64.0.3/32",
+    "fd7a:115c:a1e0::3/128"
+   ],
+   "UserID": 1,
+   "Addrs": null,
+   "HostName": "buildbox",
+   "OS": "linux",
+   "Online": true,
+   "LastSeen": "0001-01-01T00:00:00Z",
+   "Active": true,
+   "Relay": "iad",
+   "CurAddr": "192.0.2.3:41641",
+   "PeerRelay": "",
+   "ExitNode": false,
+   "ExitNodeOption": false,
+   "InNetworkMap": true,
+   "InMagicSock": true,
+   "InEngine": true,
+   "Created": "0001-01-01T00:00:00Z",
+   "LastWrite": "0001-01-01T00:00:00Z",
+   "LastHandshake": "0001-01-01T00:00:00Z",
+   "RxBytes": 0,
+   "TxBytes": 0,
+   "Tags": [
+    "tag:my-devices"
+   ],
+   "sshHostKeys": [
+    "ssh-rsa AAAAAAAAAAAAAAAAAAAA0",
+    "ecdsa-sha2-nistp256 AAAAAAAAAAAAAAAAAAAA1",
+    "ssh-ed25519 AAAAAAAAAAAAAAAAAAAA2"
+   ]
+  }
+ },
+ "User": {
+  "1": {
+   "ID": 1,
+   "LoginName": "someone@example.com",
+   "DisplayName": "Someone"
+  }
+ },
+ "ClientVersion": {
+  "RunningLatest": true
+ }
+}

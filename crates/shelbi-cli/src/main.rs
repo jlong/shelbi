@@ -228,11 +228,24 @@ enum Cmd {
         #[command(subcommand)]
         cmd: commands::config::ConfigCmd,
     },
-    /// Runtime health checks for the project's GitHub API budget: the observed
+    /// Runtime health checks for the project: the machines it reaches over SSH,
+    /// and its GitHub API budget: the observed
     /// request rate, remaining budget, projected time-to-exhaustion, and a
     /// warning (naming the top callers) when a budget would run out within 30
     /// minutes at the current rate.
     Doctor,
+    /// How Shelbi uses Tailscale on this computer: what was found, each
+    /// setting, and your tailnet's machines. `on` and `off` set "Use Tailscale
+    /// for machine status", `ssh` connects with Tailscale SSH, and `tag` sets the
+    /// tag whose machines are listed first when you add one. Also in Settings ▸
+    /// General.
+    // Hidden whether or not Tailscale is here, so help reads the same for
+    // everyone and never looks for it.
+    #[command(hide = true)]
+    Tailscale {
+        #[command(subcommand)]
+        cmd: Option<commands::tailscale::TailscaleCmd>,
+    },
     /// Inspect the hub-global workspace-state transition log.
     Events {
         #[command(subcommand)]
@@ -408,6 +421,16 @@ enum Cmd {
     #[command(hide = true)]
     #[command(name = "__ensure-daemon")]
     EnsureDaemon,
+    /// (internal) After Update Shelbi replaced this machine's binary: restart
+    /// its daemon if it still runs the old one and nothing is in progress here.
+    /// Prints what it did as JSON. Not for direct use.
+    #[command(hide = true)]
+    #[command(name = "__finish-update")]
+    FinishUpdate {
+        /// Only say what it would do.
+        #[arg(long)]
+        check: bool,
+    },
     /// (internal) Print the control-socket protocol this binary speaks, one
     /// number on stdout. The desktop app asks the CLI it found, when a
     /// daemon's hello reports another protocol, to tell a stale daemon from an
@@ -483,6 +506,15 @@ enum Cmd {
     /// session state. Not for direct use.
     #[command(hide = true)]
     Relay(commands::relay::Args),
+    /// (internal) Turn this machine's Tailscale SSH server on or off for a hub,
+    /// so that it's undone by itself when nobody can sign in afterwards. Not for
+    /// direct use.
+    #[command(hide = true)]
+    #[command(name = shelbi_state::tailnet::lease::COMMAND)]
+    TailnetLease {
+        #[command(subcommand)]
+        cmd: commands::tailnet_lease::LeaseCmd,
+    },
     /// (internal) Ask the user for what an `ssh` prompt wants (a password, a
     /// passphrase, a yes/no) in a macOS dialog and print the answer for ssh.
     /// ssh runs Shelbi as its askpass program with `SHELBI_ASKPASS_HELPER=1`
@@ -620,6 +652,7 @@ fn main() -> Result<()> {
             commands::config::run(cli.project, explicit_project, cmd)
         }
         Some(Cmd::Doctor) => commands::doctor::run(cli.project),
+        Some(Cmd::Tailscale { cmd }) => commands::tailscale::run(cmd, cli.yes),
         Some(Cmd::Events { cmd }) => commands::events::run(cmd),
         Some(Cmd::Daemon { cmd }) => commands::daemon::run(cmd),
         Some(Cmd::Zen { cmd }) => commands::zen::run(cli.project, cmd),
@@ -657,6 +690,7 @@ fn main() -> Result<()> {
             std::process::exit(shelbi_ssh::askpass::run_helper(prompt.as_deref().unwrap_or_default()))
         }
         Some(Cmd::Relay(args)) => commands::relay::run(args),
+        Some(Cmd::TailnetLease { cmd }) => commands::tailnet_lease::run(cmd),
         Some(Cmd::Remote { cmd }) => commands::remote::run(cmd),
         Some(Cmd::Session { cmd }) => commands::session_cli::run(cli.project, cmd),
         Some(Cmd::ZenOrchStart { project }) => commands::zen_lifecycle::orch_start(&project),
@@ -664,6 +698,7 @@ fn main() -> Result<()> {
         Some(Cmd::EnsureDaemon) => {
             shelbi_state::ensure_daemon_running().map_err(|e| anyhow::anyhow!(e.to_string()))
         }
+        Some(Cmd::FinishUpdate { check }) => commands::daemon::finish_update(check),
         Some(Cmd::ControlProtocol) => {
             println!("{}", shelbi_proto::control::CONTROL_PROTOCOL_VERSION);
             Ok(())

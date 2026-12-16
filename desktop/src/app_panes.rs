@@ -47,8 +47,12 @@ impl ShelbiWindow {
     // ----- the shown tab's set ---------------------------------------------------
 
     /// The tab whose panes show: the shown project tab, or the shown shell
-    /// tab. `None` on the New tab and the chooser.
+    /// tab. `None` on the New tab and the chooser, and while Settings shows in
+    /// a shell's place.
     pub(crate) fn pane_tab(&self) -> Option<String> {
+        if self.settings_alone() {
+            return None;
+        }
         if self.chooser {
             return self.shell.clone();
         }

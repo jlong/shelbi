@@ -202,6 +202,7 @@ mod tests {
             } else {
                 Reachability::Unknown
             },
+            notice: None,
             workspaces: workspaces.iter().map(|w| ws(w)).collect(),
         }
     }
@@ -282,9 +283,7 @@ mod tests {
         let mut results = HashMap::new();
         results.insert(
             "gpu".to_string(),
-            Reachability::Unreachable {
-                error: "timed out".into(),
-            },
+            Reachability::unreachable("timed out"),
         );
         assert!(s.set_reachability(results.clone()));
         assert!(

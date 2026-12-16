@@ -245,7 +245,9 @@ pub enum SystemKind {
     /// `[project=…] workspace=… pane_alive=<bool>` — a pane liveness change.
     PaneDeath,
     /// A project-scoped verb we don't model individually — still rendered
-    /// as a clean human row (verb + humanized detail), never raw.
+    /// as a clean human row (verb + humanized detail), never raw. Also the
+    /// events added since an older Shelbi could be reading this one's feed
+    /// ([`is_machine_event`]): a kind it doesn't know would fail its read.
     #[default]
     Other,
 }
@@ -1245,6 +1247,10 @@ pub fn parse_event_line(line: &str) -> Event {
         return Event::System(sys);
     }
 
+    if let Some(sys) = parse_machine(ts, project.clone(), rest, &raw) {
+        return Event::System(sys);
+    }
+
     // CI verdict shape (project- and task-scoped):
     // `task=<id> ci pr=<pr> check=<check> conclusion=<success|failure> head_sha=<sha>`.
     // The bare ` ci ` keyword between the `task=` scope and the CI detail
@@ -1675,6 +1681,50 @@ pub fn parse_event_line(line: &str) -> Event {
     }
 
     Event::Unknown { ts: Some(ts), raw }
+}
+
+/// Parse a machine going offline or coming back (the `project=` scope already
+/// peeled), or another thing that happened to it: `machine=<name>
+/// state=offline|online|needs-approval|cut-off source=tailscale [last_seen=…]
+/// [workspaces=…] [active=…] [link=…] [note=…]`. `active` is how many workers
+/// there have an issue in progress. The name is the event's own: the project
+/// may no longer declare the machine.
+fn parse_machine(ts: DateTime<Utc>, project: Option<String>, rest: &str, raw: &str) -> Option<SystemEvent> {
+    if !rest.starts_with("machine=") {
+        return None;
+    }
+    let mut kv = parse_kv(rest);
+    let machine = kv.remove("machine").filter(|m| !m.is_empty())?;
+    let state = kv.remove("state")?;
+    let with_work = |happened: &str| match kv.get("active").and_then(|n| n.parse::<usize>().ok()) {
+        None | Some(0) => happened.to_string(),
+        Some(1) => format!("{happened} · 1 issue in progress"),
+        Some(n) => format!("{happened} · {n} issues in progress"),
+    };
+    let detail = match state.as_str() {
+        "offline" => with_work("went offline"),
+        "online" => "is back".to_string(),
+        "needs-approval" => with_work("needs you to approve the sign-in on Tailscale"),
+        "cut-off" => with_work("has workers that can't report back"),
+        other => format!("is {}", humanize_token(other)),
+    };
+    Some(SystemEvent {
+        ts,
+        kind: SystemKind::Other,
+        project,
+        target: Some(machine),
+        status: Some(state),
+        detail: Some(detail),
+        raw: raw.to_string(),
+    })
+}
+
+/// Whether [`parse_machine`] read this event, here or on the far side of a
+/// remote window. Told from the line, since the kind is
+/// [`SystemKind::Other`].
+fn is_machine_event(sys: &SystemEvent) -> bool {
+    let body = sys.raw.split_once(' ').map_or("", |(_, body)| body);
+    sys.kind == SystemKind::Other && strip_project_prefix(body).1.starts_with("machine=")
 }
 
 /// Parse a supervision line body (`supervision=<action> [target=orchestrator]
@@ -2539,6 +2589,17 @@ pub fn system_row(
                 title_of(sys.target.as_deref()),
             )
         }
+        // `[machine] devbox went offline · 1 issue in progress`: a plain
+        // sentence, like Zen Mode's.
+        SystemKind::Other if is_machine_event(sys) => {
+            let parts = [sys.target.as_deref(), sys.detail.as_deref()];
+            (
+                system_chip("machine"),
+                "",
+                Tone::Gray,
+                parts.into_iter().flatten().collect::<Vec<_>>().join(" "),
+            )
+        }
         SystemKind::Other => (
             system_chip(sys.target.as_deref().unwrap_or("")),
             "event",
@@ -3066,6 +3127,51 @@ mod tests {
         assert_eq!(refused.verb_tone, Tone::Yellow);
         assert_eq!(row_of("message=m-1 task=t ack=worker").verb, "ack");
         assert_eq!(row_of("message=m-1 task=t push=ok").verb, "delivered");
+    }
+
+    /// A machine going offline and coming back read as sentences. The name is
+    /// the event's own, so a machine the project doesn't declare reads the same.
+    #[test]
+    fn machine_rows_read_as_sentences() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 15, 17, 5, 0).unwrap();
+        let sys_of = |rest: &str| match parse_event_line(&format!("2026-12-15T17:00:00Z {rest}")) {
+            Event::System(sys) => sys,
+            other => panic!("not a system event: {other:?}"),
+        };
+        let row_of = |rest: &str| system_row(&sys_of(rest), &no_cache(), now, 1);
+        let offline = "project=shelbi machine=devbox state=offline source=tailscale last_seen=2026-12-15T16:59:00Z workspaces=3";
+        for (line, title) in [
+            (format!("{offline} active=1"), "devbox went offline · 1 issue in progress"),
+            (format!("{offline} active=2"), "devbox went offline · 2 issues in progress"),
+            (format!("{offline} active=0"), "devbox went offline"),
+            (offline.to_string(), "devbox went offline"),
+            ("project=shelbi machine=devbox state=online source=tailscale".into(), "devbox is back"),
+            ("project=shelbi machine=\"Build server ci x\" state=online source=tailscale".into(), "Build server ci x is back"),
+            ("project=shelbi machine=gone state=online source=tailscale".into(), "gone is back"),
+            (
+                "project=shelbi machine=devbox state=needs-approval source=tailscale workspaces=3 active=1 link=\"https://t.co/a\"".into(),
+                "devbox needs you to approve the sign-in on Tailscale · 1 issue in progress",
+            ),
+            (
+                "project=shelbi machine=devbox state=cut-off source=tailscale workspaces=3 active=2 note=\"Restart them.\"".into(),
+                "devbox has workers that can't report back · 2 issues in progress",
+            ),
+            // A state from a newer hub is still a sentence.
+            ("project=shelbi machine=devbox state=falling_asleep".into(), "devbox is falling asleep"),
+        ] {
+            let row = row_of(&line);
+            assert_eq!(row.title, title, "{line}");
+            assert_eq!(row.chip.as_ref().unwrap().text(), "[machine]");
+            assert_eq!((row.verb.as_str(), &row.secondary, &row.target), ("", &None, &None));
+        }
+        assert_eq!(row_of(&format!("{offline} active=1")).time, "5m");
+
+        // An older Shelbi reading this one's feed knows `other`, and shows the
+        // target and the detail.
+        let sys = sys_of(offline);
+        assert_eq!(serde_json::to_value(sys.kind).unwrap(), "other");
+        assert_eq!((sys.target.as_deref(), sys.detail.as_deref()), (Some("devbox"), Some("went offline")));
+        assert_eq!(sys.project.as_deref(), Some("shelbi"));
     }
 
     /// Awareness notices read as human rows, never raw `key=value` wire syntax.

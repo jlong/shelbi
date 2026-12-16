@@ -1,0 +1,4 @@
+pong from devbox (100.64.0.3) via peer-relay(192.0.2.9:7777:vni:1) in 12ms
+pong from devbox (100.64.0.3) via peer-relay(192.0.2.9:7777:vni:1) in 12ms
+pong from devbox (100.64.0.3) via peer-relay(192.0.2.9:7777:vni:1) in 12ms
+2026/12/15 11:24:48 direct connection not established
