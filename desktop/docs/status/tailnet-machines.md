@@ -1556,7 +1556,9 @@ Each needs something nobody has agreed to yet. `sandbox` is a home of its own
   dispatched one, so it reports through the daemon's forward.
 - **Workers on a machine are started with the hub's `$SHELL`** (`workspace_session.rs`,
   `remote_session.rs`), so a shell that only the hub has should keep them from starting.
-  Also the same on `main`.
+  Also the same on `main`. Reproduced and fixed since (`remote-worker-shell`): they run
+  under the remote user's own login shell. It was `remote_session.rs` and `workspace.rs`;
+  `workspace_session.rs` already did that.
 - **`auto` right after `off` can be refused** with "Shelbi is already changing how it
   connects to devbox", for the few seconds the daemon takes.
 - **When the far terminal drops, the reconnect notice is written over its last screen.**

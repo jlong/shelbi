@@ -2182,15 +2182,10 @@ pub fn open_user_shell(project: &Project, workspace: &WorkspaceSpec) -> Result<(
         return Ok(());
     }
     let worktree = workspace_worktree(machine, workspace);
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
     if host.is_ssh() {
         // Remote: the shell *is* the workspace session; land it in the worktree,
         // falling back to the machine work_dir (evaluated on the remote host).
-        let launch = format!(
-            "cd {wt} 2>/dev/null || cd {wd}; exec {shell} -l",
-            wt = shelbi_agent::shell_escape(&worktree.to_string_lossy()),
-            wd = shelbi_agent::shell_escape(&machine.work_dir.to_string_lossy()),
-        );
+        let launch = crate::workspace_session::remote_user_shell_script(&worktree, &machine.work_dir);
         backend().spawn(&host, &target, Some(&launch))?;
     } else {
         let cwd = if worktree.is_dir() {
@@ -2198,6 +2193,7 @@ pub fn open_user_shell(project: &Project, workspace: &WorkspaceSpec) -> Result<(
         } else {
             machine.work_dir.clone()
         };
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
         let (cols, rows) = crate::session_process_backend::SessionProcessBackend::default_size();
         let spec = shelbi_session::SpawnSpec {
             env: Vec::new(),
@@ -6242,6 +6238,9 @@ impl LaunchIdentity<'_> {
     }
 }
 
+/// Runs under any POSIX shell, and `exec`s the remote user's own login shell for
+/// the agent.
+///
 /// We park the assignment immediately before `exec` so it scopes to the
 /// agent process (the surrounding `$SHELL -lc` strips its own
 /// environment otherwise — env-prefix-before-exec is the POSIX idiom
@@ -6279,7 +6278,7 @@ fn remote_cd_launch(
     // `SHELBI_MANAGED_CONTEXT=1` marks this as a Shelbi-managed pane so the
     // commit guard governs the agent (a no-op in a plain shell). See `githook`.
     format!(
-        "cd {wd} && LANG=C.UTF-8 SHELBI_MANAGED_CONTEXT=1 {identity_env}{port_env}{hub_env}exec \"${{SHELL:-/bin/bash}}\" -lc {launch}",
+        "cd {wd} && LANG=C.UTF-8 SHELBI_MANAGED_CONTEXT=1 {identity_env}{port_env}{hub_env}exec \"${{SHELL:-/bin/sh}}\" -lc {launch}",
         wd = shelbi_agent::shell_escape(&worktree.to_string_lossy()),
         launch = shelbi_agent::shell_escape(launch),
     )
@@ -12110,6 +12109,130 @@ statuses:
             assert_eq!(env_var(&got, "TASK_ID"), Some("t-7"), "{got}");
             assert_eq!(env_var(&got, "SHELBI_AGENT"), Some("developer"), "{got}");
         }
+    }
+
+    /// `$SHELL` set to `shell` until dropped. The caller holds the test lock.
+    struct HubShell(Option<std::ffi::OsString>);
+
+    impl HubShell {
+        fn set(shell: &str) -> Self {
+            let previous = std::env::var_os("SHELL");
+            std::env::set_var("SHELL", shell);
+            Self(previous)
+        }
+    }
+
+    impl Drop for HubShell {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("SHELL", v),
+                None => std::env::remove_var("SHELL"),
+            }
+        }
+    }
+
+    /// A remote session starts under the shell its own machine has, and
+    /// `/bin/sh` when that isn't known, never the hub's
+    /// (`remote-worker-shell`).
+    #[test]
+    fn a_remote_worker_runs_under_the_remote_users_login_shell() {
+        let _g = crate::test_lock::isolated_home();
+        let _hub = HubShell::set("/hub-only/fish");
+        let wt = std::env::temp_dir();
+        let host = Host::Ssh { host: "testhost".into() };
+        let line = remote_cd_launch(&host, None, &TEST_IDENTITY, &wt, "env", None);
+        let spec = crate::remote_session::remote_launch_spec("w-alpha/ws/agent".into(), wt, None, line);
+
+        let far = tempfile::tempdir().unwrap();
+        let far_shell = far.path().join("far shell");
+        shelbi_state::test_support::write_executable(
+            &far_shell,
+            "#!/bin/sh\n[ \"$1\" = -lc ] || exit 9\nRAN_UNDER=far exec /bin/sh \"$@\"\n",
+        );
+        let run = |shell: Option<&str>| {
+            let mut cmd = std::process::Command::new(&spec.child_argv[0]);
+            cmd.args(&spec.child_argv[1..]).env_clear().env("PATH", "/usr/bin:/bin").stdin(std::process::Stdio::null());
+            if let Some(shell) = shell {
+                cmd.env("SHELL", shell);
+            }
+            let out = cmd.output().expect("a shell every machine has");
+            assert!(out.status.success(), "{:?}: {}", spec.child_argv, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let got = run(far_shell.to_str());
+        assert_eq!(env_var(&got, "RAN_UNDER"), Some("far"), "{got}");
+        assert_eq!(env_var(&got, "SHELBI_WORKSPACE"), Some("alpha"), "{got}");
+        for unknown in [None, Some("")] {
+            let got = run(unknown);
+            assert_eq!(env_var(&got, "SHELBI_WORKSPACE"), Some("alpha"), "{got}");
+        }
+    }
+
+    #[test]
+    fn a_local_worker_runs_under_the_hubs_shell() {
+        let _g = crate::test_lock::isolated_home();
+        let _hub = HubShell::set("/opt/homebrew/bin/fish");
+        let wt = std::env::temp_dir();
+        let target = SessionTarget::slot("shelbi-demo", "alpha");
+        let spec = LocalDispatchArgs {
+            target: &target,
+            workspace: "alpha",
+            worktree: &wt,
+            launch: "claude",
+            task_id: "t-7",
+            agent: None,
+            project: "demo",
+            hub_sock: "/tmp/hub.sock",
+            port: None,
+            review_pgid_file: None,
+        }
+        .to_session_spawn_spec();
+        assert_eq!(spec.child_argv[..2], ["/opt/homebrew/bin/fish", "-lc"]);
+        assert!(spec.child_argv[2].ends_with(" exec /opt/homebrew/bin/fish -lc claude"), "{:?}", spec.child_argv);
+    }
+
+    /// A machine nobody can look at, which takes every launch.
+    #[derive(Default)]
+    struct LaunchSeam(std::sync::Mutex<Vec<Vec<String>>>);
+
+    impl crate::remote_session::RemoteSsh for LaunchSeam {
+        fn launch(&self, _: &Host, _: &str, spec: &shelbi_session::SpawnSpec) -> Result<()> {
+            self.0.lock().unwrap().push(spec.child_argv.clone());
+            Ok(())
+        }
+        fn open_relay(
+            &self,
+            _: &Host,
+            _: &str,
+        ) -> std::result::Result<crate::remote_session::RelayHandle, shelbi_ssh::failure::ConnectionFailure> {
+            Err(Error::Other("no relay (test)".into()).into())
+        }
+    }
+
+    /// The shell `shelbi open` starts in an idle remote workspace is that
+    /// machine's too.
+    #[test]
+    fn a_shell_in_an_idle_remote_workspace_is_the_remote_users() {
+        let _g = crate::test_lock::isolated_home();
+        let _hub = HubShell::set("/hub-only/fish");
+        let yaml = "name: demo\nrepo: /w\ndefault_branch: main\norchestrator:\n  runner: claude\n\
+                    agent_runners:\n  claude:\n    command: claude\n    flags: []\n\
+                    machines:\n  - { name: box, kind: ssh, host: shellbox, work_dir: /w }\n\
+                    workspaces:\n  - { name: alpha, machine: box, runner: claude }\n";
+        let home = shelbi_state::shelbi_home().unwrap();
+        std::fs::create_dir_all(home.join("projects/demo")).unwrap();
+        std::fs::write(home.join("projects/demo.yaml"), yaml).unwrap();
+        let project = shelbi_state::load_project("demo").unwrap();
+
+        let seam = std::sync::Arc::new(LaunchSeam::default());
+        crate::remote_session::set_test_seam(Some(seam.clone()));
+        let opened = open_user_shell(&project, &project.workspaces[0]);
+        crate::remote_session::set_test_seam(None);
+        opened.unwrap();
+        let launched = seam.0.lock().unwrap();
+        let [argv] = &launched[..] else { panic!("one launch: {launched:?}") };
+        assert_eq!(argv[..2], ["/bin/sh", "-c"]);
+        assert!(argv[2].ends_with("; exec \"${SHELL:-/bin/sh}\" -l"), "{argv:?}");
     }
 
     /// A remote (devbox) worker gets the same explicit identity as a local one.
