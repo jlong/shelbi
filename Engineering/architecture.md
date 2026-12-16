@@ -65,8 +65,10 @@ The root is `~/.shelbi/` (overridable via `$SHELBI_HOME`, resolved in `shelbi-st
 - `state.json`: global UI state (palette key binding, zen intro seen, sidebar collapse).
 - `projects/<name>/`: per-project state (below).
 - `workspaces/<ws>/status.yaml`: the poller's view of each workspace's state.
-- `ssh/`: ControlMaster sockets, mode 0700 (section 4), plus `forward-modes.json` recording per-host forward decisions.
+- `ssh/`: ControlMaster sockets, mode 0700 (section 4).
+- `forward-modes.json`: the forward decision for each host (section 4).
 - `tailnet.json`: what Tailscale last said about the machines in use, and what Shelbi learned itself (section 4). It exists only while Tailscale is found and its setting is on.
+- `tailscale-ssh.json`: for each machine, the user's choice about Tailscale SSH and how Shelbi signs in to it now (section 4). `ssh/tailnet_known_hosts` has the host keys that Tailscale gives for its machines.
 - `machines.json`: the `shelbi` each remote machine has, with its full path. Connections run that path.
 - `agents/`, `sessions/`, `logs/`: hub-shared agent definitions, session records, TUI and orchestrator logs.
 
@@ -121,7 +123,7 @@ Who reads: the orchestrator, two ways. Runners that support background monitorin
 
 `shelbi-ssh` multiplexes everything through OpenSSH ControlMaster. Every SSH invocation carries `ControlMaster=auto`, `ControlPersist=600`, `ConnectTimeout=5`, `BatchMode=yes`, `ExitOnForwardFailure=no`, `LogLevel=ERROR` (`INFO` on the relay and a sign-in to a machine that offers Tailscale SSH, so a refusal's reason is heard), with the control path templated as `~/.shelbi/ssh/%C` (`%C` is OpenSSH's connection hash, keeping the path under the 104-byte macOS `sun_path` cap). First contact pays roughly a second to open the master; every subsequent command rides the multiplexed connection in about 10ms.
 
-Workers on remote machines reach the hub daemon through a reverse forward. The default is a Unix forward: the local `hub.sock` is forwarded to a remote landing socket `/tmp/shelbi-hub-<uid>-<pid>-<start>.sock`, opened with `StreamLocalBindUnlink=yes`. Tailscale SSH breaks this: it binds the remote landing socket root-owned, so `shelbi-ssh` probes writability (`test -w`) and watches cleanup stderr for `Operation not permitted`; on either signal it falls back to a TCP loopback forward, sweeping ports 47100-47115 with `ExitOnForwardFailure=yes` to detect bind collisions. The decision is persisted per host in `~/.shelbi/forward-modes.json`. The worker environment encodes the outcome with a scheme tag: `SHELBI_HUB_ADDR=unix:<path>` (plus legacy `SHELBI_HUB_SOCK`) or `SHELBI_HUB_ADDR=tcp:127.0.0.1:<port>`, and worker-side shell dispatches on the prefix.
+Workers on remote machines reach the hub daemon through a reverse forward. The default is a Unix forward: the local `hub.sock` is forwarded to a remote landing socket `/tmp/shelbi-hub-<uid>-<pid>-<start>.sock`, opened with `StreamLocalBindUnlink=yes`. Tailscale's SSH server up to version 1.104 breaks this: it creates the remote landing socket as root. From 1.106 it creates it as the signed-in user, and the Unix forward works there too. So `shelbi-ssh` probes writability (`test -w`) and watches cleanup stderr for `Operation not permitted`; on either signal it falls back to a TCP loopback forward, sweeping ports 47100-47115 with `ExitOnForwardFailure=yes` to detect bind collisions. The decision is persisted per host in `~/.shelbi/forward-modes.json`. The worker environment encodes the outcome with a scheme tag: `SHELBI_HUB_ADDR=unix:<path>` (plus legacy `SHELBI_HUB_SOCK`) or `SHELBI_HUB_ADDR=tcp:127.0.0.1:<port>`, and worker-side shell dispatches on the prefix.
 
 The wire contract for remote execution is `shell_escape()` in `shelbi-core/src/shell.rs`: each argv element is escaped independently, then space-joined, because the remote shell re-tokenizes the string. Characters in `[A-Za-z0-9._/:=-]` pass through bare, everything else gets single-quoted with internal quotes escaped as `'\''`, empty strings become `''`, and a leading `=` always forces quoting because zsh (the macOS default remote shell) expands unquoted leading-`=` words as `=command` filename expansion. Session names like `shelbi-w-bob:agent` survive because of that last rule.
 
@@ -138,6 +140,17 @@ Added December 2026 (`Plans/tailnet-machines.md`; what landed and why is in `des
 - **Setup.** `shelbi machine setup` and the clients' Set Up, Install Shelbi and Update share one installer. It stages the release in `~/.shelbi/bin`, runs it, then renames it into place, so a build that won't run never replaces one that does. If the machine can't download, the hub does it and copies it over. A hub with an unreleased version copies its own binary to a machine with the same OS and CPU.
 
 Measured with a simulated outage of a real Linux machine: offline shows about 20 seconds after Tailscale would say so, the event after about 40, and the machine is in use again about 25 seconds after it returns. How long Tailscale itself takes to notice was not measured.
+
+### Signing in with Tailscale SSH
+
+Off by default (`tailscale.ssh`, with a choice for each machine). It decides how Shelbi signs in, and nothing else: the same `ssh`, shared connection, relay and reverse forward carry everything. `shelbi_state::tailnet::ssh` holds what is chosen and what is in force, `shelbi_ssh::connection_opts` turns that into arguments, and `shelbi_orchestrator::tailscale_ssh` changes it.
+
+- **The arguments.** A machine on Tailscale SSH gets its full tailnet name as `HostName`, no public key, and strict checking against `ssh/tailnet_known_hosts`, which every status reading writes again. The options are part of what `%C` hashes, so the two ways of signing in never share a connection. Everyone else's arguments are unchanged.
+- **It changes only while the machine is idle.** A change holds the dispatch lock of every workspace there, in every project. A choice for one machine is refused while a worker runs. The global switch is saved at once, and the daemon brings each machine in line when its last worker finishes. If Tailscale stops, or the machine stops offering it, a connection that works is kept. If that one drops and can't be opened again, Shelbi goes back to the user's keys. It then checks the reverse forward, and only if that doesn't answer where it was does it say that workers there can't report back (`state=cut-off`).
+- **Hearing Tailscale.** Its server explains a refusal, and gives the link for an approval, in lines that `ssh` prints only at `LogLevel=INFO`. For a machine that has that server, Shelbi opens the shared connection at `INFO` before it runs a command, and so does the plain `ssh` that `shelbi doctor` uses. `shelbi_ssh::failure` picks the line that says why. Only one `ssh` waits for an approval, for up to 10 minutes, and everything else fails at once with the link.
+- **Turning it on at a machine** runs `tailscale set --ssh` there, after the user agrees, and only where the machine can undo it alone. `shelbi __tailnet-lease` on the machine makes the change and listens on its tailnet address, away from port 22. It changes it back after 60 seconds without a word from the hub (`shelbi_state::tailnet::lease`). The hub sends the last word over a new Tailscale SSH connection, which proves that one works. Where that isn't possible (`sudo` needed, the macOS app, no other SSH server to fall back on), nothing is run and the user gets the steps.
+
+Checked against a real Linux machine with Tailscale 1.106.4: dispatch, reports, a dropped connection, and the switch both ways. Turning it on, and its undo, have so far run only against fakes.
 
 ## 5. Workflows engine
 
