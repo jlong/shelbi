@@ -482,9 +482,9 @@ impl JobsView {
             (None, None) => return None,
         };
         let row = self.row_of(sheet)?.clone();
-        // The pane floats over the table, so it paints from the opaque
-        // theme, as the issue pane does.
-        let theme = &theme.opaque();
+        // The pane floats over the table, so it is solid, on the main
+        // area's surface, as the issue pane is.
+        let theme = &theme.solid();
         let now = super::activity::now();
         let close = header_button("job-sheet-close", icons::X_MARK, false, theme)
             .tooltip(style::tooltip("Close (Esc)"))
@@ -935,7 +935,7 @@ impl Render for JobsView {
             self.needs_focus = false;
             window.focus(&self.focus, cx);
         }
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let table = self.render_body(&theme, cx);
         let sheet = self.render_sheet(&theme, cx);
         div()

@@ -27,7 +27,7 @@ use super::*;
 use shelbi_app::panes::PaneCommand;
 use crate::panes::set::{DividerDrag, Ended, PaneMachine, PaneSession};
 use crate::panes::{self, PaneSet, BELL_FLASH, CLOSE_CONFIRM, RESIZE_SHARE, SPLIT_INSET_X, SPLIT_INSET_Y};
-use crate::views::session_view::{OnDeath, PaneExit, SessionDeps};
+use crate::views::session_view::{OnDeath, PaneExit, SessionDeps, MAIN_AREA_SURFACE};
 
 /// Two presses on a divider this close together are a double-click
 /// (equalize), for a host whose clicks don't count themselves.
@@ -435,6 +435,7 @@ impl ShelbiWindow {
         let view = cx.new(|cx| {
             let mut view = SessionView::new(&project, SessionRef::Pane(id.clone()), &view_name, handle, deps, None, cx);
             view.set_on_death(OnDeath::Pane);
+            view.set_surface(MAIN_AREA_SURFACE);
             view.set_inset_x(inset_x);
             view.set_inset_y(inset_y, inset_y);
             if attach {
@@ -805,9 +806,12 @@ impl ShelbiWindow {
         let Some(set) = self.panes_of(tab) else {
             return;
         };
-        if set.main_focused() {
+        if set.main_focused() && self.client.focus() == Focus::Main {
             return;
         }
+        let Some(set) = self.panes_of(tab) else {
+            return;
+        };
         if let Some(main) = set.layout.main_pane().cloned() {
             set.layout.focus_pane(&main);
         }

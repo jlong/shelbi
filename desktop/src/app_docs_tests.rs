@@ -305,3 +305,29 @@ fn the_palette_finds_docs_documents_by_title_and_text(cx: &mut TestAppContext) {
     });
     assert_eq!(detail, Some(("README.md".to_string(), "Documentation · The merge flow, step by step.".to_string())));
 }
+
+/// The docs' tree is the nav: dark while it has the keys, its search field
+/// included; the document beside it dark otherwise (`focus-background`).
+#[gpui::test]
+fn the_tree_is_dark_while_it_has_the_keys(cx: &mut TestAppContext) {
+    let mut w = W::open(cx);
+    w.update(|w, window, cx| w.perform(HostCall::ShowView(View::Docs), window, cx));
+    w.settle();
+    w.update(|w, window, cx| w.focus_sidebar(window, cx));
+    w.settle();
+    assert!(w.read(|w, _| w.nav_is_dark()), "the tree");
+    // The docs' own find key, not an app chord (those are Ctrl+Shift on Linux).
+    w.h.key(if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" });
+    w.settle();
+    w.settle();
+    let in_filter = w.update(|w, window, cx| {
+        let docs = w.docs.clone().expect("the docs");
+        let tree = docs.read(cx).focus_handle().clone();
+        !tree.is_focused(window) && tree.contains_focused(window, cx)
+    });
+    assert!(in_filter, "⌘F types in the tree's search");
+    assert!(w.read(|w, _| w.nav_is_dark()), "its search field");
+    w.h.focus_window();
+    w.settle();
+    assert!(!w.read(|w, _| w.nav_is_dark()), "the keys left the tree");
+}

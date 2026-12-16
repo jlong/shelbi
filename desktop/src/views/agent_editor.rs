@@ -1157,7 +1157,7 @@ pub(super) fn markdown_area(
     window: &Window,
     cx: &App,
 ) -> Div {
-    let theme = cx.global::<Theme>();
+    let theme = Theme::of(cx);
     let focused = input.read(cx).focus_handle(cx).is_focused(window);
     // The controls' frame, not a hand-made one: in a translucent window the
     // `textbox` well is a tint, and an edge drawn as a fill under it shows
@@ -1183,7 +1183,7 @@ pub(super) fn markdown_area(
                     .line_height(px(18.0)),
             ),
         focused,
-        theme,
+        &theme,
     )
     .debug_selector(move || selector.into())
     .flex_none()
@@ -1193,7 +1193,7 @@ pub(super) fn markdown_area(
 
 impl Render for AgentEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let runner = self.state.as_ref().map(|s| s.runner());
         watch_runner_models(runner, |this: &mut Self| &mut this.watching_models, self, cx);
         self.sync_pickers(cx);
@@ -1376,7 +1376,7 @@ impl AgentEditor {
     /// default, then Delete agent after a rule (the last two at 40%, with
     /// the reason, where the model refuses them).
     fn more_items(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let Some(state) = self.state.as_ref() else {
             return Vec::new();
         };

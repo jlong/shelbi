@@ -253,7 +253,7 @@ pub struct TabGhost {
 
 impl Render for TabGhost {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         let now = Instant::now();
         let Some(drag) = tab_tearoff::session(cx) else {
             return tab_tearoff::ghost(self.label.clone(), self.indicator, 0.0, self.tab_w, &theme).into_any_element();

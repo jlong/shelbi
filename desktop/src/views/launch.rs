@@ -1245,7 +1245,7 @@ impl Focusable for LaunchView {
 
 impl Render for LaunchView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let right = match self.state(cx) {
             // Each column paints its own surface: one coat of the glass each
             // while the window is translucent.

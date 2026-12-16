@@ -18,7 +18,8 @@
 //! its full width under it. Its width is the user's ([`PaneFrame`]: 640pt
 //! until they drag its left edge, narrower in a window that can't fit it;
 //! see [`super::pane_width`]). It is a 12pt-cornered canvas, opaque in every
-//! window (the host builds its header and body from `theme.opaque()`), with
+//! window (the host builds its header and body from `theme.solid()`: the pane is
+//! part of the main area, so it is on that region's surface), with
 //! a divider edge and Figma's `shadow/hard` drop over what it covers.
 //!
 //! It slides in from the right as it opens ([`PaneMotion::In`], [`SLIDE`] on

@@ -144,7 +144,7 @@ pub struct CardGhost {
 impl Render for CardGhost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Opaque: it floats over the board with a drop shadow.
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         div()
             .w(px(COLUMN_WIDTH))
             .flex()
@@ -1671,7 +1671,7 @@ impl IssuesView {
     /// 2753:12123).
     fn render_header_menu(&self, cx: &mut Context<Self>) -> gpui::Div {
         use super::board_state::HeaderItem;
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let (open, cursor) = match self.state.mode {
             Mode::HeaderMenu { cursor } => (true, cursor),
             _ => (false, None),
@@ -1689,7 +1689,7 @@ impl IssuesView {
             "board-menu",
             button,
             move |cx| {
-                let theme = *cx.global::<Theme>();
+                let theme = Theme::of(cx);
                 let mut rows: Vec<AnyElement> = Vec::new();
                 for (ix, item) in items.iter().copied().enumerate() {
                     if ix > 0 {
@@ -2016,7 +2016,7 @@ impl IssuesView {
     /// as the column's flex gap and glow room placed it: the glow's room
     /// above the first, the 8px gap above the rest, the glow's room beside.
     fn render_column_item(&self, ci: usize, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let model = self.state.model();
         let Some(col) = model.columns.get(ci) else {
             return div().into_any_element();
@@ -2515,7 +2515,7 @@ impl Render for IssuesView {
         // The pane's session follows its task (opened, switched, closed, or
         // gone from the board) as the pane draws it.
         self.sync_session(false, cx);
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let detail = self.render_detail(&theme, cx);
         if self.floating || self.closing_over() {
             // Over another screen: the pane and its assign picker, on a layer

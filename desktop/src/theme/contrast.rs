@@ -51,6 +51,7 @@ use shelbi_app::theme::{Appearance, Rgb};
 use shelbi_state::DesktopConfig;
 
 use super::palette::{Palette, Rgba};
+use super::surface::{lightness, MIN_STEP};
 
 /// The setting's range, in percent: 0 is the palette as designed.
 pub const CONTRAST_RANGE: RangeInclusive<u8> = 0..=100;
@@ -115,15 +116,27 @@ pub fn class(role: &str) -> Option<Class> {
         | "red_tint" | "primary_fill" | "primary_fill_hover" | "primary_fill_active" | "success_fill"
         | "success_fill_hover" | "success_fill_active" | "danger_fill" | "danger_fill_hover"
         | "danger_fill_active" | "zen" | "notice" | "row_selected" | "text_selection" | "search_match"
-        | "search_current" | "shadow" | "shadow_ring" | "palette_shadow" | "pane_shadow" | "scrim"
-        | "pane_inactive_scrim" => Kept,
+        | "search_current" | "shadow" | "shadow_ring" | "palette_shadow" | "pane_shadow" | "scrim" => Kept,
         _ => return None,
     })
 }
 
 impl Palette {
+    /// How far toward white (0 to 1) a light palette's surfaces go together
+    /// with its sidebar still a visible step from its canvas.
+    fn lightest_sidebar(&self) -> f32 {
+        let white = Rgb::new(255, 255, 255);
+        let apart = |t: f32| {
+            let at = |c: Rgba| lightness(c.rgb.lerp(white, t));
+            (at(self.canvas) - at(self.sidebar)).abs() >= MIN_STEP
+        };
+        (0..=100u8).map(|t| f32::from(t) / 100.0).take_while(|t| apart(*t)).last().unwrap_or(0.0)
+    }
+
     /// This palette at `contrast` percent (clamped to 100): each role moved
-    /// by its [`Class`], in proportion. 0 returns the palette unchanged.
+    /// by its [`Class`], in proportion, its two surfaces kept apart
+    /// ([`Palette::told_apart`]: both near black, or both near white, they
+    /// would meet). 0 returns the palette unchanged.
     pub fn with_contrast(&self, contrast: u8) -> Palette {
         let k = f32::from(contrast.min(*CONTRAST_RANGE.end())) / 100.0;
         if k == 0.0 {
@@ -137,6 +150,7 @@ impl Palette {
             (Rgb::new(0, 0, 0), Rgb::new(255, 255, 255))
         };
         let ladder = Ladder::new(self.canvas.rgb, k);
+        let sidebar = (SURFACE_LIGHT * k).min(self.lightest_sidebar());
         let alpha_toward_opaque = |a: u8, t: f32| {
             let a = f32::from(a);
             (a + (255.0 - a) * t).round().min(255.0) as u8
@@ -146,8 +160,9 @@ impl Palette {
                 rgb: darkened(c.rgb, ladder),
                 a: c.a,
             },
+            // The sidebar stops short of meeting the canvas.
             Some(Class::Surface) => Rgba {
-                rgb: c.rgb.lerp(ground, SURFACE_LIGHT * k),
+                rgb: c.rgb.lerp(ground, if role == "sidebar" { sidebar } else { SURFACE_LIGHT * k }),
                 a: c.a,
             },
             Some(Class::Text) => Rgba {
@@ -164,6 +179,7 @@ impl Palette {
             },
             Some(Class::Kept) | None => c,
         })
+        .told_apart()
     }
 }
 
@@ -334,7 +350,9 @@ mod tests {
         assert!(lum(d.text_loud) > lum(dark.text_loud) && d.foreground.a > dark.foreground.a);
         assert!(lum(d.icon) > lum(dark.icon), "dark icons brighter");
         assert!(d.divider.a > dark.divider.a && lum(d.divider) >= lum(dark.divider), "dark rules brighter");
-        assert!(lum(l.sidebar) > lum(light.sidebar), "light sidebar lighter");
+        // Light's sidebar is already as near its white canvas as the two
+        // can be told apart.
+        assert_eq!((l.canvas, l.sidebar), (light.canvas, light.sidebar));
         assert!(lum(l.foreground) <= lum(light.foreground) && l.foreground.a > light.foreground.a);
         assert!(lum(l.muted) < lum(light.muted), "light text darker");
         // The fills laid over a surface keep their value.

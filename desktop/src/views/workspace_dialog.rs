@@ -472,7 +472,7 @@ pub(super) fn text_field(
     window: &Window,
     cx: &App,
 ) -> Div {
-    let theme = cx.global::<Theme>().opaque();
+    let theme = Theme::of(cx).opaque();
     let focused = input.read(cx).focus_handle(cx).is_focused(window);
     let empty = input.read(cx).value().is_empty();
     let field = Input::new(input)
@@ -797,7 +797,7 @@ impl WorkspaceDialog {
 impl Render for WorkspaceDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A dialog: opaque over a translucent window, its fields too.
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         let root = div()
             .id("workspace-dialog-layer")
             .track_focus(&self.focus)

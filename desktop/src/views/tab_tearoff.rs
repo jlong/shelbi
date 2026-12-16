@@ -507,7 +507,7 @@ pub struct FloatingGhost;
 
 impl Render for FloatingGhost {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         let now = Instant::now();
         let ghost = session(cx).filter(|s| s.floats()).map(|s| {
             if s.morph.animating(now) {

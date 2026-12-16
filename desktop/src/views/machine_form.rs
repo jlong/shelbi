@@ -485,7 +485,7 @@ impl MachineFormView {
     }
 
     fn button(&self, id: &'static str, label: &'static str, focus: Focus, kind: ButtonKind, cx: &mut Context<Self>) -> Stateful<Div> {
-        let theme = &cx.global::<Theme>().opaque();
+        let theme = &Theme::of(cx).opaque();
         let focused = self.keyboard && self.state.focus() == focus;
         style::button(id, label, kind, ButtonSize::Small, focused, theme)
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.click(focus, window, cx)))
@@ -503,7 +503,7 @@ impl MachineFormView {
     /// The connection check panel: what's known for the draft's host and
     /// directory, and its buttons, in a card's frame.
     fn render_check(&self, cx: &mut Context<Self>) -> Div {
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         let panel = self.state.panel();
         let warning = |color| {
             heroicon(icons::EXCLAMATION_TRIANGLE)
@@ -589,7 +589,7 @@ impl MachineFormView {
 impl Render for MachineFormView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A dialog: opaque over a translucent window, its fields too.
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         let remote = self.state.remote();
         let name = ui::form_field("machine-name", "Name", &theme)
             .control(self.field(Field::Name, "machine-name-input", window, cx))

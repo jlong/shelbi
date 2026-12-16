@@ -6558,3 +6558,22 @@ fn the_navigation_page_reorders_by_drag_and_by_keys(cx: &mut TestAppContext) {
     s.saved();
     assert_eq!(rows(&s), [Orchestrator, JobsReminders, Issues, Changelog, Docs]);
 }
+
+/// The settings sidebar takes the keys the page leaves it, so it has the
+/// dark background until a field on the page is typed in; a dialog over the
+/// page moves nothing (`focus-background`).
+#[gpui::test]
+fn the_settings_sidebar_is_dark_until_a_field_has_the_keys(cx: &mut TestAppContext) {
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    terminal_page(&mut s, shelbi_state::UserConfig::default());
+    s.h.focus_window();
+    s.settle();
+    assert!(s.read(|w, _| w.nav_is_dark()));
+    s.click("settings-ansi-black-regular");
+    assert!(!s.read(|w, _| w.nav_is_dark()), "a field on the page has the keys");
+    // Back on the sidebar.
+    s.h.focus_window();
+    s.settle();
+    assert!(s.read(|w, _| w.nav_is_dark()));
+}
