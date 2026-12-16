@@ -76,7 +76,13 @@ pub enum Query {
     /// The open board ([`crate::board::read_open_board`]).
     OpenBoard { project: String },
     /// The first page of closed issues ([`crate::board::read_closed_page`]).
-    ClosedPage { project: String },
+    ClosedPage {
+        project: String,
+        /// The user's Retry ([`crate::board::retry_closed_page`]). Additive: an
+        /// older far side doesn't see it, and reads the page as always.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        retry: bool,
+    },
     /// The page of closed issues after `cursor`.
     MoreClosed { project: String, cursor: String },
     /// Page `page` of the tracker's search for `text`.
@@ -163,7 +169,7 @@ impl Query {
             | Query::ProjectSummary { project }
             | Query::EditTargets { project }
             | Query::OpenBoard { project }
-            | Query::ClosedPage { project }
+            | Query::ClosedPage { project, .. }
             | Query::MoreClosed { project, .. }
             | Query::Search { project, .. }
             | Query::IssueState { project, .. }
@@ -479,6 +485,11 @@ mod tests {
             page: 2,
         };
         assert_eq!(json(&search), r#"{"query":"search","project":"demo","text":"crash","page":2}"#);
+        // A history read is the shape it was before Retry, until it's one.
+        let closed = |retry| Query::ClosedPage { project: "p".into(), retry };
+        assert_eq!(json(&closed(false)), r#"{"query":"closed_page","project":"p"}"#);
+        assert_eq!(json(&closed(true)), r#"{"query":"closed_page","project":"p","retry":true}"#);
+        assert_eq!(serde_json::from_str::<Query>(&json(&closed(false))).unwrap(), closed(false));
         // A changelog query from before `unless` still reads.
         assert_eq!(
             serde_json::from_str::<Query>(r#"{"query":"changelog","project":"p"}"#).unwrap(),
@@ -495,7 +506,8 @@ mod tests {
             (Query::ConfigSkeleton { project: p() }, Answer::ConfigSkeleton(None)),
             (Query::ProjectExists { project: p() }, Answer::ProjectExists(false)),
             (Query::EditTargets { project: p() }, Answer::EditTargets(Vec::new())),
-            (Query::ClosedPage { project: p() }, Answer::ClosedPage(None)),
+            (Query::ClosedPage { project: p(), retry: false }, Answer::ClosedPage(None)),
+            (Query::ClosedPage { project: p(), retry: true }, Answer::ClosedPage(None)),
             (
                 Query::Search { project: p(), text: s(), page: 1 },
                 Answer::Search(Err(SearchFailure::RateLimited)),

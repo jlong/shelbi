@@ -110,6 +110,19 @@ impl SplitStore {
         Ok(cards)
     }
 
+    /// The tracker's first page of history with every local terminal issue on
+    /// it: those are a local read, so they need no paging.
+    fn with_local_history(&self, mut page: ClosedPage) -> Result<ClosedPage> {
+        let local = self
+            .local
+            .list()?
+            .into_iter()
+            .filter(|tf| is_terminal_column(&tf.task.column))
+            .collect();
+        page.issues = merge_history(local, std::mem::take(&mut page.issues));
+        Ok(page)
+    }
+
     /// Re-read the tracker cards' order values after a tracker reorder. A
     /// tracker whose issues carry their own order value (Linear's `sortOrder`)
     /// is read again, since a reorder may have respaced several cards. One
@@ -544,19 +557,16 @@ impl IssueStore for SplitStore {
     }
 
     fn closed_page(&self, after: Option<&str>) -> Result<ClosedPage> {
-        let mut page = self.tracker.closed_page(after)?;
-        // Every local terminal issue rides the first page: it is a local read,
-        // and a later page is the tracker's history alone.
-        if after.is_none() {
-            let local = self
-                .local
-                .list()?
-                .into_iter()
-                .filter(|tf| is_terminal_column(&tf.task.column))
-                .collect();
-            page.issues = merge_history(local, std::mem::take(&mut page.issues));
+        let page = self.tracker.closed_page(after)?;
+        // A later page is the tracker's history alone.
+        if after.is_some() {
+            return Ok(page);
         }
-        Ok(page)
+        self.with_local_history(page)
+    }
+
+    fn board_history(&self, retry: bool) -> Result<ClosedPage> {
+        self.with_local_history(self.tracker.board_history(retry)?)
     }
 
     fn list_state(&self) -> Result<BoardState> {

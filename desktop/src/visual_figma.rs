@@ -172,7 +172,8 @@ use crate::visual_fixtures::*;
 
 /// `SHELBI_VISUAL_ONLY=panels` renders only the Review and Workspace
 /// screens and their panels' states; `=settings` only Settings; `=issues`
-/// only the board and the task pane.
+/// only the board and the task pane; `=done-history` only the Done column when
+/// its history can't be refreshed.
 const ONLY_VAR: &str = "SHELBI_VISUAL_ONLY";
 
 /// The narrow Settings frames' window (`state-settings-narrow-*`): a
@@ -6131,6 +6132,11 @@ impl Run {
             return;
         }
 
+        if std::env::var(ONLY_VAR).is_ok_and(|v| v == "done-history") {
+            self.done_history();
+            return;
+        }
+
         if std::env::var(ONLY_VAR).is_ok_and(|v| v == "issues") {
             self.issues();
             return;
@@ -7195,6 +7201,100 @@ impl Run {
         // A card's task pane over the board, in progress and ready to start.
         self.task_panes();
 
+    }
+
+    /// The Done column on a GitHub project whose history is 27 minutes old and
+    /// whose `gh` fails every call (`state-issues-done-old`), then with nothing
+    /// saved (`state-issues-done-failed`). The history is read through the real
+    /// store; the open columns keep the fixture's cards.
+    fn done_history(&mut self) {
+        let home = shelbi_state::root().expect("the sandbox's root");
+        let bin = home.join("no-gh");
+        std::fs::create_dir_all(&bin).expect("the stub's directory");
+        std::fs::write(bin.join("gh"), "#!/bin/sh\necho \"couldn't connect\" >&2\nexit 1\n").expect("write the stub");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(bin.join("gh"), std::fs::Permissions::from_mode(0o755)).expect("chmod the stub");
+        }
+        let path = std::env::var("PATH").unwrap_or_default();
+        // SAFETY: an offscreen tool; nothing else here reads `PATH` meanwhile.
+        unsafe { std::env::set_var("PATH", format!("{}:{path}", bin.display())) };
+
+        // The open columns' cards, read while the project is still local.
+        let open = || shelbi_app::board::read_open_board(PROJECT);
+        let mut cards = vec![open(), open()];
+
+        let yaml = home.join(format!("projects/{PROJECT}.yaml"));
+        let local = std::fs::read_to_string(&yaml).expect("the fixture's project");
+        std::fs::write(
+            &yaml,
+            format!("{local}\nissue_tracker:\n  backend: github\n  github:\n    repo: example/none\n"),
+        )
+        .expect("put the project on GitHub");
+        let at = chrono::Utc::now();
+        let issues = [
+            "Remember the last open project",
+            "Copy a block of terminal output",
+            "Show a worker's branch on its card",
+            "Stop the poller when the hub sleeps",
+            "Group the activity feed by day",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(n, title)| shelbi_state::IssueFile {
+            task: serde_json::from_value(serde_json::json!({
+                "id": format!("done-{n}"), "title": title, "column": "done", "priority": 0,
+                "created_at": at, "updated_at": at
+            }))
+            .expect("an issue"),
+            body: String::new(),
+            tracker_assignees: Vec::new(),
+            home: shelbi_state::IssueHome::Tracker {
+                backend: shelbi_core::IssueTrackerBackend::Github,
+                identifier: Some(format!("#{}", 240 - n)),
+                url: None,
+                rank: None,
+            },
+        })
+        .collect::<Vec<_>>();
+        let saved = home.join(format!("projects/{PROJECT}/done-history.json"));
+        let source = shelbi_orchestrator::source::local_handle(PROJECT);
+        for (screen, history) in [("state-issues-done-old", true), ("state-issues-done-failed", false)] {
+            if history {
+                let page = serde_json::json!({
+                    "fetched_at": (at - chrono::Duration::minutes(27)).to_rfc3339(),
+                    "issues": issues,
+                });
+                std::fs::write(&saved, page.to_string()).expect("save the history");
+            } else {
+                let _ = std::fs::remove_file(&saved);
+            }
+            // Staged before the window opens, so it's the first page it reads.
+            let handle = self.open();
+            self.click(handle, View::Issues);
+            let (Some(board), _, _) = self.views(handle) else { return };
+            board.update(&mut self.cx, |v, _| v.stop_workers());
+            // A refresh that failed behind the first read shows on a later one.
+            let mut page = source.source.closed_page();
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(100));
+                page = source.source.closed_page();
+            }
+            // What its workers were still reading lands before the scene's.
+            self.settle(handle);
+            let read = cards.pop().expect("a read per screen");
+            board.update(&mut self.cx, |v, cx| {
+                let state = v.state_mut();
+                state.apply_reads(Some(read), Some(page));
+                // Backlog and To do fold away, so Done fits in the window.
+                state.toggle_column(0);
+                state.toggle_column(1);
+                state.select(2, 0);
+                cx.notify();
+            });
+            self.save(handle, screen);
+        }
+        std::fs::write(&yaml, local).expect("put the project back");
     }
 
     /// Set the board's workflow filter to `task`, as the Issues frames'

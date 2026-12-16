@@ -493,7 +493,7 @@ pub struct BoardRead {
 /// columns, `issue list --status done|canceled`, and the Zen done-history
 /// judgment, cached with a long TTL; a "load more" fetches the next page via
 /// [`next_cursor`](Self::next_cursor).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ClosedPage {
     /// The closed issues in this page, newest-closed (by `updatedAt`) first.
     pub issues: Vec<IssueFile>,
@@ -505,6 +505,9 @@ pub struct ClosedPage {
     pub remaining: Option<u64>,
     /// Unix epoch seconds at which that budget resets, when known.
     pub reset: Option<i64>,
+    /// Set when this is a saved page the tracker couldn't be read to replace:
+    /// how old it is, and why.
+    pub stale: Option<crate::done_history::StaleHistory>,
 }
 
 /// True for the terminal columns a closed issue maps to (`done`/`canceled`) —
@@ -612,10 +615,22 @@ pub trait IssueStore {
             .collect();
         Ok(ClosedPage {
             issues,
-            next_cursor: None,
-            remaining: None,
-            reset: None,
+            ..ClosedPage::default()
         })
+    }
+
+    /// [`closed_page`](Self::closed_page)'s first page for a board: a surface
+    /// that stays up and reads its history over and over. It's the page saved
+    /// on this computer, at once and whatever its age, with an old one
+    /// refreshed in the background for a later read to pick up. The read waits
+    /// for the tracker only when nothing is saved.
+    ///
+    /// `retry` is the user asking for a refresh now, after one failed
+    /// ([`ClosedPage::stale`]); otherwise a failing tracker is left alone for
+    /// the board's refresh cadence. The default is `closed_page`, right for a
+    /// backend whose history is already on this computer.
+    fn board_history(&self, _retry: bool) -> Result<ClosedPage> {
+        self.closed_page(None)
     }
 
     /// The whole board tagged with its freshness ([`BoardState`]) so a render

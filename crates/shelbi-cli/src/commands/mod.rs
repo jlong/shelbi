@@ -326,7 +326,9 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
                 next_cursor: None,
                 remaining: None,
                 reset: None,
-            }),
+                stale: None,
+            })
+            .from_tracker(Some(shelbi_state::github_board_repo("owner/repo"))),
         )
         .unwrap();
 

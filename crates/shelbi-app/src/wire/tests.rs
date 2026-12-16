@@ -288,6 +288,7 @@ fn closed_page_round_trips() {
     let page = ClosedPage {
         issues: vec![issue],
         next_cursor: Some("cursor-2".into()),
+        stale: None,
     };
     assert_round_trip(
         &page,
@@ -295,6 +296,24 @@ fn closed_page_round_trips() {
     );
     let empty: ClosedPage = serde_json::from_str("{}").unwrap();
     assert_eq!(empty, ClosedPage::default());
+    // A page the far machine couldn't refresh says so; an older client skips
+    // the field, and an older hub never sends it.
+    let old = ClosedPage {
+        stale: Some(shelbi_state::StaleHistory {
+            fetched_at: "2026-12-15T10:00:00Z".parse().unwrap(),
+            error: "no `gh`".into(),
+            retrying: false,
+        }),
+        ..ClosedPage::default()
+    };
+    assert_round_trip(
+        &old,
+        json!({
+            "issues": [],
+            "next_cursor": null,
+            "stale": { "fetched_at": "2026-12-15T10:00:00Z", "error": "no `gh`" }
+        }),
+    );
 }
 
 #[test]
