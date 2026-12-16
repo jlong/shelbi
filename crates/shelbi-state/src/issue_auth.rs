@@ -19,7 +19,8 @@
 //!    (`run gh auth login or set GH_TOKEN`) — or, if the `gh` probe *ran and
 //!    kept failing*, [`Error::GhTokenProbeFailed`] naming the real cause (a
 //!    stalled keychain), so the operator isn't sent to `gh auth login` for a
-//!    login that is fine.
+//!    login that is fine. Likewise [`Error::GhNotFound`] when there is no `gh`
+//!    to run.
 //!
 //! **Keychain resilience.** Step 2 is the one slow, flaky step: on macOS a busy
 //! `securityd` can stall a keychain read for several seconds, and `gh` gives up
@@ -45,7 +46,6 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -194,7 +194,7 @@ pub fn token_file_path(project: &Project) -> Result<PathBuf> {
 /// out-of-repo `tokens.yml`. See the [module docs](self) for the order.
 pub fn resolve_github_token(project: &Project) -> Result<SecretToken> {
     let token_file = token_file_path(project)?;
-    resolve_github_token_with(|k| std::env::var(k).ok(), cached_gh_auth_token, &token_file)
+    resolve_github_token_with(shelbi_core::gh_cli::var, cached_gh_auth_token, &token_file)
 }
 
 /// Resolve a GitHub auth token from a project *name* rather than a loaded
@@ -207,7 +207,7 @@ pub fn resolve_github_token(project: &Project) -> Result<SecretToken> {
 /// [`GitHubStore`]: crate::GitHubStore
 pub fn resolve_github_token_by_name(project: &str) -> Result<SecretToken> {
     let token_file = crate::project_dir(project)?.join("tokens.yml");
-    resolve_github_token_with(|k| std::env::var(k).ok(), cached_gh_auth_token, &token_file)
+    resolve_github_token_with(shelbi_core::gh_cli::var, cached_gh_auth_token, &token_file)
 }
 
 // --- in-process keychain-probe cache ---------------------------------------
@@ -320,8 +320,8 @@ fn resolve_github_token_with(
     // 2. `gh` keychain auth — the recommended default; no secret on disk. A
     //    probe that *ran and kept failing* (a keychain stall) is remembered so
     //    it can become the typed error below rather than being flattened into a
-    //    generic "no token found"; a `gh` that is simply absent or unauthed
-    //    falls through silently, as before.
+    //    generic "no token found", and so is a `gh` that isn't there. One that
+    //    has no token to give falls through silently.
     let probe = gh();
     if let GhProbe::Token(tok) = &probe {
         if let Some(tok) = non_empty(tok.clone()) {
@@ -338,6 +338,9 @@ fn resolve_github_token_with(
     //    real cause (exit status, elapsed, stderr tail) — a stalled keychain,
     //    not a missing login. Otherwise the classic actionable missing-auth
     //    error naming every place we looked.
+    if let GhProbe::NotFound = probe {
+        return Err(Error::GhNotFound);
+    }
     if let GhProbe::Failed(failure) = probe {
         return Err(Error::GhTokenProbeFailed(Box::new(GhTokenProbeFailure {
             attempts: failure.attempts,
@@ -360,10 +363,13 @@ enum GhProbe {
     /// A token came back from the keychain (may still be blank — the caller
     /// runs it through [`non_empty`]).
     Token(String),
-    /// `gh` is not usable here — the spawn failed (not installed) or it exited
-    /// zero with empty output (not logged in cleanly). Fall through silently to
-    /// the next resolution step, as the original probe did.
+    /// `gh` is not usable here — it couldn't be started, or it exited zero with
+    /// empty output (not logged in cleanly). Fall through silently to the next
+    /// resolution step, as the original probe did.
     Unavailable,
+    /// There is no `gh` to run. Falls through too, but is named in the error if
+    /// nothing else supplies a token.
+    NotFound,
     /// `gh` ran and kept exiting non-zero across every attempt — the keychain
     /// read timed out or errored. Carries the cause for the typed error.
     Failed(GhProbeFailure),
@@ -441,9 +447,11 @@ fn ensure_private_permissions(_path: &Path) -> Result<()> {
 enum GhAttempt {
     /// A non-empty token from the keychain — resolve immediately.
     Token(String),
-    /// `gh` is absent (spawn failed) or exited zero with empty output. Not worth
+    /// `gh` couldn't be started or exited zero with empty output. Not worth
     /// retrying: fall through silently.
     Unavailable,
+    /// There is no `gh` to run. Not worth retrying either.
+    NotFound,
     /// `gh` ran and exited non-zero. Retryable — a keychain stall often clears
     /// within a second.
     Errored(GhProbeFailure),
@@ -454,10 +462,9 @@ enum GhAttempt {
 /// legible in the typed error.
 fn gh_auth_token_once() -> GhAttempt {
     let started = Instant::now();
-    let output = match Command::new("gh").args(["auth", "token"]).output() {
+    let output = match shelbi_core::gh_cli::command().args(["auth", "token"]).output() {
         Ok(output) => output,
-        // Spawn failed — `gh` isn't installed / on PATH. Silent fall-through, as
-        // the original probe did (this machine reaches `tokens.yml` instead).
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return GhAttempt::NotFound,
         Err(_) => return GhAttempt::Unavailable,
     };
     if output.status.success() {
@@ -507,6 +514,7 @@ fn gh_auth_token_with(
         match run_once() {
             GhAttempt::Token(tok) => return GhProbe::Token(tok),
             GhAttempt::Unavailable => return GhProbe::Unavailable,
+            GhAttempt::NotFound => return GhProbe::NotFound,
             GhAttempt::Errored(mut failure) => {
                 // Count attempts cumulatively so the typed error reads
                 // "failed after 3 attempt(s)", not "after 1".
@@ -557,6 +565,21 @@ mod tests {
 
     fn no_gh() -> GhProbe {
         GhProbe::Unavailable
+    }
+
+    #[test]
+    fn a_missing_gh_is_named_instead_of_a_missing_login() {
+        let file = tmp_path("gh-not-found");
+        let _ = std::fs::remove_file(&file);
+        let probe = || gh_auth_token_with(|| GhAttempt::NotFound, |_| panic!("not worth retrying"));
+        let err = resolve_github_token_with(no_env, probe, &file).unwrap_err();
+        assert!(matches!(err, Error::GhNotFound), "{err:?}");
+        let said = err.to_string();
+        assert!(said.contains("couldn't find `gh`"), "{said}");
+        assert!(!said.contains("gh auth login"), "{said}");
+        // A token from elsewhere is still used.
+        write_private(&file, "github:\n  token: from-file\n");
+        assert_eq!(resolve_github_token_with(no_env, probe, &file).unwrap().expose(), "from-file");
     }
 
     #[test]
