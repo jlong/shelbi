@@ -222,8 +222,8 @@ enum WakePriority {
     /// due, a watched job finished, or an active task ran past its estimate.
     /// Above heartbeats so it is delivered ahead of a routine board digest.
     Awareness,
-    /// A machine went offline with an issue in progress on it
-    /// ([`shelbi_state::machine_event_wakes`]).
+    /// A machine went offline, or its workers can't report back, with an issue
+    /// in progress on it ([`shelbi_state::machine_event_wakes`]).
     MachineOffline,
     WorkspaceFree,
     Ready,
@@ -4993,6 +4993,11 @@ mod tests {
         assert_eq!(priority(&format!("{offline} active=1")), Some(WakePriority::MachineOffline));
         assert_eq!(priority(&format!("{offline} active=0")), None);
         assert_eq!(priority(offline), None);
+        for state in ["needs-approval", "cut-off"] {
+            let line = format!("state={state} source=tailscale workspaces=3 active=");
+            assert_eq!(priority(&format!("{line}1")), Some(WakePriority::MachineOffline));
+            assert_eq!(priority(&format!("{line}0")), None);
+        }
         assert_eq!(priority("state=online source=tailscale"), None);
     }
 

@@ -16,13 +16,19 @@ use crate::remote_session::{set_test_seam, RelayHandle, RemoteSsh};
 struct Machine {
     /// What `ssh` printed as it failed; `None` for a machine that answers.
     down: Option<&'static str>,
+    /// What `ssh` printed instead of opening the shared connection.
+    not_ready: Option<String>,
     tries: AtomicUsize,
     others: AtomicUsize,
 }
 
 impl Machine {
     fn install(down: Option<&'static str>) -> Arc<Machine> {
-        let machine = Arc::new(Machine { down, tries: AtomicUsize::new(0), others: AtomicUsize::new(0) });
+        Machine::install_with(down, None)
+    }
+
+    fn install_with(down: Option<&'static str>, not_ready: Option<String>) -> Arc<Machine> {
+        let machine = Arc::new(Machine { down, not_ready, tries: AtomicUsize::new(0), others: AtomicUsize::new(0) });
         set_test_seam(Some(machine.clone()));
         machine
     }
@@ -51,6 +57,10 @@ impl RemoteSsh for Machine {
     fn answers(&self, _: &Host) -> std::result::Result<(), ConnectionFailure> {
         self.tries.fetch_add(1, Ordering::SeqCst);
         self.down.map_or(Ok(()), |said| Err(classify_failure(Some(255), said)))
+    }
+
+    fn ready(&self, _: &Host) -> std::result::Result<(), ConnectionFailure> {
+        self.not_ready.as_ref().map_or(Ok(()), |said| Err(classify_failure(Some(255), said)))
     }
 }
 
@@ -220,7 +230,7 @@ fn a_users_dispatch_tries_once() {
     assert!(!said.iter().any(|line| line.contains("looks offline")), "{said:?}");
     assert_eq!(machine.tries(), 1);
     let project = shelbi_state::load_project("s").unwrap();
-    refuse_if_offline(&project, &project.workspaces[0], "fix-login").unwrap();
+    refuse_if_not_ready(&project, &project.workspaces[0], "fix-login").unwrap();
     drop(fixture);
 
     // It doesn't: one attempt, then the refusal.
@@ -262,6 +272,31 @@ fn a_refused_dispatch_changes_nothing() {
     }
     assert_eq!(machine.others(), 0);
     assert!(!fixture.home.join("events.log").exists());
+}
+
+#[test]
+fn a_dispatch_needing_approval_changes_nothing() {
+    let fixture = Fixture::new();
+    let link = "https://login.tailscale.com/a/123";
+    let machine = Machine::install_with(None, Some(ssh::approval_line(link)));
+    let refused = format!(
+        "devbox needs you to approve the sign-in on Tailscale, so delta can't start fix-login. \
+         Nothing was changed. Approve it, then start it again: {link}"
+    );
+    let before = fixture.everything();
+    for reason in [None, Some("zen: go")] {
+        assert_eq!(fixture.start(reason).0.unwrap_err().to_string(), refused, "{reason:?}");
+        assert_eq!(fixture.everything(), before, "{reason:?}");
+    }
+    let loaded = crate::load::load_task_by_id("s", "fix-login").unwrap_err().to_string();
+    assert_eq!(fixture.everything(), before, "{loaded}");
+    assert_eq!((machine.tries(), machine.others()), (0, 0));
+
+    // Any other trouble is for the launch to run into, as it always was.
+    let machine = Machine::install_with(None, Some(REFUSED.into()));
+    let error = fixture.start(None).0.unwrap_err().to_string();
+    assert!(!error.contains("Nothing was changed"), "{error}");
+    assert_eq!(machine.tries(), 0);
 }
 
 #[test]

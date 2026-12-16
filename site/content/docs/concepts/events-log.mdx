@@ -193,6 +193,8 @@ nothing else wakes the orchestrator on a schedule.
 ```
 <ts> project=<p> machine=<name> state=offline source=tailscale last_seen=<ts> workspaces=<n> active=<n>
 <ts> project=<p> machine=<name> state=online source=tailscale
+<ts> project=<p> machine=<name> state=needs-approval source=tailscale workspaces=<n> active=<n> link="<url>"
+<ts> project=<p> machine=<name> state=cut-off source=tailscale workspaces=<n> active=<n> note="<text>"
 ```
 
 When the hub uses Tailscale, it writes a line for each project that uses a
@@ -201,6 +203,12 @@ Two checks in a row must agree first, so a flaky connection doesn't fill the
 log. `workspaces=` is how many of the project's workspaces are on the machine,
 and `active=` how many of those have an issue in progress. The orchestrator is
 woken only when `active` is above zero.
+
+Two more lines are about Tailscale SSH. `needs-approval` means Tailscale wants
+someone to open `link=` and approve the sign-in before Shelbi can connect to the
+machine again. `cut-off` means the machine stopped offering Tailscale SSH and its
+connection dropped, so Shelbi went back to plain SSH. Workers already running
+there carry on, but can't report back until they're restarted.
 
 ### Zen and CI lines
 

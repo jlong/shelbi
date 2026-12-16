@@ -41,7 +41,7 @@
 //! screens (`bootstrap-progress.png`, `bootstrap-failure.png`), the machine
 //! screens (`machine-screen-<state>.png`, one per state: connecting,
 //! reconnecting, unreachable, unreachable-busy, still-trying, sign-in,
-//! needs-key, host-key, no-shelbi, not-native, changed, stopped, failed,
+//! needs-key, needs-approval, host-key, no-shelbi, not-native, changed, stopped, failed,
 //! not-connected, project-gone) and the
 //! notices where the window draws them, along the main area's foot and the
 //! window's (`notice-bars.png` dark, `notice-bars-light.png`,
@@ -531,6 +531,7 @@ pub fn run(out: PathBuf) -> ! {
             renamed_to: None,
         };
         let silent = RemoteError::Unreachable { host: host.into(), reason: "the relay didn't start".into() };
+        let approve = "https://login.tailscale.com/a/1a2b3c4d5e6f";
         let states: Vec<(&str, MachineStatus, Option<RemoteError>, bool)> = vec![
             ("connecting", MachineStatus::Connecting, None, false),
             ("reconnecting", MachineStatus::Reconnecting, None, false),
@@ -547,6 +548,12 @@ pub fn run(out: PathBuf) -> ! {
             ("settled", err(MachineError::Unreachable { retrying: false }), Some(silent), false),
             ("sign-in", err(MachineError::SignIn { asked: true }), Some(refused), false),
             ("needs-key", err(MachineError::SignIn { asked: false }), Some(no_key), false),
+            (
+                "needs-approval",
+                err(MachineError::NeedsApproval { link: approve.into() }),
+                Some(RemoteError::NeedsApproval { host: host.into(), link: approve.into() }),
+                false,
+            ),
             ("host-key", err(MachineError::HostKey), Some(RemoteError::HostKey { host: host.into() }), false),
             ("no-shelbi", err(MachineError::NoShelbi), Some(RemoteError::NoShelbi { host: host.into() }), false),
             ("not-native", err(MachineError::NotNative { notice: String::new() }), None, false),

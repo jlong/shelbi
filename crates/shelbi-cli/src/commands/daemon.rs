@@ -37,6 +37,7 @@ mod serve;
 mod session_health;
 mod docs;
 mod tailnet;
+mod tailscale_ssh;
 
 use anyhow::Result;
 

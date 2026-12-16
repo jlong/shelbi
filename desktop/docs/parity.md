@@ -896,6 +896,7 @@ The TUI does not use `WorkspaceHeader` at all; its workspace panel header is the
 | `remote` | remote binary `path vX` / incompatible / "not set up" badge, remotes only (`machines.rs` `machine_header_line`) | same text on the line under the heading, muted when resolved, remotes only (`views/machines.rs` `machine_metadata`) | not exercised: no remote machine |
 | `workspace_badge`, `task_cell` (methods) | an idle workspace on a machine Tailscale says is offline reads `offline`, in its state and its task cell; one with an issue keeps saying which (`machines.rs` `workspace_line`) | same words, same cells (`views/machines.rs` `state_cell`, `workspace_row`) | not exercised: no remote machine |
 | `reachability` | reachable / checking / unreachable badge, remotes only, error truncated at 40; a machine Tailscale says is offline reads `● offline · last seen 2h ago` (`machines.rs` `reachability_span`) | same label after the ssh host, remotes only, error truncated at 80 with the whole reason on hover; offline reads `● offline`, with "Last seen 2h ago" on the line under it (`views/machines.rs` `machine_header`, `machine_metadata`) | not exercised: no remote machine |
+| `notice` | a yellow line under the heading, when someone has to act: "Workers here can't report back. Restart them when you can.", or "Needs approval." with Tailscale's link (`machines.rs` `render_body`) | same line, under the tags and the binary (`views/machines.rs`) | not exercised: no remote machine |
 | `workspaces` | one line per workspace, "(no workspaces)" when empty (`machines.rs` `render_body`) | one clickable row per workspace, "(no workspaces)" when empty (`views/machines.rs` `render_body`) | ✓ |
 
 ### `MachineWorkspace`
@@ -928,6 +929,7 @@ Neither client builds or reads `MachinesInput`. Both call the shared reader `she
 | `machines` | via `MachineRow` name/kind/host/is_local/tags: machine header (`machines.rs` `machine_header_line`) | via same: machine header (`views/machines.rs` `machine_header`) | ✓ |
 | `workspaces` | via `MachineWorkspace.name` (+ `is_review_slot`, unshown): workspace lines (`machines.rs` `workspace_line`) | via same: workspace rows (`views/machines.rs` `workspace_row`) | ✓ |
 | `records` | via `MachineRow.remote`: binary badge (`machines.rs` `machine_header_line`) | via same: binary badge (`views/machines.rs` `machine_header`) | not exercised: no remote machine |
+| `notices` | via `MachineRow.notice`: the line under the heading (`machines.rs` `render_body`) | via same (`views/machines.rs`) | not exercised: no remote machine |
 | `statuses` | via `state` only (badge); `current_task` unshown (`machines.rs` `workspace_line`) | via `state` only (badge); `current_task` unshown (`views/machines.rs` `workspace_row`) | ✓ |
 | `in_progress` | via `assignment`, `agent`, `task_title`, `branch` (`machines.rs` `workspace_line`) | via `assignment`, `agent`, `task_title`, `branch` (`views/machines.rs` `workspace_row`) | ✓ |
 | `review_slots` | via `review` (state + URL) and `assignment` (`machines.rs` `workspace_line`) | via `review` (state + URL) and `assignment` (`views/machines.rs` `workspace_row`) | ✓ |

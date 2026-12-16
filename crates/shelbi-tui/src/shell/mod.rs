@@ -10770,6 +10770,7 @@ mod tests {
                 tags: vec![],
                 remote: None,
                 reachability: shelbi_orchestrator::machine::Reachability::Reachable,
+                notice: None,
                 workspaces: vec![MachineWorkspace {
                     name: "alpha".into(),
                     is_review_slot: false,

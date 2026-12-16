@@ -21,6 +21,7 @@ section here: what landed, its decisions, and what was verified.
 | `tn-relays` | Leave an offline machine alone, try it every 5 minutes, and pick it up when it returns | Landed |
 | `tn-ping` | What a failed connection's error is followed by, and Remotes in `shelbi doctor` | Landed |
 | `tn-qa-ab` | Parts A and B on real machines, what that fixed, and the docs | Landed, with the checks under "Not checked" left |
+| `tn-ssh-connect` | Sign in with Tailscale SSH, and change how without cutting off a worker | Landed. Nothing turns it on yet |
 
 ## tn-relay-reason
 
@@ -1135,3 +1136,97 @@ set by an `ssh` wrapper in the sandbox. The machines themselves weren't clean.
 - Docs: `Engineering/architecture.md`, `desktop/docs/parity.md`, and the site's
   remote sessions, workspace and machine pages. The configuration page was
   already right.
+
+## tn-ssh-connect: sign in with Tailscale SSH
+
+Part C's foundation. Shelbi can open its connections with the tailnet identity
+instead of an SSH key, and changes how only while no worker runs on the machine.
+There is no control for it yet: `tn-ssh-ui` adds those, and `tn-ssh-enable` turns
+the server on at a machine. Until then only `tailscale.ssh: true` in
+`~/.shelbi/config.yaml` does anything.
+
+### What landed
+
+- **`shelbi_state::tailnet::ssh`.** `tailscale-ssh.json` under its own lock
+  (`update`), the user's choice per host (`choice`, `set_choice`), the connection
+  in force (`in_force`) and what is left to do (`next`, `unsettled`). It also
+  writes `~/.shelbi/ssh/tailnet_known_hosts` from each peer's `sshHostKeys`, and
+  keeps the approval a sign-in waits for, in `tailnet.json`.
+- **`shelbi_ssh::connection_opts(host)`** is the one source of the arguments. The
+  hub's commands, relays, `scp`, `ssh -O check` and `-O exit` use it, and so do the
+  apps' own connections (`launch/ssh.rs`). It returns nothing for a machine that
+  uses keys, so those commands are today's exactly.
+- **Approvals.** `shelbi_ssh::not_ready` opens the shared connection before a
+  command needs it, at `LogLevel=INFO`, and reads Tailscale's link from the banner.
+  Every surface that shows a failure's line then shows the link. The desktop has a
+  "devbox needs your approval" screen with it.
+- **The dispatch check** (`offline.rs`). "devbox needs you to approve the sign-in on
+  Tailscale, so delta can't start fix-login. Nothing was changed. Approve it, then
+  start it again: https://…". It covers a person's start and Shelbi's own.
+- **`shelbi_orchestrator::tailscale_ssh`.** `hold_idle` is the idle check, `choose`
+  saves a machine's choice, and `settle` brings a machine in line.
+- **The daemon** (`daemon/tailscale_ssh.rs`) settles each machine on a thread of its
+  own, and looks again every 5 seconds while a worker runs there.
+- **Two machine events**, `needs-approval` and `cut-off`. Like `offline`, they wake
+  the orchestrator only with an issue in progress on the machine. The Machines views
+  show the same two things on a line under the machine's heading
+  (`MachineRow::notice`).
+
+### Decisions
+
+- **`tailscale-ssh.json` also keeps `host_name`.** The plan's file has only
+  `connected_with`. The arguments, and so the shared connection's path, must not
+  change because `tailnet.json` was deleted or the machine was renamed.
+- **The idle check takes every workspace's dispatch lock** on the machine, in every
+  project, without waiting, and holds them until the new connection is up. A dispatch
+  writes the board before it takes its lock, so there is no gap between the two. A
+  lock that is held reads as "delta is starting on devbox".
+- **With no daemon, an issue left in progress doesn't count,** since its project is
+  closed. A start that is under way does.
+- **An alias with its own `Port` or `HostKeyAlias` doesn't count as offering Tailscale
+  SSH.** It reaches another server than Tailscale's. The plan doesn't mention these.
+- **A machine whose SSH server is Tailscale's gets one more `ssh`,** also when it signs
+  in with keys: `ssh -O check`, then `ssh … true` when the connection is down. That
+  server can hold any sign-in for approval, and the command itself would hang.
+- **While an approval waits, no process dials again.** The waiting `ssh` is left alone,
+  and becomes the shared connection once someone approves.
+- **The desktop shows an approval's link at once,** also for a machine that was
+  connected, where other failures read "Reconnecting" for the first minute. It keeps
+  retrying, so the window comes back by itself after the approval.
+- **A refusal by the tailnet's policy doesn't fall back to keys.** The same server
+  would refuse those too.
+- **When Tailscale doesn't say clearly that a machine stopped offering it** (an old
+  reading, an offline machine, fewer than 3 failed reads), nothing changes.
+
+### For the next subtasks
+
+- `tn-ssh-enable`: hold `hold_idle(host, Reach::Everyone)` through the whole change.
+  It also asks the machine for other hubs' workers, and refuses when it can't ask.
+  `Busy::refusal(machine, "Turn this on")` is the plan's line. Unknown fields in
+  `tailscale-ssh.json` are kept, so `turned_on_by_shelbi` and `cannot_serve` can be
+  added to `SshMachine`.
+- `tn-ssh-ui`: `choose` for the per-machine choice. For the global switch write
+  `tailscale.ssh`, then show `next(host)` with `Busy` as "Switches when its workers
+  finish". `waiting_approval(host)` has the link for Open Link, and the desktop's
+  approval screen still needs that button.
+
+### Verified
+
+- Rows 6, 27 to 30, 37 and 41 under their planned names, plus
+  `a_dispatch_and_a_change_never_overlap`,
+  `a_worker_that_another_hub_started_counts_for_the_machines_own_switch`,
+  `without_a_daemon_a_choice_counts_at_once` and the daemon's
+  `tailscale_ssh_tests.rs`.
+- `ssh -G`, the real client, confirms that the options check the key against only the
+  tailnet file, and that the user's `ForwardAgent` and `IdentityAgent` survive.
+- Clippy and the full test suites of both workspaces. One root test failed:
+  `a_signalled_session_records_the_signal_and_its_sender`, as always on this Mac. The
+  site's lint and build.
+- Captures of the approval screen and of the Machines line, in both themes:
+  `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-ssh-connect/after/`.
+
+### Not checked live
+
+- **A real sign-in with Tailscale SSH, a real approval and a real wrong host key.** The
+  tests use a fake `ssh`. devbox already runs Tailscale's server, so `tn-qa`'s second pass can try
+  the first without changing anything there.

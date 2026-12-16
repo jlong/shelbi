@@ -293,9 +293,10 @@ pub enum Error {
         target_tip: Option<String>,
     },
 
-    /// Shelbi didn't start something by itself on a machine that is offline.
-    /// Refused before anything changed, so it isn't a failure to count: the
-    /// next pass tries again once the machine is back.
+    /// Something wasn't started on a machine that is offline, or that waits for
+    /// someone to approve a sign-in. Refused before anything changed, so when
+    /// Shelbi started it by itself it isn't a failure to count: the next pass
+    /// tries again once the machine is ready.
     #[error("{0}")]
     MachineOffline(String),
 

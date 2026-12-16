@@ -1684,8 +1684,9 @@ pub fn parse_event_line(line: &str) -> Event {
 }
 
 /// Parse a machine going offline or coming back (the `project=` scope already
-/// peeled): `machine=<name> state=offline|online source=tailscale
-/// [last_seen=…] [workspaces=…] [active=…]`. `active` is how many workers
+/// peeled), or another thing that happened to it: `machine=<name>
+/// state=offline|online|needs-approval|cut-off source=tailscale [last_seen=…]
+/// [workspaces=…] [active=…] [link=…] [note=…]`. `active` is how many workers
 /// there have an issue in progress. The name is the event's own: the project
 /// may no longer declare the machine.
 fn parse_machine(ts: DateTime<Utc>, project: Option<String>, rest: &str, raw: &str) -> Option<SystemEvent> {
@@ -1695,13 +1696,16 @@ fn parse_machine(ts: DateTime<Utc>, project: Option<String>, rest: &str, raw: &s
     let mut kv = parse_kv(rest);
     let machine = kv.remove("machine").filter(|m| !m.is_empty())?;
     let state = kv.remove("state")?;
+    let with_work = |happened: &str| match kv.get("active").and_then(|n| n.parse::<usize>().ok()) {
+        None | Some(0) => happened.to_string(),
+        Some(1) => format!("{happened} · 1 issue in progress"),
+        Some(n) => format!("{happened} · {n} issues in progress"),
+    };
     let detail = match state.as_str() {
-        "offline" => match kv.get("active").and_then(|n| n.parse::<usize>().ok()) {
-            None | Some(0) => "went offline".to_string(),
-            Some(1) => "went offline · 1 issue in progress".to_string(),
-            Some(n) => format!("went offline · {n} issues in progress"),
-        },
+        "offline" => with_work("went offline"),
         "online" => "is back".to_string(),
+        "needs-approval" => with_work("needs you to approve the sign-in on Tailscale"),
+        "cut-off" => with_work("has workers that can't report back"),
         other => format!("is {}", humanize_token(other)),
     };
     Some(SystemEvent {
@@ -3144,6 +3148,14 @@ mod tests {
             ("project=shelbi machine=devbox state=online source=tailscale".into(), "devbox is back"),
             ("project=shelbi machine=\"Build server ci x\" state=online source=tailscale".into(), "Build server ci x is back"),
             ("project=shelbi machine=gone state=online source=tailscale".into(), "gone is back"),
+            (
+                "project=shelbi machine=devbox state=needs-approval source=tailscale workspaces=3 active=1 link=\"https://t.co/a\"".into(),
+                "devbox needs you to approve the sign-in on Tailscale · 1 issue in progress",
+            ),
+            (
+                "project=shelbi machine=devbox state=cut-off source=tailscale workspaces=3 active=2 note=\"Restart them.\"".into(),
+                "devbox has workers that can't report back · 2 issues in progress",
+            ),
             // A state from a newer hub is still a sentence.
             ("project=shelbi machine=devbox state=falling_asleep".into(), "devbox is falling asleep"),
         ] {

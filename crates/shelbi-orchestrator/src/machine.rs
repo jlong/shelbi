@@ -451,6 +451,13 @@ impl RemoteExec for SshExec {
         // No wall-clock deadline here: the stdin payload is a release tarball
         // and a slow link must not look like an unreachable host. Transport
         // death still surfaces as a non-zero exit, which the caller classifies.
+        if let Some(failed) = shelbi_ssh::not_ready(&self.host, self.deadline)? {
+            return Ok(ExecOutput {
+                code: failed.status.code(),
+                stdout: String::new(),
+                stderr: String::from_utf8_lossy(&failed.stderr).into_owned(),
+            });
+        }
         let mut cmd = shelbi_ssh::build_command(&self.host, ["sh", "-c", script]);
         let never = AtomicBool::new(false);
         let out = shelbi_ssh::askpass::run_until_fed(

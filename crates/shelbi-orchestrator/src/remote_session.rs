@@ -57,7 +57,7 @@ use shelbi_core::{Error, Host, Result};
 use shelbi_proto::capability;
 use shelbi_session::SpawnSpec;
 use shelbi_ssh::failure::{classify_failure, without_chatter, ConnectionFailure, StderrTail};
-use shelbi_state::tailnet::{self, MachineState};
+use shelbi_state::tailnet::{self, ssh, MachineState};
 
 use crate::session_backend::{Liveness, SlotInfo};
 
@@ -198,6 +198,12 @@ pub trait RemoteSsh: Send + Sync {
     fn answers(&self, _host: &Host) -> std::result::Result<(), ConnectionFailure> {
         Ok(())
     }
+
+    /// Have the shared connection to `host` open where a sign-in there may wait
+    /// for someone ([`shelbi_ssh::not_ready`]). `Err` is why it isn't.
+    fn ready(&self, _host: &Host) -> std::result::Result<(), ConnectionFailure> {
+        Ok(())
+    }
 }
 
 /// Production [`RemoteSsh`] over the host's `ssh`, via [`shelbi_ssh`].
@@ -239,6 +245,7 @@ impl RemoteSsh for SshSeam {
     }
 
     fn open_relay(&self, host: &Host, bin: &str) -> std::result::Result<RelayHandle, ConnectionFailure> {
+        self.ready(host)?;
         let (cmd, at_info) = relay_command(host, bin);
         RelayHandle::start(cmd, at_info)
     }
@@ -257,6 +264,14 @@ impl RemoteSsh for SshSeam {
             _ => Err(classify_failure(code, &String::from_utf8_lossy(&out.stderr))),
         }
     }
+
+    fn ready(&self, host: &Host) -> std::result::Result<(), ConnectionFailure> {
+        match shelbi_ssh::not_ready(host, TRY_DEADLINE) {
+            Ok(None) => Ok(()),
+            Ok(Some(out)) => Err(classify_failure(out.status.code(), &String::from_utf8_lossy(&out.stderr))),
+            Err(e) => Err(classify_failure(None, &e.to_string())),
+        }
+    }
 }
 
 /// [`shelbi_ssh::sign_in`] for a user's attach: through the dialog where one
@@ -271,6 +286,12 @@ fn sign_in_over_ssh(host: &Host) -> std::result::Result<(), RemoteAttachError> {
         shelbi_ssh::SignInError::Auth(reason) => RemoteAttachError::Failed(
             shelbi_ssh::askpass::auth_failed_message(&label, &reason, askpass.is_some()),
         ),
+        shelbi_ssh::SignInError::NeedsApproval(link) => {
+            RemoteAttachError::Failed(format!("{}: {link}", ssh::needs_approval(&label)))
+        }
+        shelbi_ssh::SignInError::HostKey(_) if ssh::in_force(&label).is_tailscale() => {
+            RemoteAttachError::Failed(ssh::wrong_tailnet_key(&label))
+        }
         shelbi_ssh::SignInError::HostKey(_) => RemoteAttachError::Failed(format!(
             "{label}'s host key isn't trusted. Run `ssh {label}` in a terminal once to check and accept it."
         )),
@@ -466,7 +487,7 @@ pub(crate) fn relay_cached(host: &Host) -> bool {
 }
 
 /// Forget the cached relay for `host` (its SSH child is reaped on drop).
-fn drop_relay(host: &Host) {
+pub(crate) fn drop_relay(host: &Host) {
     relay_cache()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -622,6 +643,14 @@ pub fn try_host(host: &Host) -> std::result::Result<(), ConnectionFailure> {
         tailnet::note_answer(host);
     }
     Ok(())
+}
+
+/// The link to approve before anything can be started on `host`, when Tailscale
+/// wants that. It opens the shared connection to find out, if it's down, and
+/// asks nothing of a machine that has no Tailscale SSH server.
+pub(crate) fn approval_link(host: &Host) -> Option<String> {
+    let failure = seam().ready(host).err()?;
+    Some(ssh::approval_in(&failure.line?)?.to_string())
 }
 
 /// Start a relay of its own on `host` and wait for its hello: whether Shelbi's
@@ -838,6 +867,39 @@ pub fn live_session_names(host: &Host) -> Result<Vec<String>> {
                 .collect()
         })
         .map_err(|e| Error::Other(format!("listing remote sessions on `{}`: {e}", host_label(host))))
+}
+
+/// A worker's session that runs on a machine, whichever hub started it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveWorker {
+    /// The project id its own hub knows it by.
+    pub project: String,
+    pub workspace: String,
+    pub task: Option<String>,
+}
+
+/// Every worker that runs on `host`, for any hub. `Err` when the machine
+/// couldn't be asked.
+pub fn live_workers(host: &Host) -> Result<Vec<LiveWorker>> {
+    let bin = relay_bin_for_host(host);
+    let sessions = with_channel(host, &bin, |ch| ch.list_sessions())
+        .map_err(|e| Error::Other(format!("listing remote sessions on `{}`: {e}", host_label(host))))?;
+    let workers = sessions.into_iter().filter(|s| s.alive).filter_map(|s| {
+        let (project, workspace) = worker_of(&s.name)?;
+        Some(LiveWorker { project: project.into(), workspace: workspace.into(), task: s.task })
+    });
+    Ok(workers.collect())
+}
+
+/// The project and workspace of the agent the session `name` runs. `None` for
+/// any other session, such as a viewer beside it
+/// (`<project>/ws/<workspace>/diff`) or a job.
+fn worker_of(name: &str) -> Option<(&str, &str)> {
+    let parts: Vec<&str> = name.split('/').collect();
+    match parts.as_slice() {
+        [project, "ws", workspace] | [project, "review", workspace, "agent"] => Some((project, workspace)),
+        _ => None,
+    }
 }
 
 /// A remote session attached for streaming through its machine's relay: a

@@ -2243,7 +2243,8 @@ workspaces: []\n";
     #[test]
     fn a_machine_event_wakes_the_feed_only_when_work_was_lost() {
         let (_g, _home) = setup_home();
-        let offline = |active| shelbi_state::MachineEvent::Offline { last_seen: None, workspaces: 3, active };
+        let work = |active| shelbi_state::MachineWork { workspaces: 3, active };
+        let offline = |active| shelbi_state::MachineEvent::Offline { last_seen: None, work: work(active) };
         let append = |event| shelbi_state::append_machine_event("demo", "devbox", event).unwrap();
         append(offline(Some(0)));
         append(shelbi_state::MachineEvent::Online);

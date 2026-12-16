@@ -40,7 +40,7 @@ use shelbi_ssh::askpass::{wait_for_output, Askpass, PromptWatch};
 use shelbi_ssh::failure::StderrTail;
 
 use super::remote::{validate_host, RemoteError};
-use super::ssh::{classify_relay_failure, relay_command, remote_control_path, SshAuth, SshOutput, STEP_DEADLINE};
+use super::ssh::{classify_relay_failure, not_ready, relay_command, remote_control_path, SshAuth, SshOutput, STEP_DEADLINE};
 use crate::source::remote::RelayLink;
 use crate::source::wire::Querier;
 
@@ -66,6 +66,11 @@ impl RemoteLink {
     pub fn open(host: &str) -> Result<RemoteLink, RemoteError> {
         let host = validate_host(host)?;
         let auth = SshAuth::detect().for_host(&host);
+        let unreachable = |e: std::io::Error| RemoteError::Unreachable { host: host.clone(), reason: e.to_string() };
+        if let Some(refused) = not_ready(&host, &auth, STEP_DEADLINE).map_err(unreachable)? {
+            let failed = || RemoteError::Unreachable { host: host.clone(), reason: refused.stderr.trim().to_string() };
+            return Err(classify_relay_failure(&host, &refused).unwrap_or_else(failed));
+        }
         let argv = relay_command(&host, &auth, remote_control_path().as_deref());
         let mut cmd = Command::new(&argv[0]);
         cmd.args(&argv[1..]);

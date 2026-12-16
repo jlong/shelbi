@@ -461,14 +461,14 @@ impl Drop for PromptWatch {
 }
 
 /// A deadline's clock, which stands still while a helper has a dialog open.
-struct AskingClock<'a> {
+pub(crate) struct AskingClock<'a> {
     watch: Option<&'a mut PromptWatch>,
     counted: Duration,
     last: Instant,
 }
 
 impl<'a> AskingClock<'a> {
-    fn start(watch: Option<&'a mut PromptWatch>) -> Self {
+    pub(crate) fn start(watch: Option<&'a mut PromptWatch>) -> Self {
         AskingClock {
             watch,
             counted: Duration::ZERO,
@@ -477,7 +477,7 @@ impl<'a> AskingClock<'a> {
     }
 
     /// Whether `deadline` has run out.
-    fn expired(&mut self, deadline: Duration) -> bool {
+    pub(crate) fn expired(&mut self, deadline: Duration) -> bool {
         let now = Instant::now();
         let prompting = self.watch.as_deref_mut().is_some_and(PromptWatch::prompting);
         if !prompting {

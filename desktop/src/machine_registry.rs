@@ -1170,6 +1170,8 @@ impl MachineRegistry {
         let woke = std::mem::take(&mut self.tailnet.woke);
         let ask = cx.background_executor().spawn(async move {
             let asked = if woke { tailnet::refresh_after_wake() } else { tailnet::refresh_if_due() };
+            // It may say to sign in to a machine another way.
+            shelbi_orchestrator::tailscale_ssh::settle_without_daemon();
             match asked {
                 Ok(refresh) => refresh.wait(),
                 Err(error) => {
@@ -1551,6 +1553,7 @@ fn came_from_the_machine(error: &RemoteError) -> bool {
         RemoteError::InvalidHost(_)
         | RemoteError::Unreachable { .. }
         | RemoteError::AuthFailed { .. }
+        | RemoteError::NeedsApproval { .. }
         | RemoteError::HostKey { .. } => false,
         RemoteError::NoShelbi { .. }
         | RemoteError::VersionMismatch { .. }

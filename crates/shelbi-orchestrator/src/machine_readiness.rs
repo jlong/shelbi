@@ -2001,6 +2001,7 @@ mod tests {
 
     #[test]
     fn connection_failures_fail_ssh_and_check_nothing_else() {
+        let _home = crate::test_lock::isolated_home();
         let run = |reply: io::Result<ExecOutput>| {
             report(&check(&Script::new(vec![reply]), &hub(), &target()), &target())
         };

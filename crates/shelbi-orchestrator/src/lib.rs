@@ -68,6 +68,7 @@ pub mod submit;
 pub mod supervision;
 pub mod switch;
 pub mod system_plugin;
+pub mod tailscale_ssh;
 pub mod awareness_plugin;
 pub mod docs_plugin;
 pub mod tracker_connect;

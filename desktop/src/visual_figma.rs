@@ -53,7 +53,8 @@
 //! over the screen, each view's ⌘N, Approve
 //! and Reject hovered and pressed), and Machines' (`machines-unreachable`:
 //! the remote down, its row selected; `machines-offline`: Tailscale says it's
-//! offline; `machines-idle-selected`, `machines-review-selected`, and
+//! offline; `machines-cut-off`: its workers can't report back;
+//! `machines-idle-selected`, `machines-review-selected`, and
 //! `activity-machine`, a machine's rows in the feed;
 //! `SHELBI_VISUAL_ONLY=machines` renders just those), Settings' (`state-keybindings-*`: the bindings editor's capture,
 //! conflict, search, picker and customized states; `state-workflow-form-*`:
@@ -2629,6 +2630,11 @@ impl Run {
         let down = shelbi_core::Reachability::unreachable("ssh: connect to host gpu.lan port 22: Operation timed out");
         self.machines("machines-unreachable", down, 4);
         self.machines("machines-offline", offline_two_hours(), 4);
+        // Its connection was replaced under a worker.
+        use shelbi_state::tailnet::ssh;
+        ssh::set_connection("gpu.lan", &ssh::Connection::Plain, true).unwrap();
+        self.machines("machines-cut-off", shelbi_core::Reachability::Reachable, 4);
+        ssh::clear_cut_off("gpu.lan").unwrap();
         self.machines("machines-idle-selected", shelbi_core::Reachability::Reachable, 2);
         self.machines("machines-review-selected", shelbi_core::Reachability::Reachable, 3);
         for (id, title) in &titles {
