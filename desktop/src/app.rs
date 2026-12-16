@@ -114,6 +114,7 @@ use crate::views::shell_tab::ShellTab;
 use shelbi_app::launch::shell::{ShellPlace, ShellSpec};
 use crate::views::bootstrap::{self as boot_view, ScreenAction};
 use crate::views::machine_switcher;
+use crate::views::name_field::NamePlace;
 use crate::views::tab_bar::{self, TabBarProps};
 use crate::views::chat::{ChatDeps, ChatEvent, ChatView};
 use crate::views::orchestrator_switch::{SwitchEvent, SwitchPanel};
@@ -1531,9 +1532,13 @@ impl RemoteWindow {
     /// A link for `project` on the host, without making it the shown one
     /// (closing a tab that isn't selected quits through it).
     fn link_for(&self, project: &str) -> shelbi_app::source::ProjectLink {
-        shelbi_app::remote_window::remote_handle(&self.session, project, self.link.clone(), self.remote.clone())
-            .0
-            .link
+        self.other_handle(project).link
+    }
+
+    /// The handle for `project` on the host, without making it the shown one
+    /// (renaming a tab that isn't selected saves through it).
+    fn other_handle(&self, project: &str) -> ProjectHandle {
+        shelbi_app::remote_window::remote_handle(&self.session, project, self.link.clone(), self.remote.clone()).0
     }
 
     /// The host's projects as tabs name them (`host:name`), with their
@@ -1742,6 +1747,10 @@ pub struct ShelbiWindow {
     pane_save_wake: Option<std::time::Instant>,
     /// A tab's context menu (a right-click on it).
     tab_menu: tab_bar::TabMenu,
+    /// The tab's or project's name being edited in place.
+    rename: Option<rename_host::NameEdit>,
+    /// The projects' new names on their way to their configs, by tab id.
+    name_saves: HashMap<String, rename_host::NameSave>,
     /// The machine switcher at the bar's left and its menu
     /// (`ms-switcher-ui`).
     switcher: machine_switcher::MachineSwitcher,
@@ -3429,6 +3438,8 @@ impl ShelbiWindow {
             panes_checked: HashSet::new(),
             pane_save_wake: None,
             tab_menu: tab_bar::TabMenu::default(),
+            rename: None,
+            name_saves: HashMap::new(),
             switcher: machine_switcher::MachineSwitcher::new(),
             switcher_focus: cx.focus_handle().tab_stop(true),
             switcher_shown: false,
@@ -3831,7 +3842,13 @@ impl ShelbiWindow {
     /// and most reads find nothing new, so an idle window must not repaint
     /// for them (`dt-terminal-perf-multiclient`). The notifier diffs against
     /// its last model, so an identical snapshot has nothing to tell it.
-    fn apply_feed(&mut self, event: FeedEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_feed(&mut self, mut event: FeedEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Renamed here and not saved yet: the read is behind.
+        if let FeedEvent::Snapshot(snapshot) = &mut event {
+            if let (Some(model), Some(name)) = (&mut snapshot.sidebar, self.unsaved_name(&self.shown_id())) {
+                model.project_label = name.to_string();
+            }
+        }
         let changed = match event {
             FeedEvent::Snapshot(snapshot) => match snapshot.sidebar {
                 Some(model) if model != self.model => {
@@ -4810,7 +4827,9 @@ impl ShelbiWindow {
         }
         if sidebar_focused && !self.panel_in_column() {
             self.client.focus_sidebar();
-            self.focus_handle.focus(window, cx);
+            if !self.renaming() {
+                self.focus_handle.focus(window, cx);
+            }
         }
         cx.notify();
     }
@@ -6906,6 +6925,11 @@ impl ShelbiWindow {
     /// In a split tab it is the focused pane's: a session pane's terminal,
     /// or the main pane's view as above.
     fn focus_main_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A name's field keeps the keyboard while a view lands behind it (a
+        // double click on an unselected tab switches to it first).
+        if self.renaming() {
+            return;
+        }
         if let Some(target) = self.focused_pane_target(cx) {
             window.focus(&target, cx);
             return;
@@ -7067,6 +7091,9 @@ impl ShelbiWindow {
         if !self.chooser && self.shown_id() == id {
             return self.model.project_label.clone();
         }
+        if let Some(name) = self.unsaved_name(id) {
+            return name.to_string();
+        }
         let key = tab_key(id);
         match key.host() {
             Some(_) => self.host_label(id).unwrap_or(key.name),
@@ -7081,6 +7108,17 @@ impl ShelbiWindow {
         self.host_remote(key.host()?)?.label_of(&key.name)
     }
 
+    /// What tab `id` says: "New tab", a shell's name, or a project's.
+    fn tab_label(&self, id: &str, cx: &App) -> String {
+        if id == NEW_TAB {
+            tab_bar::NEW_TAB_LABEL.to_string()
+        } else if let Some(shell) = self.shells.get(id) {
+            shell.label().to_string()
+        } else {
+            self.project_label(id, cx)
+        }
+    }
+
     /// The tabs as the bar draws them (all on the window's machine).
     fn tab_props(&self, cx: &App) -> Vec<tab_bar::Tab> {
         self.tabs
@@ -7088,17 +7126,9 @@ impl ShelbiWindow {
             .iter()
             .map(|id| {
                 let key = tab_key(id);
-                let shell = self.shells.get(id).map(|tab| tab.label().to_string());
-                let label = if id == NEW_TAB {
-                    tab_bar::NEW_TAB_LABEL.to_string()
-                } else if let Some(shell) = &shell {
-                    shell.clone()
-                } else {
-                    self.project_label(id, cx)
-                };
                 tab_bar::Tab {
                     name: id.clone(),
-                    label: label.into(),
+                    label: self.tab_label(id, cx).into(),
                     selected: self.shows(id),
                     closing: self.closing_tabs.contains(id),
                     working: key.is_local()
@@ -7120,6 +7150,9 @@ impl ShelbiWindow {
     /// A tab picked (a click, ⌘1 to ⌘9): a project's switches through the
     /// registry; the New tab and a shell's are the window's own.
     fn select_tab_named(&mut self, project: String, window: &mut Window, cx: &mut Context<Self>) {
+        // ⌘1 to ⌘9 from a name's field: the name saves, and the tab picked
+        // takes the keyboard.
+        self.commit_rename(window, cx);
         if project == NEW_TAB {
             self.open_new_tab(window, cx);
         } else if is_shell_tab(&project) {
@@ -7177,8 +7210,11 @@ impl ShelbiWindow {
         let others = self.tabs.projects().len() > 1;
         let targets = self.move_targets(window, cx);
         let movable = !targets.is_empty();
-        let enabled = |row: TabMenuRow| match row {
+        let shell = self.tab_menu.project().is_some_and(is_shell_tab);
+        let renamable = self.tab_menu.project().is_some_and(|id| self.can_rename(id));
+        let enabled = |row: TabMenuRow| TabMenuRow::listed(shell).contains(&row) && match row {
             TabMenuRow::CloseProject => true,
+            TabMenuRow::Rename => renamable,
             TabMenuRow::CloseOthers => others,
             TabMenuRow::MoveToWindow => movable,
         };
@@ -7213,6 +7249,7 @@ impl ShelbiWindow {
                 let event = match row {
                     TabMenuRow::CloseProject => SidebarEvent::CloseTab(project),
                     TabMenuRow::CloseOthers => SidebarEvent::CloseOtherTabs(project),
+                    TabMenuRow::Rename => SidebarEvent::RenameTab(project, self.tab_menu.place),
                     TabMenuRow::MoveToWindow => {
                         if movable {
                             self.tab_menu.open_submenu(Some(0));
@@ -8874,6 +8911,7 @@ impl ShelbiWindow {
 
     /// Move keyboard focus to the main area (the `focus_main` chord).
     fn focus_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(window, cx);
         self.client.focus_main();
         self.focus_main_view(window, cx);
         cx.notify();
@@ -9003,6 +9041,11 @@ impl ShelbiWindow {
         // A workspace dialog is modal: it takes its keys ahead of everything
         // (`WorkspaceDialog::key`), and nothing behind it gets any.
         if self.modal_open() {
+            return;
+        }
+        // A name's field takes what's typed in it; only the app's own chords
+        // (⌘ ones) go on.
+        if self.renaming() && !crate::keys::is_app(&event.keystroke.modifiers) {
             return;
         }
         let Some(chord) = chord else {
@@ -9480,13 +9523,23 @@ impl SidebarHost for ShelbiWindow {
                     self.confirm_close_project(project, window, cx)
                 }
             }
-            // A shell's tab has no menu.
-            SidebarEvent::OpenTabMenu(project) if is_shell_tab(&project) => {}
-            SidebarEvent::OpenTabMenu(project) => {
+            SidebarEvent::OpenTabMenu(project, place) => {
+                self.commit_rename(window, cx);
                 self.tab_menu.open(&project, (self.clock)());
+                self.tab_menu.focus_before = window.focused(cx);
+                self.tab_menu.place = place;
                 // Esc reaches the window's keys.
                 self.focus_handle.focus(window, cx);
             }
+            SidebarEvent::RenameTab(id, place) => {
+                // The first click of a double click has selected it already;
+                // a menu's Rename leaves the window where it is.
+                if place == NamePlace::Tab && !self.tab_menu.is_open() && !self.shows(&id) {
+                    self.select_tab_named(id.clone(), window, cx);
+                }
+                self.begin_rename(&id, place, window, cx)
+            }
+            SidebarEvent::CancelRename => self.cancel_rename(window, cx),
             SidebarEvent::CloseTabMenu => self.tab_menu.close((self.clock)()),
             SidebarEvent::OpenTabSubmenu => {
                 if self.tab_menu.is_open() && !self.move_targets(window, cx).is_empty() {
@@ -9513,7 +9566,7 @@ impl SidebarHost for ShelbiWindow {
                 }
                 cx.notify();
             }
-            // Nor does it drag: it lives in this window.
+            // A shell's tab doesn't drag: it lives in this window.
             SidebarEvent::DragTab(project) if is_shell_tab(&project) => {}
             SidebarEvent::DragTab(project) => self.tab_drag_started(project, window, cx),
             SidebarEvent::DragTabMoved => self.tab_drag_moved(window, cx),
@@ -9591,6 +9644,12 @@ impl ShelbiWindow {
             self.sync_chat(window, cx);
         }
         self.settle_detail_over(cx);
+        if self.rename.is_some() && !self.renaming() {
+            let this = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |this, cx| this.drop_orphan_rename(window, cx)).ok();
+            });
+        }
         // A switch (or a new window): this frame paints the project's
         // sidebar; the next builds its main view and attaches its sessions.
         if let Some(hold) = self.switch_hold.as_mut().filter(|_| !host_changed) {
@@ -9699,6 +9758,7 @@ impl ShelbiWindow {
             sidebar_reveal::place(shown_px, column_px(true), reveal.position, self.reveal.shown())
         });
         let column_shown = placement.is_some();
+        let shown_id = self.shown_id();
         // The region with the focus is on the canvas, every other on the
         // sidebar: each is drawn with its own theme.
         let nav_shown = column_shown && !self.chooser && !self.editing_workflow(cx);
@@ -9720,6 +9780,12 @@ impl ShelbiWindow {
                 layer("column-sidebar", l).child(sidebar::render(
                     SidebarProps {
                         model: &self.model,
+                        project: &shown_id,
+                        rename: self
+                            .rename_at(NamePlace::Header)
+                            .filter(|(id, _)| *id == shown_id)
+                            .map(|(_, input)| input),
+                        tab_menu_anchor: &self.tab_menu.anchor,
                         decisions: &self.decisions,
                         collapsed: &self.collapsed_sections,
                         folds: &self.folds,
@@ -9910,12 +9976,16 @@ impl ShelbiWindow {
                 TabBarProps {
                     tabs: &tabs,
                     hovered: self.hovered_tab.as_deref(),
+                    rename: self.rename_at(NamePlace::Tab),
                     command_held: self.command_held,
                     sidebar_shown: !self.collapsed,
                     reveal: reveal.position,
                     tab_menu: self.tab_menu.project().zip(tab_menu_phase).map(|(project, phase)| {
                         tab_bar::TabMenuProps {
                             project,
+                            shell: is_shell_tab(project),
+                            place: self.tab_menu.place,
+                            can_rename: self.can_rename(project),
                             can_close_others: self.tabs.projects().len() > 1,
                             targets: &move_targets,
                             submenu: self.tab_menu.submenu_open(),
@@ -10382,6 +10452,19 @@ impl ShelbiWindow {
         self.shown_id()
     }
 
+    /// The selected tab's id, a shell's included.
+    pub(crate) fn offscreen_selected_tab(&self) -> String {
+        self.tabs.order().iter().find(|id| self.shows(id)).cloned().unwrap_or_default()
+    }
+
+    /// Put tab `id`'s context menu where a right-click on its name would.
+    pub(crate) fn offscreen_anchor_tab_menu(&mut self, id: &str) {
+        let layout = self.tab_reorder.layout.borrow();
+        let before: f32 = self.tabs.order().iter().take_while(|t| *t != id).map(|t| layout.width(t)).sum();
+        let at = gpui::point(px(layout.first_x + before + layout.width(id) * 0.5), px(tab_bar::TAB_BAR_H * 0.5));
+        self.tab_menu.anchor.set(Some(gpui::Bounds::new(at, gpui::Size::default())));
+    }
+
     /// Give the nav the keyboard, as its chord does.
     pub(crate) fn offscreen_focus_nav(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus_sidebar(window, cx);
@@ -10519,6 +10602,9 @@ impl ShelbiWindow {
 #[path = "app_tab_tearoff.rs"]
 mod tab_tearoff_host;
 
+#[path = "app_rename.rs"]
+mod rename_host;
+
 #[path = "app_panes.rs"]
 mod panes_host;
 
@@ -10559,6 +10645,10 @@ mod settings_tests;
 #[cfg(test)]
 #[path = "app_docs_tests.rs"]
 mod docs_tests;
+
+#[cfg(test)]
+#[path = "app_rename_tests.rs"]
+mod rename_tests;
 
 #[cfg(test)]
 #[path = "app_feedback_tests.rs"]

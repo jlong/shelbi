@@ -6572,8 +6572,28 @@ fn the_settings_sidebar_is_dark_until_a_field_has_the_keys(cx: &mut TestAppConte
     assert!(s.read(|w, _| w.nav_is_dark()));
     s.click("settings-ansi-black-regular");
     assert!(!s.read(|w, _| w.nav_is_dark()), "a field on the page has the keys");
+    // The tab renamed meanwhile (`rename-shell-tabs`): the page stays dark,
+    // and the field has the keys again after.
+    let id = s.read(|w, _| w.shown_id());
+    let field = s.update(|_, window, cx| window.focused(cx)).expect("the field");
+    s.update(|w, window, cx| w.begin_rename(&id, NamePlace::Tab, window, cx));
+    s.settle();
+    s.settle();
+    assert!(s.read(|w, _| w.renaming() && !w.nav_is_dark()));
+    s.key("escape");
+    s.settle();
+    assert!(s.update(|_, window, _| field.is_focused(window)), "the field has the keys again");
+    assert!(!s.read(|w, _| w.renaming() || w.nav_is_dark()));
     // Back on the sidebar.
     s.h.focus_window();
+    s.settle();
+    assert!(s.read(|w, _| w.nav_is_dark()));
+    // Renamed with the sidebar focused, it stays with the sidebar.
+    s.update(|w, window, cx| w.begin_rename(&id, NamePlace::Tab, window, cx));
+    s.settle();
+    s.settle();
+    assert!(s.read(|w, _| w.renaming() && w.nav_is_dark()));
+    s.key("escape");
     s.settle();
     assert!(s.read(|w, _| w.nav_is_dark()));
 }

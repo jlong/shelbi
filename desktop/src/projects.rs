@@ -320,6 +320,19 @@ impl Catalog {
             .map(|p| p.label.clone())
     }
 
+    /// `project` was renamed: its label from now on, ahead of the next
+    /// refresh.
+    pub fn set_label(&self, project: &str, label: &str) {
+        let key = ProjectKey::local(project);
+        let mut inner = self.lock();
+        if let Some(p) = inner.projects.iter_mut().find(|p| p.name == project) {
+            p.label = label.to_string();
+        }
+        if let Some(m) = inner.skeletons.get_mut(&key) {
+            m.project_label = label.to_string();
+        }
+    }
+
     /// Whether `project` is in the catalog (as of its last refresh).
     pub fn lists(&self, project: &str) -> bool {
         self.lock().projects.iter().any(|p| p.name == project)

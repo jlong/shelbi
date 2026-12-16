@@ -2,7 +2,7 @@
 //! into a login shell, its tab marked with the terminal icon where a
 //! project's has its dot. Its session stays attached while another tab
 //! shows, its exit closes the tab, and so does ⌘W or its `×` (ending the
-//! session). It has no context menu and never drags.
+//! session). Its context menu is Rename Tab alone, and it never drags.
 //!
 //! The palette's Open shell commands (`desktop-palette-open-shell`) open one
 //! in a new tab after the others: in the home folder, the project's root,
@@ -26,7 +26,10 @@ use gpui::{Modifiers, TestAppContext};
 use shelbi_app::panes::PaneId;
 
 use super::new_tab_tests::{click, launch_deps, with_new_tab};
-use super::window_tests::{bounds_in, draw, fixture, open, read, shown, tabs_of, update, vcx, windows, Fixture};
+use super::rename_tests::{double_click, editing, keys, label};
+use super::window_tests::{
+    bounds_in, click_in, draw, fixture, open, read, right_click_in, shown, tabs_of, update, vcx, windows, Fixture,
+};
 use super::*;
 use super::pane_tests::{FakePanes, State as PaneState};
 use crate::panes::TestPanes;
@@ -251,11 +254,20 @@ fn the_only_tab_closing_leaves_the_chooser(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_shell_tab_has_no_menu_and_never_drags(cx: &mut TestAppContext) {
+fn a_shell_tabs_menu_is_rename_tab_alone_and_it_never_drags(cx: &mut TestAppContext) {
     let (f, _) = setup(cx);
     let (h, id) = with_shell(cx, &f);
-    update(cx, h, |w, window, cx| w.sidebar_event(SidebarEvent::OpenTabMenu(id.clone()), window, cx));
-    assert!(read(cx, h, |w, _| !w.tab_menu.is_open()));
+    update(cx, h, |w, _, _| w.reduce_motion = Rc::new(|| true));
+    right_click_in(cx, h, leak(format!("tab-{id}")));
+    assert!(read(cx, h, |w, _| w.tab_menu.is_open()));
+    assert!(bounds_in(cx, h, "tab-context-rename").is_some());
+    for gone in ["tab-context-close", "tab-context-close-others", "tab-context-move"] {
+        assert!(bounds_in(cx, h, gone).is_none(), "{gone} is a project's");
+    }
+    click_in(cx, h, "tab-context-rename");
+    assert_eq!(editing(cx, h), Some("zsh".into()), "the same editing a double click starts");
+    keys(cx, h, "escape");
+    assert_eq!((editing(cx, h), label(cx, h, &id)), (None, "zsh".into()));
     update(cx, h, |w, window, cx| w.sidebar_event(SidebarEvent::DragTab(id.clone()), window, cx));
     assert!(read(cx, h, |w, _| !w.tab_reorder.ghost_alive()));
     assert_eq!(tabs_of(cx, h), ["alpha", "beta", id.as_str()]);
@@ -488,6 +500,48 @@ fn a_shell_tab_comes_back_after_quit(cx: &mut TestAppContext) {
     click(cx, h, leak(format!("tab-{back}")));
     assert!(read(cx, h, |w, _| w.on_shell_tab() && w.shows(&back)));
     assert!(bounds_in(cx, h, "shell-tab").is_some());
+}
+
+#[gpui::test]
+fn a_renamed_shell_tab_keeps_its_name_through_titles_and_a_relaunch(cx: &mut TestAppContext) {
+    let (f, shells) = setup(cx);
+    let (h, id) = with_shell(cx, &f);
+    double_click(cx, h, leak(format!("tab-{id}")));
+    assert_eq!(editing(cx, h), Some("zsh".into()));
+    keys(cx, h, "d e v space 1 enter");
+    assert_eq!((editing(cx, h), label(cx, h, &id)), (None, "dev 1".into()));
+
+    // A program in it sets the terminal's title.
+    shells.panes.output(&shells.last_pane(), "\x1b]0;vim notes.md\x07");
+    cx.run_until_parked();
+    draw(cx, h);
+    assert_eq!(label(cx, h, &id), "dev 1");
+
+    // ⌘Q and the next launch.
+    let mut state = read(cx, h, |w, _| w.window_state.clone());
+    update(cx, h, |_, window, _| window.remove_window());
+    state.tabs = vec![ProjectKey::local("alpha"), ProjectKey::local("beta")];
+    let h = cx.update(|cx| {
+        open_window("alpha", 0, state, None, cx);
+        cx.global::<Shell>().windows.last().unwrap().handle
+    });
+    draw(cx, h);
+    draw(cx, h);
+    let back = shell_tab(cx, h);
+    assert_eq!(label(cx, h, &back), "dev 1");
+}
+
+#[gpui::test]
+fn a_shell_that_exits_while_its_renamed_takes_the_field_with_it(cx: &mut TestAppContext) {
+    let (f, shells) = setup(cx);
+    let (h, id) = with_shell(cx, &f);
+    age(cx, h, &id);
+    double_click(cx, h, leak(format!("tab-{id}")));
+    shells.exit();
+    cx.run_until_parked();
+    draw(cx, h);
+    draw(cx, h);
+    assert!(read(cx, h, |w, _| !w.tabs.contains(&id) && w.rename.is_none()));
 }
 
 #[gpui::test]

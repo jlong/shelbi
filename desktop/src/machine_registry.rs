@@ -758,6 +758,18 @@ impl MachineRegistry {
         .detach();
     }
 
+    /// `project` on `host` was renamed from here: the held listing says so at
+    /// once, and the windows take it ([`MachineEvent::Listed`]).
+    pub fn relabel_project(&mut self, host: &str, project: &str, label: &str, cx: &mut Context<Self>) {
+        let held = self.machines.get_mut(host).and_then(|m| m.remote.as_mut());
+        let Some(listed) = held.and_then(|r| r.listing.projects.iter_mut().find(|p| p.name == project)) else {
+            return;
+        };
+        listed.label = Some(label.to_string());
+        cx.emit(MachineEvent::Listed(host.to_string()));
+        cx.notify();
+    }
+
     /// A listing read for `host` over `link` came back.
     fn listing_landed(
         &mut self,

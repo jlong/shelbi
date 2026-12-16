@@ -1176,6 +1176,7 @@ impl gpui::Render for SwitcherView {
             TabBarProps {
                 tabs: &tabs,
                 hovered: None,
+                rename: None,
                 command_held: false,
                 sidebar_shown: true,
                 reveal: 1.0,
