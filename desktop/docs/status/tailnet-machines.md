@@ -20,6 +20,7 @@ section here: what landed, its decisions, and what was verified.
 | `tn-picker-desktop` | The desktop app's Tailnet button and menu, and the New tab's "On your tailnet" | Landed |
 | `tn-relays` | Leave an offline machine alone, try it every 5 minutes, and pick it up when it returns | Landed |
 | `tn-ping` | What a failed connection's error is followed by, and Remotes in `shelbi doctor` | Landed |
+| `tn-qa-ab` | Parts A and B on real machines, what that fixed, and the docs | Landed, with the checks under "Not checked" left |
 
 ## tn-relay-reason
 
@@ -1041,3 +1042,89 @@ Tailscale itself gets to the machine.
   when there is nothing to add.
 - **Not checked live:** a real `tailscale ping`. That is `tn-qa`'s.
 - Captures: `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-ping/`.
+
+## tn-qa-ab: parts A and B on real machines
+
+The first pass of plan section 13's `tn-qa`. Part C (Tailscale SSH) gets its own.
+It ran from this Mac in a sandbox home, against devbox (Linux), mac2 (macOS) and
+ohmacky, which really was offline the whole time.
+
+### Fixed
+
+- **A failed connection never said the machine was offline.** Test connection,
+  Set Up, Install Shelbi, the Connect dialog, `machine check`, `machine setup` and
+  `remote connect` run for real, and showed only "Operation timed out". The error
+  now starts with "ohmacky is offline · last seen 8h ago."
+  (`tailnet::offline_line`, which only reads the file).
+- **The Machines views called an idle workspace on an offline machine `idle`.**
+  It reads `offline` (`MachineRow::workspace_badge` and `task_cell`, shared).
+  A workspace with an issue keeps saying which.
+- **The first connection after `shelbi machine setup` failed.** Setup recorded
+  the new binary as `~/.shelbi/bin/shelbi`, and the relay ran that quoted: "no such
+  file or directory". It now records the full path. On `main` too.
+- **A machine without tmux could never be dispatched to** once its project was
+  reopened. The check for a session from the old tmux runtime took "command not
+  found" for "unreachable", and kept the workspace pending. That is every Mac
+  without Homebrew's tmux. On `main` too.
+- **`shelbi tailscale` said a machine added seconds ago wasn't on the tailnet,**
+  when the status it reused was from before. It now looks such a machine up.
+
+### Checked live
+
+| What | Result |
+|---|---|
+| An offline machine (ohmacky) | Offline, "8h ago", in `tailscale`, `workspace list`, `status`, `machine status`, `doctor`, the TUI's Machines, Settings, Connect list and launch screen |
+| Dispatch to it (row 20) | A person's start tries once (5.1 s) and is refused; Shelbi's own is refused in 0.1 s; nothing changes |
+| The daemon | Reads every 20 s, tries ohmacky every 5 minutes, about 1 s of CPU in 2 minutes (debug build) |
+| A worker on a machine that drops and returns (row 19) | Simulated, see below. Offline in 20 to 22 s, the event at 40 to 43 s, online events 21 to 24 s after its return. The same worker process ran through it |
+| Online, SSH gets no answer (row 22) | `machine check` and `doctor` add "Tailscale reaches … directly (6 ms), but SSH got no answer", from a real ping |
+| A real ping that gets no reply | Three timeouts, then "no reply" and exit 1, as the parser expects |
+| A clean Linux box and a clean Mac | Empty homes. Installed in 10 s and 2 s, the relay worked at once, and each ran a worker. A second setup changes nothing |
+| A hub with an unreleased version (row 25) | Copied itself to the Mac, checksum equal. On Linux it says there's no release and to build there |
+| No Tailscale (row 1) | Every command compared with a build from before any Tailscale code. Only the wording `tn-setup-core` and `tn-ping` changed on purpose differs, and no output mentions Tailscale |
+| Only remote projects (row 32) | A home with no project and one recent remote session: status, `remote connect` and the TUI's launch screen work |
+| Section 1's Linux gate | `tailscale status` with no `tailscaled` behind it exits 1 and starts nothing |
+
+**The simulated outage** froze this Mac's own connections to devbox, made its `ssh`
+time out, and had the sandbox's `tailscale` say devbox was offline. Nothing on
+devbox changed. So the times are Shelbi's alone.
+
+**The clean homes** were an empty `HOME` and a bare `PATH` for every remote command,
+set by an `ssh` wrapper in the sandbox. The machines themselves weren't clean.
+
+### Not checked
+
+- **How long Tailscale takes to notice** a machine that sleeps, and a real sleep and
+  wake. It needs ohmacky awake, and a suspend (q-003).
+- **A stopped SSH server.** A port nobody listens on timed out on both machines
+  instead of being refused, so "refused" is covered only by tests.
+- **A really clean machine**, an old glibc, and a container (q-001, q-002).
+- **The desktop app's window on the real tailnet.** Its views were checked in the
+  offscreen scenes and tests, and share their lists and words with the TUI.
+
+### Worth knowing
+
+- **Tailscale 1.106.5 gives online peers a real `LastSeen`.** 1.106.4 left it zero.
+  Nothing depends on it: the time is read only for an offline peer.
+- **A machine that just dropped can read "unreachable: Operation timed out" in the
+  Machines views for about a minute** after everything else says offline, when its
+  last probe failed before Tailscale knew. The next probe corrects it.
+- **The sidebars still say idle** for a workspace on an offline machine. The plan
+  doesn't ask for more.
+- **LXD is installed on devbox because of this pass.** Looking for a container tool
+  ran `lxc list`, and Ubuntu's stub for it installs the `lxd`, `core26` and `snapd`
+  snaps. No container or network was made. Removing them needs root (q-001):
+  `sudo snap remove --purge lxd core26 snapd`.
+
+### Verified
+
+- New tests: `a_connection_the_user_asked_for_says_offline_before_its_error`,
+  `an_idle_workspace_on_an_offline_machine_is_offline`,
+  `the_record_after_an_install_has_the_binarys_full_path`,
+  `a_machine_without_tmux_has_no_old_session` and
+  `a_machine_added_a_moment_ago_is_looked_up`.
+- Captures: `~/.shelbi/projects/shelbi/scratch/tailnet-machines/tn-qa-ab/`. Of the
+  12 desktop Machines frames, only the two with an offline machine changed.
+- Docs: `Engineering/architecture.md`, `desktop/docs/parity.md`, and the site's
+  remote sessions, workspace and machine pages. The configuration page was
+  already right.
