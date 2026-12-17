@@ -91,7 +91,7 @@ impl SshLayer {
         self.layer.is_some()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn view(&self) -> Option<View> {
         match self.layer.as_ref()? {
             Layer::Dialog(d) => Some(d.ssh.view()),

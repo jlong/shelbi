@@ -10,9 +10,13 @@ use shelbi_app::launch::setup::SetupKind;
 use shelbi_app::settings::tailscale::{Reading, Tailscale};
 use shelbi_app::settings::tailscale_ssh::test_support::{by_hand, every_row, machine, refused, FakeSsh};
 use shelbi_app::settings::tailscale_ssh::{
-    Again, Failed, Machine, Offers, Phase, Press, Progress, Turn, View as SshView, ACCESS_CONTROLS,
+    Failed, Machine, Offers, Phase, Press, Progress, Turn, View as SshView, ACCESS_CONTROLS,
 };
-use shelbi_state::tailnet::ssh::{Use, WhyNot};
+use shelbi_state::tailnet::ssh::Use;
+#[cfg(unix)]
+use shelbi_state::tailnet::ssh::WhyNot;
+#[cfg(unix)]
+use shelbi_app::settings::tailscale_ssh::Again;
 
 use super::smoke::Harness;
 use super::tailscale_tests::{config, general, saved};
@@ -22,6 +26,7 @@ use crate::platform::launch::StagedSsh;
 use crate::views::settings::SettingsView;
 
 const SWITCH: &str = "settings-tailscale-ssh-switch";
+#[cfg(unix)]
 const DIALOG: &str = "ssh-dialog";
 const LINK: &str = "https://login.tailscale.com/a/123";
 
