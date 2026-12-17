@@ -18,8 +18,13 @@
 //! A shell tab (`desktop-open-shell`, a login shell the New tab's Open Shell
 //! opened) draws the terminal mark where a project's tab has its dot, and
 //! says the shell's name; hovered, its mark is the same `×`, which closes
-//! the shell without asking. It lives in its window: it has no context menu
-//! and never drags.
+//! the shell without asking. It lives in its window: it never drags, and its
+//! context menu has one row, Rename Tab.
+//!
+//! Double-clicking a tab, or its menu's Rename Project (Rename Tab on a
+//! shell's), edits its name in place ([`super::name_field`]): the name becomes
+//! a field with all of it selected. Return or leaving the field saves, Esc
+//! doesn't. The tab takes no click or drag meanwhile: they are the field's.
 //!
 //! A tab whose project is quitting (its close confirmed, the orchestrator's
 //! handoff and shutdown still in flight) shows the app's spinner in its
@@ -47,7 +52,7 @@
 //! the pointer ([`TabMenu`]): "Close Project", closing that tab's project as
 //! its `×` does, and "Close All Other Projects", closing every other tab's
 //! after one confirmation (dimmed while it's the only tab), then, past a
-//! rule, "Move to Window", whose submenu lists the other Shelbi windows (by
+//! rule, "Rename Project" and "Move to Window", whose submenu lists the other Shelbi windows (by
 //! title) and New Window: picking one moves the tab there as a drag between
 //! windows would, which is the only way to on Wayland, where a drag can't
 //! find another window ([`tab_tearoff`]). It is dimmed with nowhere to go
@@ -98,12 +103,14 @@ use std::f32::consts::FRAC_PI_4;
 use std::time::Instant;
 
 use gpui::{
-    canvas, deferred, div, point, prelude::*, px, radians, AnyElement, App, Bounds, Context, DispatchPhase, Div,
-    Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Size, Stateful, Transformation,
+    canvas, deferred, div, point, prelude::*, px, radians, AnyElement, App, Bounds, ClickEvent, Context, DispatchPhase,
+    Div, Entity, FocusHandle, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, SharedString, Size, Stateful, Transformation,
     Window,
 };
+use gpui_kit::component::input::InputState;
 use shelbi_app::overlay::palette::{project_indicator, ProjectIndicator};
 
+use super::name_field::{self, NamePlace};
 use super::project_menu;
 use super::sidebar::{self, SidebarEvent, SidebarHost, TOOLBAR_BUTTON, TRAFFIC_LIGHTS_RIGHT, WINDOW_CONTROLS_W};
 use super::tab_drag::{SharedLayout, TabFrame};
@@ -145,6 +152,9 @@ const TAB_PAD_RIGHT: f32 = 20.0;
 const TAB_GAP: f32 = 8.0;
 /// The widest a tab grows; a longer name truncates.
 const TAB_MAX_W: f32 = 240.0;
+/// The narrowest a tab is while its name is edited, so a short name's field
+/// has room to type in.
+const TAB_RENAME_MIN_W: f32 = 180.0;
 /// The 1pt rule between tabs.
 const RULE_W: f32 = 1.0;
 /// The `+` tab and the rule after it: no drop gap over it.
@@ -164,9 +174,9 @@ const MENU_W: f32 = 240.0;
 /// Its Move to Window submenu's width.
 const SUBMENU_W: f32 = 200.0;
 /// How far down the menu the Move to Window row starts: the menu's 4pt
-/// padding, the two Close rows, and the rule ([`project_menu::divider`]'s
-/// 8 + 1 + 8). The submenu's first row lines up with it.
-const MOVE_ROW_Y: f32 = 4.0 + 2.0 * project_menu::ROW_H + 17.0;
+/// padding, the two Close rows, the rule ([`project_menu::divider`]'s
+/// 8 + 1 + 8), and the Rename row. The submenu's first row lines up with it.
+const MOVE_ROW_Y: f32 = 4.0 + 3.0 * project_menu::ROW_H + 17.0;
 /// A tab's context menu's gap under the pointer.
 pub(super) const CONTEXT_GAP: f32 = 2.0;
 
@@ -202,7 +212,7 @@ pub struct Tab {
     /// over its name.
     pub closing: bool,
     /// A shell's tab, no project's: the terminal mark in its dot's place,
-    /// no context menu, no drag.
+    /// Rename Tab alone in its context menu, no drag.
     pub shell: bool,
 }
 
@@ -211,6 +221,8 @@ pub struct TabBarProps<'a> {
     pub tabs: &'a [Tab],
     /// The tab under the pointer (its dot is an `×`).
     pub hovered: Option<&'a str>,
+    /// The tab whose name is being edited, and the field it's edited in.
+    pub rename: Option<(&'a str, &'a Entity<InputState>)>,
     /// ⌘ is held: the first nine tabs show their ⌘N.
     pub command_held: bool,
     /// The sidebar shows, or is on its way (the Toggle sidebar tooltip says
@@ -262,7 +274,7 @@ pub struct TabGhost {
 
 impl Render for TabGhost {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         let now = Instant::now();
         let Some(drag) = tab_tearoff::session(cx) else {
             return tab_tearoff::ghost(self.label.clone(), self.indicator, 0.0, self.tab_w, &theme).into_any_element();
@@ -299,6 +311,8 @@ fn drag_live(layout: &SharedLayout, cx: &App) -> bool {
 /// How one tab draws this frame, beyond the tab itself.
 struct TabLook {
     hovered: bool,
+    /// Its name is being edited, in this field.
+    rename: Option<Entity<InputState>>,
     hotkey: Option<String>,
     /// It is the tab being dragged: its slot draws empty.
     lifted: bool,
@@ -342,6 +356,12 @@ impl MoveTarget {
 pub struct TabMenuProps<'a> {
     /// The project whose tab was right-clicked.
     pub project: &'a str,
+    /// It's a shell's tab: the menu is Rename Tab alone.
+    pub shell: bool,
+    /// Where Rename edits the name: where the menu was opened.
+    pub place: NamePlace,
+    /// Its name can be edited now (the row is dimmed while it can't).
+    pub can_rename: bool,
     /// Another tab is open: "Close All Other Projects" can run.
     pub can_close_others: bool,
     /// Where Move to Window can take the tab (none: the row is dimmed).
@@ -362,15 +382,34 @@ pub struct TabMenuProps<'a> {
 pub enum TabMenuRow {
     CloseProject,
     CloseOthers,
+    /// Edits the tab's name in place.
+    Rename,
     /// Opens the Move to Window submenu.
     MoveToWindow,
 }
 
 impl TabMenuRow {
-    pub const ALL: [TabMenuRow; 3] = [TabMenuRow::CloseProject, TabMenuRow::CloseOthers, TabMenuRow::MoveToWindow];
+    pub const ALL: [TabMenuRow; 4] = [
+        TabMenuRow::CloseProject,
+        TabMenuRow::CloseOthers,
+        TabMenuRow::Rename,
+        TabMenuRow::MoveToWindow,
+    ];
 
-    pub fn label(self) -> &'static str {
+    /// The rows a tab's menu lists: a project's all of them, a shell's only
+    /// Rename.
+    pub fn listed(shell: bool) -> &'static [TabMenuRow] {
+        if shell {
+            &[TabMenuRow::Rename]
+        } else {
+            &TabMenuRow::ALL
+        }
+    }
+
+    pub fn label(self, shell: bool) -> &'static str {
         match self {
+            TabMenuRow::Rename if shell => "Rename Tab",
+            TabMenuRow::Rename => "Rename Project",
             TabMenuRow::CloseProject => "Close Project",
             TabMenuRow::CloseOthers => "Close All Other Projects",
             TabMenuRow::MoveToWindow => "Move to Window",
@@ -381,6 +420,7 @@ impl TabMenuRow {
         match self {
             TabMenuRow::CloseProject => "tab-context-close",
             TabMenuRow::CloseOthers => "tab-context-close-others",
+            TabMenuRow::Rename => "tab-context-rename",
             TabMenuRow::MoveToWindow => "tab-context-move",
         }
     }
@@ -400,6 +440,10 @@ pub struct TabMenu {
     sub_highlight: Option<usize>,
     /// The pointer where the tab was right-clicked (the menu's anchor).
     pub anchor: Anchor,
+    /// What was right-clicked: the tab, or the sidebar header's name.
+    pub place: NamePlace,
+    /// What had the keyboard when it opened: a rename gives it back.
+    pub focus_before: Option<FocusHandle>,
 }
 
 impl TabMenu {
@@ -622,6 +666,7 @@ pub fn render<H: SidebarHost>(props: TabBarProps<'_>, theme: &Theme, cx: &mut Co
     for (ix, tab) in props.tabs.iter().enumerate().filter(|(_, t)| t.name != NEW_TAB) {
         let look = TabLook {
             hovered: props.hovered == Some(tab.name.as_str()),
+            rename: props.rename.filter(|(id, _)| *id == tab.name).map(|(_, input)| input.clone()),
             hotkey: (props.command_held && ix < 9).then(|| tab_hotkey(ix as u8 + 1)),
             lifted: props.slide.lifted.as_deref() == Some(tab.name.as_str()),
         };
@@ -850,7 +895,11 @@ fn render_tab<H: SidebarHost>(
     theme: &Theme,
     cx: &mut Context<H>,
 ) -> Stateful<Div> {
-    let TabLook { hovered, hotkey, lifted } = look;
+    let TabLook { hovered, rename, hotkey, lifted } = look;
+    let editing = rename.is_some();
+    // It keeps its width while it's edited, with room for a short name's
+    // field.
+    let edit_w = (layout.borrow().width(&tab.name) - RULE_W).clamp(TAB_RENAME_MIN_W, TAB_MAX_W);
     let key = tab.name.clone();
     let selector = format!("tab-{key}");
     let name = tab.name.clone();
@@ -939,6 +988,10 @@ fn render_tab<H: SidebarHost>(
             .into_any_element()
     };
     let shell = tab.shell;
+    let label = match &rename {
+        Some(input) => name_field::render(input, "tab-rename", Type::BaseMedium, theme, cx).into_any_element(),
+        None => tab_name(tab, theme).into_any_element(),
+    };
     div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector.clone())
@@ -950,40 +1003,50 @@ fn render_tab<H: SidebarHost>(
         .h(px(TAB_BAR_H))
         .min_w_0()
         .max_w(px(TAB_MAX_W))
+        .when(editing, |d| d.flex_none().w(px(edit_w)))
         .pl(px(TAB_PAD_LEFT))
         .pr(px(TAB_PAD_RIGHT))
         .overflow_hidden()
-        .cursor_pointer()
+        .when(!editing, |d| d.cursor_pointer())
         .when(tab.selected, |d| d.bg(theme.canvas))
         // Lifted: its slot draws empty (the ghost has it).
         .when(lifted, |d| d.opacity(0.0))
         .child(lead)
-        .child(tab_name(tab, theme))
-        .children(hotkey.map(|h| {
+        .child(label)
+        .children(hotkey.filter(|_| !editing).map(|h| {
             let badge = format!("tab-hotkey-{key}");
             style::hotkey(&h, theme).px_0().debug_selector(move || badge)
         }))
         .on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
             this.sidebar_event(SidebarEvent::HoverTab(hover_name.clone(), *hovered), window, cx)
         }))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.sidebar_event(SidebarEvent::SwitchTo(name.clone()), window, cx)
-        }))
-        // Its context menu, at the pointer (a project's: a shell has none).
-        .when(!shell, |d| {
+        // A click selects it, and the second of a double click edits its name.
+        .when(!editing, |d| {
+            d.on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                let event = if ev.click_count() == 2 {
+                    SidebarEvent::RenameTab(name.clone(), NamePlace::Tab)
+                } else {
+                    SidebarEvent::SwitchTo(name.clone())
+                };
+                this.sidebar_event(event, window, cx)
+            }))
+        })
+        // Its context menu, at the pointer.
+        .when(!editing, |d| {
             d.on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
                     cx.stop_propagation();
                     menu_anchor.set(Some(Bounds::new(ev.position, Size::default())));
-                    this.sidebar_event(SidebarEvent::OpenTabMenu(menu_name.clone()), window, cx)
+                    this.sidebar_event(SidebarEvent::OpenTabMenu(menu_name.clone(), NamePlace::Tab), window, cx)
                 }),
             )
         })
         // A drag (past gpui's threshold, so a click stays a click) carries
         // the tab; the ghost starts where the tab sits under the pointer. A
-        // shell's stays put.
-        .when(!shell, |d| d.on_drag(drag, move |drag: &TabDrag, offset, window, cx: &mut App| {
+        // shell's stays put, and so does one being renamed (a drag in its
+        // field selects text).
+        .when(!shell && !editing, |d| d.on_drag(drag, move |drag: &TabDrag, offset, window, cx: &mut App| {
             let (label, indicator) = (drag.label.clone(), indicator(drag.working));
             let tab_w = (layout.borrow().width(&drag.project) - RULE_W).max(0.0);
             let ghost = cx.new(|_| TabGhost { label, indicator, tab_w });
@@ -1037,22 +1100,24 @@ fn render_tab_menu_layer<H: SidebarHost>(
 }
 
 /// The context menu's rows: Close Project, then Close All Other Projects
-/// (dimmed while there is no other tab), a rule, and Move to Window (dimmed
-/// with nowhere to go), on the menus' raised fill.
+/// (dimmed while there is no other tab), a rule, Rename Project, and Move to
+/// Window (dimmed with nowhere to go), on the menus' raised fill. A shell's is
+/// Rename Tab alone.
 fn render_tab_menu<H: SidebarHost>(menu: &TabMenuProps<'_>, theme: &Theme, cx: &mut Context<H>) -> impl IntoElement {
-    let rows = TabMenuRow::ALL.into_iter().flat_map(|row| {
+    let rows = TabMenuRow::listed(menu.shell).iter().copied().flat_map(|row| {
         let id = SharedString::from(row.selector());
-        let rule = (row == TabMenuRow::MoveToWindow).then(|| project_menu::divider(theme).into_any_element());
+        let rule = (row == TabMenuRow::Rename && !menu.shell).then(|| project_menu::divider(theme).into_any_element());
         let disabled = match row {
             TabMenuRow::CloseProject => false,
             TabMenuRow::CloseOthers => !menu.can_close_others,
+            TabMenuRow::Rename => !menu.can_rename,
             TabMenuRow::MoveToWindow => menu.targets.is_empty(),
         };
         let element = if disabled {
-            project_menu::disabled_text_row(id.clone(), id, row.label(), theme).into_any_element()
+            project_menu::disabled_text_row(id.clone(), id, row.label(menu.shell), theme).into_any_element()
         } else if row == TabMenuRow::MoveToWindow {
             let lit = menu.highlight == Some(row) || menu.submenu;
-            let row = project_menu::text_row(id.clone(), id, row.label(), lit, theme)
+            let row = project_menu::text_row(id.clone(), id, row.label(menu.shell), lit, theme)
                 .child(heroicon(icons::CHEVRON_RIGHT_MENU).flex_none().text_color(theme.gray))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.sidebar_event(SidebarEvent::OpenTabSubmenu, window, cx)
@@ -1060,11 +1125,13 @@ fn render_tab_menu<H: SidebarHost>(menu: &TabMenuProps<'_>, theme: &Theme, cx: &
             on_row_hover("tab-context-move-hover", SidebarEvent::OpenTabSubmenu, row, cx).into_any_element()
         } else {
             let project = menu.project.to_string();
+            let place = menu.place;
             let hover_id = SharedString::from(format!("{}-hover", row.selector()));
-            let row = project_menu::text_row(id.clone(), id, row.label(), menu.highlight == Some(row), theme)
+            let row = project_menu::text_row(id.clone(), id, row.label(menu.shell), menu.highlight == Some(row), theme)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let event = match row {
                         TabMenuRow::CloseOthers => SidebarEvent::CloseOtherTabs(project.clone()),
+                        TabMenuRow::Rename => SidebarEvent::RenameTab(project.clone(), place),
                         _ => SidebarEvent::CloseTab(project.clone()),
                     };
                     this.sidebar_event(event, window, cx)
@@ -1326,6 +1393,8 @@ mod tests {
         assert_eq!(m.highlight(), Some(TabMenuRow::CloseProject));
         m.step(1, |_| true);
         assert_eq!(m.highlight(), Some(TabMenuRow::CloseOthers));
+        m.step(1, |_| true);
+        assert_eq!(m.highlight(), Some(TabMenuRow::Rename));
         m.step(1, |_| true);
         assert_eq!(m.highlight(), Some(TabMenuRow::MoveToWindow));
         m.step(1, |_| true);

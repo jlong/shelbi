@@ -658,7 +658,7 @@ impl Select {
     }
 
     fn render_trigger(&self, focused: bool, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let id = SharedString::from(format!("{}-button", self.id));
         let selector = id.clone();
         let interactive = self.takes_input();
@@ -784,7 +784,7 @@ impl Select {
     }
 
     fn render_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let opaque = theme.opaque();
         let prefix = self.id.clone();
         let lines = self.lines(cx);

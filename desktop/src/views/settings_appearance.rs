@@ -43,6 +43,7 @@ use crate::app_icon;
 use crate::elements::controls;
 use crate::theme::motion;
 use crate::theme::style::{self, Type, Typography};
+use crate::theme::surface;
 use crate::theme::window::WindowLook;
 use crate::theme::Theme;
 use crate::views::settings_ui::{self as ui, CalloutTone};
@@ -181,7 +182,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         // A config that won't read leaves the page read-only.
         let unread = !self.loaded && matches!(self.state, SaveStatus::Failed(_));
         let page = ui::page(PAGE_ID, "Global", "Appearance", &theme)
@@ -278,7 +279,7 @@ impl SettingsView {
         let focused = self.gallery_focus().is_focused(window);
         let cursor = self.gallery.cursor();
         let mode = self.theme_mode(cx);
-        let omarchy_present = cx.global::<Theme>().environment().omarchy.is_some();
+        let omarchy_present = Theme::of(cx).environment().omarchy.is_some();
 
         let chip = |value: ThemePreference, cx: &mut Context<Self>| {
             let id = SharedString::from(mode_selector(value));
@@ -477,7 +478,8 @@ pub fn theme_preview(p: &Preview) -> Div {
         .px(px(3.0))
         .py(px(PREVIEW_PAD_Y))
         .rounded_l(px(PREVIEW_RADIUS))
-        .bg(rgb(p.sidebar))
+        // As far from the background as the app would put it.
+        .bg(rgb(surface::set_apart(p.sidebar, p.background, surface::MIN_STEP)))
         .child(item(0.8, false))
         .child(item(0.65, true))
         .child(item(0.75, false))

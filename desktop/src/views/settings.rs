@@ -100,6 +100,7 @@ use gpui::{
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use shelbi_app::settings::general::{Change, GeneralForm, PickerEntry, Preferences, SaveStatus, ToolSetting};
+use shelbi_app::settings::tailscale::{Reading, Watch};
 use shelbi_app::settings::theme_gallery::{self, Arrow, CardId, Gallery};
 use shelbi_app::theme::{Appearance, ClientTheme};
 use shelbi_state::{
@@ -143,6 +144,8 @@ use crate::theme::Theme;
 // Each page with its own render code: the view routes to it.
 #[path = "settings_general.rs"]
 mod general;
+#[path = "settings_tailscale_ssh.rs"]
+mod tailscale_ssh;
 #[path = "settings_appearance.rs"]
 mod appearance;
 #[cfg(test)]
@@ -164,6 +167,33 @@ const DEFAULT_SIZE: u16 = DEFAULT_FONT_SIZE as u16;
 /// The Terminal preview's inset inside its border: the cards' 16, so the
 /// 240pt preview keeps room for the session's banner and its colors.
 pub(crate) const PREVIEW_INSET: f32 = 16.0;
+
+/// How the app looks for Tailscale (blocking). Unset, it's the real one, and
+/// nothing at all under test or in a visual check.
+#[derive(Clone)]
+pub struct TailscaleReader(pub Arc<dyn Fn() -> Option<Reading> + Send + Sync>);
+
+impl gpui::Global for TailscaleReader {}
+
+impl TailscaleReader {
+    fn get(cx: &App) -> Option<TailscaleReader> {
+        cx.try_global::<TailscaleReader>()
+            .cloned()
+            .or_else(|| {
+                if cfg!(any(test, feature = "visual-check")) {
+                    return None;
+                }
+                let actions = crate::platform::launch::ssh_actions(cx);
+                Some(TailscaleReader(Arc::new(move || {
+                    shelbi_app::settings::tailscale::read(&|host, name| actions.busy(host, name))
+                })))
+            })
+    }
+}
+
+/// How often an open Settings asks whether a look for Tailscale is due
+/// ([`Watch`] says when).
+const TAILSCALE_TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The values the view edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -441,6 +471,14 @@ pub struct SettingsView {
     diff_select: Entity<ToolSelect>,
     command_input: Entity<InputState>,
     app_icons: AppIcons,
+    /// When to look for Tailscale, its switch's keys, the field the Shelbi
+    /// tag is typed in, and the tag last put there.
+    tailscale: Watch,
+    tailscale_focus: FocusHandle,
+    /// "Connect with Tailscale SSH": its table and dialog.
+    ssh: tailscale_ssh::SshPart,
+    tag_input: Entity<InputState>,
+    tag_shown: String,
     /// The ANSI colors the user changed, the sixteen fields they are typed
     /// in (regular 0 to 7, then bold 8 to 15), and which of those hold text
     /// that isn't a color.
@@ -548,6 +586,8 @@ impl SettingsView {
         let editor_select = cx.new(|cx| ToolSelect::new(ToolSetting::Editor, tools.picker(ToolSetting::Editor), cx));
         let diff_select = cx.new(|cx| ToolSelect::new(ToolSetting::DiffTool, tools.picker(ToolSetting::DiffTool), cx));
         let command_input = cx.new(|cx| InputState::new(window, cx));
+        let tag_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(shelbi_state::DEFAULT_TAILSCALE_TAG));
         let mut subscriptions = vec![
             cx.subscribe(&contrast_slider, |this, _, event: &SliderEvent, cx| this.slide_contrast(*event, cx)),
             cx.subscribe(&opacity_slider, |this, _, event: &SliderEvent, cx| {
@@ -576,6 +616,7 @@ impl SettingsView {
                 WorkspacesEvent::Open(intent) => cx.emit(SettingsEvent::OpenPoolForm(intent.clone())),
                 WorkspacesEvent::Changed => cx.emit(SettingsEvent::PoolChanged),
                 WorkspacesEvent::Leave => cx.emit(SettingsEvent::Leave),
+                WorkspacesEvent::ShowGeneral => cx.emit(SettingsEvent::ShowPage(SettingsPage::General)),
             }),
             cx.subscribe(&navigation, |_, _, event: &NavigationEvent, cx| match event {
                 NavigationEvent::Saved(views) => cx.emit(SettingsEvent::NavChanged(views.clone())),
@@ -597,6 +638,11 @@ impl SettingsView {
             cx.subscribe_in(&command_input, window, |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. }) {
                     this.commit_command(window, cx);
+                }
+            }),
+            cx.subscribe_in(&tag_input, window, |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    this.commit_tag(window, cx);
                 }
             }),
             // The terminal font changed elsewhere (⌘+ / ⌘−, another
@@ -647,6 +693,11 @@ impl SettingsView {
             diff_select,
             command_input,
             app_icons: AppIcons::new(),
+            tailscale: Watch::default(),
+            tailscale_focus: cx.focus_handle(),
+            ssh: tailscale_ssh::SshPart::new(cx),
+            tag_input,
+            tag_shown: String::new(),
             ansi: [None; 16],
             ansi_inputs,
             ansi_invalid: [false; 16],
@@ -696,6 +747,7 @@ impl SettingsView {
         if !cfg!(test) {
             view.load(window, cx);
         }
+        view.watch_tailscale(cx);
         view
     }
 
@@ -706,10 +758,13 @@ impl SettingsView {
 
     /// Fill the form from `cfg` as reading `config.yaml` does (a test's
     /// view reads no disk), which lets it save.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "visual-check"))]
     pub fn load_config(&mut self, cfg: UserConfig, window: &mut Window, cx: &mut Context<Self>) {
         self.fill(&cfg, window, cx);
-        self.saved = cfg;
+        #[cfg(test)]
+        {
+            self.saved = cfg;
+        }
     }
 
     /// The config as a test's view last saved it.
@@ -802,6 +857,12 @@ impl SettingsView {
         self.navigation.clone()
     }
 
+    /// The shown project was renamed outside Settings: its Project page, if it
+    /// has read the config, reads it again.
+    pub(crate) fn project_renamed(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.properties.update(cx, |p, cx| p.refresh(window, cx));
+    }
+
     /// The Properties page's view.
     #[cfg(any(test, feature = "visual-check"))]
     pub(crate) fn properties(&self) -> Entity<PropertiesPage> {
@@ -866,6 +927,10 @@ impl SettingsView {
             machine_form::Engine::current(cx)
         };
         let view = cx.new(|cx| MachineFormView::new(form, engine, window, cx));
+        if matches!(intent, Intent::AddMachine) {
+            let peers = crate::platform::launch::project_peers(self.project.source.clone(), cx);
+            view.update(cx, |form, cx| form.offer_tailnet(peers, window, cx));
+        }
         let sub = cx.subscribe_in(&view, window, |this, _, event: &MachineFormEvent, window, cx| {
             let saved = matches!(event, MachineFormEvent::Saved(_));
             this.close_machine_form(saved, window, cx);
@@ -1052,8 +1117,125 @@ impl SettingsView {
                 _ => {}
             }
             self.page = page;
+            self.look_for_tailscale(cx);
             cx.notify();
         }
+    }
+
+    // --- Tailscale ---------------------------------------------------------
+
+    /// Look for Tailscale while Settings is open, as [`Watch`] says.
+    fn watch_tailscale(&mut self, cx: &mut Context<Self>) {
+        if TailscaleReader::get(cx).is_none() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            while this.update(cx, |this, cx| this.look_for_tailscale(cx)).is_ok() {
+                cx.background_executor().timer(TAILSCALE_TICK).await;
+            }
+        })
+        .detach();
+    }
+
+    /// Look for Tailscale off the UI thread when a look is due and the page
+    /// shown depends on it.
+    fn look_for_tailscale(&mut self, cx: &mut Context<Self>) {
+        let shown = matches!(self.page, SettingsPage::General | SettingsPage::Workspaces);
+        let Some(reader) = TailscaleReader::get(cx).filter(|_| shown) else {
+            return;
+        };
+        if !self.tailscale.begin(Instant::now()) {
+            return;
+        }
+        let look = cx.background_executor().spawn(async move { (reader.0)() });
+        cx.spawn(async move |this, cx| {
+            let reading = look.await;
+            this.update(cx, |this, cx| this.tailscale_read(reading, cx)).ok();
+        })
+        .detach();
+    }
+
+    /// Look now, whenever the next look was due.
+    fn look_again(&mut self, cx: &mut Context<Self>) {
+        self.tailscale.ask();
+        self.look_for_tailscale(cx);
+    }
+
+    /// A look for Tailscale ended (`None`: it couldn't look).
+    pub(crate) fn tailscale_read(&mut self, reading: Option<Reading>, cx: &mut Context<Self>) {
+        self.tailscale.landed(Instant::now(), reading.as_ref());
+        if let Some(reading) = reading {
+            self.tools.set_found(reading.found);
+            self.ssh.table.set_machines(reading.machines);
+            self.follow_tailscale(cx);
+        }
+    }
+
+    /// Settings ▸ Workspaces says where Tailscale's settings are while this
+    /// computer uses it.
+    fn follow_tailscale(&mut self, cx: &mut Context<Self>) {
+        let in_use = self.tools.tailscale_in_use();
+        self.workspaces.update(cx, |p, cx| p.set_tailscale(in_use, cx));
+        cx.notify();
+    }
+
+    /// Flip "Use Tailscale for machine status" and save it.
+    pub(crate) fn toggle_tailscale(&mut self, cx: &mut Context<Self>) {
+        if let Some(change) = self.tools.toggle_tailscale() {
+            self.write_tool(change, cx);
+        }
+    }
+
+    /// Return in the Shelbi tag's field, or its focus moved on: save the tag
+    /// when it changed. One Tailscale couldn't have stays, with why.
+    fn commit_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.tag_input.read(cx).value().to_string();
+        if text == self.tag_shown || !self.tools.begin_edit_tag() {
+            return;
+        }
+        if let Some(draft) = self.tools.draft_mut() {
+            draft.clear();
+            draft.paste(&text);
+        }
+        match self.tools.commit_edit() {
+            Some(change) => {
+                // As it's being saved, so a failed save has one to put back.
+                self.show_tag(window, cx);
+                self.write_tool(change, cx);
+            }
+            // The same tag, typed another way: show it as it's saved.
+            None if self.tools.draft_error().is_none() => self.show_tag(window, cx),
+            None => {}
+        }
+        cx.notify();
+    }
+
+    /// Esc in the Shelbi tag's field: the saved tag comes back.
+    fn cancel_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tools.cancel_edit();
+        self.show_tag(window, cx);
+        self.tailscale_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Show the tag in its field when it isn't the one put there last (read,
+    /// saved, or put back by a failed save), and never over what's typed.
+    fn follow_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tag_shown != self.tools.tailscale().tag() {
+            self.show_tag(window, cx);
+        }
+    }
+
+    fn show_tag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tag_shown = self.tools.tailscale().tag().to_string();
+        let tag = self.tag_shown.clone();
+        self.tag_input.update(cx, |s, cx| s.set_value(tag, window, cx));
+    }
+
+    /// The Shelbi tag's field (tests).
+    #[cfg(test)]
+    pub(crate) fn tag_input(&self) -> Entity<InputState> {
+        self.tag_input.clone()
     }
 
     /// Flip a notification switch and save.
@@ -1116,6 +1298,7 @@ impl SettingsView {
         self.show_colors(window, cx);
         self.tools.load(Ok(Preferences::from_config(cfg)), std::env::var("EDITOR").ok());
         self.sync_tools(cx);
+        self.follow_tailscale(cx);
         self.loaded = true;
     }
 
@@ -1429,15 +1612,14 @@ impl SettingsView {
 
     /// Retry on General's failure callout: read the config again when it
     /// wouldn't read (`unread`), else repeat the write that failed.
-    fn retry_general(&mut self, unread: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn retry_general(&mut self, unread: bool, window: &mut Window, cx: &mut Context<Self>) {
         if unread {
             self.set_state(SaveStatus::Idle, cx);
             self.load(window, cx);
             return;
         }
-        let tool = self.last_tool.take().as_ref().and_then(general::retry_change);
-        match tool {
-            Some((setting, choice)) => match self.tools.choose_tool(setting, choice) {
+        match self.last_tool.take() {
+            Some(change) => match self.tools.retry(change) {
                 Some(change) => self.write_tool(change, cx),
                 None => self.set_state(SaveStatus::Idle, cx),
             },
@@ -1888,7 +2070,7 @@ impl SettingsView {
         draft.paste(&text);
         let change = self.tools.commit_edit();
         // The keys go back to the picker the command was typed for.
-        if let Some(setting) = change.as_ref().map(tool_setting_of) {
+        if let Some(setting) = change.as_ref().and_then(tool_setting_of) {
             let focus = self.tool_select(setting).read(cx).focus_handle(cx);
             window.focus(&focus, cx);
         }
@@ -1940,10 +2122,19 @@ impl SettingsView {
         self.tools.saved_result(result);
         self.set_state(self.tools.status().clone(), cx);
         if self.state == SaveStatus::Saved {
-            self.last_tool = None;
+            let written = self.last_tool.take();
             cx.emit(SettingsEvent::Saved);
-            cx.emit(SettingsEvent::ToolsChanged);
+            if written.as_ref().is_none_or(|c| tool_setting_of(c).is_some()) {
+                cx.emit(SettingsEvent::ToolsChanged);
+            }
+            if written.is_some_and(|c| c.is_tailscale_switch()) {
+                // Off, the look runs nothing and forgets what it knew; on, it
+                // finds out.
+                self.look_again(cx);
+                self.settle_tailscale(cx);
+            }
         }
+        self.follow_tailscale(cx);
         self.sync_tools(cx);
     }
 
@@ -2007,11 +2198,12 @@ impl SettingsView {
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
 
-/// The setting a tool change writes.
-fn tool_setting_of(change: &Change) -> ToolSetting {
+/// The tool a change sets, if it's a tool's.
+fn tool_setting_of(change: &Change) -> Option<ToolSetting> {
     match change {
-        Change::DiffTool(_) => ToolSetting::DiffTool,
-        Change::Editor(_) | Change::Theme(_) | Change::AppIcon(_) => ToolSetting::Editor,
+        Change::DiffTool(_) => Some(ToolSetting::DiffTool),
+        Change::Editor(_) => Some(ToolSetting::Editor),
+        Change::Theme(_) | Change::AppIcon(_) | Change::TailscaleEnabled(_) | Change::TailscaleSsh(_) | Change::TailscaleTag(_) => None,
     }
 }
 
@@ -2031,7 +2223,7 @@ fn parse_size(text: &str) -> Option<i32> {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         if let Some((editor, _)) = &self.editor {
             return div().size_full().child(editor.clone()).into_any_element();
         }

@@ -28,8 +28,8 @@ use serde::{Deserialize, Serialize};
 use super::machines::MachineId;
 use super::remote::RemoteSession;
 
-/// The file under the Shelbi home.
-pub const RECENT_REMOTES_FILE: &str = "recent-remotes.json";
+/// The file under the Shelbi home. The tailnet status reads its hosts too.
+pub use shelbi_state::tailnet::RECENT_REMOTES_FILE;
 
 /// How many sessions the list keeps.
 pub const MAX_RECENT_REMOTES: usize = 8;

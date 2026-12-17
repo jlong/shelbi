@@ -352,9 +352,9 @@ impl RemindersView {
             (None, Some(sheet)) => (sheet, PaneMotion::Out),
             (None, None) => return None,
         };
-        // The pane floats over the table, so it paints from the opaque
-        // theme, as the issue pane does.
-        let theme = &theme.opaque();
+        // The pane floats over the table, so it is solid, on the main
+        // area's surface, as the issue pane is.
+        let theme = &theme.solid();
         let row = &sheet.row;
         let now = super::activity::now();
         let close = header_button("reminder-sheet-close", icons::X_MARK, false, theme)
@@ -768,7 +768,7 @@ impl Render for RemindersView {
             self.needs_focus = false;
             window.focus(&self.focus, cx);
         }
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let table = self.render_body(&theme, cx);
         let sheet = self.render_sheet(&theme, cx);
         div()

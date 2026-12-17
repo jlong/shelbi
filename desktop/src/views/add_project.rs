@@ -1432,7 +1432,7 @@ impl FlowHost for AddProjectView {
 
 impl Render for AddProjectView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let screen = self.wizard.screen();
         // The Issues screen's heading is its flow step's (the wizard's own
         // on the chooser).

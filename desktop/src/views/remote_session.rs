@@ -493,7 +493,7 @@ pub enum Connection {
 
 impl Render for RemoteSessionView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let (label, connection) = self.status(cx);
         let dot = match connection {
             Connection::Connected => theme.success,

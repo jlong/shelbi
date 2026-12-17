@@ -1026,6 +1026,7 @@ mod tests {
                 next_cursor: None,
                 remaining: None,
                 reset: None,
+                stale: None,
             })
         }
         fn refresh_board(

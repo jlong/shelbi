@@ -41,7 +41,7 @@
 //! screens (`bootstrap-progress.png`, `bootstrap-failure.png`), the machine
 //! screens (`machine-screen-<state>.png`, one per state: connecting,
 //! reconnecting, unreachable, unreachable-busy, still-trying, sign-in,
-//! needs-key, host-key, no-shelbi, not-native, changed, stopped, failed,
+//! needs-key, needs-approval, host-key, no-shelbi, not-native, changed, stopped, failed,
 //! not-connected, project-gone) and the
 //! notices where the window draws them, along the main area's foot and the
 //! window's (`notice-bars.png` dark, `notice-bars-light.png`,
@@ -514,16 +514,46 @@ pub fn run(out: PathBuf) -> ! {
                 },
             ],
             native: Some(shelbi_app::launch::NativeCapability::current()),
+            binary: None,
         };
         let err = |e: MachineError| MachineStatus::Error(e);
+        let now = chrono::Utc::now();
+        let gone = shelbi_state::tailnet::Offline {
+            last_seen: Some(now - chrono::TimeDelta::hours(2)),
+            expired: false,
+        };
+        let online = shelbi_state::tailnet::Unreachable {
+            failure: shelbi_state::tailnet::Failure {
+                part: shelbi_state::tailnet::FailedPart::Ssh,
+                line: Some("Connection refused".into()),
+            },
+            online: true,
+            renamed_to: None,
+        };
+        let silent = RemoteError::Unreachable { host: host.into(), reason: "the relay didn't start".into() };
+        let approve = "https://login.tailscale.com/a/1a2b3c4d5e6f";
         let states: Vec<(&str, MachineStatus, Option<RemoteError>, bool)> = vec![
             ("connecting", MachineStatus::Connecting, None, false),
             ("reconnecting", MachineStatus::Reconnecting, None, false),
             ("unreachable", err(MachineError::Unreachable { retrying: false }), Some(unreachable.clone()), false),
             ("unreachable-busy", err(MachineError::Unreachable { retrying: false }), Some(unreachable.clone()), true),
-            ("still-trying", err(MachineError::Unreachable { retrying: true }), Some(unreachable), false),
+            ("still-trying", err(MachineError::Unreachable { retrying: true }), Some(unreachable.clone()), false),
+            // `tn-switcher`: what Tailscale adds.
+            ("offline", err(MachineError::Offline(gone)), Some(unreachable.clone()), false),
+            ("offline-busy", err(MachineError::Offline(gone)), Some(unreachable.clone()), true),
+            ("online-refused", err(MachineError::Unreachable { retrying: false }), Some(unreachable.clone()), false),
+            ("online-still-trying", err(MachineError::Unreachable { retrying: true }), Some(unreachable.clone()), false),
+            // `tn-ping`: what was found out after the error.
+            ("online-pinged", err(MachineError::Unreachable { retrying: false }), Some(unreachable), false),
+            ("settled", err(MachineError::Unreachable { retrying: false }), Some(silent), false),
             ("sign-in", err(MachineError::SignIn { asked: true }), Some(refused), false),
             ("needs-key", err(MachineError::SignIn { asked: false }), Some(no_key), false),
+            (
+                "needs-approval",
+                err(MachineError::NeedsApproval { link: approve.into() }),
+                Some(RemoteError::NeedsApproval { host: host.into(), link: approve.into() }),
+                false,
+            ),
             ("host-key", err(MachineError::HostKey), Some(RemoteError::HostKey { host: host.into() }), false),
             ("no-shelbi", err(MachineError::NoShelbi), Some(RemoteError::NoShelbi { host: host.into() }), false),
             ("not-native", err(MachineError::NotNative { notice: String::new() }), None, false),
@@ -555,6 +585,64 @@ pub fn run(out: PathBuf) -> ! {
                 listing: Some(&listing),
                 line: (name == "not-connected").then_some(line),
                 gone: (name == "project-gone").then_some("api"),
+                tailnet: name.starts_with("online-").then(|| online.clone()),
+                diagnosis: match name {
+                    "online-pinged" => Some(
+                        "Tailscale reaches devbox directly (6 ms), but nothing accepted SSH there. \
+                         Check that its SSH server is running.",
+                    ),
+                    "settled" => Some("SSH to devbox works, but Shelbi's connection to it didn't start."),
+                    _ => None,
+                },
+                now,
+                setup: None,
+            });
+            let (_, window) = open(&mut cx, |cx| {
+                cx.new(|_| Screen(Box::new(move |theme, _| render_machine_screen(&screen, theme, |_, _, _| {}))))
+            });
+            save(&mut cx, window, &out, &format!("machine-screen-{name}.png"));
+        }
+        // `tn-setup-ui`: an older copy Shelbi manages there, and the
+        // checklist of an install or update as it goes and as it ends.
+        use shelbi_app::launch::setup::{DaemonRefresh, Installed, SetupFailure, SetupFlow, SetupKind, SetupStep};
+        let v = || env!("CARGO_PKG_VERSION").to_string();
+        let update = || SetupKind::Update { from: "0.12.1".into() };
+        let going = |kind: SetupKind| {
+            let mut flow = SetupFlow::new(host, kind);
+            for step in [SetupStep::Connected, SetupStep::Platform("Linux x86_64".into()), SetupStep::Installing(v())] {
+                flow.step(step);
+            }
+            flow
+        };
+        let ended = |kind, result| {
+            let mut flow = going(kind);
+            flow.finished(result);
+            flow
+        };
+        let waits = |running: &[&str]| {
+            let running = running.iter().map(|r| r.to_string()).collect();
+            Ok(Installed { version: v(), daemon: Ok(DaemonRefresh::Stale { running }) })
+        };
+        let dropped = || Err(SetupFailure { message: "The connection dropped. Try again, it’s safe to repeat.".into() });
+        let mut managed = listing.clone();
+        managed.binary = Some("~/.shelbi/bin/shelbi".into());
+        let no_shelbi = err(MachineError::NoShelbi);
+        let older = err(MachineError::NotNative { notice: String::new() });
+        for (name, status, setup) in [
+            ("update-offered", &older, None),
+            ("installing", &no_shelbi, Some(going(SetupKind::Install))),
+            ("install-failed", &no_shelbi, Some(ended(SetupKind::Install, dropped()))),
+            ("update-restart-busy", &older, Some(ended(update(), waits(&["fix-login (delta)"])))),
+            ("update-restart-idle", &older, Some(ended(update(), waits(&[])))),
+        ] {
+            let screen = MachineScreen::of(&MachineFacts {
+                host,
+                status: Some(status),
+                project: Some("shelbi"),
+                can_connect: true,
+                listing: (status == &older).then_some(&managed),
+                setup,
+                ..MachineFacts::default()
             });
             let (_, window) = open(&mut cx, |cx| {
                 cx.new(|_| Screen(Box::new(move |theme, _| render_machine_screen(&screen, theme, |_, _, _| {}))))
@@ -1139,7 +1227,7 @@ impl gpui::Render for SwitcherView {
                 .rows()
                 .iter()
                 .zip(dots)
-                .map(|(row, dot)| RowLook { row, dot, said: said(dot).into() })
+                .map(|(row, dot)| RowLook { row, dot, said: said(dot).into(), offline: None })
                 .collect(),
             highlight: None,
             phase: 1.0,
@@ -1176,6 +1264,7 @@ impl gpui::Render for SwitcherView {
             TabBarProps {
                 tabs: &tabs,
                 hovered: None,
+                rename: None,
                 command_held: false,
                 sidebar_shown: true,
                 reveal: 1.0,

@@ -342,6 +342,10 @@ fn main() {
             _ => bench::run(args),
         }
     }
+    // The app's own `gh` calls run with the login shell's PATH: Finder and the
+    // Dock start it without Homebrew's. Returns at once (the shell starts on a
+    // thread), so it holds no window up.
+    shelbi_core::gh_cli::use_login_env();
     // The windows to open: local reads before any window exists (the spike
     // has none). The window slots, else (the first launch after the
     // upgrade) one window on the launch project with its old frame.

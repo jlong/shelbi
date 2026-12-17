@@ -28,21 +28,42 @@
 //!   sleep, on every platform) and macOS's `didWake` notice
 //!   ([`crate::platform::wake`]); either probes every held link at once.
 //!
+//! - **what Tailscale says** (`Plans/tailnet-machines.md`): one loop for the
+//!   app ([`MachineRegistry::tailnet_look`]) while it holds a machine or a
+//!   view lists them. It notes which machines just answered, reads the file
+//!   every Shelbi process shares, and tells each machine whether it's offline.
+//!   One that came back is tried at once. With no daemon to do it, the app also
+//!   asks Tailscale. Without Tailscale all of it finds nothing.
+//! - **what more there is to say about its failure** (`tn-ping`,
+//!   [`MachineRegistry::find_out_more`]): asked once when it goes red, and again
+//!   for Try Again or Try Now, never by the retries in between.
+//! - **its setup** (`tn-setup-ui`): Install Shelbi or Update Shelbi pressed on
+//!   its machine screen ([`MachineRegistry::begin_setup`]), kept here so every
+//!   window on the host shows the one checklist. Once it's done the host is
+//!   connected again.
+//!
 //! Windows observe the registry (to redraw) and subscribe to its
 //! [`MachineEvent`]s (a link back up refreshes the shown tab; a released
 //! machine's tabs let their link go).
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Weak};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Global, SharedString, Task};
 use shelbi_app::launch::machines::{
     Attempt, Clock, Dot, MachineError, MachineId, MachineLife, MachineStatus, SystemClock, WakeWatch,
 };
 use shelbi_app::launch::remote::{RemoteError, RemoteSession};
+use shelbi_app::launch::setup::{HostSetup, Phase, SetupFlow, SetupKind, SetupPress};
 use shelbi_app::launch::RemoteListing;
 use shelbi_app::session::remote::RemoteSessionConnector;
+use shelbi_app::source::remote::RelayLink;
+use shelbi_orchestrator::machine::tailnet_failure;
+use shelbi_ssh::failure::classify_failure;
+use shelbi_state::tailnet::{self, machine_state, MachineState, Offline, TailnetFile, TailnetReader, Unreachable};
 
 use crate::app::RemoteWindow;
 use crate::views::remote_session::Reached;
@@ -61,10 +82,16 @@ pub enum MachineEvent {
     /// no longer there (`ms-machine-scope`, plan 6.6). A listing that fails
     /// to load sends nothing, so it drops nothing.
     Listed(String),
+    /// The host was offline when its first connect failed, and is back: it's
+    /// being tried again. A tab waiting on it joins that connect.
+    CameBack(String),
     /// The host was let go (Disconnect, or a connect that never got through
     /// and that no window is on any more): windows drop their hold on its
     /// link, and a tab showing it goes back to its opening screen.
     Released(String),
+    /// Shelbi was installed or updated on the host, which is being connected
+    /// again: a window's tab waiting on it opens.
+    SetUp(String),
 }
 
 /// Who asked for a connect, told its result once it lands: `None` when the
@@ -121,6 +148,20 @@ struct Machine {
     not_native: Option<RemoteListing>,
     /// Far actions (Start Shelbi, Sign In) in the air.
     acting: u32,
+    /// The setup its machine screen shows, and the task that follows it.
+    setup: Option<(HostSetup, Task<()>)>,
+    /// What was asked about its failure, until it's up again.
+    diagnosis: Option<Diagnosis>,
+    /// The user asked to try again, and that hasn't landed yet.
+    asked_again: bool,
+}
+
+/// What more there is to say about a machine that can't be reached.
+struct Diagnosis {
+    /// The failure's own words, which it's about.
+    reason: String,
+    /// `None` while it's being found out, and when there's nothing to add.
+    line: Option<String>,
 }
 
 impl Machine {
@@ -138,7 +179,32 @@ impl Machine {
             listing_read: false,
             not_native: None,
             acting: 0,
+            setup: None,
+            diagnosis: None,
+            asked_again: false,
         }
+    }
+
+    /// Keep the panes on the link from running `ssh` while the machine is
+    /// known to be offline. Called wherever its status changes.
+    fn sync_link(&self) {
+        if let Some(remote) = &self.remote {
+            remote.link.set_offline(self.life.status().offline().is_some());
+        }
+    }
+
+    /// A held link found down: yellow, or red at once when the machine is
+    /// offline, and then not tried until it's due. Whether that changed it.
+    fn note_lost(&mut self, host: &str, now: Instant) -> bool {
+        if self.remote.as_ref().is_none_or(|r| r.link.is_up()) || !self.life.lost(now) {
+            return false;
+        }
+        tracing::info!(host, status = ?self.life.status(), "a held link dropped");
+        if self.life.status().offline().is_some() {
+            self.next_probe = Some(now + self.life.retry_delay());
+        }
+        self.sync_link();
+        true
     }
 
     /// Why a pane's last reconnect was refused, when it's one the window
@@ -169,12 +235,41 @@ impl Machine {
     }
 }
 
+/// What the registry knows from Tailscale, through the file every Shelbi
+/// process shares.
+#[derive(Default)]
+struct Tailnet {
+    reader: Arc<Mutex<TailnetReader>>,
+    file: Option<Arc<TailnetFile>>,
+    /// A daemon runs: it reads Tailscale's status, and tries an offline
+    /// machine now and then in case Tailscale is wrong, so the app does
+    /// neither.
+    daemon: bool,
+    /// The one loop ([`MachineRegistry::tailnet_look`]), while it's needed.
+    looking: Option<Task<()>>,
+    /// Asking Tailscale now.
+    asking: bool,
+    /// Not before this.
+    ask_at: Option<Instant>,
+    /// This machine was asleep since the last time.
+    woke: bool,
+    /// Held by each view that lists machines ([`MachineRegistry::show_machines`]).
+    shown: std::rc::Weak<()>,
+}
+
+/// What one look found ([`MachineRegistry::tailnet_look`]).
+struct Looked {
+    file: Option<Arc<TailnetFile>>,
+    daemon: bool,
+}
+
 /// The app's machines (see the module docs). One per app, a global
 /// ([`registry`]).
 pub struct MachineRegistry {
     clock: Arc<dyn Clock>,
     wake: WakeWatch,
     machines: BTreeMap<String, Machine>,
+    tailnet: Tailnet,
     /// Whether held machines are watched: the live app's are; a test's only
     /// when it asks ([`Self::set_watching`]).
     watching: bool,
@@ -239,6 +334,7 @@ impl MachineRegistry {
             clock,
             wake: WakeWatch::new(),
             machines: BTreeMap::new(),
+            tailnet: Tailnet::default(),
             watching,
             #[cfg(test)]
             probes: BTreeMap::new(),
@@ -257,8 +353,10 @@ impl MachineRegistry {
             for machine in self.machines.values_mut() {
                 machine.watch = None;
             }
+            self.tailnet.looking = None;
             return;
         }
+        self.ensure_looking(cx);
         let held: Vec<String> = self
             .machines
             .iter()
@@ -285,6 +383,98 @@ impl MachineRegistry {
             .get(host)
             .map(|m| m.life.status().clone())
             .unwrap_or(MachineStatus::Recent)
+    }
+
+    /// The wall clock the registry reads.
+    pub fn wall(&self) -> DateTime<Utc> {
+        self.clock.wall().into()
+    }
+
+    /// What Tailscale says about `host`, held or not, when that is that it's
+    /// offline. A machine that answered since isn't.
+    pub fn offline(&self, host: &str) -> Option<Offline> {
+        match machine_state(self.tailnet.file.as_deref(), host, None, self.wall()) {
+            MachineState::Offline(offline) => Some(offline),
+            MachineState::Reachable | MachineState::Unreachable(_) | MachineState::Unknown => None,
+        }
+    }
+
+    /// What Tailscale adds to `host`'s failure, while it can't be reached: it
+    /// is online all the same, or it was renamed. `None` when it adds nothing.
+    pub fn unreachable(&self, host: &str) -> Option<Unreachable> {
+        let Some(RemoteError::Unreachable { reason, .. }) = self.cause(host) else {
+            return None;
+        };
+        let failure = tailnet_failure(&classify_failure(None, reason));
+        match machine_state(self.tailnet.file.as_deref(), host, Some(failure), self.wall()) {
+            MachineState::Unreachable(u) if u.sentence(host).is_some() => Some(u),
+            _ => None,
+        }
+    }
+
+    /// What was found out about the failure `host` shows, as a sentence or two.
+    pub fn diagnosis(&self, host: &str) -> Option<&str> {
+        let reason = self.unreached(host)?;
+        let diagnosis = self.machines.get(host)?.diagnosis.as_ref()?;
+        diagnosis.line.as_deref().filter(|_| diagnosis.reason == reason)
+    }
+
+    /// Why `host` can't be reached, while that is what its error says.
+    fn unreached(&self, host: &str) -> Option<&str> {
+        match (self.machines.get(host)?.life.status(), self.cause(host)?) {
+            (MachineStatus::Error(MachineError::Unreachable { .. }), RemoteError::Unreachable { reason, .. }) => {
+                Some(reason)
+            }
+            _ => None,
+        }
+    }
+
+    /// `host`'s connect or probe landed: when it can't be reached, find out what
+    /// more there is to say about that, off the UI thread. The error is on
+    /// screen already. A machine that stays down is asked about once, however
+    /// often it's retried, unless the user tries it again.
+    fn find_out_more(&mut self, host: &str, cx: &mut Context<Self>) {
+        let reason = self.unreached(host).map(str::to_string);
+        let Some(machine) = self.machines.get_mut(host) else {
+            return;
+        };
+        if *machine.life.status() == MachineStatus::Connected {
+            machine.diagnosis = None;
+            machine.asked_again = false;
+        }
+        let Some(reason) = reason else {
+            return;
+        };
+        let again = std::mem::take(&mut machine.asked_again);
+        if machine.diagnosis.is_some() && !again {
+            return;
+        }
+        machine.diagnosis = Some(Diagnosis { reason: reason.clone(), line: None });
+        let explain = crate::platform::launch::explainer(cx);
+        let host = host.to_string();
+        let asked = cx.background_executor().spawn({
+            let (host, reason) = (host.clone(), reason.clone());
+            async move { explain(&host, &reason, again) }
+        });
+        cx.spawn(async move |this, cx| {
+            let line = asked.await;
+            this.update(cx, |this, cx| {
+                let diagnosis = this.machines.get_mut(&host).and_then(|m| m.diagnosis.as_mut());
+                if let Some(diagnosis) = diagnosis.filter(|d| d.reason == reason) {
+                    diagnosis.line = line;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The user wants `host` tried again: what was found out may have changed.
+    fn note_asked_again(&mut self, host: &str) {
+        if let Some(machine) = self.machines.get_mut(host) {
+            machine.asked_again = matches!(machine.life.status(), MachineStatus::Error(_));
+        }
     }
 
     /// The dot `id` shows: this Mac's is always green.
@@ -419,6 +609,7 @@ impl MachineRegistry {
     /// again. Nothing happens while a connect or probe is already in the
     /// air (it answers sooner), or for one connected now.
     pub fn retry(&mut self, host: &str, cx: &mut Context<Self>) {
+        self.note_asked_again(host);
         match self.machines.get(host) {
             Some(machine) if machine.flight.is_some() => {}
             Some(machine) if machine.remote.is_some() => {
@@ -432,6 +623,7 @@ impl MachineRegistry {
 
     fn connect_to(&mut self, host: String, target: Target, done: Waiter, cx: &mut Context<Self>) {
         let now = self.clock.now();
+        self.note_asked_again(&host);
         let machine = self.machines.entry(host).or_insert_with(|| Machine::new(now));
         machine.waiters.push(done);
         match machine.flight {
@@ -451,9 +643,13 @@ impl MachineRegistry {
             Target::Session(session) => session.host.clone(),
             Target::Machine(host) => host.clone(),
         };
+        let offline = self.offline(&host);
         let Some(machine) = self.machines.get_mut(&host) else {
             return;
         };
+        if offline.is_some() {
+            machine.life.tailnet_says(offline, now);
+        }
         let Some(attempt) = machine.life.begin_connect(now) else {
             return;
         };
@@ -483,6 +679,7 @@ impl MachineRegistry {
                 .ok();
         })
         .detach();
+        self.ensure_looking(cx);
     }
 
     /// A connect for `session` landed with `reached`.
@@ -504,12 +701,17 @@ impl MachineRegistry {
             return;
         }
         machine.flight = None;
+        let answered = match &reached {
+            Reached::Native { .. } | Reached::NotNative { .. } => true,
+            Reached::Failed { error, .. } => came_from_the_machine(error),
+        };
         let held = match &reached {
             Reached::Native { listing, link } => {
                 // A native reach always checked a project's session.
                 let session = session.expect("a native reach names its session");
                 let landed = machine.life.connected(attempt, now);
                 if landed {
+                    machine.setup = None;
                     machine.not_native = None;
                     let session = RemoteWindow::session_from(session, listing);
                     machine.remote = Some(RemoteWindow::new(session, listing.clone(), link.clone(), connector));
@@ -530,7 +732,11 @@ impl MachineRegistry {
             }
             Reached::Failed { error, .. } => machine.life.failed(attempt, error, now),
         };
+        machine.sync_link();
         tracing::info!(host, status = ?machine.life.status(), "a machine connect landed");
+        if answered {
+            note_answer(&host, self.clock.wall().into(), cx);
+        }
         let waiters = std::mem::take(&mut machine.waiters);
         let told = held.then_some(reached);
         for waiter in waiters {
@@ -540,7 +746,9 @@ impl MachineRegistry {
         if held {
             cx.emit(MachineEvent::Listed(host.clone()));
         }
-        if machine.remote.is_some() {
+        let is_held = machine.remote.is_some();
+        self.find_out_more(&host, cx);
+        if is_held {
             self.ensure_watch(&host, cx);
         } else {
             // A first connect that failed: let go if no window is on it now.
@@ -576,10 +784,12 @@ impl MachineRegistry {
                 machine.next_probe = None;
             }
         }
+        machine.sync_link();
         if let Some(sessions) = remote.sessions() {
             add_pane(machine, sessions);
         }
         self.ensure_watch(&host, cx);
+        self.ensure_looking(cx);
         cx.notify();
     }
 
@@ -629,8 +839,14 @@ impl MachineRegistry {
         if machine.life.tick(now) {
             tracing::info!(host, "a dropped link stayed down past the grace");
             cx.notify();
+            self.find_out_more(host, cx);
         }
-        let due = machine.next_probe.is_none_or(|at| now >= at);
+        let machine = self.machines.get_mut(host)?;
+        if machine.flight.is_none() && machine.note_lost(host, now) {
+            cx.notify();
+        }
+        let the_daemons = self.tailnet.daemon && machine.life.status().offline().is_some();
+        let due = machine.next_probe.is_none_or(|at| now >= at) && !the_daemons;
         if due && machine.watched() {
             self.start_probe(host, cx);
         }
@@ -651,8 +867,7 @@ impl MachineRegistry {
         let Some(remote) = machine.remote.clone() else {
             return;
         };
-        if !remote.link.is_up() && machine.life.lost(now) {
-            tracing::info!(host, "a held link dropped: reconnecting");
+        if machine.note_lost(host, now) {
             cx.notify();
         }
         let Some(attempt) = machine.life.begin_connect(now) else {
@@ -688,6 +903,12 @@ impl MachineRegistry {
         machine.flight = None;
         let before = machine.life.status().clone();
         let mut relist = false;
+        // A link that was up all along says nothing new: the next look asks
+        // when it was last heard.
+        let answered = match &probed {
+            Ok(reconnected) => *reconnected,
+            Err(error) => came_from_the_machine(error),
+        };
         match probed {
             Ok(reconnected) => {
                 let refused = if reconnected { None } else { machine.pane_refusal() };
@@ -710,12 +931,19 @@ impl MachineRegistry {
             .life
             .retries_on_its_own()
             .then(|| now + machine.life.retry_delay());
+        machine.sync_link();
         if *machine.life.status() != before {
             tracing::info!(host, status = ?machine.life.status(), "a held machine's status changed");
         }
-        if let Some(target) = machine.connect_next.take() {
+        if answered {
+            note_answer(host, self.clock.wall().into(), cx);
+        }
+        let next = machine.connect_next.take();
+        let recheck = next.is_none() && std::mem::take(&mut machine.recheck);
+        self.find_out_more(host, cx);
+        if let Some(target) = next {
             self.start_connect(target, cx);
-        } else if std::mem::take(&mut machine.recheck) {
+        } else if recheck {
             self.start_probe(host, cx);
         }
         if relist {
@@ -758,6 +986,18 @@ impl MachineRegistry {
         .detach();
     }
 
+    /// `project` on `host` was renamed from here: the held listing says so at
+    /// once, and the windows take it ([`MachineEvent::Listed`]).
+    pub fn relabel_project(&mut self, host: &str, project: &str, label: &str, cx: &mut Context<Self>) {
+        let held = self.machines.get_mut(host).and_then(|m| m.remote.as_mut());
+        let Some(listed) = held.and_then(|r| r.listing.projects.iter_mut().find(|p| p.name == project)) else {
+            return;
+        };
+        listed.label = Some(label.to_string());
+        cx.emit(MachineEvent::Listed(host.to_string()));
+        cx.notify();
+    }
+
     /// A listing read for `host` over `link` came back.
     fn listing_landed(
         &mut self,
@@ -777,6 +1017,7 @@ impl MachineRegistry {
         match listing {
             Ok(listing) => {
                 held.listing = listing;
+                note_answer(host, self.clock.wall().into(), cx);
                 cx.emit(MachineEvent::Listed(host.to_string()));
                 cx.notify();
             }
@@ -797,10 +1038,15 @@ impl MachineRegistry {
                 let probe = m.life.woke(now);
                 if probe {
                     m.next_probe = None;
+                    m.sync_link();
                 }
                 probe.then(|| host.clone())
             })
             .collect();
+        // What Tailscale said before the sleep is old news.
+        self.tailnet.woke = true;
+        self.tailnet.ask_at = None;
+        self.ensure_looking(cx);
         for host in due {
             self.start_probe(&host, cx);
         }
@@ -815,7 +1061,221 @@ impl MachineRegistry {
         self.start_probe(host, cx);
     }
 
+    // ----- Tailscale -----
+
+    /// A view lists machines for as long as it keeps what this returns: what
+    /// Tailscale says is kept up to date for it, held machines or not.
+    pub fn show_machines(&mut self, cx: &mut Context<Self>) -> Rc<()> {
+        let shown = self.tailnet.shown.upgrade().unwrap_or_default();
+        self.tailnet.shown = Rc::downgrade(&shown);
+        // It may have been installed since.
+        self.tailnet.ask_at = None;
+        self.ensure_looking(cx);
+        shown
+    }
+
+    fn ensure_looking(&mut self, cx: &mut Context<Self>) {
+        if !self.watching || self.tailnet.looking.is_some() {
+            return;
+        }
+        self.tailnet.looking = Some(cx.spawn(async move |this, cx| loop {
+            let Ok(Some(look)) = this.update(cx, |this, cx| this.tailnet_look(cx)) else {
+                return;
+            };
+            let looked = look.await;
+            if this.update(cx, |this, cx| this.tailnet_looked(looked, cx)).is_err() {
+                return;
+            }
+            cx.background_executor().timer(REMOTE_WATCH).await;
+        }));
+    }
+
+    /// Note which machines just answered, then read what every process says,
+    /// off the UI thread. `None` ends the loop: nothing shows a machine.
+    fn tailnet_look(&mut self, cx: &mut Context<Self>) -> Option<Task<Looked>> {
+        let is_held = self.machines.values().any(|m| m.life.status().is_held());
+        if !is_held && self.tailnet.shown.strong_count() == 0 {
+            self.tailnet.looking = None;
+            return None;
+        }
+        let links: Vec<_> = self
+            .machines
+            .iter()
+            .filter_map(|(host, m)| Some((host.clone(), m.remote.as_ref()?.link.clone())))
+            .collect();
+        let (reader, wall) = (self.tailnet.reader.clone(), self.wall());
+        Some(cx.background_executor().spawn(async move {
+            for (host, link) in links {
+                // The keepalive hears from it every 10 seconds, so one look in
+                // each of those finds it just heard from.
+                if let Some(silent) = link.silent_for().filter(|silent| *silent <= REMOTE_WATCH) {
+                    tailnet::note_answer_at(&host, wall - silent);
+                }
+            }
+            Looked {
+                file: reader.lock().unwrap_or_else(|e| e.into_inner()).read_at(wall),
+                daemon: shelbi_state::daemon_lock_held(),
+            }
+        }))
+    }
+
+    /// A look came back: every held machine hears what Tailscale says, and
+    /// one that is no longer offline is tried at once.
+    fn tailnet_looked(&mut self, looked: Looked, cx: &mut Context<Self>) {
+        let now = self.clock.now();
+        let is_same = match (&self.tailnet.file, &looked.file) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        self.tailnet.file = looked.file;
+        self.tailnet.daemon = looked.daemon;
+        let mut changed = !is_same;
+        let mut back = Vec::new();
+        let held = self.held();
+        for host in held {
+            let offline = self.offline(&host);
+            let Some(machine) = self.machines.get_mut(&host) else {
+                continue;
+            };
+            let before = machine.life.status().clone();
+            if machine.life.tailnet_says(offline, now) {
+                back.push(host.clone());
+            }
+            let status = machine.life.status();
+            if *status == before {
+                continue;
+            }
+            changed = true;
+            if before.offline().is_none() && status.offline().is_some() {
+                machine.next_probe = Some(now + machine.life.retry_delay());
+            }
+            tracing::info!(host, ?status, "Tailscale changed a machine's status");
+            machine.sync_link();
+        }
+        for host in back {
+            if self.remote(&host).is_some() {
+                self.probe_now(&host, cx);
+            } else {
+                self.start_connect(Target::Machine(host.clone()), cx);
+                cx.emit(MachineEvent::CameBack(host));
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+        self.ask_tailscale(cx);
+    }
+
+    /// Read Tailscale's status when it's due and no daemon does. However many
+    /// windows or apps are open, it runs once (`refresh_if_due`).
+    fn ask_tailscale(&mut self, cx: &mut Context<Self>) {
+        let now = self.clock.now();
+        if self.tailnet.daemon {
+            self.tailnet.woke = false;
+            return;
+        }
+        if self.tailnet.asking || self.tailnet.ask_at.is_some_and(|at| now < at) {
+            return;
+        }
+        self.tailnet.asking = true;
+        let woke = std::mem::take(&mut self.tailnet.woke);
+        let ask = cx.background_executor().spawn(async move {
+            let asked = if woke { tailnet::refresh_after_wake() } else { tailnet::refresh_if_due() };
+            // It may say to sign in to a machine another way.
+            shelbi_orchestrator::tailscale_ssh::settle_without_daemon();
+            match asked {
+                Ok(refresh) => refresh.wait(),
+                Err(error) => {
+                    tracing::debug!(%error, "couldn't read Tailscale's status");
+                    tailnet::POLL
+                }
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let wait = ask.await;
+            this.update(cx, |this, _| {
+                this.tailnet.asking = false;
+                // After a wake meanwhile, it is asked again at once.
+                if !this.tailnet.woke {
+                    this.tailnet.ask_at = Some(this.clock.now() + wait);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     // ----- the user's actions -----
+
+    /// What Install Shelbi or Update Shelbi would do on `host`, when its error
+    /// is one of those fixes.
+    fn setup_kind(&self, host: &str) -> Option<SetupKind> {
+        self.cause(host)
+            .and_then(RemoteError::setup)
+            .or_else(|| self.not_native_listing(host).and_then(RemoteListing::setup))
+    }
+
+    /// Install Shelbi or Update Shelbi on `host`: only ever for a press of
+    /// that button on its machine screen. One at a time.
+    pub fn begin_setup(&mut self, host: &str, cx: &mut Context<Self>) {
+        let Some(kind) = self.setup_kind(host) else {
+            return;
+        };
+        let Some(machine) = self.machines.get_mut(host).filter(|m| m.setup.is_none()) else {
+            return;
+        };
+        let (setup, changed) = crate::views::host_setup::begin(host, kind, cx);
+        let host = host.to_string();
+        let follow = cx.spawn(async move |this, cx| loop {
+            crate::views::host_setup::turn(&changed, cx.background_executor()).await;
+            if !this.update(cx, |this, cx| this.setup_moved(&host, cx)).unwrap_or(false) {
+                return;
+            }
+        });
+        machine.setup = Some((setup, follow));
+        cx.notify();
+    }
+
+    /// `host`'s setup changed, or its clock ran. Once it's done the host is
+    /// connected again. Returns whether there's still one to follow.
+    fn setup_moved(&mut self, host: &str, cx: &mut Context<Self>) -> bool {
+        let Some(machine) = self.machines.get_mut(host) else {
+            return false;
+        };
+        let Some((setup, _)) = &machine.setup else {
+            return false;
+        };
+        setup.tick(Instant::now());
+        cx.notify();
+        if *setup.flow().phase() != Phase::Done {
+            return true;
+        }
+        if let Some((_, follow)) = machine.setup.take() {
+            // This is that task: it ends by itself.
+            follow.detach();
+        }
+        self.retry(host, cx);
+        cx.emit(MachineEvent::SetUp(host.to_string()));
+        false
+    }
+
+    /// `host`'s setup as its machine screen shows it.
+    pub fn setup(&self, host: &str) -> Option<SetupFlow> {
+        Some(self.machines.get(host)?.setup.as_ref()?.0.flow())
+    }
+
+    /// The setup's clock, with its last look long ago.
+    #[cfg(test)]
+    pub fn setup_look_now(&self, host: &str) {
+        let setup = self.machines.get(host).and_then(|m| m.setup.as_ref()).expect("a setup");
+        setup.0.tick(Instant::now() + shelbi_app::launch::setup::IDLE_POLL);
+    }
+
+    /// A button of `host`'s checklist. Returns what Copy Details copies.
+    pub fn press_setup(&mut self, host: &str, press: SetupPress) -> Option<String> {
+        self.machines.get(host)?.setup.as_ref()?.0.press(press)
+    }
 
     /// Start Shelbi on `host` (only ever on the user's say-so: the machine
     /// screen's button), then bring its link back up. A machine whose first
@@ -838,6 +1298,9 @@ impl MachineRegistry {
                 let _ = this.update(cx, |this, cx| {
                     if let Some(machine) = this.machines.get_mut(&host) {
                         machine.acting = machine.acting.saturating_sub(1);
+                    }
+                    if result.is_ok() {
+                        note_answer(&host, this.clock.wall().into(), cx);
                     }
                     cx.notify();
                 });
@@ -897,6 +1360,9 @@ impl MachineRegistry {
 
     fn action_landed(&mut self, host: &str, result: &Result<(), RemoteError>, cx: &mut Context<Self>) {
         let now = self.clock.now();
+        if result.as_ref().err().is_none_or(came_from_the_machine) {
+            note_answer(host, self.clock.wall().into(), cx);
+        }
         let Some(machine) = self.machines.get_mut(host) else {
             return;
         };
@@ -924,6 +1390,7 @@ impl MachineRegistry {
                 machine.life.failed(attempt, error, now);
             }
         }
+        machine.sync_link();
         cx.notify();
     }
 
@@ -943,6 +1410,7 @@ impl MachineRegistry {
         };
         tracing::info!(host, "a machine was let go");
         machine.life.release(now);
+        machine.sync_link();
         machine.remote = None;
         machine.panes.clear();
         machine.flight = None;
@@ -951,6 +1419,10 @@ impl MachineRegistry {
         machine.next_probe = None;
         machine.watch = None;
         machine.not_native = None;
+        machine.diagnosis = None;
+        if let Some((setup, _)) = machine.setup.take() {
+            setup.cancel();
+        }
         for waiter in std::mem::take(&mut machine.waiters) {
             cx.defer(move |cx| waiter(None, cx));
         }
@@ -972,6 +1444,8 @@ impl MachineRegistry {
                     && !m.life.was_up()
                     && m.remote.is_none()
                     && m.flight.is_none()
+                    // An install runs to its end, and says how it went.
+                    && !m.setup.as_ref().is_some_and(|(s, _)| s.flow().running())
                     && !in_use.contains(*host)
             })
             .map(|(host, _)| host.clone())
@@ -984,13 +1458,16 @@ impl MachineRegistry {
     /// Hold `host` with its dot `dot` and no link, for a visual check's
     /// switcher (`--visual-figma`: nothing there reaches a host). Green is
     /// connected, yellow connecting, red can't connect (a hollow machine is
-    /// a recent one, never held).
+    /// a recent one, never held). A red one is offline when Tailscale says so
+    /// ([`Self::stage_tailnet`]).
     #[cfg(any(test, feature = "visual-check"))]
     pub fn stage(&mut self, host: &str, dot: shelbi_app::launch::machines::Dot, cx: &mut Context<Self>) {
         use shelbi_app::launch::machines::Dot;
         let now = self.clock.now();
+        let offline = self.offline(host);
         let machine = self.machines.entry(host.to_string()).or_insert_with(|| Machine::new(now));
         machine.life = MachineLife::new(now);
+        machine.life.tailnet_says(offline, now);
         if dot == Dot::Hollow {
             self.machines.remove(host);
             cx.notify();
@@ -1010,6 +1487,28 @@ impl MachineRegistry {
             Dot::Yellow | Dot::Hollow => {}
         }
         cx.notify();
+    }
+
+    /// What Tailscale says from here on, with nothing read or run: a visual
+    /// check's, or a test's that isn't watching.
+    #[cfg(any(test, feature = "visual-check"))]
+    pub fn stage_tailnet(&mut self, file: Option<TailnetFile>, cx: &mut Context<Self>) {
+        self.tailnet.file = file.map(Arc::new);
+        cx.notify();
+    }
+
+    /// Stop reading what Tailscale says, with or without a `daemon` running
+    /// from here on (a test's): what each machine was last told stands.
+    #[cfg(test)]
+    pub fn stop_looking(&mut self, daemon: bool) {
+        self.tailnet.looking = None;
+        self.tailnet.daemon = daemon;
+    }
+
+    /// The last reading of what Tailscale says.
+    #[cfg(test)]
+    pub fn tailnet_file(&self) -> Option<&TailnetFile> {
+        self.tailnet.file.as_deref()
     }
 
     /// `host`'s link checked out now, as a probe would have found it (a
@@ -1040,6 +1539,49 @@ impl MachineRegistry {
         machine.life.failed(attempt, &error, now);
         cx.notify();
     }
+}
+
+/// What Tailscale says when each of `offline` was last seen that many hours
+/// ago and each of `online` is online, for [`MachineRegistry::stage_tailnet`].
+#[cfg(any(test, feature = "visual-check"))]
+pub fn staged_tailnet(offline: &[(&str, i64)], online: &[&str], now: DateTime<Utc>) -> TailnetFile {
+    let gone = offline.iter().map(|(host, hours)| {
+        let seen = now - chrono::TimeDelta::hours(*hours);
+        (host.to_string(), serde_json::json!({ "peer": host, "tailscale": "offline", "last_seen": seen }))
+    });
+    let here = online
+        .iter()
+        .map(|host| (host.to_string(), serde_json::json!({ "peer": host, "tailscale": "online" })));
+    let hosts: serde_json::Map<String, serde_json::Value> = gone.chain(here).collect();
+    serde_json::from_value(serde_json::json!({
+        "version": 1, "checked_at": now, "every_secs": 3600, "backend": "running", "hosts": hosts,
+    }))
+    .expect("a file of the current version")
+}
+
+/// Whether `error` is the machine's own answer: a command ran there.
+fn came_from_the_machine(error: &RemoteError) -> bool {
+    match error {
+        RemoteError::InvalidHost(_)
+        | RemoteError::Unreachable { .. }
+        | RemoteError::AuthFailed { .. }
+        | RemoteError::NeedsApproval { .. }
+        | RemoteError::HostKey { .. } => false,
+        RemoteError::NoShelbi { .. }
+        | RemoteError::VersionMismatch { .. }
+        | RemoteError::DaemonStopped { .. }
+        | RemoteError::NoLongerNative { .. }
+        | RemoteError::Failed(_) => true,
+    }
+}
+
+/// Tell every Shelbi process that `host` just answered (off the UI thread: a
+/// file).
+fn note_answer(host: &str, at: DateTime<Utc>, cx: &mut App) {
+    let host = host.to_string();
+    cx.background_executor()
+        .spawn(async move { tailnet::note_answer_at(&host, at) })
+        .detach();
 }
 
 fn add_pane(machine: &mut Machine, sessions: &Arc<RemoteSessionConnector>) {

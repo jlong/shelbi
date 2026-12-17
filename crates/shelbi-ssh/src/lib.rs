@@ -14,8 +14,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shelbi_core::Host;
+use shelbi_state::tailnet::ssh::{set_approval, in_force, Connection};
+
+pub use tailscale::{connection_opts, has_tailscale_server, hears_tailscale, open_shared, opts_for, AT_INFO};
 
 pub mod askpass;
+pub mod failure;
+mod tailscale;
 
 /// What every SSH entry point reports on a hub where SSH remotes are off.
 pub const SSH_UNSUPPORTED: &str =
@@ -370,13 +375,11 @@ fn ssh_log_level() -> String {
 
 /// The static control options plus the per-invocation `ControlPath`, but
 /// *without* the `-R` reverse forward — the forward spec is mode-dependent
-/// (Unix vs TCP loopback) and layered on by the callers below.
-fn base_control_opts() -> Vec<String> {
-    let mut opts: Vec<String> = SSH_CONTROL_OPTS_STATIC
-        .iter()
-        .chain(SSH_KEEPALIVE_OPTS.iter())
-        .map(|s| (*s).to_string())
-        .collect();
+/// (Unix vs TCP loopback) and layered on by the callers below. How `hostname`
+/// is signed in to ([`connection_opts`]) goes first.
+fn base_control_opts(hostname: &str) -> Vec<String> {
+    let mut opts = connection_opts(hostname);
+    opts.extend(SSH_CONTROL_OPTS_STATIC.iter().chain(SSH_KEEPALIVE_OPTS).map(|s| (*s).to_string()));
     // LogLevel rides in front of the ControlPath so a `SHELBI_SSH_LOG_LEVEL`
     // override (e.g. DEBUG1) surfaces ssh's mux/ControlMaster diagnostics that
     // the default ERROR level keeps quiet.
@@ -396,11 +399,15 @@ fn base_control_opts() -> Vec<String> {
     // under ~/.ssh/. Fall back to a sensible default if the helper
     // errors out (no $HOME, etc.) — better to start a fresh master per
     // call than to wedge the SSH path entirely.
+    opts.push("-o".into());
+    opts.push(control_path());
+    opts
+}
+
+fn control_path() -> String {
     let cp = shelbi_state::ssh_control_path_template()
         .unwrap_or_else(|_| "~/.shelbi/ssh/%C".to_string());
-    opts.push("-o".into());
-    opts.push(format!("ControlPath={cp}"));
-    opts
+    format!("ControlPath={cp}")
 }
 
 /// The `-R` reverse-forward spec to install for `hostname`, from
@@ -433,7 +440,7 @@ fn forward_spec_for_host(hostname: &str) -> Option<String> {
 /// remote side so remote workers can write to hub's events.log without an extra
 /// outbound channel.
 fn build_ssh_control_opts(hostname: &str) -> Vec<String> {
-    let mut opts = base_control_opts();
+    let mut opts = base_control_opts(hostname);
     if let Some(spec) = forward_spec_for_host(hostname) {
         opts.push("-R".into());
         opts.push(spec);
@@ -451,7 +458,8 @@ fn apply_ssh_control_opts(cmd: &mut Command, hostname: &str) {
 /// maintenance commands. Deliberately avoids ControlMaster and `-R`:
 /// these commands inspect or remove the reverse-forward landing socket,
 /// so they must not create the socket as a side effect.
-fn apply_ssh_no_forward_opts(cmd: &mut Command) {
+fn apply_ssh_no_forward_opts(cmd: &mut Command, hostname: &str) {
+    cmd.args(connection_opts(hostname));
     for (flag, value) in [
         ("-o", "ControlMaster=no".to_string()),
         ("-o", "ConnectTimeout=5".to_string()),
@@ -517,6 +525,22 @@ where
     }
 }
 
+/// [`build_command`] at `LogLevel=INFO`, for a host that
+/// [`hears_tailscale`].
+pub fn build_command_at_info<I, S>(host: &Host, argv: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let usual = build_command(host, argv);
+    if !host.is_ssh() {
+        return usual;
+    }
+    let mut cmd = shelbi_core::platform::command(usual.get_program());
+    cmd.args(AT_INFO).args(usual.get_args());
+    cmd
+}
+
 /// Shell-escape a single argv element for the SSH wire. Non-UTF-8 bytes are
 /// carried through lossily — every argv shelbi builds is UTF-8 (tmux
 /// targets, git refs, paths), and the alternative (refusing the byte) would
@@ -574,6 +598,8 @@ pub enum SignInError {
     HostKey(String),
     /// The host couldn't be reached, or didn't answer in time.
     Unreachable(String),
+    /// Tailscale wants someone to open this link and approve the sign-in.
+    NeedsApproval(String),
 }
 
 /// Sign in to `host` for a connection the **user** started (opening a remote
@@ -605,11 +631,53 @@ pub fn sign_in(
     }
     // The dialog names the host it is signing in to.
     let askpass = askpass.map(|a| a.clone().with_host(hostname.as_str()));
+    let out = if has_tailscale_server(hostname) {
+        open_shared(hostname, opening(hostname, askpass.is_some()), askpass.as_ref(), deadline)
+    } else {
+        askpass::run_until(&mut opening(hostname, askpass.is_some()), askpass.as_ref(), deadline)
+    };
+    classify_sign_in(&out.map_err(|e| SignInError::Unreachable(e.to_string()))?)
+}
+
+/// The command that opens the shared connection to `hostname`: `ssh` running
+/// `true` there, at `LogLevel=INFO` when that says more.
+fn opening(hostname: &str, interactive: bool) -> Command {
     let mut cmd = shelbi_core::platform::command("ssh");
-    cmd.args(sign_in_argv(hostname, build_ssh_control_opts(hostname), askpass.is_some()));
-    let out = askpass::run_until(&mut cmd, askpass.as_ref(), deadline)
-        .map_err(|e| SignInError::Unreachable(e.to_string()))?;
-    classify_sign_in(&out)
+    if hears_tailscale(&Host::Ssh { host: hostname.to_string() }) {
+        cmd.args(AT_INFO);
+    }
+    cmd.args(sign_in_argv(hostname, build_ssh_control_opts(hostname), interactive));
+    cmd
+}
+
+/// Before a command that shares the connection to `host`: with Tailscale's SSH
+/// server there, make sure the connection is up, within `deadline`
+/// ([`open_shared`] says why). `Some` is `ssh`'s failure to open it, which is
+/// then the command's own. Every other machine's connection is opened by the
+/// first command that needs it.
+pub fn not_ready(host: &Host, deadline: Duration) -> std::io::Result<Option<Output>> {
+    let Host::Ssh { host: hostname } = host else { return Ok(None) };
+    if !has_tailscale_server(hostname) {
+        return Ok(None);
+    }
+    let is_open = || {
+        let open = master_alive(hostname);
+        if open {
+            // Whoever asked for an approval may not have stayed to see it given.
+            set_approval(hostname, None);
+        }
+        open
+    };
+    if is_open() {
+        return Ok(None);
+    }
+    let _lock = shelbi_state::lock_ssh_master(hostname);
+    // Someone else opened it meanwhile.
+    if is_open() {
+        return Ok(None);
+    }
+    let out = open_shared(hostname, opening(hostname, false), None, deadline.min(SIGN_IN_DEADLINE))?;
+    Ok((out.status.code() == Some(255)).then_some(out))
 }
 
 /// The `ssh` argv [`sign_in`] runs: the managed `opts`, with `BatchMode=yes`
@@ -635,6 +703,21 @@ fn allow_prompts(opts: Vec<String>) -> Vec<String> {
         .collect()
 }
 
+/// What `ssh` says (lowercased) when it doesn't trust the host's key.
+pub(crate) const HOST_KEY_MARKERS: &[&str] = &[
+    "host key verification failed",
+    "remote host identification has changed",
+    "no matching host key",
+];
+
+/// What `ssh` says (lowercased) when the host refused the sign-in.
+pub(crate) const AUTH_MARKERS: &[&str] = &[
+    "permission denied",
+    "authentication failed",
+    "too many authentication failures",
+    "no supported authentication methods",
+];
+
 /// Read a sign-in's result. A remote `true` that ran is in, whatever the
 /// login shell said; only ssh's own failure (exit 255) is classified.
 fn classify_sign_in(out: &Output) -> Result<(), SignInError> {
@@ -642,6 +725,12 @@ fn classify_sign_in(out: &Output) -> Result<(), SignInError> {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
+    if let Some(link) = stderr.lines().find_map(shelbi_state::tailnet::ssh::approval_in) {
+        return Err(SignInError::NeedsApproval(link.to_string()));
+    }
+    if let Some(refusal) = failure::tailscale_line(&stderr) {
+        return Err(SignInError::Auth(refusal));
+    }
     let lowered = stderr.to_ascii_lowercase();
     let reason = stderr
         .lines()
@@ -650,20 +739,9 @@ fn classify_sign_in(out: &Output) -> Result<(), SignInError> {
         .unwrap_or("ssh exited without saying why")
         .trim_start_matches("ssh: ")
         .to_string();
-    const HOST_KEY: &[&str] = &[
-        "host key verification failed",
-        "remote host identification has changed",
-        "no matching host key",
-    ];
-    const AUTH: &[&str] = &[
-        "permission denied",
-        "authentication failed",
-        "too many authentication failures",
-        "no supported authentication methods",
-    ];
-    if HOST_KEY.iter().any(|m| lowered.contains(m)) {
+    if HOST_KEY_MARKERS.iter().any(|m| lowered.contains(m)) {
         Err(SignInError::HostKey(reason))
-    } else if AUTH.iter().any(|m| lowered.contains(m)) {
+    } else if AUTH_MARKERS.iter().any(|m| lowered.contains(m)) {
         Err(SignInError::Auth(reason))
     } else {
         Err(SignInError::Unreachable(reason))
@@ -683,6 +761,9 @@ where
     check_host(host)?;
     if let Some(scope) = current_cancel_scope() {
         return run_with_deadline_cancellable(host, argv, scope.deadline, Some(&scope.cancel));
+    }
+    if let Some(refused) = not_ready(host, SIGN_IN_DEADLINE)? {
+        return Ok(refused);
     }
     let mut cmd = build_command(host, argv);
     tracing::debug!(?cmd, host = ?host, "ssh::run");
@@ -954,7 +1035,38 @@ where
     S: AsRef<OsStr>,
 {
     check_host(host)?;
-    let mut cmd = build_command(host, argv);
+    tracing::debug!(host = ?host, ?deadline, "ssh::run_with_deadline");
+    let started = std::time::Instant::now();
+    if let Some(refused) = not_ready(host, deadline)? {
+        return Ok(refused);
+    }
+    finish_by_deadline(build_command(host, argv), deadline.saturating_sub(started.elapsed()), cancel)
+}
+
+/// Run `argv` on `hostname` over a connection of its own, as a plain `ssh`
+/// typed in a terminal makes it: not the shared connection, whoever set that
+/// up, and no reverse forward. What says whether SSH works when the shared
+/// connection is what may have failed.
+pub fn run_fresh_with_deadline<I, S>(
+    hostname: &str,
+    argv: I,
+    deadline: Duration,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut out = finish_by_deadline(build_fresh_command(hostname, argv), deadline, cancel)?;
+    if hears_tailscale(&Host::Ssh { host: hostname.to_string() }) {
+        out.stderr = failure::without_chatter(&String::from_utf8_lossy(&out.stderr)).into_bytes();
+    }
+    Ok(out)
+}
+
+/// Run `cmd` to its end, or kill it and everything it started at the deadline,
+/// or once `cancel` trips.
+fn finish_by_deadline(mut cmd: Command, deadline: Duration, cancel: Option<&AtomicBool>) -> std::io::Result<Output> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -966,7 +1078,7 @@ where
     // blocks until the orphans finish anyway. The child leads its group
     // (pgid == pid); a timeout signals the group (on Windows, the tree).
     shelbi_core::platform::new_process_group(&mut cmd);
-    tracing::debug!(?cmd, host = ?host, ?deadline, "ssh::run_with_deadline");
+    tracing::debug!(?cmd, ?deadline, "ssh::finish_by_deadline");
     let mut child = cmd.spawn()?;
     // Capture the pid now, while the child is unreaped, so the normal-exit
     // branch below can signal its process group without first re-reading an
@@ -1192,14 +1304,15 @@ where
 /// (`ssh -O check` / `ssh -O exit`). These don't open a new connection —
 /// they locate an existing master by its ControlPath — so they carry
 /// neither the full connect-tuning options nor the `-R` reverse forward.
-fn control_path_opt() -> Vec<String> {
+/// `connection` is how the one to find signs in, which its path depends on.
+fn control_path_opt(connection: &Connection) -> Vec<String> {
     // Materialize the dir for parity with `build_ssh_control_opts`; a `-O`
     // command against a missing dir just reports "no control path" which is
     // exactly the "no master" answer we want anyway.
     let _ = shelbi_state::ensure_ssh_control_dir();
-    let cp = shelbi_state::ssh_control_path_template()
-        .unwrap_or_else(|_| "~/.shelbi/ssh/%C".to_string());
-    vec!["-o".to_string(), format!("ControlPath={cp}")]
+    let mut opts = tailscale::opts_for(connection);
+    opts.extend(["-o".to_string(), control_path()]);
+    opts
 }
 
 /// Tear down any ControlMaster for `hostname` (`ssh -O exit`). Best-effort:
@@ -1208,12 +1321,26 @@ fn control_path_opt() -> Vec<String> {
 /// rebinds the `-R` forward, rather than silently reusing a master whose
 /// forward failed to bind.
 fn drop_master(hostname: &str) {
+    drop_master_over(hostname, &in_force(hostname));
+}
+
+/// [`drop_master`], for the connection that signs in as `connection` does.
+fn drop_master_over(hostname: &str, connection: &Connection) {
     let mut cmd = shelbi_core::platform::command("ssh");
-    for o in control_path_opt() {
+    for o in control_path_opt(connection) {
         cmd.arg(o);
     }
     cmd.arg("-O").arg("exit").arg(hostname);
     let _ = cmd.output();
+}
+
+/// Close the shared connection to `hostname` that signs in as `before` did, now
+/// that Shelbi signs in another way, and let the next check of its reverse
+/// forward run.
+pub fn close_shared(hostname: &str, before: &Connection) {
+    let _lock = shelbi_state::lock_ssh_master(hostname);
+    drop_master_over(hostname, before);
+    forget_forward_check(&Host::Ssh { host: hostname.to_string() });
 }
 
 /// Read-only `ssh -O check` against the shelbi ControlPath for `hostname`,
@@ -1229,7 +1356,7 @@ fn master_check(hostname: &str) -> String {
         return e.to_string();
     }
     let mut cmd = shelbi_core::platform::command("ssh");
-    for o in control_path_opt() {
+    for o in control_path_opt(&in_force(hostname)) {
         cmd.arg(o);
     }
     cmd.arg("-O").arg("check").arg(hostname);
@@ -1266,7 +1393,7 @@ pub fn master_alive(hostname: &str) -> bool {
         return false;
     }
     let mut cmd = shelbi_core::platform::command("ssh");
-    for o in control_path_opt() {
+    for o in control_path_opt(&in_force(hostname)) {
         cmd.arg(o);
     }
     cmd.arg("-O").arg("check").arg(hostname);
@@ -1358,12 +1485,7 @@ fn build_stream_local_unlink_master_args(hostname: &str) -> Vec<String> {
 /// StreamLocalBindUnlink to ordinary multiplexed slave commands could replace
 /// an already-healthy listener for only the lifetime of that slave.
 fn open_master_with_stream_local_unlink(hostname: &str) -> std::io::Result<Output> {
-    let mut cmd = shelbi_core::platform::command("ssh");
-    for a in build_stream_local_unlink_master_args(hostname) {
-        cmd.arg(a);
-    }
-    tracing::debug!(?cmd, host = %hostname, "ssh::open_master_with_stream_local_unlink");
-    cmd.output()
+    open_master(hostname, build_stream_local_unlink_master_args(hostname))
 }
 
 /// Open a fresh ControlMaster carrying a **TCP loopback** reverse forward
@@ -1382,11 +1504,21 @@ fn open_master_tcp(hostname: &str, port: u16) -> std::io::Result<Output> {
             return Err(std::io::Error::other(e.to_string()));
         }
     };
+    open_master(hostname, build_tcp_master_args(hostname, &spec))
+}
+
+/// Open a ControlMaster with `args`, which end in `<host> -- true`.
+fn open_master(hostname: &str, args: Vec<String>) -> std::io::Result<Output> {
     let mut cmd = shelbi_core::platform::command("ssh");
-    for a in build_tcp_master_args(hostname, &spec) {
-        cmd.arg(a);
+    if has_tailscale_server(hostname) {
+        if hears_tailscale(&Host::Ssh { host: hostname.to_string() }) {
+            cmd.args(AT_INFO);
+        }
+        cmd.args(args);
+        return open_shared(hostname, cmd, None, SIGN_IN_DEADLINE);
     }
-    tracing::debug!(?cmd, host = %hostname, port, "ssh::open_master_tcp");
+    cmd.args(args);
+    tracing::debug!(?cmd, host = %hostname, "ssh::open_master");
     cmd.output()
 }
 
@@ -1396,7 +1528,7 @@ fn open_master_tcp(hostname: &str, port: u16) -> std::io::Result<Output> {
 /// so the arg shape is unit-testable without shelling out.
 fn build_tcp_master_args(hostname: &str, spec: &str) -> Vec<String> {
     let mut args = vec!["-o".to_string(), "ExitOnForwardFailure=yes".to_string()];
-    args.extend(base_control_opts());
+    args.extend(base_control_opts(hostname));
     args.push("-R".to_string());
     args.push(spec.to_string());
     args.push(hostname.to_string());
@@ -1609,6 +1741,14 @@ fn probe_forward(
     classify_forward_probe(&output)
 }
 
+/// Whether the reverse forward of this process to `host`, over the shared
+/// connection that is open now, answers from over there. Changes nothing.
+pub fn reverse_forward_works(host: &str, configured: Option<shelbi_core::ForwardMode>) -> bool {
+    let remote_sock = shelbi_state::remote_hub_socket_path();
+    let forward = shelbi_state::effective_forward(host, configured);
+    matches!(probe_forward(host, forward, &remote_sock.to_string_lossy()), ForwardProbe::Healthy)
+}
+
 /// When each host's forward was last checked. Lets the workspace threads that
 /// share a host share one check, instead of each running its own every interval.
 fn forward_check_stamps(
@@ -1634,6 +1774,15 @@ fn claim_forward_check(hostname: &str, interval: Duration) -> bool {
             stamps.insert(hostname.to_string(), now);
             true
         }
+    }
+}
+
+/// Let the next [`recheck_reverse_forward`] of `host` run whatever its interval:
+/// the machine was gone and is back, so what the last one found means nothing.
+/// It may have restarted, and lost its landing socket with its `/tmp`.
+pub fn forget_forward_check(host: &Host) {
+    if let Host::Ssh { host } = host {
+        forward_check_stamps().lock().unwrap_or_else(|p| p.into_inner()).remove(host);
     }
 }
 
@@ -2191,7 +2340,7 @@ where
     S: AsRef<OsStr>,
 {
     let mut cmd = shelbi_core::platform::command("ssh");
-    apply_ssh_no_forward_opts(&mut cmd);
+    apply_ssh_no_forward_opts(&mut cmd, hostname);
     cmd.arg(hostname);
     cmd.arg("--");
     for a in argv {
@@ -2200,14 +2349,43 @@ where
     cmd
 }
 
+/// [`build_no_forward_command`] that also ignores a shared connection the user
+/// keeps themselves (`ControlPath` in their `ssh` config).
+fn build_fresh_command<I, S>(hostname: &str, argv: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut cmd = shelbi_core::platform::command("ssh");
+    // `ssh` takes the first value it's given for an option.
+    cmd.args(["-o", "ControlPath=none"]);
+    if hears_tailscale(&Host::Ssh { host: hostname.to_string() }) {
+        cmd.args(AT_INFO);
+    }
+    cmd.args(build_no_forward_command(hostname, argv).get_args());
+    cmd
+}
+
 fn run_without_reverse_forward<I, S>(hostname: &str, argv: I) -> std::io::Result<Output>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut cmd = build_no_forward_command(hostname, argv);
-    tracing::debug!(?cmd, host = %hostname, "ssh::run_without_reverse_forward");
-    cmd.output()
+    let cmd = build_no_forward_command(hostname, argv);
+    if !has_tailscale_server(hostname) {
+        let mut cmd = cmd;
+        tracing::debug!(?cmd, host = %hostname, "ssh::run_without_reverse_forward");
+        return cmd.output();
+    }
+    // Tailscale can want each sign-in approved again hours after the first, so
+    // ride the shared connection while there is one, and don't wait for ever.
+    let mut riding = shelbi_core::platform::command("ssh");
+    if in_force(hostname).is_tailscale() {
+        riding.args(["-o".to_string(), control_path()]);
+    }
+    riding.args(cmd.get_args());
+    tracing::debug!(cmd = ?riding, host = %hostname, "ssh::run_without_reverse_forward");
+    finish_by_deadline(riding, SIGN_IN_DEADLINE, None)
 }
 
 #[cfg(test)]
@@ -2483,6 +2661,10 @@ mod tests {
         assert_eq!(
             classify_sign_in(&out(255, "jlong@devbox: Permission denied (publickey,password).\n")),
             Err(SignInError::Auth("jlong@devbox: Permission denied (publickey,password).".into()))
+        );
+        assert_eq!(
+            classify_sign_in(&out(255, "tailscale: no rule\r\nConnection closed by 100.64.0.7 port 22\r\n")),
+            Err(SignInError::Auth("tailscale: no rule".into()))
         );
         assert!(matches!(
             classify_sign_in(&out(255, "Host key verification failed.")),
@@ -2925,6 +3107,7 @@ mod tests {
 
     #[test]
     fn no_forward_maintenance_command_does_not_request_reverse_forward() {
+        let _env = ssh_test_env();
         let cmd = build_no_forward_command("devbox", ["rm", "-f", "/tmp/shelbi-hub-501.sock"]);
         let args: Vec<String> = cmd
             .get_args()
@@ -3353,6 +3536,7 @@ mod tests {
 
     #[test]
     fn no_forward_fallback_command_carries_keepalive() {
+        let _env = ssh_test_env();
         // The non-multiplexed fallback carries a *long* op (a fresh-connection
         // `git worktree add` retry), so it needs the same dead-peer detection.
         let cmd = build_no_forward_command("devbox", ["git", "worktree", "add", "wt", "main"]);
@@ -3365,6 +3549,17 @@ mod tests {
             "no-forward fallback must carry keepalive: {args:?}"
         );
         assert!(args.iter().any(|a| a == "TCPKeepAlive=yes"), "{args:?}");
+    }
+
+    /// Whatever the user's `ssh` config or Shelbi shares, it connects itself.
+    #[test]
+    fn a_fresh_connection_shares_nothing() {
+        let _env = ssh_test_env();
+        let cmd = build_fresh_command("devbox", ["true"]);
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[..2], ["-o", "ControlPath=none"], "before anything else sets it: {args:?}");
+        assert!(args.iter().any(|a| a == "ControlMaster=no") && !args.iter().any(|a| a == "-R"), "{args:?}");
+        assert_eq!(args[args.len() - 3..], ["devbox", "--", "true"]);
     }
 
     /// Build an [`Output`] from a local `sh -c` so the mux-failure classifier

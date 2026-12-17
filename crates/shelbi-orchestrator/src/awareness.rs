@@ -37,7 +37,7 @@ pub use crate::job_route::JobNotice;
 use crate::session_process_backend::SessionProcessBackend;
 use shelbi_state::awareness::{
     self, overdue_interval, next_slot_after, AwarenessStore, FiredReminder, Job, JobKind, JobRecord, JobResult,
-    JobStarter, JobStatus,
+    JobRemote, JobStarter, JobStatus,
 };
 
 /// How often a `ci` / `pr` job samples GitHub.
@@ -91,6 +91,10 @@ pub enum WatchVerdict {
 pub trait AwarenessProbe {
     /// Whether `pid` is still running.
     fn pid_alive(&self, pid: u32) -> bool;
+    /// Whether the runner of job `id`, on the machine `remote` names, is known
+    /// to have gone. `false` while that can't be told (the machine can't be
+    /// reached, or hasn't answered yet). Must not block the tick.
+    fn remote_runner_gone(&self, project: &Project, id: &str, remote: &JobRemote) -> bool;
     /// One sample of commit `sha`'s CI. `Ok(None)` while pending.
     fn commit_ci(&self, project: &Project, sha: &str, settled: bool) -> Result<Option<WatchVerdict>>;
     /// One sample of PR `number`. `Ok(None)` while open with checks pending.
@@ -103,7 +107,9 @@ pub trait AwarenessProbe {
     /// Whether the box can reach GitHub.
     fn online(&self) -> bool;
     /// Whether the worker that started a job is still there to hear about it:
-    /// its session is up and serves the same task.
+    /// its session is up and serves the same task. For a worker on another
+    /// machine this is only whether to try: asking it would block the tick, so
+    /// the delivery asks.
     fn starter_live(&self, project: &Project, starter: &JobStarter) -> bool;
     /// Hand `notice` to `starter`'s session. Must not block the tick: the
     /// live probe sends on a thread of its own, falling back to the feed if
@@ -168,7 +174,8 @@ fn tick_inner(
     let mut outcomes: HashMap<String, JobOutcome> = HashMap::new();
     for job in &store.jobs {
         let outcome = match job.kind {
-            JobKind::Command => command_outcome(name, job, now, probe),
+            JobKind::Command => command_outcome(project, job, now, probe),
+            JobKind::Pid if job.remote.is_some() => command_outcome(project, job, now, probe),
             JobKind::Pid => pid_outcome(job, probe),
             JobKind::Ci | JobKind::Pr => {
                 let due = state
@@ -385,14 +392,17 @@ fn fire_estimates(
     });
 }
 
+/// The outcome of a job with a runner of its own: a command, or a pid watched
+/// on another machine.
 fn command_outcome(
-    project: &str,
+    config: &Project,
     job: &Job,
     now: DateTime<Utc>,
     probe: &dyn AwarenessProbe,
 ) -> Option<JobOutcome> {
-    let log = awareness::job_output_path(project, &job.id).ok();
-    let finished = |result: JobResult| result_outcome(&result, log.clone());
+    let project = config.name.as_str();
+    let log = (job.kind == JobKind::Command).then(|| awareness::job_output_path(project, &job.id).ok()).flatten();
+    let finished = |result: JobResult| result_outcome(job.kind, &result, log.clone());
     match awareness::read_job_result(project, &job.id) {
         Ok(Some(result)) => return Some(finished(result)),
         Ok(None) => {}
@@ -401,9 +411,12 @@ fn command_outcome(
             return None;
         }
     }
-    let lost = match job.runner_pid {
-        Some(pid) => !probe.pid_alive(pid),
-        None => (now - job.started_at).to_std().unwrap_or_default() > RUNNER_START_GRACE,
+    let started = || (now - job.started_at).to_std().unwrap_or_default() > RUNNER_START_GRACE;
+    let lost = match (&job.remote, job.runner_pid) {
+        // Asked from the start: that is also how a quiet runner is found.
+        (Some(remote), _) => probe.remote_runner_gone(config, &job.id, remote) && started(),
+        (None, Some(pid)) => !probe.pid_alive(pid),
+        (None, None) => started(),
     };
     if !lost {
         return None;
@@ -422,8 +435,18 @@ fn command_outcome(
     })
 }
 
-/// A command job's outcome from its runner's `result.json`.
-fn result_outcome(result: &JobResult, log: Option<PathBuf>) -> JobOutcome {
+/// A job's outcome from its runner's `result.json`. A watched pid's says only
+/// that it exited, unless the runner failed.
+fn result_outcome(kind: JobKind, result: &JobResult, log: Option<PathBuf>) -> JobOutcome {
+    if kind == JobKind::Pid && result.error.is_none() {
+        return JobOutcome {
+            status: JobStatus::Exited,
+            exit: None,
+            detail: None,
+            log: None,
+            finished_at: Some(result.finished_at),
+        };
+    }
     JobOutcome {
         status: if result.succeeded() { JobStatus::Ok } else { JobStatus::Failed },
         exit: result.exit_code.or(result.signal.map(|s| 128 + s)),
@@ -538,6 +561,10 @@ impl<F: Fn() -> bool> AwarenessProbe for LiveProbe<F> {
         pid_alive(pid)
     }
 
+    fn remote_runner_gone(&self, project: &Project, id: &str, remote: &JobRemote) -> bool {
+        crate::job_remote::runner_gone(project, id, remote)
+    }
+
     fn commit_ci(&self, project: &Project, sha: &str, settled: bool) -> Result<Option<WatchVerdict>> {
         watch_commit_ci(project, sha, settled)
     }
@@ -560,7 +587,7 @@ impl<F: Fn() -> bool> AwarenessProbe for LiveProbe<F> {
     }
 
     fn starter_live(&self, project: &Project, starter: &JobStarter) -> bool {
-        crate::job_route::starter_live(project, starter)
+        crate::job_route::starter_may_be_live(project, starter)
     }
 
     fn deliver_to_starter(&self, project: &Project, starter: &JobStarter, notice: JobNotice) {
@@ -600,7 +627,13 @@ fn active_tasks(project: &Project) -> Option<HashMap<String, Option<String>>> {
             return None;
         }
     };
-    let catalog = shelbi_state::load_project_statuses(&project.name).ok();
+    Some(active_tasks_in(&project.name, board))
+}
+
+/// The issues on `board` in an `active`-category status (resolved through
+/// `project`'s `statuses.yaml`), mapped to their assigned workspace.
+pub fn active_tasks_in(project: &str, board: Vec<shelbi_state::IssueFile>) -> HashMap<String, Option<String>> {
+    let catalog = shelbi_state::load_project_statuses(project).ok();
     let category = |col: &shelbi_core::Column| {
         catalog
             .as_ref()
@@ -608,13 +641,11 @@ fn active_tasks(project: &Project) -> Option<HashMap<String, Option<String>>> {
             .map(|s| s.category)
             .unwrap_or_else(|| col.category())
     };
-    Some(
-        board
-            .into_iter()
-            .filter(|tf| category(&tf.task.column) == StatusCategory::Active)
-            .map(|tf| (tf.task.id, tf.task.assigned_to))
-            .collect(),
-    )
+    board
+        .into_iter()
+        .filter(|tf| category(&tf.task.column) == StatusCategory::Active)
+        .map(|tf| (tf.task.id, tf.task.assigned_to))
+        .collect()
 }
 
 /// The current category of `task_id` (resolved through `statuses.yaml`), or
@@ -856,7 +887,7 @@ pub fn spawn_command_job(
     let started = (|| -> Result<()> {
         let dir = awareness::job_dir(project, &job.id)?;
         shelbi_state::ensure_dir(&dir)?;
-        crate::job_exec::write_job_env(project, &job.id)?;
+        crate::job_exec::write_job_env(&dir)?;
         let exe = shelbi_core::current_shelbi_exe()
             .ok_or_else(|| Error::Other("cannot locate the shelbi binary".into()))?;
         let mut child_argv = vec![
@@ -868,23 +899,7 @@ pub fn spawn_command_job(
             "--".to_string(),
         ];
         child_argv.extend(argv.iter().cloned());
-        let cwd = std::env::current_dir()
-            .ok()
-            .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-            .unwrap_or_else(|| PathBuf::from("/"));
-        let (cols, rows) = SessionProcessBackend::default_size();
-        SessionProcessBackend.spawn_session(shelbi_session::SpawnSpec {
-            env: Vec::new(),
-            pane: None,
-            name: job_session_name(project, &job.id),
-            cwd,
-            cols,
-            rows,
-            task: None,
-            raw_output_log: false,
-            child_argv,
-        })?;
-        Ok(())
+        spawn_job_session(job_session_name(project, &job.id), child_argv)
     })();
     match started {
         Ok(()) => Ok(job),
@@ -896,6 +911,28 @@ pub fn spawn_command_job(
             Err(e)
         }
     }
+}
+
+/// Start `child_argv`, a job's runner, as the child of a session named `name`,
+/// in this process's directory.
+pub(crate) fn spawn_job_session(name: String, child_argv: Vec<String>) -> Result<()> {
+    let cwd = std::env::current_dir()
+        .ok()
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let (cols, rows) = SessionProcessBackend::default_size();
+    SessionProcessBackend.spawn_session(shelbi_session::SpawnSpec {
+        env: Vec::new(),
+        pane: None,
+        name,
+        cwd,
+        cols,
+        rows,
+        task: None,
+        raw_output_log: false,
+        child_argv,
+    })?;
+    Ok(())
 }
 
 /// Remove the directory of each of `project`'s job sessions
@@ -926,7 +963,9 @@ pub fn remove_job_sessions(project: &str, remove: impl Fn(&str) -> bool) -> Hash
 
 /// Cancel job `id`: drop it from the store and, for a command job whose runner
 /// is still alive, SIGTERM the runner's process group (the runner passes it on
-/// to the command's).
+/// to the command's). A job on another machine is stopped by its own runner,
+/// which hears at its next report that the hub no longer has the job
+/// ([`crate::job_remote`]).
 /// The job goes into the history as `canceled` (or, for a command that had
 /// already finished unreported, as it ended). Returns the removed job, or
 /// `None` when there was none.
@@ -939,13 +978,13 @@ pub fn cancel_job(project: &str, id: &str) -> Result<Option<Job>> {
     if job.kind == JobKind::Command {
         record.log = awareness::job_output_path(project, id).ok();
         if let Ok(Some(result)) = awareness::read_job_result(project, id) {
-            record = result_outcome(&result, record.log.clone()).record(&job, now);
+            record = result_outcome(job.kind, &result, record.log.clone()).record(&job, now);
         }
     }
     if let Err(e) = awareness::record_finished_jobs(project, vec![record], now) {
         tracing::warn!(project, job = %id, error = %e, "canceled job not recorded in the job history");
     }
-    if job.kind == JobKind::Command {
+    if job.kind == JobKind::Command && job.remote.is_none() {
         if let Some(pid) = job.runner_pid.and_then(|p| i32::try_from(p).ok()) {
             // Only a group this job's own runner leads: the result file is
             // absent (still running) and the leader is alive.

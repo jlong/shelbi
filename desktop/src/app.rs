@@ -114,6 +114,7 @@ use crate::views::shell_tab::ShellTab;
 use shelbi_app::launch::shell::{ShellPlace, ShellSpec};
 use crate::views::bootstrap::{self as boot_view, ScreenAction};
 use crate::views::machine_switcher;
+use crate::views::name_field::NamePlace;
 use crate::views::tab_bar::{self, TabBarProps};
 use crate::views::chat::{ChatDeps, ChatEvent, ChatView};
 use crate::views::orchestrator_switch::{SwitchEvent, SwitchPanel};
@@ -153,6 +154,7 @@ use crate::projects::{self, Catalog, ProjectEntry};
 use crate::refresh::{ControlWatcher, DaemonLink, FeedEvent, SessionNoticeKind};
 use crate::theme::motion::{SharedTrack, SlideTrack};
 use crate::theme::style;
+use crate::theme::surface::{self, Surfaces};
 use crate::theme::{self, Hue, Theme};
 use crate::views::activity::{ActivityEvent, ActivityView};
 use crate::views::activity_reader::ActivityReader;
@@ -170,7 +172,7 @@ use crate::views::review::{ReviewDeps, ReviewEvent, ReviewOps, ReviewView};
 use crate::views::overlay::{self, ActiveOverlay, OverlayEvent, OverlayHost};
 use crate::views::workspace::{WorkspaceDeps, WorkspaceEvent, WorkspaceView};
 use crate::views::settings::{SettingsEvent, SettingsView};
-use crate::views::settings_nav::{self, PageLook, SettingsNav, SettingsPage};
+use crate::views::settings_nav::{self, PageLook, PageSet, SettingsNav, SettingsPage};
 use crate::views::sidebar::{self, SidebarEvent, SidebarHost, SidebarProps};
 use crate::window_state::{self, DisplayRef, Frame, LaunchWindow, ProjectViewState, WindowSession, WindowState};
 use crate::theme::style::{Type, Typography};
@@ -712,6 +714,21 @@ pub(crate) fn hosts_in_use(cx: &App) -> BTreeSet<String> {
         // held (red, with why) until the window leaves.
         .flat_map(|w| w.hosts_here().chain(w.machine.host()).map(str::to_string).collect::<Vec<_>>())
         .collect()
+}
+
+/// How many shells and other panes the app's windows have open on the machine
+/// `host` is. Not while one of them is being updated, which hides its own.
+pub(crate) fn shells_on(host: &str, cx: &App) -> usize {
+    use crate::panes::set::PaneMachine;
+    let is_there = |set: &&crate::panes::PaneSet| match &set.machine {
+        PaneMachine::Local => false,
+        PaneMachine::Remote(far) => shelbi_state::tailnet::ssh::is_same_machine(&far.host, host),
+    };
+    shelbi_windows(cx)
+        .into_iter()
+        .filter_map(|h| h.read(cx).ok())
+        .map(|w| w.panes.values().filter(is_there).flat_map(|set| set.sessions.values()).filter(|s| s.ended.is_none()).count())
+        .sum()
 }
 
 /// A machine picked where no window of the app's moves (the launch window's
@@ -1531,9 +1548,13 @@ impl RemoteWindow {
     /// A link for `project` on the host, without making it the shown one
     /// (closing a tab that isn't selected quits through it).
     fn link_for(&self, project: &str) -> shelbi_app::source::ProjectLink {
-        shelbi_app::remote_window::remote_handle(&self.session, project, self.link.clone(), self.remote.clone())
-            .0
-            .link
+        self.other_handle(project).link
+    }
+
+    /// The handle for `project` on the host, without making it the shown one
+    /// (renaming a tab that isn't selected saves through it).
+    fn other_handle(&self, project: &str) -> ProjectHandle {
+        shelbi_app::remote_window::remote_handle(&self.session, project, self.link.clone(), self.remote.clone()).0
     }
 
     /// The host's projects as tabs name them (`host:name`), with their
@@ -1734,12 +1755,18 @@ pub struct ShelbiWindow {
     /// split (or its saved layout) for as long as it is open, shown or not
     /// (`sp-desktop-panes`); a shell tab's always (`sp-desktop-restore`).
     panes: HashMap<String, crate::panes::PaneSet>,
+    /// Which region has the dark background (`app_surface.rs`).
+    surface: surface_host::SurfaceState,
     /// The project tabs whose saved layout this window has read.
     panes_checked: HashSet<String>,
     /// When the window wakes to write a pane layout whose save is pending.
     pane_save_wake: Option<std::time::Instant>,
     /// A tab's context menu (a right-click on it).
     tab_menu: tab_bar::TabMenu,
+    /// The tab's or project's name being edited in place.
+    rename: Option<rename_host::NameEdit>,
+    /// The projects' new names on their way to their configs, by tab id.
+    name_saves: HashMap<String, rename_host::NameSave>,
     /// The machine switcher at the bar's left and its menu
     /// (`ms-switcher-ui`).
     switcher: machine_switcher::MachineSwitcher,
@@ -1803,6 +1830,9 @@ pub struct ShelbiWindow {
     /// Settings was opened over the Review view: leaving it reopens the
     /// review.
     settings_over_review: bool,
+    /// Settings was opened with no project shown, over this tab (`Some(None)`:
+    /// the empty chooser): see [`Self::settings_alone`].
+    settings_over_tab: Option<Option<String>>,
     /// The Issues board for this window's project, created the first time it
     /// is shown.
     issues: Option<Entity<IssuesView>>,
@@ -2515,15 +2545,21 @@ impl ShelbiWindow {
             Dot::Hollow => Dot::Yellow,
             dot => dot,
         };
+        let now = registry.wall();
+        let offline_of = |id: &MachineId| id.host().and_then(|host| registry.offline(host));
         let menu = menu_phase.map(|phase| machine_switcher::MenuProps {
             rows: self
                 .switcher
                 .rows()
                 .iter()
-                .map(|row| machine_switcher::RowLook {
-                    dot: registry.dot(&row.id),
-                    said: machine_switcher::spoken(&row.id, &status_of(&row.id)),
-                    row,
+                .map(|row| {
+                    let (status, offline) = (status_of(&row.id), offline_of(&row.id));
+                    machine_switcher::RowLook {
+                        dot: registry.dot(&row.id),
+                        said: machine_switcher::spoken(&row.id, &status, offline, now),
+                        offline: status.offline_or(offline).map(|o| machine_switcher::offline_tooltip(o, now)),
+                        row,
+                    }
                 })
                 .collect(),
             highlight: self.switcher.highlight(),
@@ -2547,7 +2583,7 @@ impl ShelbiWindow {
         machine_switcher::SwitcherProps {
             switcher: &self.switcher,
             focus: &self.switcher_focus,
-            said: machine_switcher::spoken(&self.machine, &status),
+            said: machine_switcher::spoken(&self.machine, &status, None, now),
             name,
             address,
             dot,
@@ -2778,6 +2814,13 @@ impl ShelbiWindow {
             }
             MachineEvent::Released(host) => self.host_released(host, window, cx),
             MachineEvent::Listed(host) => self.listing_refreshed(host, window, cx),
+            // Its tab waiting on the host opens it (the registry is already
+            // connecting: this joins).
+            MachineEvent::CameBack(host) | MachineEvent::SetUp(host) => {
+                if self.pending.as_ref().is_some_and(|key| key.host() == Some(host.as_str())) {
+                    self.retry_pending(window, cx);
+                }
+            }
         }
     }
 
@@ -3044,7 +3087,7 @@ impl ShelbiWindow {
         match click {
             MachineClick::Home => self.switch_home(window, cx),
             MachineClick::ChangeHost => {
-                let error = self.registry.read(cx).cause(&host).map(|c| c.to_string());
+                let error = self.registry.read(cx).cause(&host).cloned();
                 self.open_connect_with(Some((host, error)), window, cx);
             }
             MachineClick::TerminalView(session) => {
@@ -3052,6 +3095,12 @@ impl ShelbiWindow {
                 cx.defer(move |cx| crate::views::remote_session::open_terminal_view(session, connector, cx));
             }
             MachineClick::Install => cx.open_url(boot_view::INSTALL_URL),
+            MachineClick::OpenLink(link) => cx.open_url(&link),
+            MachineClick::Setup(press) => {
+                if let Some(text) = self.registry.update(cx, |r, _| r.press_setup(&host, press)) {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                }
+            }
             MachineClick::Action(action) => match action {
                 MachineAction::CloseTab => {
                     if let Some(key) = self.gone_tab().cloned() {
@@ -3060,7 +3109,15 @@ impl ShelbiWindow {
                 }
                 MachineAction::StartShelbi => self.start_far_daemon(host, window, cx),
                 MachineAction::SignIn => self.sign_in_to_far_host(host, window, cx),
+                MachineAction::InstallShelbi | MachineAction::UpdateShelbi => {
+                    self.registry.update(cx, |r, cx| r.begin_setup(&host, cx))
+                }
                 MachineAction::TryAgain | MachineAction::Reopen if pending => self.retry_pending(window, cx),
+                // An offline machine this tab was never connected to: the tab
+                // waits on the connect.
+                MachineAction::TryNow if pending && self.registry.read(cx).remote(&host).is_none() => {
+                    self.retry_pending(window, cx)
+                }
                 MachineAction::Reopen => self.reopen_remote(window, cx),
                 // A held link is probed now; a machine that never got
                 // through (nothing held to probe) connects again.
@@ -3244,6 +3301,10 @@ impl ShelbiWindow {
             connecting_for: registry.connecting_for(full),
             down_for: registry.down_for(full),
             listing: registry.not_native_listing(full),
+            tailnet: registry.unreachable(full),
+            diagnosis: registry.diagnosis(full),
+            now: registry.wall(),
+            setup: registry.setup(full),
             ..MachineFacts::default()
         };
         if let Some(key) = pending {
@@ -3423,9 +3484,12 @@ impl ShelbiWindow {
             shell: None,
             shells: HashMap::new(),
             panes: HashMap::new(),
+            surface: Default::default(),
             panes_checked: HashSet::new(),
             pane_save_wake: None,
             tab_menu: tab_bar::TabMenu::default(),
+            rename: None,
+            name_saves: HashMap::new(),
             switcher: machine_switcher::MachineSwitcher::new(),
             switcher_focus: cx.focus_handle().tab_stop(true),
             switcher_shown: false,
@@ -3449,6 +3513,7 @@ impl ShelbiWindow {
             settings_nav: SettingsNav::default(),
             settings_track: SlideTrack::shared(),
             settings_over_review: false,
+            settings_over_tab: None,
             issues: None,
             detail_over: None,
             pending_workflow_filter: None,
@@ -3828,7 +3893,13 @@ impl ShelbiWindow {
     /// and most reads find nothing new, so an idle window must not repaint
     /// for them (`dt-terminal-perf-multiclient`). The notifier diffs against
     /// its last model, so an identical snapshot has nothing to tell it.
-    fn apply_feed(&mut self, event: FeedEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_feed(&mut self, mut event: FeedEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Renamed here and not saved yet: the read is behind.
+        if let FeedEvent::Snapshot(snapshot) = &mut event {
+            if let (Some(model), Some(name)) = (&mut snapshot.sidebar, self.unsaved_name(&self.shown_id())) {
+                model.project_label = name.to_string();
+            }
+        }
         let changed = match event {
             FeedEvent::Snapshot(snapshot) => match snapshot.sidebar {
                 Some(model) if model != self.model => {
@@ -4314,6 +4385,8 @@ impl ShelbiWindow {
             self.tabs_changed(cx);
         }
         if let Some(launch) = self.new_tab.clone().filter(|_| self.chooser) {
+            // ⌘T and the `+` mean the launch screen, Settings over it or not.
+            self.leave_settings(window, cx);
             launch.update(cx, |l, cx| l.focus(window, cx));
             return;
         }
@@ -4807,7 +4880,9 @@ impl ShelbiWindow {
         }
         if sidebar_focused && !self.panel_in_column() {
             self.client.focus_sidebar();
-            self.focus_handle.focus(window, cx);
+            if !self.renaming() {
+                self.focus_handle.focus(window, cx);
+            }
         }
         cx.notify();
     }
@@ -4848,6 +4923,12 @@ impl ShelbiWindow {
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.on_new_tab() {
             self.close_new_tab(false, window, cx);
+            return;
+        }
+        // Over a shell, Settings goes first: closing the shell under it would
+        // end one that isn't on screen, busy or not.
+        if self.settings_alone() && self.on_shell_tab() {
+            self.leave_settings(window, cx);
             return;
         }
         // A split tab's focused session pane closes ahead of the window (a
@@ -5480,7 +5561,7 @@ impl ShelbiWindow {
             return;
         };
         let view = view.clone();
-        if self.pool_dialog.is_some() || view.read(cx).machine_form().is_some() {
+        if self.dialog_open(cx) {
             return;
         }
         let page = view.read(cx).workspaces();
@@ -5545,8 +5626,7 @@ impl ShelbiWindow {
     /// Feedback…) over the window, closing an overlay first. It waits while
     /// another dialog is up, and opens once.
     pub(crate) fn open_feedback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let machine_form = matches!(&self.route, Route::Settings(view) if view.read(cx).machine_form().is_some());
-        if self.modal_open() || machine_form {
+        if self.dialog_open(cx) {
             return;
         }
         if self.overlay.is_some() {
@@ -5566,8 +5646,7 @@ impl ShelbiWindow {
     /// pickers list the board's workflows (read from disk when the board
     /// hasn't loaded). It waits while another dialog is up, and opens once.
     pub(crate) fn open_new_task(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let machine_form = matches!(&self.route, Route::Settings(view) if view.read(cx).machine_form().is_some());
-        if self.modal_open() || machine_form || self.chooser {
+        if self.dialog_open(cx) || self.chooser {
             return;
         }
         if self.overlay.is_some() {
@@ -5628,12 +5707,11 @@ impl ShelbiWindow {
     /// under it with that host's error (a machine screen's Change Host…).
     fn open_connect_with(
         &mut self,
-        prefill: Option<(String, Option<String>)>,
+        prefill: Option<(String, Option<RemoteError>)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let machine_form = matches!(&self.route, Route::Settings(view) if view.read(cx).machine_form().is_some());
-        if self.modal_open() || machine_form {
+        if self.dialog_open(cx) {
             return;
         }
         if self.overlay.is_some() {
@@ -5641,7 +5719,7 @@ impl ShelbiWindow {
         }
         let restore = window.focused(cx);
         let dialog = cx.new(|cx| match prefill {
-            Some((host, error)) => ConnectDialog::with_host(&host, error, window, cx),
+            Some((host, error)) => ConnectDialog::with_host(&host, error.as_ref(), window, cx),
             None => ConnectDialog::new(window, cx),
         });
         let sub = cx.subscribe_in(&dialog, window, |this, _, event: &ConnectEvent, window, cx| match event {
@@ -5671,6 +5749,24 @@ impl ShelbiWindow {
             d.update(cx, |d, cx| d.dismiss(cx));
         } else if let Some((d, _, _)) = &self.connect {
             d.update(cx, |d, cx| d.dismiss(cx));
+        }
+    }
+
+    /// [`Self::modal_open`], or one of Settings' own dialogs is up (a
+    /// machine's form, Tailscale SSH at a machine).
+    fn dialog_open(&self, cx: &App) -> bool {
+        let in_settings = match &self.route {
+            Route::Settings(view) => view.read(cx).machine_form().is_some() || self.ssh_dialog(cx).is_some(),
+            _ => false,
+        };
+        in_settings || self.modal_open()
+    }
+
+    /// Settings ▸ General's dialog for Tailscale SSH at a machine.
+    pub(crate) fn ssh_dialog(&self, cx: &App) -> Option<Entity<crate::views::ssh_dialog::SshDialogView>> {
+        match &self.route {
+            Route::Settings(view) => view.read(cx).ssh_dialog(),
+            _ => None,
         }
     }
 
@@ -6398,6 +6494,10 @@ impl ShelbiWindow {
         if want != self.column.target() {
             let motion = if (self.reduce_motion)() { Motion::Fade } else { Motion::Slide };
             self.column.show(want, motion, now);
+            if self.chooser {
+                // No app sidebar shows for it to push.
+                self.column.finish();
+            }
         }
     }
 
@@ -6903,6 +7003,11 @@ impl ShelbiWindow {
     /// In a split tab it is the focused pane's: a session pane's terminal,
     /// or the main pane's view as above.
     fn focus_main_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A name's field keeps the keyboard while a view lands behind it (a
+        // double click on an unselected tab switches to it first).
+        if self.renaming() {
+            return;
+        }
         if let Some(target) = self.focused_pane_target(cx) {
             window.focus(&target, cx);
             return;
@@ -7064,6 +7169,9 @@ impl ShelbiWindow {
         if !self.chooser && self.shown_id() == id {
             return self.model.project_label.clone();
         }
+        if let Some(name) = self.unsaved_name(id) {
+            return name.to_string();
+        }
         let key = tab_key(id);
         match key.host() {
             Some(_) => self.host_label(id).unwrap_or(key.name),
@@ -7078,6 +7186,17 @@ impl ShelbiWindow {
         self.host_remote(key.host()?)?.label_of(&key.name)
     }
 
+    /// What tab `id` says: "New tab", a shell's name, or a project's.
+    fn tab_label(&self, id: &str, cx: &App) -> String {
+        if id == NEW_TAB {
+            tab_bar::NEW_TAB_LABEL.to_string()
+        } else if let Some(shell) = self.shells.get(id) {
+            shell.label().to_string()
+        } else {
+            self.project_label(id, cx)
+        }
+    }
+
     /// The tabs as the bar draws them (all on the window's machine).
     fn tab_props(&self, cx: &App) -> Vec<tab_bar::Tab> {
         self.tabs
@@ -7085,17 +7204,9 @@ impl ShelbiWindow {
             .iter()
             .map(|id| {
                 let key = tab_key(id);
-                let shell = self.shells.get(id).map(|tab| tab.label().to_string());
-                let label = if id == NEW_TAB {
-                    tab_bar::NEW_TAB_LABEL.to_string()
-                } else if let Some(shell) = &shell {
-                    shell.clone()
-                } else {
-                    self.project_label(id, cx)
-                };
                 tab_bar::Tab {
                     name: id.clone(),
-                    label: label.into(),
+                    label: self.tab_label(id, cx).into(),
                     selected: self.shows(id),
                     closing: self.closing_tabs.contains(id),
                     working: key.is_local()
@@ -7117,6 +7228,9 @@ impl ShelbiWindow {
     /// A tab picked (a click, ⌘1 to ⌘9): a project's switches through the
     /// registry; the New tab and a shell's are the window's own.
     fn select_tab_named(&mut self, project: String, window: &mut Window, cx: &mut Context<Self>) {
+        // ⌘1 to ⌘9 from a name's field: the name saves, and the tab picked
+        // takes the keyboard.
+        self.commit_rename(window, cx);
         if project == NEW_TAB {
             self.open_new_tab(window, cx);
         } else if is_shell_tab(&project) {
@@ -7174,8 +7288,11 @@ impl ShelbiWindow {
         let others = self.tabs.projects().len() > 1;
         let targets = self.move_targets(window, cx);
         let movable = !targets.is_empty();
-        let enabled = |row: TabMenuRow| match row {
+        let shell = self.tab_menu.project().is_some_and(is_shell_tab);
+        let renamable = self.tab_menu.project().is_some_and(|id| self.can_rename(id));
+        let enabled = |row: TabMenuRow| TabMenuRow::listed(shell).contains(&row) && match row {
             TabMenuRow::CloseProject => true,
+            TabMenuRow::Rename => renamable,
             TabMenuRow::CloseOthers => others,
             TabMenuRow::MoveToWindow => movable,
         };
@@ -7210,6 +7327,7 @@ impl ShelbiWindow {
                 let event = match row {
                     TabMenuRow::CloseProject => SidebarEvent::CloseTab(project),
                     TabMenuRow::CloseOthers => SidebarEvent::CloseOtherTabs(project),
+                    TabMenuRow::Rename => SidebarEvent::RenameTab(project, self.tab_menu.place),
                     TabMenuRow::MoveToWindow => {
                         if movable {
                             self.tab_menu.open_submenu(Some(0));
@@ -7681,16 +7799,33 @@ impl ShelbiWindow {
         .detach();
     }
 
+    /// Whether Settings shows with no project: over the New tab, a shell's
+    /// tab, a machine's screen or the empty chooser, with this computer's own
+    /// pages only. It goes with the tab it was opened over.
+    fn settings_alone(&self) -> bool {
+        self.chooser
+            && matches!(self.route, Route::Settings(_))
+            && self.settings_over_tab.as_ref().is_some_and(|tab| *tab == self.selected_tab())
+    }
+
     /// Open Settings on `page`, or on the page last used. Its sidebar takes
-    /// the column (the push the task panels use) and the keys.
+    /// the column (the push the task panels use) and the keys. With no
+    /// project shown it has this computer's own pages ([`Self::settings_alone`]).
     fn open_settings(&mut self, page: Option<SettingsPage>, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_nav.offer(if self.chooser { PageSet::GLOBAL } else { PageSet::ALL });
         self.settings_nav.open(page);
         let page = self.settings_nav.page();
+        let over_tab = self.chooser.then(|| self.selected_tab());
         match &self.route {
-            Route::Settings(view) => view.update(cx, |v, cx| v.show_page(page, cx)),
+            Route::Settings(view) if self.settings_over_tab == over_tab => view.update(cx, |v, cx| v.show_page(page, cx)),
             route => {
                 self.settings_over_review = matches!(route, Route::Review) && self.review.is_some();
-                let project = self.project_handle.clone();
+                self.settings_over_tab = over_tab;
+                // The handle still names the project the window last showed.
+                let project = match self.chooser {
+                    true => shelbi_orchestrator::source::local_handle(""),
+                    false => self.project_handle.clone(),
+                };
                 let view = cx.new(|cx| {
                     let mut view = SettingsView::new(&project, window, cx);
                     view.show_page(page, cx);
@@ -7731,8 +7866,13 @@ impl ShelbiWindow {
         self.sync_chat(window, cx);
         self.banner = None;
         self.client.focus_main();
-        self.focus_main_pane();
-        self.focus_main_view(window, cx);
+        if self.chooser {
+            // Not to the shell or the launch screen it was opened over.
+            self.focus_handle.focus(window, cx);
+        } else {
+            self.focus_main_pane();
+            self.focus_main_view(window, cx);
+        }
         cx.notify();
     }
 
@@ -7752,7 +7892,10 @@ impl ShelbiWindow {
         if self.editing_workflow(cx) {
             return;
         }
-        self.settings_nav.show(page);
+        if !self.settings_nav.show(page) {
+            // A project's page, with no project shown.
+            return;
+        }
         if let Route::Settings(view) = &self.route {
             view.update(cx, |v, cx| v.show_page(page, cx));
         }
@@ -7801,6 +7944,18 @@ impl ShelbiWindow {
     /// review does. Opened over a review, the review reopens.
     fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.route, Route::Settings(_)) {
+            return;
+        }
+        if self.settings_alone() {
+            // What it was opened over shows again, with the keyboard.
+            self.settings_over_tab = None;
+            self.set_route(Route::View);
+            match &self.new_tab {
+                Some(launch) => launch.update(cx, |l, cx| l.focus(window, cx)),
+                None if self.on_shell_tab() => self.focus_main_view(window, cx),
+                None => self.focus_handle.focus(window, cx),
+            }
+            cx.notify();
             return;
         }
         let over_review = std::mem::take(&mut self.settings_over_review);
@@ -8017,12 +8172,13 @@ impl ShelbiWindow {
                     Some(host) => registry.status(host),
                     None => MachineStatus::Connected,
                 },
+                offline: row.id.host().and_then(|host| registry.offline(host)),
                 id: row.id,
                 name: row.name,
                 current: row.current,
             })
             .collect();
-        entries(&machines)
+        entries(&machines, registry.wall())
     }
 
     /// Run one of the palette's machine rows: Switch to goes as a pick in
@@ -8872,6 +9028,7 @@ impl ShelbiWindow {
 
     /// Move keyboard focus to the main area (the `focus_main` chord).
     fn focus_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(window, cx);
         self.client.focus_main();
         self.focus_main_view(window, cx);
         cx.notify();
@@ -9000,7 +9157,12 @@ impl ShelbiWindow {
         }
         // A workspace dialog is modal: it takes its keys ahead of everything
         // (`WorkspaceDialog::key`), and nothing behind it gets any.
-        if self.modal_open() {
+        if self.modal_open() || self.ssh_dialog(cx).is_some() {
+            return;
+        }
+        // A name's field takes what's typed in it; only the app's own chords
+        // (⌘ ones) go on.
+        if self.renaming() && !crate::keys::is_app(&event.keystroke.modifiers) {
             return;
         }
         let Some(chord) = chord else {
@@ -9034,7 +9196,8 @@ impl ShelbiWindow {
         // The New tab's launch screen took its own keys (↑↓, Return) before
         // they got here; the window's chords still work over it, and over a
         // remote tab still opening.
-        if self.chooser && !self.on_projectless_tab() {
+        let settings_alone = self.settings_alone();
+        if self.chooser && !self.on_projectless_tab() && !settings_alone {
             if self.chooser_key(chord.code, window, cx) {
                 cx.stop_propagation();
                 cx.notify();
@@ -9056,6 +9219,13 @@ impl ShelbiWindow {
         if self.tab_menu.is_open() && self.tab_menu_key(chord.code, window, cx) {
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+        if settings_alone {
+            if self.focus_handle.is_focused(window) && self.settings_key(chord, window, cx) {
+                cx.stop_propagation();
+                cx.notify();
+            }
             return;
         }
         if self.chooser && !self.on_shell_tab() {
@@ -9152,7 +9322,9 @@ impl ShelbiWindow {
             .filter(|p| p.read(cx).target().workspace() == target.workspace() && p.read(cx).project() == self.project_handle.key())
     }
 
-    fn render_main(&self, theme: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The main area, on `theme`: its surface as the focus leaves it. A
+    /// split tab's other panes are each on their own of `surfaces`.
+    fn render_main(&self, theme: &Theme, surfaces: &Surfaces, cx: &mut Context<Self>) -> impl IntoElement {
         // The board's detail over the main area, or the one just closed
         // there sliding back out (unless the board itself shows now).
         let board_shown = matches!(self.route, Route::View) && matches!(self.client.view(), View::Issues);
@@ -9224,7 +9396,7 @@ impl ShelbiWindow {
         // A split tab lays the main pane's view out among its others; a tab
         // of one pane is the view as it always was.
         let body = match self.shown_panes() {
-            Some(set) => crate::panes::render::render(set, &self.shown_id(), body, theme, std::time::Instant::now(), cx),
+            Some(set) => crate::panes::render::render(set, &self.shown_id(), body, surfaces, std::time::Instant::now(), cx),
             None => body,
         };
         // A band along the foot of the main area, tinted by what it says.
@@ -9241,7 +9413,8 @@ impl ShelbiWindow {
             .min_w_0()
             .overflow_hidden()
             .h_full()
-            .bg(theme.canvas)
+            // A split tab's panes are each on their own surface.
+            .when(!self.panes_lay_out(), |main| main.bg(theme.canvas))
             .child(body)
             // The notices along the foot, under the screen: the session lost,
             // a newer release, the status, the banner and the review
@@ -9475,13 +9648,23 @@ impl SidebarHost for ShelbiWindow {
                     self.confirm_close_project(project, window, cx)
                 }
             }
-            // A shell's tab has no menu.
-            SidebarEvent::OpenTabMenu(project) if is_shell_tab(&project) => {}
-            SidebarEvent::OpenTabMenu(project) => {
+            SidebarEvent::OpenTabMenu(project, place) => {
+                self.commit_rename(window, cx);
                 self.tab_menu.open(&project, (self.clock)());
+                self.tab_menu.focus_before = window.focused(cx);
+                self.tab_menu.place = place;
                 // Esc reaches the window's keys.
                 self.focus_handle.focus(window, cx);
             }
+            SidebarEvent::RenameTab(id, place) => {
+                // The first click of a double click has selected it already;
+                // a menu's Rename leaves the window where it is.
+                if place == NamePlace::Tab && !self.tab_menu.is_open() && !self.shows(&id) {
+                    self.select_tab_named(id.clone(), window, cx);
+                }
+                self.begin_rename(&id, place, window, cx)
+            }
+            SidebarEvent::CancelRename => self.cancel_rename(window, cx),
             SidebarEvent::CloseTabMenu => self.tab_menu.close((self.clock)()),
             SidebarEvent::OpenTabSubmenu => {
                 if self.tab_menu.is_open() && !self.move_targets(window, cx).is_empty() {
@@ -9508,7 +9691,7 @@ impl SidebarHost for ShelbiWindow {
                 }
                 cx.notify();
             }
-            // Nor does it drag: it lives in this window.
+            // A shell's tab doesn't drag: it lives in this window.
             SidebarEvent::DragTab(project) if is_shell_tab(&project) => {}
             SidebarEvent::DragTab(project) => self.tab_drag_started(project, window, cx),
             SidebarEvent::DragTabMoved => self.tab_drag_moved(window, cx),
@@ -9550,7 +9733,7 @@ impl SidebarHost for ShelbiWindow {
 
 impl Render for ShelbiWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let weak = cx.entity().downgrade();
         let content = match &self.boot {
             Boot::Ready(_) => self.render_shell(&theme, window, cx),
@@ -9587,6 +9770,12 @@ impl ShelbiWindow {
             self.sync_chat(window, cx);
         }
         self.settle_detail_over(cx);
+        if self.rename.is_some() && !self.renaming() {
+            let this = cx.entity().downgrade();
+            window.defer(cx, move |window, cx| {
+                this.update(cx, |this, cx| this.drop_orphan_rename(window, cx)).ok();
+            });
+        }
         // A switch (or a new window): this frame paints the project's
         // sidebar; the next builds its main view and attaches its sessions.
         if let Some(hold) = self.switch_hold.as_mut().filter(|_| !host_changed) {
@@ -9695,7 +9884,12 @@ impl ShelbiWindow {
             sidebar_reveal::place(shown_px, column_px(true), reveal.position, self.reveal.shown())
         });
         let column_shown = placement.is_some();
-        let column = placement.map(|place| {
+        let shown_id = self.shown_id();
+        // The region with the focus is on the canvas, every other on the
+        // sidebar: each is drawn with its own theme.
+        let nav_shown = column_shown && (!self.chooser || self.settings_alone()) && !self.editing_workflow(cx);
+        let surfaces = self.sync_surfaces(nav_shown, window, cx);
+        let column = placement.map(|place| surface::on(surfaces.nav(), cx, |theme, cx| {
             let width = place.content;
             let layer = |selector: &'static str, l: Layer| {
                 div()
@@ -9712,6 +9906,12 @@ impl ShelbiWindow {
                 layer("column-sidebar", l).child(sidebar::render(
                     SidebarProps {
                         model: &self.model,
+                        project: &shown_id,
+                        rename: self
+                            .rename_at(NamePlace::Header)
+                            .filter(|(id, _)| *id == shown_id)
+                            .map(|(_, input)| input),
+                        tab_menu_anchor: &self.tab_menu.anchor,
                         decisions: &self.decisions,
                         collapsed: &self.collapsed_sections,
                         folds: &self.folds,
@@ -9724,7 +9924,7 @@ impl ShelbiWindow {
                         chip,
                         palette_chord: &self.palette_chord,
                     },
-                    &theme,
+                    theme,
                     cx,
                 ))
             });
@@ -9734,7 +9934,7 @@ impl ShelbiWindow {
                     review,
                     &self.model,
                     self.link,
-                    &theme,
+                    theme,
                     cx,
                 ))
             });
@@ -9743,7 +9943,7 @@ impl ShelbiWindow {
                     ws,
                     &self.model,
                     self.link,
-                    &theme,
+                    theme,
                     cx,
                 ))
             });
@@ -9753,9 +9953,9 @@ impl ShelbiWindow {
                     self.settings_nav,
                     settings_chip.flatten(),
                     &self.settings_track,
-                    self.model.project_label.clone().into(),
+                    (!self.chooser).then(|| self.model.project_label.clone().into()),
                     &self.palette_chord,
-                    &theme,
+                    theme,
                     cx,
                 ))
             });
@@ -9793,7 +9993,7 @@ impl ShelbiWindow {
                         .children(settings)
                         .children(docs),
                 )
-        });
+        }));
         let divider_color = if self.dragging {
             theme.icon
         } else {
@@ -9803,6 +10003,11 @@ impl ShelbiWindow {
         // starts at x 281); every other frame puts the main area right
         // after the column at x 280, the fill change the only edge.
         let rule = self.column.target() == Occupant::Review;
+        // In a split tab the pane beside the column can be on its surface
+        // too, with no fill change between them: a rule over the column's
+        // edge (it takes no room, so nothing moves as the focus does).
+        let edge = !rule && self.panes_lay_out();
+        let main_theme = *surfaces.pane(self.main_has_pane_focus());
         // Where the main area starts: a machine dialog centers over it.
         let main_left = placement.map_or(0.0, |p| p.visible + if rule { 1.0 } else { 0.0 });
         let handle = column_shown.then(|| {
@@ -9818,10 +10023,10 @@ impl ShelbiWindow {
                 // The rule over the canvas (which the window no longer
                 // paints under it while translucent).
                 .when(rule, |d| {
-                    d.bg(theme.canvas)
+                    d.bg(main_theme.canvas)
                         .child(div().absolute().top_0().bottom_0().left_0().w(px(1.0)).bg(divider_color))
                 })
-                .when(!rule && self.dragging, |d| {
+                .when(edge || (!rule && self.dragging), |d| {
                     d.child(div().absolute().top_0().bottom_0().left(px(-1.0)).w(px(1.0)).bg(divider_color))
                 })
                 .child(
@@ -9888,7 +10093,7 @@ impl ShelbiWindow {
         let switcher_focused = self.switcher_focus.is_focused(window);
         // The empty chooser on this Mac has no bar, except while the switcher
         // is in it: a window sent home with no tab here can still go back.
-        let tab_bar = (!editing_workflow && (!self.chooser || self.on_projectless_tab() || switcher_phase > 0.0)).then(|| {
+        let tab_bar = (!editing_workflow && (!self.chooser || self.on_projectless_tab() || self.settings_alone() || switcher_phase > 0.0)).then(|| {
             let tabs = self.tab_props(cx);
             let switcher = (switcher_phase > 0.0).then(|| {
                 self.switcher_props(switcher_phase, switcher_menu_phase, switcher_focused, window_width, cx)
@@ -9897,12 +10102,16 @@ impl ShelbiWindow {
                 TabBarProps {
                     tabs: &tabs,
                     hovered: self.hovered_tab.as_deref(),
+                    rename: self.rename_at(NamePlace::Tab),
                     command_held: self.command_held,
                     sidebar_shown: !self.collapsed,
                     reveal: reveal.position,
                     tab_menu: self.tab_menu.project().zip(tab_menu_phase).map(|(project, phase)| {
                         tab_bar::TabMenuProps {
                             project,
+                            shell: is_shell_tab(project),
+                            place: self.tab_menu.place,
+                            can_rename: self.can_rename(project),
                             can_close_others: self.tabs.projects().len() > 1,
                             targets: &move_targets,
                             submenu: self.tab_menu.submenu_open(),
@@ -9967,7 +10176,11 @@ impl ShelbiWindow {
             .bg(theme.nested(theme.canvas));
         // Pane layouts whose save is due are written.
         self.poll_pane_saves(cx);
-        let shell = if let Some(launch) = self.new_tab.clone().filter(|_| self.chooser) {
+        let shell = if self.settings_alone() {
+            // Settings with no project, in place of what it was opened over.
+            let main = surface::on(&main_theme, cx, |theme, cx| self.render_main(theme, &surfaces, cx));
+            shell.children(column).children(handle).child(main)
+        } else if let Some(launch) = self.new_tab.clone().filter(|_| self.chooser) {
             self.keep_new_tab_keys(&launch, window, cx);
             // The New tab: the launch screen fills the window under the bar,
             // in place of the sidebar and the main area alike.
@@ -9988,7 +10201,8 @@ impl ShelbiWindow {
             let panes = self
                 .panes
                 .get(&tab)
-                .map(|set| crate::panes::render::render(set, &tab, div().into_any_element(), &theme, std::time::Instant::now(), cx));
+                .map(|set| crate::panes::render::render(set, &tab, div().into_any_element(), &surfaces, std::time::Instant::now(), cx));
+            let laid_out = self.panes.get(&tab).is_some_and(|set| set.lays_out());
             shell.child(
                 div()
                     .debug_selector(|| "shell-tab".into())
@@ -9996,7 +10210,8 @@ impl ShelbiWindow {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .bg(theme.canvas)
+                    // Its panes are each on their own surface.
+                    .when(!laid_out, |d| d.bg(theme.canvas))
                     .children(panes),
             )
         } else if let Some(screen) = self.machine_screen(cx) {
@@ -10036,7 +10251,7 @@ impl ShelbiWindow {
             self.run_waiting_split(window, cx);
             self.sync_pane_insets(cx);
             self.keep_pane_keys(window, cx);
-            let main = self.render_main(&theme, cx);
+            let main = surface::on(&main_theme, cx, |theme, cx| self.render_main(theme, &surfaces, cx));
             shell.children(column).children(handle).child(main)
         };
 
@@ -10049,6 +10264,11 @@ impl ShelbiWindow {
                 .map(|form| crate::views::machine_form::render_layer(form, px(main_left), &theme)),
             _ => None,
         };
+
+        // Settings ▸ General's dialog for Tailscale SSH at a machine.
+        let ssh_dialog = self
+            .ssh_dialog(cx)
+            .map(|dialog| crate::views::ssh_dialog::render_layer(dialog, px(main_left), &theme));
 
         // The workspace dialog, over the whole window, its panel centered over
         // the main area.
@@ -10151,6 +10371,7 @@ impl ShelbiWindow {
                 }))
             })
             .children(machine_form)
+            .children(ssh_dialog)
             .children(pool_dialog)
             .children(feedback)
             .children(new_task)
@@ -10367,6 +10588,24 @@ impl ShelbiWindow {
         self.shown_id()
     }
 
+    /// The selected tab's id, a shell's included.
+    pub(crate) fn offscreen_selected_tab(&self) -> String {
+        self.tabs.order().iter().find(|id| self.shows(id)).cloned().unwrap_or_default()
+    }
+
+    /// Put tab `id`'s context menu where a right-click on its name would.
+    pub(crate) fn offscreen_anchor_tab_menu(&mut self, id: &str) {
+        let layout = self.tab_reorder.layout.borrow();
+        let before: f32 = self.tabs.order().iter().take_while(|t| *t != id).map(|t| layout.width(t)).sum();
+        let at = gpui::point(px(layout.first_x + before + layout.width(id) * 0.5), px(tab_bar::TAB_BAR_H * 0.5));
+        self.tab_menu.anchor.set(Some(gpui::Bounds::new(at, gpui::Size::default())));
+    }
+
+    /// Give the nav the keyboard, as its chord does.
+    pub(crate) fn offscreen_focus_nav(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_sidebar(window, cx);
+    }
+
     /// The shown set's session panes, in layout order, as a restore left
     /// them (the restore scenes): each `Some` card replaces the pane's
     /// terminal; `restoring` panes are still being looked for.
@@ -10499,8 +10738,14 @@ impl ShelbiWindow {
 #[path = "app_tab_tearoff.rs"]
 mod tab_tearoff_host;
 
+#[path = "app_rename.rs"]
+mod rename_host;
+
 #[path = "app_panes.rs"]
 mod panes_host;
+
+#[path = "app_surface.rs"]
+mod surface_host;
 
 #[path = "app_pane_restore.rs"]
 mod panes_restore;
@@ -10536,6 +10781,10 @@ mod settings_tests;
 #[cfg(test)]
 #[path = "app_docs_tests.rs"]
 mod docs_tests;
+
+#[cfg(test)]
+#[path = "app_rename_tests.rs"]
+mod rename_tests;
 
 #[cfg(test)]
 #[path = "app_feedback_tests.rs"]
@@ -10588,6 +10837,14 @@ mod tabs_tests;
 #[cfg(test)]
 #[path = "app_new_tab_tests.rs"]
 mod new_tab_tests;
+
+#[cfg(test)]
+#[path = "app_tailscale_tests.rs"]
+mod tailscale_tests;
+
+#[cfg(test)]
+#[path = "app_tailscale_ssh_tests.rs"]
+mod tailscale_ssh_tests;
 
 #[cfg(test)]
 #[path = "app_shell_tab_tests.rs"]

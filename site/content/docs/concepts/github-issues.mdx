@@ -407,6 +407,13 @@ terminal history barely changes, so it is served from disk without a backend
 request until the TTL expires, and a merge or cancel through Shelbi patches the
 page immediately so the move is visible on the next paint.
 
+A page past its TTL is still shown at once while Shelbi refreshes it in the
+background. If the tracker can't be read, the issues stay on the board under a
+note such as "History from 27m ago · couldn't refresh", with a way to retry.
+`shelbi issue list --status done` waits up to 10 seconds for the refresh, then
+prints the saved page and says on stderr that it's old. Linear boards work the
+same way.
+
 ### GraphQL with a REST fallback
 
 The board refresh uses GraphQL, which bills against a separate 5,000-points-per-
@@ -456,6 +463,16 @@ shelbi: refusing to write to owner/repo: only 98 GitHub REST requests remain
 (reserve floor 100); the limit resets at 2026-10-02T13:36:00+00:00. Not sending the request.
 ```
 
+### The CI check on issues in review
+
+The hub also reads the checks of every open pull request whose issue is in
+review, to report a pass or a failure to the orchestrator. It reads up to 25
+pull requests in one GraphQL query, which costs 1 point. A pull request with
+checks still running is read every 30 seconds. One with nothing left to wait for
+is read every 2 minutes, so that is the longest a new push or a re-run check
+goes unnoticed. These reads, and those of `shelbi zen ci-watch`, count in the
+numbers above and stop while the GraphQL budget is parked.
+
 `shelbi doctor` adds the observed request rate, a projected time to run out,
 and a warning naming the top callers when a budget would run out within 30
 minutes at the current rate.
@@ -477,6 +494,12 @@ minutes at the current rate.
   no auth token found for the `github` issue-tracker backend: checked $GH_TOKEN,
   $GITHUB_TOKEN, `gh auth token`, and <token_file>; run `gh auth login` or set GH_TOKEN
   ```
+
+- **`gh` can't be found:** the error starts with ``couldn't find `gh` ``. Logging
+  in again doesn't help. Install `gh`, or add the folder it is in to `PATH` in
+  your shell's startup files. The desktop app reads `PATH` from your login shell,
+  so it finds the same `gh` whether you open it from Finder, the Dock, or a
+  terminal.
 
 Shelbi never renders stale data as if it were live: an unreachable or
 unauthenticated read surfaces a clear error instead.

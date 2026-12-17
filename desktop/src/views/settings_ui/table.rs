@@ -798,7 +798,7 @@ pub struct RowGhost(pub SharedString);
 
 impl Render for RowGhost {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         style::popover(
             div()
                 .flex()
@@ -936,7 +936,7 @@ struct Layout<'a> {
 
 impl RenderOnce for Table {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let Table { state, columns, rows, body, draft, reorder, keep_columns, two_line } = self;
         let (id, sort, width_cell) = {
             let s = state.read(cx);
@@ -1367,6 +1367,8 @@ fn render_row(
                     let wrapped = cells.get_mut(*i)?;
                     match wrapped.take() {
                         Some(Cell::Element { element, .. }) if c.control => Some(wrapped_control(c, element, theme)),
+                        // A blank cell needs no heading here.
+                        Some(Cell::Text { text, .. }) if text.is_empty() => None,
                         other => {
                             *wrapped = other;
                             wrapped.as_ref().map(|cell| wrapped_line(c, cell, theme))
@@ -2182,7 +2184,7 @@ pub mod gallery {
 
     impl Render for TableGallery {
         fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            let theme = *cx.global::<Theme>();
+            let theme = Theme::of(cx);
             let block = |text: &'static str, table: Table, w: f32| {
                 div().flex().flex_col().w(px(w)).child(caption(text, &theme)).child(table)
             };

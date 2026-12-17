@@ -295,6 +295,13 @@ impl RelayChannel {
         self.inner.reachable.load(Ordering::Relaxed) && !self.inner.closed.load(Ordering::Relaxed)
     }
 
+    /// How long ago the far side was last heard from. It answers a ping every
+    /// [`Keepalive::interval`], so a channel can be open and silent for a
+    /// while before it's given up on.
+    pub fn silent_for(&self) -> Duration {
+        self.inner.last_activity.lock().unwrap().elapsed()
+    }
+
     /// Enumerate the sessions on the relay's machine.
     pub fn list_sessions(&self) -> Result<Vec<RelaySession>, ClientError> {
         let (tx, rx) = sync_channel(1);

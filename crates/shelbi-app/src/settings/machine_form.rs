@@ -28,7 +28,7 @@
 //! - **Saving** runs once at a time ([`MachineForm::begin_save`] refuses a
 //!   second); an answer for an older save is dropped.
 //!
-//! The connection check (Test connection, Install CLI) layers over this
+//! The connection check (Test connection, Set Up) layers over this
 //! draft ([`super::machine_check::ReadinessForm`], which both clients run):
 //! [`Controls::checks`] puts its buttons in the Tab order,
 //! [`MachineForm::check_key`] says what a result is for, and
@@ -38,14 +38,17 @@
 //!
 //! Keys ([`MachineForm::key`]): Tab and ⇧Tab move through the fields and
 //! buttons, Return submits from a field (or activates the focused button),
-//! Space activates the focused button, Esc cancels.
+//! Space activates the focused button (↓ opens the Tailnet one too), Esc
+//! cancels.
 
 use std::path::Path;
 use std::sync::Arc;
 
+use chrono::Utc;
 use shelbi_core::pool::{MachineChange, MachineFields, PoolError, PoolField, UpdateMachine};
 use shelbi_core::{Machine, MachineKind};
 use shelbi_state::keymap::{Key, KeyChord, Mods};
+use shelbi_state::tailnet::Offline;
 
 use super::workspaces::{tilde, MachineStatus, LOCAL_PHRASE};
 
@@ -78,11 +81,24 @@ pub enum Focus {
     /// Choose… beside the local machine's directory (a native folder
     /// chooser, where the client has one).
     Browse,
+    /// The Tailnet button in the SSH host field.
+    Tailnet,
     /// Test connection / Test again.
     Test,
-    InstallCli,
+    /// The setup button: Set Up, Install Shelbi, Update Shelbi, Cancel, Try
+    /// Again or Restart Shelbi (`super::machine_check` says which).
+    Setup,
+    /// Copy Details, after a failure.
+    Copy,
     Cancel,
     Submit,
+}
+
+/// The connection check's buttons that come and go, as they are now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CheckButtons {
+    pub setup: bool,
+    pub copy: bool,
 }
 
 /// The controls a client offers beyond the fields and Cancel / Submit.
@@ -105,10 +121,14 @@ pub enum Action {
     Save(u64, Box<SaveRequest>),
     /// Open the folder chooser for the local machine's directory.
     Browse,
+    /// Open the tailnet's machines.
+    Tailnet,
     /// Test connection / Test again was pressed.
     Test,
-    /// Install CLI was pressed.
-    InstallCli,
+    /// The setup button was pressed.
+    Setup,
+    /// Copy Details was pressed.
+    Copy,
 }
 
 /// The save the service runs.
@@ -174,6 +194,10 @@ pub struct MachineForm {
     runs: u64,
     focus: Focus,
     controls: Controls,
+    /// Whether the SSH host field has the Tailnet button now.
+    has_tailnet: bool,
+    /// The name the last picked machine put in Name.
+    filled_name: Option<String>,
 }
 
 impl MachineForm {
@@ -193,6 +217,8 @@ impl MachineForm {
             runs: 0,
             focus: Focus::Field(Field::Name),
             controls: Controls::default(),
+            has_tailnet: false,
+            filled_name: None,
         }
     }
 
@@ -349,6 +375,15 @@ impl MachineForm {
         true
     }
 
+    /// Put a picked machine's `name` in Name, unless the user wrote one: it's
+    /// empty, or still what the last pick put there.
+    pub fn fill_name(&mut self, name: &str) {
+        if self.name.trim().is_empty() || self.filled_name.as_ref() == Some(&self.name) {
+            self.set(Field::Name, name);
+            self.filled_name = Some(name.to_string());
+        }
+    }
+
     /// Mark `field` with `message` and give it the keyboard (a check's
     /// target that can't be checked as typed).
     pub fn mark(&mut self, field: Field, message: String) {
@@ -461,15 +496,22 @@ impl MachineForm {
                  the project directory."
             )),
             MachineStatus::Unreachable(why) => Some(format!("Last status probe: {host} didn’t answer over SSH ({why}).")),
+            MachineStatus::Offline(offline) => {
+                let why = Offline::from(*offline).sentence(&host, Utc::now());
+                Some(format!("Last status probe: {why}."))
+            }
         }
     }
 
-    /// The controls Tab visits, in order. `install`: whether the client's
-    /// connection check offers Install CLI now.
-    pub fn focus_order(&self, install: bool) -> Vec<Focus> {
+    /// The controls Tab visits, in order. `check`: which of the
+    /// connection check's buttons show now.
+    pub fn focus_order(&self, check: CheckButtons) -> Vec<Focus> {
         let mut order = vec![Focus::Field(Field::Name)];
         if self.remote() {
             order.push(Focus::Field(Field::Host));
+            if self.has_tailnet {
+                order.push(Focus::Tailnet);
+            }
         }
         order.push(Focus::Field(Field::WorkDir));
         if !self.remote() && self.controls.browse {
@@ -478,8 +520,11 @@ impl MachineForm {
         order.push(Focus::Field(Field::Tags));
         if self.remote() && self.controls.checks {
             order.push(Focus::Test);
-            if install {
-                order.push(Focus::InstallCli);
+            if check.setup {
+                order.push(Focus::Setup);
+            }
+            if check.copy {
+                order.push(Focus::Copy);
             }
         }
         order.extend([Focus::Cancel, Focus::Submit]);
@@ -491,16 +536,25 @@ impl MachineForm {
         self.focus = focus;
     }
 
-    /// Keep focus on a control the form shows (Install CLI comes and goes).
-    pub fn settle_focus(&mut self, install: bool) {
-        let order = self.focus_order(install);
+    /// The SSH host field has the Tailnet button, or no longer does: its focus
+    /// then goes to the field.
+    pub fn show_tailnet(&mut self, shown: bool) {
+        self.has_tailnet = shown;
+        if !shown && self.focus == Focus::Tailnet {
+            self.focus = Focus::Field(Field::Host);
+        }
+    }
+
+    /// Keep focus on a control the form shows (the check's come and go).
+    pub fn settle_focus(&mut self, check: CheckButtons) {
+        let order = self.focus_order(check);
         if !order.contains(&self.focus) {
             self.focus = if order.contains(&Focus::Test) { Focus::Test } else { Focus::Submit };
         }
     }
 
-    fn step_focus(&mut self, forward: bool, install: bool) {
-        let order = self.focus_order(install);
+    fn step_focus(&mut self, forward: bool, check: CheckButtons) {
+        let order = self.focus_order(check);
         let at = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         let next = if forward {
             (at + 1) % order.len()
@@ -517,8 +571,10 @@ impl MachineForm {
             Focus::Field(_) | Focus::Submit => self.submit(),
             Focus::Cancel => Action::Cancel,
             Focus::Browse => Action::Browse,
+            Focus::Tailnet => Action::Tailnet,
             Focus::Test => Action::Test,
-            Focus::InstallCli => Action::InstallCli,
+            Focus::Setup => Action::Setup,
+            Focus::Copy => Action::Copy,
         }
     }
 
@@ -528,18 +584,19 @@ impl MachineForm {
     }
 
     /// A key the form takes: Tab and ⇧Tab, Return and Esc anywhere, Space
-    /// on a button. `None` lets it through (to the field). `install` as for
+    /// on a button. `None` lets it through (to the field). `check` as for
     /// [`Self::focus_order`].
-    pub fn key(&mut self, chord: KeyChord, install: bool) -> Option<Action> {
+    pub fn key(&mut self, chord: KeyChord, check: CheckButtons) -> Option<Action> {
         let bare = chord.mods == Mods::NONE;
         let on_button = !matches!(self.focus, Focus::Field(_));
         match chord.code {
-            Key::Tab if bare => self.step_focus(true, install),
-            Key::Tab if chord.mods == Mods::SHIFT => self.step_focus(false, install),
-            Key::BackTab if bare || chord.mods == Mods::SHIFT => self.step_focus(false, install),
+            Key::Tab if bare => self.step_focus(true, check),
+            Key::Tab if chord.mods == Mods::SHIFT => self.step_focus(false, check),
+            Key::BackTab if bare || chord.mods == Mods::SHIFT => self.step_focus(false, check),
             Key::Esc if bare => return Some(Action::Cancel),
             Key::Enter if bare => return Some(self.press(self.focus)),
             Key::Char(' ') if bare && on_button => return Some(self.press(self.focus)),
+            Key::Down if bare && self.focus == Focus::Tailnet => return Some(self.press(self.focus)),
             _ => return None,
         }
         Some(Action::Stay)
@@ -577,6 +634,8 @@ pub fn notice(change: &MachineChange, added: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SETUP: CheckButtons = CheckButtons { setup: true, copy: false };
     use std::path::PathBuf;
 
     fn remote() -> Machine {
@@ -644,13 +703,13 @@ mod tests {
         assert_eq!(f.fields_shown(), [Field::Name, Field::WorkDir, Field::Tags]);
         assert_eq!(f.text(Field::WorkDir), "~/Projects/my-project");
         assert_eq!(
-            f.focus_order(false),
+            f.focus_order(CheckButtons::default()),
             [Focus::Field(Field::Name), Focus::Field(Field::WorkDir), Focus::Field(Field::Tags), Focus::Cancel, Focus::Submit],
             "no chooser unless the client offers one"
         );
         let browse = f.clone().with_controls(Controls { browse: true, checks: true });
         assert_eq!(
-            browse.focus_order(true),
+            browse.focus_order(SETUP),
             [
                 Focus::Field(Field::Name),
                 Focus::Field(Field::WorkDir),
@@ -765,6 +824,12 @@ mod tests {
         let note = f.probe_note(&MachineStatus::Reachable).unwrap();
         assert!(note.starts_with("Last status probe:") && note.contains("doesn’t check the Shelbi CLI"), "{note}");
         assert!(f.probe_note(&MachineStatus::Unreachable("timed out".into())).unwrap().contains("timed out"));
+        let offline = shelbi_core::MachineOffline {
+            last_seen: Some(Utc::now() - chrono::TimeDelta::hours(2)),
+            expired: false,
+        };
+        let note = f.probe_note(&MachineStatus::Offline(offline)).unwrap();
+        assert!(note.ends_with(" is offline · last seen 2h ago."), "{note}");
         assert_eq!(f.probe_note(&MachineStatus::Checking), None);
         f.set(Field::Host, "build-2");
         assert_eq!(f.probe_note(&MachineStatus::Reachable), None, "a new host wasn't probed");
@@ -775,43 +840,77 @@ mod tests {
     #[test]
     fn check_buttons_join_the_order_only_when_offered() {
         let f = MachineForm::configure("p", &remote(), 0, None);
-        assert!(!f.focus_order(true).contains(&Focus::Test), "no check controls by default");
+        assert!(!f.focus_order(SETUP).contains(&Focus::Test), "no check controls by default");
         let f = f.with_controls(Controls { browse: true, checks: true });
-        assert!(f.focus_order(false).contains(&Focus::Test));
-        assert!(!f.focus_order(false).contains(&Focus::InstallCli));
-        assert!(f.focus_order(true).contains(&Focus::InstallCli));
-        assert!(!f.focus_order(true).contains(&Focus::Browse), "no chooser for a remote");
+        assert!(f.focus_order(CheckButtons::default()).contains(&Focus::Test));
+        assert!(!f.focus_order(CheckButtons::default()).contains(&Focus::Setup));
+        assert!(f.focus_order(SETUP).contains(&Focus::Setup));
+        assert!(!f.focus_order(SETUP).contains(&Focus::Browse), "no chooser for a remote");
         let mut f = f;
-        f.set_focus(Focus::InstallCli);
-        f.settle_focus(false);
+        f.set_focus(Focus::Setup);
+        f.settle_focus(CheckButtons::default());
         assert_eq!(f.focus(), Focus::Test);
         let mut plain = MachineForm::add("p");
         plain.set_focus(Focus::Test);
-        plain.settle_focus(false);
+        plain.settle_focus(CheckButtons::default());
         assert_eq!(plain.focus(), Focus::Submit);
         assert_eq!(plain.press(Focus::Test), Action::Test);
-        assert_eq!(plain.press(Focus::InstallCli), Action::InstallCli);
+        assert_eq!(plain.press(Focus::Setup), Action::Setup);
+    }
+
+    #[test]
+    fn the_tailnet_button_is_in_the_tab_order_while_there_is_one() {
+        let mut f = MachineForm::add("p");
+        assert!(!f.focus_order(CheckButtons::default()).contains(&Focus::Tailnet));
+        f.show_tailnet(true);
+        f.set_focus(Focus::Field(Field::Host));
+        f.key(chord(Key::Tab, Mods::NONE), CheckButtons::default());
+        assert_eq!(f.focus(), Focus::Tailnet);
+        for key in [Key::Char(' '), Key::Down, Key::Enter] {
+            assert_eq!(f.key(chord(key, Mods::NONE), CheckButtons::default()), Some(Action::Tailnet), "{key:?} opens it");
+        }
+        f.show_tailnet(false);
+        assert_eq!(f.focus(), Focus::Field(Field::Host));
+        assert_eq!(f.key(chord(Key::Down, Mods::NONE), CheckButtons::default()), None, "the field's");
+
+        let mut here = MachineForm::configure("p", &local(), 0, None);
+        here.show_tailnet(true);
+        assert!(!here.focus_order(CheckButtons::default()).contains(&Focus::Tailnet), "this machine has no SSH host");
+    }
+
+    #[test]
+    fn a_pick_names_the_machine_until_the_user_does() {
+        let mut f = MachineForm::add("p");
+        f.fill_name("devbox");
+        f.fill_name("mac2");
+        assert_eq!(f.text(Field::Name), "mac2", "the first pick's name isn't the user's");
+        f.set(Field::Name, "Build box");
+        f.fill_name("devbox");
+        assert_eq!(f.text(Field::Name), "Build box");
+        f.set(Field::Name, " ");
+        f.fill_name("devbox");
+        assert_eq!(f.text(Field::Name), "devbox");
     }
 
     #[test]
     fn keys_move_focus_submit_and_cancel() {
         let mut f = MachineForm::add("p");
-        assert_eq!(f.key(chord(Key::Tab, Mods::NONE), false), Some(Action::Stay));
+        assert_eq!(f.key(chord(Key::Tab, Mods::NONE), CheckButtons::default()), Some(Action::Stay));
         assert_eq!(f.focus(), Focus::Field(Field::Host));
-        f.key(chord(Key::Tab, Mods::SHIFT), false);
+        f.key(chord(Key::Tab, Mods::SHIFT), CheckButtons::default());
         assert_eq!(f.focus(), Focus::Field(Field::Name));
-        f.key(chord(Key::BackTab, Mods::SHIFT), false);
+        f.key(chord(Key::BackTab, Mods::SHIFT), CheckButtons::default());
         assert_eq!(f.focus(), Focus::Submit, "wraps");
-        f.key(chord(Key::Tab, Mods::NONE), false);
+        f.key(chord(Key::Tab, Mods::NONE), CheckButtons::default());
         assert_eq!(f.focus(), Focus::Field(Field::Name));
-        assert_eq!(f.key(chord(Key::Char(' '), Mods::NONE), false), None, "a field's space is typed");
-        assert_eq!(f.key(chord(Key::Char('a'), Mods::NONE), false), None);
-        assert_eq!(f.key(chord(Key::Esc, Mods::NONE), false), Some(Action::Cancel));
-        assert!(matches!(f.key(chord(Key::Enter, Mods::NONE), false), Some(Action::Save(..))));
+        assert_eq!(f.key(chord(Key::Char(' '), Mods::NONE), CheckButtons::default()), None, "a field's space is typed");
+        assert_eq!(f.key(chord(Key::Char('a'), Mods::NONE), CheckButtons::default()), None);
+        assert_eq!(f.key(chord(Key::Esc, Mods::NONE), CheckButtons::default()), Some(Action::Cancel));
+        assert!(matches!(f.key(chord(Key::Enter, Mods::NONE), CheckButtons::default()), Some(Action::Save(..))));
 
         let mut f = MachineForm::add("p");
         f.set_focus(Focus::Cancel);
-        assert_eq!(f.key(chord(Key::Char(' '), Mods::NONE), false), Some(Action::Cancel));
+        assert_eq!(f.key(chord(Key::Char(' '), Mods::NONE), CheckButtons::default()), Some(Action::Cancel));
     }
 
     #[test]

@@ -20,6 +20,7 @@ use shelbi_core::{
     WorkspaceSpec,
 };
 
+use crate::offline::StartedBy;
 use crate::session_backend::{backend, KillReason, Liveness, SessionBackend, SessionTarget};
 
 pub(crate) mod opencode;
@@ -2181,15 +2182,10 @@ pub fn open_user_shell(project: &Project, workspace: &WorkspaceSpec) -> Result<(
         return Ok(());
     }
     let worktree = workspace_worktree(machine, workspace);
-    let shell = crate::local_login_shell();
     if host.is_ssh() {
         // Remote: the shell *is* the workspace session; land it in the worktree,
         // falling back to the machine work_dir (evaluated on the remote host).
-        let launch = format!(
-            "cd {wt} 2>/dev/null || cd {wd}; exec {shell} -l",
-            wt = shelbi_agent::shell_escape(&worktree.to_string_lossy()),
-            wd = shelbi_agent::shell_escape(&machine.work_dir.to_string_lossy()),
-        );
+        let launch = crate::workspace_session::remote_user_shell_script(&worktree, &machine.work_dir);
         backend().spawn(&host, &target, Some(&launch))?;
     } else {
         let cwd = if worktree.is_dir() {
@@ -2197,6 +2193,7 @@ pub fn open_user_shell(project: &Project, workspace: &WorkspaceSpec) -> Result<(
         } else {
             machine.work_dir.clone()
         };
+        let shell = crate::local_login_shell();
         let (cols, rows) = crate::session_process_backend::SessionProcessBackend::default_size();
         let spec = shelbi_session::SpawnSpec {
             env: Vec::new(),
@@ -2626,6 +2623,10 @@ pub struct StartSpec<'a> {
     /// this same issue; a relaunch keeps it
     /// ([`shelbi_state::session_runner::end_stale_workspace_session_runner`]).
     pub fresh_dispatch: bool,
+    /// Who asked. [`start_workspace_on_task`] refuses Shelbi's own starts on a
+    /// machine that is offline; whoever starts for the user has already tried
+    /// it ([`crate::offline::check_before_start`]).
+    pub started_by: StartedBy,
 }
 
 /// The runner spec + permission mode a dispatch should launch with, after the
@@ -2811,6 +2812,9 @@ fn restore_session_handoff(project: &str, workspace: &str, task_id: &str, text: 
 /// needed), and start the runner with an initial prompt. Bails on a dirty
 /// worktree so the user doesn't silently lose work.
 pub fn start_workspace_on_task(spec: StartSpec<'_>) -> Result<SessionTarget> {
+    if spec.started_by == StartedBy::Shelbi {
+        crate::offline::refuse_if_not_ready(spec.project, spec.workspace, spec.task_id)?;
+    }
     // Cutover gate (`rt-cutover-migration`): on the session backend, never start
     // an agent in a worktree that hasn't finished migrating off tmux — a
     // surviving tmux agent may still hold it. A no-op on the tmux runtime. This
@@ -5039,6 +5043,30 @@ pub const ORCHESTRATOR_SYSTEM_SKILLS_REL: &str =
 /// awareness` (see [`deploy_orchestrator_awareness_plugin`]).
 pub const ORCHESTRATOR_AWARENESS_PLUGIN_REL: &str =
     ".claude/shelbi-system-plugins/shelbi-awareness";
+/// Grok Stop hook staged in the orchestrator workdir (see
+/// [`deploy_orchestrator_grok_stop_hook`]). Not a git checkout, so it never
+/// lands on a workspace agent.
+pub const ORCHESTRATOR_GROK_STOP_HOOK_REL: &str = ".grok/hooks/shelbi-stop.json";
+/// The Stop hook body. No `UserPromptSubmit`: on Grok 1.0.106 that hook acks
+/// and then the text is discarded, so installing it would drop the batch.
+/// No `SessionStart`: Grok reads only a top-level `systemMessage` there, and
+/// `shelbi orchestrator hook session-start` prints `additionalContext`.
+pub(crate) const GROK_STOP_HOOK_BODY: &str = r#"{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "shelbi orchestrator hook stop || true",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}
+"#;
 pub const WORKTREE_STARTUP_PROMPT_REL: &str = ".shelbi/startup-prompt.md";
 
 /// Relative path (from the worktree root) where the dispatched agent's
@@ -5633,6 +5661,24 @@ pub fn deploy_orchestrator_awareness_plugin(
     Ok(true)
 }
 
+/// Stage (or, when `enabled` is false, remove) the Grok orchestrator's Stop
+/// hook at [`ORCHESTRATOR_GROK_STOP_HOOK_REL`].
+///
+/// Only Stop. There is no prompt hook: on Grok 1.0.106 a `UserPromptSubmit`
+/// hook acks and then the text is discarded. The orchestrator workdir is
+/// `~/.shelbi/projects/<name>/`, which is not a git checkout, so the file
+/// does not land on workspace agents. Grok skips project hooks in that
+/// directory until the folder is trusted; the orchestrator launch passes
+/// `--trust`. It loads no project hooks from `$HOME` itself, and this cwd
+/// is under the home directory without being `$HOME`.
+pub fn deploy_orchestrator_grok_stop_hook(host: &Host, workdir: &Path, enabled: bool) -> Result<()> {
+    let dest = workdir.join(ORCHESTRATOR_GROK_STOP_HOOK_REL);
+    if !enabled {
+        return remove_worktree_entry(host, &dest);
+    }
+    write_worktree_text(host, &dest, GROK_STOP_HOOK_BODY, "grok-stop-hook")
+}
+
 /// Wrap `handoff` in a `<system-reminder>` block and append it to
 /// `composed`. The block is rendered as plain text — the orchestrator's
 /// claude runtime renders it as a system-reminder in the conversation
@@ -5891,9 +5937,7 @@ fn mount_skill_entry(host: &Host, src: &Path, dest: &Path) -> Result<()> {
             } else {
                 let dest_str = dest.to_string_lossy().into_owned();
                 let dest_uri = scp_remote_target(ssh_host, &dest_str);
-                let mut cmd = shelbi_core::platform::command("scp");
-                cmd.arg("-q").arg("-B").arg(src).arg(&dest_uri);
-                let out = cmd.output().map_err(Error::Io)?;
+                let out = scp(ssh_host, src, &dest_uri)?;
                 if !out.status.success() {
                     return Err(Error::Command {
                         cmd: format!("scp {} {dest_uri}", src.display()),
@@ -6063,6 +6107,27 @@ fn copy_dir_contents_local(src: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Copy the local `src` to `dest` ([`scp_remote_target`]) on `ssh_host`. It
+/// opens a connection of its own, signing in as every other one there does, once
+/// the shared one is in: a sign-in that waits for an approval would hold `scp`
+/// up.
+fn scp(ssh_host: &str, src: &Path, dest: &str) -> Result<std::process::Output> {
+    let host = Host::Ssh { host: ssh_host.to_string() };
+    if let Some(failed) = shelbi_ssh::not_ready(&host, shelbi_ssh::SIGN_IN_DEADLINE).map_err(Error::Io)? {
+        return Ok(failed);
+    }
+    scp_command(ssh_host, src, dest).output().map_err(Error::Io)
+}
+
+fn scp_command(ssh_host: &str, src: &Path, dest: &str) -> std::process::Command {
+    let mut cmd = shelbi_core::platform::command("scp");
+    cmd.args(shelbi_ssh::connection_opts(ssh_host));
+    // -q quiets scp's progress chatter; -B disables interactive prompts
+    // (we expect keys via ssh-agent).
+    cmd.arg("-q").arg("-B").arg(src).arg(dest);
+    cmd
+}
+
 /// Recursively copy `src` (a directory's contents) into a remote `dest`
 /// over SCP. v1 default agents ship with empty skills, so this happy
 /// path is normally a no-op; when users start populating `skills/` the
@@ -6093,9 +6158,7 @@ fn copy_dir_contents_to_remote(ssh_host: &str, src: &Path, dest: &Path) -> Resul
             copy_dir_contents_to_remote(ssh_host, &entry_path, &target)?;
         } else {
             let dest_uri = scp_remote_target(ssh_host, &target_str);
-            let mut cmd = shelbi_core::platform::command("scp");
-            cmd.arg("-q").arg("-B").arg(&entry_path).arg(&dest_uri);
-            let out = cmd.output().map_err(Error::Io)?;
+            let out = scp(ssh_host, &entry_path, &dest_uri)?;
             if !out.status.success() {
                 return Err(Error::Command {
                     cmd: format!("scp {} {dest_uri}", entry_path.display()),
@@ -6249,6 +6312,9 @@ impl LaunchIdentity<'_> {
     }
 }
 
+/// Runs under any POSIX shell, and `exec`s the remote user's own login shell for
+/// the agent.
+///
 /// We park the assignment immediately before `exec` so it scopes to the
 /// agent process (the surrounding `$SHELL -lc` strips its own
 /// environment otherwise — env-prefix-before-exec is the POSIX idiom
@@ -6286,7 +6352,7 @@ fn remote_cd_launch(
     // `SHELBI_MANAGED_CONTEXT=1` marks this as a Shelbi-managed pane so the
     // commit guard governs the agent (a no-op in a plain shell). See `githook`.
     format!(
-        "cd {wd} && LANG=C.UTF-8 SHELBI_MANAGED_CONTEXT=1 {identity_env}{port_env}{hub_env}exec \"${{SHELL:-/bin/bash}}\" -lc {launch}",
+        "cd {wd} && LANG=C.UTF-8 SHELBI_MANAGED_CONTEXT=1 {identity_env}{port_env}{hub_env}exec \"${{SHELL:-/bin/sh}}\" -lc {launch}",
         wd = shelbi_agent::shell_escape(&worktree.to_string_lossy()),
         launch = shelbi_agent::shell_escape(launch),
     )
@@ -6503,12 +6569,9 @@ fn scp_text_to_remote(
     // needs no escaping; the remote `remote_path` half does — see
     // [`scp_remote_target`].
     let dest = scp_remote_target(ssh_host, remote_path);
-    let mut cmd = shelbi_core::platform::command("scp");
-    // -q quiets scp's progress chatter; -B disables interactive prompts
-    // (we expect keys via ssh-agent).
-    cmd.arg("-q").arg("-B").arg(&tmp_path).arg(&dest);
-    let out = cmd.output().map_err(Error::Io)?;
+    let out = scp(ssh_host, &tmp_path, &dest);
     let _ = std::fs::remove_file(&tmp_path);
+    let out = out?;
     if !out.status.success() {
         return Err(Error::Command {
             cmd: format!("scp {} {dest}", tmp_path.display()),
@@ -12141,6 +12204,130 @@ statuses:
         }
     }
 
+    /// `$SHELL` set to `shell` until dropped. The caller holds the test lock.
+    struct HubShell(Option<std::ffi::OsString>);
+
+    impl HubShell {
+        fn set(shell: &str) -> Self {
+            let previous = std::env::var_os("SHELL");
+            std::env::set_var("SHELL", shell);
+            Self(previous)
+        }
+    }
+
+    impl Drop for HubShell {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("SHELL", v),
+                None => std::env::remove_var("SHELL"),
+            }
+        }
+    }
+
+    /// A remote session starts under the shell its own machine has, and
+    /// `/bin/sh` when that isn't known, never the hub's
+    /// (`remote-worker-shell`).
+    #[test]
+    fn a_remote_worker_runs_under_the_remote_users_login_shell() {
+        let _g = crate::test_lock::isolated_home();
+        let _hub = HubShell::set("/hub-only/fish");
+        let wt = std::env::temp_dir();
+        let host = Host::Ssh { host: "testhost".into() };
+        let line = remote_cd_launch(&host, None, &TEST_IDENTITY, &wt, "env", None);
+        let spec = crate::remote_session::remote_launch_spec("w-alpha/ws/agent".into(), wt, None, line);
+
+        let far = tempfile::tempdir().unwrap();
+        let far_shell = far.path().join("far shell");
+        shelbi_state::test_support::write_executable(
+            &far_shell,
+            "#!/bin/sh\n[ \"$1\" = -lc ] || exit 9\nRAN_UNDER=far exec /bin/sh \"$@\"\n",
+        );
+        let run = |shell: Option<&str>| {
+            let mut cmd = std::process::Command::new(&spec.child_argv[0]);
+            cmd.args(&spec.child_argv[1..]).env_clear().env("PATH", "/usr/bin:/bin").stdin(std::process::Stdio::null());
+            if let Some(shell) = shell {
+                cmd.env("SHELL", shell);
+            }
+            let out = cmd.output().expect("a shell every machine has");
+            assert!(out.status.success(), "{:?}: {}", spec.child_argv, String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let got = run(far_shell.to_str());
+        assert_eq!(env_var(&got, "RAN_UNDER"), Some("far"), "{got}");
+        assert_eq!(env_var(&got, "SHELBI_WORKSPACE"), Some("alpha"), "{got}");
+        for unknown in [None, Some("")] {
+            let got = run(unknown);
+            assert_eq!(env_var(&got, "SHELBI_WORKSPACE"), Some("alpha"), "{got}");
+        }
+    }
+
+    #[test]
+    fn a_local_worker_runs_under_the_hubs_shell() {
+        let _g = crate::test_lock::isolated_home();
+        let _hub = HubShell::set("/opt/homebrew/bin/fish");
+        let wt = std::env::temp_dir();
+        let target = SessionTarget::slot("shelbi-demo", "alpha");
+        let spec = LocalDispatchArgs {
+            target: &target,
+            workspace: "alpha",
+            worktree: &wt,
+            launch: "claude",
+            task_id: "t-7",
+            agent: None,
+            project: "demo",
+            hub_sock: "/tmp/hub.sock",
+            port: None,
+            review_pgid_file: None,
+        }
+        .to_session_spawn_spec();
+        assert_eq!(spec.child_argv[..2], ["/opt/homebrew/bin/fish", "-lc"]);
+        assert!(spec.child_argv[2].ends_with(" exec /opt/homebrew/bin/fish -lc claude"), "{:?}", spec.child_argv);
+    }
+
+    /// A machine nobody can look at, which takes every launch.
+    #[derive(Default)]
+    struct LaunchSeam(std::sync::Mutex<Vec<Vec<String>>>);
+
+    impl crate::remote_session::RemoteSsh for LaunchSeam {
+        fn launch(&self, _: &Host, _: &str, spec: &shelbi_session::SpawnSpec) -> Result<()> {
+            self.0.lock().unwrap().push(spec.child_argv.clone());
+            Ok(())
+        }
+        fn open_relay(
+            &self,
+            _: &Host,
+            _: &str,
+        ) -> std::result::Result<crate::remote_session::RelayHandle, shelbi_ssh::failure::ConnectionFailure> {
+            Err(Error::Other("no relay (test)".into()).into())
+        }
+    }
+
+    /// The shell `shelbi open` starts in an idle remote workspace is that
+    /// machine's too.
+    #[test]
+    fn a_shell_in_an_idle_remote_workspace_is_the_remote_users() {
+        let _g = crate::test_lock::isolated_home();
+        let _hub = HubShell::set("/hub-only/fish");
+        let yaml = "name: demo\nrepo: /w\ndefault_branch: main\norchestrator:\n  runner: claude\n\
+                    agent_runners:\n  claude:\n    command: claude\n    flags: []\n\
+                    machines:\n  - { name: box, kind: ssh, host: shellbox, work_dir: /w }\n\
+                    workspaces:\n  - { name: alpha, machine: box, runner: claude }\n";
+        let home = shelbi_state::shelbi_home().unwrap();
+        std::fs::create_dir_all(home.join("projects/demo")).unwrap();
+        std::fs::write(home.join("projects/demo.yaml"), yaml).unwrap();
+        let project = shelbi_state::load_project("demo").unwrap();
+
+        let seam = std::sync::Arc::new(LaunchSeam::default());
+        crate::remote_session::set_test_seam(Some(seam.clone()));
+        let opened = open_user_shell(&project, &project.workspaces[0]);
+        crate::remote_session::set_test_seam(None);
+        opened.unwrap();
+        let launched = seam.0.lock().unwrap();
+        let [argv] = &launched[..] else { panic!("one launch: {launched:?}") };
+        assert_eq!(argv[..2], ["/bin/sh", "-c"]);
+        assert!(argv[2].ends_with("; exec \"${SHELL:-/bin/sh}\" -l"), "{argv:?}");
+    }
+
     /// A remote (devbox) worker gets the same explicit identity as a local one.
     #[test]
     fn a_remote_worker_launch_names_its_own_project() {
@@ -13914,6 +14101,21 @@ mod rebase_git_tests {
     /// login shell. Replay it through a local `sh -c` (standing in for that
     /// shell) and prove a spaced/metacharacter path lands as one argument
     /// rather than word-splitting.
+    #[test]
+    fn scp_signs_in_as_ssh_does() {
+        use shelbi_state::tailnet::ssh::{set_connection, Connection};
+        let _g = crate::test_lock::isolated_home();
+        let args = || -> Vec<String> {
+            let cmd = scp_command("devbox", Path::new("/tmp/a"), "devbox:b");
+            cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+        };
+        let plain = ["-q", "-B", "/tmp/a", "devbox:b"].map(String::from);
+        assert_eq!(args(), plain);
+        set_connection("devbox", &Connection::Tailscale { host_name: "devbox.ts.net".into() }, false).unwrap();
+        assert_eq!(args(), [&shelbi_ssh::connection_opts("devbox")[..], &plain].concat());
+        assert_eq!(args()[..2], ["-o", "HostName=devbox.ts.net"]);
+    }
+
     #[test]
     fn scp_remote_target_path_survives_remote_shell_as_one_word() {
         let target = scp_remote_target("devbox", "/work/my app/$X/.claude");
@@ -16378,6 +16580,7 @@ mod sync_worktree_freshcut_tests {
             agent: None,
             launch_override: None,
             fresh_dispatch: true,
+            started_by: StartedBy::User,
         });
         drop(phase);
 
@@ -16431,6 +16634,7 @@ mod sync_worktree_freshcut_tests {
             agent: None,
             launch_override: None,
             fresh_dispatch: true,
+            started_by: StartedBy::User,
         });
 
         let events = std::fs::read_to_string(home.join("events.log")).unwrap_or_default();
@@ -16709,6 +16913,7 @@ mod sync_worktree_freshcut_tests {
             agent: None,
             launch_override: None,
             fresh_dispatch: true,
+            started_by: StartedBy::User,
         });
 
         let events = std::fs::read_to_string(home.join("events.log")).unwrap_or_default();
@@ -16767,6 +16972,7 @@ mod sync_worktree_freshcut_tests {
                 agent: None,
                 launch_override: None,
                 fresh_dispatch: true,
+                started_by: StartedBy::User,
             });
         };
         let body_for = |task_id: &str| {

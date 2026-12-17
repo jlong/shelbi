@@ -347,3 +347,19 @@ fn a_skipped_recheck_still_applies_the_pin() {
     assert_eq!(w.log(), Vec::<String>::new(), "the check itself was skipped");
     assert_eq!(load_host_forward(host), None);
 }
+
+#[test]
+fn a_machine_that_came_back_is_checked_without_waiting() {
+    let world = world("back");
+    world.master_up_with("127.0.0.1:47100:/hub.sock");
+    save_host_forward("back-box", tcp_record(47100)).unwrap();
+    let check = || recheck_reverse_forward(&ssh("back-box"), None, Duration::from_secs(120)).unwrap();
+    check();
+    check();
+    assert_eq!(world.count("shelbi-forward-probe"), 1);
+    shelbi_ssh::forget_forward_check(&ssh("back-box"));
+    check();
+    check();
+    assert_eq!(world.count("shelbi-forward-probe"), 2);
+    assert_eq!(load_host_forward("back-box"), tcp_record(47100));
+}

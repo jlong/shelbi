@@ -10,10 +10,13 @@ use std::{
 use anyhow::{anyhow, Result};
 use chrono::{DateTime, Utc};
 use clap::Subcommand;
-use shelbi_core::{Column, IntegrationMode, Issue, WorkspaceSpec};
+use shelbi_core::{Column, Host, IntegrationMode, Issue, WorkspaceSpec};
+use shelbi_orchestrator::machine::tailnet_failure;
 use shelbi_orchestrator::pool_admin::{self, PoolError};
 use shelbi_orchestrator::session_backend::KillReason;
 use shelbi_orchestrator::workspace as orch_workspace;
+use shelbi_ssh::failure::classify_failure;
+use shelbi_state::tailnet::{self, FailedPart, Failure, MachineState, Offline};
 use shelbi_state::WorkspaceStatus;
 
 use super::require_project;
@@ -248,11 +251,16 @@ pub(crate) fn print_workspaces(project: &str) -> Result<()> {
     let review: Vec<shelbi_state::IssueFile> = occupancy.serving().cloned().collect();
     let review_by_ws = review_assignments(&p, &review);
 
-    let occupied = occupied_idle_workspaces(&p, &assigned, &review_by_ws)?;
+    let offline = tailnet::offline_machines(&p);
+    let (occupied, diagnoses) = occupied_idle_workspaces(&p, &assigned, &review_by_ws, &offline)?;
     let modes = workspace_integration_modes(&p);
-    for line in render_list_with_occupied(&p.workspaces, &assigned, &review_by_ws, &occupied, &modes)?
+    for line in
+        render_list_with_occupied(&p.workspaces, &assigned, &review_by_ws, &occupied, &modes, &offline)?
     {
         println!("{line}");
+    }
+    for line in diagnoses {
+        println!("\n{line}");
     }
 
     // Cutover: call out workspaces still pending the tmux→session migration, so
@@ -349,13 +357,16 @@ fn workspace_integration_mode(runner_command: &str) -> IntegrationMode {
 /// (deliberate, user-occupied, not dispatchable — `shelbi task start`
 /// refuses it); an **orphaned session** is any other leftover allocation
 /// (e.g. an agent pane whose task was moved away), which dispatch will
-/// reset as before; **unreachable** means the workspace's machine couldn't
+/// reset as before; **offline** means Tailscale says its machine is, so it
+/// wasn't probed; **unreachable** means the workspace's machine couldn't
 /// be probed (timeout or transport failure) and carries the one-line
 /// reason to render.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OccupiedKind {
     UserShell,
     Orphaned,
+    /// The machine's name, and what is known about it.
+    Offline(String, Offline),
     Unreachable(String),
 }
 
@@ -364,16 +375,49 @@ impl OccupiedKind {
         match self {
             OccupiedKind::UserShell => "occupied (user shell)".to_string(),
             OccupiedKind::Orphaned => "orphaned session".to_string(),
+            OccupiedKind::Offline(machine, offline) => match offline.detail(Utc::now()) {
+                Some(why) if offline.expired => format!("offline ({machine}: {why})"),
+                Some(seen) => format!("offline ({machine} {seen})"),
+                None => format!("offline ({machine})"),
+            },
             OccupiedKind::Unreachable(reason) => format!("unreachable ({reason})"),
         }
     }
 }
 
+/// What a failed probe of `machine` means: offline if Tailscale says so by now,
+/// else unreachable for `reason`, which also says when Tailscale has it online.
+fn probe_failed(machine: &shelbi_core::Machine, reason: String) -> OccupiedKind {
+    let failure = Failure { part: FailedPart::Shelbi, line: None };
+    match tailnet::host_state(&machine.host(), Some(failure)) {
+        Some(MachineState::Offline(offline)) => OccupiedKind::Offline(machine.name.clone(), offline),
+        Some(MachineState::Unreachable(it)) if it.online => {
+            let reason = match machine.host() {
+                Host::Ssh { host } => reason.replacen(&format!("relay to `{host}`: "), "relay: ", 1),
+                Host::Local => reason,
+            };
+            OccupiedKind::Unreachable(format!("{} is online; {reason}", machine.name))
+        }
+        _ => OccupiedKind::Unreachable(reason),
+    }
+}
+
+/// What a recent `tailscale ping` adds to `machine` failing for `reason`. It
+/// only looks at the last result: a listing never pings.
+fn last_diagnosis(machine: &shelbi_core::Machine, reason: &str) -> Option<String> {
+    let Host::Ssh { host } = machine.host() else { return None };
+    let said = reason.strip_prefix(&format!("relay to `{host}`: ")).unwrap_or(reason);
+    tailnet::last_diagnosis(&host, &machine.name, &tailnet_failure(&classify_failure(None, said)))
+}
+
+/// The workspaces with no work on them that aren't just idle, and what there is
+/// to add below the table about the machines that can't be reached.
 fn occupied_idle_workspaces(
     project: &shelbi_core::Project,
     in_progress: &[&Issue],
     review_by_ws: &BTreeMap<String, String>,
-) -> Result<BTreeMap<String, OccupiedKind>> {
+    offline: &BTreeMap<String, Offline>,
+) -> Result<(BTreeMap<String, OccupiedKind>, Vec<String>)> {
     // A slot assigned an in-progress task OR serving a review-column task is
     // already accounted for by the renderer (`in_progress: <id>` / `review:
     // <id>`) — skip it here so a live review pane is never probed into an
@@ -389,17 +433,20 @@ fn occupied_idle_workspaces(
     // the verdict without burning another deadline each — that's what keeps
     // `workspace list` bounded (~one deadline per dead machine) instead of
     // deadline × workspaces.
-    let mut machine_down: BTreeMap<String, String> = BTreeMap::new();
+    let mut machine_down: BTreeMap<String, OccupiedKind> = BTreeMap::new();
     let mut occupied = BTreeMap::new();
+    let mut diagnoses = Vec::new();
     for workspace in &project.workspaces {
         if assigned.contains(workspace.name.as_str()) {
             continue;
         }
-        if let Some(reason) = machine_down.get(&workspace.machine) {
-            occupied.insert(
-                workspace.name.clone(),
-                OccupiedKind::Unreachable(reason.clone()),
-            );
+        if let Some(down) = machine_down.get(&workspace.machine) {
+            occupied.insert(workspace.name.clone(), down.clone());
+            continue;
+        }
+        if let Some(it) = offline.get(&workspace.machine) {
+            let kind = OccupiedKind::Offline(workspace.machine.clone(), *it);
+            occupied.insert(workspace.name.clone(), kind);
             continue;
         }
         let machine = project.machine(&workspace.machine).ok_or_else(|| {
@@ -412,7 +459,13 @@ fn occupied_idle_workspaces(
         let host = machine.host();
         let addr =
             orch_workspace::workspace_target(project, workspace).map_err(|e| anyhow!(e))?;
-        match orch_workspace::probe_workspace_slot(&host, &addr, deadline) {
+        let probe = orch_workspace::probe_workspace_slot(&host, &addr, deadline);
+        if let (Host::Ssh { host }, false) =
+            (&host, matches!(probe, orch_workspace::SlotProbe::Unreachable { .. }))
+        {
+            tailnet::note_answer(host);
+        }
+        match probe {
             orch_workspace::SlotProbe::Dead => {}
             orch_workspace::SlotProbe::Alive { user_shell } => {
                 let kind = if user_shell {
@@ -423,12 +476,14 @@ fn occupied_idle_workspaces(
                 occupied.insert(workspace.name.clone(), kind);
             }
             orch_workspace::SlotProbe::Unreachable { reason } => {
-                machine_down.insert(workspace.machine.clone(), reason.clone());
-                occupied.insert(workspace.name.clone(), OccupiedKind::Unreachable(reason));
+                diagnoses.extend(last_diagnosis(machine, &reason));
+                let kind = probe_failed(machine, reason);
+                machine_down.insert(workspace.machine.clone(), kind.clone());
+                occupied.insert(workspace.name.clone(), kind);
             }
         }
     }
-    Ok(occupied)
+    Ok((occupied, diagnoses))
 }
 
 /// Render the `shelbi workspace list` table: a header row followed by one
@@ -451,6 +506,7 @@ fn render_list(
         &BTreeMap::new(),
         &BTreeMap::new(),
         &BTreeMap::new(),
+        &BTreeMap::new(),
     )
 }
 
@@ -460,6 +516,7 @@ fn render_list_with_occupied(
     review_by_ws: &BTreeMap<String, String>,
     occupied_idle: &BTreeMap<String, OccupiedKind>,
     integration: &BTreeMap<String, IntegrationMode>,
+    offline: &BTreeMap<String, Offline>,
 ) -> Result<Vec<String>> {
     let mut out = Vec::with_capacity(workspaces.len() + 1);
     out.push(format!(
@@ -467,6 +524,14 @@ fn render_list_with_occupied(
         "NAME", "HOST", "AGENT", "INTEG", "STATE"
     ));
     for workspace in workspaces {
+        // What a workspace with work on it adds while its machine is offline.
+        let away = match offline.get(&workspace.machine) {
+            Some(it) => {
+                let detail = it.detail(Utc::now()).map(|d| format!(", {d}")).unwrap_or_default();
+                format!(" ({} offline{detail})", workspace.machine)
+            }
+            None => String::new(),
+        };
         let mine: Vec<&Issue> = in_progress
             .iter()
             .copied()
@@ -481,7 +546,7 @@ fn render_list_with_occupied(
             if let Some(task_id) = review_by_ws.get(&workspace.name) {
                 (
                     shelbi_state::REVIEW_AGENT.to_string(),
-                    format!("review: {task_id}"),
+                    format!("review: {task_id}{away}"),
                 )
             } else {
                 let state = match occupied_idle.get(&workspace.name) {
@@ -505,7 +570,7 @@ fn render_list_with_occupied(
                 .map(|t| t.id.as_str())
                 .collect::<Vec<_>>()
                 .join(", ");
-            (agent, format!("in_progress: {ids}"))
+            (agent, format!("in_progress: {ids}{away}"))
         };
         // Missing entry (the bare `render_list` helper passes an empty map)
         // defaults to `conventional` — the tier an ordinary Claude Code
@@ -984,6 +1049,7 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
             &BTreeMap::new(),
             &BTreeMap::new(),
             &modes,
+            &BTreeMap::new(),
         )
         .unwrap();
         assert!(rows[1].contains("conventional"), "row: {}", rows[1]);
@@ -1078,6 +1144,7 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
             &BTreeMap::new(),
             &occupied,
             &BTreeMap::new(),
+            &BTreeMap::new(),
         )
         .unwrap();
         let row = &rows[1];
@@ -1109,6 +1176,7 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
             &review_by_ws,
             &occupied,
             &BTreeMap::new(),
+            &BTreeMap::new(),
         )
         .unwrap();
         let row = &rows[1];
@@ -1136,6 +1204,7 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
             &in_progress,
             &BTreeMap::new(),
             &occupied,
+            &BTreeMap::new(),
             &BTreeMap::new(),
         )
         .unwrap();
@@ -1169,6 +1238,7 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
             &BTreeMap::new(),
             &occupied,
             &BTreeMap::new(),
+            &BTreeMap::new(),
         )
         .unwrap();
         let row = &rows[1];
@@ -1194,6 +1264,7 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
             &in_progress,
             &BTreeMap::new(),
             &occupied,
+            &BTreeMap::new(),
             &BTreeMap::new(),
         )
         .unwrap();

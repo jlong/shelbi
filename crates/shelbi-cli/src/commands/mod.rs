@@ -3,6 +3,7 @@ pub mod agent;
 pub mod changelog;
 pub mod config;
 pub mod doctor;
+mod doctor_remotes;
 mod config_surfaces;
 mod config_upgrade;
 mod config_upgrade_apply;
@@ -12,6 +13,7 @@ pub mod diff_comment;
 pub mod events;
 pub mod guard;
 pub mod hub_send;
+mod hub_session;
 pub mod hub_version;
 pub mod win_shims;
 pub mod init;
@@ -41,6 +43,8 @@ pub mod session;
 pub mod session_attach;
 pub mod session_cli;
 pub mod status;
+pub mod tailnet_lease;
+pub mod tailscale;
 mod temp_dir;
 pub mod tracker;
 pub mod docs;
@@ -349,7 +353,9 @@ issue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"
                 next_cursor: None,
                 remaining: None,
                 reset: None,
-            }),
+                stale: None,
+            })
+            .from_tracker(Some(shelbi_state::github_board_repo("owner/repo"))),
         )
         .unwrap();
 

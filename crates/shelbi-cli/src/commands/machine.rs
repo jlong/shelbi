@@ -11,9 +11,11 @@
 use anyhow::{anyhow, Result};
 use clap::Subcommand;
 use shelbi_core::{Machine, MachineKind};
+use shelbi_orchestrator::diagnosis;
 use shelbi_orchestrator::machine as m;
 use shelbi_orchestrator::machine_readiness as r;
-use shelbi_state::machine_state::{self, MachineRecord, SOURCE_PATH, SOURCE_SHELBI_BIN};
+use shelbi_state::tailnet::{self, MachineState};
+use shelbi_state::machine_state::{self, SOURCE_PATH, SOURCE_SHELBI_BIN};
 
 use super::require_project;
 
@@ -91,13 +93,14 @@ fn setup(machine: &Machine) -> Result<()> {
         Ok(action) => {
             report_action(&machine.name, &action);
             // Persist the resolved binary so `status` can show it even when a
-            // later reachability probe is slow.
-            if let Some(rec) = record_from_action(&action, &ssh_host(machine)) {
+            // later reachability probe is slow, and so connections run it. It's
+            // looked up, because an install only knows its own path as `~/…`.
+            if let Some(rec) = m::probe_record(&exec, &hub, &ssh_host(machine)) {
                 let _ = machine_state::save_machine_record(&machine.name, Some(rec));
             }
             Ok(())
         }
-        Err(e) => Err(anyhow!("{}: {}", machine.name, e.message())),
+        Err(e) => Err(anyhow!("{}: {}", machine.name, e.failure_message(&ssh_host(machine), &machine.name))),
     }
 }
 
@@ -116,23 +119,31 @@ fn report_action(name: &str, action: &m::SetupAction) {
         m::SetupAction::Installed {
             path,
             version,
+            updated_from,
             alongside,
-            via_hub_copy,
+            from,
         } => {
-            let how = if *via_hub_copy {
-                " (fetched on the hub and copied over SSH; the machine had no outbound network)"
-            } else {
-                ""
+            let how = match from {
+                m::InstallSource::Release => "",
+                m::InstallSource::ReleaseViaHub => {
+                    " (fetched on the hub and copied over SSH; the machine couldn't download it)"
+                }
+                m::InstallSource::HubBinary => {
+                    " (the hub's own binary, copied over SSH; its version has no release)"
+                }
             };
-            println!("{name}: installed shelbi {version} to {path}{how}.");
+            match updated_from {
+                Some(old) => println!("{name}: updated shelbi {old} to {version} at {path}{how}."),
+                None => println!("{name}: installed shelbi {version} to {path}{how}."),
+            }
             if let Some(old) = alongside {
                 let old_v = old
                     .version
                     .map(|v| v.to_string())
                     .unwrap_or_else(|| "unknown".into());
                 println!(
-                    "{name}: left the existing shelbi {old_v} at {} untouched (too old for this \
-                     hub); the managed copy sits alongside it.",
+                    "{name}: left the existing shelbi {old_v} at {} untouched (this hub can't use \
+                     it); the managed copy sits alongside it.",
                     old.path
                 );
             }
@@ -146,27 +157,6 @@ fn ssh_host(machine: &Machine) -> String {
         shelbi_core::Host::Ssh { host } => host,
         shelbi_core::Host::Local => machine.name.clone(),
     }
-}
-
-fn record_from_action(action: &m::SetupAction, host: &str) -> Option<MachineRecord> {
-    let (path, version, compatible, source) = match action {
-        m::SetupAction::AlreadyCompatible {
-            path,
-            version,
-            source,
-        } => (path.clone(), *version, true, *source),
-        m::SetupAction::Installed { path, version, .. } => {
-            (path.clone(), *version, true, SOURCE_SHELBI_BIN)
-        }
-    };
-    Some(MachineRecord {
-        path,
-        version: version.to_string(),
-        compatible,
-        source: source.to_string(),
-        checked_at: chrono::Utc::now(),
-        host: Some(host.to_string()),
-    })
 }
 
 // ---------------------------------------------------------------------------
@@ -183,24 +173,37 @@ fn check(machine: &Machine) -> Result<()> {
         work_dir: machine.work_dir.display().to_string(),
     };
     let readiness = r::check_host(&target, Default::default());
-    if let Some(message) = readiness.connection_message(&host) {
-        return Err(anyhow!("{}: {message}", machine.name));
+    if let Some(message) = readiness.failure_message(&host, &machine.name) {
+        let Some(failure) = readiness.unexplained() else {
+            return Err(anyhow!("{}: {message}", machine.name));
+        };
+        // As `main` would print it, but before the seconds that finding out
+        // more can take.
+        eprintln!("Error: {}: {message}", machine.name);
+        if let Some(more) = diagnosis::explain_failure(&host, &machine.name, &failure, false) {
+            eprintln!("\n{more}");
+        }
+        std::process::exit(1);
     }
     let report = readiness.report().expect("reached");
     let issues = report.issues();
+    for note in report.notes(&host) {
+        println!("{}: {note}", machine.name);
+    }
     if issues.is_empty() {
         let _ = r::save_verified_record(&machine.name, &host, &readiness);
         println!("{}: ready. {}", machine.name, report.ready_summary());
         return Ok(());
     }
     for issue in &issues {
-        println!("{}: {}", machine.name, issue.message(&target.work_dir));
+        println!("{}: {}", machine.name, report.message(issue, &host, &target.work_dir));
     }
-    if readiness.offers_install() {
-        println!(
-            "{}: run `shelbi machine setup {}` to install a compatible CLI.",
-            machine.name, machine.name
-        );
+    if let Some(kind) = report.install_kind() {
+        let what = match kind {
+            r::InstallKind::Install => "install a compatible CLI".to_string(),
+            r::InstallKind::Update { from } => format!("update its shelbi {from}"),
+        };
+        println!("{}: run `shelbi machine setup {}` to {what}.", machine.name, machine.name);
     }
     Err(anyhow!("{}: not ready", machine.name))
 }
@@ -241,12 +244,19 @@ fn status_row(machine: &Machine, hub: &m::Version) -> [String; 5] {
         return [name, "local".into(), path, hub.to_string(), "yes".into()];
     }
 
+    if let Some(offline) = offline_cell(machine) {
+        return unreachable_row(machine, &offline);
+    }
     let exec = m::SshExec::new(machine.host(), machine.name.clone());
     match m::probe_machine(&exec, hub) {
-        m::MachineProbe::Unreachable { .. } => unreachable_row(machine, "unreachable"),
+        // It may have dropped while that ran.
+        m::MachineProbe::Unreachable { .. } => {
+            unreachable_row(machine, offline_cell(machine).as_deref().unwrap_or("unreachable"))
+        }
         m::MachineProbe::AuthDenied { .. } => unreachable_row(machine, "auth-denied"),
         m::MachineProbe::HostKey { .. } => unreachable_row(machine, "host-key"),
         m::MachineProbe::Reachable(r) => {
+            tailnet::note_answer(&ssh_host(machine));
             let eff = r.effective(hub);
             // Refresh the durable record for a resolved, present binary.
             if let Some(rec) = m::record_for(&eff, &ssh_host(machine)) {
@@ -266,6 +276,16 @@ fn status_row(machine: &Machine, hub: &m::Version) -> [String; 5] {
             [name, "yes".into(), eff.path, version, compatible]
         }
     }
+}
+
+/// REACHABLE for a machine Tailscale says is offline, which isn't probed.
+fn offline_cell(machine: &Machine) -> Option<String> {
+    let Some(MachineState::Offline(it)) = tailnet::host_state(&machine.host(), None) else { return None };
+    Some(match it.last_seen {
+        _ if it.expired => "offline (Tailscale key expired)".into(),
+        Some(seen) => format!("offline ({})", tailnet::ago(seen, chrono::Utc::now())),
+        None => "offline".into(),
+    })
 }
 
 /// Row for an unreachable/auth-denied machine, falling back to the last

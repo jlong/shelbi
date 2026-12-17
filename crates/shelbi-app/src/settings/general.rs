@@ -25,11 +25,15 @@
 use std::path::Path;
 
 use shelbi_state::tools::{DetectedTools, ToolOption};
-use shelbi_state::{AppIcon, EditorSource, ThemeClient, ThemePreference, ToolChoice, ToolKind, UserConfig};
+use shelbi_state::{
+    AppIcon, EditorSource, TailscaleConfig, ThemeClient, ThemePreference, ToolChoice, ToolKind, UserConfig,
+};
 
 pub use crate::theme::resolve::mode_label;
 use crate::theme::resolve::{modes, UnknownTheme};
 use crate::theme::{ClientTheme, Environment};
+
+use super::tailscale::{Group, Tailscale};
 
 /// Where the last save of a page's settings stands.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -82,6 +86,8 @@ pub struct Preferences {
     pub editor: Option<ToolChoice>,
     /// The `diff_tool:` setting.
     pub diff_tool: Option<ToolChoice>,
+    /// The `tailscale:` block.
+    pub tailscale: TailscaleConfig,
 }
 
 impl Preferences {
@@ -93,6 +99,7 @@ impl Preferences {
             app_icon: AppIcon::from_config(&cfg.desktop),
             editor: cfg.editor.clone(),
             diff_tool: cfg.diff_tool.clone(),
+            tailscale: cfg.tailscale.clone(),
         }
     }
 }
@@ -150,6 +157,12 @@ pub enum Change {
     Editor(Option<ToolChoice>),
     /// The diff tool; `None` clears it, so Shelbi's own diff view applies.
     DiffTool(Option<ToolChoice>),
+    /// "Use Tailscale for machine status" (`tailscale.enabled`).
+    TailscaleEnabled(bool),
+    /// "Connect with Tailscale SSH" (`tailscale.ssh`).
+    TailscaleSsh(bool),
+    /// The Shelbi tag (`tailscale.tag`).
+    TailscaleTag(String),
 }
 
 impl Change {
@@ -168,6 +181,26 @@ impl Change {
             Change::AppIcon(icon) => cfg.desktop.app_icon = Some(*icon),
             Change::Editor(editor) => cfg.editor = editor.clone(),
             Change::DiffTool(diff_tool) => cfg.diff_tool = diff_tool.clone(),
+            Change::TailscaleEnabled(_) | Change::TailscaleSsh(_) | Change::TailscaleTag(_) => {
+                self.apply_tailscale(&mut cfg.tailscale)
+            }
+        }
+    }
+
+    /// Whether it's a Tailscale switch, which changes how Shelbi connects:
+    /// once it's saved, look for Tailscale again, and have
+    /// [`SshActions::settle`](super::tailscale_ssh::SshActions::settle) follow it.
+    pub fn is_tailscale_switch(&self) -> bool {
+        matches!(self, Change::TailscaleEnabled(_) | Change::TailscaleSsh(_))
+    }
+
+    /// Apply this change to the `tailscale:` block, if it's one of its keys.
+    fn apply_tailscale(&self, tailscale: &mut TailscaleConfig) {
+        match self {
+            Change::TailscaleEnabled(on) => tailscale.set_enabled(*on),
+            Change::TailscaleSsh(on) => tailscale.set_ssh(*on),
+            Change::TailscaleTag(tag) => tailscale.set_tag(tag),
+            Change::Theme(_) | Change::AppIcon(_) | Change::Editor(_) | Change::DiffTool(_) => {}
         }
     }
 
@@ -437,6 +470,15 @@ impl LineInput {
     }
 }
 
+/// What a text being typed on the page is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Typing {
+    /// A tool's "Other command…".
+    Tool(ToolSetting),
+    /// The Shelbi tag.
+    TailscaleTag,
+}
+
 /// The General page's form: what the file holds, what is being typed, and
 /// the save in flight.
 #[derive(Debug, Clone, Default)]
@@ -453,10 +495,15 @@ pub struct GeneralForm {
     /// The change being written.
     pending: Option<Change>,
     status: SaveStatus,
-    /// A command line while it is being typed ("Other command…").
+    /// A command line ("Other command…") or the Shelbi tag, while it is
+    /// being typed.
     draft: Option<LineInput>,
-    /// The setting the draft is for.
-    draft_setting: Option<ToolSetting>,
+    /// What the draft is for.
+    draft_for: Option<Typing>,
+    /// Why the typed tag wasn't taken.
+    draft_error: Option<String>,
+    /// What the last look for Tailscale found (`None`: not looked yet).
+    tailscale: Option<Tailscale>,
 }
 
 impl GeneralForm {
@@ -651,8 +698,7 @@ impl GeneralForm {
         if !self.editable() || self.tool(setting) == choice.as_ref() {
             return None;
         }
-        self.draft = None;
-        self.draft_setting = None;
+        self.cancel_edit();
         self.begin(Change::tool(setting, choice))
     }
 
@@ -741,13 +787,28 @@ impl GeneralForm {
         }
         let text = self.tool(setting).and_then(ToolChoice::command).unwrap_or("");
         self.draft = Some(LineInput::new(text));
-        self.draft_setting = Some(setting);
+        self.draft_for = Some(Typing::Tool(setting));
+        self.draft_error = None;
         true
     }
 
-    /// The setting the field being typed is for.
+    /// What the field being typed is for.
+    pub fn typing(&self) -> Option<Typing> {
+        self.draft.as_ref().and(self.draft_for)
+    }
+
+    /// The tool the command being typed is for.
     pub fn draft_setting(&self) -> Option<ToolSetting> {
-        self.draft.as_ref().and(self.draft_setting)
+        match self.typing()? {
+            Typing::Tool(setting) => Some(setting),
+            Typing::TailscaleTag => None,
+        }
+    }
+
+    /// Why the typed tag wasn't taken; typing goes on until it is, or is
+    /// put back.
+    pub fn draft_error(&self) -> Option<&str> {
+        self.draft_error.as_deref()
     }
 
     /// The field being typed, if it is.
@@ -759,35 +820,142 @@ impl GeneralForm {
         self.draft.as_mut()
     }
 
-    /// The typed command as a choice, for the draft's setting.
-    fn typed(&self) -> Option<(ToolSetting, Option<ToolChoice>)> {
-        let draft = self.draft.as_ref()?;
-        let setting = self.draft_setting.unwrap_or(ToolSetting::Editor);
-        Some((setting, normalize_editor(&draft.text()).map(ToolChoice::Command)))
+    /// What committing the typed text would save (a tag as typed, whether
+    /// or not Tailscale could have it).
+    fn typed(&self) -> Option<Change> {
+        let text = self.draft.as_ref()?.text();
+        Some(match self.draft_for.unwrap_or(Typing::Tool(ToolSetting::Editor)) {
+            Typing::Tool(setting) => Change::tool(setting, normalize_editor(&text).map(ToolChoice::Command)),
+            Typing::TailscaleTag => {
+                Change::TailscaleTag(shelbi_state::parse_tailscale_tag(&text).unwrap_or(text))
+            }
+        })
     }
 
-    /// Whether the typed command differs from the saved setting (unsaved).
+    /// Whether `change` is what the page shows already.
+    fn shows(&self, change: &Change) -> bool {
+        match change {
+            Change::Editor(choice) => choice.as_ref() == self.tool(ToolSetting::Editor),
+            Change::DiffTool(choice) => choice.as_ref() == self.tool(ToolSetting::DiffTool),
+            Change::TailscaleEnabled(on) => *on == self.tailscale().enabled(),
+            Change::TailscaleSsh(on) => *on == self.tailscale().ssh(),
+            Change::TailscaleTag(tag) => tag == self.tailscale().tag(),
+            Change::Theme(theme) => *theme == self.client_theme(),
+            Change::AppIcon(icon) => *icon == self.app_icon(),
+        }
+    }
+
+    /// Whether the typed text differs from the saved setting (unsaved).
     pub fn dirty(&self) -> bool {
-        self.typed()
-            .is_some_and(|(setting, typed)| typed.as_ref() != self.tool(setting))
+        self.typed().is_some_and(|change| !self.shows(&change))
     }
 
-    /// Stop typing and keep the saved command.
+    /// Stop typing and keep the saved setting.
     pub fn cancel_edit(&mut self) {
         self.draft = None;
-        self.draft_setting = None;
+        self.draft_for = None;
+        self.draft_error = None;
     }
 
     /// Commit what was typed: the change to write, or `None` when it equals
-    /// the saved setting (typing stops either way). A blank command clears
-    /// the setting.
+    /// the saved setting. Typing stops either way, except on a tag Tailscale
+    /// couldn't have, which stays with why ([`Self::draft_error`]). Blank
+    /// clears the setting.
     pub fn commit_edit(&mut self) -> Option<Change> {
-        let (setting, typed) = self.typed()?;
+        if self.typing() == Some(Typing::TailscaleTag) {
+            let text = self.draft.as_ref()?.text();
+            if let Err(e) = shelbi_state::parse_tailscale_tag(&text) {
+                self.draft_error = Some(e);
+                return None;
+            }
+        }
+        let change = self.typed()?;
         self.cancel_edit();
-        if !self.editable() || typed.as_ref() == self.tool(setting) {
+        if !self.editable() || self.shows(&change) {
             return None;
         }
-        self.begin(Change::tool(setting, typed))
+        self.begin(change)
+    }
+
+    // --- Tailscale ---------------------------------------------------------
+
+    /// The `tailscale:` block as shown: with the change being saved, else the
+    /// file's.
+    pub fn tailscale(&self) -> TailscaleConfig {
+        let mut tailscale = self.saved.as_ref().map(|p| p.tailscale.clone()).unwrap_or_default();
+        if let Some(change) = &self.pending {
+            change.apply_tailscale(&mut tailscale);
+        }
+        tailscale
+    }
+
+    /// A look for Tailscale landed ([`super::tailscale::read`]).
+    pub fn set_found(&mut self, found: Tailscale) {
+        // With the setting off nothing was asked, so what Tailscale last said
+        // stands: turning it back on shows that until the next look.
+        let known = matches!(self.tailscale, Some(Tailscale::NotRunning | Tailscale::Running));
+        if found == Tailscale::Installed && known && !self.tailscale().enabled() {
+            return;
+        }
+        self.tailscale = Some(found);
+    }
+
+    /// Whether this computer uses Tailscale: the setting is on and it's
+    /// running. Settings ▸ Workspaces points at its settings only then.
+    pub fn tailscale_in_use(&self) -> bool {
+        self.tailscale == Some(Tailscale::Running) && self.tailscale().enabled()
+    }
+
+    /// How the Tailscale group shows; `None` (nothing) until the config and
+    /// the first look for Tailscale are in.
+    pub fn tailscale_group(&self) -> Option<Group> {
+        self.saved.as_ref()?;
+        Some(Group::of(self.tailscale().enabled(), self.tailscale?))
+    }
+
+    /// "Use Tailscale for machine status" was flipped: the change to write,
+    /// or `None` when there's no Tailscale to use or the form can't save.
+    pub fn toggle_tailscale(&mut self) -> Option<Change> {
+        self.set_tailscale_enabled(!self.tailscale().enabled())
+    }
+
+    /// Turn it on or off: the change to write, as [`Self::toggle_tailscale`].
+    pub fn set_tailscale_enabled(&mut self, on: bool) -> Option<Change> {
+        let change = Change::TailscaleEnabled(on);
+        let usable = self.tailscale_group().is_some_and(|g| g != Group::NotFound);
+        if !usable || !self.editable() || self.shows(&change) {
+            return None;
+        }
+        self.cancel_edit();
+        self.begin(change)
+    }
+
+    /// "Connect with Tailscale SSH" was flipped: the change to write, or
+    /// `None` while the switch isn't shown or the form can't save.
+    pub fn toggle_tailscale_ssh(&mut self) -> Option<Change> {
+        self.set_tailscale_ssh(!self.tailscale().ssh())
+    }
+
+    /// Turn it on or off: the change to write, as
+    /// [`Self::toggle_tailscale_ssh`].
+    pub fn set_tailscale_ssh(&mut self, on: bool) -> Option<Change> {
+        let change = Change::TailscaleSsh(on);
+        if self.tailscale_group() != Some(Group::On) || !self.editable() || self.shows(&change) {
+            return None;
+        }
+        self.cancel_edit();
+        self.begin(change)
+    }
+
+    /// Start typing the Shelbi tag, from the one shown.
+    pub fn begin_edit_tag(&mut self) -> bool {
+        if !self.editable() || self.tailscale_group() != Some(Group::On) {
+            return false;
+        }
+        self.draft = Some(LineInput::new(self.tailscale().tag()));
+        self.draft_for = Some(Typing::TailscaleTag);
+        self.draft_error = None;
+        true
     }
 
     /// Clear the editor setting, so the fallback applies.
@@ -802,6 +970,16 @@ impl GeneralForm {
             return None;
         }
         self.begin(Change::tool(setting, None))
+    }
+
+    /// Write `change` again, after a write of it failed (Retry): the change,
+    /// or `None` when the page shows it already or can't save.
+    pub fn retry(&mut self, change: Change) -> Option<Change> {
+        if !self.editable() || self.shows(&change) {
+            return None;
+        }
+        self.cancel_edit();
+        self.begin(change)
     }
 
     fn begin(&mut self, change: Change) -> Option<Change> {

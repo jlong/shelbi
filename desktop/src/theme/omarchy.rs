@@ -90,6 +90,9 @@ pub fn palette(colors: &ThemeColors) -> Palette {
 ///   box, the Primary and Select buttons; the background reads on it
 ///   (`text_on_color`).
 /// - Shadows keep the built-in values.
+/// - The sidebar keeps a visible step from the canvas
+///   ([`Palette::told_apart`]), since the two tell which region has the
+///   focus; the near-black themes' own are closer than that.
 pub fn derive(c: &ThemeColors) -> Palette {
     let dark = c.mode == Appearance::Dark;
     let builtin = Palette::for_appearance(c.mode);
@@ -209,12 +212,10 @@ pub fn derive(c: &ThemeColors) -> Palette {
         palette_shadow: builtin.palette_shadow,
         pane_shadow: r.edge,
         scrim: r.scrim,
-        // Split panes: the built-in scrim (a 6% wash of the canvas's
-        // opposite) reads over any theme's canvas; the bell is the
-        // theme's yellow.
-        pane_inactive_scrim: builtin.pane_inactive_scrim,
+        // Split panes: the bell is the theme's yellow.
         pane_bell: r.yellow,
     }
+    .told_apart()
 }
 
 /// The desktop's pairings ([`pairing_list`]) for the shared contrast pass.

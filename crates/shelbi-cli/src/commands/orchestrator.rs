@@ -117,8 +117,9 @@ pub enum OrchestratorEventsCmd {
     /// orchestrator, and Shelbi's OpenCode plugin reads `--json` batches and
     /// admits each into the orchestrator's session. It claims the
     /// project's consuming-follower slot, prints task/workspace transitions,
-    /// reminders, finished jobs, overdue tasks, pane deaths, supervision
-    /// give-ups, review-ready signals, questions and the board digest, and
+    /// reminders, finished jobs, overdue tasks, pane deaths, machines that went
+    /// offline with work on them, supervision give-ups, review-ready signals,
+    /// questions and the board digest, and
     /// nothing at all on a quiet board. It runs until stopped; a follower that
     /// briefly takes the slot (`events next --follow`) is waited out, not
     /// fought.
@@ -229,14 +230,26 @@ fn wait_next(project: &str, mut cursor: u64, timeout: Duration) -> Result<DrainR
     let deadline = Instant::now() + timeout;
     loop {
         let response = drain_once(project, cursor)?;
-        cursor = response.cursor_offset;
-        if !response.events.is_empty() || Instant::now() >= deadline {
+        if wakes(&response.events) || Instant::now() >= deadline {
             return Ok(response);
+        }
+        // Events that wake nobody stay ahead of the cursor, for the batch that
+        // does.
+        if response.events.is_empty() {
+            cursor = response.cursor_offset;
         }
 
         let remaining = deadline.saturating_duration_since(Instant::now());
         thread::sleep(remaining.min(Duration::from_millis(250)));
     }
+}
+
+/// Whether a batch is worth handing over on its own. A machine going offline
+/// with nothing running on it, or coming back, isn't
+/// ([`shelbi_state::machine_event_wakes`]): those wait for the next batch that
+/// is, and go with it.
+fn wakes(events: &[NormalizedEvent]) -> bool {
+    events.iter().any(|event| shelbi_state::machine_event_wakes(&event.metadata) != Some(false))
 }
 
 /// Poll cadence for the durable feed. Matches `events tail --follow` so the
@@ -732,7 +745,7 @@ fn format_duration(d: Duration) -> String {
 #[cfg(test)]
 fn scan_feed_batch(project: &str, cursor: u64) -> Result<Option<FeedBatch>> {
     let response = drain_once(project, cursor)?;
-    if response.events.is_empty() {
+    if !wakes(&response.events) {
         return Ok(None);
     }
     let through = response.cursor_offset;
@@ -760,7 +773,7 @@ fn scan_feed_batch(project: &str, cursor: u64) -> Result<Option<FeedBatch>> {
 enum FeedScan {
     /// A pending batch to emit, plus the logical cursor it advances to on ack.
     Batch { batch: FeedBatch, through: u64 },
-    /// Nothing project-scoped is pending.
+    /// Nothing project-scoped is pending, or nothing that [`wakes`].
     Empty,
     /// The hub-global lock was still held at the deadline; retry after the
     /// caller re-checks its own deadline and termination signal.
@@ -797,7 +810,7 @@ fn feed_scan(
         }
     };
     let response = parse_drain(project, read)?;
-    if response.events.is_empty() {
+    if !wakes(&response.events) {
         return Ok(FeedScan::Empty);
     }
     let through = response.cursor_offset;
@@ -1327,6 +1340,9 @@ fn event_kind(parsed: &ParsedLine) -> String {
     }
     if parsed.fields.contains_key("overdue") {
         return "task_overdue".into();
+    }
+    if shelbi_state::machine_event_wakes(&parsed.fields).is_some() {
+        return "machine_state".into();
     }
     // Match the review-ready discriminator before the broad `task=` / `workspace=`
     // branches: a review-ready line carries both as metadata but is its own kind.
@@ -2234,6 +2250,30 @@ workspaces: []\n";
         let workspace = event(&response, "workspace_transition", "alpha");
         assert_eq!(workspace.from.as_deref(), Some("working"));
         assert_eq!(workspace.to.as_deref(), Some("awaiting_input"));
+    }
+
+    #[test]
+    fn a_machine_event_wakes_the_feed_only_when_work_was_lost() {
+        let (_g, _home) = setup_home();
+        let work = |active| shelbi_state::MachineWork { workspaces: 3, active };
+        let offline = |active| shelbi_state::MachineEvent::Offline { last_seen: None, work: work(active) };
+        let append = |event| shelbi_state::append_machine_event("demo", "devbox", event).unwrap();
+        append(offline(Some(0)));
+        append(shelbi_state::MachineEvent::Online);
+        assert!(scan_feed_batch("demo", 0).unwrap().is_none(), "neither is worth a wake");
+        let waited = wait_next("demo", 0, Duration::from_millis(1)).unwrap();
+        assert_eq!(waited.events.len(), 2, "a caller that gave up still gets them");
+        // `drain` shows everything there is.
+        let kinds: Vec<_> = drain_once("demo", 0).unwrap().events.into_iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, ["machine_state", "machine_state"]);
+
+        append(offline(Some(2)));
+        let batch = scan_feed_batch("demo", 0).unwrap().expect("lost work wakes it");
+        assert_eq!(batch.events.len(), 3, "and the quiet ones go with it");
+        let last = batch.events.last().unwrap();
+        assert_eq!(last.metadata.get("active").map(String::as_str), Some("2"));
+        assert!(last.workspace.is_none());
+        assert_eq!(wait_next("demo", 0, Duration::from_secs(30)).unwrap().events.len(), 3);
     }
 
     #[test]

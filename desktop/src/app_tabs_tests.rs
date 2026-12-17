@@ -16,6 +16,7 @@ use gpui::{point, px, size, Bounds, Modifiers, MouseButton, Pixels, TestAppConte
 use super::smoke::Harness;
 use super::*;
 use crate::projects::ProjectEntry;
+use crate::views::tab_bar::TabMenuRow;
 
 const PROJECTS: [&str; 4] = ["alpha", "beta", "gamma", "delta"];
 
@@ -516,16 +517,16 @@ fn with_one_tab_close_all_other_projects_is_disabled(cx: &mut TestAppContext) {
     assert!(drawn(&mut h, "tab-context-close-others"), "listed, dimmed");
     h.click_selector("tab-context-close-others");
     assert!(!h.cx.has_pending_prompt(), "a dimmed row does nothing");
-    // The keys skip it.
+    // The keys skip it (and Move to Window, with nowhere to go).
     h.window.update(&mut h.cx, |w, _| {
         w.tab_menu.close(Instant::now());
         w.tab_menu.open("alpha", Instant::now());
     });
     h.focus_window();
-    h.key("down");
-    h.key("down");
-    let lit = h.window.read_with(&h.cx, |w, _| w.tab_menu.highlight());
-    assert_eq!(lit, Some(tab_bar::TabMenuRow::CloseProject));
+    for lit in [TabMenuRow::CloseProject, TabMenuRow::Rename, TabMenuRow::CloseProject] {
+        h.key("down");
+        assert_eq!(h.window.read_with(&h.cx, |w, _| w.tab_menu.highlight()), Some(lit));
+    }
     h.key("escape");
 
     // Nor does the palette offer it: no other project is open.

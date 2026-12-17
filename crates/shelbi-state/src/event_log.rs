@@ -62,13 +62,13 @@
 //! bridge (`shelbi_orchestrator::wake`), which also derives its queue batch
 //! ids via [`delivery_id`].
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use shelbi_core::platform::ipc::UnixStream;
 
@@ -141,6 +141,9 @@ pub enum EventKind {
     /// `project=P task=<id> overdue estimate=<d> elapsed=<d>`: an active task
     /// ran past its estimate.
     TaskOverdue,
+    /// `project=P machine=<name> state=<offline|online> source=tailscale ...`:
+    /// a machine the project uses dropped off the tailnet or came back.
+    Machine,
     Task,
     Workspace,
     WorkspacePane,
@@ -160,9 +163,9 @@ pub enum EventKind {
     External,
 }
 
-/// The awareness kind of an event body (timestamp already stripped), keyed on
-/// the verb after the optional `project=` scope: `reminder`, `job` (or `job
-/// id=<id> overdue`), or `task=<id> overdue`.
+/// The kind of an event body (timestamp already stripped) that its first words
+/// after the optional `project=` scope settle: `reminder`, `job` (or `job
+/// id=<id> overdue`), `task=<id> overdue`, or `machine=<name> state=<state>`.
 fn awareness_kind(body: &str) -> Option<EventKind> {
     let words = split_event_words(body);
     let mut words = words.iter().copied().skip_while(|w| w.starts_with("project="));
@@ -173,6 +176,9 @@ fn awareness_kind(body: &str) -> Option<EventKind> {
         "job" => Some(EventKind::JobDone),
         w if w.starts_with("task=") && words.next() == Some("overdue") => {
             Some(EventKind::TaskOverdue)
+        }
+        w if w.starts_with("machine=") && words.next().is_some_and(|w| w.starts_with("state=")) => {
+            Some(EventKind::Machine)
         }
         _ => None,
     }
@@ -905,7 +911,9 @@ pub fn latest_task_transition_targets(project: &str) -> Result<HashMap<String, C
 /// board digest for `project`: a task status transition (`<from> -> <to>`), a
 /// reminder that came due, a finished or overdue job, or an overdue task. Any other line
 /// (a heartbeat, a workspace state change, a `task edit`, another project's
-/// line) is not.
+/// line) is not. Nor is a machine going offline or coming back: a digest is a
+/// notification of its own, and most of those lines wake nobody
+/// ([`machine_event_wakes`]).
 pub fn is_awareness_digest_trigger(line: &str, project: &str) -> bool {
     let env = EventEnvelope::from_log_line(line);
     if env.project.as_deref() != Some(project) {
@@ -2367,6 +2375,91 @@ pub fn append_job_overdue_event(
         shelbi_core::format_duration(overdue_elapsed(elapsed)),
         quote_event_text(label, AWARENESS_TEXT_BUDGET),
     ))
+}
+
+/// What happened to a machine, as [`append_machine_event`] records it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MachineEvent {
+    Offline { last_seen: Option<DateTime<Utc>>, work: MachineWork },
+    Online,
+    /// Tailscale wants someone to open `link` and approve the sign-in before
+    /// Shelbi can connect to it again.
+    NeedsApproval { link: String, work: MachineWork },
+    /// Its connection was replaced under running workers, which can't report
+    /// back until they are restarted.
+    CutOff { work: MachineWork },
+}
+
+/// What a project has on a machine that something happened to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MachineWork {
+    /// How many of the project's workspaces are on it.
+    pub workspaces: usize,
+    /// How many of those have an issue in progress. `None` when the board
+    /// couldn't be read.
+    pub active: Option<usize>,
+}
+
+/// Append what happened to a machine, for one project that uses it:
+///
+/// ```text
+/// <rfc3339> project=<p> machine=devbox state=offline source=tailscale last_seen=2026-12-15T14:50:00Z workspaces=3 active=1
+/// <rfc3339> project=<p> machine=devbox state=online source=tailscale
+/// <rfc3339> project=<p> machine=devbox state=needs-approval source=tailscale workspaces=3 active=1 link="https://login.tailscale.com/a/…"
+/// <rfc3339> project=<p> machine=devbox state=cut-off source=tailscale workspaces=3 active=1 note="Workers there can't report back. …"
+/// ```
+pub fn append_machine_event(project: &str, machine: &str, event: MachineEvent) -> Result<()> {
+    let (state, work) = match &event {
+        MachineEvent::Offline { work, .. } => ("offline", Some(work)),
+        MachineEvent::Online => ("online", None),
+        MachineEvent::NeedsApproval { work, .. } => ("needs-approval", Some(work)),
+        MachineEvent::CutOff { work } => ("cut-off", Some(work)),
+    };
+    // The name as the user wrote it, since readers show it and look it up.
+    let machine = match sanitize_field(machine) {
+        bare if bare == machine && !bare.is_empty() => bare,
+        _ => quote_event_text(machine, machine.len()),
+    };
+    let mut line = format!(
+        "{} project={} machine={machine} state={state} source=tailscale",
+        Utc::now().to_rfc3339(),
+        sanitize_field(project),
+    );
+    if let MachineEvent::Offline { last_seen: Some(seen), .. } = &event {
+        line.push_str(&format!(" last_seen={}", seen.to_rfc3339_opts(SecondsFormat::Secs, true)));
+    }
+    if let Some(work) = work {
+        line.push_str(&format!(" workspaces={}", work.workspaces));
+        if let Some(active) = work.active {
+            line.push_str(&format!(" active={active}"));
+        }
+    }
+    match &event {
+        MachineEvent::NeedsApproval { link, .. } => line.push_str(&format!(" link={}", quote_event_text(link, link.len()))),
+        MachineEvent::CutOff { .. } => {
+            let note = "Workers there can't report back. Restart them when you can.";
+            line.push_str(&format!(" note={}", quote_event_text(note, AWARENESS_TEXT_BUDGET)));
+        }
+        MachineEvent::Offline { .. } | MachineEvent::Online => {}
+    }
+    append_event_line(&line)
+}
+
+/// Whether a machine line wakes the orchestrator, from the line's `key=value`
+/// fields, or `None` when they aren't a machine line's. Only one that can't be
+/// reached, or can't report back, with an issue in progress on it does.
+/// Everything else about a machine is for the activity feed.
+///
+/// Every consumer that decides what reaches an orchestrator asks this one.
+pub fn machine_event_wakes(fields: &BTreeMap<String, String>) -> Option<bool> {
+    let field = |key: &str| fields.get(key).map(String::as_str);
+    field("machine")?;
+    field("source")?;
+    match field("state")? {
+        "offline" | "needs-approval" | "cut-off" => Some(field("active").and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n > 0)),
+        "online" => Some(false),
+        _ => None,
+    }
 }
 
 /// An overdue line's `elapsed=`: whole minutes once there is one.
@@ -4610,6 +4703,62 @@ mod tests {
             serde_json::to_value(&send).unwrap()["kind"],
             serde_json::json!("send")
         );
+    }
+
+    #[test]
+    fn a_machine_line_says_what_happened_and_only_lost_work_wakes() {
+        let _g = TEST_LOCK.lock().unwrap();
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        let last_seen = Some("2026-12-15T14:50:00.1Z".parse().unwrap());
+        let work = |active| MachineWork { workspaces: 3, active };
+        let offline = |active| MachineEvent::Offline { last_seen, work: work(active) };
+        let link = "https://login.tailscale.com/a/123".to_string();
+        append_machine_event("demo", "devbox", offline(Some(1))).unwrap();
+        append_machine_event("demo", "devbox", offline(Some(0))).unwrap();
+        let nothing = MachineWork { workspaces: 0, active: None };
+        append_machine_event("demo", "my active=9\nbox", MachineEvent::Offline { last_seen: None, work: nothing }).unwrap();
+        append_machine_event("demo", "devbox", MachineEvent::Online).unwrap();
+        for active in [1, 0] {
+            let event = MachineEvent::NeedsApproval { link: link.clone(), work: work(Some(active)) };
+            append_machine_event("demo", "devbox", event).unwrap();
+        }
+        append_machine_event("demo", "devbox", MachineEvent::CutOff { work: work(Some(2)) }).unwrap();
+        let log = std::fs::read_to_string(events_log_path().unwrap()).unwrap();
+        let bodies: Vec<_> = log.lines().map(|l| l.split_once(' ').unwrap().1).collect();
+        assert_eq!(
+            bodies,
+            [
+                "project=demo machine=devbox state=offline source=tailscale last_seen=2026-12-15T14:50:00Z workspaces=3 active=1",
+                "project=demo machine=devbox state=offline source=tailscale last_seen=2026-12-15T14:50:00Z workspaces=3 active=0",
+                "project=demo machine=\"my active=9 box\" state=offline source=tailscale workspaces=0",
+                "project=demo machine=devbox state=online source=tailscale",
+                "project=demo machine=devbox state=needs-approval source=tailscale workspaces=3 active=1 link=\"https://login.tailscale.com/a/123\"",
+                "project=demo machine=devbox state=needs-approval source=tailscale workspaces=3 active=0 link=\"https://login.tailscale.com/a/123\"",
+                "project=demo machine=devbox state=cut-off source=tailscale workspaces=3 active=2 \
+                 note=\"Workers there can't report back. Restart them when you can.\"",
+            ]
+        );
+        let fields = |line: &str| -> BTreeMap<String, String> {
+            let words = split_event_words(line).into_iter().filter_map(|w| w.split_once('='));
+            words.map(|(k, v)| (k.to_string(), v.to_string())).collect()
+        };
+        let wakes: Vec<_> = log.lines().map(|l| machine_event_wakes(&fields(l))).collect();
+        assert_eq!(wakes, [true, false, false, false, true, false, true].map(Some));
+        for line in log.lines() {
+            let envelope = EventEnvelope::from_log_line(line);
+            assert_eq!((envelope.kind, envelope.project.as_deref()), (EventKind::Machine, Some("demo")), "{line}");
+            assert!(!is_awareness_digest_trigger(line, "demo"), "{line}");
+        }
+        // Lines that only share a word with it.
+        for line in [
+            "t project=demo workspace=alpha machine=devbox working -> idle",
+            "t review-ready project=demo task=a workspace=review state=serving port=3000",
+        ] {
+            assert_eq!(machine_event_wakes(&fields(line)), None, "{line}");
+            assert_ne!(EventEnvelope::from_log_line(line).kind, EventKind::Machine, "{line}");
+        }
+        std::env::remove_var("SHELBI_HOME");
     }
 
     #[test]

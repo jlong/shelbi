@@ -208,6 +208,12 @@ impl SupervisionState {
         self.gave_up = false;
     }
 
+    /// Take back the restart [`decide`](Self::decide) just counted: it was
+    /// refused before anything was tried, so it says nothing about the pane.
+    pub fn forget_last_restart(&mut self) {
+        self.restarts.pop();
+    }
+
     /// Stand down from outside [`decide`](Self::decide): the caller found, after
     /// a `Restart` decision, that the work it would have relaunched for is gone.
     pub fn stand_down(&mut self) {

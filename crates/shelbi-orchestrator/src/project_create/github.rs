@@ -35,7 +35,7 @@ pub struct RealGh;
 
 impl GhRun for RealGh {
     fn gh(&mut self, args: &[&str]) -> Option<GhCommandResult> {
-        let mut child = shelbi_core::platform::command("gh")
+        let mut child = shelbi_core::gh_cli::command()
             .args(args)
             .env("GH_PROMPT_DISABLED", "1")
             .env("NO_COLOR", "1")

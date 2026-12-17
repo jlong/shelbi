@@ -29,14 +29,17 @@ A tag push runs these jobs in `release.yml`:
 1. **`validate`** — checks out the repo, validates the tag against the Cargo
    version (`scripts/release/check-version.sh`), captures release metadata, runs
    `cargo test --workspace`, and runs `goreleaser check`.
-2. **`smoke`** — cross-builds and runs `shelbi --version` for
-   `x86_64-unknown-linux-gnu`. (macOS runners queue too long to gate releases;
+2. **`smoke`**: builds and runs `shelbi --version` for
+   `x86_64-unknown-linux-gnu` and, on GitHub's native ARM runner
+   (`ubuntu-24.04-arm`), `aarch64-unknown-linux-gnu`. (macOS runners queue too
+   long to gate releases;
    the shipped darwin binaries are cross-compiled in the publish job and the
    maintainer verifies them on real hardware.)
 3. **`release`** — runs in the **`release`** environment on `macos-15`
    (darwin targets need a real macOS SDK; Linux cross-compiles from macOS via
    `cargo-zigbuild`). It runs `goreleaser release --clean`, verifies
-   `checksums.txt` and the `.deb` exist, runs
+   `checksums.txt` (with the Linux ARM archive in it) and both `.deb`s exist,
+   runs
    `scripts/release/verify-system-plugin-packages.sh`, and attests the artifacts
    with `actions/attest@v4` over `checksums.txt`.
 4. **`homebrew-pr`** and **`apt-publish`** — run in the
@@ -202,10 +205,17 @@ Expected snapshot output under `dist/`:
 - `shelbi_Darwin_arm64.tar.gz`
 - `shelbi_Darwin_x86_64.tar.gz`
 - `shelbi_Linux_x86_64.tar.gz`
+- `shelbi_Linux_arm64.tar.gz`
 - `shelbi_${VERSION}_amd64.deb`
+- `shelbi_${VERSION}_arm64.deb`
 - `checksums.txt`
 
-Each archive and the `.deb` carry the system-plugin bundle; CI asserts this with
+`shelbi machine setup` builds the archive name from the remote's `uname`
+(`Platform::artifact` in `crates/shelbi-orchestrator/src/machine.rs`), so
+renaming an archive breaks remote installs. The APT repository serves only the
+`amd64` package; the `arm64` one is a download from the release.
+
+Each archive and `.deb` carries the system-plugin bundle; CI asserts this with
 `scripts/release/verify-system-plugin-packages.sh dist`, which you can run
 locally too.
 
@@ -219,6 +229,15 @@ tar -tzf dist/shelbi_Linux_x86_64.tar.gz | grep '^shelbi$'
 tar -xzf dist/shelbi_Linux_x86_64.tar.gz -C /tmp
 /tmp/shelbi --version
 rm /tmp/shelbi
+```
+
+That runs the x86_64 binary, so it needs an x86_64 Linux machine. For
+`shelbi_Linux_arm64.tar.gz`, use an ARM Linux machine, or Docker on an Apple
+silicon Mac:
+
+```bash
+docker run --rm --platform linux/arm64 -v "$PWD/dist:/dist:ro" debian:bullseye \
+  bash -euxc 'tar -xzf /dist/shelbi_Linux_arm64.tar.gz -C /tmp && /tmp/shelbi --version'
 ```
 
 Verify the Debian package:
@@ -299,7 +318,9 @@ Published GitHub Release artifacts:
 - Darwin `arm64` archive
 - Darwin `x86_64` archive
 - Linux `x86_64` archive
+- Linux `arm64` archive
 - Debian `amd64` package
+- Debian `arm64` package (not in the APT repository)
 - `shelbi-desktop_Linux_x86_64.tar.gz` and its `.sha256` (the Linux desktop
   app; not in `checksums.txt`, which goreleaser writes before it is built)
 - `checksums.txt`

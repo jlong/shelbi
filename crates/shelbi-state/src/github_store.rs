@@ -1018,6 +1018,7 @@ impl IssueStore for GitHubStore {
                     next_cursor: page.next_cursor,
                     remaining: page.remaining,
                     reset: page.reset,
+                    stale: None,
                 })
             }
             Err(e) if crate::gh_retry::is_rate_limit_error(&e) => Err(e),
@@ -1033,6 +1034,7 @@ impl IssueStore for GitHubStore {
                     next_cursor: None,
                     remaining: None,
                     reset: None,
+                    stale: None,
                 })
             }
         }
@@ -3118,7 +3120,7 @@ fn run_gh_raw(token: &SecretToken, args: &[&str], deadline: Duration) -> Result<
 
     let cmd_str = || format!("gh {}", args.join(" "));
 
-    let mut cmd = shelbi_core::platform::command("gh");
+    let mut cmd = shelbi_core::gh_cli::command();
     cmd.args(args)
         .env("GH_TOKEN", token.expose())
         .stdin(Stdio::null())
@@ -3130,10 +3132,13 @@ fn run_gh_raw(token: &SecretToken, args: &[&str], deadline: Duration) -> Result<
     // whose tree the timeout terminates.)
     shelbi_core::platform::new_process_group(&mut cmd);
 
-    let mut child = cmd.spawn().map_err(|e| Error::Command {
-        cmd: cmd_str(),
-        status: "failed to spawn".to_string(),
-        stderr: e.to_string(),
+    let mut child = cmd.spawn().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => Error::GhNotFound,
+        _ => Error::Command {
+            cmd: cmd_str(),
+            status: "failed to spawn".to_string(),
+            stderr: e.to_string(),
+        },
     })?;
 
     let mut stdout_pipe = child.stdout.take().expect("stdout was piped");
@@ -3837,6 +3842,81 @@ pub fn graphql_read(project: &str, args: &[&str]) -> Result<String> {
     graphql_governed_read(project, &crate::gh_retry::RetryPolicy::reads(), args)
 }
 
+/// A GraphQL read that the caller runs itself, governed like every other one:
+/// a parked budget or a dead network answers at once without running it, it is
+/// recorded in the request log as `caller`, and a limit it hits parks the budget
+/// for everyone. For the orchestrator's own `gh` calls, which run in the
+/// project's checkout through the login shell rather than on a resolved token.
+///
+/// `gh_host` is the GitHub host it goes to, and `what` is the command as errors
+/// name it, after `gh`. `run` returns the response body; if that asks for
+/// `rateLimit { cost remaining resetAt }`, the cost is logged and the budget
+/// recorded.
+pub fn graphql_governed(
+    project: &str,
+    gh_host: &str,
+    caller: &str,
+    what: &str,
+    run: &dyn Fn() -> Result<String>,
+) -> Result<String> {
+    invalidate_token_on_401(
+        project,
+        governed_read(
+            project,
+            &host_budget_key(project, gh_host),
+            &crate::gh_retry::RetryPolicy::reads(),
+            crate::gh_budget::Budget::Graphql,
+            &[what],
+            &|_| run(),
+            None,
+            Some(caller),
+        ),
+    )
+}
+
+/// When a failed [`graphql_governed`] call is worth making again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphqlRetry {
+    /// Epoch seconds.
+    pub at: i64,
+    /// Whether GitHub's rate limit is what's in the way, and not the network.
+    pub rate_limited: bool,
+}
+
+/// When to repeat a [`graphql_governed`] call that failed with `err`: when the
+/// rate limit resets, or when the network is next tried. `None` when waiting
+/// wouldn't help.
+pub fn graphql_retry(project: &str, gh_host: &str, err: &Error) -> Option<GraphqlRetry> {
+    let now = read_now();
+    let key = host_budget_key(project, gh_host);
+    if crate::gh_retry::is_rate_limit_error(err) {
+        let at = crate::gh_budget::parked_until(&key, crate::gh_budget::Budget::Graphql, now)
+            .or_else(|| crate::gh_retry::rate_limit_reset_epoch(err, now))
+            .unwrap_or(now + crate::gh_budget::DEFAULT_PARK_SECS);
+        Some(GraphqlRetry { at, rate_limited: true })
+    } else if crate::gh_retry::is_connection_error(err) {
+        let at = crate::gh_budget::unreachable_parked_until(&key, now)
+            .unwrap_or(now + crate::gh_budget::UNREACHABLE_WINDOW_START_SECS);
+        Some(GraphqlRetry { at, rate_limited: false })
+    } else {
+        None
+    }
+}
+
+/// The budget file a `gh` call to `gh_host` shares. On github.com that is the
+/// project token's, the one the board reads park. Another host (GitHub
+/// Enterprise) has limits of its own, so it gets a file of its own, as does a
+/// login no token can be read from. A test never reads the developer's token.
+fn host_budget_key(project: &str, gh_host: &str) -> String {
+    let under_test = cfg!(any(test, feature = "test-support"));
+    if gh_host == "github.com" && !under_test {
+        if let Ok(token) = resolve_github_token_by_name(project) {
+            return crate::gh_budget::token_key(token.expose());
+        }
+    }
+    crate::gh_budget::token_key(&format!("host:{gh_host}"))
+}
+
 /// A GraphQL mutation on `project`'s token. A parked budget refuses it up front,
 /// naming why, instead of a 403 from `gh`. It runs under the create policy,
 /// since most of these post something: a limit is waited out, and a connection
@@ -3878,6 +3958,7 @@ pub fn gh_failure_reason(err: &Error) -> String {
     }
     match err {
         Error::MissingIssueTrackerAuth { .. } => "No GitHub login here: run gh auth login".to_string(),
+        Error::GhNotFound => "Couldn't find gh, the GitHub CLI".to_string(),
         Error::Command { stderr, .. } => {
             let said = stderr.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("gh failed");
             said.strip_prefix("gh: ").unwrap_or(said).to_string()
@@ -5625,6 +5706,7 @@ pub(crate) mod tests {
             fix: String::new(),
         };
         assert_eq!(gh_failure_reason(&no_login), "No GitHub login here: run gh auth login");
+        assert_eq!(gh_failure_reason(&Error::GhNotFound), "Couldn't find gh, the GitHub CLI");
     }
 
     #[test]
@@ -11145,6 +11227,7 @@ pub(crate) mod tests {
                 issues: vec![idx_issue("older", "done", "2026-07-01T00:00:00Z")],
                 next_cursor: None,
                 fetched_at: Utc::now().to_rfc3339(),
+                repo: None,
                 remaining: None,
                 reset: None,
             },

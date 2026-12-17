@@ -29,14 +29,16 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use gpui::{
-    div, prelude::*, px, AnyElement, Bounds, Context, Hsla, Pixels,
-    Div, ScrollHandle, SharedString, Svg, Window,
+    div, prelude::*, px, AnyElement, Bounds, ClickEvent, Context, Div, Entity, Hsla, MouseButton,
+    MouseDownEvent, Pixels, ScrollHandle, SharedString, Svg, Window,
 };
+use gpui_kit::component::input::InputState;
 use shelbi_app::nav::{clamp_sidebar_width, View};
 use shelbi_app::review::{Decision, ReviewDecisions};
 use shelbi_app::view::{ReviewState, SidebarModel, SidebarRow, WorkspaceBadge};
 use shelbi_state::ZenModeState;
 
+use super::name_field::{self, NamePlace};
 use super::settings_nav::SettingsPage;
 use crate::assets::{glyph, glyphs, heroicon, icons, Icon};
 use crate::elements::fitted_label::fitted_label;
@@ -44,7 +46,7 @@ use crate::keys::{nav_view_hotkey, row_hotkey};
 use crate::refresh::DaemonLink;
 use crate::theme::fold::{self, Folds};
 use crate::theme::motion::{self, fill_layer, SharedTrack};
-use crate::theme::style::{self, Type, Typography, LIST_ROW_H, NAV_RADIUS};
+use crate::theme::style::{self, Anchor, Type, Typography, LIST_ROW_H, NAV_RADIUS};
 use crate::theme::Theme;
 
 /// Width of one sidebar column in the window, so the shared nav model's
@@ -419,9 +421,14 @@ pub enum SidebarEvent {
     /// Close a tab: a project's `×` (or its context menu's Close Project),
     /// which asks first and stops it; or the New tab's.
     CloseTab(String),
-    /// Open a tab's context menu (a right-click on it; the menu's anchor is
-    /// already set to the pointer).
-    OpenTabMenu(String),
+    /// Open a tab's context menu (a right-click on it, or on the header's
+    /// project name; the menu's anchor is already set to the pointer).
+    OpenTabMenu(String, NamePlace),
+    /// Edit a tab's name in place (a double click on it, or its context
+    /// menu's Rename), there or in the header.
+    RenameTab(String, NamePlace),
+    /// Drop the edit, keeping the old name (Esc in the field).
+    CancelRename,
     /// Close the tab's context menu (a press outside it).
     CloseTabMenu,
     /// Show the tab menu's Move to Window submenu (its row hovered or
@@ -498,6 +505,13 @@ pub trait SidebarHost: 'static + Sized {
 /// never reads state.
 pub struct SidebarProps<'a> {
     pub model: &'a SidebarModel,
+    /// The shown project's tab id: whose name the header shows.
+    pub project: &'a str,
+    /// The field the header's name is being edited in.
+    pub rename: Option<&'a Entity<InputState>>,
+    /// The tab context menu's anchor, which a right-click on the header's
+    /// name sets.
+    pub tab_menu_anchor: &'a Anchor,
     /// The review decisions running: their rows say so.
     pub decisions: &'a ReviewDecisions,
     /// The sections the user has collapsed.
@@ -808,11 +822,39 @@ pub fn header_row(
 /// The default sidebar's header label: the shown project's name, as its tab
 /// says it (Large/Semibold, in a 28pt row 8pt in, where the frame's
 /// switcher trigger sits), an ellipsis cutting a long one short of the
-/// toggle. Plain text: the tab bar switches projects.
-fn project_label(name: &str, theme: &Theme) -> Div {
+/// toggle. The tab bar switches projects; a double click here edits the name
+/// in place (`rename`, the field, while it is), and a right-click opens the
+/// project's tab menu, whose Rename Project does the same.
+fn project_label<H: SidebarHost>(
+    name: &str,
+    project: &str,
+    rename: Option<&Entity<InputState>>,
+    menu_anchor: &Anchor,
+    theme: &Theme,
+    cx: &mut Context<H>,
+) -> AnyElement {
+    if let Some(input) = rename {
+        return name_field::render(input, "sidebar-header-rename", Type::LargeSemibold, theme, cx).into_any_element();
+    }
     let name = name.to_string();
+    let (renamed, menu_for) = (project.to_string(), project.to_string());
+    let menu_anchor = menu_anchor.clone();
     div()
+        .id("sidebar-header-title")
         .debug_selector(|| "sidebar-header-title".into())
+        .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+            if ev.click_count() == 2 {
+                this.sidebar_event(SidebarEvent::RenameTab(renamed.clone(), NamePlace::Header), window, cx)
+            }
+        }))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                menu_anchor.set(Some(Bounds::new(ev.position, gpui::Size::default())));
+                this.sidebar_event(SidebarEvent::OpenTabMenu(menu_for.clone(), NamePlace::Header), window, cx)
+            }),
+        )
         .flex()
         .flex_row()
         .items_center()
@@ -828,6 +870,7 @@ fn project_label(name: &str, theme: &Theme) -> Div {
                 .text_color(theme.foreground)
                 .child(name),
         )
+        .into_any_element()
 }
 
 /// What the default sidebar's header says: the shown project's display
@@ -910,7 +953,7 @@ pub fn render<H: SidebarHost>(
     });
     let rest = render_bodies(&entries[nav_n..], &ordinals[nav_n..], &props, theme, cx);
     let header = header_row(
-        project_label(header_title(props.model), theme),
+        project_label(header_title(props.model), props.project, props.rename, props.tab_menu_anchor, theme, cx),
         HEADER_PAD_LEFT,
         Some(search_button("sidebar-search", props.palette_chord, theme).on_click(cx.listener(
             |this, _, window, cx| this.sidebar_event(SidebarEvent::OpenSearch, window, cx),
@@ -2091,6 +2134,9 @@ mod render_tests {
             render(
                 SidebarProps {
                     model: &self.model,
+                    project: "demo",
+                    rename: None,
+                    tab_menu_anchor: &Anchor::default(),
                     decisions: &ReviewDecisions::default(),
                     collapsed: &collapsed,
                     folds: &SidebarFolds::default(),

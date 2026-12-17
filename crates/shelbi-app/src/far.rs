@@ -82,7 +82,7 @@ pub enum Request {
     RemoveWorkspace(RemoveWorkspace),
     AddMachine(MachineFields),
     UpdateMachine(UpdateMachine),
-    /// Run a readiness check (or Install CLI) from the far hub. Nothing is
+    /// Run a readiness check (or an install) from the far hub. Nothing is
     /// recorded: the window records a ready answer with
     /// [`Request::RecordMachine`] unless the check was stopped meanwhile.
     CheckMachine(ReadinessRequest),
@@ -387,7 +387,7 @@ pub fn machine_service(link: &ProjectLink) -> MachineService {
 /// How often a far check's waiter looks at its stop flag.
 const STOP_POLL: Duration = Duration::from_millis(100);
 
-/// The machine forms' readiness check and Install CLI, run from the far hub
+/// The machine forms' readiness check and setup, run from the far hub
 /// over `link`. A check stopped meanwhile answers [`Report::cancelled`] at
 /// once (the far one runs out on its own deadline, and its answer is
 /// dropped); a ready one is recorded far side, unless it was stopped

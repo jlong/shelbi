@@ -383,6 +383,11 @@ impl FarHost {
         self.reachable.store(true, Ordering::SeqCst);
     }
 
+    /// The Shelbi home both sides share.
+    pub fn home(&self) -> &Path {
+        &self._home.root
+    }
+
     /// Where the relay's `put` saves dropped files.
     pub fn drops(&self) -> PathBuf {
         self.dir.join("drops")
@@ -450,6 +455,10 @@ impl RelayLink for Droppable {
     }
     fn is_reachable(&self) -> bool {
         self.alive.load(Ordering::SeqCst) && self.inner.is_reachable()
+    }
+    fn silent_for(&self) -> Option<std::time::Duration> {
+        self.up().ok()?;
+        self.inner.silent_for()
     }
     fn open_query(&self) -> Result<QueryStream, ClientError> {
         self.up()?;

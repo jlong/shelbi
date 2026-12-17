@@ -472,7 +472,7 @@ pub(super) fn text_field(
     window: &Window,
     cx: &App,
 ) -> Div {
-    let theme = cx.global::<Theme>().opaque();
+    let theme = Theme::of(cx).opaque();
     let focused = input.read(cx).focus_handle(cx).is_focused(window);
     let empty = input.read(cx).value().is_empty();
     let field = Input::new(input)
@@ -721,14 +721,6 @@ impl WorkspaceDialog {
                         .into_any_element()
                 })
                 .collect();
-            let mut shadow = style::menu_shadow();
-            shadow.push(gpui::BoxShadow {
-                color: theme.ring,
-                offset: gpui::point(px(0.0), px(0.0)),
-                blur_radius: px(0.0),
-                spread_radius: px(1.0),
-                inset: false,
-            });
             let list = div()
                 .id("workspace-dialog-machines")
                 .debug_selector(|| "workspace-dialog-machines".into())
@@ -740,7 +732,7 @@ impl WorkspaceDialog {
                 .max_h(px(PICKER_MENU_MAX_H))
                 .bg(theme.raised)
                 .rounded(px(PICKER_MENU_RADIUS))
-                .shadow(shadow)
+                .shadow(style::select_shadow(theme))
                 .type_style(Type::Small)
                 .text_color(theme.foreground)
                 .overflow_y_scroll()
@@ -797,7 +789,7 @@ impl WorkspaceDialog {
 impl Render for WorkspaceDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A dialog: opaque over a translucent window, its fields too.
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         let root = div()
             .id("workspace-dialog-layer")
             .track_focus(&self.focus)

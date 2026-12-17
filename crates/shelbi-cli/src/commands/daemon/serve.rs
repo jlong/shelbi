@@ -27,6 +27,12 @@
 //!   event when the worker never confirms delivery.
 //! - `message-ack` (Phase 9) — emitted by the worker after it processes a
 //!   message; appends an `ack=worker` event and clears the pending entry.
+//! - `job`: `shelbi job` run by a worker on another machine, and its job's
+//!   runner there reporting output and result; answered with a line of JSON
+//!   (`commands::job::hub`).
+//! - `docs`: `shelbi docs` run by a worker on another machine. The only verb
+//!   with a body after its line (`bytes` long); answered with a line of JSON
+//!   (`commands::docs::hub`).
 //! - `subscribe` (Phase 3, remove-tmux) — hands the connection to a streaming
 //!   loop that pushes change notifications (board and workspace changes) to the
 //!   client until it disconnects, so a UI need not poll. One-way: no ack, and
@@ -104,6 +110,8 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use serde::Deserialize;
 use shelbi_core::platform::ipc::{UnixListener, UnixStream};
+
+use super::super::docs::hub as docs_hub;
 
 /// Environment variable that overrides the default unacked-message ack
 /// timeout. Value is parsed as whole seconds; any non-positive or
@@ -389,6 +397,9 @@ fn serve_foreground(lock_wait: Duration) -> Result<()> {
     // The per-project docs manager: each open project's docs service (its
     // single writer, watcher and sync clock).
     super::docs::spawn_docs_manager(stop.clone());
+    // Tailscale's status, for every process on this computer. Nothing runs
+    // without remotes, without Tailscale, or with the setting off.
+    super::tailnet::spawn_tailnet_watch(stop.clone());
     // Exit when no project is open (the on-demand lifecycle: nothing to serve,
     // and the next open restarts us). A short minimum-lifetime debounce keeps a
     // just-started daemon alive long enough for the opener to record its open
@@ -832,8 +843,19 @@ fn prune_stale_control_masters() {
 /// as an occupied port on the next allocation sweep (the false-exhaustion bug).
 /// Runs once at startup, before any poller re-establishes forwards, so there is
 /// no race with an in-flight ensure. Best-effort: never fails the daemon start.
+///
+/// A machine Tailscale last said was offline keeps its decision. Its master is
+/// dead because the machine is gone, which says nothing about the forward that
+/// works there, and it has no workers to mislead until it's back and its
+/// forward is checked.
 fn reconcile_forward_modes() {
-    let released = shelbi_state::reconcile_forward_state(|host, _hf| shelbi_ssh::master_alive(host));
+    let tailnet = shelbi_state::tailnet::TailnetReader::default().read_any_age();
+    let was_offline = |host: &str| {
+        let known = tailnet.as_ref().and_then(|file| file.hosts.get(host));
+        known.is_some_and(|h| h.tailscale == shelbi_state::tailnet::PeerState::Offline)
+    };
+    let released =
+        shelbi_state::reconcile_forward_state(|host, _hf| was_offline(host) || shelbi_ssh::master_alive(host));
     if !released.is_empty() {
         eprintln!(
             "shelbi daemon: forward-mode reconciliation — released {} stale entr{} ({})",
@@ -1099,6 +1121,22 @@ fn handle_client(stream: UnixStream, daemon: &Daemon) {
             stream_changes(&stream, &daemon.stop, project_filter.as_deref());
             return;
         }
+        // `docs` is followed by its request, which can be a whole document.
+        if let Some(head) = docs_hub::Head::parse(line) {
+            if head.bytes > docs_hub::MAX_CALL_BYTES {
+                eprintln!("shelbi daemon: docs request of {} bytes; closing connection", head.bytes);
+                return;
+            }
+            let mut body = Vec::new();
+            match (&mut reader).take(head.bytes as u64).read_to_end(&mut body) {
+                Ok(n) if n == head.bytes => {}
+                // Cut off: half a request is none.
+                _ => return,
+            }
+            let _ = (&stream).write_all(docs_hub::answer_hub(&head, &body).as_bytes());
+            let _ = (&stream).write_all(b"\n");
+            continue;
+        }
         match dispatch(line, daemon) {
             // A verb with a custom reply (e.g. `refresh-board` → the new
             // `fetched_at`) writes that reply, newline-terminated, in place of
@@ -1234,6 +1272,13 @@ struct Message {
     /// A `diff-comment` reply's text. Newlines are escaped by the JSON.
     #[serde(default)]
     body: Option<String>,
+    /// `job`'s request ([`shelbi_orchestrator::job_remote::JobRequest`]),
+    /// parsed by its handler so the asker hears what is wrong with it.
+    #[serde(default)]
+    job: Option<serde_json::Value>,
+    /// The session a `job` request comes from.
+    #[serde(default)]
+    from: Option<serde_json::Value>,
     /// `runner-state`'s state: `working`, `idle`, `background`, `blocked`
     /// or `paused`.
     #[serde(default)]
@@ -1268,6 +1313,11 @@ fn dispatch(raw: &str, daemon: &Daemon) -> Result<Option<String>> {
             msg.thread.as_deref(),
             msg.author.as_deref(),
             msg.body.as_deref(),
+        ))),
+        "job" => Ok(Some(super::super::job::hub::answer_hub(
+            msg.project.as_deref(),
+            msg.from.as_ref(),
+            msg.job.as_ref(),
         ))),
         // Debug-escaped so a control-byte-laden verb can't smuggle ANSI
         // sequences into the daemon log.

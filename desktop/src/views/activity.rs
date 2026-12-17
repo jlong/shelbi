@@ -479,7 +479,7 @@ impl ActivityView {
     /// Feed item `ix`: a day header, a row, or a row under them, padded as
     /// the feed's scroll container padded its children.
     fn render_item(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let items = &self.state.feed().items;
         let el = match items.get(ix) {
             Some(FeedItem::Day(label)) => day_header(&theme, label).into_any_element(),
@@ -636,7 +636,7 @@ impl Render for ActivityView {
             self.needs_focus = false;
             window.focus(&self.focus, cx);
         }
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         // The selected kind segment, when exactly one is.
         let chip = {
             let key = selected_kind_id(&self.state.filter);

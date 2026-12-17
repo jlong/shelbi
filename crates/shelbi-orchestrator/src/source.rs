@@ -16,6 +16,7 @@ use shelbi_app::board::{self, BoardRead, ClosedPage};
 use shelbi_app::board_search::{TrackerSearch, SearchClient, SearchFailure, SearchPage};
 use shelbi_app::changelog::{self, ChangelogData};
 use shelbi_app::command::EditItem;
+use shelbi_app::launch::TailnetPeer;
 use shelbi_app::session::{ConnectFailure, Connected, Connector, SessionRef};
 use shelbi_app::settings::summary::ProjectSummary;
 use shelbi_app::settings::workflow_editor::ProjectGit;
@@ -131,7 +132,10 @@ impl QueryAnswers {
             Query::ProjectSummary { .. } => Answer::ProjectSummary(source.project_summary().map_err(failed)?),
             Query::EditTargets { .. } => Answer::EditTargets(source.edit_targets()),
             Query::OpenBoard { .. } => Answer::OpenBoard(Box::new(source.open_board())),
-            Query::ClosedPage { .. } => Answer::ClosedPage(Some(source.closed_page().map_err(failed)?)),
+            Query::ClosedPage { retry, .. } => {
+                let page = if retry { source.retry_closed_page() } else { source.closed_page() };
+                Answer::ClosedPage(Some(page.map_err(failed)?))
+            }
             Query::MoreClosed { cursor, .. } => Answer::MoreClosed(source.more_closed(&cursor).map_err(failed)?),
             Query::Search { text, page, .. } => Answer::Search(source.search(&text, page)),
             Query::IssueState { id, .. } => Answer::IssueState(source.issue_state(&id)),
@@ -163,6 +167,7 @@ impl QueryAnswers {
             Query::ReviewSlots { .. } => Answer::ReviewSlots(source.review_slots().map_err(failed)?),
             Query::Machines { .. } => Answer::Machines(source.machines().map_err(failed)?),
             Query::MachineReachability { host, .. } => Answer::MachineReachability(source.machine_reachability(&host)),
+            Query::TailnetPeers { .. } => Answer::TailnetPeers(source.tailnet_peers()),
             Query::WorkflowConfig { .. } => Answer::WorkflowConfig(Box::new(source.workflow_files().map_err(failed)?)),
             Query::ProjectGit { .. } => Answer::ProjectGit(source.project_git()),
             Query::AgentsConfig { .. } => Answer::AgentsConfig(Box::new(source.agents_files().map_err(failed)?)),
@@ -203,6 +208,10 @@ impl ProjectSource for LocalSource {
 
     fn closed_page(&self) -> Result<ClosedPage, String> {
         board::read_closed_page(self.name())
+    }
+
+    fn retry_closed_page(&self) -> Result<ClosedPage, String> {
+        board::retry_closed_page(self.name())
     }
 
     fn more_closed(&self, cursor: &str) -> Result<ClosedPage, String> {
@@ -287,6 +296,10 @@ impl ProjectSource for LocalSource {
 
     fn machine_reachability(&self, host: &str) -> Reachability {
         crate::machine::probe_host_reachability(host)
+    }
+
+    fn tailnet_peers(&self) -> Vec<TailnetPeer> {
+        shelbi_app::launch::tailnet_peers(Some(self.name()))
     }
 
     fn workflow_config(&self) -> Result<WorkflowConfig, String> {

@@ -103,7 +103,7 @@ pub(super) struct ActionGhost {
 
 impl Render for ActionGhost {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         style::popover(
             div()
                 .flex()
@@ -689,7 +689,7 @@ impl WorkflowEditor {
             "builder-add-status-menu",
             small_button("builder-add-status", Some(icons::PLUS), "Add status", ButtonKind::Secondary, theme),
             |cx| {
-                let theme = *cx.global::<Theme>();
+                let theme = Theme::of(cx);
                 if addable.is_empty() {
                     return vec![div()
                         .debug_selector(|| "builder-add-status-none".into())
@@ -732,7 +732,7 @@ impl WorkflowEditor {
                 theme,
             ),
             move |cx| {
-                let theme = *cx.global::<Theme>();
+                let theme = Theme::of(cx);
                 ZOOMS
                     .into_iter()
                     .map(|z| {
@@ -1216,7 +1216,7 @@ impl WorkflowEditor {
                 theme,
             ),
             move |cx| {
-                let theme = *cx.global::<Theme>();
+                let theme = Theme::of(cx);
                 statuses
                     .iter()
                     .map(|s| {
@@ -1275,7 +1275,7 @@ impl WorkflowEditor {
                 "builder-owner-menu",
                 picker(format!("builder-owner-{}", s.id), owner_label(current), None, false, theme),
                 move |cx| {
-                    let theme = *cx.global::<Theme>();
+                    let theme = Theme::of(cx);
                     [Owner::User, Owner::Agent]
                         .into_iter()
                         .map(|o| {
@@ -1303,7 +1303,7 @@ impl WorkflowEditor {
                 "builder-agent-menu",
                 picker(format!("builder-agent-{}", s.id), current.clone().unwrap_or_else(|| "None".into()), None, false, theme),
                 move |cx| {
-                    let theme = *cx.global::<Theme>();
+                    let theme = Theme::of(cx);
                     agents
                         .into_iter()
                         .map(Some)
@@ -1529,7 +1529,7 @@ impl WorkflowEditor {
                         menu_id,
                         picker(id(""), action_label(action), None, true, theme),
                         move |cx| {
-                            let theme = *cx.global::<Theme>();
+                            let theme = Theme::of(cx);
                             others
                                 .iter()
                                 .map(|&a| {
@@ -1616,7 +1616,7 @@ impl WorkflowEditor {
             "builder-add-action-menu",
             button,
             move |cx| {
-                let theme = *cx.global::<Theme>();
+                let theme = Theme::of(cx);
                 let mut items: Vec<AnyElement> = missing
                     .iter()
                     .map(|&a| {

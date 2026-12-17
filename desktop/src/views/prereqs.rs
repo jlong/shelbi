@@ -897,7 +897,7 @@ impl Focusable for PrereqsView {
 
 impl Render for PrereqsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let dialog = self.skip_dialog.then(|| self.skip_dialog(&theme, cx));
         let content = div()
             .id("prereqs")

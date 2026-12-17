@@ -176,6 +176,19 @@ pub fn current_exe_daemon_refusal() -> Option<&'static str> {
     *NOT_THE_CLI.read().unwrap_or_else(|p| p.into_inner())
 }
 
+/// The `shelbi` CLI this process's hub runs: the installed launcher's (the CLI
+/// the desktop app found), else this executable. `None` when this executable
+/// isn't the CLI ([`refuse_current_exe_daemon`]) and no launcher names one.
+pub fn hub_cli() -> Option<PathBuf> {
+    if let Some(Launch::Run(l)) = &*LAUNCHER.read().unwrap_or_else(|p| p.into_inner()) {
+        return Some(l.exe.clone());
+    }
+    match current_exe_daemon_refusal() {
+        Some(_) => None,
+        None => std::env::current_exe().ok(),
+    }
+}
+
 /// Why [`ensure_daemon_running_with`] could not bring a daemon up.
 #[derive(Debug)]
 pub enum DaemonStartError {

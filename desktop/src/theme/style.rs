@@ -508,6 +508,13 @@ pub fn menu_shadow() -> Vec<BoxShadow> {
     ]
 }
 
+/// A Select's popover's drop: [`menu_shadow`] and a 1px `ring`.
+pub fn select_shadow(theme: &Theme) -> Vec<BoxShadow> {
+    let mut shadow = menu_shadow();
+    shadow.push(BoxShadow::new(px(0.0), px(0.0), theme.ring).spread_radius(px(1.0)));
+    shadow
+}
+
 /// Paint `el` as the Menu: the canvas, a 1px `divider` edge, 10pt
 /// corners, 8pt above and below its items, and [`menu_shadow`]. Its
 /// items ([`menu_item`]) and rules ([`menu_divider`]) span its width. It
@@ -1742,7 +1749,7 @@ struct Tooltip(SharedString);
 
 impl gpui::Render for Tooltip {
     fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         tooltip_box(&theme)
             .debug_selector(|| "tooltip".into())
             .max_w(px(360.0))

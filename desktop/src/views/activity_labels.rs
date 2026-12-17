@@ -275,6 +275,22 @@ mod tests {
     }
 
     #[test]
+    fn a_machine_going_offline_and_back_reads_as_a_sentence() {
+        let rows = lines(&[
+            "2026-10-17T14:00:00Z project=p machine=devbox state=offline source=tailscale workspaces=3 active=1",
+            "2026-10-17T14:01:00Z project=p machine=devbox state=online source=tailscale",
+            // One the project doesn't declare.
+            "2026-10-17T14:02:00Z project=p machine=gone state=offline source=tailscale active=0",
+        ]);
+        let titles: Vec<&str> = rows.iter().map(|r| r.title.as_str()).collect();
+        assert_eq!(titles, ["gone went offline", "devbox is back", "devbox went offline · 1 issue in progress"]);
+        for row in &rows {
+            assert_eq!(row.actor, Some(("machine".into(), Actor::Machine)));
+            assert_eq!((row.verb.as_str(), &row.secondary, &row.tag), ("", &None, &None));
+        }
+    }
+
+    #[test]
     fn the_daemon_reads_as_the_system() {
         // A task line between them, so the two daemon lines don't fold.
         let rows = lines(&[

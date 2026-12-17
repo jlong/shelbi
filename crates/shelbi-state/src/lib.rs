@@ -31,6 +31,7 @@ mod daemon_lifecycle;
 mod daemon_poller;
 pub mod disk;
 pub mod done_history;
+mod done_refresh;
 pub mod error_log;
 mod event_log;
 pub mod gh_budget;
@@ -44,6 +45,7 @@ pub use gh_retry::notify_retry_for_test;
 pub mod github_store;
 pub mod linear_store;
 mod hub_config;
+pub mod hub_link;
 mod hub_version;
 mod issue_cache;
 pub mod machine_state;
@@ -90,6 +92,7 @@ pub mod supervision_relaunch;
 pub mod supervision_status;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+pub mod tailnet;
 pub mod tools;
 pub mod tool_paths;
 pub mod tracker_config;
@@ -114,7 +117,7 @@ pub use issue_auth::{
 pub use github_store::GitHubStore;
 pub use linear_store::LinearStore;
 pub use github_store::{
-    gh_failure_reason, graphql_read, graphql_write, search_issues, IssueSearchError, IssueSearchPage, ISSUE_SEARCH_MAX_RESULTS,
+    gh_failure_reason, graphql_governed, graphql_read, graphql_retry, graphql_write, GraphqlRetry, search_issues, IssueSearchError, IssueSearchPage, ISSUE_SEARCH_MAX_RESULTS,
     ISSUE_SEARCH_PAGE_SIZE,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -139,7 +142,8 @@ pub use board_index::{
 };
 pub use done_history::{
     done_history_path, patch_done_history_issue, read_done_history, remove_done_history_issue,
-    update_done_history, write_done_history, DoneHistory, DONE_HISTORY_FILE, DONE_HISTORY_TTL,
+    update_done_history, write_done_history, DoneHistory, StaleHistory, DONE_HISTORY_FILE,
+    DONE_HISTORY_TTL,
 };
 pub use error_log::{
     append_error, clear_errors, error_log_path, mark_errors_read, read_errors,
@@ -199,12 +203,12 @@ pub use awareness_variants::{
     has_awareness_variants, select_awareness_variant, VariantGroup,
 };
 pub use hub_config::{
-    hub_config_path, list_projects, load_hub_config, save_hub_config, touch_project_launched,
+    hub_config_path, list_projects, load_hub_config, registered_projects, save_hub_config, touch_project_launched,
     HubConfig, ProjectMeta, ProjectSummary,
 };
 pub use daemon_lifecycle::{
     current_exe_daemon_refusal, daemon_lock_held, ensure_daemon_running, ensure_daemon_running_with,
-    hub_lock_path, refuse_current_exe_daemon, refuse_daemon_starts, set_daemon_launcher, stop_daemon,
+    hub_cli, hub_lock_path, refuse_current_exe_daemon, refuse_daemon_starts, set_daemon_launcher, stop_daemon,
     stop_daemon_with, DaemonLauncher, DaemonStartError,
     StopOutcome, DAEMON_JOB_DRAIN, DAEMON_RESTART_WINDOW,
 };
@@ -234,11 +238,11 @@ pub use ssh_control::{
 };
 pub use tools::{AppTools, ToolChoice, ToolKind};
 pub use user_config::{
-    editor_display_name, load_user_config, resolve_diff_tool, resolve_editor, resolve_editor_choice,
+    editor_display_name, load_user_config, parse_tailscale_tag, resolve_diff_tool, resolve_editor, resolve_editor_choice,
     resolve_editor_choice_from, resolve_editor_source, resolved_editor_name, save_user_config,
     scaffold_user_config_if_missing, update_user_config, user_config_path, AnsiPair, AppIcon, DesktopConfig,
-    DesktopNotifications, EditorSource, Keymap, OptionAsMeta, TerminalColors, TerminalScrollbar, ThemeClient, ThemePreference, ThemeSetting, ToolPaths, TuiConfig, UserConfig, ZenToggleChord,
-    DEFAULT_EDITOR,
+    DesktopNotifications, EditorSource, Keymap, OptionAsMeta, TerminalColors, TerminalScrollbar, ThemeClient, ThemePreference, ThemeSetting, ToolPaths, TailscaleConfig, TuiConfig, UserConfig, ZenToggleChord,
+    DEFAULT_EDITOR, DEFAULT_TAILSCALE_TAG,
 };
 pub use workflows::{
     list_workflows, load_project_statuses, load_task_workflow, load_workflow,
@@ -250,7 +254,7 @@ pub use event_log::{
     append_board_unreachable_event,
     append_daemon_event,
     append_ci_event, append_clarification_event, append_job_event, append_reminder_event,
-    append_job_overdue_event, append_task_overdue_event, quote_event_text, split_event_words, unquote_event_value, JobEvent, append_dispatch_event, append_external_event,
+    append_job_overdue_event, append_machine_event, append_task_overdue_event, machine_event_wakes, MachineEvent, MachineWork, quote_event_text, split_event_words, unquote_event_value, JobEvent, append_dispatch_event, append_external_event,
     append_handoff_action_failed_event, append_handoff_refused_event,
     append_orphan_reap_failed_event,
     append_handoff_event, append_handoff_launch_event, append_orchestrator_switch_event, append_agent_switch_event, append_heartbeat_event, append_integration_event, append_issue_comment_event,
@@ -496,7 +500,7 @@ pub fn config_project_dir(project: &str) -> Result<PathBuf> {
 /// (Shelbi ContextStore docs/planning:reviews/adversarial-2026-07/state-runtime.md
 /// F14): a hostile or synced workspace/agent name could
 /// otherwise escape a project's `workspaces/` or `~/.shelbi/projects/<p>/agents/`.
-pub(crate) fn ensure_flat_path_component(kind: &str, name: &str) -> Result<()> {
+pub fn ensure_flat_path_component(kind: &str, name: &str) -> Result<()> {
     use std::path::{Component, Path};
     let mut comps = Path::new(name).components();
     match (comps.next(), comps.next()) {
@@ -910,6 +914,7 @@ pub(crate) fn read_to_string_at(path: &Path) -> std::io::Result<String> {
 /// whole sequence against every other process — and every other thread of
 /// this process — that locks the same path.
 #[must_use = "the lock is released as soon as the guard is dropped"]
+#[derive(Debug)]
 pub(crate) struct FileLockGuard {
     _file: fs::File,
 }
@@ -1063,6 +1068,16 @@ pub struct WorkspaceLock(#[allow(dead_code)] FileLockGuard);
 /// The lock file is a sibling of the project's other locks under
 /// `<project_dir>/`.
 pub fn lock_workspace(project: &str, workspace: &str) -> Result<WorkspaceLock> {
+    Ok(WorkspaceLock(acquire_file_lock(&workspace_lock_path(project, workspace)?)?))
+}
+
+/// [`lock_workspace`] without the wait: `None` while a dispatch, or anything
+/// else that takes it, holds the lock.
+pub fn try_lock_workspace(project: &str, workspace: &str) -> Result<Option<WorkspaceLock>> {
+    Ok(try_acquire_file_lock_exclusive(&workspace_lock_path(project, workspace)?)?.map(WorkspaceLock))
+}
+
+fn workspace_lock_path(project: &str, workspace: &str) -> Result<PathBuf> {
     // `validate_project_name` runs inside `project_dir`; the workspace name
     // comes from trusted project config, but keep the lock file name flat by
     // rejecting a name that would introduce a path separator.
@@ -1071,8 +1086,7 @@ pub fn lock_workspace(project: &str, workspace: &str) -> Result<WorkspaceLock> {
             "invalid workspace name for lock: {workspace:?}"
         )));
     }
-    let path = project_dir(project)?.join(format!("workspace-{workspace}.lock"));
-    Ok(WorkspaceLock(acquire_file_lock(&path)?))
+    Ok(project_dir(project)?.join(format!("workspace-{workspace}.lock")))
 }
 
 /// Public RAII handle for the project-scoped review-load lock. Released when
@@ -3553,17 +3567,25 @@ pub fn list_ready(project: &str) -> Result<Vec<IssueFile>> {
 /// ([`BoardOccupancy`]). `review`-tagged slots are excluded from
 /// the pool entirely — they never take dev dispatch, so an idle review slot is
 /// not spare capacity and a review slot serving a handoff task is not a busy
-/// *dev* slot. This keeps the heartbeat's `idle_workspaces=` equal to the
+/// *dev* slot. Neither are workspaces on a machine that is offline
+/// ([`tailnet::offline_machines`]). This keeps the heartbeat's `idle_workspaces=` equal to the
 /// dev-slot view of `shelbi workspace list`. Surfaced in the heartbeat payload
 /// so the orchestrator can tell, at emit time, whether there's spare dev
 /// capacity to absorb eligible backlog work.
 pub fn idle_workspace_count(project: &Project) -> Result<usize> {
     let busy = BoardOccupancy::read(project)?.busy_slots(None);
-    Ok(idle_dev_workspace_count_from(
+    Ok(idle_dev_workspaces(project, &busy))
+}
+
+/// The idle dev workspaces of `project` that could start something now: a
+/// machine that is offline has none.
+fn idle_dev_workspaces(project: &Project, busy: &HashSet<String>) -> usize {
+    let offline = tailnet::offline_machines(project);
+    idle_dev_workspace_count_from(
         &project.workspaces,
-        |w| project.effective_tags(w).contains("review"),
-        &busy,
-    ))
+        |w| project.effective_tags(w).contains("review") || offline.contains_key(&w.machine),
+        busy,
+    )
 }
 
 /// Like [`idle_workspace_count`], but read from the daemon-published board
@@ -3590,17 +3612,13 @@ pub fn idle_workspace_count_warm(project: &Project) -> Result<Option<usize>> {
     };
     fold_assignment_overlay(&project.name, &project.issue_tracker, &mut board);
     let busy = BoardOccupancy::from_board(project, board).busy_slots(None);
-    Ok(Some(idle_dev_workspace_count_from(
-        &project.workspaces,
-        |w| project.effective_tags(w).contains("review"),
-        &busy,
-    )))
+    Ok(Some(idle_dev_workspaces(project, &busy)))
 }
 
 /// Pure core of [`idle_workspace_count`]: the dev-pool arithmetic once
-/// occupancy is known. Counts declared workspaces that are **not** review slots
-/// (`is_review` reports a workspace's `review` tag — via the project's effective
-/// tags at the call sites) and whose name is not in `busy` (the active-task set
+/// occupancy is known. Counts declared workspaces that are in the pool
+/// (`out_of_pool` reports a `review` tag, via the project's effective tags, or
+/// an offline machine) and whose name is not in `busy` (the active-task set
 /// from [`BoardOccupancy::busy_slots`]). Split out so unit tests can drive it
 /// with in-memory fixtures without touching disk or `SHELBI_HOME`.
 ///
@@ -3612,12 +3630,12 @@ pub fn idle_workspace_count_warm(project: &Project) -> Result<Option<usize>> {
 /// with, and it stays consistent whether the review slot is idle or serving.
 pub fn idle_dev_workspace_count_from(
     workspaces: &[shelbi_core::WorkspaceSpec],
-    is_review: impl Fn(&shelbi_core::WorkspaceSpec) -> bool,
+    out_of_pool: impl Fn(&shelbi_core::WorkspaceSpec) -> bool,
     busy: &HashSet<String>,
 ) -> usize {
     workspaces
         .iter()
-        .filter(|w| !is_review(w))
+        .filter(|w| !out_of_pool(w))
         .filter(|w| !busy.contains(w.name.as_str()))
         .count()
 }
@@ -8238,6 +8256,43 @@ statuses:
             None,
             "a stale index must not yield an idle count"
         );
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Neither the heartbeat's count nor the one read off disk offers a
+    /// workspace whose machine is offline, so nothing wakes Zen for it.
+    #[test]
+    fn idle_workspace_counts_leave_out_offline_machines() {
+        let _g = LOCK.lock().unwrap();
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        let name = "ghguard-idle-offline";
+        write_gh_project_ws(&home, name, &["alpha", "bravo", "charlie"]);
+        let mut idx = BoardIndex::fresh(vec![in_progress_card("t", Some("alpha"))]);
+        idx.repo = Some(github_board_repo("owner/repo"));
+        seed_assignment_overlay(name, &idx.board);
+        write_board_index(name, &idx).unwrap();
+        // `alpha` (busy) and `bravo` are on devbox, `charlie` is here.
+        let mut project = load_project(name).unwrap();
+        let mut devbox = project.machines[0].clone();
+        devbox.name = "devbox".into();
+        devbox.kind = shelbi_core::MachineKind::Ssh;
+        devbox.host = Some("devbox".into());
+        project.machines.push(devbox);
+        for workspace in &mut project.workspaces[..2] {
+            workspace.machine = "devbox".into();
+        }
+        let counts = || {
+            (idle_workspace_count_warm(&project).unwrap(), idle_workspace_count(&project).unwrap())
+        };
+        assert_eq!(counts(), (Some(2), 2), "no Tailscale");
+        test_support::write_tailnet_file(&home, 7200, "devbox", test_support::tailscale_offline(10));
+        assert_eq!(counts(), (Some(2), 2), "an old file");
+        test_support::write_tailnet_file(&home, 1, "devbox", serde_json::json!({ "tailscale": "online" }));
+        assert_eq!(counts(), (Some(2), 2), "online");
+        test_support::write_tailnet_file(&home, 1, "devbox", test_support::tailscale_offline(10));
+        assert_eq!(counts(), (Some(1), 1), "offline: only `charlie` can take work");
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&home);
     }

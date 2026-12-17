@@ -370,16 +370,27 @@ pub fn default_dialog_signatures(command: &str) -> Vec<DialogSignature> {
             // trusting shelbi's own worktree, allowing reads *outside* it is a
             // real scope expansion that must stay a human/orchestrator call.
             DialogSignature::new("reads-outside", "reads outside the working director"),
+            // One-time notices and settings choices Claude Code puts up on
+            // its own (observed 2026-12-15: "Autocompact now defaults to 400k
+            // tokens", Apply / Keep, Esc closes). Not permission prompts, so
+            // the orchestrator may close them with Esc. Any other select
+            // dialog that asks no permission question is reported as
+            // `notice` too (`detect_blocking_dialog`); this names the one
+            // seen even if its wording grows a question.
+            DialogSignature::new("notice", "Autocompact now defaults"),
+            // Claude Code's select-dialog footer. A tool-permission prompt
+            // asks `Do you want to …?` above it; one that doesn't is a
+            // notice (`detect_blocking_dialog` renames it).
             DialogSignature::new("permission", "Enter to confirm"),
             // Interactive question/selection widget (`AskUserQuestion`). Two
             // anchors so single- and multi-select variants both match: the
             // single-select footer's `Enter to select`, and the `n to add
             // notes` affordance present across variants. Listed after the
-            // permission confirm so a multi-select widget that shows `Enter to
-            // confirm` still resolves to a dialog (as `permission`) — either
-            // way the slot surfaces as blocked. Detection order in
-            // `detect_blocking_dialog` is first-match, so the earlier trust /
-            // permission kinds win when their wording is also present.
+            // permission confirm: a multi-select widget that shows `Enter to
+            // confirm` (and asks no permission question) falls through the
+            // footer to this kind in `detect_blocking_dialog`. Detection order
+            // is otherwise first-match, so the earlier trust / permission
+            // kinds win when their wording is also present.
             DialogSignature::new("question", "Enter to select"),
             DialogSignature::new("question", "to add notes"),
         ],
@@ -1903,7 +1914,33 @@ pub enum Reachability {
     Unreachable {
         #[serde(default)]
         error: String,
+        /// Set when Tailscale says the machine is offline, which is then why.
+        /// Optional on the wire: a Shelbi from before it shows `error`, and an
+        /// answer from one reads as `None`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offline: Option<MachineOffline>,
     },
+}
+
+impl Reachability {
+    /// Unreachable because of `error`, with nothing known from Tailscale.
+    pub fn unreachable(error: impl Into<String>) -> Reachability {
+        Reachability::Unreachable {
+            error: error.into(),
+            offline: None,
+        }
+    }
+}
+
+/// A machine Tailscale says is offline. How to say it is
+/// `shelbi_state::tailnet::Offline`'s.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineOffline {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen: Option<DateTime<Utc>>,
+    /// Its Tailscale key has expired.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub expired: bool,
 }
 
 /// How the hub exposes its daemon socket to a remote machine via SSH.
@@ -2070,11 +2107,16 @@ impl RunnerKind {
 
     /// Whether an orchestrator on this runner hears the awareness system's
     /// (v2) events: Claude and OpenCode through Shelbi's plugin, Codex through
-    /// its app-server bridge. Grok, Antigravity, Pi and custom runners have no
-    /// delivery path, so they run the heartbeat (v1) whatever
-    /// `orchestrator.awareness` says ([`AwarenessMode::on_runner`]).
+    /// its app-server bridge, and Grok through one Monitor on
+    /// `shelbi orchestrator events stream` plus a Stop hook. Antigravity, Pi
+    /// and custom runners have no delivery path, so they run the heartbeat
+    /// (v1) whatever `orchestrator.awareness` says
+    /// ([`AwarenessMode::on_runner`]).
     pub fn delivers_awareness(self) -> bool {
-        matches!(self, RunnerKind::Claude | RunnerKind::Codex | RunnerKind::OpenCode)
+        matches!(
+            self,
+            RunnerKind::Claude | RunnerKind::Codex | RunnerKind::OpenCode | RunnerKind::Grok
+        )
     }
 
     /// The lowercase wire / diagnostic token for this kind — matches the
@@ -2125,10 +2167,12 @@ impl RunnerKind {
     /// scheduler): Claude runs the verified tmux-submission + OSC-hook
     /// `conventional` contract on every axis; Codex matches it except that it
     /// has no verified hook push, so its message delivery falls to `degraded`
-    /// polling; OpenCode's state reads are `degraded` (see its arm); Grok,
-    /// Antigravity, and Pi use launch-seeded context and `--continue` resume
-    /// with polling for events/messages/state; an unrecognized runner is
-    /// `degraded` throughout.
+    /// polling; OpenCode's state reads are `degraded` (see its arm). A Grok
+    /// orchestrator hears awareness events by running a Monitor the launch
+    /// tells it to start, which is still launch-seeded rather than a push
+    /// channel, so its event wake stays `degraded` beside Antigravity and Pi;
+    /// workspace messages on all three stay polling. An unrecognized runner
+    /// is `degraded` throughout.
     pub fn capabilities(self) -> crate::CapabilityLadder {
         use crate::IntegrationMode::{Conventional, Degraded};
         match self {
@@ -5867,9 +5911,9 @@ updated_at: 2026-06-19T00:00:00Z
         // as `dialog:reads-outside`, not a generic `dialog:permission`.
         assert!(sigs.iter().any(|s| s.kind == "reads-outside"));
 
-        // The permission confirm is listed before the question anchors so a
-        // multi-select widget showing `Enter to confirm` still resolves (as
-        // `permission`) via `detect_blocking_dialog`'s first-match order.
+        // The permission confirm is listed before the question anchors; a
+        // multi-select widget showing `Enter to confirm` falls through the
+        // bare footer to `question` in `detect_blocking_dialog`.
         let permission_at = sigs.iter().position(|s| s.kind == "permission").unwrap();
         let question_at = sigs.iter().position(|s| s.kind == "question").unwrap();
         assert!(permission_at < question_at);
@@ -5879,6 +5923,9 @@ updated_at: 2026-06-19T00:00:00Z
         // `Enter to confirm` footer.
         let reads_outside_at = sigs.iter().position(|s| s.kind == "reads-outside").unwrap();
         assert!(reads_outside_at < permission_at);
+        // So is the named one-time notice (the autocompact choice).
+        let notice_at = sigs.iter().position(|s| s.kind == "notice").unwrap();
+        assert!(notice_at < permission_at);
 
         // A basename is used, so an absolute path to the same binary still
         // resolves the built-ins.
@@ -7399,7 +7446,7 @@ agent_runners:
             ("claude", RunnerKind::Claude, true),
             ("codex", RunnerKind::Codex, true),
             ("opencode", RunnerKind::OpenCode, true),
-            ("grok", RunnerKind::Grok, false),
+            ("grok", RunnerKind::Grok, true),
             ("agy", RunnerKind::Antigravity, false),
             ("pi", RunnerKind::Pi, false),
             ("my-agent", RunnerKind::Generic, false),

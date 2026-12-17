@@ -10,7 +10,7 @@
 
 use chrono::{TimeZone, Utc};
 use gpui::{px, Modifiers, MouseButton, Pixels, TestAppContext};
-use shelbi_app::launch::machines::{MachineId, MachineStatus};
+use shelbi_app::launch::machines::{Dot, MachineId, MachineStatus};
 use shelbi_app::launch::remote::RemoteError;
 use shelbi_app::launch::RecentRemotes;
 
@@ -598,4 +598,53 @@ fn the_palette_switches_and_disconnects_machines(cx: &mut TestAppContext) {
     let ids = palette_ids(cx, a);
     assert!(!ids.iter().any(|id| id == "action:switch-machine" || id.starts_with("machine:")), "{ids:?}");
     assert_eq!(switch_machine_item(cx, a), None);
+}
+
+#[gpui::test]
+fn an_offline_machine_says_so_held_or_not(cx: &mut TestAppContext) {
+    let (_f, far, a) = local(cx, "sw-offline");
+    let _recents = recents(cx, &far, "offline", &["mac2", HOST, "win1"]);
+    hold(cx, &far);
+    click(cx, a, "machine-switcher");
+    let words = ["machine-row-1-offline", "machine-row-2-offline", "machine-row-3-offline"];
+    assert!(words.iter().all(|w| !drawn(cx, a, w)), "without Tailscale no row has a word");
+
+    // Tailscale says devbox and win1 are offline. devbox's link is up.
+    let registry = machines(cx);
+    let says = |cx: &mut TestAppContext, offline: &[(&str, i64)]| {
+        cx.update(|cx| {
+            registry.update(cx, |r, cx| {
+                let file = crate::machine_registry::staged_tailnet(offline, &["mac2"], r.wall());
+                r.stage_tailnet(Some(file), cx);
+            })
+        });
+        draw(cx, a);
+    };
+    let said = |cx: &mut TestAppContext| -> Vec<(String, Option<String>)> {
+        read(cx, a, |w, cx| {
+            let menu = w.switcher_props(1.0, Some(1.0), false, 900.0, cx).menu.unwrap();
+            menu.rows.into_iter().skip(1).map(|r| (r.said, r.offline)).collect()
+        })
+    };
+    says(cx, &[(HOST, 2), ("win1", 72)]);
+    assert_eq!(words.map(|w| drawn(cx, a, w)), [false, false, true]);
+    assert_eq!(
+        said(cx),
+        [
+            ("not connected".to_string(), None),
+            ("connected".to_string(), None),
+            ("offline, last seen 3d ago".to_string(), Some("Last seen 3d ago on Tailscale".to_string())),
+        ]
+    );
+
+    // The link goes: devbox is red, with the word.
+    cx.update(|cx| registry.update(cx, |r, cx| r.stage(HOST, Dot::Red, cx)));
+    draw(cx, a);
+    assert_eq!(words.map(|w| drawn(cx, a, w)), [false, true, true]);
+    assert_eq!(said(cx)[1].0, "offline, last seen 2h ago");
+    assert_eq!(
+        reg(cx, |r| [r.dot(&devbox()), r.dot(&MachineId::Host("win1".into()))]),
+        [Dot::Red, Dot::Hollow],
+        "each dot means what it did"
+    );
 }

@@ -10,7 +10,7 @@
 
 use super::*;
 use crate::shell::panes::{
-    PaneEnv, PaneFacts, PaneHost, PaneLink, PaneView, CHOOSING_TEXT, PUMP_BUDGET,
+    PaneEnv, PaneFacts, PaneHost, PaneLink, PaneView, CHOOSING_TEXT, PUMP_BUDGET, PUMP_TIME,
 };
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use ratatui::backend::TestBackend;
@@ -171,8 +171,14 @@ impl session::Connector for FakeLink {
             return Err(session::ConnectFailure::Message("closed".into()));
         }
         let sock = self.socket()?;
-        let (conn, events) = Connection::open(&sock, None, capability::ALL)
-            .map_err(|e| session::ConnectFailure::Message(e.to_string()))?;
+        let (conn, events) = Connection::open(&sock, None, capability::ALL).map_err(|e| match &e {
+            // The socket's file is there a moment before the session listens
+            // on it: still starting, as `PaneConnector` has it.
+            shelbi_client::ClientError::Io(io) if self.spawn && io.kind() == std::io::ErrorKind::ConnectionRefused => {
+                session::ConnectFailure::Starting(e.to_string())
+            }
+            _ => session::ConnectFailure::Message(e.to_string()),
+        })?;
         let size = match conn.info() {
             Ok(info) => GridSize::new(info.cols.max(1), info.rows.max(1)),
             Err(_) => self.size,
@@ -278,8 +284,13 @@ impl Rig {
     }
 
     /// Tick until `done`, up to 30s.
-    fn until(&mut self, what: &str, mut done: impl FnMut(&mut Rig) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(30);
+    fn until(&mut self, what: &str, done: impl FnMut(&mut Rig) -> bool) {
+        self.until_within(Duration::from_secs(30), what, done);
+    }
+
+    /// Tick until `done`, up to `limit`.
+    fn until_within(&mut self, limit: Duration, what: &str, mut done: impl FnMut(&mut Rig) -> bool) {
+        let deadline = Instant::now() + limit;
         loop {
             self.tick();
             if done(self) {
@@ -938,31 +949,52 @@ fn search_runs_in_the_focused_pane() {
 // ----- many panes (row 32) ----------------------------------------------------------
 
 /// Row 32: fifteen panes streaming `yes` (sixteen with the main pane) keep
-/// the UI responsive: each pane applies at most its budget a tick, so a
-/// tick's cost is bounded however fast they write.
+/// the UI responsive: the panes share one slice of time a tick, so a tick's
+/// work is bounded however many there are and however fast they write.
+///
+/// It counts the events a tick applies instead of timing it. The slice runs
+/// on a clock that only the pump moves, a fixed cost an event, so the bound
+/// is exact and a slow or loaded machine can't change it.
 #[test]
 fn sixteen_busy_panes_keep_the_ui_responsive() {
+    /// What applying one event costs on the test's clock.
+    const EVENT_COST: Duration = Duration::from_micros(400);
+    /// Only ends a test that hangs: nothing here is judged by how long it took.
+    const HANG: Duration = Duration::from_secs(300);
+    // The real slice fits in a frame, and no pane's budget outgrows it.
+    const { assert!(PUMP_TIME.as_millis() <= 16 && PUMP_BUDGET <= 256) };
+    let slice = (PUMP_TIME.as_micros() / EVENT_COST.as_micros()) as usize;
+
     let mut r = Rig::new(400, 120);
-    r.env.runs("shell", sh("exec yes"));
+    let mut clock = Instant::now();
+    r.st.panes.set_pump_clock(move || {
+        clock += EVENT_COST;
+        clock
+    });
+    // Each program waits for `go`, so the panes start on a quiet machine and
+    // then all stream at once.
+    let go = r.env.0.home.join("go");
+    r.env.runs("shell", sh(&format!("until [ -e '{}' ]; do sleep 0.1; done; exec yes", go.display())));
     let mut ids = Vec::new();
     for i in 0..15 {
         let how = if i % 2 == 0 { SplitDir::Right } else { SplitDir::Down };
         let id = r.st.panes.split(how, std::env::temp_dir()).unwrap();
         r.st.panes.load(&id, PaneLaunch { kind: LaunchKind::Shell, dir: std::env::temp_dir() });
-        r.draw();
+        r.until_within(HANG, "the pane to go live", |r| r.view(&id) == Some(PaneView::Live));
         ids.push(id);
     }
-    r.until("every pane live", |r| ids.iter().all(|id| r.view(id) == Some(PaneView::Live)));
-    // Let the output pile up, then time the ticks.
+    std::fs::write(&go, "").unwrap();
+    // Let the output pile up, then count ten full ticks' worth of it. The
+    // slice is shared, and each pane may run over its part by one event.
     std::thread::sleep(Duration::from_millis(300));
-    let mut worst = Duration::ZERO;
-    for _ in 0..20 {
-        let start = Instant::now();
-        r.tick();
-        worst = worst.max(start.elapsed());
-    }
-    const { assert!(PUMP_BUDGET <= 256) };
-    assert!(worst < Duration::from_secs(2), "a tick took {worst:?}");
+    let most = slice + ids.len();
+    let mut applied = 0;
+    r.until_within(HANG, "ten ticks' worth of output", |r| {
+        let events = r.st.panes.pumped();
+        assert!(events <= most, "a tick applied {events} events from {} panes, over {most}", ids.len());
+        applied += events;
+        applied >= slice * 10
+    });
     // And a key still lands at once.
     r.alt('h');
     assert_ne!(r.focused(), ids[14]);

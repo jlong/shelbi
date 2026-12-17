@@ -9,7 +9,8 @@
 //! [`commands::dispatch_command`] makes for the command, which the window's
 //! test tap records in place of performing them. The behavior behind each
 //! call is the shared scenario tests' (`crates/shelbi-app/tests`) and each
-//! view's own tests.
+//! view's own tests. The palette run also counts runs of `tailscale`, which
+//! is turned off: there must be none.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -307,6 +308,8 @@ fn keystrokes_for(text: &str) -> String {
 
 #[gpui::test]
 fn every_registry_command_runs_from_the_palette(cx: &mut TestAppContext) {
+    // With Tailscale off, none of it may run `tailscale`.
+    let tailscale = super::tailscale_tests::Counted::off(cx);
     let mut h = Harness::open(cx);
     h.second_tab();
     h.hold_a_remote();
@@ -342,6 +345,7 @@ fn every_registry_command_runs_from_the_palette(cx: &mut TestAppContext) {
             command.id()
         );
     }
+    tailscale.check(&mut h);
 }
 
 #[gpui::test]

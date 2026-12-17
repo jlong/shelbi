@@ -305,3 +305,67 @@ fn the_palette_finds_docs_documents_by_title_and_text(cx: &mut TestAppContext) {
     });
     assert_eq!(detail, Some(("README.md".to_string(), "Documentation · The merge flow, step by step.".to_string())));
 }
+
+/// The docs' tree is the nav: dark while it has the keys, its search field
+/// included; the document beside it dark otherwise (`focus-background`).
+#[gpui::test]
+fn the_tree_is_dark_while_it_has_the_keys(cx: &mut TestAppContext) {
+    let mut w = W::open(cx);
+    w.update(|w, window, cx| w.perform(HostCall::ShowView(View::Docs), window, cx));
+    w.settle();
+    w.update(|w, window, cx| w.focus_sidebar(window, cx));
+    w.settle();
+    assert!(w.read(|w, _| w.nav_is_dark()), "the tree");
+    // The docs' own find key, not an app chord (those are Ctrl+Shift on Linux).
+    w.h.key(if cfg!(target_os = "macos") { "cmd-f" } else { "ctrl-f" });
+    w.settle();
+    w.settle();
+    let in_filter = w.update(|w, window, cx| {
+        let docs = w.docs.clone().expect("the docs");
+        let tree = docs.read(cx).focus_handle().clone();
+        !tree.is_focused(window) && tree.contains_focused(window, cx)
+    });
+    assert!(in_filter, "⌘F types in the tree's search");
+    assert!(w.read(|w, _| w.nav_is_dark()), "its search field");
+    w.h.focus_window();
+    w.settle();
+    assert!(!w.read(|w, _| w.nav_is_dark()), "the keys left the tree");
+}
+
+/// The shown project's tab renamed with the tree focused: the tree stays dark
+/// and has the keyboard again after (`rename-shell-tabs`), by a double click
+/// and by the tab's menu.
+#[gpui::test]
+fn renaming_the_tab_leaves_the_tree_dark_and_focused(cx: &mut TestAppContext) {
+    let mut w = W::open(cx);
+    w.show_docs();
+    w.update(|w, window, _| {
+        w.reduce_motion = Rc::new(|| true);
+        window.activate_window();
+    });
+    let id = w.read(|w, _| w.shown_id());
+    for menu in [false, true] {
+        for close in ["enter", "escape"] {
+            w.update(|w, window, cx| w.focus_sidebar(window, cx));
+            w.settle();
+            let tree = w.update(|w, window, cx| {
+                // As the bar's events say it.
+                if menu {
+                    w.sidebar_event(sidebar::SidebarEvent::OpenTabMenu(id.clone(), NamePlace::Tab), window, cx);
+                }
+                w.docs.as_ref().unwrap().read(cx).focus_handle().clone()
+            });
+            w.settle();
+            w.update(|w, window, cx| w.sidebar_event(sidebar::SidebarEvent::RenameTab(id.clone(), NamePlace::Tab), window, cx));
+            // The second frame would take a field it doesn't know for the main area's.
+            w.settle();
+            w.settle();
+            assert!(w.read(|w, _| w.renaming() && w.nav_is_dark()), "by its menu: {menu}, editing");
+            w.h.key(close);
+            w.settle();
+            assert!(!w.read(|w, _| w.renaming()));
+            assert!(w.update(|_, window, _| tree.is_focused(window)), "by its menu: {menu}, {close}: the tree has the keys");
+            assert!(w.read(|w, _| w.nav_is_dark()), "by its menu: {menu}, {close}");
+        }
+    }
+}

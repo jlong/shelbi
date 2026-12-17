@@ -198,11 +198,6 @@ pub mod figma {
     /// `surface/overlay`: the backdrop behind the palette and dialogs,
     /// `Black/950` at 35% in Dark, `Slate/600` at 65% in Light.
     pub const SCRIM: Pair = pair(0x02030359, 0x444c65a6);
-    /// No Figma variable yet (`Plans/split-panes.md` 9.3, awaiting a Figma
-    /// pass): about 6% of the canvas's opposite, white over the dark
-    /// canvas and black over the light one, laid over a split tab's
-    /// unfocused terminal panes so the focused one reads as the clear one.
-    pub const PANE_INACTIVE_SCRIM: Pair = pair(0xffffff0f, 0x0000000f);
     /// `shadow/raised card`'s colors (an effect style): the three drops,
     /// and the 1px ring.
     pub const SHADOW: Pair = pair(0x0a1e5105, 0x0a1e5105);
@@ -218,9 +213,12 @@ pub mod figma {
         use super::{pair, Pair};
 
         /// The Navigation component's fill: `Slate/400` at 10% over the
-        /// dark canvas, at about 7% over white.
-        pub const SIDEBAR: Pair = pair(0x2c3140ff, 0xf9f9fcff);
-        /// The command palette's surface: the sidebar's tint.
+        /// dark canvas. In Light the frames draw it at about 7% over white
+        /// (`#f9f9fc`), too close to the canvas to show which region has
+        /// the focus, so it is `Slate/400` at 15%.
+        pub const SIDEBAR: Pair = pair(0x2c3140ff, 0xf3f4f8ff);
+        /// The command palette's surface: the Navigation component's fill as
+        /// the frames draw it.
         pub const RAISED: Pair = pair(0x2c3140ff, 0xf9f9fcff);
         /// The dark Issue detail's 1px edge (`stroke/light`'s value), the
         /// light one the raised-card ring.
@@ -551,9 +549,6 @@ palette! {
     scrim,
 
     // ---- Split panes --------------------------------------------------------
-    /// Laid over a split tab's unfocused terminal panes (no Figma variable
-    /// yet).
-    pane_inactive_scrim,
     /// An unfocused pane's edge flashing for its program's bell
     /// (`text/ansi_yellow`, as `warning`).
     pane_bell,
@@ -702,7 +697,6 @@ impl Palette {
             pane_shadow: pick(SEARCH_DETAIL),
             scrim: pick(SCRIM),
 
-            pane_inactive_scrim: pick(PANE_INACTIVE_SCRIM),
             pane_bell: yellow,
         }
     }
@@ -787,9 +781,7 @@ pub(in crate::theme) struct Pairing {
 }
 
 impl Pairing {
-    /// The contrast `fg` reaches on `bg` (the tests' check; the contrast
-    /// pass reads the shared [`shelbi_app::theme::Pairing::ratio`]).
-    #[cfg(test)]
+    /// The contrast `fg` reaches on `bg`.
     pub fn ratio(&self) -> f64 {
         ratio(self.fg, self.bg)
     }
@@ -812,7 +804,6 @@ fn flatten(c: Rgba, under: Rgba) -> Rgba {
     }
 }
 
-#[cfg(test)]
 fn ratio(fg: Rgba, bg: Rgba) -> f64 {
     fg.over(bg.rgb).contrast_ratio(bg.rgb)
 }
@@ -969,11 +960,6 @@ pub(in crate::theme) fn pairing_list(p: &Palette) -> Vec<Pairing> {
         check(format!("success_focus_ring on {sname}"), p.success_focus_ring, s, NON_TEXT);
         check(format!("danger_focus_ring on {sname}"), p.danger_focus_ring, s, NON_TEXT);
         check(format!("input_border on {sname}"), p.input_border, s, NON_TEXT);
-    }
-    // A split tab's unfocused terminal: its text under the inactive scrim.
-    let receded = flatten(p.pane_inactive_scrim, p.canvas);
-    for (name, fg) in [("text_loud", p.text_loud), ("foreground", p.foreground), ("gray", p.gray)] {
-        check(format!("{name} on pane_inactive_scrim over canvas"), fg, receded, AA);
     }
     // The board toolbar: `Filter:` and the search's placeholder on its
     // band, a chip's label and icon on each fill over it.
@@ -1233,7 +1219,7 @@ pub(super) mod tests {
         both(d.link, l.link, (0x30c6ffff, 0x1989c4ff));
         // The frames' surfaces: a lighter sidebar than the dark canvas,
         // near-black cards on it; white and a gray-blue tint in Light.
-        both(d.sidebar, l.sidebar, (0x2c3140ff, 0xf9f9fcff));
+        both(d.sidebar, l.sidebar, (0x2c3140ff, 0xf3f4f8ff));
         both(d.card, l.card, (0x020303ff, 0xffffffff));
         let lum = |c: Rgba| c.rgb.relative_luminance();
         assert!(lum(d.card) < lum(d.canvas) && lum(d.canvas) < lum(d.sidebar));

@@ -23,9 +23,12 @@
 //!   project).
 //! - [`docs`] — the per-project docs manager (one docs service per open
 //!   project with docs: the docs' single writer and sync clock).
+//! - [`tailnet`] — the thread that reads Tailscale's status for every process on
+//!   this computer, and records machines going offline and coming back.
 //! - [`lifecycle`] — `stop`, `restart`, and `status` without a supervisor, plus the
 //!   `retire_supervisor_units` upgrade step [`serve`] calls on startup.
 
+mod after_update;
 mod board;
 mod control;
 mod lifecycle;
@@ -35,6 +38,8 @@ mod session_health;
 mod docs;
 #[cfg(windows)]
 mod stop_event;
+mod tailnet;
+mod tailscale_ssh;
 
 use anyhow::Result;
 
@@ -63,6 +68,8 @@ pub enum DaemonCmd {
     /// path the version-mismatch flow uses.
     Restart,
 }
+
+pub use after_update::finish_update;
 
 pub fn run(cmd: Option<DaemonCmd>) -> Result<()> {
     match cmd {

@@ -76,6 +76,83 @@ pub(crate) fn run_in_dir_with_deadline(
     }
 }
 
+/// A `gh` call that spends the GraphQL budget, run in the checkout at `dir`
+/// under the hub's shared rate-limit parking and recorded as `caller` in
+/// `gh-requests.log` (see [`shelbi_state::graphql_governed`]). Returns stdout.
+///
+/// A response that answered for the repository but failed for part of the query
+/// is returned for the caller to judge, although `gh` exits non-zero on it.
+pub(crate) struct GovernedGh<'a> {
+    pub project: &'a str,
+    /// The GitHub host the call goes to, which the parking is kept per.
+    pub gh_host: &'a str,
+    pub caller: &'a str,
+    /// Names the call in errors: its arguments, less anything secret.
+    pub what: &'a str,
+}
+
+impl GovernedGh<'_> {
+    pub(crate) fn run(&self, host: &Host, dir: &str, argv: &[&str]) -> Result<String> {
+        shelbi_state::graphql_governed(self.project, self.gh_host, self.caller, self.what, &|| {
+            let out = run_gh(host, dir, argv)?;
+            let body = String::from_utf8_lossy(&out.stdout).into_owned();
+            if out.status.success() || answers_for_repository(&body) {
+                return Ok(body);
+            }
+            Err(Error::Command {
+                cmd: format!("gh {}", self.what),
+                status: out.status.to_string(),
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            })
+        })
+    }
+}
+
+fn answers_for_repository(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .is_ok_and(|v| v.pointer("/data/repository").is_some_and(serde_json::Value::is_object))
+}
+
+fn run_gh(host: &Host, dir: &str, argv: &[&str]) -> Result<Output> {
+    #[cfg(test)]
+    if let Some(out) = fake_gh::answer(argv) {
+        return Ok(out);
+    }
+    run_in_dir(host, dir, argv)
+}
+
+/// Stands in for `gh` in [`GovernedGh`] calls on one test thread, below the
+/// parking and the request log, so a test counts what would reach GitHub.
+#[cfg(test)]
+pub(crate) mod fake_gh {
+    use std::cell::RefCell;
+    use std::process::Output;
+
+    type Fake = Box<dyn FnMut(&[&str]) -> Output>;
+
+    thread_local! {
+        static FAKE: RefCell<Option<Fake>> = const { RefCell::new(None) };
+    }
+
+    /// Removes the fake when dropped.
+    pub(crate) struct Installed;
+
+    impl Drop for Installed {
+        fn drop(&mut self) {
+            FAKE.with(|f| *f.borrow_mut() = None);
+        }
+    }
+
+    pub(crate) fn install(fake: impl FnMut(&[&str]) -> Output + 'static) -> Installed {
+        FAKE.with(|f| *f.borrow_mut() = Some(Box::new(fake)));
+        Installed
+    }
+
+    pub(super) fn answer(argv: &[&str]) -> Option<Output> {
+        FAKE.with(|f| f.borrow_mut().as_mut().map(|fake| fake(argv)))
+    }
+}
+
 // Test-only recorder of the argv every `run_in_dir_with_deadline` call
 // spawns, so a test can assert *which* git commands ran (e.g. that a no-op
 // `push_branch` never reached `git push`). Off unless a test opts in via
@@ -240,27 +317,34 @@ pub(crate) fn locate_hub_workdir(project: &Project) -> Result<(Host, PathBuf)> {
 /// silently picking the first listing would merge or close an arbitrary
 /// one.
 pub(crate) fn lookup_open_pr(host: &Host, wt: &str, branch: &str) -> Result<Option<u64>> {
-    lookup_open_pr_impl(host, wt, branch, None)
+    let out = run_in_dir(host, wt, &open_pr_list_args(branch, None))?;
+    if !out.status.success() {
+        return Err(Error::Command {
+            cmd: format!("gh pr list --head {branch}"),
+            status: out.status.to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        });
+    }
+    parse_open_pr_list(&String::from_utf8_lossy(&out.stdout), branch)
 }
 
 /// Repository-bound variant used by Zen after resolving the exact `origin`
-/// push target. This prevents a `gh repo set-default` override from selecting
+/// push target, governed like the rest of its CI reads. This prevents a `gh repo set-default` override from selecting
 /// a same-named branch in a different base repository.
 pub(crate) fn lookup_open_pr_in_repository(
+    project: &str,
     host: &Host,
     wt: &str,
     branch: &str,
-    repository: &str,
+    repository: &RepositoryIdentity,
 ) -> Result<Option<u64>> {
-    lookup_open_pr_impl(host, wt, branch, Some(repository))
+    let what = format!("pr list --repo {} --head {branch}", repository.selector);
+    let gh = GovernedGh { project, gh_host: &repository.host, caller: "pr-lookup", what: &what };
+    let stdout = gh.run(host, wt, &open_pr_list_args(branch, Some(&repository.selector)))?;
+    parse_open_pr_list(&stdout, branch)
 }
 
-fn lookup_open_pr_impl(
-    host: &Host,
-    wt: &str,
-    branch: &str,
-    repository: Option<&str>,
-) -> Result<Option<u64>> {
+fn open_pr_list_args<'a>(branch: &'a str, repository: Option<&'a str>) -> Vec<&'a str> {
     let mut args = vec!["gh", "pr", "list"];
     if let Some(repository) = repository {
         args.extend(["--repo", repository]);
@@ -275,18 +359,7 @@ fn lookup_open_pr_impl(
         "--jq",
         ".[].number",
     ]);
-    let out = run_in_dir(host, wt, &args)?;
-    if !out.status.success() {
-        return Err(Error::Command {
-            cmd: format!(
-                "gh pr list{} --head {branch}",
-                repository.map_or(String::new(), |repo| format!(" --repo {repo}"))
-            ),
-            status: out.status.to_string(),
-            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
-        });
-    }
-    parse_open_pr_list(&String::from_utf8_lossy(&out.stdout), branch)
+    args
 }
 
 /// The URL of PR `pr` in the repo at `wt`, or in `repository` when the caller
@@ -641,20 +714,7 @@ pub(crate) fn lookup_origin_repository_with_push_target(
     wt: &str,
 ) -> Result<(RepositoryIdentity, String)> {
     let (remote, selector) = lookup_origin_push_target(host, wt)?;
-    let out = run_in_dir(
-        host,
-        wt,
-        &[
-            "gh",
-            "repo",
-            "view",
-            &selector,
-            "--json",
-            "id,nameWithOwner,url",
-            "--jq",
-            "[.id, .nameWithOwner, .url] | .[]",
-        ],
-    )?;
+    let out = run_in_dir(host, wt, &repository_view_args(&selector))?;
     if !out.status.success() {
         return Err(Error::Command {
             // Push URLs can contain credentials. Keep the actual argv out of
@@ -664,7 +724,70 @@ pub(crate) fn lookup_origin_repository_with_push_target(
             stderr: String::from_utf8_lossy(&out.stderr).replace(&remote, "<origin-push-url>"),
         });
     }
-    let values: Vec<String> = String::from_utf8_lossy(&out.stdout)
+    Ok((parse_repository_view(&String::from_utf8_lossy(&out.stdout))?, remote))
+}
+
+/// `origin`'s push target in the checkout at `wt`, for
+/// [`lookup_repository_governed`].
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct OriginPushTarget {
+    /// The remote as configured, which can hold credentials.
+    remote: String,
+    selector: String,
+}
+
+impl OriginPushTarget {
+    /// The host named in the push URL.
+    pub(crate) fn gh_host(&self) -> &str {
+        self.selector.split('/').next().unwrap_or("")
+    }
+}
+
+pub(crate) fn origin_push_target(host: &Host, wt: &str) -> Result<OriginPushTarget> {
+    let (remote, selector) = lookup_origin_push_target(host, wt)?;
+    Ok(OriginPushTarget { remote, selector })
+}
+
+/// [`lookup_origin_repository`] for an `origin` already read, governed like the
+/// CI reads that follow it.
+pub(crate) fn lookup_repository_governed(
+    project: &str,
+    host: &Host,
+    wt: &str,
+    origin: &OriginPushTarget,
+) -> Result<RepositoryIdentity> {
+    let gh = GovernedGh {
+        project,
+        gh_host: origin.gh_host(),
+        caller: "repo-view",
+        what: "repo view <origin-push-url> --json id,nameWithOwner,url",
+    };
+    match gh.run(host, wt, &repository_view_args(&origin.selector)) {
+        Ok(stdout) => parse_repository_view(&stdout),
+        Err(Error::Command { cmd, status, stderr }) => Err(Error::Command {
+            cmd,
+            status,
+            stderr: stderr.replace(&origin.remote, "<origin-push-url>"),
+        }),
+        Err(e) => Err(e),
+    }
+}
+
+fn repository_view_args(selector: &str) -> [&str; 8] {
+    [
+        "gh",
+        "repo",
+        "view",
+        selector,
+        "--json",
+        "id,nameWithOwner,url",
+        "--jq",
+        "[.id, .nameWithOwner, .url] | .[]",
+    ]
+}
+
+fn parse_repository_view(stdout: &str) -> Result<RepositoryIdentity> {
+    let values: Vec<String> = stdout
         .lines()
         .map(str::trim)
         .map(str::to_string)
@@ -694,15 +817,12 @@ pub(crate) fn lookup_origin_repository_with_push_target(
             "gh repo view: repository URL has no host; refusing ambiguous GitHub routing".into(),
         ));
     }
-    Ok((
-        RepositoryIdentity {
-            id: id.clone(),
-            name_with_owner: name_with_owner.clone(),
-            selector: format!("{host}/{name_with_owner}"),
-            host,
-        },
-        remote,
-    ))
+    Ok(RepositoryIdentity {
+        id: id.clone(),
+        name_with_owner: name_with_owner.clone(),
+        selector: format!("{host}/{name_with_owner}"),
+        host,
+    })
 }
 
 pub(crate) fn lookup_origin_repository_selector(host: &Host, wt: &str) -> Result<String> {

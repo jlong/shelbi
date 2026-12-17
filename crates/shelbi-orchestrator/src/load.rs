@@ -18,6 +18,7 @@ use shelbi_core::{Column, Error, Project, Result, Issue, WorkspaceSpec, Workflow
 use shelbi_state::{IssueFile, ReviewLoadFailure};
 
 use crate::branch;
+use crate::offline::{check_before_start, refuse_if_not_ready, StartedBy};
 use crate::supervision::{BASE_BACKOFF, CRASH_LOOP_WINDOW, MAX_RESTARTS_IN_WINDOW};
 use crate::workspace::{start_workspace_on_task, StartSpec};
 
@@ -120,10 +121,11 @@ pub fn load_task_by_id(project_name: &str, task_id: &str) -> Result<String> {
             ))
         })?;
     let ws = (*chosen).clone();
+    check_before_start(&project, &ws, task_id, StartedBy::User, &mut |_| {})?;
 
     // A load starts a new session, even on the slot the issue already names
     // (a bounced issue coming back to its workspace).
-    dispatch_task_onto(project_name, &project, &workflow, tf, &ws, agent, true)
+    dispatch_task_onto(project_name, &project, &workflow, tf, &ws, agent, true, StartedBy::User)
 }
 
 /// Idle `review`-tagged workspaces for `project_name`, in declaration order.
@@ -199,12 +201,25 @@ fn review_slots_from(project: &Project, active: &[IssueFile]) -> Vec<ReviewSlot>
 /// exactly as [`load_task_by_id`] does.
 pub fn load_review_task(project_name: &str, task_id: &str, workspace_name: &str) -> Result<String> {
     shelbi_state::ensure_daemon_matches_for_mutation()?;
+    check_user_load(project_name, task_id, workspace_name)?;
     // Serialize the claim against the daemon auto-loader and any other manual
     // load so two evaluations can't load two tasks onto one slot (or this task
     // onto two). The guards inside the locked body then reject a slot already
     // taken, or a task already serving elsewhere, that a race snuck in.
     let _guard = shelbi_state::lock_review_load(project_name)?;
-    load_review_task_locked(project_name, task_id, workspace_name)
+    load_review_task_locked(project_name, task_id, workspace_name, StartedBy::User)
+}
+
+/// A load the user asked for, checked before the review-load lock is taken
+/// (an offline machine can take 10 seconds not to answer) and before anything
+/// is evicted for it.
+fn check_user_load(project_name: &str, task_id: &str, workspace_name: &str) -> Result<()> {
+    let project = shelbi_state::load_project(project_name)?;
+    match project.workspace(workspace_name) {
+        Some(ws) => check_before_start(&project, ws, task_id, StartedBy::User, &mut |_| {}),
+        // The load itself says so.
+        None => Ok(()),
+    }
 }
 
 /// Resume a stranded review slot: re-load `task_id` onto the `workspace_name`
@@ -241,7 +256,7 @@ pub fn resume_review_task(
     if crate::workspace::workspace_slot_alive(&machine.host(), &addr).unwrap_or(true) {
         return Ok(None);
     }
-    load_review_task_locked(project_name, task_id, workspace_name).map(Some)
+    load_review_task_locked(project_name, task_id, workspace_name, StartedBy::Shelbi).map(Some)
 }
 
 /// Load `task_id` onto `workspace_name`, first **evicting** whatever other task
@@ -264,9 +279,10 @@ pub fn load_review_task_evicting(
     workspace_name: &str,
 ) -> Result<String> {
     shelbi_state::ensure_daemon_matches_for_mutation()?;
+    check_user_load(project_name, task_id, workspace_name)?;
     let _guard = shelbi_state::lock_review_load(project_name)?;
     evict_review_slot_locked(project_name, workspace_name, task_id)?;
-    load_review_task_locked(project_name, task_id, workspace_name)
+    load_review_task_locked(project_name, task_id, workspace_name, StartedBy::User)
 }
 
 /// Return whatever review-column task currently occupies `workspace_name`
@@ -355,6 +371,7 @@ fn load_review_task_locked(
     project_name: &str,
     task_id: &str,
     workspace_name: &str,
+    started_by: StartedBy,
 ) -> Result<String> {
     let project = shelbi_state::load_project(project_name)?;
     let store = shelbi_state::issue_store_for_project(&project)?;
@@ -434,7 +451,7 @@ fn load_review_task_locked(
     // a load onto any other slot starts a new one. A rejected issue's next
     // review load is fresh: its dev re-dispatch reassigned it in between.
     let fresh_dispatch = tf.task.assigned_to.as_deref() != Some(workspace_name);
-    dispatch_task_onto(project_name, &project, &workflow, tf, &ws, agent, fresh_dispatch)
+    dispatch_task_onto(project_name, &project, &workflow, tf, &ws, agent, fresh_dispatch, started_by)
 }
 
 /// If `task` is currently assigned to a review slot *other than* `target`,
@@ -547,8 +564,12 @@ fn autoload_review_queue_at(project_name: &str, now_secs: i64) -> Result<Vec<Aut
             status_routes_to_review(&workflow, tf.task.column.as_str())
         })
         .collect();
-    // Idle review slots in declaration order (never lists a dev slot).
-    let free = free_review_workspaces(project_name)?;
+    // Idle review slots in declaration order (never lists a dev slot). One on
+    // an offline machine can't take a load, so it isn't offered, and the issue
+    // can go to another.
+    let mut free = free_review_workspaces(project_name)?;
+    let offline = shelbi_state::tailnet::offline_machines(&project);
+    free.retain(|w| !offline.contains_key(&w.machine));
     // Tasks an operator deliberately unloaded (`shelbi workspace stop` /
     // `task unassign`). Skipped so a parked task stays unloaded instead of
     // being re-grabbed on the next tick.
@@ -576,11 +597,15 @@ fn autoload_review_queue_at(project_name: &str, now_secs: i64) -> Result<Vec<Aut
             "review-load",
             "auto-loading branch onto idle review slot",
         );
-        match load_review_task_locked(project_name, &task_id, &workspace) {
+        match load_review_task_locked(project_name, &task_id, &workspace, StartedBy::Shelbi) {
             Ok(_) => loaded.push(AutoLoadedReview {
                 task_id,
                 workspace,
             }),
+            // It went offline since `free` was read. Not a failure to count.
+            Err(Error::MachineOffline(why)) => {
+                tracing::debug!(project = %project_name, task = %task_id, "auto review-load put off: {why}");
+            }
             Err(e) => {
                 // Surface the failure in events.log, not just the logs: an
                 // auto-load that rejects a slot (busy, conflicting assignment)
@@ -860,7 +885,9 @@ fn dispatch_agent_for(
 /// concurrent load can't grab the same slot, and rolled back if the dispatch
 /// fails. Returns the tmux target (`session:window`) to focus. Shared by
 /// [`load_task_by_id`] and [`load_review_task`]. `fresh_dispatch` is
-/// [`StartSpec::fresh_dispatch`].
+/// [`StartSpec::fresh_dispatch`], and `started_by` is [`StartSpec::started_by`]:
+/// one of Shelbi's own is refused here, before the assignment is written.
+#[allow(clippy::too_many_arguments)]
 fn dispatch_task_onto(
     project_name: &str,
     project: &Project,
@@ -869,7 +896,11 @@ fn dispatch_task_onto(
     ws: &WorkspaceSpec,
     agent: Option<String>,
     fresh_dispatch: bool,
+    started_by: StartedBy,
 ) -> Result<String> {
+    if started_by == StartedBy::Shelbi {
+        refuse_if_not_ready(project, ws, &tf.task.id)?;
+    }
     // Refuse to launch when the workflow's templated `base_branch` can't be
     // fully resolved from this task's frontmatter — a first-class guard at the
     // dispatch chokepoint, not an incidental side effect of branch naming. A
@@ -923,6 +954,7 @@ fn dispatch_task_onto(
         agent: agent.as_deref(),
         launch_override: tf.task.launch.as_ref(),
         fresh_dispatch,
+        started_by,
     }) {
         Ok(addr) => addr,
         Err(e) => {
@@ -1043,7 +1075,17 @@ pub fn dispatch_active_gate(project_name: &str, task_id: &str) -> Result<Dispatc
     let agent = status.and_then(|s| s.agent.clone());
 
     let busy = shelbi_state::BoardOccupancy::read(&project)?.busy_slots(Some(task_id));
-    let chosen = plan_active_gate_workspace(&project, &required, &busy)
+    let offline = shelbi_state::tailnet::offline_machines(&project);
+    let down = project.workspaces.iter().filter(|w| offline.contains_key(&w.machine));
+    let unavailable = busy.iter().cloned().chain(down.map(|w| w.name.clone())).collect();
+    let chosen = plan_active_gate_workspace(&project, &required, &unavailable);
+    if chosen.is_none() {
+        if let Some(ws) = plan_active_gate_workspace(&project, &required, &busy) {
+            // The only ones free are offline.
+            refuse_if_not_ready(&project, ws, task_id)?;
+        }
+    }
+    let chosen = chosen
         .ok_or_else(|| {
             Error::Other(format!(
                 "no free eligible workspace to dispatch the `{status_id}` gate for `{task_id}` \
@@ -1065,7 +1107,7 @@ pub fn dispatch_active_gate(project_name: &str, task_id: &str) -> Result<Dispatc
         "auto-dispatching the gate's agent onto a free workspace",
     );
 
-    let target = dispatch_task_onto(project_name, &project, &workflow, tf, &chosen, agent, true)?;
+    let target = dispatch_task_onto(project_name, &project, &workflow, tf, &chosen, agent, true, StartedBy::Shelbi)?;
 
     // Release the finishing developer workspace when the gate landed on a
     // *different* slot — best-effort, so a stale/dead prior pane never blocks
@@ -1514,7 +1556,7 @@ mod tests {
 
         // Dispatch refuses loudly, naming the missing frontmatter field, before
         // launching the worker or touching the board.
-        let err = dispatch_task_onto("demo", &project, &wf, tf, &ws, None, true).unwrap_err();
+        let err = dispatch_task_onto("demo", &project, &wf, tf, &ws, None, true, StartedBy::User).unwrap_err();
         assert!(
             err.to_string().contains("feature"),
             "error should name the missing `feature` field, got: {err}"
@@ -2263,6 +2305,81 @@ mod tests {
             after_second["t-doomed"]["review-1"].attempts, 1,
             "a within-backoff tick must not re-attempt the same pair"
         );
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// `project` with every workspace on an SSH machine that Tailscale says is
+    /// offline, saved in a home of its own.
+    fn offline_home(mut project: Project) -> (std::path::PathBuf, Project) {
+        let home = fresh_home();
+        std::env::set_var("SHELBI_HOME", &home);
+        project.machines[0].kind = MachineKind::Ssh;
+        project.machines[0].host = Some("devbox".into());
+        shelbi_state::save_project(&project).unwrap();
+        shelbi_state::scaffold_project_statuses("demo").unwrap();
+        shelbi_state::scaffold_project_workflow("demo").unwrap();
+        let offline = shelbi_state::test_support::tailscale_offline(120);
+        shelbi_state::test_support::write_tailnet_file(&home, 1, "devbox", offline);
+        (home, project)
+    }
+
+    #[test]
+    fn a_review_load_waits_for_an_offline_machine() {
+        let _g = crate::test_lock::acquire();
+        let (home, project) = offline_home(tagged_project());
+        shelbi_state::save_task("demo", &review_task("t-queued", "alpha"), "body").unwrap();
+        let events = || std::fs::read_to_string(shelbi_state::events_log_path().unwrap()).unwrap_or_default();
+
+        // Tick after tick, nothing is tried, logged or counted.
+        for tick in 0..20 {
+            let now = chrono::Utc::now().timestamp() + tick * 60;
+            assert!(autoload_review_queue_at("demo", now).unwrap().is_empty());
+        }
+        assert!(shelbi_state::review_load_failures("demo").unwrap().is_empty());
+        assert_eq!(events(), "");
+
+        // Even past that filter, a load of Shelbi's own writes nothing.
+        let refused = load_review_task_locked("demo", "t-queued", "review-1", StartedBy::Shelbi);
+        assert!(matches!(refused, Err(Error::MachineOffline(_))), "{refused:?}");
+        let issue = shelbi_state::load_task("demo", "t-queued").unwrap().task;
+        assert_eq!(issue.assigned_to.as_deref(), Some("alpha"));
+
+        // With one review slot on this computer, the issue goes there.
+        let mut project = project;
+        project.machines.push(Machine {
+            name: "here".into(),
+            kind: MachineKind::Local,
+            work_dir: home.join("work"),
+            host: None,
+            tags: Vec::new(),
+            forward: None,
+        });
+        project.workspaces[2].machine = "here".into();
+        shelbi_state::save_project(&project).unwrap();
+        autoload_review_queue_at("demo", chrono::Utc::now().timestamp()).unwrap();
+        assert!(events().contains("review-2"), "{}", events());
+        assert!(!events().contains("review-1"), "{}", events());
+
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn a_gate_waits_for_an_offline_machine() {
+        let _g = crate::test_lock::acquire();
+        let (home, _) = offline_home(gate_project());
+        write_gated_workflow();
+        shelbi_state::save_task("demo", &gate_task("t-gate", None), "body").unwrap();
+        let before = shelbi_state::load_task("demo", "t-gate").unwrap().task;
+
+        for _ in 0..3 {
+            let error = dispatch_active_gate("demo", "t-gate").unwrap_err();
+            assert!(matches!(error, Error::MachineOffline(_)), "{error}");
+        }
+        assert_eq!(shelbi_state::load_task("demo", "t-gate").unwrap().task, before);
+        assert!(!shelbi_state::events_log_path().unwrap().exists(), "an event every tick would say nothing");
 
         std::env::remove_var("SHELBI_HOME");
         let _ = std::fs::remove_dir_all(&home);

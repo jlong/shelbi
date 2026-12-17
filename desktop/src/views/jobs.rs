@@ -482,9 +482,9 @@ impl JobsView {
             (None, None) => return None,
         };
         let row = self.row_of(sheet)?.clone();
-        // The pane floats over the table, so it paints from the opaque
-        // theme, as the issue pane does.
-        let theme = &theme.opaque();
+        // The pane floats over the table, so it is solid, on the main
+        // area's surface, as the issue pane is.
+        let theme = &theme.solid();
         let now = super::activity::now();
         let close = header_button("job-sheet-close", icons::X_MARK, false, theme)
             .tooltip(style::tooltip("Close (Esc)"))
@@ -935,7 +935,7 @@ impl Render for JobsView {
             self.needs_focus = false;
             window.focus(&self.focus, cx);
         }
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let table = self.render_body(&theme, cx);
         let sheet = self.render_sheet(&theme, cx);
         div()
@@ -1077,7 +1077,7 @@ mod tests {
     const LONG: &str = "zsh -c 'cd /Users/me/Workspaces/shelbi/desktop && cargo clippy --all-targets -- -D warnings && cargo test'";
 
     fn job(id: &str, kind: JobKind, target: &str, label: Option<&str>, started_at: DateTime<Utc>) -> Job {
-        Job { id: id.into(), kind, target: target.into(), label: label.map(str::to_string), started_at, runner_pid: None, estimate: None, next_alert_at: None, started_by: None }
+        Job { id: id.into(), kind, target: target.into(), label: label.map(str::to_string), started_at, runner_pid: None, estimate: None, next_alert_at: None, started_by: None, remote: None }
     }
 
     fn set_jobs(jobs: Vec<Job>) {

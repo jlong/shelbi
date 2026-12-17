@@ -26,8 +26,8 @@ sessions, so there is no dependency beyond the binary.
 
 ## Install
 
-Shelbi publishes prebuilt releases for macOS (Apple silicon and Intel) and
-Ubuntu amd64.
+Shelbi publishes prebuilt releases for macOS (Apple silicon and Intel), Ubuntu
+amd64, and Linux on x86_64 and ARM (aarch64).
 
 ### macOS: Homebrew
 
@@ -59,6 +59,21 @@ echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/shelbi-archive-keyring.gpg] ht
 
 sudo apt update
 sudo apt install shelbi
+```
+
+### Linux on ARM
+
+The APT repository is amd64 only. On ARM, install the archive from the
+[latest release](https://github.com/jlong/shelbi/releases/latest), which has an
+ARM Linux build from the first release after 0.17.0:
+
+```bash
+curl -fsSLO https://github.com/jlong/shelbi/releases/latest/download/shelbi_Linux_arm64.tar.gz
+mkdir -p shelbi-cli
+tar -xzf shelbi_Linux_arm64.tar.gz -C shelbi-cli
+sudo install -Dm755 shelbi-cli/shelbi /usr/local/bin/shelbi
+sudo mkdir -p /usr/local/share/shelbi
+sudo cp -r shelbi-cli/plugins /usr/local/share/shelbi/
 ```
 
 To build and install the desktop app from a checkout (macOS, Linux with a

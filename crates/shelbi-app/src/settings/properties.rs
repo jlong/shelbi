@@ -520,6 +520,27 @@ fn sentence(text: &str) -> String {
     crate::settings::workspace_form::sentence(text)
 }
 
+/// What a rename in place changes the name to: `typed`, trimmed. `None` keeps
+/// `current`: nothing was typed, or nothing different.
+pub fn renamed(typed: &str, current: &str) -> Option<String> {
+    let name = typed.trim();
+    (!name.is_empty() && name != current).then(|| name.to_string())
+}
+
+/// Give the project `store` is for the display name `name` (its `name:`),
+/// and change nothing else: its ID, folder and branches stay. Blocking: run
+/// it off the UI thread.
+pub fn rename(store: &dyn ConfigStore, name: &str) -> Result<(), String> {
+    let config = store.workflows()?;
+    let mut properties = config.properties().clone();
+    Text::Label.set(&mut properties, name)?;
+    let next = config.set_properties(properties).map_err(|e| sentence(&e.to_string()))?;
+    if !next.is_dirty() {
+        return Ok(());
+    }
+    save(store, &next).map(|_| ())
+}
+
 /// Write `config` (from [`PropertiesForm::commit`]) through `store` and read
 /// it back. Blocking: run it off the UI thread.
 pub fn save(store: &dyn ConfigStore, config: &WorkflowConfig) -> Result<WorkflowConfig, String> {
@@ -565,6 +586,28 @@ mod tests {
         assert_eq!((DETAILS_SECTION, POLLING_SECTION, SECONDS_UNIT), ("Details", "Polling", "sec"));
         let mono: Vec<Text> = TEXTS.into_iter().filter(|t| t.mono()).collect();
         assert_eq!(mono, [Text::Repository, Text::DefaultBranch]);
+    }
+
+    #[test]
+    fn a_rename_writes_only_the_name() {
+        let (_home, store) = home("props-rename");
+        let before = shelbi_state::load_project("props-rename").unwrap();
+        rename(store.as_ref(), " Cash Drawer ").unwrap();
+        let after = shelbi_state::load_project("props-rename").unwrap();
+        assert_eq!(after.display_label(), "Cash Drawer");
+        assert_eq!(after.name, "props-rename", "the ID stays");
+        let mut as_before = after.clone();
+        as_before.label = before.label.clone();
+        as_before.display_name = before.display_name.clone();
+        assert_eq!(format!("{as_before:?}"), format!("{before:?}"), "and so does everything else");
+    }
+
+    #[test]
+    fn an_empty_or_unchanged_name_is_no_rename() {
+        assert_eq!(renamed("", "Shelbi"), None);
+        assert_eq!(renamed("   ", "Shelbi"), None);
+        assert_eq!(renamed(" Shelbi ", "Shelbi"), None);
+        assert_eq!(renamed(" Cash Drawer ", "Shelbi"), Some("Cash Drawer".into()));
     }
 
     #[test]

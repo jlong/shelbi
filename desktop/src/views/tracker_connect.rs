@@ -775,7 +775,7 @@ impl TrackerConnectView {
 
 impl Render for TrackerConnectView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let error = self.load_error.clone().or_else(|| self.flow.error());
         let content = self.content(&theme, window, cx);
         let footer = self.footer(&theme, cx);

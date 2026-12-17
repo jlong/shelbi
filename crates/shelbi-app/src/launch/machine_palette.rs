@@ -14,6 +14,9 @@
 
 use shelbi_palette::{Decoration, DecorationColor, Entry, EntryKind};
 
+use chrono::{DateTime, Utc};
+use shelbi_state::tailnet::Offline;
+
 use super::machines::{Dot, MachineId, MachineStatus};
 
 /// The id prefix of Switch to <host>: the host follows it.
@@ -68,6 +71,8 @@ pub struct PaletteMachine {
     pub name: String,
     /// Where it is; This Mac's is ignored (always "this Mac", green).
     pub status: MachineStatus,
+    /// What Tailscale says when that is that it's offline.
+    pub offline: Option<Offline>,
     /// The window is on it.
     pub current: bool,
 }
@@ -76,11 +81,11 @@ pub struct PaletteMachine {
 /// every Switch to first (the window's own machine left out), then a
 /// Disconnect for each held remote. All wait for a query, as the registry's
 /// other actions do, and each carries its machine's dot.
-pub fn entries(machines: &[PaletteMachine]) -> Vec<Entry> {
+pub fn entries(machines: &[PaletteMachine], now: DateTime<Utc>) -> Vec<Entry> {
     let switches = machines.iter().filter(|m| !m.current).map(|m| {
         let (title, subtitle) = match &m.id {
             MachineId::Local => ("Switch to This Mac".to_string(), format!("{}, this Mac", m.name)),
-            MachineId::Host(_) => (format!("Switch to {}", m.name), switch_line(&m.status).to_string()),
+            MachineId::Host(_) => (format!("Switch to {}", m.name), switch_line(m, now)),
         };
         entry(MachineCommand::SwitchTo(m.id.clone()), title, subtitle, dot(m))
     });
@@ -97,14 +102,19 @@ pub fn entries(machines: &[PaletteMachine]) -> Vec<Entry> {
 }
 
 /// The line under a remote's Switch to: where it is and what the pick does.
-fn switch_line(status: &MachineStatus) -> &'static str {
-    match status {
+fn switch_line(m: &PaletteMachine, now: DateTime<Utc>) -> String {
+    if let Some(offline) = m.status.offline_or(m.offline) {
+        let detail = offline.detail(now).map(|d| format!(", {d}")).unwrap_or_default();
+        return format!("Offline{detail}: switch and try anyway");
+    }
+    match &m.status {
         MachineStatus::Connected => "Connected",
         MachineStatus::Connecting => "Connecting",
         MachineStatus::Reconnecting => "Reconnecting",
         MachineStatus::Error(_) => "Can't connect: switch and try again",
         MachineStatus::Recent => "Not connected: connect and switch",
     }
+    .to_string()
 }
 
 /// The dot's color, as a decoration (This Mac is always green).
@@ -159,6 +169,7 @@ mod tests {
             id,
             name: name.into(),
             status,
+            offline: None,
             current,
         }
     }
@@ -194,7 +205,7 @@ mod tests {
             machine(host("build1"), "build1", MachineStatus::Connecting, false),
             machine(host("mac2"), "mac2", error, false),
             machine(host("win1"), "win1", MachineStatus::Recent, false),
-        ]);
+        ], Utc::now());
         let rows: Vec<(&str, &str)> = got.iter().map(|e| (e.id.as_str(), e.label.as_str())).collect();
         assert_eq!(
             rows,
@@ -224,9 +235,26 @@ mod tests {
         let got = entries(&[
             machine(MachineId::Local, "mac1", MachineStatus::Connected, true),
             machine(host("devbox"), "devbox", MachineStatus::Reconnecting, false),
-        ]);
+        ], Utc::now());
         let ids: Vec<&str> = got.iter().map(|e| e.id.as_str()).collect();
         assert_eq!(ids, ["machine:switch:devbox", "machine:disconnect:devbox"]);
         assert_eq!(got[0].subtitle.as_deref(), Some("Reconnecting"));
+    }
+
+    #[test]
+    fn an_offline_machine_says_so_and_can_still_be_switched_to() {
+        let now = Utc::now();
+        let offline = Offline { last_seen: Some(now - chrono::TimeDelta::hours(2)), expired: false };
+        let mut recent = machine(host("ohmacky"), "ohmacky", MachineStatus::Recent, false);
+        recent.offline = Some(offline);
+        let mut up = machine(host("mac2"), "mac2", MachineStatus::Connected, false);
+        up.offline = Some(offline);
+        let red = MachineStatus::Error(MachineError::Offline(Offline { last_seen: None, expired: false }));
+        let got = entries(&[recent, up, machine(host("devbox"), "devbox", red, false)], now);
+        let lines: Vec<_> = got.iter().take(3).map(|e| e.subtitle.as_deref().unwrap()).collect();
+        assert_eq!(
+            lines,
+            ["Offline, last seen 2h ago: switch and try anyway", "Connected", "Offline: switch and try anyway"]
+        );
     }
 }

@@ -26,7 +26,18 @@
 //! reached ([`shelbi_client::ClientError::RelayUnreachable`], or an SSH child
 //! that will not start) yields [`Liveness::Unreachable`] — never
 //! [`Liveness::Dead`] — so supervision does not redispatch a workspace whose
-//! machine we merely failed to reach.
+//! machine we merely failed to reach. The relay's last line of stderr is the
+//! reason it carries ([`ConnectionFailure`]).
+//!
+//! ## A machine Tailscale says is offline
+//!
+//! Is **unreachable** at once, with "devbox is offline · last seen 2h ago" as
+//! the reason: no relay is started, so nobody waits out an SSH timeout
+//! ([`offline`]). A relay that is up is used whatever Tailscale says, and each
+//! answer over one is noted for every other process on this computer, since
+//! relays are cached per process. Nothing here tries an offline machine
+//! anyway: whoever must (the daemon, every five minutes, or a person asking)
+//! runs [`try_host`], and an answer there opens the way here.
 //!
 //! ## Reconnect after an SSH drop
 //!
@@ -36,16 +47,17 @@
 //! (handled inside the session/relay stack — the agent keeps running throughout).
 
 use std::collections::HashMap;
-use std::io::Read as _;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use shelbi_client::{ClientError, Connection, RelayChannel};
 use shelbi_core::{Error, Host, Result};
 use shelbi_proto::capability;
 use shelbi_session::SpawnSpec;
+use shelbi_ssh::failure::{classify_failure, without_chatter, ConnectionFailure, StderrTail};
+use shelbi_state::tailnet::{self, ssh, MachineState};
 
 use crate::session_backend::{Liveness, SlotInfo};
 
@@ -53,6 +65,17 @@ use crate::session_backend::{Liveness, SlotInfo};
 /// detaches and returns at once (its child's stdio is redirected), so this is a
 /// generous upper bound that only fires on a wedged connection.
 const LAUNCH_DEADLINE: Duration = Duration::from_secs(60);
+
+/// How long [`try_host`] may take.
+const TRY_DEADLINE: Duration = Duration::from_secs(10);
+
+/// How long a relay whose channel just went down has to exit, for its exit
+/// code. `ssh` closes the channel as it exits, so this only runs out on one
+/// that is still running (the far side went quiet).
+const EXIT_WAIT: Duration = Duration::from_millis(500);
+
+/// How long to wait, once it exited, for the end of its stderr.
+const LAST_WORDS_WAIT: Duration = Duration::from_millis(200);
 
 // ===========================================================================
 // The SSH seam
@@ -63,6 +86,8 @@ const LAUNCH_DEADLINE: Duration = Duration::from_secs(60);
 /// relay down.
 pub struct RelayHandle {
     channel: RelayChannel,
+    /// The child the channel runs over, for saying why it ended.
+    process: Option<RelayProcess>,
     _guard: Box<dyn std::any::Any + Send + Sync>,
 }
 
@@ -71,7 +96,46 @@ impl RelayHandle {
     pub fn new(channel: RelayChannel, guard: Box<dyn std::any::Any + Send + Sync>) -> Self {
         Self {
             channel,
+            process: None,
             _guard: guard,
+        }
+    }
+
+    /// Start `cmd`, a command whose stdio speaks the relay protocol, and open
+    /// the channel over it. The production seam passes its `ssh`; tests pass a
+    /// local stand-in.
+    pub fn spawn(cmd: Command) -> std::result::Result<Self, ConnectionFailure> {
+        Self::start(cmd, false)
+    }
+
+    /// [`spawn`](Self::spawn), for an `ssh` whose stderr may have more in it
+    /// than why it failed (`at_info`, [`shelbi_ssh::build_command_at_info`]).
+    fn start(mut cmd: Command, at_info: bool) -> std::result::Result<Self, ConnectionFailure> {
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                let program = cmd.get_program().to_string_lossy();
+                Error::Other(format!("couldn't run {program}: {e}"))
+            })?;
+        let stdout = child.stdout.take().expect("relay stdout piped");
+        let stdin = child.stdin.take().expect("relay stdin piped");
+        let stderr = StderrTail::follow(child.stderr.take().expect("relay stderr piped"));
+        let process = RelayProcess {
+            child: Mutex::new(child),
+            stderr,
+            at_info,
+        };
+        match RelayChannel::new(Box::new(stdout), Box::new(stdin)) {
+            Ok(channel) => Ok(Self {
+                channel,
+                process: Some(process),
+                _guard: Box::new(()),
+            }),
+            // It exited before it could be greeted.
+            Err(_) => Err(process.failure(false)),
         }
     }
 
@@ -82,6 +146,25 @@ impl RelayHandle {
 
     fn reachable(&self) -> bool {
         self.channel.is_reachable()
+    }
+
+    /// Why the channel went down. Blocks briefly ([`EXIT_WAIT`]) for the
+    /// relay to finish exiting.
+    fn failure(&self) -> ConnectionFailure {
+        match &self.process {
+            Some(process) => process.failure(self.channel.peer_version(Duration::ZERO).is_ok()),
+            None => ConnectionFailure::silent(),
+        }
+    }
+
+    /// `e` from an operation on this relay, with the relay's reason when the
+    /// relay itself is what failed.
+    fn op_error(&self, e: ClientError) -> OpError {
+        if channel_down(&e) {
+            OpError::Unreachable(self.failure())
+        } else {
+            OpError::Client(e)
+        }
     }
 }
 
@@ -99,7 +182,7 @@ pub trait RemoteSsh: Send + Sync {
 
     /// Open a relay channel to every session on `host`, started as
     /// `ssh <host> <bin> relay`.
-    fn open_relay(&self, host: &Host, bin: &str) -> Result<RelayHandle>;
+    fn open_relay(&self, host: &Host, bin: &str) -> std::result::Result<RelayHandle, ConnectionFailure>;
 
     /// Sign in to `host` for a connection the user started ([`attach`]),
     /// asking for a password in a dialog when ssh needs one, so the relay
@@ -109,10 +192,32 @@ pub trait RemoteSsh: Send + Sync {
     fn sign_in(&self, _host: &Host) -> std::result::Result<(), RemoteAttachError> {
         Ok(())
     }
+
+    /// Run one command that does nothing on `host` ([`try_host`]). A seam with
+    /// no machine to lose answers.
+    fn answers(&self, _host: &Host) -> std::result::Result<(), ConnectionFailure> {
+        Ok(())
+    }
+
+    /// Have the shared connection to `host` open where a sign-in there may wait
+    /// for someone ([`shelbi_ssh::not_ready`]). `Err` is why it isn't.
+    fn ready(&self, _host: &Host) -> std::result::Result<(), ConnectionFailure> {
+        Ok(())
+    }
 }
 
 /// Production [`RemoteSsh`] over the host's `ssh`, via [`shelbi_ssh`].
 pub struct SshSeam;
+
+/// `ssh <host> <bin> relay`, and whether it runs at `LogLevel=INFO`.
+fn relay_command(host: &Host, bin: &str) -> (Command, bool) {
+    let argv = [bin, "relay"];
+    if shelbi_ssh::hears_tailscale(host) {
+        (shelbi_ssh::build_command_at_info(host, argv), true)
+    } else {
+        (shelbi_ssh::build_command(host, argv), false)
+    }
+}
 
 impl RemoteSsh for SshSeam {
     fn launch(&self, host: &Host, bin: &str, spec: &SpawnSpec) -> Result<()> {
@@ -139,38 +244,33 @@ impl RemoteSsh for SshSeam {
         Ok(())
     }
 
-    fn open_relay(&self, host: &Host, bin: &str) -> Result<RelayHandle> {
-        let mut cmd: Command = shelbi_ssh::build_command(host, [bin, "relay"]);
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let mut child = cmd.spawn().map_err(|e| {
-            Error::Other(format!(
-                "starting `ssh {} {bin} relay`: {e}",
-                host_label(host)
-            ))
-        })?;
-        let stdout = child.stdout.take().expect("relay stdout piped");
-        let stdin = child.stdin.take().expect("relay stdin piped");
-        // Drain stderr on a detached thread so a chatty ssh never blocks on a
-        // full stderr pipe. Diagnostics are discarded; a dead relay surfaces as
-        // an unreachable channel, which is what callers act on.
-        if let Some(mut err) = child.stderr.take() {
-            std::thread::spawn(move || {
-                let mut sink = Vec::new();
-                let _ = err.read_to_end(&mut sink);
-            });
-        }
-        let channel = RelayChannel::new(Box::new(stdout), Box::new(stdin))
-            .map_err(|e| Error::Other(format!("opening relay channel to `{}`: {e}", host_label(host))))?;
-        Ok(RelayHandle::new(
-            channel,
-            Box::new(SshRelayGuard { child: Some(child) }),
-        ))
+    fn open_relay(&self, host: &Host, bin: &str) -> std::result::Result<RelayHandle, ConnectionFailure> {
+        self.ready(host)?;
+        let (cmd, at_info) = relay_command(host, bin);
+        RelayHandle::start(cmd, at_info)
     }
 
     fn sign_in(&self, host: &Host) -> std::result::Result<(), RemoteAttachError> {
         sign_in_over_ssh(host)
+    }
+
+    fn answers(&self, host: &Host) -> std::result::Result<(), ConnectionFailure> {
+        let out = shelbi_ssh::run_with_deadline(host, ["true"], TRY_DEADLINE)
+            .map_err(|e| classify_failure(None, &e.to_string()))?;
+        let code = out.status.code();
+        match code {
+            // The far side's own exit code: it ran.
+            Some(code) if code != 255 => Ok(()),
+            _ => Err(classify_failure(code, &String::from_utf8_lossy(&out.stderr))),
+        }
+    }
+
+    fn ready(&self, host: &Host) -> std::result::Result<(), ConnectionFailure> {
+        match shelbi_ssh::not_ready(host, TRY_DEADLINE) {
+            Ok(None) => Ok(()),
+            Ok(Some(out)) => Err(classify_failure(out.status.code(), &String::from_utf8_lossy(&out.stderr))),
+            Err(e) => Err(classify_failure(None, &e.to_string())),
+        }
     }
 }
 
@@ -186,6 +286,12 @@ fn sign_in_over_ssh(host: &Host) -> std::result::Result<(), RemoteAttachError> {
         shelbi_ssh::SignInError::Auth(reason) => RemoteAttachError::Failed(
             shelbi_ssh::askpass::auth_failed_message(&label, &reason, askpass.is_some()),
         ),
+        shelbi_ssh::SignInError::NeedsApproval(link) => {
+            RemoteAttachError::Failed(format!("{}: {link}", ssh::needs_approval(&label)))
+        }
+        shelbi_ssh::SignInError::HostKey(_) if ssh::in_force(&label).is_tailscale() => {
+            RemoteAttachError::Failed(ssh::wrong_tailnet_key(&label))
+        }
         shelbi_ssh::SignInError::HostKey(_) => RemoteAttachError::Failed(format!(
             "{label}'s host key isn't trusted. Run `ssh {label}` in a terminal once to check and accept it."
         )),
@@ -195,18 +301,54 @@ fn sign_in_over_ssh(host: &Host) -> std::result::Result<(), RemoteAttachError> {
     })
 }
 
-/// Keeps the `ssh … relay` child alive for the channel's lifetime and reaps it
-/// on drop so a torn-down relay never leaves an ssh zombie.
-struct SshRelayGuard {
-    child: Option<Child>,
+/// The `ssh … relay` child behind a channel, and the end of its stderr. Kept
+/// for the channel's lifetime and reaped on drop, so a torn-down relay never
+/// leaves an ssh zombie.
+struct RelayProcess {
+    child: Mutex<Child>,
+    stderr: StderrTail,
+    /// It runs at `LogLevel=INFO`.
+    at_info: bool,
 }
 
-impl Drop for SshRelayGuard {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+impl RelayProcess {
+    /// Why the relay ended, from its exit code and what it said last.
+    /// `greeted` is whether it ever spoke the relay protocol.
+    fn failure(&self, greeted: bool) -> ConnectionFailure {
+        let status = self.wait_exit(EXIT_WAIT);
+        if status.is_none() && greeted {
+            // It was working and is still running: the far side went quiet.
+            // Whatever it printed earlier isn't why.
+            return ConnectionFailure::silent();
         }
+        if status.is_some() {
+            self.stderr.wait_end(LAST_WORDS_WAIT);
+        }
+        let mut said = self.stderr.text();
+        if self.at_info {
+            said = without_chatter(&said);
+        }
+        classify_failure(status.and_then(|s| s.code()), &said)
+    }
+
+    fn wait_exit(&self, max: Duration) -> Option<ExitStatus> {
+        let until = Instant::now() + max;
+        let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            match child.try_wait() {
+                Ok(None) if Instant::now() < until => std::thread::sleep(Duration::from_millis(5)),
+                Ok(status) => return status,
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
+impl Drop for RelayProcess {
+    fn drop(&mut self) {
+        let child = self.child.get_mut().unwrap_or_else(|p| p.into_inner());
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }
 
@@ -295,10 +437,20 @@ fn host_label(host: &Host) -> String {
     }
 }
 
+/// "devbox is offline · last seen 2h ago", when Tailscale says so and nothing
+/// has reached the machine since. `None` for every other machine, and without
+/// Tailscale.
+pub fn offline(host: &Host) -> Option<String> {
+    match tailnet::host_state(host, None)? {
+        MachineState::Offline(offline) => Some(offline.sentence(&host_label(host), chrono::Utc::now())),
+        _ => None,
+    }
+}
+
 /// Get a reachable relay for `host`, creating it (or replacing a dead one) via
-/// the seam. The channel is opened outside the cache lock so a slow SSH start
-/// never serializes other machines.
-fn get_relay(host: &Host, bin: &str) -> Result<Arc<RelayHandle>> {
+/// the seam, unless the machine is offline. The channel is opened outside the
+/// cache lock so a slow SSH start never serializes other machines.
+fn get_relay(host: &Host, bin: &str) -> std::result::Result<Arc<RelayHandle>, OpError> {
     let key = host_key(host);
     {
         let cache = relay_cache().lock().unwrap_or_else(|p| p.into_inner());
@@ -308,8 +460,11 @@ fn get_relay(host: &Host, bin: &str) -> Result<Arc<RelayHandle>> {
             }
         }
     }
+    if let Some(offline) = offline(host) {
+        return Err(OpError::Offline(offline));
+    }
     // Open a fresh relay without holding the lock.
-    let handle = Arc::new(seam().open_relay(host, bin)?);
+    let handle = Arc::new(seam().open_relay(host, bin).map_err(OpError::Unreachable)?);
     let mut cache = relay_cache().lock().unwrap_or_else(|p| p.into_inner());
     // Another thread may have raced us to a reachable channel; prefer it and let
     // ours drop (closing the extra SSH child).
@@ -323,7 +478,7 @@ fn get_relay(host: &Host, bin: &str) -> Result<Arc<RelayHandle>> {
 }
 
 /// Whether a reachable relay to `host` is cached (so its connection is in).
-fn relay_cached(host: &Host) -> bool {
+pub(crate) fn relay_cached(host: &Host) -> bool {
     relay_cache()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -332,36 +487,106 @@ fn relay_cached(host: &Host) -> bool {
 }
 
 /// Forget the cached relay for `host` (its SSH child is reaped on drop).
-fn drop_relay(host: &Host) {
+pub(crate) fn drop_relay(host: &Host) {
     relay_cache()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
         .remove(&host_key(host));
 }
 
-fn is_unreachable(e: &ClientError) -> bool {
-    matches!(e, ClientError::RelayUnreachable)
+/// Cache a relay to `host` from the seam, even for an offline machine: it
+/// opened before that.
+#[cfg(test)]
+pub(crate) fn open_for_test(host: &Host) {
+    let handle = seam().open_relay(host, "shelbi").unwrap_or_else(|e| panic!("{e:?}"));
+    relay_cache().lock().unwrap().insert(host_key(host), Arc::new(handle));
+}
+
+/// Forget the cached relay for `host` if the machine hasn't been heard from
+/// over it for `silence`: its connection went down with the machine, and
+/// waiting for it to notice takes up to half a minute.
+pub(crate) fn drop_relay_silent_for(host: &Host, silence: Duration) {
+    let mut cache = relay_cache().lock().unwrap_or_else(|p| p.into_inner());
+    let silent = |handle: &Arc<RelayHandle>| handle.channel.silent_for() >= silence;
+    let dropped = if cache.get(&host_key(host)).is_some_and(silent) { cache.remove(&host_key(host)) } else { None };
+    // Ending its `ssh` isn't for under the lock.
+    drop(cache);
+    drop(dropped);
+}
+
+/// Why an operation over a machine's relay failed.
+enum OpError {
+    /// Tailscale says the machine is offline, in so many words ([`offline`]).
+    Offline(String),
+    /// The machine couldn't be reached: its relay wouldn't start, or died.
+    Unreachable(ConnectionFailure),
+    /// The relay answered, and the operation failed.
+    Client(ClientError),
+}
+
+impl std::fmt::Display for OpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpError::Offline(sentence) => f.write_str(sentence),
+            OpError::Unreachable(ConnectionFailure { line: Some(line), .. }) => {
+                write!(f, "relay channel is unreachable: {line}")
+            }
+            OpError::Unreachable(_) => ClientError::RelayUnreachable.fmt(f),
+            OpError::Client(e) => e.fmt(f),
+        }
+    }
+}
+
+/// Whether `e` says the relay channel itself is down. A broken pipe is the
+/// same news, when an `ssh` that exited at once is written to before its
+/// output is seen to end.
+fn channel_down(e: &ClientError) -> bool {
+    match e {
+        ClientError::RelayUnreachable => true,
+        ClientError::Io(e) => e.kind() == std::io::ErrorKind::BrokenPipe,
+        _ => false,
+    }
 }
 
 /// Run `f` against a reachable relay for `host`, reconnecting once if the
 /// channel turns out to be dead — the SSH-drop recovery path. A relay that
-/// cannot be opened at all is reported as [`ClientError::RelayUnreachable`].
+/// cannot be opened at all, or that dies again, is [`OpError::Unreachable`]
+/// with the reason it gave, and a machine known to be offline
+/// [`OpError::Offline`].
+///
+/// An answer is noted for every other process ([`tailnet::note_answer`]). A
+/// relay that is merely open is not one.
 fn with_channel<T>(
     host: &Host,
     bin: &str,
     f: impl Fn(&RelayChannel) -> std::result::Result<T, ClientError>,
-) -> std::result::Result<T, ClientError> {
-    let handle = get_relay(host, bin).map_err(|_| ClientError::RelayUnreachable)?;
-    match f(handle.channel()) {
-        Err(e) if is_unreachable(&e) => {
-            // The relay died mid-request: start a fresh one and retry. The
-            // session kept running; the client reconnects by sequence number.
-            drop_relay(host);
-            let handle = get_relay(host, bin).map_err(|_| ClientError::RelayUnreachable)?;
-            f(handle.channel())
+) -> std::result::Result<T, OpError> {
+    let on_relay = |handle: &RelayHandle| {
+        let result = f(handle.channel());
+        // "No such session" is the machine talking too.
+        if let (Ok(_) | Err(ClientError::Relay(_)), Host::Ssh { host }) = (&result, host) {
+            tailnet::note_answer(host);
         }
-        other => other,
-    }
+        result
+    };
+    let attempt = || {
+        let handle = get_relay(host, bin)?;
+        match on_relay(&handle) {
+            Err(e) if channel_down(&e) => {
+                // The relay died mid-request: start a fresh one and retry. The
+                // session kept running; the client reconnects by sequence number.
+                drop_relay(host);
+                let handle = get_relay(host, bin)?;
+                on_relay(&handle).map_err(|e| handle.op_error(e))
+            }
+            other => other.map_err(OpError::Client),
+        }
+    };
+    // Tailscale may have noticed while SSH was still waiting for it.
+    attempt().map_err(|e| match e {
+        OpError::Unreachable(_) => offline(host).map_or(e, OpError::Offline),
+        _ => e,
+    })
 }
 
 /// Open a client connection to the live remote session named `name` over the
@@ -379,7 +604,7 @@ fn open_connection(ch: &RelayChannel, name: &str) -> std::result::Result<Connect
 }
 
 /// Map a relay/client error to the orchestrator [`Error`] with context.
-fn to_err(op: &str, host: &Host, name: &str, e: ClientError) -> Error {
+fn to_err(op: &str, host: &Host, name: &str, e: OpError) -> Error {
     Error::Other(format!(
         "remote {op} on session `{name}` ({}): {e}",
         host_label(host)
@@ -410,6 +635,34 @@ pub fn resolve_remote_bin(machine: &str) -> Result<String> {
     }
 }
 
+/// One real SSH attempt at `host`, [`TRY_DEADLINE`] at most, whatever Tailscale
+/// says about it. An answer is noted, so every process then knows it's up.
+pub fn try_host(host: &Host) -> std::result::Result<(), ConnectionFailure> {
+    seam().answers(host)?;
+    if let Host::Ssh { host } = host {
+        tailnet::note_answer(host);
+    }
+    Ok(())
+}
+
+/// The link to approve before anything can be started on `host`, when Tailscale
+/// wants that. It opens the shared connection to find out, if it's down, and
+/// asks nothing of a machine that has no Tailscale SSH server.
+pub(crate) fn approval_link(host: &Host) -> Option<String> {
+    let failure = seam().ready(host).err()?;
+    Some(ssh::approval_in(&failure.line?)?.to_string())
+}
+
+/// Start a relay of its own on `host` and wait for its hello: whether Shelbi's
+/// connection works there, once SSH does.
+pub fn try_relay(host: &Host) -> std::result::Result<(), ConnectionFailure> {
+    let handle = seam().open_relay(host, &relay_bin_for_host(host))?;
+    match handle.channel().peer_version(TRY_DEADLINE) {
+        Ok(_) => Ok(()),
+        Err(_) => Err(handle.failure()),
+    }
+}
+
 /// Best-effort remote `shelbi` path for a host, for starting its relay.
 ///
 /// The session backend addresses a target by [`Host`] alone, so it looks up the
@@ -419,7 +672,7 @@ pub fn resolve_remote_bin(machine: &str) -> Result<String> {
 /// its path; failing that it falls back to `shelbi` on the remote PATH. The authoritative compatibility gate runs at dispatch
 /// ([`resolve_remote_bin`], which has the machine name), so this only picks the
 /// binary to drive once dispatch has cleared it.
-pub(crate) fn relay_bin_for_host(host: &Host) -> String {
+pub fn relay_bin_for_host(host: &Host) -> String {
     match host {
         Host::Ssh { host } => {
             let records = shelbi_state::machine_state::load_machine_records();
@@ -458,7 +711,8 @@ pub fn spawn_remote_session(host: &Host, bin: &str, spec: &SpawnSpec) -> Result<
 ///
 /// A relay that answers (even "no such session") is definitive: present+alive →
 /// [`Liveness::Alive`], otherwise [`Liveness::Dead`]. A relay we cannot reach →
-/// [`Liveness::Unreachable`], never `Dead`.
+/// [`Liveness::Unreachable`], never `Dead`, with the relay's last line as the
+/// reason, or that the machine is offline.
 pub fn probe(host: &Host, name: &str) -> Liveness {
     let bin = relay_bin_for_host(host);
     match with_channel(host, &bin, |ch| ch.list_sessions()) {
@@ -469,13 +723,23 @@ pub fn probe(host: &Host, name: &str) -> Liveness {
                 Liveness::Dead
             }
         }
-        Err(ClientError::RelayUnreachable) => Liveness::Unreachable {
-            reason: format!("relay to `{}` is unreachable", host_label(host)),
+        Err(OpError::Offline(reason)) => Liveness::Unreachable { reason },
+        Err(OpError::Unreachable(failure)) => Liveness::Unreachable {
+            reason: failure.relay_reason(&host_label(host)),
         },
         Err(e) => Liveness::Unreachable {
             reason: format!("relay to `{}` failed: {e}", host_label(host)),
         },
     }
+}
+
+/// The task the live remote session `name` was started for: `None` when there
+/// is no live session of that name or the machine can't be reached,
+/// `Some(None)` for one that names no task.
+pub fn live_session_task(host: &Host, name: &str) -> Option<Option<String>> {
+    let bin = relay_bin_for_host(host);
+    let sessions = with_channel(host, &bin, |ch| ch.list_sessions()).ok()?;
+    sessions.into_iter().find(|s| s.alive && s.name == name).map(|s| s.task)
 }
 
 /// Send text (no trailing Enter) to the remote session's input.
@@ -535,7 +799,7 @@ pub fn title(host: &Host, name: &str) -> Result<String> {
         Ok(info) => Ok(info.title.unwrap_or_default().trim_end().to_string()),
         // A dead session has no live title (no running emulator to emit it);
         // report empty, which `parse_pane_title_marker` reads as "no marker".
-        Err(ClientError::Relay(_)) => Ok(String::new()),
+        Err(OpError::Client(ClientError::Relay(_))) => Ok(String::new()),
         Err(e) => Err(to_err("title", host, name, e)),
     }
 }
@@ -557,7 +821,7 @@ pub fn signal(host: &Host, name: &str, signal: Option<i32>) -> Result<()> {
     match result {
         Ok(()) => Ok(()),
         // Nothing live to kill — already gone.
-        Err(ClientError::Relay(_)) => Ok(()),
+        Err(OpError::Client(ClientError::Relay(_))) => Ok(()),
         Err(e) => Err(to_err("kill", host, name, e)),
     }
 }
@@ -571,7 +835,7 @@ pub fn resize(host: &Host, name: &str, cols: u16, rows: u16) -> Result<()> {
     });
     match result {
         Ok(()) => Ok(()),
-        Err(ClientError::Relay(_)) => Ok(()),
+        Err(OpError::Client(ClientError::Relay(_))) => Ok(()),
         Err(e) => Err(to_err("resize", host, name, e)),
     }
 }
@@ -614,6 +878,39 @@ pub fn live_session_names(host: &Host) -> Result<Vec<String>> {
         .map_err(|e| Error::Other(format!("listing remote sessions on `{}`: {e}", host_label(host))))
 }
 
+/// A worker's session that runs on a machine, whichever hub started it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveWorker {
+    /// The project id its own hub knows it by.
+    pub project: String,
+    pub workspace: String,
+    pub task: Option<String>,
+}
+
+/// Every worker that runs on `host`, for any hub. `Err` when the machine
+/// couldn't be asked.
+pub fn live_workers(host: &Host) -> Result<Vec<LiveWorker>> {
+    let bin = relay_bin_for_host(host);
+    let sessions = with_channel(host, &bin, |ch| ch.list_sessions())
+        .map_err(|e| Error::Other(format!("listing remote sessions on `{}`: {e}", host_label(host))))?;
+    let workers = sessions.into_iter().filter(|s| s.alive).filter_map(|s| {
+        let (project, workspace) = worker_of(&s.name)?;
+        Some(LiveWorker { project: project.into(), workspace: workspace.into(), task: s.task })
+    });
+    Ok(workers.collect())
+}
+
+/// The project and workspace of the agent the session `name` runs. `None` for
+/// any other session, such as a viewer beside it
+/// (`<project>/ws/<workspace>/diff`) or a job.
+fn worker_of(name: &str) -> Option<(&str, &str)> {
+    let parts: Vec<&str> = name.split('/').collect();
+    match parts.as_slice() {
+        [project, "ws", workspace] | [project, "review", workspace, "agent"] => Some((project, workspace)),
+        _ => None,
+    }
+}
+
 /// A remote session attached for streaming through its machine's relay: a
 /// client's terminal view over a session on another machine. The relay is the
 /// one this process caches for the machine, so every view over that machine
@@ -652,6 +949,16 @@ impl std::fmt::Display for RemoteAttachError {
     }
 }
 
+/// `e` from a machine that couldn't be asked at all, so a client keeps trying.
+fn unreachable(host: &Host, e: OpError) -> RemoteAttachError {
+    let host = host_label(host);
+    RemoteAttachError::Unreachable(match e {
+        OpError::Offline(sentence) => sentence,
+        OpError::Unreachable(failure) => failure.explain(&host),
+        OpError::Client(e) => format!("relay to `{host}` failed: {e}"),
+    })
+}
+
 /// Attach to the live session `name` on `host` through the machine's relay,
 /// with a full replay, for streaming into a client's terminal view. A relay
 /// that turns out dead is replaced once (the SSH-drop recovery path), so a
@@ -662,19 +969,17 @@ impl std::fmt::Display for RemoteAttachError {
 /// The user opened this, so with no relay up it first signs in
 /// ([`RemoteSsh::sign_in`]): a host that wants a password asks for it once,
 /// in a dialog, and the relay and the hub's polling then share that
-/// connection.
+/// connection. Not to a machine that is offline: the client keeps retrying, so
+/// the workspace opens once it's back.
 pub fn attach(host: &Host, name: &str) -> std::result::Result<RemoteAttach, RemoteAttachError> {
     if !relay_cached(host) {
+        if let Some(offline) = offline(host) {
+            return Err(RemoteAttachError::Unreachable(offline));
+        }
         seam().sign_in(host)?;
     }
     let bin = relay_bin_for_host(host);
-    let unreachable = |e: ClientError| match e {
-        ClientError::RelayUnreachable => {
-            RemoteAttachError::Unreachable(format!("`{}` is unreachable", host_label(host)))
-        }
-        other => RemoteAttachError::Unreachable(format!("relay to `{}` failed: {other}", host_label(host))),
-    };
-    let sessions = with_channel(host, &bin, |ch| ch.list_sessions()).map_err(unreachable)?;
+    let sessions = with_channel(host, &bin, |ch| ch.list_sessions()).map_err(|e| unreachable(host, e))?;
     let Some(session) = sessions.iter().find(|s| s.alive && s.name == name) else {
         return Err(RemoteAttachError::NoSession {
             exited: sessions.iter().any(|s| s.name == name),
@@ -685,7 +990,7 @@ pub fn attach(host: &Host, name: &str) -> std::result::Result<RemoteAttach, Remo
         Connection::connect(Box::new(stream), None, capability::ALL)
     })
     .map_err(|e| match e {
-        ClientError::RelayUnreachable => unreachable(e),
+        OpError::Offline(_) | OpError::Unreachable(_) => unreachable(host, e),
         other => RemoteAttachError::Failed(format!("attaching to `{name}` on `{}`: {other}", host_label(host))),
     })?;
     let (cols, rows) = match conn.info() {
@@ -714,29 +1019,24 @@ pub fn attach(host: &Host, name: &str) -> std::result::Result<RemoteAttach, Remo
 /// Blocking.
 pub fn open_stream(host: &Host, name: &str) -> std::result::Result<shelbi_client::RelayStream, RemoteAttachError> {
     let bin = relay_bin_for_host(host);
-    let unreachable = |e: ClientError| match e {
-        ClientError::RelayUnreachable => {
-            RemoteAttachError::Unreachable(format!("`{}` is unreachable", host_label(host)))
-        }
-        other => RemoteAttachError::Unreachable(format!("relay to `{}` failed: {other}", host_label(host))),
-    };
-    let sessions = with_channel(host, &bin, |ch| ch.list_sessions()).map_err(unreachable)?;
+    let sessions = with_channel(host, &bin, |ch| ch.list_sessions()).map_err(|e| unreachable(host, e))?;
     let Some(session) = sessions.iter().find(|s| s.alive && s.name == name) else {
         return Err(RemoteAttachError::NoSession {
             exited: sessions.iter().any(|s| s.name == name),
         });
     };
     with_channel(host, &bin, |ch| ch.open(&session.short_id)).map_err(|e| match e {
-        ClientError::RelayUnreachable => unreachable(e),
+        OpError::Offline(_) | OpError::Unreachable(_) => unreachable(host, e),
         other => RemoteAttachError::Failed(format!("opening `{name}` on `{}`: {other}", host_label(host))),
     })
 }
 
 /// Build the default-size `SpawnSpec` for a remote dispatch launch line. The
-/// launch already `cd`s into the worktree and sets the hub env before `exec`, so
-/// it is run under the login shell (`$SHELL -lc`).
+/// launch `cd`s into the worktree, sets the hub env and `exec`s the remote
+/// user's own login shell, so all it needs here is a POSIX shell that is on
+/// every machine. Never the hub's `$SHELL`: the remote may not have it (a
+/// Homebrew fish), and the session then dies without a word.
 pub fn remote_launch_spec(name: String, worktree: PathBuf, task: Option<String>, launch_line: String) -> SpawnSpec {
-    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
     let (cols, rows) = crate::session_process_backend::SessionProcessBackend::default_size();
     SpawnSpec {
         env: Vec::new(),
@@ -747,7 +1047,7 @@ pub fn remote_launch_spec(name: String, worktree: PathBuf, task: Option<String>,
         rows,
         task,
         raw_output_log: false,
-        child_argv: vec![shell, "-lc".to_string(), launch_line],
+        child_argv: vec!["/bin/sh".to_string(), "-c".to_string(), launch_line],
     }
 }
 
@@ -767,9 +1067,9 @@ mod tests {
         fn launch(&self, _: &Host, _: &str, _: &SpawnSpec) -> Result<()> {
             Err(Error::Other("no launches here".into()))
         }
-        fn open_relay(&self, _: &Host, _: &str) -> Result<RelayHandle> {
+        fn open_relay(&self, _: &Host, _: &str) -> std::result::Result<RelayHandle, ConnectionFailure> {
             *self.relays.lock().unwrap() += 1;
-            Err(Error::Other("unreachable (test)".into()))
+            Err(Error::Other("unreachable (test)".into()).into())
         }
         fn sign_in(&self, host: &Host) -> std::result::Result<(), RemoteAttachError> {
             self.sign_ins.lock().unwrap().push(host_label(host));
@@ -809,9 +1109,140 @@ mod tests {
         set_test_seam(None);
     }
 
+    /// `box`, which Tailscale says is offline, last heard from over SSH `answered`
+    /// seconds ago.
+    fn write_offline_box(answered: Option<i64>) {
+        let mut known = shelbi_state::test_support::tailscale_offline(125);
+        if let Some(secs) = answered {
+            known["last_ssh_ok"] = serde_json::json!(chrono::Utc::now() - chrono::TimeDelta::seconds(secs));
+        }
+        shelbi_state::test_support::write_tailnet_file(&shelbi_state::shelbi_home().unwrap(), 1, "box", known);
+    }
+
+    #[test]
+    fn an_offline_machine_is_unreachable_at_once() {
+        let _g = crate::test_lock::isolated_home();
+        write_offline_box(None);
+        let seam = sign_in_seam(false);
+        set_test_seam(Some(seam.clone()));
+        let host = Host::Ssh { host: "box".into() };
+        let said = "box is offline · last seen 2h ago";
+
+        assert_eq!(probe(&host, "p/ws/a"), Liveness::Unreachable { reason: said.into() });
+        let unreachable = Some(RemoteAttachError::Unreachable(said.into()));
+        assert_eq!(attach(&host, "p/ws/a").err(), unreachable);
+        assert_eq!(open_stream(&host, "p/ws/a").err(), unreachable);
+        assert_eq!(
+            send_text(&host, "p/ws/a", "hi").unwrap_err().to_string(),
+            format!("remote send-text on session `p/ws/a` (box): {said}")
+        );
+        assert_eq!(*seam.relays.lock().unwrap(), 0, "no SSH is started");
+        assert!(seam.sign_ins.lock().unwrap().is_empty(), "and no password asked for");
+
+        // Any process reached it a moment ago, so this one tries.
+        write_offline_box(Some(10));
+        let _ = probe(&host, "p/ws/a");
+        assert_eq!(*seam.relays.lock().unwrap(), 1);
+        set_test_seam(None);
+    }
+
+    /// A seam whose relay is this process serving its own (empty) sessions.
+    struct AnsweringSeam;
+
+    impl RemoteSsh for AnsweringSeam {
+        fn launch(&self, _: &Host, _: &str, _: &SpawnSpec) -> Result<()> {
+            Err(Error::Other("no launches here".into()))
+        }
+        fn open_relay(&self, _: &Host, _: &str) -> std::result::Result<RelayHandle, ConnectionFailure> {
+            let root = shelbi_state::sessions_dir()?;
+            let (hub, relay) = shelbi_core::platform::ipc::UnixStream::pair().map_err(Error::Io)?;
+            let relay_read = relay.try_clone().map_err(Error::Io)?;
+            let server = std::thread::spawn(move || {
+                let _ = shelbi_client::serve_relay(Box::new(relay_read), Box::new(relay), &root);
+            });
+            let channel = RelayChannel::new(Box::new(hub.try_clone().map_err(Error::Io)?), Box::new(hub))
+                .map_err(|e| Error::Other(e.to_string()))?;
+            Ok(RelayHandle::new(channel, Box::new(server)))
+        }
+    }
+
+    #[test]
+    fn a_relay_that_answers_is_noted_and_used_whatever_tailscale_says() {
+        let _g = crate::test_lock::isolated_home();
+        let answered = || tailnet::read().unwrap().hosts["box"].last_ssh_ok;
+        write_offline_box(Some(30));
+        let before = answered();
+        set_test_seam(Some(Arc::new(AnsweringSeam)));
+        let host = Host::Ssh { host: "box".into() };
+
+        // "No such session" is an answer.
+        assert_eq!(probe(&host, "p/ws/a"), Liveness::Dead);
+        assert!(answered() > before);
+        // Its relay is up, so nothing else is asked.
+        write_offline_box(None);
+        assert_eq!(probe(&host, "p/ws/a"), Liveness::Dead);
+        assert!(answered().is_some());
+
+        // A relay that merely opened isn't one.
+        write_offline_box(Some(30));
+        let before = answered();
+        set_test_seam(Some(Arc::new(ScriptSeam("exit 255".into()))));
+        assert!(matches!(probe(&host, "p/ws/a"), Liveness::Unreachable { .. }));
+        assert_eq!(answered(), before);
+        set_test_seam(None);
+    }
+
+    #[test]
+    fn only_a_machine_that_offers_tailscale_ssh_is_heard_at_info() {
+        let _g = crate::test_lock::isolated_home();
+        let home = shelbi_state::shelbi_home().unwrap();
+        let levels = |host: &str| {
+            let (cmd, at_info) = relay_command(&Host::Ssh { host: host.into() }, "shelbi");
+            let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+            (at_info, args.into_iter().filter(|a| a.starts_with("LogLevel=")).collect::<Vec<_>>())
+        };
+        let usual = (false, vec!["LogLevel=ERROR".to_string()]);
+        assert_eq!(levels("box"), usual, "no Tailscale here");
+
+        let online = serde_json::json!({ "tailscale": "online" });
+        shelbi_state::test_support::write_tailnet_file(&home, 1, "box", online);
+        assert_eq!(levels("box"), usual);
+        let path = home.join("tailnet.json");
+        let mut file: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        file["peers"] = serde_json::json!([
+            { "id": "nTest", "name": "box", "dns_name": "box.tail0000.ts.net", "offers_ssh": true },
+        ]);
+        std::fs::write(&path, file.to_string()).unwrap();
+        // `ssh` goes by the first one it's given.
+        assert_eq!(levels("box"), (true, vec!["LogLevel=INFO".to_string(), "LogLevel=ERROR".to_string()]));
+        assert_eq!(levels("github.com"), usual);
+        // Someone debugging has the last word.
+        std::env::set_var("SHELBI_SSH_LOG_LEVEL", "DEBUG1");
+        let debugging = levels("box");
+        std::env::remove_var("SHELBI_SSH_LOG_LEVEL");
+        assert_eq!(debugging, (false, vec!["LogLevel=DEBUG1".to_string()]));
+    }
+
+    #[test]
+    fn a_relay_at_info_says_only_why_it_was_refused() {
+        let reason = |script: &str| {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", script]);
+            let handle = RelayHandle::start(cmd, true).unwrap_or_else(|e| panic!("{e:?}"));
+            handle.failure().relay_reason("box")
+        };
+        let chatter = "echo '# Authentication checked with Tailscale SSH.' >&2; echo 'Warning: Permanently added' >&2;";
+        let refusal = "tailscale: tailnet policy does not permit you to SSH as user \"root\"";
+        assert_eq!(
+            reason(&format!("{chatter} echo '{refusal}' >&2; echo 'Connection closed by 100.64.0.3 port 22' >&2; exit 255")),
+            format!("relay to `box`: {refusal}")
+        );
+        assert_eq!(reason(&format!("{chatter} exit 255")), "relay to `box` is unreachable");
+    }
+
     #[test]
     fn a_refused_sign_in_ends_the_attach_without_a_relay() {
-        let _g = crate::test_lock::acquire();
+        let _g = crate::test_lock::isolated_home();
         let seam = sign_in_seam(true);
         set_test_seam(Some(seam.clone()));
         let host = Host::Ssh { host: "box".into() };
@@ -825,6 +1256,125 @@ mod tests {
         );
         assert_eq!(*seam.relays.lock().unwrap(), before, "no relay after a refusal");
         set_test_seam(None);
+    }
+
+    /// A seam whose relay is a local shell script standing in for `ssh … relay`.
+    struct ScriptSeam(String);
+
+    impl RemoteSsh for ScriptSeam {
+        fn launch(&self, _: &Host, _: &str, _: &SpawnSpec) -> Result<()> {
+            Err(Error::Other("no launches here".into()))
+        }
+        fn open_relay(&self, _: &Host, _: &str) -> std::result::Result<RelayHandle, ConnectionFailure> {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", &self.0]);
+            RelayHandle::spawn(cmd)
+        }
+    }
+
+    /// Run `f` against the machine `box`, whose relay is `script`.
+    fn with_relay_script<T>(script: &str, f: impl FnOnce(&Host) -> T) -> T {
+        let _g = crate::test_lock::isolated_home();
+        set_test_seam(Some(Arc::new(ScriptSeam(script.to_string()))));
+        let out = f(&Host::Ssh { host: "box".into() });
+        set_test_seam(None);
+        out
+    }
+
+    /// What `shelbi workspace list` puts in the cell.
+    fn unreachable_reason(script: &str) -> String {
+        with_relay_script(script, |host| match probe(host, "p/ws/a") {
+            Liveness::Unreachable { reason } => reason,
+            other => panic!("expected Unreachable, got {other:?}"),
+        })
+    }
+
+    #[test]
+    fn a_dead_relays_last_line_is_the_reason() {
+        for (script, reason) in [
+            (
+                "echo 'ssh: connect to host box port 22: Connection refused' >&2; exit 255",
+                "relay to `box`: Connection refused",
+            ),
+            (
+                "echo 'ssh: connect to host box port 22: Operation timed out' >&2; exit 255",
+                "relay to `box`: Operation timed out",
+            ),
+            // SSH worked; nothing here says it didn't.
+            (
+                "echo 'zsh:1: command not found: shelbi' >&2; exit 127",
+                "relay to `box`: zsh:1: command not found: shelbi",
+            ),
+            // It read our hello, then died.
+            (
+                "head -c 1 >/dev/null; echo 'the relay crashed' >&2; exit 1",
+                "relay to `box`: the relay crashed",
+            ),
+        ] {
+            assert_eq!(unreachable_reason(script), reason, "{script}");
+        }
+    }
+
+    #[test]
+    fn a_silent_relay_reads_as_it_always_has() {
+        for script in ["exit 255", "exit 0", "echo >&2; exit 1"] {
+            assert_eq!(unreachable_reason(script), "relay to `box` is unreachable", "{script}");
+        }
+    }
+
+    #[test]
+    fn a_relay_that_prints_a_lot_is_drained_to_its_last_line() {
+        // Well past a pipe's buffer: undrained, it would never get to exit.
+        assert_eq!(
+            unreachable_reason("yes 'some noise on stderr' | head -n 40000 >&2; echo 'out of memory' >&2; exit 1"),
+            "relay to `box`: out of memory"
+        );
+    }
+
+    #[test]
+    fn a_relay_that_cant_be_run_says_so() {
+        let Err(failure) = RelayHandle::spawn(Command::new("/nonexistent/ssh")) else {
+            panic!("nothing to run");
+        };
+        let reason = failure.relay_reason("box");
+        assert!(reason.starts_with("relay to `box`: couldn't run /nonexistent/ssh: "), "{reason}");
+    }
+
+    #[test]
+    fn a_relays_stderr_held_open_doesnt_hold_up_the_reason() {
+        // A ControlMaster left behind keeps the pipe open after `ssh` exits.
+        let started = Instant::now();
+        let reason = unreachable_reason("sleep 20 <&- >&- & echo 'Connection refused' >&2; exit 255");
+        assert_eq!(reason, "relay to `box`: Connection refused");
+        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn an_attach_and_an_operation_say_why_too() {
+        with_relay_script("echo 'zsh:1: command not found: shelbi' >&2; exit 127", |host| {
+            assert_eq!(
+                attach(host, "p/ws/a").err(),
+                Some(RemoteAttachError::Unreachable(
+                    "SSH to box works, but Shelbi's connection to it didn't start: zsh:1: command not found: shelbi"
+                        .into()
+                ))
+            );
+            assert_eq!(
+                send_text(host, "p/ws/a", "hi").unwrap_err().to_string(),
+                "remote send-text on session `p/ws/a` (box): relay channel is unreachable: \
+                 zsh:1: command not found: shelbi"
+            );
+        });
+        with_relay_script("exit 255", |host| {
+            assert_eq!(
+                attach(host, "p/ws/a").err(),
+                Some(RemoteAttachError::Unreachable("`box` is unreachable".into()))
+            );
+            assert_eq!(
+                send_text(host, "p/ws/a", "hi").unwrap_err().to_string(),
+                format!("remote send-text on session `p/ws/a` (box): {}", ClientError::RelayUnreachable)
+            );
+        });
     }
 
     fn rec(path: &str, version: &str, compatible: bool) -> shelbi_state::machine_state::MachineRecord {

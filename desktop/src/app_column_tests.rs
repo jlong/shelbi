@@ -1969,3 +1969,59 @@ fn a_dialog_opened_before_the_content_attaches_keeps_the_keys(cx: &mut TestAppCo
     assert!(window_focused, "the palette's keys stay with it");
     assert!(!c.workspace_content_has_keys(), "the attach didn't take them");
 }
+
+// --- The dark background follows the focus (`focus-background`): which of the
+// column and the main area has it, by the keys. The split tab's panes are in
+// `app_pane_tests.rs`.
+
+impl Column {
+    /// The color painted at the column's foot and the main area's, against
+    /// the theme's two surfaces: exactly one is on the canvas.
+    fn nav_dark(&mut self) -> bool {
+        use super::surface_host::painted;
+        self.advance(Duration::from_millis(600));
+        self.h.draw();
+        let area = self.bounds("leading-column").expect("the column shows");
+        let at = gpui::point(area.left() + px(3.0), area.bottom() - px(3.0));
+        let (fill, theme) = self
+            .h
+            .cx
+            .update(|window, cx| (painted::fill(window, at).expect("painted"), *cx.global::<crate::theme::Theme>()));
+        let dark = painted::same(fill, theme.canvas);
+        assert!(dark || painted::same(fill, theme.sidebar), "neither surface: {fill:?}");
+        assert_eq!(dark, self.read(|w, _| w.nav_is_dark()));
+        dark
+    }
+}
+
+#[gpui::test]
+fn the_sidebar_is_dark_while_it_has_the_keys(cx: &mut TestAppContext) {
+    let mut c = Column::open_on_orchestrator(cx);
+    c.update(|w, window, cx| w.focus_main(window, cx));
+    assert!(!c.nav_dark(), "the chat has the keys");
+    c.update(|w, window, cx| w.focus_sidebar(window, cx));
+    assert!(c.nav_dark(), "the sidebar has them");
+    // Its arrows keep it there.
+    c.h.key("down");
+    assert!(c.nav_dark());
+    // Hidden, the main area is all there is; shown again it rests.
+    c.update(|w, _, cx| w.toggle_sidebar(cx));
+    c.advance(Duration::from_millis(600));
+    assert!(!c.read(|w, _| w.nav_is_dark()));
+    c.update(|w, _, cx| w.toggle_sidebar(cx));
+    assert!(!c.nav_dark(), "it came back without the keys");
+}
+
+#[gpui::test]
+fn a_task_panel_is_dark_while_it_has_the_keys(cx: &mut TestAppContext) {
+    let mut c = Column::open_on_orchestrator(cx);
+    c.open_review();
+    c.update(|w, window, cx| w.focus_sidebar(window, cx));
+    assert!(c.nav_dark(), "the review panel has the keys");
+    c.update(|w, window, cx| w.focus_main(window, cx));
+    let review_has = c.update(|w, window, cx| {
+        use gpui::Focusable;
+        w.review.as_ref().is_some_and(|r| r.focus_handle(cx).is_focused(window))
+    });
+    assert_eq!(c.nav_dark(), review_has, "with the panel, whoever has the keys");
+}

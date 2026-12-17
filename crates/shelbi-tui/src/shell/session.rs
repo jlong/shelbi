@@ -126,6 +126,15 @@ pub struct SessionManager {
     supervise: bool,
 }
 
+/// What [`SessionManager::pump_output_at_most`] did.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Pumped {
+    /// The screen changed, so the caller redraws.
+    pub changed: bool,
+    /// How many events it applied.
+    pub events: usize,
+}
+
 /// What the main area should draw right now.
 pub enum MainState<'a> {
     Empty,
@@ -460,26 +469,26 @@ impl SessionManager {
     /// `true` if the screen changed (so the caller redraws), and rings the
     /// terminal bell if the session asked for one.
     pub fn pump_output(&mut self, ring_bell: &mut bool) -> bool {
-        self.pump_output_at_most(ring_bell, usize::MAX, None)
+        self.pump_output_at_most(ring_bell, usize::MAX, || false).changed
     }
 
     /// [`pump_output`](Self::pump_output), applying at most `budget` events
-    /// and stopping at `until` (after at least one): the rest wait for the
-    /// next tick, so many busy split panes share the frame instead of one
-    /// starving the others (catalog row 32).
-    pub fn pump_output_at_most(&mut self, ring_bell: &mut bool, budget: usize, until: Option<Instant>) -> bool {
+    /// and stopping once `out_of_time` says so (asked after each event, so at
+    /// least one applies): the rest wait for the next tick, so many busy split
+    /// panes share the frame instead of one starving the others (catalog row
+    /// 32).
+    pub fn pump_output_at_most(&mut self, ring_bell: &mut bool, budget: usize, mut out_of_time: impl FnMut() -> bool) -> Pumped {
+        let mut pumped = Pumped::default();
         let Slot::Live(live) = &mut self.slot else {
-            return false;
+            return pumped;
         };
-        let mut changed = false;
-        let mut left = budget;
-        while left > 0 {
+        while pumped.events < budget {
             let Some(ev) = live.events.try_recv() else {
                 break;
             };
-            changed |= live.pane.apply_event(ev);
-            left -= 1;
-            if until.is_some_and(|t| Instant::now() >= t) {
+            pumped.changed |= live.pane.apply_event(ev);
+            pumped.events += 1;
+            if out_of_time() {
                 break;
             }
         }
@@ -487,7 +496,7 @@ impl SessionManager {
             *ring_bell = true;
             live.pane.bell = false;
         }
-        changed
+        pumped
     }
 
     pub fn current_target(&self) -> Option<&SessionRef> {

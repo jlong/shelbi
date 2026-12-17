@@ -1540,7 +1540,7 @@ impl WorkspaceView {
     /// Workspace frames' 1px rule at the top, 2167:653). Without the panel,
     /// the idle page's toolbar heads it.
     pub fn render_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let toolbar = if self.has_panel() { None } else { self.render_toolbar(&theme, cx) };
         div()
             .id("workspace-view")
@@ -1585,7 +1585,7 @@ impl Render for WorkspaceView {
             window.focus(&target, cx);
         }
         self.land_wanted_content(window, cx);
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         // The current view switch's chip slides when the main area changes.
         let chip = {
             let key = self.header().map(|_| match self.panel.active() {
@@ -2348,7 +2348,7 @@ pub(crate) mod tests {
 
         // The insets around the grid are the grid's color: the main area's
         // canvas, as around the orchestrator's.
-        let theme = h.cx.update(|_, cx| *cx.global::<Theme>());
+        let theme = h.cx.update(|_, cx| Theme::of(cx));
         assert_eq!(theme.terminal_surface(MAIN_AREA_SURFACE), theme.canvas);
     }
 

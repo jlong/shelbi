@@ -946,14 +946,16 @@ mod tests {
             id: MachineId::Host(host.into()),
             name: host.into(),
             status,
+            offline: None,
             current: false,
         };
-        let rows = entries(&[
+        let machines = [
             machine("mac2", MachineStatus::Connected),
             machine("build1", MachineStatus::Connecting),
             machine("devbox", MachineStatus::Error(MachineError::HostKey)),
             machine("win1", MachineStatus::Recent),
-        ]);
+        ];
+        let rows = entries(&machines, chrono::Utc::now());
         let drawn: Vec<(Icon, Hsla)> = rows.iter().take(4).map(|e| icon_for(e, &theme)).collect();
         assert_eq!(drawn[0], (icons::CIRCLE_SOLID_MENU, theme.icon_green));
         assert_eq!(drawn[1], (icons::CIRCLE_SOLID_MENU, theme.icon_yellow));

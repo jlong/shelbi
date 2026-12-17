@@ -136,6 +136,10 @@ enum SettingsMsg {
     Written(Result<shelbi_state::UserConfig, String>, Option<PanelTools>),
     /// The installed editors and diff tools, for General's pickers.
     ToolsDetected(shelbi_state::tools::DetectedTools),
+    /// A look for Tailscale ended (`None`: it couldn't look).
+    Tailscale(Option<shelbi_app::settings::tailscale::Reading>),
+    /// What the user chose for a machine's Tailscale SSH was saved, or why not.
+    SshChosen(Result<(), String>),
     /// The Workflows page's read of its project's workflow config.
     WorkflowsLoaded(Ticket, Box<Result<WorkflowConfig, String>>),
     /// One Workflows edit, applied and saved.
@@ -200,6 +204,10 @@ pub(crate) type TrackerServiceFor =
 pub(crate) type DocsPortsFor = Arc<
     dyn Fn(&str) -> (shelbi_app::settings::store::Store, shelbi_app::settings::docs::Ask) + Send + Sync,
 >;
+
+/// Looks for Tailscale (blocking; run off the UI thread). Production reads
+/// the machine; a test's finds nothing unless it says so.
+type TailscaleReader = Arc<dyn Fn() -> Option<shelbi_app::settings::tailscale::Reading> + Send + Sync>;
 
 /// Reads the General summary for a project (blocking; run off the UI thread).
 type SettingsReader = Arc<dyn Fn(Option<&str>) -> GeneralSummary + Send + Sync>;
@@ -1715,6 +1723,7 @@ struct ShellState {
     /// Detects General's installed tools (disk in production; a fixture in
     /// tests).
     tools_reader: ToolsReader,
+    tailscale_reader: TailscaleReader,
     /// What the open panels' Edit / View Diff become after a General save.
     panel_tools: PanelToolsReader,
     /// `keys.yaml` for the Keybindings page (disk in production).
@@ -1730,7 +1739,7 @@ struct ShellState {
     pool_service: PoolService,
     /// Runs the machine form's saves (the shared service; scripted in tests).
     machine_service: shelbi_app::settings::machine_form::MachineService,
-    /// Runs the machine form's readiness checks and Install CLI, and records
+    /// Runs the machine form's readiness checks and setup, and records
     /// what they verify (`machine_readiness`'s in production; scripted in
     /// tests).
     readiness_service: shelbi_app::settings::machine_check::ReadinessService,
@@ -1960,6 +1969,13 @@ impl ShellState {
         });
         #[cfg(test)]
         let tools_reader: ToolsReader = Arc::new(|_| settings::fixture_detected());
+        #[cfg(not(test))]
+        let tailscale_reader: TailscaleReader = {
+            let ssh = crate::launch::ssh_actions();
+            Arc::new(move || shelbi_app::settings::tailscale::read(&|host, name| ssh.busy(host, name)))
+        };
+        #[cfg(test)]
+        let tailscale_reader: TailscaleReader = Arc::new(|| None);
         let panel_tools: PanelToolsReader = Arc::new(|project: &str, cfg: &shelbi_state::UserConfig| {
             // Tests never read a project from the real `~/.shelbi`.
             let diff_command = !cfg!(test)
@@ -2087,6 +2103,7 @@ impl ShellState {
             tracker_service,
             docs_ports,
             tools_reader,
+            tailscale_reader,
             panel_tools,
             keys_store,
             agents_reader,
@@ -3833,6 +3850,12 @@ impl ShellState {
                 self.overlay = Some(ActiveOverlay::add_project(&cwd));
             }
             LaunchStep::ConnectDialog => self.open_connect_remote(),
+            LaunchStep::OfferSetup(host, error) => {
+                self.open_connect_remote();
+                if let Some(ActiveOverlay::ConnectRemote(dialog)) = self.overlay.take() {
+                    self.overlay = Some(ActiveOverlay::ConnectRemote(Box::new(dialog.for_failure(&host, &error))));
+                }
+            }
             LaunchStep::Connected(session) => self.remote_connected(&session),
         }
     }
@@ -4283,11 +4306,11 @@ impl ShellState {
         }
     }
 
-    /// Run a machine form's readiness request (a check, or Install CLI then a
+    /// Run a machine form's readiness request (a check, or an install then a
     /// check) off the UI thread through the shared service, which records
     /// what it verified of a machine the project has; the outcome comes back
     /// for the form that asked. A check stops when its flag trips (the form
-    /// closed, or moved off it); an install runs to its end.
+    /// closed, or moved off it); an install only for Cancel.
     fn run_check(&mut self, job: settings::workspaces::CheckJob) {
         let service = self.readiness_service.clone();
         let tx = self.settings_tx.clone();
@@ -4631,6 +4654,8 @@ impl ShellState {
                     }
                 }
                 SettingsMsg::ToolsDetected(detected) => self.settings.tools_detected(detected),
+                SettingsMsg::Tailscale(reading) => self.settings.tailscale_read(Instant::now(), reading),
+                SettingsMsg::SshChosen(result) => self.settings.ssh_chosen(result),
                 SettingsMsg::WorkflowsLoaded(ticket, config) => {
                     self.settings.workflows_loaded(&ticket, *config);
                 }
@@ -4730,9 +4755,15 @@ impl ShellState {
         if self.settings_open() {
             let (probed, due) = self.settings.tick(Instant::now());
             landed |= probed;
+            landed |= self.settings.poll_ssh();
             if due {
                 self.load_settings(true);
             }
+            if self.settings.begin_tailscale(Instant::now()) {
+                self.look_for_tailscale();
+            }
+            let look = self.settings.poll_machine(Instant::now());
+            self.apply_settings_action(look);
         }
         // A theme config.yaml now holds (read on entering Settings or after
         // an outside edit, or just saved): every surface paints in it from
@@ -4744,6 +4775,32 @@ impl ShellState {
         landed
     }
 
+    /// Look for Tailscale off the UI thread, for General's group and
+    /// Workspaces' line.
+    fn look_for_tailscale(&mut self) {
+        let reader = self.tailscale_reader.clone();
+        let tx = self.settings_tx.clone();
+        let spawned = std::thread::Builder::new().name("shelbi-shell-tailscale".into()).spawn(move || {
+            let _ = tx.send(SettingsMsg::Tailscale(reader()));
+        });
+        if spawned.is_err() {
+            self.settings.tailscale_read(Instant::now(), None);
+        }
+    }
+
+    /// Save what the user chose for a machine's Tailscale SSH, off the UI
+    /// thread: it may wait for a connection to close.
+    fn choose_ssh(&mut self, choice: shelbi_app::settings::tailscale_ssh::Choice) {
+        let ssh = self.settings.ssh_actions();
+        let tx = self.settings_tx.clone();
+        let spawned = std::thread::Builder::new().name("shelbi-shell-ssh-choice".into()).spawn(move || {
+            let _ = tx.send(SettingsMsg::SshChosen(ssh.choose(&choice)));
+        });
+        if let Err(e) = spawned {
+            self.settings.ssh_chosen(Err(format!("couldn't start the save: {e}")));
+        }
+    }
+
     /// Write one preference off the UI thread (General's immediate-save
     /// controls). The form shows it pending until the result lands.
     fn write_setting(&mut self, change: shelbi_app::settings::general::Change) {
@@ -4751,11 +4808,15 @@ impl ShellState {
         let panel_tools = self.panel_tools.clone();
         // An open panel's Edit / View Diff follow the new setting.
         let project = self.client.project().map(str::to_string).filter(|_| self.review.is_some() || self.workspace.is_some());
+        let ssh = self.settings.ssh_actions();
         let tx = self.settings_tx.clone();
         let spawned = std::thread::Builder::new()
             .name("shelbi-shell-settings-write".into())
             .spawn(move || {
                 let written = writer(&change);
+                if written.is_ok() && change.is_tailscale_switch() {
+                    ssh.settle();
+                }
                 let tools = match (&written, project) {
                     (Ok(cfg), Some(project)) => Some(panel_tools(&project, cfg)),
                     _ => None,
@@ -4797,6 +4858,10 @@ impl ShellState {
             SettingsAction::Reload => self.load_settings(true),
             SettingsAction::Save => self.save_settings(),
             SettingsAction::Write(change) => self.write_setting(change),
+            SettingsAction::ChooseSsh(choice) => self.choose_ssh(choice),
+            SettingsAction::LookForTailscale => self.settings.ask_for_tailscale(),
+            SettingsAction::OpenUrl(url) => self.open_url(url),
+            SettingsAction::Copy(text) => copy_to_clipboard(&text),
             SettingsAction::EditFile(path) => self.pending_editor = Some(path),
             SettingsAction::Commit => self.start_workflows_commit(),
             SettingsAction::EditWorkflow { name, status } => self.edit_workflow(&name, status),
@@ -9373,6 +9438,7 @@ mod tests {
             estimate: None,
             next_alert_at: None,
             started_by: None,
+            remote: None,
         };
         let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
         st.apply_snapshot(snapshot(vec![job]));
@@ -9585,6 +9651,70 @@ mod tests {
         ));
         std::fs::create_dir_all(&home).unwrap();
         home
+    }
+
+    /// A home whose `tailscale` counts its runs, read by the shell's real look
+    /// for it, for the smoke test: with the setting off, nothing in the TUI may
+    /// run it, whatever later work adds. Dropped, the home is put back.
+    struct CountedTailscale {
+        home: PathBuf,
+        before: Option<std::ffi::OsString>,
+        tailscale: shelbi_state::test_support::CountingTailscale,
+        _env: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl CountedTailscale {
+        fn off() -> Self {
+            let env = crate::test_support::ENV_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let home = temp_home("tailscale");
+            let before = std::env::var_os("SHELBI_HOME");
+            std::env::set_var("SHELBI_HOME", &home);
+            let tailscale = shelbi_state::test_support::CountingTailscale::install(&home, false);
+            CountedTailscale { home, before, tailscale, _env: env }
+        }
+
+        /// Open Settings on `page` and let the look for Tailscale it starts land.
+        fn look(&self, st: &mut ShellState, page: SettingsPage) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            st.tailscale_reader = Arc::new(move || {
+                let reading = shelbi_app::settings::tailscale::read(&|_, _| None);
+                tx.send(()).unwrap();
+                reading
+            });
+            assert!(!st.settings_open());
+            st.open_settings_at(Some(page));
+            st.poll_settings();
+            rx.recv_timeout(Duration::from_secs(30)).unwrap_or_else(|_| panic!("{page:?} looks for Tailscale"));
+            // The read is in; its message follows at once.
+            while st.settings.looking_for_tailscale() {
+                st.poll_settings();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            st.leave_settings();
+        }
+
+        /// After the shell has done all it does: nothing ran `tailscale`,
+        /// though what it looks for is there to run.
+        fn check(self, st: &mut ShellState) {
+            self.look(st, SettingsPage::General);
+            self.look(st, SettingsPage::Workspaces);
+            // What the Connect dialog and Add machine ask for when they open.
+            assert!(shelbi_app::launch::tailnet_peers(None).is_empty());
+            assert_eq!(self.tailscale.runs(), [""; 0]);
+            self.tailscale.set(true);
+            self.look(st, SettingsPage::General);
+            assert_eq!(self.tailscale.runs().len(), 1, "it counts: on, the same look runs it");
+        }
+    }
+
+    impl Drop for CountedTailscale {
+        fn drop(&mut self) {
+            match self.before.take() {
+                Some(home) => std::env::set_var("SHELBI_HOME", home),
+                None => std::env::remove_var("SHELBI_HOME"),
+            }
+            let _ = std::fs::remove_dir_all(&self.home);
+        }
     }
 
     /// Run `body` in a temp `SHELBI_HOME` with the Zen intro already seen and
@@ -10673,6 +10803,7 @@ mod tests {
                 tags: vec![],
                 remote: None,
                 reachability: shelbi_orchestrator::machine::Reachability::Reachable,
+                notice: None,
                 workspaces: vec![MachineWorkspace {
                     name: "alpha".into(),
                     is_review_slot: false,
@@ -12541,9 +12672,11 @@ mod tests {
     /// run through the real UI path (Ctrl+Space opens the palette, the title is
     /// typed, the arrows land on the entry, Enter runs it), the frame is drawn
     /// on ratatui's `TestBackend` with the entry on screen, and the command's
-    /// effect is what reaches the executor.
+    /// effect is what reaches the executor. Tailscale is there but turned off,
+    /// and none of it may run `tailscale`.
     #[test]
     fn every_registry_command_runs_from_the_palette() {
+        let tailscale = CountedTailscale::off();
         let mut st = smoke_state();
         // `alpha`'s Developer shown, so its Switch Provider is listed.
         if let Some(row) = st.sidebar_model.as_mut().and_then(|m| m.workspaces.iter_mut().find(|w| w.name == "alpha")) {
@@ -12681,6 +12814,8 @@ mod tests {
         ] {
             assert!(ran.iter().any(|r| r == id), "{id} was walked");
         }
+        st.effect_tap = None;
+        tailscale.check(&mut st);
     }
 
     /// A smoke state whose `alpha` works on `t-1` as the Developer, shown in
@@ -13664,6 +13799,39 @@ mod tests {
         settle_settings(st);
         st.poll_settings();
         press(st, KeyCode::Tab);
+    }
+
+    /// What Tailscale SSH's part of General asks of the shell: every call that
+    /// reaches a machine is made off the UI thread, and the link opens.
+    #[test]
+    fn general_runs_tailscale_ssh_off_the_ui_thread() {
+        use shelbi_app::settings::tailscale::{Reading, Tailscale};
+        use shelbi_app::settings::tailscale_ssh::test_support::{every_row, FakeSsh};
+        let mut st = settings_state();
+        let fake = Arc::new(FakeSsh::default());
+        st.settings.set_ssh_actions(fake.clone());
+        st.tailscale_reader = Arc::new(|| {
+            Some(Reading { found: Tailscale::Running, machines: every_row(), again: Duration::from_secs(60) })
+        });
+        on_general_page(&mut st);
+        settle_until(&mut st, "the machines show", |st| st.settings.focus_on("devbox").is_some());
+        let go = |st: &mut ShellState, label: &str| {
+            let at = st.settings.focus_on(label).unwrap_or_else(|| panic!("{label} is on the page"));
+            (0..60).for_each(|_| press(st, KeyCode::Up));
+            (0..at).for_each(|_| press(st, KeyCode::Down));
+            press(st, KeyCode::Enter);
+        };
+
+        go(&mut st, "Connect with Tailscale SSH");
+        settle_until(&mut st, "connections follow the switch", |_| fake.calls() == ["settle"]);
+
+        go(&mut st, "devbox");
+        press(&mut st, KeyCode::Down);
+        press(&mut st, KeyCode::Enter);
+        settle_until(&mut st, "the choice is saved", |_| fake.calls() == ["settle", "choose devbox On"]);
+
+        go(&mut st, "Open Link");
+        assert_eq!(st.opened_urls, ["https://login.tailscale.com/a/123"]);
     }
 
     /// Settings ▸ Appearance, read, with the focus on its Mode row.
@@ -15827,6 +15995,42 @@ workspaces:
         assert!(st.refresh_requests.get() > refreshes, "the sidebar and runtime views refresh");
     }
 
+    /// Ctrl+T reaches both forms through the shell: none of its own keys
+    /// takes it first, and its tick reads the machines.
+    #[test]
+    fn ctrl_t_lists_the_tailnets_machines_in_both_forms() {
+        use crate::tailnet_picker::tests::{plan_peers, reader};
+        let _home = PoolHome::new(false);
+        let mut st = machines_state(Arc::new(FakeOps::default()));
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 50)).unwrap();
+        let mut pick = |st: &mut ShellState| {
+            let hinted = wait_until(Duration::from_secs(5), || {
+                st.poll_settings();
+                st.poll_launch();
+                draw_frame(&mut term, st).unwrap();
+                screen_text(&term).contains("Ctrl+T: pick from your tailnet")
+            });
+            assert!(hinted, "the machines are read");
+            ctrl(st, 't');
+            press(st, KeyCode::Down);
+            draw_frame(&mut term, st).unwrap();
+            assert!(screen_text(&term).contains("offline · last seen 2h ago"));
+            press(st, KeyCode::Enter);
+        };
+        st.settings.workspaces_mut().set_peers(|_| reader(plan_peers()));
+        type_key(&mut st, 'm');
+        pick(&mut st);
+        assert_eq!(st.settings.workspaces().machine_form().unwrap().text(MachineField::Host), "ohmacky");
+        press(&mut st, KeyCode::Esc);
+
+        st.effect_tap = None;
+        let recents = shelbi_app::launch::RecentRemotes::live();
+        let dialog = crate::launch::ConnectDialog::new(st.remote.clone().unwrap(), recents, false);
+        st.overlay = Some(ActiveOverlay::ConnectRemote(Box::new(dialog.with_peers(reader(plan_peers())))));
+        pick(&mut st);
+        assert!(matches!(&st.overlay, Some(ActiveOverlay::ConnectRemote(d)) if d.flow().host() == "ohmacky"));
+    }
+
     #[test]
     fn adding_a_machine_writes_the_global_config_through_the_shared_service() {
         add_machine_from_the_keyboard(false);
@@ -15837,7 +16041,7 @@ workspaces:
         add_machine_from_the_keyboard(true);
     }
 
-    /// The machine form's readiness check and Install CLI from real key
+    /// The machine form's readiness check and setup from real key
     /// events: the work runs on its own thread (the loop keeps taking keys,
     /// which stay in the form), nothing is written to the project's config
     /// until Add machine, and the binary the check verified is recorded once
@@ -15899,7 +16103,7 @@ workspaces:
         assert_eq!(form_now.panel().title, "Shelbi CLI needed");
         assert!(form_now.offers_install());
 
-        // Install CLI, then the check again.
+        // Set Up, already checked: the install, then the check again.
         let after = Remote {
             path_bin: None,
             home_bin: Some(("/home/me/.shelbi/bin/shelbi", "shelbi 0.9.0")),
@@ -15907,7 +16111,7 @@ workspaces:
         };
         script.push(vec![missing.reply(), Ok(out(0, &installed("0.9.0"), "")), after.reply()]);
         press(&mut st, KeyCode::Tab); // Test
-        press(&mut st, KeyCode::Tab); // Install CLI
+        press(&mut st, KeyCode::Tab); // Set Up
         press(&mut st, KeyCode::Enter);
         assert!(
             wait_until(Duration::from_secs(5), || {

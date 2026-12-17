@@ -27,7 +27,7 @@ use super::*;
 use shelbi_app::panes::PaneCommand;
 use crate::panes::set::{DividerDrag, Ended, PaneMachine, PaneSession};
 use crate::panes::{self, PaneSet, BELL_FLASH, CLOSE_CONFIRM, RESIZE_SHARE, SPLIT_INSET_X, SPLIT_INSET_Y};
-use crate::views::session_view::{OnDeath, PaneExit, SessionDeps};
+use crate::views::session_view::{OnDeath, PaneExit, SessionDeps, MAIN_AREA_SURFACE};
 
 /// Two presses on a divider this close together are a double-click
 /// (equalize), for a host whose clicks don't count themselves.
@@ -47,8 +47,12 @@ impl ShelbiWindow {
     // ----- the shown tab's set ---------------------------------------------------
 
     /// The tab whose panes show: the shown project tab, or the shown shell
-    /// tab. `None` on the New tab and the chooser.
+    /// tab. `None` on the New tab and the chooser, and while Settings shows in
+    /// a shell's place.
     pub(crate) fn pane_tab(&self) -> Option<String> {
+        if self.settings_alone() {
+            return None;
+        }
         if self.chooser {
             return self.shell.clone();
         }
@@ -148,6 +152,8 @@ impl ShelbiWindow {
     /// equalizes; a split and Close Pane are this window's own. ⌘W reaches
     /// Close Pane through the window's Close ([`Self::close_focused_pane`]).
     pub(crate) fn run_pane_command(&mut self, cmd: PaneCommand, window: &mut Window, cx: &mut Context<Self>) {
+        // A name's field would keep the keyboard from the pane.
+        self.commit_rename(window, cx);
         let arranged = match cmd {
             PaneCommand::SplitRight => Arranged::Split(SplitDir::Right),
             PaneCommand::SplitDown => Arranged::Split(SplitDir::Down),
@@ -435,6 +441,7 @@ impl ShelbiWindow {
         let view = cx.new(|cx| {
             let mut view = SessionView::new(&project, SessionRef::Pane(id.clone()), &view_name, handle, deps, None, cx);
             view.set_on_death(OnDeath::Pane);
+            view.set_surface(MAIN_AREA_SURFACE);
             view.set_inset_x(inset_x);
             view.set_inset_y(inset_y, inset_y);
             if attach {
@@ -789,6 +796,7 @@ impl ShelbiWindow {
     /// A press on an unfocused session pane: it takes focus, and the press
     /// stops there (the program never sees it).
     pub(crate) fn pane_clicked(&mut self, tab: &str, id: &PaneId, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_rename(window, cx);
         let Some(set) = self.panes_of(tab) else {
             return;
         };
@@ -805,9 +813,12 @@ impl ShelbiWindow {
         let Some(set) = self.panes_of(tab) else {
             return;
         };
-        if set.main_focused() {
+        if set.main_focused() && self.client.focus() == Focus::Main {
             return;
         }
+        let Some(set) = self.panes_of(tab) else {
+            return;
+        };
         if let Some(main) = set.layout.main_pane().cloned() {
             set.layout.focus_pane(&main);
         }

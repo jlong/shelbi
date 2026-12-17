@@ -32,7 +32,7 @@ use gpui::{
 use shelbi_app::reachability::{ReachabilityProber, REACHABILITY_BACKOFF_MAX, REACHABILITY_CADENCE};
 use shelbi_app::theme::Tone;
 use shelbi_app::view::{
-    reachability_label, remote_binary_label, workspace_state_badge, MachineRow, MachineWorkspace,
+    capitalize, offline_detail, reachability_label, remote_binary_label, MachineRow, MachineWorkspace,
     MachinesModel,
 };
 use shelbi_app::CommandKind;
@@ -253,7 +253,19 @@ impl MachinesView {
                 .flex_none()
                 .gap(px(2.0))
                 .child(machine_header(theme, machine))
-                .when_some(machine_metadata(theme, machine), |d, line| d.child(line));
+                .when_some(machine_metadata(theme, machine), |d, line| d.child(line))
+                .when_some(machine.notice.clone(), |d, notice| {
+                    let id = format!("machine-notice-{}", machine.name);
+                    let color = machines_tone(theme, Tone::Yellow);
+                    d.child(
+                        div()
+                            .debug_selector(move || id)
+                            .flex_none()
+                            .type_style(Type::XSmall)
+                            .text_color(color)
+                            .child(notice),
+                    )
+                });
             if machine.workspaces.is_empty() {
                 group = group.child(
                     div()
@@ -266,7 +278,7 @@ impl MachinesView {
             for (wi, ws) in machine.workspaces.iter().enumerate() {
                 let selected = self.state.is_selected(mi, wi);
                 group = group.child(
-                    workspace_row(theme, ws, selected)
+                    workspace_row(theme, machine, ws, selected)
                         .id(("machine-workspace", mi * 1000 + wi))
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                             let intents = this.state.click(mi, wi);
@@ -286,7 +298,7 @@ impl Render for MachinesView {
             self.needs_focus = false;
             window.focus(&self.focus, cx);
         }
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         let count = self.state.model().workspace_count();
         let divider = || div().h(px(1.0)).flex_none().bg(theme.divider);
         div()
@@ -359,7 +371,9 @@ const RUNNER_W: f32 = 96.0;
 
 /// A machine's heading: `gpu   ssh gpu.lan   ● reachable`. The name is loud,
 /// where it is muted, and a remote's live reachability follows in its tone
-/// (green reachable, red with the reason when not, muted while checking).
+/// (green reachable, red with the reason when not, muted while checking). An
+/// offline machine's "Last seen 2h ago" is on the line under it
+/// ([`machine_metadata`]).
 fn machine_header(theme: &Theme, m: &MachineRow) -> impl IntoElement {
     let location = if m.is_local {
         "local".to_string()
@@ -404,8 +418,8 @@ fn machine_header(theme: &Theme, m: &MachineRow) -> impl IntoElement {
         })
 }
 
-/// The line under a machine's heading: its tags, then (remotes) the
-/// recorded `shelbi` binary, `[gpu, linux]   /usr/local/bin/shelbi v0.10.0`.
+/// The line under a machine's heading: when an offline one was last seen, its
+/// tags, then (remotes) the recorded `shelbi` binary, `[gpu, linux]   /usr/local/bin/shelbi v0.10.0`.
 /// `None` for a local machine with no tags.
 fn machine_metadata(theme: &Theme, m: &MachineRow) -> Option<gpui::Div> {
     if m.is_local && m.tags.is_empty() {
@@ -431,6 +445,16 @@ fn machine_metadata(theme: &Theme, m: &MachineRow) -> Option<gpui::Div> {
             .h(px(24.0))
             .min_w_0()
             .type_style(Type::XSmall)
+            .when_some(offline_detail(&m.reachability, chrono::Utc::now()), |d, detail| {
+                let id = format!("machine-last-seen-{}", m.name);
+                d.child(
+                    div()
+                        .debug_selector(move || id)
+                        .flex_none()
+                        .text_color(theme.muted)
+                        .child(capitalize(&detail)),
+                )
+            })
             .when(!m.tags.is_empty(), |d| {
                 d.child(
                     div()
@@ -459,17 +483,17 @@ fn machines_tone(theme: &Theme, tone: Tone) -> gpui::Hsla {
 /// The state cell: the observed state, except that a review slot serving its
 /// task reads `review` (the Machines frame); a slot still starting its server
 /// says so in the review cell.
-fn state_cell(w: &MachineWorkspace) -> (&'static str, Tone) {
+fn state_cell(m: &MachineRow, w: &MachineWorkspace) -> (&'static str, Tone) {
     match w.state {
         Some(shelbi_state::WorkspaceState::Serving) => ("review", Tone::Cyan),
-        state => workspace_state_badge(state),
+        _ => m.workspace_badge(w),
     }
 }
 
 /// One workspace: name, state, runner, `<status>: <task title>`, a review
 /// slot's server, and the branch right-aligned.
-fn workspace_row(theme: &Theme, w: &MachineWorkspace, selected: bool) -> gpui::Div {
-    let (state, state_tone) = state_cell(w);
+fn workspace_row(theme: &Theme, m: &MachineRow, w: &MachineWorkspace, selected: bool) -> gpui::Div {
+    let (state, state_tone) = state_cell(m, w);
     let review = w.review.as_ref().and_then(|r| {
         // A serving slot already reads `review` in the state cell; say only
         // what that doesn't: a server still starting, and its URL.
@@ -547,7 +571,7 @@ fn workspace_row(theme: &Theme, w: &MachineWorkspace, selected: bool) -> gpui::D
         // The task by title; its id (what `shelbi workspace list` prints) on
         // hover.
         .child({
-            let cell = w.task_cell();
+            let cell = m.task_cell(w);
             let ids = w.assignment.cell();
             div()
                 .id(SharedString::from(format!("machine-task-{}", w.name)))

@@ -216,10 +216,14 @@ impl RetireHost for RealSystemd {
 /// Tell the user why a stop is taking a while: the daemon finishes the jobs it
 /// already accepted (a merge, say) before it exits.
 fn say_waiting_for_jobs() {
-    println!(
+    println!("{}", waiting_for_jobs());
+}
+
+fn waiting_for_jobs() -> String {
+    format!(
         "shelbi daemon: waiting for running jobs to finish (at most {}s)...",
         shelbi_state::DAEMON_JOB_DRAIN.as_secs()
-    );
+    )
 }
 
 /// [`shelbi_state::stop_daemon_with`]: SIGTERM, a bounded drain, then SIGKILL.
@@ -322,14 +326,26 @@ pub(super) fn stop() -> Result<()> {
 /// supervisor. Retires any leftover unit first so its respawn loop can't bring
 /// the old binary back between the stop and the start.
 pub(super) fn restart() -> Result<()> {
+    restart_saying(&mut |line| println!("{line}"))
+}
+
+/// [`restart`] with nothing on stdout, for a caller whose stdout is an answer
+/// ([`super::after_update`]).
+pub(super) fn restart_quietly() -> Result<()> {
+    restart_saying(&mut |_| {})
+}
+
+fn restart_saying(say: &mut dyn FnMut(String)) -> Result<()> {
     let removed = retire_supervisor_units();
     for path in &removed {
-        println!("✓ retired leftover supervisor unit {}", path.display());
+        say(format!("✓ retired leftover supervisor unit {}", path.display()));
     }
 
-    match stop_daemon_with(&mut say_waiting_for_jobs).context("stopping the running hub daemon")? {
+    let stopped = stop_daemon_with(&mut || say(waiting_for_jobs()))
+        .context("stopping the running hub daemon")?;
+    match stopped {
         shelbi_state::StopOutcome::Stopped { pid } => {
-            println!("✓ stopped the running hub daemon (pid {pid})");
+            say(format!("✓ stopped the running hub daemon (pid {pid})"));
         }
         shelbi_state::StopOutcome::NotRunning => {}
         shelbi_state::StopOutcome::Refused { reason } => {
@@ -346,7 +362,7 @@ pub(super) fn restart() -> Result<()> {
             shelbi_state::probe_daemon_hello(),
             shelbi_state::DaemonProbe::NotRunning
         ) {
-            println!("✓ hub daemon restarted on the current binary");
+            say("✓ hub daemon restarted on the current binary".into());
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(100));

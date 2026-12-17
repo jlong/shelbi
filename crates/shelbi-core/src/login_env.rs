@@ -17,7 +17,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Process-lifetime cache for a **successful** [`login_shell_env`] capture.
@@ -48,11 +48,50 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(10);
 /// spawner `env_clear()` and then apply this map wholesale, so an empty result
 /// would hand the child *no* `PATH` and the agent (`claude`, `codex`, …) would
 /// fail to launch with `command not found`.
+///
+/// Concurrent callers share one capture: the later ones wait for it, and take
+/// the fallback with it if it fails, rather than each starting a shell.
 pub fn login_shell_env() -> BTreeMap<String, String> {
-    let mut env = resolve_login_env(&CACHE, capture_platform_env);
+    login_shell_env_retrying(Duration::ZERO)
+}
+
+/// [`login_shell_env`] for a caller that asks often: a capture that failed
+/// less than `retry_after` ago isn't tried again (a login shell that hangs
+/// would otherwise cost every call the whole [`CAPTURE_TIMEOUT`]).
+pub(crate) fn login_shell_env_retrying(retry_after: Duration) -> BTreeMap<String, String> {
+    let mut env = resolve_shared(&CACHE, &LAST_FAILURE, retry_after, capture_platform_env);
     if let Some(extension) = PATH_EXTENSION.get() {
         extend_path(&mut env, &extension());
     }
+    env
+}
+
+/// When the last capture failed. Held for the length of a capture, so it also
+/// makes concurrent callers share one.
+static LAST_FAILURE: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// [`resolve_login_env`] with one capture at a time: a caller that waited
+/// through another's failed capture, or comes less than `retry_after` after
+/// one, takes the fallback without running its own.
+fn resolve_shared<F>(
+    cache: &OnceLock<BTreeMap<String, String>>,
+    last_failure: &Mutex<Option<Instant>>,
+    retry_after: Duration,
+    capture: F,
+) -> BTreeMap<String, String>
+where
+    F: FnOnce() -> Option<BTreeMap<String, String>>,
+{
+    if let Some(cached) = cache.get() {
+        return cached.clone();
+    }
+    let arrived = Instant::now();
+    let mut last_failure = last_failure.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.get().is_none() && last_failure.is_some_and(|at| at >= arrived || at.elapsed() < retry_after) {
+        return fallback_env();
+    }
+    let env = resolve_login_env(cache, capture);
+    *last_failure = cache.get().is_none().then(Instant::now);
     env
 }
 
@@ -759,6 +798,47 @@ mod tests {
         });
         assert_eq!(third.get("PATH").map(String::as_str), Some("/captured/bin"));
         assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn concurrent_callers_share_one_capture_and_its_failure() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for succeeds in [true, false] {
+            let cache = OnceLock::new();
+            let last_failure = Mutex::new(None);
+            let captures = AtomicUsize::new(0);
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|| {
+                        start.wait();
+                        let env = resolve_shared(&cache, &last_failure, Duration::ZERO, || {
+                            captures.fetch_add(1, Ordering::SeqCst);
+                            std::thread::sleep(Duration::from_millis(300));
+                            succeeds.then(|| BTreeMap::from([("PATH".to_string(), "/captured".to_string())]))
+                        });
+                        assert_eq!(env.get("PATH").is_some_and(|p| p == "/captured"), succeeds);
+                    });
+                }
+            });
+            assert_eq!(captures.load(Ordering::SeqCst), 1, "succeeds: {succeeds}");
+        }
+    }
+
+    #[test]
+    fn a_recent_failure_is_retried_only_after_the_wait() {
+        let cache = OnceLock::new();
+        let last_failure = Mutex::new(None);
+        let hour = Duration::from_secs(3600);
+        resolve_shared(&cache, &last_failure, hour, || None);
+        resolve_shared(&cache, &last_failure, hour, || panic!("retried too soon"));
+        // `login_shell_env` itself always retries.
+        let good = BTreeMap::from([("PATH".to_string(), "/captured".to_string())]);
+        let env = resolve_shared(&cache, &last_failure, Duration::ZERO, || Some(good.clone()));
+        assert_eq!(env, good);
+        let cached = resolve_shared(&cache, &last_failure, hour, || panic!("captured again"));
+        assert_eq!(cached, good);
     }
 
     #[test]

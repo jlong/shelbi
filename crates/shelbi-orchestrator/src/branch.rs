@@ -112,7 +112,7 @@ where
 fn github_login() -> Option<String> {
     GITHUB_LOGIN
         .get_or_init(|| {
-            let out = shelbi_core::platform::command("gh")
+            let out = shelbi_core::gh_cli::command()
                 .args(["api", "user", "--jq", ".login"])
                 .output()
                 .ok()?;

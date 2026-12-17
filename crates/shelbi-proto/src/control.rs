@@ -96,7 +96,12 @@ use crate::error::ProtoError;
 /// slot's Review agent) switches its runner and model from its own view,
 /// for that session only or saved as its agent's default, and
 /// [`SwitchPhase::Waiting`] (a worker mid-turn is waited for).
-pub const CONTROL_PROTOCOL_VERSION: u32 = 13;
+///
+/// v14 adds [`MutationKind::Resume`]: `shelbi issue resume` relaunches the
+/// worker from the daemon, as a start does, so a worker on another machine is
+/// given the daemon's own forward to report through and not one that ends with
+/// the command.
+pub const CONTROL_PROTOCOL_VERSION: u32 = 14;
 
 /// Upper bound on a single control frame. Generous enough for a large issue body
 /// in an `edit`/`add`, far below the session [`crate::MAX_FRAME_LEN`].
@@ -247,6 +252,14 @@ pub enum MutationKind {
         #[serde(default)]
         take: bool,
     },
+    /// Relaunch the assigned workspace on the issue it is already working,
+    /// keeping its worktree and conversation (`shelbi issue resume`).
+    Resume {
+        workspace: Option<String>,
+        reason: Option<String>,
+        /// As [`MutationKind::Start`]'s `take`.
+        take: bool,
+    },
     Assign {
         to: String,
         force: bool,
@@ -290,6 +303,7 @@ impl MutationKind {
         match self {
             MutationKind::Move { .. } => "move",
             MutationKind::Start { .. } => "start",
+            MutationKind::Resume { .. } => "resume",
             MutationKind::Assign { .. } => "assign",
             MutationKind::Unassign => "unassign",
             MutationKind::Add(_) => "add",
@@ -1055,6 +1069,19 @@ mod tests {
         let (back, _): (ClientMsg, usize) = decode(&bytes).unwrap();
         assert_eq!(back, msg);
         assert_eq!(MutationKind::Delete.verb(), "delete");
+    }
+
+    #[test]
+    fn round_trips_a_resume_request() {
+        let msg = ClientMsg::Mutate(MutationRequest {
+            request_id: 5,
+            project: "p".into(),
+            id: "t-5".into(),
+            expected: None,
+            kind: MutationKind::Resume { workspace: Some("charlie".into()), reason: None, take: true },
+        });
+        let (back, _): (ClientMsg, usize) = decode(&encode(&msg).unwrap()).unwrap();
+        assert_eq!(back, msg);
     }
 
     #[test]

@@ -166,6 +166,7 @@ mod tests {
                 })
                 .collect(),
             native: None,
+            binary: None,
         }
     }
 

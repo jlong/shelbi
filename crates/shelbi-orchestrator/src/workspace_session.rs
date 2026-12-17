@@ -278,6 +278,16 @@ pub(crate) fn is_user_shell_session(name: &str) -> bool {
         .is_some_and(|(_, role)| role == SHELL_ROLE)
 }
 
+/// The line a user shell on another machine runs: into the worktree (or the
+/// `work_dir` when it is gone), then that machine's own login shell.
+pub(crate) fn remote_user_shell_script(worktree: &Path, work_dir: &Path) -> String {
+    format!(
+        "cd {wt} 2>/dev/null || cd {wd}; exec \"${{SHELL:-/bin/sh}}\" -l",
+        wt = shelbi_agent::shell_escape(&worktree.to_string_lossy()),
+        wd = shelbi_agent::shell_escape(&work_dir.to_string_lossy()),
+    )
+}
+
 /// What a user shell runs, and where: `(cwd, argv)`. A local shell starts in
 /// the worktree (the machine's `work_dir` when the worktree is gone, as after a
 /// handoff) as a login shell of the daemon's `$SHELL`. A remote one can't test
@@ -291,11 +301,7 @@ fn user_shell_command(
     worktree_exists: bool,
 ) -> (std::path::PathBuf, Vec<String>) {
     if remote {
-        let script = format!(
-            "cd {wt} 2>/dev/null || cd {wd}; exec \"${{SHELL:-/bin/sh}}\" -l",
-            wt = shelbi_agent::shell_escape(&worktree.to_string_lossy()),
-            wd = shelbi_agent::shell_escape(&work_dir.to_string_lossy()),
-        );
+        let script = remote_user_shell_script(worktree, work_dir);
         (work_dir.to_path_buf(), vec!["sh".into(), "-c".into(), script])
     } else {
         let cwd = if worktree_exists { worktree } else { work_dir };

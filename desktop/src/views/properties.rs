@@ -238,7 +238,7 @@ pub(super) fn input_field(
     window: &Window,
     cx: &App,
 ) -> (gpui::Div, bool) {
-    let theme = *cx.global::<Theme>();
+    let theme = Theme::of(cx);
     let focused = input.read(cx).focus_handle(cx).is_focused(window);
     let empty = input.read(cx).value().is_empty();
     let field = Input::new(input).appearance(false).h_full().px_0().text_color(theme.form_text);
@@ -318,6 +318,14 @@ impl PropertiesPage {
             page.load(window, cx);
         }
         page
+    }
+
+    /// The config changed under the page: read it again, if it was read at
+    /// all (a page not shown yet reads it when it is).
+    pub fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.loaded() {
+            self.load(window, cx);
+        }
     }
 
     /// Read the project's config off the UI thread and show it.
@@ -617,7 +625,7 @@ impl PropertiesPage {
 
 impl Render for PropertiesPage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = *cx.global::<Theme>();
+        let theme = Theme::of(cx);
         if std::mem::take(&mut self.reload) {
             self.load(window, cx);
         }

@@ -7,6 +7,7 @@
 
 use std::path::Path;
 
+use chrono::{DateTime, Utc};
 use gpui::{
     div, prelude::*, px, AnyElement, ClipboardItem, IntoElement, SharedString,
 };
@@ -21,7 +22,9 @@ use crate::theme::Theme;
 use crate::theme::style::{Type, Typography};
 use shelbi_app::launch::machines::{MachineError, MachineStatus};
 use shelbi_app::launch::remote::{RemoteError, RemoteSession, REOPEN_LABEL};
+use shelbi_app::launch::setup::{SetupFlow, SetupKind, SetupPress};
 use shelbi_app::launch::RemoteListing;
+use shelbi_state::tailnet::{FailedPart, Unreachable};
 
 /// The CLI's install and upgrade commands and the app's own upgrade
 /// command: this OS's package manager's (Homebrew on macOS, yay on Linux).
@@ -470,14 +473,21 @@ pub enum MachineScreenKind {
     /// It can't be reached: its first connect failed, or it went down past
     /// the grace and Shelbi is still trying.
     Unreachable,
+    /// It can't be reached, and Tailscale says it's offline.
+    Offline,
     /// A sign-in was asked for and refused: Sign In asks again.
     SignIn,
     /// It wants a password or passphrase Shelbi couldn't ask for: a key.
     NeedsKey,
+    /// Tailscale holds the sign-in until someone approves it in a browser.
+    NeedsApproval,
     /// SSH doesn't trust its host key.
     HostKey,
-    /// It has no Shelbi.
+    /// It has no Shelbi: Install Shelbi.
     NoShelbi,
+    /// Shelbi is being installed or updated there, or that stopped part way:
+    /// the checklist.
+    SettingUp,
     /// Its Shelbi doesn't open in the full window here.
     NotNative,
     /// Its Shelbi changed while open natively: Reopen.
@@ -504,6 +514,11 @@ pub enum MachineAction {
     SignIn,
     /// Start Shelbi's daemon there (only ever on this click), and connect.
     StartShelbi,
+    /// Install Shelbi there (only ever on this click), then connect.
+    InstallShelbi,
+    /// Update the copy Shelbi manages there (only ever on this click), then
+    /// connect.
+    UpdateShelbi,
     /// Decide again how the changed host opens.
     Reopen,
     /// Close the tab whose project left the machine.
@@ -517,6 +532,8 @@ impl MachineAction {
             MachineAction::TryNow => "Try Now",
             MachineAction::SignIn => shelbi_app::launch::remote::SIGN_IN_LABEL,
             MachineAction::StartShelbi => shelbi_app::launch::remote::START_DAEMON_LABEL,
+            MachineAction::InstallShelbi => shelbi_app::launch::setup::INSTALL_LABEL,
+            MachineAction::UpdateShelbi => shelbi_app::launch::setup::UPDATE_LABEL,
             MachineAction::Reopen => REOPEN_LABEL,
             MachineAction::CloseTab => CLOSE_TAB_LABEL,
         }
@@ -525,7 +542,13 @@ impl MachineAction {
     /// The button's label while its connect (or start) runs.
     pub fn busy_label(self) -> &'static str {
         match self {
-            MachineAction::TryAgain | MachineAction::TryNow | MachineAction::Reopen => "Trying…",
+            // Its own checklist shows what an install does; this waits on a
+            // connect.
+            MachineAction::TryAgain
+            | MachineAction::TryNow
+            | MachineAction::Reopen
+            | MachineAction::InstallShelbi
+            | MachineAction::UpdateShelbi => "Trying…",
             MachineAction::SignIn => "Signing In…",
             MachineAction::StartShelbi => shelbi_app::launch::connect::STARTING_LABEL,
             MachineAction::CloseTab => CLOSE_TAB_LABEL,
@@ -537,6 +560,7 @@ impl MachineAction {
             MachineAction::TryAgain | MachineAction::TryNow | MachineAction::Reopen => icons::ARROW_PATH,
             MachineAction::SignIn => icons::LOCK_CLOSED,
             MachineAction::StartShelbi => icons::BOLT,
+            MachineAction::InstallShelbi | MachineAction::UpdateShelbi => icons::ARROW_DOWN_CIRCLE,
             MachineAction::CloseTab => icons::X_MARK,
         }
     }
@@ -564,6 +588,10 @@ pub enum MachineClick {
     TerminalView(RemoteSession),
     /// The install instructions ([`INSTALL_URL`]).
     Install,
+    /// The page where the user approves the sign-in.
+    OpenLink(String),
+    /// A button of the setup's checklist.
+    Setup(SetupPress),
 }
 
 /// What a window on a remote machine that isn't up shows in place of its
@@ -578,7 +606,7 @@ pub struct MachineScreen {
     /// What happened and what to do, a paragraph each.
     pub body: Vec<String>,
     /// A command to run in a terminal, with a copy button (the host key's
-    /// `ssh devbox`).
+    /// `ssh devbox`), or a link to open.
     pub command: Option<String>,
     /// The main button, if there is one to press.
     pub action: Option<MachineAction>,
@@ -590,6 +618,8 @@ pub struct MachineScreen {
     pub install: bool,
     /// The host's projects, each with Open in Terminal View.
     pub projects: Vec<RemoteSession>,
+    /// The setup's checklist and buttons.
+    pub setup: Option<SetupFlow>,
 }
 
 /// Everything about a machine its screen reads (the registry's state and
@@ -613,6 +643,12 @@ pub struct MachineFacts<'a> {
     pub connecting_for: Option<std::time::Duration>,
     /// How long ago its link went down.
     pub down_for: Option<std::time::Duration>,
+    /// What Tailscale adds when it can't be reached but isn't offline.
+    pub tailnet: Option<Unreachable>,
+    /// What was found out since about why it can't be reached.
+    pub diagnosis: Option<&'a str>,
+    /// The wall clock.
+    pub now: DateTime<Utc>,
     /// The listing it gave, when it doesn't open natively.
     pub listing: Option<&'a RemoteListing>,
     /// The window's own line when the machine has no error of its own
@@ -621,6 +657,8 @@ pub struct MachineFacts<'a> {
     /// The selected tab's project, gone from the machine's listing: that
     /// says so whatever the machine's state.
     pub gone: Option<&'a str>,
+    /// Shelbi being installed or updated there.
+    pub setup: Option<SetupFlow>,
 }
 
 impl MachineScreen {
@@ -636,7 +674,13 @@ impl MachineScreen {
             change_host: false,
             install: false,
             projects: Vec::new(),
+            setup: None,
         }
+    }
+
+    /// Where the user approves the sign-in, when it waits for that.
+    pub fn approval(&self) -> Option<&str> {
+        self.command.as_deref().filter(|_| self.kind == MachineScreenKind::NeedsApproval)
     }
 
     fn say(mut self, line: impl Into<String>) -> Self {
@@ -645,6 +689,11 @@ impl MachineScreen {
             self.body.push(line);
         }
         self
+    }
+
+    /// What was found out after the error was shown, in a paragraph of its own.
+    fn say_found(self, found: Option<&str>) -> Self {
+        self.say(found.unwrap_or_default().replace('\'', "’"))
     }
 
     fn act(mut self, action: MachineAction) -> Self {
@@ -672,6 +721,17 @@ impl MachineScreen {
                 .say(format!("Shelbi on {host} no longer has this project."))
                 .act(MachineAction::CloseTab);
         }
+        if let Some(setup) = facts.setup.clone() {
+            let mut s = MachineScreen::new(K::SettingUp, &host, setup.title());
+            // Stopped part way: the other ways on are there too.
+            if !setup.running() {
+                s.change_host = true;
+                s.install = setup.failed() && matches!(setup.kind(), SetupKind::Install);
+                s.projects = facts.listing.map(|listing| listing_sessions(full, listing)).unwrap_or_default();
+            }
+            s.setup = Some(setup);
+            return s;
+        }
         let mut screen = match facts.status {
             None | Some(MachineStatus::Recent) => match facts.line {
                 Some(line) if !facts.busy => try_again(
@@ -685,18 +745,47 @@ impl MachineScreen {
             Some(MachineStatus::Error(error)) => match error {
                 MachineError::Unreachable { retrying: true } => {
                     let when = facts.down_for.map(ago).unwrap_or_else(|| "a while ago".into());
-                    MachineScreen::new(K::Unreachable, &host, format!("Can’t reach {host}"))
-                        .say(format!(
-                            "Shelbi lost its connection to {host} {when} and is still trying. \
-                             Check that it’s on and answers over SSH."
-                        ))
+                    let lost = format!("Shelbi lost its connection to {host} {when} and is still trying.");
+                    let s = MachineScreen::new(K::Unreachable, &host, format!("Can’t reach {host}"));
+                    match &facts.tailnet {
+                        Some(tailnet) => s.say(lost).say(tailnet_line(&host, tailnet, facts.diagnosis)),
+                        None if facts.diagnosis.is_some() => s.say(lost),
+                        None => s.say(format!("{lost} Check that it’s on and answers over SSH.")),
+                    }
+                    .say_found(facts.diagnosis)
+                    .act(MachineAction::TryNow)
+                }
+                MachineError::Unreachable { retrying: false } => {
+                    let s = MachineScreen::new(K::Unreachable, &host, format!("Can’t reach {host}"));
+                    try_again(match &facts.tailnet {
+                        Some(tailnet) => s.say(tailnet_line(&host, tailnet, facts.diagnosis)),
+                        None => {
+                            let s = s.say(cause.unwrap_or_else(|| format!("Shelbi couldn’t connect to {host}.")));
+                            // Without Tailscale, all there is to find out is
+                            // that it does answer over SSH.
+                            match facts.diagnosis {
+                                Some(_) => s,
+                                None => s.say("Check that it’s on and answers over SSH, then try again."),
+                            }
+                        }
+                    })
+                    .say_found(facts.diagnosis)
+                }
+                MachineError::Offline(offline) => {
+                    let seen = match offline.last_seen {
+                        _ if offline.expired => "Its Tailscale key has expired. Sign in to Tailscale on it again.".into(),
+                        Some(seen) => format!(
+                            "Tailscale last saw it {}. Check that it’s on and awake.",
+                            shelbi_state::tailnet::ago(seen, facts.now)
+                        ),
+                        None => "Tailscale says it’s offline. Check that it’s on and awake.".to_string(),
+                    };
+                    // It was connected before, or this was its first connect.
+                    let then = if facts.down_for.is_some() { "reconnects" } else { "connects" };
+                    MachineScreen::new(K::Offline, &host, format!("{host} is offline"))
+                        .say(format!("{seen} Shelbi {then} when it comes back."))
                         .act(MachineAction::TryNow)
                 }
-                MachineError::Unreachable { retrying: false } => try_again(
-                    MachineScreen::new(K::Unreachable, &host, format!("Can’t reach {host}"))
-                        .say(cause.unwrap_or_else(|| format!("Shelbi couldn’t connect to {host}.")))
-                        .say("Check that it’s on and answers over SSH, then try again."),
-                ),
                 MachineError::SignIn { asked: true } => {
                     let line = facts
                         .cause
@@ -713,6 +802,17 @@ impl MachineScreen {
                             .say(cause.unwrap_or_else(|| format!("Shelbi couldn’t sign in to {host}."))),
                     );
                     s.change_host = true;
+                    s
+                }
+                MachineError::NeedsApproval { link } => {
+                    let mut s = try_again(
+                        MachineScreen::new(K::NeedsApproval, &host, format!("{host} needs your approval"))
+                            .say(format!(
+                                "Tailscale wants you to approve the sign-in to {host}. Open this link in a \
+                                 browser, approve it, then try again:"
+                            )),
+                    );
+                    s.command = Some(link.clone());
                     s
                 }
                 MachineError::HostKey => {
@@ -732,24 +832,32 @@ impl MachineScreen {
                     s
                 }
                 MachineError::NoShelbi => {
-                    let mut s = try_again(
-                        MachineScreen::new(K::NoShelbi, &host, format!("Shelbi isn’t installed on {host}"))
-                            .say(format!("{host} answered, but it has no Shelbi to connect to."))
-                            .say(format!("Install Shelbi on {host}, then try again.")),
-                    );
+                    let mut s = MachineScreen::new(K::NoShelbi, &host, format!("Shelbi isn’t installed on {host}"))
+                        .say(format!("{host} answered, but it has no Shelbi to connect to."))
+                        .say(SetupKind::Install.note(full))
+                        .act(MachineAction::InstallShelbi);
                     s.install = true;
                     s.change_host = true;
                     s
                 }
                 MachineError::NotNative { notice } => {
-                    let mut s = try_again(
-                        MachineScreen::new(K::NotNative, &host, format!("{host} opens in its terminal view"))
-                            .say(not_native_line(&host, notice, facts.listing))
-                            .say(format!(
-                                "Its projects open in the terminal view until both run the same version. Try \
-                                 again once {host} is updated."
-                            )),
-                    );
+                    let s = MachineScreen::new(K::NotNative, &host, format!("{host} opens in its terminal view"))
+                        .say(not_native_line(&host, notice, facts.listing));
+                    // Only the copy Shelbi manages there is Shelbi's to update.
+                    let update = facts
+                        .listing
+                        .and_then(RemoteListing::setup)
+                        .or_else(|| facts.cause.and_then(RemoteError::setup));
+                    let mut s = match update {
+                        Some(update) => s
+                            .say("Its projects open in the terminal view until both run the same version.")
+                            .say(update.note(full))
+                            .act(MachineAction::UpdateShelbi),
+                        None => try_again(s.say(format!(
+                            "Its projects open in the terminal view until both run the same version. Try \
+                             again once {host} is updated."
+                        ))),
+                    };
                     s.projects = facts
                         .listing
                         .map(|listing| listing_sessions(full, listing))
@@ -777,6 +885,21 @@ impl MachineScreen {
         screen.busy = facts.busy && screen.action.is_some();
         screen
     }
+}
+
+/// What Tailscale adds about a machine that can't be reached but isn't
+/// offline: it was renamed, or it's online and something else is wrong. Nothing
+/// when the failure was Shelbi's and `found` says more about that.
+fn tailnet_line(host: &str, tailnet: &Unreachable, found: Option<&str>) -> String {
+    if found.is_some() && tailnet.failure.part == FailedPart::Shelbi {
+        return String::new();
+    }
+    let line = tailnet.sentence(host).unwrap_or_default().replace('\'', "’");
+    let line = match line.strip_prefix(&format!("{host} is online, ")) {
+        Some(rest) => format!("It’s online on your tailnet, {rest}"),
+        None => line,
+    };
+    format!("{}.", line.trim_end_matches('.'))
 }
 
 /// "Connecting to devbox…", the waiting tab, and the seconds once it's slow.
@@ -855,8 +978,12 @@ pub fn render_machine_screen(
         .text_color(theme.text_loud)
         .child(screen.title.clone());
     let mut column = div().flex().flex_col().gap_4().w(px(COLUMN_WIDTH)).max_w_full();
+    let going = screen.setup.as_ref().is_some_and(|s| !s.failed());
     column = if screen.in_progress() {
         column.items_center().child(heading)
+    } else if going {
+        // The checklist's marks say how it stands.
+        column.child(heading)
     } else {
         column.child(
             div()
@@ -868,6 +995,9 @@ pub fn render_machine_screen(
                 .child(heading),
         )
     };
+    if let Some(setup) = &screen.setup {
+        column = column.child(super::host_setup::checklist(setup, theme));
+    }
     let body_color = if screen.in_progress() { theme.muted } else { theme.foreground };
     for paragraph in &screen.body {
         column = column.child(div().text_color(body_color).child(paragraph.clone()));
@@ -933,13 +1063,36 @@ pub fn render_machine_screen(
         );
     }
     let mut buttons = div().flex().flex_row().flex_wrap().gap_2();
+    if let Some(setup) = &screen.setup {
+        let on_click = on_click.clone();
+        let press = super::host_setup::buttons(setup, theme, move |press, window, cx| {
+            on_click(MachineClick::Setup(press), window, cx)
+        });
+        // The main button first, as this screen's others.
+        buttons = buttons.children(press.into_iter().rev());
+    }
+    // Approving it is what helps, and trying again comes after that.
+    if let Some(link) = screen.approval() {
+        buttons = buttons.child(
+            style::icon_label_button(
+                "machine-screen-open-link",
+                icons::ARROW_TOP_RIGHT_ON_SQUARE,
+                shelbi_app::settings::tailscale_ssh::OPEN_LINK_LABEL,
+                ButtonKind::Success,
+                ButtonSize::Base,
+                theme,
+            )
+            .on_click(click(MachineClick::OpenLink(link.to_string()))),
+        );
+    }
     if let Some(action) = screen.action {
+        let kind = if screen.approval().is_some() { ButtonKind::Secondary } else { action.kind() };
         buttons = buttons.child(if screen.busy {
             style::pending_button(
                 "machine-screen-action",
                 action.busy_label(),
                 crate::elements::spinner::spinner_sized("machine-screen-busy", theme.foreground, 16.0),
-                action.kind(),
+                kind,
                 ButtonSize::Base,
                 theme,
             )
@@ -948,7 +1101,7 @@ pub fn render_machine_screen(
                 "machine-screen-action",
                 action.icon(),
                 action.label(),
-                action.kind(),
+                kind,
                 ButtonSize::Base,
                 theme,
             )
@@ -1356,7 +1509,17 @@ mod tests {
     mod machine_screens {
         use super::super::*;
         use shelbi_app::launch::machines::{MachineError, MachineStatus};
+        use shelbi_state::tailnet::{FailedPart, Failure, Offline};
         use std::time::Duration;
+
+        fn now() -> DateTime<Utc> {
+            "2026-12-15T14:00:00Z".parse().unwrap()
+        }
+
+        /// Last seen two hours ago.
+        fn gone() -> Offline {
+            Offline { last_seen: Some(now() - chrono::TimeDelta::hours(2)), expired: false }
+        }
 
         fn of(status: MachineStatus, cause: Option<RemoteError>) -> MachineScreen {
             MachineScreen::of(&MachineFacts {
@@ -1365,17 +1528,21 @@ mod tests {
                 cause: cause.as_ref(),
                 project: Some("web"),
                 can_connect: true,
+                now: now(),
                 ..MachineFacts::default()
             })
         }
 
         fn every_error() -> Vec<(MachineError, Option<RemoteError>)> {
             let host = "jlong@devbox".to_string();
+            let link = "https://login.tailscale.com/a/123";
             vec![
                 (MachineError::Unreachable { retrying: false }, Some(RemoteError::Unreachable { host: host.clone(), reason: "timed out".into() })),
                 (MachineError::Unreachable { retrying: true }, None),
+                (MachineError::Offline(gone()), Some(RemoteError::Unreachable { host: host.clone(), reason: "timed out".into() })),
                 (MachineError::SignIn { asked: true }, Some(RemoteError::AuthFailed { host: host.clone(), reason: "denied".into(), asked: true })),
                 (MachineError::SignIn { asked: false }, Some(RemoteError::AuthFailed { host: host.clone(), reason: "denied".into(), asked: false })),
+                (MachineError::NeedsApproval { link: link.into() }, Some(RemoteError::NeedsApproval { host: host.clone(), link: link.into() })),
                 (MachineError::HostKey, Some(RemoteError::HostKey { host: host.clone() })),
                 (MachineError::NoShelbi, Some(RemoteError::NoShelbi { host: host.clone() })),
                 (MachineError::NotNative { notice: "Shelbi on devbox can't open a full window here.".into() }, None),
@@ -1392,10 +1559,12 @@ mod tests {
             let expect = [
                 (K::Unreachable, A::TryAgain, false),
                 (K::Unreachable, A::TryNow, false),
+                (K::Offline, A::TryNow, false),
                 (K::SignIn, A::SignIn, false),
                 (K::NeedsKey, A::TryAgain, true),
+                (K::NeedsApproval, A::TryAgain, false),
                 (K::HostKey, A::TryAgain, true),
-                (K::NoShelbi, A::TryAgain, true),
+                (K::NoShelbi, A::InstallShelbi, true),
                 (K::NotNative, A::TryAgain, false),
                 (K::Changed, A::Reopen, false),
                 (K::Stopped, A::StartShelbi, false),
@@ -1408,6 +1577,14 @@ mod tests {
                 assert!(!s.title.is_empty() && !s.body.is_empty(), "{error:?}: {s:?}");
                 assert!(!s.in_progress());
             }
+        }
+
+        #[test]
+        fn an_approval_shows_its_link_to_copy() {
+            let link = "https://login.tailscale.com/a/123";
+            let s = of(MachineStatus::Error(MachineError::NeedsApproval { link: link.into() }), None);
+            assert_eq!(s.title, "devbox needs your approval");
+            assert_eq!(s.command.as_deref(), Some(link));
         }
 
         #[test]
@@ -1425,6 +1602,104 @@ mod tests {
             }
             for label in [INSTALL_LINK_LABEL, CHANGE_HOST_LABEL, TERMINAL_VIEW_LABEL] {
                 assert!(!label.contains('\u{2014}'));
+            }
+        }
+
+        #[test]
+        fn an_offline_machine_says_since_when_and_what_happens_next() {
+            let screen = |offline, down_for| {
+                let status = MachineStatus::Error(MachineError::Offline(offline));
+                let facts = MachineFacts { host: "jlong@devbox", status: Some(&status), down_for, now: now(), ..MachineFacts::default() };
+                MachineScreen::of(&facts)
+            };
+            let first = screen(gone(), None);
+            assert_eq!(first.title, "devbox is offline");
+            assert_eq!(
+                first.body,
+                ["Tailscale last saw it 2h ago. Check that it’s on and awake. Shelbi connects when it comes back."]
+            );
+            assert_eq!(first.action, Some(MachineAction::TryNow), "it can always be tried");
+            let held = screen(gone(), Some(Duration::from_secs(5)));
+            assert!(held.body[0].ends_with("Shelbi reconnects when it comes back."));
+            let expired = screen(Offline { expired: true, ..gone() }, None);
+            assert!(expired.body[0].starts_with("Its Tailscale key has expired."), "{expired:?}");
+            let unseen = screen(Offline { last_seen: None, expired: false }, None);
+            assert!(unseen.body[0].starts_with("Tailscale says it’s offline."), "{unseen:?}");
+        }
+
+        #[test]
+        fn a_machine_online_on_the_tailnet_says_ssh_is_the_trouble() {
+            let cause = RemoteError::Unreachable { host: "devbox".into(), reason: "timed out".into() };
+            let screen = |retrying, tailnet| {
+                let status = MachineStatus::Error(MachineError::Unreachable { retrying });
+                MachineScreen::of(&MachineFacts {
+                    host: "devbox",
+                    status: Some(&status),
+                    cause: Some(&cause),
+                    can_connect: true,
+                    tailnet,
+                    now: now(),
+                    ..MachineFacts::default()
+                })
+            };
+            let failure = Failure { part: FailedPart::Ssh, line: Some("Connection refused".into()) };
+            let online = Unreachable { failure, online: true, renamed_to: None };
+            let line = "It’s online on your tailnet, but SSH didn’t connect: Connection refused.";
+            let first = screen(false, Some(online.clone()));
+            assert_eq!((first.title.as_str(), first.body), ("Can’t reach devbox", vec![line.to_string()]));
+            assert_eq!(first.action, Some(MachineAction::TryAgain));
+            assert_eq!(screen(true, Some(online.clone())).body[1], line);
+            let renamed = Unreachable { renamed_to: Some("builder.tail0000.ts.net".into()), ..online };
+            assert_eq!(
+                screen(false, Some(renamed)).body,
+                ["devbox is now called builder on your tailnet. Change its SSH host to builder.tail0000.ts.net."]
+            );
+            // Without Tailscale, as ever.
+            assert_eq!(
+                screen(false, None).body,
+                ["Couldn't connect to devbox: timed out", "Check that it’s on and answers over SSH, then try again."]
+            );
+        }
+
+        /// Found out after the error showed, so it only ever adds a paragraph.
+        #[test]
+        fn what_was_found_out_follows_the_error() {
+            let cause = RemoteError::Unreachable { host: "devbox".into(), reason: "Connection refused".into() };
+            let body = |retrying, part: Option<FailedPart>, diagnosis| {
+                let status = MachineStatus::Error(MachineError::Unreachable { retrying });
+                let online = |part| Unreachable {
+                    failure: Failure { part, line: Some("Connection refused".into()) },
+                    online: true,
+                    renamed_to: None,
+                };
+                let facts = MachineFacts {
+                    host: "jlong@devbox",
+                    status: Some(&status),
+                    cause: Some(&cause),
+                    can_connect: true,
+                    tailnet: part.map(online),
+                    diagnosis,
+                    now: now(),
+                    ..MachineFacts::default()
+                };
+                MachineScreen::of(&facts).body
+            };
+            let pinged = "Tailscale reaches devbox directly (6 ms), but nothing accepted SSH there.";
+            for retrying in [false, true] {
+                let mut want = body(retrying, Some(FailedPart::Ssh), None);
+                want.push(pinged.into());
+                assert_eq!(body(retrying, Some(FailedPart::Ssh), Some(pinged)), want);
+            }
+            // Shelbi's own failure is said once.
+            let shelbis = "SSH to devbox works, but Shelbi's connection to it didn't start.";
+            let said = shelbis.replace('\'', "’");
+            assert_eq!(body(false, Some(FailedPart::Shelbi), Some(shelbis)), std::slice::from_ref(&said));
+            // Nor is anyone told to check SSH once it's known to work.
+            for retrying in [false, true] {
+                let now = body(retrying, None, Some(shelbis));
+                assert_eq!((now.len(), now.last()), (2, Some(&said)));
+                assert!(!now[0].contains("answers over SSH"), "{now:?}");
+                assert!(body(retrying, None, None).concat().contains("answers over SSH"));
             }
         }
 
@@ -1517,6 +1792,7 @@ mod tests {
                     open: true,
                 }],
                 native: Some(shelbi_app::launch::NativeCapability::current()),
+                binary: None,
             };
             let status = MachineStatus::Error(MachineError::NotNative { notice: "fallback".into() });
             let s = MachineScreen::of(&MachineFacts {

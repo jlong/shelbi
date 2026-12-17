@@ -1,4 +1,4 @@
-//! The one library behind every issue **mutation** — `move`, `start`,
+//! The one library behind every issue **mutation** — `move`, `start`, `resume`,
 //! `assign`/`unassign`, `edit`, `add`, `prioritize` (reorder within a column),
 //! `delete`, and review `approve`/`reject`.
 //!
@@ -33,8 +33,10 @@ use shelbi_proto::control::{ChangeNote, ExpectedState, MutationKind, Stream};
 use shelbi_state::{IssueFile, IssueStore};
 
 mod add_edit;
+mod resume;
 mod start;
 
+pub use resume::ResumeParams;
 pub use start::StartParams;
 
 /// Where a line of mutation output belongs. A [`MutateError`] is returned, not
@@ -282,6 +284,25 @@ pub fn apply(
                     branch: branch.as_deref(),
                     reason: reason.as_deref(),
                     force: *force,
+                    take: *take,
+                },
+                sink,
+                recheck,
+            )?;
+            let store = issue_store(project)?;
+            Ok(change_note(store.as_ref(), project, id, kind.verb()))
+        }
+        MutationKind::Resume {
+            workspace,
+            reason,
+            take,
+        } => {
+            resume::resume(
+                &ResumeParams {
+                    project,
+                    id,
+                    workspace: workspace.as_deref(),
+                    reason: reason.as_deref(),
                     take: *take,
                 },
                 sink,

@@ -40,14 +40,14 @@
 //! ([`NOTIFY_ENV`]) open for as long as the dialog is up.
 
 use std::ffi::OsString;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Write};
 #[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd};
 #[cfg(windows)]
 use std::os::windows::io::AsHandle;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use shelbi_core::platform::ipc::{UnixListener, UnixStream};
@@ -220,10 +220,11 @@ fn gui_session() -> bool {
 /// whether ssh could ask the user (the dialog was available): then the
 /// reason is the whole story (a wrong password, a Cancel); otherwise the
 /// host most likely wanted a password or passphrase Shelbi had no way to
-/// ask for, and the fix is a key or an agent.
+/// ask for, and the fix is a key or an agent. Not for a refusal from Tailscale
+/// SSH, which has no use for either.
 pub fn auth_failed_message(host: &str, reason: &str, asked: bool) -> String {
     let reason = reason.trim().trim_end_matches('.');
-    if asked {
+    if asked || crate::failure::tailscale_line(reason).is_some() {
         format!("Couldn't sign in to {host}: {reason}.")
     } else {
         format!(
@@ -471,14 +472,14 @@ impl Drop for PromptWatch {
 }
 
 /// A deadline's clock, which stands still while a helper has a dialog open.
-struct AskingClock<'a> {
+pub(crate) struct AskingClock<'a> {
     watch: Option<&'a mut PromptWatch>,
     counted: Duration,
     last: Instant,
 }
 
 impl<'a> AskingClock<'a> {
-    fn start(watch: Option<&'a mut PromptWatch>) -> Self {
+    pub(crate) fn start(watch: Option<&'a mut PromptWatch>) -> Self {
         AskingClock {
             watch,
             counted: Duration::ZERO,
@@ -487,7 +488,7 @@ impl<'a> AskingClock<'a> {
     }
 
     /// Whether `deadline` has run out.
-    fn expired(&mut self, deadline: Duration) -> bool {
+    pub(crate) fn expired(&mut self, deadline: Duration) -> bool {
         let now = Instant::now();
         let prompting = self.watch.as_deref_mut().is_some_and(PromptWatch::prompting);
         if !prompting {
@@ -564,6 +565,23 @@ pub fn run_until(
     askpass: Option<&Askpass>,
     deadline: Duration,
 ) -> std::io::Result<Output> {
+    run_until_fed(cmd, askpass, deadline, None, None)
+}
+
+/// [`run_until`], with `stdin` written to `cmd` (nothing: null), and killed
+/// when `cancel` trips (`ErrorKind::Interrupted`; never started when it has).
+pub fn run_until_fed(
+    cmd: &mut Command,
+    askpass: Option<&Askpass>,
+    deadline: Duration,
+    stdin: Option<&[u8]>,
+    cancel: Option<&AtomicBool>,
+) -> std::io::Result<Output> {
+    let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+    let stopped = || std::io::Error::new(ErrorKind::Interrupted, "cancelled");
+    if cancelled() {
+        return Err(stopped());
+    }
     let mut watch = match askpass {
         Some(askpass) => {
             askpass.apply(cmd);
@@ -576,24 +594,44 @@ pub fn run_until(
         None => None,
     };
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()?;
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
+    let pipe = child.stdin.take();
     let mut clock = AskingClock::start(watch.as_mut());
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
+    let status = std::thread::scope(|scope| {
+        if let (Some(mut pipe), Some(bytes)) = (pipe, stdin) {
+            // A child that exits early closes the pipe: its own words say why.
+            // Killing it (below) ends this write too.
+            scope.spawn(move || {
+                let _ = pipe.write_all(bytes);
+            });
         }
-        if clock.expired(deadline) {
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return Ok(status),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = child.kill();
+                    return Err(e);
+                }
+            }
+            let error = if cancelled() {
+                stopped()
+            } else if clock.expired(deadline) {
+                no_answer(deadline)
+            } else {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            };
             let _ = child.kill();
             let _ = child.wait();
-            return Err(no_answer(deadline));
+            return Err(error);
         }
-        std::thread::sleep(Duration::from_millis(50));
-    };
+    })?;
     Ok(Output {
         status,
         stdout: stdout.join().unwrap_or_default(),
@@ -616,6 +654,38 @@ fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fed_command_reads_its_stdin_and_stops_when_cancelled() {
+        let sh = |script: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", script]);
+            cmd
+        };
+        let long = Duration::from_secs(30);
+        // Larger than a pipe holds, so the write and the read overlap.
+        let bytes = vec![b'x'; 300_000];
+        let out = run_until_fed(&mut sh("wc -c"), None, long, Some(&bytes), None).unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "300000");
+        // One that doesn't read it still ends with its own answer.
+        let out = run_until_fed(&mut sh("echo no >&2; exit 3"), None, long, Some(&bytes), None).unwrap();
+        assert_eq!((out.status.code(), out.stderr.as_slice()), (Some(3), b"no\n".as_slice()));
+
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        let error = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                cancel.store(true, Ordering::Release);
+            });
+            run_until_fed(&mut sh("exec sleep 30"), None, long, Some(&bytes), Some(&cancel)).unwrap_err()
+        });
+        assert_eq!(error.kind(), ErrorKind::Interrupted);
+        assert!(start.elapsed() < Duration::from_secs(10), "killed, not waited for");
+        // Tripped already: nothing runs.
+        let error = run_until_fed(&mut sh("exit 0"), None, long, None, Some(&cancel)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Interrupted);
+    }
 
     #[test]
     fn passwords_passphrases_and_codes_are_secret() {
@@ -782,6 +852,11 @@ mod tests {
         assert_eq!(
             auth_failed_message("devbox", "Permission denied (publickey,password).", true),
             "Couldn't sign in to devbox: Permission denied (publickey,password)."
+        );
+        // A key wouldn't help with this one.
+        assert_eq!(
+            auth_failed_message("devbox", "tailscale: access denied", false),
+            "Couldn't sign in to devbox: tailscale: access denied."
         );
         let batch = auth_failed_message("devbox", "Permission denied (publickey,password).", false);
         assert!(batch

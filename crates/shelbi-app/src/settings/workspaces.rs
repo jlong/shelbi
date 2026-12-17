@@ -27,7 +27,11 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use shelbi_core::{Machine, MachineKind, Project, Reachability};
+use chrono::{DateTime, Utc};
+use shelbi_core::{Machine, MachineKind, MachineOffline, Project, Reachability};
+use shelbi_state::tailnet::Offline;
+
+use crate::view::capitalize;
 
 /// A form the page asks for: what its buttons, rows and menus do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -263,6 +267,8 @@ pub enum MachineStatus {
     Reachable,
     /// SSH didn't answer; why.
     Unreachable(String),
+    /// Tailscale says it's offline, so SSH wasn't tried.
+    Offline(MachineOffline),
 }
 
 impl MachineStatus {
@@ -272,7 +278,21 @@ impl MachineStatus {
             MachineStatus::Checking => "Checking…",
             MachineStatus::Reachable => "Reachable",
             MachineStatus::Unreachable(_) => "Unreachable",
+            MachineStatus::Offline(_) => "Offline",
         }
+    }
+
+    /// What goes under an offline machine's badge: "Last seen 2h ago".
+    pub fn offline_detail(&self, now: DateTime<Utc>) -> Option<String> {
+        match self {
+            MachineStatus::Offline(offline) => Offline::from(*offline).detail(now).map(|d| capitalize(&d)),
+            _ => None,
+        }
+    }
+
+    /// Whether the machine is known not to answer.
+    pub fn is_down(&self) -> bool {
+        matches!(self, MachineStatus::Unreachable(_) | MachineStatus::Offline(_))
     }
 
     /// What the badge means, as its tooltip: reachability is only SSH.
@@ -284,6 +304,7 @@ impl MachineStatus {
                 "SSH reached it. This doesn’t check the Shelbi CLI, Git, or the project there.".into()
             }
             MachineStatus::Unreachable(e) => format!("SSH couldn’t reach it: {e}"),
+            MachineStatus::Offline(_) => "Tailscale says it’s offline.".into(),
         }
     }
 }
@@ -430,7 +451,8 @@ impl WorkspacesState {
         };
         match self.reachability.get(&probe_key(&m.name, host)) {
             Some(Reachability::Reachable) => MachineStatus::Reachable,
-            Some(Reachability::Unreachable { error }) => MachineStatus::Unreachable(error.clone()),
+            Some(Reachability::Unreachable { offline: Some(offline), .. }) => MachineStatus::Offline(*offline),
+            Some(Reachability::Unreachable { error, .. }) => MachineStatus::Unreachable(error.clone()),
             Some(Reachability::Unknown) | None => MachineStatus::Checking,
         }
     }
@@ -625,9 +647,7 @@ mod tests {
         assert!(!state.set_reachability(HashMap::from([(key.clone(), Reachability::Reachable)])));
         state.set_reachability(HashMap::from([(
             key,
-            Reachability::Unreachable {
-                error: "Connection timed out".into(),
-            },
+            Reachability::unreachable("Connection timed out"),
         )]));
         let down = state.status(&remote);
         assert_eq!(down.label(), "Unreachable");
@@ -647,6 +667,31 @@ mod tests {
         let remote = state.index().unwrap().machines[1].clone();
         assert_eq!(state.status(&remote), MachineStatus::Checking);
         assert_eq!(state.probe_targets(), [(probe_key("Build server", "build-2"), "build-2".to_string())]);
+    }
+
+    #[test]
+    fn an_offline_machine_says_when_it_was_last_seen() {
+        let mut state = WorkspacesState::new("my-project");
+        state.loaded("my-project", Ok(index()));
+        let now = Utc::now();
+        let offline = MachineOffline {
+            last_seen: Some(now - chrono::TimeDelta::hours(2)),
+            expired: false,
+        };
+        state.set_reachability(HashMap::from([(
+            probe_key("Build server", "build-server"),
+            Reachability::Unreachable {
+                error: "offline · last seen 2h ago".into(),
+                offline: Some(offline),
+            },
+        )]));
+        let status = state.status(&state.index().unwrap().machines[1]);
+        assert_eq!(status.label(), "Offline");
+        assert!(status.is_down());
+        assert_eq!(status.offline_detail(now).as_deref(), Some("Last seen 2h ago"));
+        assert_eq!(status.help(), "Tailscale says it’s offline.");
+        let down = MachineStatus::Unreachable("refused".into());
+        assert!(down.is_down() && down.offline_detail(now).is_none());
     }
 
     #[test]

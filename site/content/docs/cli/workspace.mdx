@@ -164,9 +164,18 @@ are they running?" An `AGENT` of `-` with `idle` state is a free slot. `STATE`
 combines the board and a live probe: a slot with an in-progress or review issue
 shows `in_progress: <task-id>` or `review: <task-id>` from the board; every
 other slot's session is probed (over SSH for remotes) to tell `idle` from
-`occupied (user shell)`, `orphaned session`, or `unreachable (<reason>)`. For
-the poller's finer-grained read of an in-flight issue (`working`,
+`occupied (user shell)`, `orphaned session`, or `unreachable (<reason>)`. The
+reason is the last thing the connection said, such as
+``relay to `devbox`: Connection refused``. If Shelbi found out more about that
+machine in the last 5 minutes, it's printed below the table. For the poller's finer-grained read of an in-flight issue (`working`,
 `awaiting_input`, `blocked`), use [`status`](#status).
+
+If you use Tailscale and a workspace's machine is offline, `STATE` says so right
+away, without waiting for SSH: `offline (devbox last seen 2h ago)`, or
+`in_progress: t-017 (devbox offline, last seen 2h ago)` for one with an issue.
+Shelbi doesn't start work there on its own until the machine is back. When you
+start an issue on it yourself, Shelbi tries the machine once and changes nothing
+if it doesn't answer.
 
 ## stop
 

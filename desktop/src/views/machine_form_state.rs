@@ -6,8 +6,8 @@
 //!
 //! The draft is the fields' text as typed; Add machine / Save changes hands
 //! it to the shared machine service as a [`SaveRequest`] and its refusal
-//! comes back to `finish_save`. Test connection, Test again and Install CLI
-//! each make a [`ReadinessRequest`] for the draft as it stands, which the
+//! comes back to `finish_save`. Test connection, Test again and the setup button
+//! (Set Up, Install Shelbi, Update Shelbi) each make a [`ReadinessRequest`] for the draft as it stands, which the
 //! readiness service (`shelbi_orchestrator::machine_readiness::service`) runs
 //! off the UI thread; `panel` says what the region shows, and only a check
 //! that verified everything is "Connection successful" (see the shared
@@ -21,7 +21,7 @@ use std::path::Path;
 
 use shelbi_core::Machine;
 
-pub use shelbi_app::settings::machine_check::{Action, Check, Field, Focus, ReadinessRequest, SaveRequest, Tone};
+pub use shelbi_app::settings::machine_check::{Action, Check, Field, Focus, Landed, ReadinessRequest, SaveRequest, Tone};
 /// What tests and `--visual-figma` land on a form.
 #[cfg(any(test, feature = "visual-check"))]
 pub use shelbi_app::settings::machine_check::{CheckOutcome, ReadinessIntent};
@@ -82,12 +82,16 @@ pub mod samples {
                 version: "git version 2.43.0".into(),
             },
             dir: DirStatus::Usable,
+            distro: "ubuntu debian".into(),
+            shell: "bash".into(),
+            agents: Some(vec!["claude".into()]),
+            restart: None,
         }
     }
 
     /// Everything checked out.
     pub fn ready() -> Report {
-        report(Readiness::Reached(ready_readiness()))
+        report(Readiness::Reached(Box::new(ready_readiness())))
     }
 
     /// Reached, but an older CLI is on the PATH.
@@ -98,15 +102,16 @@ pub mod samples {
             path: "/usr/local/bin/shelbi".into(),
             version: Some(old),
             compat: Some(shelbi_orchestrator::machine::classify_compat(&old, &hub())),
+            managed: false,
         };
-        report(Readiness::Reached(r))
+        report(Readiness::Reached(Box::new(r)))
     }
 
     /// Reached, with the project directory missing.
     pub fn no_directory() -> Report {
         let mut r = ready_readiness();
         r.dir = DirStatus::Missing;
-        report(Readiness::Reached(r))
+        report(Readiness::Reached(Box::new(r)))
     }
 
     /// SSH couldn't connect.
@@ -141,7 +146,7 @@ mod tests {
         ] {
             let mut f = configure("p", &machine, 0, None);
             let Action::Check(request) = f.press(Focus::Test) else { panic!("a check") };
-            f.finish_check(request.run, CheckOutcome::Checked(report));
+            let _ = f.finish_check(request.run, CheckOutcome::Checked(report));
             assert_eq!(f.panel().title, title);
         }
     }

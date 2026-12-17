@@ -15,7 +15,7 @@ use serde::Serialize;
 use shelbi_app::settings::agents::fixture::Home;
 use shelbi_app::source::remote::{ChannelLink, RemoteSource};
 use shelbi_app::source::{ActivityWindow, ProjectKey, ProjectSource};
-use shelbi_client::{RelayChannel, RelayServices};
+use shelbi_client::{QueryHandler, RelayChannel, RelayServices};
 use shelbi_orchestrator::source::{LocalSource, QueryAnswers};
 
 const PROJECT: &str = "far-project";
@@ -63,6 +63,11 @@ fn fixture() -> Home {
         ),
     )
     .unwrap();
+    // A tailnet, as a stand-in for `tailscale` prints it.
+    let status = concat!(env!("CARGO_MANIFEST_DIR"), "/../shelbi-state/tests/fixtures/tailnet/running.json");
+    let cli = home.root.join("tailscale");
+    shelbi_state::test_support::write_executable(&cli, format!("#!/bin/sh\ncat '{status}'\n"));
+    std::fs::write(home.root.join("config.yaml"), format!("tools:\n  tailscale: {}\n", cli.display())).unwrap();
     home
 }
 
@@ -84,7 +89,7 @@ fn same_debug<T: Debug>(what: &str, local: T, remote: T) {
 
 #[test]
 fn every_query_answers_over_the_relay_what_the_local_source_does() {
-    let _home = fixture();
+    let home = fixture();
     let local = LocalSource::new(PROJECT);
     let remote = remote_for(PROJECT);
     assert_eq!(remote.key(), &ProjectKey::remote("devbox", PROJECT));
@@ -146,7 +151,28 @@ fn every_query_answers_over_the_relay_what_the_local_source_does() {
             None => std::env::remove_var("PATH"),
         }
         same("machine_reachability", answers.0, answers.1);
+
+        // A machine Tailscale says is offline, as the far hub's file has it.
+        let now = chrono::Utc::now();
+        let file = serde_json::json!({
+            "version": 1, "checked_at": now, "every_secs": 20, "backend": "running",
+            "hosts": { "devbox-3": { "peer": "n3", "tailscale": "offline", "last_seen": now - chrono::TimeDelta::hours(2) } },
+        });
+        std::fs::write(home.root.join("tailnet.json"), file.to_string()).unwrap();
+        let answers = (local.machine_reachability("devbox-3"), remote.machine_reachability("devbox-3"));
+        assert!(matches!(answers.1, shelbi_core::Reachability::Unreachable { offline: Some(_), .. }), "{:?}", answers.1);
+        same("machine_reachability (offline)", answers.0, answers.1);
     }
+    // The file above is fresh and has no machines: without it, the stand-in
+    // `tailscale` is read again.
+    let _ = std::fs::remove_file(home.root.join("tailnet.json"));
+    assert_eq!(local.tailnet_peers().len(), 3, "the fixture's tailnet reads");
+    same("tailnet_peers", local.tailnet_peers(), remote.tailnet_peers());
+    // A far Shelbi from before the question has nothing to offer, and the
+    // same link still answers everything else.
+    let older = remote_answering(PROJECT, older_than("tailnet_peers"));
+    assert!(older.tailnet_peers().is_empty());
+    assert!(older.project_exists());
 
     // --- config
     same_debug("workflow_config", local.workflow_config(), remote.workflow_config());
@@ -173,13 +199,102 @@ fn every_query_answers_over_the_relay_what_the_local_source_does() {
     same("closed_page (missing)", missing.closed_page(), channel_less.closed_page());
 }
 
+/// A history the far machine couldn't refresh crosses the relay whole: its
+/// cards, how old they are and why, and the user's Retry going the other way.
+#[test]
+fn an_old_history_crosses_the_relay() {
+    let home = fixture();
+    let project = "gh-project";
+    let yaml = std::fs::read_to_string(home.root.join(format!("projects/{PROJECT}.yaml"))).unwrap();
+    let yaml = yaml.replace(&format!("name: {PROJECT}"), &format!("name: {project}"));
+    std::fs::write(
+        home.root.join(format!("projects/{project}.yaml")),
+        format!("{yaml}\nissue_tracker:\n  backend: github\n  github:\n    repo: owner/repo\n"),
+    )
+    .unwrap();
+    std::fs::create_dir_all(home.root.join(format!("projects/{project}/tasks"))).unwrap();
+    let workflows = |p: &str| home.root.join(format!("projects/{p}/workflows"));
+    std::fs::create_dir_all(workflows(project)).unwrap();
+    for file in std::fs::read_dir(workflows(PROJECT)).unwrap() {
+        let file = file.unwrap();
+        std::fs::copy(file.path(), workflows(project).join(file.file_name())).unwrap();
+    }
+    let at: chrono::DateTime<chrono::Utc> = "2026-11-02T10:00:00Z".parse().unwrap();
+    let card = shelbi_state::IssueFile {
+        task: serde_json::from_value(serde_json::json!({
+            "id": "shipped", "title": "Ship it", "column": "done", "priority": 0,
+            "created_at": at, "updated_at": at
+        }))
+        .unwrap(),
+        body: String::new(),
+        tracker_assignees: Vec::new(),
+        home: shelbi_state::IssueHome::Tracker {
+            backend: shelbi_core::IssueTrackerBackend::Github,
+            identifier: None,
+            url: None,
+            rank: None,
+        },
+    };
+    let mut history = shelbi_state::DoneHistory::from_page(&shelbi_state::ClosedPage {
+        issues: vec![card],
+        ..Default::default()
+    })
+    .from_tracker(Some(shelbi_state::github_board_repo("owner/repo")));
+    history.fetched_at = (chrono::Utc::now() - chrono::Duration::minutes(27)).to_rfc3339();
+    shelbi_state::write_done_history(project, &history).unwrap();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = calls.clone();
+    shelbi_state::set_test_gh_runner(move |_| {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Err(shelbi_core::Error::Other("gh isn't installed".into()))
+    });
+
+    let remote = remote_for(project);
+    let until = |what: &str, done: &dyn Fn(&shelbi_app::board::ClosedPage) -> bool| {
+        for _ in 0..500 {
+            let page = remote.closed_page().unwrap();
+            assert_eq!(page.issues.len(), 1, "the saved card is always there");
+            if done(&page) {
+                return page;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("{what}");
+    };
+    let settled = |page: &shelbi_app::board::ClosedPage| page.stale.as_ref().is_some_and(|s| !s.retrying);
+    let page = until("the failed refresh never showed", &settled);
+    let stale = page.stale.unwrap();
+    assert!(stale.error.contains("gh isn't installed"), "{}", stale.error);
+    assert_eq!(stale.age(chrono::Utc::now()), "27m");
+    let before = calls.load(std::sync::atomic::Ordering::SeqCst);
+    remote.closed_page().unwrap();
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), before, "left alone until it's due");
+    remote.retry_closed_page().unwrap();
+    until("the retry never settled", &settled);
+    assert!(calls.load(std::sync::atomic::Ordering::SeqCst) > before, "Retry read the tracker again");
+    shelbi_state::clear_test_gh_runner();
+}
+
 /// A remote source for `project` over an in-process relay answering with
 /// the far side's real handler.
 fn remote_for(project: &str) -> RemoteSource {
+    remote_answering(project, QueryAnswers::default().handler())
+}
+
+/// The far side's handler as it was before it knew `query`: it can't read it.
+fn older_than(query: &'static str) -> QueryHandler {
+    let now = QueryAnswers::default().handler();
+    Arc::new(move |payload: &[u8], reply: &mut dyn FnMut(Vec<u8>)| {
+        let then = String::from_utf8_lossy(payload).replace(query, "not_known_yet");
+        now(then.as_bytes(), reply)
+    })
+}
+
+fn remote_answering(project: &str, query: QueryHandler) -> RemoteSource {
     let (near, far) = UnixStream::pair().unwrap();
     let far_read = far.try_clone().unwrap();
     let services = RelayServices {
-        query: Some(QueryAnswers::default().handler()),
+        query: Some(query),
         ..RelayServices::default()
     };
     let root = std::env::temp_dir().join(format!("rs-{}-no-sessions", std::process::id()));

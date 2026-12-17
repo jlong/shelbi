@@ -58,6 +58,7 @@ use crate::changelog::ChangelogData;
 use crate::changes::{ChangeSubscription, ChangeWake};
 use crate::command::EditItem;
 use crate::exec::{ExecError, ExecOutcome, Mutation};
+use crate::launch::TailnetPeer;
 use crate::layout_sub::LayoutSubscription;
 use crate::session::Connector;
 use crate::settings::store::WriteFailure;
@@ -232,6 +233,9 @@ pub trait ProjectSource: Send + Sync {
     /// The newest page of closed issues (`read_closed_page`); `Err` says why
     /// there's none.
     fn closed_page(&self) -> Result<ClosedPage, String>;
+    /// [`closed_page`](Self::closed_page) for the user's Retry
+    /// (`retry_closed_page`).
+    fn retry_closed_page(&self) -> Result<ClosedPage, String>;
     /// The page of closed issues after `cursor` (the done column's "load
     /// more"): a live fetch from the tracker.
     fn more_closed(&self, cursor: &str) -> Result<ClosedPage, String>;
@@ -281,6 +285,11 @@ pub trait ProjectSource: Send + Sync {
     /// Whether `host` answers over SSH, probed from the project's machine
     /// (the machine that would run agents there).
     fn machine_reachability(&self, host: &str) -> Reachability;
+    /// The tailnet's machines Add machine offers, as the project's machine
+    /// sees them ([`crate::launch::tailnet_peers`]). Empty when there's nothing
+    /// to offer, which includes a far Shelbi too old to know the question: the
+    /// form then shows nothing about Tailscale.
+    fn tailnet_peers(&self) -> Vec<TailnetPeer>;
 
     // --- config ------------------------------------------------------------
 
@@ -761,6 +770,9 @@ pub mod null {
         fn closed_page(&self) -> Result<ClosedPage, String> {
             Err(NOTHING.into())
         }
+        fn retry_closed_page(&self) -> Result<ClosedPage, String> {
+            Err(NOTHING.into())
+        }
         fn more_closed(&self, _cursor: &str) -> Result<ClosedPage, String> {
             Err(NOTHING.into())
         }
@@ -808,6 +820,9 @@ pub mod null {
         }
         fn machine_reachability(&self, _host: &str) -> Reachability {
             Reachability::Unknown
+        }
+        fn tailnet_peers(&self) -> Vec<TailnetPeer> {
+            Vec::new()
         }
         fn workflow_config(&self) -> Result<WorkflowConfig, String> {
             Err(NOTHING.into())
@@ -883,6 +898,9 @@ mod tests {
         }
         fn is_reachable(&self) -> bool {
             true
+        }
+        fn silent_for(&self) -> Option<std::time::Duration> {
+            self.is_reachable().then_some(std::time::Duration::ZERO)
         }
         fn open_query(&self) -> Result<shelbi_client::QueryStream, shelbi_client::ClientError> {
             Err(shelbi_client::ClientError::UnexpectedEof)

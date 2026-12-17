@@ -28,9 +28,8 @@
 //! channel, which every pane, read and subscription on that host then uses.
 
 use std::collections::HashMap;
-use std::io::Read;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -38,14 +37,15 @@ use shelbi_client::{ClientError, QueryStream, RelayChannel, RelayStream};
 use shelbi_proto::{RelayService, RelaySession, RELAY_SERVICES_VERSION};
 
 use shelbi_ssh::askpass::{wait_for_output, Askpass, PromptWatch};
+use shelbi_ssh::failure::StderrTail;
 
 use super::remote::{validate_host, RemoteError};
-use super::ssh::{classify_relay_failure, relay_command, remote_control_path, SshAuth, SshOutput, STEP_DEADLINE};
+use super::ssh::{classify_relay_failure, not_ready, relay_command, remote_control_path, SshAuth, SshOutput, STEP_DEADLINE};
 use crate::source::remote::RelayLink;
 use crate::source::wire::Querier;
 
-/// How much of `ssh`'s stderr a link keeps, for the reason a link failed.
-const STDERR_KEEP: usize = 4096;
+/// How long to wait for the end of `ssh`'s stderr once it has ended.
+const LAST_WORDS_WAIT: Duration = Duration::from_millis(200);
 
 /// One `ssh <host> shelbi relay` and the [`RelayChannel`] over its stdio.
 /// Dropping it ends the `ssh` child (which this link started).
@@ -54,7 +54,7 @@ pub struct RemoteLink {
     channel: RelayChannel,
     relay_version: u16,
     child: Mutex<Child>,
-    stderr: Arc<Mutex<String>>,
+    stderr: StderrTail,
 }
 
 impl RemoteLink {
@@ -69,6 +69,11 @@ impl RemoteLink {
         // unreachable host a link would keep retrying.
         shelbi_ssh::ssh_supported().map_err(|e| RemoteError::Failed(e.to_string()))?;
         let auth = SshAuth::detect().for_host(&host);
+        let unreachable = |e: std::io::Error| RemoteError::Unreachable { host: host.clone(), reason: e.to_string() };
+        if let Some(refused) = not_ready(&host, &auth, STEP_DEADLINE).map_err(unreachable)? {
+            let failed = || RemoteError::Unreachable { host: host.clone(), reason: refused.stderr.trim().to_string() };
+            return Err(classify_relay_failure(&host, &refused).unwrap_or_else(failed));
+        }
         let argv = relay_command(&host, &auth, remote_control_path().as_deref());
         let mut cmd = shelbi_core::platform::command(&argv[0]);
         cmd.args(&argv[1..]);
@@ -103,25 +108,7 @@ impl RemoteLink {
             })?;
         let stdin = child.stdin.take().expect("piped stdin");
         let stdout = child.stdout.take().expect("piped stdout");
-        let stderr = Arc::new(Mutex::new(String::new()));
-        if let Some(mut pipe) = child.stderr.take() {
-            let keep = stderr.clone();
-            std::thread::spawn(move || {
-                let mut chunk = [0u8; 1024];
-                while let Ok(n) = pipe.read(&mut chunk) {
-                    if n == 0 {
-                        break;
-                    }
-                    let mut kept = keep.lock().unwrap();
-                    kept.push_str(&String::from_utf8_lossy(&chunk[..n]));
-                    if kept.len() > STDERR_KEEP {
-                        let cut = kept.len() - STDERR_KEEP;
-                        let cut = (cut..kept.len()).find(|i| kept.is_char_boundary(*i)).unwrap_or(0);
-                        kept.drain(..cut);
-                    }
-                }
-            });
-        }
+        let stderr = StderrTail::follow(child.stderr.take().expect("piped stderr"));
         // No channel yet: its keepalive counts silence as a dead link, and
         // the far side can't answer until the user has signed in. Whatever
         // comes first (the hello, or ssh giving up) ends this wait.
@@ -141,8 +128,8 @@ impl RemoteLink {
             Err(why) => {
                 let code = end(&mut child);
                 // Let the stderr reader catch ssh's last words.
-                std::thread::sleep(Duration::from_millis(50));
-                let said = stderr.lock().unwrap().clone();
+                stderr.wait_end(LAST_WORDS_WAIT);
+                let said = stderr.text();
                 let reason = said.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or(&why).to_string();
                 let out = SshOutput {
                     code,
@@ -189,7 +176,7 @@ impl RemoteLink {
 
     /// What `ssh` last printed on stderr, for a client explaining a drop.
     pub fn last_error(&self) -> Option<String> {
-        let said = self.stderr.lock().unwrap();
+        let said = self.stderr.text();
         said.lines().map(str::trim).rfind(|l| !l.is_empty()).map(str::to_string)
     }
 
@@ -255,6 +242,8 @@ pub struct HostLink {
     /// Held while a channel is being opened; the last failure and when.
     opening: Mutex<Option<(Instant, RemoteError)>>,
     opens: AtomicU64,
+    /// The machine is known to be offline ([`set_offline`](Self::set_offline)).
+    offline: AtomicBool,
 }
 
 impl HostLink {
@@ -271,6 +260,7 @@ impl HostLink {
             current: Mutex::new(None),
             opening: Mutex::new(None),
             opens: AtomicU64::new(0),
+            offline: AtomicBool::new(false),
         }
     }
 
@@ -305,6 +295,19 @@ impl HostLink {
     /// Whether the current channel is up.
     pub fn is_up(&self) -> bool {
         self.live().is_some()
+    }
+
+    /// Say whether the machine is known to be offline. While it is, the panes
+    /// on it don't run `ssh` for their own reconnects
+    /// ([`is_offline`](Self::is_offline)): whoever owns the link decides when
+    /// to try, and [`connect`](Self::connect) always does.
+    pub fn set_offline(&self, offline: bool) {
+        self.offline.store(offline, Ordering::SeqCst);
+    }
+
+    /// Whether the machine is known to be offline, and no channel is up.
+    pub fn is_offline(&self) -> bool {
+        self.offline.load(Ordering::SeqCst) && !self.is_up()
     }
 
     /// How many channels this link has opened.
@@ -385,6 +388,9 @@ impl RelayLink for HostLink {
     fn is_reachable(&self) -> bool {
         self.is_up()
     }
+    fn silent_for(&self) -> Option<Duration> {
+        self.live()?.silent_for()
+    }
     fn open_query(&self) -> Result<QueryStream, ClientError> {
         self.channel()?.open_query()
     }
@@ -409,7 +415,6 @@ fn end(child: &mut Child) -> Option<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
 
     /// A channel that is up until [`Fake::cut`] and serves nothing.
     struct Fake {
@@ -422,6 +427,9 @@ mod tests {
         }
         fn is_reachable(&self) -> bool {
             self.up.load(Ordering::SeqCst)
+        }
+        fn silent_for(&self) -> Option<Duration> {
+            self.is_reachable().then_some(Duration::ZERO)
         }
         fn open_query(&self) -> Result<QueryStream, ClientError> {
             Err(ClientError::Relay("fake".into()))
@@ -655,5 +663,14 @@ mod tests {
             }
             other => panic!("expected unreachable, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn an_offline_link_still_opens_when_asked() {
+        let (link, _) = fake_link();
+        link.set_offline(true);
+        assert!(link.is_offline());
+        link.connect(&|| Ok(())).unwrap();
+        assert!(!link.is_offline(), "a channel that is up says more");
     }
 }

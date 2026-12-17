@@ -24,8 +24,9 @@
 //! [`Engine::real`]'s readiness service is `shelbi_orchestrator::machine_readiness`
 //! (`dt-machine-readiness-setup`): Test connection checks SSH, the Shelbi CLI,
 //! Git and the project directory over the user's own `ssh`, bounded and off
-//! the UI thread; Install CLI runs the shared remote CLI setup (the one
-//! `shelbi machine setup` runs) and checks again. A check still running when
+//! the UI thread; Set Up, Install Shelbi and Update Shelbi run the
+//! shared remote CLI setup (the one `shelbi machine setup` runs) and check
+//! again, stage by stage in the panel; only those buttons start one. A check still running when
 //! the form closes, or when its host or directory is edited, is killed; an
 //! install runs to its end (it's its own operation, not part of the draft).
 //!
@@ -49,16 +50,26 @@ use shelbi_orchestrator::machine_readiness;
 use shelbi_orchestrator::pool_admin::{self, MachineChange, PoolError};
 
 use super::machine_form_state::{
-    Action, Check, Field, Focus, MachineForm, ReadinessRequest, SaveRequest, Tone,
+    Action, Check, Field, Focus, Landed, MachineForm, ReadinessRequest, SaveRequest, Tone,
 };
 use super::settings_ui::{self as ui, DialogFocus};
 use super::workspace_dialog::text_field;
+use shelbi_app::launch::setup::COPY_DETAILS_LABEL;
+use super::tailnet_menu::{self, TailnetEvent, TailnetMenu};
+use shelbi_app::launch::tailnet_picker::PickerKey;
+use shelbi_app::launch::TailnetPeer;
 use shelbi_app::settings::machine_form::TAGS_HELP;
 use crate::assets::{heroicon, icons};
 use crate::elements::spinner;
 use crate::keys::chord_from_keystroke;
+use super::host_setup;
+use crate::platform::launch::PeersFn;
 use crate::theme::style::{self, ButtonKind, ButtonSize, Type, Typography};
 use crate::theme::Theme;
+
+/// How often the form's clock runs (it looks at a machine waiting to restart
+/// Shelbi now and then).
+const TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The connection check's status icon.
 const CHECK_ICON: f32 = 16.0;
@@ -75,8 +86,8 @@ pub type ReadinessFn = CheckFn;
 pub struct Engine {
     /// Validate and persist the draft through the shared machine service.
     pub save: Arc<SaveFn>,
-    /// The readiness service: run a Test connection / Test again / Install
-    /// CLI request for the draft. Never writes the project's config.
+    /// The readiness service: run a Test connection, Test again or setup
+    /// request for the draft. Never writes the project's config.
     pub readiness: Arc<ReadinessFn>,
     /// Record a verified machine's binary (hub state, not project config).
     pub record: Arc<RecordFn>,
@@ -155,6 +166,10 @@ pub struct MachineFormView {
     /// The check in flight: stopped when the form closes or the draft moves
     /// off it.
     stop: CheckStop,
+    /// An SSH machine's form looks whether a busy one is idle yet.
+    clock: gpui::Task<()>,
+    /// The Tailnet button and menu in the SSH host field, on Add machine.
+    tailnet: Option<Entity<TailnetMenu>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -225,10 +240,71 @@ impl MachineFormView {
             keyboard: false,
             engine,
             stop: CheckStop::default(),
+            clock: gpui::Task::ready(()),
+            tailnet: None,
             _subscriptions: subscriptions,
         };
         view.sync_focus(window, cx);
+        if view.state.remote() {
+            view.clock = cx.spawn_in(window, async move |this, cx| loop {
+                cx.background_executor().timer(TICK).await;
+                let on = this.update_in(cx, |this, window, cx| {
+                    if let Some(look) = this.state.poll(std::time::Instant::now()) {
+                        this.check(look, window, cx);
+                    }
+                });
+                if on.is_err() {
+                    return;
+                }
+            });
+        }
         view
+    }
+
+    /// Offer the tailnet's machines (`peers`) in the SSH host field, while
+    /// there are any.
+    pub fn offer_tailnet(&mut self, peers: Arc<PeersFn>, window: &mut Window, cx: &mut Context<Self>) {
+        let menu = cx.new(|cx| TailnetMenu::new(peers, cx));
+        self._subscriptions.push(cx.observe_in(&menu, window, |this, menu, window, cx| {
+            let had_focus = this.state.focus() == Focus::Tailnet;
+            this.state.show_tailnet(menu.read(cx).picker().is_offered());
+            if had_focus && this.state.focus() != Focus::Tailnet {
+                this.sync_focus(window, cx);
+            }
+            cx.notify();
+        }));
+        self._subscriptions.push(cx.subscribe_in(&menu, window, |this, _, event: &TailnetEvent, window, cx| {
+            this.keyboard = false;
+            match event {
+                TailnetEvent::Clicked => this.state.set_focus(Focus::Field(Field::Host)),
+                TailnetEvent::Picked(peer) => this.pick_peer(peer, window, cx),
+            }
+            this.sync_focus(window, cx);
+            cx.notify();
+        }));
+        self.tailnet = Some(menu);
+    }
+
+    /// Fill the draft from a picked machine.
+    fn pick_peer(&mut self, peer: &TailnetPeer, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.pick_peer(peer);
+        for field in [Field::Name, Field::Host] {
+            let text = self.state.text(field).to_string();
+            self.input(field).clone().update(cx, |input, cx| {
+                if input.value() != text.as_str() {
+                    input.set_value(text, window, cx);
+                }
+            });
+        }
+        self.stop_stale_check();
+        self.sync_focus(window, cx);
+        cx.notify();
+    }
+
+    /// The Tailnet button and menu (`--visual-figma`).
+    #[cfg(feature = "visual-check")]
+    pub fn tailnet(&self) -> Option<&Entity<TailnetMenu>> {
+        self.tailnet.as_ref()
     }
 
     /// The form's state.
@@ -283,7 +359,7 @@ impl MachineFormView {
     ) {
         if let Some(request) = self.state.begin_check(intent) {
             if let Some(outcome) = outcome {
-                self.state.finish_check(request.run, outcome);
+                let _ = self.state.finish_check(request.run, outcome);
             }
         }
         cx.notify();
@@ -300,6 +376,14 @@ impl MachineFormView {
     fn key(&mut self, chord: shelbi_state::keymap::KeyChord, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.has_keys(window, cx) {
             return false;
+        }
+        // An open menu's keys are its own: Esc closes it and not the form.
+        let menu_key = self.tailnet.clone().and_then(|menu| menu.update(cx, |menu, cx| menu.key(chord, cx)));
+        if let Some(key) = menu_key {
+            if let PickerKey::Picked(peer) = key {
+                self.pick_peer(&peer, window, cx);
+            }
+            return true;
         }
         let Some(action) = self.state.key(chord) else {
             return false;
@@ -328,7 +412,14 @@ impl MachineFormView {
             }
             Action::Save(run, request) => self.save(run, request, window, cx),
             Action::Browse => self.browse(window, cx),
+            Action::Tailnet => {
+                if let Some(menu) = &self.tailnet {
+                    menu.update(cx, |menu, cx| menu.toggle(cx));
+                }
+            }
             Action::Check(request) => self.check(request, window, cx),
+            Action::StopSetup => self.stop.cancel(),
+            Action::Copy(text) => cx.write_to_clipboard(gpui::ClipboardItem::new_string(text)),
         }
         self.state.settle_focus();
         self.sync_focus(window, cx);
@@ -387,7 +478,7 @@ impl MachineFormView {
     fn check(&mut self, request: ReadinessRequest, window: &mut Window, cx: &mut Context<Self>) {
         let readiness = self.engine.readiness.clone();
         let run = request.run;
-        let cancel = self.stop.start(run);
+        let cancel = self.stop.start(&request);
         let record_request = request.clone();
         let stopped = cancel.clone();
         let task = cx.background_executor().spawn(async move { readiness(&request, cancel) });
@@ -408,7 +499,11 @@ impl MachineFormView {
                 if this.stop.closed() {
                     return;
                 }
-                this.state.finish_check(run, outcome);
+                // Set Up goes on to the install its check found was needed.
+                // A connection that failed is shown, and then asked about.
+                if let Landed::Next(next) | Landed::Explain(next) = this.state.finish_check(run, outcome) {
+                    this.check(next, window, cx);
+                }
                 this.state.settle_focus();
                 this.sync_focus(window, cx);
                 cx.notify();
@@ -484,8 +579,25 @@ impl MachineFormView {
         text_field(self.input(field), selector, None, self.state.field_error(field).is_some(), false, mono, window, cx)
     }
 
+    /// The SSH host field, with the Tailnet button inside its right edge and
+    /// its menu under it while there are machines to offer.
+    fn host_field(&self, theme: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
+        let field = self.field(Field::Host, "machine-host-input", window, cx);
+        let Some(menu) = self.tailnet.clone().filter(|menu| menu.read(cx).picker().is_offered()) else {
+            return field;
+        };
+        let ring = self.keyboard && self.state.focus() == Focus::Tailnet;
+        menu.update(cx, |menu, cx| {
+            let button = menu.button(ring, theme, cx);
+            let field = field
+                .pr(px(2.0 + tailnet_menu::BUTTON_W))
+                .child(div().absolute().top(px(1.0)).right(px(1.0)).child(button));
+            menu.under(field, theme, cx)
+        })
+    }
+
     fn button(&self, id: &'static str, label: &'static str, focus: Focus, kind: ButtonKind, cx: &mut Context<Self>) -> Stateful<Div> {
-        let theme = &cx.global::<Theme>().opaque();
+        let theme = &Theme::of(cx).opaque();
         let focused = self.keyboard && self.state.focus() == focus;
         style::button(id, label, kind, ButtonSize::Small, focused, theme)
             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.click(focus, window, cx)))
@@ -501,9 +613,10 @@ impl MachineFormView {
     }
 
     /// The connection check panel: what's known for the draft's host and
-    /// directory, and its buttons, in a card's frame.
+    /// directory, stage by stage once a check or a setup has run, and its
+    /// buttons, in a card's frame.
     fn render_check(&self, cx: &mut Context<Self>) -> Div {
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         let panel = self.state.panel();
         let warning = |color| {
             heroicon(icons::EXCLAMATION_TRIANGLE)
@@ -534,21 +647,49 @@ impl MachineFormView {
             self.button("machine-test", test_label, Focus::Test, ButtonKind::Secondary, cx)
                 .into_any_element()
         };
-        let install = (self.state.offers_install() && !checking).then(|| {
-            self.button("machine-install-cli", "Install CLI", Focus::InstallCli, ButtonKind::Primary, cx)
+        let setup = self.state.setup_button().map(|b| {
+            // Cancel isn't what the form is for.
+            let kind = if self.state.setting_up() { ButtonKind::Secondary } else { ButtonKind::Primary };
+            if b.enabled {
+                self.button("machine-setup", b.label, Focus::Setup, kind, cx)
+            } else {
+                style::disabled_button("machine-setup", b.label, kind, ButtonSize::Small, &theme)
+            }
         });
-        div()
-            .debug_selector(|| "machine-check".into())
+        let copy = self.state.details().is_some().then(|| {
+            self.button("machine-copy-details", COPY_DETAILS_LABEL, Focus::Copy, ButtonKind::Secondary, cx)
+        });
+        // Before anything ran the panel says what a check looks at.
+        let stages = (*self.state.check() != Check::NotChecked).then(|| {
+            div()
+                .debug_selector(|| "machine-stages".into())
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .w_full()
+                .type_style(Type::Small)
+                .children(self.state.stages().into_iter().enumerate().map(|(ix, stage)| {
+                    let line = div()
+                        .flex()
+                        .gap(px(8.0))
+                        .child(div().flex_none().w(px(STAGE_W)).text_color(theme.muted).child(stage.kind.label()))
+                        .child(div().flex_1().min_w_0().child(stage.result));
+                    host_setup::row(format!("machine-stage-{ix}"), stage.state, line, &theme)
+                }))
+        });
+        let note = self.state.setup_note().map(|note| {
+            div()
+                .debug_selector(|| "machine-setup-note".into())
+                .type_style(Type::Small)
+                .text_color(theme.muted)
+                .child(note)
+        });
+        let summary = div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(12.0))
             .w_full()
-            .py(px(12.0))
-            .px(px(16.0))
-            .rounded(px(ui::CARD_RADIUS))
-            .border_1()
-            .border_color(theme.divider)
             // The 16pt icon on the title's 18pt line.
             .child(
                 div()
@@ -581,15 +722,39 @@ impl MachineFormView {
                             .text_color(theme.muted)
                             .child(detail),
                     ),
-            )
-            .child(div().flex().flex_row().flex_none().gap(px(8.0)).children(install).child(test))
+            );
+        let buttons = div()
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .gap(px(8.0))
+            .w_full()
+            // In the Tab order.
+            .child(test)
+            .children(setup)
+            .children(copy);
+        div()
+            .debug_selector(|| "machine-check".into())
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .w_full()
+            .py(px(12.0))
+            .px(px(16.0))
+            .rounded(px(ui::CARD_RADIUS))
+            .border_1()
+            .border_color(theme.divider)
+            .child(summary)
+            .children(stages)
+            .children(note)
+            .child(buttons)
     }
 }
 
 impl Render for MachineFormView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // A dialog: opaque over a translucent window, its fields too.
-        let theme = cx.global::<Theme>().opaque();
+        let theme = Theme::of(cx).opaque();
         let remote = self.state.remote();
         let name = ui::form_field("machine-name", "Name", &theme)
             .control(self.field(Field::Name, "machine-name-input", window, cx))
@@ -597,7 +762,7 @@ impl Render for MachineFormView {
         let host = remote.then(|| {
             ui::form_field("machine-host", "SSH host", &theme)
                 .helper("Uses your SSH config and keys.")
-                .control(self.field(Field::Host, "machine-host-input", window, cx))
+                .control(self.host_field(&theme, window, cx))
                 .error(self.state.field_error(Field::Host).map(str::to_string))
         });
         let work_dir_field = self.field(Field::WorkDir, "machine-work-dir-input", window, cx);
@@ -653,6 +818,9 @@ impl Render for MachineFormView {
             .child(dialog)
     }
 }
+
+/// The stages' names, in a column.
+const STAGE_W: f32 = 112.0;
 
 /// Choose…'s room inside the directory field (a Small button).
 const BROWSE_W: f32 = 76.0;

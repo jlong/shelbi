@@ -4836,9 +4836,7 @@ fn a_remote_that_cant_be_reached_keeps_its_configuration(cx: &mut TestAppContext
         page.update(cx, |p, cx| {
             p.state_mut().set_reachability(std::collections::HashMap::from([(
                 probe_key("Build server", "build-server"),
-                shelbi_core::Reachability::Unreachable {
-                    error: "ssh: connect to host build-server port 22: Operation timed out".into(),
-                },
+                shelbi_core::Reachability::unreachable("ssh: connect to host build-server port 22: Operation timed out"),
             )]));
             cx.notify();
         })
@@ -4849,6 +4847,26 @@ fn a_remote_that_cant_be_reached_keeps_its_configuration(cx: &mut TestAppContext
     assert!(s.drawn("machine-dir-Build server") && s.drawn("machine-configure-Build server"));
     assert!(s.drawn("workspace-row-charlie"), "its workspaces stay listed");
     assert_eq!(status(&s), "Unreachable");
+
+    // Tailscale says it's offline: that, and when it was last seen.
+    s.update(|_, _, cx| {
+        page.update(cx, |p, cx| {
+            p.state_mut().set_reachability(std::collections::HashMap::from([(
+                probe_key("Build server", "build-server"),
+                shelbi_core::Reachability::Unreachable {
+                    error: "offline · last seen 2h ago".into(),
+                    offline: Some(shelbi_core::MachineOffline {
+                        last_seen: Some(chrono::Utc::now() - chrono::TimeDelta::hours(2)),
+                        expired: false,
+                    }),
+                },
+            )]));
+            cx.notify();
+        })
+    });
+    s.settle();
+    assert_eq!(status(&s), "Offline");
+    assert!(s.drawn("machine-last-seen-Build server") && !s.drawn("machine-error-Build server"));
     s.click("settings-nav-workflows");
     assert_eq!(s.page(), Some(SettingsPage::Workflows), "the rest of Settings carries on");
 }
@@ -5283,7 +5301,7 @@ fn a_connection_check_writes_nothing_and_goes_stale_with_the_host(cx: &mut TestA
     s.click("machine-configure-Build server");
     let check = |s: &Settings| s.read(|_, cx| s.form().read(cx).state().check().clone());
     assert_eq!(check(&s), Check::NotChecked, "never the successful fixture");
-    assert!(!s.drawn("machine-install-cli"));
+    assert!(!s.drawn("machine-setup"));
     s.click("machine-test");
     s.saved();
     let requests = seen.lock().unwrap().clone();
@@ -5291,15 +5309,127 @@ fn a_connection_check_writes_nothing_and_goes_stale_with_the_host(cx: &mut TestA
     assert_eq!(requests[0].intent, ReadinessIntent::Test);
     assert_eq!(requests[0].target.host, "build-server");
     assert_eq!(requests[0].target.machine.as_deref(), Some("Build server"));
-    assert!(s.drawn("machine-install-cli"), "the check asks for the CLI");
-    s.click("machine-install-cli");
+    assert!(s.drawn("machine-setup"), "the check asks for the CLI");
+    s.click("machine-setup");
     s.saved();
     assert_eq!(seen.lock().unwrap()[1].intent, ReadinessIntent::InstallCli);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "checks never touch the config");
 
     s.type_in_form(MachineField::Host, "build-2");
     assert_eq!(check(&s), Check::NotChecked, "a new host isn't checked");
-    assert!(!s.drawn("machine-install-cli"));
+    assert!(!s.drawn("machine-setup"));
+}
+
+/// Set Up on a typed host: its check, the install it found was needed and
+/// the check after, from the one press (`tn-setup-ui`).
+#[gpui::test]
+fn set_up_checks_then_installs_from_one_press(cx: &mut TestAppContext) {
+    let _home = Home::with_project("mf-set-up", "alpha");
+    let file = write_pool("alpha", SMALL_POOL);
+    let before = std::fs::read_to_string(&file).unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    cx.update(|cx| {
+        cx.set_global(MachineEngine {
+            save: save_with(QuietOps::default()),
+            readiness: std::sync::Arc::new(move |request: &_, _| {
+                let request: &shelbi_app::settings::machine_check::ReadinessRequest = request;
+                log.lock().unwrap().push((request.intent, request.target.host.clone()));
+                CheckOutcome::Checked(match request.intent {
+                    ReadinessIntent::InstallCli => samples::ready(),
+                    _ => samples::needs_cli(),
+                })
+            }),
+            record: recording_records().0,
+        })
+    });
+    let mut s = Settings::open_workspaces(cx);
+    s.click("machines-add");
+    s.type_in_form(MachineField::Name, "GPU box");
+    s.type_in_form(MachineField::Host, "gpu-alias");
+    s.type_in_form(MachineField::WorkDir, "/srv/p");
+    s.saved();
+    assert!(seen.lock().unwrap().is_empty(), "typing a host runs nothing");
+    assert!(!s.drawn("machine-stages"), "nor shows a checklist");
+
+    s.click("machine-setup");
+    s.saved();
+    let host = "gpu-alias".to_string();
+    assert_eq!(*seen.lock().unwrap(), [(ReadinessIntent::Test, host.clone()), (ReadinessIntent::InstallCli, host)]);
+    assert_eq!(s.check_title(), "Connection successful");
+    assert!(s.drawn("machine-stages"));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "setting up adds no machine");
+}
+
+/// `tn-ping`: a failed check is on screen before anything else is asked, and
+/// what was found out is added to it.
+#[gpui::test]
+fn a_failed_check_shows_before_what_was_found_out(cx: &mut TestAppContext) {
+    use shelbi_state::tailnet::{FailedPart, Failure};
+    const FOUND: &str = "Tailscale reaches devbox directly (6 ms), but nothing accepted SSH there.";
+    let _home = Home::with_project("mf-explain", "alpha");
+    write_pool("alpha", SMALL_POOL);
+    let failure = Failure { part: FailedPart::Ssh, line: Some("Connection refused".into()) };
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (log, failed) = (seen.clone(), failure.clone());
+    cx.update(|cx| {
+        cx.set_global(MachineEngine {
+            save: save_with(QuietOps::default()),
+            readiness: std::sync::Arc::new(move |request: &_, _| {
+                let request: &shelbi_app::settings::machine_check::ReadinessRequest = request;
+                log.lock().unwrap().push((request.intent, request.failure.clone()));
+                match request.intent {
+                    ReadinessIntent::Explain => CheckOutcome::Explained(Some(FOUND.into())),
+                    _ => {
+                        let mut report = samples::unreachable();
+                        report.failure = Some(failed.clone());
+                        CheckOutcome::Checked(report)
+                    }
+                }
+            }),
+            record: recording_records().0,
+        })
+    });
+    let mut s = Settings::open_workspaces(cx);
+    s.click("machine-configure-Build server");
+    let detail = |s: &Settings| s.read(|_, cx| s.form().read(cx).state().panel().detail);
+    let form = s.form();
+    // What each redraw of the form showed, as (title, detail).
+    let shown = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let _watch = s.h.cx.update(|_, cx| {
+        let shown = shown.clone();
+        cx.observe(&form, move |form, cx| {
+            let panel = form.read(cx).state().panel();
+            shown.borrow_mut().push((panel.title, panel.detail));
+        })
+    });
+    s.click("machine-test");
+    s.saved();
+    assert_eq!(*seen.lock().unwrap(), [(ReadinessIntent::Test, None), (ReadinessIntent::Explain, Some(failure))]);
+    let after = detail(&s);
+    assert!(after.contains(FOUND), "{after}");
+    let first = shown.borrow().iter().find(|(title, _)| title == "Couldn’t connect").cloned();
+    let (_, first) = first.expect("the failure showed");
+    assert!(!first.contains(FOUND) && after.starts_with(&first), "{first} / {after}");
+}
+
+/// Cancel stops the install's own flag, and its answer is dropped.
+#[gpui::test]
+fn cancel_stops_a_set_up(cx: &mut TestAppContext) {
+    use std::sync::atomic::Ordering;
+    let _home = Home::with_project("mf-set-up-cancel", "alpha");
+    write_pool("alpha", SMALL_POOL);
+    let (mut s, records) = Settings::open_checked(cx, CheckOutcome::Checked(samples::needs_cli()));
+    s.click("machine-configure-Build server");
+    s.click("machine-test");
+    s.saved();
+    let flag = s.press_unparked(MachineFocus::Setup);
+    let form = s.form();
+    s.h.cx.update(|window, cx| form.update(cx, |f, cx| f.press_button(MachineFocus::Setup, window, cx)));
+    s.saved();
+    assert!(flag.load(Ordering::Acquire), "Cancel reaches the install");
+    assert_eq!(s.check_title(), "Setup stopped");
+    assert!(records.lock().unwrap().is_empty());
 }
 
 impl Settings {
@@ -5329,6 +5459,104 @@ impl Settings {
             .update(|window, cx| form.update(cx, |f, cx| f.press_button(focus, window, cx)));
         self.read(|_, cx| form.read(cx).running_flag()).expect("a check is running")
     }
+}
+
+/// devbox, a machine the project has, and one that is offline.
+fn stage_tailnet(cx: &mut TestAppContext) {
+    use crate::views::launch::tests::{peer, stage_peers};
+    use shelbi_app::launch::TailnetPeer;
+    let gone = TailnetPeer {
+        state: shelbi_state::tailnet::PeerState::Offline,
+        last_seen: Some(chrono::Utc::now() - chrono::TimeDelta::hours(2)),
+        ..peer("ohmacky", "ohmacky.tail0000.ts.net")
+    };
+    let added = TailnetPeer { added: true, ..peer("build-server", "build-server") };
+    stage_peers(cx, vec![TailnetPeer { alias: true, ..peer("devbox", "jlong@devbox") }, added, gone]);
+}
+
+#[gpui::test]
+fn add_machine_picks_from_the_tailnet_by_mouse(cx: &mut TestAppContext) {
+    let _home = Home::with_project("mf-tailnet", "alpha");
+    write_pool("alpha", SMALL_POOL);
+    stage_tailnet(cx);
+    let mut s = Settings::open_machines(cx, QuietOps::default());
+    s.click("machines-add");
+    s.click("tailnet-button");
+    assert!(s.drawn("tailnet-menu") && s.drawn("tailnet-mark-0"));
+    assert!(s.drawn("tailnet-offline-2") && !s.drawn("tailnet-offline-0"));
+    s.click("tailnet-peer-1");
+    assert!(s.drawn("tailnet-menu"), "one the project has can't be picked");
+    assert_eq!(s.form_text(MachineField::Host), "");
+    s.click("tailnet-peer-2");
+    assert!(!s.drawn("tailnet-menu"));
+    assert_eq!(s.form_text(MachineField::Host), "ohmacky.tail0000.ts.net");
+    assert_eq!(s.form_text(MachineField::Name), "ohmacky");
+    assert!(s.form_focused(MachineField::Host));
+    let form = s.form();
+    assert!(s.read(|_, cx| *form.read(cx).state().check() == Check::NotChecked), "nothing is tested");
+    assert_eq!(s.machine_names(), ["This Mac", "Build server"], "or saved");
+
+    // A name the user wrote is kept.
+    s.type_in_form(MachineField::Name, "Build box");
+    s.click("tailnet-button");
+    s.click("tailnet-peer-0");
+    assert_eq!(s.form_text(MachineField::Host), "jlong@devbox");
+    assert_eq!(s.form_text(MachineField::Name), "Build box");
+    s.type_in_form(MachineField::WorkDir, "/srv/p");
+    s.click("machine-form-confirm");
+    s.saved();
+    let p = shelbi_state::load_project("alpha").unwrap();
+    assert_eq!(p.machine("Build box").unwrap().host.as_deref(), Some("jlong@devbox"));
+}
+
+#[gpui::test]
+fn add_machine_picks_from_the_tailnet_by_keyboard(cx: &mut TestAppContext) {
+    let _home = Home::with_project("mf-tailnet-keys", "alpha");
+    write_pool("alpha", SMALL_POOL);
+    stage_tailnet(cx);
+    let mut s = Settings::open_machines(cx, QuietOps::default());
+    s.click("machines-add");
+    // Name, SSH host, Tailnet.
+    s.h.cx.simulate_keystrokes("tab tab space");
+    s.settle();
+    assert!(s.drawn("tailnet-menu"));
+    s.h.cx.simulate_keystrokes("escape");
+    s.settle();
+    assert!(!s.drawn("tailnet-menu") && s.machine_form().is_some(), "Esc closes only the menu");
+    assert_eq!(s.form_text(MachineField::Host), "");
+    s.h.cx.simulate_keystrokes("down down enter");
+    s.settle();
+    assert_eq!(s.form_text(MachineField::Host), "ohmacky.tail0000.ts.net", "past the one already added");
+    assert_eq!(s.form_text(MachineField::Name), "ohmacky");
+    assert!(s.form_focused(MachineField::Host));
+    s.h.cx.simulate_keystrokes("escape");
+    s.settle();
+    assert!(s.machine_form().is_none(), "the form's own again");
+}
+
+#[gpui::test]
+fn the_tailnet_is_offered_only_to_add_a_machine_and_only_when_there_is_one(cx: &mut TestAppContext) {
+    let _home = Home::with_project("mf-no-tailnet", "alpha");
+    write_pool("alpha", SMALL_POOL);
+    let mut s = Settings::open_machines(cx, QuietOps::default());
+    s.click("machines-add");
+    assert!(s.drawn("machine-host-input") && !s.drawn("tailnet-button"));
+    s.h.cx.simulate_keystrokes("tab tab");
+    s.settle();
+    assert!(s.form_focused(MachineField::WorkDir), "today's Tab order");
+    s.click("machine-form-cancel");
+
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(0));
+    let reads = asked.clone();
+    s.h.cx.update(|_, cx| {
+        cx.set_global(crate::platform::launch::StagedPeers(std::sync::Arc::new(move || {
+            *reads.lock().unwrap() += 1;
+            vec![crate::views::launch::tests::peer("devbox", "devbox")]
+        })))
+    });
+    s.click("machine-configure-Build server");
+    assert!(s.drawn("machine-host-input") && !s.drawn("tailnet-button"));
+    assert_eq!(*asked.lock().unwrap(), 0, "it isn't asked");
 }
 
 #[gpui::test]
@@ -6589,4 +6817,43 @@ fn the_navigation_page_reorders_by_drag_and_by_keys(cx: &mut TestAppContext) {
     s.update(|_, window, cx| page.update(cx, |p, cx| p.load(window, cx)));
     s.saved();
     assert_eq!(rows(&s), [Orchestrator, JobsReminders, Issues, Changelog, Docs]);
+}
+
+/// The settings sidebar takes the keys the page leaves it, so it has the
+/// dark background until a field on the page is typed in; a dialog over the
+/// page moves nothing (`focus-background`).
+#[gpui::test]
+fn the_settings_sidebar_is_dark_until_a_field_has_the_keys(cx: &mut TestAppContext) {
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    terminal_page(&mut s, shelbi_state::UserConfig::default());
+    s.h.focus_window();
+    s.settle();
+    assert!(s.read(|w, _| w.nav_is_dark()));
+    s.click("settings-ansi-black-regular");
+    assert!(!s.read(|w, _| w.nav_is_dark()), "a field on the page has the keys");
+    // The tab renamed meanwhile (`rename-shell-tabs`): the page stays dark,
+    // and the field has the keys again after.
+    let id = s.read(|w, _| w.shown_id());
+    let field = s.update(|_, window, cx| window.focused(cx)).expect("the field");
+    s.update(|w, window, cx| w.begin_rename(&id, NamePlace::Tab, window, cx));
+    s.settle();
+    s.settle();
+    assert!(s.read(|w, _| w.renaming() && !w.nav_is_dark()));
+    s.key("escape");
+    s.settle();
+    assert!(s.update(|_, window, _| field.is_focused(window)), "the field has the keys again");
+    assert!(!s.read(|w, _| w.renaming() || w.nav_is_dark()));
+    // Back on the sidebar.
+    s.h.focus_window();
+    s.settle();
+    assert!(s.read(|w, _| w.nav_is_dark()));
+    // Renamed with the sidebar focused, it stays with the sidebar.
+    s.update(|w, window, cx| w.begin_rename(&id, NamePlace::Tab, window, cx));
+    s.settle();
+    s.settle();
+    assert!(s.read(|w, _| w.renaming() && w.nav_is_dark()));
+    s.key("escape");
+    s.settle();
+    assert!(s.read(|w, _| w.nav_is_dark()));
 }

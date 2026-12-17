@@ -624,6 +624,7 @@ fn an_issue_bounced_back_to_its_workspace_starts_on_the_agent_default() {
             agent: Some("developer"),
             launch_override: None,
             fresh_dispatch: true,
+            started_by: StartedBy::User,
         })
     });
     assert!(alpha_override().is_none());
@@ -647,6 +648,7 @@ fn an_issue_bounced_onto_another_workspace_starts_on_the_agent_default() {
             agent: Some("developer"),
             launch_override: None,
             fresh_dispatch: true,
+            started_by: StartedBy::User,
         })
     });
     let launch = crate::workspace::resolve_session_launch(&project, &beta, Some("developer"), "fix-login", None).unwrap();

@@ -52,8 +52,9 @@ pub fn run(cmd: RemoteCmd) -> Result<()> {
 }
 
 fn connect(host: &str, project: Option<&str>) -> Result<()> {
+    shelbi_orchestrator::tailscale_ssh::settle_before_connecting(host);
     let remote = SshRemote::new();
-    let (_, sessions) = remote.find_sessions(host)?;
+    let (_, sessions) = remote.find_sessions(host).map_err(|e| anyhow!(e.said()))?;
     let session = pick(host, &sessions, project)?.clone();
     let recents = RecentRemotes::live();
     let session = match connect_remote(session.clone(), &remote, &recents) {
@@ -66,7 +67,7 @@ fn connect(host: &str, project: Option<&str>) -> Result<()> {
             remote.start_daemon(&host)?;
             connect_remote(session, &remote, &recents)?
         }
-        Err(e) => return Err(e.into()),
+        Err(e) => bail!(e.said()),
     };
     let status = shelbi_tui::run_remote_session(&session, &remote);
     eprintln!("{status}");
@@ -199,6 +200,7 @@ mod tests {
                 },
             ],
             native: None,
+            binary: None,
         };
         assert_eq!(
             human(&listing),

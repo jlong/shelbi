@@ -55,7 +55,7 @@ Body text is `text/foreground` (`#f2f3f7` at 85%), titles `text/bold`
 `#62cdf6`, as is the focus ring.
 
 **Light.** The main surface is white, the sidebar a light gray-blue tint
-(`#f9f9fc`), cards white with Figma's `shadow/raised card`. Text is near
+(`#f3f4f8`), cards white with Figma's `shadow/raised card`. Text is near
 black (`#020303`) at 70% for body, opaque for titles, `#444c65` at 50% for
 quiet text. The accent is pink `#f21478`; the focus ring is `#31ade9`.
 
@@ -66,6 +66,47 @@ with a hover and a pressed step (28% / 40% dark, 22% / 32% light). There are
 no control borders. The selected nav row is the canvas, lifted with
 `shadow/raised card` in Light (the Navigation component draws the dark chip
 flat); the selected segment is `surface/selection`.
+
+### The focused region
+
+Which part of a window has the keyboard shows in its background alone
+(`src/theme/surface.rs`). The regions are the nav (whatever the leading
+column holds: the sidebar, a review's or a workspace's panel, Settings'
+sidebar, the docs' tree) and the main area, or in a split tab each of its
+panes. The one with the focus is on `canvas`, every other on `sidebar`, so
+exactly one is on `canvas`. There is no ring and no scrim.
+
+- **One rule.** `app_surface.rs` (`ShelbiWindow::sync_surfaces`) works out
+  once a frame whether the nav has the keys; if not, they are the focused
+  pane's. `Surfaces` turns that into a theme per region. Nothing else
+  decides a surface.
+- **Views don't ask.** The window draws a region `surface::on` its theme, and
+  `Theme::of(cx)` answers with that one while it does, so a view paints
+  `theme.canvas` (or `theme.sidebar` in the nav) as ever and lands on the
+  surface its region is on. Read the theme with `Theme::of(cx)`, not
+  `cx.global::<Theme>()`, wherever something is drawn.
+- **What changes** in a region's theme (`Palette::placed`): its surface; what
+  is worked out from it (`well`, the selected row's chip, the glass's
+  tints); a card or a textbox the new surface came too near; and a text,
+  icon or edge role that would read worse there than on its own surface,
+  moved just far enough to read as well. A terminal's default background
+  and insets follow, its selection and search highlights are laid over the
+  new surface, and each ANSI color keeps the contrast it had (up to AA).
+  The user's own ANSI colors stay as set. Its program hears nothing.
+- **What floats** (menus, popovers, dialogs, the palette, notice bands, a
+  selected segment's chip) isn't a region: it paints from `theme.opaque()`,
+  the app's theme wherever it's asked for, and while it is open the region
+  that had the focus keeps the background. So it does while a tab's or a
+  project's name is edited in place. The task pane and the job and
+  reminder sheets are part of the main area and paint from `theme.solid()`.
+- **The change is immediate**, no fade.
+- **Told apart everywhere.** The two surfaces are at least 3.5 apart in CIE
+  L* in every palette at every contrast (`surface::MIN_STEP`). A palette
+  closer than that has its `sidebar` moved the least that gets there: away
+  from the canvas the way it already was, or lighter than a canvas that is
+  nearly black.
+- In a split tab the column's edge has a 1px `divider`, since the pane beside
+  it can be on the same surface.
 
 ## Figma tokens and roles
 
@@ -348,7 +389,8 @@ the windows see-through. The opacity is applied when the theme resolves
   background takes the opacity too); cells with a color of their own stay
   opaque, as in Ghostty.
 - **Each region is coated once.** The window shell, the column and the main
-  area paint the surfaces; a view or panel that sits on the same surface
+  area (in a split tab each pane, and the main area under them nothing)
+  paint the surfaces; a view or panel that sits on the same surface
   (Activity, the board, Settings, a terminal pane, the sidebar's panels)
   paints `theme.nested(role)`, the role while opaque (where it still hides
   what slides under it) and nothing while translucent. `well` is the glass
@@ -394,7 +436,8 @@ the windows see-through. The opacity is applied when the theme resolves
   button) and the terminal's notice band.
 - **The task pane is opaque.** It floats over the board (which runs at its
   full width under it and shows in its 8px margins) or over a live session
-  (Review and Workspace's More), so it paints from `theme.opaque()`, its
+  (Review and Workspace's More), so it paints from `theme.solid()` (the
+  region's own theme, opaque: the pane is part of the main area), its
   title and body editors too (`DocEditor::theme`); a tinted pane would show
   the board through it. Its `pane_shadow` drop lifts it off the board.
 - **Alpha blends with "over"**: gpui-pre 0.3.9's Metal pipelines add each
@@ -500,7 +543,7 @@ halfway from `dark_foreground` to `foreground`.
 | Roles | Dark theme | Light theme |
 |---|---|---|
 | `canvas`, `well`, `keycap`, `nav_selected` | `background` | `background` |
-| `sidebar` | `dark_background` | `dark_background` |
+| `sidebar` | `dark_background`, at least 3.5 L* from the canvas ([The focused region](#the-focused-region)) | the same |
 | `card`, `textbox` | `darker_background` | `background` |
 | `raised` | `lighter_background` | `dark_background` |
 | `code_bg` | `darker_background` | `dark_background` |
@@ -554,8 +597,8 @@ check and moves whatever falls short just far enough to meet its minimum:
 AA (4.5:1) for text, 3:1 for icons, rings and edges. A role moves toward
 white when it is lighter than what it sits on and toward black when darker
 (the other way if that end can't reach it), its alpha toward opaque as it
-goes. Only the role drawn in front moves: surfaces and fills are always the
-theme's own, and a role that already passes keeps its color. Unlike the
+goes. Only the role drawn in front moves: surfaces and fills are the
+theme's own (but for a sidebar too close to the canvas), and a role that already passes keeps its color. Unlike the
 built-in palette, a palette from the engine has **no exceptions**:
 `every_shipped_theme_passes_every_contrast_pairing` holds every palette
 Shelbi ships (the shared catalog's `colors.toml` files, under
@@ -596,11 +639,11 @@ what it is for:
 
 | Class | Roles | Dark at 100 | Light at 100 |
 |---|---|---|---|
-| Surface | `canvas`, `sidebar`, `card`, `raised`, `well`, `textbox`, `keycap`, `nav_selected`, `workflow_badge`, `code_bg` | down to a black canvas, each keeping its contrast ratio to the canvas (`canvas` `#1e2330` → `#000000`, `sidebar` `#2c3140` → `#171a24`, `workflow_badge` `#3a4258` → `#292f40`; `card` and `textbox`, darker than the canvas, meet it at black) | 50% toward white (`sidebar` `#f9f9fc` → `#fcfcfe`; white stays white) |
+| Surface | `canvas`, `sidebar`, `card`, `raised`, `well`, `textbox`, `keycap`, `nav_selected`, `workflow_badge`, `code_bg` | down to a black canvas, each keeping its contrast ratio to the canvas (`canvas` `#1e2330` → `#000000`, `sidebar` `#2c3140` → `#171a24`, `workflow_badge` `#3a4258` → `#292f40`; `card` and `textbox`, darker than the canvas, meet it at black) | up to 50% toward white (white stays white, and so does `sidebar` `#f3f4f8`: any lighter it would be too near the canvas to show the focus) |
 | Text | `text_loud`, `foreground`, `gray`, `form_text`, `form_hint`, `muted`, `log_text`, `table_text`, `code_fg`, `icon`, `button_icon`, `dark_gray`, `workflow_badge_text`, `link_hover` | half toward white, and alpha half toward opaque (`muted` 55% → 78%) | half toward black, alpha half toward opaque (`muted` `#444c65` at 50% → `#222633` at 75%) |
 | Border | `divider`, `divider_strong`, `input_border`, `check_border`, `ring` | half toward white, alpha doubled (`divider` 10% → 20%) | half toward black, alpha doubled |
 | Hue | links, `accent`, the status icons and text, the log hues, focus rings, the colored button labels | a fifth toward white (hue kept) | a fifth toward black (hue kept) |
-| Kept | the translucent fills laid over a surface (rows, chips, button fills and tints, selection, glows, shadows, scrim), `check_fill`, `text_on_color`, `button_keycap_edge` | unchanged: they composite darker over the darker surfaces by themselves, and their rest / hover / pressed steps stay as far apart | unchanged |
+| Kept | the translucent fills laid over a surface (rows, chips, button fills and tints, selection, glows, shadows, the dialogs' scrim), `check_fill`, `text_on_color`, `button_keycap_edge` | unchanged: they composite darker over the darker surfaces by themselves, and their rest / hover / pressed steps stay as far apart | unchanged |
 
 The light theme's surfaces are mostly white already, so its separation comes
 mostly from the text, icons and rules. Body text on the canvas goes from
@@ -651,7 +694,7 @@ until a new role has its row here, with the values the palette really has.
 | Role | Dark | Light | Source, used for |
 |---|---|---|---|
 | `canvas` | `#1e2330` | `#ffffff` | `surface/background`: the main area, the terminal's background |
-| `sidebar` | `#2c3140` | `#f9f9fc` | Measured (the Navigation fill): the sidebar, the review and workspace panels |
+| `sidebar` | `#2c3140` | `#f3f4f8` | Measured (the Navigation fill) in Dark; in Light the frames' `#f9f9fc` is too close to the canvas to show the focus, so `#acb4cf` at 15% over white: the leading column without the focus, and the main area and panes without it ([The focused region](#the-focused-region)) |
 | `card` | `#020303` | `#ffffff` | `surface/depth-0`: a board card |
 | `raised` | `#2c3140` | `#f9f9fc` | Measured (Command palette): the palette, menus, popovers, tooltips |
 | `well` | `#1e2330` | `#ffffff` | `surface/background`: the bootstrap screen's command box |
@@ -835,7 +878,6 @@ the plan's 9.1 wireframes and awaiting a Figma pass.
 
 | Role | Dark | Light | Source, used for |
 |---|---|---|---|
-| `pane_inactive_scrim` | `#ffffff0f` | `#0000000f` | About 6% of the canvas's opposite: laid over a split tab's unfocused terminal panes, so the focused one reads as the clear one. Text under it is checked against AA |
 | `pane_bell` | `#dbc300` | `#8a5f04` | `text/ansi_yellow` (as `warning`): an unfocused pane's 1pt edge for 300ms after its program rings the bell |
 
 ## Contrast
@@ -889,25 +931,25 @@ with its worst ratio. **Flagged for John.**
 | dark | form_hint on search box | 3.69 | `text/muted` (`#f2f3f7` at 55%) as the board search's `Search` placeholder, on the Searchbox fill over the toolbar band; AA on the band itself |
 | dark | select_label on | 3.98 | `button/select/text` (`Cyan/300`) on a set filter chip pressed (its menu open); AA at rest and hovered |
 | dark | primary_label on | 4.02 | `button/primary/text` (`Cyan/300`) on the Primary button pressed over the sidebar or a dialog; AA at rest and hovered |
-| light | muted on | 2.23 | `text/muted` (`#444c65` at 50%): 2.46 on white, 2.42 on the sidebar, 2.23 on the selected row. Also the terminal's dim text (2.46) |
-| light | gray on | 2.39 | `icon/primary`'s color (`#7b85a7` at 90%): 3.12 on white; hotkeys, keycaps, secondary text |
+| light | muted on | 2.20 | `text/muted` (`#444c65` at 50%): 2.46 on white, 2.37 on the sidebar, 2.20 on the selected row over it. Also the terminal's dim text (2.46) |
+| light | gray on | 2.33 | `icon/primary`'s color (`#7b85a7` at 90%): 3.12 on white, 2.88 on the sidebar; hotkeys, keycaps, secondary text |
 | light | log_text on | 2.80 | The same `#7b85a7` in Light: 3.65 on white, 2.80 on the selected row |
 | light | icon on | 2.80 | Icons in `icon/primary` on the sidebar (3.12 on white); 2.80 for the board search's magnifying glass on the Searchbox fill over the toolbar band |
-| light | link on | 3.69 | `text/link` `#1989c4`: 3.88 on white |
+| light | link on | 3.53 | `text/link` `#1989c4`: 3.88 on white, 3.53 on the sidebar |
 | light | green on green_tint | 4.30 | `[done]` on its (derived) chip tint |
-| light | success_label on pressed button | 4.36 | `button/success/text` on the Success button pressed |
-| light | error on pressed button | 3.98 | `button/danger/text` `#b40041` on the Danger button pressed |
-| light | focus_ring on | 2.41 | `focus/default/ring` `#31ade9`: 2.53 on white; the 4px glow widens it |
-| light | success_focus_ring on | 2.14 | `focus/success/ring` `#5ac351` (`Green/500`) around a focused Success button: 2.24 on white, 2.14 on the sidebar and raised surfaces; the 4px glow widens it and the button's own green fill and label carry it |
+| light | success_label on pressed button | 4.20 | `button/success/text` on the Success button pressed, over the sidebar |
+| light | error on pressed button | 3.85 | `button/danger/text` `#b40041` on the Danger button pressed, over the sidebar |
+| light | focus_ring on | 2.31 | `focus/default/ring` `#31ade9`: 2.53 on white, 2.31 on the sidebar; the 4px glow widens it |
+| light | success_focus_ring on | 2.04 | `focus/success/ring` `#5ac351` (`Green/500`) around a focused Success button: 2.24 on white, 2.14 on raised surfaces, 2.04 on the sidebar; the 4px glow widens it and the button's own green fill and label carry it |
 | light | dark_gray on selection | 4.08 | The selected Machines row: the branch in `text/ansi_dark_gray` |
 | light | theme_green on selection | 4.02 | The same row: `working` in `other/green` (5.0 on white) |
 | light | theme_cyan on selection | 3.91 | The same row: `review` in `other/cyan` |
-| light | input_border on | 1.38 | `stroke/dark` (`#acb4cf` at 50%) as a textbox's edge |
+| light | input_border on | 1.35 | `stroke/dark` (`#acb4cf` at 50%) as a textbox's edge |
 | light | form_hint on | 2.37 | `text/muted` (`#444c65` at 50%) in the forms: a helper line, a placeholder; the board toolbar's `Filter:` and its search's placeholder (2.37 on the Searchbox fill over the band) |
 | light | check_border on | 1.41 | `checkbox/default/border` (`#acb4cf` at 50%) around an unchecked box |
 | light | table_text on | 2.80 | The same `#7b85a7`: 3.65 on white, 2.80 on the selected row |
 | light | select_label on | 3.08 | `button/select/text` (`Cyan/600` `#1989c4`) on a set filter chip over the toolbar band: 3.45 at rest, 3.25 hovered, 3.08 pressed, as the Header draws it |
-| light | primary_label on | 3.09 | `button/primary/text` (`Cyan/600` `#1989c4`) on the Primary button: 3.61 at rest on white, 3.46 at rest in a dialog, 3.09 pressed there, as the Button component draws it |
+| light | primary_label on | 2.98 | `button/primary/text` (`Cyan/600` `#1989c4`) on the Primary button: 3.61 at rest on white, 3.46 at rest in a dialog, 3.09 pressed there, 2.98 pressed over the sidebar, as the Button component draws it |
 
 `button_icon` is no longer an exception: `button/default/icon` is opaque, so
 the Button's icon holds 3:1 on every fill (4.35 dark, 3.23 light at worst).

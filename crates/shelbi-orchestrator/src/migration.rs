@@ -90,10 +90,8 @@ impl MigrationProbe for RealMigrationProbe {
     }
 
     fn session_exists(&self, host: &Host, name: &str) -> Result<bool> {
-        // `tmux has-session -t =<name>`: exit 0 exists, 1 absent, anything else
-        // is the transport failing — surfaced as Err (never a false Ok(false))
-        // so the caller leaves an unreachable remote pending. Bounded so an
-        // unreachable machine can't hang `shelbi open` on the SSH connect.
+        // Bounded so an unreachable machine can't hang `shelbi open` on the SSH
+        // connect.
         let target = Self::exact(name);
         let out = shelbi_ssh::run_with_deadline(
             host,
@@ -101,18 +99,26 @@ impl MigrationProbe for RealMigrationProbe {
             PROBE_DEADLINE,
         )
         .map_err(Error::Io)?;
-        match out.status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => Err(Error::Other(format!(
-                "could not determine whether tmux session `{name}` exists (transport failure)"
-            ))),
-        }
+        has_session(out.status.code()).ok_or_else(|| {
+            Error::Other(format!("could not determine whether tmux session `{name}` exists (transport failure)"))
+        })
     }
 
     fn kill_session(&self, host: &Host, name: &str) {
         let target = Self::exact(name);
         let _ = shelbi_ssh::run(host, ["tmux", "kill-session", "-t", target.as_str()]);
+    }
+}
+
+/// What the exit code of `tmux has-session` run on a machine says: 0 exists, 1
+/// absent, and 127 (the shell found no `tmux`) absent too, since the old runtime
+/// ran `tmux` the same way. Anything else is the transport failing: `None`,
+/// never a false "absent", so the caller leaves an unreachable remote pending.
+fn has_session(code: Option<i32>) -> Option<bool> {
+    match code {
+        Some(0) => Some(true),
+        Some(1 | 127) => Some(false),
+        _ => None,
     }
 }
 
@@ -941,6 +947,12 @@ mod tests {
             shelbi_state::workspace_migration_state("demo", "bob").unwrap(),
             Some(MigrationState::Pending)
         );
+    }
+
+    #[test]
+    fn a_machine_without_tmux_has_no_old_session() {
+        assert_eq!([0, 1, 127].map(|code| has_session(Some(code))), [Some(true), Some(false), Some(false)]);
+        assert_eq!([Some(255), Some(126), None].map(has_session), [None; 3], "that's not an answer");
     }
 
     // -- unreachable remote + dispatch gate (acceptance #5, #6) -------------
