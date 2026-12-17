@@ -92,7 +92,7 @@ fn claude_orchestrator_argv_is_frozen() {
         "myapp",
         Path::new("/tmp/myapp"),
         &crate::orch_bootstrap_prompt_base("myapp"),
-        false,
+        crate::EventDelivery::SelfDrain,
         None,
     );
     assert_golden("claude/orchestrator-argv.txt", &argv);
@@ -108,7 +108,7 @@ fn claude_awareness_orchestrator_argv_is_frozen() {
         "myapp",
         Path::new("/tmp/myapp"),
         None,
-        true,
+        crate::EventDelivery::AwarenessPlugin,
         None,
     );
     assert_golden("claude/orchestrator-awareness-argv.txt", &argv);
@@ -120,7 +120,7 @@ fn claude_awareness_orchestrator_argv_is_frozen() {
         "myapp",
         Path::new("/tmp/myapp"),
         None,
-        false,
+        crate::EventDelivery::SelfDrain,
         None,
     );
     assert_golden("claude/orchestrator-argv.txt", &v1);
@@ -132,14 +132,17 @@ fn claude_awareness_orchestrator_argv_is_frozen() {
 #[test]
 fn opencode_orchestrator_argv_is_frozen() {
     let opencode = AgentRunnerSpec { command: "opencode".into(), ..claude_runner() };
-    for (name, plugin) in [("opencode/orchestrator-awareness-argv.txt", true), ("opencode/orchestrator-argv.txt", false)] {
+    for (name, delivery) in [
+        ("opencode/orchestrator-awareness-argv.txt", crate::EventDelivery::AwarenessPlugin),
+        ("opencode/orchestrator-argv.txt", crate::EventDelivery::SelfDrain),
+    ] {
         let argv = crate::orchestrator_launch_command(
             "/usr/local/bin/shelbi",
             &opencode,
             "myapp",
             Path::new("/tmp/myapp"),
             None,
-            plugin,
+            delivery,
             None,
         );
         assert_golden(name, &argv);

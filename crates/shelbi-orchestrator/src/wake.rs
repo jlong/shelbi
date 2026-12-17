@@ -660,8 +660,13 @@ fn run_standalone(
             "failed to record Codex bridge fallback integration event"
         );
     }
-    let launch =
-        crate::codex_standalone_launch(runner, project_name, workdir, bootstrap_prompt);
+    let launch = crate::codex_standalone_launch(
+        runner,
+        project_name,
+        workdir,
+        bootstrap_prompt,
+        crate::EventDelivery::SelfDrain,
+    );
     let status = Command::new("sh")
         .arg("-c")
         .arg(launch)

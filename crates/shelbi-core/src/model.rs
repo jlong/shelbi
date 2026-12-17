@@ -2099,11 +2099,16 @@ impl RunnerKind {
 
     /// Whether an orchestrator on this runner hears the awareness system's
     /// (v2) events: Claude and OpenCode through Shelbi's plugin, Codex through
-    /// its app-server bridge. Grok, Antigravity, Pi and custom runners have no
-    /// delivery path, so they run the heartbeat (v1) whatever
-    /// `orchestrator.awareness` says ([`AwarenessMode::on_runner`]).
+    /// its app-server bridge, and Grok through one Monitor on
+    /// `shelbi orchestrator events stream` plus a Stop hook. Antigravity, Pi
+    /// and custom runners have no delivery path, so they run the heartbeat
+    /// (v1) whatever `orchestrator.awareness` says
+    /// ([`AwarenessMode::on_runner`]).
     pub fn delivers_awareness(self) -> bool {
-        matches!(self, RunnerKind::Claude | RunnerKind::Codex | RunnerKind::OpenCode)
+        matches!(
+            self,
+            RunnerKind::Claude | RunnerKind::Codex | RunnerKind::OpenCode | RunnerKind::Grok
+        )
     }
 
     /// The lowercase wire / diagnostic token for this kind — matches the
@@ -2154,10 +2159,12 @@ impl RunnerKind {
     /// scheduler): Claude runs the verified tmux-submission + OSC-hook
     /// `conventional` contract on every axis; Codex matches it except that it
     /// has no verified hook push, so its message delivery falls to `degraded`
-    /// polling; OpenCode's state reads are `degraded` (see its arm); Grok,
-    /// Antigravity, and Pi use launch-seeded context and `--continue` resume
-    /// with polling for events/messages/state; an unrecognized runner is
-    /// `degraded` throughout.
+    /// polling; OpenCode's state reads are `degraded` (see its arm). A Grok
+    /// orchestrator hears awareness events by running a Monitor the launch
+    /// tells it to start, which is still launch-seeded rather than a push
+    /// channel, so its event wake stays `degraded` beside Antigravity and Pi;
+    /// workspace messages on all three stay polling. An unrecognized runner
+    /// is `degraded` throughout.
     pub fn capabilities(self) -> crate::CapabilityLadder {
         use crate::IntegrationMode::{Conventional, Degraded};
         match self {
@@ -7431,7 +7438,7 @@ agent_runners:
             ("claude", RunnerKind::Claude, true),
             ("codex", RunnerKind::Codex, true),
             ("opencode", RunnerKind::OpenCode, true),
-            ("grok", RunnerKind::Grok, false),
+            ("grok", RunnerKind::Grok, true),
             ("agy", RunnerKind::Antigravity, false),
             ("pi", RunnerKind::Pi, false),
             ("my-agent", RunnerKind::Generic, false),
