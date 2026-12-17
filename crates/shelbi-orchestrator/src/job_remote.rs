@@ -442,7 +442,7 @@ fn session_name(project: &str, local_id: &str) -> String {
 /// A key for a job about to be registered ([`JobRemote::key`]).
 pub fn new_key() -> Result<String> {
     let mut bytes = [0u8; 4];
-    std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes)).map_err(Error::Io)?;
+    shelbi_core::platform::random_bytes(&mut bytes).map_err(Error::Io)?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 

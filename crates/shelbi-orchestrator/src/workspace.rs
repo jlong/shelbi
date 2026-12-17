@@ -12227,6 +12227,8 @@ statuses:
     /// A remote session starts under the shell its own machine has, and
     /// `/bin/sh` when that isn't known, never the hub's
     /// (`remote-worker-shell`).
+    // Unix only: Windows runs a worker under Git's `sh.exe` whatever `$SHELL` says (`local_login_shell`), and the far shell is a `#!/bin/sh` stub.
+    #[cfg(unix)]
     #[test]
     fn a_remote_worker_runs_under_the_remote_users_login_shell() {
         let _g = crate::test_lock::isolated_home();
@@ -12261,6 +12263,8 @@ statuses:
         }
     }
 
+    // Unix only: Windows runs a worker under Git's `sh.exe` whatever `$SHELL` says (`local_login_shell`), and the far shell is a `#!/bin/sh` stub.
+    #[cfg(unix)]
     #[test]
     fn a_local_worker_runs_under_the_hubs_shell() {
         let _g = crate::test_lock::isolated_home();

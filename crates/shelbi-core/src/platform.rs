@@ -67,6 +67,12 @@ pub fn posix_shell() -> std::path::PathBuf {
     SH.get_or_init(imp::posix_shell).clone()
 }
 
+/// Fill `buf` with random bytes from the system's secure generator:
+/// `/dev/urandom` on Unix, `BCryptGenRandom` on Windows.
+pub fn random_bytes(buf: &mut [u8]) -> io::Result<()> {
+    imp::random_bytes(buf)
+}
+
 /// `std::fs::canonicalize`, minus Windows' verbatim prefix.
 ///
 /// On Windows std returns `\\?\C:\...`, a form git, `sh` and most tools can't
@@ -391,6 +397,11 @@ mod imp {
         std::path::PathBuf::from("/bin/sh")
     }
 
+    pub fn random_bytes(buf: &mut [u8]) -> io::Result<()> {
+        use std::io::Read;
+        File::open("/dev/urandom")?.read_exact(buf)
+    }
+
     pub fn pid_alive(pid: u32) -> bool {
         let Ok(pid) = libc::pid_t::try_from(pid) else { return false };
         // SAFETY: kill(2) with signal 0 performs only the existence and
@@ -546,6 +557,21 @@ mod imp {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
+
+    pub fn random_bytes(buf: &mut [u8]) -> io::Result<()> {
+        use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+        for chunk in buf.chunks_mut(u32::MAX as usize) {
+            // SAFETY: `chunk` is writable for its whole length; no algorithm
+            // handle is needed with the system-preferred generator.
+            let status = unsafe {
+                BCryptGenRandom(std::ptr::null_mut(), chunk.as_mut_ptr(), chunk.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG)
+            };
+            if status != 0 {
+                return Err(io::Error::other(format!("BCryptGenRandom failed: {status:#x}")));
+            }
+        }
+        Ok(())
+    }
 
     use windows_sys::Win32::Foundation::{
         CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, HANDLE, WAIT_TIMEOUT,
@@ -1281,6 +1307,15 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn random_bytes_fill_the_buffer_and_differ() {
+        let (mut a, mut b) = ([0u8; 32], [0u8; 32]);
+        random_bytes(&mut a).unwrap();
+        random_bytes(&mut b).unwrap();
+        assert_ne!(a, b);
+        assert_ne!(a, [0u8; 32]);
+    }
 
     #[test]
     fn this_process_is_alive() {

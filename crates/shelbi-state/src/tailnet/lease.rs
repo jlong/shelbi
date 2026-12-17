@@ -84,7 +84,7 @@ impl Request {
     /// tests.
     pub fn new(turn: Turn, lease: Duration, most: Duration, ssh_port: u16) -> io::Result<Request> {
         let mut random = [0u8; 32];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut random)?;
+        shelbi_core::platform::random_bytes(&mut random)?;
         let token = random.iter().map(|b| format!("{b:02x}")).collect();
         let ms = |d: Duration| d.as_millis() as u64;
         Ok(Request { turn, token, lease_ms: ms(lease), most_ms: ms(most), ssh_port })

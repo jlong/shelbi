@@ -185,5 +185,7 @@ fn list(file: &TailnetFile, hosts: &Hosts, tag: &str, peers_of: PeersOf, now: Da
     offered.collect()
 }
 
-#[cfg(test)]
+// Every one reads a `#!/bin/sh` stand-in for `tailscale`, which Windows can't
+// start.
+#[cfg(all(test, unix))]
 mod tests;

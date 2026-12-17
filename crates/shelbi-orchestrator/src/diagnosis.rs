@@ -160,6 +160,8 @@ mod tests {
         explain_over(plain, HOST, "devbox", &tailnet_failure(&classify_failure(Some(255), stderr)), true)
     }
 
+    // Unix only: the ping is a `#!/bin/sh` stand-in for `tailscale`.
+    #[cfg(unix)]
     #[test]
     fn ssh_that_didnt_connect_is_pinged_without_trying_it_again() {
         let _home = home(online());
@@ -192,6 +194,8 @@ mod tests {
         assert_eq!(pings(), 0);
     }
 
+    // Unix only: the ping is a `#!/bin/sh` stand-in for `tailscale`.
+    #[cfg(unix)]
     #[test]
     fn a_silent_failure_that_was_ssh_after_all_is_pinged() {
         let _home = home(online());

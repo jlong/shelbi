@@ -201,10 +201,12 @@ fn session_key_delivers_each_named_key_as_its_bytes() {
     let expected: Vec<u8> = keys.iter().flat_map(|(_, b)| b.iter().copied()).collect();
     let out_file = cwd.path().join("keys.hex");
     let script = format!(
-        "stty raw -echo; printf 'READYMARK\\n'; dd bs=1 count={} 2>/dev/null | od -An -tx1 -v > {}; printf 'DONEMARK\\n'; exec cat",
+        "stty raw -echo; printf 'READYMARK\\n'; dd bs=1 count={} 2>/dev/null | od -An -tx1 -v > '{}'; printf 'DONEMARK\\n'; exec cat",
         expected.len(),
         out_file.display(),
     );
+    // Git's `sh.exe` on Windows, where `/bin/sh` names nothing.
+    let sh = shelbi_core::platform::posix_shell();
     let new = run(&[
         "session",
         "new",
@@ -213,7 +215,7 @@ fn session_key_delivers_each_named_key_as_its_bytes() {
         "--cwd",
         cwd.path().to_str().unwrap(),
         "--",
-        "/bin/sh",
+        sh.to_str().unwrap(),
         "-c",
         &script,
     ]);
@@ -228,10 +230,13 @@ fn session_key_delivers_each_named_key_as_its_bytes() {
     let _guard = KillGuard { home: root.path().to_path_buf(), id: id.clone() };
 
     // The child is in raw mode once its marker is on screen.
-    wait_for(Duration::from_secs(10), || {
+    let started = wait_for(Duration::from_secs(10), || {
         stdout(&run(&["session", "snapshot", &id])).contains("READYMARK").then_some(())
-    })
-    .expect("the child should start");
+    });
+    if started.is_none() {
+        let shown = run(&["session", "snapshot", &id]);
+        panic!("the child should start; the screen:\n{}\n{}", stdout(&shown), String::from_utf8_lossy(&shown.stderr));
+    }
 
     // One invocation per key, by workspace selector.
     for (name, _) in &keys {

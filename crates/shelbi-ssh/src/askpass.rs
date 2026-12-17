@@ -615,7 +615,7 @@ pub fn run_until_fed(
                 Ok(Some(status)) => return Ok(status),
                 Ok(None) => {}
                 Err(e) => {
-                    let _ = child.kill();
+                    kill_tree(&mut child);
                     return Err(e);
                 }
             }
@@ -627,7 +627,7 @@ pub fn run_until_fed(
                 std::thread::sleep(Duration::from_millis(50));
                 continue;
             };
-            let _ = child.kill();
+            kill_tree(&mut child);
             let _ = child.wait();
             return Err(error);
         }
@@ -637,6 +637,15 @@ pub fn run_until_fed(
         stdout: stdout.join().unwrap_or_default(),
         stderr: stderr.join().unwrap_or_default(),
     })
+}
+
+/// Kill `child`. On Windows, everything it started too: an MSYS `exec` leaves
+/// `sh.exe` waiting on the real program, which would go on holding the pipes
+/// (and the stdin write above) after `sh.exe` alone is killed.
+fn kill_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    let _ = shelbi_core::platform::signal_group(child.id(), shelbi_core::platform::signal::SIGKILL);
+    let _ = child.kill();
 }
 
 /// Read a child's pipe to the end on its own thread, so a chatty one never

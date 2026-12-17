@@ -9,7 +9,9 @@ fn the_cli_is_looked_for_where_the_installer_puts_it() {
     std::fs::create_dir_all(&dir).unwrap();
     let exe = dir.join("tailscale.exe");
     std::fs::write(&exe, b"").unwrap();
-    assert_eq!(super::cli::find_in(None, Vec::new, std::slice::from_ref(&dir), None), Some(exe));
+    // `PATHEXT` spells the extension, so compare paths as Windows does.
+    let found = super::cli::find_in(None, Vec::new, std::slice::from_ref(&dir), None).expect("found");
+    assert!(found.to_string_lossy().eq_ignore_ascii_case(&exe.to_string_lossy()), "{}", found.display());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

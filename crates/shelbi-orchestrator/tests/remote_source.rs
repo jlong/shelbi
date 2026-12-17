@@ -166,7 +166,10 @@ fn every_query_answers_over_the_relay_what_the_local_source_does() {
     // The file above is fresh and has no machines: without it, the stand-in
     // `tailscale` is read again.
     let _ = std::fs::remove_file(home.root.join("tailnet.json"));
-    assert_eq!(local.tailnet_peers().len(), 3, "the fixture's tailnet reads");
+    // (The stand-in is `#!/bin/sh`, which Windows can't start.)
+    if cfg!(unix) {
+        assert_eq!(local.tailnet_peers().len(), 3, "the fixture's tailnet reads");
+    }
     same("tailnet_peers", local.tailnet_peers(), remote.tailnet_peers());
     // A far Shelbi from before the question has nothing to offer, and the
     // same link still answers everything else.

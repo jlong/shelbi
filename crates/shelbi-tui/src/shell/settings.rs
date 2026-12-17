@@ -4760,7 +4760,9 @@ mod tests {
         by_hand, every_row, machine as ssh_machine, refused, FakeSsh,
     };
     use shelbi_app::settings::tailscale_ssh::{self as ssh, Again, Failed, Offers, Phase, Progress, Turn};
-    use shelbi_state::tailnet::ssh::{Use, WhyNot};
+    #[cfg(unix)]
+    use shelbi_state::tailnet::ssh::Use;
+    use shelbi_state::tailnet::ssh::WhyNot;
     use shelbi_state::ThemePreference;
 
     fn key(code: KeyCode) -> KeyEvent {
@@ -5484,6 +5486,8 @@ mod tests {
         assert!(text.contains("fix-login is running on busy-off (delta). Turn this on when it's done."), "{text}");
     }
 
+    // Unix only: it agrees in the dialog, which a Windows hub never asks (SSH is refused there; `unsupported_here`).
+    #[cfg(unix)]
     #[test]
     fn the_dialog_shows_the_approval_and_closing_settings_undoes_the_change() {
         let (mut s, fake) = with_ssh(vec![ssh_machine("ohmacky", Offers::No)], "ohmacky");
@@ -5508,6 +5512,8 @@ mod tests {
     }
 
     /// The link can come before the dialog first looks at what it runs.
+    // Unix only: it agrees in the dialog, which a Windows hub never asks (SSH is refused there; `unsupported_here`).
+    #[cfg(unix)]
     #[test]
     fn the_keys_are_on_cancel_however_soon_the_link_comes() {
         let (mut s, fake) = with_ssh(vec![ssh_machine("ohmacky", Offers::No)], "ohmacky");
@@ -5566,6 +5572,8 @@ mod tests {
         }
     }
 
+    // Unix only: it agrees in the dialog, which a Windows hub never asks (SSH is refused there; `unsupported_here`).
+    #[cfg(unix)]
     #[test]
     fn the_menu_saves_a_choice_and_a_refusal_says_why() {
         let (mut s, fake) = with_ssh(every_row(), "devbox");
@@ -5590,6 +5598,8 @@ mod tests {
         assert!(fake.calls().is_empty());
     }
 
+    // Unix only: it agrees in the dialog, which a Windows hub never asks (SSH is refused there; `unsupported_here`).
+    #[cfg(unix)]
     #[test]
     fn a_click_works_the_table_the_menu_and_the_dialog() {
         let (mut s, _) = with_ssh(vec![ssh_machine("devbox", Offers::Yes), ssh_machine("ohmacky", Offers::No)], "devbox");

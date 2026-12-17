@@ -9701,9 +9701,13 @@ mod tests {
             // What the Connect dialog and Add machine ask for when they open.
             assert!(shelbi_app::launch::tailnet_peers(None).is_empty());
             assert_eq!(self.tailscale.runs(), [""; 0]);
-            self.tailscale.set(true);
-            self.look(st, SettingsPage::General);
-            assert_eq!(self.tailscale.runs().len(), 1, "it counts: on, the same look runs it");
+            // That it would count a run: the stub is `#!/bin/sh`, which
+            // Windows can't start.
+            if cfg!(unix) {
+                self.tailscale.set(true);
+                self.look(st, SettingsPage::General);
+                assert_eq!(self.tailscale.runs().len(), 1, "it counts: on, the same look runs it");
+            }
         }
     }
 

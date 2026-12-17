@@ -985,7 +985,8 @@ fn an_offline_machine_is_tried_every_5_minutes_without_a_daemon(cx: &mut TestApp
 }
 
 /// Two far windows with no daemon running, and a `tailscale` that counts its
-/// runs.
+/// runs. (A `#!/bin/sh` stub, which Windows can't start.)
+#[cfg(unix)]
 #[gpui::test]
 fn without_a_daemon_one_window_polls(cx: &mut TestAppContext) {
     let f = tearoff_fixture(cx, &["alpha"]);

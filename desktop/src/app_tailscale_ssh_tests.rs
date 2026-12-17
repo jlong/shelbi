@@ -152,7 +152,9 @@ fn the_switch_is_saved_and_settled_while_tailscale_runs(cx: &mut TestAppContext)
     }
 }
 
-/// The question names the command. Only its own button runs anything.
+/// The question names the command. Only its own button runs anything. (A
+/// Windows hub doesn't ask: [`a_windows_hub_says_it_cant_and_runs_nothing`].)
+#[cfg(unix)]
 #[gpui::test]
 fn nothing_runs_without_consent(cx: &mut TestAppContext) {
     let mut t = rig(cx, vec![machine("ohmacky", Offers::No)]);
@@ -194,6 +196,7 @@ fn nothing_runs_without_consent(cx: &mut TestAppContext) {
 }
 
 /// Before anyone asks, nothing tells mac2 from a machine that can.
+#[cfg(unix)]
 #[gpui::test]
 fn mac2_says_why_it_cant_once_it_was_asked(cx: &mut TestAppContext) {
     let mut t = rig(cx, vec![machine("mac2", Offers::No)]);
@@ -216,6 +219,23 @@ fn mac2_says_why_it_cant_once_it_was_asked(cx: &mut TestAppContext) {
     t.set(vec![machine("mac2", Offers::Cant(WhyNot::App))]);
     assert_eq!(says(&t), "No · uses the Tailscale app, which can't accept it");
     assert!(!t.drawn("settings-tailscale-ssh-n-mac2") && t.drawn("settings-tailscale-ssh-row-n-mac2"));
+}
+
+/// SSH remotes are off on a Windows hub, so the dialog says that at once, with
+/// only Close, and nothing reaches the machine.
+#[cfg(windows)]
+#[gpui::test]
+fn a_windows_hub_says_it_cant_and_runs_nothing(cx: &mut TestAppContext) {
+    let mut t = rig(cx, vec![machine("ohmacky", Offers::No)]);
+    t.click("settings-tailscale-ssh-n-ohmacky");
+    let said = t.dialog().expect("it opens");
+    let message = said.message().unwrap_or_default();
+    assert!(message.contains("not yet supported when the Shelbi hub runs on Windows"), "{message}");
+    assert_eq!(said.buttons().iter().map(|b| b.press).collect::<Vec<_>>(), [Press::Close]);
+    assert!(!t.drawn("ssh-dialog-confirm") && t.drawn("ssh-dialog-close"));
+    t.click("ssh-dialog-close");
+    assert!(t.dialog().is_none());
+    assert_eq!(t.ssh.calls(), [""; 0]);
 }
 
 #[gpui::test]

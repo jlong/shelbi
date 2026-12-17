@@ -305,9 +305,13 @@ impl Counted {
         self.look(h, SettingsPage::General);
         self.look(h, SettingsPage::Workspaces);
         assert_eq!(self.tailscale.runs(), [""; 0]);
-        self.tailscale.set(true);
-        self.look(h, SettingsPage::General);
-        assert_eq!(self.tailscale.runs().len(), 1, "it counts: on, the same look runs it");
+        // That it would count a run: the stub is `#!/bin/sh`, which Windows
+        // can't start.
+        if cfg!(unix) {
+            self.tailscale.set(true);
+            self.look(h, SettingsPage::General);
+            assert_eq!(self.tailscale.runs().len(), 1, "it counts: on, the same look runs it");
+        }
     }
 }
 

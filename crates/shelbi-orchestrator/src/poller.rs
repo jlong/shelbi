@@ -15353,6 +15353,7 @@ transitions:
     }
 
     /// [`InProcessRemoteSeam`], for a machine that can go away.
+    #[cfg_attr(windows, allow(dead_code))]
     #[derive(Default)]
     struct SeamWithAnOffSwitch {
         down: AtomicBool,
@@ -15381,6 +15382,8 @@ transitions:
     /// progress, nothing is restarted or even asked, and the worker that was
     /// running all along is picked up again. (The one event is the daemon's,
     /// from its Tailscale readings: `unreachable_becomes_offline_when_the_peer_drops`.)
+    // Unix only: `ssh` is a `#!/bin/sh` stub on PATH, and a Windows hub runs no SSH.
+    #[cfg(unix)]
     #[test]
     fn an_offline_machine_never_loses_its_worker() {
         let _g = crate::test_lock::acquire();
