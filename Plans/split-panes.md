@@ -191,6 +191,7 @@ On opening a tab (at launch, on a tab switch, on tear-off), each session pane ru
 | Still connecting after `retry_connect`'s 15s | "Can't attach to this pane's session" with **Try Again**, **Relaunch**, **Close Pane** |
 
 **Relaunch** re-resolves the launch now (the current editor setting, the agent's current runner) in the pane's saved `dir`, and spawns under the **same name**. Nothing relaunches by itself: a crash-looping agent shouldn't loop.
+**Exception, a shell tab's shells (`restore-session`, 2026-12-18).** A desktop shell tab's Shell pane whose session is gone, however it ended (a reboot, Quit Shelbi), starts a fresh shell under the same name instead of showing a card, so the tab comes back as it was left. It starts in the directory its shell was last in: the window asks each shell-tab pane's session for its live `cwd` (section 4.6) every 5s and once at quit, and saves it per pane with the tab (`WindowState::shell_tabs[].cwds`). When that directory is gone it falls back to the pane's saved `dir`, then to home. A live session still only reattaches, and a session that won't attach keeps its can't-attach card. Editors, runners and agents in a shell tab, and every pane of a project tab, keep the rules above: a shell tab has nothing else to show, so its cards would only stand between the user and a shell, while an agent that relaunched by itself could loop.
 
 ### 2.6 What quitting does to panes
 
