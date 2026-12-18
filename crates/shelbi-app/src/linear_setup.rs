@@ -532,6 +532,7 @@ impl LinearChoice {
             project: keep(self.connection.project_ref()),
             label: keep(self.connection.label_ref()),
             assignee: keep(self.connection.assignee_ref()),
+            rules: self.connection.rules.clone(),
         }
     }
 

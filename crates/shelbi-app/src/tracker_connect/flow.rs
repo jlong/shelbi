@@ -1577,7 +1577,7 @@ mod tests {
     fn github(repo: &str) -> IssueTrackerConfig {
         IssueTrackerConfig {
             backend: IssueTrackerBackend::Github,
-            github: Some(GithubConnection { repo: repo.into() }),
+            github: Some(GithubConnection::for_repo(repo)),
             ..IssueTrackerConfig::default()
         }
     }
@@ -1725,7 +1725,7 @@ mod tests {
         let mut flow = TrackerFlow::new();
         let mut cfg = IssueTrackerConfig {
             backend: IssueTrackerBackend::Github,
-            github: Some(shelbi_core::GithubConnection { repo: "acme/app".into() }),
+            github: Some(shelbi_core::GithubConnection::for_repo("acme/app")),
             ..IssueTrackerConfig::default()
         };
         cfg.agent_rules = off;

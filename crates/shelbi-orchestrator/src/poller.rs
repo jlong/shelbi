@@ -9465,6 +9465,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
             backend: IssueTrackerBackend::Github,
             github: Some(shelbi_core::GithubConnection {
                 repo: "owner/repo".into(),
+                rules: Vec::new(),
             }),
             ..Default::default()
         };
@@ -10107,6 +10108,7 @@ Auto mode works better when it knows your environment. Takes about a minute.
             backend: IssueTrackerBackend::Github,
             github: Some(shelbi_core::GithubConnection {
                 repo: "owner/repo".into(),
+                rules: Vec::new(),
             }),
             ..Default::default()
         };

@@ -1824,6 +1824,7 @@ mod tests {
             backend: IssueTrackerBackend::FileSystem,
             github: Some(GithubConnection {
                 repo: "owner/repo".into(),
+                rules: Vec::new(),
             }),
             ..Default::default()
         };
@@ -1848,6 +1849,7 @@ mod tests {
             backend: IssueTrackerBackend::Github,
             github: Some(GithubConnection {
                 repo: "owner/repo".into(),
+                rules: Vec::new(),
             }),
             ..Default::default()
         };

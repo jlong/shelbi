@@ -595,7 +595,17 @@ impl TrackerChoice {
         };
         match self {
             TrackerChoice::FileSystem => {}
-            TrackerChoice::Github { repo } => cfg.github = Some(GithubConnection { repo: repo.trim().to_string() }),
+            TrackerChoice::Github { repo } => {
+                let repo = repo.trim().to_string();
+                // Board rules belong to the repo: reconnecting the same one keeps them.
+                let rules = current
+                    .github
+                    .as_ref()
+                    .filter(|g| g.repo.trim().eq_ignore_ascii_case(&repo))
+                    .map(|g| g.rules.clone())
+                    .unwrap_or_default();
+                cfg.github = Some(GithubConnection { repo, rules });
+            }
             TrackerChoice::Linear(conn) => cfg.linear = Some(conn.clone()),
         }
         cfg
@@ -722,7 +732,7 @@ mod tests {
     fn a_choice_writes_only_its_own_block_and_keeps_the_cadence() {
         let current = IssueTrackerConfig {
             backend: IssueTrackerBackend::Github,
-            github: Some(GithubConnection { repo: "acme/app".into() }),
+            github: Some(GithubConnection::for_repo("acme/app")),
             refresh_secs: Some(90),
             ..IssueTrackerConfig::default()
         };
@@ -742,7 +752,7 @@ mod tests {
         let rules = AgentRules { require_review: true, assigned_only: false };
         let current = IssueTrackerConfig {
             backend: IssueTrackerBackend::Github,
-            github: Some(GithubConnection { repo: "acme/app".into() }),
+            github: Some(GithubConnection::for_repo("acme/app")),
             agent_rules: rules,
             ..IssueTrackerConfig::default()
         };

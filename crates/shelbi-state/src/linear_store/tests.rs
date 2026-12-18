@@ -74,6 +74,7 @@ fn the_board_is_exactly_the_issues_matching_the_filters() {
         project: Some("Shelbi".into()),
         label: Some("shelbi".into()),
         assignee: Some("me".into()),
+        rules: Vec::new(),
     };
     let store = env.store(conn);
     let all = store.list().unwrap();
@@ -329,6 +330,7 @@ fn add_applies_every_filter_and_shelbi_fields_survive_a_reread() {
         project: Some("Shelbi".into()),
         label: Some("shelbi".into()),
         assignee: Some("grace@example.com".into()),
+        rules: Vec::new(),
     };
     let store = env.store(conn);
     let mut s = spec("linear-store", Column::todo());
@@ -830,6 +832,7 @@ fn the_index_identity_follows_the_filters() {
         project: Some("Shelbi".into()),
         label: Some("".into()),
         assignee: Some("me".into()),
+        rules: Vec::new(),
     });
     assert_eq!(b, "linear:eng/project:shelbi/assignee:me");
     let cfg = shelbi_core::IssueTrackerConfig {
