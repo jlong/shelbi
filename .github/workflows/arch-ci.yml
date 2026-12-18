@@ -105,28 +105,13 @@ jobs:
         id: build
         run: as-builder cargo build --workspace
 
-      # app-ci's test step: one retry for timing flakiness under load, and a
-      # hard timeout per attempt so a wedged test fails the step fast. The
-      # step's shell runs with `-e`, so the exit code is caught with `||`
-      # (a bare failing command would end the step before the retry).
+      # As in app-ci: the tests are compiled in their own step, then run with
+      # one retry and a hard limit per attempt that covers only running them.
+      - name: Build the tests
+        run: as-builder cargo test --workspace --no-run
+
       - name: Test
-        run: |
-          for attempt in 1 2; do
-            echo "::group::cargo test --workspace (attempt $attempt)"
-            rc=0
-            as-builder timeout --signal=KILL 600 cargo test --workspace || rc=$?
-            echo "::endgroup::"
-            if [ "$rc" = 0 ]; then
-              exit 0
-            fi
-            if [ "$rc" = 137 ]; then
-              echo "::warning::cargo test --workspace hit the 600s timeout on attempt $attempt (hang)"
-            else
-              echo "::warning::cargo test --workspace failed on attempt $attempt (exit $rc)"
-            fi
-          done
-          echo "::error::cargo test --workspace did not pass after 2 attempts"
-          exit 1
+        run: as-builder scripts/ci/test-with-limit.sh cargo test --workspace
 
       - name: Save the cache
         if: ${{ !cancelled() && steps.cache.outputs.cache-hit != 'true' }}
