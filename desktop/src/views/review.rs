@@ -806,6 +806,40 @@ impl ReviewView {
         cx.notify();
     }
 
+    /// Give the content the keyboard (Tab from the panel, and the window's
+    /// Ctrl+L): the diff on show, the shell, or the content terminal once it
+    /// is live, never mid-merge. False when nothing can take it, and the
+    /// panel keeps it.
+    pub fn focus_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let target = if let Some(diff) = self.diff_on_show() {
+            diff.read(cx).focus_handle(cx)
+        } else if self.shell_on_show() {
+            let shell = self.shell.read(cx);
+            if shell.pane().is_none() || self.panel().is_some_and(ReviewPanelState::is_merging) {
+                return false;
+            }
+            shell.focus_target(cx)
+        } else {
+            match &self.review {
+                Some(r) if r.content.read(cx).pane().is_some() && !r.panel.is_merging() => {
+                    r.content.read(cx).focus_target(cx)
+                }
+                _ => return false,
+            }
+        };
+        self.focus = ReviewFocus::Content;
+        self.content_wanted = false;
+        window.focus(&target, cx);
+        cx.notify();
+        true
+    }
+
+    /// Whether the panel has the keyboard (it stands in the sidebar's
+    /// column, so the window's Ctrl+L leaves it for the panes).
+    pub fn panel_focused(&self, window: &Window) -> bool {
+        self.focus_handle.is_focused(window)
+    }
+
     /// Whether the content's terminal has the keys, for the window's tests.
     #[cfg(test)]
     pub(crate) fn content_has_keys(&self, window: &Window, cx: &gpui::App) -> bool {
@@ -1489,23 +1523,7 @@ impl ReviewView {
         };
         // Tab moves to the content terminal once it is live (the TUI's).
         if chord.code == shelbi_state::keymap::Key::Tab && chord.mods.is_empty() {
-            if let Some(target) = self.diff_on_show().map(|d| d.read(cx).focus_handle(cx)) {
-                self.focus = ReviewFocus::Content;
-                window.focus(&target, cx);
-            } else if self.shell_on_show() {
-                let shell = self.shell.read(cx);
-                if shell.pane().is_some() && !self.panel().is_some_and(ReviewPanelState::is_merging) {
-                    let target = shell.focus_target(cx);
-                    self.focus = ReviewFocus::Content;
-                    window.focus(&target, cx);
-                }
-            } else if let Some(r) = &self.review {
-                if r.content.read(cx).pane().is_some() && !r.panel.is_merging() {
-                    self.focus = ReviewFocus::Content;
-                    let target = r.content.read(cx).focus_target(cx);
-                    window.focus(&target, cx);
-                }
-            }
+            self.focus_content(window, cx);
             cx.stop_propagation();
             return;
         }

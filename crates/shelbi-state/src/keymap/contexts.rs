@@ -35,6 +35,8 @@ pub const CONTEXTS: &[KeymapContext] = &[
             Action::Global(GlobalAction::OpenPalette),
             Action::Global(GlobalAction::FocusSidebar),
             Action::Global(GlobalAction::FocusMain),
+            Action::Global(GlobalAction::FocusBelow),
+            Action::Global(GlobalAction::FocusAbove),
             Action::Global(GlobalAction::ZenToggle),
             Action::Global(GlobalAction::SwitchProvider),
             Action::Global(GlobalAction::Quit),

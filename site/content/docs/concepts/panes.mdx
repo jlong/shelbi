@@ -70,6 +70,30 @@ under **Window ▸ Panes**.
 | Zoom Pane, Unzoom Pane | `⇧⌘↵` | `Ctrl+Alt+Enter` | `Alt+m` |
 | Equalize Panes | `⌃⌘=` | `Ctrl+Alt+=` | `Alt+=` |
 
+**`Ctrl+H`, `Ctrl+J`, `Ctrl+K` and `Ctrl+L`** move focus between the panes
+too, in both apps, with the sidebar as the leftmost place:
+
+- `Ctrl+H` focuses the pane on the left. With none, it focuses the sidebar
+  (or a review's or workspace's panel, which stands in its column).
+- `Ctrl+L` focuses the pane on the right. With none, focus stays. From the
+  sidebar it goes back to the pane that last had focus. In the TUI it also
+  redraws the screen, as it always has.
+- `Ctrl+J` and `Ctrl+K` focus the pane below and above. Shelbi takes them
+  only while the focused pane has a pane above or below it. Otherwise they
+  reach the program as before: `Ctrl+J` is a new line in Claude Code and
+  Enter in a shell, and `Ctrl+K` clears to the end of the line. Between
+  stacked panes Shelbi takes both even at the end of the stack, so an extra
+  `Ctrl+J` in the bottom pane never runs a half-typed command.
+- A text field (the doc editor, a search box) keeps its own `Ctrl+J` and
+  `Ctrl+K`.
+- On Linux the desktop app leaves every plain `Ctrl` key to a focused
+  terminal, these four included. `Ctrl+Shift+H` stands in for `Ctrl+H` there.
+
+All four are rebindable in Settings ▸ Keybindings, under **Global**, or in
+`keys.yaml` (`focus_sidebar`, `focus_below`, `focus_above`, `focus_main`). A
+`keys.yaml` that already binds `ctrl-j` or `ctrl-k` to something else keeps
+that meaning.
+
 A few notes on these:
 
 - **`⌘W` closes the innermost thing first.** In a split tab with a session

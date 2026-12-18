@@ -504,6 +504,119 @@ fn focus_moves_between_panes_and_a_click_focuses_without_reaching_the_program(cx
     assert!(pane_has_keys(cx, h, &shell));
 }
 
+// ----- Ctrl+H, J, K and L (`ctrl-hjkl-panes`) ------------------------------------
+
+/// How many times a pane's program got input.
+fn inputs(state: &State) -> usize {
+    *state.inputs.lock().unwrap()
+}
+
+/// The task's drawing, by its keys: the main pane A, then B over C on the
+/// right. From C: Ctrl+K to B, Ctrl+H to A. From A: Ctrl+H to the sidebar,
+/// Ctrl+L to the more recent of B and C. From the sidebar: Ctrl+L to the pane
+/// last focused. The dark background follows each move. On Linux a terminal
+/// keeps every plain Ctrl key (Ctrl+Shift+H stands in for Ctrl+H), so the
+/// walk is macOS's.
+#[gpui::test]
+fn ctrl_hjkl_walk_the_panes_with_the_sidebar_leftmost(cx: &mut TestAppContext) {
+    if !crate::keys::MAC {
+        return;
+    }
+    let (_f, h, state) = setup(cx);
+    let b = shell_pane(cx, h);
+    let a = main_id(cx, h);
+    let c = split_with(cx, h, PaneCommand::SplitDown, LaunchKind::Shell);
+    let panes = [&a, &b, &c];
+    assert_eq!(focused(cx, h), c);
+    assert!(pane_has_keys(cx, h, &c));
+
+    // The bottom of the stack: Ctrl+J does nothing and sends nothing.
+    let sent = inputs(&state);
+    keys(cx, h, "ctrl-j");
+    assert_eq!(focused(cx, h), c);
+    assert_eq!(inputs(&state), sent, "no Ctrl+J reached C's program");
+    // From C: Ctrl+K to B; at the top Ctrl+K does nothing either.
+    keys(cx, h, "ctrl-k");
+    assert_eq!(focused(cx, h), b);
+    assert!(pane_has_keys(cx, h, &b));
+    assert_eq!(dark_regions(cx, h, &panes), [format!("pane-{b}")]);
+    keys(cx, h, "ctrl-k");
+    assert_eq!(focused(cx, h), b);
+    assert_eq!(inputs(&state), sent, "no Ctrl+K reached B's program");
+    keys(cx, h, "ctrl-j");
+    assert_eq!(focused(cx, h), c);
+    // Enter and Backspace reach the program and move nothing.
+    keys(cx, h, "enter");
+    keys(cx, h, "backspace");
+    assert_eq!(focused(cx, h), c);
+    assert_eq!(inputs(&state), sent + 2);
+    // Ctrl+L at the right edge keeps focus.
+    keys(cx, h, "ctrl-l");
+    assert_eq!(focused(cx, h), c);
+    assert!(pane_has_keys(cx, h, &c));
+
+    // From C: Ctrl+H to A.
+    keys(cx, h, "ctrl-h");
+    assert_eq!(focused(cx, h), a);
+    assert_eq!(dark_regions(cx, h, &panes), ["pane-main"]);
+    // From A: Ctrl+H to the sidebar, the layout keeping A.
+    keys(cx, h, "ctrl-h");
+    assert!(nav_has_keys(cx, h));
+    assert_eq!(focused(cx, h), a);
+    assert_eq!(dark_regions(cx, h, &panes), ["leading-column"]);
+    // Ctrl+J and Ctrl+K are the sidebar's from there, as before.
+    keys(cx, h, "ctrl-j");
+    keys(cx, h, "ctrl-k");
+    assert!(nav_has_keys(cx, h));
+    // Ctrl+L: back to A, then on to C (more recent than B).
+    keys(cx, h, "ctrl-l");
+    assert_eq!(focused(cx, h), a);
+    assert!(!nav_has_keys(cx, h));
+    assert_eq!(dark_regions(cx, h, &panes), ["pane-main"]);
+    keys(cx, h, "ctrl-l");
+    assert_eq!(focused(cx, h), c);
+    assert_eq!(dark_regions(cx, h, &panes), [format!("pane-{c}")]);
+    // Once B was focused last, Ctrl+L from A goes to B.
+    keys(cx, h, "ctrl-k");
+    keys(cx, h, "ctrl-h");
+    keys(cx, h, "ctrl-l");
+    assert_eq!(focused(cx, h), b);
+    // From a pane, out to the sidebar and back: the pane last focused.
+    keys(cx, h, "ctrl-h");
+    keys(cx, h, "ctrl-h");
+    assert!(nav_has_keys(cx, h));
+    keys(cx, h, "ctrl-l");
+    assert_eq!(focused(cx, h), a, "A was focused last on the way out");
+    assert_eq!(inputs(&state), sent + 2, "no focus key reached a program");
+}
+
+/// With one pane, or panes only side by side, Ctrl+J and Ctrl+K reach the
+/// program unchanged.
+#[gpui::test]
+fn ctrl_j_and_k_reach_the_program_without_stacked_panes(cx: &mut TestAppContext) {
+    let (_f, h, state) = setup(cx);
+    let b = shell_pane(cx, h);
+    let sent = inputs(&state);
+    keys(cx, h, "ctrl-j");
+    keys(cx, h, "ctrl-k");
+    assert_eq!(focused(cx, h), b);
+    assert_eq!(inputs(&state), sent + 2, "both reached the shell");
+    // An unsplit tab: Ctrl+H and Ctrl+L step between the sidebar and the
+    // main area as before.
+    update(cx, h, |w, window, cx| {
+        w.run_pane_command(PaneCommand::Close, window, cx);
+    });
+    draw(cx, h);
+    assert_eq!(layout(cx, h).len(), 1);
+    update(cx, h, |w, window, cx| w.focus_main(window, cx));
+    if crate::keys::MAC {
+        keys(cx, h, "ctrl-h");
+        assert!(nav_has_keys(cx, h));
+        keys(cx, h, "ctrl-l");
+        assert!(!nav_has_keys(cx, h));
+    }
+}
+
 // ----- the dark background follows the focus (`focus-background`) ------------------
 
 /// The color painted in region `selector`: at its edge (a terminal's inset)

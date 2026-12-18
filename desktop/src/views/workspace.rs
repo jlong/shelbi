@@ -525,6 +525,28 @@ impl WorkspaceView {
         cx.notify();
     }
 
+    /// Give the content the keyboard (Tab from the panel, and the window's
+    /// Ctrl+L): the diff on show, else the agent's terminal once it is live.
+    /// False when there's nothing live to take it, and the panel keeps it.
+    pub fn focus_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let target = match self.diff_on_show() {
+            Some(diff) => diff.read(cx).focus_handle(cx),
+            None if self.content.read(cx).pane().is_some() => self.content.read(cx).focus_target(cx),
+            None => return false,
+        };
+        self.focus = WsFocus::Content;
+        self.content_wanted = false;
+        window.focus(&target, cx);
+        cx.notify();
+        true
+    }
+
+    /// Whether the panel has the keyboard (it stands in the sidebar's
+    /// column, so the window's Ctrl+L leaves it for the panes).
+    pub fn panel_focused(&self, window: &Window) -> bool {
+        self.has_panel() && self.focus_handle.is_focused(window)
+    }
+
     /// Whether the content's terminal has the keys, for the window's tests.
     #[cfg(test)]
     pub(crate) fn content_has_keys(&self, window: &Window, cx: &gpui::App) -> bool {
@@ -845,14 +867,7 @@ impl WorkspaceView {
         };
         // Tab moves to the agent's terminal once it is live (the TUI's).
         if chord.code == shelbi_state::keymap::Key::Tab && chord.mods.is_empty() {
-            if let Some(target) = self.diff_on_show().map(|d| d.read(cx).focus_handle(cx)) {
-                self.focus = WsFocus::Content;
-                window.focus(&target, cx);
-            } else if self.content.read(cx).pane().is_some() {
-                self.focus = WsFocus::Content;
-                let target = self.content.read(cx).focus_target(cx);
-                window.focus(&target, cx);
-            }
+            self.focus_content(window, cx);
             cx.stop_propagation();
             return;
         }

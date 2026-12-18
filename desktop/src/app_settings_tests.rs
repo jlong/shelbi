@@ -6273,6 +6273,19 @@ fn the_keybindings_fit_a_narrow_window(cx: &mut TestAppContext) {
     let name = s.bounds("keybinding-sidebar-cell-nav_up-action-name").unwrap();
     let second = s.bounds("keybinding-sidebar-nav_up-key-1").unwrap();
     assert!(second.top() >= name.bottom(), "under the action: {second:?} {name:?}");
+    // The Keybindings page scrolls on its own: wheel the row above the fold,
+    // as a user would.
+    let page = s.bounds("keybindings").unwrap();
+    if second.bottom() > page.bottom() {
+        let dy = f32::from(second.bottom() - page.bottom()) + 40.0;
+        s.h.cx.simulate_event(gpui::ScrollWheelEvent {
+            position: page.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.0), px(-dy))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        s.settle();
+    }
     s.click("keybinding-sidebar-nav_up-key-1");
     let capture = s.page_read(|p| p.state().capture().map(|c| c.slot));
     assert_eq!(capture, Some(shelbi_app::settings::keybindings::Slot::Chord(1)), "the second chord records");

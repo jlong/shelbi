@@ -419,6 +419,10 @@ fn load_keymaps_source(
         );
     }
 
+    // The actions `keys.yaml` names (with chords), for the yielding
+    // defaults below.
+    let mut named: HashSet<Action> = HashSet::new();
+
     // Layer 2/3: load keys.yaml if present. Missing file is fine.
     let file = match source {
         Some(text) => match yaml_serde::from_str::<KeysFile>(text) {
@@ -437,7 +441,7 @@ fn load_keymaps_source(
 
     if let Some(ref f) = file {
         if let Some(defaults) = &f.defaults {
-            apply_overrides("defaults", defaults, &mut staged, &mut diags);
+            apply_overrides("defaults", defaults, &mut staged, &mut named, &mut diags);
         }
     }
 
@@ -460,12 +464,12 @@ fn load_keymaps_source(
                     .and_then(|f| f.projects.as_ref())
                     .and_then(|projects| projects.get(name))
                 {
-                    apply_overrides(&scope, p, &mut staged, &mut diags);
+                    apply_overrides(&scope, p, &mut staged, &mut named, &mut diags);
                 }
             }
             ProjectLayer::Given(None) => {}
             ProjectLayer::Given(Some(text)) => match yaml_serde::from_str::<ModeMap>(text) {
-                Ok(p) => apply_overrides(&scope, &p, &mut staged, &mut diags),
+                Ok(p) => apply_overrides(&scope, &p, &mut staged, &mut named, &mut diags),
                 Err(e) => diags.push(KeymapDiagnostic::err(
                     ErrorKind::ParseError,
                     format!("parsing the project's keys ({scope}): {e}"),
@@ -495,6 +499,7 @@ fn load_keymaps_source(
             ));
         } else {
             staged.insert(Action::Global(GlobalAction::ZenToggle), vec![legacy]);
+            named.insert(Action::Global(GlobalAction::ZenToggle));
         }
     }
 
@@ -548,6 +553,12 @@ fn load_keymaps_source(
         }
         parsed.insert(*action, ok);
     }
+
+    // A yielding default gives way to the user's own binding of its chord
+    // (`Action::default_yields`): the chord stays the other action's, with
+    // no collision and no shadow warning, so a `keys.yaml` written before
+    // the default existed loads as it did.
+    yield_defaults(&named, &mut parsed);
 
     // Collision detection per mode. Two *different* actions in the same
     // mode bound to the same chord → revert both to their defaults and
@@ -716,6 +727,21 @@ fn load_keymaps_source(
     (keymaps, diags)
 }
 
+/// Drop from each yielding action that `keys.yaml` doesn't name the default
+/// chords it binds to another action, in any mode: the user's meaning wins.
+fn yield_defaults(named: &HashSet<Action>, parsed: &mut HashMap<Action, Vec<KeyChord>>) {
+    let claimed: HashSet<(Action, KeyChord)> = parsed
+        .iter()
+        .filter(|(a, _)| named.contains(a))
+        .flat_map(|(a, chords)| chords.iter().map(move |c| (*a, *c)))
+        .collect();
+    for action in Action::all().filter(|a| a.default_yields() && !named.contains(a)) {
+        if let Some(chords) = parsed.get_mut(&action) {
+            chords.retain(|c| !claimed.iter().any(|(owner, chord)| *owner != action && chord == c));
+        }
+    }
+}
+
 /// Modes whose keys the pane keys are consulted before: every view the
 /// shell routes keys to, but not the diff view (it claims its own chords
 /// first) or the modal palette.
@@ -759,6 +785,7 @@ fn apply_overrides(
     scope: &str,
     layer: &ModeMap,
     staged: &mut HashMap<Action, Vec<String>>,
+    named: &mut HashSet<Action>,
     diags: &mut Vec<KeymapDiagnostic>,
 ) {
     for (mode_name, entries) in layer {
@@ -784,6 +811,7 @@ fn apply_overrides(
             match value_to_chords(value) {
                 Ok(Some(list)) => {
                     staged.insert(*action, list);
+                    named.insert(*action);
                 }
                 Ok(None) => {
                     // Explicit YAML null — fall back to the layer below.
@@ -1553,6 +1581,53 @@ mod tests {
         assert_eq!(km.pane.dispatch(KeyChord::parse("alt-h").unwrap()), Some(PaneAction::FocusLeft));
         let (_, clean) = validate_keymaps_yaml("", None);
         assert!(clean.is_empty(), "the defaults overlap nothing: {clean:?}");
+    }
+
+    /// Ctrl+J and Ctrl+K joined the global keys after people had a
+    /// `keys.yaml` (`ctrl-hjkl-panes`): one that already binds either to
+    /// something else loads with no new diagnostic and keeps its meaning.
+    #[test]
+    fn the_vertical_focus_keys_give_way_to_a_users_own_binding() {
+        let ctrl_j = KeyChord::parse("ctrl-j").unwrap();
+        let ctrl_k = KeyChord::parse("ctrl-k").unwrap();
+        let (km, diags) = validate_keymaps_yaml("", None);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(km.global.dispatch(ctrl_j), Some(GlobalAction::FocusBelow));
+        assert_eq!(km.global.dispatch(ctrl_k), Some(GlobalAction::FocusAbove));
+
+        // The same mode: Ctrl+K a second palette key (the Settings page's
+        // own example), Ctrl+J the Zen toggle.
+        let yaml = "defaults:\n  global:\n    open_palette: [ctrl-p, ctrl-k]\n    zen_toggle: ctrl-j\n";
+        let (km, diags) = validate_keymaps_yaml(yaml, None);
+        assert!(diags.is_empty(), "no collision: {diags:?}");
+        assert_eq!(km.global.dispatch(ctrl_k), Some(GlobalAction::OpenPalette));
+        assert_eq!(km.global.dispatch(ctrl_j), Some(GlobalAction::ZenToggle));
+        assert!(km.chords(Action::Global(GlobalAction::FocusAbove)).is_empty());
+
+        // Another mode the global keys come before: no shadow warning, and
+        // the board keeps it. So does a pane key.
+        let yaml = "defaults:\n  kanban:\n    nav_down: [j, down, ctrl-j]\n  pane:\n    focus_up: ctrl-k\n";
+        let (km, diags) = validate_keymaps_yaml(yaml, None);
+        assert!(diags.is_empty(), "no shadow: {diags:?}");
+        assert_eq!(km.global.dispatch(ctrl_j), None);
+        assert_eq!(km.global.dispatch(ctrl_k), None);
+        assert_eq!(km.kanban.dispatch(ctrl_j), Some(KanbanAction::NavDown));
+        assert_eq!(km.pane.dispatch(ctrl_k), Some(PaneAction::FocusUp));
+
+        // Binding the action itself is the user's say: it keeps its chord
+        // and collides as any other would.
+        let yaml = "defaults:\n  global:\n    focus_below: ctrl-j\n    zen_toggle: ctrl-j\n";
+        let (_, diags) = validate_keymaps_yaml(yaml, None);
+        assert!(
+            diags.iter().any(|d| matches!(d, KeymapDiagnostic::Error { kind: ErrorKind::Collision, .. })),
+            "{diags:?}"
+        );
+        // Rebound elsewhere, the old chord is free.
+        let yaml = "defaults:\n  global:\n    focus_below: f7\n";
+        let (km, diags) = validate_keymaps_yaml(yaml, None);
+        assert!(diags.is_empty(), "{diags:?}");
+        assert_eq!(km.global.dispatch(ctrl_j), None);
+        assert_eq!(km.global.dispatch(KeyChord::parse("f7").unwrap()), Some(GlobalAction::FocusBelow));
     }
 
     #[test]

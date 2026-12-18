@@ -926,8 +926,11 @@ impl Layout {
         out
     }
 
-    /// The pane a move in `dir` from the focused pane lands on.
-    fn neighbour(&self, dir: Direction) -> Option<PaneId> {
+    /// The pane a move in `dir` from the focused pane lands on: the one whose
+    /// edge touches the focused pane's on that side, the most recently
+    /// focused when several do. `None` at the tab's edge. Zoom doesn't
+    /// change it (a move while zoomed zooms the pane it lands on).
+    pub fn neighbour(&self, dir: Direction) -> Option<PaneId> {
         let rects = self.unit_rects();
         let here = rects.iter().find(|(id, _)| *id == self.focused)?.1;
         let overlap = |a0: f64, a1: f64, b0: f64, b1: f64| a1.min(b1) - a0.max(b0) > EPS;

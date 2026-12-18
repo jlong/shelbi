@@ -577,6 +577,171 @@ fn a_split_load_focus_resize_close_round_trip_by_keys() {
     assert_eq!(r.st.main_rect, r.st.split_rect);
 }
 
+// ----- Ctrl+H, J, K and L (`ctrl-hjkl-panes`) ---------------------------------
+
+/// A program that shows every byte it reads, in hex (`[0a]`): what reached
+/// it, and that nothing else did.
+fn hex_echo() -> Vec<String> {
+    sh(r#"stty raw -echo 2>/dev/null; printf 'ready'; while :; do c=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n'); printf '[%s]' "$c"; done"#)
+}
+
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+/// The task's drawing, by its keys: the main pane A, then B over C on the
+/// right.
+///
+/// ```text
+/// ┌─────────┬─────┬─────┐
+/// │         │     │  B  │   From C:  Ctrl+K -> B, Ctrl+H -> A
+/// │ sidebar │  A  ├─────┤   From A:  Ctrl+H -> sidebar, Ctrl+L -> the more recent
+/// │         │     │  C  │   From the sidebar:  Ctrl+L -> the pane last focused
+/// └─────────┴─────┴─────┘
+/// ```
+#[test]
+fn ctrl_hjkl_walk_the_panes_with_the_sidebar_leftmost() {
+    let mut r = Rig::new(160, 40);
+    r.env.runs("shell", hex_echo());
+    let a = r.focused();
+    let b = r.split_and_load(SplitDir::Right, LaunchKind::Shell);
+    r.until("B's program", |r| r.pane_text(&b).contains("ready"));
+    // Side by side only: Ctrl+J and Ctrl+K are the program's, unchanged.
+    r.key(ctrl('j'));
+    r.key(ctrl('k'));
+    assert_eq!(r.focused(), b);
+    r.until("B got Ctrl+J and Ctrl+K", |r| r.pane_text(&b).contains("[0a][0b]"));
+
+    let c = r.split_and_load(SplitDir::Down, LaunchKind::Shell);
+    r.until("C's program", |r| r.pane_text(&c).contains("ready"));
+    assert_eq!(r.focused(), c);
+    // The bottom of the stack: Ctrl+J does nothing and sends nothing.
+    r.key(ctrl('j'));
+    assert_eq!(r.focused(), c);
+    // From C: Ctrl+K to B, where Ctrl+K at the top does nothing either.
+    r.key(ctrl('k'));
+    assert_eq!(r.focused(), b);
+    r.key(ctrl('k'));
+    assert_eq!(r.focused(), b);
+    r.key(ctrl('j'));
+    assert_eq!(r.focused(), c);
+    // Enter and Backspace reach the program, and move nothing.
+    r.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    r.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
+    r.type_text("x");
+    assert_eq!(r.focused(), c);
+    r.until("C got Enter, Backspace and x", |r| r.pane_text(&c).contains("[0d][7f][78]"));
+    assert!(!r.pane_text(&c).contains("[0a]"), "no Ctrl+J reached C\n{}", r.pane_text(&c));
+    assert!(!r.pane_text(&b).contains("[0b][0b]"), "no Ctrl+K reached B after the split");
+    // Ctrl+L at the right edge keeps focus.
+    r.key(ctrl('l'));
+    assert_eq!(r.focused(), c);
+    assert_eq!(r.st.client.focus(), Focus::Main);
+
+    // From C: Ctrl+H to A.
+    r.key(ctrl('h'));
+    assert_eq!(r.focused(), a);
+    // From A: Ctrl+H to the sidebar; the layout keeps A.
+    r.key(ctrl('h'));
+    assert_eq!(r.st.client.focus(), Focus::Sidebar);
+    assert_eq!(r.focused(), a);
+    // From the sidebar Ctrl+J and Ctrl+K are the sidebar's, as before.
+    r.key(ctrl('j'));
+    r.key(ctrl('k'));
+    assert_eq!(r.st.client.focus(), Focus::Sidebar);
+    // Ctrl+L: back to A, then on to C (more recent than B).
+    r.key(ctrl('l'));
+    assert_eq!((r.st.client.focus(), r.focused()), (Focus::Main, a.clone()));
+    r.key(ctrl('l'));
+    assert_eq!(r.focused(), c);
+    // Once B was the last there, B.
+    r.key(ctrl('k'));
+    r.key(ctrl('h'));
+    assert_eq!(r.focused(), a);
+    r.key(ctrl('l'));
+    assert_eq!(r.focused(), b);
+    // From B, to the sidebar and back: the pane last focused.
+    r.key(ctrl('h'));
+    r.key(ctrl('h'));
+    assert_eq!(r.st.client.focus(), Focus::Sidebar);
+    r.key(ctrl('l'));
+    assert_eq!(r.focused(), a, "A was focused last on the way out");
+    // The focused pane's edges carry the accent: C's, after Ctrl+L Ctrl+J.
+    r.key(ctrl('l'));
+    r.key(ctrl('j'));
+    assert_eq!(r.focused(), c);
+    let rc = r.rect(&c);
+    let edge = &r.term.backend().buffer()[(rc.x - 1, rc.y + 1)];
+    assert_eq!(edge.fg, palette().divider_active, "C's left edge");
+    let rb = r.rect(&b);
+    let off = &r.term.backend().buffer()[(rb.x - 1, rb.y + 1)];
+    assert_ne!(off.fg, palette().divider_active, "B's left edge isn't");
+}
+
+/// While a review or workspace is open, its panel holds the sidebar's
+/// column: Ctrl+H steps from a split pane to the main pane (its interface),
+/// then to the panel; Ctrl+L comes back. With its content not live, the
+/// main pane can't take the keys, so Ctrl+L from the panel goes on to the
+/// pane beside it.
+#[test]
+fn ctrl_h_and_l_step_through_the_panes_then_the_panel() {
+    for review in [true, false] {
+        let mut r = Rig::new(160, 40);
+        if review {
+            r.st.main_view = MainView::Review("t-1".into());
+            r.st.review = Some(ReviewInterface::new(
+                "proj",
+                r.st.connector.clone(),
+                "t-1",
+                "review-1",
+                "/wt",
+                "Vim",
+                true,
+                None,
+            ));
+        } else {
+            r.st.main_view = MainView::Workspace("alpha".into());
+            r.st.workspace = Some(WorkspaceInterface::new(
+                "proj",
+                r.st.connector.clone(),
+                "alpha",
+                "/wt/alpha",
+                "Vim",
+                "Developer",
+                crate::shell::default_ws_status(),
+                None,
+            ));
+        }
+        r.st.client.focus_main();
+        r.draw();
+        let main = r.focused();
+        // A pane beside the interface, left choosing (no session).
+        let x = r.split(SplitDir::Right);
+        r.st.overlay = None;
+        r.draw();
+        let panel = |r: &Rig| {
+            if review {
+                !r.st.review.as_ref().unwrap().content_focused()
+            } else {
+                !r.st.workspace.as_ref().unwrap().content_focused()
+            }
+        };
+        // Ctrl+H: the main pane first, not straight to the panel.
+        r.key(ctrl('h'));
+        assert_eq!(r.focused(), main, "review={review}");
+        r.key(ctrl('h'));
+        assert_eq!(r.focused(), main);
+        assert!(panel(&r));
+        assert_eq!(r.st.client.focus(), Focus::Main, "never out to the nav sidebar");
+        // Ctrl+L: through the main pane, whose content isn't live, to X.
+        r.key(ctrl('l'));
+        assert_eq!(r.focused(), x, "review={review}");
+        // Ctrl+J and Ctrl+K: side by side, nothing to take.
+        r.key(ctrl('j'));
+        assert_eq!(r.focused(), x);
+    }
+}
+
 /// The palette's pane rows (`sp-commands`) run through the same pane host as
 /// the pane keys: Split Right splits and opens the load menu, and Focus Pane
 /// Left, Zoom Pane, Unzoom Pane and Close Pane each act on the layout. The

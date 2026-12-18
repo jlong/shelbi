@@ -82,7 +82,7 @@ impl ShelbiWindow {
         Some(shelbi_app::panes::Layout::project().pane_model())
     }
 
-    fn shown_panes_mut(&mut self) -> Option<&mut PaneSet> {
+    pub(crate) fn shown_panes_mut(&mut self) -> Option<&mut PaneSet> {
         let id = self.pane_tab()?;
         self.panes.get_mut(&id)
     }

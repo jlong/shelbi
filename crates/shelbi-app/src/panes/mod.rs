@@ -26,6 +26,9 @@
 //!   or keep its ended card.
 //! - [`command`]: [`PaneCommand`], the registry's pane commands (Split Right,
 //!   Close Pane, Focus Pane Left ...) with their ids, titles and gating.
+//! - [`focus_keys`]: where Ctrl+H, J, K and L send the keyboard
+//!   ([`focus_keys::step`]): a neighbor pane, the sidebar, nowhere, or on to
+//!   the program.
 //!
 //! Nothing here spawns a session or draws. A pane's session is
 //! [`crate::session::PaneConnector`]'s (`<project>/pane/<id>`, spawned by
@@ -35,6 +38,7 @@
 pub mod command;
 pub mod exit;
 pub mod facts;
+pub mod focus_keys;
 pub mod launch;
 pub mod layout;
 pub mod remote;
