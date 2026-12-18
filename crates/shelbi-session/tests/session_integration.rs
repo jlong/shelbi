@@ -189,6 +189,16 @@ impl RunningSession {
     }
 
     fn connect(&self) -> UnixStream {
+        let stream = self.connect_raw();
+        // Bound reads so a never-arriving frame surfaces as a prompt error rather
+        // than a hang, but keep the bound generous (`FRAME_READ`): a reply that is
+        // merely slow under load must still read cleanly.
+        stream.set_read_timeout(Some(FRAME_READ)).unwrap();
+        stream
+    }
+
+    /// Connect with no read timeout set: the caller picks its own bound.
+    fn connect_raw(&self) -> UnixStream {
         // Retry a transient connect failure rather than panic. The leak probes
         // fire connects in rapid bursts; on a loaded host the accept thread can be
         // starved long enough for the listen backlog to fill, and the kernel then
@@ -198,7 +208,7 @@ impl RunningSession {
         // same kind of transient startup race. Poll past both up to `SETTLE`; a
         // genuinely dead listener keeps refusing and still fails at the deadline.
         let sock = self.paths.sock();
-        let stream = wait_for(SETTLE, || match UnixStream::connect(&sock) {
+        wait_for(SETTLE, || match UnixStream::connect(&sock) {
             Ok(s) => Some(s),
             Err(e)
                 if matches!(
@@ -212,14 +222,7 @@ impl RunningSession {
             Err(_) if !sock.exists() => None,
             Err(e) => panic!("connect: {e:?}"),
         })
-        .expect("session accepts a connection within the deadline");
-        // Bound reads so a never-arriving frame surfaces as a prompt error rather
-        // than a hang, but keep the bound generous (`FRAME_READ`): a reply that is
-        // merely slow under load must still read cleanly. It is far past every
-        // handshake window the session enforces, so a reaped probe still returns
-        // EOF long before this fires.
-        stream.set_read_timeout(Some(FRAME_READ)).unwrap();
-        stream
+        .expect("session accepts a connection within the deadline")
     }
 
     /// Send a kill frame to end the child, then join the run thread.
@@ -1010,6 +1013,86 @@ fn bare_connect_and_drop_probes_do_not_leak() {
     sess.kill_and_join().unwrap();
 }
 
+/// The handshake window [`connect_and_hang_probes_do_not_leak`] gives the
+/// session (`SHELBI_HELLO_TIMEOUT_MS`), short so the test doesn't wait out the
+/// 5 s default.
+const HANG_WINDOW: Duration = Duration::from_millis(300);
+
+/// How long a hang probe waits for the session to close it before the test
+/// calls it a leak: [`SETTLE`], 100 times [`HANG_WINDOW`]. The bound only
+/// matters when the session never closes the probe, so it can be generous; a
+/// tight one fails when a loaded runner merely delays the close.
+const HANG_BACKSTOP: Duration = SETTLE;
+
+/// Sets `SHELBI_HELLO_TIMEOUT_MS` for one test and clears it on drop, so a
+/// failing test can't leave the short window on for the tests after it.
+struct HelloWindow;
+
+impl HelloWindow {
+    fn set(window: Duration) -> Self {
+        std::env::set_var("SHELBI_HELLO_TIMEOUT_MS", window.as_millis().to_string());
+        HelloWindow
+    }
+}
+
+impl Drop for HelloWindow {
+    fn drop(&mut self) {
+        std::env::remove_var("SHELBI_HELLO_TIMEOUT_MS");
+    }
+}
+
+/// Connect a probe that will never send a byte. Returns when it connected and
+/// the stream, set non-blocking for [`wait_for_close`]. The mode is set at once,
+/// long before the session's deadline can close the connection.
+fn connect_probe(sess: &RunningSession) -> (Instant, UnixStream) {
+    let connected = Instant::now();
+    let stream = sess.connect_raw();
+    stream
+        .set_nonblocking(true)
+        .expect("a just-connected probe goes non-blocking");
+    (connected, stream)
+}
+
+/// Wait until the session closes `stream` (non-blocking), up to
+/// [`HANG_BACKSTOP`]. `Err` says what the probe saw instead.
+///
+/// It polls rather than blocking in `read`: on Windows, a blocking `recv` on an
+/// AF_UNIX socket occasionally never returns after the peer has closed. On the
+/// runner about one probe in a thousand sat in `recv` for the whole bound (90 s
+/// in one run) while the session had accepted, timed out, closed and released
+/// every connection on time, and the same socket polled non-blocking reported
+/// the close every time. That lost wakeup was the `WSAETIMEDOUT` (10060) this
+/// test used to fail with: its own read timeout, not the session's.
+///
+/// A close reads as EOF. On Windows, AF_UNIX can also report it as a reset or
+/// abort (`WSAECONNRESET` 10054, `WSAECONNABORTED` 10053), and so can Unix
+/// when a close races unread data, so those count too.
+fn wait_for_close(stream: &mut UnixStream) -> Result<(), String> {
+    let deadline = Instant::now() + HANG_BACKSTOP;
+    let mut b = [0u8; 1];
+    loop {
+        match stream.read(&mut b) {
+            Ok(0) => return Ok(()),
+            Ok(n) => return Err(format!("the session sent {n} byte(s) to a silent probe")),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                return Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(format!("still open after {HANG_BACKSTOP:?}"));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => return Err(format!("read failed: {e:?}")),
+        }
+    }
+}
+
 #[test]
 fn connect_and_hang_probes_do_not_leak() {
     // A peer that connects, sends no hello, and holds its socket open past the
@@ -1018,11 +1101,17 @@ fn connect_and_hang_probes_do_not_leak() {
     // the handler and its three fds forever, until the session hits EMFILE. The
     // session must close such a connection on its own clock. We drive that clock
     // short (`SHELBI_HELLO_TIMEOUT_MS`) so the test doesn't wait out the 5 s
-    // default, and confirm the SESSION closes each probe — the client read
-    // returns EOF while the client still holds its end open — leaving the thread
-    // and fd counts flat across 200 (`rt-find-the-5s-connection-to-the-review-session`).
+    // default, and confirm the SESSION closes each probe while the client still
+    // holds its end open, leaving the thread and fd counts flat across 200
+    // (`rt-find-the-5s-connection-to-the-review-session`).
+    //
+    // The evidence is the close itself, not a wall-clock window: each probe
+    // waits for the close up to a generous backstop, and the close must come no
+    // sooner than the handshake window after the probe connected, which only the
+    // session's own deadline explains (the probe never sends a byte, and the
+    // session holds a silent connection open until that deadline passes).
     let _g = serial();
-    std::env::set_var("SHELBI_HELLO_TIMEOUT_MS", "300");
+    let _window = HelloWindow::set(HANG_WINDOW);
     let dir = tempfile::tempdir().unwrap();
     let mut sess = RunningSession::start(
         "demo/ws/hangprobe",
@@ -1035,21 +1124,23 @@ fn connect_and_hang_probes_do_not_leak() {
     // Warm up (each probe held until the session reaps it), then baseline with no
     // probe outstanding.
     let one_batch = |sess: &RunningSession, n: usize| {
-        let mut probes: Vec<UnixStream> = (0..n).map(|_| sess.connect()).collect();
-        for p in &mut probes {
-            // `connect` set the generous `FRAME_READ` read timeout — far past the
-            // short handshake window — so a genuine reap returns EOF while a
-            // regression that never closes the connection surfaces as a timeout
-            // the assert rejects, not a hang. (We must not re-set the timeout
-            // here: on macOS, once the
-            // session has already closed its end with `shutdown(Both)`,
-            // `set_read_timeout` on the half-closed socket fails EINVAL — which is
-            // itself proof the session reaped it.)
-            let mut b = [0u8; 1];
-            let r = p.read(&mut b);
+        let mut probes: Vec<_> = (0..n).map(|_| connect_probe(sess)).collect();
+        for (connected, probe) in &mut probes {
+            if let Err(why) = wait_for_close(probe) {
+                panic!(
+                    "the session must close an un-handshaken probe on its own clock; \
+                     {:?} after connecting it had not: {why}",
+                    connected.elapsed(),
+                );
+            }
+            // The close happened no later than now, and the session's deadline
+            // can't close a probe sooner than the window after it connected.
+            let after = connected.elapsed();
             assert!(
-                matches!(r, Ok(0)),
-                "the session must close an un-handshaken probe on its own clock; got {r:?}",
+                after >= HANG_WINDOW,
+                "a silent probe was closed {after:?} after connecting, inside the \
+                 {HANG_WINDOW:?} handshake window: something other than the \
+                 session's deadline closed it",
             );
         }
         drop(probes);
@@ -1089,7 +1180,6 @@ fn connect_and_hang_probes_do_not_leak() {
         );
     }
 
-    std::env::remove_var("SHELBI_HELLO_TIMEOUT_MS");
     sess.kill_and_join().unwrap();
 }
 
