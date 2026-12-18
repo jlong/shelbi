@@ -1036,7 +1036,7 @@ fn render_nav_row<H: SidebarHost>(
     theme: &Theme,
     cx: &mut Context<H>,
 ) -> AnyElement {
-    let SidebarRow::Nav { label, view } = row else {
+    let SidebarRow::Nav { label, view, count } = row else {
         return div().into_any_element();
     };
     let selected = ordinal.is_some() && ordinal == props.selection;
@@ -1045,10 +1045,37 @@ fn render_nav_row<H: SidebarHost>(
     let painted = div()
         .id(SharedString::from(selector.clone()))
         .debug_selector(move || selector)
+        // A screen reader hears the row's name with its count in words.
+        .role(gpui::Role::Button)
+        .aria_label(shelbi_app::view::nav_accessible_label(label, *count))
         .text_color(theme.foreground)
         .map(|d| selected_row(d, &row_selector(row), selected, props, theme));
     let hotkey = nav_view_hotkey(view).map(|chord| style::hotkey(&chord, theme).into_any_element());
-    nav_item(painted, nav_icon(view), label.clone(), hotkey, selected, theme)
+    // The running jobs on Jobs & Reminders, in the section headers' badge.
+    let badge = count.map(|n| {
+        let label = label.clone();
+        count_badge(n, theme)
+            // The selected row's chip is the badge's own fill: on it the
+            // badge takes the sidebar's, so it keeps its shape.
+            .when(selected, |d| d.bg(theme.sidebar))
+            .debug_selector(move || format!("sidebar-nav-count-{label}"))
+            .into_any_element()
+    });
+    let trailing = match (badge, hotkey) {
+        (Some(badge), Some(hotkey)) => Some(
+            div()
+                .flex()
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .gap(px(6.0))
+                .child(badge)
+                .child(hotkey)
+                .into_any_element(),
+        ),
+        (badge, hotkey) => badge.or(hotkey),
+    };
+    nav_item(painted, nav_icon(view), label.clone(), trailing, selected, theme)
         .on_click(cx.listener(move |this, _, window, cx| {
             this.sidebar_event(SidebarEvent::Activate(ord), window, cx)
         }))
@@ -1116,6 +1143,26 @@ fn selection_marker() -> impl IntoElement {
         .size_0()
 }
 
+/// The count badge: a section header's reviews, the Jobs & Reminders nav
+/// row's running jobs. 16pt tall, at least as wide, XSmall/Medium on the
+/// window's background (a selected nav row's chip, which is that color,
+/// swaps it for the sidebar's).
+fn count_badge(n: usize, theme: &Theme) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .h(px(16.0))
+        .min_w(px(16.0))
+        .px_1()
+        .rounded(px(4.0))
+        .bg(theme.background)
+        .type_style(Type::XSmallMedium)
+        .text_color(theme.foreground)
+        .child(n.to_string())
+}
+
 /// A section header: the label (Small/Medium, muted), the count badge, and
 /// the chevron, which turns to point right as the section folds closed
 /// (`openness`, 1 open). A click anywhere on it collapses or expands the
@@ -1146,21 +1193,7 @@ fn render_section_head<H: SidebarHost>(
                 .text_color(theme.muted)
                 .child(label),
         )
-        .children(head.count.map(|n| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_center()
-                .h(px(16.0))
-                .min_w(px(16.0))
-                .px_1()
-                .rounded(px(4.0))
-                .bg(theme.background)
-                .type_style(Type::XSmallMedium)
-                .text_color(theme.foreground)
-                .child(n.to_string())
-        }))
+        .children(head.count.map(|n| count_badge(n, theme)))
         .child(chevron)
         .on_click(cx.listener(move |this, _, window, cx| {
             this.sidebar_event(SidebarEvent::ToggleSection(section), window, cx)
@@ -2116,6 +2149,8 @@ mod render_tests {
         selection: usize,
         link: Option<DaemonLink>,
         events: Vec<SidebarEvent>,
+        /// The sidebar's width in points (280, the default's).
+        width: f32,
     }
 
     impl SidebarHost for Fixture {
@@ -2143,7 +2178,7 @@ mod render_tests {
                     now: Instant::now(),
                     selection: Some(self.selection),
                     link: self.link,
-                    width: 280.0,
+                    width: self.width,
                     scroll: gpui::ScrollHandle::new(),
                     track: motion::SlideTrack::shared(),
                     chip: None,
@@ -2226,6 +2261,7 @@ mod render_tests {
                     selection,
                     link,
                     events: Vec::new(),
+                    width: 280.0,
                 })
             })
             .unwrap()
@@ -2234,6 +2270,82 @@ mod render_tests {
         let root = window.root(&mut vcx).unwrap();
         vcx.run_until_parked();
         (root, vcx)
+    }
+
+    /// The fixture with Jobs & Reminders in the nav (third), `running` jobs.
+    fn jobs_model(running: usize) -> SidebarModel {
+        let mut model = fixture_model();
+        model.nav = shelbi_app::view::nav_items(&[
+            shelbi_core::NavView::Orchestrator,
+            shelbi_core::NavView::Issues,
+            shelbi_core::NavView::JobsReminders,
+            shelbi_core::NavView::Changelog,
+        ]);
+        model.active_jobs = running;
+        model
+    }
+
+    const JOBS_ROW: &str = "sidebar-nav-Jobs & Reminders";
+    const JOBS_COUNT: &str = "sidebar-nav-count-Jobs & Reminders";
+
+    /// Jobs & Reminders carries the section headers' count badge while jobs
+    /// run (one, several) at its right edge, and none at all with none; a job
+    /// finishing changes it on the next model, the last one takes it away.
+    #[gpui::test]
+    fn jobs_and_reminders_shows_its_running_jobs_in_the_count_badge(cx: &mut TestAppContext) {
+        let (_, mut vcx) = open(cx, jobs_model(0), 0, None);
+        assert!(vcx.debug_bounds(JOBS_ROW).is_some());
+        assert!(vcx.debug_bounds(JOBS_COUNT).is_none(), "no jobs: no badge");
+
+        let (fixture, mut vcx) = open(cx, jobs_model(1), 0, None);
+        let row = vcx.debug_bounds(JOBS_ROW).unwrap();
+        let one = vcx.debug_bounds(JOBS_COUNT).expect("one job: the badge");
+        assert_eq!((row.right() - one.right()).as_f32(), 6.0, "at the row's right, 6pt in");
+        assert_eq!(one.size.height.as_f32(), 16.0, "the section badge's size");
+        assert!(row.top() < one.top() && one.bottom() < row.bottom());
+        for other in ["sidebar-nav-count-Orchestrator", "sidebar-nav-count-Issues", "sidebar-nav-count-Changelog"] {
+            assert!(vcx.debug_bounds(other).is_none(), "{other}: no count");
+        }
+
+        let set = |vcx: &mut VisualTestContext, running: usize| {
+            fixture.update(vcx, |f, cx| {
+                f.model.active_jobs = running;
+                cx.notify();
+            });
+            vcx.run_until_parked();
+        };
+        set(&mut vcx, 3);
+        assert!(vcx.debug_bounds(JOBS_COUNT).is_some(), "several: the badge");
+        // A job finishes: one fewer, still shown.
+        set(&mut vcx, 2);
+        assert!(vcx.debug_bounds(JOBS_COUNT).is_some());
+        // The last one finishes: gone, nothing in its place.
+        set(&mut vcx, 0);
+        assert!(vcx.debug_bounds(JOBS_COUNT).is_none(), "no 0, no empty badge");
+    }
+
+    /// At the narrowest sidebar, and selected, the badge keeps its size
+    /// inside the row: the label is what gives way.
+    #[gpui::test]
+    fn the_count_survives_the_narrowest_sidebar_and_the_selection(cx: &mut TestAppContext) {
+        let (fixture, mut vcx) = open(cx, jobs_model(12), 2, None);
+        fixture.update(&mut vcx, |f, cx| {
+            f.width = f32::from(shelbi_app::nav::SIDEBAR_MIN_COLS) * COLUMN_PX;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("sidebar-selection").is_some());
+        let row = vcx.debug_bounds(JOBS_ROW).unwrap();
+        let badge = vcx.debug_bounds(JOBS_COUNT).expect("the badge");
+        assert!(row.size.width.as_f32() < 240.0, "narrow: {row:?}");
+        assert_eq!((row.right() - badge.right()).as_f32(), 6.0, "still at the right edge");
+        assert!(badge.size.width.as_f32() >= 16.0);
+        assert!(badge.left() > row.left() + px(6.0 + 20.0 + 6.0), "past the icon, the label between");
+        assert_eq!(
+            shelbi_app::view::nav_accessible_label("Jobs & Reminders", Some(12)),
+            "Jobs & Reminders, 12 running jobs",
+            "what the row's accessible name says"
+        );
     }
 
     #[gpui::test]

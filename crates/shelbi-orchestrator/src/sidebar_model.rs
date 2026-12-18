@@ -61,6 +61,10 @@ pub fn read_sidebar_model(project: &str) -> Option<SidebarModel> {
         // orchestrator is the more urgent of the two, so it wins the row.
         orchestrator_status: shelbi_state::read_orchestrator_supervision_status(project)
             .or_else(|| shelbi_state::read_orchestrator_event_stall(project)),
+        // The Jobs & Reminders row's count: the running jobs, read on this
+        // refresh like the rest, so a job starting or finishing shows on the
+        // next tick whichever view is open.
+        active_jobs: shelbi_app::jobs::active_job_count(project),
     };
 
     // A human-readable label when the project config carries one.
@@ -187,6 +191,8 @@ pub fn read_config_skeleton(project: &str) -> Option<SidebarModel> {
         unread_errors: 0,
         session_lost: None,
         orchestrator_status: None,
+        // Painted before the first full read, which brings the count.
+        active_jobs: 0,
     })
 }
 
@@ -657,6 +663,56 @@ mod tests {
         assert_eq!(others_only, None);
         assert_eq!(one, Some(format!("job {} · alpha checks", mine.id)));
         assert_eq!(done, None);
+    }
+
+    /// The sidebar counts the project's running jobs, whoever started them
+    /// and of either kind: none, one, several, and one fewer once a job
+    /// finishes. Another project's jobs never count.
+    #[test]
+    fn the_sidebar_counts_the_projects_running_jobs() {
+        use shelbi_state::awareness::{add_job, remove_job, JobKind, JobStarter, NewJob};
+        let _g = crate::test_lock::acquire();
+        let home = std::env::temp_dir().join(format!(
+            "shelbi-sidebar-active-jobs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(home.join("projects/demo")).unwrap();
+        std::fs::create_dir_all(home.join("projects/other")).unwrap();
+        std::env::set_var("SHELBI_HOME", &home);
+        let job = |kind: JobKind, by: Option<&str>| NewJob {
+            kind,
+            target: "1".into(),
+            label: None,
+            estimate: None,
+            started_by: by.map(|ws| JobStarter {
+                workspace: ws.into(),
+                agent: Some("developer".into()),
+                task: Some("t1".into()),
+            }),
+        };
+        let count = |project: &str| read_sidebar_model(project).map(|m| m.active_jobs);
+        let none = count("demo");
+        let first = add_job("demo", job(JobKind::Pid, None)).unwrap();
+        let one = count("demo");
+        add_job("demo", job(JobKind::Command, Some("alpha"))).unwrap();
+        add_job("demo", job(JobKind::Pid, Some("beta"))).unwrap();
+        add_job("other", job(JobKind::Pid, None)).unwrap();
+        let several = count("demo");
+        remove_job("demo", &first.id).unwrap();
+        let after_one_finished = count("demo");
+        let other = count("other");
+        std::env::remove_var("SHELBI_HOME");
+        let _ = std::fs::remove_dir_all(&home);
+
+        assert_eq!(none, Some(0));
+        assert_eq!(one, Some(1));
+        assert_eq!(several, Some(3), "the other project's job doesn't count");
+        assert_eq!(after_one_finished, Some(2));
+        assert_eq!(other, Some(1));
     }
 
     /// A paused slot whose runner reported why (an OpenCode pane on its

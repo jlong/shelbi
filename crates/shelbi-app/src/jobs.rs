@@ -117,6 +117,19 @@ pub fn read_local(project: &str) -> JobsRead {
     }
 }
 
+/// How many jobs are running in `project`: the jobs still in its awareness
+/// store, which `shelbi job list` (without `--all`) lists and the Jobs screen
+/// shows as its running rows ([`read_local`]'s `running`). Commands and
+/// watches alike, whoever started them; finished jobs and reminders never
+/// count. `0` when the store can't be read. The sidebar's Jobs & Reminders
+/// row shows it ([`crate::view::SidebarModel::active_jobs`]). Reads one small
+/// file, so call it off the UI thread.
+pub fn active_job_count(project: &str) -> usize {
+    shelbi_state::awareness::read_awareness(project)
+        .map(|store| store.jobs.len())
+        .unwrap_or(0)
+}
+
 /// The last line of the log at `path` that has something on it, as a row
 /// shows it: escape sequences dropped, a line a carriage return redrew (a
 /// progress bar) as its last drawing, trimmed and cut to a few hundred

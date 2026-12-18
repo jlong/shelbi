@@ -10517,6 +10517,11 @@ impl ShelbiWindow {
         self.toggle_section(section, cx);
     }
 
+    /// The sidebar `cols` columns wide, as a divider drag would leave it.
+    pub(crate) fn offscreen_sidebar_width(&mut self, cols: u16, cx: &mut Context<Self>) {
+        self.drag_column(cols, cx);
+    }
+
     /// Hide or show the sidebar, as its Toggle sidebar button does.
     pub(crate) fn offscreen_toggle_sidebar(&mut self, cx: &mut Context<Self>) {
         self.toggle_sidebar(cx);

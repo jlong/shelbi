@@ -164,6 +164,8 @@ enum Row {
     Nav {
         glyph: &'static str,
         label: String,
+        /// The count at its right ([`SidebarModel::nav_count`]).
+        count: Option<usize>,
         target: RowTarget,
     },
     Section(String),
@@ -770,8 +772,8 @@ impl SidebarView {
 
         let content: Vec<Line> = (0..nav_n)
             .filter_map(|p| {
-                if let Some(Row::Nav { glyph, label, .. }) = self.rows.get(p) {
-                    Some(nav_item_line(glyph, label, selected == Some(p), focused, width))
+                if let Some(Row::Nav { glyph, label, count, .. }) = self.rows.get(p) {
+                    Some(nav_item_line(glyph, label, *count, selected == Some(p), focused, width))
                 } else {
                     None
                 }
@@ -959,9 +961,10 @@ fn build_rows(model: &SidebarModel) -> Vec<Row> {
         .rows()
         .into_iter()
         .map(|row| match row {
-            SidebarRow::Nav { label, view } => Row::Nav {
+            SidebarRow::Nav { label, view, count } => Row::Nav {
                 glyph: nav_glyph(&label),
                 label,
+                count,
                 target: target_from_view(&view),
             },
             SidebarRow::Section(label) => Row::Section(label),
@@ -1013,14 +1016,42 @@ fn build_rows(model: &SidebarModel) -> Vec<Row> {
 /// One nav item row. Selected rows fill edge to edge with the selection
 /// background (padding the label to the full width) and render white/bold when
 /// focused (dim gray otherwise); unselected rows are plain gray with no fill.
+///
+/// A `count` sits at the right, one column in, muted the way the sidebar's
+/// other counts are (a collapsed machine's `(3, 1 active)`); on the selected
+/// row it takes the label's color, so it reads on the fill. The label is cut
+/// before the count is, so both stay at the narrowest sidebar.
 fn nav_item_line(
     glyph: &str,
     label: &str,
+    count: Option<usize>,
     selected: bool,
     focused: bool,
     width: usize,
 ) -> Line<'static> {
     let text = format!(" {glyph} {label}");
+    if let Some(n) = count {
+        let right = format!("{n} ");
+        let lead = format!(" {glyph} ");
+        // The label's room: what the lead, a one-column gap and the count leave.
+        let room = width.saturating_sub(lead.width() + 1 + right.width());
+        let left = format!("{lead}{}", truncate_width(label, room));
+        let pad = width.saturating_sub(left.width() + right.width());
+        let (left_style, count_style) = if selected {
+            let fg = if focused { palette().white } else { palette().gray };
+            let fill = Style::default().fg(fg).bg(palette().selection);
+            let label = if focused { fill.add_modifier(Modifier::BOLD) } else { fill };
+            (label, fill)
+        } else {
+            (Style::default().fg(palette().gray), Style::default().fg(palette().muted))
+        };
+        let gap_style = if selected { count_style } else { Style::default() };
+        return Line::from(vec![
+            Span::styled(left, left_style),
+            Span::styled(" ".repeat(pad), gap_style),
+            Span::styled(right, count_style),
+        ]);
+    }
     if selected {
         let pad = width.saturating_sub(text.chars().count());
         let fg = if focused { palette().white } else { palette().gray };
@@ -1212,6 +1243,30 @@ fn right_align(
     let mut out = left;
     out.push(Span::raw(" ".repeat(pad)));
     out.push(Span::styled(right, right_style));
+    out
+}
+
+/// `s` cut to at most `max` display columns, ending in `…` when it was cut
+/// (a wide glyph counts two). `max == 0` yields an empty string.
+fn truncate_width(s: &str, max: usize) -> String {
+    use unicode_width::UnicodeWidthChar;
+    if s.width() <= max {
+        return s.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for ch in s.chars() {
+        let w = ch.width().unwrap_or(0);
+        if used + w + 1 > max {
+            break;
+        }
+        out.push(ch);
+        used += w;
+    }
+    out.push('\u{2026}');
     out
 }
 
@@ -1428,6 +1483,7 @@ mod tests {
             unread_errors: 0,
             session_lost: None,
             orchestrator_status: None,
+            active_jobs: 0,
         }
     }
 
@@ -1519,6 +1575,81 @@ mod tests {
     }
 
     // --- nav ----------------------------------------------------------------
+
+    /// A model whose nav shows Jobs & Reminders (third), with `running` jobs.
+    fn jobs_model(running: usize) -> SidebarModel {
+        use shelbi_core::NavView;
+        let mut model = empty_model();
+        model.nav = shelbi_app::view::nav_items(&[NavView::Orchestrator, NavView::Issues, NavView::JobsReminders]);
+        model.active_jobs = running;
+        model
+    }
+
+    /// The Jobs & Reminders row, and the text after its label.
+    fn jobs_row(model: &SidebarModel, selection: usize, w: u16) -> (String, String) {
+        let rows = render_rows(model, selection, w, 30);
+        let row = rows[row_y(&rows, "Jobs & Remind")].clone();
+        let after = row.split_once("Jobs & Remind").unwrap().1.to_string();
+        (row, after)
+    }
+
+    /// The count shows right-aligned while jobs run (one, several), and
+    /// nothing at all (no `0`) with none or once the last one finishes.
+    #[test]
+    fn jobs_and_reminders_shows_its_running_jobs_at_the_right() {
+        let (none, after) = jobs_row(&jobs_model(0), 0, 32);
+        assert!(!after.chars().any(|c| c.is_ascii_digit()), "no number: {none:?}");
+        assert!(none.contains("Jobs & Reminders"));
+
+        let (one, _) = jobs_row(&jobs_model(1), 0, 32);
+        assert!(one.trim_end().ends_with('1'), "the count at the right: {one:?}");
+        assert_eq!(one.chars().count(), 32);
+        // One cell per char in the dump: the count's cell is one in from
+        // the inset's right edge (the gutter is the last).
+        assert_eq!(one.trim_end().chars().count(), 32 - 2, "one column in from the inset: {one:?}");
+
+        let (several, _) = jobs_row(&jobs_model(3), 0, 32);
+        assert!(several.trim_end().ends_with('3'), "{several:?}");
+        // A job finishes: the next refresh's model has one fewer.
+        let (fewer, _) = jobs_row(&jobs_model(2), 0, 32);
+        assert!(fewer.trim_end().ends_with('2'), "{fewer:?}");
+        let (done, after) = jobs_row(&jobs_model(0), 0, 32);
+        assert!(!after.chars().any(|c| c.is_ascii_digit()), "the last one finished: {done:?}");
+
+        // The other rows never carry a count.
+        let rows = render_rows(&jobs_model(3), 0, 32, 30);
+        for label in ["Orchestrator", "Issues"] {
+            let row = &rows[row_y(&rows, label)];
+            assert!(!row.chars().any(|c| c.is_ascii_digit()), "{row:?}");
+        }
+    }
+
+    /// At the narrowest sidebar the label is cut, never the count; selected,
+    /// the count takes the label's color on the fill.
+    #[test]
+    fn the_count_survives_the_narrowest_sidebar_and_the_selection() {
+        let narrow = shelbi_app::nav::SIDEBAR_MIN_COLS;
+        let (row, _) = jobs_row(&jobs_model(12), 0, narrow);
+        assert!(row.contains("Jobs & Remind"), "{row:?}");
+        assert!(row.contains('…'), "the label is cut: {row:?}");
+        assert!(row.trim_end().ends_with("12"), "the whole count shows: {row:?}");
+
+        let model = jobs_model(3);
+        let view = SidebarView::build(&model);
+        let mut term = Terminal::new(TestBackend::new(32, 30)).unwrap();
+        term.draw(|f| {
+            let area = f.area();
+            view.render(f.buffer_mut(), area, 2, true, &default_chrome())
+        })
+        .unwrap();
+        let rows = dump(&term);
+        let y = row_y(&rows, "Jobs & Reminders") as u16;
+        let x = rows[y as usize].trim_end().chars().count() as u16 - 1;
+        let buf = term.backend().buffer();
+        assert_eq!(buf[(x, y)].symbol(), "3");
+        assert_eq!(buf[(x, y)].bg, palette().selection, "the count sits on the fill");
+        assert_eq!(buf[(x, y)].fg, palette().white, "and reads in the label's color");
+    }
 
     /// A blank separator line sits between every pair of nav items (and above
     /// the first / below the last), so moving the selection never shifts where
@@ -2781,6 +2912,8 @@ mod tests {
         model.status_line = "3 open · 1 review".into();
         model.daemon_version_line = Some("daemon 0.10.0 ≠ cli 0.11.0 — shelbi daemon restart".into());
         model.daemon_version_mismatch = true;
+        model.nav = jobs_model(0).nav;
+        model.active_jobs = 3;
         let view = SidebarView::build(&model);
         crate::theme::with_appearance(Appearance::Light, || {
             let mut term = Terminal::new(TestBackend::new(40, 48)).unwrap();
@@ -2790,6 +2923,14 @@ mod tests {
             })
             .unwrap();
             crate::theme::assert_light_readable("shell-sidebar", term.backend().buffer());
+            // Jobs & Reminders selected, its count on the fill.
+            let mut term = Terminal::new(TestBackend::new(40, 48)).unwrap();
+            term.draw(|f| {
+                let area = f.area();
+                view.render(f.buffer_mut(), area, 2, true, &default_chrome())
+            })
+            .unwrap();
+            crate::theme::assert_light_readable("shell-sidebar-jobs-selected", term.backend().buffer());
             let hovered = header_buf(&model, &default_chrome().with_search_hover(true), 40, 48);
             crate::theme::assert_light_readable("shell-sidebar-search-hover", &hovered);
             for hover in [FooterButton::Settings, FooterButton::Feedback, FooterButton::Errors] {
