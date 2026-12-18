@@ -100,6 +100,11 @@ pub enum AppCommand {
     PreviousPlace,
     /// Window ▸ Next Place (⇧⌘`): the walk the other way.
     NextPlace,
+    /// Window ▸ Show Next Tab (⇧⌘], `keys.yaml`'s `next_tab`): the tab
+    /// after the selected one, wrapping. The client's own, like New Tab.
+    NextTab,
+    /// Window ▸ Show Previous Tab (⇧⌘[, `previous_tab`).
+    PreviousTab,
     ToggleSidebar,
     CommandPalette,
     FocusSidebar,
@@ -129,7 +134,7 @@ pub struct Shortcut {
 
 impl AppCommand {
     /// Every client action, in menu order.
-    pub const ALL: [AppCommand; 24] = [
+    pub const ALL: [AppCommand; 26] = [
         AppCommand::Settings,
         AppCommand::Hide,
         AppCommand::HideOthers,
@@ -141,6 +146,8 @@ impl AppCommand {
         AppCommand::Zoom,
         AppCommand::PreviousPlace,
         AppCommand::NextPlace,
+        AppCommand::NextTab,
+        AppCommand::PreviousTab,
         AppCommand::ToggleSidebar,
         AppCommand::CommandPalette,
         AppCommand::FocusSidebar,
@@ -171,6 +178,8 @@ impl AppCommand {
             AppCommand::Zoom => "menu:zoom",
             AppCommand::PreviousPlace => "menu:previous-place",
             AppCommand::NextPlace => "menu:next-place",
+            AppCommand::NextTab => "menu:next-tab",
+            AppCommand::PreviousTab => "menu:previous-tab",
             AppCommand::ToggleSidebar => "menu:toggle-sidebar",
             AppCommand::CommandPalette => "menu:command-palette",
             AppCommand::FocusSidebar => "menu:focus-sidebar",
@@ -633,7 +642,7 @@ pub fn build(model: &CommandModel, keymaps: &Keymaps, facts: WindowFacts) -> Men
             edit_menu(),
             view_menu(model, keymaps, facts, &slot),
             go_menu(model, &by_place),
-            window_menu(model, &slot),
+            window_menu(model, keymaps, &slot),
             help_menu(&slot),
         ],
     }
@@ -932,7 +941,20 @@ fn go_menu<'a, I: Iterator<Item = &'a Command>>(
     }
 }
 
-fn window_menu(model: &CommandModel, slot: &impl Fn(&str, &str, Option<Shortcut>) -> MenuEntry) -> MenuSpec {
+fn window_menu(
+    model: &CommandModel,
+    keymaps: &Keymaps,
+    slot: &impl Fn(&str, &str, Option<Shortcut>) -> MenuEntry,
+) -> MenuSpec {
+    // The tab steps carry `keys.yaml`'s chords (⇧⌘] and ⇧⌘[ by default).
+    // The window takes the keys itself (`crate::keys::tab_step`); here they
+    // label the items.
+    let keyed = |title: &str, command: AppCommand, action: GlobalAction| {
+        MenuEntry::Item(MenuItemSpec {
+            shortcut: global_shortcut(keymaps, action),
+            ..app_item(title, command)
+        })
+    };
     // AppKit appends the open windows itself (this is the app's Windows
     // menu), each titled with the project it shows now (the title follows a
     // switch), the key one checked.
@@ -949,6 +971,9 @@ fn window_menu(model: &CommandModel, slot: &impl Fn(&str, &str, Option<Shortcut>
             // window: what AppKit's ⌘` cycling became), over the window list.
             Some(app("Previous Place", AppCommand::PreviousPlace)),
             Some(app("Next Place", AppCommand::NextPlace)),
+            Some(MenuEntry::Separator),
+            Some(keyed("Show Next Tab", AppCommand::NextTab, GlobalAction::NextTab)),
+            Some(keyed("Show Previous Tab", AppCommand::PreviousTab, GlobalAction::PreviousTab)),
             Some(MenuEntry::Separator),
         ]
         .into_iter()

@@ -101,6 +101,11 @@ A few notes on these:
   usual meaning.
 - **The doc editor keeps `⌘[` and `⌘]`** (outdent and indent) while it has
   the keyboard.
+- **Add Shift to move between tabs instead.** `⇧⌘]` and `⇧⌘[` select the
+  window's next and previous tab. On Linux and Windows, where `Ctrl+Shift+]`
+  and `Ctrl+Shift+[` already move between panes, the tab keys are
+  `Ctrl+PageDown` and `Ctrl+PageUp` (or `Ctrl+Tab` and `Ctrl+Shift+Tab`).
+  Rebind them as `next_tab` and `previous_tab` under `global` in `keys.yaml`.
 - **In the TUI, focus uses `Alt+h/j/k/l`, not `Alt+` arrows**, because a Mac
   terminal sends Option+← and Option+→ as `Alt+` arrows, and most shells move
   by word on them.

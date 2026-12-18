@@ -49,9 +49,12 @@ pub fn direction(action: GlobalAction) -> Option<Direction> {
         GlobalAction::FocusMain => Some(Direction::Right),
         GlobalAction::FocusBelow => Some(Direction::Down),
         GlobalAction::FocusAbove => Some(Direction::Up),
-        GlobalAction::Quit | GlobalAction::ZenToggle | GlobalAction::OpenPalette | GlobalAction::SwitchProvider => {
-            None
-        }
+        GlobalAction::Quit
+        | GlobalAction::ZenToggle
+        | GlobalAction::OpenPalette
+        | GlobalAction::SwitchProvider
+        | GlobalAction::NextTab
+        | GlobalAction::PreviousTab => None,
     }
 }
 

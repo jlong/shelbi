@@ -240,6 +240,8 @@ pub fn run_app_command(command: AppCommand, cx: &mut App) -> bool {
         AppCommand::NextPlace => cx.defer(|cx| crate::app::places::step_from_menu(true, cx)),
         AppCommand::Settings
         | AppCommand::NewTab
+        | AppCommand::NextTab
+        | AppCommand::PreviousTab
         | AppCommand::CloseWindow
         | AppCommand::Minimize
         | AppCommand::Zoom

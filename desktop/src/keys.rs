@@ -425,6 +425,47 @@ pub fn keys_stub_shortcuts() -> String {
     out
 }
 
+/// Which way `chord` steps through the window's tabs: `Some(true)` for
+/// `keys.yaml`'s `next_tab` (⇧⌘] on macOS, Ctrl+PageDown and Ctrl+Tab
+/// elsewhere), `Some(false)` for `previous_tab`. A shifted symbol held with
+/// ⌘, Ctrl or Alt may come as its key with Shift or as the symbol it types,
+/// with or without Shift (macOS reports ⇧⌘] either way, as with ⇧⌘`), and
+/// Shift+Tab as BackTab: every spelling reads as the binding's.
+pub fn tab_step(keymaps: &shelbi_state::keymap::Keymaps, chord: &KeyChord) -> Option<bool> {
+    use shelbi_state::keymap::GlobalAction;
+    spellings(*chord).into_iter().find_map(|c| match keymaps.global.dispatch(c) {
+        Some(GlobalAction::NextTab) => Some(true),
+        Some(GlobalAction::PreviousTab) => Some(false),
+        _ => None,
+    })
+}
+
+/// `chord` and the other ways the same keys can be spelled
+/// ([`tab_step`]'s): only for a chord holding ⌘, Ctrl or Alt, so a typed
+/// `}` stays a `}`.
+fn spellings(chord: KeyChord) -> Vec<KeyChord> {
+    let mut out = vec![chord];
+    if !chord.mods.intersects(Mods::CONTROL | Mods::ALT | Mods::SUPER) {
+        return out;
+    }
+    let with = |code: Key, mods: Mods| KeyChord { code, mods, ..chord };
+    let shift = chord.mods | Mods::SHIFT;
+    let plain = chord.mods.without(Mods::SHIFT);
+    match chord.code {
+        Key::Char(c) => {
+            if let Some(base) = unshifted(c) {
+                out.extend([with(Key::Char(base), shift), with(Key::Char(c), plain), with(Key::Char(c), shift)]);
+            } else if let Some(typed) = chord.mods.contains(Mods::SHIFT).then(|| shifted(c)).flatten() {
+                out.extend([with(Key::Char(typed), plain), with(Key::Char(typed), shift)]);
+            }
+        }
+        Key::BackTab => out.extend([with(Key::Tab, shift), with(Key::BackTab, plain), with(Key::BackTab, shift)]),
+        Key::Tab if chord.mods.contains(Mods::SHIFT) => out.extend([with(Key::BackTab, shift), with(Key::BackTab, plain)]),
+        _ => {}
+    }
+    out
+}
+
 /// What one of the sidebar's own chords opens: the Navigation component's
 /// hotkeys, the desktop's fixed bindings (not `keys.yaml`'s, which the TUI
 /// shares).

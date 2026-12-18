@@ -954,3 +954,99 @@ fn close_all_other_projects_shows_each_tab_closing_until_its_own_quit_lands(cx: 
     assert!(closing(&h).is_empty());
     assert!(!drawn(&mut h, "tab-closing-gamma"));
 }
+
+/// The tab steps' keys on this platform, as gpui reports them: ⇧⌘] and ⇧⌘[
+/// on macOS, Ctrl+PageDown and Ctrl+PageUp elsewhere.
+fn step_keys() -> (&'static str, &'static str) {
+    if crate::keys::MAC {
+        ("cmd-shift-]", "cmd-shift-[")
+    } else {
+        ("ctrl-pagedown", "ctrl-pageup")
+    }
+}
+
+#[gpui::test]
+fn the_tab_steps_pick_the_next_and_previous_tab(cx: &mut TestAppContext) {
+    let (next, previous) = step_keys();
+    // On alpha, in the middle.
+    let mut h = open(cx, &["alpha", "beta", "gamma"], &["beta", "alpha", "gamma"]);
+    h.take_calls();
+    h.key(next);
+    assert_eq!(h.take_calls(), [HostCall::SwitchProject("gamma".into())]);
+    h.key(previous);
+    assert_eq!(h.take_calls(), [HostCall::SwitchProject("beta".into())]);
+    // The other spellings of the same keys.
+    let (next_too, previous_too) = if crate::keys::MAC {
+        ("cmd-}", "cmd-{")
+    } else {
+        ("ctrl-tab", "ctrl-shift-tab")
+    };
+    h.key(next_too);
+    assert_eq!(h.take_calls(), [HostCall::SwitchProject("gamma".into())]);
+    h.key(previous_too);
+    assert_eq!(h.take_calls(), [HostCall::SwitchProject("beta".into())]);
+}
+
+#[gpui::test]
+fn the_tab_steps_wrap_at_the_ends(cx: &mut TestAppContext) {
+    let (next, previous) = step_keys();
+    // On alpha, the first tab: Previous wraps to the last.
+    let mut h = open(cx, &["alpha", "beta", "gamma"], &["alpha", "beta", "gamma"]);
+    h.take_calls();
+    h.key(previous);
+    assert_eq!(h.take_calls(), [HostCall::SwitchProject("gamma".into())]);
+    // On alpha, the last tab: Next wraps to the first.
+    let mut h = open(cx, &["alpha", "beta", "gamma"], &["beta", "gamma", "alpha"]);
+    h.take_calls();
+    h.key(next);
+    assert_eq!(h.take_calls(), [HostCall::SwitchProject("beta".into())]);
+}
+
+#[gpui::test]
+fn with_one_tab_the_tab_steps_do_nothing(cx: &mut TestAppContext) {
+    let (next, previous) = step_keys();
+    let mut h = open(cx, &["alpha"], &[]);
+    assert_eq!(order(&h), ["alpha"]);
+    h.take_calls();
+    h.key(next);
+    h.key(previous);
+    assert!(h.take_calls().is_empty());
+    assert_eq!(shown(&h), "alpha");
+}
+
+#[gpui::test]
+fn the_window_menu_steps_the_tabs_with_the_keys_on_its_items(cx: &mut TestAppContext) {
+    use crate::menus::tree::{AppCommand, MenuAction};
+    use crate::menus::MenuInvoke;
+    let mut h = open(cx, &["alpha", "beta", "gamma"], &["beta", "alpha", "gamma"]);
+    let tree = h.window.read_with(&h.cx, |w, _| crate::menus::tree::build(&w.command_model(), &w.keymaps, w.window_facts()));
+    let window_menu = tree.menu("Window").expect("a Window menu");
+    let item = |title: &str| {
+        window_menu
+            .items
+            .iter()
+            .find_map(|e| match e {
+                crate::menus::tree::MenuEntry::Item(i) if i.title == title => Some(i.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{title} is in the Window menu"))
+    };
+    let (next, previous) = (item("Show Next Tab"), item("Show Previous Tab"));
+    assert_eq!(next.action, MenuAction::App(AppCommand::NextTab));
+    let display = |i: &crate::menus::tree::MenuItemSpec| i.shortcut.as_ref().map(|s| s.display.clone());
+    if crate::keys::MAC {
+        assert_eq!(display(&next).as_deref(), Some("⇧⌘]"));
+        assert_eq!(display(&previous).as_deref(), Some("⇧⌘["));
+    } else {
+        assert_eq!(display(&next).as_deref(), Some("Ctrl+PageDown"));
+        assert_eq!(display(&previous).as_deref(), Some("Ctrl+PageUp"));
+    }
+    h.take_calls();
+    for (target, project) in [(next.action, "gamma"), (previous.action, "beta")] {
+        let entity = h.window.clone();
+        h.cx.update(|window, cx| {
+            entity.update(cx, |w, cx| w.menu_invoke(&MenuInvoke { target, generation: 0 }, window, cx))
+        });
+        assert_eq!(h.take_calls(), [HostCall::SwitchProject(project.into())]);
+    }
+}
