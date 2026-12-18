@@ -100,8 +100,8 @@ pub fn apply(icon: AppIcon) {
 }
 
 /// Windows: the taskbar shows the window's icon, which gpui loads once from
-/// the executable's icon resource; an unpackaged `cargo build` has none, so
-/// the taskbar shows the generic one. Changing it at run time
+/// the executable's icon resource: Command Grille, drawn for Windows
+/// (`packaging/windows/Shelbi.ico`, which `build.rs` embeds). Changing it at run time
 /// (`WM_SETICON` on every window) isn't wired up yet, so the setting is
 /// kept but not shown.
 #[cfg(all(windows, not(test)))]
