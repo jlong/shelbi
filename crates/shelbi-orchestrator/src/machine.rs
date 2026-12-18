@@ -1287,15 +1287,18 @@ const M_KEPT: &str = "\u{1}KEPT\u{1}";
 
 /// The opening every install script shares: a scratch directory inside
 /// `~/.shelbi/bin`, which proves it's writable and keeps the final rename on
-/// one filesystem. It's removed however the script ends.
+/// one filesystem. It's removed however the script ends, and so are the folders
+/// it made, when nothing was installed in them.
 fn script_open() -> String {
     format!(
         r#"set -u
 BIN_DIR="$HOME/.shelbi/bin"
 TARGET="$BIN_DIR/shelbi"
+MADE_HOME=; [ -d "$HOME/.shelbi" ] || MADE_HOME=1
+MADE_BIN=; [ -d "$BIN_DIR" ] || MADE_BIN=1
 mkdir -p "$BIN_DIR" || exit {home}
 WORK=$(mktemp -d "$BIN_DIR/.shelbi-setup.XXXXXX") || exit {home}
-trap 'rm -rf "$WORK"' EXIT
+trap 'rm -rf "$WORK"; [ -z "$MADE_BIN" ] || rmdir "$BIN_DIR" 2>/dev/null; [ -z "$MADE_HOME" ] || rmdir "$HOME/.shelbi" 2>/dev/null' EXIT
 trap 'exit 1' HUP INT TERM
 "#,
         home = EXIT_HOME_UNWRITABLE,
@@ -2643,10 +2646,11 @@ mod tests {
         for (body, why) in cases {
             let m = Sandbox::new();
             m.publish(&body);
-            // Nothing there before: nothing there after.
+            // Nothing there before: nothing there after, not even the folders
+            // it would have gone in (found live on an Ubuntu 18.04).
             let err = m.setup(&no_fetch()).unwrap_err();
             assert_eq!(err, SetupError::WontRun { version: m.hub, detail: why.into(), kept: false });
-            assert_eq!(m.bin(), Vec::<String>::new());
+            assert!(!m.dir.path().join("home/.shelbi").exists(), "{why}");
             // An older copy there: still there, and it still runs.
             let old = Sandbox::shelbi("0.8.0");
             m.put_managed(&old);

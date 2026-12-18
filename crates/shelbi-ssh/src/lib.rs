@@ -2056,8 +2056,13 @@ pub fn ensure_reverse_forward(
             tracing::debug!(host = %hostname, "reverse-forward probe got no answer; leaving the master alone");
             return Ok(());
         }
+        // Not a warning: it's how every first connection starts, and how one
+        // starts after a change to how Shelbi connects closed the last one on
+        // purpose, leaving its landing socket behind. A command would print the
+        // warning above what it tells the user. A repair that fails is reported
+        // below, where it does.
         ForwardProbe::Broken(reason) => {
-            tracing::warn!(host = %hostname, reason, ?forward, "reverse-forward probe failed; repairing");
+            tracing::debug!(host = %hostname, reason, ?forward, "reverse-forward probe failed; repairing");
         }
     }
 

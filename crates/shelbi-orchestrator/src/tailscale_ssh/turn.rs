@@ -319,6 +319,9 @@ pub fn turn(
     tell: &dyn Fn(Progress),
     cancel: &AtomicBool,
 ) -> Result<(), Box<Stopped>> {
+    // A change that never ended, as when its command was killed, can leave
+    // connections going the way the machine has since undone.
+    super::settle_before_connecting(host);
     turn_with(&Timing::default(), host, name, turn, tell, cancel)
 }
 
@@ -326,6 +329,7 @@ pub fn turn(
 /// user turned it on there by hand, and have Shelbi do so from then on. It
 /// changes nothing on the machine, and needs no Shelbi there.
 pub fn check(host: &str, name: &str, tell: &dyn Fn(Progress), cancel: &AtomicBool) -> Result<(), Box<Stopped>> {
+    super::settle_before_connecting(host);
     check_with(&Timing::default(), host, name, tell, cancel)
 }
 
