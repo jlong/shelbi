@@ -58,35 +58,15 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      # One retry guards against residual timing flakiness under CI load
-      # (several test binaries hammer the machine at once). A genuinely broken
-      # test fails both attempts and still reddens the job; a retried flake is
-      # surfaced as a warning so it stays visible rather than silently masked.
-      # Safe to drop once the suite has proven stable across many runs.
-      #
-      # Each attempt runs under a hard `timeout`: a wedged test (a detached
-      # session that never detaches, a shell capture that never returns) must
-      # fail the step fast, never hang the runner for the job's full length.
-      # The step's shell runs with `-e`, so the exit code is caught with `||`
-      # (a bare failing command would end the step before the retry).
+      # Compiled in its own step, so the Test step's limit covers running the
+      # tests and nothing else.
+      - name: Build the tests
+        run: cargo test --workspace --no-run
+
+      # One retry for timing flakiness under load, and a hard limit per attempt
+      # so a wedged test fails the step instead of holding the runner.
       - name: Test
-        run: |
-          for attempt in 1 2; do
-            echo "::group::cargo test --workspace (attempt $attempt)"
-            rc=0
-            timeout --signal=KILL 600 cargo test --workspace || rc=$?
-            echo "::endgroup::"
-            if [ "$rc" = 0 ]; then
-              exit 0
-            fi
-            if [ "$rc" = 137 ]; then
-              echo "::warning::cargo test --workspace hit the 600s timeout on attempt $attempt (hang)"
-            else
-              echo "::warning::cargo test --workspace failed on attempt $attempt (exit $rc)"
-            fi
-          done
-          echo "::error::cargo test --workspace did not pass after 2 attempts"
-          exit 1
+        run: scripts/ci/test-with-limit.sh cargo test --workspace
 
       # The runner's home starts with no Shelbi state, so anything there now came
       # from a test. Catches what the in-process guard can't see: a `shelbi` binary
