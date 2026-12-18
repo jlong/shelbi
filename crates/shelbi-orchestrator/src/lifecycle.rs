@@ -439,6 +439,7 @@ mod tests {
         // satisfies `Workflow::validate`'s base_branch invariant.
         w.required_params = shelbi_core::extract_placeholders(base);
         w.git = Some(shelbi_core::GitConfig {
+            host: None,
             base_branch: Some(base.to_string()),
             branch: None,
             branch_prefix: None,

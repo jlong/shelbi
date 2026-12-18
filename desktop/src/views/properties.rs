@@ -19,6 +19,10 @@
 //!  │╶────────────────────────────────────────────────────────────────────────╴│
 //!  │ Default workflow                                  [ task             ⇅ ] │
 //!  │ For new issues that don't name one.                                      │
+//!  │╶────────────────────────────────────────────────────────────────────────╴│
+//!  │ Code host                                         [ Automatic        ⇅ ] │
+//!  │ Automatic reads the repository's origin. Local git merges without pull   │
+//!  │ requests.                                                                │
 //!  └──────────────────────────────────────────────────────────────────────────┘
 //!
 //!  Polling
@@ -33,8 +37,8 @@
 //! The project's config is read off the UI thread through the window's
 //! source (`workflow_config`, which carries the project YAML), and read
 //! again each time the page is shown. A field saves when it's committed
-//! (Return, or focus leaving it) and the Default workflow Select when a
-//! choice is made, through the window's config store (the project's daemon,
+//! (Return, or focus leaving it) and the Default workflow and Code host
+//! Selects when a choice is made, through the window's config store (the project's daemon,
 //! here or on the far machine), as the Orchestrator and General pages'
 //! controls do. A refused value shows its error on its row and isn't
 //! written. The header's save indicator says Saving… and Saved; a failed
@@ -54,8 +58,8 @@ use gpui::{
 use gpui_kit::component::input::{Input, InputEvent, InputState, MoveDown, MoveUp};
 use shelbi_app::settings::orchestrator::SaveStatus;
 use shelbi_app::settings::properties::{
-    self as props, PropertiesForm, Text, DEFAULT_WORKFLOW_HELP, DEFAULT_WORKFLOW_LABEL, DETAILS_SECTION,
-    POLLING_SECTION, SECONDS_UNIT, TITLE,
+    self as props, git_host_label, PropertiesForm, Text, DEFAULT_WORKFLOW_HELP, DEFAULT_WORKFLOW_LABEL,
+    DETAILS_SECTION, GIT_HOST_CHOICES, GIT_HOST_HELP, GIT_HOST_LABEL, POLLING_SECTION, SECONDS_UNIT, TITLE,
 };
 use shelbi_app::settings::tracker::UNREADABLE;
 use shelbi_app::source::{ProjectHandle, ProjectLink};
@@ -89,6 +93,11 @@ pub fn text_selector(t: Text) -> &'static str {
 /// `properties-default-workflow-button`, its options
 /// `properties-default-workflow-option-{ix}`.
 const WORKFLOW_SELECT: &str = "properties-default-workflow";
+
+/// The Code host Select's id: its trigger is `properties-git-host-button`,
+/// its options `properties-git-host-option-{ix}` in
+/// [`GIT_HOST_CHOICES`]' order.
+const GIT_HOST_SELECT: &str = "properties-git-host";
 
 /// The project page header's ⋯ menu, shared by Properties and Orchestrator
 /// (both write the project YAML): "Open {file}", and the callout when the
@@ -269,6 +278,9 @@ pub struct PropertiesPage {
     workflows: Vec<String>,
     /// A Default workflow pick is being written (the Select's spinner).
     workflow_pending: bool,
+    git_host: Entity<Select>,
+    /// A Code host pick is being written (the Select's spinner).
+    git_host_pending: bool,
     save: Entity<SaveIndicator>,
     menu: FileMenu,
     /// Re-read the config on the next draw (the page was shown again).
@@ -300,6 +312,14 @@ impl PropertiesPage {
                 }
             }
         }));
+        let git_host = cx.new(|cx| Select::new(GIT_HOST_SELECT, cx));
+        subscriptions.push(cx.subscribe_in(&git_host, window, |this, _, event: &SelectEvent, window, cx| {
+            if let SelectEvent::Picked(ix) = event {
+                if let Some(choice) = GIT_HOST_CHOICES.get(*ix).copied() {
+                    this.choose_git_host(choice, window, cx);
+                }
+            }
+        }));
         let mut page = PropertiesPage {
             form,
             handle: handle.clone(),
@@ -307,6 +327,8 @@ impl PropertiesPage {
             workflow,
             workflows: Vec::new(),
             workflow_pending: false,
+            git_host,
+            git_host_pending: false,
             save: cx.new(SaveIndicator::new),
             menu: FileMenu::default(),
             reload: false,
@@ -360,8 +382,9 @@ impl PropertiesPage {
         }
     }
 
-    /// Point the Default workflow Select at the form: its workflows, the
-    /// current one, whether it takes a pick and whether one is being saved.
+    /// Point the Default workflow and Code host Selects at the form: their
+    /// choices, the current one, whether they take a pick and whether one is
+    /// being saved.
     fn sync_workflow(&mut self, cx: &mut Context<Self>) {
         self.workflows = self.form.workflows();
         let current = self.workflows.iter().position(|w| w == self.form.default_workflow());
@@ -373,6 +396,15 @@ impl PropertiesPage {
             s.set_groups(vec![SelectGroup::new(options)], cx);
             s.set_selected(current, cx);
             s.set_value(value, cx);
+            s.set_enabled(enabled, cx);
+            s.set_pending(pending, cx);
+        });
+        let options = GIT_HOST_CHOICES.iter().map(|c| SelectOption::new(git_host_label(*c))).collect();
+        let current = GIT_HOST_CHOICES.iter().position(|c| *c == self.form.git_host());
+        let pending = self.git_host_pending;
+        self.git_host.update(cx, |s, cx| {
+            s.set_groups(vec![SelectGroup::new(options)], cx);
+            s.set_selected(current, cx);
             s.set_enabled(enabled, cx);
             s.set_pending(pending, cx);
         });
@@ -498,6 +530,7 @@ impl PropertiesPage {
             this.update_in(cx, |this, window, cx| {
                 let next = this.form.saved_result(done);
                 this.workflow_pending = false;
+                this.git_host_pending = false;
                 this.fill(window, cx);
                 this.sync_workflow(cx);
                 this.sync_save(cx);
@@ -524,6 +557,17 @@ impl PropertiesPage {
     pub fn choose_workflow(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(config) = self.form.choose_workflow(name) {
             self.workflow_pending = true;
+            self.save(config, window, cx);
+        }
+        self.sync_workflow(cx);
+        self.sync_save(cx);
+        cx.notify();
+    }
+
+    /// Pick where the repository lives (`None`: automatic).
+    pub fn choose_git_host(&mut self, choice: Option<shelbi_core::GitHost>, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(config) = self.form.choose_git_host(choice) {
+            self.git_host_pending = true;
             self.save(config, window, cx);
         }
         self.sync_workflow(cx);
@@ -588,6 +632,14 @@ impl PropertiesPage {
             .into_any_element()
     }
 
+    /// The Code host row: its Select.
+    fn git_host_row(&self, theme: &Theme) -> AnyElement {
+        ui::row_inline(GIT_HOST_SELECT, GIT_HOST_LABEL, theme)
+            .description(GIT_HOST_HELP)
+            .control(self.git_host.clone())
+            .into_any_element()
+    }
+
     /// The callouts under the header: the YAML didn't read, the last write
     /// failed, the YAML didn't open.
     fn callouts(&self, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -639,7 +691,8 @@ impl Render for PropertiesPage {
         }
         let project = ui::card("properties-project-card", &theme)
             .children([Text::Label, Text::Repository, Text::DefaultBranch].map(|t| self.text_row(t, &theme, window, cx)))
-            .child(self.workflow_row(&theme));
+            .child(self.workflow_row(&theme))
+            .child(self.git_host_row(&theme));
         let polling = ui::card("properties-polling-card", &theme)
             .children([Text::PollInterval, Text::ReconcileInterval].map(|t| self.text_row(t, &theme, window, cx)));
         page.child(ui::section("properties-project", &theme).title(DETAILS_SECTION).child(project))

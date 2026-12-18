@@ -27,6 +27,13 @@
 //!   pushes the result to `origin/<target>` — the hub's own checkout never
 //!   moves. After the integration commit lands, fires `restack` on every
 //!   not-`Done` child that depends on this task. See [`merge`].
+//!
+//! A project that isn't on GitHub ([`shelbi_state::git_host`]) never calls
+//! `gh`: `open_pr` and `close_pr` have nothing to do, and `merge` is a plain
+//! git merge, hub-side through `origin` when the project has one, in the hub
+//! checkout's own refs when it has no remote (see the `local` submodule).
+//! Without a remote, `push_branch` has nothing to push to and `delete_branch`
+//! only removes the local ref.
 //! - `close_pr` closes any *open* PR for the task's branch; with no open
 //!   PR it returns `None` instead of erroring.
 //! - `delete_branch` removes the branch from origin and from the hub's
@@ -53,6 +60,15 @@ use crate::git::{
     wait_for_merge_commit_sha,
 };
 use crate::workspace::workspace_worktree;
+
+mod local;
+
+/// Whether `project` is on GitHub and has an `origin`, read from its hub
+/// checkout at `dir`. Every action asks this before it would call `gh` or
+/// talk to `origin`; see [`shelbi_state::git_host`].
+fn hosting_at(project: &Project, dir: &std::path::Path) -> shelbi_state::git_host::GitHosting {
+    shelbi_state::git_host::for_repo(project.git_host(), dir)
+}
 
 /// Outcome of [`delete_branch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -264,6 +280,13 @@ impl RestackOutcome {
 /// time this fires). Re-pushing an up-to-date branch is a clean success.
 pub fn push_branch(project: &Project, task: &Issue) -> Result<()> {
     let branch = require_branch(task)?;
+    // No remote: the branch lives in the repository every local workspace
+    // shares with the hub, which is where `merge` reads it.
+    if let Ok((_, hub)) = locate_hub_workdir(project) {
+        if !hosting_at(project, &hub).has_origin() {
+            return Ok(());
+        }
+    }
     let (host, worktree) = locate_workspace_worktree(project, task)?;
     let wt = worktree.to_string_lossy().into_owned();
 
@@ -445,14 +468,21 @@ fn rev_parse_commit(host: &Host, wt: &str, refspec: &str) -> Result<Option<Strin
 /// workflow when the branch isn't yet on `origin`. We don't push from
 /// `open_pr` so a workflow author can compose the two primitives
 /// independently.
+///
+/// `Ok(None)` when the project isn't on GitHub: there is no PR to open, and
+/// the branch is reviewed and merged locally.
 pub fn open_pr(
     project: &Project,
     project_name: &str,
     task: &Issue,
     task_body: &str,
     target_override: Option<&str>,
-) -> Result<u64> {
+) -> Result<Option<u64>> {
     let branch = require_branch(task)?;
+    let (_, hub) = locate_hub_workdir(project)?;
+    if !hosting_at(project, &hub).on_github() {
+        return Ok(None);
+    }
     let (host, worktree) = locate_workspace_worktree(project, task)?;
     let wt = worktree.to_string_lossy().into_owned();
 
@@ -462,7 +492,7 @@ pub fn open_pr(
     if let Some(num) = lookup_open_pr(&host, &wt, &branch)? {
         let repo = crate::pr_record::PrRepo { host: &host, wt: &wt, repository: None };
         crate::pr_record::record_opened(project, &repo, task, &branch, num, None);
-        return Ok(num);
+        return Ok(Some(num));
     }
 
     let target = resolve_pr_target(project, task, target_override)?;
@@ -497,7 +527,7 @@ pub fn open_pr(
     })?;
     let repo = crate::pr_record::PrRepo { host: &host, wt: &wt, repository: None };
     crate::pr_record::record_opened(project, &repo, task, &branch, num, Some(stdout.trim()));
-    Ok(num)
+    Ok(Some(num))
 }
 
 /// Run the [`open_pr`] target resolution chain. Disk lookup for parent
@@ -626,8 +656,24 @@ pub fn merge(
     };
     let (host, dir) = locate_hub_workdir(project)?;
     let wt = dir.to_string_lossy().into_owned();
+    let hosting = hosting_at(project, &dir);
 
-    let (outcome, merged_target) = if let Some(pr) = lookup_open_pr(&host, &wt, &branch)? {
+    let (outcome, merged_target) = if !hosting.on_github() {
+        // Not on GitHub: there are no PRs to find or merge, so never call
+        // `gh`. Merge with git in the hub checkout: through `origin` when the
+        // project has one (fetch, merge, push), in its own refs when it has
+        // no remote. The outcomes are the hub-side path's.
+        let merged = if hosting.has_origin() {
+            merge_hub_side(&host, &wt, &branch, &target, strategy, &task.id)?
+        } else {
+            local::merge(&host, &wt, &branch, &target, strategy, &task.id)?
+        };
+        let outcome = match merged {
+            HubMerge::Merged(sha) => MergeOutcome::HubSide { sha, target: target.clone() },
+            HubMerge::AlreadyIntegrated => MergeOutcome::AlreadyIntegrated { target: target.clone() },
+        };
+        (outcome, target)
+    } else if let Some(pr) = lookup_open_pr(&host, &wt, &branch)? {
         // gh pr merge respects the PR's *stored* base, which can differ
         // from `target_override`/`project.base_branch()` — in a stacked
         // workflow the PR merges into a parent branch, not the project
@@ -950,6 +996,10 @@ pub fn restack(
 
     let (host, dir) = locate_hub_workdir(project)?;
     let wt = dir.to_string_lossy().into_owned();
+    let hosting = hosting_at(project, &dir);
+    if !hosting.has_origin() {
+        return local::restack(project, child_task, from_base, Some(&onto));
+    }
 
     // Fetch every ref we'll touch in one pass so the rebase sees their
     // current tips on origin. A missing ref aborts the fetch with a
@@ -1107,13 +1157,14 @@ pub fn restack(
         });
     }
 
-    // Retargeting the PR is a best-effort follow-on: a project whose
-    // origin isn't a GitHub remote (and therefore has no `gh` configured)
-    // can still benefit from the rebase + push above; we don't want the
-    // restack to fail end-to-end just because there's nothing to retarget.
-    // Tolerate the specific gh signal for "no GitHub host" and treat it
-    // as "no PR to touch."
-    let retargeted_pr = match lookup_open_pr_tolerant(&host, &wt, &child_branch)? {
+    // Retargeting the PR only applies on GitHub: a project whose origin is
+    // elsewhere still gets the rebase + push above, and has no PR to move.
+    let open_pr = if hosting.on_github() {
+        lookup_open_pr(&host, &wt, &child_branch)?
+    } else {
+        None
+    };
+    let retargeted_pr = match open_pr {
         Some(pr) => {
             let pr_str = pr.to_string();
             let out = run_in_dir(&host, &wt, &["gh", "pr", "edit", &pr_str, "--base", &onto])?;
@@ -1138,39 +1189,16 @@ pub fn restack(
     })
 }
 
-/// [`lookup_open_pr`] degraded to "no PR" when gh reports that origin
-/// isn't a GitHub remote. Used by [`restack`] for the optional PR
-/// retarget step — a project pointing at a non-GitHub remote can still
-/// benefit from the rebase + push, so we don't want the action to fail
-/// end-to-end just because there's nothing for `gh pr edit` to touch.
-///
-/// We match on the specific stderr fragment gh prints in this case
-/// rather than treating *every* gh failure as "no PR" — a real
-/// authentication or network failure should still propagate so the
-/// operator can see it.
-fn lookup_open_pr_tolerant(host: &Host, wt: &str, branch: &str) -> Result<Option<u64>> {
-    match lookup_open_pr(host, wt, branch) {
-        Ok(v) => Ok(v),
-        Err(Error::Command { ref stderr, .. })
-            if stderr.contains("none of the git remotes configured for this repository point to a known GitHub host") =>
-        {
-            Ok(None)
-        }
-        Err(e) => Err(e),
+/// Detect an *open* GitHub PR for `branch` of `project`, returning its number
+/// if one exists. `Ok(None)` without calling `gh` when the project isn't on
+/// GitHub ([`shelbi_state::git_host`]); on GitHub a real gh failure (auth,
+/// network) propagates.
+pub fn detect_open_pr(project: &Project, branch: &str) -> Result<Option<u64>> {
+    let (host, dir) = locate_hub_workdir(project)?;
+    if !hosting_at(project, &dir).on_github() {
+        return Ok(None);
     }
-}
-
-/// Detect an *open* GitHub PR for `branch` in the repo at `wt` on `host`,
-/// returning its number if one exists. This is the public, CLI-reachable
-/// entry point for the PR-aware `shelbi merge` command: it reuses the same
-/// `gh pr list --head` probe every orchestrator action uses, degraded to
-/// "no PR" when `origin` isn't a GitHub remote (a purely-local project), so
-/// the caller can fall back to a local squash-merge.
-///
-/// A real gh failure (auth, network) still propagates — only the specific
-/// "no known GitHub host" case is treated as "no PR".
-pub fn detect_open_pr(host: &Host, wt: &str, branch: &str) -> Result<Option<u64>> {
-    lookup_open_pr_tolerant(host, wt, branch)
+    lookup_open_pr(&host, &dir.to_string_lossy(), branch)
 }
 
 /// Merge open PR number `pr` for the repo at `wt` on `host` via GitHub's own
@@ -1404,13 +1432,56 @@ fn merge_and_push_in_worktree(
     task_id: &str,
 ) -> Result<HubMerge> {
     let origin_branch = format!("origin/{branch}");
+    let origin_target = format!("origin/{target}");
+    if !merge_into_worktree(host, tmp, &origin_branch, &origin_target, branch, strategy, task_id)? {
+        return Ok(HubMerge::AlreadyIntegrated);
+    }
+
+    run_or_command_err(
+        host,
+        tmp,
+        &["git", "push", "origin", &format!("HEAD:{target}")],
+        || format!("git -C {tmp} push origin HEAD:{target}"),
+    )?;
+
+    worktree_head(host, tmp).map(HubMerge::Merged)
+}
+
+/// `git rev-parse HEAD` in `tmp`, refusing an empty answer.
+fn worktree_head(host: &Host, tmp: &str) -> Result<String> {
+    let sha = run_capture_stdout(host, tmp, &["git", "rev-parse", "HEAD"])?
+        .trim()
+        .to_string();
+    if sha.is_empty() {
+        return Err(Error::Other(format!(
+            "post-merge `git rev-parse HEAD` returned empty output in {tmp}"
+        )));
+    }
+    Ok(sha)
+}
+
+/// Merge `source` (the branch's tip, `origin/<branch>` or `refs/heads/<branch>`)
+/// into the worktree at `tmp`, which is detached at `base` (the target's tip),
+/// with `strategy`, and commit. `Ok(false)` when there was nothing to merge:
+/// the branch's content is already on the target. Shared by the hub-side path
+/// (which pushes the result to origin) and the local path (which moves the
+/// local target ref).
+fn merge_into_worktree(
+    host: &Host,
+    tmp: &str,
+    source: &str,
+    base: &str,
+    branch: &str,
+    strategy: MergeStrategy,
+    task_id: &str,
+) -> Result<bool> {
     match strategy {
         MergeStrategy::Squash => {
             run_or_command_err(
                 host,
                 tmp,
-                &["git", "merge", "--squash", &origin_branch],
-                || format!("git -C {tmp} merge --squash origin/{branch}"),
+                &["git", "merge", "--squash", source],
+                || format!("git -C {tmp} merge --squash {source}"),
             )?;
             // Idempotency: if `--squash` staged nothing, the branch's content
             // is already on the target (it landed earlier under a different
@@ -1420,7 +1491,7 @@ fn merge_and_push_in_worktree(
             // MERGED-PR check in `merge` and works even for non-GitHub
             // projects where no PR exists to probe.
             if !worktree_has_staged_changes(host, tmp)? {
-                return Ok(HubMerge::AlreadyIntegrated);
+                return Ok(false);
             }
             // `--squash` only stages; we still owe a commit. Title it after
             // the branch's *first* commit — the feature it introduces — not
@@ -1430,7 +1501,7 @@ fn merge_and_push_in_worktree(
             // `--subject`. Fall back to the legacy `shelbi merge` shape only
             // if the first subject can't be read (it always can here: the
             // branch is ahead of the target and staged changes exist).
-            let msg = first_commit_subject(host, tmp, target, &origin_branch)?
+            let msg = first_commit_subject(host, tmp, base, source)?
                 .unwrap_or_else(|| format!("shelbi: merge {task_id} from {branch}"));
             run_or_command_err(host, tmp, &["git", "commit", "-m", &msg], || {
                 format!("git -C {tmp} commit -m \"{msg}\"")
@@ -1446,29 +1517,13 @@ fn merge_and_push_in_worktree(
             run_or_command_err(
                 host,
                 tmp,
-                &["git", "merge", "--no-ff", "--no-edit", &origin_branch],
-                || format!("git -C {tmp} merge --no-ff origin/{branch}"),
+                &["git", "merge", "--no-ff", "--no-edit", source],
+                || format!("git -C {tmp} merge --no-ff {source}"),
             )?;
         }
         MergeStrategy::Rebase => unreachable!("rejected upstream by require_supported_strategy"),
     }
-
-    run_or_command_err(
-        host,
-        tmp,
-        &["git", "push", "origin", &format!("HEAD:{target}")],
-        || format!("git -C {tmp} push origin HEAD:{target}"),
-    )?;
-
-    let sha = run_capture_stdout(host, tmp, &["git", "rev-parse", "HEAD"])?
-        .trim()
-        .to_string();
-    if sha.is_empty() {
-        return Err(Error::Other(format!(
-            "post-merge `git rev-parse HEAD` returned empty output in {tmp}"
-        )));
-    }
-    Ok(HubMerge::Merged(sha))
+    Ok(true)
 }
 
 /// Whether the worktree at `tmp` has anything staged in its index. Used after
@@ -1484,18 +1539,19 @@ fn worktree_has_staged_changes(host: &Host, tmp: &str) -> Result<bool> {
 /// Subject of the *first* (oldest) commit the branch adds over the target —
 /// the feature it introduces. Used to title the hub-side squash commit so a
 /// feature-plus-fixup branch keeps the feature's title rather than the fix-up
-/// commit that landed last. `origin_branch` is `origin/<branch>`; the range
-/// `origin/<target>..origin/<branch>` is exactly the commits
-/// [`merge_hub_side`] already counted as "ahead". Returns `None` only when the
-/// range is somehow empty (every reachable commit already on the target),
-/// letting the caller fall back to a generic message.
+/// commit that landed last. `base` and `source` are the target's and the
+/// branch's tips (`origin/<target>` and `origin/<branch>` on the hub-side
+/// path); the range `base..source` is exactly the commits the caller already
+/// counted as "ahead". Returns `None` only when the range is somehow empty
+/// (every reachable commit already on the target), letting the caller fall
+/// back to a generic message.
 fn first_commit_subject(
     host: &Host,
     tmp: &str,
-    target: &str,
-    origin_branch: &str,
+    base: &str,
+    source: &str,
 ) -> Result<Option<String>> {
-    let range = format!("origin/{target}..{origin_branch}");
+    let range = format!("{base}..{source}");
     // `--reverse` puts the oldest commit first; take its subject.
     let out = run_capture_stdout(
         host,
@@ -1724,6 +1780,9 @@ pub fn close_pr(project: &Project, task: &Issue) -> Result<Option<u64>> {
     let branch = require_branch(task)?;
     let (host, dir) = locate_hub_workdir(project)?;
     let wt = dir.to_string_lossy().into_owned();
+    if !hosting_at(project, &dir).on_github() {
+        return Ok(None);
+    }
 
     let Some(num) = lookup_open_pr(&host, &wt, &branch)? else {
         return Ok(None);
@@ -1790,7 +1849,9 @@ pub fn delete_branch(project: &Project, task: &Issue) -> Result<DeleteOutcome> {
     let wt = dir.to_string_lossy().into_owned();
 
     let local_present = local_branch_exists(&host, &wt, &branch)?;
-    let remote_present = remote_branch_exists(&host, &wt, &branch)?;
+    // No remote: the local ref is the only copy to remove.
+    let remote_present =
+        hosting_at(project, &dir).has_origin() && remote_branch_exists(&host, &wt, &branch)?;
     if !local_present && !remote_present {
         return Ok(DeleteOutcome::NotPresent);
     }
@@ -3181,9 +3242,13 @@ mod tests {
             releases: None,
             docs: None,
             changelog: None,
+            // These fixtures stand a bare repository on disk in for GitHub
+            // (with `gh` stubbed), so they say so: auto-detection would call
+            // a path origin local. `local_routing` covers auto.
             git: shelbi_core::GitConfig {
                 base_branch: None,
                 merge_strategy: strategy,
+                host: Some(shelbi_core::GitHost::Github),
                 ..Default::default()
             },
             review: shelbi_core::ReviewConfig::default(),
@@ -4070,6 +4135,15 @@ mod tests {
         project_at(local, MergeStrategy::Squash)
     }
 
+    /// [`project_with_no_workspaces`] left to detect its host: the fixture's
+    /// origin is a bare repository on disk, so it isn't on GitHub and no
+    /// step asks `gh` (the restacks without a stub).
+    fn project_off_github(local: &std::path::Path) -> Project {
+        let mut project = project_with_no_workspaces(local);
+        project.git.host = None;
+        project
+    }
+
     fn child_task_on_branch(id: &str, branch: &str, depends_on: &[&str]) -> Issue {
         let mut t = bare_task(id);
         t.branch = Some(branch.into());
@@ -4094,7 +4168,7 @@ mod tests {
         let (_tmp, _remote, local) = fixture_repo_with_stacked_branches();
         advance_main_with_parent_squashed(&local);
 
-        let project = project_with_no_workspaces(&local);
+        let project = project_off_github(&local);
         let child = child_task_on_branch("ch", "child", &["par"]);
 
         let out = restack(&project, &child, "parent", Some("main")).unwrap();
@@ -4171,7 +4245,7 @@ mod tests {
         let (_tmp, _remote, local) = fixture_repo_with_stacked_branches();
         advance_main_with_parent_squashed(&local);
 
-        let project = project_with_no_workspaces(&local);
+        let project = project_off_github(&local);
         let child = child_task_on_branch("ch", "child", &["par"]);
 
         // First pass: real work.
@@ -4350,6 +4424,10 @@ mod tests {
     // `SHELBI_HOME`) can't race us — a per-module lock would silently
     // interleave on the global env var.
 
+    /// Merging, restacking and the PR actions for a project that isn't on
+    /// GitHub (`git_host`), against the GitHub routing.
+    mod local_routing;
+
     fn auto_fire_lock() -> std::sync::MutexGuard<'static, ()> {
         crate::test_lock::acquire()
     }
@@ -4380,7 +4458,7 @@ mod tests {
 
         let (_tmp, _remote, local) = fixture_repo_with_stacked_branches();
         advance_main_with_parent_squashed(&local);
-        let project = project_with_no_workspaces(&local);
+        let project = project_off_github(&local);
 
         // Parent task at column=InProgress on branch `parent`.
         let mut parent = bare_task("par");
@@ -4502,7 +4580,7 @@ mod tests {
         add_second_parent_branch(&local);
         advance_main_with_parent_squashed(&local);
         advance_main_with_second_parent_squashed(&local);
-        let project = project_with_no_workspaces(&local);
+        let project = project_off_github(&local);
 
         let mut parent = bare_task("par");
         parent.branch = Some("parent".into());
@@ -4890,7 +4968,9 @@ exit 0
         task.branch = Some("topic".into());
         task.assigned_to = Some("fixture-ws".into());
         write_task_file("fixture", &task);
-        let project = project_with_workspace(&local, "fixture-ws");
+        let mut project = project_with_workspace(&local, "fixture-ws");
+        // The stub `gh` stands in for GitHub; the origin is a path.
+        project.git.host = Some(shelbi_core::GitHost::Github);
 
         let wt = workspace_worktree(
             project.machines.first().unwrap(),
@@ -4914,7 +4994,7 @@ exit 0
             .task;
         restore_stub_env(prev_shell, prev_home);
 
-        assert_eq!(opened.unwrap(), 2137);
+        assert_eq!(opened.unwrap(), Some(2137));
         assert_eq!(
             stored.pr,
             Some(shelbi_core::IssuePr::new(2137, Some("https://github.com/o/r/pull/2137".into())))
@@ -4946,7 +5026,9 @@ exit 0
         task.branch = Some("topic".into());
         task.assigned_to = Some("fixture-ws".into());
         write_task_file("fixture", &task);
-        let project = project_with_workspace(&local, "fixture-ws");
+        let mut project = project_with_workspace(&local, "fixture-ws");
+        // The stub `gh` stands in for GitHub; the origin is a path.
+        project.git.host = Some(shelbi_core::GitHost::Github);
         std::fs::create_dir_all(workspace_worktree(
             project.machines.first().unwrap(),
             project.workspace("fixture-ws").unwrap(),
@@ -4961,7 +5043,7 @@ exit 0
             .task;
         restore_stub_env(prev_shell, prev_home);
 
-        assert_eq!(opened.unwrap(), 55);
+        assert_eq!(opened.unwrap(), Some(55));
         assert_eq!(
             stored.pr,
             Some(shelbi_core::IssuePr::new(55, Some("https://github.com/o/r/pull/55".into())))

@@ -727,6 +727,38 @@ pub struct GitConfig {
     /// [`MergeStrategy::Squash`] preserves the historical behavior.
     #[serde(default)]
     pub merge_strategy: MergeStrategy,
+    /// Where the project's repository is hosted, which decides whether
+    /// merging goes through GitHub (`gh pr merge`, PRs opened at handoff, CI
+    /// polled) or stays a plain git merge. `None` (the default, and what
+    /// every existing project has) means auto: Shelbi reads the hub
+    /// checkout's `origin` and calls the project on GitHub when it points at
+    /// GitHub. Read from the project's `git:` block only; a workflow's
+    /// `git:` block can't move a project off GitHub. See [`GitHost`] and
+    /// [`Project::git_host`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<GitHost>,
+}
+
+/// Where a project's repository lives, as the `git.host` key in the project
+/// YAML spells it. See [`GitConfig::host`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GitHost {
+    /// On GitHub: PRs at handoff, merges through `gh pr merge`, CI polled.
+    Github,
+    /// Not on GitHub (no remote, or a remote on another host): merges are
+    /// plain git merges in the hub checkout, and nothing calls `gh`.
+    Local,
+}
+
+impl GitHost {
+    /// The YAML wire form.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            GitHost::Github => "github",
+            GitHost::Local => "local",
+        }
+    }
 }
 
 impl GitConfig {
@@ -1436,6 +1468,13 @@ impl Project {
     /// Configured merge strategy, defaulting to [`MergeStrategy::Squash`].
     pub fn merge_strategy(&self) -> MergeStrategy {
         self.git.merge_strategy
+    }
+
+    /// The project's explicit `git.host` setting, or `None` for auto-detect
+    /// (the default). Resolving auto against the repository's remote is
+    /// `shelbi_state::git_host`'s job, since it reads the hub checkout.
+    pub fn git_host(&self) -> Option<GitHost> {
+        self.git.host
     }
 
     /// The review sidebar's **View Diff** override command, or `None` when

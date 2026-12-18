@@ -15399,6 +15399,8 @@ mod tests {
             "Default branch",
             "Default workflow",
             "task",
+            "Code host",
+            "Automatic",
             "▸ Advanced",
         ] {
             assert!(text.contains(want), "{want:?} on the page:\n{text}");
@@ -15436,8 +15438,20 @@ mod tests {
         });
         assert_eq!(shelbi_state::load_project("proj").unwrap().default_workflow.as_deref(), Some("subtask"));
 
-        // Advanced is the next stop after Default workflow; it opens, and a
-        // bad interval is refused in red and not written.
+        // Code host is next: ← from Automatic wraps to Local git and saves
+        // `git.host: local`.
+        press(&mut st, KeyCode::Down);
+        press(&mut st, KeyCode::Left);
+        settle_agents(&mut st, "the code host saves", |st| {
+            st.settings.properties().form().status() == &SaveStatus::Saved
+                && st.settings.properties().form().git_host() == Some(shelbi_core::GitHost::Local)
+        });
+        assert_eq!(shelbi_state::load_project("proj").unwrap().git_host(), Some(shelbi_core::GitHost::Local));
+        draw_frame(&mut term, &mut st).unwrap();
+        assert!(screen_text(&term).contains("Local git"));
+
+        // Advanced is the next stop after Code host; it opens, and a bad
+        // interval is refused in red and not written.
         press(&mut st, KeyCode::Down);
         press(&mut st, KeyCode::Enter);
         assert!(st.settings.properties().form().advanced_open());

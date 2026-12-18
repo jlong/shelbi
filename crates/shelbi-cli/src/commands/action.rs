@@ -137,7 +137,10 @@ pub fn run(project_opt: Option<String>, cmd: ActionCmd) -> Result<()> {
                 target.as_deref(),
             )
             .map_err(|e| anyhow!(e))?;
-            println!("{pr}");
+            match pr {
+                Some(pr) => println!("{pr}"),
+                None => println!("skipped:not-on-github"),
+            }
             Ok(())
         }
         ActionCmd::ClosePr { task_id } => {

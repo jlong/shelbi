@@ -14,6 +14,9 @@
 //!    Where workspace branches start, unless a workflow sets its own.
 //!    Default workflow                             [ task                ⇅ ]
 //!    For new issues that don't name one.
+//!    Code host                                    [ Automatic           ⇅ ]
+//!    Automatic reads the repository's origin. Local git merges without
+//!    pull requests.
 //!
 //!  Polling
 //!    Check workspaces every                                   [   5   sec ]
@@ -57,6 +60,7 @@
 
 use std::collections::HashMap;
 
+use shelbi_core::GitHost;
 use shelbi_state::project_properties::{self, Field, Properties};
 use shelbi_state::workflow_config::WorkflowConfig;
 
@@ -185,6 +189,24 @@ pub const DEFAULT_WORKFLOW_LABEL: &str = "Default workflow";
 /// Its help line.
 pub const DEFAULT_WORKFLOW_HELP: &str = "For new issues that don’t name one.";
 
+/// The Code host picker's label: where the repository lives (`git.host:`).
+pub const GIT_HOST_LABEL: &str = "Code host";
+/// Its help line.
+pub const GIT_HOST_HELP: &str =
+    "Automatic reads the repository’s origin. Local git merges without pull requests.";
+/// The Code host picker's choices, in order: automatic (no `git.host:`),
+/// then the two hosts.
+pub const GIT_HOST_CHOICES: [Option<GitHost>; 3] = [None, Some(GitHost::Github), Some(GitHost::Local)];
+
+/// A Code host choice's name on the page.
+pub fn git_host_label(choice: Option<GitHost>) -> &'static str {
+    match choice {
+        None => "Automatic",
+        Some(GitHost::Github) => "GitHub",
+        Some(GitHost::Local) => "Local git",
+    }
+}
+
 /// The Properties page's state: the project's config as read, the fields as
 /// typed, what each field's last check said, and the save in flight.
 #[derive(Debug, Clone, Default)]
@@ -195,6 +217,8 @@ pub struct PropertiesForm {
     drafts: HashMap<Text, String>,
     /// The Default workflow as picked, until it's saved.
     workflow: Option<String>,
+    /// The Code host as picked, until it's saved.
+    git_host: Option<Option<GitHost>>,
     errors: HashMap<Text, String>,
     saving: bool,
     /// A commit came in while a save was in flight.
@@ -221,6 +245,9 @@ impl PropertiesForm {
                 }
                 if self.workflow.as_deref() == Some(config.default_workflow()) {
                     self.workflow = None;
+                }
+                if self.git_host == Some(config.properties().git_host) {
+                    self.git_host = None;
                 }
                 self.config = Some(config);
                 self.unreadable = None;
@@ -321,7 +348,7 @@ impl PropertiesForm {
 
     /// Whether anything differs from the file.
     pub fn any_dirty(&self) -> bool {
-        TEXTS.into_iter().any(|t| self.dirty(t)) || self.workflow.is_some()
+        TEXTS.into_iter().any(|t| self.dirty(t)) || self.workflow.is_some() || self.git_host.is_some()
     }
 
     /// `t`'s last error.
@@ -343,6 +370,32 @@ impl PropertiesForm {
             .as_deref()
             .or(self.config.as_ref().map(WorkflowConfig::default_workflow))
             .unwrap_or("")
+    }
+
+    /// The Code host shown: the one being saved, else the file's (`None`
+    /// is automatic).
+    pub fn git_host(&self) -> Option<GitHost> {
+        match self.git_host {
+            Some(picked) => picked,
+            None => self.config.as_ref().and_then(|c| c.properties().git_host),
+        }
+    }
+
+    /// Pick the Code host: saves it.
+    pub fn choose_git_host(&mut self, choice: Option<GitHost>) -> Option<WorkflowConfig> {
+        if !self.editable() {
+            return None;
+        }
+        self.git_host = Some(choice);
+        self.commit()
+    }
+
+    /// The Code host `steps` places from the shown one, wrapping (a
+    /// keyboard's ←/→).
+    pub fn step_git_host(&mut self, steps: isize) -> Option<WorkflowConfig> {
+        let n = GIT_HOST_CHOICES.len() as isize;
+        let at = GIT_HOST_CHOICES.iter().position(|c| *c == self.git_host()).unwrap_or(0) as isize;
+        self.choose_git_host(GIT_HOST_CHOICES[(at + steps).rem_euclid(n) as usize])
     }
 
     /// Whether Advanced is open (it opens itself for an error inside it).
@@ -407,6 +460,9 @@ impl PropertiesForm {
             }
         }
         self.errors = errors;
+        if let Some(host) = self.git_host {
+            next.git_host = host;
+        }
         let mut out = config.clone();
         if let Some(workflow) = self.workflow.clone() {
             if workflow != config.default_workflow() {
@@ -431,6 +487,7 @@ impl PropertiesForm {
         }
         if !out.is_dirty() {
             self.workflow = None;
+            self.git_host = None;
             return None;
         }
         self.saving = true;
@@ -459,11 +516,15 @@ impl PropertiesForm {
                 if self.workflow.as_deref() == Some(config.default_workflow()) {
                     self.workflow = None;
                 }
+                if self.git_host == Some(config.properties().git_host) {
+                    self.git_host = None;
+                }
                 self.config = Some(config);
                 self.status = SaveStatus::Saved;
             }
             Err(e) => {
                 self.workflow = None;
+                self.git_host = None;
                 self.status = SaveStatus::Failed(e);
                 self.queued = false;
                 return None;
@@ -727,6 +788,20 @@ mod tests {
         form.saved_result(save(store.as_ref(), &next));
         assert_eq!(form.default_workflow(), other);
         assert_eq!(store.workflows().unwrap().default_workflow(), other);
+
+        // The Code host steps Automatic -> GitHub -> Local git -> Automatic,
+        // each step a save of `git.host:`.
+        assert_eq!(form.git_host(), None);
+        assert_eq!(git_host_label(form.git_host()), "Automatic");
+        let next = form.step_git_host(2).unwrap();
+        assert_eq!(form.git_host(), Some(GitHost::Local), "the pick shows while it saves");
+        form.saved_result(save(store.as_ref(), &next));
+        assert_eq!(shelbi_state::load_project("props-pick").unwrap().git_host(), Some(GitHost::Local));
+        let next = form.step_git_host(1).unwrap();
+        form.saved_result(save(store.as_ref(), &next));
+        assert_eq!(form.git_host(), None);
+        assert_eq!(shelbi_state::load_project("props-pick").unwrap().git_host(), None);
+        assert!(!form.any_dirty());
 
         // A failed write keeps what was typed and says why.
         form.set_text(Text::Label, "Mine");

@@ -825,6 +825,32 @@ fn parse_repository_view(stdout: &str) -> Result<RepositoryIdentity> {
     })
 }
 
+/// The identity and push target a project that isn't on GitHub probes with:
+/// no `gh` call, just what git says. With an `origin`, its credential-free
+/// selector names the repository and its push URL is the target the probe
+/// reads the published task tip from. With no remote, the repository at `wt`
+/// is its own target: `git ls-remote <wt>` reads its local branches.
+pub(crate) fn local_repository_identity(
+    host: &Host,
+    wt: &str,
+    has_origin: bool,
+) -> Result<(RepositoryIdentity, String)> {
+    let (target, selector) = if has_origin {
+        lookup_origin_push_target(host, wt)?
+    } else {
+        (wt.to_string(), wt.to_string())
+    };
+    Ok((
+        RepositoryIdentity {
+            id: format!("local:{selector}"),
+            name_with_owner: selector.clone(),
+            selector,
+            host: "local".into(),
+        },
+        target,
+    ))
+}
+
 pub(crate) fn lookup_origin_repository_selector(host: &Host, wt: &str) -> Result<String> {
     lookup_origin_push_target(host, wt).map(|(_, selector)| selector)
 }

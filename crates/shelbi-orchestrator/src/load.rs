@@ -1271,6 +1271,7 @@ pub(crate) mod tests {
     fn wf_with_templated_base(base: &str) -> Workflow {
         let mut wf = shelbi_core::default_workflow();
         wf.git = Some(GitConfig {
+            host: None,
             base_branch: Some(base.to_string()),
             branch: None,
             branch_prefix: None,

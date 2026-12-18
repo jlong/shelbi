@@ -5,7 +5,7 @@
 //! for, so a failed note is logged and never fails the action around it; the
 //! next sweep or `open_pr` repairs it.
 
-use shelbi_core::{Error, Host, Issue, IssuePr, PrState, Project};
+use shelbi_core::{Host, Issue, IssuePr, PrState, Project};
 use shelbi_state::issue_store::IssueFields;
 use shelbi_state::pr_status;
 
@@ -94,9 +94,12 @@ pub(crate) fn note_finished(project: &Project, number: u64, head: Option<&str>, 
 /// One sweep of the repo's PR listing into the cache: how out-of-band merges
 /// and closes reach the task sheet, and how a task that predates PR recording
 /// gets its PR (the cache names each PR's head branch; see
-/// [`shelbi_state::pr_status::PrStatusCache::resolve`]). A project with no
-/// GitHub remote just has nothing to list.
+/// [`shelbi_state::pr_status::PrStatusCache::resolve`]). A project that isn't
+/// on GitHub has nothing to list, and isn't asked.
 pub(crate) fn refresh(project: &Project) {
+    if !shelbi_state::git_host::for_project(project).on_github() {
+        return;
+    }
     let limit = if pr_status::load(&project.name).history_loaded {
         RECENT_LISTING
     } else {
@@ -116,7 +119,6 @@ pub(crate) fn refresh(project: &Project) {
 fn apply_listing(project: &str, listing: shelbi_core::Result<Vec<pr_status::PrEntry>>) {
     let rows = match listing {
         Ok(rows) => rows,
-        Err(Error::Command { ref stderr, .. }) if stderr.contains("known GitHub host") => return,
         Err(e) => {
             tracing::debug!(project = %project, error = %e, "PR status sweep failed");
             return;
@@ -262,11 +264,13 @@ mod tests {
     }
 
     #[test]
-    fn a_project_with_no_github_remote_has_nothing_to_sweep() {
+    fn a_failed_listing_leaves_the_cache_alone() {
+        // A project off GitHub never lists (`refresh` asks `git_host` first);
+        // a GitHub listing that fails changes nothing either.
         sandbox(|project| {
             apply_listing(
                 &project.name,
-                Err(Error::Command {
+                Err(shelbi_core::Error::Command {
                     cmd: "gh pr list".into(),
                     status: "1".into(),
                     stderr: "none of the git remotes configured for this repository point to a known GitHub host".into(),

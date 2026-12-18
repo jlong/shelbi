@@ -474,6 +474,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
     } else if id.ends_with(".zenmode") {
         sniff_deprecated_task_command(entry, &text, out);
         sniff_zen_pr_create_published_head(entry, &text, out);
+        sniff_zen_local_project(entry, &text, out);
         sniff_zen_merge_reason_format(entry, &text, out);
         sniff_zen_assignee_scope(entry, &text, out);
     }
@@ -3311,6 +3312,37 @@ fn sniff_zen_pr_create_published_head(
          pre-rebase tip the remote branch still points at; that flag lets pr-create replace the \
          tip it reviewed instead of refusing it as a concurrent update. Mirror the shipped \
          default `zenmode.md`.",
+        locate_line_containing(text, "zen pr-create"),
+    ));
+}
+
+/// Flag a `zenmode.md` whose merge-conditions flow drives `shelbi zen pr-create`
+/// but never says what to do when the project isn't on GitHub.
+///
+/// A project whose repository has no remote, or a remote that isn't GitHub,
+/// merges with plain git: `zen pr-create` and `ci-watch` refuse there, and the
+/// probe report says so with `on_github: false`. The shipped default gained a
+/// paragraph telling the orchestrator to skip the PR and CI steps and move a
+/// passing issue straight to done; a copy forked before that would have the
+/// orchestrator run `pr-create`, hit the refusal, and leave the issue in
+/// handoff for good. The repair is a prose edit to a file users customize, so
+/// it is [`Classification::NeedsJudgment`].
+fn sniff_zen_local_project(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    if !text.contains("zen pr-create") || text.contains("on_github") {
+        return;
+    }
+    out.push(finding(
+        entry,
+        Classification::NeedsJudgment,
+        "ZEN_LOCAL_PROJECT_STEPS_MISSING",
+        "the merge-conditions flow always runs `zen pr-create` and `zen ci-watch`, but a project \
+         that isn't on GitHub (no remote, or a remote elsewhere) has no PR or CI: both commands \
+         refuse there, so a passing issue would sit in handoff",
+        "After the review step (5), add the shipped default's paragraph: when the probe report's \
+         `on_github` is `false`, skip the `pr-create` and `ci-watch` steps and finalize by moving \
+         the issue to `done` with `--reason \"orchestrator:zen-merge\"` (the `review -> done` \
+         transition merges with git, locally), and add the Changelog entry without `--pr`. Mirror \
+         the shipped default `zenmode.md`.",
         locate_line_containing(text, "zen pr-create"),
     ));
 }
@@ -7570,6 +7602,41 @@ My own rule: keep bodies short.
              {:?}",
             codes(&out),
         );
+    }
+
+    // ---- zenmode steps for a project not on GitHub -----------------------
+
+    #[test]
+    fn zenmode_without_the_local_project_paragraph_is_needs_judgment() {
+        let text = "# Zen\n\nline\n\nRun `shelbi zen pr-create <task-id> --match-head-commit \
+                    <head_sha>`, then `shelbi zen ci-watch <pr>`.\n";
+        let mut out = Vec::new();
+        sniff_zen_local_project(&zen_entry(), text, &mut out);
+        let f = find(&out, "ZEN_LOCAL_PROJECT_STEPS_MISSING").expect("finding");
+        assert_eq!(f.classification, Classification::NeedsJudgment);
+        assert!(!f.rationale.is_empty());
+        assert_eq!(f.location.line, 5);
+    }
+
+    #[test]
+    fn zenmode_with_the_local_project_paragraph_or_no_pr_step_is_clean() {
+        for text in [
+            "Run `shelbi zen pr-create <task-id>`. When the probe's `on_github` is `false`, skip it.\n",
+            "# Zen\n\nWe merge by hand.\n",
+        ] {
+            let mut out = Vec::new();
+            sniff_zen_local_project(&zen_entry(), text, &mut out);
+            assert!(find(&out, "ZEN_LOCAL_PROJECT_STEPS_MISSING").is_none(), "{text}");
+        }
+    }
+
+    /// Drift guard: the shipped default must carry the paragraph, or every new
+    /// project would be told to add what it already ships without.
+    #[test]
+    fn shipped_zenmode_default_says_what_to_do_off_github() {
+        let mut out = Vec::new();
+        sniff_zen_local_project(&zen_entry(), shelbi_state::DEFAULT_ZENMODE, &mut out);
+        assert!(find(&out, "ZEN_LOCAL_PROJECT_STEPS_MISSING").is_none(), "{:?}", codes(&out));
     }
 
     // ---- zen-merge reason format ----------------------------------------
