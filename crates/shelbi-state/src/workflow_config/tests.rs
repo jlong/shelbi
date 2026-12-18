@@ -1633,3 +1633,45 @@ fn the_nav_order_saves_beside_the_nav_and_a_toggle_keeps_it() {
     );
     assert!(!cfg.set_nav_config(cfg.nav_config().clone()).is_dirty(), "no change, no write");
 }
+
+#[test]
+fn the_changelog_block_saves_round_trips_and_a_bad_one_never_fails_the_load() {
+    use shelbi_core::{ChangelogConfig, ChangelogSource};
+    let home = Home::new();
+    let cfg = load();
+    assert_eq!(cfg.changelog(), None, "no block");
+    assert!(!cfg.set_changelog(None).unwrap().is_dirty(), "no change, no write");
+
+    save(&cfg.set_changelog(Some(ChangelogConfig::default())).unwrap());
+    let text = home.project_yaml();
+    assert!(text.starts_with("## Project header.\n"), "the comments stay: {text}");
+    assert!(text.ends_with("changelog:\n  source: branch\n"), "{text}");
+    assert_eq!(load().changelog(), Some(&ChangelogConfig::default()));
+    let project = crate::load_project(PROJECT).unwrap();
+    assert_eq!(project.changelog, Some(ChangelogConfig::default()), "the loader reads it");
+
+    let folder = ChangelogConfig {
+        source: ChangelogSource::Folder,
+        path: Some("notes".into()),
+        branch: None,
+    };
+    save(&load().set_changelog(Some(folder.clone())).unwrap());
+    assert_eq!(load().changelog(), Some(&folder));
+
+    let bad = ChangelogConfig {
+        path: Some("../out".into()),
+        ..ChangelogConfig::default()
+    };
+    assert!(load().set_changelog(Some(bad)).unwrap_err().to_string().contains("changelog.path"));
+
+    save(&load().set_changelog(None).unwrap());
+    assert_eq!(home.project_yaml(), PROJECT_YAML);
+
+    // An unknown source: the project still loads, with no block.
+    fs::write(home.projects.join(format!("{PROJECT}.yaml")), format!("{PROJECT_YAML}changelog:\n  source: git\n")).unwrap();
+    assert_eq!(crate::load_project(PROJECT).unwrap().changelog, None);
+    let cfg = load();
+    assert_eq!(cfg.changelog(), None);
+    assert!(cfg.changelog_unreadable().unwrap().contains("unknown changelog source `git`"));
+    assert!(!cfg.set_changelog(None).unwrap().is_dirty(), "left alone");
+}

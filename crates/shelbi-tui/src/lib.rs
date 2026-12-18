@@ -176,6 +176,7 @@ pub(crate) mod test_support {
             detected_shapes: Vec::new(),
             releases: None,
             docs: None,
+            changelog: None,
             git: GitConfig::default(),
             review: shelbi_core::ReviewConfig::default(),
         };

@@ -117,6 +117,7 @@ pub fn answer_with(services: &FarServices, project: &str, request: Request) -> R
         Request::LocalIssues => Reply::LocalIssues(Ok(crate::tracker_connect::local_issues(project))),
         Request::MoveIssues(choice) => Reply::MovedIssues((services.move_issues)(project, &choice)),
         Request::Docs(req) => Reply::Docs(crate::docs::answer(project, req)),
+        Request::Changelog(req) => Reply::Changelog(crate::changelog_sync::answer(project, req)),
     }
 }
 

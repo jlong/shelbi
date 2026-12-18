@@ -858,6 +858,7 @@ mod tests {
             detected_shapes: Vec::new(),
             releases: None,
             docs: None,
+            changelog: None,
         }
     }
 

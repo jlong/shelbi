@@ -171,7 +171,7 @@ fn effective_config(project: &Project, create: bool) -> Result<Option<DocsConfig
 }
 
 /// The project's hub checkout: its first local machine's `work_dir`.
-fn hub_checkout(project: &Project) -> Result<PathBuf, String> {
+pub(crate) fn hub_checkout(project: &Project) -> Result<PathBuf, String> {
     project
         .machines
         .iter()
@@ -192,9 +192,7 @@ pub fn spec_for(project: &Project, config: &DocsConfig) -> Result<ServiceSpec, S
         _ => Layout::branch(repo, worktree, config.worktree_branch()),
     };
     let pull_requests: Option<Arc<dyn shelbi_docs::sync::pr::PullRequests>> = match config.source {
-        DocsSource::Folder => Some(Arc::new(shelbi_docs::sync::pr::GhPullRequests {
-            gh: shelbi_core::gh_cli::command,
-        })),
+        DocsSource::Folder => Some(Arc::new(shelbi_docs::sync::pr::GhPullRequests::docs(shelbi_core::gh_cli::command))),
         DocsSource::Branch => None,
     };
     Ok(ServiceSpec {
@@ -211,12 +209,12 @@ pub fn spec_for(project: &Project, config: &DocsConfig) -> Result<ServiceSpec, S
 /// Extra environment for the services' git: none in production (the
 /// user's own config applies); a test's isolated git config otherwise.
 #[cfg(not(test))]
-fn git_env() -> Vec<(String, String)> {
+pub(crate) fn git_env() -> Vec<(String, String)> {
     Vec::new()
 }
 
 #[cfg(test)]
-fn git_env() -> Vec<(String, String)> {
+pub(crate) fn git_env() -> Vec<(String, String)> {
     tests::GIT_ENV.with(|e| e.borrow().clone())
 }
 
@@ -876,13 +874,13 @@ fn quoted(value: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::process::Command;
 
     thread_local! {
-        pub(super) static GIT_ENV: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
+        pub(crate) static GIT_ENV: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) };
     }
 
     fn git(env: &[(String, String)], dir: &Path, args: &[&str]) -> String {

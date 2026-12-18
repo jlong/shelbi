@@ -439,6 +439,7 @@ fn serve_foreground(lock_wait: Duration) -> Result<()> {
     control_close.store(true, Ordering::SeqCst);
     // Each docs service commits what's pending before the daemon goes.
     shelbi_orchestrator::docs::stop_all();
+    shelbi_orchestrator::changelog_sync::stop_all();
     let _ = fs::remove_file(&control_sock);
     let _ = fs::remove_file(&sock);
     // Best-effort: drop the PID file so the next start's cleanup

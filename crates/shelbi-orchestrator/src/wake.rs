@@ -5579,6 +5579,7 @@ mod tests {
             detected_shapes: Vec::new(),
             releases: None,
             docs: None,
+            changelog: None,
         };
         let log_path = shelbi_state::events_log_path().unwrap();
         let old_action = b"t project=demo workspace=old working -> idle\n";

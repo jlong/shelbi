@@ -8716,6 +8716,7 @@ mod tests {
             detected_shapes: Vec::new(),
             releases: None,
             docs: None,
+            changelog: None,
         }
     }
 
@@ -14979,6 +14980,7 @@ mod sync_worktree_git_tests {
             detected_shapes: Vec::new(),
             releases: None,
             docs: None,
+            changelog: None,
         }
     }
 
@@ -16251,6 +16253,7 @@ mod sync_worktree_freshcut_tests {
             detected_shapes: Vec::new(),
             releases: None,
             docs: None,
+            changelog: None,
         }
     }
 
@@ -16724,6 +16727,7 @@ mod sync_worktree_freshcut_tests {
             detected_shapes: Vec::new(),
             releases: None,
             docs: None,
+            changelog: None,
         }
     }
 

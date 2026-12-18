@@ -337,6 +337,11 @@ pub struct ChangelogData {
     /// a repository git couldn't list. The entries still show.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub releases_error: Option<String>,
+    /// The project has no changelog yet: no `changelog:` block and no
+    /// entries in its state folder. The page shows its set-up screen
+    /// ([`crate::changelog_storage`]) in place of the entries.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub not_set_up: bool,
 }
 
 /// Read `project`'s changelog with its links resolved. Touches disk (the
@@ -353,6 +358,16 @@ pub fn read_changelog(project: &str) -> ChangelogData {
         .as_ref()
         .map(changelog::read_releases_of)
         .unwrap_or_default();
+    let block = config.as_ref().and_then(|c| c.changelog.as_ref());
+    let not_set_up = changelog::storage_for(project, block).is_ok_and(|s| !s.is_set_up());
+    if not_set_up {
+        return ChangelogData {
+            project: project.to_string(),
+            stamp,
+            not_set_up,
+            ..ChangelogData::default()
+        };
+    }
     match changelog::read_entries(project) {
         Ok(read) => ChangelogData {
             project: project.to_string(),
@@ -366,6 +381,7 @@ pub fn read_changelog(project: &str) -> ChangelogData {
             stamp,
             releases: releases.releases,
             releases_error: releases.error,
+            not_set_up: false,
         },
         Err(e) => ChangelogData {
             project: project.to_string(),

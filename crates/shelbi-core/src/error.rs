@@ -174,6 +174,14 @@ pub enum Error {
     #[error("{0}")]
     InvalidDocs(String),
 
+    /// A project's `changelog:` block names a branch git won't take or a
+    /// folder outside the repo. The message names the field
+    /// (`changelog.branch`, `changelog.path`). Never fails a project load;
+    /// setting the changelog up refuses it and `shelbi config lint` reports
+    /// it.
+    #[error("{0}")]
+    InvalidChangelog(String),
+
     /// A project's `issue_tracker` block selects a valid remote backend whose
     /// live store is not built yet (`jira`). Distinct from
     /// [`Error::InvalidIssueTracker`] (a config error the

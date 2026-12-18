@@ -330,6 +330,14 @@ pub struct ChangelogView {
     /// An entry to bring into view (the palette's Changelog result) once
     /// it's read.
     reveal: Option<String>,
+    /// The set-up screen, while the project has no changelog yet (made on
+    /// first draw: its fields need the window).
+    setup: Option<Entity<super::changelog_storage::ChangelogStorageView>>,
+    /// How the set-up screen asks the project's hub.
+    ask: shelbi_app::changelog_storage::Ask,
+    /// Read the changelog on the next tick whatever its stamp says (it was
+    /// just set up somewhere new).
+    force_read: std::sync::Arc<std::sync::atomic::AtomicBool>,
     _subscriptions: Vec<Subscription>,
     _poll: Task<()>,
 }
@@ -341,8 +349,13 @@ impl ChangelogView {
         let source = project.source.clone();
         // The stamp of the last read: the next reads only when it changed.
         let last = Mutex::new(None);
+        let force_read = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let forced = force_read.clone();
         let read = move |_| {
             let mut last = last.lock().unwrap_or_else(|p| p.into_inner());
+            if forced.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                *last = None;
+            }
             let data = source.changelog(last.as_ref())?;
             *last = Some(data.stamp);
             Some(data)
@@ -389,6 +402,12 @@ impl ChangelogView {
             search_input: None,
             loading_more: false,
             reveal: None,
+            setup: None,
+            ask: {
+                let link = project.link.clone();
+                std::sync::Arc::new(move |req| shelbi_app::changelog_storage::ask(&link, req))
+            },
+            force_read,
             _subscriptions: Vec::new(),
             _poll: poll,
         }
@@ -417,6 +436,39 @@ impl ChangelogView {
     #[cfg(test)]
     pub(crate) fn has_keys(&self, window: &Window) -> bool {
         self.focus.is_focused(window)
+    }
+
+    /// The set-up screen, made on first need. Once the hub has the
+    /// changelog set up, the entries are read again at once.
+    fn setup_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<super::changelog_storage::ChangelogStorageView> {
+        use super::changelog_storage::{ChangelogStorageView, StorageEvent, StorageMode};
+        if let Some(view) = &self.setup {
+            return view.clone();
+        }
+        let ask = self.ask.clone();
+        let view = cx.new(|cx| ChangelogStorageView::new(StorageMode::SetUp, ask, window, cx));
+        self._subscriptions.push(cx.subscribe(&view, |this, _, event: &StorageEvent, cx| match event {
+            StorageEvent::Applied => this.read_again(cx),
+        }));
+        self.setup = Some(view.clone());
+        view
+    }
+
+    /// Read the changelog again on the next tick, whatever its stamp says.
+    pub fn read_again(&mut self, cx: &mut Context<Self>) {
+        self.force_read.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.refresher.request();
+        cx.notify();
+    }
+
+    /// The set-up screen, while it shows (a test's).
+    #[cfg(test)]
+    pub(crate) fn setup(&self) -> Option<Entity<super::changelog_storage::ChangelogStorageView>> {
+        self.setup.clone()
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -1037,6 +1089,10 @@ impl ChangelogView {
         let Some(data) = self.model.data() else {
             return placeholder("Loading…".into());
         };
+        if data.not_set_up {
+            return self.setup_view(window, cx).into_any_element();
+        }
+        self.setup = None;
         if let Some(error) = &data.error {
             return placeholder(format!("Couldn't read the changelog: {error}"));
         }
@@ -3916,6 +3972,50 @@ mod tests {
         let view = handle.root(&mut vcx).unwrap();
         settle(&view, &mut vcx);
         assert!(!model(&view, &vcx, |m| m.is_loading()), "the read lands");
+        // No `changelog:` block and no entries: the set-up screen, on the
+        // orphan branch by default.
+        assert!(vcx.debug_bounds("changelog-setup").is_some());
+        assert!(vcx.debug_bounds("changelog-empty").is_none());
+        for selector in ["changelog-setup-title", "changelog-storage-branch", "changelog-storage-branch-field", "changelog-setup-button"] {
+            assert!(vcx.debug_bounds(selector).is_some(), "{selector}");
+        }
+        let setup = view.read_with(&vcx, |v, _| v.setup()).expect("the set-up screen");
+        // Set up: the hub (a fake here) writes the block; the page reads
+        // the changelog again at once and shows it, empty.
+        let config = home.join("projects").join("cl-empty.yaml");
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let ask: shelbi_app::changelog_storage::Ask = std::sync::Arc::new(move |req| {
+            use shelbi_app::changelog_storage::{StorageReply, StorageRequest, StorageStatus};
+            log.lock().unwrap().push(req.clone());
+            let mut status = StorageStatus::default();
+            if let StorageRequest::Configure { config: block, .. } = req {
+                std::fs::write(
+                    &config,
+                    "repo: /tmp/cl-empty-repo\nmachines: []\norchestrator: { runner: claude }\nagent_runners:\n  claude: { command: claude, flags: [] }\nchangelog:\n  source: state\n",
+                )
+                .unwrap();
+                status.config = Some(block);
+            }
+            StorageReply::Status(status)
+        });
+        setup.update_in(&mut vcx, |v, window, cx| v.set_ask_for_test(ask, window, cx));
+        settle(&view, &mut vcx);
+        assert_eq!(setup.read_with(&vcx, |v, _| v.form().source()), shelbi_core::ChangelogSource::Branch);
+        setup.update_in(&mut vcx, |v, window, cx| v.apply(false, window, cx));
+        for _ in 0..3 {
+            settle(&view, &mut vcx);
+        }
+        let configured = asked
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|r| match r {
+                shelbi_app::changelog_storage::StorageRequest::Configure { config, .. } => Some(config.clone()),
+                _ => None,
+            });
+        assert_eq!(configured.map(|c| c.branch_name().to_string()), Some("docs/changelog".into()));
+        assert!(vcx.debug_bounds("changelog-setup").is_none(), "set up");
         assert!(vcx.debug_bounds("changelog-empty").is_some());
         assert_eq!(view.read_with(&vcx, |v, _| v.subtitle()), None);
         view.update(&mut vcx, |v, _| v.stop_workers());

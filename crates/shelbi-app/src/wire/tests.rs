@@ -712,9 +712,11 @@ fn changelog_data_round_trips() {
             entries: 4,
             // 500ns: Windows keeps SystemTime in 100ns ticks.
             modified: Some(UNIX_EPOCH + Duration::new(1_793_000_000, 500)),
+            not_set_up: false,
         },
         releases: vec![shelbi_app_release()],
         releases_error: Some("releases.label: unknown placeholder".into()),
+        not_set_up: false,
     };
     assert_round_trip(
         &data,
@@ -743,6 +745,16 @@ fn changelog_data_round_trips() {
     };
     let text = serde_json::to_string(&bare).unwrap();
     assert!(!text.contains("releases"), "{text}");
+    assert!(!text.contains("not_set_up"), "set up is the default: {text}");
+    // A project with no changelog yet says so; an older far hub's data,
+    // without the key, reads as set up.
+    let unset = ChangelogData {
+        not_set_up: true,
+        ..ChangelogData::default()
+    };
+    let text = serde_json::to_string(&unset).unwrap();
+    assert!(text.contains(r#""not_set_up":true"#), "{text}");
+    assert!(serde_json::from_str::<ChangelogData>(&text).unwrap().not_set_up);
     // The links' labels and targets are rebuilt on decode, not sent.
     let back: ChangelogData = serde_json::to_string(&data)
         .and_then(|s| serde_json::from_str(&s))

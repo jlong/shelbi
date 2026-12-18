@@ -29,8 +29,13 @@ their default app.
 
 </Desktop>
 
-Entries are markdown files in the project's Shelbi state directory, outside
-your repository. The [CLI reference](/docs/cli/changelog) covers the file
+A project's changelog is set up before its first entry, like its docs: the
+Changelog page offers it until then, as do Settings ▸ Changelog and
+`shelbi changelog init`. Entries are markdown files on an orphan branch of the
+repository (`docs/changelog` by default), in a folder of it, or in the
+project's Shelbi state folder on one machine; Settings ▸ Changelog moves them
+from one to another. Until it is set up, the orchestrator skips its entries.
+The [CLI reference](/docs/cli/changelog) covers where entries live, the file
 format, links, the template, and every command.
 
 ## Who writes it

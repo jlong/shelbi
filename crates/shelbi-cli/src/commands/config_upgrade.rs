@@ -451,6 +451,7 @@ fn sniff_entry(entry: &InventoryEntry, out: &mut Vec<UpgradeFinding>) {
         sniff_orchestrator_docs(entry, &text, out);
         sniff_orchestrator_changelog_attachments(entry, &text, out);
         sniff_orchestrator_changelog_releases(entry, &text, out);
+        sniff_orchestrator_changelog_setup(entry, &text, out);
         sniff_heartbeat_idle_workspaces_review_exclusion(entry, &text, out);
         sniff_orchestrator_waiting_not_free(entry, &text, out);
         sniff_orchestrator_awareness_variants(entry, &text, out);
@@ -1331,6 +1332,42 @@ fn sniff_orchestrator_changelog_releases(
          the Changelog timeline automatically, from the `releases:` tag pattern in the project \
          YAML; when the project has a release routine, set `releases.tags` to match the tags it \
          makes (`\"v*.*.*\"`, `\"testflight/*\"`). Mirror the shipped default template.",
+        locate_line_containing(text, ORCH_CHANGELOG_COMMAND_MARKER),
+    ));
+}
+
+/// The stable code for "the orchestrator's Changelog rule predates setting
+/// the changelog up before use".
+pub(crate) const ORCH_CHANGELOG_SETUP_CODE: &str = "ORCH_CHANGELOG_SETUP_MISSING";
+
+/// What the shipped Changelog section says about a changelog that isn't set
+/// up; a copy naming it is current.
+const ORCH_CHANGELOG_SETUP_MARKER: &str = "shelbi changelog init";
+
+/// Flag orchestrator instructions whose Changelog rule (`shelbi changelog add`)
+/// predates changelogs that must be set up before use, so the orchestrator
+/// treats `add`'s refusal on a project with no changelog as a failure instead
+/// of skipping the entry.
+///
+/// The `## Changelog` section is user-owned prose: routed to
+/// [`Classification::NeedsJudgment`]. A copy without the rule is left to
+/// [`sniff_orchestrator_changelog`], whose append carries the line. A copy
+/// naming `shelbi changelog init` never fires, so the sniff is idempotent.
+fn sniff_orchestrator_changelog_setup(entry: &InventoryEntry, text: &str, out: &mut Vec<UpgradeFinding>) {
+    if !text.contains(ORCH_CHANGELOG_COMMAND_MARKER) || text.contains(ORCH_CHANGELOG_SETUP_MARKER) {
+        return;
+    }
+    out.push(finding(
+        entry,
+        Classification::NeedsJudgment,
+        ORCH_CHANGELOG_SETUP_CODE,
+        "the orchestrator's Changelog rule predates changelogs that are set up before use, so it \
+         would treat `shelbi changelog add` refusing on a project with no changelog as a failure",
+        "In the `## Changelog` section, before the `shelbi changelog add` example, add: a project \
+         has a Changelog once the user sets it up (the Changelog page, Settings, or `shelbi changelog \
+         init`); until then `shelbi changelog add` refuses with a message naming `shelbi changelog \
+         init`, so skip the entry with no error and don't set it up yourself. Mirror the shipped \
+         default template.",
         locate_line_containing(text, ORCH_CHANGELOG_COMMAND_MARKER),
     ));
 }
@@ -4689,6 +4726,12 @@ fn needs_judgment_rationale(code: &str) -> &'static str {
              user-owned), so the release-marker guidance can't be merged in mechanically without \
              risking local edits; the orchestrator refreshes its own copy instead."
         }
+        ORCH_CHANGELOG_SETUP_CODE => {
+            "The `## Changelog` section is prose a project is meant to edit (its policy is \
+             user-owned), so the note on changelogs that aren't set up can't be merged in \
+             mechanically without risking local edits; the orchestrator refreshes its own copy \
+             instead."
+        }
         ORCH_LOCAL_ISSUES_CODE => {
             "These are prose instructions a project may have forked and customized (the \
              new-work rule, the ownership paragraph, the command reference and `zenmode.md`), so \
@@ -7151,6 +7194,26 @@ My own rule: keep bodies short.
             let mut out = Vec::new();
             sniff_orchestrator_changelog_attachments(&orch_entry(), clean, &mut out);
             assert!(find(&out, ORCH_CHANGELOG_ATTACHMENTS_CODE).is_none(), "{clean}: {:?}", codes(&out));
+        }
+    }
+
+    #[test]
+    fn a_changelog_rule_without_the_setup_note_is_needs_judgment() {
+        let text = "# Orchestrator\n\n## Changelog\n\n    shelbi changelog add --title x\n";
+        let mut out = Vec::new();
+        sniff_orchestrator_changelog_setup(&orch_entry(), text, &mut out);
+        let f = find(&out, ORCH_CHANGELOG_SETUP_CODE).expect("finding");
+        assert_eq!(f.classification, Classification::NeedsJudgment);
+        assert_eq!(f.location.line, 5);
+        assert!(!f.rationale.is_empty());
+        for clean in [
+            "## Changelog\n\nSkip it until `shelbi changelog init`.\n\n    shelbi changelog add\n",
+            "# Orchestrator\n\nNo changelog here.\n",
+            shelbi_state::DEFAULT_ORCHESTRATOR_INSTRUCTIONS,
+        ] {
+            let mut out = Vec::new();
+            sniff_orchestrator_changelog_setup(&orch_entry(), clean, &mut out);
+            assert!(find(&out, ORCH_CHANGELOG_SETUP_CODE).is_none(), "{:?}", codes(&out));
         }
     }
 

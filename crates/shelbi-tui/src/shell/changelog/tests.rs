@@ -1206,3 +1206,71 @@ fn no_releases_and_a_bad_block_says_so() {
     // The entries still show under it.
     assert!(find(&buf, "Settings polish pass").unwrap().1 > y);
 }
+
+// --- Set up (changelog-storage) ---------------------------------------------
+
+/// A project with no changelog yet: the set-up screen, its first read
+/// answered (nothing set up).
+fn not_set_up_page() -> ChangelogPage {
+    use shelbi_app::changelog_storage::{StorageReply, StorageStatus};
+    let mut page = ChangelogPage::new();
+    page.set_data(ChangelogData { project: "demo".into(), not_set_up: true, ..ChangelogData::default() });
+    assert_eq!(page.take_storage_work(), vec![StorageWork::Load]);
+    page.storage_done(StorageDone::Loaded(StorageReply::Status(StorageStatus::default())));
+    page
+}
+
+#[test]
+fn a_project_with_no_changelog_shows_the_set_up_screen_on_the_changelog_branch() {
+    use shelbi_app::changelog_storage::{StorageReply, StorageStatus, SET_UP};
+    let mut page = not_set_up_page();
+    let buf = render(&mut page, 100, 40);
+    let shown = rows(&buf).join("\n");
+    assert!(shown.contains(SETUP_TITLE), "{shown}");
+    assert!(shown.contains("docs/changelog"), "the branch by default: {shown}");
+    assert!(shown.contains(&format!("[ {SET_UP} ]")), "{shown}");
+    assert!(!shown.contains(EMPTY), "not the empty page: {shown}");
+
+    // A click on Set up asks the hub to set it up on the branch.
+    let (x, y) = find(&buf, &format!("[ {SET_UP} ]")).expect("the button");
+    let step = page.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x + 2, y), Rect::new(0, 0, 100, 40));
+    assert_eq!(step, Step::StorageWork);
+    let work = page.take_storage_work();
+    assert!(
+        matches!(&work[..], [StorageWork::Apply { config, move_entries: false }] if config.branch_name() == "docs/changelog"),
+        "{work:?}"
+    );
+    // Set up: the page says so, and its next read (set up) shows the
+    // changelog.
+    let config = shelbi_core::ChangelogConfig { branch: Some("docs/changelog".into()), ..Default::default() };
+    let status = StorageStatus { config: Some(config), ..StorageStatus::default() };
+    assert!(page.storage_done(StorageDone::Applied(StorageReply::Status(status))));
+    page.set_data(data(Vec::new()));
+    assert!(page.setup().is_none());
+    assert!(rows(&render(&mut page, 100, 40)).join("\n").contains(EMPTY));
+}
+
+#[test]
+fn the_set_up_screen_takes_the_keys_and_the_folder_field_types() {
+    let mut page = not_set_up_page();
+    render(&mut page, 100, 40);
+    // Down to the folder, pick it, down to its field and type.
+    press(&mut page, KeyCode::Down);
+    press(&mut page, KeyCode::Down);
+    press(&mut page, KeyCode::Enter);
+    let editor = page.setup().unwrap();
+    assert_eq!(editor.form().source(), shelbi_core::ChangelogSource::Folder);
+    press(&mut page, KeyCode::Down);
+    press(&mut page, KeyCode::Enter);
+    for _ in 0.."changelog".len() {
+        press(&mut page, KeyCode::Backspace);
+    }
+    assert!(page.paste("notes"));
+    press(&mut page, KeyCode::Enter);
+    assert_eq!(page.setup().unwrap().form().field(shelbi_core::ChangelogSource::Folder), "notes");
+    assert!(rows(&render(&mut page, 100, 40)).join("\n").contains("notes"));
+    // `n`, `/` and the page's other keys are the set-up screen's, not the
+    // entries'.
+    assert_eq!(press(&mut page, KeyCode::Char('/')), Step::Stay);
+    assert!(!page.searching());
+}

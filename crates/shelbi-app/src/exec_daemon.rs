@@ -200,6 +200,30 @@ pub fn app_request(project: &str, request: &crate::far::Request) -> Result<crate
     serde_json::from_value(body).map_err(|e| ExecError::Backend(format!("the daemon answered something this build can't read: {e}")))
 }
 
+/// [`app_request`] on this machine's daemon only when it's running: `None`
+/// when nothing answers (nothing is started).
+pub fn app_request_if_running(
+    project: &str,
+    request: &crate::far::Request,
+) -> Option<Result<crate::far::Reply, ExecError>> {
+    let mut client = connect_running()?;
+    let body = match serde_json::to_value(request) {
+        Ok(body) => body,
+        Err(e) => return Some(Err(ExecError::Backend(e.to_string()))),
+    };
+    let req = shelbi_proto::control::AppRequest {
+        request_id: 1,
+        project: project.to_string(),
+        body,
+    };
+    Some(
+        client
+            .app_request(&req)
+            .map_err(map_client_err)
+            .and_then(|body| serde_json::from_value(body).map_err(|e| ExecError::Backend(e.to_string()))),
+    )
+}
+
 /// [`write_state`] over an already connected control client (a remote
 /// window's, on its host's `control` service), handing `progress` the
 /// daemon's lines for the write.

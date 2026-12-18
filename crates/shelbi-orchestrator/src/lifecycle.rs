@@ -498,6 +498,7 @@ mod tests {
             detected_shapes: Vec::new(),
             releases: None,
             docs: None,
+            changelog: None,
             git: GitConfig {
                 base_branch: base_branch.map(String::from),
                 branch_prefix: Some("shelbi".into()),

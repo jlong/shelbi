@@ -301,6 +301,7 @@ fn up_down_and_enter_walk_the_settings_rows(cx: &mut TestAppContext) {
         SettingsPage::Agents,
         SettingsPage::Issues,
         SettingsPage::Docs,
+        SettingsPage::Changelog,
         SettingsPage::Workflows,
         SettingsPage::Workspaces,
     ] {
@@ -315,7 +316,7 @@ fn up_down_and_enter_walk_the_settings_rows(cx: &mut TestAppContext) {
     );
     s.key("enter");
     assert_eq!(s.page(), Some(SettingsPage::Workspaces));
-    for _ in 0..8 {
+    for _ in 0..9 {
         s.key("up");
     }
     s.key("enter");
@@ -2198,6 +2199,94 @@ fn the_docs_page_sets_up_the_docs_and_saves_its_block(cx: &mut TestAppContext) {
     s.click("docs-sync-button");
     s.saved();
     assert_eq!(asked.lock().unwrap().first(), Some(&DocsRequest::Sync(SyncOp::Now)));
+}
+
+// ---- Settings ▸ Changelog (`changelog-storage`) --------------------------
+
+impl Settings {
+    fn changelog_storage(&self) -> Entity<crate::views::changelog_storage::ChangelogStorageView> {
+        self.read(|w, cx| match &w.route {
+            Route::Settings(view) => view.read(cx).changelog().read(cx).storage(),
+            _ => panic!("Settings is open"),
+        })
+    }
+}
+
+#[gpui::test]
+fn the_changelog_page_offers_to_move_the_entries_to_a_new_place(cx: &mut TestAppContext) {
+    use shelbi_app::changelog_storage::{StorageReply, StorageRequest, StorageStatus};
+    use shelbi_core::{ChangelogConfig, ChangelogSource};
+    let _home = Home::with_project("changelog-page", "alpha");
+    // An existing project: 3 entries in its state folder, no block.
+    let status = std::sync::Arc::new(std::sync::Mutex::new(StorageStatus {
+        config: Some(ChangelogConfig::state()),
+        entries: 3,
+        ..StorageStatus::default()
+    }));
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut s = Settings::open(cx);
+    s.open_settings();
+    // Changelog has no chord (it's past the ninth page): click its row.
+    s.click("settings-nav-changelog");
+    assert_eq!((s.page(), s.selected_row()), (Some(SettingsPage::Changelog), Some(SettingsPage::Changelog)));
+    let storage = s.changelog_storage();
+    let (st, log) = (status.clone(), asked.clone());
+    let ask: shelbi_app::changelog_storage::Ask = std::sync::Arc::new(move |req: StorageRequest| {
+        log.lock().unwrap().push(req.clone());
+        let mut st = st.lock().unwrap();
+        if let StorageRequest::Configure { config, move_entries } = req {
+            st.moved = move_entries.then_some(st.entries);
+            if !move_entries {
+                st.entries = 0;
+            }
+            st.block = Some(config.clone());
+            st.config = Some(config);
+        }
+        StorageReply::Status(st.clone())
+    });
+    s.update(|_, window, cx| storage.update(cx, |v, cx| v.set_ask_for_test(ask, window, cx)));
+    s.saved();
+    for selector in [
+        "settings-nav-changelog",
+        "settings-page-changelog",
+        "settings-changelog-title",
+        "changelog-storage-branch",
+        "changelog-storage-folder",
+        "changelog-storage-state",
+        "changelog-storage-branch-field",
+        "changelog-storage-switch",
+    ] {
+        assert!(s.drawn(selector), "{selector}");
+    }
+    let form = |s: &Settings| s.read(|_, cx| storage.read(cx).form().clone());
+    assert_eq!(form(&s).source(), ChangelogSource::State, "where its entries are");
+    assert!(!form(&s).can_apply(), "nothing to switch to yet");
+    assert!(!s.drawn("changelog-storage-move"));
+
+    // Picking the branch says how many entries move, and offers both.
+    s.click("changelog-storage-branch");
+    s.saved();
+    assert_eq!(form(&s).entries_to_move(), 3);
+    assert!(s.drawn("changelog-storage-move") && s.drawn("changelog-storage-switch-only"));
+    assert!(s.above("changelog-storage-state", "changelog-storage-line"));
+
+    // Move asks the hub to store it on the branch, entries and all.
+    s.click("changelog-storage-move");
+    s.saved();
+    let configure = asked.lock().unwrap().iter().find(|r| matches!(r, StorageRequest::Configure { .. })).cloned();
+    assert_eq!(
+        configure,
+        Some(StorageRequest::Configure {
+            config: ChangelogConfig {
+                source: ChangelogSource::Branch,
+                branch: Some("docs/changelog".into()),
+                path: None
+            },
+            move_entries: true
+        })
+    );
+    assert!(s.drawn("changelog-storage-notice"), "it says what moved");
+    assert!(!form(&s).can_apply(), "the branch is now where it is");
 }
 
 // ---- Settings ▸ Project (`settings-properties-page`) ---------------------

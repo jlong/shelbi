@@ -3457,6 +3457,7 @@ esac
             detected_shapes: Vec::new(),
             releases: None,
             docs: None,
+            changelog: None,
             git: GitConfig::default(),
             review: shelbi_core::ReviewConfig::default(),
         }
@@ -12754,6 +12755,7 @@ mod probe_tests {
             detected_shapes: Vec::new(),
             releases: None,
             docs: None,
+            changelog: None,
             git: GitConfig::default(),
             review: shelbi_core::ReviewConfig::default(),
         }

@@ -35,7 +35,8 @@ impl Root {
                  orchestrator:\n  runner: claude\n\
                  agent_runners:\n  claude:\n    command: claude\n    flags: []\n\
                  machines:\n  - name: local\n    kind: local\n    work_dir: {w}\n\
-                 workspaces:\n  - {{ name: dev, machine: local, runner: claude }}\n",
+                 workspaces:\n  - {{ name: dev, machine: local, runner: claude }}\n\
+                 changelog:\n  source: state\n",
                 w = work.display()
             ),
         )
@@ -237,4 +238,21 @@ fn a_bad_file_is_refused_and_nothing_is_written() {
     assert!(!out.status.success());
     let out = root.run(&["changelog", "attach", "x"]);
     assert!(!out.status.success(), "attach with no files");
+}
+
+/// A project with no `changelog:` block and no entries has no changelog:
+/// `add` refuses, naming `shelbi changelog init`, and writes nothing.
+#[test]
+fn add_refuses_on_a_project_with_no_changelog_set_up() {
+    let root = Root::new("not-set-up");
+    let yaml = shelbi_state::projects_dir_in(&root.path).join("demo.yaml");
+    let text = std::fs::read_to_string(&yaml).unwrap().replace("changelog:\n  source: state\n", "");
+    std::fs::write(&yaml, text).unwrap();
+    let out = root.run(&["changelog", "add", "--title", "T", "--author", "user", "-d", "x"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("has no changelog yet") && err.contains("shelbi changelog init"), "{err}");
+    assert!(!root.changelog().exists(), "nothing written");
+    // `list` finds nothing, and says so without failing.
+    ok(&root.run(&["changelog", "list"]));
 }

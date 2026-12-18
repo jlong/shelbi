@@ -121,6 +121,7 @@ use super::machine_form_state;
 use super::navigation::{NavigationEvent, NavigationPage};
 use super::orchestrator::OrchestratorPage;
 use super::issues_settings::IssuesSettingsPage;
+use super::changelog_storage::ChangelogSettingsPage;
 use super::docs_settings::DocsSettingsPage;
 use super::properties::PropertiesPage;
 use super::settings_nav::SettingsPage;
@@ -529,6 +530,8 @@ pub struct SettingsView {
     issues: Entity<IssuesSettingsPage>,
     /// The project's Documentation page.
     docs: Entity<DocsSettingsPage>,
+    /// The project's Changelog page: where its changelog is stored.
+    changelog: Entity<ChangelogSettingsPage>,
     /// The Add machine / Configure machine dialog while it's open, and what
     /// had the keyboard before it (it gets it back).
     machine_form: Option<OpenForm>,
@@ -587,6 +590,7 @@ impl SettingsView {
         let properties = cx.new(|cx| PropertiesPage::new(handle, window, cx));
         let issues = cx.new(|cx| IssuesSettingsPage::new(handle, window, cx));
         let docs = cx.new(|cx| DocsSettingsPage::new(handle, window, cx));
+        let changelog = cx.new(|cx| ChangelogSettingsPage::new(handle, window, cx));
         let range = |r: &std::ops::RangeInclusive<u8>| *r.start() as i32..=*r.end() as i32;
         let initial = Translucency::default();
         let opacity_slider = cx.new(|cx| {
@@ -732,6 +736,7 @@ impl SettingsView {
             properties,
             issues,
             docs,
+            changelog,
             machine_form: None,
             scroll: ScrollHandle::new(),
             loaded: false,
@@ -895,6 +900,11 @@ impl SettingsView {
     #[cfg(any(test, feature = "visual-check"))]
     pub(crate) fn docs(&self) -> Entity<DocsSettingsPage> {
         self.docs.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn changelog(&self) -> Entity<ChangelogSettingsPage> {
+        self.changelog.clone()
     }
 
     /// The Workspaces page's view.
@@ -1130,6 +1140,7 @@ impl SettingsView {
                 SettingsPage::Properties => self.properties.update(cx, |p, _| p.reload_when_drawn()),
                 SettingsPage::Issues => self.issues.update(cx, |p, _| p.reload_when_drawn()),
                 SettingsPage::Docs => self.docs.update(cx, |p, _| p.reload_when_drawn()),
+                SettingsPage::Changelog => self.changelog.update(cx, |p, _| p.reload_when_drawn()),
                 _ => {}
             }
             self.page = page;
@@ -2370,6 +2381,8 @@ impl Render for SettingsView {
             // Where the project's docs live and its sync, on the Settings
             // scaffold: the page draws its own scroll, column and padding.
             SettingsPage::Docs => page.p_0().overflow_hidden().child(self.docs.clone()),
+            // Where the project's changelog is stored, on the scaffold.
+            SettingsPage::Changelog => page.p_0().overflow_hidden().child(self.changelog.clone()),
             // Drawn above, on its own scroll.
             SettingsPage::Terminal => page,
         };
@@ -2388,6 +2401,7 @@ impl Render for SettingsView {
                     | SettingsPage::Properties
                     | SettingsPage::Issues
                     | SettingsPage::Docs
+                    | SettingsPage::Changelog
                     | SettingsPage::Terminal
             )
         });
@@ -2424,6 +2438,7 @@ pub fn page_selector(page: SettingsPage) -> &'static str {
         SettingsPage::Properties => "settings-page-properties",
         SettingsPage::Issues => "settings-page-issues",
         SettingsPage::Docs => "settings-page-docs",
+        SettingsPage::Changelog => "settings-page-changelog",
         SettingsPage::Navigation => "settings-page-navigation",
     }
 }

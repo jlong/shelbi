@@ -69,6 +69,8 @@ use shelbi_app::changelog::{
 use unicode_width::UnicodeWidthStr;
 
 use crate::kitty::{Figure, Figures, Graphics, Placement};
+use crate::shell::changelog_storage::{EditorLine, StorageEditor};
+use shelbi_app::changelog_storage::{StorageDone, StorageWork, SETUP_BODY, SETUP_TITLE};
 use crate::panel::{padded_label, truncate_right};
 use crate::sidebar::{BLEED_ABOVE, BLEED_BELOW};
 use crate::theme::palette;
@@ -157,6 +159,10 @@ fn followable(link: &ChangelogLink) -> bool {
     link.target != LinkTarget::Unresolved
 }
 
+/// A clickable line of the set-up screen: its row, its item, and its
+/// buttons (`x`, `w`, item).
+type SetupHit = (u16, Option<usize>, Vec<(u16, u16, usize)>);
+
 /// What a key or click asks of the shell.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Step {
@@ -167,6 +173,9 @@ pub enum Step {
     OpenUrl(String),
     /// Open this file with the system opener (an attachment).
     OpenFile(PathBuf),
+    /// The set-up screen has work for the hub
+    /// ([`ChangelogPage::take_storage_work`]).
+    StorageWork,
 }
 
 /// Something the pointer can be over.
@@ -596,6 +605,11 @@ pub struct ChangelogPage {
     /// The row a strip click brought up, the current one until the reader
     /// moves on (the end of the list can't scroll a late row to the top).
     picked: Option<usize>,
+    /// The set-up screen, while the project has no changelog yet.
+    setup: Option<StorageEditor>,
+    /// Where the set-up screen last drew its clickable lines: the row, the
+    /// line's item and its buttons (`x`, `w`, item).
+    setup_hits: Vec<SetupHit>,
 }
 
 impl Default for ChangelogPage {
@@ -623,6 +637,8 @@ impl ChangelogPage {
             strip: strip::Strip::default(),
             strip_frame: None,
             picked: None,
+            setup: None,
+            setup_hits: Vec::new(),
         }
     }
 
@@ -710,6 +726,13 @@ impl ChangelogPage {
     /// has scrolled, the entry at the top of the screen stays there as new
     /// ones land above it.
     pub fn set_data(&mut self, data: ChangelogData) {
+        // No changelog yet: the set-up screen (kept across reads, so a
+        // draft survives them); set up, it goes.
+        if data.not_set_up {
+            self.setup.get_or_insert_with(|| StorageEditor::new(true));
+        } else {
+            self.setup = None;
+        }
         let anchor = (self.scroll > 0)
             .then(|| self.anchor())
             .flatten();
@@ -723,6 +746,111 @@ impl ChangelogPage {
         }
         self.keep_selection();
         self.apply_reveal();
+    }
+
+    /// The set-up screen, while it shows.
+    #[cfg(test)]
+    pub(crate) fn setup(&self) -> Option<&StorageEditor> {
+        self.setup.as_ref()
+    }
+
+    /// The set-up screen's work for the hub.
+    pub(crate) fn take_storage_work(&mut self) -> Vec<StorageWork> {
+        self.setup.as_mut().map(StorageEditor::take_work).unwrap_or_default()
+    }
+
+    /// Whether the set-up screen has work for the hub.
+    pub(crate) fn storage_work_due(&self) -> bool {
+        self.setup.as_ref().is_some_and(StorageEditor::work_due)
+    }
+
+    /// A piece of the set-up screen's work landed. Returns whether the
+    /// changelog is now set up (the shell reads it again).
+    pub(crate) fn storage_done(&mut self, done: StorageDone) -> bool {
+        self.setup.as_mut().is_some_and(|e| e.done(done))
+    }
+
+    /// A key on the set-up screen.
+    fn setup_key(&mut self, k: KeyEvent) -> Step {
+        let Some(editor) = self.setup.as_mut() else {
+            return Step::Stay;
+        };
+        if k.code == KeyCode::Char('r') && k.modifiers.is_empty() && !editor.typing() {
+            editor.reload();
+        } else {
+            editor.key(k);
+        }
+        self.storage_step()
+    }
+
+    fn storage_step(&self) -> Step {
+        if self.storage_work_due() {
+            Step::StorageWork
+        } else {
+            Step::Stay
+        }
+    }
+
+    /// The set-up screen over the page's body: its title and lines in the
+    /// column.
+    fn render_setup(&mut self, buf: &mut Buffer, plan: &Plan) {
+        self.setup_hits.clear();
+        let Some(editor) = self.setup.as_ref() else { return };
+        let col = plan.column;
+        let width = col.width as usize;
+        let muted = Style::default().fg(palette().muted);
+        let title = Style::default().fg(palette().white).add_modifier(Modifier::BOLD);
+        let mut lines: Vec<EditorLine> = vec![EditorLine {
+            line: Line::from(Span::styled(SETUP_TITLE, title)),
+            action: None,
+            targets: Vec::new(),
+            focus: false,
+        }];
+        for text in shelbi_app::overlay::error_log::wrap(SETUP_BODY, width.max(1)) {
+            lines.push(EditorLine { line: Line::from(Span::styled(text, muted)), action: None, targets: Vec::new(), focus: false });
+        }
+        lines.push(EditorLine { line: Line::default(), action: None, targets: Vec::new(), focus: false });
+        lines.extend(editor.lines(width, true));
+        let vp = plan.viewport;
+        // Keep the focused line in view.
+        let focus = lines.iter().position(|l| l.focus).unwrap_or(0) as u16;
+        let skip = focus.saturating_sub(vp.height.saturating_sub(2));
+        for (i, line) in lines.into_iter().skip(skip as usize).enumerate() {
+            let y = vp.y + i as u16;
+            if y >= vp.bottom() {
+                break;
+            }
+            buf.set_line(col.x, y, &line.line, col.width);
+            if line.action.is_some() || !line.targets.is_empty() {
+                self.setup_hits.push((y, line.action, line.targets));
+            }
+        }
+    }
+
+    /// A click on the set-up screen.
+    fn setup_click(&mut self, column: u16, row: u16) -> Step {
+        let x0 = self.plan(self.last_area).column.x;
+        let Some((_, action, targets)) = self.setup_hits.iter().find(|(y, ..)| *y == row) else {
+            return Step::Stay;
+        };
+        let at = column.saturating_sub(x0);
+        let hit = if targets.is_empty() {
+            *action
+        } else {
+            targets.iter().find(|(x, w, _)| at >= *x && at < x + w).map(|t| t.2)
+        };
+        let Some(editor) = self.setup.as_mut() else {
+            return Step::Stay;
+        };
+        if let Some(i) = hit {
+            if editor.typing() && i != editor.cursor() {
+                editor.commit_typing();
+            }
+            if !(editor.typing() && i == editor.cursor()) {
+                editor.activate(i);
+            }
+        }
+        self.storage_step()
     }
 
     /// Search: narrow to entries holding every word of `query`. Back to the
@@ -1106,6 +1234,9 @@ impl ChangelogPage {
     }
 
     pub fn handle_key(&mut self, k: KeyEvent) -> Step {
+        if self.setup.is_some() {
+            return self.setup_key(k);
+        }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let page = self.viewport_height().saturating_sub(2).max(1) as isize;
         // The keys the search shares with the page: the arrows and paging.
@@ -1180,6 +1311,9 @@ impl ChangelogPage {
 
     /// Pasted text goes into the search while it has the keys.
     pub fn paste(&mut self, text: &str) -> bool {
+        if let Some(editor) = self.setup.as_mut() {
+            return editor.paste(text);
+        }
         if !self.searching {
             return false;
         }
@@ -1192,6 +1326,12 @@ impl ChangelogPage {
     /// A mouse event over `area` (the main area).
     pub fn handle_mouse(&mut self, m: MouseEvent, area: Rect) -> Step {
         self.last_area = area;
+        if self.setup.is_some() {
+            return match m.kind {
+                MouseEventKind::Down(MouseButton::Left) => self.setup_click(m.column, m.row),
+                _ => Step::Stay,
+            };
+        }
         // The strip follows the pointer over the page's body (the rows
         // under the header, all the way across); its column takes clicks
         // and the wheel before the entries.
@@ -1299,6 +1439,13 @@ impl ChangelogPage {
             return None;
         }
         let plan = self.plan(area);
+        if self.setup.is_some() {
+            let title = Style::default().fg(palette().white).add_modifier(Modifier::BOLD);
+            buf.set_stringn(plan.column.x, plan.title_y, TITLE, plan.column.width as usize, title);
+            self.strip_frame = None;
+            self.render_setup(buf, &plan);
+            return None;
+        }
         self.relayout(plan.column.width);
         self.apply_reveal();
         self.load_ahead();

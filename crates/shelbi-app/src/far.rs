@@ -122,6 +122,10 @@ pub enum Request {
     /// client still sends.
     #[serde(alias = "wiki")]
     Docs(crate::docs::DocsRequest),
+    /// Where the project's changelog is stored, and changing it
+    /// ([`crate::changelog_storage`]): the hub where the project lives
+    /// writes the block, sets the place up and moves the entries.
+    Changelog(crate::changelog_storage::StorageRequest),
 }
 
 /// The far daemon's answer to a [`Request`].
@@ -146,6 +150,7 @@ pub enum Reply {
     /// Read as `wiki` too, from an older far hub.
     #[serde(alias = "wiki")]
     Docs(crate::docs::DocsReply),
+    Changelog(crate::changelog_storage::StorageReply),
 }
 
 /// The far paths a path Cmd+clicked in a far terminal may name: as

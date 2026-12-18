@@ -208,6 +208,17 @@ pub struct Project {
     /// renames to `docs:` on the hub's next boot.
     #[serde(default, alias = "wiki", skip_serializing_if = "Option::is_none")]
     pub docs: Option<crate::docs::DocsConfig>,
+    /// Where the project's changelog is stored. `None` means no changelog
+    /// until one is set up, except for a project that already has entries
+    /// in its state folder, which counts as `state`. A block that doesn't
+    /// parse reads as `None` (it never fails the load; `shelbi config lint`
+    /// reports it). See [`crate::changelog`].
+    #[serde(
+        default,
+        deserialize_with = "crate::changelog::lenient",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub changelog: Option<crate::changelog::ChangelogConfig>,
 
     // --- user-local -------------------------------------------------------
     pub repo: String,
@@ -282,6 +293,7 @@ pub const SHARED_PROJECT_FIELDS: &[&str] = &[
     "agents",
     "releases",
     "docs",
+    "changelog",
     // The `docs:` block's legacy name, so a project YAML the config upgrade
     // hasn't renamed yet still routes it to the shared half.
     "wiki",
@@ -4806,6 +4818,7 @@ workspace_settings_template: /etc/shelbi/p.json
             detected_shapes: Vec::new(),
             releases: None,
             docs: None,
+            changelog: None,
         };
         assert!(project.validate_workspaces().is_ok());
 
@@ -4907,6 +4920,7 @@ workspaces:
             detected_shapes: Vec::new(),
             releases: None,
             docs: None,
+            changelog: None,
         }
     }
 
@@ -5213,6 +5227,7 @@ workspaces:
             detected_shapes: Vec::new(),
             releases: None,
             docs: None,
+            changelog: None,
         }
     }
 
@@ -6690,6 +6705,7 @@ git:
             detected_shapes: Vec::new(),
             releases: None,
             docs: None,
+            changelog: None,
         }
     }
 
