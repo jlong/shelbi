@@ -317,13 +317,13 @@ struct ReviewOpenParams {
 enum ResolvedReview {
     /// Already serving — build the native interface with these inputs.
     Serving(ReviewOpenParams),
-    /// Queued — offer the free review slots. `total_slots` lets the shell tell
-    /// "every slot is busy" (some exist, none free) from "no review workspace"
-    /// (none exist). `title` is the card title the picker shows.
+    /// Queued — offer every review slot: a free one loads, an occupied one
+    /// bumps its issue back to the queue (`bump-queued-review`). None means no
+    /// review workspace is configured. `title` is the card title the picker
+    /// shows.
     Queued {
         title: String,
-        free_slots: Vec<crate::overlay::review_confirm::Slot>,
-        total_slots: usize,
+        slots: Vec<crate::overlay::review_confirm::Slot>,
     },
 }
 
@@ -337,6 +337,13 @@ trait ReviewBackend: Send + Sync {
     /// Load a queued `task` onto the free review `workspace` through the daemon
     /// (checkout + boot + health-check + agent). Blocking.
     fn load(&self, project: &str, task: &str, workspace: &str) -> Result<(), String>;
+    /// Bump a queued `task` onto the occupied review `workspace` through the
+    /// daemon: at once when its agent is idle, else the hub waits for its turn
+    /// to end (`bump-queued-review`). Blocking.
+    fn bump(&self, project: &str, task: &str, workspace: &str) -> Result<shelbi_app::review::Bumped, String>;
+    /// Stop `task`'s pending bump onto `workspace`, or dismiss its failure.
+    /// Blocking.
+    fn cancel_bump(&self, project: &str, task: &str, workspace: &str) -> Result<(), String>;
     /// Run a decision on a review through the daemon (the gated merge for an
     /// approve). Blocking.
     fn decide(&self, m: &Mutation) -> Result<(), String>;
@@ -364,24 +371,13 @@ impl ReviewBackend for DaemonReviewBackend {
                 task: info.task,
             })),
             ReviewOpenTarget::Queued { title } => {
-                // List the free review slots (the only loadable ones here — a
-                // busy slot is left for its occupant, not evicted), plus the
-                // total so the shell can report "every slot is busy".
+                // Every review slot, with what it serves and whether its agent
+                // is busy: a free one loads, an occupied one bumps.
                 let all = shelbi_orchestrator::load::review_slots(project)
                     .map_err(|e| e.to_string())?;
-                let total_slots = all.len();
-                let free_slots = all
-                    .into_iter()
-                    .filter(|s| s.occupant.is_none())
-                    .map(|s| crate::overlay::review_confirm::Slot {
-                        name: s.name,
-                        occupant: None,
-                    })
-                    .collect();
                 Ok(ResolvedReview::Queued {
                     title,
-                    free_slots,
-                    total_slots,
+                    slots: shelbi_app::review::dialog_slots(task, &all),
                 })
             }
         }
@@ -399,6 +395,31 @@ impl ReviewBackend for DaemonReviewBackend {
         .map_err(|e| e.to_string())
     }
 
+    fn bump(&self, project: &str, task: &str, workspace: &str) -> Result<shelbi_app::review::Bumped, String> {
+        let mut waiting = false;
+        shelbi_app::review_session(
+            project,
+            task,
+            shelbi_app::ReviewSessionOp::Bump {
+                workspace: workspace.to_string(),
+            },
+            &mut |_, line| waiting |= line.trim() == shelbi_proto::control::BUMP_WAITING_LINE,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(if waiting {
+            shelbi_app::review::Bumped::Waiting
+        } else {
+            shelbi_app::review::Bumped::Loaded
+        })
+    }
+
+    fn cancel_bump(&self, project: &str, task: &str, workspace: &str) -> Result<(), String> {
+        let op = shelbi_app::ReviewSessionOp::CancelBump {
+            workspace: workspace.to_string(),
+        };
+        shelbi_app::review_session(project, task, op, &mut |_, _| {}).map_err(|e| e.to_string())
+    }
+
     fn decide(&self, m: &Mutation) -> Result<(), String> {
         run_review_mutation(m)
     }
@@ -409,6 +430,13 @@ impl ReviewBackend for DaemonReviewBackend {
     }
 }
 
+/// The slots the review picker was raised over (`bump-queued-review`).
+struct AskedSlots {
+    task: String,
+    title: String,
+    slots: Vec<crate::overlay::review_confirm::Slot>,
+}
+
 /// A message from a review background job (all run off the UI thread).
 enum ReviewJobMsg {
     /// A review-open resolve finished: build the interface, open the slot
@@ -417,6 +445,14 @@ enum ReviewJobMsg {
     /// A queued-review load onto a slot finished (`rt-tui-review-load-queued`).
     /// On success the daemon's `ReviewOpened` event opens the interface.
     LoadDone(Result<(), String>),
+    /// A bump onto an occupied slot answered (`bump-queued-review`): the task,
+    /// its title, the slot, and whether it loaded or waits.
+    BumpDone {
+        task: String,
+        title: String,
+        slot: String,
+        result: Result<shelbi_app::review::Bumped, String>,
+    },
     /// A daemon `Ensure` for the editor finished; bind the view on success. (The
     /// diff waits for itself: `ReviewInterface::show_diff`.)
     ContentReady(Result<(), String>),
@@ -863,6 +899,9 @@ fn run_with(project: &str, connector: Arc<dyn session::Connector>) -> Result<()>
             state.dirty = true;
         }
         if state.tick_startup_spinner() {
+            state.dirty = true;
+        }
+        if state.tick_bump_spinner() {
             state.dirty = true;
         }
         if state.poll_onboarding() {
@@ -1558,6 +1597,12 @@ struct ShellState {
     /// any other task never steals this client's view
     /// (`rt-tui-review-load-queued`).
     review_open_pending: Option<String>,
+    /// The slots the "Load for review" picker was last raised over, and for
+    /// which task: what tells a load from a bump when one is chosen.
+    review_asked: Option<AskedSlots>,
+    /// The waiting bumps' spinner: its clock and the frame last drawn.
+    bump_clock: Instant,
+    bump_frame: usize,
     /// The background workers for the current project (snapshot refresher + the
     /// change and layout hub-socket subscribers). `None` until
     /// [`ShellState::start_project_workers`] runs at startup; rebuilt for the new
@@ -2064,6 +2109,9 @@ impl ShellState {
             review_opening: None,
             content_on_open: false,
             review_open_pending: None,
+            review_asked: None,
+            bump_clock: Instant::now(),
+            bump_frame: 0,
             workspace: None,
             workspace_rx: None,
             workspace_opening: None,
@@ -2326,6 +2374,24 @@ impl ShellState {
         }
     }
 
+    /// Whether a waiting review bump's spinner advanced a frame since the last
+    /// draw (only while one waits, so an idle sidebar costs no redraws).
+    fn tick_bump_spinner(&mut self) -> bool {
+        let waiting = self
+            .sidebar_model
+            .as_ref()
+            .is_some_and(|m| m.review_bumps.iter().any(|b| b.is_waiting()));
+        if !waiting {
+            return false;
+        }
+        let frame = (self.bump_clock.elapsed().as_millis() / sidebar::BUMP_FRAME_MS) as usize;
+        if frame == self.bump_frame {
+            return false;
+        }
+        self.bump_frame = frame;
+        true
+    }
+
     /// Whether the startup spinner advanced a frame since the last draw.
     fn tick_startup_spinner(&mut self) -> bool {
         match &mut self.startup_phase {
@@ -2468,7 +2534,10 @@ impl ShellState {
             } else {
                 m
             };
-            SidebarView::build(m).with_emoji(self.caps.emoji).with_decisions(&self.decisions)
+            SidebarView::build(m)
+                .with_emoji(self.caps.emoji)
+                .with_decisions(&self.decisions)
+                .with_bump_frame(self.bump_frame)
         })
     }
 
@@ -5068,10 +5137,29 @@ impl ShellState {
             OverlayEvent::ReviewConfirmed { task_id, slot } => {
                 self.overlay = None;
                 self.client.focus_main();
-                // Load the queued task onto the chosen free slot through the
-                // daemon, off the UI thread; the daemon's `ReviewOpened` event
-                // opens the interface once the slot is serving.
-                self.start_review_load(task_id, slot);
+                // Load the queued task onto the chosen slot through the daemon,
+                // off the UI thread; the daemon's `ReviewOpened` event opens the
+                // interface once the slot is serving. An occupied slot is a
+                // bump: it may wait for the slot's agent instead.
+                match self.review_asked.take().filter(|a| a.task == task_id) {
+                    Some(asked) if asked.slots.iter().any(|s| s.name == slot && s.is_bump()) => {
+                        self.start_review_bump(task_id, asked.title, slot)
+                    }
+                    _ => self.start_review_load(task_id, slot),
+                }
+            }
+            OverlayEvent::ReviewStopWaiting { task_id } => {
+                self.overlay = None;
+                self.client.focus_main();
+                self.stop_bump(&task_id);
+            }
+            OverlayEvent::ReviewPickAgain { task_id } => {
+                self.overlay = None;
+                self.client.focus_main();
+                // Dismiss the failure, then ask again, past the bump check (the
+                // sidebar still shows the failure until its next read).
+                self.stop_bump(&task_id);
+                self.resolve_review(task_id);
             }
             OverlayEvent::ReviewCancelled => {
                 self.overlay = None;
@@ -5999,6 +6087,22 @@ impl ShellState {
         {
             return;
         }
+        // A queued issue waiting on a bump (or whose bump failed): say so, and
+        // offer to stop it (or pick again), rather than asking for a slot.
+        if let Some(note) = self.sidebar_model.as_ref().and_then(|m| m.bump_for(&task_id)) {
+            let dialog = shelbi_app::review::bump_dialog(note);
+            self.status = None;
+            self.overlay = Some(ActiveOverlay::review_bump(task_id, dialog));
+            self.client.focus_main();
+            self.dirty = true;
+            return;
+        }
+        self.resolve_review(task_id);
+    }
+
+    /// Resolve how to open `task_id` off the UI thread: the interface when it's
+    /// serving, the slot picker when it's queued.
+    fn resolve_review(&mut self, task_id: String) {
         let Some(project) = self.client.project().map(str::to_string) else {
             return;
         };
@@ -6025,11 +6129,7 @@ impl ShellState {
         };
         match result {
             Ok(ResolvedReview::Serving(p)) => self.build_review_interface(p),
-            Ok(ResolvedReview::Queued {
-                title,
-                free_slots,
-                total_slots,
-            }) => self.open_review_picker(task, title, free_slots, total_slots),
+            Ok(ResolvedReview::Queued { title, slots }) => self.open_review_picker(task, title, slots),
             Err(e) => {
                 self.review_open_pending = None;
                 self.status = Some(format!("review failed: {e}"));
@@ -6072,35 +6172,97 @@ impl ShellState {
         self.dirty = true;
     }
 
-    /// Raise the "Load for review" picker for a queued `task` over its `free`
-    /// slots, or — when none are free — the appropriate no-slots report (every
-    /// slot busy, or no review workspace configured at all). Loads nothing until
-    /// the user confirms a slot (`rt-tui-review-load-queued`).
-    fn open_review_picker(
-        &mut self,
-        task: String,
-        title: String,
-        free: Vec<crate::overlay::review_confirm::Slot>,
-        total_slots: usize,
-    ) {
+    /// Raise the "Load for review" picker for a queued `task` over every review
+    /// slot (a free one loads, an occupied one bumps), or the "no review
+    /// workspace is configured" report when there are none. Loads nothing until
+    /// the user confirms a slot (`rt-tui-review-load-queued`,
+    /// `bump-queued-review`).
+    fn open_review_picker(&mut self, task: String, title: String, slots: Vec<crate::overlay::review_confirm::Slot>) {
         self.status = None;
-        self.overlay = Some(if free.is_empty() {
-            if total_slots == 0 {
-                // No `review`-tagged workspace exists — the overlay's default
-                // "no review workspace is configured" report.
-                ActiveOverlay::review_confirm(task, title, Vec::new())
-            } else {
-                ActiveOverlay::review_busy_report(
-                    task,
-                    title,
-                    "Every review slot is busy — free one to load this task.",
-                )
-            }
-        } else {
-            ActiveOverlay::review_confirm(task, title, free)
+        self.review_asked = Some(AskedSlots {
+            task: task.clone(),
+            title: title.clone(),
+            slots: slots.clone(),
         });
+        self.overlay = Some(ActiveOverlay::review_confirm(task, title, slots));
         self.client.focus_main();
         self.dirty = true;
+    }
+
+    /// Bump a queued `task_id` onto the occupied review `workspace` the picker
+    /// chose, off the UI thread (`bump-queued-review`). Pending like a load, so
+    /// an at-once swap's `ReviewOpened` opens the interface; a wait drops that
+    /// and leaves the sidebar row to show it.
+    fn start_review_bump(&mut self, task_id: String, title: String, workspace: String) {
+        let Some(project) = self.client.project().map(str::to_string) else {
+            return;
+        };
+        self.review_open_pending = Some(task_id.clone());
+        self.status = Some(format!("bumping {task_id} onto {workspace}…"));
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.review_rx = Some(rx);
+        let backend = self.review_backend.clone();
+        std::thread::Builder::new()
+            .name("shelbi-review-bump".into())
+            .spawn(move || {
+                let result = backend.bump(&project, &task_id, &workspace);
+                let _ = tx.send(ReviewJobMsg::BumpDone {
+                    task: task_id,
+                    title,
+                    slot: workspace,
+                    result,
+                });
+            })
+            .ok();
+    }
+
+    /// Act on a bump's answer: loaded waits for `ReviewOpened` like a load; a
+    /// wait says so (the sidebar row's spinner carries it from here); a failure
+    /// says why.
+    fn on_review_bump_done(&mut self, task: String, title: String, slot: String, result: Result<shelbi_app::review::Bumped, String>) {
+        match result {
+            Ok(shelbi_app::review::Bumped::Loaded) => self.status = Some("review loaded; opening…".to_string()),
+            Ok(shelbi_app::review::Bumped::Waiting) => {
+                if self.review_open_pending.as_deref() == Some(task.as_str()) {
+                    self.review_open_pending = None;
+                }
+                self.status = Some(shelbi_app::view::bump_waiting_message(&slot, &title));
+            }
+            Err(e) => {
+                if self.review_open_pending.as_deref() == Some(task.as_str()) {
+                    self.review_open_pending = None;
+                }
+                self.status = Some(format!("review bump failed: {e}"));
+            }
+        }
+    }
+
+    /// Stop `task_id`'s pending bump (or dismiss its failure), off the UI
+    /// thread. Changes nothing else; the sidebar's next read drops the row's
+    /// note.
+    fn stop_bump(&mut self, task_id: &str) {
+        let Some(project) = self.client.project().map(str::to_string) else {
+            return;
+        };
+        let Some(note) = self.sidebar_model.as_ref().and_then(|m| m.bump_for(task_id)).cloned() else {
+            return;
+        };
+        // Drop the note now so the row stops showing it before the next read.
+        if let Some(m) = self.sidebar_model.as_mut() {
+            m.review_bumps.retain(|b| b.task_id != task_id);
+        }
+        self.status = note.is_waiting().then(|| format!("stopped waiting for {}", note.workspace));
+        self.dirty = true;
+        let backend = self.review_backend.clone();
+        let task = task_id.to_string();
+        std::thread::Builder::new()
+            .name("shelbi-review-unbump".into())
+            .spawn(move || {
+                if let Err(e) = backend.cancel_bump(&project, &task, &note.workspace) {
+                    tracing::warn!(task = %task, error = %e, "couldn't stop the review bump");
+                }
+            })
+            .ok();
     }
 
     /// Load a queued `task_id` onto the free review `workspace` the picker chose,
@@ -6167,6 +6329,12 @@ impl ShellState {
         match msg {
             ReviewJobMsg::Resolved(result) => self.on_review_resolved(result),
             ReviewJobMsg::LoadDone(result) => self.on_review_load_done(result),
+            ReviewJobMsg::BumpDone {
+                task,
+                title,
+                slot,
+                result,
+            } => self.on_review_bump_done(task, title, slot, result),
             ReviewJobMsg::ContentReady(result) => {
                 if let Some(r) = self.review.as_mut() {
                     r.editor_ready(result);
@@ -9078,6 +9246,7 @@ mod tests {
                 session_lost: None,
                 orchestrator_status: None,
                 active_jobs: 0,
+                review_bumps: Vec::new(),
             }),
             board: None,
             activity: None,
@@ -9140,6 +9309,7 @@ mod tests {
                 session_lost: None,
                 orchestrator_status: None,
                 active_jobs: 0,
+                review_bumps: Vec::new(),
             }),
             board: None,
             activity: None,
@@ -11058,6 +11228,9 @@ mod tests {
         resolve: Mutex<Option<Result<ResolvedReview, String>>>,
         load_result: Mutex<Option<Result<(), String>>>,
         load_calls: Mutex<Vec<(String, String, String)>>,
+        bump_result: Mutex<Option<Result<shelbi_app::review::Bumped, String>>>,
+        bump_calls: Mutex<Vec<(String, String, String)>>,
+        unbump_calls: Mutex<Vec<(String, String, String)>>,
         /// What each decision answers (`Ok` when nothing's staged), and the
         /// decisions and closes asked for.
         decide_result: Mutex<Option<Result<(), String>>>,
@@ -11092,6 +11265,24 @@ mod tests {
                 .unwrap()
                 .take()
                 .unwrap_or(Ok(()))
+        }
+        fn bump(&self, project: &str, task: &str, workspace: &str) -> Result<shelbi_app::review::Bumped, String> {
+            self.bump_calls
+                .lock()
+                .unwrap()
+                .push((project.into(), task.into(), workspace.into()));
+            self.bump_result
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(Ok(shelbi_app::review::Bumped::Loaded))
+        }
+        fn cancel_bump(&self, project: &str, task: &str, workspace: &str) -> Result<(), String> {
+            self.unbump_calls
+                .lock()
+                .unwrap()
+                .push((project.into(), task.into(), workspace.into()));
+            Ok(())
         }
         fn decide(&self, m: &Mutation) -> Result<(), String> {
             self.decided.lock().unwrap().push(m.clone());
@@ -11284,9 +11475,16 @@ mod tests {
     }
 
     fn slot(name: &str) -> Slot {
+        Slot::free(name)
+    }
+
+    /// A slot serving "Desktop app", its agent busy or idle.
+    fn occupied(name: &str, busy: bool) -> Slot {
         Slot {
             name: name.into(),
-            occupant: None,
+            occupant: Some("Desktop app".into()),
+            busy: Some(busy),
+            pending: None,
         }
     }
 
@@ -11345,8 +11543,7 @@ mod tests {
         let stub = Arc::new(StubReviewBackend::default());
         stub.stage_resolve(Ok(ResolvedReview::Queued {
             title: "Fix login".into(),
-            free_slots: vec![slot("review-1"), slot("review-2")],
-            total_slots: 2,
+            slots: vec![slot("review-1"), slot("review-2")],
         }));
         let mut st = test_state();
         st.review_backend = stub.clone();
@@ -11366,14 +11563,13 @@ mod tests {
     }
 
     #[test]
-    fn every_review_slot_busy_reports_and_loads_nothing() {
-        // AC3: slots exist but none are free → the overlay reports it (a no-slots
-        // informational dialog) and no load is started.
+    fn every_review_slot_busy_offers_the_slots_to_bump() {
+        // bump-queued-review: occupied slots are listed with what they serve and
+        // whether their agent is busy, instead of a dead-end "all busy" report.
         let stub = Arc::new(StubReviewBackend::default());
         stub.stage_resolve(Ok(ResolvedReview::Queued {
-            title: "Fix login".into(),
-            free_slots: Vec::new(),
-            total_slots: 2,
+            title: "Session reconnect".into(),
+            slots: vec![occupied("review", false), occupied("review2", true)],
         }));
         let mut st = test_state();
         st.review_backend = stub.clone();
@@ -11381,17 +11577,135 @@ mod tests {
         pump_review(&mut st);
         match &st.overlay {
             Some(ActiveOverlay::ReviewConfirm { dialog, .. }) => {
-                assert!(!dialog.has_slots(), "every slot busy → a no-slots report");
+                assert!(dialog.is_picker(), "both occupied slots are offered");
             }
-            other => panic!("expected the busy report, got {:?}", other.is_some()),
+            other => panic!("expected the slot picker, got {:?}", other.is_some()),
         }
-        // Nothing was loaded, and dismissing the report loads nothing either.
-        assert!(st.review_open_pending.is_none());
+        assert!(stub.load_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn picking_an_idle_occupied_slot_bumps_and_opens_on_review_opened() {
+        let stub = Arc::new(StubReviewBackend::default());
+        stub.stage_resolve(Ok(ResolvedReview::Queued {
+            title: "Session reconnect".into(),
+            slots: vec![occupied("review", false)],
+        }));
+        *stub.bump_result.lock().unwrap() = Some(Ok(shelbi_app::review::Bumped::Loaded));
+        let mut st = test_state();
+        st.review_backend = stub.clone();
+        st.begin_review("T-2".into());
+        pump_review(&mut st);
+        st.apply_overlay_event(OverlayEvent::ReviewConfirmed {
+            task_id: "T-2".into(),
+            slot: "review".into(),
+        });
+        pump_review(&mut st);
+        assert_eq!(
+            &*stub.bump_calls.lock().unwrap(),
+            &[("proj".into(), "T-2".into(), "review".into())],
+            "an occupied slot is a bump, not a load"
+        );
+        assert!(stub.load_calls.lock().unwrap().is_empty());
+        assert_eq!(st.review_open_pending.as_deref(), Some("T-2"), "swapped at once: open on ReviewOpened");
+    }
+
+    #[test]
+    fn a_bump_onto_a_busy_agent_waits_without_taking_the_view() {
+        let stub = Arc::new(StubReviewBackend::default());
+        stub.stage_resolve(Ok(ResolvedReview::Queued {
+            title: "Session reconnect".into(),
+            slots: vec![occupied("review", true)],
+        }));
+        *stub.bump_result.lock().unwrap() = Some(Ok(shelbi_app::review::Bumped::Waiting));
+        let mut st = test_state();
+        st.review_backend = stub.clone();
+        st.begin_review("T-2".into());
+        pump_review(&mut st);
+        st.apply_overlay_event(OverlayEvent::ReviewConfirmed {
+            task_id: "T-2".into(),
+            slot: "review".into(),
+        });
+        pump_review(&mut st);
+        assert!(st.review_open_pending.is_none(), "the hub's later swap never steals the view");
+        assert_eq!(
+            st.status.as_deref(),
+            Some("Waiting for review to finish its turn, then loading \"Session reconnect\"…")
+        );
+    }
+
+    /// A sidebar model holding `task`'s bump onto `review`, failed or not.
+    fn with_bump(st: &mut ShellState, task: &str, error: Option<&str>) {
+        let mut model = SidebarModel::default();
+        model.review_bumps.push(shelbi_app::view::ReviewBumpNote {
+            task_id: task.into(),
+            workspace: "review".into(),
+            title: "Session reconnect".into(),
+            waiting_for: Some("Desktop app".into()),
+            error: error.map(str::to_string),
+        });
+        st.sidebar_model = Some(model);
+    }
+
+    /// The unbumps asked for by now (they run on a thread of their own).
+    fn unbumps(stub: &StubReviewBackend, n: usize) -> Vec<(String, String, String)> {
+        for _ in 0..1000 {
+            let calls = stub.unbump_calls.lock().unwrap().clone();
+            if calls.len() >= n {
+                return calls;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("the unbump never ran");
+    }
+
+    #[test]
+    fn a_waiting_row_offers_to_stop_and_stopping_cancels_the_bump() {
+        let stub = Arc::new(StubReviewBackend::default());
+        let mut st = test_state();
+        st.review_backend = stub.clone();
+        with_bump(&mut st, "T-2", None);
+        st.begin_review("T-2".into());
+        match &st.overlay {
+            Some(ActiveOverlay::ReviewConfirm { task_id, dialog }) => {
+                assert_eq!(task_id, "T-2");
+                assert!(dialog.pending_message().is_some_and(|m| m.starts_with("Waiting for review")));
+            }
+            other => panic!("expected the wait dialog, got {:?}", other.is_some()),
+        }
+        assert!(st.review_rx.is_none(), "no resolve: the row is waiting already");
+
+        // Keep waiting changes nothing.
         st.apply_overlay_event(OverlayEvent::ReviewCancelled);
-        assert!(st.overlay.is_none());
+        assert!(stub.unbump_calls.lock().unwrap().is_empty());
+
+        // Stop waiting cancels the bump on its workspace and drops the note.
+        st.begin_review("T-2".into());
+        st.apply_overlay_event(OverlayEvent::ReviewStopWaiting { task_id: "T-2".into() });
+        assert_eq!(unbumps(&stub, 1), vec![("proj".into(), "T-2".into(), "review".into())]);
+        assert!(st.sidebar_model.as_ref().unwrap().bump_for("T-2").is_none());
+        assert!(stub.load_calls.lock().unwrap().is_empty() && stub.bump_calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_failed_bump_picks_again() {
+        let stub = Arc::new(StubReviewBackend::default());
+        stub.stage_resolve(Ok(ResolvedReview::Queued {
+            title: "Session reconnect".into(),
+            slots: vec![occupied("review", true)],
+        }));
+        let mut st = test_state();
+        st.review_backend = stub.clone();
+        with_bump(&mut st, "T-2", Some("boom"));
+        st.begin_review("T-2".into());
+        assert!(matches!(&st.overlay, Some(ActiveOverlay::ReviewConfirm { dialog, .. })
+            if dialog.pending_message().is_some_and(|m| m.starts_with("Couldn't load"))));
+        st.apply_overlay_event(OverlayEvent::ReviewPickAgain { task_id: "T-2".into() });
+        assert_eq!(unbumps(&stub, 1).len(), 1, "the failure is dismissed");
+        pump_review(&mut st);
         assert!(
-            stub.load_calls.lock().unwrap().is_empty(),
-            "an all-busy report must never load"
+            matches!(&st.overlay, Some(ActiveOverlay::ReviewConfirm { dialog, .. }) if dialog.slot_count() == 1),
+            "then the picker opens again"
         );
     }
 
@@ -11403,8 +11717,7 @@ mod tests {
         let stub = Arc::new(StubReviewBackend::default());
         stub.stage_resolve(Ok(ResolvedReview::Queued {
             title: "Fix login".into(),
-            free_slots: vec![slot("review-1")],
-            total_slots: 1,
+            slots: vec![slot("review-1")],
         }));
         stub.stage_load(Ok(()));
         let mut st = test_state();

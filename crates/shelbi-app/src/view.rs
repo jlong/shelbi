@@ -102,6 +102,72 @@ pub struct SidebarModel {
     /// rest of the sidebar, off the UI thread; `0` from a far machine too old
     /// to send it.
     pub active_jobs: usize,
+    /// The project's pending review bumps (`bump-queued-review`): a queued
+    /// issue waiting for a review workspace's agent to finish its turn before
+    /// it swaps in, or a bump that failed. Each shows on its issue's Queued
+    /// for review row ([`SidebarModel::bump_for`]). Empty from a far machine
+    /// too old to send them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub review_bumps: Vec<ReviewBumpNote>,
+}
+
+/// A pending review bump, as the sidebar shows it on the bumped issue's
+/// Queued for review row: a spinner and [`ReviewBumpNote::row_note`] while it
+/// waits, the failure once it failed. Activating the row offers to stop it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReviewBumpNote {
+    /// The queued issue being bumped in.
+    pub task_id: String,
+    /// The review workspace it goes onto.
+    pub workspace: String,
+    /// The bumped issue's title.
+    pub title: String,
+    /// The title of the issue the workspace serves, the one it waits on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waiting_for: Option<String>,
+    /// Why the swap failed. `None` while it waits.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl ReviewBumpNote {
+    /// Still waiting (not failed): draw the spinner.
+    pub fn is_waiting(&self) -> bool {
+        self.error.is_none()
+    }
+
+    /// The row's second line: `Waiting for review…` / `Couldn't load onto review`.
+    pub fn row_note(&self) -> String {
+        if self.is_waiting() {
+            format!("Waiting for {}…", self.workspace)
+        } else {
+            format!("Couldn't load onto {}", self.workspace)
+        }
+    }
+
+    /// The whole sentence, for the row's tooltip and the dialog: the wait
+    /// ([`bump_waiting_message`]), or the failure and what to do next.
+    pub fn message(&self) -> String {
+        match &self.error {
+            None => bump_waiting_message(&self.workspace, &self.title),
+            Some(error) => bump_failed_message(&self.workspace, &self.title, error),
+        }
+    }
+}
+
+/// `Waiting for review to finish its turn, then loading "Session reconnect"…`
+pub fn bump_waiting_message(workspace: &str, title: &str) -> String {
+    format!("Waiting for {workspace} to finish its turn, then loading \"{title}\"…")
+}
+
+/// A failed bump: what happened and what to do next.
+pub fn bump_failed_message(workspace: &str, title: &str, error: &str) -> String {
+    let error = error.trim_end_matches('.');
+    format!(
+        "Couldn't load \"{title}\" onto {workspace}: {error}. \
+         It's still queued: pick a review workspace for it again, or dismiss this."
+    )
 }
 
 /// A nav row: one of the views Settings ▸ Navigation shows ([`nav_items`]).
@@ -689,6 +755,7 @@ impl SidebarModel {
             session_lost: None,
             orchestrator_status: None,
             active_jobs: 0,
+            review_bumps: Vec::new(),
         }
     }
 
@@ -715,6 +782,11 @@ impl SidebarModel {
             Some(status) => format!("Orchestrator: {status}"),
             None => self.status_line.clone(),
         }
+    }
+
+    /// The pending (or failed) bump of review issue `task_id`, if any.
+    pub fn bump_for(&self, task_id: &str) -> Option<&ReviewBumpNote> {
+        self.review_bumps.iter().find(|b| b.task_id == task_id)
     }
 
     /// Lay the model out as the ordered row list: the fixed nav, then the
@@ -912,6 +984,7 @@ impl SidebarModel {
             session_lost: None,
             orchestrator_status: None,
             active_jobs: 0,
+            review_bumps: Vec::new(),
         }
     }
 }

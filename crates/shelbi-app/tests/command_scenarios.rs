@@ -34,7 +34,8 @@ use shelbi_app::panes::{
     Arranged, Axis, Direction, Layout, Metrics, Node, PaneCommand, PaneContent, PaneModel, Rect,
     Step,
 };
-use shelbi_app::review::{LoadStep, ReviewInfo, ReviewLoader, ReviewTarget};
+use shelbi_app::review::{Bumped, LoadStep, ReviewInfo, ReviewLoader, ReviewTarget};
+use shelbi_app::source::{ReviewSlot, ReviewSlotOccupant};
 use shelbi_app::settings::{PageSet, SettingsNav, SettingsPage};
 use shelbi_app::{
     ClientState, CommandKind, CommandRegistry, EditTarget, Effect, ExecOutcome, Executor, Focus,
@@ -558,8 +559,10 @@ fn a_review_resolves_then_opens_or_asks_for_a_slot() {
         "T-9",
         Ok(ReviewTarget::Queued {
             title: "Warm the cache".into(),
-            free_slots: vec!["review-1".into()],
-            total_slots: 1,
+            slots: vec![ReviewSlot {
+                name: "review-1".into(),
+                ..ReviewSlot::default()
+            }],
         }),
     );
     assert_eq!(
@@ -567,7 +570,7 @@ fn a_review_resolves_then_opens_or_asks_for_a_slot() {
         LoadStep::AskSlot {
             task: "T-9".into(),
             title: "Warm the cache".into(),
-            free_slots: vec!["review-1".into()],
+            slots: vec![shelbi_app::overlay::review_confirm::Slot::free("review-1")],
         }
     );
     s.client.open_overlay(Overlay::ReviewConfirm {
@@ -583,7 +586,8 @@ fn a_review_resolves_then_opens_or_asks_for_a_slot() {
     assert_eq!(loader.loaded("T-9", Ok(())), LoadStep::None);
     assert_eq!(loader.review_opened("T-9"), LoadStep::Resolve("T-9".into()));
 
-    // Every slot busy: nothing loads.
+    // Every slot busy: the occupied slot is offered as a bump, which waits
+    // for its agent's turn to end when that agent is mid-turn.
     let mut loader = ReviewLoader::default();
     loader.open("T-9");
     assert!(matches!(
@@ -591,11 +595,30 @@ fn a_review_resolves_then_opens_or_asks_for_a_slot() {
             "T-9",
             Ok(ReviewTarget::Queued {
                 title: "Warm the cache".into(),
-                free_slots: vec![],
-                total_slots: 1,
+                slots: vec![ReviewSlot {
+                    name: "review-1".into(),
+                    occupant: Some(ReviewSlotOccupant {
+                        task_id: "T-1".into(),
+                        title: "Desktop app".into(),
+                        busy: Some(true),
+                    }),
+                    pending: None,
+                }],
             })
         ),
-        LoadStep::Busy { .. }
+        LoadStep::AskSlot { .. }
+    ));
+    assert_eq!(
+        loader.slot_chosen("T-9", "review-1"),
+        LoadStep::Bump {
+            task: "T-9".into(),
+            title: "Warm the cache".into(),
+            slot: "review-1".into()
+        }
+    );
+    assert!(matches!(
+        loader.bumped("T-9", "Warm the cache", "review-1", Ok(Bumped::Waiting)),
+        LoadStep::Waiting { .. }
     ));
 }
 

@@ -50,6 +50,10 @@ pub enum OverlayEvent {
     RunEntry(Entry),
     /// The review-load dialog chose a slot.
     LoadReview { task_id: String, slot: String },
+    /// A pending bump's dialog: stop the wait (or dismiss its failure).
+    StopBump { task_id: String },
+    /// A failed bump's dialog: dismiss it and pick a review workspace again.
+    PickAgain { task_id: String },
     /// The reject prompt submitted a reason.
     Rejected { task_id: String, reason: String },
     /// The Zen intro resolved.
@@ -115,19 +119,20 @@ impl ActiveOverlay {
         }
     }
 
-    /// The "Load for review" dialog over `free` slots; with none free, the
-    /// report the TUI shows (none configured, or every slot busy).
-    pub fn review_confirm(
-        task_id: impl Into<String>,
-        title: impl Into<String>,
-        free: Vec<Slot>,
-        total_slots: usize,
-    ) -> Self {
-        let dialog = if free.is_empty() && total_slots > 0 {
-            Dialog::informational(title, BUSY_SLOTS)
-        } else {
-            Dialog::new(title, free)
-        };
+    /// The "Load for review" dialog over every review slot (a free one
+    /// loads, an occupied one bumps); with none, the "No review workspace is
+    /// configured." report the TUI shows.
+    pub fn review_confirm(task_id: impl Into<String>, title: impl Into<String>, slots: Vec<Slot>) -> Self {
+        ActiveOverlay::ReviewConfirm {
+            task_id: task_id.into(),
+            dialog: Dialog::new(title, slots),
+        }
+    }
+
+    /// A pending (or failed) bump's dialog
+    /// (`shelbi_app::review::bump_dialog`): Stop waiting / Keep waiting, or
+    /// Pick again / Dismiss.
+    pub fn review_bump(task_id: impl Into<String>, dialog: Dialog) -> Self {
         ActiveOverlay::ReviewConfirm {
             task_id: task_id.into(),
             dialog,
@@ -280,9 +285,6 @@ impl ActiveOverlay {
     }
 }
 
-/// The report when every review slot is busy (the TUI's line).
-pub const BUSY_SLOTS: &str = "Every review slot is busy — free one to load this task.";
-
 pub(crate) fn palette_event(step: PaletteStep) -> OverlayEvent {
     match step {
         PaletteStep::Continue => OverlayEvent::Stay,
@@ -302,6 +304,12 @@ pub(crate) fn confirm_event(task_id: &str, step: confirm::Step) -> OverlayEvent 
         confirm::Step::Done(confirm::Outcome::Load(slot)) => OverlayEvent::LoadReview {
             task_id: task_id.to_string(),
             slot,
+        },
+        confirm::Step::Done(confirm::Outcome::StopWaiting) => OverlayEvent::StopBump {
+            task_id: task_id.to_string(),
+        },
+        confirm::Step::Done(confirm::Outcome::PickAgain) => OverlayEvent::PickAgain {
+            task_id: task_id.to_string(),
         },
     }
 }
@@ -708,18 +716,9 @@ mod tests {
     }
 
     #[test]
-    fn the_review_dialog_loads_the_chosen_slot_or_reports_busy_slots() {
-        let free = vec![
-            Slot {
-                name: "review-1".into(),
-                occupant: None,
-            },
-            Slot {
-                name: "review-2".into(),
-                occupant: None,
-            },
-        ];
-        let mut o = ActiveOverlay::review_confirm("T-1", "Fix it", free, 2);
+    fn the_review_dialog_loads_the_chosen_slot_or_bumps_or_stops_waiting() {
+        let free = vec![Slot::free("review-1"), Slot::free("review-2")];
+        let mut o = ActiveOverlay::review_confirm("T-1", "Fix it", free);
         assert_eq!(
             o.nav(),
             nav::Overlay::ReviewConfirm {
@@ -734,13 +733,22 @@ mod tests {
                 slot: "review-2".into()
             }
         );
-        let mut busy = ActiveOverlay::review_confirm("T-1", "Fix it", Vec::new(), 2);
-        let ActiveOverlay::ReviewConfirm { dialog, .. } = &busy else {
-            unreachable!()
-        };
-        assert_eq!(dialog.empty_message(), BUSY_SLOTS);
-        assert_eq!(busy.handle_key(chord("x"), &keymaps()), OverlayEvent::Close);
-        let none = ActiveOverlay::review_confirm("T-1", "Fix it", Vec::new(), 0);
+        // A wait: Stop waiting is the first button.
+        let mut wait = ActiveOverlay::review_bump("T-1", Dialog::waiting("Fix it", "Waiting for review…"));
+        assert_eq!(wait.handle_key(chord("esc"), &keymaps()), OverlayEvent::Close);
+        wait.handle_key(chord("left"), &keymaps());
+        assert_eq!(
+            wait.handle_key(chord("enter"), &keymaps()),
+            OverlayEvent::StopBump { task_id: "T-1".into() }
+        );
+        let mut failed = ActiveOverlay::review_bump("T-1", Dialog::failed("Fix it", "Couldn't load…"));
+        assert_eq!(
+            failed.handle_key(chord("enter"), &keymaps()),
+            OverlayEvent::PickAgain { task_id: "T-1".into() }
+        );
+        let none = ActiveOverlay::review_confirm("T-1", "Fix it", Vec::new());
+        let mut none_keys = ActiveOverlay::review_confirm("T-1", "Fix it", Vec::new());
+        assert_eq!(none_keys.handle_key(chord("x"), &keymaps()), OverlayEvent::Close);
         let ActiveOverlay::ReviewConfirm { dialog, .. } = &none else {
             unreachable!()
         };
@@ -1130,32 +1138,27 @@ mod render_tests {
 
     #[gpui::test]
     fn each_dialog_draws_its_controls(cx: &mut TestAppContext) {
-        let one_slot = vec![Slot {
-            name: "review".into(),
-            occupant: None,
-        }];
+        let one_slot = vec![Slot::free("review")];
         let two_slots = vec![
-            Slot {
-                name: "review-1".into(),
-                occupant: None,
-            },
-            Slot {
-                name: "review-2".into(),
-                occupant: None,
-            },
+            Slot::free("review-1"),
+            Slot::free("review-2"),
         ];
         let cases: Vec<(ActiveOverlay, Vec<&'static str>)> = vec![
             (
-                ActiveOverlay::review_confirm("T-1", "Fix it", one_slot, 1),
+                ActiveOverlay::review_confirm("T-1", "Fix it", one_slot),
                 vec!["review-confirm", "review-confirm-message", "review-confirm-load", "review-confirm-cancel"],
             ),
             (
-                ActiveOverlay::review_confirm("T-1", "Fix it", two_slots, 2),
+                ActiveOverlay::review_confirm("T-1", "Fix it", two_slots),
                 vec!["review-confirm-slot-review-1", "review-confirm-slot-review-2", "review-confirm-load"],
             ),
             (
-                ActiveOverlay::review_confirm("T-1", "Fix it", Vec::new(), 2),
+                ActiveOverlay::review_confirm("T-1", "Fix it", Vec::new()),
                 vec!["review-confirm-message", "review-confirm-dismiss"],
+            ),
+            (
+                ActiveOverlay::review_bump("T-1", Dialog::waiting("Fix it", "Waiting for review…")),
+                vec!["review-confirm-message", "review-confirm-load", "review-confirm-cancel"],
             ),
             (
                 ActiveOverlay::reject_reason("T-1", None),
@@ -1271,11 +1274,8 @@ mod render_tests {
             }]
         );
 
-        let slots = vec![Slot {
-            name: "review".into(),
-            occupant: None,
-        }];
-        let (root, mut vcx) = open(cx, ActiveOverlay::review_confirm("T-1", "Fix it", slots, 1));
+        let slots = vec![Slot::free("review")];
+        let (root, mut vcx) = open(cx, ActiveOverlay::review_confirm("T-1", "Fix it", slots));
         let load = vcx.debug_bounds("review-confirm-load").unwrap();
         vcx.simulate_click(load.center(), Modifiers::none());
         assert_eq!(

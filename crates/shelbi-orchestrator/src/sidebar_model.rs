@@ -65,6 +65,7 @@ pub fn read_sidebar_model(project: &str) -> Option<SidebarModel> {
         // refresh like the rest, so a job starting or finishing shows on the
         // next tick whichever view is open.
         active_jobs: shelbi_app::jobs::active_job_count(project),
+        review_bumps: review_bump_notes(project),
     };
 
     // A human-readable label when the project config carries one.
@@ -193,6 +194,7 @@ pub fn read_config_skeleton(project: &str) -> Option<SidebarModel> {
         orchestrator_status: None,
         // Painted before the first full read, which brings the count.
         active_jobs: 0,
+        review_bumps: Vec::new(),
     })
 }
 
@@ -343,6 +345,22 @@ fn derive_workspace_badge(
         // within one poll tick.
         _ => WorkspaceBadge::Working,
     }
+}
+
+/// The project's pending review bumps as the sidebar shows them
+/// (`bump-queued-review`). Unreadable reads as none.
+fn review_bump_notes(project: &str) -> Vec<shelbi_app::view::ReviewBumpNote> {
+    shelbi_state::review_bumps::review_bumps(project)
+        .unwrap_or_default()
+        .into_values()
+        .map(|b| shelbi_app::view::ReviewBumpNote {
+            title: if b.title.is_empty() { b.task_id.clone() } else { b.title },
+            task_id: b.task_id,
+            workspace: b.workspace,
+            waiting_for: b.waiting_for_title.or(b.waiting_for),
+            error: b.error,
+        })
+        .collect()
 }
 
 /// Split the Review column into the Ready (Serving/Loading) and Queued

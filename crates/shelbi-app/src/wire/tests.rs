@@ -124,6 +124,7 @@ fn sidebar_model_round_trips() {
         session_lost: Some("logged out".into()),
         orchestrator_status: Some("supervisor gave up: crash loop".into()),
         active_jobs: 3,
+        review_bumps: Vec::new(),
     };
     assert_round_trip(
         &model,

@@ -51,7 +51,7 @@ fn active_board(project: &Project) -> Result<Vec<IssueFile>> {
 /// apply it, so this only normalizes the index path to match. A no-op for a
 /// local (`file_system`) backend, whose `assigned_to` lives authoritatively in
 /// the card frontmatter the board was read from.
-fn overlay_resolved_board(project: &Project) -> Result<Vec<IssueFile>> {
+pub(crate) fn overlay_resolved_board(project: &Project) -> Result<Vec<IssueFile>> {
     let mut board =
         shelbi_state::read_board_with_cfg(&project.name, &project.issue_tracker)?.into_issues();
     shelbi_state::fold_assignment_overlay(&project.name, &project.issue_tracker, &mut board);
@@ -156,10 +156,30 @@ pub use shelbi_app::source::{ReviewSlot, ReviewSlotOccupant};
 /// it lists occupied slots too, so a human can deliberately reuse one (evicting
 /// its current task back to the queue). "Occupied" is the same occupancy the
 /// busy check reads, so the two never disagree.
+///
+/// Each occupant carries whether its review agent is mid-turn, sampled off its
+/// pane now (a serving slot's `status.yaml` reads `serving` either way), and
+/// each slot the issue a pending bump waits to load there: the bump picker
+/// shows both.
 pub fn review_slots(project_name: &str) -> Result<Vec<ReviewSlot>> {
     let project = shelbi_state::load_project(project_name)?;
     let active = active_board(&project)?;
-    Ok(review_slots_from(&project, &active))
+    let mut slots = review_slots_from(&project, &active);
+    let bumps = shelbi_state::review_bumps::review_bumps(project_name).unwrap_or_default();
+    for slot in &mut slots {
+        slot.pending = bumps
+            .get(&slot.name)
+            .filter(|b| b.is_waiting())
+            .map(|b| if b.title.is_empty() { b.task_id.clone() } else { b.title.clone() });
+        let Some(occupant) = slot.occupant.as_mut() else {
+            continue;
+        };
+        if let Some(ws) = project.workspace(&slot.name) {
+            let turn = crate::poller::sample_agent_turn(&project, ws, Some(&occupant.task_id));
+            occupant.busy = Some(!turn.can_swap());
+        }
+    }
+    Ok(slots)
 }
 
 /// Pure slot enumeration for [`review_slots`]: map each `review`-tagged
@@ -179,7 +199,9 @@ fn review_slots_from(project: &Project, active: &[IssueFile]) -> Vec<ReviewSlot>
                 .map(|tf| ReviewSlotOccupant {
                     task_id: tf.task.id.clone(),
                     title: tf.task.title.clone(),
+                    busy: None,
                 }),
+            pending: None,
         })
         .collect()
 }
@@ -213,7 +235,7 @@ pub fn load_review_task(project_name: &str, task_id: &str, workspace_name: &str)
 /// A load the user asked for, checked before the review-load lock is taken
 /// (an offline machine can take 10 seconds not to answer) and before anything
 /// is evicted for it.
-fn check_user_load(project_name: &str, task_id: &str, workspace_name: &str) -> Result<()> {
+pub(crate) fn check_user_load(project_name: &str, task_id: &str, workspace_name: &str) -> Result<()> {
     let project = shelbi_state::load_project(project_name)?;
     match project.workspace(workspace_name) {
         Some(ws) => check_before_start(&project, ws, task_id, StartedBy::User, &mut |_| {}),
@@ -299,7 +321,7 @@ pub fn load_review_task_evicting(
 /// block the eviction's authoritative board change); the assignment clear is
 /// not. Runs with the review-load lock already held (see
 /// [`load_review_task_evicting`]).
-fn evict_review_slot_locked(
+pub(crate) fn evict_review_slot_locked(
     project_name: &str,
     workspace_name: &str,
     keep: &str,
@@ -367,7 +389,7 @@ fn evict_review_slot_locked(
 /// ([`autoload_review_queue`]) can hold the lock once across a whole batch of
 /// loads and call this per task without re-acquiring it (a second `flock` on the
 /// same file from the same process would deadlock, not recurse).
-fn load_review_task_locked(
+pub(crate) fn load_review_task_locked(
     project_name: &str,
     task_id: &str,
     workspace_name: &str,
@@ -475,7 +497,7 @@ fn conflicting_review_slot(project: &Project, task: &Issue, target: &str) -> Opt
 /// True iff `workspace_name` is busy with a task other than `task_id`. The same
 /// "busy" definition [`free_review_workspaces`] uses, but asked of one slot: the
 /// race guard for a targeted load.
-fn review_slot_busy_with_other(
+pub(crate) fn review_slot_busy_with_other(
     project_name: &str,
     workspace_name: &str,
     task_id: &str,
@@ -509,7 +531,7 @@ pub fn autoload_review_queue(project_name: &str) -> Result<Vec<AutoLoadedReview>
 /// [`autoload_review_queue`] at `now_secs` (unix seconds), the clock the
 /// failure backoff is judged and recorded against. Tests pass a fixed one so
 /// a slow dispatch can't carry a tick past the backoff window.
-fn autoload_review_queue_at(project_name: &str, now_secs: i64) -> Result<Vec<AutoLoadedReview>> {
+pub(crate) fn autoload_review_queue_at(project_name: &str, now_secs: i64) -> Result<Vec<AutoLoadedReview>> {
     shelbi_state::ensure_daemon_matches_for_mutation()?;
     // One lock across the whole batch: the free slots computed below stay valid
     // for the duration because no other claim (manual or a second tick) can
@@ -570,6 +592,18 @@ fn autoload_review_queue_at(project_name: &str, now_secs: i64) -> Result<Vec<Aut
     let mut free = free_review_workspaces(project_name)?;
     let offline = shelbi_state::tailnet::offline_machines(&project);
     free.retain(|w| !offline.contains_key(&w.machine));
+    // A slot a pending bump waits for is the bumped issue's, and that issue
+    // waits for the slot the user picked (`crate::review_bump`): neither is
+    // the auto-loader's to hand out. A failed bump holds nothing.
+    let bumps: Vec<shelbi_state::ReviewBump> = shelbi_state::review_bumps::review_bumps(project_name)?
+        .into_values()
+        .filter(shelbi_state::ReviewBump::is_waiting)
+        .collect();
+    free.retain(|w| !bumps.iter().any(|b| b.workspace == w.name));
+    let eligible: Vec<IssueFile> = eligible
+        .into_iter()
+        .filter(|tf| !bumps.iter().any(|b| b.task_id == tf.task.id))
+        .collect();
     // Tasks an operator deliberately unloaded (`shelbi workspace stop` /
     // `task unassign`). Skipped so a parked task stays unloaded instead of
     // being re-grabbed on the next tick.
@@ -1197,7 +1231,7 @@ fn release_supplanted_workspace(project: &Project, workspace_name: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use shelbi_core::{
         AgentRunnerSpec, GitConfig, Machine, MachineKind, MergeStrategy, OrchestratorSpec, Project,
@@ -1247,7 +1281,7 @@ mod tests {
 
     /// A review-column task assigned to `assigned_to` — the shape a
     /// Queued-for-Review card is in (still pinned to the slot that built it).
-    fn review_task(id: &str, assigned_to: &str) -> Issue {
+    pub(crate) fn review_task(id: &str, assigned_to: &str) -> Issue {
         let now = chrono::Utc::now();
         Issue {
             id: id.into(),
@@ -1271,7 +1305,7 @@ mod tests {
     /// A hub project with one dev slot (`alpha`, no tags) and two
     /// `review`-tagged slots. Saved to `SHELBI_HOME` so the on-disk load
     /// paths can read it back.
-    fn tagged_project() -> Project {
+    pub(crate) fn tagged_project() -> Project {
         let mut runners = BTreeMap::new();
         runners.insert(
             "claude".to_string(),
@@ -1342,7 +1376,7 @@ mod tests {
         }
     }
 
-    fn fresh_home() -> std::path::PathBuf {
+    pub(crate) fn fresh_home() -> std::path::PathBuf {
         let p = std::env::temp_dir().join(format!(
             "shelbi-load-test-{}-{}",
             std::process::id(),
@@ -1915,11 +1949,14 @@ mod tests {
                     occupant: Some(ReviewSlotOccupant {
                         task_id: "t-x".into(),
                         title: "t-x".into(),
+                        busy: None,
                     }),
+                    pending: None,
                 },
                 ReviewSlot {
                     name: "review-2".into(),
                     occupant: None,
+                    pending: None,
                 },
             ]
         );

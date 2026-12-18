@@ -930,6 +930,38 @@ fn run_review_session_job(req: ReviewSessionRequest, tx: Outbox) {
             }
             loaded.map(|_| ())
         }
+        ReviewSessionOp::Bump { workspace } => {
+            // Bump a queued issue onto an occupied review slot
+            // (`bump-queued-review`): at once when its agent is idle (then
+            // open it, as a Load does), else a pending bump the poller
+            // completes when the turn ends; the client hears which from the
+            // waiting line.
+            use shelbi_orchestrator::review_bump::{self, BumpOutcome};
+            match review_bump::request_bump(&req.project, &req.task, &workspace) {
+                Ok(BumpOutcome::Loaded { .. }) => {
+                    shelbi_state::publish_layout(
+                        &req.project,
+                        shelbi_state::LayoutEvent::ReviewOpened {
+                            workspace: workspace.clone(),
+                            task: req.task.clone(),
+                        },
+                    );
+                    Ok(())
+                }
+                Ok(BumpOutcome::Waiting { .. }) => {
+                    let _ = tx.send(ServerMsg::Line {
+                        request_id,
+                        stream: Stream::Stdout,
+                        text: shelbi_proto::control::BUMP_WAITING_LINE.to_string(),
+                    });
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        }
+        ReviewSessionOp::CancelBump { workspace } => {
+            shelbi_orchestrator::review_bump::cancel_bump(&req.project, &req.task, &workspace).map(|_| ())
+        }
     };
     match result {
         Ok(()) => {

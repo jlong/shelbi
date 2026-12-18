@@ -6499,16 +6499,13 @@ impl Run {
     fn review_confirm_states(&mut self, under: &View) {
         use crate::views::overlay::ActiveOverlay;
         use shelbi_app::overlay::review_confirm::Slot;
-        let slot = Slot {
-            name: "review".into(),
-            occupant: None,
-        };
+        let slot = Slot::free("review");
         let title = "Adopt Command Grille as the Shelbi desktop app icon";
         for (tabs, screen) in [(0, "state-review-confirm-load-focused"), (1, "state-review-confirm-cancel-focused")] {
             let handle = self.open();
             self.click(handle, under.clone());
             self.settle(handle);
-            let mut overlay = ActiveOverlay::review_confirm("dt-command-grille-icon", title, vec![slot.clone()], 1);
+            let mut overlay = ActiveOverlay::review_confirm("dt-command-grille-icon", title, vec![slot.clone()]);
             if let ActiveOverlay::ReviewConfirm { dialog, .. } = &mut overlay {
                 for _ in 0..tabs {
                     dialog.handle_key(shelbi_state::keymap::KeyChord::parse("tab").expect("a chord"));

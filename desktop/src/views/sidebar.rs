@@ -35,7 +35,7 @@ use gpui::{
 use gpui_kit::component::input::InputState;
 use shelbi_app::nav::{clamp_sidebar_width, View};
 use shelbi_app::review::{Decision, ReviewDecisions};
-use shelbi_app::view::{ReviewState, SidebarModel, SidebarRow, WorkspaceBadge};
+use shelbi_app::view::{ReviewBumpNote, ReviewState, SidebarModel, SidebarRow, WorkspaceBadge};
 use shelbi_state::ZenModeState;
 
 use super::name_field::{self, NamePlace};
@@ -658,6 +658,19 @@ pub fn review_glyph(state: ReviewState, theme: &Theme) -> StateGlyph {
         ReviewState::Serving => StateGlyph::Drawn(glyphs::CHECK, theme.icon_cyan),
         ReviewState::Loading => StateGlyph::Drawn(glyphs::PLAY, theme.icon_cyan),
         ReviewState::Pending => StateGlyph::Drawn(glyphs::DOT, quiet_glyph(theme)),
+    }
+}
+
+/// A queued review's glyph while a bump of it is pending
+/// (`bump-queued-review`): a 12pt spinning arc in the warning yellow while it
+/// waits (gpui holds an animation still under Reduce Motion), a red `!` once
+/// the swap failed.
+pub fn review_bump_glyph(note: &ReviewBumpNote, theme: &Theme) -> AnyElement {
+    if note.is_waiting() {
+        let id = SharedString::from(format!("sidebar-review-bump-{}", note.task_id));
+        crate::elements::spinner::spinner_sized(id, theme.warning, 12.0).into_any_element()
+    } else {
+        render_glyph(StateGlyph::Text("!".into(), theme.error))
     }
 }
 
@@ -1457,6 +1470,12 @@ fn render_row<H: SidebarHost>(
         }
         SidebarRow::Review { task_id, state, .. } => {
             let deciding = props.decisions.running(task_id).map(Decision::row_note);
+            // A pending bump: the spinner (or a failure's red mark) for the
+            // glyph, its note for the branch, the sentence in the tooltip.
+            let bump = props.model.bump_for(task_id).filter(|_| deciding.is_none());
+            let bump_note = bump.map(|b| (b.row_note(), b.is_waiting()));
+            let tip = bump.map(|b| b.message());
+            let plain = deciding.is_none() && bump.is_none();
             let title = div()
                 .flex_1()
                 .min_w_0()
@@ -1481,9 +1500,22 @@ fn render_row<H: SidebarHost>(
                             let selector = format!("sidebar-review-deciding-{task_id}");
                             line.debug_selector(move || selector).text_color(theme.warning).child(note)
                         })
-                        .when(deciding.is_none(), |line| line.child(text.branch.unwrap_or_default())),
+                        .when_some(bump_note, |line, (note, waiting)| {
+                            let selector = format!("sidebar-review-bump-{task_id}");
+                            line.debug_selector(move || selector)
+                                .text_color(if waiting { theme.warning } else { theme.error })
+                                .child(note)
+                        })
+                        .when(plain, |line| {
+                            line.child(text.branch.unwrap_or_default())
+                        }),
                 );
+            let glyph = match bump {
+                Some(note) => review_bump_glyph(note, theme),
+                None => render_glyph(review_glyph(*state, theme)),
+            };
             item(base)
+                .when_some(tip, |d, tip| d.tooltip(style::tooltip(tip)))
                 .flex_row()
                 .items_start()
                 .gap_1()
@@ -1493,7 +1525,7 @@ fn render_row<H: SidebarHost>(
                         .flex_none()
                         .items_center()
                         .h(px(16.0))
-                        .child(render_glyph(review_glyph(*state, theme))),
+                        .child(glyph),
                 )
                 .child(
                     div()

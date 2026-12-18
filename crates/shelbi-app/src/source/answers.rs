@@ -107,6 +107,11 @@ pub struct ReviewSlot {
     pub name: String,
     /// The task currently loaded on this slot, or `None` when it's free.
     pub occupant: Option<ReviewSlotOccupant>,
+    /// The issue a pending bump is waiting to load here (its title), so the
+    /// picker can say a new bump replaces it. `None` from a hub too old to
+    /// know bumps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<String>,
 }
 
 /// The task currently occupying a [`ReviewSlot`]: its id (what eviction acts
@@ -116,6 +121,11 @@ pub struct ReviewSlot {
 pub struct ReviewSlotOccupant {
     pub task_id: String,
     pub title: String,
+    /// Whether the slot's review agent is mid-turn (or parked on a job it
+    /// started), as sampled when the slots were read. `None` when it wasn't
+    /// sampled (a hub too old to say).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy: Option<bool>,
 }
 
 #[cfg(test)]
@@ -136,9 +146,24 @@ mod tests {
             occupant: Some(ReviewSlotOccupant {
                 task_id: "t-7".into(),
                 title: "Fix it".into(),
+                busy: None,
             }),
+            pending: None,
         };
         round_trip(&slot, r#"{"name":"rev-1","occupant":{"task_id":"t-7","title":"Fix it"}}"#);
+        let sampled = ReviewSlot {
+            name: "rev-1".into(),
+            occupant: Some(ReviewSlotOccupant {
+                task_id: "t-7".into(),
+                title: "Fix it".into(),
+                busy: Some(true),
+            }),
+            pending: Some("Next".into()),
+        };
+        round_trip(
+            &sampled,
+            r#"{"name":"rev-1","occupant":{"task_id":"t-7","title":"Fix it","busy":true},"pending":"Next"}"#,
+        );
         assert_eq!(serde_json::from_str::<ReviewSlot>("{}").unwrap(), ReviewSlot::default());
     }
 
