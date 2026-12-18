@@ -771,3 +771,4 @@ These override the recommendations above where they differ. Sections 1–6 still
 - **U9. No generic `not` group, as recommended.**
 - **U10. An exclude rule naming something that no longer exists: ignore that rule** (not fail closed). The board keeps refreshing without the broken exclude rule; surface the problem clearly (Settings ▸ Issues marks the rule broken with the reason, `shelbi config lint` reports it, and the board shows a non-blocking notice) so the user can fix it.
 - **U5 update (later the same day):** the user is now **not sure about several Linear teams**. Treat U5 as open: `tmr-linear-teams` is not filed, and nothing else may depend on multi-team support. Keep `linear.team` single in the model, but leave room to add a `teams` scope later without a breaking change.
+- **U5 final (2026-12-18): no several Linear teams.** One Linear team per project. `tmr-linear-teams` is dropped, not deferred.
